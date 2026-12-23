@@ -8,7 +8,7 @@
 //! # the sshd of crates/ibuilder-sftp/tests/openssh.rs, then:
 //! IBUILDER_SFTP_TEST_ADDR=127.0.0.1:22222 IBUILDER_SFTP_TEST_USER=$USER IBUILDER_SFTP_TEST_KEY=$S/userkey IBUILDER_SFTP_TEST_DIR=$S/data IBUILDER_SFTP_TEST_FP=... \
 //! IBUILDER_COVER_KEYS=/path/prod.keys IBUILDER_COVER_NSP=/path/game.nsp IBUILDER_COVER_XCI=/path/game.xci IBUILDER_COVER_NUP=/path/game.nup \
-//!   cargo test --release -p ibuilder-ffi --test remote_cover_real -- --nocapture
+//!   cargo test --release -p ibuilder-ffi --test all remote_cover_real:: -- --ignored --nocapture
 //! ```
 
 use std::ffi::CString;
@@ -116,6 +116,7 @@ fn clone_into(src: &str, dir: &Path) -> (String, u64) {
 }
 
 #[test]
+#[ignore = "needs a throwaway sshd: see the header of this file"]
 fn covers_of_real_games_over_a_real_sshd() {
     let (Some(addr), Some(user), Some(key), Some(dir), Some(fp), Some(keys)) = (
         env("IBUILDER_SFTP_TEST_ADDR"),
@@ -238,6 +239,7 @@ fn covers_of_real_games_over_a_real_sshd() {
 /// `ibuilder_sftp_upload` through the C door against the real sshd: progress through the two int64, a cancel through the int, a read-only folder named by its code, and the
 /// keys of the console refused by name.
 #[test]
+#[ignore = "needs a throwaway sshd: see the header of this file"]
 fn upload_door_against_a_real_sshd() {
     let (Some(addr), Some(user), Some(key), Some(dir), Some(fp)) = (
         env("IBUILDER_SFTP_TEST_ADDR"),

@@ -1,0 +1,113 @@
+# iBuilderNX (Claude) 2026-12-21: 0646's archive counts the pipelines added since the last write in its size cap, and writes its header before the archive
+diff --git a/dm/gfx/layer_pso_archive.h b/dm/gfx/layer_pso_archive.h
+--- a/dm/gfx/layer_pso_archive.h
++++ b/dm/gfx/layer_pso_archive.h
+@@ -40,7 +40,7 @@
+ static _Atomic int g_lpa_state;   // 0 not tried, 1 on, 2 off
+ static os_unfair_lock g_lpa_init_lk = OS_UNFAIR_LOCK_INIT, g_lpa_lk = OS_UNFAIR_LOCK_INIT;   // g_lpa_lk: the waiting list and its flags
+ static pthread_rwlock_t g_lpa_rw = PTHREAD_RWLOCK_INITIALIZER;   // lookups read; an add, the write and a reopen write
+-typedef struct { id<MTLBinaryArchive> ar; NSString *path, *hdr_path; _Atomic uint64_t count, size; int dirty; } lpa_file_t;   // [0] render (with fragment), [1] compute, [2] render without fragment
++typedef struct { id<MTLBinaryArchive> ar; NSString *path, *hdr_path; _Atomic uint64_t count, size, since; int dirty; } lpa_file_t; /* since: added since size was read */   // [0] render (with fragment), [1] compute, [2] render without fragment
+ static lpa_file_t g_lpa_f[LPA_KINDS];
+ static int lpa_slot(int kind, id d) {
+     if (kind == 0) {
+@@ -166,7 +166,7 @@
+                 if (!g_lpa_q) g_lpa_q = dispatch_queue_create("dm.layer.pso-binary-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                 os_unfair_lock_lock(&g_lpa_lk);
+                 g_lpa_pend = [NSMutableArray array]; g_lpa_seen = [NSMutableSet set]; g_lpa_tick_set = 0; g_lpa_fails = 0;
+-                for (int k = 0; k < LPA_KINDS; k++) { g_lpa_f[k].dirty = 0; atomic_store(&g_lpa_f[k].count, existed[k] ? had[k] : 0); atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); }
++                for (int k = 0; k < LPA_KINDS; k++) { g_lpa_f[k].dirty = 0; atomic_store(&g_lpa_f[k].since, 0); atomic_store(&g_lpa_f[k].count, existed[k] ? had[k] : 0); atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); }
+                 g_lpa_capped = lpa_total_size() >= g_lpa_cap || lpa_total() >= g_lpa_count_cap;
+                 os_unfair_lock_unlock(&g_lpa_lk);
+                 g_lpa_last_write_ns = lpa_now(); atomic_store(&g_lpa_ending, 0);
+@@ -216,9 +216,13 @@
+ static int lpa_write_file(int k, const char **why) {   // one file: .tmp, its header, then renamed over the last one; on a failure it goes on from its last written file. g_lpa_rw held
+     NSString *tmp = [g_lpa_f[k].path stringByAppendingString:@".tmp"]; NSError *err = nil; BOOL ok;
+     @autoreleasepool { ok = [g_lpa_f[k].ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
+-    if (ok && !rename(tmp.fileSystemRepresentation, g_lpa_f[k].path.fileSystemRepresentation)) {
+-        NSError *he = nil; (void)[lpa_hdr_text(k) writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&he];
+-        atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); g_lpa_f[k].dirty = 0; return 1;
++    // 0664: the header goes first (an archive without its header is deleted at the next launch) and its failure is a failed write; the old one comes back when the rename fails
++    NSString *old = [NSString stringWithContentsOfFile:g_lpa_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
++    if (ok && [lpa_hdr_text(k) writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
++        if (!rename(tmp.fileSystemRepresentation, g_lpa_f[k].path.fileSystemRepresentation)) {
++            atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); atomic_store(&g_lpa_f[k].since, 0); g_lpa_f[k].dirty = 0; return 1;
++        }
++        if (old) [old writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil]; else [NSFileManager.defaultManager removeItemAtPath:g_lpa_f[k].hdr_path error:nil];
+     }
+     remove(tmp.fileSystemRepresentation);
+     static char buf[256]; snprintf(buf, sizeof buf, "%s", err ? err.localizedDescription.UTF8String : "the write failed"); *why = buf;
+@@ -226,7 +230,7 @@
+     NSError *oe = nil; id<MTLBinaryArchive> a = lpa_open_file(g_lpa_f[k].path, &oe);
+     uint64_t had = 0; lpa_hdr_read([NSString stringWithContentsOfFile:g_lpa_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil], &had);
+     if (!a) return -1;
+-    g_lpa_f[k].ar = a; atomic_store(&g_lpa_f[k].count, [NSFileManager.defaultManager fileExistsAtPath:g_lpa_f[k].path] ? had : 0); g_lpa_f[k].dirty = 0;
++    g_lpa_f[k].ar = a; atomic_store(&g_lpa_f[k].count, [NSFileManager.defaultManager fileExistsAtPath:g_lpa_f[k].path] ? had : 0); atomic_store(&g_lpa_f[k].since, 0); g_lpa_f[k].dirty = 0;
+     os_unfair_lock_lock(&g_lpa_lk); [g_lpa_seen removeAllObjects]; [g_lpa_seen addObjectsFromArray:g_lpa_pend]; os_unfair_lock_unlock(&g_lpa_lk);
+     return 0;
+ }
+@@ -263,9 +267,10 @@
+     if (any_fatal || ++g_lpa_fails >= LPA_FAIL_MAX) { lpa_off(why); return; }
+     LPA_LOG("[RED] pipeline binary archive: the write failed (%s); it goes on from its last written file (%d of %d failures allowed in a run)", why, g_lpa_fails, LPA_FAIL_MAX);
+ }
+-static int lpa_fits(void) {   // one more pipeline under the caps (the size at the files' bytes a pipeline so far; empty files: 64 KB a pipeline). g_lpa_lk held
+-    uint64_t n = lpa_total(), sz = lpa_total_size(), per = n && sz ? sz / n : 64u << 10;
+-    return n < g_lpa_count_cap && per * (n + 1) <= g_lpa_cap;
++static int lpa_fits(void) {   // one more pipeline under the caps (the files' bytes, plus those added since at the bytes a written pipeline takes; empty files: 64 KB). g_lpa_lk held
++    uint64_t n = lpa_total(), sz = lpa_total_size(), since = 0; for (int k = 0; k < LPA_KINDS; k++) since += atomic_load(&g_lpa_f[k].since);
++    uint64_t per = n > since && sz ? sz / (n - since) : 64u << 10;   // 0664: n alone counts pipelines the size does not hold yet
++    return n < g_lpa_count_cap && sz + per * (since + 1) <= g_lpa_cap;
+ }
+ static int lpa_add(NSArray *it) {   // one descriptor into the archive, on g_lpa_q; 1 when added
+     int kind = [it[0] intValue], slot = lpa_slot(kind, it[1]);
+@@ -282,7 +287,7 @@
+     NSError *err = nil; BOOL ok;
+     @autoreleasepool { ok = kind == 0 ? [g_lpa_f[slot].ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err] : [g_lpa_f[slot].ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err]; }
+     pthread_rwlock_unlock(&g_lpa_rw);
+-    if (ok) { atomic_fetch_add(&g_lpa_added, 1); atomic_fetch_add(&g_lpa_f[slot].count, 1); os_unfair_lock_lock(&g_lpa_lk); g_lpa_f[slot].dirty = 1; os_unfair_lock_unlock(&g_lpa_lk); }
++    if (ok) { atomic_fetch_add(&g_lpa_added, 1); atomic_fetch_add(&g_lpa_f[slot].count, 1); atomic_fetch_add(&g_lpa_f[slot].since, 1); os_unfair_lock_lock(&g_lpa_lk); g_lpa_f[slot].dirty = 1; os_unfair_lock_unlock(&g_lpa_lk); }
+     else { static _Atomic int told; if (!atomic_exchange(&told, 1)) LPA_LOG("pipeline binary archive: a pipeline was not added (%s); the others go on", err.localizedDescription.UTF8String); }
+     return ok;
+ }
+@@ -384,7 +389,7 @@
+     atomic_store(&g_lpa_state, 0); for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].ar = nil; g_lpa_dev = nil;
+     pthread_rwlock_unlock(&g_lpa_rw);
+     os_unfair_lock_lock(&g_lpa_lk); [g_lpa_pend removeAllObjects]; [g_lpa_seen removeAllObjects]; for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].dirty = 0; g_lpa_capped = 0; os_unfair_lock_unlock(&g_lpa_lk);
+-    for (int k = 0; k < LPA_KINDS; k++) atomic_store(&g_lpa_f[k].count, 0); atomic_store(&g_lpa_hits, 0); atomic_store(&g_lpa_miss, 0); atomic_store(&g_lpa_added, 0); atomic_store(&g_lpa_dropped, 0);
++    for (int k = 0; k < LPA_KINDS; k++) { atomic_store(&g_lpa_f[k].count, 0); atomic_store(&g_lpa_f[k].since, 0); } atomic_store(&g_lpa_hits, 0); atomic_store(&g_lpa_miss, 0); atomic_store(&g_lpa_added, 0); atomic_store(&g_lpa_dropped, 0);
+     atomic_store(&g_lpa_nofrag, 0); atomic_store(&g_lpa_deferred, 0); atomic_store(&g_lpa_last_compile_ns, 0); atomic_store(&g_lpa_ending, 0); atomic_store(&g_lpa_nofrag_opt, -1);
+     os_unfair_lock_unlock(&g_lpa_init_lk);
+ }
+diff --git a/dm/gfx/tests/t_layer_pso_archive.m b/dm/gfx/tests/t_layer_pso_archive.m
+--- a/dm/gfx/tests/t_layer_pso_archive.m
++++ b/dm/gfx/tests/t_layer_pso_archive.m
+@@ -98,6 +98,18 @@
+     } else if (!strcmp(s, "count")) {   // how many the archive holds now
+         build_all(NFMT); int hits = (int)atomic_load(&g_lpa_hits); lpa_teardown();   // the teardown clears the counters
+         return hits;
++    } else if (!strcmp(s, "size")) {   // 0664: what was added since the last write counts at the bytes a written pipeline takes
++        build_all(1); lpa_tick(); atomic_store(&g_lpa_f[1].count, 0); atomic_store(&g_lpa_f[1].since, 0);
++        atomic_store(&g_lpa_f[0].count, 10); atomic_store(&g_lpa_f[0].since, 0); atomic_store(&g_lpa_f[0].size, 1000); atomic_store(&g_lpa_f[1].size, 0); g_lpa_cap = 1500;
++        int more = 0; while (more < 100 && lpa_fits()) { atomic_fetch_add(&g_lpa_f[0].count, 1); atomic_fetch_add(&g_lpa_f[0].since, 1); more++; }
++        EXPECT("size: 5 more of 100 bytes under 1500", 5, more);
++        _exit(failed ? 1 : 0);
++    } else if (!strcmp(s, "nohdr")) {   // 0664: a header that cannot be written is a failed write, and leaves no archive without its header
++        build_all(1); lpa_tick(); [NSFileManager.defaultManager createDirectoryAtPath:[g_lpa_f[0].hdr_path stringByAppendingPathComponent:@"x"] withIntermediateDirectories:YES attributes:nil error:nil];
++        const char *why = NULL; EXPECT("nohdr: a failed write", 0, lpa_write_file(0, &why));
++        EXPECT("nohdr: no archive file", 0, [NSFileManager.defaultManager fileExistsAtPath:g_lpa_f[0].path]);
++        [NSFileManager.defaultManager removeItemAtPath:g_lpa_f[0].hdr_path error:nil];
++        _exit(failed ? 1 : 0);
+     } else if (!strcmp(s, "off")) {
+         EXPECT("off: all built", NFMT + 2, build_all(NFMT)); EXPECT("off: state", 2, atomic_load(&g_lpa_state)); lpa_teardown();
+     }
+@@ -150,6 +162,10 @@
+         clear();
+         EXPECT("heat", 0, run(argv[0], "heat", @{}));
+         clear();
++        EXPECT("size", 0, run(argv[0], "size", @{}));
++        clear();
++        EXPECT("nohdr", 0, run(argv[0], "nohdr", @{}));
++        clear();
+         EXPECT("off", 0, run(argv[0], "off", @{@"DM_PSO_BINARY_ARCHIVE": @"0"}));
+         EXPECT("off: no file", 0, archives().count);
+         [fm removeItemAtPath:g_dir error:nil];

@@ -68,30 +68,36 @@ fn line_break(c: char) -> bool {
     )
 }
 
-/// `str.splitlines()` (no `keepends`): every Python line boundary, `\r\n` as one
-pub fn splitlines(s: &str) -> Vec<&str> {
+/// `str.splitlines(keepends=True)`: every Python line boundary, `\r\n` as one
+pub fn splitlines_keepends(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let b = s.as_bytes();
-    let (mut start, mut i) = (0usize, 0usize);
-    while i < s.len() {
-        let c = s[i..].chars().next().unwrap();
-        let w = c.len_utf8();
+    let mut start = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
         if line_break(c) {
-            out.push(&s[start..i]);
-            let mut j = i + w;
-            if c == '\r' && j < s.len() && b[j] == b'\n' {
-                j += 1;
+            let mut end = i + c.len_utf8();
+            if c == '\r' && it.next_if(|n| n.1 == '\n').is_some() {
+                end += 1;
             }
-            start = j;
-            i = j;
-        } else {
-            i += w;
+            out.push(&s[start..end]);
+            start = end;
         }
     }
     if start < s.len() {
         out.push(&s[start..]);
     }
     out
+}
+
+/// `str.splitlines()`
+pub fn splitlines(s: &str) -> Vec<&str> {
+    splitlines_keepends(s)
+        .into_iter()
+        .map(|l| match l.strip_suffix("\r\n") {
+            Some(l) => l,
+            None => l.strip_suffix(line_break).unwrap_or(l),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -113,6 +119,10 @@ mod tests {
         assert_eq!(splitlines("a\n"), vec!["a"]);
         assert_eq!(splitlines("\n\n"), vec!["", ""]);
         assert!(splitlines("").is_empty());
+        assert_eq!(
+            splitlines_keepends("a\r\n\rb\x0cc"),
+            vec!["a\r\n", "\r", "b\x0c", "c"]
+        );
     }
 
     #[test]

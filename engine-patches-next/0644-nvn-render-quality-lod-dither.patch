@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 0d47bdade499149c88bfd39c89e93992da870d63 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 16:49:09 +0100
@@ -14,7 +15,7 @@ Subject: [PATCH] 0644: render quality (auto LOD bias + 8x aniso when
  6 files changed, 60 insertions(+), 5 deletions(-)
 
 diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
-index 43342b9..cd4c3ad 100644
+index 43342b93..cd4c3adc 100644
 --- a/dm/gfx/msl/present.metal
 +++ b/dm/gfx/msl/present.metal
 @@ -10,7 +10,7 @@ using namespace metal;
@@ -57,7 +58,7 @@ index 43342b9..cd4c3ad 100644
  
  // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
 diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
-index b367b4b..c0562b0 100644
+index b367b4b9..c0562b06 100644
 --- a/dm/gfx/nvn/nvn_aniso.h
 +++ b/dm/gfx/nvn/nvn_aniso.h
 @@ -72,3 +72,17 @@ static inline float nvn_lod_bias_apply(int minf, int magf, int cmp_mode, int red
@@ -79,18 +80,18 @@ index b367b4b..c0562b0 100644
 +    return b;
 +}
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7ef6003..6751e5f 100644
+index bcc1cd62..d53f1c81 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -16112,6 +16112,7 @@ static inline void gfx_feat_note(uint32_t bit) {
- static int g_aniso_floor = -1;
+@@ -16758,6 +16758,7 @@ static inline void gfx_feat_note(uint32_t bit) {
  static int g_aniso_cap = -1;
  static int g_no_trilinear = -1;
  static float g_lod_bias_extra = -1.0f;
 +static float g_lod_bias_auto = 1.0f;   // 1 = not read yet; else the negative bias DM_LOD_BIAS_AUTO=1 adds (0 = off, or no downscale)
  static float g_exp_render_scale = -1.0f;
  static nvn_serial_ring g_shadow_init_ring, g_cube_init_ring;
-@@ -16129,11 +16130,31 @@ static inline void gfx_feat_note(uint32_t bit) {
+ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
+@@ -16795,11 +16796,31 @@ static inline void gfx_feat_note(uint32_t bit) {
          g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
          if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
      }
@@ -123,7 +124,7 @@ index 7ef6003..6751e5f 100644
      NSUInteger game_aniso = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
      aniso = nvn_aniso_cap(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, aniso, g_aniso_cap);
      d.maxAnisotropy = aniso < 1 ? 1 : aniso > 16 ? 16 : (NSUInteger)aniso;
-@@ -36652,6 +36670,11 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+@@ -39177,6 +39198,11 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
  static int present_color_val(void) { static const char *const k[] = {"off", "vivid", "cinema", "neutral"}; return present_env_opt(&g_present_color, "DM_PRESENT_COLOR", k, 4); }
  void mtl_present_color_set(int mode) { atomic_store_explicit(&g_present_color, mode >= 0 && mode <= 3 ? mode : 0, memory_order_release); }
  int mtl_present_color_get(void) { return present_color_val(); }
@@ -135,7 +136,7 @@ index 7ef6003..6751e5f 100644
  // DM_PRESENT_FILTER=off|integer|lcd|crt (or 0..3, default off): the picture at a whole multiple of its texels (present_filter_vp), point sampled, plain or with an LCD grid or
  // CRT scanlines (present.metal pixel_filter); no MetalFX for it
  static _Atomic int g_present_filter = -1;
-@@ -36663,6 +36686,7 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+@@ -39188,6 +39214,7 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
      if (present_sharp_val() > 1e-4f) return "DM_PRESENT_SHARP sharpens it";
      if (present_aa_val()) return "DM_PRESENT_AA anti-aliases it";
      if (present_color_val()) return "DM_PRESENT_COLOR changes its colours";
@@ -143,7 +144,7 @@ index 7ef6003..6751e5f 100644
      return NULL;
  }
  // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
-@@ -36687,6 +36711,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+@@ -39212,6 +39239,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
      u[14] = (float)present_aa_val();
      u[15] = route == ROUTE_COPY ? (float)present_color_val() : 0.0f;   // the HDR routes and PQ-to-SDR take no colour profile
      u[15] += 16.0f * present_filter_val();
@@ -152,10 +153,10 @@ index 7ef6003..6751e5f 100644
  // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
  static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index b97cbd7..27addbd 100644
+index 4e50f38e..5a98fb45 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -694,6 +694,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -715,6 +715,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store_explicit(&g_present_aa, -1, memory_order_release);
      atomic_store_explicit(&g_present_color, -1, memory_order_release);
      atomic_store_explicit(&g_present_filter, -1, memory_order_release);
@@ -165,7 +166,7 @@ index b97cbd7..27addbd 100644
      atomic_store(&g_fstep_fine, 0);
      g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
 diff --git a/dm/gfx/tests/t_host_stubs.c b/dm/gfx/tests/t_host_stubs.c
-index 30fe388..372a373 100644
+index 30fe3880..372a3735 100644
 --- a/dm/gfx/tests/t_host_stubs.c
 +++ b/dm/gfx/tests/t_host_stubs.c
 @@ -6,6 +6,7 @@ int dm_sdk_ounce(void) { return dm_test_sdk_ounce; }   // t_nvn switches SDK tar
@@ -177,11 +178,11 @@ index 30fe388..372a373 100644
  int g_shape_w, g_shape_h; void front_picture_shape(int w, int h) { g_shape_w = w; g_shape_h = h; }   // the shape the present reports to the front end (t_present_crop reads it)
  int g_layer_hdr = -1, g_layer_hdr_calls; void front_layer_hdr(int mode) { g_layer_hdr = mode; g_layer_hdr_calls++; }   // the HDR layer the present asks for (t_present_crop reads it)
 diff --git a/dm/host/loader.c b/dm/host/loader.c
-index 26fe177..6d35389 100644
+index 5101e39f..6ccf6c0b 100644
 --- a/dm/host/loader.c
 +++ b/dm/host/loader.c
-@@ -680,7 +680,11 @@ static int g_screen_portrait_narrow;      // front_ios.m: 1 on a narrow portrait
- void dm_screen_set_portrait_narrow(int narrow) { g_screen_portrait_narrow = narrow != 0; }
+@@ -686,7 +686,11 @@ static int g_fps_cut_active;
+ int dm_fps_cut_active(void) { return g_fps_cut_active; }
  // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
  // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 +// 0644: the render scale the stubs were actually given (1 when the build has no state page or DM_RENDER_SCALE was refused): nvn_mtl.m's automatic LOD bias follows this, not the
@@ -192,7 +193,7 @@ index 26fe177..6d35389 100644
      // Set the startup interval or runtime 60 fps cut mode after the launcher's settings are in place.
      g_fps_cut_active = 0;
      for (int i = 0; i < g_nmod; i++) {
-@@ -727,6 +731,7 @@ void dm_fps_state_apply(void) {
+@@ -730,6 +734,7 @@ void dm_fps_state_apply(void) {
      if (rs) { if (!dm_render_scale_parse(rs, hi, &sc)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.33 to %.1f; keeping the game's size", rs, hi); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
      if (sc > g_render_scale_max) LOG("[RED] %s: DM_RENDER_SCALE=%.2f above the stub's tried %.1f (DM_RENDER_SCALE_MAX_SUPER=1): experimental; a stub that only lowers the size ignores it, one that multiplies it may outgrow the game's memory", g_fps_mod, sc, g_render_scale_max);
      memcpy(g_state_page + 0x10, &sc, sizeof sc);
@@ -200,6 +201,3 @@ index 26fe177..6d35389 100644
      // The game's own dynamic resolution, for builds whose stubs read it (the DYNAMIC_RESOLUTION capability of a frame step stub: Ocarina of Time's level function): 1 lets it
      // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field
      const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
--- 
-2.54.0 (Apple Git-157)
-

@@ -33,11 +33,18 @@ enum PadLayout {
 }
 
 private struct PadLayoutKey: EnvironmentKey { static let defaultValue = false }
+private struct PadLibraryActiveKey: EnvironmentKey { static let defaultValue = true }
 
 extension EnvironmentValues {
     /// true while the iPad layout is on (the sidebar is there, the Library shows its hero): set by `RootView`.
     var padLayout: Bool {
         get { self[PadLayoutKey.self] }
         set { self[PadLayoutKey.self] = newValue }
+    }
+
+    /// true while the Library tab is the visible tab in `PadShell` (C2-G-2.5: disables hidden keyboard shortcuts on other tabs).
+    var padLibraryActive: Bool {
+        get { self[PadLibraryActiveKey.self] }
+        set { self[PadLibraryActiveKey.self] = newValue }
     }
 }

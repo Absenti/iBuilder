@@ -1,24 +1,6 @@
-Subject: [PATCH] 0651: NintendoSDK older than 1.0, and Mario Kart 8 Deluxe 1.0.0 without its update
-
-Mario Kart 8 Deluxe 1.0.0 is a 32-bit program built with NintendoSDK 0.12.16.
-Two things stopped it before its first picture:
-
-- dm_sdk_major read "0" from the version string, which is also its answer for
-  "unknown", so everything that follows the SDK took the newest SDKs' side
-  (crash after the shared font load). An SDK older than 1.0 now counts as 1,
-  and dm_sdk_pre1 tells it apart.
-- its NVN check wants device API major 52, minor 32 or more (main+0x988240)
-  and creates no device otherwise; it was given 55.15. A pre-1.0 SDK now gets
-  52.32.
-
-dm/games/0100152000022000/game.tsv lists that build (v0) with its seven
-modules, and "arch 32", which only says that 32-bit executables of this title
-are supported: the updates are 64-bit and are detected from their own files.
-package and shader_versions stay on the updates, which the app recommends.
-
-Played on a Mac without the update: menus, a whole race of Mushroom Cup, its
-results and the start of the next course, at 60 fps. Mii heads are blank.
-
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
+diff --git a/dm/games/0100152000022000/game.tsv b/dm/games/0100152000022000/game.tsv
+index fb8a0b33..56bfd0bc 100644
 --- a/dm/games/0100152000022000/game.tsv
 +++ b/dm/games/0100152000022000/game.tsv
 @@ -10,6 +10,8 @@
@@ -30,7 +12,7 @@ results and the start of the next course, at 60 fps. Mii heads are blank.
  
  # ---- App ----
  # Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
-@@ -21,12 +23,13 @@
+@@ -21,12 +23,13 @@ app_category	public.app-category.racing-games
  # both merged update copies are extracted; the base game's own build IDs are added when needed
  build	v1441792	4.0.0	main=2c336a9bcf79c3040ce506cdd391b578	subsdk0=d9de423efc1512328c3c05378c7cb031	sdk=ba520906609c503227871a314a94fb5f
  build	v1507328	4.0.1	main=158c0c7399aabd7bf83795c2ef3484c7	subsdk0=d9de423efc1512328c3c05378c7cb031	sdk=ba520906609c503227871a314a94fb5f
@@ -46,9 +28,11 @@ results and the start of the next course, at 60 fps. Mii heads are blank.
  romfs_marker	UI/cmn/movie/StaffCredits.mp4
  zip_store	.bfres:.bfstm:.bslnk:.mp4:.ptcl:.sarc:.szs:.webm:.metallib
  
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index 053a6d09..ca85ccb8 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -201,6 +201,7 @@
+@@ -202,6 +202,7 @@ static const int g_devinfo2[] = {
  // The NVN API version the game's own driver would report follows its SDK: games check it and create no device on a mismatch. SDK 10 and older are API 53 (Super Mario 3D World 10.4,
  // Age of Calamity 9.6, Link's Awakening 8, Odyssey 7.3, Three Houses 6.5); SDK 11 and later take 55.15
  __attribute__((weak)) int dm_sdk_major(void) { return 0; }   // loader.c; graphics unit tests have no loader
@@ -56,7 +40,7 @@ results and the start of the next course, at 60 fps. Mii heads are blank.
  __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
  __attribute__((weak)) int dm_sdk_nvn1_minor(void) { return -1; }
  __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
-@@ -212,6 +213,7 @@
+@@ -213,6 +214,7 @@ static void nvn_api(int api[2]) {
      // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
      int m = dm_sdk_major();
      if (dm_sdk_ounce()) { api[0] = 231; if (!dm_sdk_nvn2_item(1, &api[1])) api[1] = g_devinfo2[1]; }
@@ -64,9 +48,11 @@ results and the start of the next course, at 60 fps. Mii heads are blank.
      else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
      else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
      LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+index 444bf98d..64ee74b6 100644
 --- a/dm/host/dm.h
 +++ b/dm/host/dm.h
-@@ -209,6 +209,7 @@
+@@ -214,6 +214,7 @@ int dm_guest_file_map_bss(const char *name, void *base, size_t len);   // map sp
  void *module_sym(module_t *m, const char *name);
  int dm_sdk_modules(module_t **out, int max);   // modules holding Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... (loader.c)
  int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); 0 = unknown
@@ -74,9 +60,11 @@ results and the start of the next course, at 60 fps. Mii heads are blank.
  int dm_sdk_ounce(void);   // 1 when an SDK module was built for the Switch 2 (its spec string "spec: Ounce", loader.c)
  int dm_sdk_nvn1_minor(void);   // the minor version from older NVN's own nvnDeviceGetInteger switch, or -1 if its layout is unrecognized
  int dm_sdk_nvn2_item(unsigned item, int *out);   // a constant NVN2's own nvnDeviceGetInteger answers for item, read from the SDK modules (loader.c); 0 when it has none
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index 6ccf6c0b..cd12c9e4 100644
 --- a/dm/host/loader.c
 +++ b/dm/host/loader.c
-@@ -247,7 +247,8 @@
+@@ -242,7 +242,8 @@ int dm_sdk_modules(module_t **out, int max) {
  // SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
  // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
  // Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
@@ -86,7 +74,7 @@ results and the start of the next course, at 60 fps. Mii heads are blank.
  int dm_sdk_major(void) {
      if (g_sdk_major >= 0) return g_sdk_major;
      g_sdk_major = 0;
-@@ -260,7 +261,12 @@
+@@ -255,7 +256,12 @@ int dm_sdk_major(void) {
              const char *v = p + 7;
              while (v < e && ((*v >= 'A' && *v <= 'Z') || (*v >= 'a' && *v <= 'z'))) v++;   // a variant name ("Generic") and its '_'
              if (v > p + 7 && v < e && *v == '_') v++;

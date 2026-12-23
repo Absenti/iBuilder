@@ -4,8 +4,10 @@ description = "ibuilder: Mac CLI that runs profile -> rewrite -> assemble -> sig
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
 
 [lib]
+doctest = false
 name = "ibuilder_cli"
 path = "src/lib.rs"
 
@@ -22,7 +24,7 @@ nup = ["dep:ibuilder-nup"]
 # stage 1 for a `.nsp` / `.xci` game (`hc-vfs`: the container detected, the program NCA's ExeFS and RomFS read by extents): `ibuilder --nsp FILE --keys prod.keys --out DIR`,
 # the pipeline's `nsp` config key. No C#, no .nup, no pre-extracted files in between.
 # with `IBUILDER_ROMFS_SOURCE`, the RomFS is a DirectArchive descriptor (`ibuilder-nup`'s romfs_nca) instead of the full image
-nsp = ["dep:hc-vfs", "dep:hc-keys", "dep:ibuilder-nup"]
+nsp = ["dep:hc-vfs", "dep:hc-keys", "dep:ibuilder-nup", "dep:sha2"]
 profile = ["dep:ibuilder-profile"]
 rewrite = ["dep:ibuilder-rewrite", "dep:memmap2"]
 macho = ["dep:ibuilder-macho"]
@@ -66,6 +68,8 @@ ibuilder-air = { path = "../ibuilder-air", optional = true }
 rayon = { workspace = true }
 # the rewrite reads the module through a file mapping (clean pages are not footprint)
 memmap2 = { workspace = true, optional = true }
+# the stamps of an unpacked dump folder (`DumpStamps`): an unchanged image is not packed again
+sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
@@ -78,3 +82,19 @@ sha2 = { workspace = true }
 ibuilder-pipeline = { path = "../ibuilder-pipeline", features = ["mock"] }
 # the tests use the stand-in workers
 ibuilder-cli = { path = ".", features = ["mock-stages"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]] # one run at a time in the process
+name = "cli"
+path = "tests/cli.rs"
+
+[[test]] # needs a GPU
+name = "glvk_air_gpu"
+path = "tests/glvk_air_gpu.rs"
+
+[[test]] # runs the whole chain
+name = "grizzy_e2e"
+path = "tests/grizzy_e2e.rs"

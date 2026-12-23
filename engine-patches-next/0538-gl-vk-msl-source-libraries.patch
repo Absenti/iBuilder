@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
-index 5da97e2..23f0ce8 100644
+index 39592cac..de641062 100644
 --- a/dm/gfx/gl/hle_gl.m
 +++ b/dm/gfx/gl/hle_gl.m
 @@ -27,6 +27,8 @@
@@ -11,7 +12,7 @@ index 5da97e2..23f0ce8 100644
  #include <math.h>
  #include <stdatomic.h>
  #include <time.h>
-@@ -378,7 +380,10 @@ static void sh_load(void) {
+@@ -379,7 +381,10 @@ static void sh_load(void) {
      qsort(g_sh, (size_t)g_nsh, sizeof *g_sh, sh_cmp);
      if (d && *d) snprintf(p, sizeof p, "%s/gl/gl_shaders.metallib", d);
      if (d && *d && !access(p, F_OK)) g_lib = sh_library(p);
@@ -23,7 +24,7 @@ index 5da97e2..23f0ce8 100644
          int mapped = 0; NSError *err = nil;
          g_lib = dm_msl_trailer_new_library(g_dev, "gl/gl_shaders.metallib", &mapped, &err);
          if (mapped && !g_lib) GLOG("[RED] shader library failed to load trailer gl/gl_shaders.metallib: %s", err.localizedDescription.UTF8String);
-@@ -387,6 +392,20 @@ static void sh_load(void) {
+@@ -388,6 +393,20 @@ static void sh_load(void) {
      }
  }
  static const shinfo *sh_find(const char *key, int frag) { shinfo k; memcpy(k.key, key, 16); k.frag = frag; return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
@@ -44,7 +45,7 @@ index 5da97e2..23f0ce8 100644
  
  
  static void dev_init_once(void) {
-@@ -4244,7 +4263,7 @@ static void sh_capture(shader_t *s) {
+@@ -4347,7 +4366,7 @@ static void sh_capture(shader_t *s) {
      s->si = sh_find(s->key, frag);
      @autoreleasepool {
          s->no_depth = nil;
@@ -54,10 +55,10 @@ index 5da97e2..23f0ce8 100644
      }
      s->compiled = s->fn != nil;
 diff --git a/dm/gfx/gl/hle_gl_teardown.inc b/dm/gfx/gl/hle_gl_teardown.inc
-index 682341c..1abe253 100644
+index 9481dc0f..95ef0b99 100644
 --- a/dm/gfx/gl/hle_gl_teardown.inc
 +++ b/dm/gfx/gl/hle_gl_teardown.inc
-@@ -116,7 +116,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
+@@ -125,7 +125,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
      g_map_wait_ns = 10000000000ull;
      g_gl_error = 0; g_compiles = 0;
  
@@ -68,7 +69,7 @@ index 682341c..1abe253 100644
      g_tex0 = nil; g_cube0 = nil; g_tex3d0 = nil; g_arr0 = nil; g_uint0 = nil; g_tbuf0 = nil;
 diff --git a/dm/gfx/layer_msl.h b/dm/gfx/layer_msl.h
 new file mode 100644
-index 0000000..a78ce5b
+index 00000000..a78ce5b1
 --- /dev/null
 +++ b/dm/gfx/layer_msl.h
 @@ -0,0 +1,95 @@
@@ -168,10 +169,10 @@ index 0000000..a78ce5b
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index af31c0f..5f19e51 100644
+index d6331942..2b5b5430 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1170,6 +1170,16 @@ t_vk_argbuf: $(OBJ_DIR)/vk/t/t_vk_argbuf.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+@@ -1178,6 +1178,16 @@ t_vk_argbuf: $(OBJ_DIR)/vk/t/t_vk_argbuf.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
  $(OBJ_DIR)/t/t_gl_imports.m.o: ../gl/hle_gl.m ../gl/gl_aliases.h ../../host/hle.h
  t_gl_imports: $(OBJ_DIR)/t/t_gl_imports.m.o $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -190,7 +191,7 @@ index af31c0f..5f19e51 100644
  	MTL_DEBUG_LAYER=1 ./t_gl_imports
 diff --git a/dm/gfx/tests/t_gl_msl_src.m b/dm/gfx/tests/t_gl_msl_src.m
 new file mode 100644
-index 0000000..75add13
+index 00000000..75add13e
 --- /dev/null
 +++ b/dm/gfx/tests/t_gl_msl_src.m
 @@ -0,0 +1,87 @@
@@ -283,7 +284,7 @@ index 0000000..75add13
 +}}
 diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
 new file mode 100644
-index 0000000..5662353
+index 00000000..5662353a
 --- /dev/null
 +++ b/dm/gfx/tests/t_vk_msl_src.m
 @@ -0,0 +1,114 @@
@@ -402,7 +403,7 @@ index 0000000..5662353
 +    return fails != 0;
 +}}
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 3657bd0..7f8065f 100644
+index 7a107146..a10873b5 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
 @@ -29,6 +29,8 @@
@@ -445,7 +446,7 @@ index 3657bd0..7f8065f 100644
  
  static id<MTLCounterSet> g_ts_set;
  static id<MTLBuffer> g_ts_scratch;
-@@ -1554,8 +1573,8 @@ static int sh_capture(const char *key, const void *code, size_t n) {
+@@ -1559,8 +1578,8 @@ static int sh_capture(const char *key, const void *code, size_t n) {
      int capturing = sh_capture(m->key, ci->pCode, ci->codeSize);
      m->si = sh_find(m->key);
      @autoreleasepool {
@@ -456,7 +457,7 @@ index 3657bd0..7f8065f 100644
          }
      }
      char rterr[256] = "";
-@@ -1569,6 +1588,15 @@ static int sh_capture(const char *key, const void *code, size_t n) {
+@@ -1574,6 +1593,15 @@ static int sh_capture(const char *key, const void *code, size_t n) {
                  if (!m->si->entry[0]) m->fn = [m->rt->entries[0].lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
              }
          }
@@ -472,7 +473,7 @@ index 3657bd0..7f8065f 100644
      }
      if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) {
          if (rterr[0]) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library (runtime compile failed: %s)", m->key, ci->codeSize, rterr);
-@@ -1629,7 +1657,8 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
+@@ -1634,7 +1662,8 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
              else RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type);
          }
      NSError *err = nil;
@@ -482,7 +483,7 @@ index 3657bd0..7f8065f 100644
      if (!f) LOG("[vk] [RED] shader %s with its specialization constants: %s", fn.name.UTF8String, err.localizedDescription.UTF8String);
      return f;
  }
-@@ -1786,7 +1815,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1791,7 +1820,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                      variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
                  else if (dual && fn) {   // pipelines may be built on several threads
                      static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
@@ -492,7 +493,7 @@ index 3657bd0..7f8065f 100644
                      pthread_mutex_unlock(&mu);
                  }
 diff --git a/dm/gfx/vk/hle_vk_teardown.inc b/dm/gfx/vk/hle_vk_teardown.inc
-index 140af3a..dc984ef 100644
+index 140af3a7..dc984efe 100644
 --- a/dm/gfx/vk/hle_vk_teardown.inc
 +++ b/dm/gfx/vk/hle_vk_teardown.inc
 @@ -118,7 +118,7 @@ void dm_vk_teardown(void) { @autoreleasepool {

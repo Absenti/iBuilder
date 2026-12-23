@@ -152,6 +152,8 @@ fn stage_2_rewrites_the_patched_copy_caches_by_the_patches_and_marks_what_it_saw
     );
     // py: "do_rewrite: the copy is removed after stage 2 and the applied signature is written"
     assert!(!gdir(&f).join("mods-exefs").exists());
+    // (the assembly marks them once the framework is stamped)
+    ibuilder_pipeline::mods::mark_applied(&mut f.ctx);
     assert_eq!(
         fs::read_to_string(gdir(&f).join("mods.applied")).unwrap(),
         ibuilder_mods::exefs_signature(f.dir.path(), TID).unwrap()
@@ -259,6 +261,8 @@ fn zero_rewrite_threads_are_refused_as_paches_0301_does() {
         jobs: 0,
         target_aspect: None,
         arm32: false,
+        exefs_orig: None,
+        cheat_dir: None,
     };
     let err = ibuilder_cli::adapters::RustRewriter
         .rewrite(&req, &v)

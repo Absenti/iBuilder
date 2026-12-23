@@ -193,7 +193,7 @@ fn names_and_hashes() {
 }
 
 #[test]
-#[ignore] // a measurement: cargo test --release --test rpf6 -- --ignored --nocapture
+#[ignore] // a measurement: cargo test --release --test all rpf6:: -- --ignored --nocapture
 fn key_window_search_speed() {
     // 4 MiB of random bytes as the data segment, no key in it: every window is tried
     let mut x = 0x9e3779b97f4a7c15u64;

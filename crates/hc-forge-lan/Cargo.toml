@@ -22,7 +22,9 @@ ibuilder-testkit = { path = "../ibuilder-testkit" }
 [[bin]]
 name = "hyperforge-server"
 path = "src/bin/hyperforge-server.rs"
+test = false
 
 [[bin]]
 name = "hyperforge-client"
 path = "src/bin/hyperforge-client.rs"
+test = false

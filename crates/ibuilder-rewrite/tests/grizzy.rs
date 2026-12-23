@@ -1,9 +1,10 @@
 //! The Rust rewrite of the three modules of Grizzy & the Lemmings: Crazy Party (the dump in `$IBUILDER_FIXTURES/out/ref-out-grizzy/ExeFS`) against the Python oracle, kept as SHA-256s (the
-//! 167 MB `main.patched.bin` does not belong in a repository). The oracle is the next engine's `patch_nso.py` (nxnative 2b67b381 + LNPANDY/NX2Apple v1.5.3 + engine-patches-next/base:
-//! `target/engine-sync/base-next/dm`, the tree `src/tables.rs` is generated from) run with no game profile (`DM_GAME` unset), `DM_REWRITE_J=6`, from a copy of that tree's `dm` (without
-//! `third_party`) in a scratch folder, as `python -B patch_nso.py <module> <out> <module>` (the interpreter of the reference venv, Python 3.14.1, capstone 5.0.7); "log" is what it printed.
-//! Recorded 2026-12-02, replacing the shipped engine's (nxnative a3663659 + `engine-patches/0409`, 2026-11-19): v1.5.3 adds the `NO_FRAME_STEP` / `MAIN_RX_END` fixups rows and
-//! SDK-wide cuts (`sdk.cuts.tsv`, `sdk.patched.bin`); `patched.bin` of main and subsdk0, and every `sites` / `gates` file, are the same as before.
+//! 167 MB `main.patched.bin` does not belong in a repository). The oracle is the current engine's `patch_nso.py` (`target/engine-sync/base-nxmain/dm`, the tree the builds take
+//! as `NXPOCKET_ENGINE_BASE`) run with no game profile (`DM_GAME` unset), `DM_REWRITE_J=6`, from a copy of that tree's `dm` in a scratch folder, as
+//! `python -B patch_nso.py <module> <out> <module>` (Python 3.14.1, capstone 5.0.7); "log" is what it printed.
+//! Recorded 2026-12-23, replacing v1.5.3's (2026-12-02): the three `patched.bin`, every `sites`, `gates`, `cuts`, `obs` and `changed` file and all of subsdk0 are the same; only
+//! `main.fixups.tsv`, the `match.tsv` files and two logs moved, with the engine's rules.
+//! Ignored by default (the dump is not in the repository): `IBUILDER_FIXTURES=<folder> cargo test -p ibuilder-rewrite --test all grizzy:: -- --ignored`.
 //! `build_src.sha256` (the hash of the Python sources folder) is not kept: it depends on where the tools were copied from.
 
 use ibuilder_rewrite::{Options, rewrite};
@@ -15,14 +16,14 @@ use std::io::Write;
 #[rustfmt::skip]
 const ORACLE: &[(&str, &str, &str, usize)] = &[
     ("main", "patched.bin", "8abb1dec00628d81629272c2a9d8fb25d89272d0dfd2785dfc7dc997633ad0eb", 167018696),
-    ("main", "fixups.tsv", "5dab0bc84dc6c8a6fb8cd80d7df1bef98a189d71361bc67afaa2c0d3215994b3", 374),
+    ("main", "fixups.tsv", "cc23a8840e1bdcc7f686399482d3769a8b1eaad806d078719b6c964ec1b92e43", 542),
     ("main", "sites.tsv", "7f26e009ae9251c926910476af3fbb3f4ed3c0c7835df5b740c11f977d268e11", 452554),
     ("main", "gates.tsv", "cc1d50d6eadb02530c0dcee7a0b0bbf0d6561621756fedf914c33fa9873acaf7", 2147),
     ("main", "cuts.tsv", "20b4c4bc564f6c05d903a2cc94af2624cf4497389ebd2690e5f469e81d83d04a", 44),
     ("main", "obs.tsv", "20b4c4bc564f6c05d903a2cc94af2624cf4497389ebd2690e5f469e81d83d04a", 44),
     ("main", "changed.tsv", "1846f824d3201e216d5c7d5bf45bd2111296b3d5c8f4467cbaccb9eb9d023491", 331640),
-    ("main", "match.tsv", "2368a1b58a4bae65a53511293b580278f6d02809722cf85cf9f8254e38e6a034", 928),
-    ("main", "log", "9d545985c3cadd5f8ab4af599814d74738f5789595b64d382bfdc62dbf908797", 1317),
+    ("main", "match.tsv", "276feec454b825ca0ea6a8786aa8e8e98b26bdbfa55644aa3ea99d2eb5421a46", 838),
+    ("main", "log", "58bf8025448292d45c694d4504daf5a0cf53becc877fa848b2f9a137364f9133", 2501),
     ("subsdk0", "patched.bin", "15a34a00d30c432c4d00d7d89b718d28b1559ed610dab83c18a343c5c4cd0ad8", 7136812),
     ("subsdk0", "fixups.tsv", "dd2d4d791513d51945a0a8263269943abdc50314d9aa606ff389982f8ec9945c", 268),
     ("subsdk0", "sites.tsv", "1589e185129148b6ae3541ef948ac606a6c5bd407e486b3116181cbdaaa4950d", 123298),
@@ -38,8 +39,8 @@ const ORACLE: &[(&str, &str, &str, usize)] = &[
     ("sdk", "cuts.tsv", "cd3d7032b64c0351043fccdd0c42c8a8df73bb6aa48c4ff13e8ce86d35966a2e", 355),
     ("sdk", "obs.tsv", "d63d36455ddff8d2266ff61c72c815e50ef66c300b74548861e3c706c5ec7eb1", 584),
     ("sdk", "changed.tsv", "31dbc7e29a2e4d0b67afe34d18c11bf26539f7f8fbae48429465ec1d9a310d88", 149934),
-    ("sdk", "match.tsv", "9460acd559cf60c69ba68e4c2801114f4f5c07f72fee8bbe6fec2ba64dff47e7", 892),
-    ("sdk", "log", "43b6fe378da42b2459ddfbb32354584d806dc368149d074d9496f01272e38aab", 1028),
+    ("sdk", "match.tsv", "1ce2cff8c45df8b7314b9c875ccbe14a4147c89597461e886ddd000353218180", 845),
+    ("sdk", "log", "930905dd354ab2cd4267c92729b1232523fe73b6c303d7e9b2d2097a0ca01c32", 977),
 ];
 
 fn hex(h: impl AsRef<[u8]>) -> String {
@@ -125,13 +126,15 @@ fn check(module: &str, threads: usize) {
 }
 
 #[test]
-fn grizzy_subsdk0_and_sdk_match_the_0409_oracle() {
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
+fn grizzy_subsdk0_and_sdk_match_the_oracle() {
     check("subsdk0", 4);
     check("sdk", 4);
 }
 
 #[test]
-fn grizzy_main_matches_the_0409_oracle_at_one_and_eight_threads() {
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
+fn grizzy_main_matches_the_oracle_at_one_and_eight_threads() {
     check("main", 8);
     check("main", 1);
 }

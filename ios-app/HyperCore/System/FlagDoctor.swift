@@ -233,6 +233,8 @@ final class FlagDoctor: ObservableObject {
         }
 
         guard let v = verdict, isPlay, let owner, !owner.isEmpty else { return nil }
+        // another program of a collection crashed: a test boots the launcher, which did not
+        guard RunJournal.markerProgram(markerText) == 0 else { return nil }
         let end = FlagDoctorLogic.runEnd(verdictCode: v.code, chainText: facts.chainBoot, guestHasCrash: facts.guestHasCrash)
         guard end == .fault || end == .killed else { return nil }
         let kind = FlagDoctorLogic.signatureKind(end: end, guestHasCrash: facts.guestHasCrash)
@@ -241,9 +243,15 @@ final class FlagDoctor: ObservableObject {
             signature: CrashSignature.make(kind: kind, guestText: facts.guest, chainText: facts.chainBoot, titleID: owner),
             end: end,
             survivedSeconds: facts.survived,
-            plausible: FlagDoctorLogic.isPlausiblyFlagRelated(end: end, logText: (facts.guest ?? "") + "\n" + facts.chainBoot))
+            plausible: Self.plausible(end: end, facts: facts))
         revision += 1
         return nil
+    }
+
+    /// `isPlausiblyFlagRelated`, except the engine's stop at nn::jit: iOS runs no code generated during the game, whatever the settings.
+    nonisolated private static func plausible(end: FlagDoctorLogic.RunEnd, facts: RunFacts) -> Bool {
+        if facts.guest?.contains("FATAL jit::CreateJitEnvironment") == true { return false }
+        return FlagDoctorLogic.isPlausiblyFlagRelated(end: end, logText: (facts.guest ?? "") + "\n" + facts.chainBoot)
     }
 
     /// What the logs say about one boot, read off the main thread.
@@ -320,12 +328,12 @@ final class FlagDoctor: ObservableObject {
         // the player's Quit that tore the host down in this process brings the chain back with 0: a quit, judged as one
         let end = FlagDoctorLogic.returnedEnd(rc: rc, playerQuit: playerQuit, reloadRefused: reloadRefused)
         if end == .noRun {
-            // the core refused the boot before the game ran: not a test, so neither a result nor one of the search's runs
+            // the core refused the boot before the game ran, or a collection switched programs: not a test, so neither a result nor one of the search's runs (C2-G-5.1)
             guard var s = session, s.pending == p else { return }
             s.withdrawUnrunTrial()
             restore(&s)
             persist(s)
-            RunJournal.app("médecin automatique : démarrage refusé avant le jeu, l'essai n'est pas compté (\(s.titleID))")
+            RunJournal.app("médecin automatique : démarrage refusé ou changement de programme avant l'essai, l'essai n'est pas compté (\(s.titleID))")
             return
         }
         Task { @MainActor in
@@ -347,7 +355,7 @@ final class FlagDoctor: ObservableObject {
     func offer(for titleID: String, chain: ChainRunner) async -> Offer? {
         guard !ExportedGame.isPlayer, session == nil, !titleID.isEmpty else { return nil }
         var report: CrashReport?
-        if chain.lastRunWasPlay, !chain.running, let rc = chain.lastRC, FlagDoctorLogic.isFailureCode(rc),
+        if chain.lastRunWasPlay, chain.lastRunProgram == 0, !chain.running, let rc = chain.lastRC, FlagDoctorLogic.isFailureCode(rc),
            let g = chain.lastRunGameID, g.caseInsensitiveCompare(titleID) == .orderedSame {
             let facts = await Self.readFacts(pid: ProcessInfo.processInfo.processIdentifier, since: nil)
             let end = FlagDoctorLogic.RunEnd.returned(rc: rc)
@@ -356,7 +364,7 @@ final class FlagDoctor: ObservableObject {
                 signature: CrashSignature.make(kind: FlagDoctorLogic.signatureKind(end: end, guestHasCrash: facts.guestHasCrash),
                                                guestText: facts.guest, chainText: facts.chainBoot, titleID: titleID),
                 end: end, survivedSeconds: 0,
-                plausible: FlagDoctorLogic.isPlausiblyFlagRelated(end: end, logText: (facts.guest ?? "") + "\n" + facts.chainBoot))
+                plausible: Self.plausible(end: end, facts: facts))
         } else if let lc = launchCrash, lc.titleID.caseInsensitiveCompare(titleID) == .orderedSame {
             report = lc
         }
@@ -420,7 +428,10 @@ final class FlagDoctor: ObservableObject {
                 persist(s)
                 return false
             }
-            if write(mask: mask, s) { return true }
+            if write(mask: mask, s) {
+                trialPlayAsked = true
+                return true
+            }
             s.pending = nil
             restore(&s)
             persist(s)
@@ -430,8 +441,26 @@ final class FlagDoctor: ObservableObject {
 
     /// The sheet is back and the armed test never booted (« Jouer » was refused, or the player turned away): the settings go back.
     func disarmIfIdle(chain: ChainRunner, shelf: Shelf) {
-        guard var s = session, let p = s.pending, !p.started, !chain.running, shelf.playing == nil, shelf.preparing == nil,
-              !BootRefill.shared.isBusy else { return }
+        guard !chain.running, shelf.playing == nil, shelf.preparing == nil, !BootRefill.shared.isBusy else { return }
+        withdrawUnstarted()
+    }
+
+    /// Set by « Lancer l'essai »: the next « Jouer » is the test's.
+    private var trialPlayAsked = false
+
+    /// `Shelf.play`, first thing.  A test whose own « Jouer » went nowhere (refused, « Annuler » on the heat question, « Préparer d'abord ») is still armed when
+    /// the player taps « Jouer » elsewhere: that game must run with the player's settings, not as the test.  True: a test was withdrawn, the flags changed.
+    func playAsked() -> Bool {
+        if trialPlayAsked { trialPlayAsked = false; return false }
+        guard let p = session?.pending, !p.started else { return false }
+        withdrawUnstarted()
+        return true
+    }
+
+    /// The armed test will not boot (the launch was cancelled or refused before the chain): the settings go back at once, and the next « Jouer », from
+    /// wherever it is tapped, is a normal one.  A test that started is judged by `bootReturned`.
+    func withdrawUnstarted() {
+        guard var s = session, let p = s.pending, !p.started else { return }
         s.pending = nil
         restore(&s)
         persist(s)

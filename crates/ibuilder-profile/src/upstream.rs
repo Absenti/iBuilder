@@ -43,7 +43,7 @@ pub const CACHE_DIR: &str = "profiles-cache";
 /// The record of where a cached folder came from (not a `.tsv`: it never enters the rewrite or shader signatures).
 pub const PROVENANCE: &str = "provenance.txt";
 /// The files of a game folder this app consumes: the ones `scripts/bundle-data.sh` bundles for a registered game.
-pub const CONSUMED: [&str; 10] = [
+pub const CONSUMED: [&str; 18] = [
     "game.tsv",
     "bf_want.tsv",
     "dual_want.tsv",
@@ -55,6 +55,18 @@ pub const CONSUMED: [&str; 10] = [
     "shader_seen.tsv",
     // an NVN game that also draws through OpenGL (`ibuilder_pipeline::glcapture`: the table's presence turns the capture on); bundle-data.sh bundles it too
     "gl_capture.tsv",
+    // pre-captured Vulkan SPIR-V shaders (upstream `vk_capture`); bundle-data.sh bundles it too
+    "vk_capture.tsv",
+    // BC3 textures kept as RGBA8 on a GPU without BC (`nvn_mtl.m keep_load`, beside the shader map: `ibuilder_pipeline::shaderpack::PACK_INPUT_TABLES`); bundle-data.sh bundles it too
+    "bc3_keep_rgba8.tsv",
+    // RomFS native defaults (`ibuilder_pipeline::romfs_defaults`, upstream `packed_romfs`); bundle-data.sh bundles them for every folder that has one.
+    // The static `romfs_defaults/` tree is a folder, not taken here (the one upstream has, Persona 5 Royal's, is bundled).
+    "feral_defaults.tsv",
+    "kt_defaults.tsv",
+    "ini_defaults.tsv",
+    "basil_defaults.tsv",
+    "ue3_defaults.tsv",
+    "gro_defaults.tsv",
 ];
 /// The pipeline prewarm lists of a folder (`ibuilder_pipeline::seedlist`): what a folder without `game.tsv` is still taken for.
 pub const SEED_LISTS: [&str; 2] = ["pso_manifest.tsv.gz", "pso_manifest.tsv"];
@@ -72,10 +84,11 @@ pub const UNKNOWN_TTL_SECS: u64 = 24 * 3600;
 /// The keys a `game.tsv` may hold for this app's host: what `game.py header_one` (the port in [`crate::game`]) and
 /// the chain's other readers (rewrite, shader split and build, settings) know. The keys of every profile the app
 /// bundles are added at run time ([`known_keys`]), so an app built from a newer engine knows its own keys.
-pub const SCHEMA_KEYS: [&str; 72] = [
+pub const SCHEMA_KEYS: [&str; 79] = [
     "alloc_big_align",
     "app_category",
     "app_pool",
+    "arch",
     "build",
     "core_preempt",
     "depth_mode",
@@ -89,20 +102,25 @@ pub const SCHEMA_KEYS: [&str; 72] = [
     "game_args",
     "game_env",
     "gpu_timestamps",
+    "graphics",
+    "invalidate_wait",
     "ios_seen_shaders",
     "ipa",
     "jit_key_data",
     "jit_out_code",
     "jit_route",
     "launch_param",
+    "mem_39bit",
     "mem_alias",
     "mem_alias_align",
+    "mem_alias_holes",
     "mem_map_limit",
     "mem_reserve",
     "mem_stack",
     "mem_used",
     "modules",
     "name",
+    "nro_optional",
     "nvn_img_base",
     "nvn_img_slots",
     "nvn_prefetch",
@@ -131,6 +149,7 @@ pub const SCHEMA_KEYS: [&str; 72] = [
     "shader_key_skip",
     "shader_note",
     "shader_versions",
+    "shaderless",
     "shared_font",
     "snowdrop_pools",
     "stdalloc_cap",
@@ -148,9 +167,15 @@ pub const SCHEMA_KEYS: [&str; 72] = [
 ];
 
 /// Keys newer than this app's engine that change nothing for its host: taken, and named in the log.
-/// `jit_boot_route`, `nro_optional` (nxnative 2b67b381): read only by upstream's own NSP packer (`scripts/build_ipa_from_nsp.py`),
-/// which this app does not run. (`ios_seen_shaders` is read by `shaderpack::fast_boot_wanted`, so it is a [`SCHEMA_KEYS`] entry now, alongside `shader_covers`, `mem_alias_align`, `tex_copy_staging`.)
-pub const INERT_KEYS: [&str; 2] = ["jit_boot_route", "nro_optional"];
+/// `jit_boot_route`, `gl_capture_route`, `glslc_capture_route`, `vk_capture_route`:
+/// read only by upstream's own NSP packer (`scripts/build_ipa_from_nsp.py`), which this app does not run.
+/// (`ios_seen_shaders` and `nro_optional` are read by the pipeline now, so they are [`SCHEMA_KEYS`] entries, alongside `shader_covers`, `mem_alias_align`, `tex_copy_staging`.)
+pub const INERT_KEYS: [&str; 4] = [
+    "gl_capture_route",
+    "glslc_capture_route",
+    "jit_boot_route",
+    "vk_capture_route",
+];
 
 /// The `pso_skey` hex lengths the shipped host reads in an `R` / `M` row of `pso_manifest.tsv` (`nvn_pso_skey.h pso_skey_parse`:
 /// the key and its three older layouts). Upstream main kept the 1024 one (its new fields went into former padding).
@@ -1181,5 +1206,41 @@ mod tests {
             checked >= 19,
             "expected at least 19 game-table override dirs, checked {checked}"
         );
+    }
+
+    #[test]
+    fn upstream_schema_accepts_new_schema_and_inert_keys() {
+        let dir = std::env::temp_dir().join(format!("ibp-up-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("game.tsv"),
+            "title_id\t0100C07018CA6000\n\
+             program_id\t0100C07018CA6000\n\
+             name\tParityTest\n\
+             romfs_marker\tData/x\n\
+             modules\tmain\n\
+             mem_reserve\t0x40000000\n\
+             mem_alias\t0x10000000\n\
+             mem_stack\t0x10000000\n\
+             app_pool\t0xCD500000\n\
+             build\tv0\t1.0.0\tmain=abcd\n\
+             arch\t64\n\
+             graphics\tvulkan\n\
+             invalidate_wait\ton\n\
+             mem_39bit\ton\n\
+             shaderless\ton\n\
+             gl_capture_route\t30\t1:A\n\
+             glslc_capture_route\t30\t1:A\n\
+             vk_capture_route\t30\t1:A\n",
+        )
+        .unwrap();
+        let known: BTreeSet<String> = SCHEMA_KEYS.iter().map(|s| (*s).to_string()).collect();
+        let notes = validate_dir(&dir, "0100C07018CA6000", &known).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("gl_capture_route"));
+        assert!(notes[0].contains("glslc_capture_route"));
+        assert!(notes[0].contains("vk_capture_route"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

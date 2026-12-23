@@ -1,6 +1,7 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/games/01006CF00CF60000/README.md b/dm/games/01006CF00CF60000/README.md
 new file mode 100644
-index 0000000..351db00
+index 00000000..351db000
 --- /dev/null
 +++ b/dm/games/01006CF00CF60000/README.md
 @@ -0,0 +1,9 @@
@@ -15,7 +16,7 @@ index 0000000..351db00
 +Without this profile the title got a provisional one: no `gl_capture.tsv`, so a packed app had no OpenGL library and the UI (title logo, prompts) never drew; the game stayed on its first images (iPhone, 2026-12-11).
 diff --git a/dm/games/01006CF00CF60000/game.tsv b/dm/games/01006CF00CF60000/game.tsv
 new file mode 100644
-index 0000000..6449034
+index 00000000..64490340
 --- /dev/null
 +++ b/dm/games/01006CF00CF60000/game.tsv
 @@ -0,0 +1,32 @@
@@ -53,7 +54,7 @@ index 0000000..6449034
 +shader_note	NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO shaders
 diff --git a/dm/games/01006CF00CF60000/gl_capture.tsv b/dm/games/01006CF00CF60000/gl_capture.tsv
 new file mode 100644
-index 0000000..1596cbe
+index 00000000..1596cbe4
 --- /dev/null
 +++ b/dm/games/01006CF00CF60000/gl_capture.tsv
 @@ -0,0 +1,388 @@
@@ -447,7 +448,7 @@ index 0000000..1596cbe
 +ff70d1786f8448e2.vert
 diff --git a/dm/games/01006CF00CF60000/patches.py b/dm/games/01006CF00CF60000/patches.py
 new file mode 100644
-index 0000000..16c3bf9
+index 00000000..16c3bf93
 --- /dev/null
 +++ b/dm/games/01006CF00CF60000/patches.py
 @@ -0,0 +1,76 @@

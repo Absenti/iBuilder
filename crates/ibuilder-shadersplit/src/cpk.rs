@@ -433,12 +433,27 @@ pub fn utf(d: &[u8]) -> Py<Table> {
             ),
         )
     };
+    // Cap total payload bytes materialized across all Val::Bytes / Val::Str cells so a small
+    // crafted table cannot amplify a constant or shared-reference column into multi-GiB RAM.
+    const MAX_UTF_PAYLOAD: usize = 256 << 20;
+    let val_bytes = |v: &Val| -> usize {
+        match v {
+            Val::Bytes(b) => b.len(),
+            Val::Str(s) => s.len(),
+            _ => 0,
+        }
+    };
     // rows that read nothing of their own (no per-row column, or a row width of 0) are all the first one: a damaged count of 4 billion is not read 4 billion times
     let same = rw == 0 || !cols.iter().any(|(_, c)| matches!(c, Col::Row(_)));
     let mut rows: Vec<Vec<Val>> = Vec::with_capacity(nr.min(1 << 16) as usize);
+    let mut payload_bytes = 0usize;
     for i in 0..nr {
         if same && i > 0 {
             if nr > MAX_ROWS || nr.saturating_mul(cols.len().max(1) as u64) > MAX_CELLS {
+                return Err(too_many());
+            }
+            let row_payload: usize = rows[0].iter().map(val_bytes).sum();
+            if (nr as usize).saturating_mul(row_payload) > MAX_UTF_PAYLOAD {
                 return Err(too_many());
             }
             let r = rows[0].clone();
@@ -451,7 +466,7 @@ pub fn utf(d: &[u8]) -> Py<Table> {
         let mut p = b + ro + i * rw;
         let mut r = Vec::with_capacity(cols.len());
         for (_, c) in &cols {
-            r.push(match c {
+            let v = match c {
                 Col::Row(t) => {
                     let (v, n) = val(*t, p)?;
                     p += n;
@@ -459,7 +474,12 @@ pub fn utf(d: &[u8]) -> Py<Table> {
                 }
                 Col::Const(v) => v.clone(),
                 Col::Zero => Val::None,
-            });
+            };
+            payload_bytes = payload_bytes.saturating_add(val_bytes(&v));
+            if payload_bytes > MAX_UTF_PAYLOAD {
+                return Err(too_many());
+            }
+            r.push(v);
         }
         rows.push(r);
     }

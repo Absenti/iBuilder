@@ -1,9 +1,10 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The player of an export « sans les shaders » (`ExportedGame.shadersAbsent`): it has no shader library and cannot make one (the IPA carries neither the game's
-/// `ExeFS/main` nor the translator), so it asks for the `<id>.shaders.tar` the main app wrote in `Exports/<game>/` (or fiche du jeu › Partager le pack de shaders), copies it into its Documents
+/// The player of an export « sans les shaders » (`ExportedGame.shadersAbsent`): it has no shader library and cannot make one (the IPA does not carry the game's
+/// `ExeFS/main`; the translator it has only adds the shaders the game asks for), so it asks for the `<id>.shaders.tar` the main app wrote in `Exports/<game>/` (or fiche du jeu › Partager le pack de shaders), copies it into its Documents
 /// with a progress bar, unpacks it into its own writable `Documents/shaders/<cache profile>/<id>` (`ExportedGame.installShaderPack`) and only then lets the game start.
+/// A library imported for an earlier export of the game (another version of it) still plays, but lacks the shaders that changed: `outdated` asks for this export's.
 /// A tar the person dropped in Documents with the Files app is found too (`ExportedGame.shaderLibrary() == .tarWaiting`).
 /// Without a library « Jouer » stays off and this card says why: the game is never booted blind (the core refuses such a boot too, `RC_NO_SHADER_LIBRARY`).
 @MainActor
@@ -17,9 +18,12 @@ final class PlayerShaderPack: ObservableObject {
 
     @Published private(set) var library: ExportedGame.ShaderLibrary = ExportedGame.shadersAbsent ? ExportedGame.shaderLibrary() : .ready
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var outdated = ExportedGame.shaderPackOutdated()
 
     /// The game may start: its library is there (or this export carries it).
     var ready: Bool { !ExportedGame.shadersAbsent || library == .ready }
+    /// This export's pack is asked for: there is no library, or it is an earlier export's.
+    var wanted: Bool { !ready || outdated }
     var busy: Bool {
         switch phase {
         case .copying, .installing: return true
@@ -27,16 +31,32 @@ final class PlayerShaderPack: ObservableObject {
         }
     }
 
+    /// At launch, nothing is being copied yet: what a killed import left (up to the size of the pack or RomFS.img), and packs set aside as damaged.
+    private static func sweepLeftovers() {
+        let fm = FileManager.default
+        if ExportedGame.shadersAbsent, let tar = ExportedGame.packTarURL {
+            for end in [".part", ".bad"] { try? fm.removeItem(atPath: tar.path + end) }
+        }
+        let extract = Engine.documents.appendingPathComponent("extract", isDirectory: true)
+        for name in (try? fm.contentsOfDirectory(atPath: extract.path)) ?? [] where name.hasPrefix("RomFS.img.") && name.hasSuffix(".part") {
+            try? fm.removeItem(at: extract.appendingPathComponent(name))
+        }
+    }
+
+    init() { Self.sweepLeftovers() }
+
     func refresh() {
         guard ExportedGame.shadersAbsent, !busy else { return }
         library = ExportedGame.shaderLibrary()
-        if library == .ready { phase = .idle }
+        outdated = ExportedGame.shaderPackOutdated()
+        if library == .ready, !outdated { phase = .idle }
     }
 
     /// The file the person picked (Files, AirDrop): validated by name, copied beside the app's own files under the name the core looks for, then installed.
     func importPack(from url: URL) {
         guard let tid = ExportedGame.titleId, let dest = ExportedGame.packTarURL, !busy else { return }
         let name = url.lastPathComponent
+        if ShaderPackNames.isUnfinishedPackName(name) { phase = .failed(ShaderPackTransfer.unfinishedText); return }
         guard ShaderPackTransfer.isPackFileName(name) else {
             phase = .failed(String(localized: "Import du pack impossible : le nom doit être « <identifiant du titre>.shaders.tar »."))
             return
@@ -47,28 +67,34 @@ final class PlayerShaderPack: ObservableObject {
         }
         // the tar already waiting in Documents (dropped there with Files): unpack it, no copy onto itself
         if url.standardizedFileURL.resolvingSymlinksInPath().path == dest.standardizedFileURL.resolvingSymlinksInPath().path {
-            afterCopy(failure: nil)
+            afterCopy(failure: nil, job: LongJob("player-shader-pack"))
             return
         }
         let scoped = url.startAccessingSecurityScopedResource()
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
-        // the copy and the unpacked library exist together for a moment: twice the pack, and a margin
-        if size > 0, Engine.freeBytes >= 0, Engine.freeBytes < size * 2 + (256 << 20) {
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            phase = .failed(String(localized: "Place insuffisante : le pack fait \(byteText(size)) et il en faut le double le temps de l'installer (Réglages › Stockage)."))
-            return
-        }
-        phase = .copying(0)
         let part = Engine.documents.appendingPathComponent("\(dest.lastPathComponent).part")
-        let poll = pollSize(of: part, total: size) { [weak self] f in self?.phase = .copying(f) }
+        let job = LongJob("player-shader-pack")
+        phase = .copying(0)
         Task.detached(priority: .userInitiated) { [weak self] in
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let fm = FileManager.default
-            try? fm.removeItem(at: part)
+            try? fm.removeItem(at: part)   // an import cut short: its room counts below
             var failure: String?
             // coordinated: a pack in iCloud Drive or another provider is downloaded first, as for RomFS.img
             var coordErr: NSError?
             var copyErr: Error?
+            var spaceFailure: String?
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordErr) { readURL in
+                let size = (try? readURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
+                // the copy and the unpacked library exist together for a moment (an unreadable pack is counted as its own size)
+                let unpacked = max(size, ibuilder_shader_pack_unpacked_size(readURL.path))
+                let need = size + unpacked + (256 << 20)
+                let free = Engine.freeBytes
+                if size > 0, free >= 0, free < need {
+                    spaceFailure = String(localized: "Place insuffisante : il faut environ \(byteText(need)) libres pour ce pack.")
+                    return
+                }
+                let poll = Self.pollSize(of: part, total: size) { [weak self] f in self?.phase = .copying(f) }
+                defer { poll.cancel() }
                 do {
                     try fm.copyItem(at: readURL, to: part)
                     try? fm.removeItem(at: dest)
@@ -77,46 +103,76 @@ final class PlayerShaderPack: ObservableObject {
                     copyErr = error
                 }
             }
-            if let error = copyErr ?? coordErr {
+            if let spaceFailure {
+                try? fm.removeItem(at: part)
+                failure = spaceFailure
+            } else if let error = copyErr ?? coordErr {
                 try? fm.removeItem(at: part)
                 failure = String(localized: "Copie du pack impossible : \(error.localizedDescription)")
             }
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            poll.cancel()
-            await self?.afterCopy(failure: failure)
+            await MainActor.run {
+                guard let self else { job.end(); return }
+                self.afterCopy(failure: failure, job: job)
+            }
         }
     }
 
     /// Unpacks the tar waiting in Documents (just copied, or dropped there with Files).
     func installWaiting() {
         guard !busy else { return }
-        afterCopy(failure: nil)
+        afterCopy(failure: nil, job: LongJob("player-shader-pack"))
     }
 
-    private func afterCopy(failure: String?) {
-        if let failure { phase = .failed(failure); return }
+    private func afterCopy(failure: String?, job: LongJob) {
+        if let failure {
+            job.end()
+            phase = .failed(failure)
+            return
+        }
         let tar = ExportedGame.packTarURL
-        let total = (tar.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }).flatMap { Int64($0) } ?? 0
+        let tid = ExportedGame.titleId?.uppercased() ?? ""
         phase = .installing(0)
         // `install_shader_packs` unpacks into `<id>.part` beside the final folder: its growth is the progress
-        let part = Engine.documents.appendingPathComponent("shaders/\(ExportedGame.cacheProfile)/\(ExportedGame.titleId?.uppercased() ?? "").part", isDirectory: true)
-        let poll = pollSize(of: part, total: total) { [weak self] f in self?.phase = .installing(f) }
+        let part = Engine.documents.appendingPathComponent("shaders/\(ExportedGame.cacheProfile)/\(tid).part", isDirectory: true)
         Task.detached(priority: .userInitiated) { [weak self] in
+            if !tid.isEmpty { try? FileManager.default.removeItem(at: part) }
+            let total = tar.map { max(0, ibuilder_shader_pack_unpacked_size($0.path)) } ?? 0   // what the folder grows to, not the size of the compressed file
+            let need = total + (256 << 20)
+            let free = Engine.freeBytes
+            if total > 0, free >= 0, free < need {
+                await MainActor.run {
+                    job.end()
+                    self?.phase = .failed(String(localized: "Place insuffisante : il faut environ \(byteText(need)) libres pour ce pack."))
+                }
+                return
+            }
+            let poll = Self.pollSize(of: part, total: total) { [weak self] f in self?.phase = .installing(f) }
+            let before = ExportedGame.shaderPackIdentity()
             let why = ExportedGame.installShaderPack()
+            let replaced = ExportedGame.shaderPackIdentity() != before
             poll.cancel()
             await MainActor.run {
+                job.end()
                 guard let self else { return }
                 self.library = ExportedGame.shaderLibrary()
+                self.outdated = ExportedGame.shaderPackOutdated()
                 self.phase = why.map { Phase.failed($0) } ?? .idle
                 if why == nil, self.library != .ready {
                     self.phase = .failed(String(localized: "Le pack de shaders est installé mais ce jeu n'y trouve pas sa bibliothèque : refais le pack avec la même version d'iBuilderNX."))
+                } else if why == nil {
+                    // a library is there: this export's, or still another version's
+                    switch ExportInstallLogic.packProblem(outdated: self.outdated, replaced: replaced) {
+                    case .refused: self.phase = .failed(String(localized: "Ce pack n'a pas été installé : le fichier est abîmé ou incomplet. Refais l'export dans iBuilderNX, puis importe le nouveau pack."))
+                    case .otherVersion: self.phase = .failed(String(localized: "Ce pack est celui d'une autre version du jeu : importe celui qui a été écrit avec cet export."))
+                    case nil: break
+                    }
                 }
             }
         }
     }
 
     /// Reports `size(of url) / total` twice a second until cancelled (a file, or a folder being filled).
-    private func pollSize(of url: URL, total: Int64, _ report: @escaping @MainActor (Double) -> Void) -> Task<Void, Never> {
+    private nonisolated static func pollSize(of url: URL, total: Int64, _ report: @escaping @MainActor (Double) -> Void) -> Task<Void, Never> {
         Task.detached(priority: .utility) {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -129,12 +185,13 @@ final class PlayerShaderPack: ObservableObject {
     }
 }
 
-/// The card of `PlayerHome` that asks for the pack. Shown while the export has no library, with an always-visible progress bar.
+/// The card of `PlayerHome` that asks for the pack. Shown while the export has no library or another version's, with an always-visible progress bar.
 struct PlayerShaderCard: View {
     @ObservedObject var pack: PlayerShaderPack
     @State private var picking = false
     @State private var importError: String?
     @Environment(\.gameAccent) private var gameAccent
+    private var outdated: Bool { pack.ready && pack.outdated }
 
     private var barFraction: Double {
         switch pack.phase {
@@ -170,7 +227,7 @@ struct PlayerShaderCard: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(Theme.warn)
-                Text("Préparation des shaders requise")
+                Text(outdated ? "Shaders à mettre à jour" : "Préparation des shaders requise")
                     .font(Theme.display(15, .bold))
                     .foregroundStyle(Theme.text)
                 Spacer()
@@ -178,6 +235,13 @@ struct PlayerShaderCard: View {
                     title: "Pack de shaders requis",
                     message: what + "\n\n" + how
                 )
+            }
+
+            if outdated {
+                Text(what)
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -255,6 +319,9 @@ struct PlayerShaderCard: View {
 
     /// Two whole sentences, two keys per case (docs/LOCALIZATION.md: never glue fragments).
     private var what: String {
+        if outdated {
+            return String(localized: "Les shaders importés ne sont pas ceux de cette version du jeu : des objets peuvent manquer à l'écran. Importe le pack écrit avec cet export.")
+        }
         let size = ExportedGame.omittedShaderBytes
         let count = ExportedGame.shaderCount
         if size > 0, count > 0 {
@@ -269,15 +336,6 @@ struct PlayerShaderCard: View {
         let id = ExportedGame.titleId?.uppercased() ?? ""
         return pack.library == .tarWaiting
             ? String(localized: "Le pack « \(id).shaders.tar » est dans cette app : installe-le.")
-            : String(localized: "Cette app ne peut pas les traduire elle-même. Le fichier « \(id).shaders.tar » est dans iBuilderNX : Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(ExportedGame.companionFolder ?? id). Importe-le ici, ou dépose-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
-    }
-
-    private func pill(_ title: LocalizedStringKey, _ symbol: String) -> some View {
-        Label(title, systemImage: symbol)
-            .font(Theme.body(13, .semibold))
-            .padding(.horizontal, 14).padding(.vertical, 10)
-            .background(Capsule().fill(Theme.panel))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
-            .foregroundStyle(Theme.text)
+            : String(localized: "Cette app ne peut pas les traduire elle-même. Le fichier « \(id).shaders.tar » est dans iBuilderNX : Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(ExportedGame.companionFolder ?? id). Importe-le ici.")
     }
 }

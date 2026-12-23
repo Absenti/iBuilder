@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 6724afd28012895a852e99d31aeebe4bff889e8e Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 18:25:45 +0100
@@ -12,10 +13,10 @@ Subject: [PATCH] 0645: review fixes (pass trim off under MetalFX temporal,
  3 files changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6751e5f..3e91b7c 100644
+index d53f1c81..9170e781 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -7793,8 +7793,9 @@ static void up_diag(void) { @autoreleasepool {
+@@ -8031,8 +8031,9 @@ static dispatch_queue_t mp_census_queue(void) {
  static int g_ad_mode = -1; static uint32_t g_ad_idle_ds = 100;
  static int ad_on(void) {
      if (g_ad_mode < 0) {
@@ -27,7 +28,7 @@ index 6751e5f..3e91b7c 100644
          if (g_ad_mode) MLOG("DM_TEX_ADAPTIVE=1: under memory pressure (or the headroom watermark) uploaded textures idle %u s are freed (not %d s), restored on their next use (engine-patches-next/0613)", sec, PKG_IDLE_DS / 10);
      }
      return g_ad_mode;
-@@ -11370,7 +11371,7 @@ static int lossy_device_ok(void) {
+@@ -11777,7 +11778,7 @@ static int lossy_device_ok(void) {
  }
  static int lossy_on(void) {
      if (g_lossy_mode < 0) {
@@ -36,7 +37,7 @@ index 6751e5f..3e91b7c 100644
          if (m && !lossy_device_ok()) { MLOG("DM_TEX_LOSSY=1: off, this GPU or OS has no lossy texture compression (needs an Apple8 GPU family: A15 / M2 or later, iOS 15 / macOS 12.5)"); m = 0; }
          else if (m) MLOG("DM_TEX_LOSSY=1: private colour render targets (RGBA16F / R11G11B10F / RGB10A2 / R16F / RG16F) made with lossy compression (engine-patches-next/0612)");
          g_lossy_mode = m;
-@@ -31083,13 +31084,15 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+@@ -33407,13 +33408,15 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
  static int ptr_parse(const char *e) {
      if (!e || !*e) return 0;
      if (!strcmp(e, "audit")) return 2;
@@ -54,10 +55,10 @@ index 6751e5f..3e91b7c 100644
          if (m) MLOG("DM_NVN_PASS_TRIM=%s: a store nothing reads before the next clear of the same range becomes DontCare after %d frames of proof (engine-patches-next/0611)%s",
                      m == 2 ? "audit" : "1", g_ptr_learn, m == 2 ? "; audit: no store action changes" : "");
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 27addbd..e1fad1d 100644
+index 5a98fb45..d4603ec6 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -504,6 +504,25 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -526,6 +526,25 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      res_remove(g_fx_present.in); res_remove(g_fx_present.out);
      g_fx_present = (fx_state){0};
      g_fx_mode = -1;
@@ -84,7 +85,7 @@ index 27addbd..e1fad1d 100644
          res_remove(g_up_mfx[i].in);
          res_remove(g_up_mfx[i].out);
 diff --git a/dm/gfx/tests/t_pass_trim.m b/dm/gfx/tests/t_pass_trim.m
-index b26e3b0..687cc7c 100644
+index b26e3b08..687cc7c7 100644
 --- a/dm/gfx/tests/t_pass_trim.m
 +++ b/dm/gfx/tests/t_pass_trim.m
 @@ -97,6 +97,7 @@ int main(void) { @autoreleasepool {
@@ -95,6 +96,3 @@ index b26e3b0..687cc7c 100644
      setenv("DM_NVN_PASS_TRIM", "audit", 1); setenv("DM_NVN_PASS_TRIM_FRAMES", "7", 1); g_ptr_mode = -1;
      CHECK(ptr_on() == 2 && g_ptr_learn == 7, "0. DM_NVN_PASS_TRIM=audit, DM_NVN_PASS_TRIM_FRAMES=7 read once");
      setenv("DM_NVN_PASS_TRIM", "1", 1); setenv("DM_NVN_TEXDUMP", "1", 1); g_ptr_mode = -1;
--- 
-2.54.0 (Apple Git-157)
-

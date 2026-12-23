@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): hle_fs.c: kept upstream's fd = -1 init (fd now from fh_fd) and its comment, added our src_img declaration
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index a229b26..3f0062c 100644
+index c1d5d54e..5f01fedb 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
-@@ -2040,10 +2040,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
+@@ -2053,10 +2053,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
      return RES_OK;
  }
  // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
@@ -16,7 +17,7 @@ index a229b26..3f0062c 100644
          if (r < 0) { if (errno == EINTR) continue;
              // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
              // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
-@@ -2075,11 +2076,11 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
+@@ -2088,11 +2089,11 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
          if (g->path) {
              int fd_slot = -1, mfd = vf_mod_fd_get(g->path, &fd_slot);
              if (mfd < 0) return err_res("open", g->path);
@@ -30,10 +31,10 @@ index a229b26..3f0062c 100644
              if (e != RES_OK) return e;
          }
          got += r;
-@@ -2092,10 +2093,13 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -2105,10 +2106,13 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
      h = FH_IN(h);
-     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
-     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
+     if (!h) { *out = 0; return RES_FAIL; }   // null handle (e.g. a game keeping handle 0 after a failed open)
+     size_t got = 0; int reprep = 0, fd = -1; int64_t base = 0;
 +    const romfs_img *src_img = NULL;
      vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
      if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
@@ -44,7 +45,7 @@ index a229b26..3f0062c 100644
          sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
      } else if (VF_H(h)) {
          if (!vf_handle_pin(h, &vfp, &vf_is_arh)) { *out = 0; return RES_FAIL; }
-@@ -2110,7 +2114,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -2126,7 +2130,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
          else rr = vf_read_ard(vfp, off, buf, sz, &got);
          vf_pair_unref(vfp);
      } else {
@@ -54,7 +55,7 @@ index a229b26..3f0062c 100644
      if (rr != RES_OK) return rr;
      *out = got;
 diff --git a/dm/host/romfs_image.h b/dm/host/romfs_image.h
-index 8c9853e..51736bb 100644
+index 8c9853eb..51736bb5 100644
 --- a/dm/host/romfs_image.h
 +++ b/dm/host/romfs_image.h
 @@ -4,6 +4,7 @@

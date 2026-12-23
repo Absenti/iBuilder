@@ -190,14 +190,17 @@ impl Client {
             match kind {
                 Kind::Data => {
                     let d = Data::decode_ref(&frame_buf)?;
-                    if d.offset != offset + out.len() as u64 {
+                    let expected = offset.checked_add(out.len() as u64);
+                    if expected != Some(d.offset) {
                         return Err(Error::Protocol(format!(
                             "DATA at offset {} while the range is at {}",
                             d.offset,
-                            offset + out.len() as u64
+                            expected
+                                .map(|o| o.to_string())
+                                .unwrap_or_else(|| "overflow".into())
                         )));
                     }
-                    if out.len() as u64 + d.bytes.len() as u64 > len {
+                    if exceeds_limit(out.len() as u64, d.bytes.len(), len) {
                         return Err(Error::Protocol("DATA past the range asked for".into()));
                     }
                     out.extend_from_slice(d.bytes);
@@ -401,7 +404,7 @@ impl Client {
                                 d.offset, have
                             )));
                         }
-                        if have + d.bytes.len() as u64 > entry.size {
+                        if exceeds_limit(have, d.bytes.len(), entry.size) {
                             return Err(Error::Protocol(
                                 "DATA would write past the announced file size".into(),
                             ));
@@ -453,6 +456,14 @@ impl Client {
         if let Some(expected) = entry.sha256
             && sha != expected
         {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&part_path)?
+                .set_len(0)?;
+            if resumed_from > 0 {
+                // the part was the beginning of another version of the file: once more from the start (nothing is resumed then, so only once)
+                return self.download_entry(entry, dest, cancel);
+            }
             return Err(Error::Sha256Mismatch { expected, got: sha });
         }
         fs::rename(&part_path, &final_path)?;
@@ -675,6 +686,10 @@ fn protocol_error(payload: &[u8]) -> Error {
 
 fn sha_matches(expected: Option<[u8; 32]>, actual: [u8; 32]) -> bool {
     expected.is_none_or(|e| e == actual)
+}
+
+fn exceeds_limit(have: u64, chunk: usize, limit: u64) -> bool {
+    have.checked_add(chunk as u64).is_none_or(|t| t > limit)
 }
 
 fn is_title_id(s: &str) -> bool {
@@ -1276,5 +1291,50 @@ mod tests {
         drop(client);
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_add_rejects_data_offset_and_size_overflow() {
+        // Direct boundary check for `have + chunk > entry.size` at u64::MAX.
+        assert!(!exceeds_limit(0, 10, 10));
+        assert!(exceeds_limit(10, 1, 10));
+        assert!(exceeds_limit(u64::MAX - 2, 4, u64::MAX));
+        assert!(exceeds_limit(u64::MAX, 1, u64::MAX));
+
+        // End-to-end check on `read_range`: offset near u64::MAX where `offset + out.len()` wraps.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let f = Frame::read_from(&mut s).unwrap();
+            assert_eq!(f.kind, Kind::Get);
+            let req = GetRequest::decode(&f.payload).unwrap();
+            Frame::data(req.offset, &[1u8; 8])
+                .unwrap()
+                .write_to(&mut s)
+                .unwrap();
+            // Second DATA frame uses the wrapped u64 offset (req.offset.wrapping_add(8)).
+            let _ = Frame::data(req.offset.wrapping_add(8), &[2u8; 4])
+                .unwrap()
+                .write_to(&mut s);
+        });
+        let mut client = Client {
+            stream: TcpStream::connect(addr).unwrap(),
+            server: Hello {
+                name: "test".into(),
+                version: "1".into(),
+                caps: 0,
+            },
+            opts: ClientOptions::default(),
+        };
+        let err = client
+            .read_range("0100AAAAAAAAAAAA", u64::MAX - 4, 16)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Protocol(ref m) if m.contains("overflow")),
+            "expected protocol error on offset overflow, got {err:?}"
+        );
+        drop(client);
+        let _ = server.join();
     }
 }

@@ -34,15 +34,19 @@ struct BuildView: View {
     @ObservedObject private var resume = ResumeBuild.shared
 
     private var items: [ShelfItem] { shelf.items(library: library, sources: sources, chain: chain, queue: queue) }
-    private var activeTransferCount: Int { sources.downloads.count + uploads.jobs.count }
+    private var activeTransferCount: Int { sources.downloads.count + sources.pausedDownloads.count + uploads.jobs.count }
 
     var body: some View {
         let _ = remoteCovers.revision
         let all = items
-        let ready = all.filter { $0.state == .notBuilt || ($0.state == .built && $0.updateAvailable) }
+        let matchedCurrent = all.first { $0.state == .building || $0.state == .paused }
+        let current = matchedCurrent ?? fallbackActiveRunItem(all: all)
+        let ready = all.filter {
+            ($0.state == .notBuilt || ($0.state == .built && $0.updateAvailable))
+                && $0.id != current?.id && !isQueued($0)
+        }
         let downloading = all.filter { $0.state == .downloading }
         let cloudOnly = all.filter { $0.state == .cloudOnly }
-        let current = all.first { $0.state == .building || $0.state == .paused }
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header(local: all.count - downloading.count - cloudOnly.count, cloud: downloading.count + cloudOnly.count)
@@ -72,8 +76,10 @@ struct BuildView: View {
             Button("Annuler le build", role: .destructive) { chain.stop(cancel: true) }
             Button("Continuer", role: .cancel) {}
         } message: {
-            Text("Le build s'arrête après le shader en cours. Les shaders déjà faits restent dans le cache ; les réglages, sauvegardes et couvertures ne sont jamais touchés.")
+            Text(verbatim: BuildScreenLogic.cancelText(stage: chain.stageIndex))
         }
+        // the question was about the build that just ended: answered now, it would stop the next one
+        .onChange(of: chain.runEndCount) { _, _ in confirmCancel = false }
         .alert("Ajouter depuis Fichiers", isPresented: $howTo) {
             Button("Ouvrir Fichiers") { games.openInFiles() }
             Button("Fermer", role: .cancel) {}
@@ -117,6 +123,41 @@ struct BuildView: View {
                 }
             }
         }
+    }
+
+    /// The game waits in the queue, listed just above « Prêts à construire ».  One whose build failed or is paused there stays: its button starts it again.
+    private func isQueued(_ item: ShelfItem) -> Bool {
+        guard let file = item.fileName ?? item.external.map(\.containerName) else { return false }
+        return queue.items.contains { $0.state == .queued && ChainRunner.sameContainer($0.name, file) }
+    }
+
+    private func fallbackActiveRunItem(all: [ShelfItem]) -> ShelfItem? {
+        guard chain.running, !chain.lastRunWasPlay else { return nil }
+        if let tid = chain.lastRunGameID, !tid.isEmpty,
+           let match = all.first(where: { $0.titleId?.caseInsensitiveCompare(tid) == .orderedSame }) {
+            var copy = match
+            copy.state = .building
+            copy.progress = chain.stageFraction
+            return copy
+        }
+        let title: String
+        if chain.lastRunWasReassembly {
+            title = String(localized: "Réassemblage du moteur")
+        } else if let cur = chain.currentContainer, !cur.isEmpty {
+            title = Shelf.clean(cur)
+        } else {
+            title = String(localized: "Build en cours")
+        }
+        return ShelfItem(
+            id: "active-run",
+            name: title,
+            titleId: chain.lastRunGameID,
+            kind: "",
+            size: 0,
+            icon: nil,
+            state: .building,
+            progress: chain.stageFraction
+        )
     }
 
     private func applyRequestedBuildTab() {
@@ -226,7 +267,7 @@ struct BuildView: View {
         if let firstDL = downloading.first, let st = firstDL.downloadState {
             compactTransferStrip(item: firstDL, state: st)
         }
-        if !chain.running, !chain.lastRunWasReassembly, current == nil, let rc = chain.lastRC, rc != 0, rc != 75, rc != 131, rc != 130, dismissedRun != chain.finishCount {
+        if !chain.running, !chain.lastRunWasReassembly, !chain.lastRunWasPlay, current == nil, let rc = chain.lastRC, rc != 0, rc != 75, rc != 131, rc != 130, dismissedRun != chain.finishCount {
             failedCard(rc)
         }
         if !chain.running, chain.provisionalWithUpstreamOff, !upstreamEnabled, dismissedProvisional != chain.finishCount {
@@ -291,9 +332,9 @@ struct BuildView: View {
     private func readySquareCard(_ item: ShelfItem) -> some View {
         let palette = CoverPalette.forItem(name: item.name, iconData: item.icon)
         let lowSpace = item.size > 0 && library.freeBytes > 0 && Double(library.freeBytes) < Double(item.size) * 1.3
-        let enabled = (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+        let enabled = (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
         // why the button is greyed, under it (a missing file is said by `Shelf.build` when tapped: the button is not greyed for it)
-        let blocked = enabled ? nil : EngineRebuildBannerLogic.buildBlockedReason(hasSource: true, keysNeeded: item.kind != "NUP",
+        let blocked = enabled ? nil : EngineRebuildBannerLogic.buildBlockedReason(hasSource: true, keysNeeded: item.needsProdKeys,
                                                                                   keysPresent: library.keysPresent, deviceBlockReason: DeviceCompat.blockReason)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -366,11 +407,28 @@ struct BuildView: View {
             importCard(st)
         }
 
+        let pausedList = sources.pausedDownloads.values.sorted {
+            $0.file.display.localizedCaseInsensitiveCompare($1.file.display) == .orderedAscending
+        }
+        let visibleCloudOnly = cloudOnly.filter { item in
+            guard let id = item.remote?.id else { return true }
+            return sources.pausedDownloads[id] == nil
+        }
+
         if !downloading.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel(title: "Téléchargements en cours", trailing: String(downloading.count))
                 ForEach(downloading) { item in
                     liveDownloadCard(item)
+                }
+            }
+        }
+
+        if !pausedList.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel(title: "Téléchargements en pause", trailing: String(pausedList.count))
+                ForEach(pausedList) { paused in
+                    pausedDownloadCard(paused)
                 }
             }
         }
@@ -415,11 +473,11 @@ struct BuildView: View {
             }
         }
 
-        if !cloudOnly.isEmpty {
+        if !visibleCloudOnly.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                SectionLabel(title: "Sur la NAS & dans le cloud", trailing: String(cloudOnly.count))
+                SectionLabel(title: "Sur la NAS & dans le cloud", trailing: String(visibleCloudOnly.count))
                 GroupCard {
-                    ForEach(Array(cloudOnly.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(Array(visibleCloudOnly.enumerated()), id: \.element.id) { idx, item in
                         if idx > 0 { Hairline() }
                         cloudCatalogRow(item)
                     }
@@ -427,7 +485,7 @@ struct BuildView: View {
             }
         }
 
-        if downloading.isEmpty && sources.queuedCompanions.isEmpty && sources.importState == nil && uploads.jobs.isEmpty && cloudOnly.isEmpty {
+        if downloading.isEmpty && pausedList.isEmpty && sources.queuedCompanions.isEmpty && sources.importState == nil && uploads.jobs.isEmpty && visibleCloudOnly.isEmpty {
             emptyTransfersCard
         }
     }
@@ -461,7 +519,7 @@ struct BuildView: View {
             }
             if let failedFile = sources.lastFailedFile {
                 CapsuleButton(title: "Réessayer", symbol: "arrow.clockwise", height: 40, font: 13) {
-                    if sources.retryCompanions?.first?.id == failedFile.id {
+                    if sources.retryCompanions?.contains(where: { $0.id == failedFile.id }) == true {
                         sources.retryFailedCompanions()
                     } else {
                         sources.download(failedFile)
@@ -518,15 +576,31 @@ struct BuildView: View {
                 metricPill(icon: "clock", value: DownloadMetricsFormatter.formatETA(st.etaSeconds))
             }
 
-            CapsuleButton(
-                title: "Annuler",
-                symbol: "xmark",
-                kind: .destructive,
-                height: 42,
-                font: 14,
-                enabled: st.cancellable
-            ) {
-                if let r = item.remote { sources.cancel(r) }
+            let isPausing = item.remote.map(sources.isPausing) ?? false
+            let canPause = item.remote.map(sources.canPause) ?? false
+            HStack(spacing: 10) {
+                if canPause || isPausing {
+                    CapsuleButton(
+                        title: isPausing ? "Mise en pause…" : "Pause",
+                        symbol: "pause.fill",
+                        kind: .secondary,
+                        height: 42,
+                        font: 14,
+                        enabled: canPause && !isPausing
+                    ) {
+                        if let r = item.remote { sources.pause(r) }
+                    }
+                }
+                CapsuleButton(
+                    title: "Annuler",
+                    symbol: "xmark",
+                    kind: .destructive,
+                    height: 42,
+                    font: 14,
+                    enabled: st.cancellable
+                ) {
+                    if let r = item.remote { sources.cancel(r) }
+                }
             }
         }
         .padding(16)
@@ -534,6 +608,74 @@ struct BuildView: View {
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                 .fill(Theme.surface)
                 .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.accent.opacity(0.32)))
+        )
+    }
+
+    private func pausedDownloadCard(_ paused: SourceStore.PausedDownload) -> some View {
+        let name = GameTitleFormatter.cleanTitle(paused.file.display)
+        let icon = RemoteCovers.shared.icon(for: paused.file)
+        let pct = Int((paused.fraction * 100).rounded())
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                CoverView(name: name, icon: icon, cloud: true, radius: 14, initialsSize: 20)
+                    .frame(width: 56, height: 56)
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.line))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name)
+                        .font(Theme.display(16, .bold))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        StatusPill(text: String(localized: "En pause"), tint: Theme.warn, symbol: "pause.circle.fill")
+                        Text(sources.whereText(paused.file))
+                            .font(Theme.body(11))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Text("\(pct) %")
+                    .font(Theme.display(22, .bold))
+                    .foregroundStyle(Theme.warn)
+                    .monospacedDigit()
+            }
+
+            ProgressBar(value: paused.fraction, height: 8, tint: Theme.warn)
+
+            HStack(spacing: 8) {
+                metricPill(icon: "internaldrive", value: DownloadMetricsFormatter.formatTransferred(done: paused.done, total: paused.total))
+                metricPill(icon: "pause.fill", value: String(localized: "En pause"))
+            }
+
+            HStack(spacing: 10) {
+                CapsuleButton(
+                    title: "Reprendre",
+                    symbol: "play.fill",
+                    height: 42,
+                    font: 14
+                ) {
+                    sources.resume(paused.file)
+                }
+                CapsuleButton(
+                    title: "Annuler",
+                    symbol: "xmark",
+                    kind: .destructive,
+                    height: 42,
+                    font: 14
+                ) {
+                    sources.cancel(paused.file)
+                }
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.surface)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.warn.opacity(0.32)))
         )
     }
 
@@ -726,8 +868,10 @@ struct BuildView: View {
 
                 HStack(spacing: 10) {
                     if chain.running {
-                        smallButton(Text("Pause"), "pause.fill", Theme.text) { chain.stop(cancel: false) }
-                            .disabled(chain.stopRequest != 0)
+                        if !chain.lastRunWasReassembly {
+                            smallButton(Text("Pause"), "pause.fill", Theme.text) { chain.stop(cancel: false) }
+                                .disabled(chain.stopRequest != 0)
+                        }
                         smallButton(Text("Annuler"), "xmark", Theme.error) { confirmCancel = true }.disabled(chain.stopRequest == 2)
                     } else {
                         smallButton(Text("Reprendre"), "play.fill", Theme.accent) { shelf.resume(item, library: library, chain: chain, queue: queue) }
@@ -800,7 +944,7 @@ struct BuildView: View {
                     .foregroundStyle(done || now ? Theme.text : Theme.dim)
                 Spacer()
                 if now {
-                    Text(chain.stageText)
+                    Text(StageTextLogic.shown(chain.stageText))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(accent)
                         .lineLimit(1)
@@ -812,12 +956,12 @@ struct BuildView: View {
 
     private func statusLine(_ item: ShelfItem) -> String {
         if item.state == .paused { return chain.lastRC == 75 ? String(localized: "Prêt à continuer (shaders)") : String(localized: "En pause") }
-        if chain.stopRequest == 1 { return String(localized: "Pause en cours (fin du shader en cours)…") }
+        if chain.stopRequest == 1 { return BuildScreenLogic.pauseText(stage: chain.stageIndex) }
         if chain.stopRequest == 2 { return String(localized: "Annulation…") }
         let pct = Int(chain.stageFraction * 100)
         let heat = BuildHeat.chip(BuildHeat.state).map { " · \(DeviceCompat.deviceWord) \($0)" } ?? ""
         if chain.stageText.isEmpty { return String(localized: "Démarrage") + heat }
-        return "\(chain.stageText) · \(pct) %" + heat
+        return "\(StageTextLogic.shown(chain.stageText)) · \(pct) %" + heat
     }
 
     private func pillText(_ item: ShelfItem) -> String {
@@ -881,7 +1025,7 @@ struct BuildView: View {
                 Text(queueStatus).font(Theme.body(12)).foregroundStyle(Theme.muted)
                 CapsuleButton(title: queue.autostart ? "Arrêter la file" : "Démarrer la file", symbol: queue.autostart ? "stop.fill" : "play.fill",
                               height: 52, enabled: queue.queuedCount > 0 || queue.autostart) {
-                    if queue.autostart { queue.stop() } else { queue.start(library: library, chain: chain); queue.startHeat() }
+                    if queue.autostart { queue.stop() } else { shelf.notice = nil; queue.notice = nil; queue.start(library: library, chain: chain); queue.startHeat() }
                 }
             })
         }
@@ -902,6 +1046,7 @@ struct BuildView: View {
     private var queueStatus: String {
         if queue.autostart { return chain.running ? String(localized: "Build en cours. Le jeu suivant démarre après celui-ci.") : String(localized: "La file démarre.") }
         if queue.queuedCount == 0 { return String(localized: "Rien en attente : touche longuement un jeu non construit, puis « Ajouter à la file de build ».") }
+        if queue.heldFor != nil { return String(localized: "La file continue quand tu reprends le build en pause.") }
         return String(localized: "La file attend que tu la démarres.")
     }
 
@@ -1010,7 +1155,7 @@ struct BuildLogSheet: View {
 
     private var lines: [String] {
         let l = chain.lines
-        return errorsOnly ? l.filter { $0.contains("[RED]") || $0.localizedCaseInsensitiveContains("fail") || $0.localizedCaseInsensitiveContains("error") || $0.localizedCaseInsensitiveContains("refused") || $0.contains("[ORANGE]") } : l
+        return errorsOnly ? l.filter { LogPane.isErrorOrWarningLine($0[...]) } : l
     }
 
     var body: some View {
@@ -1025,9 +1170,9 @@ struct BuildLogSheet: View {
                     Toggle("Erreurs et avertissements seulement", isOn: $errorsOnly).toggleStyle(SwitchToggleStyle(tint: Theme.ok))
                         .font(Theme.body(14)).foregroundStyle(Theme.text)
                     LogPane(title: "ce run", source: .text(lines.isEmpty ? String(localized: "Rien pour l'instant.") : lines.joined(separator: "\n")))
-                    LogPane(title: Text(verbatim: "pipeline.stages.log"), source: .file("pipeline.stages.log"))
-                    LogPane(title: Text(verbatim: "gameapp.chain.log"), source: .file("gameapp.chain.log"))
-                    LogPane(title: Text(verbatim: "gameapp.guest.log"), source: .file("gameapp.guest.log"))
+                    LogPane(title: Text(verbatim: "pipeline.stages.log"), source: .file("pipeline.stages.log"), errorsOnly: errorsOnly)
+                    LogPane(title: Text(verbatim: "gameapp.chain.log"), source: .file("gameapp.chain.log"), errorsOnly: errorsOnly)
+                    LogPane(title: Text(verbatim: "gameapp.guest.log"), source: .file("gameapp.guest.log"), errorsOnly: errorsOnly)
                 }
                 .padding(Theme.inset)
             }

@@ -128,6 +128,7 @@ fn refusals_never_leak_the_secret() {
 }
 
 #[test]
+#[ignore = "needs a throwaway sshd: see the header of this file"]
 fn through_the_c_abi_against_a_real_sshd() {
     let (Ok(addr), Ok(user), Ok(key), Ok(dir), Ok(fp)) = (
         std::env::var("IBUILDER_SFTP_TEST_ADDR"),

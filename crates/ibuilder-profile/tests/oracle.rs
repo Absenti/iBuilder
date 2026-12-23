@@ -127,6 +127,7 @@ fn lines_after(s: &str, n: usize) -> Vec<&str> {
 }
 
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn grizzy_derive_matches_the_stored_python_output_and_the_orchestrator() {
     let (Some((img, man, manifest)), Some(b)) = (grizzy_inputs(), bundle()) else {
         ibuilder_testkit::skip(
@@ -183,6 +184,7 @@ fn grizzy_derive_matches_the_stored_python_output_and_the_orchestrator() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn grizzy_derive_is_byte_identical_to_python() {
     let (Some(o), Some((img, man, manifest))) = (oracle("grizzy vs python"), grizzy_inputs())
     else {
@@ -261,6 +263,7 @@ fn grizzy_derive_is_byte_identical_to_python() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn facts_report_matches_profile_guess_cli() {
     let (Some(o), Some((_, man, manifest))) = (oracle("profile_guess CLI"), grizzy_inputs()) else {
         return;
@@ -284,6 +287,7 @@ fn facts_report_matches_profile_guess_cli() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn registered_games_render_identically_to_python() {
     let Some(o) = oracle("registered games") else {
         return;
@@ -331,6 +335,7 @@ fn registered_games_render_identically_to_python() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn synthetic_variants_match_python() {
     let Some(o) = oracle("synthetic variants") else {
         return;
@@ -441,6 +446,7 @@ fn synthetic_variants_match_python() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn compare_profile_text_matches_python() {
     let Some(o) = oracle("compare_profile.py") else {
         return;
@@ -494,6 +500,7 @@ fn compare_profile_text_matches_python() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn host_hooks_match_python() {
     let Some(o) = oracle("host_hooks") else {
         return;

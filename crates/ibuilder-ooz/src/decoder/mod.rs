@@ -235,8 +235,11 @@ impl Core<'_> {
         mut low_bits: Pointer<SRC>,
     ) -> Res<()> {
         for val in offs_stream.iter_mut() {
-            *val *= scale;
-            *val -= self.get_byte(low_bits)? as i32;
+            let low = self.get_byte(low_bits)? as i32;
+            *val = val
+                .checked_mul(scale)
+                .and_then(|v| v.checked_sub(low))
+                .err()?;
             low_bits += 1;
         }
         Ok(())

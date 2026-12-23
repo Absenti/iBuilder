@@ -148,6 +148,7 @@ fn tessellation_task_mesh_and_passthrough_geometry_match_the_python() {
 /// `target/agent-work/chain/mesh/py_stage.py` writes (HEAD's finish() replayed up to `to_stage`: its input, the info, the partner reads, the output's sha256 / length or its error);
 /// with `$MESH_STAGE_IMAGE` (the Python's library image) the final text (`raw_noinline`, `mesh_subgroup_noinline`) is compared with the image's `<key>_b.metal` too. Skips when unset.
 #[test]
+#[ignore = "needs MESH_STAGE_REAL"]
 fn to_stage_over_a_real_build_matches_the_python() {
     use ibuilder_shader::finish::meshstage::{MeshInfo, to_stage};
     use sha2::{Digest, Sha256};

@@ -18,14 +18,17 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 [[bin]]
 name = "hc-ota-pack"
 path = "src/bin/hc-ota-pack.rs"
+test = false
 
 [[bin]]
 name = "hc-ota-verify"
 path = "src/bin/hc-ota-verify.rs"
+test = false
 
 [[bin]]
 name = "hc-ota-host"
 path = "src/bin/hc-ota-host.rs"
+test = false
 
 [dev-dependencies]
 # the end-to-end host test signs the real host dylib in place, ad hoc (a stand-in for the app's zsign signer)

@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): nvn_mtl.m: NvShader keeps upstream's cps_died_retries field and comment, our fn_lazy field added after it; adapted on 9f59267e (WarmCpsItem dropped; NDVE guards and cs->fn_lazy kept)
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index ddebd7b..771de98 100644
+index 704456c1..c723458b 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11937,6 +11937,8 @@ static int sw_mode(const char *name, int dflt) {
+@@ -12338,6 +12338,8 @@ static int sw_mode(const char *name, int dflt) {
      return m;
  }
  static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
@@ -11,15 +12,15 @@ index ddebd7b..771de98 100644
  // Each phase is reported once its frames' GPU times have arrived (8 frames late) as an [ab] line: the switches on in it, GPU time and whole frame time (p50 / p90 / mean over the phase
  // without its first quarter, while the GPU clock and the frame step settle), and attachment traffic and render passes per frame (the bandwidth ledger)
  enum { AB_MAXF = 4096 };
-@@ -13397,6 +13399,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
+@@ -13821,6 +13823,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
      id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
      uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask; int tess_ok;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
-     id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed;   // cps_failed: the dispatch pipeline was refused or cannot run the shader's local size
+     id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed, cps_died_retries;   // cps_failed: the dispatch pipeline was refused, repeatedly lost the compiler service, or cannot run the shader's local size
 +    uint8_t fn_lazy;   // engine-patches-next/0591: an NDVE convolution the host runs, loaded with its reflection only: its library, fn and ae at its first game dispatch (cs_fn_lazy)
      uint64_t loop_sub, loop_gpu; _Atomic int loop_reported;   // this submission's per-kernel cap-hit state; feedback logs at most once per loaded kernel
      int16_t *geo_slot; uint32_t geo_words;   // a lean passthrough kernel (dmsh_geometry.lean): capture word -> record slot (-1: not read), record words
      NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
-@@ -14078,6 +14081,54 @@ @implementation FnOffSet @end
+@@ -14534,6 +14537,54 @@ static int fn_has_pool_mark(id<MTLFunction> f) {
      id n = [side isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)side)[key] : nil;
      return [n isKindOfClass:[NSString class]] && [n length] ? n : own;
  }
@@ -74,7 +75,7 @@ index ddebd7b..771de98 100644
  // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
  static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
      NSError *e = nil;
-@@ -14092,6 +14143,7 @@ @implementation FnOffSet @end
+@@ -14548,6 +14599,7 @@ static int fn_has_pool_mark(id<MTLFunction> f) {
          o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
          return o;
      }
@@ -82,27 +83,24 @@ index ddebd7b..771de98 100644
      if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
      NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
      id<MTLLibrary> lib = lib_from_file(lp, &e);
-@@ -21245,6 +21297,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
-         uint32_t gen = atomic_load(&g_depth_dev_gen);
+@@ -23316,6 +23368,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
          int compile_only = g_comp4 && g_arch_cap && (g_pre_tool || atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed));
+         int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
          if (t->kind == 0) {
 +            // engine-patches-next/0591: a compute shader's library alone (a task of stage 5): not for an NDVE convolution the host runs, as for its pipeline (kind 2) below
 +            if (t->stage == 5 && ndve_prewarm_skip(t->key.UTF8String)) { g_warm_done++; return; }
              NvShader *sh = warm_shader_z(t->key, t->stage, zero, gen);
              if (sh && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = shcache_key(t->key, t->stage, zero); item->shader = sh; warm_enqueue(item); }
              g_warm_done++; return;
-@@ -21277,7 +21331,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
-             // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
-             // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
-             const int offs[2] = {FN_OFF_BORDER | FN_OFF_SPARSE, FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK};   // upstream: without the sparse storage fallback
--            const int n = cs && cs->rf.pool && sw_on(pool_mark_skip_mode()) ? 2 : 1;
-+            // 0591: whenever the skip may be on in some phase (on, or ab: the prewarm runs in DM_AB phase 0, where an ab switch is off)
-+            const int n = cs && cs->rf.pool && pool_mark_skip_mode() ? 2 : 1;
+@@ -23356,6 +23410,7 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+                 if (!done_counted) g_warm_done++;
+                 return;
+             }
 +            if (cs && cs->fn_lazy) { g_warm_done++; return; }   // 0591: a kernel whose library waits for its first game dispatch (shader_load_z): nothing to build here
-             for (int v = 0; v < n; v++) {
-                 NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, offs[v], &e) : nil;   // the pipeline g_cps keys by (shader, off)
-                 if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-@@ -32053,6 +32109,7 @@ static uint64_t loop_state(NvShader *cs) {
+             for (int vi = 0; vi < noff; vi++) {
+                 e = nil;
+                 id ps = cs ? cps_new_b(cs->fn, offs[vi], &e) : nil;   // the common pipelines (g_cps): probe/startup and, for pool-marked kernels, steady-frame
+@@ -34518,6 +34573,7 @@ static uint64_t loop_state(NvShader *cs) {
      id<MTLComputePipelineState> ps = hm_get_id(&g_cps, &k);
      if (!ps) {
          if (cs->cps_failed) return nil;   // asked again at every dispatch, Mario Kart World's refused shaders took 3,138 pipeline builds in 60 s
@@ -111,10 +109,10 @@ index ddebd7b..771de98 100644
          g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
          if (!ps) {
 diff --git a/dm/gfx/nvn/nvn_ndve.inc b/dm/gfx/nvn/nvn_ndve.inc
-index a2bd3bd..771c6b7 100644
+index bb66dbc5..8bc91c29 100644
 --- a/dm/gfx/nvn/nvn_ndve.inc
 +++ b/dm/gfx/nvn/nvn_ndve.inc
-@@ -268,9 +268,11 @@ static void ndve_wait_ready(void) {
+@@ -274,9 +274,11 @@ static void ndve_wait_ready(void) {
                                        g_nd.state == 2 ? "ready" : g_nd.state == 1 ? "still building: the game's network runs this frame" : "failed");
  }
  // engine-patches-next/0585: the prewarm does not build a model's network convolutions (its NDVE_L layers from M->first) while the host runs them; under DM_NDVE_ENGINE=check
@@ -129,10 +127,10 @@ index a2bd3bd..771c6b7 100644
          for (int i = M->first; i < M->first + NDVE_L && i < M->n; i++) if (!strncmp(key, M->keys[i], 16)) return 1; }
      return 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 1d21bdc..ea0ad57 100644
+index a5101311..db8a9fdf 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -869,6 +869,8 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
+@@ -876,6 +876,8 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
  check_t_pso_warm: t_pso_warm
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm
@@ -142,10 +140,10 @@ index 1d21bdc..ea0ad57 100644
  # the workers' claiming of task indexes), no GPU; t_pso_head runs the real warm_start on this Mac's GPU with synthetic shader libraries (as t_pso_warm), with and without the split
  t_warm_head: t_warm_head.c ../nvn/nvn_warm_head.h
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 7b90f1f..99afc4a 100644
+index 100d8dfb..38a5873d 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -623,7 +623,9 @@ static void tail_floor_case(void) {
+@@ -1022,7 +1022,9 @@ static void tail_floor_case(void) {
  // engine-patches-next/0585: a compute kernel that reads the global pool is dispatched with the pool marking off (FN_OFF_POOL_MARK) on every frame but the marking's
  // probes; the prewarm builds both pipelines dispatch_pso looks up, so neither is compiled on the submit thread. The NDVE network's convolutions are not prewarmed
  // while the host runs them, and the first movie frame waits (bounded) for the host's network.
@@ -156,7 +154,7 @@ index 7b90f1f..99afc4a 100644
      NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Args { device uint *out [[id(0)]]; };\nkernel void cs(constant Args &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a.out[i] = i; }\n";
      NSString *metal = [dir stringByAppendingPathComponent:@"cs.metal"], *library = [dir stringByAppendingPathComponent:@"warm-cs.metallib"];
      EXPECT("compute fixture written", 1, [source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-@@ -639,6 +641,12 @@ static void compute_pool_variants_case(NSString *dir) {
+@@ -1038,6 +1040,12 @@ static void compute_pool_variants_case(NSString *dir) {
          EXPECT("compute reflection written", 1, [json writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES]);
          g_shmap[name] = @"compute";
      }
@@ -169,11 +167,10 @@ index 7b90f1f..99afc4a 100644
      nvn_hm_clear(&g_cps, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
      warm_load_begin();
      g_warm_cps = g_warm_claim_cps = 0; atomic_store(&g_warm_ready, 0);
-@@ -681,15 +689,110 @@ static void compute_pool_variants_case(NSString *dir) {
+@@ -1080,15 +1088,110 @@ static void compute_pool_variants_case(NSString *dir) {
      g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
  }
  
--int main(int argc, char **argv) { @autoreleasepool {
 +// engine-patches-next/0591 (review of 0585): with the host running the NDVE network (DM_NDVE_ENGINE on, the default), no path compiles a convolution's library before a dispatch
 +// goes back to the game. (1) a task of stage 5 for its library alone (kind 0, as shader_seen.tsv or a pso_user.tsv S row would make) loads nothing; (2) shader_load_z, which the
 +// prefetches and prog_get reach, loads its reflection only (no fn), and dispatch_pso makes its library, function and argument encoder at its first game dispatch, the same as a
@@ -261,12 +258,12 @@ index 7b90f1f..99afc4a 100644
 +    g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
 +}
 +
-+int main(int argc, char **argv) { @autoreleasepool {
+ int main(int argc, char **argv) { @autoreleasepool {
      alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
      if (argc == 4 && !strncmp(argv[1], "--compile-only-", 15))
          return run_compile_only_sub(argv[1], @(argv[2]), @(argv[3]));
      setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
-     unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
+     unsetenv("DM_NVN_HILITE"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
 +    const int ab = argc > 1 && !strcmp(argv[1], "ab");   // 0591: the DM_AB case alone (its switches are read once a process)
 +    if (!ab) { unsetenv("DM_AB"); unsetenv("DM_NVN_POOL_MARK_SKIP"); unsetenv("DM_NDVE_ENGINE"); }
      char dir[] = "/tmp/t_pso_warm.XXXXXX"; if (!mkdtemp(dir)) return 1;
@@ -281,7 +278,7 @@ index 7b90f1f..99afc4a 100644
      // The prebuild tool's default workers: as many compiles as Metal runs at once, however few cores level 0 has
      EXPECT("prebuild tool workers: Metal's concurrent compiles", g_dev.maximumConcurrentCompilationTaskCount, compile_tasks());
      singleflight(@(dir));
-@@ -700,6 +803,7 @@ int main(void) { @autoreleasepool {
+@@ -1101,6 +1204,7 @@ int main(int argc, char **argv) { @autoreleasepool {
      if (g_comp4) run_compile_only_suite(argv[0], @(dir));
      tail_floor_case();
      compute_pool_variants_case(@(dir));

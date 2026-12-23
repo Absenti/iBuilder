@@ -7,8 +7,9 @@
 //!
 //! ```text
 //! [host header, load commands rebuilt][host __TEXT content][game x0.. x1..]   __TEXT, grown
-//! [__DM<name>W,__img]...                                                      one rw segment per module
+//! [__DM<name>W,__img]...                                                      rw segments that fit below __DATA_CONST
 //! [host __DATA_CONST][host __DATA]                                            moved in the file, same vmaddr
+//! [__DM<name>W,__img]...                                                      overflow rw segments placed above __DATA
 //! [host __LINKEDIT, chained-fixups blob grown by 4 B per added segment]       last file segment
 //! ```
 //!
@@ -33,10 +34,20 @@ use std::path::{Path, PathBuf};
 /// is linked at 0x2ff80000 (`scripts/lib-engine-next.sh`, `scripts/build-host.sh` `check_layout`). Nothing else depends on them: the engine's loader finds the game's pieces by section name.
 pub const HIGH_SEGMENTS: [&str; 2] = ["__DATA_CONST", "__DATA"];
 
+/// Align `x` up to power-of-two `a`, returning an error instead of wrapping on 64-bit overflow.
+fn checked_align(x: u64, a: u64) -> Result<u64> {
+    x.checked_add(a - 1)
+        .map(|v| v & !(a - 1))
+        .ok_or_else(|| Error::invalid("segment layout overflows 64-bit address space"))
+}
+
 /// The first vm address two of `segs` share, as `(a, b)`: the names of the lower segment and of the one that starts before it ends. Segments of size 0 (`__PAGEZERO`) occupy nothing.
 fn first_vm_overlap(segs: &[Segment]) -> Option<(String, String)> {
     let mut v: Vec<&Segment> = segs.iter().filter(|s| s.vmsize != 0).collect();
     v.sort_by_key(|s| s.vmaddr);
+    if let Some(s) = v.iter().find(|s| s.vmaddr.checked_add(s.vmsize).is_none()) {
+        return Some((s.name.clone(), s.name.clone()));
+    }
     v.windows(2)
         .find(|w| {
             w[0].vmaddr
@@ -57,8 +68,10 @@ pub enum PieceData {
         offset: u64,
         fill: u64,
     },
-    /// Literal bytes (tests).
+    /// Literal bytes (tests, the NRO table).
     Bytes(Vec<u8>),
+    /// Several pieces one after another, each at the sum of the lengths before it (the packed NRO sections: [`nro_pack`]).
+    Concat(Vec<Piece>),
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +107,90 @@ pub struct ModulePieces {
     pub x1: Piece,
     pub x2: Option<Piece>,
     pub arm32_ix: Option<Piece>,
+    /// `Some(table)`: not one module but every NRO of `nro.tsv` packed ([`nro_pack`]): `x0` / `w` / `x1` are the NROs' pieces one after another, written as
+    /// `__TEXT,__dm<tag>_nro_x0`, `__DM<tag>_NRO_W,__img`, `__TEXT,__dm<tag>_nro_x1`, and the table (`nro_ent` of the engine's loader.c: 32 bytes of name, then the
+    /// offset and length of each piece in its section, u64 each) as `__DATA,__dm<tag>_nro_tab`.
+    pub nro_tab: Option<Piece>,
 }
+
+/// The name a packed NRO set ([`nro_pack`]) carries in reports and error messages (never a section name: those are the engine's fixed `_nro_` names).
+pub const NRO_PACK_NAME: &str = "_nro_";
+
+impl ModulePieces {
+    /// The section name of piece `suffix` (`x0`, `x1`, `x2`, `tr`, `ix`): `__dm<tag><name><suffix>`, or `__dm<tag>_nro_<suffix>` for the packed NROs.
+    fn section(&self, tag: &str, suffix: &str) -> String {
+        if self.nro_tab.is_some() {
+            format!("__dm{tag}_nro_{suffix}")
+        } else {
+            format!("__dm{tag}{}{suffix}", self.name)
+        }
+    }
+
+    /// The name of the module's writable segment: `__DM<tag><name>W`, or `__DM<tag>_NRO_W` for the packed NROs.
+    fn w_segment(&self, tag: &str) -> String {
+        if self.nro_tab.is_some() {
+            format!("__DM{tag}_NRO_W")
+        } else {
+            format!("__DM{tag}{}W", self.name)
+        }
+    }
+}
+
+/// The NRO modules `dir/nro.tsv` lists (rewritten like the other modules, `<name>.patched.bin` + `<name>.fixups.tsv` in `dir`), packed as the engine's
+/// loader.c `nro_pieces` reads them (one set of sections for all of them: a Mach-O file has at most 255 sections), or `None` when `dir` has no NRO.
+/// Each NRO's pieces are 16 KiB multiples, so each starts 16 KiB aligned in its section. An NRO with a back patch area (`BACK_LEN`), or a 32-bit one, is refused:
+/// the packed sections cannot hold it.
+pub fn nro_pack(dir: &Path) -> Result<Option<ModulePieces>> {
+    let names = crate::embed::nro_names(dir)?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let (mut x0, mut w, mut x1) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = [0u64; 3];
+    let mut tab: Vec<u8> = Vec::with_capacity(names.len() * NRO_ENT_LEN);
+    for n in &names {
+        ensure!(
+            n.len() < 32,
+            "NRO name {n} is 32 bytes or longer (nro.tsv in {})",
+            dir.display()
+        );
+        let p = ModuleSource::in_dir(dir, n).pieces()?;
+        ensure!(
+            p.arm32_ix.is_none() && p.x2.is_none(),
+            "NRO {n} has a back patch area or is 32-bit, which the packed NRO sections do not hold"
+        );
+        let mut name = [0u8; 32];
+        name[..n.len()].copy_from_slice(n.as_bytes());
+        tab.extend_from_slice(&name);
+        for (k, piece) in [p.x0, p.w, p.x1].into_iter().enumerate() {
+            ensure!(
+                piece.len % PG == 0,
+                "NRO {n}: piece {k} is {:#x} bytes, not a 16 KiB multiple",
+                piece.len
+            );
+            tab.extend_from_slice(&at[k].to_le_bytes());
+            tab.extend_from_slice(&piece.len.to_le_bytes());
+            at[k] += piece.len;
+            [&mut x0, &mut w, &mut x1][k].push(piece);
+        }
+    }
+    let concat = |v: Vec<Piece>| Piece {
+        len: v.iter().map(|p| p.len).sum(),
+        data: PieceData::Concat(v),
+    };
+    Ok(Some(ModulePieces {
+        name: NRO_PACK_NAME.to_string(),
+        x0: concat(x0),
+        w: concat(w),
+        x1: concat(x1),
+        x2: None,
+        arm32_ix: None,
+        nro_tab: Some(Piece::bytes(tab)),
+    }))
+}
+
+/// The size of one row of `__dm_nro_tab` (loader.c `nro_ent`: `char name[32]; uint64_t off[3][2]`).
+pub const NRO_ENT_LEN: usize = 32 + 6 * 8;
 
 /// A module's rewritten files.
 #[derive(Clone, Debug)]
@@ -157,6 +253,7 @@ impl ModuleSource {
                 },
                 x1: Piece::zeros(0),
                 x2: None,
+                nro_tab: None,
                 arm32_ix: Some(Piece {
                     len: ix_sz,
                     data: PieceData::File {
@@ -205,6 +302,7 @@ impl ModuleSource {
             w: mk(&ranges[1])?,
             x1: mk(&ranges[2])?,
             x2,
+            nro_tab: None,
             arm32_ix: None,
         })
     }
@@ -220,6 +318,7 @@ pub fn synthetic_pieces(names: &[String]) -> Vec<ModulePieces> {
             w: Piece::zeros(PG),
             x1: Piece::zeros(PG),
             x2: None,
+            nro_tab: None,
             arm32_ix: None,
         })
         .collect()
@@ -264,8 +363,10 @@ pub struct Plan {
     game_secs: Vec<(u64, usize, u8)>,
     w_offsets: Vec<u64>,
     data_parts: Vec<DataPart>,
+    /// The nn::jit images (`__TEXT,__dm<tag>_jit`): (file offset, the image).
+    jit_writes: Vec<(u64, Piece)>,
     /// ARM32 `.tr.idx` sections appended to `__DATA`: `(file_offset, module_index)`.
-    arm32_ix_writes: Vec<(u64, usize)>,
+    arm32_ix_writes: Vec<(u64, usize, u8)>,
     le_old_off: u64,
     le_old_size: u64,
     le_new_off: u64,
@@ -329,9 +430,38 @@ fn retarget(b: &mut [u8], cmd: u32, delta: i128, extra_at: u64, extra: u64) -> R
 }
 
 impl Plan {
-    /// Lay out the assembly of `host` + `modules`. Reads only the host's header, load commands and
-    /// chained-fixups blob.
+    /// Lay out the assembly of `host` + `modules` under a single `tag`.
     pub fn new<R: ReadAt + ?Sized>(host: &R, modules: &[ModulePieces], tag: &str) -> Result<Plan> {
+        let tags = vec![tag; modules.len()];
+        Self::new_with_tags(host, modules, &tags)
+    }
+
+    /// Lay out the assembly of `host` + `modules`, where each module `i` uses section/segment tag `tags[i]`
+    /// (empty for a single-program app, or `"p0"`, `"p1"`, … for a multi-program app).
+    /// Reads only the host's header, load commands and chained-fixups blob.
+    pub fn new_with_tags<R: ReadAt + ?Sized>(
+        host: &R,
+        modules: &[ModulePieces],
+        tags: &[&str],
+    ) -> Result<Plan> {
+        Self::new_with_jits(host, modules, tags, &[])
+    }
+
+    /// [`Plan::new_with_tags`] plus, for each `(tag, image)` of `jits`, the program's nn::jit image (`jit.img` of nxnative's `tools/jit_capture.py`) as the
+    /// section `__TEXT,__dm<tag>_jit`, 16 KiB aligned and padded to a 16 KiB multiple (the engine's hle_jit.c remaps it from the binary on iOS: `jit_section`,
+    /// gen_embed.py `--jit`), laid after the game's x0/x1/x2 sections.
+    pub fn new_with_jits<R: ReadAt + ?Sized>(
+        host: &R,
+        modules: &[ModulePieces],
+        tags: &[&str],
+        jits: &[(&str, Piece)],
+    ) -> Result<Plan> {
+        ensure!(
+            modules.len() == tags.len(),
+            "module/tag count mismatch ({} vs {})",
+            modules.len(),
+            tags.len()
+        );
         let host_len = host.len().map_err(|e| Error::io("host length", e))?;
         let head = read_vec(host, 0, 32, "host header")?;
         let magic = rd_u32(&head, 0)?;
@@ -378,31 +508,43 @@ impl Plan {
 
         // ---- lay the game's x0/x1(/x2) (or arm32 tr) into __TEXT, right after the host's __TEXT content --------
         let mut x0x1: Vec<(String, usize, u8, u64)> = Vec::new(); // (section name, module, 0|1|2, len)
+        let mut nro_tags = std::collections::HashSet::new();
         for (i, m) in modules.iter().enumerate() {
+            let tag = tags[i];
+            ensure!(
+                m.nro_tab.is_none() || (m.arm32_ix.is_none() && m.x2.is_none()),
+                "the packed NRO sections hold no 32-bit code and no back patch area"
+            );
+            if m.nro_tab.is_some() {
+                ensure!(
+                    nro_tags.insert(tag),
+                    "more than one packed NRO set for tag {tag:?}"
+                );
+            }
             if m.arm32_ix.is_some() {
-                x0x1.push((format!("__dm{tag}{}tr", m.name), i, 0, m.x0.len));
+                x0x1.push((m.section(tag, "tr"), i, 0, m.x0.len));
             } else {
-                x0x1.push((format!("__dm{tag}{}x0", m.name), i, 0, m.x0.len));
+                x0x1.push((m.section(tag, "x0"), i, 0, m.x0.len));
             }
         }
         for (i, m) in modules.iter().enumerate() {
             if m.arm32_ix.is_none() {
-                x0x1.push((format!("__dm{tag}{}x1", m.name), i, 1, m.x1.len));
+                x0x1.push((m.section(tags[i], "x1"), i, 1, m.x1.len));
             }
         }
         for (i, m) in modules.iter().enumerate() {
             if m.arm32_ix.is_none()
                 && let Some(x2) = &m.x2
             {
-                x0x1.push((format!("__dm{tag}{}x2", m.name), i, 2, x2.len));
+                x0x1.push((m.section(tags[i], "x2"), i, 2, x2.len));
             }
         }
-        let content_end = align(text.filesize, PG);
+        let content_end = checked_align(text.filesize, PG)?;
         let mut game_secs: Vec<Section> = Vec::new();
         let mut game_offsets: Vec<(u64, usize, u8)> = Vec::new();
         let mut cur = content_end;
         for (sname, mi, kind, len) in &x0x1 {
-            cur = align(cur, PG);
+            cur = checked_align(cur, PG)?;
             game_secs.push(Section::plain(
                 sname,
                 cur,
@@ -412,61 +554,89 @@ impl Plan {
                 S_REGULAR,
             ));
             game_offsets.push((cur, *mi, *kind));
-            cur += len;
+            cur = cur
+                .checked_add(*len)
+                .ok_or_else(|| Error::invalid("game __TEXT section size overflow"))?;
         }
-        let text_new_size = align(cur, PG);
+        let mut jit_writes: Vec<(u64, Piece)> = Vec::new();
+        let mut jit_tags = std::collections::HashSet::new();
+        for (tag, img) in jits {
+            ensure!(
+                jit_tags.insert(*tag),
+                "more than one nn::jit image for tag {tag:?}"
+            );
+            let len = checked_align(img.len, PG)?;
+            cur = checked_align(cur, PG)?;
+            game_secs.push(Section::plain(
+                &format!("__dm{tag}_jit"),
+                cur,
+                len,
+                to_u32(cur as i128, "nn::jit image offset")?,
+                14,
+                S_REGULAR,
+            ));
+            jit_writes.push((cur, img.clone()));
+            cur = cur
+                .checked_add(len)
+                .ok_or_else(|| Error::invalid("nn::jit image size overflow"))?;
+        }
+        let text_new_size = checked_align(cur, PG)?;
         let gap_end = HIGH_SEGMENTS
             .iter()
             .filter_map(|n| byname.get(n).map(|&i| segs[i].vmaddr))
             .min()
             .unwrap_or(1 << 62);
         ensure!(
-            text_new_size < gap_end,
+            text_new_size <= gap_end,
             "the game's sections do not fit in the gap the prebuild reserved"
         );
 
-        // ---- W segments in the same free range, their file content after the game's ----------------------
-        let mut w_segs: Vec<Segment> = Vec::new();
-        let mut w_offsets: Vec<u64> = Vec::new();
+        // ---- W segments: place in [text_new_size, gap_end) while they fit; any that would exceed
+        //      gap_end overflow cleanly above __DATA (before __LINKEDIT) so > 2 GB games assemble
+        //      without moving the host's __DATA_CONST / __DATA virtual addresses. -------------------------
+        let mut w_low: Vec<Segment> = Vec::new();
+        let mut w_high_mods: Vec<usize> = Vec::new();
+        let mut w_offsets: Vec<u64> = vec![0; modules.len()];
         let mut vm = text_new_size;
         let mut wfo = text_new_size;
-        for m in modules {
-            vm = align(vm, PG);
-            let sec = Section::plain(
-                "__img",
-                vm,
-                m.w.len,
-                to_u32(wfo as i128, "W section offset")?,
-                14,
-                S_REGULAR,
-            );
-            w_segs.push(Segment {
-                name: format!("__DM{tag}{}W", m.name),
-                vmaddr: vm,
-                vmsize: align(m.w.len, PG),
-                fileoff: wfo,
-                filesize: align(m.w.len, PG),
-                maxprot: 3,
-                initprot: 3,
-                flags: 0,
-                secs: vec![sec],
-            });
-            w_offsets.push(wfo);
-            vm += m.w.len;
-            wfo += align(m.w.len, PG);
+        let mut overflowed = false;
+        for (i, m) in modules.iter().enumerate() {
+            let w_size = checked_align(m.w.len, PG)?;
+            let vm_aligned = checked_align(vm, PG)?;
+            let fits_in_gap = !overflowed
+                && vm_aligned
+                    .checked_add(w_size)
+                    .is_some_and(|end| end <= gap_end);
+            if fits_in_gap {
+                let sec = Section::plain(
+                    "__img",
+                    vm_aligned,
+                    m.w.len,
+                    to_u32(wfo as i128, "W section offset")?,
+                    14,
+                    S_REGULAR,
+                );
+                w_low.push(Segment {
+                    name: m.w_segment(tags[i]),
+                    vmaddr: vm_aligned,
+                    vmsize: w_size,
+                    fileoff: wfo,
+                    filesize: w_size,
+                    maxprot: 3,
+                    initprot: 3,
+                    flags: 0,
+                    secs: vec![sec],
+                });
+                w_offsets[i] = wfo;
+                vm = vm_aligned + m.w.len;
+                wfo = wfo
+                    .checked_add(w_size)
+                    .ok_or_else(|| Error::invalid("W segment file offset overflow"))?;
+            } else {
+                overflowed = true;
+                w_high_mods.push(i);
+            }
         }
-
-        // The W segments go right after x0/x1, in the same free range: they too must end below the host's lowest high segment (only __TEXT's growth was checked above, so a game whose
-        // writable images were large enough to reach __DATA_CONST used to be laid over it).
-        let w_end = w_segs
-            .iter()
-            .map(|w| w.vmaddr + w.vmsize)
-            .max()
-            .unwrap_or(text_new_size);
-        ensure!(
-            w_end <= gap_end,
-            "the game's sections and writable images end at {w_end:#x}, past {gap_end:#x} where the host's first high segment starts: the game does not fit in the gap the prebuild reserved"
-        );
 
         // ---- the chained-fixups blob: seg_count must equal the number of LC_SEGMENT_64 commands, and the
         //      per-segment structs are indexed by a segment's position in the load-command list. ------------
@@ -485,7 +655,7 @@ impl Plan {
         let old_count = old_arr.len();
         let insert_at = starts_off + 4 + 4 * old_count;
         let insert_abs = cf_off + insert_at as u64;
-        let grow_raw = 4 * (segs.len() as i64 + w_segs.len() as i64 - old_count as i64);
+        let grow_raw = 4 * (segs.len() as i64 + modules.len() as i64 - old_count as i64);
         ensure!(
             grow_raw >= 0,
             "the host's fixups blob counts more segments than it has plus the game's"
@@ -539,49 +709,119 @@ impl Plan {
         };
         let new_dc = moved("__DATA_CONST")?;
         let mut new_dd = moved("__DATA")?;
-        let mut arm32_ix_writes: Vec<(u64, usize)> = Vec::new();
+        // pieces of the game's data in __DATA, after the host's: the arm32 index tables (`ix`), and the packed NROs' table (`nro_tab`)
+        let mut arm32_ix_writes: Vec<(u64, usize, u8)> = Vec::new(); // (file offset, module, 0 = ix | 1 = nro_tab)
         let mut le_new_off = le_new_off;
-        if modules.iter().any(|m| m.arm32_ix.is_some()) {
+        if modules
+            .iter()
+            .any(|m| m.arm32_ix.is_some() || m.nro_tab.is_some())
+        {
             let mut dd_rel = align(new_dd.vmsize.max(new_dd.filesize), 16);
             for (i, m) in modules.iter().enumerate() {
-                if let Some(ix) = &m.arm32_ix {
-                    let sname = format!("__dm{tag}{}ix", m.name);
+                for (kind, piece) in [(0u8, &m.arm32_ix), (1u8, &m.nro_tab)] {
+                    let Some(piece) = piece else { continue };
+                    let (sname, align_log2) = if kind == 0 {
+                        (m.section(tags[i], "ix"), 4)
+                    } else {
+                        (m.section(tags[i], "tab"), 3)
+                    };
                     ensure!(
                         sname.len() <= 16,
                         "section name {sname} is longer than 16 bytes"
                     );
-                    let rel = align(dd_rel, 16);
+                    let rel = align(dd_rel, 1 << align_log2);
                     let foff = new_dd.fileoff + rel;
                     new_dd.secs.push(Section::plain(
                         &sname,
                         new_dd.vmaddr + rel,
-                        ix.len,
-                        to_u32(foff as i128, "arm32 ix section offset")?,
-                        4,
+                        piece.len,
+                        to_u32(foff as i128, "game data section offset")?,
+                        align_log2,
                         S_REGULAR,
                     ));
-                    arm32_ix_writes.push((foff, i));
-                    dd_rel = rel + ix.len;
+                    arm32_ix_writes.push((foff, i, kind));
+                    dd_rel = rel + piece.len;
                 }
             }
-            let grown = align(dd_rel, PG);
+            let grown = checked_align(dd_rel, PG)?;
             new_dd.filesize = grown;
             new_dd.vmsize = grown;
-            le_new_off = new_dd.fileoff + grown;
+            le_new_off = new_dd
+                .fileoff
+                .checked_add(grown)
+                .ok_or_else(|| Error::invalid("host __DATA fileoff overflow"))?;
+        }
+        let mut data_two = vec![new_dc, new_dd];
+        data_two.sort_by_key(|s| s.vmaddr); // stable, like Python's sorted()
+        // Any W segments that did not fit below __DATA_CONST go above __DATA (both in VM and in file),
+        // keeping ascending vmaddr and fileoff order with __LINKEDIT last.
+        let mut w_high: Vec<Segment> = Vec::new();
+        if !w_high_mods.is_empty() {
+            let mut high_vm = data_two.iter().try_fold(0u64, |acc, s| {
+                let end = s
+                    .vmaddr
+                    .checked_add(s.vmsize)
+                    .ok_or_else(|| Error::invalid("host data segment vm range overflow"))?;
+                Ok::<u64, Error>(acc.max(checked_align(end, PG)?))
+            })?;
+            let mut high_fo = checked_align(le_new_off, PG)?;
+            for i in w_high_mods {
+                let m = &modules[i];
+                let w_size = checked_align(m.w.len, PG)?;
+                let sec = Section::plain(
+                    "__img",
+                    high_vm,
+                    m.w.len,
+                    to_u32(high_fo as i128, "W section offset")?,
+                    14,
+                    S_REGULAR,
+                );
+                w_high.push(Segment {
+                    name: m.w_segment(tags[i]),
+                    vmaddr: high_vm,
+                    vmsize: w_size,
+                    fileoff: high_fo,
+                    filesize: w_size,
+                    maxprot: 3,
+                    initprot: 3,
+                    flags: 0,
+                    secs: vec![sec],
+                });
+                w_offsets[i] = high_fo;
+                high_vm = high_vm
+                    .checked_add(w_size)
+                    .ok_or_else(|| Error::invalid("overflow W segment vmaddr overflow"))?;
+                high_fo = high_fo
+                    .checked_add(w_size)
+                    .ok_or_else(|| Error::invalid("overflow W segment fileoff overflow"))?;
+            }
+            le_new_off = high_fo;
         }
         let mut new_le = le.clone();
         new_le.fileoff = le_new_off;
         new_le.filesize = le_size_new;
-        new_le.vmsize = new_le.vmsize.max(align(le_size_new, PG));
-        if !arm32_ix_writes.is_empty() {
-            new_le.vmaddr = new_le.vmaddr.max(align(new_dd.vmaddr + new_dd.vmsize, PG));
+        new_le.vmsize = new_le.vmsize.max(checked_align(le_size_new, PG)?);
+        if !arm32_ix_writes.is_empty()
+            && let Some(dd) = data_two.iter().find(|s| s.name == "__DATA")
+        {
+            let dd_end = dd
+                .vmaddr
+                .checked_add(dd.vmsize)
+                .ok_or_else(|| Error::invalid("host __DATA vmaddr overflow"))?;
+            new_le.vmaddr = new_le.vmaddr.max(checked_align(dd_end, PG)?);
+        }
+        if let Some(last_high) = w_high.last() {
+            let high_end = last_high
+                .vmaddr
+                .checked_add(last_high.vmsize)
+                .ok_or_else(|| Error::invalid("overflow W segment vmaddr overflow"))?;
+            new_le.vmaddr = new_le.vmaddr.max(checked_align(high_end, PG)?);
         }
         new_le.secs = Vec::new();
-        let mut data_two = vec![new_dc, new_dd];
-        data_two.sort_by_key(|s| s.vmaddr); // stable, like Python's sorted()
         let mut ordered: Vec<Segment> = vec![new_text];
-        ordered.extend(w_segs);
+        ordered.extend(w_low);
         ordered.extend(data_two);
+        ordered.extend(w_high);
         ordered.push(new_le);
         if let Some((a, b)) = first_vm_overlap(&ordered) {
             return Err(Error::invalid(format!(
@@ -687,7 +927,8 @@ impl Plan {
             host_size: host_len,
             text_end_old: content_end,
             text_size_new: text_new_size,
-            game_bytes: x0x1.iter().map(|x| x.3).sum(),
+            game_bytes: x0x1.iter().map(|x| x.3).sum::<u64>()
+                + jit_writes.iter().map(|(_, p)| p.len).sum::<u64>(),
             w_bytes: modules.iter().map(|m| m.w.len).sum(),
             n_load_commands: rebuilt.len(),
             header_slack_used: new_lc_bytes.len() as u64,
@@ -701,6 +942,7 @@ impl Plan {
             ncmds: rebuilt.len() as u32,
             new_lc_bytes,
             game_secs: game_offsets,
+            jit_writes,
             w_offsets,
             data_parts,
             arm32_ix_writes,
@@ -758,6 +1000,9 @@ impl Plan {
             };
             write_piece(piece, out, off, &mut buf, &format!("{} {label}", m.name))?;
         }
+        for (off, img) in &self.jit_writes {
+            write_piece(img, out, *off, &mut buf, "nn::jit image")?;
+        }
         for (i, m) in modules.iter().enumerate() {
             write_piece(
                 &m.w,
@@ -779,10 +1024,17 @@ impl Plan {
                 "host data segment",
             )?;
         }
-        for &(off, mi) in &self.arm32_ix_writes {
+        for &(off, mi, kind) in &self.arm32_ix_writes {
             let m = &modules[mi];
-            let ix = m.arm32_ix.as_ref().expect("arm32_ix piece present");
-            write_piece(ix, out, off, &mut buf, &format!("{} ix", m.name))?;
+            let (piece, label) = if kind == 0 {
+                (m.arm32_ix.as_ref().expect("arm32_ix piece present"), "ix")
+            } else {
+                (
+                    m.nro_tab.as_ref().expect("nro_tab piece present"),
+                    "nro_tab",
+                )
+            };
+            write_piece(piece, out, off, &mut buf, &format!("{} {label}", m.name))?;
         }
         // __LINKEDIT with the chained-fixups blob replaced by the grown one
         let before = self.cf_rel;
@@ -833,6 +1085,27 @@ fn write_piece<W: WriteAt + ?Sized>(
             ensure!(*fill <= piece.len, "{what}: piece fill exceeds its length");
             copy_range(&f, *offset, out, dst, *fill, buf, what)
         }
+        PieceData::Concat(v) => {
+            ensure!(
+                v.iter().map(|p| p.len).sum::<u64>() <= piece.len,
+                "{what}: concatenated pieces exceed its length"
+            );
+            let mut at = dst;
+            for p in v {
+                write_piece(p, out, at, buf, what)?;
+                at += p.len;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The files a piece reads (a concatenation's, recursively).
+fn piece_files<'a>(p: &'a Piece, v: &mut Vec<&'a Path>) {
+    match &p.data {
+        PieceData::File { path, .. } => v.push(path.as_path()),
+        PieceData::Concat(c) => c.iter().for_each(|q| piece_files(q, v)),
+        PieceData::Zeros | PieceData::Bytes(_) => {}
     }
 }
 
@@ -856,13 +1129,56 @@ pub enum Game {
     Synthetic { modules: Vec<String> },
 }
 
+/// The program's nn::jit image in a game directory ([`Game::Dir`]): built by nxnative's `tools/jit_capture.py` (or `ibuilder_pipeline::jit`) from captures of a
+/// Mac run (`DM_JIT_CAPTURE`), beside its `jit.tsv` / `jit.out`, which the engine reads from the serve directory (`DM_JIT_SERVE`).
+pub const JIT_IMG: &str = "jit.img";
+
+/// `<dir>/jit/jit.img` (staged by `ibuilder-pipeline::jit`) or `<dir>/jit.img` as the piece of a `__dm<tag>_jit` section
+/// (the file, padded with zeros to a 16 KiB multiple), or `None` when neither exists.
+pub fn jit_piece(dir: &Path) -> Result<Option<Piece>> {
+    for candidate in [dir.join("jit").join(JIT_IMG), dir.join(JIT_IMG)] {
+        let path = abspath(&candidate);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {
+                let size = m.len();
+                ensure!(size > 0, "{}: the nn::jit image is empty", path.display());
+                return Ok(Some(Piece {
+                    len: checked_align(size, PG)?,
+                    data: PieceData::File {
+                        path,
+                        offset: 0,
+                        fill: size,
+                    },
+                }));
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(path.display().to_string(), e)),
+        }
+    }
+    Ok(None)
+}
+
 impl Game {
+    /// The program's nn::jit image: `<dir>/jit.img` of a [`Game::Dir`] ([`jit_piece`]); never one for the other kinds.
+    pub fn jit(&self) -> Result<Option<Piece>> {
+        match self {
+            Game::Dir { dir, .. } => jit_piece(dir),
+            Game::Sources(_) | Game::Synthetic { .. } => Ok(None),
+        }
+    }
+
     pub fn pieces(&self) -> Result<Vec<ModulePieces>> {
         match self {
-            Game::Dir { dir, modules } => modules
-                .iter()
-                .map(|n| ModuleSource::in_dir(dir, n).pieces())
-                .collect(),
+            Game::Dir { dir, modules } => {
+                let mut v = modules
+                    .iter()
+                    .map(|n| ModuleSource::in_dir(dir, n).pieces())
+                    .collect::<Result<Vec<_>>>()?;
+                // the NROs `dir/nro.tsv` lists (games that load modules at run time: nn::ro::LoadModule)
+                v.extend(nro_pack(dir)?);
+                Ok(v)
+            }
             Game::Sources(v) => v.iter().map(ModuleSource::pieces).collect(),
             Game::Synthetic { modules } => Ok(synthetic_pieces(modules)),
         }
@@ -875,28 +1191,61 @@ impl Game {
 pub fn assemble_files(host: &Path, out: &Path, game: &Game, tag: &str) -> Result<AssembleReport> {
     let host_file = File::open(host).map_err(|e| Error::io(host.display().to_string(), e))?;
     let modules = game.pieces()?;
-    let plan = Plan::new(&host_file, &modules, tag)?;
+    let tags = vec![tag; modules.len()];
+    let jits: Vec<(&str, Piece)> = game.jit()?.map(|p| (tag, p)).into_iter().collect();
+    assemble_modules_to_file(host, &host_file, out, &modules, &tags, &jits)
+}
+
+/// Assemble a multi-program application: `host` + every `(tag, game)` (e.g. `("p0", prog0)`, `("p1", prog1)`, …)
+/// into one loadable Mach-O dylib `out` so the engine can switch programs via `DM_EMBED_TAG`.
+pub fn assemble_multi_files(
+    host: &Path,
+    out: &Path,
+    programs: &[(&str, Game)],
+) -> Result<AssembleReport> {
+    let host_file = File::open(host).map_err(|e| Error::io(host.display().to_string(), e))?;
+    let mut modules = Vec::new();
+    let mut tags = Vec::new();
+    let mut jits: Vec<(&str, Piece)> = Vec::new();
+    for (tag, game) in programs {
+        let pieces = game.pieces()?;
+        tags.resize(modules.len() + pieces.len(), *tag);
+        modules.extend(pieces);
+        jits.extend(game.jit()?.map(|p| (*tag, p)));
+    }
+    assemble_modules_to_file(host, &host_file, out, &modules, &tags, &jits)
+}
+
+fn assemble_modules_to_file(
+    host: &Path,
+    host_file: &File,
+    out: &Path,
+    modules: &[ModulePieces],
+    tags: &[&str],
+    jits: &[(&str, Piece)],
+) -> Result<AssembleReport> {
+    let plan = Plan::new_with_jits(host_file, modules, tags, jits)?;
     // Python reads every input into memory before it writes, so `out == input` happens to work there. Streaming
     // would truncate the input under our feet: refuse instead.
-    let inputs = std::iter::once(host).chain(
-        modules
-            .iter()
-            .flat_map(|m| {
-                [
-                    Some(&m.x0),
-                    Some(&m.w),
-                    Some(&m.x1),
-                    m.x2.as_ref(),
-                    m.arm32_ix.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .filter_map(|p| match &p.data {
-                PieceData::File { path, .. } => Some(path.as_path()),
-                _ => None,
-            }),
-    );
+    let mut inputs: Vec<&Path> = vec![host];
+    for m in modules {
+        for p in [
+            Some(&m.x0),
+            Some(&m.w),
+            Some(&m.x1),
+            m.x2.as_ref(),
+            m.arm32_ix.as_ref(),
+            m.nro_tab.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            piece_files(p, &mut inputs);
+        }
+    }
+    for (_, p) in jits {
+        piece_files(p, &mut inputs);
+    }
     for input in inputs {
         if same_file(input, out) {
             return Err(Error::invalid(format!(
@@ -907,19 +1256,81 @@ pub fn assemble_files(host: &Path, out: &Path, game: &Game, tag: &str) -> Result
         }
     }
     // A new file, never the old one truncated: the app may still have the previous framework mapped (a game that ran in this process and was quit without closing the app), and
-    // rewriting the pages of a mapped, signed image in place is what gets a process killed when one of them is read again. The unlinked old file lives on until it is unmapped.
-    match std::fs::remove_file(out) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io(out.display().to_string(), e)),
-    }
-    let mut out_file = File::create(out).map_err(|e| Error::io(out.display().to_string(), e))?;
-    if let Err(e) = plan.write(&host_file, &modules, &mut out_file) {
+    // rewriting the pages of a mapped, signed image in place is what gets a process killed when one of them is read again. Stream to a unique sibling temp file and atomically
+    // rename into place so `out` is never missing or half-written on kill/ENOSPC, while still leaving any mapped old inode untouched.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = {
+        let mut os = out.as_os_str().to_os_string();
+        os.push(format!(".part.{}.{seq}", std::process::id()));
+        std::path::PathBuf::from(os)
+    };
+    sweep_stale_parts(out);
+    let mut out_file = File::create(&tmp).map_err(|e| Error::io(tmp.display().to_string(), e))?;
+    if let Err(e) = plan.write(host_file, modules, &mut out_file) {
         drop(out_file);
-        let _ = std::fs::remove_file(out);
+        let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    if let Err(e) = out_file.sync_all() {
+        drop(out_file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::io(tmp.display().to_string(), e));
+    }
+    drop(out_file);
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::io(out.display().to_string(), e));
+    }
     Ok(plan.report)
+}
+
+/// Removes `<out>.part.<pid>.<seq>` files a killed earlier process left next to `out` (iOS ends a background build without warning). `out` sits
+/// in the framework folder the signer seals, so a stray part would be sealed into it and keep a whole binary's worth of disk. Parts of this
+/// process are kept: another assembly of it may be writing one.
+fn sweep_stale_parts(out: &Path) {
+    let (Some(dir), Some(name)) = (out.parent(), out.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.part.", name.to_string_lossy());
+    let own = format!("{prefix}{}.", std::process::id());
+    let Ok(rd) = std::fs::read_dir(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        if n.starts_with(&prefix) && !n.starts_with(&own) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod stale_part_tests {
+    use super::sweep_stale_parts;
+
+    #[test]
+    fn sweep_removes_other_process_parts_only() {
+        let dir = std::env::temp_dir().join(format!("macho-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("gameapp");
+        let stale = dir.join("gameapp.part.1.1");
+        let own = dir.join(format!("gameapp.part.{}.7", std::process::id()));
+        let other = dir.join("Info.plist");
+        for p in [&out, &stale, &own, &other] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        sweep_stale_parts(&out);
+        assert!(!stale.exists());
+        assert!(own.exists() && out.exists() && other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1108,6 +1519,7 @@ mod tests {
                 w: mk(0x20, 0x4000),
                 x1: mk(0x30, 0x4000),
                 x2: None,
+                nro_tab: None,
                 arm32_ix: None,
             },
             ModulePieces {
@@ -1116,6 +1528,7 @@ mod tests {
                 w: mk(0x50, 0x8000),
                 x1: mk(0x60, 0x4000),
                 x2: None,
+                nro_tab: None,
                 arm32_ix: None,
             },
         ]
@@ -1415,6 +1828,7 @@ mod tests {
             w: Piece::zeros(PG),
             x1: Piece::zeros(PG),
             x2: None,
+            nro_tab: None,
             arm32_ix: None,
         }];
         assert!(Plan::new(&host, &long, "").is_err());
@@ -1424,6 +1838,7 @@ mod tests {
             w: Piece::zeros(PG),
             x1: Piece::zeros(PG),
             x2: None,
+            nro_tab: None,
             arm32_ix: None,
         }];
         assert!(Plan::new(&host, &ok10, "").is_ok());
@@ -1435,6 +1850,7 @@ mod tests {
                 w: Piece::zeros(PG),
                 x1: Piece::zeros(PG),
                 x2: None,
+                nro_tab: None,
                 arm32_ix: None,
             })
             .collect();
@@ -1504,29 +1920,254 @@ mod tests {
         Plan::new(&ok, &pieces3(), "").expect("a __DATA_CONST that ends where __DATA starts");
     }
 
-    /// The game's writable images follow its code in the same gap: they must end below the host's first high segment too (`text_new_size < gap_end` alone let them run over it).
+    /// `__TEXT` itself cannot cross `__DATA_CONST` (the host's PC-relative addressing fixes `__DATA_CONST` / `__DATA`),
+    /// while writable `W` segments that exceed `gap_end` overflow cleanly above `__DATA` (before `__LINKEDIT`).
     #[test]
     fn a_game_that_reaches_the_high_segments_is_refused() {
         let host = with_data_const(synthetic_host(0x200), 0x7ffc_0000, 0x14000);
-        let big = |w: u64| {
+        // __TEXT alone exceeding gap_end is still refused
+        let huge_text = vec![ModulePieces {
+            name: "main".into(),
+            x0: Piece::zeros(0x7ffc_0000),
+            w: Piece::zeros(0x4000),
+            x1: Piece::zeros(0x4000),
+            x2: None,
+            nro_tab: None,
+            arm32_ix: None,
+        }];
+        let e = Plan::new(&host, &huge_text, "")
+            .err()
+            .expect("__TEXT past the gap must be refused");
+        assert!(e.to_string().contains("do not fit in the gap"), "{e}");
+
+        // Under-gap writable image stays below __DATA_CONST (unchanged behavior)
+        let big_w = |w: u64| {
             vec![ModulePieces {
                 name: "main".into(),
                 x0: Piece::zeros(0x8000),
                 w: Piece::zeros(w),
                 x1: Piece::zeros(0x4000),
                 x2: None,
+                nro_tab: None,
                 arm32_ix: None,
             }]
         };
-        Plan::new(&host, &big(0x7ff0_0000), "")
+        let under = Plan::new(&host, &big_w(0x7ff0_0000), "")
             .expect("a writable image that still ends under the gap");
-        let e = Plan::new(&host, &big(0x7ffc_0000), "")
-            .err()
-            .expect("past the gap");
-        assert!(e.to_string().contains("does not fit in the gap"), "{e}");
-        // the same game fits a host whose __DATA_CONST sits at the shipped 0x7fff0000
+        let under_names: Vec<&str> = under
+            .report()
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(
+            under_names,
+            [
+                "__TEXT",
+                "__DMmainW",
+                "__DATA_CONST",
+                "__DATA",
+                "__LINKEDIT"
+            ]
+        );
+
+        // Writable image exceeding gap_end overflows cleanly above __DATA
+        let over = Plan::new(&host, &big_w(0x7ffc_0000), "")
+            .expect("overflow W segment placed above __DATA");
+        let over_segs = &over.report().segments;
+        let over_names: Vec<&str> = over_segs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            over_names,
+            [
+                "__TEXT",
+                "__DATA_CONST",
+                "__DATA",
+                "__DMmainW",
+                "__LINKEDIT"
+            ]
+        );
+        assert_eq!(first_vm_overlap(over_segs), None);
+        // Host's __DATA_CONST and __DATA keep their exact linked vmaddrs
+        assert_eq!(over_segs[1].vmaddr, 0x7ffc_0000);
+        assert_eq!(over_segs[2].vmaddr, 0x8000_0000);
+        // Overflow __DMmainW starts right after __DATA in VM and before __LINKEDIT
+        assert_eq!(over_segs[3].vmaddr, 0x8000_8000);
+        assert_eq!(over_segs[4].vmaddr, 0x8000_8000 + 0x7ffc_0000);
+
+        // Under the shipped 0x7fff_0000 host, 0x7ffc_0000 fits inside the gap without overflowing
         let shipped = synthetic_host(0x200);
-        Plan::new(&shipped, &big(0x7ffc_0000), "").expect("fits the shipped layout's larger gap");
+        let fits = Plan::new(&shipped, &big_w(0x7ffc_0000), "")
+            .expect("fits the shipped layout's larger gap");
+        let fits_names: Vec<&str> = fits
+            .report()
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(
+            fits_names,
+            [
+                "__TEXT",
+                "__DMmainW",
+                "__DATA_CONST",
+                "__DATA",
+                "__LINKEDIT"
+            ]
+        );
+    }
+
+    #[test]
+    fn large_over_2gb_switch2_binary_places_overflow_w_above_data() {
+        let host = synthetic_host(0x200);
+        // 1 GiB __TEXT + 1.5 GiB writable image = 2.5 GiB total (> 0x7fff_0000 2 GB ceiling)
+        let mods = vec![ModulePieces {
+            name: "main".into(),
+            x0: Piece::zeros(0x3800_0000),
+            w: Piece::zeros(0x6000_0000),
+            x1: Piece::zeros(0x0800_0000),
+            x2: None,
+            nro_tab: None,
+            arm32_ix: None,
+        }];
+        let plan = Plan::new(&host, &mods, "").expect("2.5 GiB binary must assemble cleanly");
+        let segs = &plan.report().segments;
+        let names: Vec<&str> = segs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "__TEXT",
+                "__DATA_CONST",
+                "__DATA",
+                "__DMmainW",
+                "__LINKEDIT"
+            ]
+        );
+        assert_eq!(first_vm_overlap(segs), None);
+        // Strictly ascending vmaddr and fileoff across all segments
+        for w in segs.windows(2) {
+            assert!(
+                w[0].vmaddr + w[0].vmsize <= w[1].vmaddr,
+                "vm order: {} ({:#x}+{:#x}) vs {} ({:#x})",
+                w[0].name,
+                w[0].vmaddr,
+                w[0].vmsize,
+                w[1].name,
+                w[1].vmaddr
+            );
+            assert!(
+                w[0].fileoff + w[0].filesize <= w[1].fileoff,
+                "file order: {} ({:#x}+{:#x}) vs {} ({:#x})",
+                w[0].name,
+                w[0].fileoff,
+                w[0].filesize,
+                w[1].name,
+                w[1].fileoff
+            );
+        }
+        // Host segments kept their linked vmaddrs
+        assert_eq!(segs[1].vmaddr, 0x7fff_0000);
+        assert_eq!(segs[2].vmaddr, 0x8000_0000);
+        // Overflow __DMmainW placed above __DATA in VM and after __DATA in file
+        let w = &segs[3];
+        assert_eq!(w.vmaddr, 0x8000_8000);
+        assert_eq!(w.vmsize, 0x6000_0000);
+        assert_eq!(w.secs[0].addr, w.vmaddr);
+        assert_eq!(u64::from(w.secs[0].offset), w.fileoff);
+        // __LINKEDIT is last in both VM and file, ending at total size
+        let le = &segs[4];
+        assert_eq!(le.vmaddr, 0xe000_8000);
+        assert_eq!(le.fileoff + le.filesize, plan.report().info.size);
+        // Chained-fixups seg_count is 5, with __DATA_CONST at index 1 and __DATA at index 2
+        assert_eq!(rd_u32(&plan.new_cf, 32).unwrap(), 5);
+        let starts: Vec<u32> = (0..5)
+            .map(|i| rd_u32(&plan.new_cf, 36 + 4 * i).unwrap())
+            .collect();
+        assert_eq!(starts[0], 0); // __TEXT
+        assert_ne!(starts[1], 0); // __DATA_CONST
+        assert_ne!(starts[2], 0); // __DATA
+        assert_eq!(starts[3], 0); // __DMmainW
+        assert_eq!(starts[4], 0); // __LINKEDIT
+    }
+
+    #[test]
+    fn large_over_2gb_multi_module_splits_w_across_host_data_and_supports_64bit_vmaddr() {
+        let host = synthetic_host(0x200);
+        // main fits below __DATA_CONST (w_low); sdk overflows above __DATA (w_high) and pushes __LINKEDIT vmaddr > 4 GiB
+        let mods = vec![
+            ModulePieces {
+                name: "main".into(),
+                x0: Piece::zeros(0x2000_0000),
+                w: Piece::zeros(0x3000_0000),
+                x1: Piece::zeros(0x0400_0000),
+                x2: None,
+                nro_tab: None,
+                arm32_ix: None,
+            },
+            ModulePieces {
+                name: "sdk".into(),
+                x0: Piece::zeros(0x0400_0000),
+                w: Piece::zeros(0x9000_0000), // 2.25 GiB: overflows gap_end and pushes __LINKEDIT vmaddr past 4 GiB
+                x1: Piece::zeros(0x0400_0000),
+                x2: None,
+                nro_tab: None,
+                arm32_ix: None,
+            },
+        ];
+        let plan = Plan::new(&host, &mods, "").expect("multi-module > 2 GiB binary must assemble");
+        let segs = &plan.report().segments;
+        let names: Vec<&str> = segs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "__TEXT",
+                "__DMmainW",
+                "__DATA_CONST",
+                "__DATA",
+                "__DMsdkW",
+                "__LINKEDIT"
+            ]
+        );
+        assert_eq!(first_vm_overlap(segs), None);
+        assert!(segs[1].vmaddr + segs[1].vmsize <= 0x7fff_0000);
+        assert_eq!(segs[2].vmaddr, 0x7fff_0000);
+        assert_eq!(segs[3].vmaddr, 0x8000_0000);
+        assert_eq!(segs[4].vmaddr, 0x8000_8000);
+        assert_eq!(segs[5].vmaddr, 0x1_1000_8000); // > 4 GiB 64-bit vmaddr
+        // File offsets remain < 4 GiB and strictly ascending
+        for w in segs.windows(2) {
+            assert!(w[0].fileoff + w[0].filesize <= w[1].fileoff);
+        }
+        // Chained-fixups seg_count = 6; __DATA_CONST at index 2, __DATA at index 3
+        assert_eq!(rd_u32(&plan.new_cf, 32).unwrap(), 6);
+        let starts: Vec<u32> = (0..6)
+            .map(|i| rd_u32(&plan.new_cf, 36 + 4 * i).unwrap())
+            .collect();
+        assert_eq!(
+            (
+                starts[0],
+                starts[1],
+                starts[2] != 0,
+                starts[3] != 0,
+                starts[4],
+                starts[5]
+            ),
+            (0, 0, true, true, 0, 0)
+        );
+
+        // Total file size exceeding 4 GiB (u32 Mach-O section/linkedit offset limit) is cleanly refused
+        let too_big_file = vec![ModulePieces {
+            name: "main".into(),
+            x0: Piece::zeros(0x4000_0000),
+            w: Piece::zeros(0xc000_0000),
+            x1: Piece::zeros(0x1000_0000),
+            x2: None,
+            nro_tab: None,
+            arm32_ix: None,
+        }];
+        let err = Plan::new(&host, &too_big_file, "")
+            .err()
+            .expect("> 4 GiB file offset must return clean error");
+        assert!(err.to_string().contains("32-bit field"), "{err}");
     }
 
     #[test]
@@ -1664,6 +2305,7 @@ mod tests {
             w: Piece::bytes(w_bytes.clone()),
             x1: Piece::zeros(0),
             x2: None,
+            nro_tab: None,
             arm32_ix: Some(Piece::bytes(ix_bytes.clone())),
         }];
         let plan = Plan::new(&host, &mods, "").expect("arm32 plan must succeed");
@@ -1693,5 +2335,373 @@ mod tests {
             ix_bytes.as_slice()
         );
         assert!(first_vm_overlap(&segs).is_none());
+    }
+
+    #[test]
+    fn nros_of_nro_tsv_are_packed_with_their_table() {
+        let dir = std::env::temp_dir().join(format!("ibuilder-macho-nro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // two 3-piece NROs: nro0 one page each, nro1 x0 two pages; byte = 0x10 * NRO + piece
+        let fix = "# TEXT_END\t{te}\n# PATCH_OFF\t-0x4000\n# KEY_PAGE_OFF\t{kp}\n# KEY_PAGE_SIZE\t0x4000\n# FILE_IMAGE_LEN\t{fl}\n";
+        for (k, x0_pages) in [(0u8, 1usize), (1, 2)] {
+            let mut bin = vec![0u8; (x0_pages + 2) * 0x4000];
+            let x0 = x0_pages * 0x4000;
+            bin[..x0].fill(0x10 * k + 1);
+            bin[x0..x0 + 0x4000].fill(0x10 * k + 2);
+            bin[x0 + 0x4000..].fill(0x10 * k + 3);
+            std::fs::write(dir.join(format!("nro{k}.patched.bin")), &bin).unwrap();
+            let t = fix
+                .replace("{te}", &format!("{x0:#x}"))
+                .replace("{kp}", &format!("{:#x}", x0 + 0x4000))
+                .replace("{fl}", &format!("{:#x}", x0 + 0x4000));
+            std::fs::write(dir.join(format!("nro{k}.fixups.tsv")), t).unwrap();
+        }
+        std::fs::write(
+            dir.join("nro.tsv"),
+            "# name\tsha256\tsize\tnrr\twhere\nnro0\taa\t1\tx.nrr\tloose a\nrefused\tbb\nnro1\tcc\t2\tx.nrr\tloose b\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::embed::nro_names(&dir).unwrap(),
+            vec!["nro0".to_string(), "nro1".to_string()]
+        );
+        let pack = nro_pack(&dir).unwrap().expect("two NROs");
+        assert_eq!(
+            (pack.x0.len, pack.w.len, pack.x1.len),
+            (0xC000, 0x8000, 0x8000)
+        );
+        let tab = match &pack.nro_tab.as_ref().unwrap().data {
+            PieceData::Bytes(v) => v.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(tab.len(), 2 * NRO_ENT_LEN);
+        let q = |row: usize, i: usize| {
+            let o = row * NRO_ENT_LEN + 32 + i * 8;
+            u64::from_le_bytes(tab[o..o + 8].try_into().unwrap())
+        };
+        assert_eq!(&tab[..5], b"nro0\0");
+        assert_eq!(&tab[NRO_ENT_LEN..NRO_ENT_LEN + 5], b"nro1\0");
+        assert_eq!(
+            (0..6).map(|i| q(0, i)).collect::<Vec<_>>(),
+            [0, 0x4000, 0, 0x4000, 0, 0x4000]
+        );
+        assert_eq!(
+            (0..6).map(|i| q(1, i)).collect::<Vec<_>>(),
+            [0x4000, 0x8000, 0x4000, 0x4000, 0x4000, 0x4000]
+        );
+
+        // the game dir's modules plus the packed NROs, under the engine's fixed `_nro_` names
+        let host = synthetic_host(0x200);
+        let game = Game::Dir {
+            dir: dir.clone(),
+            modules: Vec::new(),
+        };
+        let mods = game.pieces().unwrap();
+        assert_eq!(mods.len(), 1);
+        let plan = Plan::new(&host, &mods, "").unwrap();
+        let mut out = MemSink::default();
+        plan.write(&host, &mods, &mut out).unwrap();
+        let (_, _, segs) = parse(&out.0).unwrap();
+        let text = segs.iter().find(|s| s.name == "__TEXT").unwrap();
+        let sec = |name: &str| text.secs.iter().find(|s| s.name == name).unwrap().clone();
+        let (x0, x1) = (sec("__dm_nro_x0"), sec("__dm_nro_x1"));
+        let at = |off: u32, rel: usize| out.0[off as usize + rel];
+        assert_eq!(
+            (
+                x0.size,
+                at(x0.offset, 0),
+                at(x0.offset, 0x4000),
+                at(x0.offset, 0xBFFF)
+            ),
+            (0xC000, 0x01, 0x11, 0x11)
+        );
+        assert_eq!(
+            (x1.size, at(x1.offset, 0), at(x1.offset, 0x4000)),
+            (0x8000, 0x03, 0x13)
+        );
+        let w_seg = segs.iter().find(|s| s.name == "__DM_NRO_W").unwrap();
+        let w = w_seg.secs.iter().find(|s| s.name == "__img").unwrap();
+        assert_eq!(
+            (w.size, at(w.offset, 0), at(w.offset, 0x4000)),
+            (0x8000, 0x02, 0x12)
+        );
+        let data = segs.iter().find(|s| s.name == "__DATA").unwrap();
+        let t = data.secs.iter().find(|s| s.name == "__dm_nro_tab").unwrap();
+        assert_eq!(t.size as usize, tab.len());
+        assert_eq!(t.offset % 8, 0);
+        assert_eq!(
+            &out.0[t.offset as usize..t.offset as usize + tab.len()],
+            tab.as_slice()
+        );
+        assert!(first_vm_overlap(&segs).is_none());
+
+        // no nro.tsv: no pack
+        std::fs::remove_file(dir.join("nro.tsv")).unwrap();
+        assert!(nro_pack(&dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nros_embed_alongside_main_and_sdk_with_headers_and_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "ibuilder-macho-main-sdk-nro-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_mod = |name: &str, x0_pages: usize, tag: u8| {
+            let x0 = x0_pages * 0x4000;
+            let mut bin = vec![0u8; (x0_pages + 2) * 0x4000];
+            bin[..x0].fill(tag | 0x01);
+            bin[x0..x0 + 0x4000].fill(tag | 0x02);
+            bin[x0 + 0x4000..].fill(tag | 0x03);
+            std::fs::write(dir.join(format!("{name}.patched.bin")), &bin).unwrap();
+            let fix = format!(
+                "# TEXT_END\t{x0:#x}\n# PATCH_OFF\t-0x4000\n# KEY_PAGE_OFF\t{:#x}\n# KEY_PAGE_SIZE\t0x4000\n# FILE_IMAGE_LEN\t{:#x}\n",
+                x0 + 0x4000,
+                x0 + 0x4000
+            );
+            std::fs::write(dir.join(format!("{name}.fixups.tsv")), fix).unwrap();
+        };
+        write_mod("main", 2, 0x10);
+        write_mod("sdk", 1, 0x20);
+        write_mod("nro0", 1, 0xA0);
+        write_mod("nro1", 2, 0xB0);
+        std::fs::write(
+            dir.join("nro.tsv"),
+            "# name\tsha256\tsize\tnrr\twhere\nnro0\t00\t16384\ta.nrr\tloose a.nro\nnro1\t11\t32768\ta.nrr\tlz4 b.nrolz\n",
+        )
+        .unwrap();
+
+        let host = synthetic_host(0x200);
+        let game = Game::Dir {
+            dir: dir.clone(),
+            modules: vec!["main".into(), "sdk".into()],
+        };
+        let mods = game.pieces().unwrap();
+        assert_eq!(mods.len(), 3); // main, sdk, _nro_
+
+        // Verify empty tag
+        let plan = Plan::new(&host, &mods, "").unwrap();
+        let mut out = MemSink::default();
+        plan.write(&host, &mods, &mut out).unwrap();
+        let (_, lcs, segs) = parse(&out.0).unwrap();
+        let seg_names: Vec<&str> = segs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            seg_names,
+            [
+                "__TEXT",
+                "__DMmainW",
+                "__DMsdkW",
+                "__DM_NRO_W",
+                "__DATA_CONST",
+                "__DATA",
+                "__LINKEDIT"
+            ]
+        );
+        let text = &segs[0];
+        let text_secs: Vec<&str> = text.secs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            text_secs,
+            [
+                "__text",
+                "__const",
+                "__dmmainx0",
+                "__dmsdkx0",
+                "__dm_nro_x0",
+                "__dmmainx1",
+                "__dmsdkx1",
+                "__dm_nro_x1"
+            ]
+        );
+        let nro_x0 = text.secs.iter().find(|s| s.name == "__dm_nro_x0").unwrap();
+        assert_eq!(nro_x0.size, 0xC000);
+        assert_eq!(out.0[nro_x0.offset as usize], 0xA1);
+        assert_eq!(out.0[nro_x0.offset as usize + 0x4000], 0xB1);
+
+        let nro_w = segs[3].secs.iter().find(|s| s.name == "__img").unwrap();
+        assert_eq!(nro_w.size, 0x8000);
+        assert_eq!(out.0[nro_w.offset as usize], 0xA2);
+        assert_eq!(out.0[nro_w.offset as usize + 0x4000], 0xB2);
+
+        let nro_x1 = text.secs.iter().find(|s| s.name == "__dm_nro_x1").unwrap();
+        assert_eq!(nro_x1.size, 0x8000);
+        assert_eq!(out.0[nro_x1.offset as usize], 0xA3);
+        assert_eq!(out.0[nro_x1.offset as usize + 0x4000], 0xB3);
+
+        let data = segs.iter().find(|s| s.name == "__DATA").unwrap();
+        let tab_sec = data.secs.iter().find(|s| s.name == "__dm_nro_tab").unwrap();
+        assert_eq!(tab_sec.size as usize, 2 * NRO_ENT_LEN);
+        let tab = &out.0[tab_sec.offset as usize..tab_sec.offset as usize + tab_sec.size as usize];
+        assert_eq!(&tab[..5], b"nro0\0");
+        assert_eq!(&tab[NRO_ENT_LEN..NRO_ENT_LEN + 5], b"nro1\0");
+        let entry_u64 = |row: usize, idx: usize| {
+            let o = row * NRO_ENT_LEN + 32 + idx * 8;
+            u64::from_le_bytes(tab[o..o + 8].try_into().unwrap())
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| entry_u64(0, i)),
+            [0, 0x4000, 0, 0x4000, 0, 0x4000]
+        );
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| entry_u64(1, i)),
+            [0x4000, 0x8000, 0x4000, 0x4000, 0x4000, 0x4000]
+        );
+
+        // Chained-fixups seg_count updated for all 7 segments
+        let cf_lc = lcs
+            .iter()
+            .find(|l| l.cmd == LC_DYLD_CHAINED_FIXUPS)
+            .unwrap();
+        let cf_off = rd_u32(&out.0, cf_lc.off + 8).unwrap() as usize;
+        assert_eq!(rd_u32(&out.0, cf_off + 32).unwrap(), 7);
+        assert!(first_vm_overlap(&segs).is_none());
+
+        // Verify non-empty tag prefixes NRO sections/segment properly
+        let tagged = Plan::new(&host, &mods, "G").unwrap();
+        let tsegs = &tagged.report().segments;
+        assert!(tsegs.iter().any(|s| s.name == "__DMG_NRO_W"));
+        let ttext = tsegs.iter().find(|s| s.name == "__TEXT").unwrap();
+        assert!(ttext.secs.iter().any(|s| s.name == "__dmG_nro_x0"));
+        assert!(ttext.secs.iter().any(|s| s.name == "__dmG_nro_x1"));
+        let tdata = tsegs.iter().find(|s| s.name == "__DATA").unwrap();
+        assert!(tdata.secs.iter().any(|s| s.name == "__dmG_nro_tab"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_program_tags_embed_distinct_sections_and_segments() {
+        let host = synthetic_host(0x2000);
+        let p0 = ModulePieces {
+            name: "main".into(),
+            x0: Piece::bytes(vec![0x11; 0x4000]),
+            w: Piece::bytes(vec![0x12; 0x4000]),
+            x1: Piece::bytes(vec![0x13; 0x4000]),
+            x2: None,
+            arm32_ix: None,
+            nro_tab: None,
+        };
+        let p1 = ModulePieces {
+            name: "main".into(),
+            x0: Piece::bytes(vec![0x21; 0x4000]),
+            w: Piece::bytes(vec![0x22; 0x4000]),
+            x1: Piece::bytes(vec![0x23; 0x4000]),
+            x2: None,
+            arm32_ix: None,
+            nro_tab: None,
+        };
+        let mods = vec![p0, p1];
+        let plan = Plan::new_with_tags(&host, &mods, &["p0", "p1"]).unwrap();
+        let mut out = MemSink::default();
+        plan.write(&host, &mods, &mut out).unwrap();
+        let (_, _, segs) = parse(&out.0).unwrap();
+        assert!(first_vm_overlap(&segs).is_none());
+        let text = segs.iter().find(|s| s.name == "__TEXT").unwrap();
+        assert!(text.secs.iter().any(|s| s.name == "__dmp0mainx0"));
+        assert!(text.secs.iter().any(|s| s.name == "__dmp0mainx1"));
+        assert!(text.secs.iter().any(|s| s.name == "__dmp1mainx0"));
+        assert!(text.secs.iter().any(|s| s.name == "__dmp1mainx1"));
+        assert!(segs.iter().any(|s| s.name == "__DMp0mainW"));
+        assert!(segs.iter().any(|s| s.name == "__DMp1mainW"));
+    }
+
+    /// The nn::jit image of a game directory (`jit.img`) is laid as `__TEXT,__dm<tag>_jit` after the game's sections, 16 KiB aligned and zero-padded to a
+    /// 16 KiB multiple (gen_embed.py `--jit`); a directory without one adds no section, and two images under one tag are refused.
+    #[test]
+    fn jit_image_of_the_game_dir_is_a_text_section() {
+        let dir = std::env::temp_dir().join(format!("ibuilder-macho-jit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let x0 = 0x4000usize;
+        let mut bin = vec![0u8; 3 * 0x4000];
+        bin[..x0].fill(0x11);
+        bin[x0..x0 + 0x4000].fill(0x12);
+        bin[x0 + 0x4000..].fill(0x13);
+        std::fs::write(dir.join("main.patched.bin"), &bin).unwrap();
+        std::fs::write(
+            dir.join("main.fixups.tsv"),
+            format!(
+                "# TEXT_END\t{x0:#x}\n# PATCH_OFF\t-0x4000\n# KEY_PAGE_OFF\t{:#x}\n# KEY_PAGE_SIZE\t0x4000\n# FILE_IMAGE_LEN\t{:#x}\n",
+                x0 + 0x4000,
+                x0 + 0x4000
+            ),
+        )
+        .unwrap();
+        let game = Game::Dir {
+            dir: dir.clone(),
+            modules: vec!["main".into()],
+        };
+        assert!(game.jit().unwrap().is_none());
+        let host = synthetic_host(0x200);
+        let mods = game.pieces().unwrap();
+        let plain = Plan::new(&host, &mods, "").unwrap();
+        let text = plain
+            .report()
+            .segments
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .unwrap();
+        assert!(!text.secs.iter().any(|s| s.name.ends_with("_jit")));
+
+        std::fs::write(dir.join(JIT_IMG), vec![0x5Au8; 0x4100]).unwrap();
+        let img = game.jit().unwrap().unwrap();
+        assert_eq!(img.len, 0x8000);
+        for tag in ["", "p1"] {
+            let plan = Plan::new_with_jits(&host, &mods, &[tag], &[(tag, img.clone())]).unwrap();
+            let mut out = MemSink::default();
+            plan.write(&host, &mods, &mut out).unwrap();
+            let (_, _, segs) = parse(&out.0).unwrap();
+            assert!(first_vm_overlap(&segs).is_none());
+            let text = segs.iter().find(|s| s.name == "__TEXT").unwrap();
+            let names: Vec<&str> = text.secs.iter().map(|s| s.name.as_str()).collect();
+            let jit_name = format!("__dm{tag}_jit");
+            assert_eq!(names.last().copied(), Some(jit_name.as_str()));
+            let jit = text.secs.last().unwrap();
+            assert_eq!(
+                (jit.size, jit.offset % 0x4000, jit.addr % 0x4000),
+                (0x8000, 0, 0)
+            );
+            let x1 = text
+                .secs
+                .iter()
+                .find(|s| s.name == format!("__dm{tag}mainx1"))
+                .unwrap();
+            assert!(u64::from(jit.offset) >= u64::from(x1.offset) + x1.size);
+            let at = jit.offset as usize;
+            assert!(out.0[at..at + 0x4100].iter().all(|&b| b == 0x5A));
+            assert!(out.0[at + 0x4100..at + 0x8000].iter().all(|&b| b == 0));
+            assert!(text.vmsize >= jit.addr + jit.size);
+        }
+        let twice =
+            Plan::new_with_jits(&host, &mods, &[""], &[("", img.clone()), ("", img.clone())]);
+        assert!(
+            twice
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("more than one nn::jit image")
+        );
+
+        // through the file assembler: the output holds the section, and the image is an input it refuses to overwrite
+        let host_path = dir.join("host.dylib");
+        std::fs::write(&host_path, &host).unwrap();
+        let out_path = dir.join("out.dylib");
+        let rep = assemble_files(&host_path, &out_path, &game, "").unwrap();
+        let text = rep.segments.iter().find(|s| s.name == "__TEXT").unwrap();
+        assert!(text.secs.iter().any(|s| s.name == "__dm_jit"));
+        let e = assemble_files(&host_path, &dir.join(JIT_IMG), &game, "").unwrap_err();
+        assert!(e.to_string().contains("is also an input"), "{e}");
+
+        // staged layout: <dir>/jit/jit.img (as ibuilder-pipeline::jit stages into flat/jit/)
+        std::fs::remove_file(dir.join(JIT_IMG)).unwrap();
+        assert!(game.jit().unwrap().is_none());
+        std::fs::create_dir_all(dir.join("jit")).unwrap();
+        std::fs::write(dir.join("jit").join(JIT_IMG), vec![0xA5u8; 0x4100]).unwrap();
+        let rep = assemble_files(&host_path, &out_path, &game, "p1").unwrap();
+        let text = rep.segments.iter().find(|s| s.name == "__TEXT").unwrap();
+        assert!(text.secs.iter().any(|s| s.name == "__dmp1_jit"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

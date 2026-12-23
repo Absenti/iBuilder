@@ -77,6 +77,7 @@ pub enum Error {
     Missing(&'static str),
     MissingName(String),
     NotAKey(&'static str),
+    NotAKeyName(String),
 }
 
 impl fmt::Display for Error {
@@ -91,6 +92,7 @@ impl fmt::Display for Error {
             Error::Missing(name) => write!(f, "clé absente: {name}"),
             Error::MissingName(name) => write!(f, "clé absente: {name}"),
             Error::NotAKey(name) => write!(f, "clé {name}: taille inattendue"),
+            Error::NotAKeyName(name) => write!(f, "clé {name}: taille inattendue"),
         }
     }
 }
@@ -168,7 +170,7 @@ impl Keys {
             .ok_or_else(|| Error::MissingName(name.to_string()))?;
         key.as16()
             .copied()
-            .ok_or(Error::MissingName(name.to_string()))
+            .ok_or_else(|| Error::NotAKeyName(name.to_string()))
     }
 
     /// `titlekek_XX`: what decrypts a ticket's title key.
@@ -177,7 +179,7 @@ impl Keys {
     pub fn titlekek(&self, generation: u8) -> Result<[u8; 16], Error> {
         let stored = format!("titlekek_{generation:02x}");
         if let Some(key) = self.get(&stored) {
-            return key.as16().copied().ok_or(Error::MissingName(stored));
+            return key.as16().copied().ok_or(Error::NotAKeyName(stored));
         }
         let source = self.need16(TITLEKEK_SOURCE)?;
         self.generate_aes_kek(&source, generation)
@@ -190,7 +192,7 @@ impl Keys {
     pub fn key_area_key_application(&self, generation: u8) -> Result<[u8; 16], Error> {
         let stored = format!("key_area_key_application_{generation:02x}");
         if let Some(key) = self.get(&stored) {
-            return key.as16().copied().ok_or(Error::MissingName(stored));
+            return key.as16().copied().ok_or(Error::NotAKeyName(stored));
         }
         self.derive_key_area_key_application(generation)
     }

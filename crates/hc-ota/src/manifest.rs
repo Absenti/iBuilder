@@ -22,8 +22,9 @@
 //! }
 //! ```
 //!
-//! `version` est la révision du pack (elle sert aussi de révision de profil); `display_version`
-//! est la version lisible du `game.tsv` (`build v3 1.0.0 …`), conservée pour l'affichage.
+//! Le `version` du manifeste est la révision du pack, la seule comparée à l'installation; celui d'un
+//! profil est la version du JEU que son premier rang `build` nomme (`v0` pour un jeu jamais mis à
+//! jour, `v65536`...), et `display_version` sa forme lisible: tous deux pour l'affichage.
 //!
 //! # Chemins
 //!
@@ -54,7 +55,7 @@ pub struct ProfileEntry {
     pub path: String,
     /// Le `TitleID` du `game.tsv`, égal au premier composant de `path`.
     pub title_id: String,
-    /// Révision (`build vN`) du profil.
+    /// Version du jeu (`build vN`, 0 comprise), pour l'affichage: ce n'est pas une révision du profil.
     pub version: u32,
     /// Version lisible (`build vN 1.0.0 …`), pour l'affichage seulement.
     pub display_version: String,
@@ -159,12 +160,6 @@ impl Manifest {
                     p.path, p.title_id
                 )));
             }
-            if p.version == 0 {
-                return Err(Error::bad(format!(
-                    "manifeste: profil {:?} version 0",
-                    p.path
-                )));
-            }
             if p.size == 0 || p.size > MAX_PROFILE_BYTES {
                 return Err(Error::bad(format!(
                     "manifeste: profil {:?} taille {} hors de 1..={MAX_PROFILE_BYTES}",
@@ -257,7 +252,7 @@ pub fn is_title_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
 }
 
-/// Ce qu'un `game.tsv` dit de lui-même: identité, révision, version lisible.
+/// Ce qu'un `game.tsv` dit de lui-même: identité, version du jeu, forme lisible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileMeta {
     pub title_id: String,
@@ -268,9 +263,8 @@ pub struct ProfileMeta {
 
 /// Lit les lignes `clé<TAB>valeurs…` d'un profil (les `#` et les lignes vides sont ignorés).
 ///
-/// Exige `title_id` (16 hex) et lit `build vN <version> [module=…]` pour la révision. Un profil
-/// sans ligne `build` a une révision 0: la construction d'un pack le refuse, car sans révision
-/// la règle « ne jamais écraser un profil installé plus récent » ne peut pas être tenue.
+/// Exige `title_id` (16 hex) et lit la version du jeu dans `build vN <version> [module=…]` (0 sans
+/// ligne `build`).
 pub fn read_profile_meta(bytes: &[u8]) -> Result<ProfileMeta> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::bad("profil: octets non UTF-8 (un game.tsv est du texte)"))?;
@@ -328,26 +322,6 @@ pub fn read_profile_meta(bytes: &[u8]) -> Result<ProfileMeta> {
         display_version: display.unwrap_or_else(|| "0".to_string()),
         name,
     })
-}
-
-/// La révision `build vN` d'un `game.tsv` déjà installé, sans exiger le reste du profil: un
-/// fichier étranger ou tronqué ne doit pas empêcher de constater qu'il est plus récent.
-pub fn installed_revision(bytes: &[u8]) -> u32 {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return 0;
-    };
-    for line in text.lines() {
-        let mut fields = line.split('\t');
-        if fields.next() == Some("build") {
-            if let Some(rev) = fields.next().and_then(|r| r.trim().strip_prefix('v'))
-                && let Ok(n) = rev.parse::<u32>()
-            {
-                return n;
-            }
-            return 0;
-        }
-    }
-    0
 }
 
 /// SHA-256, la seule empreinte du format.
@@ -429,7 +403,6 @@ mod tests {
         assert_eq!(m.version, 3);
         assert_eq!(m.display_version, "1.0.0");
         assert_eq!(m.name.as_deref(), Some("Grizzy"));
-        assert_eq!(installed_revision(tsv), 3);
     }
 
     #[test]
@@ -437,7 +410,17 @@ mod tests {
         assert!(read_profile_meta(b"build\tv1\t1.0\n").is_err());
         assert!(read_profile_meta(b"title_id\tXYZ\n").is_err());
         assert!(read_profile_meta(b"\xff\xfe").is_err());
-        assert_eq!(installed_revision(b"pas de build\n"), 0);
+    }
+
+    /// C-5.2: `v0` est la version d'un jeu jamais mis à jour (150 tables du moteur sur 717), pas un profil sans révision.
+    #[test]
+    fn a_game_at_v0_does_not_refuse_the_pack() {
+        let e = entry(
+            "0100AAAAAAAAAAAA/game.tsv",
+            b"title_id\t0100AAAAAAAAAAAA\nbuild\tv0\t1.0.0\n",
+        );
+        assert_eq!(e.version, 0);
+        Manifest::new("t", 1, vec![e]).validate().unwrap();
     }
 
     #[test]

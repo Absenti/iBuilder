@@ -1,0 +1,99 @@
+# iBuilderNX (Claude) 2026-12-22: quitting could wait for ever on the lock of an audio renderer, held by a game thread that was ended inside the renderer update: the teardown makes it again, and stopping the renderers tries it for 250 ms instead of waiting for it (C-5.13). t_audren_work covers it.
+diff --git a/dm/host/hle_audren.c b/dm/host/hle_audren.c
+--- a/dm/host/hle_audren.c
++++ b/dm/host/hle_audren.c
+@@ -888,30 +888,41 @@
+ 
+ void dm_audren_stop_all(void) {
+     for (int i = 0; i < AR_MAX; i++) {
+-        atomic_store(&g_ar[i].open, 0);
++        ar_t *a = &g_ar[i];
++        atomic_store(&a->open, 0);
+         pthread_mutex_lock(&g_ar_mu);
+-        int active = g_ar[i].handle[0] != NULL;
++        int active = a->handle[0] != NULL;
+         pthread_mutex_unlock(&g_ar_mu);
+-        if (active) {
+-            pthread_mutex_lock(&g_ar[i].mu);
+-            if (g_ar[i].pcmout) dm_pcmout_wake(g_ar[i].pcmout);
+-            pthread_cond_broadcast(&g_ar[i].cv);
+-            struct timespec dl;
+-            clock_gettime(CLOCK_REALTIME, &dl);
+-            dl.tv_nsec += 250 * 1000000L;
+-            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+-            while (g_ar[i].render_active && !pthread_cond_timedwait(&g_ar[i].cv, &g_ar[i].mu, &dl)) {}
+-            pthread_mutex_unlock(&g_ar[i].mu);
++        // iBuilderNX: the game's threads are not parked yet, and one can be stopped inside h_ars_Update with a->mu held (the guest clock frozen by the app, woken only after
++        // this): the lock is tried, never waited for, for as long as the render thread is given to end
++        for (int ms = 0, told = 0; active && ms < 250; ms++) {
++            if (!pthread_mutex_trylock(&a->mu)) {
++                active = a->render_active;
++                if (!told++) { if (a->pcmout) dm_pcmout_wake(a->pcmout); pthread_cond_broadcast(&a->cv); }
++                pthread_mutex_unlock(&a->mu);
++            }
++            if (active) usleep(1000);
+         }
+     }
+ }
++// iBuilderNX: every game thread has ended by now, and one that ended inside the SDK's update (h_ars_Update) or in the render thread's exec still holds a->mu: waiting for it held Quit
++// until the app closed itself. A lock nobody gives back in 50 ms is such a one, and is made again
++static void ar_lock_after_park(ar_t *a) {
++    for (int i = 0; i < 50; i++) {
++        if (!pthread_mutex_trylock(&a->mu)) return;
++        usleep(1000);
++    }
++    LOG("audren: renderer %d's lock went with a game thread: made again", ar_index(a));
++    pthread_mutex_init(&a->mu, NULL); pthread_cond_init(&a->cv, NULL);
++    pthread_mutex_lock(&a->mu);
++}
+ void dm_audren_teardown_post(void) {
+     for (int i = 0; i < AR_MAX; i++) {
+         pthread_mutex_lock(&g_ar_mu);
+         void *h0 = g_ar[i].handle[0];
+         pthread_mutex_unlock(&g_ar_mu);
+         if (h0) {
+-            pthread_mutex_lock(&g_ar[i].mu);
++            ar_lock_after_park(&g_ar[i]);
+             atomic_store(&g_ar[i].open, 0);
+             void *owned_out = g_ar[i].pcmout;
+             g_ar[i].pcmout = NULL;
+@@ -934,6 +945,8 @@
+             free(tt);
+         }
+     }
++    // held by a render while the SDK runs, so it can be left behind too. The other locks here (g_ar_mu, g_ar_pause_mu, g_rev_mu, g_ad_in_lock) never are: no game code runs under them
++    if (pthread_mutex_trylock(&g_render_mu)) pthread_mutex_init(&g_render_mu, NULL); else pthread_mutex_unlock(&g_render_mu);
+     atomic_store(&g_dev_autotune, 0);
+     atomic_store(&g_ad_notify, AD_FREE);
+     atomic_store(&g_ad_notify_in, 0);
+diff --git a/dm/host/tests/t_audren_work.c b/dm/host/tests/t_audren_work.c
+--- a/dm/host/tests/t_audren_work.c
++++ b/dm/host/tests/t_audren_work.c
+@@ -153,6 +153,7 @@
+ void hle_clear_system_event(void *ev) { event_clears++; last_cleared_ev = ev; }
+ uint32_t hle_dup_readable_handle(uint32_t h) { assert(h == 0x1002); return 0x1003; }
+ 
++static void *end_holding(void *mu) { pthread_mutex_lock(mu); return NULL; }
+ int main(void) {
+     uint8_t param[P_SIZE] = {0}, saved[P_SIZE];
+     const uint32_t words[] = {48000, 240, 132, 19, 138, 1, 16, 0, 0, 85, 1800, 0, 0, 0x38564552};
+@@ -322,6 +323,19 @@
+     h_ad_NotifyInRelease21(notify_in_event);
+     h_ad_NotifyInRelease21(notify_in_event2);
+     assert(notify_in_destroys == 3);
++    // quit while a game thread is stopped inside the renderer's update: it ended holding the renderer's lock, and the teardown still finishes
++    { static char h0[8]; ar_t *a = &g_ar[0]; pthread_t t;
++      if (!a->mu_init) { pthread_mutex_init(&a->mu, NULL); pthread_cond_init(&a->cv, NULL); a->mu_init = 1; }
++      a->handle[0] = h0;
++      a->render_active = 1;
++      assert(!pthread_create(&t, NULL, end_holding, &a->mu)); pthread_join(t, NULL);
++      assert(!pthread_create(&t, NULL, end_holding, &g_render_mu)); pthread_join(t, NULL);
++      alarm(5);   // both waited for ever before
++      dm_audren_stop_all();
++      dm_audren_teardown_post();
++      alarm(0);
++      assert(!pthread_mutex_trylock(&g_render_mu)); pthread_mutex_unlock(&g_render_mu);
++      assert(!a->handle[0] && !pthread_mutex_trylock(&a->mu)); pthread_mutex_unlock(&a->mu); }
+     puts("audren work buffer: Horizon sizing fixtures, both opens, nested open, failures and close lifetime passed");
+     return 0;
+ }

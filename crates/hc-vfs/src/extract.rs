@@ -172,6 +172,8 @@ pub const ROMFS_IMG: &str = "RomFS.img";
 pub const CONTROL_NACP: &str = "control.nacp";
 /// The icon's name under the output directory.
 pub const ICON: &str = "icon.jpg";
+/// The offline HTML manual folder's name under the output directory (`<out>/html/html<n>/`).
+pub const HTML_DIR: &str = "html";
 
 /// Copy granularity: the largest buffer one read decrypts and writes.
 const CHUNK: usize = 4 << 20;
@@ -208,7 +210,7 @@ pub enum Error {
     /// A sparse section that this module could not read (see `crate::sparse`).
     Sparse(crate::sparse::Error),
     /// A key the container needs is not in `prod.keys`.
-    NoKey(&'static str),
+    NoKey(String),
     /// No ContentType-0 NCA in the container.
     NoProgram,
     /// A program NCA, but no section that holds a PartitionFS.
@@ -257,7 +259,7 @@ impl fmt::Display for Error {
             Error::RomFs(e) => write!(f, "RomFS: {e}"),
             Error::CtrEx(e) => write!(f, "CTR-Ex: {e}"),
             Error::Sparse(e) => write!(f, "{e}"),
-            Error::NoKey(k) => write!(f, "clé absente de prod.keys: {k}"),
+            Error::NoKey(k) => write!(f, "clé absente de prod.keys : {k}"),
             Error::NoProgram => write!(f, "aucune NCA programme (ContentType 0) dans le conteneur"),
             Error::NoExeFs(n) => write!(
                 f,
@@ -417,6 +419,9 @@ pub struct Report {
     pub control: Option<String>,
     pub exefs: Vec<Written>,
     pub romfs: Option<Written>,
+    /// Set when the chosen programme NCA has no RomFS section (e.g. ANIMAL WELL 1.0.10): even when
+    /// `skip_romfs` is set, callers know not to expect a RomFS stream and to write an empty image.
+    pub no_romfs: bool,
     /// The RomFS image was stored LZ4-compressed; `romfs.bytes` is the decompressed length.
     pub romfs_compressed: bool,
     /// The `CompressionInfo` the image was read through: entries, `table_size` and the bytes the
@@ -436,6 +441,11 @@ pub struct Report {
     pub exefs_hash: Option<Sha256Report>,
     pub control_nacp: Option<u64>,
     pub icon: Option<u64>,
+    /// Number of `Content::Manual` (HtmlDocument / LegalInformation) NCAs extracted into
+    /// `<out>/html/html<n>/` when [`Options::extract_html`] is set.
+    pub html_ncas: usize,
+    /// Integrity / hash-check failures tolerated because [`Options::allow_damaged`] was set.
+    pub damaged: Vec<String>,
     pub candidates: Vec<Candidate>,
 }
 
@@ -492,6 +502,16 @@ pub struct Options<'a> {
     /// ([`default_application_id`]).  A title the container does not hold is
     /// [`Error::NoSuchTitle`].
     pub title: Option<u64>,
+    /// Tolerate NCA integrity / hash-check failures (zeroed or damaged media blocks, e.g. Super
+    /// Mario Galaxy's base NSP) by logging the failure, recording it in [`Report::damaged`], and
+    /// writing the bytes as read instead of aborting (`nx_extract --allow-damaged`).
+    ///
+    /// **Off by default.**  Corrupt container or filesystem tables that prevent listing entries
+    /// still fail.
+    pub allow_damaged: bool,
+    /// Extract offline HTML manual (`Content::Manual` / HtmlDocument) NCAs for the selected title
+    /// into `<out>/html/html<n>/` (`nx_extract --html`).  **Off by default.**
+    pub extract_html: bool,
 }
 
 impl<'a> Options<'a> {
@@ -504,6 +524,26 @@ impl<'a> Options<'a> {
             allow_untested_ncz_envelope: false,
             skip_romfs: false,
             title: None,
+            allow_damaged: false,
+            extract_html: false,
+        }
+    }
+
+    /// Tolerate hash-check failures and write damaged data as read (chainable): see
+    /// [`Options::allow_damaged`].
+    pub fn allowing_damaged(self) -> Options<'a> {
+        Options {
+            allow_damaged: true,
+            ..self
+        }
+    }
+
+    /// Extract offline HTML manual NCAs into `<out>/html/html<n>/` (chainable): see
+    /// [`Options::extract_html`].
+    pub fn with_html(self) -> Options<'a> {
+        Options {
+            extract_html: true,
+            ..self
         }
     }
 
@@ -642,9 +682,11 @@ impl Ticket {
                 crate::hierarchical_sha256::hex(&rights_id)
             )));
         }
-        let kek = keys
-            .titlekek(revision)
-            .map_err(|_| Error::NoKey("titlekek_XX"))?;
+        let kek = keys.titlekek(revision).map_err(|_| {
+            Error::NoKey(format!(
+                "prod.keys trop anciennes (clé de titre génération {revision:02x}, titlekek_{revision:02x}, absente : mets à jour prod.keys depuis une console plus récente)"
+            ))
+        })?;
         let mut block = [0u8; 16];
         f.read_exact_at(&mut block, self.offset + 0x180)?;
         ibuilder_shadersplit::aes::Aes128::new(&kek).decrypt_block(&mut block);
@@ -947,9 +989,21 @@ fn section_key(
     if let Some(k) = header.content_key(keys, slot) {
         return Ok(k);
     }
-    let ticket = ticket.ok_or(Error::NoKey(
-        "ticket .tik (NCA à rights id sans ticket dans le conteneur)",
-    ))?;
+    if !header.has_rights_id() {
+        let rev = header.master_revision();
+        let kind = match header.kaek_index {
+            0 => "application",
+            1 => "ocean",
+            2 => "system",
+            _ => "application",
+        };
+        return Err(Error::NoKey(format!(
+            "prod.keys trop anciennes (key_area_key_{kind}_{rev:02x} absente : mets à jour prod.keys depuis une console plus récente)"
+        )));
+    }
+    let ticket = ticket.ok_or_else(|| {
+        Error::NoKey("ticket .tik (NCA à rights id sans ticket dans le conteneur)".into())
+    })?;
     ticket.read_title_key(f, keys, header.master_revision(), header.rights_id())
 }
 
@@ -1770,7 +1824,12 @@ impl<'a> Image<'a> {
                     nca.r.name
                 )));
             }
-            let table_at = info.table_offset();
+            let table_at = info.checked_table_offset().ok_or_else(|| {
+                Error::Bad(format!(
+                    "{}: table sparse déborde (P=0x{:x} + 0x{:x})",
+                    nca.r.name, info.physical_offset, info.table.offset
+                ))
+            })?;
             if !compressed_ncz
                 && table_at
                     .checked_add(size)
@@ -1860,7 +1919,12 @@ impl<'a> Image<'a> {
             let upper = section.upper_counter(&nca.h);
             // `section.offset()` is S, the *virtual* base: the counter of a stored bucket is
             // `S + its virtual offset`, even though the bytes were read at P.
-            image.ctr(&key, upper, section.offset())
+            let image = image.ctr(&key, upper, section.offset());
+            if section.encryption == EncryptionType::AES_CTR_SKIP_LAYER_HASH {
+                image.with_skip_hash_end(base)
+            } else {
+                image
+            }
         } else {
             image
         };
@@ -2038,7 +2102,8 @@ fn romfs_facts<'a>(
 
 // ---- choosing the NCAs ---------------------------------------------------------------------------------------
 
-/// Rank and pick the program NCA: a writable RomFS first, then the highest key generation, then size.
+/// Rank and pick the program NCA: a writable RomFS first, then a program with no RomFS data
+/// section (assets embedded in ExeFS, e.g. ANIMAL WELL), then the highest key generation, then size.
 /// With `title`, only the programmes of that title id are candidates (same ranking among them, so
 /// the title of the unfiltered choice picks that same NCA again).
 fn choose_program<'a>(
@@ -2046,12 +2111,12 @@ fn choose_program<'a>(
     keys: &Keys,
     opts: &Options<'_>,
     title: Option<u64>,
-) -> Result<(usize, Vec<Candidate>, RomFacts<'a>), Error> {
+) -> Result<(usize, Vec<Candidate>, Option<RomFacts<'a>>), Error> {
     let mut candidates = Vec::new();
     // candidate position -> its index in `src.ncas`
     let mut source: Vec<usize> = Vec::new();
     let mut facts: Vec<Option<RomFacts<'a>>> = Vec::new();
-    let mut best: Option<(usize, (u8, u8, u64))> = None;
+    let mut best: Option<(usize, (u8, u8, u8, u64))> = None;
     for (i, n) in src.ncas.iter().enumerate() {
         if n.h.content != Content::Program {
             continue;
@@ -2059,24 +2124,33 @@ fn choose_program<'a>(
         if title.is_some_and(|t| n.h.title_id != t) {
             continue;
         }
-        let found = match romfs_facts(&src.f, n, keys, src.ticket_for(n), opts) {
-            Ok(x) => Some(x),
-            Err(e) => {
-                // A broken sparse table is a refusal of its own (`UnsupportedSparseNca`), not a
-                // candidate to pass over: report it instead of hiding it behind "illisible".
-                if matches!(e, Error::Sparse(_) | Error::UnsupportedSkipLayerHash { .. }) {
-                    opts.say(format!("extract: {}: {e}", n.r.name));
-                    return Err(e);
+        let no_romfs_section = n.h.romfs_section().is_none();
+        let found = if no_romfs_section {
+            opts.say(format!(
+                "extract: {}: aucune section RomFS (données embarquées dans l'ExeFS)",
+                n.r.name
+            ));
+            None
+        } else {
+            match romfs_facts(&src.f, n, keys, src.ticket_for(n), opts) {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    // A broken sparse table is a refusal of its own (`UnsupportedSparseNca`), not a
+                    // candidate to pass over: report it instead of hiding it behind "illisible".
+                    if matches!(e, Error::Sparse(_) | Error::UnsupportedSkipLayerHash { .. }) {
+                        opts.say(format!("extract: {}: {e}", n.r.name));
+                        return Err(e);
+                    }
+                    // A CTR-Ex RomFS is an update's delta: its header describes the *merged* image, so
+                    // there is nothing self-contained to read here.
+                    let why = if n.h.romfs_section().is_some_and(|s| is_ctr_ex(s.encryption)) {
+                        "image delta (section CTR-Ex) : rien d'auto-contenu à écrire".to_string()
+                    } else {
+                        format!("RomFS illisible ({e})")
+                    };
+                    opts.say(format!("extract: {}: {why}", n.r.name));
+                    None
                 }
-                // A CTR-Ex RomFS is an update's delta: its header describes the *merged* image, so
-                // there is nothing self-contained to read here.
-                let why = if n.h.romfs_section().is_some_and(|s| s.encryption == 4) {
-                    "image delta (section CTR-Ex) : rien d'auto-contenu à écrire".to_string()
-                } else {
-                    format!("RomFS illisible ({e})")
-                };
-                opts.say(format!("extract: {}: {why}", n.r.name));
-                None
             }
         };
         let candidate = Candidate {
@@ -2088,7 +2162,7 @@ fn choose_program<'a>(
                 .as_ref()
                 .map(|x| x.image.compressed())
                 .unwrap_or(false),
-            complete: found.as_ref().map(|x| x.complete).unwrap_or(false),
+            complete: no_romfs_section || found.as_ref().map(|x| x.complete).unwrap_or(false),
             chosen: false,
         };
         opts.say(format!(
@@ -2113,11 +2187,13 @@ fn choose_program<'a>(
                         "image delta (tables hors de l'image) : écartée pour RomFS.img"
                     }
                 ),
+                None if no_romfs_section => "programme sans section RomFS (RomFS vide)".into(),
                 None => "RomFS illisible".into(),
             }
         ));
         let score = (
             candidate.complete as u8,
+            candidate.romfs.is_some() as u8,
             candidate.generation,
             candidate.bytes,
         );
@@ -2130,7 +2206,7 @@ fn choose_program<'a>(
     }
     let (position, _) = best.ok_or(Error::NoProgram)?;
     candidates[position].chosen = true;
-    if !candidates[position].complete {
+    if !candidates[position].complete && !opts.skip_romfs {
         return Err(Error::Unsupported(format!(
             "{}: la seule NCA programme n'a pas de RomFS auto-contenu (delta, sparse ou illisible) — \
              ce titre fournit son image dans sa mise à jour : extraire avec `extract-with-update` \
@@ -2140,7 +2216,7 @@ fn choose_program<'a>(
             src.ncas[source[position]].r.name
         )));
     }
-    let found = facts[position].take().ok_or(Error::NoProgram)?;
+    let found = facts[position].take();
     Ok((source[position], candidates, found))
 }
 
@@ -2176,6 +2252,9 @@ struct Cnmt {
     version: u32,
     /// `PackagedContentInfo.ContentId`: the NCA file names (first 16 bytes of their SHA-256).
     contents: Vec<[u8; 16]>,
+    /// `(ContentId, ContentType)` from each `PackagedContentInfo` (offset +0x36: 4 = HtmlDocument,
+    /// 5 = LegalInformation).
+    content_types: Vec<([u8; 16], u8)>,
     /// The application a Patch (`0x81`) or an AddOnContent (`0x82`) meta belongs to: the first u64 of its extended header.
     application: Option<u64>,
 }
@@ -2234,9 +2313,13 @@ fn cnmt_of(
         id
     };
     let mut contents = Vec::with_capacity(count);
+    let mut content_types = Vec::with_capacity(count);
     for i in 0..count {
         let at = 0x20 + extended + i * 0x38;
-        contents.push(body[at + 0x20..at + 0x30].try_into().unwrap());
+        let cid: [u8; 16] = body[at + 0x20..at + 0x30].try_into().unwrap();
+        let ctype = body[at + 0x36];
+        contents.push(cid);
+        content_types.push((cid, ctype));
     }
     let application = (matches!(kind, 0x81 | 0x82) && extended >= 8)
         .then(|| u64::from_le_bytes(body[0x20..0x28].try_into().unwrap()));
@@ -2246,6 +2329,7 @@ fn cnmt_of(
         kind,
         version,
         contents,
+        content_types,
         application,
     }))
 }
@@ -2333,7 +2417,7 @@ fn open_source(container: &Path, keys: &Keys, opts: &Options<'_>) -> Result<Sour
     let header_key = *keys
         .get(HEADER_KEY)
         .and_then(|k| k.as32())
-        .ok_or(Error::NoKey("header_key (32 octets)"))?;
+        .ok_or_else(|| Error::NoKey("header_key (32 octets)".into()))?;
     let mut ncas = Vec::new();
     for r in &pack.ncas {
         if r.size < nca::HEADER_LEN as u64 {
@@ -2566,7 +2650,17 @@ fn write_exefs(
     ));
     let reader = SectionReader::open(f, nca, section, keys, ticket)?;
     let proven = if opts.verify_exefs {
-        Some(verify_exefs_section(&reader, nca, section, opts)?)
+        match verify_exefs_section(&reader, nca, section, opts) {
+            Ok(proof) => Some(proof),
+            Err(e) if opts.allow_damaged => {
+                opts.say(format!(
+                    "extract: ExeFS endommagé toléré (--allow-damaged) : {e}"
+                ));
+                report.damaged.push(format!("ExeFS: {e}"));
+                None
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };
@@ -2691,6 +2785,58 @@ fn verify_exefs_section(
         hierarchical_sha256::hex(&report.master)
     ));
     Ok(report)
+}
+
+/// Minimal valid empty Switch RomFS image (root directory only, no files): written for a program
+/// that embeds all assets in its code modules and has no RomFS data section (ANIMAL WELL 1.0.10).
+fn empty_romfs_image() -> Vec<u8> {
+    let data_start = 0x200u64;
+    let dir_meta = data_start;
+    let dir_meta_size = 0x18u64;
+    let file_meta = dir_meta + dir_meta_size;
+    let mut img = vec![0u8; file_meta as usize];
+    let put64 = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put64(&mut img, 0x00, romfs::HEADER_LEN as u64);
+    put64(&mut img, 0x08, dir_meta);
+    put64(&mut img, 0x10, dir_meta_size);
+    put64(&mut img, 0x18, dir_meta);
+    put64(&mut img, 0x20, dir_meta_size);
+    put64(&mut img, 0x28, file_meta);
+    put64(&mut img, 0x30, 0);
+    put64(&mut img, 0x38, file_meta);
+    put64(&mut img, 0x40, 0);
+    put64(&mut img, 0x48, data_start);
+    let d = dir_meta as usize;
+    put32(&mut img, d + 0x04, u32::MAX);
+    put32(&mut img, d + 0x08, u32::MAX);
+    put32(&mut img, d + 0x0C, u32::MAX);
+    put32(&mut img, d + 0x10, u32::MAX);
+    img
+}
+
+/// Writes an empty valid RomFS image when a program has no data section (ANIMAL WELL 1.0.10).
+fn write_empty_romfs(
+    nca: &NcaEntry,
+    out: &Path,
+    report: &mut Report,
+    opts: &Options<'_>,
+) -> Result<(), Error> {
+    let img = empty_romfs_image();
+    let path = out.join(ROMFS_IMG);
+    let bytes = write_streamed(&path, |w| {
+        w.write_all(&img)?;
+        Ok(img.len() as u64)
+    })?;
+    report.romfs = Some(Written {
+        name: ROMFS_IMG.into(),
+        bytes,
+    });
+    opts.say(format!(
+        "extract: {ROMFS_IMG} — {bytes} octets (RomFS vide : {} n'a pas de section de données)",
+        nca.r.name
+    ));
+    Ok(())
 }
 
 /// The program NCA's RomFS image into `<out>/RomFS.img`.
@@ -3056,8 +3202,127 @@ fn update_program(ncas: &[NcaEntry], title: Option<u64>) -> Option<usize> {
     best.map(|(i, _)| i)
 }
 
+/// Whether an FS header declares a sparse layer (`SparseInfo.generation != 0`).
+fn fs_has_sparse_layer(fs: &[u8]) -> bool {
+    let at = ctr_ex::SPARSE_INFO_AT + 0x28;
+    fs.len() >= at + 2 && u16::from_le_bytes([fs[at], fs[at + 1]]) != 0
+}
+
+/// Whether an FS header declares a compression layer (`CompressionInfo.table_size != 0`).
+fn fs_has_compression_layer(fs: &[u8]) -> bool {
+    let at = COMPRESSION_INFO_AT + 8;
+    fs.len() >= at + 8 && u64::from_le_bytes(fs[at..at + 8].try_into().unwrap()) != 0
+}
+
+/// Whether any enabled section of `h` has a sparse layer.
+fn has_any_sparse_section(h: &Header) -> bool {
+    h.sections().into_iter().any(|s| {
+        s.start_block != 0
+            && fs_has_sparse_layer(
+                &h.raw[FS_HEADER_AT + s.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN],
+            )
+    })
+}
+
+/// Code-only update fallback (`nx_extract/Program.cs::PatchKeepsData`, Pokémon Legends: Z-A 1.0.1):
+/// true when both NCAs are NCA2/NCA3 with non-sparse, non-compressed RomFS IVFC data sections, the
+/// update's data section is an `AesCtrEx` patch whose `BKTR` AES-CTR-Ex header has zero entries,
+/// and both sections share the exact same 0xF8-byte IVFC hash data (`fs_header[0x08..0x100]`).
+pub(crate) fn patch_keeps_data(base: &Header, update: &Header) -> bool {
+    let (Some(bs), Some(us)) = (base.romfs_section(), update.romfs_section()) else {
+        return false;
+    };
+    let bf = &base.raw[FS_HEADER_AT + bs.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN];
+    let uf = &update.raw[FS_HEADER_AT + us.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN];
+    // RomFS format (0), IVFC hash type (3), update AesCtrEx (4), non-empty indirect patch table
+    if bf[0x2] != 0 || uf[0x2] != 0 || bf[0x3] != 3 || uf[0x3] != 3 || uf[0x4] != 4 {
+        return false;
+    }
+    let ind_size = u64::from_le_bytes(uf[0x108..0x110].try_into().unwrap());
+    if ind_size == 0 {
+        return false;
+    }
+    if fs_has_sparse_layer(bf)
+        || fs_has_sparse_layer(uf)
+        || fs_has_compression_layer(bf)
+        || fs_has_compression_layer(uf)
+    {
+        return false;
+    }
+    // EncryptionTreeHeader at PatchInfo + 0x30 (FS header + 0x130): "BKTR" and entry_count == 0
+    let enc = &uf[0x130..0x140];
+    if &enc[..4] != b"BKTR" || i32::from_le_bytes(enc[8..12].try_into().unwrap()) != 0 {
+        return false;
+    }
+    let ok_magic = |h: &Header| matches!(&h.raw[0x200..0x204], b"NCA3" | b"NCA2");
+    if !ok_magic(base) || !ok_magic(update) {
+        return false;
+    }
+    &bf[0x08..0x0C] == b"IVFC" && bf[0x08..0x100] == uf[0x08..0x100]
+}
+
+/// Whether an update-added program NCA (no matching base program, e.g. XCOM 2: War of the Chosen)
+/// is self-contained (`nx_extract/Program.cs::SelfContainedSection`): non-sparse, its code section
+/// is not a patch, and every entry of its RomFS indirect relocation table points to the update's
+/// own storage (`IndirectSource::Update`).
+fn is_self_contained_patch(
+    update_f: &File,
+    update: &NcaEntry,
+    update_ticket: Option<Ticket>,
+    keys: &Keys,
+) -> Result<bool, Error> {
+    if has_any_sparse_section(&update.h) {
+        return Ok(false);
+    }
+    // Code section (ExeFS) must not be a CTR-Ex patch referencing a missing base
+    if update
+        .h
+        .sections()
+        .into_iter()
+        .any(|s| s.start_block != 0 && s.is_partition_fs() && is_ctr_ex(s.encryption))
+    {
+        return Ok(false);
+    }
+    let Some(section) = update.h.romfs_section() else {
+        return Ok(true);
+    };
+    if !is_ctr_ex(section.encryption) {
+        return Ok(true);
+    }
+    let fs = &update.h.raw[FS_HEADER_AT + section.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN];
+    let patch = PatchInfo::parse(fs)?;
+    if patch.indirect.size == 0
+        || patch.indirect.size > MAX_TABLE
+        || patch.indirect.offset.saturating_add(patch.indirect.size) > section.size()
+    {
+        return Ok(false);
+    }
+    let mut raw = vec![0u8; patch.indirect.size as usize];
+    let table = match &update.body {
+        Some(ncz) => {
+            ncz.read_at(section.offset() + patch.indirect.offset, &mut raw)?;
+            IndirectTable::parse(&patch.indirect.header, &raw)?
+        }
+        None => {
+            let key = section_key(update_f, keys, &update.h, 2, update_ticket)?;
+            let upper = section.upper_counter(&update.h);
+            update_f.read_exact_at(
+                &mut raw,
+                update.r.offset + section.offset() + patch.indirect.offset,
+            )?;
+            IndirectTable::from_patch_info(&key, upper, section.offset(), &patch, &raw)?
+        }
+    };
+    Ok(!table.entries().is_empty()
+        && table
+            .entries()
+            .iter()
+            .all(|e| e.source == IndirectSource::Update))
+}
+
 /// A full (non-CTR-Ex) update programme: a self-contained Program NCA in the update container that
-/// replaces the whole RomFS without needing a base merge.
+/// replaces the whole RomFS without needing a base merge (or has no RomFS data section, e.g.
+/// ANIMAL WELL).
 fn full_update_program(
     ncas: &[NcaEntry],
     title: Option<u64>,
@@ -3071,7 +3336,7 @@ fn full_update_program(
                 .any(|c| c.kind == 0x81 && c.contents.contains(&id))
         })
     };
-    let mut best: Option<(usize, (u8, u8, u64))> = None;
+    let mut best: Option<(usize, (u8, u8, u8, u64))> = None;
     for (i, n) in ncas.iter().enumerate() {
         if n.h.content != Content::Program {
             continue;
@@ -3079,17 +3344,20 @@ fn full_update_program(
         if title.is_some_and(|t| n.h.title_id != t) {
             continue;
         }
-        let Some(section) = n.h.romfs_section() else {
-            continue;
-        };
-        if is_ctr_ex(section.encryption) {
+        let section = n.h.romfs_section();
+        if section.is_some_and(|s| is_ctr_ex(s.encryption)) {
             continue;
         }
         let patch_flag = listed_as_patch(n);
         if same_container && !patch_flag {
             continue;
         }
-        let score = (patch_flag as u8, n.h.generation, section.size());
+        let score = (
+            patch_flag as u8,
+            section.is_some() as u8,
+            n.h.generation,
+            section.map(|s| s.size()).unwrap_or(n.r.size),
+        );
         if best.map(|(_, b)| score > b).unwrap_or(true) {
             best = Some((i, score));
         }
@@ -3317,16 +3585,237 @@ pub struct Application {
     pub default: bool,
 }
 
-/// The name in a `control.nacp`: 16 entries of 0x300 bytes (name 0x200, publisher 0x100), American
-/// English first, then British English, then the first non-empty one.
+/// Inflate a raw deflate stream (RFC 1951); `Some` only when the stream reaches its final block
+/// within `max_out` bytes of output. Mirrors `dm/tools/nacp.py` / `ibuilder-profile/src/nacp.rs`.
+fn inflate_raw(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    struct Bits<'a> {
+        d: &'a [u8],
+        pos: usize,
+        bit: u32,
+        cnt: u32,
+    }
+    impl Bits<'_> {
+        fn need(&mut self, n: u32) -> Option<u32> {
+            while self.cnt < n {
+                let b = *self.d.get(self.pos)? as u32;
+                self.pos += 1;
+                self.bit |= b << self.cnt;
+                self.cnt += 8;
+            }
+            let v = self.bit & ((1u32 << n) - 1);
+            self.bit >>= n;
+            self.cnt -= n;
+            Some(v)
+        }
+    }
+    struct Huff {
+        count: [u16; 16],
+        symbol: Vec<u16>,
+    }
+    fn build(lengths: &[u8]) -> Option<Huff> {
+        let mut count = [0u16; 16];
+        for &l in lengths {
+            count[l as usize] += 1;
+        }
+        let mut left: i32 = 1;
+        for &n in &count[1..16] {
+            left <<= 1;
+            left -= n as i32;
+            if left < 0 {
+                return None;
+            }
+        }
+        let mut offs = [0u16; 16];
+        for len in 1..15 {
+            offs[len + 1] = offs[len] + count[len];
+        }
+        let mut symbol = vec![0u16; lengths.len()];
+        for (s, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbol[offs[l as usize] as usize] = s as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        Some(Huff { count, symbol })
+    }
+    fn decode(b: &mut Bits, h: &Huff) -> Option<u16> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= b.need(1)? as i32;
+            let count = h.count[len] as i32;
+            if code - count < first {
+                return h.symbol.get((index + (code - first)) as usize).copied();
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        None
+    }
+    const LBASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEXT: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DBASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DEXT: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    fn codes(b: &mut Bits, out: &mut Vec<u8>, max: usize, lit: &Huff, dist: &Huff) -> Option<()> {
+        loop {
+            let sym = decode(b, lit)?;
+            if sym < 256 {
+                if out.len() >= max {
+                    return None;
+                }
+                out.push(sym as u8);
+            } else if sym == 256 {
+                return Some(());
+            } else {
+                let s = (sym - 257) as usize;
+                if s >= 29 {
+                    return None;
+                }
+                let len = LBASE[s] as usize + b.need(LEXT[s] as u32)? as usize;
+                let ds = decode(b, dist)? as usize;
+                if ds >= 30 {
+                    return None;
+                }
+                let d = DBASE[ds] as usize + b.need(DEXT[ds] as u32)? as usize;
+                if d > out.len() || out.len() + len > max {
+                    return None;
+                }
+                for _ in 0..len {
+                    let c = out[out.len() - d];
+                    out.push(c);
+                }
+            }
+        }
+    }
+
+    let mut b = Bits {
+        d: input,
+        pos: 0,
+        bit: 0,
+        cnt: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        let last = b.need(1)?;
+        match b.need(2)? {
+            0 => {
+                b.bit = 0;
+                b.cnt = 0;
+                let len =
+                    u16::from_le_bytes(input.get(b.pos..b.pos + 2)?.try_into().ok()?) as usize;
+                let nlen =
+                    u16::from_le_bytes(input.get(b.pos + 2..b.pos + 4)?.try_into().ok()?) as usize;
+                if len != (!nlen & 0xffff) {
+                    return None;
+                }
+                b.pos += 4;
+                if out.len() + len > max_out {
+                    return None;
+                }
+                out.extend_from_slice(input.get(b.pos..b.pos + len)?);
+                b.pos += len;
+            }
+            1 => {
+                let mut l = [8u8; 288];
+                l[144..256].fill(9);
+                l[256..280].fill(7);
+                let lit = build(&l)?;
+                let dist = build(&[5u8; 30])?;
+                codes(&mut b, &mut out, max_out, &lit, &dist)?;
+            }
+            2 => {
+                let nlen = b.need(5)? as usize + 257;
+                let ndist = b.need(5)? as usize + 1;
+                let ncode = b.need(4)? as usize + 4;
+                if nlen > 286 || ndist > 30 {
+                    return None;
+                }
+                const ORDER: [usize; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut lengths = [0u8; 320];
+                for &o in ORDER.iter().take(ncode) {
+                    lengths[o] = b.need(3)? as u8;
+                }
+                let lencode = build(&lengths[..19])?;
+                let mut idx = 0;
+                let mut ll = [0u8; 320];
+                while idx < nlen + ndist {
+                    let sym = decode(&mut b, &lencode)?;
+                    if sym < 16 {
+                        ll[idx] = sym as u8;
+                        idx += 1;
+                    } else {
+                        let (val, rep) = match sym {
+                            16 => {
+                                if idx == 0 {
+                                    return None;
+                                }
+                                (ll[idx - 1], 3 + b.need(2)? as usize)
+                            }
+                            17 => (0, 3 + b.need(3)? as usize),
+                            _ => (0, 11 + b.need(7)? as usize),
+                        };
+                        if idx + rep > nlen + ndist {
+                            return None;
+                        }
+                        ll[idx..idx + rep].fill(val);
+                        idx += rep;
+                    }
+                }
+                if ll[256] == 0 {
+                    return None;
+                }
+                let lit = build(&ll[..nlen])?;
+                let dist = build(&ll[nlen..nlen + ndist])?;
+                codes(&mut b, &mut out, max_out, &lit, &dist)?;
+            }
+            _ => return None,
+        }
+        if last == 1 {
+            return Some(out);
+        }
+    }
+}
+
+/// The name in a `control.nacp`: 16 entries of 0x300 bytes (name 0x200, publisher 0x100), or 32
+/// entries when compressed with a u16 LE length + raw deflate inflating to 0x6000 bytes (newer
+/// SDKs such as Super Mario Bros. Wonder 1.2.1), American English first, then the first non-empty.
 pub fn nacp_name(nacp: &[u8]) -> Option<String> {
+    let mut inflated = None;
+    if nacp.len() >= 2 {
+        let size = u16::from_le_bytes([nacp[0], nacp[1]]) as usize;
+        if size > 0
+            && size <= 0x2ffe
+            && let Some(z) = inflate_raw(&nacp[2..(2 + size).min(nacp.len())], 0x6000 + 1)
+            && z.len() == 0x6000
+        {
+            inflated = Some(z);
+        }
+    }
+    let (table, count) = match inflated.as_deref() {
+        Some(z) => (z, 32usize),
+        None => (nacp, 16usize),
+    };
     let name = |i: usize| {
-        let e = nacp.get(i * 0x300..i * 0x300 + 0x200)?;
+        let e = table.get(i * 0x300..i * 0x300 + 0x200)?;
         let end = e.iter().position(|&b| b == 0).unwrap_or(e.len());
         let s = String::from_utf8_lossy(&e[..end]).trim().to_string();
         (!s.is_empty()).then_some(s)
     };
-    (0..16).find_map(name)
+    (0..count).find_map(name)
 }
 
 /// One small file of a control NCA's RomFS (`control.nacp`), `None` when it is not there.
@@ -3434,6 +3923,139 @@ pub fn default_application_id(c: &Opened, keys: &Keys, opts: &Options<'_>) -> Op
     default_of(&[&c.src], &cnmts)
 }
 
+/// A sibling program (`index > 0`) of a multi-program application (`tid == base_app + index`,
+/// `(tid & !0xFFF) == base_app`), mirroring upstream `nxnative`'s `discover_sibling_programs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingProgram {
+    /// Program index (`title_id - base_app`, in `1..=0xFFF`).
+    pub index: u16,
+    /// Full program title ID (`base_app + index`).
+    pub title_id: u64,
+    /// Present in the base container (or base CNMT).
+    pub in_base: bool,
+    /// Present in the update container (or update CNMT).
+    pub in_update: bool,
+}
+
+/// Discover sibling programs (`index > 0`) of multi-program application `app` across `base` and
+/// optional `update` containers (headers/CNMTs only; never extracts any RomFS).
+///
+/// Collects every `Content::Program` NCA whose `title_id != (app & !0xFFF)` and
+/// `(title_id & !0xFFF) == (app & !0xFFF)`, returning entries sorted by `index`.
+pub fn discover_sibling_programs(
+    base: &Opened,
+    update: Option<&Opened>,
+    app: u64,
+    keys: &Keys,
+    opts: &Options<'_>,
+) -> Vec<SiblingProgram> {
+    let base_app = app & !0xFFF;
+    let mut found: std::collections::BTreeMap<u16, SiblingProgram> =
+        std::collections::BTreeMap::new();
+
+    let base_cnmts = read_cnmts(&base.src, keys, opts);
+    let base_metas: Vec<&Cnmt> = base_cnmts
+        .iter()
+        .filter(|m| m.kind == 0x80 && m.id == base_app)
+        .collect();
+    let base_patch_metas: Vec<&Cnmt> = base_cnmts
+        .iter()
+        .filter(|m| m.kind == 0x81 && m.title == base_app)
+        .collect();
+    let listed_in = |n: &NcaEntry, metas: &[&Cnmt]| {
+        content_id(&n.r.name).is_some_and(|id| metas.iter().any(|m| m.contents.contains(&id)))
+    };
+
+    for n in &base.src.ncas {
+        if n.h.content != Content::Program {
+            continue;
+        }
+        let tid = n.h.title_id;
+        if tid == base_app || (tid & !0xFFF) != base_app {
+            continue;
+        }
+        let idx = (tid - base_app) as u16;
+        let entry = found.entry(idx).or_insert(SiblingProgram {
+            index: idx,
+            title_id: tid,
+            in_base: false,
+            in_update: false,
+        });
+        let in_patch_cnmt = listed_in(n, &base_patch_metas);
+        let in_base_cnmt = listed_in(n, &base_metas);
+        if in_base_cnmt
+            || (!in_patch_cnmt && !n.h.romfs_section().is_some_and(|s| is_ctr_ex(s.encryption)))
+        {
+            entry.in_base = true;
+        }
+        if in_patch_cnmt
+            || (update.is_none() && n.h.romfs_section().is_some_and(|s| is_ctr_ex(s.encryption)))
+        {
+            entry.in_update = true;
+        }
+    }
+
+    if let Some(upd) = update {
+        for n in &upd.src.ncas {
+            if n.h.content != Content::Program {
+                continue;
+            }
+            let tid = n.h.title_id;
+            if tid == base_app || (tid & !0xFFF) != base_app {
+                continue;
+            }
+            let idx = (tid - base_app) as u16;
+            let entry = found.entry(idx).or_insert(SiblingProgram {
+                index: idx,
+                title_id: tid,
+                in_base: false,
+                in_update: false,
+            });
+            entry.in_update = true;
+        }
+    }
+
+    found.into_values().collect()
+}
+
+/// Parse `nx_extract --list` output lines (`(base|update) Program <16hex>`) into sibling programs
+/// for application `app` (matching upstream `parse_program_list`).
+pub fn parse_program_list(text: &str, app: u64) -> Vec<SiblingProgram> {
+    let base_app = app & !0xFFF;
+    let mut found: std::collections::BTreeMap<u16, SiblingProgram> =
+        std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(where_), Some("Program"), Some(hex_tid), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !matches!(where_, "base" | "update") || hex_tid.len() != 16 {
+            continue;
+        }
+        let Ok(tid) = u64::from_str_radix(hex_tid, 16) else {
+            continue;
+        };
+        if tid == base_app || (tid & !0xFFF) != base_app {
+            continue;
+        }
+        let idx = (tid - base_app) as u16;
+        let entry = found.entry(idx).or_insert(SiblingProgram {
+            index: idx,
+            title_id: tid,
+            in_base: false,
+            in_update: false,
+        });
+        if where_ == "base" {
+            entry.in_base = true;
+        } else {
+            entry.in_update = true;
+        }
+    }
+    found.into_values().collect()
+}
+
 /// The logical (base + update) RomFS into `<out>/RomFS.img`.
 fn write_merged_romfs(
     nca: &NcaEntry,
@@ -3536,6 +4158,346 @@ fn write_control(
     Ok(())
 }
 
+/// Recomputes a single RomFS image's IVFC hash chain when `opts.verify_ivfc` is set.
+/// If `opts.allow_damaged` is set, hash-check mismatches are logged and recorded in `damaged`
+/// instead of aborting extraction (`nx_extract --allow-damaged`).
+fn verify_image_ivfc(
+    nca: &NcaEntry,
+    facts: &RomFacts<'_>,
+    opts: &Options<'_>,
+    damaged: &mut Vec<String>,
+) -> Result<Option<romfs::IvfcReport>, Error> {
+    if !opts.verify_ivfc {
+        return Ok(None);
+    }
+    let section = nca
+        .h
+        .romfs_section()
+        .ok_or_else(|| Error::NoRomFs(nca.r.name.clone()))?;
+    let fs = &nca.h.raw[FS_HEADER_AT + section.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN];
+    let ivfc = romfs::Ivfc::parse(&fs[0x8..0x8 + romfs::IVFC_SUPERBLOCK_LEN])
+        .ok_or_else(|| Error::Bad(format!("{}: section sans superbloc IVFC", nca.r.name)))?;
+    let mut read = |off: u64, buf: &mut [u8]| {
+        facts
+            .image
+            .copy_section(off, buf.len() as u64, &mut &mut buf[..])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    match romfs::verify_ivfc(&ivfc, &mut read) {
+        Ok(report) if report.master_ok => Ok(Some(report)),
+        Ok(_) => {
+            let msg = "IVFC: le hash maître recalculé diffère de celui du fs-header".to_string();
+            if opts.allow_damaged {
+                opts.say(format!(
+                    "extract: RomFS endommagé toléré (--allow-damaged) : {msg}"
+                ));
+                damaged.push(format!("RomFS ({}): {msg}", nca.r.name));
+                Ok(None)
+            } else {
+                Err(Error::Bad(msg))
+            }
+        }
+        Err(msg) => {
+            if opts.allow_damaged {
+                opts.say(format!(
+                    "extract: RomFS endommagé toléré (--allow-damaged) : {msg}"
+                ));
+                damaged.push(format!("RomFS ({}): {msg}", nca.r.name));
+                Ok(None)
+            } else {
+                Err(Error::Bad(msg))
+            }
+        }
+    }
+}
+
+/// Writes every file of a RomFS `Image` into `dst` (for offline HTML manual extraction).
+fn extract_romfs_dir_from_image(
+    nca: &NcaEntry,
+    facts: &RomFacts<'_>,
+    dst: &Path,
+) -> Result<usize, Error> {
+    if !facts.complete {
+        return Err(Error::Bad(format!(
+            "{}: RomFS non contenu dans sa section",
+            nca.r.name
+        )));
+    }
+    let image = &facts.image;
+    let head = image.read_bytes(0, romfs::HEADER_LEN)?;
+    let header = romfs::Header::parse(&head)?;
+    let (from, to) = facts.tables;
+    let want = to.saturating_sub(from);
+    if want == 0 || want > MAX_TABLE || to > image.len {
+        return Err(Error::Bad(format!(
+            "{}: tables RomFS hors limites",
+            nca.r.name
+        )));
+    }
+    let window = image.read_bytes(from, want as usize)?;
+    let romfs = romfs::RomFs::from_tables(&header, &window, from)?;
+    fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    for entry in &romfs.entries {
+        let rel = sanitize_romfs_rel(&entry.path)?;
+        let target = dst.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_streamed(&target, |w| image.copy_range(entry.offset, entry.size, w))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Writes every file of a `Merged` RomFS into `dst` (for patched offline HTML manual NCAs).
+fn extract_romfs_dir_from_merged(
+    nca: &NcaEntry,
+    merged: &Merged<'_>,
+    dst: &Path,
+) -> Result<usize, Error> {
+    let head = merged.read_bytes(0, romfs::HEADER_LEN)?;
+    let header = romfs::Header::parse(&head)?;
+    let (from, to) = header.tables();
+    let want = to.saturating_sub(from);
+    if want == 0 || want > MAX_TABLE || to > merged.len() {
+        return Err(Error::Bad(format!(
+            "{}: tables RomFS fusionnées hors limites",
+            nca.r.name
+        )));
+    }
+    let window = merged.read_bytes(from, want as usize)?;
+    let romfs = romfs::RomFs::from_tables(&header, &window, from)?;
+    fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    for entry in &romfs.entries {
+        let rel = sanitize_romfs_rel(&entry.path)?;
+        let target = dst.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_streamed(&target, |w| merged.copy_range(entry.offset, entry.size, w))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn sanitize_romfs_rel(path: &str) -> Result<PathBuf, Error> {
+    let trimmed = path.trim_start_matches('/');
+    let mut out = PathBuf::new();
+    for comp in trimmed.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." || comp.contains('\\') {
+            return Err(Error::Bad(format!("chemin RomFS invalide: {path:?}")));
+        }
+        out.push(comp);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::Bad(format!("chemin RomFS vide: {path:?}")));
+    }
+    Ok(out)
+}
+
+fn cnmt_content_type(cnmts: &[Cnmt], nca_name: &str) -> Option<u8> {
+    let cid = content_id(nca_name)?;
+    cnmts
+        .iter()
+        .flat_map(|c| c.content_types.iter())
+        .find_map(|(id, t)| (*id == cid).then_some(*t))
+}
+
+fn is_manual_patch(nca: &NcaEntry) -> bool {
+    nca.h.romfs_section().is_some_and(|s| {
+        matches!(
+            s.encryption_type(),
+            EncryptionType::AesCtrEx | EncryptionType::AesCtrExSkipLayerHash
+        )
+    })
+}
+
+/// Offline HTML manual extraction (`nx_extract/Program.cs::ExtractHtml`): extracts `Content::Manual`
+/// (HtmlDocument / LegalInformation) NCAs for `title_id` into `<out_dir>/html/html<n>/`, updates
+/// first, matching patch Manual NCAs against base Manual NCAs of the same CNMT content type.
+#[allow(clippy::too_many_arguments)]
+fn extract_html_ncas(
+    base_src: &Source,
+    update_src: Option<&Source>,
+    same_container: bool,
+    title_id: u64,
+    cnmts: &[Cnmt],
+    keys: &Keys,
+    out_dir: &Path,
+    report: &mut Report,
+    opts: &Options<'_>,
+) -> Result<(), Error> {
+    let patch_cids: Vec<[u8; 16]> = cnmts
+        .iter()
+        .filter(|c| c.kind == 0x81)
+        .flat_map(|c| c.contents.iter().copied())
+        .collect();
+    let is_listed_in_patch =
+        |n: &NcaEntry| content_id(&n.r.name).is_some_and(|cid| patch_cids.contains(&cid));
+
+    let updates: Vec<&NcaEntry> = match update_src {
+        Some(upd) => upd
+            .ncas
+            .iter()
+            .filter(|n| {
+                n.h.content == Content::Manual
+                    && n.h.title_id == title_id
+                    && (!same_container || is_manual_patch(n) || is_listed_in_patch(n))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let bases: Vec<&NcaEntry> = base_src
+        .ncas
+        .iter()
+        .filter(|n| {
+            n.h.content == Content::Manual
+                && n.h.title_id == title_id
+                && !is_manual_patch(n)
+                && !(same_container && update_src.is_some() && is_listed_in_patch(n))
+        })
+        .collect();
+
+    let html_root = out_dir.join(HTML_DIR);
+    let mut k = 0usize;
+    let mut patched_bases: Vec<usize> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+
+    if let Some(upd_src) = update_src {
+        for u in &updates {
+            let dst = html_root.join(format!("html{k}"));
+            if !is_manual_patch(u) {
+                let facts = romfs_facts(&upd_src.f, u, keys, upd_src.ticket_for(u), opts)?;
+                verify_image_ivfc(u, &facts, opts, &mut report.damaged)?;
+                let files = extract_romfs_dir_from_image(u, &facts, &dst)?;
+                opts.say(format!(
+                    "extract: {} ({} — {files} fichiers)",
+                    dst.display(),
+                    u.r.name
+                ));
+                created.push(dst);
+                k += 1;
+            } else {
+                let ut = cnmt_content_type(cnmts, &u.r.name);
+                let mut matched = false;
+                for (bi, b) in bases.iter().enumerate() {
+                    if let (Some(ut), Some(bt)) = (ut, cnmt_content_type(cnmts, &b.r.name))
+                        && ut != bt
+                    {
+                        continue;
+                    }
+                    let merged = match open_merge(
+                        &base_src.f,
+                        b,
+                        base_src.ticket_for(b),
+                        &upd_src.f,
+                        u,
+                        upd_src.ticket_for(u),
+                        keys,
+                        opts,
+                    ) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if opts.verify_ivfc
+                        && let Some(sec) = u.h.romfs_section()
+                    {
+                        let fs = &u.h.raw[FS_HEADER_AT + sec.index * FS_HEADER_STRIDE..]
+                            [..FS_HEADER_LEN];
+                        if let Some(ivfc) =
+                            romfs::Ivfc::parse(&fs[0x8..0x8 + romfs::IVFC_SUPERBLOCK_LEN])
+                        {
+                            let mut read = |off: u64, buf: &mut [u8]| {
+                                merged.read_virtual(off, buf).map_err(|e| e.to_string())
+                            };
+                            match romfs::verify_ivfc(&ivfc, &mut read) {
+                                Ok(r) if r.master_ok => {}
+                                Ok(_) | Err(_) if !opts.allow_damaged => continue,
+                                Ok(_) | Err(_) => {}
+                            }
+                        }
+                    }
+                    match extract_romfs_dir_from_merged(u, &merged, &dst) {
+                        Ok(files) => {
+                            opts.say(format!(
+                                "extract: {}: patch de {} ({files} fichiers)",
+                                dst.display(),
+                                b.r.name
+                            ));
+                            patched_bases.push(bi);
+                            created.push(dst);
+                            k += 1;
+                            matched = true;
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = fs::remove_dir_all(&dst);
+                        }
+                    }
+                }
+                if !matched {
+                    opts.say(format!(
+                        "extract: la NCA HtmlDocument {} de la mise à jour ne correspond à aucune base",
+                        u.r.name
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut missing_sparse = false;
+    for (bi, b) in bases.iter().enumerate() {
+        if has_any_sparse_section(&b.h) && !patched_bases.contains(&bi) {
+            opts.say(format!(
+                "extract: NCA HtmlDocument sparse de la base {} ({} octets) sans patch de mise à jour",
+                b.r.name, b.r.size
+            ));
+            missing_sparse = true;
+        }
+    }
+    if missing_sparse {
+        for dst in &created {
+            let _ = fs::remove_dir_all(dst);
+        }
+        return Err(Error::Bad(
+            "une NCA HtmlDocument sparse de la base nécessite sa mise à jour".into(),
+        ));
+    }
+
+    for (bi, b) in bases.iter().enumerate() {
+        if patched_bases.contains(&bi) {
+            continue;
+        }
+        if has_any_sparse_section(&b.h) {
+            opts.say(format!(
+                "extract: NCA HtmlDocument sparse {} ignorée en lecture seule (lue via le patch)",
+                b.r.name
+            ));
+            continue;
+        }
+        let dst = html_root.join(format!("html{k}"));
+        let facts = romfs_facts(&base_src.f, b, keys, base_src.ticket_for(b), opts)?;
+        verify_image_ivfc(b, &facts, opts, &mut report.damaged)?;
+        let files = extract_romfs_dir_from_image(b, &facts, &dst)?;
+        opts.say(format!(
+            "extract: {} ({} — {files} fichiers)",
+            dst.display(),
+            b.r.name
+        ));
+        k += 1;
+    }
+
+    report.html_ncas = k;
+    opts.say(format!("extract: {k} NCA(s) HtmlDocument"));
+    Ok(())
+}
+
 // ---- the entry point -----------------------------------------------------------------------------------------
 
 /// `.nsp`/`.xci` -> `out_dir` in the `extract/` layout, quietly.
@@ -3571,17 +4533,23 @@ pub fn extract_to_with(
             program.h.title_id
         ),
     });
-    opts.say(format!(
-        "extract: programme {} retenu — gen {}, ExeFS + RomFS.img de {}{}",
-        program.r.name,
-        program.h.generation,
-        gigabytes(facts.image.len),
-        if facts.image.compressed() {
-            " (stocké LZ4)"
-        } else {
-            ""
-        }
-    ));
+    match &facts {
+        Some(facts) => opts.say(format!(
+            "extract: programme {} retenu — gen {}, ExeFS + RomFS.img de {}{}",
+            program.r.name,
+            program.h.generation,
+            gigabytes(facts.image.len),
+            if facts.image.compressed() {
+                " (stocké LZ4)"
+            } else {
+                ""
+            }
+        )),
+        None => opts.say(format!(
+            "extract: programme {} retenu — gen {}, ExeFS seul (aucune section RomFS)",
+            program.r.name, program.h.generation
+        )),
+    }
 
     fs::create_dir_all(out_dir)?;
     let mut report = Report {
@@ -3604,15 +4572,31 @@ pub fn extract_to_with(
         opts,
     )?;
     if opts.skip_romfs {
-        opts.say(format!(
-            "extract: {ROMFS_IMG} non écrit (demandé) — {} de RomFS laissés dans {}",
-            gigabytes(facts.image.len),
-            program.r.name
-        ));
+        if let Some(facts) = &facts {
+            opts.say(format!(
+                "extract: {ROMFS_IMG} non écrit (demandé) — {} de RomFS laissés dans {}",
+                gigabytes(facts.image.len),
+                program.r.name
+            ));
+        } else {
+            report.no_romfs = true;
+            opts.say(format!(
+                "extract: {ROMFS_IMG} non écrit (demandé) — {} n'a pas de section RomFS",
+                program.r.name
+            ));
+        }
+    } else if let Some(facts) = &facts {
+        report.ivfc = verify_image_ivfc(program, facts, opts, &mut report.damaged)?;
+        write_romfs(program, facts, out_dir, &mut report, opts)?;
     } else {
-        write_romfs(program, &facts, out_dir, &mut report, opts)?;
+        report.no_romfs = true;
+        write_empty_romfs(program, out_dir, &mut report, opts)?;
     }
 
+    // Clear any previous game's icon / control.nacp before attempting extraction so an unreadable
+    // control NCA never leaves stale metadata from another build behind (C2-G-2.11).
+    remove_if_present(&out_dir.join(CONTROL_NACP));
+    remove_if_present(&out_dir.join(ICON));
     match choose_control(&src.ncas, program.h.title_id, &[]) {
         Some(i) => {
             let control = &src.ncas[i];
@@ -3640,6 +4624,19 @@ pub fn extract_to_with(
             remove_if_present(&out_dir.join(CONTROL_NACP));
             remove_if_present(&out_dir.join(ICON));
         }
+    }
+    if opts.extract_html {
+        extract_html_ncas(
+            &src,
+            None,
+            false,
+            program.h.title_id,
+            &cnmts,
+            keys,
+            out_dir,
+            &mut report,
+            opts,
+        )?;
     }
     Ok(report)
 }
@@ -3716,19 +4713,29 @@ pub fn extract_with_update_with(
             base_container == update_container,
         ) {
             let update = &update_src.ncas[full_idx];
-            let facts = romfs_facts(
-                &update_src.f,
-                update,
-                keys,
-                update_src.ticket_for(update),
-                opts,
-            )?;
+            let facts = if update.h.romfs_section().is_some() {
+                Some(romfs_facts(
+                    &update_src.f,
+                    update,
+                    keys,
+                    update_src.ticket_for(update),
+                    opts,
+                )?)
+            } else {
+                None
+            };
             let version = program_version(&cnmts, update);
-            opts.say(format!(
-                "extract: mise à jour complète {} (RomFS autonome de {}, sans fusion CTR-Ex)",
-                update.r.name,
-                gigabytes(facts.image.len),
-            ));
+            match &facts {
+                Some(facts) => opts.say(format!(
+                    "extract: mise à jour complète {} (RomFS autonome de {}, sans fusion CTR-Ex)",
+                    update.r.name,
+                    gigabytes(facts.image.len),
+                )),
+                None => opts.say(format!(
+                    "extract: mise à jour complète {} (programme sans section RomFS)",
+                    update.r.name,
+                )),
+            }
             fs::create_dir_all(out_dir)?;
             let mut report = Report {
                 kind: update_src.kind,
@@ -3748,13 +4755,21 @@ pub fn extract_with_update_with(
                 opts,
             )?;
             if opts.skip_romfs {
-                opts.say(format!(
-                    "extract: {ROMFS_IMG} non écrit (demandé) — {} de RomFS laissés dans {}",
-                    gigabytes(facts.image.len),
-                    update.r.name
-                ));
+                if let Some(facts) = &facts {
+                    opts.say(format!(
+                        "extract: {ROMFS_IMG} non écrit (demandé) — {} de RomFS laissés dans {}",
+                        gigabytes(facts.image.len),
+                        update.r.name
+                    ));
+                } else {
+                    report.no_romfs = true;
+                }
+            } else if let Some(facts) = &facts {
+                report.ivfc = verify_image_ivfc(update, facts, opts, &mut report.damaged)?;
+                write_romfs(update, facts, out_dir, &mut report, opts)?;
             } else {
-                write_romfs(update, &facts, out_dir, &mut report, opts)?;
+                report.no_romfs = true;
+                write_empty_romfs(update, out_dir, &mut report, opts)?;
             }
             let update_id = content_id(&update.r.name);
             let listed: Vec<[u8; 16]> = cnmts
@@ -3762,6 +4777,8 @@ pub fn extract_with_update_with(
                 .filter(|c| c.kind == 0x81 && update_id.is_some_and(|id| c.contents.contains(&id)))
                 .flat_map(|c| c.contents.iter().copied())
                 .collect();
+            remove_if_present(&out_dir.join(CONTROL_NACP));
+            remove_if_present(&out_dir.join(ICON));
             match choose_control(&update_src.ncas, update.h.title_id, &listed) {
                 Some(i) => {
                     let control = &update_src.ncas[i];
@@ -3783,6 +4800,19 @@ pub fn extract_with_update_with(
                     remove_if_present(&out_dir.join(ICON));
                 }
             }
+            if opts.extract_html {
+                extract_html_ncas(
+                    &base_src,
+                    Some(&update_src),
+                    base_container == update_container,
+                    update.h.title_id,
+                    &cnmts,
+                    keys,
+                    out_dir,
+                    &mut report,
+                    opts,
+                )?;
+            }
             return Ok(report);
         }
         return Err(Error::Unsupported(format!(
@@ -3800,12 +4830,30 @@ pub fn extract_with_update_with(
     ));
 
     // The base programme may sit in either container: a SuperXCI holds both.
+    // An update can also add a standalone program (XCOM 2 Collection: War of the Chosen) whose
+    // BKTR indirect table references only the update's own storage (`is_self_contained_patch`).
     let from_base_container = match base_program(&base_src.ncas, update.h.title_id, &cnmts) {
-        Some(i) => Some((&base_src, i, base_container)),
-        None => base_program(&update_src.ncas, update.h.title_id, &cnmts)
-            .map(|i| (&update_src, i, update_container)),
+        Some(i) => Some((&base_src, i, base_container, false)),
+        None => match base_program(&update_src.ncas, update.h.title_id, &cnmts) {
+            Some(i) => Some((&update_src, i, update_container, false)),
+            None if is_self_contained_patch(
+                &update_src.f,
+                update,
+                update_src.ticket_for(update),
+                keys,
+            )? =>
+            {
+                opts.say(format!(
+                    "extract: programme autonome ajouté par la mise à jour {:016X} ({}) — toutes les \
+                     plages indirectes pointent vers la mise à jour",
+                    update.h.title_id, update.r.name
+                ));
+                Some((&update_src, update_index, update_container, true))
+            }
+            None => None,
+        },
     };
-    let Some((base_src, base_index, base_from)) = from_base_container else {
+    let Some((base_src, base_index, base_from, self_contained_update)) = from_base_container else {
         return Err(Error::Bad(format!(
             "aucune NCA programme de base pour le titre {:016X} dans {} ni dans {}",
             update.h.title_id,
@@ -3814,13 +4862,99 @@ pub fn extract_with_update_with(
         )));
     };
     let base = &base_src.ncas[base_index];
-    opts.say(format!(
-        "extract: base {} — gen {}, {} (depuis {})",
-        base.r.name,
-        base.h.generation,
-        gigabytes(base.r.size),
-        base_from.display()
-    ));
+    if !self_contained_update {
+        opts.say(format!(
+            "extract: base {} — gen {}, {} (depuis {})",
+            base.r.name,
+            base.h.generation,
+            gigabytes(base.r.size),
+            base_from.display()
+        ));
+    }
+
+    // Code-only update fallback (Pokémon Legends: Z-A 1.0.1): update's RomFS is an AesCtrEx patch
+    // with an empty AES-CTR-Ex table and the exact same IVFC hash data as the base. Read the base
+    // RomFS directly while taking ExeFS and control from the update.
+    if !self_contained_update && patch_keeps_data(&base.h, &update.h) {
+        opts.say(
+            "extract: la section RomFS de la mise à jour est un patch sans changement (table \
+             AES-CTR-Ex vide, même hash IVFC que la base) : lecture directe du RomFS de base",
+        );
+        let facts = romfs_facts(&base_src.f, base, keys, base_src.ticket_for(base), opts)?;
+        let mut damaged_notes = Vec::new();
+        let ivfc_report = verify_image_ivfc(base, &facts, opts, &mut damaged_notes)?;
+        let version = program_version(&cnmts, update);
+        fs::create_dir_all(out_dir)?;
+        let mut report = Report {
+            kind: update_src.kind,
+            title_id: update.h.title_id,
+            version,
+            program: update.r.name.clone(),
+            program_generation: update.h.generation,
+            ivfc: ivfc_report,
+            damaged: damaged_notes,
+            ..Report::default()
+        };
+        write_exefs(
+            &update_src.f,
+            keys,
+            update,
+            update_src.ticket_for(update),
+            out_dir,
+            &mut report,
+            opts,
+        )?;
+        if opts.skip_romfs {
+            opts.say(format!(
+                "extract: {ROMFS_IMG} non écrit (demandé) — {} de RomFS laissés dans {}",
+                gigabytes(facts.image.len),
+                base.r.name
+            ));
+        } else {
+            write_romfs(base, &facts, out_dir, &mut report, opts)?;
+        }
+        let update_id = content_id(&update.r.name);
+        let listed: Vec<[u8; 16]> = cnmts
+            .iter()
+            .filter(|c| c.kind == 0x81 && update_id.is_some_and(|id| c.contents.contains(&id)))
+            .flat_map(|c| c.contents.iter().copied())
+            .collect();
+        match choose_control(&update_src.ncas, update.h.title_id, &listed) {
+            Some(i) => {
+                let control = &update_src.ncas[i];
+                report.control = Some(control.r.name.clone());
+                if let Err(e) = write_control(
+                    &update_src.f,
+                    keys,
+                    control,
+                    update_src.ticket_for(control),
+                    out_dir,
+                    &mut report,
+                    opts,
+                ) {
+                    opts.say(format!("extract: control non extrait ({e})"));
+                }
+            }
+            None => {
+                remove_if_present(&out_dir.join(CONTROL_NACP));
+                remove_if_present(&out_dir.join(ICON));
+            }
+        }
+        if opts.extract_html {
+            extract_html_ncas(
+                base_src,
+                Some(&update_src),
+                base_container == update_container,
+                update.h.title_id,
+                &cnmts,
+                keys,
+                out_dir,
+                &mut report,
+                opts,
+            )?;
+        }
+        return Ok(report);
+    }
 
     let merged = open_merge(
         &base_src.f,
@@ -3847,6 +4981,7 @@ pub fn extract_with_update_with(
     // ranges alike — and compare the result with the master hash the update's FS header stores.
     // This is what proves the sparse `virt`/`phys` offsets and the CTR counters: a wrong one of
     // either turns 52 MB of base bytes into noise and the chain fails at the first base block.
+    let mut damaged_notes = Vec::new();
     let ivfc_report = if opts.verify_ivfc {
         let section = update
             .h
@@ -3857,32 +4992,50 @@ pub fn extract_with_update_with(
             .ok_or_else(|| Error::Bad(format!("{}: section sans superbloc IVFC", update.r.name)))?;
         let mut read =
             |off: u64, buf: &mut [u8]| merged.read_virtual(off, buf).map_err(|e| e.to_string());
-        let report = match romfs::verify_ivfc(&ivfc, &mut read) {
-            Ok(report) => report,
+        match romfs::verify_ivfc(&ivfc, &mut read) {
+            Ok(report) => {
+                let master: String = report.master.iter().map(|b| format!("{b:02x}")).collect();
+                opts.say(format!(
+                    "extract: IVFC — {} niveaux, {} blocs hachés, 0x{:x} octets de données, master {}{}",
+                    report.levels,
+                    report.blocks,
+                    report.data_len,
+                    master,
+                    if report.master_ok {
+                        " == celui du fs-header"
+                    } else {
+                        " != celui du fs-header (IMAGE INCORRECTE)"
+                    }
+                ));
+                if !report.master_ok {
+                    let msg =
+                        "IVFC: le hash maître recalculé diffère de celui du fs-header".to_string();
+                    if opts.allow_damaged {
+                        opts.say(format!(
+                            "extract: RomFS fusionné endommagé toléré (--allow-damaged) : {msg}"
+                        ));
+                        damaged_notes.push(format!("RomFS ({}): {msg}", update.r.name));
+                        None
+                    } else {
+                        return Err(Error::Bad(msg));
+                    }
+                } else {
+                    Some(report)
+                }
+            }
             Err(e) => {
-                opts.say(format!("extract: IVFC INVALIDE — {e}"));
-                return Err(Error::Bad(e));
+                if opts.allow_damaged {
+                    opts.say(format!(
+                        "extract: IVFC INVALIDE toléré (--allow-damaged) — {e}"
+                    ));
+                    damaged_notes.push(format!("RomFS ({}): {e}", update.r.name));
+                    None
+                } else {
+                    opts.say(format!("extract: IVFC INVALIDE — {e}"));
+                    return Err(Error::Bad(e));
+                }
             }
-        };
-        let master: String = report.master.iter().map(|b| format!("{b:02x}")).collect();
-        opts.say(format!(
-            "extract: IVFC — {} niveaux, {} blocs hachés, 0x{:x} octets de données, master {}{}",
-            report.levels,
-            report.blocks,
-            report.data_len,
-            master,
-            if report.master_ok {
-                " == celui du fs-header"
-            } else {
-                " != celui du fs-header (IMAGE INCORRECTE)"
-            }
-        ));
-        if !report.master_ok {
-            return Err(Error::Bad(
-                "IVFC: le hash maître recalculé diffère de celui du fs-header".into(),
-            ));
         }
-        Some(report)
     } else {
         None
     };
@@ -3918,6 +5071,7 @@ pub fn extract_with_update_with(
             len: merged.len(),
         }),
         ivfc: ivfc_report,
+        damaged: damaged_notes,
         ..Report::default()
     };
 
@@ -3949,6 +5103,8 @@ pub fn extract_with_update_with(
         .filter(|c| c.kind == 0x81 && update_id.is_some_and(|id| c.contents.contains(&id)))
         .flat_map(|c| c.contents.iter().copied())
         .collect();
+    remove_if_present(&out_dir.join(CONTROL_NACP));
+    remove_if_present(&out_dir.join(ICON));
     match choose_control(&update_src.ncas, update.h.title_id, &listed) {
         Some(i) => {
             let control = &update_src.ncas[i];
@@ -3974,6 +5130,19 @@ pub fn extract_with_update_with(
             remove_if_present(&out_dir.join(CONTROL_NACP));
             remove_if_present(&out_dir.join(ICON));
         }
+    }
+    if opts.extract_html {
+        extract_html_ncas(
+            base_src,
+            Some(&update_src),
+            base_container == update_container,
+            update.h.title_id,
+            &cnmts,
+            keys,
+            out_dir,
+            &mut report,
+            opts,
+        )?;
     }
     Ok(report)
 }
@@ -4678,6 +5847,107 @@ mod tests {
         };
         assert_eq!(base.sparse_stored(0, 0x200), Some(false));
         assert_eq!(base.sparse_stored(0x800, 0x800), Some(false));
+    }
+
+    /// G-1.12: a sparse section with `EncryptionType::AES_CTR_SKIP_LAYER_HASH` (5) leaves virtual
+    /// bytes below `ivfc.data_start()` plaintext while decrypting the data layer at and after it.
+    #[test]
+    fn a_sparse_skip_layer_hash_section_leaves_hash_layer_plaintext() {
+        let exefs = pfs0(&[("main", b"MAIN".to_vec())]);
+        let mut image = romfs_image(&[("data.bin", b"hello")]);
+        image.resize(SPARSE_IMAGE_LEN as usize, 0xCD);
+        let pad = 0x1000u64;
+        let end = pad + image.len() as u64;
+        let hash_bytes = vec![0x5Au8; pad as usize];
+        let entries = [
+            (0u64, 0x1000u64, 0u32),     // IVFC hash layers [0, pad), stored plaintext
+            (pad, 0x2000, 0),            // data layer [0, 0x2000), stored AES-CTR encrypted
+            (pad + SPARSE_STORED, 0, 1), // data layer [0x2000, 0x4000), is_zero
+        ];
+        let table = sparse_table(end, &entries);
+        let mut section = vec![0u8; SPARSE_TABLE_AT as usize + table.len()];
+        section[0x1000..0x2000].copy_from_slice(&hash_bytes);
+        section[0x2000..0x2000 + SPARSE_STORED as usize]
+            .copy_from_slice(&image[..SPARSE_STORED as usize]);
+        section[SPARSE_TABLE_AT as usize..].copy_from_slice(&table);
+
+        let layouts = [
+            Layout {
+                fs_type: 1,
+                encryption: 3,
+                upper: 0,
+                ivfc: None,
+                patch_info: None,
+                sparse: None,
+                compression: None,
+                plain: exefs,
+            },
+            Layout {
+                fs_type: 0,
+                encryption: EncryptionType::AES_CTR_SKIP_LAYER_HASH,
+                upper: 0,
+                ivfc: Some(ivfc(pad, image.len() as u64)),
+                patch_info: None,
+                sparse: Some(sparse_info(
+                    SPARSE_TABLE_AT,
+                    table.len() as u64,
+                    entries.len() as u32,
+                    SPARSE_GEN,
+                )),
+                compression: None,
+                plain: section,
+            },
+        ];
+        let bktr_hdr = ctr_ex::BucketTreeHeader {
+            magic: ctr_ex::BKTR_MAGIC,
+            version: ctr_ex::BKTR_VERSION,
+            entry_count: entries.len() as u32,
+        };
+        let nca = nca_sealed(0, 1, &layouts, &|index, start, buf| {
+            if index == 0 {
+                Ctr::decrypt(&KEY, 0, start, buf);
+                return;
+            }
+            // Hash layer [0, pad) at physical 0x1000..0x2000 stays plaintext for SkipLayerHash.
+            Ctr::decrypt(&KEY, 0, start + pad, &mut buf[0x2000..0x4000]);
+            let info = ctr_ex::SparseInfo {
+                table: ctr_ex::BucketInfo {
+                    offset: SPARSE_TABLE_AT,
+                    size: table.len() as u64,
+                    header: bktr_hdr,
+                },
+                physical_offset: start,
+                generation: SPARSE_GEN,
+            };
+            ctr_ex::decrypt_sparse_table(&KEY, 0, &info, &mut buf[SPARSE_TABLE_AT as usize..]);
+        });
+
+        let dir = tmpdir("sparse-skip-hash");
+        let nsp = dir.join("sparse-skip.nsp");
+        fs::write(&nsp, pfs0(&[("prog.nca", nca)])).unwrap();
+        let opts = Options::default().allowing_unproven_sparse();
+        let src = open_source(&nsp, &keys(), &opts).unwrap();
+        let prog = &src.ncas[0];
+        let sec = prog.h.romfs_section().unwrap();
+        let img = Image::open(&src.f, prog, sec, &keys(), None, &opts).unwrap();
+
+        let mut span = Vec::new();
+        img.copy_section(0, pad + 0x200, &mut span).unwrap();
+        assert_eq!(
+            &span[..pad as usize],
+            &hash_bytes[..],
+            "hash layer below ivfc.data_start() must remain plaintext"
+        );
+        assert_eq!(
+            &span[pad as usize..],
+            &image[..0x200],
+            "data layer at/after ivfc.data_start() must decrypt with AES-CTR"
+        );
+        assert_eq!(
+            img.read_bytes(0, SPARSE_STORED as usize).unwrap(),
+            image[..SPARSE_STORED as usize]
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 
     // ---- a sparse section whose physical base is not its section start --------------------------
@@ -6191,6 +7461,531 @@ mod tests {
         }
         assert!(checked > 0, "aucun fichier servi par la base");
     }
+
+    /// Raw-deflate compressed NACP title area (Super Mario Bros. Wonder 1.2.1): u16 LE length +
+    /// raw deflate stream inflating to 0x6000 bytes (32 languages × 0x300).
+    #[test]
+    fn nacp_name_supports_raw_deflate_compressed_title_area() {
+        // 1. Plain uncompressed NACP: slot 0 and fallback to slot 2
+        let mut plain = vec![0u8; 0x4000];
+        plain[0..11].copy_from_slice(b"Plain Title");
+        assert_eq!(nacp_name(&plain).as_deref(), Some("Plain Title"));
+
+        let mut plain_jp = vec![0u8; 0x4000];
+        plain_jp[2 * 0x300..2 * 0x300 + 8].copy_from_slice(b"JP Title");
+        assert_eq!(nacp_name(&plain_jp).as_deref(), Some("JP Title"));
+
+        // Helper: encode any byte slice as RFC 1951 raw-deflate stored blocks (final block flag on last).
+        let deflate_stored = |data: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let chunks: Vec<&[u8]> = data.chunks(0x4000).collect();
+            for (i, ch) in chunks.iter().enumerate() {
+                let last = if i + 1 == chunks.len() { 1u8 } else { 0u8 };
+                out.push(last); // BFINAL=last, BTYPE=00 (stored)
+                let len = ch.len() as u16;
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(!len).to_le_bytes());
+                out.extend_from_slice(ch);
+            }
+            out
+        };
+
+        // 2. Compressed NACP with 0x6000-byte title table (language slot 18, past the old 16-slot cap)
+        let mut table = vec![0u8; 0x6000];
+        let title = b"Super Mario Bros. Wonder";
+        table[18 * 0x300..18 * 0x300 + title.len()].copy_from_slice(title);
+        // Stored deflate of 0x6000 bytes is > 0x2ffe, so test fixed-Huffman deflate via a tiny helper
+        // that encodes a real compressed stream (using back-references for the zero runs).
+        // First verify inflate_raw on a stored stream directly:
+        let stored_z = deflate_stored(b"hello world");
+        assert_eq!(
+            inflate_raw(&stored_z, 64).as_deref(),
+            Some(&b"hello world"[..])
+        );
+
+        // Build a valid fixed-Huffman raw deflate stream for a 0x6000-byte table whose slot 0 is
+        // "Wonder" and the rest is zeros:
+        // Use a real zlib/raw-deflate payload generated for ("Wonder" + 0x5ffa * b'\0')? Better:
+        // construct a valid fixed-Huffman stream programmatically with a 1-byte zero + repeated
+        // len=258 dist=1 back-references!
+        struct BitWriter {
+            out: Vec<u8>,
+            bit: u32,
+            cnt: u32,
+        }
+        impl BitWriter {
+            fn put(&mut self, val: u32, n: u32) {
+                self.bit |= val << self.cnt;
+                self.cnt += n;
+                while self.cnt >= 8 {
+                    self.out.push((self.bit & 0xff) as u8);
+                    self.bit >>= 8;
+                    self.cnt -= 8;
+                }
+            }
+            fn put_rev(&mut self, val: u32, n: u32) {
+                let mut r = 0u32;
+                for i in 0..n {
+                    if (val >> i) & 1 != 0 {
+                        r |= 1 << (n - 1 - i);
+                    }
+                }
+                self.put(r, n);
+            }
+            fn lit_fixed(&mut self, sym: u16) {
+                if sym <= 143 {
+                    self.put_rev(0x30 + sym as u32, 8);
+                } else if sym <= 255 {
+                    self.put_rev(0x190 + (sym as u32 - 144), 9);
+                } else if sym <= 279 {
+                    self.put_rev(sym as u32 - 256, 7);
+                } else {
+                    self.put_rev(0xC0 + (sym as u32 - 280), 8);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.cnt > 0 {
+                    self.out.push((self.bit & 0xff) as u8);
+                }
+                self.out
+            }
+        }
+        let compress_zero_padded = |prefix: &[u8], total: usize| -> Vec<u8> {
+            let mut bw = BitWriter {
+                out: Vec::new(),
+                bit: 0,
+                cnt: 0,
+            };
+            bw.put(1, 1); // BFINAL = 1
+            bw.put(1, 2); // BTYPE = 01 (fixed Huffman)
+            for &b in prefix {
+                bw.lit_fixed(b as u16);
+            }
+            let mut rem = total - prefix.len();
+            if rem > 0 {
+                bw.lit_fixed(0);
+                rem -= 1;
+            }
+            while rem >= 258 {
+                bw.lit_fixed(285); // length 258
+                bw.put_rev(0, 5); // distance 1
+                rem -= 258;
+            }
+            for _ in 0..rem {
+                bw.lit_fixed(0);
+            }
+            bw.lit_fixed(256); // end of block
+            bw.finish()
+        };
+
+        let z = compress_zero_padded(b"Super Mario Bros. Wonder", 0x6000);
+        assert!(z.len() <= 0x2ffe);
+        assert_eq!(inflate_raw(&z, 0x6001).unwrap().len(), 0x6000);
+        let mut comp_nacp = vec![0u8; 0x4000];
+        comp_nacp[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
+        comp_nacp[2..2 + z.len()].copy_from_slice(&z);
+        assert_eq!(
+            nacp_name(&comp_nacp).as_deref(),
+            Some("Super Mario Bros. Wonder")
+        );
+
+        // 3. Compressed NACP with wrong inflated length (not 0x6000) does not misread as compressed
+        let z_short = compress_zero_padded(b"Short", 0x100);
+        let mut short_nacp = vec![0u8; 0x4000];
+        short_nacp[0..2].copy_from_slice(&(z_short.len() as u16).to_le_bytes());
+        short_nacp[2..2 + z_short.len()].copy_from_slice(&z_short);
+        assert_ne!(nacp_name(&short_nacp).as_deref(), Some("Short"));
+    }
+
+    /// `patch_keeps_data` (Pokémon Legends: Z-A 1.0.1): code-only update with empty AES-CTR-Ex
+    /// table and matching IVFC hash data reads ExeFS from the update and RomFS from the base.
+    #[test]
+    fn patch_keeps_data_detects_code_only_update_and_extracts_base_romfs() {
+        // Helper to build a minimal Header with explicit RomFS FS header bytes
+        let make_header = |magic: &[u8; 4],
+                           fs_type: u8,
+                           hash_type: u8,
+                           enc: u8,
+                           ivfc_bytes: &[u8],
+                           patch: Option<[u8; 0x40]>,
+                           sparse_gen: u16,
+                           comp_size: u64|
+         -> Header {
+            let mut raw = vec![0u8; 0xC00];
+            raw[0x200..0x204].copy_from_slice(magic);
+            put32(&mut raw, 0x240 + 0x10, 0x10); // section 1 start_block
+            put32(&mut raw, 0x244 + 0x10, 0x20); // section 1 end_block
+            let h = 0x400 + 0x200; // section 1 FS header
+            raw[h + 2] = fs_type;
+            raw[h + 3] = hash_type;
+            raw[h + 4] = enc;
+            raw[h + 8..h + 8 + ivfc_bytes.len()].copy_from_slice(ivfc_bytes);
+            if let Some(p) = patch {
+                raw[h + 0x100..h + 0x140].copy_from_slice(&p);
+            }
+            raw[h + 0x148 + 0x28..h + 0x148 + 0x2A].copy_from_slice(&sparse_gen.to_le_bytes());
+            raw[h + COMPRESSION_INFO_AT + 8..h + COMPRESSION_INFO_AT + 16]
+                .copy_from_slice(&comp_size.to_le_bytes());
+            Header {
+                content: Content::Program,
+                generation: 1,
+                kaek_index: 0,
+                size: 0x4000,
+                title_id: TITLE,
+                context_id: 0,
+                raw,
+            }
+        };
+
+        let ivfc_sb = ivfc(0x1000, 0x400);
+        let empty_enc_patch = patch_info((0x1000, 0x8000, 1), (0x9000, 0x4000, 0));
+        let base_h = make_header(b"NCA3", 0, 3, 3, &ivfc_sb[..0xF8], None, 0, 0);
+        let upd_h = make_header(
+            b"NCA3",
+            0,
+            3,
+            4,
+            &ivfc_sb[..0xF8],
+            Some(empty_enc_patch),
+            0,
+            0,
+        );
+        assert!(patch_keeps_data(&base_h, &upd_h));
+
+        // Negative cases
+        let non_empty_patch = patch_info((0x1000, 0x8000, 1), (0x9000, 0x4000, 1));
+        assert!(!patch_keeps_data(
+            &base_h,
+            &make_header(
+                b"NCA3",
+                0,
+                3,
+                4,
+                &ivfc_sb[..0xF8],
+                Some(non_empty_patch),
+                0,
+                0
+            )
+        ));
+        let mut diff_ivfc = ivfc_sb[..0xF8].to_vec();
+        diff_ivfc[0x40] ^= 0xFF;
+        assert!(!patch_keeps_data(
+            &base_h,
+            &make_header(b"NCA3", 0, 3, 4, &diff_ivfc, Some(empty_enc_patch), 0, 0)
+        ));
+        assert!(!patch_keeps_data(
+            &make_header(b"NCA3", 0, 3, 3, &ivfc_sb[..0xF8], None, 1, 0),
+            &upd_h
+        ));
+        assert!(!patch_keeps_data(
+            &base_h,
+            &make_header(
+                b"NCA3",
+                0,
+                3,
+                4,
+                &ivfc_sb[..0xF8],
+                Some(empty_enc_patch),
+                0,
+                0x8000
+            )
+        ));
+        assert!(!patch_keeps_data(
+            &base_h,
+            &make_header(
+                b"NCA3",
+                0,
+                3,
+                3,
+                &ivfc_sb[..0xF8],
+                Some(empty_enc_patch),
+                0,
+                0
+            )
+        ));
+
+        // End-to-end extraction with base + code-only update
+        let img = romfs_image(&[("hello.txt", b"base-romfs-content")]);
+        let sb = ivfc(0x1000, img.len() as u64);
+        let mut base_plain = vec![0u8; 0x1000];
+        base_plain.extend_from_slice(&img);
+        let base_exefs = pfs0(&[("main", b"BASE-MAIN".to_vec())]);
+        let upd_exefs = pfs0(&[("main", b"UPD-MAIN-101".to_vec())]);
+
+        // Helper to seal an NCA with HashType=3 on section 1 (RomFS)
+        let seal_with_hash_type = |generation: u8, sections: &[Layout]| -> Vec<u8> {
+            let mut nca = nca_sealed(0, generation, sections, &|i, start, buf| {
+                Ctr::decrypt(&KEY, sections[i].upper, start, buf);
+            });
+            // Patch HashType = 3 on section 1 inside the decrypted header and re-encrypt
+            let mut hdr = nca[..0xC00].to_vec();
+            Xts::new(&HKEY).decrypt(0, &mut hdr);
+            hdr[0x400 + 0x200 + 3] = 3; // section 1 HashType = Ivfc
+            Xts::new(&HKEY).encrypt(0, &mut hdr);
+            nca[..0xC00].copy_from_slice(&hdr);
+            nca
+        };
+
+        let base_nca = seal_with_hash_type(
+            1,
+            &[
+                Layout {
+                    fs_type: 1,
+                    encryption: 3,
+                    upper: 1,
+                    ivfc: None,
+                    patch_info: None,
+                    sparse: None,
+                    compression: None,
+                    plain: base_exefs,
+                },
+                Layout {
+                    fs_type: 0,
+                    encryption: 3,
+                    upper: 2,
+                    ivfc: Some(sb.clone()),
+                    patch_info: None,
+                    sparse: None,
+                    compression: None,
+                    plain: base_plain,
+                },
+            ],
+        );
+        let upd_nca = seal_with_hash_type(
+            1,
+            &[
+                Layout {
+                    fs_type: 1,
+                    encryption: 3,
+                    upper: 1,
+                    ivfc: None,
+                    patch_info: None,
+                    sparse: None,
+                    compression: None,
+                    plain: upd_exefs,
+                },
+                Layout {
+                    fs_type: 0,
+                    encryption: 4,
+                    upper: PATCH_UPPER,
+                    ivfc: Some(sb),
+                    patch_info: Some(empty_enc_patch),
+                    sparse: None,
+                    compression: None,
+                    plain: vec![0u8; 0x1000],
+                },
+            ],
+        );
+
+        let dir = tmpdir("patch-keeps-data");
+        let base_nsp = dir.join("base.nsp");
+        let upd_nsp = dir.join("upd.nsp");
+        fs::write(&base_nsp, pfs0(&[("base.nca", base_nca)])).unwrap();
+        fs::write(&upd_nsp, pfs0(&[("upd.nca", upd_nca)])).unwrap();
+        let out = dir.join("extract");
+        let report = extract_with_update(&base_nsp, &upd_nsp, &keys(), &out).unwrap();
+        assert_eq!(report.program, "upd.nca");
+        assert!(report.merge.is_none());
+        assert_eq!(fs::read(out.join("ExeFS/main")).unwrap(), b"UPD-MAIN-101");
+        assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), img);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Update-added standalone program (`SelfContainedSection`, XCOM 2): a CTR-Ex update program
+    /// with no matching base program extracts cleanly when every indirect entry has `source == 1`
+    /// (`IndirectSource::Update`), and is refused when any entry needs `source == 0` (`Base`).
+    #[test]
+    fn self_contained_update_added_program_extracts_without_base() {
+        let img = romfs_image(&[("wotc.bin", b"STANDALONE-UPDATE-PROGRAM")]);
+        let pad = 0x1000u64;
+        let sb = ivfc(pad, img.len() as u64);
+        let payload_len = pad + img.len() as u64;
+        let indirect_at = payload_len.div_ceil(0x10) * 0x10;
+        let ctr_at = indirect_at + 0x8000;
+        let total_len = ctr_at + 0x8000;
+
+        let build_standalone_upd = |entries: &[(u64, u64, u32)]| -> Vec<u8> {
+            let ind = indirect_table(indirect_at, entries);
+            let ctr = bucket_table(indirect_at, &[(0, PATCH_GEN)]);
+            let mut sec = vec![0u8; total_len as usize];
+            sec[pad as usize..pad as usize + img.len()].copy_from_slice(&img);
+            sec[indirect_at as usize..indirect_at as usize + 0x8000].copy_from_slice(&ind);
+            sec[ctr_at as usize..ctr_at as usize + 0x8000].copy_from_slice(&ctr);
+            let pinfo = patch_info(
+                (indirect_at, 0x8000, entries.len() as u32),
+                (ctr_at, 0x8000, 1),
+            );
+            let exefs = pfs0(&[("main", b"WOTC-MAIN".to_vec())]);
+            let sections = [
+                Layout {
+                    fs_type: 1,
+                    encryption: 3,
+                    upper: 1,
+                    ivfc: None,
+                    patch_info: None,
+                    sparse: None,
+                    compression: None,
+                    plain: exefs,
+                },
+                Layout {
+                    fs_type: 0,
+                    encryption: 4,
+                    upper: PATCH_UPPER,
+                    ivfc: Some(sb.clone()),
+                    patch_info: Some(pinfo),
+                    sparse: None,
+                    compression: None,
+                    plain: sec,
+                },
+            ];
+            let ctr_plain = ctr.clone();
+            nca_sealed(0, 1, &sections, &|i, start, buf| {
+                if i == 0 {
+                    Ctr::decrypt(&KEY, sections[0].upper, start, buf);
+                } else {
+                    let parsed = PatchInfo::parse(&{
+                        let mut fs = vec![0u8; 0x200];
+                        fs[0x100..0x140].copy_from_slice(&pinfo);
+                        fs
+                    })
+                    .unwrap();
+                    let ce = CtrEx::new(
+                        &KEY,
+                        PATCH_UPPER,
+                        start,
+                        &parsed.aes_ctr_ex.header,
+                        &ctr_plain,
+                    )
+                    .unwrap();
+                    ce.decrypt_range(0, &mut buf[..indirect_at as usize])
+                        .unwrap();
+                    Ctr::decrypt(
+                        &KEY,
+                        PATCH_UPPER,
+                        start + indirect_at,
+                        &mut buf[indirect_at as usize..],
+                    );
+                }
+            })
+        };
+
+        // Base NSP carries a different title ID (no base program for TITLE)
+        let mut other_base = nca_sealed(
+            0,
+            1,
+            &[
+                Layout {
+                    fs_type: 1,
+                    encryption: 3,
+                    upper: 1,
+                    ivfc: None,
+                    patch_info: None,
+                    sparse: None,
+                    compression: None,
+                    plain: pfs0(&[("main", b"OTHER".to_vec())]),
+                },
+                Layout {
+                    fs_type: 0,
+                    encryption: 3,
+                    upper: 2,
+                    ivfc: Some(sb.clone()),
+                    patch_info: None,
+                    sparse: None,
+                    compression: None,
+                    plain: vec![0u8; payload_len as usize],
+                },
+            ],
+            &|i, start, buf| Ctr::decrypt(&KEY, if i == 0 { 1 } else { 2 }, start, buf),
+        );
+        let mut hdr = other_base[..0xC00].to_vec();
+        Xts::new(&HKEY).decrypt(0, &mut hdr);
+        put64(&mut hdr, 0x210, TITLE + 0x1000);
+        Xts::new(&HKEY).encrypt(0, &mut hdr);
+        other_base[..0xC00].copy_from_slice(&hdr);
+
+        let dir = tmpdir("self-contained-upd");
+        let base_nsp = dir.join("base.nsp");
+        fs::write(&base_nsp, pfs0(&[("other.nca", other_base)])).unwrap();
+
+        // 1. All indirect entries have source = 1 (Update) -> extracts cleanly
+        let ok_upd = build_standalone_upd(&[(0, 0, 1)]);
+        let upd_nsp = dir.join("upd_ok.nsp");
+        fs::write(&upd_nsp, pfs0(&[("wotc.nca", ok_upd)])).unwrap();
+        let out = dir.join("extract");
+        let report = extract_with_update(&base_nsp, &upd_nsp, &keys(), &out).unwrap();
+        assert_eq!(report.program, "wotc.nca");
+        assert_eq!(fs::read(out.join("ExeFS/main")).unwrap(), b"WOTC-MAIN");
+        assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), img);
+
+        // 2. An indirect entry with source = 0 (Base) -> refused because no base NCA exists
+        let bad_upd = build_standalone_upd(&[(0, 0, 0)]);
+        let bad_nsp = dir.join("upd_bad.nsp");
+        fs::write(&bad_nsp, pfs0(&[("wotc_bad.nca", bad_upd)])).unwrap();
+        let err =
+            extract_with_update(&base_nsp, &bad_nsp, &keys(), &dir.join("out_bad")).unwrap_err();
+        assert!(matches!(err, Error::Bad(_)), "{err}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Program with no RomFS data section (`!SectionExists(1)`, ANIMAL WELL 1.0.10): extracts
+    /// ExeFS and writes a valid empty `RomFS.img` in both `extract_to` and `extract_with_update`.
+    #[test]
+    fn program_without_romfs_section_extracts_exefs_and_empty_romfs() {
+        let make_exefs_only = |generation: u8, main_bytes: &[u8]| -> Vec<u8> {
+            let exefs = pfs0(&[("main", main_bytes.to_vec())]);
+            let sections = [Layout {
+                fs_type: 1,
+                encryption: 3,
+                upper: 1,
+                ivfc: None,
+                patch_info: None,
+                sparse: None,
+                compression: None,
+                plain: exefs,
+            }];
+            nca_sealed(0, generation, &sections, &|_, start, buf| {
+                Ctr::decrypt(&KEY, 1, start, buf);
+            })
+        };
+
+        let dir = tmpdir("no-romfs-section");
+        let base_nsp = dir.join("animal_well_base.nsp");
+        let upd_nsp = dir.join("animal_well_upd.nsp");
+        fs::write(
+            &base_nsp,
+            pfs0(&[("base.nca", make_exefs_only(1, b"AW-100"))]),
+        )
+        .unwrap();
+        fs::write(
+            &upd_nsp,
+            pfs0(&[("upd.nca", make_exefs_only(1, b"AW-1010"))]),
+        )
+        .unwrap();
+
+        // 1. Standalone extract_to
+        let out1 = dir.join("out1");
+        let r1 = extract_to(&base_nsp, &keys(), &out1).unwrap();
+        assert_eq!(r1.program, "base.nca");
+        assert_eq!(fs::read(out1.join("ExeFS/main")).unwrap(), b"AW-100");
+        let romfs_bytes = fs::read(out1.join(ROMFS_IMG)).unwrap();
+        let header = romfs::Header::parse(&romfs_bytes).unwrap();
+        let (from, to) = header.tables();
+        let tree =
+            romfs::RomFs::from_tables(&header, &romfs_bytes[from as usize..to as usize], from)
+                .unwrap();
+        assert!(tree.entries.is_empty());
+
+        // 2. Base + update extract_with_update
+        let out2 = dir.join("out2");
+        let r2 = extract_with_update(&base_nsp, &upd_nsp, &keys(), &out2).unwrap();
+        assert_eq!(r2.program, "upd.nca");
+        assert_eq!(fs::read(out2.join("ExeFS/main")).unwrap(), b"AW-1010");
+        let romfs_bytes2 = fs::read(out2.join(ROMFS_IMG)).unwrap();
+        assert_eq!(romfs_bytes2, romfs_bytes);
+
+        fs::remove_dir_all(&dir).ok();
+    }
 }
 
 // ---- integrity and refusals by name: HierarchicalSha256, SkipLayerHash, NCZBLOCK ----------------------------
@@ -7090,6 +8885,7 @@ pub fn logical_romfs<'a>(
     let title = resolve_title(&[&c.src], &cnmts, opts)?;
     let (index, _candidates, facts) = choose_program(&c.src, keys, opts, title)?;
     let program = &c.src.ncas[index];
+    let facts = facts.ok_or_else(|| Error::NoRomFs(program.r.name.clone()))?;
     let source = LogicalSource {
         title_id: program.h.title_id,
         program: program.r.name.clone(),
@@ -7158,19 +8954,43 @@ pub fn logical_merged_romfs<'a>(
         )));
     };
     let update = &update_c.src.ncas[update_index];
-    let (base_src, base_index) = match base_program(&base_c.src.ncas, update.h.title_id, &cnmts) {
-        Some(i) => (&base_c.src, i),
-        None => match base_program(&update_c.src.ncas, update.h.title_id, &cnmts) {
-            Some(i) => (&update_c.src, i),
-            None => {
-                return Err(Error::Bad(format!(
-                    "aucune NCA programme de base pour le titre {:016X}",
-                    update.h.title_id
-                )));
-            }
-        },
-    };
+    let (base_src, base_index, self_contained_update) =
+        match base_program(&base_c.src.ncas, update.h.title_id, &cnmts) {
+            Some(i) => (&base_c.src, i, false),
+            None => match base_program(&update_c.src.ncas, update.h.title_id, &cnmts) {
+                Some(i) => (&update_c.src, i, false),
+                None if is_self_contained_patch(
+                    &update_c.src.f,
+                    update,
+                    update_c.src.ticket_for(update),
+                    keys,
+                )? =>
+                {
+                    (&update_c.src, update_index, true)
+                }
+                None => {
+                    return Err(Error::Bad(format!(
+                        "aucune NCA programme de base pour le titre {:016X}",
+                        update.h.title_id
+                    )));
+                }
+            },
+        };
     let base = &base_src.ncas[base_index];
+    if !self_contained_update && patch_keeps_data(&base.h, &update.h) {
+        let facts = romfs_facts(&base_src.f, base, keys, base_src.ticket_for(base), opts)?;
+        let source = LogicalSource {
+            title_id: update.h.title_id,
+            program: base.r.name.clone(),
+            update: Some(update.r.name.clone()),
+            compressed: facts.image.compressed(),
+            solid_ncz: solid_ncz(base),
+        };
+        return Ok(LogicalRomFs {
+            body: LogicalBody::One(facts.image),
+            source,
+        });
+    }
     let merged = open_merge(
         &base_src.f,
         base,
@@ -7640,5 +9460,284 @@ mod ticket_and_bounds_tests {
         ));
         assert!(SectionReader::open(&f, &entry(0x1000, [0; 16]), section, &keys, None).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn program_entry(name: &str, title_id: u64, content: Content) -> NcaEntry {
+        let mut h = header([0; 16]);
+        h.content = content;
+        h.title_id = title_id;
+        NcaEntry {
+            r: NcaRef {
+                name: name.into(),
+                offset: 0,
+                size: 0x4000,
+                ncz: false,
+                envelope: ncz::Envelope::Pfs0,
+            },
+            h,
+            body: None,
+        }
+    }
+
+    #[test]
+    fn discover_sibling_programs_finds_base_and_update_siblings() {
+        let (path, f) = file("siblings", &[0u8; 0x100]);
+        let keys = Keys::parse(&g::keys_text()).unwrap();
+        let app = 0x0100_4990_0F54_6000u64;
+        let other = 0x0100_9999_0000_0000u64;
+
+        let base = Opened {
+            src: Source {
+                f: f.try_clone().unwrap(),
+                kind: "NSP",
+                ncas: vec![
+                    program_entry("p0.nca", app, Content::Program),
+                    program_entry("p2.nca", app + 2, Content::Program),
+                    program_entry("p1.nca", app + 1, Content::Program),
+                    program_entry("ctrl.nca", app + 1, Content::Control),
+                    program_entry("other.nca", other + 1, Content::Program),
+                ],
+                ticket: None,
+                tickets: Vec::new(),
+            },
+        };
+        let upd = Opened {
+            src: Source {
+                f: f.try_clone().unwrap(),
+                kind: "NSP",
+                ncas: vec![
+                    program_entry("u0.nca", app, Content::Program),
+                    program_entry("u1.nca", app + 1, Content::Program),
+                    program_entry("u3.nca", app + 3, Content::Program),
+                ],
+                ticket: None,
+                tickets: Vec::new(),
+            },
+        };
+
+        let opts = Options::default();
+        // Base only: finds p1 and p2 sorted by index, ignoring p0, Control NCAs, and other apps
+        let base_only = discover_sibling_programs(&base, None, app, &keys, &opts);
+        assert_eq!(
+            base_only,
+            vec![
+                SiblingProgram {
+                    index: 1,
+                    title_id: app + 1,
+                    in_base: true,
+                    in_update: false,
+                },
+                SiblingProgram {
+                    index: 2,
+                    title_id: app + 2,
+                    in_base: true,
+                    in_update: false,
+                },
+            ]
+        );
+
+        // Base + update: p1 in both, p2 base-only, p3 update-only
+        let both = discover_sibling_programs(&base, Some(&upd), app, &keys, &opts);
+        assert_eq!(
+            both,
+            vec![
+                SiblingProgram {
+                    index: 1,
+                    title_id: app + 1,
+                    in_base: true,
+                    in_update: true,
+                },
+                SiblingProgram {
+                    index: 2,
+                    title_id: app + 2,
+                    in_base: true,
+                    in_update: false,
+                },
+                SiblingProgram {
+                    index: 3,
+                    title_id: app + 3,
+                    in_base: false,
+                    in_update: true,
+                },
+            ]
+        );
+
+        // Single-program app returns empty
+        assert!(discover_sibling_programs(&base, None, other + 0x1000, &keys, &opts).is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_program_list_matches_upstream_rules() {
+        let app = 0x0100_4990_0F54_6000u64;
+        let text = "\
+base Program 010049900f546000
+base Program 010049900f546002
+base Program 010049900f546001
+update Program 010049900f546001
+update Program 010049900f546003
+base Control 010049900f546001
+base Program 0100999900000001
+";
+        assert_eq!(
+            parse_program_list(text, app),
+            vec![
+                SiblingProgram {
+                    index: 1,
+                    title_id: app + 1,
+                    in_base: true,
+                    in_update: true,
+                },
+                SiblingProgram {
+                    index: 2,
+                    title_id: app + 2,
+                    in_base: true,
+                    in_update: false,
+                },
+                SiblingProgram {
+                    index: 3,
+                    title_id: app + 3,
+                    in_base: false,
+                    in_update: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn allow_damaged_tolerates_damaged_ivfc_and_exefs_hashes() {
+        let keys = g::keys();
+        let (exefs_bytes, exefs_hash) = g::hashed_exefs(b"damaged-test");
+        let mut romfs_img = g::romfs(&[("/movie/prologue.webm", vec![0xAB; 0x2000])], &[]);
+        let (mut romfs_sec, ivfc_hdr) = g::ivfc_section(&romfs_img);
+        // Zero out part of the media payload in the RomFS section (past the RomFS header/tables,
+        // simulating Super Mario Galaxy's zeroed WebM blocks) so IVFC fails while RomFS tables stay valid.
+        let zero_at = romfs_sec.len() - 0x200;
+        for b in &mut romfs_sec[zero_at..zero_at + 0x100] {
+            *b = 0;
+        }
+        // Also corrupt a byte inside the ExeFS module payload (keeping PFS0 table valid) so ExeFS hash fails.
+        let mut damaged_exefs = exefs_bytes.clone();
+        let last = damaged_exefs.len() - 1;
+        damaged_exefs[last] ^= 0xFF;
+
+        let nca = g::nca(
+            0,
+            &[
+                g::Section {
+                    fs_type: 1,
+                    encryption: 3,
+                    upper: 0,
+                    ivfc: Some(exefs_hash),
+                    patch_info: None,
+                    compression: None,
+                    plain: damaged_exefs,
+                },
+                g::Section {
+                    fs_type: 0,
+                    encryption: 3,
+                    upper: 0,
+                    ivfc: Some(ivfc_hdr),
+                    patch_info: None,
+                    compression: None,
+                    plain: romfs_sec,
+                },
+            ],
+            &|_, off, buf| Ctr::new(&g::CONTENT_KEY, 0, off).apply(buf),
+        );
+        let nsp = g::pfs0(&[("prog.nca", nca)]);
+        let (nsp_path, _f) = file("damaged_nsp", &nsp);
+        let out_strict =
+            std::env::temp_dir().join(format!("hc_vfs_damaged_strict_{}", std::process::id()));
+        let out_allow =
+            std::env::temp_dir().join(format!("hc_vfs_damaged_allow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_strict);
+        let _ = fs::remove_dir_all(&out_allow);
+
+        // Without allow_damaged: ExeFS hash failure aborts extraction.
+        let strict = Options::default()
+            .with_exefs_verification()
+            .with_ivfc_verification();
+        assert!(matches!(
+            extract_to_with(&nsp_path, &keys, &out_strict, &strict),
+            Err(Error::ExeFsHash { .. })
+        ));
+
+        // With allow_damaged: both ExeFS and IVFC mismatches are recorded and output is written as read.
+        let allow = Options::default()
+            .with_exefs_verification()
+            .with_ivfc_verification()
+            .allowing_damaged();
+        let report = extract_to_with(&nsp_path, &keys, &out_allow, &allow).unwrap();
+        assert_eq!(report.damaged.len(), 2, "damaged: {:?}", report.damaged);
+        assert!(report.damaged.iter().any(|d| d.starts_with("ExeFS:")));
+        assert!(report.damaged.iter().any(|d| d.starts_with("RomFS (")));
+        assert!(report.exefs_hash.is_none());
+        assert!(report.ivfc.is_none());
+        assert!(out_allow.join(EXEFS).join("main").is_file());
+        assert!(out_allow.join(ROMFS_IMG).is_file());
+        let written_romfs = fs::read(out_allow.join(ROMFS_IMG)).unwrap();
+        assert_eq!(written_romfs.len(), romfs_img.len());
+        // Make sure `romfs_img` was used for length comparison only.
+        romfs_img.clear();
+
+        let _ = fs::remove_file(&nsp_path);
+        let _ = fs::remove_dir_all(&out_strict);
+        let _ = fs::remove_dir_all(&out_allow);
+    }
+
+    #[test]
+    fn extract_html_writes_manual_nca_romfs_into_html_dir() {
+        let keys = g::keys();
+        let romfs_img = g::romfs(&[("/game.dat", b"game".to_vec())], &[]);
+        let prog = g::program_nca(g::exefs(b"html-test"), &romfs_img);
+        let manual = g::data_nca(
+            3, // Content::Manual (HtmlDocument)
+            g::TITLE,
+            &[
+                ("/html-document/index.html", b"<html>manual</html>".to_vec()),
+                ("/html-document/style.css", b"body{}".to_vec()),
+            ],
+        );
+        let nsp = g::pfs0(&[("prog.nca", prog), ("manual.nca", manual)]);
+        let (nsp_path, _f) = file("html_nsp", &nsp);
+        let out_no_html =
+            std::env::temp_dir().join(format!("hc_vfs_no_html_{}", std::process::id()));
+        let out_with_html =
+            std::env::temp_dir().join(format!("hc_vfs_with_html_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_no_html);
+        let _ = fs::remove_dir_all(&out_with_html);
+
+        // Default (extract_html == false): no html/ directory created.
+        let r0 = extract_to_with(&nsp_path, &keys, &out_no_html, &Options::default()).unwrap();
+        assert_eq!(r0.html_ncas, 0);
+        assert!(!out_no_html.join(HTML_DIR).exists());
+
+        // With extract_html == true: extracted into <out>/html/html0/...
+        let opts = Options::default().with_html();
+        let r1 = extract_to_with(&nsp_path, &keys, &out_with_html, &opts).unwrap();
+        assert_eq!(r1.html_ncas, 1);
+        assert_eq!(
+            fs::read(
+                out_with_html
+                    .join(HTML_DIR)
+                    .join("html0/html-document/index.html")
+            )
+            .unwrap(),
+            b"<html>manual</html>"
+        );
+        assert_eq!(
+            fs::read(
+                out_with_html
+                    .join(HTML_DIR)
+                    .join("html0/html-document/style.css")
+            )
+            .unwrap(),
+            b"body{}"
+        );
+
+        let _ = fs::remove_file(&nsp_path);
+        let _ = fs::remove_dir_all(&out_no_html);
+        let _ = fs::remove_dir_all(&out_with_html);
     }
 }

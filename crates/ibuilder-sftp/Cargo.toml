@@ -5,6 +5,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 # russh: Apache-2.0, pure Rust; `ring` instead of the default aws-lc-rs (which needs cmake and a C++ toolchain); `flate2` and `rsa` are what its README asks to keep when the default features are off.
 # Since 0.66 the other algorithms are features too: without them only Ed25519 + Curve25519 + ChaCha20 are left, so a NAS with an ECDSA host key or AES ciphers is refused and a

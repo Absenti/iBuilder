@@ -50,7 +50,7 @@ enum SigningInspector {
             }
             if days < 1.0 {
                 let hours = max(1, Int((days * 24.0).rounded(.down)))
-                return String(localized: "\(hours) h restantes")
+                return hours == 1 ? String(localized: "1 h restante") : String(localized: "\(hours) h restantes")
             }
             let wholeDays = Int(days.rounded(.down))
             return wholeDays == 1

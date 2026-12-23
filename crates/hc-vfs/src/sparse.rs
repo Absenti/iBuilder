@@ -779,6 +779,9 @@ pub struct SparseImage<'a> {
     len: u64,
     /// Where the section starts in the NCA; the CTR media offset counts from here.
     section_offset: u64,
+    /// For `AesCtrSkipLayerHash` (5, FW 14.0.0+): virtual offsets in `0..skip_hash_end` are the
+    /// unencrypted hash layers and are left untouched by [`Self::decrypt`]. `0` otherwise.
+    skip_hash_end: u64,
     cipher: Cipher,
 }
 
@@ -809,6 +812,7 @@ impl<'a> SparseImage<'a> {
             map,
             len,
             section_offset: 0,
+            skip_hash_end: 0,
             cipher: Cipher::None,
         })
     }
@@ -822,6 +826,13 @@ impl<'a> SparseImage<'a> {
             upper,
         };
         self.section_offset = section_offset;
+        self
+    }
+
+    /// For `AesCtrSkipLayerHash` (5, FW 14.0.0+): leaves virtual offsets `< skip_hash_end`
+    /// plaintext instead of XORing them with the AES-CTR keystream.
+    pub fn with_skip_hash_end(mut self, skip_hash_end: u64) -> SparseImage<'a> {
+        self.skip_hash_end = skip_hash_end;
         self
     }
 
@@ -884,6 +895,20 @@ impl<'a> SparseImage<'a> {
 
     /// Decrypts `buf`, which starts at `virt` — the media offset the counter uses.
     fn decrypt(&self, virt: u64, buf: &mut [u8]) {
+        let (virt, buf) = if self.skip_hash_end > 0 {
+            let end = virt.saturating_add(buf.len() as u64);
+            if end <= self.skip_hash_end {
+                return;
+            }
+            if virt < self.skip_hash_end {
+                let plain = (self.skip_hash_end - virt) as usize;
+                (self.skip_hash_end, &mut buf[plain..])
+            } else {
+                (virt, buf)
+            }
+        } else {
+            (virt, buf)
+        };
         match &self.cipher {
             Cipher::None => {}
             Cipher::Ctr { cipher, upper } => {
@@ -1285,6 +1310,63 @@ mod tests {
             &mut wrong[0x1000..0x5000],
         );
         assert_ne!(&wrong[0x1000..0x1010], &plain[..0x10]);
+    }
+
+    #[test]
+    fn skip_hash_end_leaves_hash_layer_plaintext_and_decrypts_data_layer() {
+        let key = [0x5Au8; 16];
+        let upper = 0x0000_0004_0000_0015u64;
+        let section_offset = 0x40000u64;
+        let skip_hash_end = 0x2000u64;
+        let (map, storage) = three_buckets();
+        let plain = pattern(0x3C, 0xC000);
+        let mut sealed = vec![0u8; storage as usize];
+        // Bucket 0 covers virtual 0..0x4000 at physical 0x1000..0x5000:
+        // [0..skip_hash_end) stays plaintext, [skip_hash_end..0x4000) is encrypted at its virtual offset.
+        sealed[0x1000..0x5000].copy_from_slice(&plain[0..0x4000]);
+        Ctr::decrypt(
+            &key,
+            upper,
+            section_offset + skip_hash_end,
+            &mut sealed[0x1000 + skip_hash_end as usize..0x5000],
+        );
+        // Bucket 2 covers virtual 0x8000..0xC000 (> skip_hash_end): fully encrypted.
+        sealed[0x5000..0x9000].copy_from_slice(&plain[0x8000..0xC000]);
+        Ctr::decrypt(
+            &key,
+            upper,
+            section_offset + 0x8000,
+            &mut sealed[0x5000..0x9000],
+        );
+
+        let image = SparseImage::open(&sealed, map)
+            .unwrap()
+            .ctr(&key, upper, section_offset)
+            .with_skip_hash_end(skip_hash_end);
+
+        // Entirely inside plaintext hash layer.
+        assert_same(&image.read_bytes(0, 0x2000).unwrap(), &plain[..0x2000]);
+        // Straddling the skip_hash_end boundary.
+        assert_same(
+            &image.read_bytes(0x1800, 0x1000).unwrap(),
+            &plain[0x1800..0x2800],
+        );
+        // Entirely inside encrypted data layer across buckets (including is_zero middle).
+        assert_same(
+            &image.read_bytes(0x2000, 0x2000).unwrap(),
+            &plain[0x2000..0x4000],
+        );
+        assert!(
+            image
+                .read_bytes(0x4000, 0x4000)
+                .unwrap()
+                .iter()
+                .all(|b| *b == 0)
+        );
+        assert_same(
+            &image.read_bytes(0x8000, 0x4000).unwrap(),
+            &plain[0x8000..0xC000],
+        );
     }
 
     #[test]

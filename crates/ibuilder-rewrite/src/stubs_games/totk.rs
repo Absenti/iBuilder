@@ -11,12 +11,12 @@ use crate::matching::{Function, Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use crate::{Fail, Res, hx};
-use ibuilder_a64::asm::{self, NOP, b, bl, cbnzw, stp_pre};
+use ibuilder_a64::asm::{self, NOP, b, stp_pre};
 use ibuilder_a64::cs;
 
 pub static PORT: GamePort = GamePort {
     profile: "0100F2C0115B6000",
-    digest: "21e5c5e4aa49bf57",
+    digest: "1837da8281259a60",
     frame_step: &[],
     stubs: &[],
     match_frame_step: &[(
@@ -319,156 +319,6 @@ fn parse_step(module: &Image, start: i64) -> Result<(i64, i64), MatchError> {
 }
 
 /// `find_frame_step`: locate all six Tears of the Kingdom 1.4.x timing and render-scale functions and verify every site's instructions, branches and dead registers: (found, others)
-/// `_variable_sites`: find the frame boundary, four secondary clock sites and four integer fades.
-/// Returns `None` when a different actor implementation is present (retains ordinary frame step).
-fn variable_sites(
-    module: &mut Image,
-    f: &Function,
-    reader: (i64, i64, u32),
-    reader2: i64,
-    starts: &[i64],
-) -> Option<Vec<i64>> {
-    const CLOTH_ACTORS: [(usize, &str); 3] = [
-        (
-            0x7694,
-            "107f0d7720f5c85c98ef0fd683aeab8423e95ef18619a730cb1921648581f5c2",
-        ),
-        (
-            0x2088,
-            "46cf1298f237f743d710787b1e24cdbeab4ea1bec628a9bb54a785479450eba4",
-        ),
-        (
-            0x0ee4,
-            "7d4529f36cc6038924f4be63a49ad34a2f86396e426b04a8a5d0bc85bb2f1add",
-        ),
-    ];
-    const FADE_ACTORS: [([u32; 4], &str); 3] = [
-        (
-            [0x1e380008, 0x3942792a, 0x0b080148, 0x39027928],
-            "50ae647e52a957b9bfaac8062bdaabbf64b912bcecdbb15336942ad82a7f1713",
-        ),
-        (
-            [0x1e380008, 0x0b080128, 0x39027a88, 0xfd401be8],
-            "19aa05da4276bc998aff0dcc9e945140f3a84729fa78d0f18fb2f094869a65d1",
-        ),
-        (
-            [0x1e38000a, 0x0b0a012b, 0xd503201f, 0x885f7e8c],
-            "c5a78f17fb2286d8a75cb3b34fd0b539dc8446ade05b6ca14433a5ad7e74f33e",
-        ),
-    ];
-    let (off, _, r) = reader;
-    let i = (off / 4) as usize;
-    if i < 4
-        || f.words.get(i - 4..i - 1)
-            != Some(&[0x54000080, 0x91080000 | (r << 5), 0xaa0003e1 | (r << 16)])
-        || f.words.get(i + 1) != Some(&0x52a84e08)
-    {
-        return None;
-    }
-    let actor = module
-        .locate(CLOTH_ACTORS[0].0, &[CLOTH_ACTORS[0].1])
-        .ok()?;
-    let inline = module
-        .locate(CLOTH_ACTORS[1].0, &[CLOTH_ACTORS[1].1])
-        .ok()?;
-    let outline = module
-        .locate(CLOTH_ACTORS[2].0, &[CLOTH_ACTORS[2].1])
-        .ok()?;
-    if !f.uses(&["v31"]).ok()?.is_empty() {
-        return None;
-    }
-    let te = module.text_end.max(0) as usize;
-    let mut fades = [0i64; 3];
-    for (idx, (words, fp)) in FADE_ACTORS.iter().enumerate() {
-        let mut seq = [0u8; 16];
-        for (k, w) in words.iter().enumerate() {
-            seq[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let at = find_bytes(module.image, &seq, 0, te)?;
-        if at % 4 != 0 {
-            return None;
-        }
-        let at_i = at as i64;
-        let pos = starts.partition_point(|&s| s <= at_i);
-        let start = (pos > 0)
-            .then(|| starts[pos - 1])
-            .filter(|&s| s <= at_i && at_i < module.functions[&s])?;
-        if find_bytes(module.image, &seq, at + 1, te).is_some() {
-            return None;
-        }
-        if module.fingerprint(start).ok().as_deref() != Some(*fp) {
-            return None;
-        }
-        fades[idx] = at as i64;
-    }
-    let text_word = |at: i64| -> Option<u32> {
-        let o = usize::try_from(at).ok()?;
-        let b = module.image.get(o..o.checked_add(4)?)?;
-        Some(u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let address = |page_at: i64, load_at: i64, width: i64| -> Option<i64> {
-        let page = text_word(page_at)?;
-        let load = text_word(load_at)?;
-        let disp = signed((((page >> 5) & 0x7ffff) << 2) | ((page >> 29) & 3), 21);
-        Some((page_at & !0xfff) + disp * 4096 + (((load >> 10) & 0xfff) as i64) * width)
-    };
-    let [first, second, pre_actor] = fades;
-    for (page, load, value) in [
-        (actor + 0x43a4, actor + 0x43ac, 1.0f32 / 30.0f32),
-        (outline + 0x750, outline + 0x758, 1.0f32 / 30.0f32),
-        (first - 12, first - 8, 2.1f32),
-        (second - 16, second - 8, 2.1f32),
-        (pre_actor - 12, pre_actor - 8, 2.1f32),
-        (pre_actor + 0x70, pre_actor + 0x74, 2.1f32),
-    ] {
-        let literal = address(page, load, 4)?;
-        let lo = usize::try_from(literal).ok()?;
-        if literal < module.text_end
-            || module.image.get(lo..lo.checked_add(4)?) != Some(&value.to_le_bytes()[..])
-        {
-            return None;
-        }
-    }
-    if text_word(reader2 - 16)? & 0x9f00001f != 0x90000008
-        || text_word(reader2 - 4)? & 0xffc003ff != 0xf9400108
-        || text_word(reader2 + 4)? != 0xf9400114
-    {
-        return None;
-    }
-    let mgr = address(reader2 - 16, reader2 - 4, 8)?;
-    for (page, load) in [
-        (first - 0x13c, first - 0x134),
-        (second - 0x124, second - 0x11c),
-        (pre_actor - 0x94, pre_actor - 0x8c),
-    ] {
-        if address(page, load, 8)? != mgr {
-            return None;
-        }
-    }
-    let (call_a, call_b) = (actor + 0x441c, outline + 0x788);
-    let target_a = call_a + 4 * signed(text_word(call_a)? & 0x3ffffff, 26);
-    let target_b = call_b + 4 * signed(text_word(call_b)? & 0x3ffffff, 26);
-    if target_a != target_b {
-        return None;
-    }
-    Some(
-        [
-            actor + 0x1e7c,
-            inline + 0x698,
-            call_a,
-            call_b,
-            target_a,
-            first,
-            second,
-            pre_actor,
-            pre_actor + 0x7c,
-        ]
-        .into_iter()
-        .map(|at| at - f.start)
-        .collect(),
-    )
-}
-
 fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
     let (img, te) = (module.image, module.text_end);
     let text: Vec<u32> = f.text_words().collect();
@@ -741,7 +591,7 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
     let view_info = (view_addr - view_start, dyn_hits[0]);
 
     let (r1, r2) = (read1_info, read2_info);
-    let mut values = vec![
+    let values = vec![
         ("step", vec![step_info.0, step_info.1]),
         ("read1", vec![r1.0, r1.1, r1.2 as i64]),
         ("read2", vec![r2.0, r2.1, r2.2 as i64]),
@@ -752,9 +602,6 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         ("swap", vec![swap_info.0, swap_info.1 as i64]),
         ("view", vec![view_info.0, view_info.1]),
     ];
-    if let Some(var) = variable_sites(module, f, r1, read2_start + r2.0, &starts) {
-        values.push(("variable", var));
-    }
     Ok(Found {
         values,
         others: vec![
@@ -854,170 +701,6 @@ fn found<const N: usize>(ctx: &StubCtx, key: &str) -> Res<[i64; N]> {
     <[i64; N]>::try_from(v).map_err(|_| Fail::new("ValueError: wrong number of values to unpack"))
 }
 
-fn variable_step(ctx: &mut StubCtx, reader: [i64; 3], sites: &[i64]) -> Res<()> {
-    let [off, _, r] = reader;
-    let r = r as u32;
-    let join = ctx.base + off;
-    let decision = join - 16;
-    ctx.site(decision, "80000054")?; // b.eq join, over the optional setter
-    let legacy = ctx.here();
-    ctx.emit(0xf901861f); // str xzr,[x16,#0x308]
-    ctx.emit(0xa8c147f0); // ldp x16,x17,[sp],#16
-    ctx.emit(0x54000041); // b.ne +8
-    let w = b(ctx.here(), join)?;
-    ctx.emit(w);
-    let w = b(ctx.here(), decision + 4)?;
-    ctx.emit(w);
-    let start = ctx.here();
-    ctx.emit(stp_pre(16, 17, 31, -16));
-    let w = asm::adrp(16, ctx.here(), ctx.state)?;
-    ctx.emit(w);
-    ctx.emit(0xb9400211);
-    let w = cbnzw(17, ctx.here(), legacy)? ^ 0x01000000;
-    ctx.emit(w);
-    ctx.emit(0xb9400611);
-    let w = cbnzw(17, ctx.here(), legacy)?;
-    ctx.emit(w);
-    ctx.emit(0xf9418211);
-    let w = cbnzw(17, ctx.here(), legacy)? ^ 0x01000000;
-    ctx.emit(w);
-    for w in [
-        0x1e270220u32,
-        0xd360fe28,
-        0xb9430a11,
-        0x4a510631,
-        0x12000231,
-        0x0b080631,
-        0x1e260008,
-        0xaa088231,
-        0xf9018611,
-        0x1e27d01f,
-        0x1e201bff,
-        0xbd02241f | (r << 5),
-        0x1e3803f1,
-        0xb9025011 | (r << 5),
-        0x1e22c000,
-        0x1e67d01f,
-        0x1e7f1800,
-        0xfd400e1f,
-        0x1e602be0,
-        0xfd000e00,
-        0xa8c147f0,
-    ] {
-        ctx.emit(w);
-    }
-    let w = b(ctx.here(), join)?;
-    ctx.emit(w);
-    let w = b(decision, start)?;
-    ctx.put(
-        decision,
-        &[w],
-        "latch measured game time once before the two frame-step readers",
-    );
-
-    if sites.len() != 9 {
-        return Err(Fail::new("ValueError: wrong number of variable sites"));
-    }
-    let inline_a = ctx.base + sites[0];
-    let inline_b = ctx.base + sites[1];
-    let call_a = ctx.base + sites[2];
-    let call_b = ctx.base + sites[3];
-    let callee = ctx.base + sites[4];
-    let fades = [
-        ctx.base + sites[5],
-        ctx.base + sites[6],
-        ctx.base + sites[7],
-        ctx.base + sites[8],
-    ];
-    for (site, mul, seconds, ratio, store) in [
-        (
-            inline_a,
-            0x1e200940u32,
-            0x1e3f0800u32,
-            0x1e3f095fu32,
-            0xbd0367ffu32,
-        ),
-        (inline_b, 0x1e210801, 0x1e3f0821, 0x1e3f081f, 0xbd0117ff),
-    ] {
-        ctx.site(site, &word_hex(mul))?;
-        let start = ctx.here();
-        let w = asm::adrp(8, ctx.here(), ctx.state)?;
-        ctx.emit(w);
-        for w in [
-            0xb9430d08, 0x340000a8, 0x1e27011f, seconds, ratio, store, mul,
-        ] {
-            ctx.emit(w);
-        }
-        let w = b(ctx.here(), site + 4)?;
-        ctx.emit(w);
-        let w = b(site, start)?;
-        ctx.put(
-            site,
-            &[w],
-            "advance the inline cloth and hair clock by the latched interval",
-        );
-    }
-    let start = ctx.here();
-    let w = asm::adrp(8, ctx.here(), ctx.state)?;
-    ctx.emit(w);
-    for w in [
-        0xb9430d08u32,
-        0x34000088,
-        0x1e270104,
-        0x1e240842,
-        0x1e240863,
-    ] {
-        ctx.emit(w);
-    }
-    let w = b(ctx.here(), callee)?;
-    ctx.emit(w);
-    for site in [call_a, call_b] {
-        let orig = bl(site, callee)?;
-        ctx.site(site, &word_hex(orig))?;
-        let w = bl(site, start)?;
-        ctx.put(
-            site,
-            &[w],
-            "advance only the explicit actor animation clock by the latched interval",
-        );
-    }
-    for (site, rd) in fades.into_iter().zip([8u32, 8, 10, 10]) {
-        let convert = 0x1e380000 | rd;
-        ctx.site(site, &word_hex(convert))?;
-        let start = ctx.here();
-        let w = asm::adrp(16, ctx.here(), ctx.state)?;
-        ctx.emit(w);
-        for w in [
-            0xf9418610u32,
-            0xd360fe11,
-            0x34000151,
-            0x1e27023f,
-            0x1e3f181f,
-            0x1e3803e0 | rd,
-            0x53017e11,
-            0x0a000210 | (rd << 16),
-            0x12000210,
-            0x1b114000 | (rd << 5) | rd,
-            0x13017c00 | (rd << 5) | rd,
-        ] {
-            ctx.emit(w);
-        }
-        let w = b(ctx.here(), site + 4)?;
-        ctx.emit(w);
-        ctx.emit(convert);
-        let w = b(ctx.here(), site + 4)?;
-        ctx.emit(w);
-        let w = b(site, start)?;
-        ctx.put(
-            site,
-            &[w],
-            "advance the integer fade across elapsed clock ticks",
-        );
-    }
-    ctx.add_capability("FRAME_STEP_VARIABLE");
-    Ok(())
-}
-
 /// Assemble the frame-step and render-scale stubs at the six verified functions (ctx.base = read1, ctx.others = the other five, ctx.found = function-relative sites and registers)
 fn stub(ctx: &mut StubCtx) -> Res<()> {
     let st = ctx.state;
@@ -1030,10 +713,6 @@ fn stub(ctx: &mut StubCtx) -> Res<()> {
         other(ctx, "view render size")?,
     );
     let [step_off, epilogue_off] = found::<2>(ctx, "step")?;
-    if let Ok(var) = ctx.found_get("variable").map(|v| v.to_vec()) {
-        let r1 = found::<3>(ctx, "read1")?;
-        variable_step(ctx, r1, &var)?;
-    }
     // frame step (replaces ldrb w9,[x0,#0x58], the first instruction after the prologue)
     ctx.site(step + step_off, "09604139")?;
     let start = ctx.here();

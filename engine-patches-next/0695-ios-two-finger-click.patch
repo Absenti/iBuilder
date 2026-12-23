@@ -1,0 +1,84 @@
+# iBuilderNX (Claude) 2026-12-22: a two-finger tap is one right click for a game that reads the Joy-Con 2 mouse (Pokopia), not left, right, left (DmTouchClick.h, tested by load/tests/test_touch_click.m).
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -40,6 +40,7 @@
+ #include <stdatomic.h>
+ #import "DmLayout.h"
+ #import "DmPadGeometry.h"
++#import "DmTouchClick.h"
+ #import "DmGameMenu.h"
+ 
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+@@ -357,6 +358,7 @@
+     BOOL _hidden[P_N];                             // hidden touch controls (all shown by default)
+     int _padScaleOverride, _padOpacity;            // per-game size override (0 = follow DM_TOUCH_SIZE, else 80/100/120 %) and opacity (25/50/75/100 %)
+     UIColor *_cIdle, *_cOn, *_cLine, *_cRingFill, *_cText, *_cTextOn;   // opacity-scaled leaf layer colors (keeps _controls.opacity == 1)
++    DmTouchClick _click;                          // the touches as its buttons (DmTouchClick.h)
+     CGPoint _nmLast; BOOL _nmActive;              // virtual Switch 2 Nmouse state for unclaimed touches / pointer hover
+     UIHoverGestureRecognizer *_nmHover API_AVAILABLE(ios(13.4));
+ }
+@@ -1007,14 +1009,22 @@
+     }
+     dm_touch_set(t, n);
+     if (dm_joy_mouse_wanted()) {
++        CGPoint at = n > 0 ? CGPointMake(t[0].x * b.size.width, t[0].y * b.size.height) : CGPointZero; int again;
++        uint32_t click = dm_touch_click(&_click, n, (float)at.x, (float)at.y, (uint64_t)(CACurrentMediaTime() * 1000), &again);
++        uint32_t btn = (click & 1 ? DM_HOST_MOUSE_LEFT : 0u) | (click & 2 ? DM_HOST_MOUSE_RIGHT : 0u);
++        if (again) {
++            __weak DmGamepad *weak = self;
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(again + 1) * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ DmGamepad *s = weak; if (s && s == g_view && s.window) [s pushGame]; });
++        }
+         if (n > 0) {
+             CGPoint p = CGPointMake(t[0].x, t[0].y);
+-            uint32_t btn = n >= 2 ? DM_HOST_MOUSE_RIGHT : DM_HOST_MOUSE_LEFT;
+             float dx = _nmActive ? (float)((p.x - _nmLast.x) * b.size.width) : 0.f;
+             float dy = _nmActive ? (float)((p.y - _nmLast.y) * b.size.height) : 0.f;
+             uint32_t flags = DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_SURFACE | (_nmActive ? DM_HOST_MOUSE_FLAG_REL : 0u);
+             _nmLast = p; _nmActive = YES;
+             dm_host_mouse((float)p.x, (float)p.y, dx, dy, 0, 0, btn, flags);
++        } else if (_nmActive && btn) {   // a tap that ended before the wait did
++            dm_host_mouse((float)_nmLast.x, (float)_nmLast.y, 0.f, 0.f, 0, 0, btn, DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_SURFACE);
+         } else if (_nmActive) {
+             _nmActive = NO;
+             dm_host_mouse((float)_nmLast.x, (float)_nmLast.y, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_ABS);
+@@ -1119,7 +1129,7 @@
+ }
+ - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
+ - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
+-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; if (_nmActive || dm_joy_mouse_wanted()) { _nmActive = NO; dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET); } [self pushGame]; [self recompute]; }
++- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; _click = (DmTouchClick){0}; if (_nmActive || dm_joy_mouse_wanted()) { _nmActive = NO; dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET); } [self pushGame]; [self recompute]; }
+ 
+ // ---- Shapes ----
+ static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
+diff --git a/dm/ios/Sources/DmTouchClick.h b/dm/ios/Sources/DmTouchClick.h
+--- a/dm/ios/Sources/DmTouchClick.h
++++ b/dm/ios/Sources/DmTouchClick.h
+@@ -0,0 +1,27 @@
++// iBuilderNX: touches as mouse buttons, for a game that reads the Joy-Con 2 mouse (DmGamepad.m pushGame): one finger is the left button, two are the right one. Two fingers never land
++// or leave in one event, so a two-finger tap read as left, right, left. The first finger therefore waits a moment for a second one before it presses (a move, or a quick lift, ends the
++// wait), and the finger left after a right click presses nothing. Pure, so load/tests/test_touch_click.m checks it
++#pragma once
++#include <math.h>
++#include <stdint.h>
++
++enum { DM_CLICK_WAIT_MS = 80, DM_CLICK_TAP_MS = 50 };   // how long the first finger waits, how long a tap that ended within the wait holds the button
++typedef struct { enum { DM_CLICK_IDLE, DM_CLICK_WAIT, DM_CLICK_LEFT, DM_CLICK_RIGHT, DM_CLICK_SPENT, DM_CLICK_TAP } mode; uint64_t at; float x, y; } DmTouchClick;
++
++// One step: n fingers down, the first at x, y (points), the time in ms. Returns the buttons (bit 0 left, bit 1 right); *again = call again after that many ms even without a touch event (0 no)
++static inline uint32_t dm_touch_click(DmTouchClick *c, int n, float x, float y, uint64_t ms, int *again) {
++    uint64_t age = ms - c->at;
++    *again = 0;
++    if (n >= 2) { c->mode = DM_CLICK_RIGHT; return 2; }
++    if (n == 1) {
++        if (c->mode == DM_CLICK_IDLE || c->mode == DM_CLICK_TAP) { *c = (DmTouchClick){DM_CLICK_WAIT, ms, x, y}; age = 0; }
++        if (c->mode == DM_CLICK_WAIT && (age >= DM_CLICK_WAIT_MS || hypotf(x - c->x, y - c->y) > 8)) c->mode = DM_CLICK_LEFT;
++        if (c->mode == DM_CLICK_WAIT) *again = (int)(DM_CLICK_WAIT_MS - age);
++        if (c->mode == DM_CLICK_RIGHT) c->mode = DM_CLICK_SPENT;
++        return c->mode == DM_CLICK_LEFT;
++    }
++    if (c->mode == DM_CLICK_WAIT) { c->mode = DM_CLICK_TAP; c->at = ms; age = 0; }
++    if (c->mode == DM_CLICK_TAP && age < DM_CLICK_TAP_MS) { *again = (int)(DM_CLICK_TAP_MS - age); return 1; }
++    c->mode = DM_CLICK_IDLE;
++    return 0;
++}

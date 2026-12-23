@@ -13,7 +13,7 @@ enum LaunchRecovery {
         guard !done else { return nil }
         done = true
         // `consumePendingRelaunchIfReady` (RootView) may have read it first: its verdict is then the one kept
-        let previous = RunJournal.previousRun() ?? RunJournal.lastVerdict
+        let verdict = RunJournal.previousRun() ?? RunJournal.lastVerdict
         ResumeBuild.shared.load(library: library)
         ResumeBuild.shared.presentAtLaunch(library: library, chain: chain, queue: queue)
         // « Médecin automatique »: the result of a test boot that ended with the process, or the crash a play run left (System/FlagDoctor.swift)
@@ -21,7 +21,7 @@ enum LaunchRecovery {
             library.refresh()
             shelf.notice = line
         }
-        return previous
+        return verdict.flatMap { $0.endedCleanly ? nil : $0 }
     }
 }
 
@@ -42,6 +42,7 @@ struct LibraryView: View {
     @State private var filter: LibraryFilter = .all
     @State private var sortMode: LibrarySort = LibrarySort(rawValue: UIPrefs.librarySort) ?? .recent
     @State private var previous: RunJournal.Verdict?
+    @State private var showLastRunLog = false
     @State private var copyChoice = false
     @State private var pickFolder = false
     @State private var folderSheet: FolderImportModel?
@@ -126,10 +127,6 @@ struct LibraryView: View {
                         Spacer(minLength: 0)
                     }
                     ExportedAppsSection()
-                    if let notice = shelf.notice {
-                        Text(notice).font(Theme.body(12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity)
-                            .onTapGesture { shelf.notice = nil }
-                    }
                 }
                 .padding(.horizontal, Theme.inset)
                 .padding(.top, 8)
@@ -140,13 +137,33 @@ struct LibraryView: View {
             }
         }
         .scrollIndicators(.hidden)
+        // over the games, as in landscape: at the end of the page, under every game and export, nobody saw why a launch was refused
+        .overlay(alignment: .bottom) {
+            if let notice = shelf.notice {
+                Text(notice).font(Theme.body(13, .medium)).foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Theme.surface.opacity(0.96)))
+                    .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Theme.line))
+                    .padding(.horizontal, 16).padding(.bottom, 10)
+                    .onTapGesture { shelf.notice = nil }
+                    .accessibilityIdentifier("library-notice")
+            }
+        }
         .refreshable { games.scan(); library.refresh(); sources.refreshAll() }
         .onChange(of: scenePhase) { _, phase in if phase == .active { games.scan(); library.refresh() } }
         .onChange(of: games.files) { _, _ in library.refresh() }
         .onChange(of: library.imports) { _, imports in remoteCovers.scanLocalImports(imports) }
-        .onAppear { games.prepare(); library.refresh(); remoteCovers.scanLocalImports(library.imports) }
+        .onAppear {
+            games.prepare(); library.refresh(); remoteCovers.scanLocalImports(library.imports)
+            if IPAExport.interruptedAtLaunch { IPAExport.interruptedAtLaunch = false; shelf.notice = IPAExport.interruptedText }
+        }
+        .onChange(of: chain.running) { _, running in if running { previous = nil } }
         .task {
-            if let v = await LaunchRecovery.run(library: library, chain: chain, queue: queue, shelf: shelf) { previous = v }
+            if let v = await LaunchRecovery.run(library: library, chain: chain, queue: queue, shelf: shelf),
+               ResumeBuild.shared.note == nil {
+                previous = v
+            }
         }
         .confirmationDialog("Cette installation ne permet pas l'ouverture sur place", isPresented: $copyChoice, titleVisibility: .visible) {
             Button("Ouvrir le dossier Games (aucune copie)") { games.openInFiles() }
@@ -164,6 +181,7 @@ struct LibraryView: View {
         .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { folderSheet = FolderImportModel(folder: url) }
         }
+        .sheet(isPresented: $showLastRunLog) { BuildLogSheet().environmentObject(chain) }
         .sheet(item: $folderSheet) { model in
             FolderImportSheet(model: model).environmentObject(sources).environmentObject(library)
         }
@@ -383,9 +401,8 @@ struct LibraryView: View {
         }
         ResumeBanner()
         if let previous, ResumeBuild.shared.note == nil {
-            Banner(text: "iOS a mis fin au dernier run (\(previous.kindText)) — voir le log", level: .warn, symbol: "exclamationmark.triangle.fill") {
-                shelf.requestedBuildTab = "builds"
-                shelf.requestedTab = "Build"
+            Banner(text: previous.notice, level: .warn, symbol: "exclamationmark.triangle.fill") {
+                showLastRunLog = true   // the log itself, as the banner says: the Build tab has nothing about a game that crashed
                 self.previous = nil
             }
         }
@@ -465,8 +482,8 @@ extension ShelfItem {
         var parts: [String] = []
         if let version, !version.isEmpty { parts.append(version) }
         if let t = titleId, t.count == 16, t.hasPrefix("0100") || t.hasPrefix("0400") || kind == "NUP" {
-            parts.append(kind == "NUP" ? "Switch 2 · .nup" : (kind.isEmpty ? "Switch" : "Switch · .\(kind.lowercased())"))
-        } else if !kind.isEmpty { parts.append(".\(kind.lowercased())") }
+            parts.append(kind == "NUP" ? "Switch 2 · .nup" : (kind.isEmpty ? "Switch" : kind == "DUMP" ? "Switch · dump" : "Switch · .\(kind.lowercased())"))
+        } else if kind == "DUMP" { parts.append("dump") } else if !kind.isEmpty { parts.append(".\(kind.lowercased())") }
         if let extras { parts.append(extras) }
         if size > 0 { parts.append(byteText(size)) }
         switch state {
@@ -497,14 +514,24 @@ struct StateButtons: View {
             }
             switch item.state {
             case .cloudOnly:
-                CapsuleButton(title: "Télécharger", symbol: "icloud.and.arrow.down", height: height, font: font) {
+                let paused = item.remote.map(sources.isPaused) ?? false
+                CapsuleButton(title: paused ? "Reprendre" : "Télécharger", symbol: paused ? "play.fill" : "icloud.and.arrow.down", height: height, font: font) {
                     if let r = item.remote { sources.download(r) }
                 }
             case .downloading:
-                CapsuleButton(title: "Annuler", symbol: "xmark", kind: .secondary, height: height, font: font - 1,
-                              enabled: sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false) {
+                let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+                let canPause = item.remote.map(sources.canPause) ?? false
+                let isPausing = item.remote.map(sources.isPausing) ?? false
+                if canPause || isPausing {
+                    CapsuleButton(title: isPausing ? "Mise en pause…" : "Pause", symbol: "pause.fill", kind: .secondary, height: height, font: font - 1,
+                                  enabled: canPause && !isPausing) {
+                        if let r = item.remote { sources.pause(r) }
+                    }
+                }
+                RoundIconButton(symbol: "xmark", size: height, label: "Annuler le téléchargement") {
                     if let r = item.remote { sources.cancel(r) }
                 }
+                .disabled(!canCancel)
             case .building:
                 CapsuleButton(title: "Voir le build", symbol: "list.bullet.rectangle", kind: .secondary, height: height, font: font - 1) {
                     shelf.requestedBuildTab = "builds"
@@ -516,7 +543,7 @@ struct StateButtons: View {
                 }
             case .notBuilt:
                 CapsuleButton(title: chain.running ? "Mettre en file" : "Build", symbol: chain.running ? "list.number" : "hammer.fill",
-                              height: height, font: font, enabled: (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun) {
+                              height: height, font: font, enabled: (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun) {
                     shelf.build(item, library: library, chain: chain, queue: queue)
                 }
             case .built:
@@ -550,21 +577,21 @@ struct ItemMenu: View {
             Button { shelf.sheet = item } label: { Label("Fiche Perf & Réglages", systemImage: "slider.horizontal.3") }
             if let tid = item.game?.id ?? item.titleId, !tid.isEmpty {
                 Menu {
-                    Button { GameSettingsFile.applyBuiltInPreset("standard", to: tid); shelf.notice = String(localized: "Profil Standard appliqué.") } label: { Text("Standard") }
-                    Button { GameSettingsFile.applyBuiltInPreset("memory", to: tid); shelf.notice = String(localized: "Profil Mémoire appliqué.") } label: { Text("Mémoire") }
-                    Button { GameSettingsFile.applyBuiltInPreset("performance_8gb", to: tid); shelf.notice = String(localized: "Profil Éco 8 Go appliqué.") } label: { Text("Éco 8 Go") }
+                    Button { GameSettingsFile.applyBuiltInPreset("standard", to: tid); shelf.flashNotice(String(localized: "Profil Standard appliqué.")) } label: { Text("Standard") }
+                    Button { GameSettingsFile.applyBuiltInPreset("memory", to: tid); shelf.flashNotice(String(localized: "Profil Mémoire appliqué.")) } label: { Text("Mémoire") }
+                    Button { GameSettingsFile.applyBuiltInPreset("performance_8gb", to: tid); shelf.flashNotice(String(localized: "Profil Éco 8 Go appliqué.")) } label: { Text("Éco 8 Go") }
                     if GameSettingsFile.supports40(tid) {
-                        Button { GameSettingsFile.applyBuiltInPreset("quality_40", to: tid); shelf.notice = String(localized: "Profil Fluide 40 appliqué.") } label: { Text("Fluide 40") }
+                        Button { GameSettingsFile.applyBuiltInPreset("quality_40", to: tid); shelf.flashNotice(String(localized: "Profil Fluide 40 appliqué.")) } label: { Text("Fluide 40") }
                     }
-                    Button { GameSettingsFile.applyBuiltInPreset("coolboost", to: tid); shelf.notice = String(localized: "Profil CoolBoost appliqué.") } label: { Text("CoolBoost") }
-                    Button { GameSettingsFile.applyBuiltInPreset("turbo_fps", to: tid); shelf.notice = String(localized: "Profil Turbo FPS appliqué.") } label: { Text("Turbo FPS") }
+                    Button { GameSettingsFile.applyBuiltInPreset("coolboost", to: tid); shelf.flashNotice(String(localized: "Profil CoolBoost appliqué.")) } label: { Text("CoolBoost") }
+                    Button { GameSettingsFile.applyBuiltInPreset("turbo_fps", to: tid); shelf.flashNotice(String(localized: "Profil Turbo FPS appliqué.")) } label: { Text("Turbo FPS") }
                     let customs = CustomProfilesStore.load(from: GameSettingsFile.customProfilesURL)
                     if !customs.isEmpty {
                         Divider()
                         ForEach(customs) { cp in
                             Button {
                                 GameSettingsFile.applyCustomProfile(cp, to: tid)
-                                shelf.notice = String(localized: "Profil « \(cp.name) » appliqué.")
+                                shelf.flashNotice(String(localized: "Profil « \(cp.name) » appliqué."))
                             } label: { Text(cp.name) }
                         }
                     }
@@ -590,22 +617,35 @@ struct ItemMenu: View {
         case .building:
             Button { shelf.requestedBuildTab = "builds"; shelf.requestedTab = "Build" } label: { Label("Voir le build", systemImage: "list.bullet.rectangle") }
         case .cloudOnly:
-            Button { if let r = item.remote { sources.download(r) } } label: { Label("Télécharger", systemImage: "icloud.and.arrow.down") }
+            let paused = item.remote.map(sources.isPaused) ?? false
+            Button { if let r = item.remote { sources.download(r) } } label: {
+                Label(paused ? "Reprendre le téléchargement" : "Télécharger", systemImage: paused ? "play.fill" : "icloud.and.arrow.down")
+            }
+            if paused {
+                Button(role: .destructive) { if let r = item.remote { sources.cancel(r) } } label: { Label("Annuler le téléchargement", systemImage: "xmark") }
+            }
         case .downloading:
-            Button { if let r = item.remote { sources.cancel(r) } } label: { Label("Annuler le téléchargement", systemImage: "xmark") }
+            if item.remote.map(sources.canPause) == true {
+                Button { if let r = item.remote { sources.pause(r) } } label: { Label("Mettre en pause", systemImage: "pause.fill") }
+            }
+            Button(role: .destructive) { if let r = item.remote { sources.cancel(r) } } label: { Label("Annuler le téléchargement", systemImage: "xmark") }
         }
         if local && item.state != .building {
             if item.game != nil || item.importEntry != nil {
                 Button { shelf.pickingCover = item } label: { Label("Choisir une couverture…", systemImage: "photo") }
             }
-            if (item.importEntry != nil || item.external != nil) && item.kind != "NUP" {
+            if (item.importEntry != nil || item.external != nil) && item.kind != "NUP" && item.kind != "DUMP" {
                 Button { shelf.pickingUpdate = item } label: { Label("Ajouter mise à jour ou DLC…", systemImage: "plus.square.on.square") }
-                if let tid = item.game?.id ?? item.titleId, !tid.isEmpty {
-                    Button { shelf.pickingDLC = item } label: { Label("Gérer les DLC…", systemImage: "puzzlepiece.extension") }
-                }
+            }
+            // a .nup or a dump takes no .nsp update but does take attached .nsp DLC (its game page shows them too)
+            if item.importEntry != nil || item.external != nil, let tid = item.game?.id ?? item.titleId, !tid.isEmpty {
+                Button { shelf.pickingDLC = item } label: { Label("Gérer les DLC…", systemImage: "puzzlepiece.extension") }
             }
             if item.state == .built, item.importEntry != nil || item.external != nil {
-                Button { shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: { Label("Reconstruire (mettre en file)", systemImage: "arrow.clockwise") }
+                // starts at once when nothing runs, waits its turn otherwise (`Shelf.build`)
+                Button { shelf.build(item, library: library, chain: chain, queue: queue) } label: {
+                    Label(chain.running ? String(localized: "Reconstruire (mettre en file)") : String(localized: "Reconstruire"), systemImage: "arrow.clockwise")
+                }
             } else if item.state == .notBuilt {
                 Button { shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: { Label("Ajouter à la file de build", systemImage: "list.number") }
             }
@@ -909,7 +949,7 @@ struct CoverFlowStage: View {
             .opacity(disabled ? 0.45 : 1)
 
         case .notBuilt:
-            let enabled = (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+            let enabled = (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
             Button { shelf.build(item, library: library, chain: chain, queue: queue) } label: {
                 HStack(spacing: 9) {
                     Image(systemName: chain.running ? "list.number" : "hammer.fill").font(.system(size: 15))
@@ -960,10 +1000,11 @@ struct CoverFlowStage: View {
             .buttonStyle(.plain)
 
         case .cloudOnly:
+            let paused = item.remote.map(sources.isPaused) ?? false
             Button { if let r = item.remote { sources.download(r) } } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "arrow.down.circle.fill").font(.system(size: 16))
-                    Text("Télécharger").font(Theme.body(16, .semibold))
+                    Image(systemName: paused ? "play.fill" : "arrow.down.circle.fill").font(.system(size: 16))
+                    Text(paused ? "Reprendre" : "Télécharger").font(Theme.body(16, .semibold))
                 }
                 .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 26)
@@ -975,19 +1016,35 @@ struct CoverFlowStage: View {
 
         case .downloading:
             let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
-            Button { if let r = item.remote { sources.cancel(r) } } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "xmark").font(.system(size: 15, weight: .bold))
-                    Text("Annuler").font(Theme.body(16, .semibold))
+            let canPause = item.remote.map(sources.canPause) ?? false
+            let isPausing = item.remote.map(sources.isPausing) ?? false
+            HStack(spacing: 10) {
+                if canPause || isPausing {
+                    Button { if let r = item.remote { sources.pause(r) } } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "pause.fill").font(.system(size: 15, weight: .bold))
+                            Text(isPausing ? "Pause…" : "Pause").font(Theme.body(16, .semibold))
+                        }
+                        .foregroundStyle(Theme.text)
+                        .padding(.horizontal, 22)
+                        .frame(height: 56)
+                        .background(Theme.raised, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.line))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canPause || isPausing)
                 }
-                .foregroundStyle(Theme.error)
-                .padding(.horizontal, 26)
-                .frame(height: 56)
-                .background(Theme.raised, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.error.opacity(0.35)))
+
+                Button { if let r = item.remote { sources.cancel(r) } } label: {
+                    Image(systemName: "xmark").font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Theme.error)
+                        .frame(width: 56, height: 56)
+                        .background(Theme.raised, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.error.opacity(0.35)))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canCancel)
             }
-            .buttonStyle(.plain)
-            .disabled(!canCancel)
         }
     }
 
@@ -1102,7 +1159,7 @@ struct GridView: View {
         case .built:
             CapsuleButton(title: "Jouer", symbol: "play.fill", height: 36, font: 13, enabled: !chain.running && DeviceCompat.canRun) { shelf.play(item) }
         case .notBuilt:
-            CapsuleButton(title: chain.running ? "File" : "Build", symbol: "hammer.fill", height: 36, font: 13, enabled: (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun) {
+            CapsuleButton(title: chain.running ? "File" : "Build", symbol: "hammer.fill", height: 36, font: 13, enabled: (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun) {
                 shelf.build(item, library: library, chain: chain, queue: queue)
             }
         case .paused:
@@ -1112,10 +1169,19 @@ struct GridView: View {
         case .building:
             CapsuleButton(title: "Voir", symbol: "list.bullet.rectangle", kind: .secondary, height: 36, font: 13) { shelf.requestedBuildTab = "builds"; shelf.requestedTab = "Build" }
         case .cloudOnly:
-            CapsuleButton(title: "Télécharger", symbol: "icloud.and.arrow.down", height: 36, font: 13) { if let r = item.remote { sources.download(r) } }
+            let paused = item.remote.map(sources.isPaused) ?? false
+            CapsuleButton(title: paused ? "Reprendre" : "Télécharger", symbol: paused ? "play.fill" : "icloud.and.arrow.down", height: 36, font: 13) { if let r = item.remote { sources.download(r) } }
         case .downloading:
-            CapsuleButton(title: "Annuler", symbol: "xmark", kind: .secondary, height: 36, font: 13,
-                          enabled: sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false) { if let r = item.remote { sources.cancel(r) } }
+            let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+            let canPause = item.remote.map(sources.canPause) ?? false
+            let isPausing = item.remote.map(sources.isPausing) ?? false
+            if canPause || isPausing {
+                CapsuleButton(title: isPausing ? "Pause…" : "Pause", symbol: "pause.fill", kind: .secondary, height: 36, font: 13,
+                              enabled: canPause && !isPausing) { if let r = item.remote { sources.pause(r) } }
+            } else {
+                CapsuleButton(title: "Annuler", symbol: "xmark", kind: .secondary, height: 36, font: 13,
+                              enabled: canCancel) { if let r = item.remote { sources.cancel(r) } }
+            }
         }
     }
 }
@@ -1139,7 +1205,7 @@ struct PreparingBanner: View {
             Text("Import impossible : \(failure)").font(Theme.body(12)).foregroundStyle(Theme.muted)
                 .onTapGesture { games.clearPreparingFailure() }
         } else if let made = games.preparingNotice {
-            Text("\(made) ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoutez le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier.")
+            Text("\(made) ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoute le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
                 .onTapGesture { games.clearPreparingNotice() }
         }

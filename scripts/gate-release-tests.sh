@@ -17,7 +17,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CRATES=(hc-vfs ibuilder-nup ibuilder-macho ibuilder-sign hc-ota ibuilder-mods ibuilder-export ibuilder-shadersplit)
+CRATES=(hc-vfs ibuilder-nup ibuilder-macho ibuilder-sign hc-ota ibuilder-mods ibuilder-export ibuilder-shadersplit ibuilder-shaderbuild)
 
 ARGS=()
 for c in "${CRATES[@]}"; do ARGS+=(-p "$c"); done

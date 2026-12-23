@@ -47,7 +47,8 @@ private struct SafeFileImporter: ViewModifier {
     let onCompletion: (Result<[URL], Error>) -> Void
 
     func body(content: Content) -> some View {
-        if ImportMode.copyOnly {
+        let folderOnly = !types.isEmpty && types.allSatisfy { $0.conforms(to: .folder) }
+        if ImportMode.copyOnly && !folderOnly {
             content.onChange(of: isPresented) { _, on in
                 guard on else { return }
                 CopyPicker.shared.present(types: types, multiple: multiple) { urls in

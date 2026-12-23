@@ -3,3 +3,4 @@
 "CFBundleName" = "iBuilderNX";
 "NSLocalNetworkUsageDescription" = "iBuilderNX 使用本地网络进行本地多人游戏（查找同一 Wi-Fi 上的其他玩家），并连接你输入地址的 HyperForge 游戏服务器。";
 "NSPhotoLibraryAddUsageDescription" = "iBuilderNX 会将你从游戏菜单拍摄的截图和视频保存到“照片”。它不会读取你的照片图库。";
+"NSBluetoothAlwaysUsageDescription" = "iBuilderNX 使用蓝牙连接 Nintendo Switch 2 控制器（Joy-Con 2 和 Pro Controller 2）。";

@@ -358,7 +358,9 @@ impl LeviathanLzTable {
 
             if matchlen == 9 {
                 matchlen = len_stream.next_back().msg_of(&"len stream empty")? as usize + 6;
-                self.assert_le(matchlen, (dst_end - dst) - 8)?;
+                self.assert_le(dst, dst_end)?;
+                let room = (dst_end - dst).checked_sub(8).err()?;
+                self.assert_le(matchlen, room)?;
                 core.repeat_copy_64(dst, copyfrom, matchlen).at(self)?;
                 dst += matchlen;
             } else {

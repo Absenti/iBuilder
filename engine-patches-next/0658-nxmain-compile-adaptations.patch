@@ -1,0 +1,36 @@
+# RE-BASED 2026-12-19: compile adaptations for nxnative main 9f59267e (removed DM_GUEST_FILE_SCAN, DM_NVN_LINE_WIDTH, max_aid).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index d476423c..035763c3 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -15086,7 +15086,7 @@ static int cs_fn_lazy(NvShader *cs) {
+     if (fn && cs->rf.nb) {
+         ae = [fn newArgumentEncoderWithBufferIndex:cs->rf.abi]; len = ae.encodedLength;
+         int max_aid = -1; for (int i = 0; i < cs->rf.nb; i++) max_aid = MAX(max_aid, cs->rf.b[i].aid + (cs->rf.b[i].n ? cs->rf.b[i].n - 1 : 0));
+-        if (len != (NSUInteger)(8 * (max_aid + 1)) || (len & 7) || max_aid >= NVN_REFL_MAXARG) {
++        if (len != (NSUInteger)(8 * (max_aid + 1)) || (len & 7)) {
+             MLOG("[RED] shader %s has an unexpected argument buffer layout: encodedLength=%lu maxAid=%d (its dispatches are skipped)", cs->key, (unsigned long)len, max_aid); fn = nil; }
+     }
+     if (!fn) { cs->cps_failed = 1; MLOG("[RED] failed to load shader %s at its first game dispatch: %s", cs->key, e ? e.localizedDescription.UTF8String : "no function"); shader_missing_note(cs->key); return 0; }
+@@ -42864,7 +42864,7 @@ static int msf_draw_ok(msf_ctx *x, const p_draw *dw, const p_draw_idx *di, int o
+     if (none) return 0;
+     int prim = dw ? dw->prim : di->prim;
+     if ((dw && dw->prim == DM_PRIM_MESH_TASKS) || prim == 14 || sh[2] || sh[3] || sh[4] || !sh[0] || sh[0]->layer_out || S.rast_discard || S.tf_on) return MSF_W_PATH;
+-    if ((prim == 1 || prim == 2 || prim == 3) && roundf(S.line_width) >= 2.0f && wl_on()) return MSF_W_PATH;   // a wide line (wl_wanted): quads of its own path
++    if ((prim == 1 || prim == 2 || prim == 3) && roundf(S.line_width) >= 2.0f) return MSF_W_PATH;   // a wide line (wl_wanted): quads of its own path
+     for (int st = 0; st < 2; st++) { __unsafe_unretained NvShader *s = sh[st]; if (!s) continue;
+         if (s->rf.dyn || s->rf.pool || s->rf.htab) return MSF_W_HANDLE;
+         for (int i = 0; i < s->rf.nb; i++) { const nvn_rbind *b = &s->rf.b[i]; int why = 0;
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index 54264423..63d3f698 100644
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -188,7 +188,7 @@ static void *guest_file_thread(void *arg) {
+             pthread_mutex_lock(&g_gf_bss_mu);
+             for (int b = 0, nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed); b < nb; b++) span += (double)g_gf_bss[b].size;
+             pthread_mutex_unlock(&g_gf_bss_mu);
+-            if (scan || !fs_ok || (g_gf_min_free && avail < (double)g_gf_min_free + span)) {
++            if (!fs_ok || (g_gf_min_free && avail < (double)g_gf_min_free + span)) {
+                 clock_gettime(CLOCK_MONOTONIC, &t0);
+                 dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1;
+                 clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;

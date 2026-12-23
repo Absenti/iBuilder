@@ -10,7 +10,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+#ifdef _MSC_VER
+#define DM_ARM32_IMPL 1
+#endif
 #include "../host/arm32.h"
+
+static int popcount16(uint32_t x) {
+    int n = 0;
+    for (x &= 0xFFFFu; x; x &= x - 1u) n++;
+    return n;
+}
 
 #define REG_SP   31
 #define REG_ZR   31
@@ -75,7 +88,6 @@ static inline uint32_t a64_movz_w(int rd, uint16_t imm, int hw) { return 0x52800
 static inline uint32_t a64_movk_w(int rd, uint16_t imm, int hw) { return 0x72800000u | ((uint32_t)hw << 21) | ((uint32_t)imm << 5) | (uint32_t)rd; }
 static inline uint32_t a64_movn_w(int rd, uint16_t imm, int hw) { return 0x12800000u | ((uint32_t)hw << 21) | ((uint32_t)imm << 5) | (uint32_t)rd; }
 static inline uint32_t a64_mov_w(int rd, int rm) { return 0x2A0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd; }
-static inline uint32_t a64_mov_x(int rd, int rm) { return 0xAA0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd; }
 static inline uint32_t a64_mvn_w(int rd, int rm) { return 0x2A2003E0u | ((uint32_t)rm << 16) | (uint32_t)rd; }
 
 static void emit_mov_imm32(emit_t *e, int rd, uint32_t imm) {
@@ -160,12 +172,6 @@ static inline uint32_t a64_ldr_uimm(int sz, int rt, int rn, uint32_t uimm) {
 static inline uint32_t a64_str_uimm(int sz, int rt, int rn, uint32_t uimm) {
     return ((uint32_t)sz << 30) | 0x39000000u | (((uimm >> sz) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
 }
-static inline uint32_t a64_ldrsb_uimm(int rt, int rn, uint32_t uimm) {
-    return 0x39C00000u | ((uimm & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
-}
-static inline uint32_t a64_ldrsh_uimm(int rt, int rn, uint32_t uimm) {
-    return 0x79C00000u | (((uimm >> 1) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
-}
 // Memory access: [Xn, Wm, uxtw]
 static inline uint32_t a64_ldr_uxtw(int sz, int rt, int rn, int rm) {
     return ((uint32_t)sz << 30) | 0x38604800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt;
@@ -184,8 +190,6 @@ static inline uint32_t a64_ldr_s(int rt, int rn, uint32_t uimm) { return 0xBD400
 static inline uint32_t a64_str_s(int rt, int rn, uint32_t uimm) { return 0xBD000000u | (((uimm >> 2) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_ldr_d(int rt, int rn, uint32_t uimm) { return 0xFD400000u | (((uimm >> 3) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_str_d(int rt, int rn, uint32_t uimm) { return 0xFD000000u | (((uimm >> 3) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
-static inline uint32_t a64_ldr_q(int rt, int rn, uint32_t uimm) { return 0x3DC00000u | (((uimm >> 4) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
-static inline uint32_t a64_str_q(int rt, int rn, uint32_t uimm) { return 0x3D800000u | (((uimm >> 4) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 
 // Exclusives / acquire-release / barriers / system
 static inline uint32_t a64_ldxr(int sz, int acq, int rt, int rn) {
@@ -220,7 +224,6 @@ static inline uint32_t a64_ins_x(int vd, int idx, int rn) { return 0x4E081C00u |
 static inline uint32_t a64_umov_x(int rd, int vn, int idx) { return 0x4E083C00u | ((uint32_t)idx << 20) | ((uint32_t)vn << 5) | (uint32_t)rd; }
 static inline uint32_t a64_fmov_ws(int rd, int vn) { return 0x1E260000u | ((uint32_t)vn << 5) | (uint32_t)rd; }
 static inline uint32_t a64_fmov_sw(int vd, int rn) { return 0x1E270000u | ((uint32_t)rn << 5) | (uint32_t)vd; }
-static inline uint32_t a64_fmov_xd(int rd, int vn) { return 0x9E660000u | ((uint32_t)vn << 5) | (uint32_t)rd; }
 static inline uint32_t a64_fmov_dx(int vd, int rn) { return 0x9E670000u | ((uint32_t)rn << 5) | (uint32_t)vd; }
 static inline uint32_t a64_mov_v(int vd, int vn)   { return 0x4EA01C00u | ((uint32_t)vn << 16) | ((uint32_t)vn << 5) | (uint32_t)vd; } // ORR Vd.16B, Vn.16B, Vn.16B
 
@@ -721,6 +724,35 @@ static int translate_vfp(emit_t *e, uint32_t w) {
                 emit(e, a64_ins_w(sd >> 2, sd & 3, REG_X15));
                 return 1;
             }
+            // VCVT float <-> fixed point, in place: opc2 = 10/11 from S/U, 14/15 to S/U; opc3 bit 1 = 32-bit (else 16-bit); #fbits = size - imm5
+            if (opc2 >= 10) {
+                int bits = (opc3 & 2) ? 32 : 16, fbits = bits - ((vm4 << 1) | M), is_u = (int)(opc2 & 1);
+                if (fbits < 0) return 0; // UNPREDICTABLE
+                int s_ix = dp ? vd * 2 : vd; // the fixed-point value is the low word of Dd
+                // #0 is the plain conversion: A64 encodes fbits 1..32 only
+                uint32_t scale = fbits ? (uint32_t)(64 - fbits) << 10 : 0x00200000u;
+                if (!(opc2 & 4)) {
+                    emit(e, a64_umov_w(REG_X15, s_ix >> 2, s_ix & 3));
+                    if (bits == 16) emit(e, is_u ? a64_ubfm(0, REG_X15, REG_X15, 0, 15) : a64_sbfm(0, REG_X15, REG_X15, 0, 15));
+                    emit(e, (is_u ? 0x1E030000u : 0x1E020000u) | scale | ftype | ((uint32_t)REG_X15 << 5) | 16u); // SCVTF / UCVTF
+                    if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
+                    return 1;
+                }
+                if (dp) emit_load_d(e, 16, vd); else emit_load_s(e, 16, vd);
+                emit(e, (is_u ? 0x1E190000u : 0x1E180000u) | scale | ftype | (16u << 5) | (uint32_t)REG_X15); // FCVTZS / FCVTZU
+                if (bits == 16) { // saturates at 16 bits, then extends
+                    emit(e, a64_fmov_sw(16, REG_X15));
+                    emit(e, (is_u ? 0x7E614800u : 0x5E614800u) | (16u << 5) | 16u); // UQXTN / SQXTN h16, s16
+                    emit(e, (is_u ? 0x0E023C00u : 0x0E022C00u) | (16u << 5) | (uint32_t)REG_X15); // UMOV / SMOV w15, v16.H[0]
+                }
+                if (dp) {
+                    if (!is_u) emit(e, a64_sbfm(1, REG_X15, REG_X15, 0, 31));
+                    emit(e, a64_ins_x(vd >> 1, vd & 1, REG_X15));
+                } else {
+                    emit(e, a64_ins_w(vd >> 2, vd & 3, REG_X15));
+                }
+                return 1;
+            }
             if (opc2 == 6 && (opc3 == 1 || opc3 == 3)) { // VRINTZ (opc3=3) / VRINTR (opc3=1)
                 if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
                 uint32_t rop = (opc3 == 3) ? 0x1E25C000u : 0x1E274000u; // FRINTZ / FRINTI
@@ -823,6 +855,216 @@ static int translate_vfp(emit_t *e, uint32_t w) {
     return 0;
 }
 
+// ---- NEON integer, saturating, shift and crypto forms (0xF2.., 0xF3..) that have one exact AArch64 counterpart ----
+// Returns 0 without emitting anything for a word it does not translate.
+static inline uint32_t a64_v3(uint32_t base, int q, uint32_t size, int m, int n, int d) {
+    return base | ((uint32_t)q << 30) | (size << 22) | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d;
+}
+
+// `base` over Vn, Vm: in place on the host vectors when Q, else through v16..v18. A64 has no 1D vector form (size 3): the D form runs as 2D there.
+static void emit_neon_3same(emit_t *e, uint32_t base, int q, uint32_t size, int vm, int vn, int vd, int reads_d) {
+    if (q) { emit(e, a64_v3(base, 1, size, vm >> 1, vn >> 1, vd >> 1)); return; }
+    emit_load_d(e, 16, vn);
+    emit_load_d(e, 17, vm);
+    if (reads_d) emit_load_d(e, 18, vd);
+    emit(e, a64_v3(base, size == 3, size, 17, 16, 18));
+    emit_store_d(e, vd, 18);
+}
+
+// `base` over Vm alone (size and shift bits already in it)
+static void emit_neon_2reg(emit_t *e, uint32_t base, int q, int wide, int vm, int vd, int reads_d) {
+    if (q) { emit(e, base | (1u << 30) | ((uint32_t)(vm >> 1) << 5) | (uint32_t)(vd >> 1)); return; }
+    emit_load_d(e, 17, vm);
+    if (reads_d) emit_load_d(e, 18, vd);
+    emit(e, base | ((uint32_t)wide << 30) | (17u << 5) | 18u);
+    emit_store_d(e, vd, 18);
+}
+
+static int translate_neon_int(emit_t *e, uint32_t w) {
+    if ((w & 0xFE000000u) != 0xF2000000u) return 0;
+    uint32_t U = (w >> 24) & 1, u29 = U << 29, size = (w >> 20) & 3u, opc = (w >> 8) & 0xFu;
+    int vd = (int)(((w >> 18) & 16u) | ((w >> 12) & 0xFu));
+    int vn = (int)(((w >> 3) & 16u) | ((w >> 16) & 0xFu));
+    int vm = (int)(((w >> 1) & 16u) | (w & 0xFu));
+    int bit4 = (int)((w >> 4) & 1), bit6 = (int)((w >> 6) & 1), bit23 = (int)((w >> 23) & 1);
+    int qd = vd >> 1, qn = vn >> 1, qm = vm >> 1;
+
+    // 3 registers of the same length
+    if (!bit23) {
+        if (bit6 && ((vd | vn | vm) & 1)) return 0; // UNDEFINED: a Q register is an even D pair
+        uint32_t base = 0;
+        int acc = 0;
+        if (opc == 12 && !bit4) { // SHA1C/P/M/SU0 (U=0), SHA256H/H2/SU1 (U=1): the same operands in the same places
+            static const uint32_t sha[8] = { 0x5E000000u, 0x5E001000u, 0x5E002000u, 0x5E003000u, 0x5E004000u, 0x5E005000u, 0x5E006000u, 0 };
+            base = sha[U * 4 + size];
+            if (!base || !bit6) return 0;
+            emit(e, base | ((uint32_t)qm << 16) | ((uint32_t)qn << 5) | (uint32_t)qd);
+            return 1;
+        }
+        if (opc == 4 && bit4)  base = 0x0E204C00u; // VQSHL
+        if (opc == 5)          base = bit4 ? 0x0E205C00u /*VQRSHL*/ : 0x0E205400u /*VRSHL*/;
+        if (base) { // the shift count is Vn: the operands change places
+            emit_neon_3same(e, base | u29, bit6, size, vn, vm, vd, 0);
+            return 1;
+        }
+        if (size <= 2) {
+            if (opc == 0 && !bit4) base = 0x0E200400u; // VHADD
+            if (opc == 1 && !bit4) base = 0x0E201400u; // VRHADD
+            if (opc == 2 && !bit4) base = 0x0E202400u; // VHSUB
+            if (opc == 7) { base = bit4 ? 0x0E207C00u /*VABA*/ : 0x0E207400u /*VABD*/; acc = bit4; }
+            if (opc == 10 && !bit6) base = bit4 ? 0x0E20AC00u /*VPMIN*/ : 0x0E20A400u /*VPMAX*/;
+            if (opc == 11 && !bit4 && size) base = 0x0E20B400u; // VQDMULH, U=1 VQRDMULH
+            if (opc == 9 && bit4 && U && !size) base = 0x0E209C00u; // VMUL.P8
+        }
+        if (U && opc == 13 && !bit4 && size == 2) base = 0x0E20D400u; // VABD.F32
+        if (U && opc == 14 && bit4 && !(size & 1)) base = 0x0E20EC00u; // VACGE.F32 (size 0), VACGT.F32 (size 2)
+        if (!base) return 0;
+        emit_neon_3same(e, base | u29, bit6, size, vm, vn, vd, acc);
+        return 1;
+    }
+
+    // 2 registers and a shift amount
+    if (bit4) {
+        uint32_t immh = ((w >> 4) & 8u) | ((w >> 19) & 7u), imm7 = (immh << 3) | ((w >> 16) & 7u);
+        if (!immh) return 0; // a modified immediate
+        uint32_t base = 0;
+        if (opc == 8) { // narrowing, Qm to Dd; bit 6 rounds
+            if (immh >= 8 || (vm & 1)) return 0;
+            if (!U && !bit6) return 0; // VSHRN is below
+            base = (U ? 0x2F008400u /*VQSHRUN*/ : 0x0F008400u /*VRSHRN*/) | ((uint32_t)bit6 << 11);
+            emit(e, base | (imm7 << 16) | ((uint32_t)qm << 5) | 18u);
+            emit_store_d(e, vd, 18);
+            return 1;
+        }
+        if (bit6 && ((vd | vm) & 1)) return 0;
+        int acc = opc == 3 || opc == 4 || (opc == 5 && U);
+        if (opc == 2) base = 0x0F002400u | u29;       // VRSHR
+        if (opc == 3) base = 0x0F003400u | u29;       // VRSRA
+        if (opc == 4 && U) base = 0x2F004400u;        // VSRI
+        if (opc == 5 && U) base = 0x2F005400u;        // VSLI
+        if (opc == 6 && U) base = 0x2F006400u;        // VQSHLU
+        if (opc == 7) base = 0x0F007400u | u29;       // VQSHL
+        if (opc == 14 && immh >= 4 && immh < 8) base = 0x0F00E400u | u29; // VCVT.F32.S32/U32 #fbits
+        if (!base) return 0;
+        emit_neon_2reg(e, base | (imm7 << 16), bit6, immh >= 8, vm, vd, acc);
+        return 1;
+    }
+
+    // 2 registers miscellaneous, VTBX
+    if (size == 3) {
+        if (!U) return 0; // VEXT
+        uint32_t sz = (w >> 18) & 3u, grp = (w >> 16) & 3u, op = (w >> 7) & 0x1Fu;
+        if ((opc & 0xCu) == 8) { // VTBX: a lane whose index is out of the table keeps its value
+            int len = (int)(opc & 3u) + 1;
+            if (!bit6 || vn + len > 32) return 0;
+            for (int k = 0; k < len; k++) {
+                if (k & 1) { emit_load_d(e, 18, vn + k); emit(e, a64_ins_d(16 + (k >> 1), 1, 18, 0)); }
+                else       emit_load_d(e, 16 + (k >> 1), vn + k);
+            }
+            emit_load_d(e, 19, vm);
+            if (len & 1) { // half of the last host vector is not part of the table: put its indexes out of reach
+                emit(e, 0x0F00E414u | ((uint32_t)(len * 8) << 5)); // MOVI v20.8B, #len*8
+                emit(e, a64_v3(0x2E203C00u, 0, 0, 20, 19, 20));    // CMHS v20.8B, v19.8B, v20.8B
+                emit(e, a64_v3(0x0EA01C00u, 0, 0, 20, 19, 19));    // ORR v19.8B, v19.8B, v20.8B
+            }
+            emit_load_d(e, 18, vd);
+            emit(e, 0x0E001000u | (19u << 16) | (len > 2 ? 0x2000u : 0u) | (16u << 5) | 18u); // TBX v18.8B
+            emit_store_d(e, vd, 18);
+            return 1;
+        }
+        if (opc >= 12) return 0; // VDUP (scalar)
+        // AES and SHA: Q registers only, bit 6 is part of the opcode
+        if (sz == 0 && grp == 0 && (op == 6 || op == 7)) { // AESE, AESD, AESMC, AESIMC
+            if ((vd | vm) & 1) return 0;
+            emit(e, 0x4E284800u | ((op - 6) << 13) | ((uint32_t)bit6 << 12) | ((uint32_t)qm << 5) | (uint32_t)qd);
+            return 1;
+        }
+        if (sz == 2 && ((grp == 1 && op == 5 && bit6) || (grp == 2 && op == 7))) { // SHA1H; SHA1SU1, SHA256SU0
+            if ((vd | vm) & 1) return 0;
+            emit(e, (grp == 1 ? 0x5E280800u : bit6 ? 0x5E282800u : 0x5E281800u) | ((uint32_t)qm << 5) | (uint32_t)qd);
+            return 1;
+        }
+        if (grp == 2 && op == 6 && !bit6 && sz <= 2) { // VSHLL by the element size, Dm to Qd
+            if (vd & 1) return 0;
+            emit_load_d(e, 17, vm);
+            emit(e, 0x2E213800u | (sz << 22) | (17u << 5) | (uint32_t)qd);
+            return 1;
+        }
+        if (bit6 && ((vd | vm) & 1)) return 0;
+        if (grp == 2 && op == 0 && sz == 0) { // VSWP
+            if (bit6) { emit(e, a64_mov_v(16, qd)); emit(e, a64_mov_v(qd, qm)); emit(e, a64_mov_v(qm, 16)); }
+            else { emit_load_d(e, 16, vd); emit_load_d(e, 17, vm); emit_store_d(e, vd, 17); emit_store_d(e, vm, 16); }
+            return 1;
+        }
+        if (grp != 0 || sz == 3) return 0;
+        uint32_t base = 0;
+        int acc = 0;
+        if (op == 4 || op == 5)   base = 0x0E202800u | ((op & 1u) << 29);              // VPADDL.S/U
+        if (op == 12 || op == 13) { base = 0x0E206800u | ((op & 1u) << 29); acc = 1; } // VPADAL.S/U
+        if (op == 8 || op == 9)   base = 0x0E204800u | ((op & 1u) << 29);              // VCLS, VCLZ
+        if (op == 10 && !sz)      base = 0x0E205800u;                                  // VCNT
+        if (op == 14 || op == 15) base = 0x0E207800u | ((op & 1u) << 29);              // VQABS, VQNEG
+        if (!base) return 0;
+        emit_neon_2reg(e, base | (sz << 22), bit6, 0, vm, vd, acc);
+        return 1;
+    }
+
+    // 3 registers of different lengths: Dn and Dm widened into Qd, or Qn and Qm narrowed into Dd
+    if (!bit6) {
+        uint32_t base = 0;
+        if (opc == 4 || opc == 6) { // VADDHN / VSUBHN, U=1 VRADDHN / VRSUBHN
+            if ((vn | vm) & 1) return 0;
+            emit(e, a64_v3((opc == 4 ? 0x0E204000u : 0x0E206000u) | u29, 0, size, qm, qn, 18));
+            emit_store_d(e, vd, 18);
+            return 1;
+        }
+        if (vd & 1) return 0;
+        if (opc == 1 || opc == 3) { // VADDW / VSUBW
+            if (vn & 1) return 0;
+            emit_load_d(e, 17, vm);
+            emit(e, a64_v3((opc == 1 ? 0x0E201000u : 0x0E203000u) | u29, 0, size, 17, qn, qd));
+            return 1;
+        }
+        if (opc == 0) base = 0x0E200000u | u29;                          // VADDL
+        if (opc == 5) base = 0x0E205000u | u29;                          // VABAL
+        if (opc == 7) base = 0x0E207000u | u29;                          // VABDL
+        if (opc == 9 && !U && size) base = 0x0E209000u;                  // VQDMLAL
+        if (opc == 11 && !U && size) base = 0x0E20B000u;                 // VQDMLSL
+        if (opc == 13 && !U && size) base = 0x0E20D000u;                 // VQDMULL
+        if (opc == 14 && !U && size != 1) base = 0x0E20E000u | (size == 2 ? 1u << 22 : 0u); // VMULL.P8, VMULL.P64 (A64 size 3)
+        if (!base) return 0;
+        emit_load_d(e, 16, vn);
+        emit_load_d(e, 17, vm);
+        emit(e, a64_v3(base, 0, size, 17, 16, qd));
+        return 1;
+    }
+
+    // 2 registers and a scalar: the long forms (U is the signedness) and VQDMULH / VQRDMULH (U is Q)
+    if (size) {
+        uint32_t base = 0;
+        int is_long = 1;
+        if (opc == 2)  base = 0x0E208000u | u29;        // VMLAL
+        if (opc == 6)  base = 0x0E20A000u | u29;        // VMLSL
+        if (opc == 10) base = 0x0E20C000u | u29;        // VMULL
+        if (opc == 3 && !U)  base = 0x0E209000u;        // VQDMLAL
+        if (opc == 7 && !U)  base = 0x0E20B000u;        // VQDMLSL
+        if (opc == 11 && !U) base = 0x0E20D000u;        // VQDMULL
+        if (opc == 12) { base = 0x0E20B400u; is_long = 0; } // VQDMULH
+        if (opc == 13) { base = 0x2E20B400u; is_long = 0; } // VQRDMULH
+        if (!base || (is_long && (vd & 1)) || (!is_long && U && ((vd | vn) & 1))) return 0;
+        int dm = (int)(w & (size == 2 ? 15u : 7u));
+        uint32_t lane = size == 2 ? (w >> 5) & 1u : ((w >> 4) & 2u) | ((w >> 3) & 1u);
+        emit_load_d(e, 17, dm);
+        emit(e, 0x4E000400u | (((lane << 1) | 1u) << (size + 16)) | (17u << 5) | 17u); // DUP v17.8H/4S, v17.T[lane]
+        if (!is_long && U) { emit(e, a64_v3(base, 1, size, 17, qn, qd)); return 1; }
+        emit_load_d(e, 16, vn);
+        emit(e, a64_v3(base, 0, size, 17, 16, is_long ? qd : 18));
+        if (!is_long) emit_store_d(e, vd, 18);
+        return 1;
+    }
+    return 0;
+}
+
 // ---- Translate unconditional VFPv8 (0xFE..) and NEON (0xF2.., 0xF3.., 0xF4..) ----
 static int translate_uncond_simd(emit_t *e, uint32_t w) {
     // 1. ARMv8-A unconditional VFP: VSEL, VMAXNM, VMINNM, VRINTA/N/P/M, VCVTA/N/P/M (0xFE......)
@@ -841,6 +1083,7 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             int cond = cc_map[op1 & 3];
             if (dp) { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); }
             else    { emit_load_s(e, 16, vn); emit_load_s(e, 17, vm); }
+            // VSEL reads the APSR's flags as every conditional instruction does (a VCMP counts only once VMRS has copied its result there), and so does FCSEL: the guest's are in NZCV
             emit(e, 0x1E200C00u | ftype | (17u << 16) | ((uint32_t)cond << 12) | (16u << 5) | 18u); // FCSEL
             if (dp) emit_store_d(e, vd, 18); else emit_store_s(e, vd, 18);
             return 1;
@@ -937,18 +1180,16 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
-            // VLD4/VST4 (type=0: inc=1; type=1: inc=2)
-            if ((type == 0 || type == 1) && size <= 2) {
-                int inc = (type == 1) ? 2 : 1;
+            // VLD3/VST3 (type 4/5) and VLD4/VST4 (type 0/1).
+            if ((type & ~5u) == 0 && size <= 2) {
+                int inc = 1 + (type & 1), count = type & 4 ? 3 : 4;
+                uint32_t op = count == 3 ? 0x0C004000u : 0x0C000000u;
+                if (vd + (count - 1) * inc >= 32) return 0;
                 emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
-                if (L) {
-                    emit(e, 0x0C400000u | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u); // LD4 {v16..v19}
-                    for (int k = 0; k < 4; k++) emit_store_d(e, (vd + k * inc) & 31, 16 + k);
-                } else {
-                    for (int k = 0; k < 4; k++) emit_load_d(e, 16 + k, (vd + k * inc) & 31);
-                    emit(e, 0x0C000000u | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u); // ST4 {v16..v19}
-                }
-                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 32, 0));
+                if (!L) for (int k = 0; k < count; k++) emit_load_d(e, 16 + k, vd + k * inc);
+                emit(e, op | ((uint32_t)L << 22) | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u);
+                if (L) for (int k = 0; k < count; k++) emit_store_d(e, vd + k * inc, 16 + k);
+                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 8 * count, 0));
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
@@ -1065,8 +1306,8 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             if (!Q) emit_store_d(e, vd, res_v); \
         } while (0)
 
-        // Modified immediate VMOV/VMVN/VORR/VBIC: bit23=1, bit4=1, bits 21:19 == 0, bit7 == 0 (bit7=1 is 64-bit shift VSHL/VSHR)
-        if (bit23 == 1 && bit4 == 1 && ((w >> 19) & 7u) == 0 && ((w >> 7) & 1u) == 0) {
+        // Modified immediate VMOV/VMVN/VORR/VBIC: bit23=1, bit4=1, bits 21:19 == 0, N(bit7) == 0 (bit7=1 is 64-bit shift VSHL/VSHR)
+        if (bit23 == 1 && bit4 == 1 && !N && ((w >> 19) & 7u) == 0) {
             uint32_t cmode = (w >> 8) & 0xFu;
             uint32_t op = (w >> 5) & 1u;
             uint32_t imm8 = ((uint32_t)U << 7) | (((w >> 16) & 7u) << 4) | (w & 0xFu);
@@ -1274,10 +1515,11 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 emit(e, (U ? 0x2F00FC00u : 0x0F00FC00u) | qbit | (imm6 << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
-            // VSHR (op_s == 0): U=0 signed (SSHR), U=1 unsigned (USHR)
-            if (op_s == 0 && immh != 0) {
+            // VSHR / VSRA: A64 SSHR/USHR and SSRA/USRA use the same shift encoding.
+            if (op_s <= 1 && immh != 0) {
                 int b, d = Q ? qd : 18; NEON_PREP_M(b);
-                emit(e, (U ? 0x2F000400u : 0x0F000400u) | sqbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
+                if (op_s && !Q) emit_load_d(e, d, vd);
+                emit(e, (U ? 0x2F000400u : 0x0F000400u) | (op_s << 12) | sqbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
             // VSHL imm (op_s == 5, U == 0)
@@ -1501,6 +1743,117 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
     return 0;
 }
 
+// ---- ARMv6 SIMD in core registers: parallel add / subtract, SEL, USAD8, dual 16-bit multiplies, SSAT16 / USAT16 ----
+// NZCV is left alone. The sticky Q flag is not kept, as for SSAT and SMLAxy. Returns 0 without emitting anything for a word it does not translate.
+static int translate_media_dsp(emit_t *e, uint32_t w) {
+    uint32_t mop1 = (w >> 20) & 0x1Fu, mop2 = (w >> 5) & 7u;
+    int rn = (int)((w >> 16) & 0xF), rd = (int)((w >> 12) & 0xF), rs = (int)((w >> 8) & 0xF), rm = (int)(w & 0xF);
+
+    // {S,Q,SH,U,UQ,UH}{ADD16,ASX,SAX,SUB16,ADD8,SUB8}
+    if (mop1 < 8 && (mop1 & 3u) != 0 && rs == 15 && mop2 != 5 && mop2 != 6) {
+        if (rn == 15 || rd == 15 || rm == 15) return 0;
+        uint32_t u29 = (mop1 & 4u) << 27, kind = (mop1 & 3u) - 1; // 0 = modulo, with GE; 1 = saturating; 2 = halving
+        uint32_t size = mop2 >= 4 ? 0 : 1; // .8B or .4H
+        static const uint32_t op[2][3] = { { 0x0E208400u /*ADD*/, 0x0E200C00u /*SQADD*/, 0x0E200400u /*SHADD*/ },
+                                           { 0x2E208400u /*SUB*/, 0x0E202C00u /*SQSUB*/, 0x0E202400u /*SHSUB*/ } };
+        int cross = mop2 == 1 || mop2 == 2, sub = mop2 == 1 || mop2 == 3 || mop2 == 7; // the operation of the low lane
+        emit(e, a64_fmov_sw(16, rn));
+        emit(e, a64_fmov_sw(17, rm));
+        if (cross) emit(e, 0x2E600800u | (17u << 5) | 17u); // REV32 v17.4H: ASX and SAX exchange Rm's halves
+        for (int hi = 0; hi <= cross; hi++) { // ASX, SAX: the high lane has the other operation, taken from a second pass
+            int s = sub ^ hi;
+            emit(e, a64_v3(op[s][kind] | (kind ? u29 : 0), 0, size, 17, 16, 18 + hi));
+            if (kind) continue;
+            if (s) { // GE: the exact difference is not negative
+                emit(e, a64_v3(0x0E203C00u | u29, 0, size, 17, 16, 20 + hi)); // CMGE / CMHS
+            } else { // GE: the exact sum is not negative, or (unsigned) carries: the top bit of the halving sum, which loses nothing
+                emit(e, a64_v3(0x0E200400u | u29, 0, size, 17, 16, 20 + hi)); // SHADD / UHADD
+                emit(e, (u29 ? 0x0E20A800u /*CMLT #0*/ : 0x2E208800u /*CMGE #0*/) | (size << 22) | ((20u + (uint32_t)hi) << 5) | (20u + (uint32_t)hi));
+            }
+        }
+        if (cross) {
+            emit(e, 0x6E061400u | (19u << 5) | 18u); // INS v18.H[1], v19.H[1]
+            if (!kind) emit(e, 0x6E061400u | (21u << 5) | 20u);
+        }
+        if (!kind) { // the four byte masks to GE[3:0]: bit k of byte k, then the sum of the bytes
+            emit(e, a64_fmov_ws(REG_X15, 20));
+            emit_mov_imm32(e, REG_X16, 0x08040201u);
+            emit(e, a64_log_reg(0, 0u, 0, REG_X15, REG_X15, REG_X16, 0, 0)); // AND
+            emit_mov_imm32(e, REG_X16, 0x01010101u);
+            emit(e, a64_madd(0, REG_X15, REG_X15, REG_X16, REG_ZR));
+            emit(e, a64_ubfm(0, REG_X15, REG_X15, 24, 31));
+            emit(e, a64_bfm(0, REG_QGE, REG_X15, 16, 3));
+        }
+        emit(e, a64_fmov_ws(rd, 18));
+        return 1;
+    }
+    // SEL: each byte from Rn where its GE bit is set, else from Rm
+    if (mop1 == 8 && mop2 == 5 && rs == 15) {
+        if (rn == 15 || rd == 15 || rm == 15) return 0;
+        emit(e, a64_ubfm(0, REG_X15, REG_QGE, 16, 19));
+        emit_mov_imm32(e, REG_X16, 0x00204081u); // GE[k] to bit 8k
+        emit(e, a64_madd(0, REG_X15, REG_X15, REG_X16, REG_ZR));
+        emit_mov_imm32(e, REG_X16, 0x01010101u);
+        emit(e, a64_log_reg(0, 0u, 0, REG_X15, REG_X15, REG_X16, 0, 0));
+        emit(e, a64_movz_w(REG_X16, 0xFF, 0));
+        emit(e, a64_madd(0, REG_X15, REG_X15, REG_X16, REG_ZR));         // bytes 0xFF where set
+        emit(e, a64_log_reg(0, 2u, 0, REG_X16, rn, rm, 0, 0));           // EOR
+        emit(e, a64_log_reg(0, 0u, 0, REG_X16, REG_X16, REG_X15, 0, 0)); // AND
+        emit(e, a64_log_reg(0, 2u, 0, rd, REG_X16, rm, 0, 0));
+        return 1;
+    }
+    // USAD8 / USADA8 (Rd in bits 19:16, Ra in 15:12, 15 = none)
+    if (mop1 == 0x18u && mop2 == 0) {
+        if (rn == 15 || rs == 15 || rm == 15) return 0;
+        emit(e, a64_fmov_sw(16, rm));
+        emit(e, a64_fmov_sw(17, rs));
+        emit(e, a64_v3(0x2E207000u, 0, 0, 17, 16, 16)); // UABDL v16.8H (the upper half is 0)
+        emit(e, 0x4E71B800u | (16u << 5) | 16u);        // ADDV h16, v16.8H
+        emit(e, a64_fmov_ws(rd == 15 ? rn : REG_X15, 16));
+        if (rd != 15) emit(e, a64_add_reg(0, 0, rn, REG_X15, rd, 0, 0));
+        return 1;
+    }
+    // SMUAD / SMUSD / SMLAD / SMLSD (0x10), SMLALD / SMLSLD (0x14): bit 5 exchanges Rm's halves, bit 6 subtracts the second product
+    if ((mop1 == 0x10u || mop1 == 0x14u) && mop2 < 4) {
+        int x = (int)(mop2 & 1u), s = (int)(mop2 >> 1), is_long = mop1 == 0x14u;
+        if (rn == 15 || rs == 15 || rm == 15 || (is_long && (rd == 15 || rd == rn))) return 0;
+        emit(e, a64_sbfm(0, REG_X15, rm, 0, 15));
+        emit(e, a64_sbfm(0, REG_X16, rs, x ? 16 : 0, x ? 31 : 15));
+        emit(e, a64_smaddl(REG_X17, REG_X15, REG_X16, REG_ZR));
+        emit(e, a64_sbfm(0, REG_X15, rm, 16, 31));
+        emit(e, a64_sbfm(0, REG_X16, rs, x ? 0 : 16, x ? 15 : 31));
+        emit(e, a64_smaddl(REG_X17, REG_X15, REG_X16, REG_X17) | (s ? 0x8000u : 0u)); // SMADDL / SMSUBL
+        if (is_long) {
+            emit(e, a64_mov_w(REG_X16, rd));
+            emit(e, a64_bfm(1, REG_X16, rn, 32, 31));
+            emit(e, a64_add_reg(1, 0, REG_X17, REG_X17, REG_X16, 0, 0));
+            emit(e, a64_mov_w(rd, REG_X17));
+            emit(e, a64_ubfm(1, rn, REG_X17, 32, 63));
+        } else if (rd != 15) {
+            emit(e, a64_add_reg(0, 0, rn, REG_X17, rd, 0, 0));
+        } else {
+            emit(e, a64_mov_w(rn, REG_X17));
+        }
+        return 1;
+    }
+    // SSAT16 / USAT16
+    if ((mop1 == 0x0Au || mop1 == 0x0Eu) && mop2 == 1 && rs == 15) {
+        if (rd == 15 || rm == 15) return 0;
+        int is_u = mop1 == 0x0Eu;
+        uint32_t hi = (1u << rn) - 1u, lo = is_u ? 0u : ~hi;
+        emit(e, a64_fmov_sw(16, rm));
+        emit_mov_imm32(e, REG_X15, hi & 0xFFFFu);
+        emit(e, 0x0E020C00u | ((uint32_t)REG_X15 << 5) | 17u); // DUP v17.4H, w15
+        emit(e, a64_v3(0x0E206C00u, 0, 1, 17, 16, 16));        // SMIN
+        emit_mov_imm32(e, REG_X15, lo & 0xFFFFu);
+        emit(e, 0x0E020C00u | ((uint32_t)REG_X15 << 5) | 17u);
+        emit(e, a64_v3(0x0E206400u, 0, 1, 17, 16, 16));        // SMAX
+        emit(e, a64_fmov_ws(rd, 16));
+        return 1;
+    }
+    return 0;
+}
+
 // ---- Translate one ARM32 instruction ----
 static void translate_insn(emit_t *e, uint32_t w) {
     uint32_t cond = w >> 28;
@@ -1513,7 +1866,7 @@ static void translate_insn(emit_t *e, uint32_t w) {
             emit(e, a64_br(REG_DISP));
             e->n_lowered++; return;
         }
-        if (translate_uncond_simd(e, w)) { e->n_lowered++; return; }
+        if (translate_neon_int(e, w) || translate_uncond_simd(e, w)) { e->n_lowered++; return; }
         emit_fallback(e, w);
         return;
     }
@@ -1595,7 +1948,7 @@ static void translate_insn(emit_t *e, uint32_t w) {
         int rn = (int)((w >> 16) & 0xF);
         uint32_t reglist = w & 0xFFFFu;
         if (S == 0 && reglist != 0 && rn != 15) {
-            int nregs = __builtin_popcount(reglist);
+            int nregs = popcount16(reglist);
             uint32_t bytes = (uint32_t)nregs * 4;
             // Lowest address: IA(P=0,U=1): rn; IB(P=1,U=1): rn+4; DA(P=0,U=0): rn-bytes+4; DB(P=1,U=0): rn-bytes
             if (U && !P)      emit(e, a64_mov_w(REG_X15, rn));
@@ -1694,6 +2047,14 @@ static void translate_insn(emit_t *e, uint32_t w) {
             emit(e, (mop1 == 0x11u) ? a64_sdiv_w(dst, a, b) : a64_udiv_w(dst, a, b));
             ok = 1;
         }
+        // UHADD8 averages four unsigned bytes independently, rounding down.
+        else if (mop1 == 7 && (w & 0xff0) == 0xf90 && rn != 15 && rm != 15 && rd != 15) {
+            emit(e, a64_fmov_sw(16, rn));
+            emit(e, a64_fmov_sw(17, rm));
+            emit(e, 0x2E310610u); // UHADD v16.8b, v16.8b, v17.8b
+            emit(e, a64_fmov_ws(rd, 16));
+            ok = 1;
+        }
         // UBFX / SBFX: (mop1 & 0x1A) == 0x1A (bit 0 is widthm1[4]!), (mop2 & 3) == 2
         else if ((mop1 & 0x1Au) == 0x1Au && (mop2 & 3u) == 2) {
             int is_u = (int)((mop1 >> 2) & 1);
@@ -1768,8 +2129,8 @@ static void translate_insn(emit_t *e, uint32_t w) {
             }
             ok = 1;
         }
-        // SMMUL[R] / SMMLA[R] / SMMLS[R]: mop1 == 0x15, (mop2 & 5) == 0 (0=SMMLA/SMMUL, 6=SMMLS)
-        else if (mop1 == 0x15u && ((mop2 & 5u) == 0 || (mop2 & 5u) == 4)) {
+        // SMMUL[R] / SMMLA[R] / SMMLS[R]: mop1 == 0x15, bits 7:6 == 0 (SMMUL/SMMLA) or 3 (SMMLS, Ra!=15), bit 5 == R
+        else if (mop1 == 0x15u && ((mop2 & 6u) == 0 || ((mop2 & 6u) == 6 && rd != 15))) {
             int ra = rd, dst = rn, a = rm, b = (int)((w >> 8) & 0xF);
             int R = (int)((w >> 5) & 1);
             int is_sub = (int)((w >> 6) & 3u) == 3;
@@ -1818,6 +2179,7 @@ static void translate_insn(emit_t *e, uint32_t w) {
             emit(e, a64_msr_nzcv(REG_X25));
             ok = 1;
         }
+        else if (translate_media_dsp(e, w)) { ok = 1; }
         // UDF (0xE7F....F): leave ok = 0 so it hits fallback/trap cleanly!
     }
     // 7. Data Processing, Multiply, Extra Load/Store, Exclusives, BX/BLX, CLZ, MOVW/MOVT (op1 == 0 or op1 == 1)
@@ -2014,6 +2376,14 @@ static void translate_insn(emit_t *e, uint32_t w) {
                 ok = 1;
             } else if (op == 3 && op2 == 1) { // CLZ Rd, Rm
                 emit(e, a64_clz_w(rd, rm));
+                ok = 1;
+            } else if (op2 == 5 && ((w >> 8) & 0xFu) == 0 && rd != 15 && rm != 15 && ((w >> 16) & 0xFu) != 15) {
+                // QADD (0), QSUB (1), QDADD (2), QDSUB (3): Rd = sat(Rm +/- Rn), Rn doubled with saturation first for the D forms
+                emit(e, a64_fmov_sw(16, rm));
+                emit(e, a64_fmov_sw(17, (int)((w >> 16) & 0xFu)));
+                if (op & 2) emit(e, 0x5EA00C00u | (17u << 16) | (17u << 5) | 17u);                       // SQADD s17, s17, s17
+                emit(e, (op & 1 ? 0x5EA02C00u : 0x5EA00C00u) | (17u << 16) | (16u << 5) | 16u); // SQSUB / SQADD s16, s16, s17
+                emit(e, a64_fmov_ws(rd, 16));
                 ok = 1;
             } else if ((op == 0 || op == 2) && op2 == 0) { // MRS Rd, APSR
                 emit(e, a64_mrs_nzcv(rd));
@@ -2376,6 +2746,9 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     int thumb = argc > 1 && !strcmp(argv[argc - 1], "--thumb");
     if (thumb) argc--;
     if (argc == 5 && !strcmp(argv[1], "--raw")) {
@@ -2447,7 +2820,7 @@ int main(int argc, char **argv) {
     if (site && image_size > UINT32_MAX - 0x4000) return 1;
     if (translate_text(thumb, img + mo[0], sz[0], p_tr, p_idx, site, image_size, &tr_sz, &nl, &nfb)) return 1;
 
-    FILE *ff = fopen(p_fix, "w");
+    FILE *ff = fopen(p_fix, "wb");
     if (!ff) return 1;
     fprintf(ff, "# ARCH\t32\n");
     fprintf(ff, "# BUILD_ID\t%s\n", bid);

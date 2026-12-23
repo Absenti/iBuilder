@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn live_translation_equals_the_phones_python() {
     let dir = s2("B/oracle/live");
     if !have(&dir) || !have(&pkg()) {

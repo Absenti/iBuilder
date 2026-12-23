@@ -5,9 +5,33 @@ import Foundation
 
 /// Pure decision helpers for automatic save backup synchronization and NAS backup matching.
 enum AutoSaveSyncLogic {
-    /// Composite UserDefaults key scoping save sync stamps to both destination source and title ID.
-    static func stampKey(targetId: String, titleID: String) -> String {
-        "\(targetId)|\(titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+    /// Composite UserDefaults key scoping save sync stamps to destination source, title ID, and account slot (1..8).
+    /// Account 1 keeps the legacy `<targetId>|<TID>` format so existing stamps stay valid (C2-C-3.17).
+    static func stampKey(targetId: String, titleID: String, user: Int = 1) -> String {
+        let base = "\(targetId)|\(titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+        return user > 1 ? "\(base)#u\(user)" : base
+    }
+
+    /// Extracts the account slot (`1...8`) from a remote backup relative path's folder name only
+    /// (`<Game> [<TID>] (user2)/...` .. `(user8)` -> `2...8`; anything else -> `1`, C2-G-4.1).
+    static func account(ofFolder rel: String) -> Int {
+        let folder: Substring
+        if let slash = rel.lastIndex(of: "/") {
+            let dirPath = rel[..<slash]
+            if let prev = dirPath.lastIndex(of: "/") {
+                folder = dirPath[dirPath.index(after: prev)...]
+            } else {
+                folder = dirPath
+            }
+        } else {
+            folder = rel[...]
+        }
+        guard let closeBracket = folder.lastIndex(of: "]") else { return 1 }
+        let tail = folder[folder.index(after: closeBracket)...].trimmingCharacters(in: .whitespaces).lowercased()
+        guard tail.hasPrefix("(user"), tail.hasSuffix(")") else { return 1 }
+        let digits = tail.dropFirst(5).dropLast(1)
+        guard digits.count == 1, let n = Int(digits), (2...8).contains(n) else { return 1 }
+        return n
     }
 
     /// Returns true when the latest local snapshot is newer than the last synced timestamp (with 1s tolerance).

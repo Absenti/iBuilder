@@ -1,0 +1,447 @@
+# iBuilderNX (Claude) 2026-12-22: after review: 2x Eco makes a new video session when its own is dead and never draws into a slot in use, the heat gearbox comes back to its first wait and leaves a TV alone, a shader the library lacks keeps its control section
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -4938,7 +4938,7 @@ static void frame_end(void) {
+              (unsigned long long)f, foot / 1048576.0, g_dev.currentAllocatedSize / 1048576.0, nt, nb, bb / 1048576.0, g_narena);
+     }
+     dm_guest_frame_tick();
+-    dm_heat_present(f, (int)g_egl.w, (int)g_egl.h, -1, 0, 0);   // the GPU's time is not measured in this layer
++    dm_heat_present(f, (int)g_win.w, (int)g_win.h, -1, 0, 0);   // the GPU's time is not measured in this layer
+ }
+ EGL(eglGetDisplay, EGLDisplay, void *native) { (void)native; dev_init(); return (EGLDisplay)&g_egl; }
+ EGL(eglInitialize, EGLBoolean, EGLDisplay d, EGLint *major, EGLint *minor) { (void)d; dev_init(); g_egl.init = 1; if (major) *major = 1; if (minor) *minor = 5; return EGL_TRUE; }
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -1396,6 +1396,19 @@ uint32_t prog_code_len(const prog_t *p, unsigned st) {
+     if (p->sd[st].control) nvn_ctl_lens(p->sd[st].control, &nctl, &ncode);
+     return ncode;
+ }
++// The host's copy of a control section, one for each shader: a game may set the same one for thousands of programs
++static const void *ctl_kept(const uint8_t key[8], const void *control, uint32_t nctl) {
++    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER; static struct { uint64_t key; void *c; } *t; static uint32_t n, cap;
++    uint64_t k; memcpy(&k, key, 8); void *c = NULL;
++    pthread_mutex_lock(&lk);
++    for (uint32_t i = 0; i < n && !c; i++) if (t[i].key == k) c = t[i].c;
++    if (!c) {
++        if (n == cap) { cap = cap ? 2 * cap : 64; t = realloc(t, cap * sizeof *t); if (!t) die("shader control sections: out of memory"); }
++        c = malloc(nctl); if (!c) die("shader control sections: out of memory"); memcpy(c, control, nctl); t[n].key = k; t[n++].c = c;
++    }
++    pthread_mutex_unlock(&lk);
++    return c;
++}
+ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
+     prog_t *o = (prog_t *)p;
+     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
+@@ -1421,6 +1434,9 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData
+         if (sd[i].control && (dump || !(k->ok >> i & 1))) {
+             uint32_t nctl, ncode; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
+             void *c = malloc(nctl); memcpy(c, sd[i].control, nctl); o->sd[i].control = c;
++        } else if (sd[i].control && mtl_shader_unlisted(k->key[i])) {   // translated while the game runs: its first draw asks the app, and may ask again for minutes, long after this call
++            uint32_t nctl, ncode; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
++            o->sd[i].control = ctl_kept(k->key[i], sd[i].control, nctl);
+         }
+         // Diagnostic: trace the loader of selected shader keys (comma-separated hex).
+         if (trace && (k->ok & (1u << i))) {
+@@ -3640,6 +3656,7 @@ __attribute__((weak)) int dm_heat_undock_refused(void) { return HEAT_NO_HOST; }
+ __attribute__((weak)) void dm_heat_undock(int on) { (void)on; }
+ __attribute__((weak)) int dm_heat_undocked(void) { return 0; }
+ __attribute__((weak)) int dm_heat_took(uint64_t now, uint64_t *ns) { (void)now; (void)ns; return 0; }
++__attribute__((weak)) void dm_heat_gap(uint64_t ns) { (void)ns; }
+ __attribute__((weak)) int dm_thermal_script(void) { return -1; }
+ static pthread_mutex_t g_heat_mu = PTHREAD_MUTEX_INITIALIZER;
+ static heat_gear g_heat; static unsigned g_heat_todo;   // under g_heat_mu; g_heat_todo: the dock changes the next present makes (dm_heat_present)
+@@ -3667,6 +3684,8 @@ static int thermal_capped(void) {
+     uint64_t real = now_ns(), now = real * heat_speed();
+     if (now - last >= 1000000000ull) {   // the thermal state is read once a second
+         last = now;
++        static uint64_t real0; if (real0 && real - real0 > HEAT_GAP_NS) dm_heat_gap(real - real0);   // the app was in the background, or loading: heat_step sets its own times forward too
++        real0 = real;
+         heat_in in = {.cap_on = cap_on && heat_cap_possible(), .refused = dm_heat_undock_refused()};
+         in.gears_on = in.refused != HEAT_NO_HOST && dm_heat_gears_on();
+         if (in.cap_on || in.gears_on || g_heat.low) {
+@@ -3843,7 +3862,7 @@ static int heat_cap_useful(void) { return fps_high() || fps40_game() || (dm_fps_
+ void mtl_gpu_stretch_set(int pct); int mtl_gpu_stretch(void);
+ // gpu_ms: the GPU time of a frame where the graphics layer measures it by frame (NVN), else -1 and gpu_ns, the GPU time so far (hle_vk.m); bytes: attachments stored so far
+ void dm_heat_present(uint64_t frame, int w, int h, double gpu_ms, uint64_t gpu_ns, uint64_t bytes) {
+-    static uint64_t t0, f0, st0, g0, after, hot0; static heat_view v, before; static int why, tell = -1;
++    static uint64_t t0, f0, st0, g0, after, hot0; static heat_view v, before; static int why, tell = -1, was_hot = -1;
+     uint64_t now = now_ns();
+     if (now - t0 >= 1000000000ull) {   // one look a second
+         double s = (now - t0) / 1e9, nf = frame > f0 ? (double)(frame - f0) : 0;
+@@ -3854,7 +3873,8 @@ void dm_heat_present(uint64_t frame, int w, int h, double gpu_ms, uint64_t gpu_n
+         if (tell < 0) { const char *e = getenv("DM_HEAT_GPU_TIME"); tell = e && atoi(e); if (tell) LOG("[nvn] DM_HEAT_GPU_TIME: while the device is hot the GPU times the game reads are told up to half longer (nvn_gpu_stretch.h)"); }
+         if (tell) {   // a step of 1.15 every 15 s of heat, one back every 30 s without
+             pthread_mutex_lock(&g_heat_mu); int th = g_heat_thermal; pthread_mutex_unlock(&g_heat_mu);
+-            int hot = th >= 2, p = mtl_gpu_stretch(), to = p; uint64_t wait = hot ? 15000000000ull : 30000000000ull;
++            int hot = th >= 2 && dm_heat_gears_on(), p = mtl_gpu_stretch(), to = p; uint64_t wait = hot ? 15000000000ull : 30000000000ull;
++            if (hot != was_hot) { was_hot = hot; hot0 = now; }   // the wait is one of heat, or of calm: it starts with it
+             if (now - hot0 >= wait) { to = hot ? (p < 115 ? 115 : p < 130 ? 130 : 150) : (p > 130 ? 130 : p > 115 ? 115 : 100); hot0 = now; }
+             if (to != p) { mtl_gpu_stretch_set(to); LOG("[nvn] heat gearbox: the GPU times the game reads are told %d %% of what they are (thermal state %d, GPU %.1f ms a frame, picture %dx%d)", to, th, v.gpu, v.w, v.h); }
+         }
+diff --git a/dm/gfx/nvn/nvn_fga.inc b/dm/gfx/nvn/nvn_fga.inc
+--- a/dm/gfx/nvn/nvn_fga.inc
++++ b/dm/gfx/nvn/nvn_fga.inc
+@@ -55,6 +55,7 @@ typedef struct fga_ses {
+     __strong id vt;                        // the maker's VideoToolbox session (nil with a test's stand-in)
+     CVPixelBufferRef out; __strong id<MTLTexture> oy, oc;            // ane: the interpolator's picture
+     __strong id<MTLTexture> mv, pick; float all[2];                  // media: its vectors (fga_pick's mv and all), and fga_pick's choice
++    _Atomic int dead;                      // it fails and is to be replaced (fga_job; g_fga_resumed)
+     _Atomic int busy[FGA_IN];              // jobs that read the picture: its next writer passes instead of waiting
+     uint64_t seq[FGA_IN]; int last;        // the present each picture is of, and the newest (the thread that takes the snapshots)
+     uint64_t sig_seq[FGA_IN]; uint8_t sig[FGA_IN][FGA_SIG_W * FGA_SIG_H]; uint16_t bins[FGA_IN][FGA_BINS];   // samples and histogram of its luma (fga_job's queue)
+@@ -183,9 +184,14 @@ static fga_ses *g_fga, *g_fga_new;            // the session in use (the thread
+ static os_unfair_lock g_fga_lk = OS_UNFAIR_LOCK_INIT;
+ static int g_fga_said; static NSUInteger g_fga_want[2]; static int g_fga_want_n;   // the size the last presents asked for, and how many in a row
+ static id<MTLComputePipelineState> g_fga_ps[5]; static id<MTL4ArgumentTable> g_fga_args; static id<MTLCommandQueue> g_fga_cq; static MTLSharedEventListener *g_fga_listener;
+-static struct { fga_ses *s; int cur, prev; uint64_t job, seq; __strong id<MTLTexture> tex, before, gen; } g_fga_pend;   // from fga_encode to fga_kick (one thread)
++typedef struct { int k, pk; uint64_t take, take_before; } fga_slots;   // the ring slots of a job, and how many copies they had when it was made
++static struct { fga_ses *s; int cur, prev; fga_slots at; uint64_t job, seq; __strong id<MTLTexture> tex, before, gen; } g_fga_pend;   // from fga_encode to fga_kick (one thread)
+ // Counted for the log and the tests. ms, gpu and lead are the last 600 pictures' (lead: how long before the tick that showed it the picture was ready)
+ static struct { uint64_t made, same, cuts, failed, late, waits, back; float ms[600], gpu[600], lead[600]; int n, nlead; double in_gpu; } g_fga_st;
++// iOS may end the sessions of an app in the background, and the system's media process may restart: such a session answers every request with an error from then on, and only a new one works.
++// resumed: the app came back and no picture has been made since; worked: a maker has made pictures in this run, so one that does not start now
++// is tried again later, never taken for one this device does not have
++static _Atomic int g_fga_resumed, g_fga_worked;
+ static _Atomic uint64_t g_fga_ready_ns[FGA_END]; static int g_fga_fails;   // fails: in a row (fga_job's queue)
+ 
+ static dispatch_queue_t fga_queue(int setup) {
+@@ -309,7 +315,12 @@ static void fga_setup(NSUInteger w0, NSUInteger h0, int more) {
+         if (i) { atomic_store(&g_fga_only_whole, 1); if (fga_too_big(w0, h0)) return; }   // a smaller snapshot may come
+         if (!(s = fga_try(mk[i], w, h, why, sizeof why))) snprintf(all + strlen(all), sizeof all - strlen(all), "%sthe %s cannot do it here (%s)", *all ? ", " : "", mk[i]->name, why);
+     }
+-    if (!s) { if (!more && !atomic_load(&g_gfx_teardown)) fga_give_up(all); return; }
++    if (!s) {   // in the background nothing starts, and a maker that worked before will work again
++        int away = atomic_load(&g_present_suspended);
++        if (more || atomic_load(&g_gfx_teardown) || away) return;   // while there is no session, each present asks for one
++        if (atomic_load(&g_fga_worked)) fga_pause(all); else fga_give_up(all);
++        return;
++    }
+     __unsafe_unretained id<MTLAllocation> add[2 * FGA_IN];
+     for (int i = 0; i < FGA_IN; i++) { add[2 * i] = s->iy[i]; add[2 * i + 1] = s->ic[i]; }
+     snap_res_add_many(add, 2 * FGA_IN);
+@@ -329,6 +340,7 @@ static void fga_ses_retire(fga_ses *s) {
+ static fga_ses *fga_session(NSUInteger w, NSUInteger h) {
+     NSUInteger sw, sh; fga_size(w, h, &sw, &sh);
+     os_unfair_lock_lock(&g_fga_lk); fga_ses *made = g_fga_new; g_fga_new = NULL; os_unfair_lock_unlock(&g_fga_lk);
++    if (g_fga && !made && atomic_load(&g_fga->dead)) { fga_ses_retire(g_fga); g_fga = NULL; }
+     if (made) { fga_ses_retire(g_fga); g_fga = made; g_fga_want_n = 0; atomic_store(&g_fga_first, g_fga_job + 1 + FGA_WARM); }
+     if (sw != g_fga_want[0] || sh != g_fga_want[1]) { g_fga_want[0] = sw; g_fga_want[1] = sh; g_fga_want_n = 0; }
+     static NSUInteger asked[2];   // the size of the last session asked for: one that does not start is asked for once
+@@ -387,6 +399,7 @@ static int fga_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
+     id<MTLTexture> gen = p >= 0 ? fg_gen_tex(k) : nil; if (!gen) return 1;
+     atomic_fetch_add(&s->busy[i], 1); atomic_fetch_add(&s->busy[p], 1); atomic_fetch_add(&s->ref, 1);
+     g_fga_pend.s = s; g_fga_pend.cur = i; g_fga_pend.prev = p; g_fga_pend.job = ++g_fga_job; g_fga_pend.seq = seq; g_fga_pend.tex = col; g_fga_pend.before = g_snap[pk].tex; g_fga_pend.gen = gen;
++    g_fga_pend.at = (fga_slots){k, pk, atomic_load(&g_snap[k].take), atomic_load(&g_snap[pk].take)};
+     g_snap[k].gen_ok = 1; g_snap[k].job = g_fga_job;
+     return 1;
+ }
+@@ -425,7 +438,7 @@ static int fga_compare(fga_ses *s, int c, int p, uint64_t seq) {
+     for (int i = 0; i < FGA_BINS; i++) hist += abs(s->bins[c][i] - s->bins[p][i]);
+     return sad > n * 26 && hist > n * 7 / 10 ? FGA_CUT : FGA_MOVES;   // 26 of 219 levels on average, and 35 % of the samples in other bins (each counts twice in hist)
+ }
+-// The maker's result into gen: cur and prev are the presents' own pictures (prev's slot is not written again before this present has been taken, snap_slot_free)
++// The maker's result into gen: cur and prev are the presents' own pictures, in slots the caller holds (fga_hold)
+ static int fga_draw(fga_ses *s, int c, int p, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> gen, double *gpu) {
+     int fresh = !s->age || s->age.width != gen.width || s->age.height != gen.height;
+     if (fresh && !(s->age = fgw_tex(MTLPixelFormatR8Unorm, gen.width, gen.height))) return 0;   // whatever it holds: a pixel that moves sets its own back to 0
+@@ -444,22 +457,33 @@ static int fga_draw(fga_ses *s, int c, int p, id<MTLTexture> cur, id<MTLTexture>
+     [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+     *gpu = cb.GPUEndTime - cb.GPUStartTime; return cb.status == MTLCommandBufferStatusCompleted;
+ }
+-static void fga_job(fga_ses *s, int c, int p, uint64_t job, uint64_t seq, id<MTLTexture> cur, id<MTLTexture> before, id<MTLTexture> gen) {
++static int fga_wanted(uint64_t job) { return !atomic_load(&g_gfx_teardown) && !atomic_load(&g_present_suspended) && atomic_load(&g_fga_gone) < job; }
++static void fga_let_go(fga_slots at) { atomic_fetch_sub(&g_snap[at.k].fga, 1); atomic_fetch_sub(&g_snap[at.pk].fga, 1); }
++// The two slots for the GPU's part of a job, or 0: one has a newer picture by now, as its present went by without this one (late, dropped, or shown by another way than the display link's)
++static int fga_hold(fga_slots at) {
++    atomic_fetch_add(&g_snap[at.k].fga, 1); atomic_fetch_add(&g_snap[at.pk].fga, 1);
++    if (atomic_load(&g_snap[at.k].take) == at.take && atomic_load(&g_snap[at.pk].take) == at.take_before) return 1;
++    fga_let_go(at); return 0;
++}
++static void fga_job(fga_ses *s, int c, int p, fga_slots at, uint64_t job, uint64_t seq, id<MTLTexture> cur, id<MTLTexture> before, id<MTLTexture> gen) {
+     int ok = 0;
+-    if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_present_suspended) && atomic_load(&g_fga_gone) < job) {
++    if (fga_wanted(job)) {
+         int what = fga_compare(s, c, p, seq);
+         if (what == FGA_SAME) g_fga_st.same++;
+         else if (what == FGA_CUT) g_fga_st.cuts++;
+         else {
+             char why[200] = "the GPU's part failed"; uint64_t t0 = now_ns(); double gpu = 0;
+             ok = s->mk->run(s, c, p, seq, why, sizeof why); uint64_t t1 = now_ns();
+-            if (ok) ok = fga_draw(s, c, p, cur, before, gen, &gpu);
++            // The maker took its time: the present may have gone without the picture, the app to the background, where iOS refuses the GPU, or the game to its end. Not a failure
++            if (ok && fga_wanted(job) && fga_hold(at)) { ok = fga_draw(s, c, p, cur, before, gen, &gpu); fga_let_go(at); } else if (ok) { ok = 0; why[0] = 0; }
+             if (ok) {
+-                g_fga_fails = 0; int n = g_fga_st.n; g_fga_st.ms[n] = (float)((t1 - t0) / 1e6); g_fga_st.gpu[n] = (float)(gpu * 1e3); g_fga_st.n = (n + 1) % 600;
++                g_fga_fails = 0; atomic_store(&g_fga_worked, 1); atomic_store(&g_fga_resumed, 0); int n = g_fga_st.n; g_fga_st.ms[n] = (float)((t1 - t0) / 1e6); g_fga_st.gpu[n] = (float)(gpu * 1e3); g_fga_st.n = (n + 1) % 600;
+                 if (!(++g_fga_st.made % 600)) fga_log(s);
+-            } else if (!atomic_load(&g_present_suspended)) {
++            } else if (why[0] && !atomic_load(&g_present_suspended)) {
+                 g_fga_st.failed++;
+-                if (++g_fga_fails >= FGA_FAIL_MAX) { g_fga_fails = 0; char msg[300]; snprintf(msg, sizeof msg, "the %s failed %d pictures in a row (%s)", s->mk->name, FGA_FAIL_MAX, why); fga_pause(msg); }
++                if (atomic_exchange(&g_fga_resumed, 0)) { g_fga_fails = 0; atomic_store(&s->dead, 1); MLOG("frame generation: the %s's session did not outlive the background (%s): a new one is made", s->mk->name, why); }
++                else if (++g_fga_fails >= FGA_FAIL_MAX) {
++                    atomic_store(&s->dead, 1); /* the next try starts with a new session */ g_fga_fails = 0; char msg[300]; snprintf(msg, sizeof msg, "the %s failed %d pictures in a row (%s)", s->mk->name, FGA_FAIL_MAX, why); fga_pause(msg); }
+             }
+         }
+     }
+@@ -470,10 +494,10 @@ static void fga_job(fga_ses *s, int c, int p, uint64_t job, uint64_t seq, id<MTL
+ // The snapshot's command buffer is committed, or will be by the encode thread; g_snap_ev reaches v when it has run
+ static void fga_kick(uint64_t v) {
+     fga_ses *s = g_fga_pend.s; if (!s) return;
+-    int c = g_fga_pend.cur, p = g_fga_pend.prev; uint64_t job = g_fga_pend.job, seq = g_fga_pend.seq; id<MTLTexture> cur = g_fga_pend.tex, before = g_fga_pend.before, gen = g_fga_pend.gen;
++    int c = g_fga_pend.cur, p = g_fga_pend.prev; fga_slots at = g_fga_pend.at; uint64_t job = g_fga_pend.job, seq = g_fga_pend.seq; id<MTLTexture> cur = g_fga_pend.tex, before = g_fga_pend.before, gen = g_fga_pend.gen;
+     g_fga_pend.s = NULL; g_fga_pend.tex = g_fga_pend.before = nil; g_fga_pend.gen = nil;
+     atomic_fetch_add(&g_fga_inflight, 1);
+-    [g_snap_ev notifyListener:g_fga_listener atValue:v block:^(id<MTLSharedEvent> ev, uint64_t val) { (void)ev; (void)val; @autoreleasepool { fga_job(s, c, p, job, seq, cur, before, gen); } }];
++    [g_snap_ev notifyListener:g_fga_listener atValue:v block:^(id<MTLSharedEvent> ev, uint64_t val) { (void)ev; (void)val; @autoreleasepool { fga_job(s, c, p, at, job, seq, cur, before, gen); } }];
+ }
+ 
+ // ---------- The display link's side (its thread, under g_pq_mu) ----------
+@@ -522,5 +546,6 @@ static void fga_teardown(void) {   // behind bg_group's wait, snap_drain and the
+     for (int i = 0; i < 5; i++) g_fga_ps[i] = nil;
+     g_fga_args = nil; g_fga_cq = nil; g_fga_listener = nil; g_fg_engine = -1;
+     atomic_store(&g_fga_state, FGA_ON); atomic_store(&g_fga_setting, 0); atomic_store(&g_fga_pause_until, 0); atomic_store(&g_fga_only_whole, 0); g_fga_said = 0; g_fga_fails = 0; g_fga_pause_ns = FGA_PAUSE_NS; g_fga_pauses = 0; g_fga_want_n = 0;
++    atomic_store(&g_fga_resumed, 0); atomic_store(&g_fga_worked, 0);
+     memset(&g_fga_st, 0, sizeof g_fga_st); g_fga_bits = 0; g_fga_wait_job = 0; g_fga_waited = 0; g_fga_lead_n = 0;
+ }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -6218,7 +6218,7 @@ static uint64_t seg_idle_before(seg_clk *sc, uint64_t ns, uint64_t c0) {
+     if (!ns && sc && o->seg < last && o->seg < SEG_CLK_N) ns = atomic_load(&sc->t[o->seg][!top]);
+     if (!ns) ns = top ? c0 : c1;
+     if (ns) ns -= place_back(sc, ns, c0, off);
+-    if (ns) ns -= gpu_stretch_back(&g_stretch, ns);   // 0 unless the heat gearbox tells longer GPU times (DM_HEAT_GPU_TIME)
++    if (ns) { uint64_t b = gpu_stretch_back(&g_stretch, ns); if (b < ns) ns -= b; }   // 0 unless the heat gearbox tells longer GPU times (DM_HEAT_GPU_TIME)
+     return ns ? nvn_timestamp_from_ns(ns) : gpu_ticks();
+ }
+ 
+@@ -25110,6 +25110,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             // engine-patches-next/0584: the memory stop (warm_budget_exceeded: the OS's pressure, the tail's floor of 0583) ends the walk too, as it ends the head's
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             while (atomic_load(&g_warm_pause) && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // graphics suspended
++            if (boost && !boost_stands()) break;   // the load ended while the app was away: no task taken after it
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             long i = warm_claim_index(&r->next, n); if (i < 0) break;
+             WarmTask *t = tasks[(NSUInteger)i];
+@@ -35064,6 +35065,15 @@ static int prefetch_on(void) {
+     }
+     return v;
+ }
++// DM_MSL_LEARNED is set by an app that translates such shaders (engine-patches-next/host/0008, 0667)
++static int g_learns = -1;
++int mtl_shader_unlisted(const uint8_t key[8]) {
++    if (g_learns < 0) { const char *e = getenv("DM_MSL_LEARNED"); g_learns = e && *e; }
++    if (!g_learns) return 0;
++    shmap_read_once();
++    char hx[17]; for (int j = 0; j < 8; j++) snprintf(hx + j * 2, 3, "%02x", key[j]);
++    @autoreleasepool { return !shader_stage(@(hx)) && !builtin_has(hx); }
++}
+ void mtl_prog_prefetch(const prog_t *cp) {
+     prog_t *p = (prog_t *)cp;
+     if (!g_dev) return;
+@@ -41194,7 +41204,8 @@ static void present_drop_for_suspend(void) {
+     }
+     pthread_mutex_unlock(&g_pq_mu);
+ }
+-void mtl_set_present_suspended(int on) { atomic_store(&g_present_suspended, on != 0); if (on) gpu_keep_wake(); }
++static _Atomic int g_fga_resumed;   // nvn_fga.inc
++void mtl_set_present_suspended(int on) { int was = atomic_exchange(&g_present_suspended, on != 0); if (on) gpu_keep_wake(); else if (was) atomic_store(&g_fga_resumed, 1); }
+ void mtl_drop_queued_presents(void) {
+     pthread_mutex_lock(&g_pq_mu);
+     fg_owe_clear_locked();
+@@ -41575,6 +41586,9 @@ uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_v
+     uint64_t serial, gen_serial, seq, job;   // job: gen is made by that job (nvn_fga.inc) and there once it has ended well, 0: by the snapshot's command buffer
+     int gen_ok;
+     _Atomic uint64_t ticket, ev, pq;
++    // A job of nvn_fga.inc reads tex and writes gen on a queue that the slot's next copy is not ordered against. fga: jobs whose GPU part runs now; take: counts the copies into the slot. The job
++    // raises fga, then looks at take (fga_hold); a copy raises take, then looks at fga (snap_take): one of the two always sees the other and leaves the slot alone
++    _Atomic int fga; _Atomic uint64_t take;
+ } g_snap[SNAP_MAX];
+ static id<MTL4CommandAllocator> g_snap_alloc[SNAP_MAX]; static id<MTL4CommandBuffer> g_snap_cb[SNAP_MAX];
+ static uint64_t g_snap_v;
+@@ -41671,6 +41685,7 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+     pthread_mutex_lock(&g_pq_mu); int busy = !snap_slot_free(atomic_load(&g_snap[k].ticket)); pthread_mutex_unlock(&g_pq_mu);
+     uint64_t ev = atomic_load(&g_snap[k].ev);
+     if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
++    atomic_fetch_add(&g_snap[k].take, 1); if (atomic_load(&g_snap[k].fga)) return 0;   // a generated picture that comes too late is being drawn from this slot, for two milliseconds or so
+     fgw_retire_drain();
+     // The completed replacement copy followed the old texture's last present by queue order on g_q4 or by g_pres_ev from g_pq4.
+     // Hold removed allocations alive until after [g_snap_res commit] and unlock g_res_commit_mu so no concurrent Metal 4 commit reads a freed allocation.
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -420,6 +420,7 @@ void mtl_prog_unpin(prog_t *p); // submit lock held: release a queued descriptor
+ int mtl_sub_stream_on(void);
+ void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source); // retain the serial without resolving the program on the submit thread
+ void mtl_prog_snapshot(prog_t *copy, const prog_t *source); // submit lock held: retain compiled shaders behind owned metadata
++int mtl_shader_unlisted(const uint8_t key[8]);   // the library lacks the shader, and one it lacks is translated while the game runs (nvn_mtl.m)
+ void mtl_prog_prefetch(const prog_t *p);   // loads a new program's shader libraries in the background (nvn_mtl.m)
+ void mtl_prog_forget(const prog_t *p);   // program finalize, submit lock held: drop it from every queue's bindings
+ // New serial (> 0, globally increasing)
+diff --git a/dm/gfx/tests/t_framegen.m b/dm/gfx/tests/t_framegen.m
+--- a/dm/gfx/tests/t_framegen.m
++++ b/dm/gfx/tests/t_framegen.m
+@@ -313,6 +313,7 @@ static int bench_case(void) {
+ // ---------- DM_FRAMEGEN_ENGINE: the pictures made apart from the snapshot (nvn_fga.inc) ----------
+ // "t_framegen jobs": the rules, with a maker of the test's own, so that it runs on a Mac without VideoToolbox's
+ static _Atomic int st_ms, st_open_ms, st_fail, st_no_open, st_runs, st_opens;   // how long run and open take, and whether they fail
++static _Atomic(void *) st_dead;   // a session the system ended: its requests fail from now on
+ static dispatch_semaphore_t st_gate;   // run waits for it (NULL: does not)
+ static int st_open(fga_ses *s, char *why, size_t n) {
+     atomic_fetch_add(&st_opens, 1); usleep((useconds_t)atomic_load(&st_open_ms) * 1000);
+@@ -326,7 +327,7 @@ static int st_open(fga_ses *s, char *why, size_t n) {
+     (void)prev; int trial = seq <= FGA_TRIAL && !g_fga; if (!trial) atomic_fetch_add(&st_runs, 1);
+     if (!trial && st_gate) dispatch_semaphore_wait(st_gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+     if (!trial) usleep((useconds_t)atomic_load(&st_ms) * 1000);
+-    if (!trial && atomic_load(&st_fail)) { snprintf(why, n, "the test says so"); return 0; }
++    if (!trial && (atomic_load(&st_fail) || atomic_load(&st_dead) == (void *)s)) { snprintf(why, n, "the test says so"); return 0; }
+     CVPixelBufferLockBaseAddress(s->in[cur], kCVPixelBufferLock_ReadOnly); CVPixelBufferLockBaseAddress(s->out, 0);
+     for (size_t p = 0; p < 2; p++) for (size_t y = 0, b = CVPixelBufferGetBytesPerRowOfPlane(s->out, p); y < CVPixelBufferGetHeightOfPlane(s->out, p); y++)
+         memcpy((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(s->out, p) + y * b, (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(s->in[cur], p) + y * b, b);
+@@ -407,6 +408,26 @@ static int jobs_case(void) {
+     atomic_store(&st_fail, 1); none = 1; for (int i = 0; i < 3; i++) { show_kind(frame(40 + i), 1 / 30.0, &own, &gen); copied(); none &= tick() == own; tick(); }
+     CHECK("jobs: a failure shows the present's own picture, three stop it", none && fga_paused() && g_fga_st.failed == 3); atomic_store(&st_fail, 0); atomic_store(&g_fga_pause_until, 0);
+ 
++    // The background: iOS ends the session. The first failure after it makes a new one at once; without the background, the pause that three failures bring ends with a new one
++    in_step(44, FGA_WARM); atomic_store(&st_dead, (void *)g_fga); int op = atomic_load(&st_opens); uint64_t pauses = g_fga_pauses;
++    mtl_set_present_suspended(1); mtl_suspend_drain(); mtl_set_present_suspended(0);
++    in_step(52, 2); while (atomic_load(&g_fga_setting)) usleep(1000);
++    in_step(54, FGA_WARM + 2); show_kind(frame(64), 1 / 30.0, &own, &gen); copied(); a = tick(); tick();
++    CHECK("jobs: back from the background with a dead session: a new one, with no pause", gen && a == gen && atomic_load(&st_opens) == op + 1 && g_fga_pauses == pauses && !fga_paused() && g_fga != atomic_load(&st_dead));
++    atomic_store(&st_dead, (void *)g_fga); in_step(65, 3); int stopped = fga_paused(); atomic_store(&g_fga_pause_until, 0); in_step(68, 2); while (atomic_load(&g_fga_setting)) usleep(1000);
++    in_step(70, FGA_WARM + 2); show_kind(frame(80), 1 / 30.0, &own, &gen); copied(); a = tick(); tick();
++    CHECK("jobs: dead for another reason: a new one after the pause", stopped && gen && a == gen && atomic_load(&st_opens) == op + 2);
++    atomic_store(&st_dead, (void *)g_fga); atomic_store(&st_no_open, 1); in_step(81, 3); atomic_store(&g_fga_pause_until, 0); in_step(84, 1); while (atomic_load(&g_fga_setting)) usleep(1000);
++    CHECK("jobs: a maker that worked and does not start now is not given up", fga_paused() && atomic_load(&g_fga_state) == FGA_ON);
++    atomic_store(&st_no_open, 0); atomic_store(&st_dead, NULL); atomic_store(&g_fga_pause_until, 0); in_step(85, 1); while (atomic_load(&g_fga_setting)) usleep(1000); in_step(86, FGA_WARM + 2);
++
++    // A job that comes to its GPU part when its slot has a newer picture draws nothing, and is no failure; a copy that finds the GPU at a slot leaves it alone
++    uint64_t failed0 = g_fga_st.failed; st_gate = dispatch_semaphore_create(0); show_kind(frame(96), 1 / 30.0, &own, &gen); snap_drain_gpu(); { int k = last_slot(); uint64_t job = g_snap[k].job;
++        atomic_fetch_add(&g_snap[k].take, 1); dispatch_semaphore_signal(st_gate); fga_drain(); st_gate = nil;
++        CHECK("jobs: a slot copied over since is not drawn into", gen && job && atomic_load(&g_fga_end[job % FGA_END]) == job << 1 && g_fga_st.failed == failed0 && !atomic_load(&g_snap[k].fga)); }
++    tick(); tick(); { uint64_t nx = atomic_load(&g_snap_next); int k = (int)(nx % (uint64_t)g_snap_n); atomic_store(&g_snap[k].fga, 1); show_kind(frame(97), 1 / 30.0, &own, &gen); int kept = atomic_load(&g_snap_next) == nx; atomic_store(&g_snap[k].fga, 0); tick(); tick();
++        CHECK("jobs: a slot the GPU draws from is not copied over", kept); }
++
+     // Memory pressure lets the session go
+     in_step(44, 3); int had = g_fga != NULL; atomic_store(&g_mp_cur, 2); show_kind(frame(47), 1 / 30.0, &own, &gen); copied(); tick(); tick();
+     CHECK("jobs: memory pressure lets the session go", had && !gen && !g_fga && fga_paused()); atomic_store(&g_mp_cur, 0); atomic_store(&g_fga_pause_until, 0);
+diff --git a/dm/gfx/tests/t_heat_gear.c b/dm/gfx/tests/t_heat_gear.c
+--- a/dm/gfx/tests/t_heat_gear.c
++++ b/dm/gfx/tests/t_heat_gear.c
+@@ -38,6 +38,10 @@ int main(void) {
+     CHECK("and further apart each time, half an hour at most", at[1] - at[0] >= 355 && at[2] - at[1] >= 715 && at[n - 1] - at[n - 2] <= 1810);
+     // Long after a return, the wait does not grow
+     fresh(); run(5, 2); run(200, 0); CHECK("back in the dock", ups == 1); run(700, 0); run(5, 2); CHECK("heat 11 minutes later: the first wait again", g.low && g.wait == HEAT_DOCK_NS);
++    fresh(); for (int n4 = 0; n4 < 4;) { in.thermal = g.low ? 1 : 2; if (step() & HEAT_ACT_DOCK) n4++; }
++    CHECK("four returns with the heat right behind: the wait has grown", g.wait == 8 * HEAT_DOCK_NS); run(700, 0); run(5, 2);
++    CHECK("then eleven cool minutes: the first wait again", g.low && g.wait == HEAT_DOCK_NS);
++    CHECK("and the dock 180 s after the heat", secs_to(1, HEAT_ACT_DOCK, 400) == 181);
+     // Games that cannot change: today's rule
+     for (int why = HEAT_NO_HOST; why < HEAT_REFUSED_N; why++) {
+         fresh(); in.refused = why; CHECK("refused: the cap at once", secs_to(2, HEAT_ACT_CAP, 5) == 1 && !g.low && !downs);
+diff --git a/dm/gfx/tests/t_prog_bind_identity.m b/dm/gfx/tests/t_prog_bind_identity.m
+--- a/dm/gfx/tests/t_prog_bind_identity.m
++++ b/dm/gfx/tests/t_prog_bind_identity.m
+@@ -234,6 +234,22 @@ int main(void) { @autoreleasepool {
+     g_nbig--;
+     unmap_pages(code_page, page);
+ 
++    // A shader the library lacks is translated while the game runs, and its control section read then: the host's copy, one for each shader, as the game may have freed its own. One it has: no copy
++    uint8_t *c1 = alloc_pages(page), *c2 = alloc_pages(page), *cd = alloc_pages(page); memset(cd, 0x3c, page);
++    memcpy(c1, &magic, 4); memcpy(c1 + 0x04, &ver, 4); memcpy(c1 + 0x44, &code_len, 4); memcpy(c2, c1, page);
++    g_big[g_nbig++] = (big_pool){.lo = (uint64_t)(uintptr_t)cd, .hi = (uint64_t)(uintptr_t)cd + page};
++    prog_t *u1 = alloc_pages(page), *u2 = alloc_pages(page); uint8_t uk[8]; h_nvnProgramInitialize((NVNprogram *)u1, NULL); h_nvnProgramInitialize((NVNprogram *)u2, NULL);
++    NVNshaderData s1 = {.data = (uint64_t)(uintptr_t)cd, .control = c1}, s2 = {.data = (uint64_t)(uintptr_t)cd, .control = c2};
++    g_learns = 0; h_nvnProgramSetShaders((NVNprogram *)u1, 1, &s1); CHECK(u1->sd[0].control == c1, "an app that translates nothing: no copy");
++    g_learns = 1; h_nvnProgramSetShaders((NVNprogram *)u1, 1, &s1); h_nvnProgramSetShaders((NVNprogram *)u2, 1, &s2);
++    const void *kept = u1->sd[0].control; CHECK(kept != c1 && kept != c2 && kept == u2->sd[0].control, "a shader the library lacks: one copy for both programs");
++    memset(c1, 0xff, page); unmap_pages(c1, page); unmap_pages(c2, page); uint32_t nc = 0, nk = 0; nvn_ctl_lens(kept, &nk, &nc);
++    CHECK(nc == code_len && !memcmp(kept, &magic, 4) && prog_key(u1, 0, uk), "the copy outlives the game's own");
++    for (int i = 0; i < 8; i++) snprintf(hx + 2 * i, 3, "%02x", uk[i]);
++    shmap[@(hx)] = @"vertex"; uint8_t *c3 = alloc_pages(page); memcpy(c3, kept, nk); NVNshaderData s3 = {.data = (uint64_t)(uintptr_t)cd, .control = c3};
++    h_nvnProgramSetShaders((NVNprogram *)u1, 1, &s3); CHECK(u1->sd[0].control == c3, "a shader the library has: no copy");
++    g_learns = 0; g_nbig--;
++
+     // 5. Multi-threaded stress on own_prog_record lock-free cache and slab allocation
+     enum { NTHR = 4, NCONC = 600 };
+     prog_t *conc = calloc(NCONC, sizeof *conc);
+diff --git a/dm/host/heat_gear.h b/dm/host/heat_gear.h
+--- a/dm/host/heat_gear.h
++++ b/dm/host/heat_gear.h
+@@ -5,7 +5,7 @@
+ //   cap   the frame step holds 30 fps (hle_nvn.c thermal_capped), the only answer before 0711.
+ // Hot is thermal state serious or critical. Hot with a game that can go to handheld mode: low at once, and the cap only when the device is still hot HEAT_CAP_NS later, or critical.
+ // Hot with a game that cannot: the cap at once, as before. Cooling goes back in the opposite order: the cap after HEAT_CALM_NS without heat, then the dock after `wait` without heat.
+-// `wait` starts at HEAT_DOCK_NS and doubles each time the heat comes back within HEAT_SOON_NS of a return to the dock (HEAT_DOCK_MAX_NS at most): a mode change makes the game
++// `wait` starts at HEAT_DOCK_NS and doubles each time the heat comes back within HEAT_SOON_NS of a return to the dock (HEAT_DOCK_MAX_NS at most), and is HEAT_DOCK_NS again once the dock held longer: a mode change makes the game
+ // build its render targets again and can hitch, so a device that cannot hold the docked picture stops trying it. A game that did not take the change (heat_in.took < 0) is put back
+ // in its dock and not asked again.
+ #pragma once
+@@ -58,6 +58,7 @@ static inline unsigned heat_step(heat_gear *g, const heat_in *in, uint64_t now)
+         if (!g->low && in->gears_on && !g->deaf && in->refused == HEAT_CAN) {
+             if (!g->wait) g->wait = HEAT_DOCK_NS;
+             else if (g->dock_at && now - g->dock_at < HEAT_SOON_NS) g->wait = g->wait * 2 < HEAT_DOCK_MAX_NS ? g->wait * 2 : HEAT_DOCK_MAX_NS;
++            else g->wait = HEAT_DOCK_NS;   // the docked picture held for long: another room, another scene. Back to the first wait
+             g->low = 1; g->low_at = now; act |= HEAT_ACT_UNDOCK;
+             if (g->cap && in->thermal < 3) { g->cap = 0; act |= HEAT_ACT_UNCAP; }   // the gear that was not there when the cap came: it gets its time first
+         }
+diff --git a/dm/host/hle.h b/dm/host/hle.h
+--- a/dm/host/hle.h
++++ b/dm/host/hle.h
+@@ -132,6 +132,7 @@ int dm_heat_undock_refused(void);   // hle_oe.c, for hle_nvn.c dm_heat_present:
+ void dm_heat_undock(int on);        // tell it (1) or take it back (0),
+ int dm_heat_undocked(void);         // whether that stands,
+ int dm_heat_took(uint64_t now, uint64_t *ns);   // and whether the game took it
++void dm_heat_gap(uint64_t ns);     // no frame was drawn for ns: that time does not count against the game
+ void dm_heat_tv(int on);            // a TV shows the picture (front end, before its own dm_set_opmode): no handheld picture there
+ void dm_load_screen(int on);        // hle_sdk16.c: the game shows a loading screen (nn::oe::SetCpuBoostMode FastLoad), or no longer does
+ int dm_thermal_script(void);        // DM_OE_SCRIPT thermal=<state>; -1: the device's own state counts
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -180,7 +180,7 @@ int dm_heat_undocked(void) { return atomic_load(&g_undocked); }
+ void dm_heat_undock(int on) {   // 1: out of the dock, 0: back in it
+     pthread_mutex_lock(&g_mode_lock);
+     int told = dm_opmode_told();
+-    if (on && dm_opmode() == 0) on = 0;   // the player has just picked handheld
++    if (on && (dm_opmode() == 0 || atomic_load(&g_heat_tv) || atomic_load(&g_mode_by_hand))) on = 0;   // since the gearbox looked, the player picked a mode or a TV took the picture: theirs
+     int changed = atomic_exchange(&g_undocked, on) != on;
+     if (changed) { atomic_store(&g_undock_ns, now_ns()); atomic_store(&g_took_ns, 0); }
+     pthread_mutex_unlock(&g_mode_lock);
+@@ -195,9 +195,11 @@ int dm_heat_took(uint64_t now, uint64_t *ns) {
+ // The front end shows the picture on a TV, or no longer does; called before its own dm_set_opmode. On a TV the docked picture is what a console in its dock draws and a 1280x720 one is
+ // large on the wall, and the front end's docked mode for the TV is not a choice of the player's: the gearbox gives the dock back first, and its cap alone answers the heat there
+ void dm_heat_tv(int on) {
++    pthread_mutex_lock(&g_mode_lock); atomic_store(&g_heat_tv, on != 0); pthread_mutex_unlock(&g_mode_lock);   // first, and under the lock: a change of the gearbox's that comes behind it is refused
+     if (on && atomic_load(&g_undocked)) { LOG("oe: a TV takes the picture: the heat gearbox gives the dock back"); dm_heat_undock(0); }
+-    atomic_store(&g_heat_tv, on != 0);
+ }
++// No frame was drawn for ns (the app in the background, a long load): the game could not fetch the change in that time, so it does not count as time it let pass
++void dm_heat_gap(uint64_t ns) { if (atomic_load(&g_undock_ns) && !atomic_load(&g_took_ns)) atomic_fetch_add(&g_undock_ns, ns); }
+ // FocusState: 1 InFocus, 2 OutOfFocus, 3 Background. The front end calls dm_focus_set (iOS lifecycle / Mac window losing focus)
+ static _Atomic int g_focus = 1; static _Atomic uint64_t g_focus_in_ns;   // the front end's state; time of its most recent entry into InFocus
+ // Focus handling mode the game set (-1: none). The SDK's oe::SetFocusHandlingMode (SDK 18 sdk+0x3c5770) turns it into am's SetFocusHandlingMode(notify, ?, suspend) and
+diff --git a/dm/host/tests/t_oe.c b/dm/host/tests/t_oe.c
+--- a/dm/host/tests/t_oe.c
++++ b/dm/host/tests/t_oe.c
+@@ -264,6 +264,8 @@ static void heat_checks(void) {
+     reset(); g_ntf_opmode = 1; dm_heat_undock(1); (void)pop_is(30); dm_heat_tv(1); dm_set_opmode(1);
+     CHECK(pop_is(30) && empty() && h_oe_GetOpMode() == 1 && dm_heat_undock_refused() == HEAT_ON_TV, "heat: a TV takes the picture: docked again, and not asked there");
+     dm_set_opmode(1); dm_heat_tv(0); CHECK(dm_heat_undock_refused() == HEAT_CAN, "heat: the TV gone: allowed again, the TV's mode was not the player's");
++    reset(); g_ntf_opmode = 1; dm_heat_tv(1); dm_heat_undock(1); CHECK(!dm_heat_undocked() && empty(), "heat: a TV came between the gearbox's look and its change: refused");
++    reset(); g_ntf_opmode = 1; g_mode_by_hand = 1; dm_heat_undock(1); CHECK(!dm_heat_undocked() && empty(), "heat: a mode picked in between: refused too");
+     reset(); g_ntf_opmode = 1; g_opmode = 0; dm_heat_tv(1); dm_set_opmode(1); dm_set_opmode(0); dm_heat_tv(0);
+     CHECK(dm_heat_undock_refused() == HEAT_IS_HANDHELD, "heat: a game in handheld mode is refused");
+     // a game without the notifications: only when it asks for the mode while it runs
+@@ -278,6 +280,8 @@ static void heat_checks(void) {
+     // turned on and never fetched
+     reset(); g_ntf_opmode = 1; dm_heat_undock(1); test_now += HEAT_TAKE_NS - 1; CHECK(dm_heat_took(test_now, NULL) == 0, "heat: 30 s to take it");
+     test_now += 1; CHECK(dm_heat_took(test_now, NULL) == -1, "heat: then the game does not follow");
++    reset(); g_ntf_opmode = 1; dm_heat_undock(1); test_now += 20 * HEAT_TAKE_NS; dm_heat_gap(20 * HEAT_TAKE_NS); CHECK(dm_heat_took(test_now, NULL) == 0, "heat: ten minutes in the background are not ten minutes the game let pass");
++    (void)pop_is(30); dm_heat_gap(HEAT_TAKE_NS); CHECK(dm_heat_took(test_now, NULL) == 1, "heat: and one that took it has");
+     reset(); test_now = 0; hid_moves = 0;
+ }
+ int main(void) {

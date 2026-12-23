@@ -296,6 +296,15 @@ pub fn unpack(
             let _ = fs::remove_file(p);
         }
     };
+    // Stage every member as `.part` until the entire archive finishes cleanly, then rename them
+    // all at the end (C2-C-2.14: a SIGKILL partway through a multi-file archive must not leave
+    // earlier members already renamed, which would create `… (2).nsp` duplicates on retry).
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let cleanup_staged = |items: &[(PathBuf, PathBuf)]| {
+        for (part, _) in items {
+            let _ = fs::remove_file(part);
+        }
+    };
     let mut buf = vec![0u8; 4 << 20];
     let mut done = 0u64;
     loop {
@@ -306,7 +315,7 @@ pub fn unpack(
             break;
         }
         if rc != ARCHIVE_OK && rc != ARCHIVE_WARN {
-            cleanup_made(&made);
+            cleanup_staged(&staged);
             return Err(r.err("lecture de l'archive"));
         }
         let path = unsafe { (l.entry_pathname)(e) };
@@ -324,7 +333,7 @@ pub fn unpack(
             continue;
         }
         if unsafe { (l.entry_is_encrypted)(e) } > 0 {
-            cleanup_made(&made);
+            cleanup_staged(&staged);
             return Err(format!(
                 "{file} : membre chiffré (mot de passe), non pris en charge"
             ));
@@ -334,7 +343,7 @@ pub fn unpack(
             if let Some(free) = free_bytes(dest)
                 && size + MARGIN > free
             {
-                cleanup_made(&made);
+                cleanup_staged(&staged);
                 return Err(format!(
                     "{file} : {} Go nécessaires, {} Go libres",
                     (size + MARGIN).div_ceil(1 << 30),
@@ -345,7 +354,19 @@ pub fn unpack(
         } else {
             None
         };
-        let out = free_name(dest, &file);
+        let out = {
+            let mut candidate = free_name(dest, &file);
+            if staged.iter().any(|(_, o)| o == &candidate) {
+                let (stem, ext) = split_stem_suffix(&file);
+                if let Some(p) = (2..)
+                    .map(|n| dest.join(format!("{stem} ({n}){ext}")))
+                    .find(|p| !p.exists() && !staged.iter().any(|(_, o)| o == p))
+                {
+                    candidate = p;
+                }
+            }
+            candidate
+        };
         let mut part_name = out.as_os_str().to_owned();
         part_name.push(".part");
         let part = PathBuf::from(part_name);
@@ -357,13 +378,13 @@ pub fn unpack(
         {
             Ok(f) => f,
             Err(e) => {
-                cleanup_made(&made);
+                cleanup_staged(&staged);
                 return Err(format!("{file} : {e}"));
             }
         };
-        let fail = |msg: String, made: &[PathBuf]| {
+        let fail = |msg: String, items: &[(PathBuf, PathBuf)]| {
             let _ = fs::remove_file(&part);
-            cleanup_made(made);
+            cleanup_staged(items);
             msg
         };
         let mut written: u64 = 0;
@@ -374,34 +395,42 @@ pub fn unpack(
                 break;
             }
             if n < 0 {
-                return Err(fail(r.err(&file), &made));
+                return Err(fail(r.err(&file), &staged));
             }
             if let Err(e) = f.write_all(&buf[..n as usize]) {
-                return Err(fail(format!("{file} : {e}"), &made));
+                return Err(fail(format!("{file} : {e}"), &staged));
             }
             written += n as u64;
             // the compressed side is what `total` measures: a member's share of it is unknown, the bar moves by output
             done = (done + n as u64).min(total.max(1));
             if !progress(done, total.max(1)) {
                 drop(f);
-                return Err(fail(CANCELLED.into(), &made));
+                return Err(fail(CANCELLED.into(), &staged));
             }
         }
         if let Err(msg) = check_entry_size(&file, expected_size, written) {
             drop(f);
-            return Err(fail(msg, &made));
+            return Err(fail(msg, &staged));
         }
         if let Err(e) = f.sync_all() {
-            return Err(fail(format!("{file} : {e}"), &made));
+            return Err(fail(format!("{file} : {e}"), &staged));
         }
         drop(f);
-        if let Err(e) = fs::rename(&part, &out) {
-            return Err(fail(format!("{file} : {e}"), &made));
-        }
-        made.push(out);
+        staged.push((part, out));
     }
-    if made.is_empty() {
+    if staged.is_empty() {
         return Err("aucun jeu (.nsp, .xci, .nsz, .xcz, .nup) dans cette archive".into());
+    }
+    for (idx, (part, out)) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(part, out) {
+            cleanup_staged(&staged[idx..]);
+            cleanup_made(&made);
+            return Err(format!(
+                "{} : {e}",
+                out.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        made.push(out.clone());
     }
     Ok(made)
 }

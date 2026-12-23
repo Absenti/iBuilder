@@ -23,7 +23,7 @@ struct UpstreamProfilesCard: View {
                     SectionHeader(title: Text("Profils en ligne"), caption: Text(verbatim: "seedds/nxnative"))
                     InfoHintButton(
                         title: "Profils en ligne",
-                        message: "Off par défaut. Activé, l'app récupère sur GitHub le profil d'un jeu inconnu et les tables plus récentes de ta bibliothèque (hors ligne, le cache reste utilisé)."
+                        message: "Désactivé par défaut. Activé, l'app récupère sur GitHub le profil d'un jeu inconnu et les tables plus récentes de ta bibliothèque (hors ligne, le cache reste utilisé)."
                     )
                 }
                 Toggle(isOn: $enabled) {
@@ -78,7 +78,7 @@ struct UpstreamProfilesCard: View {
                 Text("Tables plus récentes").font(.hyper(13, .medium)).foregroundStyle(Theme.text)
                 InfoHintButton(
                     title: "Tables plus récentes",
-                    message: "Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu, jamais sur cellulaire ni en économie de données."
+                    message: "Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu. La vérification automatique ne se fait jamais sur cellulaire ni en économie de données."
                 )
             }
             Toggle(isOn: $auto) {
@@ -119,7 +119,7 @@ struct UpstreamProfilesCard: View {
             if !enabled {
                 Text("Active « Profils en ligne » pour mettre à jour.").font(.hyper(10)).foregroundStyle(Theme.dim)
             } else if busy {
-                Text("Un build ou un jeu tourne : la mise à jour attend qu'il soit fini.").font(.hyper(10)).foregroundStyle(Theme.warn)
+                Text("Un build ou un jeu tourne : réessaie quand il sera fini.").font(.hyper(10)).foregroundStyle(Theme.warn)
             }
             if !refresh.message.isEmpty {
                 Text(refresh.message).font(.hyper(11)).foregroundStyle(refresh.messageIsError ? Theme.warn : Theme.ok)

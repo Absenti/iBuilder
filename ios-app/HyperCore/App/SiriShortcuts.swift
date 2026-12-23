@@ -30,7 +30,7 @@ struct ScheduleShaderWarmupIntent: AppIntent {
             return .result(dialog: "Un lecteur exporté ne prépare pas de shaders : fais-le dans iBuilderNX.")
         }
         guard ShaderPrep.shared.scheduleOvernightWarmup() else {
-            return .result(dialog: "iOS n'a pas accepté la planification (voir Réglages › Général › Actualisation en arrière-plan).")
+            return .result(dialog: "iOS n'a pas accepté la planification (voir Réglages › Général › Actualiser en arrière-plan).")
         }
         return .result(dialog: ShaderPrep.shared.queue.isEmpty
             ? "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page."

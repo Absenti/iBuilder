@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index bb5b6c3..ced5c32 100644
+index ae4b5e8c..b7653cbb 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
 @@ -251,7 +251,8 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
@@ -13,10 +14,10 @@ index bb5b6c3..ced5c32 100644
  
  static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
 diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
-index 441087c..2a730b8 100644
+index 85d3e033..e750050c 100644
 --- a/dm/host/tests/Makefile
 +++ b/dm/host/tests/Makefile
-@@ -375,8 +375,8 @@ run: $(B)/t_lan_discovery
+@@ -382,8 +382,8 @@ run: $(B)/t_lan_discovery
  $(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
  	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m -framework Foundation -framework Network
  run: $(B)/t_ldn
@@ -28,10 +29,10 @@ index 441087c..2a730b8 100644
  $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
  	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index a3d8613..31001e8 100644
+index d170966e..6a426d54 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -495,21 +495,29 @@ static void check_nacp_lcid(void) {
+@@ -502,21 +502,29 @@ static void check_nacp_lcid(void) {
      memcpy(nacp + NACP_LOCAL_COMM_ID + 8, &shared_lcid, sizeof shared_lcid);
      f = fopen(nacp_path, "wb");
      if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }

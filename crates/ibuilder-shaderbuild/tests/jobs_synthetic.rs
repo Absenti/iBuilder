@@ -11,6 +11,7 @@ use ibuilder_shaderbuild::pyjson::{Opts, dumps};
 use serde_json::Value;
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn synthetic_records_give_the_pythons_jobs() {
     let dir = if let Some(d) = std::env::var_os("SYNTH_JOBS") {
         std::path::PathBuf::from(d)

@@ -61,6 +61,10 @@ struct PlayerView: View {
     @State private var pickingAmiibo = false
     @State private var savedAmiibos: [URL] = []
     @State private var captureToast: String? = nil
+    @State private var toastSymbol = "camera.fill"
+    /// The engine's heat gear at the last look (`HeatGearLogic`): a change of it is one short notice.
+    @State private var heatGear: Int?
+    private let heatLook = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     /// The guide overlay (« Guide et carte ») is up over the game.
     @State private var guideOpen = false
     /// Unified on-screen counter (`Off | FPS | HUD`).
@@ -74,6 +78,14 @@ struct PlayerView: View {
         !ExportedGame.isPlayer && failure == nil && !(gameID ?? "").isEmpty
     }
 
+    /// Beside the engine's own menu button, never over it.
+    private func barButtonShift(_ geo: GeometryProxy) -> CGSize {
+        let i = geo.safeAreaInsets
+        return TouchLayoutLogic.barButtonShift(.init(size: CGSize(width: geo.size.width + i.leading + i.trailing, height: geo.size.height + i.top + i.bottom),
+                                                     insets: .init(top: i.top, left: i.leading, bottom: i.bottom, right: i.trailing)),
+                                               onTV: screen.onDisplay)
+    }
+
     private var overlayAnimation: Animation? {
         a11yPrefs.reduceOverlayMotion ? nil : .snappy(duration: 0.2)
     }
@@ -85,7 +97,7 @@ struct PlayerView: View {
                 quitting = true
                 onQuit()
             }.ignoresSafeArea()
-            BootOverlay(onDisplay: screen.onDisplay, failure: failure)   // « Préparation du jeu »: until the host presents its first picture
+            BootOverlay(onDisplay: screen.onDisplay, failure: failure, onClose: onQuit)   // « Préparation du jeu »: until the host presents its first picture
             if counterMode == .fps {
                 FpsCounterPill()
             } else if counterMode == .hud {
@@ -134,7 +146,7 @@ struct PlayerView: View {
                                 Image(systemName: "slider.horizontal.3")
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundStyle(Theme.text.opacity(0.9))
-                                    .frame(width: 44, height: 24)
+                                    .frame(width: TouchLayoutLogic.barButton.width, height: TouchLayoutLogic.barButton.height)
                                     .background(.ultraThinMaterial, in: Capsule())
                                     .overlay(Capsule().strokeBorder(Theme.line))
                                     .opacity(0.62)
@@ -142,6 +154,7 @@ struct PlayerView: View {
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("player-drawer-trigger")
                             .padding(.top, max(6, geo.safeAreaInsets.top))
+                            .offset(barButtonShift(geo))
                             Spacer()
                         }
                         Spacer()
@@ -193,13 +206,14 @@ struct PlayerView: View {
             }
             if let captureToast {
                 VStack {
-                    Label(captureToast, systemImage: "camera.fill")
+                    Label(captureToast, systemImage: toastSymbol)
                         .font(.hyper(12, .semibold))
                         .foregroundStyle(Theme.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(Theme.line))
+                        .padding(.horizontal, 12)
                         .padding(.top, 14)
                     Spacer()
                 }
@@ -212,17 +226,11 @@ struct PlayerView: View {
                     .transition(.opacity)
                     .zIndex(10)
             }
-            if quitting {
-                ZStack {
-                    Color.black.opacity(0.75).ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        ProgressView().tint(.white)
-                        Text("Fermeture du jeu…").font(.hyper(14, .medium)).foregroundStyle(Theme.text)
-                    }
-                }
-            }
+            if quitting { QuitCurtain() }
         }
-        .contentShape(Rectangle())
+        // No `.contentShape(Rectangle())` here: this stack is laid out inside the safe area and a content shape also bounds what its children
+        // receive, so the game's pad lost every touch beside the notch (59 points on each side of an iPhone 14 Pro Max held sideways) and over
+        // the home bar, where a player may move the controls. `GameScreen` covers the whole screen and takes the tap below by itself.
         // With the pad up, its gear has « Quit game » and a tap in the game is a button press: this gesture is switched off (`.subviews`),
         // not just ignored, because a recognised tap would cancel the touches the pad's own buttons are tracking.
         .gesture(TapGesture().onEnded {
@@ -246,17 +254,28 @@ struct PlayerView: View {
         .onReceive(NotificationCenter.default.publisher(for: .hyperCoreAccessibilityPrefsChanged)) { _ in
             a11yPrefs = AccessibilityCard.loadPrefs()
         }
+        // shaders the game makes itself could not be translated beside it: its next start has them ready
+        .onReceive(NotificationCenter.default.publisher(for: ShaderBridge.shadersWaitNotification)) { _ in
+            showToast(String(localized: "Des textes ou des images manquent : quitte le jeu et relance-le, ils seront prêts."), symbol: "text.below.photo", seconds: 8)
+        }
+        // the gear's « Afficher les fps » changes it too
+        .onReceive(NotificationCenter.default.publisher(for: .hyperCoreCounterModeChanged)) { _ in
+            counterMode = InGameLiveBridge.currentCounterMode(gameID: gameID)
+        }
         .onAppear {
             hasFailure = (failure != nil)
             a11yPrefs = AccessibilityCard.loadPrefs()
             counterMode = InGameLiveBridge.currentCounterMode(gameID: gameID)
             gamepad.state.isOpen = controls
             gamepad.accessibilityPrefsProvider = { AccessibilityCard.loadPrefs() }
-            gamepad.canOpenOverlay = { !hasFailure && !quitting && !guideOpen }   // never behind the guide viewer
+            // never behind the guide viewer, the Amiibo sheet or the « Quitter » question (this screen's, or the gear's)
+            gamepad.canOpenOverlay = { !hasFailure && !quitting && !guideOpen && !amiiboSheet && !askQuit && GameScreenController.current?.asksToQuit != true }
             gamepad.capabilitiesProvider = { [gameID] in
                 OverlayGamepadCapabilities(
                     hasLowLatency: InGameLiveBridge.isLowLatencySupported,
+                    hasHeatGears: InGameLiveBridge.isHeatGearsSupported,
                     hasSharpness: InGameLiveBridge.isSharpnessSupported,
+                    hasLiveShaders: ExportedGame.translates,
                     hasPadLayouts: !InGameLiveBridge.offeredPadLayouts().isEmpty,
                     hasGameID: !(gameID ?? "").isEmpty,
                     presetCount: 4,
@@ -265,7 +284,7 @@ struct PlayerView: View {
             }
             gamepad.onAction = { action in
                 if case .setOpen(let open) = action {
-                    if open && (hasFailure || quitting || guideOpen) {
+                    if open && gamepad.canOpenOverlay?() == false {
                         gamepad.state.isOpen = false
                         return
                     }
@@ -285,6 +304,7 @@ struct PlayerView: View {
             refreshAmiiboState()
             amiiboSheet = true
         }
+        .onReceive(heatLook) { _ in lookAtHeat() }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("GameAppHudToggleRequested"))) { _ in
             let next: ScreenCounterMode = (counterMode == .hud) ? .off : .hud
             counterMode = next
@@ -301,6 +321,7 @@ struct PlayerView: View {
         }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .defersSystemGestures(on: .all)   // as the engine's own screen (front_ios.m): a control near an edge is played, not taken for a swipe out of the game
     }
 
     private func openGuide() {
@@ -328,20 +349,37 @@ struct PlayerView: View {
         // The game's picture alone (GameScreenController.capturePicture): on the TV when it plays there, never the HUD, the pad or this drawer,
         // so nothing has to be hidden first.
         DispatchQueue.main.async {
-            guard let img = GameScreenController.current?.capturePicture() else {
-                RunJournal.app("capture : pas d'image du jeu (écran du jeu absent)")
+            let img = GameScreenController.current?.capturePicture()
+            if img == nil { RunJournal.app("capture : pas d'image du jeu (écran du jeu absent)") }
+            guard let img, GameCaptures.save(img, for: tid) != nil else {
+                showToast(String(localized: "La capture n'a pas pu être enregistrée."), symbol: "exclamationmark.triangle.fill")
                 return
             }
-            guard GameCaptures.save(img, for: tid) != nil else { return }
             showToast(String(localized: "Capture enregistrée"))
         }
     }
 
-    private func showToast(_ text: String) {
+    private func lookAtHeat() {
+        guard !quitting, ibuilder_host_torn_down() == 0, let gear = InGameLiveBridge.heatGear() else { return }
+        let notice = HeatGearLogic.notice(from: heatGear, to: gear, hot: ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue)
+        heatGear = gear
+        guard let notice else { return }
+        let text: String
+        switch notice {
+        case .lighterPicture: text = String(localized: "Ça chauffe : image allégée, le temps de refroidir")
+        case .rateHeld: text = String(localized: "Ça chauffe : images par seconde limitées")
+        case .rateBack: text = String(localized: "Ça refroidit : images par seconde normales")
+        case .normal: text = String(localized: "Refroidi : image normale")
+        }
+        showToast(text, symbol: notice == .lighterPicture || notice == .rateHeld ? "thermometer.high" : "thermometer.medium")
+    }
+
+    private func showToast(_ text: String, symbol: String = "camera.fill", seconds: Double = 2.4) {
         withAnimation(.easeInOut(duration: 0.18)) {
+            toastSymbol = symbol
             captureToast = text
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
             withAnimation(.easeOut(duration: 0.25)) {
                 if captureToast == text { captureToast = nil }
             }
@@ -372,6 +410,9 @@ struct PlayerView: View {
         Task.detached(priority: .userInitiated) {
             LiveSaveCopy.flushHostSaves(timeoutMs: 5_000)
             if let tid, !tid.isEmpty {
+                // a collection's game (Sunshine) comes back as itself, not as the collection's menu: the boot consumed its `program.bin`
+                let program = RunJournal.markerProgram((try? String(contentsOf: RunJournal.marker, encoding: .utf8)) ?? "")
+                if program > 0 { ProgramSwitch.writeRequest(index: program, owner: tid, documentsDir: docs) }
                 _ = RelaunchGuardStore.arm(titleID: tid, reason: "reglages", documentsDir: docs)
                 RunJournal.app("appliquer et quitter : marqueur de relance posé pour \(tid)")
             }
@@ -437,10 +478,13 @@ struct PlayerView: View {
                     } label: {
                         Label("Scanner le dossier local", systemImage: "arrow.clockwise")
                     }
-                    Button {
-                        AmiiboBridge.openInFiles()
-                    } label: {
-                        Label("Ouvrir le dossier dans Fichiers", systemImage: "folder")
+                    // an exported game's folder is not shown in Fichiers (`UIFileSharingEnabled` leaves its Info.plist)
+                    if !ExportedGame.isPlayer {
+                        Button {
+                            AmiiboBridge.openInFiles()
+                        } label: {
+                            Label("Ouvrir le dossier dans Fichiers", systemImage: "folder")
+                        }
                     }
                 }
                 if !savedAmiibos.isEmpty {
@@ -483,8 +527,37 @@ struct PlayerView: View {
             .onAppear { refreshAmiiboState() }
             .safeFileImporter(isPresented: $pickingAmiibo, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
                 guard case .success(let urls) = result, let url = urls.first else { return }
-                applyAmiiboOutcome(AmiiboBridge.importAndScan(url: url, replaceActive: true))
+                let name = url.deletingPathExtension().lastPathComponent
+                Task { @MainActor in
+                    // the file may have to come down from iCloud Drive: read off the main thread, then written and put on the reader here
+                    switch await AmiiboBridge.readTagAsync(from: url) {
+                    case .success(let data): applyAmiiboOutcome(AmiiboBridge.importAndScan(data: data, suggestedName: name, replaceActive: true))
+                    case .failure(AmiiboBridge.ReadError.invalidSize): applyAmiiboOutcome(.invalidDump)
+                    case .failure(let error): applyAmiiboOutcome(.ioFailed(error.localizedDescription))
+                    }
+                }
             }
+        }
+    }
+}
+
+/// Over the game from the player's Quit until the app is back.  Some games write their save only when they are asked to leave: past two seconds it says so,
+/// a frozen « Fermeture du jeu… » would invite the player to kill the app.
+private struct QuitCurtain: View {
+    @State private var saving = false
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.75).ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView().tint(.white)
+                Text(saving ? "Le jeu enregistre…" : "Fermeture du jeu…").font(.hyper(14, .medium)).foregroundStyle(Theme.text)
+            }
+        }
+        .task {
+            try? await Task.sleep(for: .seconds(GameQuitLogic.savingNotice))
+            // a launch given up before the engine ran has nothing to save
+            if !Task.isCancelled, Engine.engineLoaded { saving = true }
         }
     }
 }
@@ -573,6 +646,7 @@ private struct PlayerGameBarOverlay: View {
     @State private var consoleMode = 0
     @State private var pictureMode = PictureMode.fit
     @State private var lowLatency = false
+    @State private var heatGears = true
     @State private var sharpMilli = 0
     @State private var liveShaders = "pause"
     @State private var gameRumble = true
@@ -613,8 +687,20 @@ private struct PlayerGameBarOverlay: View {
         }
     }
 
+    /// The bar with its labels where they fit on one line (landscape, iPad), else the same buttons as icons alone (an iPhone in portrait,
+    /// 393 pt: the labels used to wrap or be cut mid-word, in French « Manette », « Capture », « Quitter »); the last resort scrolls.
+    /// Every label keeps one line: a button is never as wide as half a word.
     private var topBar: some View {
-        HStack(spacing: 6) {
+        ViewThatFits(in: .horizontal) {
+            topBarRow(iconsOnly: false)
+            topBarRow(iconsOnly: true)
+            ScrollView(.horizontal) { topBarRow(iconsOnly: true) }
+                .scrollIndicators(.hidden)
+        }
+    }
+
+    private func topBarRow(iconsOnly: Bool) -> some View {
+        HStack(spacing: iconsOnly ? 2 : 6) {
             // Live FPS + thermal status
             HStack(spacing: 5) {
                 Circle()
@@ -623,13 +709,17 @@ private struct PlayerGameBarOverlay: View {
                 Text(String(localized: "\(perf.liveFps.map { String(format: "%.0f", $0) } ?? "—") i/s"))
                     .font(Theme.display(12, .bold))
                     .foregroundStyle(Theme.text)
-                if size.width >= 520 {
+                    .lineLimit(1)
+                    .fixedSize()
+                if size.width >= 520 && !iconsOnly {
                     Text(perf.thermalDisplay)
                         .font(Theme.body(11, .medium))
                         .foregroundStyle(perf.thermal.rawValue >= 2 ? Theme.warn : Theme.ok)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, iconsOnly ? 4 : 8)
 
             Divider().frame(height: 20).overlay(Theme.line)
 
@@ -637,6 +727,7 @@ private struct PlayerGameBarOverlay: View {
             barButton(
                 symbol: "speedometer",
                 label: "FPS",
+                iconsOnly: iconsOnly,
                 active: counterMode != .off
             ) {
                 let next: ScreenCounterMode = (counterMode == .off) ? .fps : .off
@@ -647,6 +738,7 @@ private struct PlayerGameBarOverlay: View {
             barButton(
                 symbol: "tv",
                 label: "Image",
+                iconsOnly: iconsOnly,
                 active: openTab == .image
             ) {
                 withAnimation(.snappy(duration: 0.18)) {
@@ -657,6 +749,7 @@ private struct PlayerGameBarOverlay: View {
             barButton(
                 symbol: "gamecontroller.fill",
                 label: "Manette",
+                iconsOnly: iconsOnly,
                 active: openTab == .controller
             ) {
                 withAnimation(.snappy(duration: 0.18)) {
@@ -667,6 +760,7 @@ private struct PlayerGameBarOverlay: View {
             barButton(
                 symbol: "slider.horizontal.3",
                 label: "Profil",
+                iconsOnly: iconsOnly,
                 active: openTab == .profile
             ) {
                 withAnimation(.snappy(duration: 0.18)) {
@@ -678,6 +772,7 @@ private struct PlayerGameBarOverlay: View {
                 barButton(
                     symbol: "bookmark.fill",
                     label: "Point",
+                    iconsOnly: iconsOnly,
                     active: savingCheckpoint,
                     action: onSaveCheckpoint
                 )
@@ -686,6 +781,7 @@ private struct PlayerGameBarOverlay: View {
                 barButton(
                     symbol: "camera.fill",
                     label: "Capture",
+                    iconsOnly: iconsOnly,
                     active: false,
                     action: onCapture
                 )
@@ -694,6 +790,7 @@ private struct PlayerGameBarOverlay: View {
                     barButton(
                         symbol: "map.fill",
                         label: "Guide",
+                        iconsOnly: iconsOnly,
                         active: false,
                         action: onGuide
                     )
@@ -705,15 +802,21 @@ private struct PlayerGameBarOverlay: View {
                 VStack(spacing: 1) {
                     Image(systemName: "power")
                         .font(.system(size: 12, weight: .bold))
-                    Text("Quitter")
-                        .font(Theme.body(9, .semibold))
+                    if !iconsOnly {
+                        Text("Quitter")
+                            .font(Theme.body(9, .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
                 .foregroundStyle(Theme.error)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, iconsOnly ? 7 : 8)
                 .padding(.vertical, 4)
+                .frame(minHeight: iconsOnly ? 30 : nil)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.error.opacity(0.14)))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("Quitter"))
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -724,24 +827,29 @@ private struct PlayerGameBarOverlay: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, iconsOnly ? 6 : 8)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.line))
         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
     }
 
-    private func barButton(symbol: String, label: LocalizedStringKey, active: Bool, action: @escaping () -> Void) -> some View {
+    private func barButton(symbol: String, label: LocalizedStringKey, iconsOnly: Bool, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 1) {
                 Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
-                Text(label)
-                    .font(Theme.body(9, .semibold))
+                if !iconsOnly {
+                    Text(label)
+                        .font(Theme.body(9, .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
             .foregroundStyle(active ? Theme.accent : Theme.text.opacity(0.84))
-            .padding(.horizontal, 8)
+            .padding(.horizontal, iconsOnly ? 7 : 8)
             .padding(.vertical, 4)
+            .frame(minHeight: iconsOnly ? 30 : nil)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(active ? Theme.accent.opacity(0.18) : Color.clear)
@@ -752,6 +860,7 @@ private struct PlayerGameBarOverlay: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
     }
 
     private func popoverCard(for tab: PopoverTab) -> some View {
@@ -812,6 +921,31 @@ private struct PlayerGameBarOverlay: View {
             }
         }
         .overlay(focusRing(for: .consoleMode))
+
+        if InGameLiveBridge.isHeatGearsSupported {
+            Divider().overlay(Theme.line)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Image allégée quand ça chauffe")
+                        .font(Theme.body(13, .semibold))
+                        .foregroundStyle(Theme.text)
+                    Text("Le jeu passe seul en image portable, puis revient quand c'est refroidi")
+                        .font(Theme.body(11))
+                        .foregroundStyle(Theme.muted)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { heatGears },
+                    set: { on in
+                        heatGears = on
+                        InGameLiveBridge.setHeatGears(on, gameID: gameID)
+                    }
+                ))
+                .labelsHidden()
+                .tint(Theme.ok)
+            }
+            .overlay(focusRing(for: .heatGears))
+        }
 
         Divider().overlay(Theme.line)
 
@@ -877,25 +1011,27 @@ private struct PlayerGameBarOverlay: View {
             .overlay(focusRing(for: .sharpness))
         }
 
-        Divider().overlay(Theme.line)
+        if ExportedGame.translates {
+            Divider().overlay(Theme.line)
 
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Shaders manquants")
-                .font(Theme.body(13, .semibold))
-                .foregroundStyle(Theme.text)
-            pillSegment(
-                options: [("pause", String(localized: "Pause")), ("skip", String(localized: "Fluide")), ("off", String(localized: "Ignorer"))],
-                selection: liveShaders
-            ) { mode in
-                liveShaders = mode
-                InGameLiveBridge.setLiveShaders(mode, gameID: gameID)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Shaders manquants")
+                    .font(Theme.body(13, .semibold))
+                    .foregroundStyle(Theme.text)
+                pillSegment(
+                    options: [("pause", String(localized: "Pause")), ("skip", String(localized: "Fluide")), ("off", String(localized: "Ignorer"))],
+                    selection: liveShaders
+                ) { mode in
+                    liveShaders = mode
+                    InGameLiveBridge.setLiveShaders(mode, gameID: gameID)
+                }
+                Text(liveShadersCaption)
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text(liveShadersCaption)
-                .font(Theme.body(11))
-                .foregroundStyle(Theme.muted)
-                .fixedSize(horizontal: false, vertical: true)
+            .overlay(focusRing(for: .liveShaders))
         }
-        .overlay(focusRing(for: .liveShaders))
 
         if gameID != nil {
             Divider().overlay(Theme.line)
@@ -911,7 +1047,7 @@ private struct PlayerGameBarOverlay: View {
                 subtitle: "Adapte la manette à l'écran"
             ) {
                 pillSegment(
-                    options: offeredLayouts.map { ($0, $0 == 0 ? "2D" : $0 == 1 ? "3D" : String(localized: "Tactile")) },
+                    options: offeredLayouts.map { ($0, $0 == 0 ? String(localized: "Manette") : $0 == 1 ? "3D" : String(localized: "Tactile")) },
                     selection: padLayout
                 ) { layout in
                     padLayout = layout
@@ -960,7 +1096,7 @@ private struct PlayerGameBarOverlay: View {
                 get: { touchFeedback },
                 set: { on in
                     touchFeedback = on
-                    InGameLiveBridge.setTouchFeedback(on)
+                    InGameLiveBridge.setTouchFeedback(on, gameID: gameID)
                 }
             ))
             .labelsHidden()
@@ -1089,7 +1225,7 @@ private struct PlayerGameBarOverlay: View {
                                 Text("Appliquer et quitter")
                                     .font(Theme.body(13, .semibold))
                                     .foregroundStyle(Theme.text)
-                                Text("Enregistre les réglages et ferme l'app : le jeu repartira directement à la réouverture.")
+                                Text("Enregistre les réglages et ferme l'app : le jeu repart tout seul si tu la rouvres dans les 10 minutes.")
                                     .font(Theme.body(10))
                                     .foregroundStyle(Theme.muted)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1136,7 +1272,9 @@ private struct PlayerGameBarOverlay: View {
     private func focusRing(for item: OverlayFocusItem, capsule: Bool = false) -> some View {
         let caps = OverlayGamepadCapabilities(
             hasLowLatency: InGameLiveBridge.isLowLatencySupported,
+            hasHeatGears: InGameLiveBridge.isHeatGearsSupported,
             hasSharpness: InGameLiveBridge.isSharpnessSupported,
+            hasLiveShaders: ExportedGame.translates,
             hasPadLayouts: !offeredLayouts.isEmpty,
             hasGameID: !(gameID ?? "").isEmpty,
             presetCount: 4,
@@ -1183,6 +1321,10 @@ private struct PlayerGameBarOverlay: View {
         case .toggleConsoleMode:
             consoleMode = (consoleMode == 0) ? 1 : 0
             InGameLiveBridge.setConsoleMode(consoleMode, gameID: gameID)
+        case .toggleHeatGears:
+            guard InGameLiveBridge.isHeatGearsSupported else { return }
+            heatGears.toggle()
+            InGameLiveBridge.setHeatGears(heatGears, gameID: gameID)
         case .stepPictureMode(let delta):
             pictureMode = pictureMode.stepped(delta)
             InGameLiveBridge.setPictureMode(pictureMode, gameID: gameID)
@@ -1214,7 +1356,7 @@ private struct PlayerGameBarOverlay: View {
             InGameLiveBridge.setGameRumble(gameRumble, gameID: gameID)
         case .toggleTouchFeedback:
             touchFeedback.toggle()
-            InGameLiveBridge.setTouchFeedback(touchFeedback)
+            InGameLiveBridge.setTouchFeedback(touchFeedback, gameID: gameID)
         case .openAmiibo:
             onOpenAmiibo()
         case .saveCheckpoint:
@@ -1231,25 +1373,39 @@ private struct PlayerGameBarOverlay: View {
         }
     }
 
+    @ViewBuilder
     private func liveRow<Control: View>(
         title: LocalizedStringKey,
         subtitle: LocalizedStringKey,
         @ViewBuilder control: () -> Control
     ) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(Theme.body(13, .semibold))
-                    .foregroundStyle(Theme.text)
-                Text(subtitle)
-                    .font(Theme.body(10))
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+        let label = VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(Theme.body(13, .semibold))
+                .foregroundStyle(Theme.text)
+            Text(subtitle)
+                .font(Theme.body(10))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        // an iPhone in portrait: the popover is ~340 pt wide, the choices go under the title instead of squeezing « Ajustée » / « Remplie »
+        if size.width < Self.compactWidth {
+            VStack(alignment: .leading, spacing: 6) {
+                label
+                control()
             }
-            Spacer(minLength: 6)
-            control()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 10) {
+                label
+                Spacer(minLength: 6)
+                control()
+            }
         }
     }
+
+    /// Below this width (an iPhone in portrait) the popover's rows stack their choices under their title.
+    static let compactWidth: CGFloat = 520
 
     private func pillSegment<T: Hashable>(
         options: [(T, String)],
@@ -1262,6 +1418,8 @@ private struct PlayerGameBarOverlay: View {
                 Button { onSelect(opt.0) } label: {
                     Text(opt.1)
                         .font(Theme.body(11, .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(on ? Theme.onAccent : Theme.text.opacity(0.85))
                         .padding(.horizontal, 9)
                         .frame(height: 26)
@@ -1298,10 +1456,11 @@ private struct PlayerGameBarOverlay: View {
         consoleMode = InGameLiveBridge.consoleMode(gameID: gameID)
         pictureMode = InGameLiveBridge.pictureMode(gameID: gameID)
         lowLatency = InGameLiveBridge.lowLatency(gameID: gameID)
+        heatGears = InGameLiveBridge.heatGears(gameID: gameID)
         sharpMilli = InGameLiveBridge.sharpnessMilli(gameID: gameID)
         liveShaders = InGameLiveBridge.liveShaders(gameID: gameID)
         gameRumble = InGameLiveBridge.gameRumble(gameID: gameID)
-        touchFeedback = InGameLiveBridge.touchFeedback()
+        touchFeedback = InGameLiveBridge.touchFeedback(gameID: gameID)
         offeredLayouts = InGameLiveBridge.offeredPadLayouts()
         padLayout = InGameLiveBridge.padLayout()
         if let gid = gameID, !gid.isEmpty {
@@ -1347,6 +1506,20 @@ private enum InGameMenuL10nKeys {
             String(localized: "Frame generation, mémoire, résolution : dans les réglages du jeu (prochain lancement)"),
             String(localized: "Afficher les fps"),
             String(localized: "HUD perf"),
+            String(localized: "Préparation des graphismes…"),
+            String(localized: "Stick droit : glisse ici"),
+            // front_pad.m: the controllers a game asks for, a save that failed, the user's choice
+            String(localized: "{min} joueurs demandés"),
+            String(localized: "Appuie sur un bouton de chaque manette pour rejoindre la partie."),
+            String(localized: "Joueurs : {joined} sur {min}"),
+            String(localized: "Échec de la sauvegarde"),
+            String(localized: "Le stockage est plein : ta progression n'a pas été enregistrée. Libère de la place (Réglages › Général › Stockage), puis sauvegarde à nouveau."),
+            String(localized: "La sauvegarde a échoué (erreur \(seconds)) : ta progression n'a pas été enregistrée."),
+            String(localized: "Choisis un utilisateur"),
+            String(localized: "Choisis qui va jouer. Chaque utilisateur garde sa propre progression."),
+            String(localized: "\(name) (utilisateur \(player))"),
+            String(localized: "\(name) (utilisateur \(player)), en cours"),
+            String(localized: "Ajouter un utilisateur"),
             // front_edit.m
             String(localized: "Modifier les contrôles"),
             String(localized: "Par défaut"),
@@ -1366,11 +1539,23 @@ private enum InGameMenuL10nKeys {
             String(localized: "\(name). Touche un bouton Switch, puis appuie sur le bouton voulu."),
             String(localized: "Appuie sur un bouton de la manette…"),
             String(localized: "aucun"),
+            String(localized: "Bouton de droite"),
+            String(localized: "Bouton du bas"),
+            String(localized: "Bouton du haut"),
+            String(localized: "Bouton de gauche"),
+            String(localized: "Bouton L1 / LB"),
+            String(localized: "Bouton R1 / RB"),
+            String(localized: "Gâchette gauche"),
+            String(localized: "Gâchette droite"),
+            String(localized: "Bouton Menu / Start"),
+            String(localized: "Bouton View / Select"),
             // front_capture.m
             String(localized: "Enregistrer un clip"),
             String(localized: "Arrêter l'enregistrement"),
             String(localized: "Garder les 30 dernières s prêtes"),
             String(localized: "Enregistrer les 30 dernières s"),
+            String(localized: "Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité et sécurité › Photos"),
+            // the same as the engines of games built before say it (their own host asks for this key)
             String(localized: "Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos"),
             String(localized: "Aucune image à enregistrer pour l'instant"),
             String(localized: "Capture enregistrée dans Photos"),
@@ -1383,6 +1568,12 @@ private enum InGameMenuL10nKeys {
             String(localized: "Aucun clip enregistré : le buffer était désactivé ou vide"),
             String(localized: "Les \(seconds) dernières secondes sont dans Photos"),
             String(localized: "Impossible d'enregistrer le clip"),
+            String(localized: "Clip enregistré dans Photos"),
+            // dm_front_host.m, front_ui.m (load/0217 to 0223)
+            String(localized: "Joueurs : {joined} sur {min}"),
+            String(localized: "La sauvegarde a échoué (erreur \(player)) : ta progression n'a pas été enregistrée."),
+            String(localized: "\(name) (utilisateur \(player))"),
+            String(localized: "\(name) (utilisateur \(player)), en cours"),
             // cheats_menu.m
             String(localized: "Cheats"),
         ]

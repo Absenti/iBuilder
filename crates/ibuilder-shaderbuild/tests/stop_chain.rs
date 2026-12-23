@@ -140,6 +140,7 @@ fn ctx_for(r: &Run, backend: Arc<Backend>) -> (Ctx, Arc<MemLog>) {
     ctx.adapters = Adapters {
         nup: None,
         nsp: None,
+        dump: None,
         profile: Arc::new(MockProfile::new(TID, "main subsdk0 sdk")),
         rewriter: Arc::new(MockRewriter::default()),
         shaders: Some(backend),

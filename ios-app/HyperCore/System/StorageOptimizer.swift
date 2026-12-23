@@ -62,6 +62,7 @@ enum StorageOptimizer {
         var folders: [URL] = []
         var files: [URL] = []
         var oldSnapshots: [Saves.Snapshot] = []
+        var knownGameIDs: Set<String> = []
         var bytes: Int64 = 0
         var isEmpty: Bool { folders.isEmpty && files.isEmpty && oldSnapshots.isEmpty }
         var count: Int { folders.count + files.count + oldSnapshots.count }
@@ -120,22 +121,33 @@ enum StorageOptimizer {
         return keep
     }
 
+    /// A work folder a paused build goes on from: its `resume.json`, and no `kept.split` (what a finished build leaves), as `shaders.rs other_paused_work_exists`.
+    /// Several games can be paused at once; `buildsToKeep` only knows the last one.
+    nonisolated static func isPausedWork(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: folder.appendingPathComponent("resume.json").path)
+            && !fm.fileExists(atPath: folder.appendingPathComponent("kept.split").path)
+    }
+
     /// Everything the Réglages card shows.  `games` and `imports` come from the library; `keepWorkFor` are the titles whose build can still be resumed (their work folder is kept);
     /// `transfersRunning`: a download or an upload is writing a `.part` somewhere.
-    static func report(games: [GameEntry], imports: [ImportEntry], keepWorkFor: Set<String>, transfersRunning: Bool, snapshotsOf: @escaping (String) -> [Saves.Snapshot],
-                       liveSave: @escaping (String) -> URL) async -> Report {
+    static func report(games: [GameEntry], imports: [ImportEntry], keepWorkFor: Set<String>, transfersRunning: Bool, snapshotsOf: @escaping @Sendable (String) -> [Saves.Snapshot],
+                       liveSave: @escaping @Sendable (String) -> [URL]) async -> Report {
         let docs = Engine.documents
         let gamesDir = Engine.gamesDir
         let owner = extractionTitle(in: docs)
-        let snaps = Dictionary(uniqueKeysWithValues: games.map { ($0.id, snapshotsOf($0.id)) })
-        let saves = Dictionary(uniqueKeysWithValues: games.map { ($0.id, liveSave($0.id)) })
         // what the snapshots take on disk: the blobs once, not the sum of the snapshots' sizes (they share their contents)
-        let snapFolders = Dictionary(uniqueKeysWithValues: games.map { ($0.id, Saves.snapshotsDir(for: $0.id)) })
+        // every account's folder (`Saves/<TID>`, `Saves/<TID>_user2..8`), not only the one selected now
+        let snapFolders = Dictionary(uniqueKeysWithValues: games.map { g in
+            (g.id, (1...AccountUsersLogic.maxUsers).map { Saves.snapshotsDir(for: g.id, user: $0) })
+        })
         let fileSizes: [String: Int64] = Dictionary(imports.compactMap { e in
             (e.titleId ?? FolderScan.titleId(in: URL(fileURLWithPath: e.id).lastPathComponent)).map { ($0.uppercased(), e.size) }
         }, uniquingKeysWith: { $0 + $1 })
         return await Task.detached(priority: .utility) {
             let fm = FileManager.default
+            let snaps = Dictionary(uniqueKeysWithValues: games.map { ($0.id, snapshotsOf($0.id)) })
+            let saves = Dictionary(uniqueKeysWithValues: games.map { ($0.id, liveSave($0.id)) })
             let shaders = docs.appendingPathComponent("shaders")
             let caches = (try? fm.contentsOfDirectory(at: shaders, includingPropertiesForKeys: nil)) ?? []
             var usage: [GameUsage] = []
@@ -153,8 +165,9 @@ enum StorageOptimizer {
                         packs += size(u)
                     }
                 }
-                let snapBytes = snapFolders[g.id].map { size($0) } ?? 0
-                usage.append(GameUsage(titleID: g.id, name: g.name, file: fileSizes[tid] ?? 0, shaders: packs, saves: size(saves[g.id]!),
+                let snapBytes = (snapFolders[g.id] ?? []).reduce(Int64(0)) { $0 + size($1) }
+                let saveBytes = (saves[g.id] ?? []).reduce(Int64(0)) { $0 + size($1) }
+                usage.append(GameUsage(titleID: g.id, name: g.name, file: fileSizes[tid] ?? 0, shaders: packs, saves: saveBytes,
                                        snapshots: snapBytes, slot: size(BuildSlots.slotDir(tid)), ownsExtraction: owner == tid))
             }
             var plan = Plan()
@@ -165,9 +178,12 @@ enum StorageOptimizer {
                     workFolders.append(u)
                 }
             }
+            let inLibrary = Set(games.map { $0.id.uppercased() })
+            plan.knownGameIDs = inLibrary
             for w in workFolders {
                 let tid = String(w.lastPathComponent.dropLast(".work".count)).uppercased()
                 if keepWorkFor.contains(tid) || tid == owner { continue }   // a build that can be resumed, or the current build's
+                if inLibrary.contains(tid), isPausedWork(w) { continue }
                 plan.folders.append(w)
             }
             // 2. what an interrupted copy, import, swap or re-assembly left behind (`StorageLeftoverLogic.isLeftover`)
@@ -182,7 +198,9 @@ enum StorageOptimizer {
             }
             for g in (try? fm.contentsOfDirectory(at: gamesDir, includingPropertiesForKeys: nil)) ?? [] {
                 for u in (try? fm.contentsOfDirectory(at: g, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent.hasPrefix(".restauration-") || u.lastPathComponent.hasPrefix(".import-") {
-                    leftovers.append(u)
+                    if Date().timeIntervalSince(newestModification(u)) >= 3600 {
+                        leftovers.append(u)
+                    }
                 }
                 let modsDir = g.appendingPathComponent("mods", isDirectory: true)
                 for u in (try? fm.contentsOfDirectory(at: modsDir, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent.hasPrefix(".import-") {
@@ -226,8 +244,8 @@ enum StorageOptimizer {
             // 3. automatic snapshots the retention policy no longer keeps (never a pinned one, never one of another origin)
             var snapshotBytes: Int64 = 0
             let now = Date()
-            for g in games {
-                let all = snaps[g.id] ?? []
+            // the retention runs per account: one account's many snapshots never push out another account's last ones
+            for all in games.flatMap({ g in Dictionary(grouping: snaps[g.id] ?? [], by: { Saves.owner(of: $0) }).values }) {
                 let keep = SaveVault.retained(all.map { .init(id: $0.id, date: $0.date, isAuto: $0.origin == .auto, pinned: $0.pinned) }, now: now)
                 let old = all.filter { $0.origin == .auto && !$0.pinned && !keep.contains($0.id) }
                 plan.oldSnapshots += old
@@ -245,33 +263,125 @@ enum StorageOptimizer {
 
     /// Applies the plan; returns what was freed.
     static func optimize(_ plan: Plan) async -> Int64 {
+        let prep = ShaderPrep.shared
+        prep.setClearing(true)
+        defer { prep.setClearing(false) }
+
+        guard !RunJournal.running, !prep.busyElsewhere else { return 0 }
+
         let snaps = plan.oldSnapshots
         let folders = plan.folders, files = plan.files
-        // the plan was made earlier: a NAS / LAN download resumed since then writes to its old `.part` again
-        let transfersRunning = !SourceStore.shared.downloads.isEmpty
-        let freed = await Task.detached(priority: .utility) { () -> Int64 in
+        let docs = Engine.documents
+        let gamesDir = Engine.gamesDir
+        let shadersDir = docs.appendingPathComponent("shaders", isDirectory: true)
+        let slotsDir = BuildSlots.rootDir
+        var protectedWorkIDs = Set<String>()
+        if let cur = prep.current { protectedWorkIDs.insert(cur.uppercased()) }
+        if let head = prep.queue.first, !prep.stopped { protectedWorkIDs.insert(head.id.uppercased()) }
+        if let note = ResumeBuild.shared.note, let tid = FolderScan.titleId(in: note.game) {
+            protectedWorkIDs.insert(tid.uppercased())
+        }
+        let protectedWork = protectedWorkIDs
+        let knownGameIDs = plan.knownGameIDs
+
+        let total = await Task.detached(priority: .utility) { () -> Int64 in
             let fm = FileManager.default
             var n: Int64 = 0
             for f in folders {
+                if RunJournal.running { break }
+                // the plan was made earlier: a NAS / LAN download resumed since then writes to its old `.part` again
+                // and a paused download's `.part` is what « Reprendre » goes on from, however long ago it was paused
+                let activeTransfers = f.lastPathComponent.lowercased().hasSuffix(".part") ? await MainActor.run { Self.hasActiveTransfers() } : false
+                guard isSafeToRemove(f, docs: docs, gamesDir: gamesDir, shadersDir: shadersDir, slotsDir: slotsDir,
+                                     protectedWorkIDs: protectedWork, knownGameIDs: knownGameIDs, activeTransfers: activeTransfers) else { continue }
                 let sz = size(f)
                 if (try? fm.removeItem(at: f)) != nil { n += sz }
             }
             for f in files {
-                let p = f.path
-                if f.pathExtension.lowercased() == "part", p.contains("/tmp/sftp/") || p.contains("/tmp/lan/"),
-                   transfersRunning || Date().timeIntervalSince(newestModification(f)) < 3600 { continue }
+                if RunJournal.running { break }
+                let activeTransfers = f.lastPathComponent.lowercased().hasSuffix(".part") ? await MainActor.run { Self.hasActiveTransfers() } : false
+                guard isSafeToRemove(f, docs: docs, gamesDir: gamesDir, shadersDir: shadersDir, slotsDir: slotsDir,
+                                     protectedWorkIDs: protectedWork, knownGameIDs: knownGameIDs, activeTransfers: activeTransfers) else { continue }
                 let sz = size(f)
                 if (try? fm.removeItem(at: f)) != nil { n += sz }
             }
+            // measured, not summed: deleting a deduplicated snapshot frees only what no other snapshot shares
+            if !RunJournal.running {
+                let snapFolders = Set(snaps.map { Saves.snapshotsDir(for: $0.titleID, user: Saves.owner(of: $0)) }) // each snapshot's own account
+                let before = snapFolders.reduce(Int64(0)) { $0 + size($1) }
+                for s in snaps {
+                    if RunJournal.running { break }
+                    _ = Saves.delete(s)
+                }
+                n += max(0, before - snapFolders.reduce(Int64(0)) { $0 + size($1) })
+            }
             return n
         }.value
-        var total = freed
-        // measured, not summed: deleting a deduplicated snapshot frees only what no other snapshot shares
-        let snapFolders = Set(snaps.map { Saves.snapshotsDir(for: $0.titleID) })
-        let before = snapFolders.reduce(Int64(0)) { $0 + size($1) }
-        for s in snaps { _ = Saves.delete(s) }
-        total += max(0, before - snapFolders.reduce(Int64(0)) { $0 + size($1) })
         RunJournal.app("stockage optimisé : \(plan.count) élément(s), \(byteText(total)) libérés")
         return total
+    }
+
+    private static func hasActiveTransfers() -> Bool {
+        !SourceStore.shared.downloads.isEmpty
+            || !SourceStore.shared.pausedDownloads.isEmpty
+            || !UploadStore.shared.jobs.isEmpty
+    }
+
+    /// Re-validates immediately before deleting that an item from an earlier plan has not become live.
+    nonisolated private static func isSafeToRemove(
+        _ f: URL,
+        docs: URL,
+        gamesDir: URL,
+        shadersDir: URL,
+        slotsDir: URL,
+        protectedWorkIDs: Set<String>,
+        knownGameIDs: Set<String>,
+        activeTransfers: Bool
+    ) -> Bool {
+        if RunJournal.running { return false }
+        let fm = FileManager.default
+        let resolved = f.resolvingSymlinksInPath().standardizedFileURL
+        let p = resolved.path
+        let parent = resolved.deletingLastPathComponent().path
+        let name = resolved.lastPathComponent
+        let shadersPrefix = shadersDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let gamesPath = gamesDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let slotsPath = slotsDir.resolvingSymlinksInPath().standardizedFileURL.path
+
+        if p.hasPrefix(shadersPrefix), name.hasSuffix(".work") {
+            let tid = String(name.dropLast(".work".count)).uppercased()
+            // C2-C-1.13: a paused `.work` folder only stays protected while its game is still known in the library.
+            if protectedWorkIDs.contains(tid) || tid == extractionTitle(in: docs) { return false }
+            if knownGameIDs.contains(tid), isPausedWork(f) { return false }
+            return true
+        }
+
+        if parent == slotsPath {
+            if name.hasPrefix(".") {
+                return name.hasSuffix(".tmp") && Date().timeIntervalSince(newestModification(f)) > StorageLeftoverLogic.slotTmpMinAge
+            }
+            let tid = name.uppercased()
+            if tid == extractionTitle(in: docs) { return false }
+            let complete = fm.fileExists(atPath: f.appendingPathComponent("COMPLETE").path)
+            let gameFolders = Set(((try? fm.contentsOfDirectory(atPath: gamesDir.path)) ?? []).map { $0.uppercased() })
+            if complete && gameFolders.contains(tid) { return false }
+            return true
+        }
+
+        if name.lowercased().hasSuffix(".part") {
+            let minAge: TimeInterval = (p.contains("/tmp/sftp/") || p.contains("/tmp/lan/")) ? 3600 : StorageLeftoverLogic.stagingMinAge
+            return !activeTransfers && Date().timeIntervalSince(newestModification(f)) >= minAge
+        }
+
+        if name.hasPrefix(".dlc-import-") || name == ".reassembly" || name == ".oodle-load" {
+            return Date().timeIntervalSince(newestModification(f)) > StorageLeftoverLogic.stagingMinAge
+        }
+
+        if (name.hasPrefix(".restauration-") || name.hasPrefix(".import-")),
+           p.hasPrefix(gamesPath + "/"), parent != gamesPath {
+            return Date().timeIntervalSince(newestModification(f)) >= 3600
+        }
+
+        return true
     }
 }

@@ -24,11 +24,12 @@ Or download the latest `.ipa` directly from [Releases](https://github.com/Absent
 
 ## Highlights
 
-* **100% on-device conversion**: supports `.nsp`, `.xci`, `.nsz` (and `.nup` for Switch 2) with updates and DLC — pause, resume and queue builds anytime.
-* **Native ARM64 & Metal 4**: ahead-of-time code rewriting and shader compilation, with no CPU translation at runtime.
-* **Flexible sources**: import from Files / iCloud Drive, a NAS over SFTP (Keychain-backed), or your local network.
-* **Standalone IPA export**: export any built game as its own `.ipa` for SideStore, AltStore or LiveContainer ([guide](docs/EXPORT-LIVECONTAINER.md)).
-* **Full play experience**: controllers and customizable touch overlay, per-game presets, Atmosphere mods, `.pchtxt` patches and cheats.
+* **100% on-device conversion**: `.nsp`, `.xci`, `.nsz`, unpacked dump folders and `.nup` (Switch 2), with updates and DLC. Pause, resume and queue builds anytime.
+* **Native ARM64 & Metal 4**: ahead-of-time code rewriting, no JIT. Every shader is built before the first launch by default; one the game makes later is translated while you play, then kept.
+* **Flexible sources**: Files / iCloud Drive, a NAS over SFTP (Keychain-backed) or your local network. You choose the updates and DLC to add.
+* **Standalone IPA export**: any built game as its own `.ipa` for SideStore, AltStore or LiveContainer, with its settings, mods and controls ([guide](docs/EXPORT-LIVECONTAINER.md)).
+* **Full play experience**: controllers, vibration, a touch layout you can move to the edges, MetalFX and frame generation, per-game presets, Atmosphere mods, `.pchtxt` patches and cheats.
+* **Collections**: choose which game of a multi-game title to start.
 * **Experimental 32-bit games**: the app tries them and tells you so; they may not start, or may stop while you play.
 * **Built-in shader archive decoders** (Oodle, LZ5): the shaders of games that use these formats are read without your signing certificate.
 * **Nine languages**: English, French, German, Italian, Spanish, Brazilian Portuguese, Japanese, Korean and Simplified Chinese.
@@ -37,7 +38,7 @@ Or download the latest `.ipa` directly from [Releases](https://github.com/Absent
 
 * **iPhone or iPad on iOS 26+** with an **A14 chip or newer** (Metal 4). Devices with 6 GB+ RAM and A17+ GPUs (native BC textures) give the best results.
 * **SideStore / AltStore** (or any signer preserving the `increased-memory-limit` entitlement).
-* **Experimental (v0.2.6)**: compatibility varies from game to game.
+* **Experimental (v0.2.7)**: compatibility varies from game to game.
 
 ## Build from source
 

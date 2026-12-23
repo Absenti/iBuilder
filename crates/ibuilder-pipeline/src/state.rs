@@ -178,20 +178,35 @@ pub enum PreviousRun {
     FaultInGuest,
     /// nothing says how it ended
     KilledOrUnknown,
-    /// the GAME ended itself: the guest called `svcExitProcess` (the engine's `received svcExitProcess: graceful exit`), not the player's Quit, not the time limit, not a fault.
+    /// the GAME ended itself: the guest called `svcExitProcess` (the engine's `received svcExitProcess: graceful exit`) or asked to be started again (`received oe::RestartProgram: …`),
+    /// not the player's Quit, not the time limit, not a fault.
     /// Often a service the host does not emulate yet: the guest log's last calls say which.
     GuestExit,
 }
 
 /// The guest log's last exit-cause line (`[dm] received <cause>: graceful exit`): `svcExitProcess` when the game ended itself, `SIGTERM` when the shim ended it. The log appends the
-/// guest's own output after the exit, so the cause is not its last line.
+/// guest's own output after the exit, so the cause is not its last line. Without one, the last `[dm] CRASH sig=` line (`is_crash_line`): the engine's handler took the signal, so the
+/// shim wrote nothing in the chain log. An exit the guest logged wins over it: a fault while the process is being torn down is not how the game ended.
 pub fn last_exit_cause<S: AsRef<str>>(guest_lines: &[S]) -> Option<String> {
-    guest_lines
-        .iter()
-        .rev()
-        .map(|l| l.as_ref())
-        .find(|l| l.contains("received ") && l.contains(": graceful exit"))
+    let last = |want: fn(&str) -> bool| {
+        guest_lines
+            .iter()
+            .rev()
+            .map(|l| l.as_ref())
+            .find(|l| want(l))
+    };
+    last(is_exit_line)
+        .or_else(|| last(is_crash_line))
         .map(|l| l.trim().to_string())
+}
+
+fn is_exit_line(l: &str) -> bool {
+    l.contains("received ") && l.contains(": graceful exit")
+}
+
+/// The engine's own signal handler: `[dm] CRASH sig=11 addr=… pc=… lr=…`.
+fn is_crash_line(l: &str) -> bool {
+    l.contains("[dm] CRASH sig=")
 }
 
 /// [`last_exit_cause`] for the LAST boot's section of a guest log (`GUEST_RUN_BANNER` to the end; the
@@ -202,16 +217,20 @@ pub fn last_exit_cause<S: AsRef<str>>(guest_lines: &[S]) -> Option<String> {
 /// The banner precedes a run's `[dm]` lines (`log::FileLog::open` writes it when the run's log opens),
 /// so the scan stops there. `None` when the last section holds no cause (or the log cannot be read).
 pub fn last_exit_cause_of(guest_log: &Path) -> Option<String> {
+    let mut crash = None;
     let found = crate::util::rfind_line(guest_log, |l| {
-        if l.contains("received ") && l.contains(": graceful exit") {
-            Some(Some(l.trim().to_string()))
-        } else if l.starts_with(crate::markers::GUEST_RUN_BANNER) {
-            Some(None) // this run starts here: nothing of it lies before the banner
-        } else {
-            None
+        if is_exit_line(l) {
+            return Some(Some(l.trim().to_string()));
         }
+        if l.starts_with(crate::markers::GUEST_RUN_BANNER) {
+            return Some(None); // this run starts here: nothing of it lies before the banner
+        }
+        if crash.is_none() && is_crash_line(l) {
+            crash = Some(l.trim().to_string());
+        }
+        None
     });
-    found.ok().flatten().and_then(|(line, _)| line)
+    found.ok()?.and_then(|(line, _)| line).or(crash)
 }
 
 /// `LastRunLine`: the last line of `gameapp.chain.log` that belongs to the PREVIOUS run. The launch constructor writes its census and reservation lines into the same
@@ -227,11 +246,13 @@ pub fn last_run_line<S: AsRef<str>>(lines: &[S]) -> String {
     "(none)".to_string()
 }
 
-/// A line `last_run_line` takes: not blank, and not one of this launch's own census lines.
+/// A line `last_run_line` takes: not blank, not one of this launch's own census lines, and not one of the app's own (`[app] …`, `RunJournal.app`): the app writes its
+/// compatibility report there at every launch, before the previous run is judged, and a heartbeat during a run. Neither says how a run ended.
 fn is_run_line(line: &str) -> bool {
     !(line.trim().is_empty()
         || line.starts_with("[gameapp] as-census ")
-        || line.starts_with("[gameapp] as-reserve:"))
+        || line.starts_with("[gameapp] as-reserve:")
+        || line.starts_with("[app] "))
 }
 
 /// `ClassifyPreviousRun`: `stage_line` is `gameapp.stage`, `chain_last` the `last_run_line` of the chain log, `guest_last` the last line of `gameapp.guest.log`.
@@ -245,7 +266,7 @@ pub fn classify_previous_run(
 }
 
 /// The same, with the guest log's `last_exit_cause` (`exit_cause`): a run whose guest called `svcExitProcess` and that the player did not end, the time limit did not end and no fault
-/// ended is `GuestExit`. `guest_last` naming `received svcExitProcess` counts as that cause too.
+/// ended is `GuestExit`; one whose cause is the engine's `[dm] CRASH sig=` line is `FaultInGuest`. `guest_last` naming either counts as that cause too.
 pub fn classify_previous_run_exit(
     stage_line: Option<&str>,
     chain_last: Option<&str>,
@@ -283,9 +304,16 @@ pub fn classify_previous_run_exit(
             return PreviousRun::FaultInGuest;
         }
     }
-    let guest_exit = |l: &str| l.contains("received svcExitProcess");
+    // `oe::RestartProgram` / `oe::RequestToRelaunchApplication` / `oe::ExecuteProgram` (hle_oe.c): the game asked to be started again, through the same graceful exit (C-2.2)
+    let guest_exit = |l: &str| l.contains("received svcExitProcess") || l.contains("received oe::");
     if exit_cause.map(guest_exit).unwrap_or(false) || guest_last.map(guest_exit).unwrap_or(false) {
         return PreviousRun::GuestExit;
+    }
+    // the engine's handler took the signal: the chain log stops at the boot call, only the guest log says it
+    if exit_cause.map(is_crash_line).unwrap_or(false)
+        || guest_last.map(is_crash_line).unwrap_or(false)
+    {
+        return PreviousRun::FaultInGuest;
     }
     PreviousRun::KilledOrUnknown
 }
@@ -520,7 +548,20 @@ pub fn record_killed_build(
 ) -> Option<String> {
     let game = key_of(marker_text, "game");
     let killed = docs.killed();
-    if key_of(marker_text, "bootonly") == "1" || game.is_empty() || !docs.join(&game).exists() {
+    // `game=` is the container's FILE name; the app keeps containers in `imports/` (shared/opened files) or `games/` (the library folder), older layouts at the root.
+    // A bare file name only: an absolute path would replace the root in `join`, `..` or a sub-folder would leave these folders, and a folder is no container.
+    let bare = {
+        let mut parts = Path::new(&game).components();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    };
+    let present = bare
+        && ["", "imports", "games"]
+            .iter()
+            .any(|dir| is_file(&docs.join(dir).join(&game)));
+    if key_of(marker_text, "bootonly") == "1" || game.is_empty() || !present {
         let _ = fs::remove_file(&killed);
         return None;
     }
@@ -616,10 +657,10 @@ pub fn report_interrupted_run(docs: &Docs) -> Option<InterruptedReport> {
             PreviousRun::PlayerEnd => format!(
                 "Previous run ended when you quit the game — the designed end, and the guest's exit completed (started {started})."
             ),
-            // the guest asked to leave (`svcExitProcess`): an end of the game, not a kill — the
+            // the guest asked to leave (`svcExitProcess`, or an `oe::` restart): an end of the game, not a kill — the
             // banner below is reserved for a run that died, and its wording would be false here
             PreviousRun::GuestExit => format!(
-                "Previous run ended by the game itself (`svcExitProcess`: the guest asked to exit, not a kill) — started {started}."
+                "Previous run ended by the game itself (`svcExitProcess` or an `oe::` restart: the guest asked to exit, not a kill) — started {started}."
             ),
             _ => format!(
                 "Previous run ended at its boot time limit — the designed end, and the guest's exit completed (started {started})."
@@ -645,6 +686,10 @@ pub fn report_interrupted_run(docs: &Docs) -> Option<InterruptedReport> {
         notes.push(match kind {
             PreviousRun::DesignedEndWithoutCleanExit => format!(
                 "  the boot ended by the shim's own signal (its time limit, or Quit game) — \"{chain_last}\" — but the guest's last line is \"{guest_last}\", not `graceful exit done`: the exit did not finish (it hung, or the process was killed during it). That is not the clean designed end; gameapp.guest.log holds what the guest said last."
+            ),
+            PreviousRun::FaultInGuest if cause.as_deref().is_some_and(is_crash_line) => format!(
+                "  the guest died on a signal, and the engine's handler named it — \"{}\": that is a fault INSIDE the guest, not a kill from outside.",
+                cause.as_deref().unwrap_or_default()
             ),
             PreviousRun::FaultInGuest => format!(
                 "  the guest died on a signal, and the shim named it before re-raising — \"{chain_last}\": that is a fault INSIDE the guest, not a kill from outside. Its backtrace is in Analytics Data (the GameApp .ips); gameapp.guest.log holds the guest's own last words."
@@ -1465,6 +1510,103 @@ mod tests {
             KilledOrUnknown
         );
         assert_eq!(last_exit_cause(&["[dm] >>> nnMain"]), None);
+        // C-2.2: a game that starts itself again (DELTARUNE's chapters, a change of language) leaves through the same exit
+        for call in [
+            "oe::RestartProgram",
+            "oe::RequestToRelaunchApplication",
+            "oe::ExecuteProgram",
+        ] {
+            let line = format!("[dm] received {call}: graceful exit");
+            let cause = last_exit_cause(&[line.as_str(), "[dm] graceful exit done (0.000 s)"]);
+            assert_eq!(
+                classify_previous_run_exit(
+                    Some(booting),
+                    Some(boot_call),
+                    Some("[dm] graceful exit done (0.000 s)"),
+                    cause.as_deref()
+                ),
+                GuestExit,
+                "{call}"
+            );
+        }
+    }
+
+    /// The engine's handler takes the signal: the chain log stops at the boot call and only the guest log says the game crashed (Horizon Chase 2, 2026-12-21: read as a kill by iOS).
+    #[test]
+    fn a_crash_only_the_guest_log_names_is_a_fault_not_a_kill() {
+        let booting = "stage 5/5: booting the guest (dlopen + dm_host_probe_boot -> nnMain)";
+        let boot_call =
+            "[gameapp] dm_host_probe_boot(patched=\"x\" modules=\"main\", profile=\"p\")";
+        let crash = "[dm] CRASH sig=11 addr=0 pc=main+0x21ddb20 lr=main+0x21dda04";
+        let exit = "[dm] received svcExitProcess: graceful exit";
+        let verdict = |stage, chain, cause: Option<&str>| {
+            classify_previous_run_exit(Some(stage), Some(chain), Some("[dm]   #3 main+0x10"), cause)
+        };
+        assert_eq!(
+            verdict(booting, boot_call, Some(crash)),
+            PreviousRun::FaultInGuest
+        );
+        assert_eq!(
+            classify_previous_run(Some(booting), Some(boot_call), Some(crash)),
+            PreviousRun::FaultInGuest
+        );
+        // a fault during the teardown of an exit the game asked for is still that exit
+        for lines in [[exit, crash], [crash, exit]] {
+            assert_eq!(last_exit_cause(&lines).as_deref(), Some(exit));
+        }
+        // the player's Quit and a run that never booted keep their verdicts
+        let quit = "[gameapp] the player ended the game: sending SIGTERM to self";
+        assert_eq!(
+            verdict(booting, quit, Some(crash)),
+            PreviousRun::DesignedEndWithoutCleanExit
+        );
+        assert_eq!(
+            verdict("stage 3/5: shaders", boot_call, Some(crash)),
+            PreviousRun::KilledOrUnknown
+        );
+    }
+
+    #[test]
+    fn the_crash_of_the_last_boot_only_classifies_it() {
+        let d = TempDir::new("crash-cause");
+        let docs = Docs::new(d.path());
+        let run1 = "==== guest output, pid 1 (run 1) ====\n[dm] >>> nnMain\n[dm] CRASH sig=6 addr=0 pc=a\n[dm] CRASH sig=11 addr=0 pc=b\n[dm]   #0 main+0x1\n";
+        write(docs.guest_log(), run1);
+        assert_eq!(
+            last_exit_cause_of(&docs.guest_log()).as_deref(),
+            Some("[dm] CRASH sig=11 addr=0 pc=b")
+        );
+        write(
+            docs.guest_log(),
+            format!("{run1}\n==== guest output, pid 2 (run 2) ====\n[dm] >>> nnMain\n"),
+        );
+        assert_eq!(last_exit_cause_of(&docs.guest_log()), None);
+        // a log with no banner at all is one run
+        write(docs.guest_log(), "[dm] CRASH sig=11 addr=0 pc=b\nafter\n");
+        assert!(last_exit_cause_of(&docs.guest_log()).is_some());
+    }
+
+    #[test]
+    fn the_apps_launch_lines_do_not_hide_a_players_quit() {
+        let d = TempDir::new("quit-app-lines");
+        let chain = d.join("gameapp.chain.log");
+        let quit = "[gameapp] the player ended the game: sending SIGTERM to self (the CAUSE of this exit, not a crash)";
+        write(
+            &chain,
+            format!(
+                "[app] vivant 2026-12-21T00:00:00Z\n{quit}\n[app] compatibilité — iOS 26\n[app] compatibilité — verdict : les jeux peuvent tourner\n"
+            ),
+        );
+        let last = last_run_line_of(&chain);
+        assert_eq!(last, quit);
+        assert_eq!(
+            classify_previous_run(
+                Some("5/5 booting the guest"),
+                Some(&last),
+                Some("[dm] graceful exit done")
+            ),
+            PreviousRun::PlayerEnd
+        );
     }
 
     #[test]
@@ -1639,6 +1781,39 @@ mod tests {
         assert_eq!(
             resume_plan("Game.NUP", 2),
             ResumePlan::Continue { stage: 2 }
+        );
+    }
+
+    /// P22: the app keeps its containers in `imports/` or `games/`, not at the root of Documents: a killed build of such a game is still offered for resume.
+    #[test]
+    fn a_kill_of_a_game_in_imports_or_games_is_offered_for_resume() {
+        for dir in ["imports", "games"] {
+            let d = TempDir::new(&format!("launch-kill-{dir}"));
+            let docs = Docs::new(d.path());
+            write(docs.join(dir).join("Grizzy.nsp"), "x");
+            write(
+                docs.running(),
+                "2026-01-01T00:00:00.0000000Z pid 5\ngame=Grizzy.nsp",
+            );
+            let r = report_interrupted_run(&docs).unwrap();
+            assert!(r.interrupted);
+            let note = read_killed_note(&docs);
+            assert_eq!(
+                note.get("game").map(String::as_str),
+                Some("Grizzy.nsp"),
+                "{dir}"
+            );
+        }
+        let d = TempDir::new("launch-kill-gone");
+        let docs = Docs::new(d.path());
+        write(
+            docs.running(),
+            "2026-01-01T00:00:00.0000000Z pid 5\ngame=Gone.nsp",
+        );
+        report_interrupted_run(&docs).unwrap();
+        assert!(
+            !docs.killed().exists(),
+            "a game that is nowhere: no resume offer"
         );
     }
 
@@ -2024,6 +2199,27 @@ mod decision_journal_tests {
             lines.iter().all(|l| !l.fields.is_empty()),
             "every decision carries its reason: {lines:?}"
         );
+    }
+
+    #[test]
+    fn a_killed_build_counts_only_a_container_file_named_in_the_known_folders() {
+        let d = TempDir::new("killed-game");
+        let docs = Docs::new(d.path());
+        write(d.join("imports/game.nsp"), "x");
+        std::fs::create_dir_all(d.join("games/folder.nsp")).unwrap();
+        write(d.join("outside.nsp"), "x");
+        let abs = d.join("imports/game.nsp").display().to_string();
+        for (game, kept) in [
+            ("game.nsp", true),
+            ("folder.nsp", false),
+            ("../imports/game.nsp", false),
+            ("imports/game.nsp", false),
+            (abs.as_str(), false),
+        ] {
+            let marker = format!("started 2026-01-01\ngame={game}\n");
+            let got = record_killed_build(&docs, &marker, "[dm] build: stage 2", "2026-01-01");
+            assert_eq!(got.is_some(), kept, "{game}");
+        }
     }
 
     #[test]

@@ -502,6 +502,7 @@ fn a_code_copy_built_by_address_is_taken_before_an_adjacent_one() {
         files: &files,
         oodle: None,
         bahs_var: Default::default(),
+        target_nvn2: None,
     };
     let known = Default::default();
     let codes = |img: &[u8]| -> Vec<Vec<u8>> {

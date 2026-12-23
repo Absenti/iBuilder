@@ -18,8 +18,12 @@ struct ProfilePacksCard: View {
     @State private var notice: String?
     @State private var addingKey = false
     @State private var busy = false
-    /// the file last picked: after « Ajouter une clé… » the pack is looked at again without picking it twice
-    @State private var lastPicked: URL?
+    /// the temporary `.ibota` copy held while `PackSheet` is up; removed on dismiss if not installed
+    @State private var parkedPack: URL?
+    /// the file currently being inspected in `PackSheet`
+    @State private var currentPicked: URL?
+    /// set ONLY when the user taps « Ajouter une clé… » inside `PackSheet` so dismissing `AddPublisherSheet` re-checks that pack (C2-G-5.2)
+    @State private var retryAfterAddKey: URL?
 
     var body: some View {
         Theme.card(
@@ -49,11 +53,26 @@ struct ProfilePacksCard: View {
             guard case .success(let urls) = result, let url = urls.first else { return }
             assess(url)
         }
-        .sheet(item: $assessing) { a in
-            PackSheet(assessment: a, canInstall: !chain.running, onInstall: { install(a) }, onAddKey: { assessing = nil; addingKey = true },
-                      onClose: { assessing = nil })
+        .sheet(item: $assessing, onDismiss: {
+            abandonParkedPack()
+            if !addingKey { currentPicked = nil }
+        }) { a in
+            PackSheet(assessment: a, canInstall: !chain.running, onInstall: { install(a) }, onAddKey: {
+                retryAfterAddKey = currentPicked
+                assessing = nil
+                addingKey = true
+            }, onClose: {
+                currentPicked = nil
+                assessing = nil
+            })
         }
-        .sheet(isPresented: $addingKey, onDismiss: { reload(); if let url = lastPicked, assessing == nil, !busy { assess(url) } }) { AddPublisherSheet() }
+        .sheet(isPresented: $addingKey, onDismiss: {
+            reload()
+            if let url = retryAfterAddKey {
+                retryAfterAddKey = nil
+                if assessing == nil, !busy { assess(url) }
+            }
+        }) { AddPublisherSheet() }
         .task {
             reload()
             // `-packsImport <file.ibota>` (a launch argument, for simulators whose file picker cannot be driven): the same path as the picker's answer
@@ -70,12 +89,14 @@ struct ProfilePacksCard: View {
     }
 
     private func assess(_ url: URL) {
-        lastPicked = url
+        abandonParkedPack()
+        currentPicked = url
         busy = true
         notice = nil
         Task {
             let r = await ProfilePacks.assess(url)
             busy = false
+            parkedPack = r.source
             assessing = r
         }
     }
@@ -87,6 +108,9 @@ struct ProfilePacksCard: View {
             return
         }
         guard let url = a.source else { return }
+        currentPicked = nil
+        retryAfterAddKey = nil
+        parkedPack = nil   // `ProfilePacks.install` deletes `url` in every case
         busy = true
         Task {
             let r = await ProfilePacks.install(url)
@@ -95,6 +119,12 @@ struct ProfilePacksCard: View {
             notice = r.message
             reload()
         }
+    }
+
+    private func abandonParkedPack() {
+        guard let tmp = parkedPack else { return }
+        parkedPack = nil
+        try? FileManager.default.removeItem(at: tmp)
     }
 
     private func installedRow(_ p: InstalledPack) -> some View {
@@ -185,24 +215,43 @@ enum ProfilePacks {
         return (try? decoder().decode(Registry.self, from: data))?.packs ?? []
     }
 
+    /// Maximum profile pack size accepted before copying to tmp (`hc_ota::MAX_BYTES`, C2-G-3.1).
+    static let maxPackBytes: Int64 = 64 << 20
+
     /// Reads the pack where it is (a coordinated security scope is held for the call), verifies it against the trusted publishers and says what installing would do.
     static func assess(_ url: URL) async -> PackAssessment {
         let trusted = TrustedPublishers.rawJSON
         let docs = Engine.documents.path
         let name = url.lastPathComponent
-        // copied once into the temporary folder: the core reads a plain file, the picker's scope ends with this call
-        let local: URL? = await Task.detached { () -> URL? in
+        enum CopyOutcome { case ok(URL), tooBig(Int64), unreadable }
+        // checked for size BEFORE copying into the temporary folder (C2-G-3.1)
+        let copied: CopyOutcome = await Task.detached { () -> CopyOutcome in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent("pack-\(UUID().uuidString).ibota")
             var err: NSError?
-            var copied = false
+            var out: CopyOutcome = .unreadable
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
-                copied = (try? FileManager.default.copyItem(at: u, to: dest)) != nil
+                let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                if vals?.isRegularFile == false { out = .unreadable; return }
+                if let size = vals?.fileSize, Int64(size) > Self.maxPackBytes {
+                    out = .tooBig(Int64(size))
+                    return
+                }
+                if (try? FileManager.default.copyItem(at: u, to: dest)) != nil {
+                    out = .ok(dest)
+                }
             }
-            return copied ? dest : nil
+            return out
         }.value
-        guard let local else { return PackAssessment(name: name, source: nil, outcome: .refused(String(localized: "Le fichier n'a pas pu être lu."))) }
+        let local: URL
+        switch copied {
+        case .ok(let u): local = u
+        case .tooBig(let bytes):
+            return PackAssessment(name: name, source: nil, outcome: .refused(String(localized: "Ce fichier est trop gros pour un pack de profils (\(fileByteText(bytes)), maximum 64 Mo).")))
+        case .unreadable:
+            return PackAssessment(name: name, source: nil, outcome: .refused(String(localized: "Le fichier n'a pas pu être lu.")))
+        }
         let r = await Task.detached { () -> (Int32, String) in
             let r = (trusted ?? "").withCString { t in docs.withCString { d in local.path.withCString { p in call { ibuilder_profiles_assess(d, t, p, $0, $1) } } } }
             return (r.rc, r.text)
@@ -288,7 +337,7 @@ struct PackSheet: View {
                         Text(why).font(.hyper(12)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("pack-untrusted")
                     }
-                    Text("Un pack de profils ne porte pas la clé de son éditeur : il est reconnu par la clé d'un éditeur que tu as ajouté. Demande à l'éditeur sa clé publique entière (`hc-ota-pack --print-pubkey`), compare-la par un autre canal, ajoute-la, puis réessaie. Rien n'est installé et rien n'est fait confiance sans toi.")
+                    Text("Un pack de profils ne porte pas la clé de son éditeur : il est reconnu par la clé d'un éditeur que tu as ajouté. Demande à l'éditeur sa clé publique entière (`hc-ota-pack --print-pubkey`), compare-la par un autre canal, ajoute-la, puis réessaie. Rien n'est installé et aucune clé n'est approuvée sans toi.")
                         .font(.hyper(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     CapsuleButton(title: "Ajouter une clé…", symbol: "key", height: 48, font: 15) { onAddKey() }
                     CapsuleButton(title: "Fermer", kind: .secondary, height: 48, font: 15) { onClose() }

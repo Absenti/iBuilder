@@ -343,6 +343,6 @@ make_game('sync-trinity', {
 bad = bytearray(smash); fsoff = struct.unpack_from('<Q', smash, 0x20)[0]; struct.pack_into('<I', bad, fsoff + 4, struct.unpack_from('<I', smash, fsoff + 4)[0] + 1)
 make_err_game('err-smash-size', {'data.arc': bytes(bad)})
 make_err_game('err-smash-layout', {'data.arc': smash_arc(smash_paths[:3], tsize=0x80)})
-_, fd_l = trinity(packs[:2])
-fs_l, _ = trinity([packs[0], ('arc/pack_b.trpak', [(0x2222000000000009, stored(b'x'))] + packs[1][1])])   # pack_b's first file is not in the descriptor
+_, fd_l = trinity([('arc/pack_z.trpak', [(0x9999000000000001, stored(b'x'))])])
+fs_l, _ = trinity(packs[:2])   # the descriptor lists no file of any pack (a pack with only some files unlisted is matched by its first listed file since nxnative 4a226034)
 make_err_game('err-trinity-unlisted', {'arc/data.trpfs': fs_l, 'arc/data.trpfd': fd_l})

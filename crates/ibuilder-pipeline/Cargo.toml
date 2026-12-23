@@ -4,6 +4,10 @@ description = "The chain driver (port of gameapp/gameapp_pipeline.py): stage mod
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
+
+[lib]
+doctest = false
 
 [features]
 # deterministic stand-in stage workers (used by this crate's tests, the C ABI test and the CLI's mock mode)
@@ -19,10 +23,62 @@ serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 # shader packs (<id>.shaders.tar); default features off: no xattr / filetime, nothing macOS-only
 tar = { version = "0.4", default-features = false }
-# pso_manifest.tsv.gz: the prewarm seed list NX2Apple v1.5.3 ships gzipped (crate::seedlist); the same pure-Rust backend as ibuilder-shaderbuild
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# the packs an export or a share writes (src/packtar.rs): the C libzstd the workspace already builds for iOS
+zstd = { version = "0.14", default-features = false }
+# pso_manifest.tsv.gz: the prewarm seed list NX2Apple v1.5.3 ships gzipped (crate::seedlist); pure Rust (`zlib-rs` backend)
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Oodle (Mermaid/Kraken) decompression for Trinity's main.blua (trinity_steps.rs)
+ibuilder-ooz = { path = "../ibuilder-ooz" }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
 # the integration tests use the stand-in stage workers (feature `mock`)
 ibuilder-pipeline = { path = ".", features = ["mock"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]] # sets an environment variable
+name = "air_emit_spec"
+path = "tests/air_emit_spec.rs"
+
+[[test]] # starts the process's diagnostics log (one per process, the first to start it wins)
+name = "atomic_markers"
+path = "tests/atomic_markers.rs"
+
+[[test]] # boots a host in this process
+name = "boot_cancel_spec"
+path = "tests/boot_cancel_spec.rs"
+
+[[test]] # boots a host in this process
+name = "boot_spec"
+path = "tests/boot_spec.rs"
+
+[[test]] # builds and boots under process-wide settings
+name = "contract_equivalence"
+path = "tests/contract_equivalence.rs"
+
+[[test]] # sets process-wide build settings
+name = "fast_boot_spec"
+path = "tests/fast_boot_spec.rs"
+
+[[test]] # loads frameworks in this process
+name = "oodle_fwload_spec"
+path = "tests/oodle_fwload_spec.rs"
+
+[[test]] # names the process's marker host
+name = "previous_engine_review_spec"
+path = "tests/previous_engine_review_spec.rs"
+
+[[test]] # sets process-wide cache settings
+name = "shader_cache_keep_spec"
+path = "tests/shader_cache_keep_spec.rs"
+
+[[test]] # asks the process to stop
+name = "stop_spec"
+path = "tests/stop_spec.rs"
+
+[[test]] # sets the process-wide thermal state
+name = "thermal_callbacks"
+path = "tests/thermal_callbacks.rs"

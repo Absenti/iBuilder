@@ -267,7 +267,7 @@ pub unsafe extern "C" fn ibuilder_prepare_plan(
         } else {
             (0, None, None)
         };
-        let v = json!({"title": p.title, "chain": p.chain, "total": p.items.len(), "in_pack": p.in_pack, "air_count": p.air_count, "groups": groups_json(&p.groups), "pipelines": p.pipelines, "prepared": prepared, "done_cap_mib": done_cap, "start": {"total": p.start_count(), "done_cap_mib": start_done}, "huge_skipped": p.huge_skipped, "huge_skipped_mib": p.huge_skipped_bytes >> 20, "huge_named": p.huge_named.len(), "nothing": p.nothing});
+        let v = json!({"title": p.title, "chain": p.chain, "total": p.items.len(), "in_pack": p.in_pack, "air_count": p.air_count, "groups": groups_json(&p.groups), "pipelines": p.pipelines, "prepared": prepared, "done_cap_mib": done_cap, "start": {"total": p.start_count(), "done_cap_mib": start_done}, "huge_skipped": p.huge_skipped, "huge_skipped_mib": p.huge_skipped_bytes >> 20, "huge_named": p.huge_named.len(), "air_sides_skipped": p.air_sides_skipped, "nothing": p.nothing});
         // SAFETY: `buf` is valid for `cap` bytes by contract.
         unsafe { fill(buf, cap, &v.to_string()) }
     })

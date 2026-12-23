@@ -15,6 +15,50 @@ enum RunJournal {
     static var stageFile: URL { docs.appendingPathComponent("gameapp.stage") }
     static var chainLog: URL { docs.appendingPathComponent("gameapp.chain.log") }
     static var guestLog: URL { docs.appendingPathComponent("gameapp.guest.log") }
+    static var eventsLog: URL { docs.appendingPathComponent("gameapp.events.ndjson") }
+
+    /// Structured lifecycle event written by `session_events.c` when `DM_EVENTS` is set.
+    struct SessionEvent: Equatable {
+        let ev: String
+        let titleId: String
+        let outcome: String
+        let timestamp: TimeInterval
+
+        var outcomeLabel: String {
+            switch outcome {
+            case "quit": return String(localized: "Sortie propre")
+            case "crash": return String(localized: "Plantage")
+            case "gpu_lost": return String(localized: "GPU perdu")
+            case "boot_failed": return String(localized: "Échec au démarrage")
+            default: return ev == "start" ? String(localized: "Session interrompue") : outcome
+            }
+        }
+
+        var summaryLine: String {
+            let tid = titleId.isEmpty ? "-" : titleId
+            return "\(outcomeLabel) (\(tid))"
+        }
+    }
+
+    static func latestSessionEvent(from text: String) -> SessionEvent? {
+        for raw in text.split(whereSeparator: \.isNewline).reversed() {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty,
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ev = obj["ev"] as? String else { continue }
+            // the engine names the game on the `start` line only: an `end` line is that of the start with the same pid
+            let tid = (obj["title_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (obj["pid"] as? Int).flatMap { FlagDoctorLogic.sessionTitle(pid: $0, in: text) } ?? ""
+            let outcome = (obj["outcome"] as? String) ?? ""
+            let ts = (obj["t"] as? Double) ?? Double((obj["t"] as? Int64) ?? 0)
+            return SessionEvent(ev: ev, titleId: tid, outcome: outcome, timestamp: ts)
+        }
+        return nil
+    }
+
+    static func latestSessionEvent() -> SessionEvent? {
+        latestSessionEvent(from: tailText(eventsLog))
+    }
 
     static var running: Bool { fm.fileExists(atPath: marker.path) }
 
@@ -22,15 +66,23 @@ enum RunJournal {
 
     /// `bootOnly`: a game's boot (Play), not a build: the marker says `bootonly=1`, so a kill during play is judged as the game's end (the
     /// flag doctor, the engine host on trial) and never offered as a build to resume.
-    static func begin(game: String?, bootOnly: Bool = false, content: String? = nil) {
+    /// `program`: the program of a collection this boot starts, written as `program=` when it is not the launcher (0).
+    static func begin(game: String?, bootOnly: Bool = false, content: String? = nil, program: Int = 0) {
         let rc = ibuilder_begin_run(docs.path, game ?? "", bootOnly ? 1 : 0)
         if rc != 0 { app("le marqueur de run n'a pas pu être écrit (code \(rc))") }
-        if let content, !content.isEmpty,
-           let existing = try? String(contentsOf: marker, encoding: .utf8) {
-            let suffix = existing.hasSuffix("\n") ? "content=\(content)\n" : "\ncontent=\(content)\n"
+        var extra: [String] = []
+        if let content, !content.isEmpty { extra.append("content=\(content)") }
+        if program > 0 { extra.append("program=\(program)") }
+        if !extra.isEmpty, let existing = try? String(contentsOf: marker, encoding: .utf8) {
+            let suffix = (existing.hasSuffix("\n") ? "" : "\n") + extra.joined(separator: "\n") + "\n"
             try? (existing + suffix).write(to: marker, atomically: true, encoding: .utf8)
         }
         app("run commencé (pid \(ProcessInfo.processInfo.processIdentifier))")
+    }
+
+    /// The program a run marker says it booted (`begin`), 0 when it says none.
+    static func markerProgram(_ markerText: String) -> Int {
+        markerText.split(separator: "\n").lazy.compactMap { $0.hasPrefix("program=") ? Int($0.dropFirst("program=".count)) : nil }.first ?? 0
     }
 
     static func finish() {
@@ -99,6 +151,17 @@ enum RunJournal {
         return rc == 1 ? String(cString: buf) : ""
     }
 
+    /// The chain log's last line that belongs to the previous run (empty when it holds none). The app
+    /// writes its own `[app]` lines there at launch, before the verdict: the raw last line would be one
+    /// of them, and every quit or crash would read as a kill (`state::last_run_line_of` skips them).
+    static func lastRunLine() -> String {
+        var buf = [CChar](repeating: 0, count: 1024)
+        let rc = chainLog.path.withCString { p in
+            ibuilder_last_run_line(p, &buf, Int32(buf.count))
+        }
+        return rc == 1 ? String(cString: buf) : ""
+    }
+
     struct Verdict {
         /// the container file the killed run was building (`game=` of its marker), empty for a run that named none
         var game = ""
@@ -107,6 +170,17 @@ enum RunJournal {
         let stage: String
         let summary: String
         let detail: String
+
+        /// The run ended the way it was meant to (its time limit, the player's Quit, the game's own exit): nothing to announce.
+        var endedCleanly: Bool { code == 0 || code == 1 || code == 5 }
+        /// The game itself crashed (IBUILDER_PREV_FAULT_IN_GUEST): iOS did not end it.
+        var gameCrashed: Bool { code == 3 }
+
+        /// The line the library shows about it.
+        var notice: String {
+            gameCrashed ? String(localized: "Le jeu a planté au dernier lancement — voir le log")
+                        : String(localized: "iOS a mis fin au dernier run (\(kindText)) — voir le log")
+        }
 
         /// `kind` for the screen: `kind` itself stays French, it is what the journal and `.diag` carry.
         var kindText: String {
@@ -130,18 +204,53 @@ enum RunJournal {
     static func previousRun() -> Verdict? {
         guard !launchChecked else { return nil }
         launchChecked = true
+        let shortRuns = UserDefaults.standard.integer(forKey: shortRestartsKey)
+        UserDefaults.standard.removeObject(forKey: shortRestartsKey)   // in a row: any other end starts again from zero
         guard running,
               FlagDoctorLogic.markerPID((try? String(contentsOf: marker, encoding: .utf8)) ?? "") != ProcessInfo.processInfo.processIdentifier else {
             HostStore.reconcileAtLaunch(code: -1) // no run left a marker: a boot that returned still says so in boot.marker
             return nil
         }
-        let stageLine = tail(stageFile)
-        let chainLast = tail(chainLog)
-        let guestLast = tail(guestLog)
+        let earlyMarkerText = (try? String(contentsOf: marker, encoding: .utf8)) ?? ""
+        let earlyGame = earlyMarkerText.split(separator: "\n").compactMap { l -> String? in
+            guard l.hasPrefix("game=") else { return nil }
+            return String(l.dropFirst("game=".count)).trimmingCharacters(in: .whitespaces)
+        }.first ?? ""
+        // Multi-program collection handoff: `hle_oe.c` writes `program.bin` and exits the process via `_exit(0)`
+        // before `RunJournal.finish()` can run. That is an intentional program switch, not a crash.
+        if let handoff = ProgramSwitch.pendingHandoff(documentsDir: docs),
+           !earlyGame.isEmpty,
+           handoff.titleID.caseInsensitiveCompare(earlyGame) == .orderedSame,
+           !RelaunchGuardStore.hasPendingMarker(documentsDir: docs),   // « Appliquer et quitter » wrote it: that quit is judged like any other
+           ProgramSwitch.recordWrittenAfter(marker: marker, documentsDir: docs) {
+            lastRunWasProgramHandoff = true
+            HostStore.reconcileAtLaunch(code: 0)
+            let kept = docs.appendingPathComponent("gameapp.running.last")
+            try? fm.removeItem(at: kept)
+            try? fm.moveItem(at: marker, to: kept)
+            app("run précédent : bascule de programme en attente (programme \(handoff.programIndex)) pour \(handoff.titleID)")
+            return nil
+        }
         // the cause the guest itself logged: without it, a game that ended itself and then let the
         // host write more lines is read as a kill, and the OTA host on trial is counted an
         // abnormal start for it (`Store::reconcile`)
         let cause = lastExitCause()
+        // a game of one program that restarted itself: neither a crash nor an end, `RootView` boots it again as it does a program switch
+        if FlagDoctorLogic.markerIsBootOnly(earlyMarkerText), !earlyGame.isEmpty, RelaunchGuardLogic.restartedItself(exitCause: cause),
+           let started = modified(marker), let ended = modified(guestLog),
+           case let restart = RelaunchGuardLogic.selfRestart(startedAt: started, endedAt: ended, now: Date().timeIntervalSince1970, shortRuns: shortRuns), restart.isThisRun {
+            UserDefaults.standard.set(restart.shortRuns, forKey: shortRestartsKey)
+            if restart.relaunch { lastRunRestartedGame = earlyGame.uppercased() }
+            HostStore.reconcileAtLaunch(code: 5)   // the game's own exit
+            let kept = docs.appendingPathComponent("gameapp.running.last")
+            try? fm.removeItem(at: kept)
+            try? fm.moveItem(at: marker, to: kept)
+            app("run précédent : le jeu a demandé son redémarrage (\(cause)) : \(earlyGame)\(restart.relaunch ? "" : " ; pas de relance directe (trop ancien, ou plusieurs redémarrages à la suite)")")
+            return nil
+        }
+        let stageLine = tail(stageFile)
+        let chainLast = lastRunLine()
+        let guestLast = tail(guestLog)
         let code = ibuilder_classify_previous_run_exit(
             stageLine.isEmpty ? nil : stageLine,
             chainLast.isEmpty ? nil : chainLast,
@@ -199,6 +308,21 @@ enum RunJournal {
     }
 
     private nonisolated(unsafe) static var launchChecked = false
+
+    /// How many runs in a row ended by the game's own restart within a minute (`RelaunchGuardLogic.selfRestart`).
+    private static let shortRestartsKey = "self_restart_short_runs"
+
+    private static func modified(_ url: URL) -> TimeInterval? {
+        ((try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+    }
+
+    /// Whether `previousRun()` found that the last run ended in an in-game program switch (`program.bin` written during that run): the only
+    /// case `RootView` boots the chosen program by itself. A `program.bin` left from an earlier run (the process died before the boot read it)
+    /// is not one, so a game that dies early is not booted again on every app open.
+    private(set) nonisolated(unsafe) static var lastRunWasProgramHandoff = false
+
+    /// The title id of the game whose last run ended because it asked for its own restart (`RelaunchGuardLogic.restartedItself`), as `previousRun()` found it.
+    private(set) nonisolated(unsafe) static var lastRunRestartedGame: String?
 
     /// The verdict of this launch's `previousRun()`, kept for the Crash Doctor (the marker itself is consumed once).
     private(set) nonisolated(unsafe) static var lastVerdict: Verdict?
@@ -271,7 +395,7 @@ final class BuildSession {
                     let inForeground = UIApplication.shared.applicationState == .active
                     if BackgroundBuildState.fallbackPauseOnAssertionExpiry(pausedByState: paused, inForeground: inForeground,
                                                                            stopAlreadyRequested: ibuilder_stop_requested() != Int32(IBUILDER_STOP_NONE)) {
-                        _ = ibuilder_request_stop(Int32(IBUILDER_STOP_PAUSE))
+                        ChainRunner.requestSystemPause()
                     }
                     RunJournal.app(paused || !inForeground
                                    ? "l'assertion d'arrière-plan a expiré : pause demandée, iOS va suspendre l'app"

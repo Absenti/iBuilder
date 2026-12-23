@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index 8f2a406..ff2c86c 100644
+index 935d89eb..126468ae 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
 @@ -29,6 +29,7 @@
@@ -10,7 +11,7 @@ index 8f2a406..ff2c86c 100644
  #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
  #define RES_INVALID_SIZE      0x2F5C02u // fs module 2, description 6062: ResultInvalidSize
  #define RES_EXT_SIZE_TOO_LARGE 0x2F6402u // fs module 2, description 6066: ResultExtensionSizeTooLarge
-@@ -238,7 +239,9 @@ static int img_path(const char *p, int *mi, int64_t *k) {
+@@ -250,7 +251,9 @@ static int img_path(const char *p, int *mi, int64_t *k) {
  }
  static void save_old_names(const char *from, const char *to);
  static void vf_invalidate_mount(int mi);
@@ -21,7 +22,7 @@ index 8f2a406..ff2c86c 100644
      const char *ov = overlay && *overlay ? overlay : "";
      pthread_once(&g_txn_lock_once, txn_locks_init);
      PATH_LOCK(); pthread_mutex_lock(&g_lock);
-@@ -314,7 +317,14 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
+@@ -326,7 +329,14 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
          // first failed read (Echoes of Wisdom crashed 0.3 s after nnMain, GitHub issue #615). Add-on content and system data check their own paths before they mount
          if (stat(dir, &ist) || !(S_ISDIR(ist.st_mode) || S_ISREG(ist.st_mode)))
              die("the game files %s (%s:) are missing: neither a folder nor a RomFS image (the rom mount is DM_ROMFS, or $DM_ROOT/romfs when DM_ROMFS is unset)", dir, name);
@@ -37,7 +38,7 @@ index 8f2a406..ff2c86c 100644
      }
      pthread_mutex_unlock(&g_lock);
      if (txn_err) front_save_failed(txn_err);
-@@ -322,6 +332,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
+@@ -334,6 +344,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
      LOG("fs mount %s: → %s%s%s", name, m->dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", m->overlay[0] ? " (overlay first)" : "");
      return RES_OK;
  }
@@ -45,7 +46,7 @@ index 8f2a406..ff2c86c 100644
  static Result mount_save_ex(const char *name, const char *dir, int ro, int txn, int sync_user) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, sync_user); }
  static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, -1); }
  static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL, -1); }
-@@ -332,6 +343,7 @@ static Result mount(const char *name, const char *dir, int ro) { return mount_im
+@@ -344,6 +355,7 @@ static Result mount(const char *name, const char *dir, int ro) { return mount_im
  // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
  // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
  static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, -1); }
@@ -53,7 +54,7 @@ index 8f2a406..ff2c86c 100644
  // Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
  // 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
  static int host_unmount(const char *name) {
-@@ -651,7 +663,6 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory",
+@@ -663,7 +675,6 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory",
  }
  // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
  // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -61,7 +62,7 @@ index 8f2a406..ff2c86c 100644
  // The cache a Query…CacheSize asks for is, on Horizon, the RomFS's file table as RomFsFileSystem::GetRequiredWorkingMemorySize sizes it: the directory and file hash tables (4 bytes a bucket)
  // and entries (0x18 / 0x20 bytes plus the name, padded to 4). The host reads the files directly and needs no cache, but games take it from heaps sized for the real answer:
  // Mario Kart 8 Deluxe mounts its add-on content (two files) with a cache from its 0x3130-byte AocHeap, and with a 4 KB answer the decryption buffer that follows came back null (main+0x87376c).
-@@ -711,7 +722,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
+@@ -723,7 +734,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
          LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
          return RES_TARGET_NOT_FOUND;
      }
@@ -71,7 +72,7 @@ index 8f2a406..ff2c86c 100644
  // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
  // RomFS files, mounted read-only. Without it, the Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
 diff --git a/dm/host/tests/t_fs.c b/dm/host/tests/t_fs.c
-index 6a2fa34..922b2f5 100644
+index 027c655f..cad9e3e5 100644
 --- a/dm/host/tests/t_fs.c
 +++ b/dm/host/tests/t_fs.c
 @@ -544,6 +544,17 @@ int main(void) {

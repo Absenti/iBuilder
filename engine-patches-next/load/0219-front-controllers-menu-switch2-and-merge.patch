@@ -1,0 +1,160 @@
+C-3.8: the "Controllers" menu lists Switch 2 controllers and the controllers of a merged player 1 (DM_PAD_MERGE), which it called "no controller connected";
+a Switch 2 controller changes player there too. Needs engine-patches-next/0680.
+
+--- a/load/front_pads.m
++++ b/load/front_pads.m
+@@ -9,8 +9,10 @@
+ #import "front_host.h"
+ #import "pad_remap.h"
+ 
+-int dm_pad_player_info(int p, char *name, size_t cap);   // DmGamepad.m (paches/0013)
+-void dm_pad_player_swap(int a, int b);
++int dm_pad_seat_info(int i, char *name, size_t cap, int *player);   // DmGamepad.m (engine-patches-next/0680): GameController and Switch 2 pads
++bool dm_pad_merged(void);
++int dm_pad_s2_swap(int a, int b);
++void dm_pad_player_swap(int a, int b);                              // DmGamepad.m (paches/0013)
+ void dm_pad_maps_reload(void);
+ void dm_gamepad_reset(void);
+ 
+@@ -74,15 +76,15 @@
+                                                 "D-pad left", "D-pad up", "D-pad right", "D-pad down"};
+ 
+ @interface FrontRemapController : UITableViewController
+-- (instancetype)initWithPlayer:(int)p name:(NSString *)name;
++- (instancetype)initWithPlayer:(int)p name:(NSString *)name key:(NSString *)key;
+ @end
+ @implementation FrontRemapController {
+-    int _player; NSString *_name; pad_map _map; int _waiting;
++    int _player; NSString *_name, *_key; pad_map _map; int _waiting;   // _key: the map's name in the file, empty for every controller
+ }
+-- (instancetype)initWithPlayer:(int)p name:(NSString *)name {
++- (instancetype)initWithPlayer:(int)p name:(NSString *)name key:(NSString *)key {
+     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+-        _player = p; _name = name; _waiting = -1;
+-        pr_map_for(root(), name.UTF8String, &_map);
++        _player = p; _name = name; _key = key; _waiting = -1;
++        pr_map_for(root(), key.UTF8String, &_map);
+         self.title = [NSString stringWithFormat:front_l10n(@"Joueur %lld : boutons", @"Player %lld: buttons"), (long long)(p + 1)];
+     }
+     return self;
+@@ -95,7 +97,7 @@
+ }
+ - (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; g_cap_on = NO; g_cap_done = nil; }
+ - (void)finish { g_cap_on = NO; [self dismissViewControllerAnimated:YES completion:nil]; }
+-- (void)resetAll { g_cap_on = NO; _waiting = -1; pad_map_default(&_map); map_store(_name.UTF8String, &_map); [self.tableView reloadData]; }
++- (void)resetAll { g_cap_on = NO; _waiting = -1; pad_map_default(&_map); map_store(_key.UTF8String, &_map); [self.tableView reloadData]; }
+ - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
+ - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return IM_BUTTONS; }
+ - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+@@ -123,18 +125,18 @@
+         FrontRemapController *s = weak; if (!s) return;
+         pr_assign(&s->_map, src, a);
+         s->_waiting = -1;
+-        map_store(s->_name.UTF8String, &s->_map);
++        map_store(s->_key.UTF8String, &s->_map);
+         [s.tableView reloadData];
+     };
+     [t reloadData];
+ }
+ @end
+ 
+-static void open_remap(int p, NSString *name) {
++static void open_remap(int p, NSString *name, NSString *key) {
+     UIViewController *top = front_top_vc();
+     if (!top) return;
+     dm_gamepad_reset();
+-    FrontRemapController *c = [[FrontRemapController alloc] initWithPlayer:p name:name];
++    FrontRemapController *c = [[FrontRemapController alloc] initWithPlayer:p name:name key:key];
+     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:c];
+     nav.modalPresentationStyle = UIModalPresentationFormSheet;
+     [top presentViewController:nav animated:YES completion:nil];
+@@ -143,28 +145,34 @@
+ // ---- the menu ---------------------------------------------------------------------------------------------------------------------
+ NSArray<UIMenuElement *> *front_pads_menu_elements(void) {
+     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+-    int top = -1;
+-    for (int p = 0; p < PLAYERS; p++) if (dm_pad_player_info(p, NULL, 0)) top = p;
+-    for (int p = 0; p < PLAYERS; p++) {
+-        char nb[96];
+-        if (!dm_pad_player_info(p, nb, sizeof nb)) continue;
+-        NSString *name = @(nb);
++    pr_seat seats[2 * PLAYERS]; int n = 0, top = -1;
++    while (n < 2 * PLAYERS && dm_pad_seat_info(n, seats[n].name, sizeof seats[n].name, &seats[n].player)) { top = MAX(top, seats[n].player); n++; }
++    BOOL merged = dm_pad_merged();
++    for (NSArray *row in pr_rows(seats, n, merged)) {
++        NSString *name = row[0], *key = row[1];
++        int p = [row[2] intValue];
++        if (p < 0) {   // connected, and no player before its first button press
++            UIAction *w = [UIAction actionWithTitle:name image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil handler:^(UIAction *x) { (void) x; }];
++            w.attributes = UIMenuElementAttributesDisabled;
++            [items addObject:w];
++            continue;
++        }
+         NSMutableArray<UIMenuElement *> *kids = [NSMutableArray array];
+         NSMutableArray<UIMenuElement *> *numbers = [NSMutableArray array];
+         for (int q = 0; q < MAX(4, top + 2) && q < PLAYERS; q++) {
+             int from = p, to = q;
+-            UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:front_l10n(@"Joueur %lld", @"Player %lld"), (long long)(q + 1)] image:nil identifier:nil handler:^(UIAction *x) { (void) x; dm_pad_player_swap(from, to); }];
++            UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:front_l10n(@"Joueur %lld", @"Player %lld"), (long long)(q + 1)] image:nil identifier:nil handler:^(UIAction *x) { (void) x; if (!dm_pad_s2_swap(from, to)) dm_pad_player_swap(from, to); dm_pad_maps_reload(); }];
+             a.state = q == p ? UIMenuElementStateOn : UIMenuElementStateOff;
+             [numbers addObject:a];
+         }
+-        [kids addObject:[UIMenu menuWithTitle:front_l10n(@"Numéro de joueur", @"Player number") image:[UIImage systemImageNamed:@"person.2"] identifier:nil options:UIMenuOptionsSingleSelection children:numbers]];
++        if (!merged) [kids addObject:[UIMenu menuWithTitle:front_l10n(@"Numéro de joueur", @"Player number") image:[UIImage systemImageNamed:@"person.2"] identifier:nil options:UIMenuOptionsSingleSelection children:numbers]];
+         int pp = p;
+         [kids addObject:[UIAction actionWithTitle:front_l10n(@"Reconfigurer les boutons", @"Remap buttons") image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil handler:^(UIAction *x) {
+-            (void) x; dispatch_async(dispatch_get_main_queue(), ^{ open_remap(pp, name); }); }]];
+-        pad_map m; pr_map_for(root(), nb, &m);
++            (void) x; dispatch_async(dispatch_get_main_queue(), ^{ open_remap(pp, name, key); }); }]];
++        pad_map m; pr_map_for(root(), key.UTF8String, &m);
+         if (!pad_map_is_default(&m))
+             [kids addObject:[UIAction actionWithTitle:front_l10n(@"Réinitialiser les boutons", @"Reset buttons") image:[UIImage systemImageNamed:@"arrow.counterclockwise"] identifier:nil handler:^(UIAction *x) {
+-                (void) x; pad_map d; pad_map_default(&d); map_store(name.UTF8String, &d); }]];
++                (void) x; pad_map d; pad_map_default(&d); map_store(key.UTF8String, &d); }]];
+         UIMenu *m1 = [UIMenu menuWithTitle:[NSString stringWithFormat:front_l10n(@"Joueur %lld : %@", @"Player %lld: %@"), (long long)(p + 1), name] image:[UIImage systemImageNamed:@"gamecontroller.fill"] identifier:nil options:0 children:kids];
+         [items addObject:m1];
+     }
+--- a/load/pad_remap.h
++++ b/load/pad_remap.h
+@@ -64,6 +64,22 @@
+         for (int s = 0; s < IM_BUTTONS; s++) if (s != src && m->to[s] == action) m->to[s] = (int8_t) old;
+     m->to[src] = (int8_t) action;
+ }
++// ---- the rows of the "Controllers" menu ----
++typedef struct { int player; char name[96]; } pr_seat;   // a connected controller: its player from 0, -1 with none yet
++// One row per controller, by player, then those with no player yet: @[title, map name, player]. When every controller is player 1
++// (DM_PAD_MERGE) the engine reads one map for all of them, the "*" one as soon as there are two (DmGamepad.m merge_map_load):
++// they share one row, whose map name is empty.
++static inline NSArray<NSArray *> *pr_rows(const pr_seat *s, int n, BOOL merged) {
++    NSMutableArray<NSArray *> *rows = [NSMutableArray array];
++    if (merged && n > 1) {
++        NSMutableArray<NSString *> *names = [NSMutableArray array];
++        for (int i = 0; i < n; i++) [names addObject:@(s[i].name) ?: @"?"];
++        return @[@[[names componentsJoinedByString:@", "], @"", @0]];
++    }
++    for (int p = 0; p <= 8; p++)   // DM_PLAYERS slots, then -1
++        for (int i = 0; i < n; i++) if (s[i].player == (p < 8 ? p : -1)) { NSString *t = @(s[i].name) ?: @"?"; [rows addObject:@[t, t, @(s[i].player)]]; }
++    return rows;
++}
+ // The physical button (source) that sends `action` now, -1 none
+ static inline int pr_source_of(const pad_map *m, int action) {
+     for (int s = 0; s < IM_BUTTONS; s++) if (m->to[s] == action) return s;
+--- a/load/tests/test_pad_remap.m
++++ b/load/tests/test_pad_remap.m
+@@ -54,6 +54,16 @@
+         if (x.to[0] != 0 || x.to[1] != 1 || x.to[2] != 63 || x.to[3] != -1) FAIL("junk entries should be skipped and good ones kept (%d %d %d %d)", x.to[0], x.to[1], x.to[2], x.to[3]);
+         pr_map_for(@[@1], "x", &x); pr_map_for(nil, "x", &x);
+         if (!pad_map_is_default(&x)) FAIL("a non-dictionary root should give the identity");
++        // the menu's rows: a Switch 2 pad beside a GameController one, by player, one still waiting for its first press last
++        pr_seat s[3] = {{1, "Xbox Wireless Controller"}, {-1, "DualSense Wireless Controller"}, {0, "Pro Controller 2"}};
++        NSArray *want = @[@[@"Pro Controller 2", @"Pro Controller 2", @0], @[@"Xbox Wireless Controller", @"Xbox Wireless Controller", @1],
++                          @[@"DualSense Wireless Controller", @"DualSense Wireless Controller", @-1]];
++        if (![pr_rows(s, 3, NO) isEqual:want]) FAIL("menu rows: %s", pr_rows(s, 3, NO).description.UTF8String);
++        // merged: the two share the map the engine reads for all of them; a single one keeps its own
++        pr_seat m2[2] = {{0, "Xbox Wireless Controller"}, {0, "Pro Controller 2"}};
++        if (![pr_rows(m2, 2, YES) isEqual:@[@[@"Xbox Wireless Controller, Pro Controller 2", @"", @0]]]) FAIL("merged rows");
++        if (![pr_rows(m2, 1, YES) isEqual:@[@[@"Xbox Wireless Controller", @"Xbox Wireless Controller", @0]]]) FAIL("one merged controller");
++        if (pr_rows(s, 0, NO).count) FAIL("no controller, no row");
+         if (g_fail == 0) printf("ok: remap\n");
+     }
+     return g_fail > 100 ? 100 : g_fail;

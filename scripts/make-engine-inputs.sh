@@ -33,8 +33,11 @@ grep -F "$HOST_SHA" "$HOST_MANIFEST" | grep -qvF "NOT built by this run" \
 [ -f "$TREE/dm/gfx/nvn/dmsh_chain.h" ] && [ -d "$TREE/dm/games" ] || die "no patched engine tree at $TREE"
 ls "$FONTS"/*.ttf >/dev/null 2>&1 || die "no fonts in $FONTS (scripts/make-free-fonts.py)"
 
-HOST_CHAIN="$(strings -a "$HOST" | awk '/^[0-9a-f]{12}$/ && !f { print; f = 1 }')"
-TREE_CHAIN="$(grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$TREE/dm/gfx/nvn/dmsh_chain.h" | cut -d'"' -f2)"
+TREE_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$TREE/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+HOST_CHAIN=""
+if [ -n "$TREE_CHAIN" ] && { strings -a "$HOST" 2>/dev/null || true; } | grep -qxF "$TREE_CHAIN"; then
+  HOST_CHAIN="$TREE_CHAIN"
+fi
 RUST_CHAIN="$(grep -v '^#' "$ROOT/scripts/rust-shader-chain.txt" | head -1 | tr -d '[:space:]')"
 [ -n "$HOST_CHAIN" ] && [ "$HOST_CHAIN" = "$TREE_CHAIN" ] && [ "$TREE_CHAIN" = "$RUST_CHAIN" ] \
   || die "shader chains differ: host ${HOST_CHAIN:-?}, tree ${TREE_CHAIN:-?}, rust-shader-chain.txt ${RUST_CHAIN:-?}"

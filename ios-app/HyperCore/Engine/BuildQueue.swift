@@ -3,7 +3,7 @@ import UIKit
 import UserNotifications
 
 /// The build queue: games that wait for the current build to end, one after the other.  Same file as the
-/// reference app (`Documents/build_queue.tsv`: `# autostart 0|1`, then `name TAB state TAB note`), so the
+/// reference app (`Documents/build_queue.tsv`: `# autostart 0|1`, then `name TAB state TAB note`, and `TAB rebuild` for a rebuild), so the
 /// two read the same list.  A game is named by its file; the container is looked up again at each start
 /// (a reinstall moves the sandbox).  Reordering does not exist in the reference app either.
 @MainActor
@@ -21,6 +21,9 @@ final class BuildQueue: ObservableObject {
     @Published private(set) var items: [Item] = []
     @Published private(set) var autostart = false
     @Published var notice: String?
+    /// The build the player paused while the queue was going on after it: resumed, the queue goes on again (« Pause » is not « Arrêter la file »).
+    /// Not saved: a queue is never restarted after a relaunch.
+    @Published private(set) var heldFor: String?
 
     private var url: URL { Engine.documents.appendingPathComponent("build_queue.tsv") }
     private var heat: Timer?
@@ -31,6 +34,16 @@ final class BuildQueue: ObservableObject {
             guard let self else { return false }
             return self.autostart && self.nextQueued != nil
         }
+        GamesFolder.shared.onReplaced = { [weak self] old, new, gone in self?.replaced(old, by: new, gone: gone) }
+    }
+
+    /// A waiting game whose file was converted (`Game.nsz` to `Game [blocs].nsz`) keeps its place under the new name.  A build under way keeps the name it started with;
+    /// a paused one too, until its file is really gone.
+    private func replaced(_ old: String, by new: String, gone: Bool) {
+        guard let i = items.firstIndex(where: { ChainRunner.sameContainer($0.name, old) && ($0.state == .queued || $0.state == .failed || ($0.state == .paused && gone)) }) else { return }
+        if contains(new) { items.remove(at: i) } else { items[i].name = new }
+        if ChainRunner.sameContainer(heldFor, old) { heldFor = new }
+        save()
     }
 
     // MARK: Persistence
@@ -44,7 +57,8 @@ final class BuildQueue: ObservableObject {
             guard f.count >= 2, let st = State(rawValue: f[1]) else { continue }
             // A build that was running when the app ended did not finish.
             let st2: State = st == .running ? .failed : st
-            out.append(Item(name: f[0], state: st2, note: st == .running ? String(localized: "l'app a été fermée pendant ce build") : (f.count > 2 ? f[2] : "")))
+            out.append(Item(name: f[0], state: st2, note: st == .running ? String(localized: "l'app a été fermée pendant ce build") : (f.count > 2 ? f[2] : ""),
+                            rebuild: f.count > 3 && f[3] == "rebuild"))
         }
         items = out
         // a queue that was running when the app ended is not restarted behind the user's back
@@ -53,7 +67,7 @@ final class BuildQueue: ObservableObject {
 
     private func save() {
         var s = "# autostart \(autostart ? 1 : 0)\n"
-        for i in items { s += "\(i.name)\t\(i.state.rawValue)\t\(i.note.replacingOccurrences(of: "\t", with: " "))\n" }
+        for i in items { s += "\(i.name)\t\(i.state.rawValue)\t\(i.note.replacingOccurrences(of: "\t", with: " "))\(i.rebuild ? "\trebuild" : "")\n" }
         try? s.write(to: url, atomically: true, encoding: .utf8)
     }
 
@@ -63,25 +77,36 @@ final class BuildQueue: ObservableObject {
 
     /// Says what happened; the Build tab shows it.
     @discardableResult
-    func add(name: String, display: String, rebuild: Bool = false, buildingNow: Bool) -> String {
+    func add(name: String, display: String, rebuild: Bool = false, buildingNow: Bool, anyBuildRunning: Bool = true) -> String {
         if buildingNow { return String(localized: "\(display) est en cours de build.") }
+        let queuedMessage = anyBuildRunning
+            ? String(localized: "\(display) attend dans la file : il démarre après le build en cours.")
+            : String(localized: "\(display) ajouté à la file (onglet Build pour démarrer).")
         if let idx = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) }) {
             if items[idx].state == .failed {
                 items[idx].state = .queued
                 items[idx].note = ""
                 items[idx].rebuild = rebuild
+                if anyBuildRunning { autostart = true }
                 save()
-                return String(localized: "\(display) attend dans la file : il démarre après le build en cours.")
+                return queuedMessage
+            }
+            if anyBuildRunning && items[idx].state == .queued && !autostart {
+                autostart = true
+                save()
+                return queuedMessage
             }
             return String(localized: "\(display) est déjà dans la file.")
         }
         items.append(Item(name: name, state: .queued, note: "", rebuild: rebuild))
+        if anyBuildRunning { autostart = true }
         save()
-        return String(localized: "\(display) attend dans la file : il démarre après le build en cours.")
+        return queuedMessage
     }
 
     func remove(_ name: String) {
         items.removeAll { ChainRunner.sameContainer($0.name, name) }
+        if ChainRunner.sameContainer(heldFor, name) { heldFor = nil }
         save()
     }
 
@@ -118,7 +143,12 @@ final class BuildQueue: ObservableObject {
         save()
     }
 
+    /// The build of `name` started: its paused item runs again, and a queue held by its pause goes on after it.
     func resumeIfPaused(_ name: String) {
+        if ChainRunner.sameContainer(heldFor, name) {
+            heldFor = nil
+            if nextQueued != nil { autostart = true; save() }
+        }
         guard let i = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && $0.state == .paused }) else { return }
         items[i].state = .running
         items[i].note = ""
@@ -148,7 +178,7 @@ final class BuildQueue: ObservableObject {
             if !HeatGate.shared.waiters.contains(where: { $0.what == what }) {
                 HeatGate.shared.whenCool(what, cancelled: { [weak self] in self?.stop() }) { [weak self] in
                     guard let self, self.autostart else { return }
-                    self.startNext(library: library, chain: chain)
+                    self.startWhenFree(library: library, chain: chain)
                 }
             }
             return true
@@ -186,15 +216,21 @@ final class BuildQueue: ObservableObject {
         return true
     }
 
+    /// `startNext` after a wait, when a game may have been started meanwhile: it would refuse and nothing would ask again, or build under a game whose screen
+    /// is up and whose save is being copied before the boot (`busyElsewhere`: `chain.running` is not true yet).
+    private func startWhenFree(library: LibraryStore, chain: ChainRunner) {
+        if chain.running || ShaderPrep.shared.busyElsewhere { retryWhenFree(library: library, chain: chain) } else { startNext(library: library, chain: chain) }
+    }
+
     private var retrying = false
 
     /// One wait at a time; « Arrêter la file » ends it.
     private func retryWhenFree(library: LibraryStore, chain: ChainRunner) {
         guard !retrying else { return }
         retrying = true
-        RunJournal.app("file : un export ou un écartement est en cours, le jeu suivant attend sa fin")
+        RunJournal.app("file : un export, un écartement ou une partie est en cours, le jeu suivant attend sa fin")
         Task { [weak self] in
-            while self?.autostart == true, ChainRunner.startBlocker != nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            while self?.autostart == true, chain.running || ShaderPrep.shared.busyElsewhere || ChainRunner.startBlocker != nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             guard let self else { return }
             self.retrying = false
             if self.autostart { self.startNext(library: library, chain: chain) }
@@ -203,12 +239,14 @@ final class BuildQueue: ObservableObject {
 
     func start(library: LibraryStore, chain: ChainRunner) {
         guard nextQueued != nil else { return }
+        heldFor = nil
         autostart = true
         save()
         if !chain.running, !startNext(library: library, chain: chain) { autostart = false; save() }
     }
 
     func stop() {
+        heldFor = nil
         autostart = false
         save()
         BackgroundBuild.shared.releaseQueuedTask()
@@ -237,7 +275,11 @@ final class BuildQueue: ObservableObject {
                 mark(item.name, .failed, note: String(localized: "voir le log"))
             }
         }
-        if decision.stopAutostart { autostart = false; save() }
+        if decision.stopAutostart {
+            if BuildQueueEndLogic.holds(decision, autostart: autostart, hasQueued: nextQueued != nil) { heldFor = container }
+            autostart = false
+            save()
+        }
         if UIPrefs.notifyOnBuildEnd {
             switch decision.notice {
             case .none: break
@@ -253,13 +295,18 @@ final class BuildQueue: ObservableObject {
                 } else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                         guard let self, self.autostart else { return }
-                        self.startNext(library: library, chain: chain)
+                        self.startWhenFree(library: library, chain: chain)
                     }
                 }
             } else {
                 autostart = false; save()
                 BackgroundBuild.shared.releaseQueuedTask()
-                if UIPrefs.notifyOnBuildEnd { Self.post(title: String(localized: "File de build terminée"), body: String(localized: "Tous les jeux de la file sont construits.")) }
+                if UIPrefs.notifyOnBuildEnd {
+                    let left = items.filter { $0.state == .failed || $0.state == .paused }.count
+                    Self.post(title: String(localized: "File de build terminée"),
+                              body: left == 0 ? String(localized: "Tous les jeux de la file sont construits.")
+                                              : String(localized: "La file est terminée. Jeux non construits : \(left). Ouvre l'onglet Build."))
+                }
             }
         }
     }

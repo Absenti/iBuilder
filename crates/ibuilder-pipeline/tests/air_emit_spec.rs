@@ -27,9 +27,36 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 struct Recorder {
     builds: Mutex<Vec<bool>>,
     lives: Mutex<Vec<bool>>,
+    /// keys this translator refuses
+    refuse: Mutex<Vec<String>>,
+    /// the reason given for a refusal (None: "refused")
+    why: Mutex<Option<String>>,
+    /// the AIR compiler it says it has
+    fp: Mutex<Option<String>>,
+    /// held by a test: a live translation, once noted, waits for it
+    hold: Mutex<()>,
+    /// the shader chain it says it translates for (None: it does not say)
+    chain: Mutex<Option<String>>,
+}
+
+/// A process with this much memory left.
+struct Left(u64);
+impl ibuilder_pipeline::memory::MemSource for Left {
+    fn mem(&self) -> ibuilder_pipeline::memory::MemInfo {
+        ibuilder_pipeline::memory::MemInfo {
+            available: self.0,
+            ..Default::default()
+        }
+    }
 }
 
 impl ShaderBackend for Recorder {
+    fn shader_chain(&self) -> Option<String> {
+        self.chain.lock().unwrap().clone()
+    }
+    fn air_compiler_fp(&self) -> Option<String> {
+        self.fp.lock().unwrap().clone()
+    }
     fn split_version(&self) -> String {
         "recsplit".into()
     }
@@ -68,8 +95,20 @@ impl ShaderBackend for Recorder {
         _l: &dyn ibuilder_pipeline::log::Log,
     ) -> ibuilder_pipeline::Result<LiveResult> {
         self.lives.lock().unwrap().push(req.air_emit);
+        drop(self.hold.lock().unwrap());
+        // C-1.6: the shaders of this call are named on disk while it runs, in case one ends the process
+        let marked = fs::read_to_string(req.work.with_file_name("translating.txt")).unwrap();
+        assert_eq!(
+            marked.lines().collect::<Vec<_>>(),
+            req.entries.iter().map(|e| &e.key).collect::<Vec<_>>()
+        );
         let mut r = LiveResult::default();
         for e in req.entries {
+            if self.refuse.lock().unwrap().contains(&e.key) {
+                let why = self.why.lock().unwrap().clone();
+                r.bad.insert(e.key.clone(), why.unwrap_or("refused".into()));
+                continue;
+            }
             r.ok.insert(e.key.clone(), "vs".into());
             r.files.insert(format!("{}_b.json", e.key), e.code.clone());
         }
@@ -303,6 +342,104 @@ fn learned_shaders_of_the_other_translator_mode_are_dropped_and_translated_again
     let before = rec.lives.lock().unwrap().len();
     assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0);
     assert_eq!(rec.lives.lock().unwrap().len(), before);
+
+    // AIR outputs of an unknown or older AIR compiler are translated again, once
+    for fp in ["air-1", "air-2"] {
+        *rec.fp.lock().unwrap() = Some(fp.to_string());
+        assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 2, "{fp}");
+        assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0, "{fp}");
+    }
+    // a .metal library does not depend on it
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device, 2026\nair_emit\t0\n",
+    );
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 2);
+    *rec.fp.lock().unwrap() = Some("air-3".into());
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0);
+}
+
+/// A shader refused in play is tried again before a boot only by another app build or another library, and in play whenever the game asks for it.
+#[test]
+fn a_refused_shader_is_not_translated_again_before_every_boot() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    fx.set_cfg("app_build", "B1");
+    let lc = LiveCtx::from_ctx(&fx.ctx).expect("a live context");
+    let pack = fx.p(&format!("shaders/{STID}"));
+    fs::create_dir_all(&pack).unwrap();
+    write(pack.join("pack.txt"), "made\ton this device\n");
+    let entry = |k: &str| LiveEntry {
+        key: k.to_string(),
+        ctl: vec![1; 4],
+        code: vec![2; 4],
+    };
+    let k = "00000000000000b1";
+    let lives = || rec.lives.lock().unwrap().len();
+    *rec.refuse.lock().unwrap() = vec![k.to_string()];
+    let (_, bad) = learn_shaders(&lc, &[entry(k)], STID, CHAIN, &pack, &*fx.log).unwrap();
+    assert!(bad.contains_key(k));
+    let n = lives();
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0);
+    assert_eq!(lives(), n, "same app, same library: not tried again");
+
+    // another library of the game: tried once
+    write(pack.join("pack.txt"), "made\ton this device again\n");
+    relearn_shaders(&lc, STID, CHAIN, &pack);
+    relearn_shaders(&lc, STID, CHAIN, &pack);
+    assert_eq!(lives(), n + 1);
+
+    // an app update: tried again, and a translator that takes it keeps it
+    fx.set_cfg("app_build", "B2");
+    let lc = LiveCtx::from_ctx(&fx.ctx).expect("a live context");
+    relearn_shaders(&lc, STID, CHAIN, &pack);
+    assert_eq!(lives(), n + 2);
+    rec.refuse.lock().unwrap().clear();
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0);
+    let (ok, _) = learn_shaders(&lc, &[entry(k)], STID, CHAIN, &pack, &*fx.log).unwrap();
+    assert!(ok.contains_key(k), "the game asking for it is always heard");
+    assert!(learned_keys(&fx.ctx.docs, STID, CHAIN).contains_key(k));
+
+    // no app build known: tried every time, as before
+    fx.set_cfg("app_build", "");
+    let lc = LiveCtx::from_ctx(&fx.ctx).expect("a live context");
+    *rec.refuse.lock().unwrap() = vec!["00000000000000b2".to_string()];
+    learn_shaders(
+        &lc,
+        &[entry("00000000000000b2")],
+        STID,
+        CHAIN,
+        &pack,
+        &*fx.log,
+    )
+    .unwrap();
+    let n = lives();
+    relearn_shaders(&lc, STID, CHAIN, &pack);
+    assert_eq!(lives(), n + 1);
+}
+
+/// A game started without a translator (every session that did not follow a build) refuses nothing: its shaders are kept and translated before its next start (DOA's menu text, 2026-12-21).
+#[test]
+fn a_shader_met_without_a_translator_is_translated_before_the_next_boot() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    fx.set_cfg("app_build", "B1");
+    let lc = LiveCtx::from_ctx(&fx.ctx).expect("a live context");
+    let pack = fx.p(&format!("shaders/{STID}"));
+    fs::create_dir_all(&pack).unwrap();
+    write(pack.join("pack.txt"), "made\ton this device\n");
+    let k = "00000000000000c1";
+    *rec.refuse.lock().unwrap() = vec![k.to_string()];
+    *rec.why.lock().unwrap() = Some("the build refused it (translation failed: no spv (translator rc 127: not started while a game runs))".into());
+    let entry = LiveEntry {
+        key: k.to_string(),
+        ctl: vec![1; 4],
+        code: vec![2; 4],
+    };
+    learn_shaders(&lc, &[entry], STID, CHAIN, &pack, &*fx.log).unwrap();
+    rec.refuse.lock().unwrap().clear();
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 1);
+    assert!(learned_keys(&fx.ctx.docs, STID, CHAIN).contains_key(k));
 }
 
 #[test]
@@ -320,4 +457,300 @@ fn the_process_environment_is_heard_when_the_run_has_none() {
         "the Mac CLI's process variable is heard (its run env is empty)"
     );
     assert!(run_wins, "the run's own environment comes first");
+}
+
+/// C-1.6: a shader whose translation ended the app is not translated again before every boot; of several, each is tried alone, so the next end names the one.
+#[test]
+fn a_shader_that_ended_the_app_does_not_do_it_before_every_boot() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    for air in [false, true] {
+        one_shader_ended_the_app(air);
+    }
+}
+
+/// `air`: a library of `.metallib` (the default on iOS), whose learned folder is dropped when it does not say the compiler that made it.
+fn one_shader_ended_the_app(air: bool) {
+    let (mut fx, rec) = fixture();
+    *rec.fp.lock().unwrap() = Some("fp1".into());
+    fx.set_cfg("app_build", "B1");
+    let lc = LiveCtx::from_ctx(&fx.ctx).expect("a live context");
+    let pack = fx.p(&format!("shaders/{STID}"));
+    fs::create_dir_all(&pack).unwrap();
+    write(
+        pack.join("pack.txt"),
+        if air {
+            "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n"
+        } else {
+            "made\ton this device\n"
+        },
+    );
+    let raw = learned_raw(&fx.ctx.docs, STID);
+    let marker = raw.with_file_name("translating.txt");
+    let (a, b, c) = ("00000000000000d1", "00000000000000d2", "00000000000000d3");
+    for k in [a, b, c] {
+        write(raw.join(format!("{k}.ctl")), "ctl");
+        write(raw.join(format!("{k}.code")), "code");
+    }
+    let lives = || rec.lives.lock().unwrap().len();
+    // the process ended while `a` alone was translated
+    write(&marker, format!("{a}\n"));
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 2);
+    let have = learned_keys(&fx.ctx.docs, STID, CHAIN);
+    assert!(!have.contains_key(a) && have.contains_key(b) && have.contains_key(c));
+    assert!(!marker.exists());
+    let n = lives();
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0);
+    assert_eq!(lives(), n, "the start after that one skips it too");
+    // the only shader of the game: nothing else was learned since, the folder holds just the list
+    for k in [b, c] {
+        fs::remove_file(raw.join(format!("{k}.ctl"))).unwrap();
+        fs::remove_file(raw.join(format!("{k}.code"))).unwrap();
+    }
+    fs::remove_dir_all(learned_dir(&fx.ctx.docs, STID, CHAIN)).unwrap();
+    write(&marker, format!("{a}\n"));
+    for start in 0..3 {
+        assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 0);
+        assert_eq!(lives(), n, "air {air}, start {start}");
+    }
+    for k in [b, c] {
+        write(raw.join(format!("{k}.ctl")), "ctl");
+        write(raw.join(format!("{k}.code")), "code");
+    }
+    // the game asking for it is still heard
+    let entry = LiveEntry {
+        key: a.to_string(),
+        ctl: vec![1; 4],
+        code: vec![2; 4],
+    };
+    let (ok, _) = learn_shaders(&lc, &[entry], STID, CHAIN, &pack, &*fx.log).unwrap();
+    assert!(ok.contains_key(a) && !marker.exists());
+
+    // it ended while two were translated together: one call each
+    fs::remove_dir_all(learned_dir(&fx.ctx.docs, STID, CHAIN)).unwrap();
+    write(&marker, format!("{a}\n{b}\n"));
+    let n = lives();
+    assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 3);
+    assert_eq!(lives(), n + 3, "c, then a, then b");
+}
+
+/// Beside a game that leaves little memory (LiveContainer) shaders are translated one after the other, and each is the game's as soon as it is there; with memory to spare, all in one go.
+/// An app that has no translator at all (an exported game) does not try them again at every start.
+#[test]
+fn little_memory_means_one_translation_at_a_time() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    for (left, calls) in [(400u64 << 20, 3), (2u64 << 30, 1)] {
+        let (mut fx, rec) = fixture();
+        *rec.fp.lock().unwrap() = Some("fp1".into());
+        fx.set_cfg("app_build", "B1");
+        fx.ctx.mem = Arc::new(Left(left));
+        let pack = fx.p(&format!("shaders/{STID}"));
+        write(
+            pack.join("pack.txt"),
+            "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n",
+        );
+        write(pack.join("shader_map.tsv"), rows(1));
+        fx.ctx.env.set("DM_LIVE_SHADERS", "skip"); // the game goes on meanwhile
+        let mut live = LiveShaders::start(&fx.ctx);
+        let q = fx.ctx.live.clone();
+        let lives = || rec.lives.lock().unwrap().len();
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let t0 = std::time::Instant::now();
+            while !done() {
+                assert!(t0.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        // the first one keeps the thread busy, so the next three come as one batch
+        let hold = rec.hold.lock().unwrap();
+        let ask = |k: &str| q.handler(k, &[1; 4], &[2; 4]);
+        assert_eq!(ask("00000000000000f0"), (0, None));
+        wait_for(&|| lives() == 1);
+        let rest = ["00000000000000f1", "00000000000000f2", "00000000000000f3"];
+        assert!(rest.iter().all(|k| ask(k) == (0, None)));
+        drop(hold);
+        wait_for(&|| rest.iter().all(|k| ask(k) == (2, Some("vs".into()))));
+        assert_eq!(lives(), 1 + calls, "{} MB left", left >> 20);
+        live.stop();
+    }
+}
+
+/// C2-G-1.4, « Lancer avec le moteur d'origine »: the library is of that engine's chain, which this app does not translate for. What was learned for it is served and never cleaned, the
+/// game does not stand still for a missing shader, and its bytes wait for a build for this app's engine.
+#[test]
+fn a_game_with_its_own_engine_keeps_what_it_learned_and_only_captures() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    *rec.chain.lock().unwrap() = Some("ffffffffffff".into());
+    *rec.fp.lock().unwrap() = Some("this app's AIR compiler".into());
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device\nair_emit\t1\nair_emit_fp\told\n",
+    );
+    write(pack.join("shader_map.tsv"), rows(1));
+    let dest = learned_dir(&fx.ctx.docs, STID, CHAIN);
+    write(dest.join("air_emit.txt"), "1\n");
+    write(dest.join("air_emit_fp.txt"), "old");
+    write(dest.join("0000000000000001_b.metallib"), "LEARNED");
+    write(
+        dest.join("learned_map.tsv"),
+        "learned\t0\tvs\t0000000000000001\tin play\n",
+    );
+    let raw = learned_raw(&fx.ctx.docs, STID);
+    write(raw.join("0000000000000002.ctl"), "c"); // refused in an earlier session: `relearn_shaders` would translate it
+    write(raw.join("0000000000000002.code"), "d");
+    let before = ibuilder_pipeline::testutil::tree_listing(&dest);
+    fx.set_cfg("app_build", "B1");
+    let mut live = LiveShaders::start(&fx.ctx);
+    assert_eq!(
+        fx.env.get("DM_MSL_LEARNED").as_deref(),
+        Some(dest.to_string_lossy().as_ref())
+    );
+    let q = fx.ctx.live.clone();
+    let k = "00000000000000f0";
+    let t0 = std::time::Instant::now();
+    assert_eq!(q.handler(k, &[1; 4], &[2; 4]), (0, None), "no pause");
+    while q.handler(k, &[1; 4], &[2; 4]) != (-1, None) {
+        assert!(t0.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(raw.join(format!("{k}.code")).is_file() && raw.join(format!("{k}.ctl")).is_file());
+    live.stop();
+    assert!(
+        rec.lives.lock().unwrap().is_empty(),
+        "nothing is translated"
+    );
+    assert_eq!(ibuilder_pipeline::testutil::tree_listing(&dest), before);
+    assert_eq!(
+        q.effective_mode(),
+        2,
+        "the next boot pauses as the player set it"
+    );
+    assert!(
+        !fx.log.contains("is translated while the game runs")
+            && !fx.log.contains("[RED]")
+            && fx.log.contains("this session met 1 shader(s)"),
+        "{:?}",
+        fx.log.lines()
+    );
+}
+
+#[test]
+fn an_exported_game_does_not_ask_for_a_translator_at_every_start() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    *rec.fp.lock().unwrap() = Some("fp1".into());
+    fx.set_cfg("app_build", "B1");
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n",
+    );
+    write(pack.join("shader_map.tsv"), rows(1));
+    let lc = LiveCtx::from_ctx(&fx.ctx).unwrap();
+    let k = "00000000000000d1";
+    *rec.refuse.lock().unwrap() = vec![k.to_string()];
+    let entry = LiveEntry {
+        key: k.to_string(),
+        ctl: vec![1; 4],
+        code: vec![2; 4],
+    };
+    let lives = || rec.lives.lock().unwrap().len();
+    for (why, again) in [
+        (
+            "no spv (translator rc 127: no room for the translator beside this game)",
+            1,
+        ),
+        (
+            "no spv (translator rc 127: the translator is not registered (the managed side did not start it))",
+            0,
+        ),
+    ] {
+        *rec.why.lock().unwrap() = Some(why.into());
+        let (_, bad) = learn_shaders(
+            &lc,
+            std::slice::from_ref(&entry),
+            STID,
+            CHAIN,
+            &pack,
+            &*fx.log,
+        )
+        .unwrap();
+        assert!(bad.contains_key(k));
+        let n = lives();
+        relearn_shaders(&lc, STID, CHAIN, &pack);
+        assert_eq!(lives(), n + again, "{why}");
+    }
+}
+
+/// DEAD OR ALIVE in LiveContainer (2026-12-22): the translator was refused while the game ran, and the refusal was final for the session: menus without texts until a rebuild. Now the shader
+/// waits: the game goes on, and it is drawn as soon as the translator is there.
+#[test]
+fn a_shader_waits_for_a_translator_that_opens_late() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    *rec.fp.lock().unwrap() = Some("fp1".into());
+    fx.set_cfg("app_build", "B1");
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n",
+    );
+    write(pack.join("shader_map.tsv"), rows(1));
+    let dest = learned_dir(&fx.ctx.docs, STID, CHAIN);
+    fs::create_dir_all(&dest).unwrap(); // as every version before made it at each start: nothing in it
+    let absent = "the build refused it (translation failed: no spv (translator rc 127: no room for the translator beside this game))";
+    let (a, b, c) = ("00000000000000e1", "00000000000000e2", "00000000000000e3");
+    *rec.refuse.lock().unwrap() = vec![a.to_string(), c.to_string()];
+    *rec.why.lock().unwrap() = Some(absent.into());
+    let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = ready.clone();
+    let asked_again = move || r.load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut live = LiveShaders::start(&fx.ctx);
+    let q = fx.ctx.live.clone();
+    q.set_ready(Arc::new(move || {
+        ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    assert_eq!(
+        q.handler(a, &[1; 4], &[2; 4]),
+        (0, None),
+        "not yet: a refusal is final for the host"
+    );
+    assert_eq!(asked_again(), 0);
+    rec.refuse.lock().unwrap().retain(|k| k != a); // the translator is there
+    let lives = || rec.lives.lock().unwrap().len();
+    assert_eq!(
+        (q.handler(b, &[1; 4], &[2; 4]), lives()),
+        ((0, None), 1),
+        "a new shader waits with it: the game does not stand still for each"
+    );
+    assert!(
+        learned_raw(&fx.ctx.docs, STID)
+            .join(format!("{b}.code"))
+            .is_file(),
+        "its bytes are kept for the next start all the same"
+    );
+    let t0 = std::time::Instant::now();
+    while asked_again() < 2 && t0.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(lives(), 2, "both in one go");
+    for k in [a, b] {
+        assert_eq!(q.handler(k, &[1; 4], &[2; 4]), (2, Some("vs".into())));
+    }
+    // one no translator will ever come for (an exported game has none registered)
+    *rec.why.lock().unwrap() = Some(
+        "translation failed: no spv (translator rc 127: the translator is not registered (the managed side did not start it))".into(),
+    );
+    assert_eq!(q.handler(c, &[1; 4], &[2; 4]).0, -1);
+    live.stop();
+    let have = learned_keys(&fx.ctx.docs, STID, CHAIN);
+    assert!(have.contains_key(a) && have.contains_key(b) && !have.contains_key(c));
+    let log = fx.log.text();
+    assert!(
+        !log.contains("made by another AIR compiler"),
+        "an empty folder is not another compiler's work: {log}"
+    );
+    assert!(log.contains("live shaders: 1 wait for the translator"));
 }

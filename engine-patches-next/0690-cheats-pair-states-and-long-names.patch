@@ -1,0 +1,110 @@
+# iBuilderNX (Claude) 2026-12-22: a saved states file that names both halves of an on / off cheat pair keeps the on half only (both ran, the last of the file won: C-5.8), and a cheat whose name is longer than 127 bytes comes on again from <build>.enabled, matched by the hash of its whole name (C-5.21). dm_cheat_nth_at tells the gear which row of a repeated name it is. t_cheats covers them.
+diff --git a/dm/host/hle_cheats.c b/dm/host/hle_cheats.c
+--- a/dm/host/hle_cheats.c
++++ b/dm/host/hle_cheats.c
+@@ -115,6 +115,7 @@
+     uint8_t weak;              // meta: scripts/cheat_anchor.py resolved one of its anchors weakly
+     uint8_t pair_off;          // the off (restore) half of an on / off pair
+     int pair;                  // the other half of an on / off pair, -1 none
++    uint64_t cut;              // iBuilderNX: the hash of the whole header name when name holds only its beginning, 0 otherwise
+     int dup;                   // how many earlier entries carry the same name (its <build>.enabled key is "Name #dup+1")
+     char why[80];              // the reason text the menu appends to the name: the disabled state (broken, dead) filled at load or
+                                // at run time, or, on a running cheat, the failed-access note (" (no effect: N accesses …)")
+@@ -1701,6 +1702,13 @@
+     running_update();
+ }
+ 
++// iBuilderNX: the app writes <build>.enabled from the mods' own files, with whole names: one longer than NAME_MAX - 1 never equalled the cut name and its cheat never came on.
++// It is told by the hash of the whole name, so two long names with one beginning are not mixed up
++static uint64_t name_hash(const char *s, size_t n) {
++    uint64_t h = 0xcbf29ce484222325ull;
++    for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 0x100000001b3ull;
++    return h ? h : 1;
++}
+ // Parse a states file into want[0..g_ncheat-1] (caller initializes want): key for key, and a line that is no key ("X"
+ // written by an older version for every entry of that name) turns on the next entry of that name not yet set in want,
+ // so such a file keeps all its duplicates on. Returns how many entries it turned on
+@@ -1710,10 +1718,11 @@
+         char *save = NULL, *s = strtok_r(line, "\r\n", &save);
+         if (!s) continue;
+         int hit = -1;
++        size_t L = strlen(s); uint64_t whole = L > NAME_MAX - 1 ? name_hash(s, L) : 0;
+         for (int i = 0; i < g_ncheat && hit < 0; i++) {
+             const cheat_t *c = &g_cheat[i];
+             char k[NAME_MAX + 16]; cheat_key(c, k, sizeof k);
+-            if (!c->master && !c->label && !want[i] && !strcmp(k, s)) hit = i;
++            if (!c->master && !c->label && !want[i] && (!strcmp(k, s) || (whole && c->cut == whole))) hit = i;
+         }
+         for (int i = 0; i < g_ncheat && hit < 0; i++)
+             if (!g_cheat[i].master && !g_cheat[i].label && !want[i] && !strcmp(g_cheat[i].name, s)) hit = i;
+@@ -1799,6 +1808,9 @@
+     for (int k = 0; k < g_non; k++)
+         for (int i = 0; i < g_ncheat; i++)
+             if (!g_cheat[i].master && !g_cheat[i].label && !strcasecmp(g_cheat[i].name, g_on[k])) g_cheat[i].on = 1;
++    // iBuilderNX: a pair is one switch. A file that names both halves (the app's sheet has a row for each) ran both at every pass, and the last of the file won: the on half stays
++    for (int i = 0; i < g_ncheat; i++)
++        if (g_cheat[i].on && g_cheat[i].pair >= 0 && g_cheat[i].pair_off && g_cheat[g_cheat[i].pair].on) g_cheat[i].on = 0;
+ }
+ 
+ // ---------- typed values the panel may set ("ask") ----------
+@@ -2040,6 +2052,7 @@
+             int keep = (int)(nl > 127 ? 127 : nl);
+             if (nl > 127) while (keep > 0 && ((unsigned char)p[1 + keep] & 0xC0) == 0x80) keep--;
+             snprintf(cur->name, NAME_MAX, "%.*s", keep, p + 1);
++            if ((size_t)keep < nl) cur->cut = name_hash(p + 1, nl);
+             cur->master = end == '}';
+             cur->on = cur->master;
+             char sec[NAME_MAX];
+@@ -2564,6 +2577,13 @@
+ 
+ int dm_cheat_pair_at(int i) { return i >= 0 && i < g_ncheat ? g_cheat[i].pair : -1; }
+ 
++// iBuilderNX: how many earlier rows carry this row's name, {masters} apart: with the name, which [section] of the app's list of origins it is (load/cheats_menu.m)
++int dm_cheat_nth_at(int i) {
++    int n = 0;
++    for (int k = 0; i < g_ncheat && k < i; k++) if (!g_cheat[k].master && !strcmp(g_cheat[k].name, g_cheat[i].name)) n++;
++    return n;
++}
++
+ // The row's kind, for the menu's builder: 0 = a plain cheat (click toggles), 1 = master (always on, no click),
+ // 2 = broken / off (disabled), 3 = a label (credits, a section marker: no checkbox). The checkmark itself: dm_cheat_on_at
+ int dm_cheat_kind_at(int i) {
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -347,6 +347,7 @@
+ const char *dm_cheat_why_at(int i);   // The disabled state's reason (" (unsupported opcode N)", " (off: ...)"); "" when plain
+ int dm_cheat_kind_at(int i);          // 0 a plain row (click toggles), 1 master (always on, no toggle), 2 disabled (broken or killed at run time), 3 a label (credits, a section marker)
+ int dm_cheat_on_at(int i);
++int dm_cheat_nth_at(int i);   // earlier rows of the same name, {masters} apart
+ void dm_cheat_toggle(int i);          // The click on a plain row: flips the cheat (an on / off pair as one switch) and rewrites <build ID>.enabled
+ void dm_cheats_reload(void);          // "Reload cheats": re-reads the file (the same path), so edits during play need no re-launch
+ // What the panel shows beyond the menu (hle_cheats.c header: labels and sections, the meta file of scripts/cheat_anchor.py)
+diff --git a/dm/host/tests/t_cheats.c b/dm/host/tests/t_cheats.c
+--- a/dm/host/tests/t_cheats.c
++++ b/dm/host/tests/t_cheats.c
+@@ -288,7 +288,24 @@
+     CHECK(!dm_cheat_on_at(yoff) && rd32(0x100) == 0xD503201F && !strcmp(get("1111111111111111.enabled"), ""), "the restore runs one pass, then turns itself off");
+     put("1111111111111111.enabled", "Y - off\n"); load_all();
+     CHECK(dm_cheat_on_at(yoff) && !dm_cheat_on_at(yon), "a saved state is kept as it is (a hand-made file's off entry the player left on)");
++    put("1111111111111111.enabled", "Y - off\nY - on\n"); load_all(); cheats_pass();
++    CHECK(dm_cheat_on_at(yon) && !dm_cheat_on_at(yoff) && rd32(0x100) == 0x52800020, "a file that names both halves runs the on half only");
++
++    // ---- the origin row of a name used twice: a {master} of that name, a broken one too, does not count ----
++    fresh("nth", "{W}\n04000000 00000108 00000001\n{W}\n99\n[W]\n04000000 00000108 00000001\n[W]\n99\n[W]\n04000000 0000010C 00000002\n"); load_all();
++    CHECK(dm_cheats_ncheats() == 5 && dm_cheat_nth_at(2) == 0 && dm_cheat_nth_at(3) == 1 && dm_cheat_nth_at(4) == 2, "a row's place among those of its name leaves the masters out");
+ 
++    // ---- a name longer than the entry keeps, saved whole (the app writes <build>.enabled from the mod's file) ----
++    { char same[131], file[512], on[256]; memset(same, 'n', 130); same[130] = 0;
++      snprintf(file, sizeof file, "[%s one]\n04000000 00000108 00000001\n[%s two]\n04000000 0000010C 00000002\n", same, same);
++      fresh("long", file);
++      snprintf(on, sizeof on, "%s two\n", same); put("1111111111111111.enabled", on); load_all();
++      CHECK(!dm_cheat_on_at(0) && dm_cheat_on_at(1), "of two long names with one beginning, the one saved comes on");
++      dm_cheat_toggle(0); files_drain(); load_all();
++      CHECK(dm_cheat_on_at(0) && dm_cheat_on_at(1), "and the host's own save of both is read back"); }
++    fresh("pair", "[Y - off]\n04000000 00000100 D503201F\n[Y - on]\n04000000 00000100 52800020\n");
++    put("1111111111111111.enabled", "Y - off\n"); load_all();
++
+     // ---- an external front end rewrites <build>.enabled and the master flag while the game runs ----
+     files_drain(); watch_tick();
+     CHECK(dm_cheat_on_at(yoff) && !dm_cheat_on_at(yon), "the watcher leaves a file the host read itself alone");

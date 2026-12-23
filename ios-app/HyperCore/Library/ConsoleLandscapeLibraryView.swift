@@ -18,8 +18,12 @@ struct ConsoleLandscapeLibraryView: View {
     @State private var focused: String?
     @StateObject private var gamepad = ConsoleGamepadController()
 
+    private var sortMode: LibrarySort {
+        LibrarySort(rawValue: UIPrefs.librarySort) ?? .recent
+    }
+
     private var sortedItems: [ShelfItem] {
-        Shelf.sort(items.filter { !$0.isCompanion }, by: .recent)
+        Shelf.sort(items.filter { !$0.isCompanion }, by: sortMode)
     }
 
     private var current: ShelfItem? {
@@ -57,6 +61,9 @@ struct ConsoleLandscapeLibraryView: View {
             VStack(spacing: 12) {
                 topConsoleBar(palette: palette)
                 PreparingBanner(games: games)
+                    .padding(.horizontal, 16)
+                // a build iOS ended: the portrait library shows the same row
+                ResumeBanner()
                     .padding(.horizontal, 16)
 
                 if let cur {
@@ -141,9 +148,12 @@ struct ConsoleLandscapeLibraryView: View {
                         .foregroundStyle(Theme.text)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(Capsule().fill(Theme.surface.opacity(0.92)))
-                        .overlay(Capsule().strokeBorder(Theme.line))
+                        .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Theme.surface.opacity(0.92)))
+                        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Theme.line))
                         .padding(.bottom, 10)
+                        .padding(.leading, 16)
+                        // under the covers, never over the launch card's buttons (260 wide, 16 from the edge)
+                        .padding(.trailing, cur == nil ? 16 : 260 + 16 + 18)
                         .onTapGesture { shelf.notice = nil }
                 }
             }
@@ -152,13 +162,15 @@ struct ConsoleLandscapeLibraryView: View {
             if focused == nil { focused = sortedItems.first?.id }
             games.prepare()
             library.refresh()
+            remoteCovers.scanLocalImports(library.imports)
             configureGamepad()
+            if IPAExport.interruptedAtLaunch { IPAExport.interruptedAtLaunch = false; shelf.notice = IPAExport.interruptedText }
         }
         .task {
             // a launch straight into landscape shows this library, not LibraryView: the run before it is judged here then
             if let v = await LaunchRecovery.run(library: library, chain: chain, queue: queue, shelf: shelf),
                ResumeBuild.shared.note == nil, shelf.notice == nil {
-                shelf.notice = String(localized: "iOS a mis fin au dernier run (\(v.kindText)) — voir le log")
+                shelf.notice = v.notice
             }
         }
         .onDisappear {
@@ -185,6 +197,7 @@ struct ConsoleLandscapeLibraryView: View {
             if phase == .active { games.scan(); library.refresh() }
         }
         .onChange(of: games.files) { _, _ in library.refresh() }
+        .onChange(of: library.imports) { _, imports in remoteCovers.scanLocalImports(imports) }
         .onChange(of: sortedItems.map(\.id)) { _, ids in
             if focused == nil || !ids.contains(focused!) { focused = ids.first }
         }
@@ -358,7 +371,7 @@ struct ConsoleLandscapeLibraryView: View {
     /// by `Shelf.build` when the button is pressed: the button is not greyed for it.
     private func buildBlockedReason(_ item: ShelfItem) -> String? {
         guard item.state == .notBuilt else { return nil }
-        return EngineRebuildBannerLogic.buildBlockedReason(hasSource: true, keysNeeded: item.kind != "NUP", keysPresent: library.keysPresent,
+        return EngineRebuildBannerLogic.buildBlockedReason(hasSource: true, keysNeeded: item.needsProdKeys, keysPresent: library.keysPresent,
                                                            deviceBlockReason: DeviceCompat.blockReason)
     }
 
@@ -377,7 +390,7 @@ struct ConsoleLandscapeLibraryView: View {
             .buttonStyle(.plain)
             .disabled(!canPlay)
         case .notBuilt:
-            let ok = (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+            let ok = (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
             Button { shelf.build(item, library: library, chain: chain, queue: queue) } label: {
                 Label(chain.running ? "File" : "Build", systemImage: "hammer.fill")
                     .font(Theme.display(14, .bold))
@@ -408,8 +421,9 @@ struct ConsoleLandscapeLibraryView: View {
             }
             .buttonStyle(.plain)
         case .cloudOnly:
+            let paused = item.remote.map(sources.isPaused) ?? false
             Button { if let r = item.remote { sources.download(r) } } label: {
-                Label("Télécharger", systemImage: "icloud.and.arrow.down")
+                Label(paused ? "Reprendre" : "Télécharger", systemImage: paused ? "play.fill" : "icloud.and.arrow.down")
                     .font(Theme.display(13, .bold))
                     .foregroundStyle(palette.onPrimary)
                     .frame(maxWidth: .infinity).frame(height: 40)
@@ -418,15 +432,30 @@ struct ConsoleLandscapeLibraryView: View {
             .buttonStyle(.plain)
         case .downloading:
             let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
-            Button { if let r = item.remote { sources.cancel(r) } } label: {
-                Label("Annuler", systemImage: "xmark")
-                    .font(Theme.display(13, .bold))
-                    .foregroundStyle(Theme.error)
-                    .frame(maxWidth: .infinity).frame(height: 40)
-                    .background(Capsule().fill(Theme.raised))
+            let canPause = item.remote.map(sources.canPause) ?? false
+            let isPausing = item.remote.map(sources.isPausing) ?? false
+            HStack(spacing: 8) {
+                if canPause || isPausing {
+                    Button { if let r = item.remote { sources.pause(r) } } label: {
+                        Label(isPausing ? "Pause…" : "Pause", systemImage: "pause.fill")
+                            .font(Theme.display(13, .bold))
+                            .foregroundStyle(Theme.text)
+                            .frame(maxWidth: .infinity).frame(height: 40)
+                            .background(Capsule().fill(Theme.raised))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canPause || isPausing)
+                }
+                Button { if let r = item.remote { sources.cancel(r) } } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Theme.error)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Theme.raised))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canCancel)
             }
-            .buttonStyle(.plain)
-            .disabled(!canCancel)
         }
     }
 
@@ -445,7 +474,7 @@ struct ConsoleLandscapeLibraryView: View {
     private func updateGamepadHandlers() {
         gamepad.isActive = (shelf.playing == nil && shelf.sheet == nil)
         gamepad.onMove = { delta in
-            guard tab == .library else { return }
+            guard tab == .library, AppActions.keysAreFree, shelf.preparing == nil else { return }
             let list = sortedItems
             guard !list.isEmpty else { return }
             let idx = list.firstIndex { $0.id == focused } ?? 0
@@ -453,14 +482,15 @@ struct ConsoleLandscapeLibraryView: View {
             focused = list[next].id
         }
         gamepad.onTabDelta = { delta in
+            guard AppActions.keysAreFree, shelf.preparing == nil else { return }
             cycleTab(delta)
         }
         gamepad.onPrimary = {
-            guard tab == .library, let cur = current else { return }
+            guard tab == .library, AppActions.keysAreFree, shelf.preparing == nil, let cur = current else { return }
             switch cur.state {
             case .built where !chain.running && DeviceCompat.canRun:
                 shelf.play(cur)
-            case .notBuilt where (library.keysPresent || cur.kind == "NUP") && DeviceCompat.canRun:
+            case .notBuilt where (library.keysPresent || !cur.needsProdKeys) && DeviceCompat.canRun:
                 shelf.build(cur, library: library, chain: chain, queue: queue)
             case .paused where !chain.running && DeviceCompat.canRun:
                 shelf.resume(cur, library: library, chain: chain, queue: queue)
@@ -476,7 +506,7 @@ struct ConsoleLandscapeLibraryView: View {
             }
         }
         gamepad.onDetails = {
-            guard tab == .library else { return }
+            guard tab == .library, AppActions.keysAreFree, shelf.preparing == nil else { return }
             if let cur = current { shelf.sheet = cur }
         }
     }

@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use ibuilder_ffi::export::{
-    EXPORT_IDENTITY, EXPORT_NO_ROMFS, ExportOptions, ibuilder_export_built_game,
+    EXPORT_IDENTITY, EXPORT_NO_ROMFS, EXPORT_SYSTEM, ExportOptions, ibuilder_export_built_game,
     ibuilder_export_cancel, ibuilder_export_full_image, ibuilder_export_ipa,
     ibuilder_export_is_cancelled, ibuilder_export_plan, ibuilder_export_reset_cancel,
 };
@@ -227,7 +227,7 @@ fn plan_then_adhoc_ipa_with_callbacks() {
         "{plan}"
     );
     assert!(
-        plan.contains("warning: le jeu n'est pas dans l'IPA : placez games/Grizzy.nsp"),
+        plan.contains("warning: le jeu n'est pas dans l'IPA : importe games/Grizzy.nsp"),
         "{plan}"
     );
     assert!(
@@ -682,4 +682,89 @@ fn cancel_during_c_signer_ends_export_as_cancelled() {
     );
     // Once export exits, ibuilder_export_is_cancelled() must drop back to 0 so later non-export signings are unaffected.
     assert_eq!(ibuilder_export_is_cancelled(), 0);
+}
+
+/// What the sheet reads of an unfinished library and of the console's data (C2-C-3.1, 3.11).
+#[test]
+fn the_plan_says_an_unfinished_library_and_the_console_data() {
+    let _one_at_a_time = lock_serial();
+    let f = sparse_fixture("ffi-partial");
+    let mut keep = Strings(vec![]);
+    let mut o = opts(&f, &mut keep);
+    let mut buf = vec![0 as c_char; 8192];
+    let mut plan = |flags| {
+        o.flags = flags;
+        assert!(unsafe { ibuilder_export_plan(&o, buf.as_mut_ptr(), 8192) } > 0);
+        text(&buf)
+    };
+    let p = plan(0);
+    assert!(p.contains("\nsystem_bytes=0\n"), "{p}");
+    assert!(!p.contains("shaders_partial="), "{p}");
+    write(
+        f.pack.join("pack.txt"),
+        "partial\t1\nfast_boot_built\t8297\nfast_boot_total\t26969\n",
+    );
+    write(
+        f.docs.join("system/save/8000000000000030/MiiDatabase.dat"),
+        "miis",
+    );
+    let total = |p: &str| -> u64 {
+        p.lines()
+            .find_map(|l| l.strip_prefix("total="))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let p = plan(0);
+    assert!(
+        p.contains("\nsystem_bytes=4\nshaders_partial=8297/26969\n"),
+        "{p}"
+    );
+    assert_eq!(total(&plan(EXPORT_SYSTEM)), total(&p) + 4);
+}
+
+/// C2-C-3.3 and 3.8: what the export writes is what the boot reads: a collection's modules are asked for under their tag, a table fetched online is found.
+#[test]
+fn the_boot_of_the_exported_app_finds_the_first_program_and_its_table() {
+    let _one_at_a_time = lock_serial();
+    let f = sparse_fixture("ffi-collection");
+    write(
+        f.docs.join("extract/programs.tsv"),
+        "# x\n0\texe=/a/host\targ=/a/p0\tDM_EMBED_TAG=p0\n1\tDM_EMBED_TAG=p1\tDM_ROMFS=/a/r1\n",
+    );
+    write(
+        f.docs.join("profiles-cache").join(TID).join("game.tsv"),
+        format!("title_id\t{TID}\nmodules\tmain sdk\n"),
+    );
+    let mut keep = Strings(vec![]);
+    let o = opts(&f, &mut keep);
+    let mut buf = vec![0 as c_char; 8192];
+    let rc = unsafe { ibuilder_export_ipa(&o, buf.as_mut_ptr(), 8192) };
+    assert_eq!(rc, 0, "{}", text(&buf));
+    let z = Zip::open(&f.out.join("Grizzy and the Lemmings - Crazy Party.ipa"));
+    let docs = f.root.join("player");
+    let carried = "Payload/Grizzy and the Lemmings - Crazy Party.app/ExportedGame/";
+    for name in z.names() {
+        let Some(rel) = name.strip_prefix(carried) else {
+            continue;
+        };
+        if rel.is_empty() || rel.ends_with('/') {
+            continue; // the archive's folders
+        }
+        let rel = rel.strip_prefix("documents/").unwrap_or(rel);
+        write(docs.join(rel), z.read(name));
+    }
+    write(docs.join("profile.tsv"), format!("title_id\t{TID}\n"));
+    let mut ctx = ibuilder_pipeline::ctx::Ctx::builder(&docs)
+        .bundle(&f.app)
+        .build();
+    ctx.cfg
+        .set("profile", docs.join("profile.tsv").to_string_lossy());
+    assert!(ibuilder_pipeline::boot::set_programs_env(&ctx).is_some());
+    assert_eq!(ctx.env.get("DM_EMBED_TAG").as_deref(), Some("p0"));
+    assert_eq!(ctx.env.get("DM_PROGRAM").as_deref(), Some("0"));
+    assert_eq!(
+        ibuilder_pipeline::profile::profile_modules(&ctx).as_deref(),
+        Some("main sdk")
+    );
 }

@@ -1,0 +1,46 @@
+# iBuilderNX (Claude) 2026-12-22: t_pso_skip_safe, in a tree with the host-level patches: a shader first "being translated" then refused (host/0008) no longer holds its whole program back.
+diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
+--- a/dm/gfx/tests/t_pso_skip_safe.m
++++ b/dm/gfx/tests/t_pso_skip_safe.m
+@@ -65,6 +65,10 @@
+ }
+ @end
+ static NSString *g_pend_dir;
++static NSString *prog_key_text(prog_t *p, unsigned i) {
++    uint8_t md[8]; if (!prog_key(p, i, md)) abort();
++    return [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
++}
+ // A two-stage program (vertex, pixel) whose libraries are Metal source only; n makes its keys and its source (its compile) its own
+ static prog_t *pend_prog(int n) {
+     prog_t *p = calloc(1, sizeof *p); p->magic = MAGIC('P', 'R', 'O', 'G'); p->nstage = 2; p->serial = nvn_new_serial();
+@@ -86,6 +90,12 @@
+     }
+     return p;
+ }
++// The app's answer for a shader the library lacks (paches/0008): 0 "not yet", -1 refused
++static int g_live_says, g_live_calls;
++static int live_says(const char *key, const void *ctl, uint32_t nctl, const void *code, uint32_t ncode, char *stage, int cap) {
++    (void)key; (void)ctl; (void)nctl; (void)code; (void)ncode; (void)stage; (void)cap;
++    g_live_calls++; return g_live_says;
++}
+ static void no_budget(void) { nw_left_ns(); g_nw_spent = 1ull << 62; }   // the frame's DM_PSO_NOWAIT budget spent: a library not there is left pending at once
+ static void gate_open_after(PendGateDevice *gate, int ms) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ atomic_store(&gate->closed, 0); }); }
+ #endif
+@@ -215,6 +225,17 @@
+         atomic_store(&gate->closed, 0);
+         int drawn = 0; for (int i = 0; i < 5000 && !drawn; i++) { no_budget(); drawn = !prog_pend_skip(); if (!drawn) usleep(1000); }
+         CHECK(drawn && !o1->pend && o1->sh[0] && o1->sh[1], "once its library is compiled the program is published and drawn");
++        // iBuilderNX: a fragment shader the library lacks, first "being translated", then refused: the program is published with the stage it has, not held back for good
++        prog_t *pr = pend_prog(9); S.prog = pr; [g_shmap removeObjectForKey:prog_key_text(pr, 1)];
++        nvn_live_set(live_says); g_live_says = 0;
++        for (int i = 0; i < 5000; i++) { no_budget(); (void)prog_pend_skip(); __unsafe_unretained NvProg *o = (NvProg *)serial_get(pr->serial); if (o && o->pend == 2) break; usleep(1000); }
++        __unsafe_unretained NvProg *orf = (NvProg *)serial_get(pr->serial);
++        CHECK(orf && orf->pend == 2 && g_live_calls, "a shader being translated holds its program");
++        g_live_says = -1; nvn_live_ready(); no_budget(); (void)prog_pend_skip(); int asked = g_live_calls;
++        CHECK(!orf->pend && orf->sh[0] && !orf->sh[1], "refused after the wait: the program goes on without it (pend %d)", orf->pend);
++        nvn_live_ready(); (void)prog_pend_skip();
++        CHECK(g_live_calls == asked, "and it is not asked for again");
++        nvn_live_set(NULL);
+         atomic_store(&gate->closed, 1);
+ 
+         // 2. a cube target (an environment map drawn once): the draw waits for its library and is drawn (DM_PSO_SKIP_SAFE=0: skipped, as before)

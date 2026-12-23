@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index fbb1bd0..61792ae 100644
+index d7448a72..8eaf92a9 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11332,6 +11332,69 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -11739,6 +11739,69 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
      defer_obj_release(root);
      return fresh_view ? fresh_view : fresh;
  }
@@ -72,7 +73,7 @@ index fbb1bd0..61792ae 100644
  static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<MTLTexture> __strong *owned) {
      tex_t *t = (tex_t *)ct;
      if (!t || !t->serial) return NULL;
-@@ -11551,7 +11614,8 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -11958,7 +12021,8 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
          if (!mt) {
              int prev_scope = t_oom_trim_scoped;
              t_oom_trim_scoped = 1;
@@ -81,12 +82,12 @@ index fbb1bd0..61792ae 100644
 +            if (!mt) mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
              if (!mt && oom_trim_retry("tex_mtl")) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d]; }
              t_oom_trim_scoped = prev_scope;
-             if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); } }
+             if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) tex_zero_fill_rt(t, mt); }
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 443247f..e8916f8 100644
+index a2dd9de5..0f28feef 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1018,6 +1018,12 @@ t_pass_trim: t_pass_trim.m $(MTL_T_DEP)
+@@ -1025,6 +1025,12 @@ t_pass_trim: t_pass_trim.m $(MTL_T_DEP)
  check_t_pass_trim: t_pass_trim
  	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_pass_trim
  	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_pass_trim
@@ -101,7 +102,7 @@ index 443247f..e8916f8 100644
  	clang $(CFLAGS) -fobjc-arc -o $@ t_memless_ab.m $(MTL_T_SRC) $(FW)
 diff --git a/dm/gfx/tests/t_tex_lossy.m b/dm/gfx/tests/t_tex_lossy.m
 new file mode 100644
-index 0000000..d18131f
+index 00000000..d18131fc
 --- /dev/null
 +++ b/dm/gfx/tests/t_tex_lossy.m
 @@ -0,0 +1,91 @@

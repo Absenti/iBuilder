@@ -253,6 +253,7 @@ dist/frameworks/
 # personal notes at the root
 /plan*.md
 /NOTES*.md
+/_notes/
 ios-app/Frameworks
 ios-app/HyperCore.xcodeproj/
 dist/*.ipa

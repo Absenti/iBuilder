@@ -128,12 +128,48 @@ pub fn base_of(img: &[u8], text_end: i64, r: u32, t: i64) -> Option<i64> {
     Some(adrp_page(u, s) + lo.unwrap_or(0))
 }
 
-/// The object registered under the name whose reference ends at byte offset j (`add x1, the name`), or None.
+/// True when `fn_addr` is an out-of-line `TAutoConsoleVariable<T>` constructor (UE 5.5/5.6:
+/// `this=x0, flags=w1, name=x2, &default=x3, help=x4`): saves `x0` into a callee-saved register `xR`,
+/// makes two `blr` calls (`RegisterConsoleVariable` and `AsVariable*`), and stores `x0` into `[xR, #0x10]`.
+fn is_cvar_ctor(img: &[u8], text_end: i64, fn_addr: Option<i64>) -> bool {
+    let Some(fn_addr) = fn_addr else {
+        return false;
+    };
+    if !(0 <= fn_addr && fn_addr < text_end && fn_addr % 4 == 0) {
+        return false;
+    }
+    let mut saved: HashSet<u32> = HashSet::new();
+    let mut blrs = 0u32;
+    let end = text_end.min(fn_addr + 0x100);
+    let mut p = fn_addr;
+    while p < end {
+        let u = word(img, p);
+        if u == RET {
+            break;
+        }
+        if (u & 0xFFE0_FFE0) == 0xAA00_03E0 {
+            let (d, s) = (u & 31, (u >> 16) & 31);
+            if s == 0 && (19..=28).contains(&d) && blrs == 0 {
+                saved.insert(d);
+            }
+        } else if (u & 0xFFFF_FC1F) == 0xD63F_0000 {
+            blrs += 1;
+        } else if blrs >= 2 && (u & 0xFFFF_FC1F) == 0xF900_0800 && saved.contains(&((u >> 5) & 31))
+        {
+            return true;
+        }
+        p += 4;
+    }
+    false
+}
+
+/// The object registered under the name whose reference ends at byte offset j (`add x1` or `add x2`, the name), or None.
 pub fn registered_at(img: &[u8], text_end: i64, j: i64) -> Option<i64> {
     let name_add = add_imm(word(img, j))?;
-    if name_add.0 != 1 {
+    if name_add.0 != 1 && name_add.0 != 2 {
         return None;
     }
+    let name_reg = name_add.0;
     let mut val: HashMap<u32, i64> = HashMap::new();
     let (mut name, mut registered) = (false, false);
     let mut stored: HashSet<(u32, i64)> = HashSet::new();
@@ -154,7 +190,13 @@ pub fn registered_at(img: &[u8], text_end: i64, j: i64) -> Option<i64> {
                     return None;
                 }
                 if u >> 26 == 0x25 {
+                    if name_reg == 2 && !is_cvar_ctor(img, text_end, branch_target(u, t)) {
+                        return None;
+                    }
                     return val.get(&0).copied();
+                }
+                if name_reg != 1 {
+                    return None;
                 }
                 registered = true;
             } else {
@@ -173,7 +215,8 @@ pub fn registered_at(img: &[u8], text_end: i64, j: i64) -> Option<i64> {
         }
         if registered && u & 0xFFC00000 == 0xF9000000 {
             let (n, k) = ((u >> 5) & 31, (((u >> 10) & 0xFFF) * 8) as i64);
-            if u & 31 == 0 && k == 0x10 && val.contains_key(&n) {
+            // Only a later call (AsVariable) supplies the value pointer. A lookup can cache its own result at +0x10.
+            if u & 31 == 0 && after != 0 && k == 0x10 && val.contains_key(&n) {
                 return val.get(&n).copied();
             }
             if u & 31 == 0 && after != 0 && !val.contains_key(&n) && stored.contains(&(n, k - 0x10))
@@ -192,7 +235,15 @@ pub fn registered_at(img: &[u8], text_end: i64, j: i64) -> Option<i64> {
             }
             v = Some(adrp_page(u, t));
         } else if let Some(a) = a {
-            v = val.get(&a.1).map(|x| x + a.2);
+            if let Some(&base) = val.get(&a.1) {
+                v = Some(base + a.2);
+            } else if !registered
+                && a.0 == 0
+                && (19..=28).contains(&a.1)
+                && let Some(b) = base_of(img, text_end, a.1, t)
+            {
+                v = Some(b + a.2);
+            }
         } else if u & 0xFFE0FFE0 == 0xAA0003E0 {
             v = val.get(&((u >> 16) & 31)).copied();
         } else if u & 0x0A000000 == 0x08000000 {
@@ -207,7 +258,7 @@ pub fn registered_at(img: &[u8], text_end: i64, j: i64) -> Option<i64> {
             t += 4;
             continue; // branches, system instructions
         }
-        if d == 1 {
+        if d == name_reg {
             name = t == j;
         }
         match v {
@@ -233,17 +284,21 @@ pub fn find_name(
     name: &str,
 ) -> (Option<i64>, String) {
     let mut objs: BTreeSet<i64> = BTreeSet::new();
-    for z in [2usize, 4] {
-        // TCHAR: UTF-16 (UE 4.2x and 5), UTF-32 (older Switch builds)
+    for z in [1usize, 2, 4] {
+        // TCHAR: UTF-8 (Hogwarts Legacy UE 4.27), UTF-16 (UE 4.2x and 5), UTF-32 (older Switch builds)
         let mut pat: Vec<u8> = Vec::new();
-        for c in name.chars() {
-            if z == 2 {
-                let mut b = [0u16; 2];
-                for u in c.encode_utf16(&mut b) {
-                    pat.extend_from_slice(&u.to_le_bytes());
+        if z == 1 {
+            pat.extend_from_slice(name.as_bytes());
+        } else {
+            for c in name.chars() {
+                if z == 2 {
+                    let mut b = [0u16; 2];
+                    for u in c.encode_utf16(&mut b) {
+                        pat.extend_from_slice(&u.to_le_bytes());
+                    }
+                } else {
+                    pat.extend_from_slice(&(c as u32).to_le_bytes());
                 }
-            } else {
-                pat.extend_from_slice(&(c as u32).to_le_bytes());
             }
         }
         pat.extend(std::iter::repeat_n(0u8, z));

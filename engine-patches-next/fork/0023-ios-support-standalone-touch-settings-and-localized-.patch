@@ -1,0 +1,2285 @@
+From c30aa62eebc96162b9f6bb7db12f8f50390a2855 Mon Sep 17 00:00:00 2001
+From: LNPANDY <lnp-andy@hotmail.com>
+Date: Thu, 12 Nov 2026 20:01:59 +0800
+Subject: [PATCH 23/45] ios: support standalone touch settings and localized
+ menu labels
+
+Upstream-Status: pending [builds on touch layout patches]
+Reason: Expose touch size and stick settings and localized in-game menu labels
+Issue: LNPANDY/NX2Apple#1110
+
+Rebased onto nxnative 9f59267e: upstream retired DM_SCREEN_ASPECT, so its portrait-full settings row and launcher test are dropped (dropped tooling hunks in dm/games/settings.tsv, dm/tools/tests/test_launcher_settings.py); front_ios.m keeps the portrait-full layout
+---
+ dm/games/settings.tsv                         |    2 +
+ dm/ios/Sources/DmGameMenu.h                   |   39 +
+ dm/ios/Sources/GameMenu.swift                 |  195 ++-
+ dm/ios/Sources/GameMenuCheats.swift           | 1165 +++++++++++++++++
+ dm/ios/Sources/LauncherRow.swift              |    2 +
+ dm/ios/Sources/front_ios.m                    |   95 ++
+ dm/ios/project-framework.yml                  |    1 +
+ dm/ios/tests/duo/Sources/DuoHarnessRuntime.h  |   19 +
+ dm/ios/tests/duo/Sources/DuoRuntimeStubs.m    |    9 +
+ dm/ios/tests/duo/Sources/DuoStubsCheats.m     |  128 ++
+ dm/ios/tests/duo/Tests/DuoGameMenuTests.swift |  283 +++-
+ .../Tests/DuoHarnessTests-Bridging-Header.h   |    2 +
+ dm/ios/tests/duo/Tests/DuoHarnessTests.m      |    4 +
+ dm/ios/tests/duo/project.yml                  |    2 +
+ dm/tools/tests/test_launcher_settings.py      |    9 +-
+ 15 files changed, 1938 insertions(+), 17 deletions(-)
+ create mode 100644 dm/ios/Sources/GameMenuCheats.swift
+ create mode 100644 dm/ios/tests/duo/Sources/DuoStubsCheats.m
+ create mode 100644 dm/ios/tests/duo/Tests/DuoHarnessTests-Bridging-Header.h
+
+diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
+index a8ed688b..183247d6 100644
+--- a/dm/games/settings.tsv
++++ b/dm/games/settings.tsv
+@@ -40,6 +40,8 @@ DM_VIEWPORT_Y	range	-1.00:1.00:0.25	0	platform:ios	Game	Vertical position	Negati
+ DM_ROTATION	choice	auto=Automatic,landscape=Landscape,portrait=Portrait	auto	platform:ios	Game	Rotation
+ DM_SHOW_FPS	toggle	-	build:DM_SHOW_FPS	platform:ios	Game	Frame-rate counter
+ DM_TOUCH_HAPTICS	toggle	-	1	platform:ios	Controls	Touch feedback
++DM_TOUCH_SIZE	choice	small=Small,medium=Medium,large=Large	medium	platform:ios	Controls	Size	The size of the on-screen controls. Controls move toward medium when a size does not fit the screen.
++DM_TOUCH_STICK	choice	corner=Corner,higher=Higher,inward=Inward	corner	platform:ios	Controls	Left stick	Where the left stick of the on-screen controls sits.
+ DM_MENU_BUTTON	choice	dim=Dimmed,fade=Auto-hide,off=Off	dim	platform:ios	Controls	Menu button
+ DM_RUMBLE	toggle	-	1	always	Controls	Game rumble		level=basic
+ DM_RUMBLE_GAIN	range	0:16:0.5	1.0	always	Controls	Rumble strength		needs=DM_RUMBLE=1
+diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
+index 6df06843..9009cebe 100644
+--- a/dm/ios/Sources/DmGameMenu.h
++++ b/dm/ios/Sources/DmGameMenu.h
+@@ -2,6 +2,7 @@
+ // settings the running game takes at once (front_ios.m dm_setting_live); the other settings stay on the settings screen before the game starts.
+ #pragma once
+ #include <stdbool.h>
++#include <stdint.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -24,8 +25,46 @@ bool dm_pad_custom_changed(void);   // any touch customization differs from defa
+ void dm_pad_custom_reset(void);   // restores all touch customizations to defaults
+ void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
+ bool dm_setting_live(const char *env, const char *value);
++bool dm_tv_connected(void);   // front_ios.m: true while an external display presents the game window
+ void *dm_quit_menu(void);   // front_ios.m: the menu's last item, Quit <game>, which opens the quit prompt (a retained UIMenu, shown inline)   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
+ int front_screen_max_fps(void);   // front.h, front_ios.m: the Frame rate row offers 120 only on a 120 Hz screen (LauncherSettings.swift); the shell framework's Swift imports this header, not the app's bridging header
++
++// In-game Cheats submenu and lightweight data memory scanner (front_ios.m -> hle_cheats.c)
++typedef struct {
++    uint8_t region;       // 0 = main (.data/.bss), 1 = heap
++    uint8_t type;         // 1 = u8, 2 = u16, 3 = u32, 4 = u64, 5 = f32
++    uint16_t reserved;
++    uint64_t offset;
++    uint64_t value;
++} DmMenuScanHit;
++
++bool dm_menu_cheats_loaded(void);
++bool dm_menu_cheats_master(void);
++void dm_menu_cheats_set_master(bool on);
++int dm_menu_cheats_count(void);
++const char *dm_menu_cheat_name(int i);
++bool dm_menu_cheat_on(int i);
++int dm_menu_cheat_kind(int i);        // 0 = plain, 1 = master, 2 = disabled (broken/dead), 3 = label
++int dm_menu_cheat_flags(int i);       // DM_CHEAT_* bitmask
++const char *dm_menu_cheat_section(int i);
++const char *dm_menu_cheat_why(int i);
++int dm_menu_cheat_baked_kind(int i);  // 0 = none, 1 = static, 2 = conditional, 3 = unbaked_code
++uint64_t dm_menu_cheat_key_mask(int i);
++void dm_menu_cheat_toggle(int i);
++bool dm_menu_cheats_can_save(void);
++const char *dm_menu_cheats_build_id(void);
++
++int dm_menu_scan_start(int type, uint64_t target_raw, uint64_t *total_out);
++int dm_menu_scan_refine(int cmp, uint64_t target_raw, uint64_t *total_out);
++int dm_menu_scan_count(void);
++bool dm_menu_scan_get(int index, DmMenuScanHit *out);
++bool dm_menu_scan_write(uint8_t region, uint64_t offset, int type, uint64_t value_raw);
++bool dm_menu_scan_format_cheat(const char *name, uint8_t region, uint64_t offset, int type, uint64_t value_raw, char *out, int cap);
++bool dm_menu_scan_append_cheat(const char *name, uint8_t region, uint64_t offset, int type, uint64_t value_raw);
++void dm_menu_scan_reset(void);
++
++void dm_menu_present_view_controller(void *view_controller);
++void dm_cheat_scanner_teardown(void);   // GameMenuCheats.swift (@_cdecl): dismiss scanner panel and reset session on quit
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/dm/ios/Sources/GameMenu.swift b/dm/ios/Sources/GameMenu.swift
+index b9abc08e..be693587 100644
+--- a/dm/ios/Sources/GameMenu.swift
++++ b/dm/ios/Sources/GameMenu.swift
+@@ -7,8 +7,9 @@ import UIKit
+ var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swift); nil in an app without one: the menu has the layout only
+ 
+ // Front ends supply DM_GAME_MENU_TEXT in this order. Keep each position stable for older front ends.
++// The seventh line (currentSetInEnvFile) is an optional fork extension for formatted "value, set in env.txt" subtitles.
+ enum GameMenuText: Int, CaseIterable {
+-    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls
++    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, currentSetInEnvFile
+ 
+     var english: String {
+         switch self {
+@@ -18,6 +19,7 @@ enum GameMenuText: Int, CaseIterable {
+         case .fixedSetting: return "Set in env.txt"
+         case .screenshot: return "Take Screenshot"
+         case .touchControls: return "Touch controls"
++        case .currentSetInEnvFile: return "%@, set in env.txt"
+         }
+     }
+ 
+@@ -29,11 +31,98 @@ enum GameMenuText: Int, CaseIterable {
+     }
+ 
+     var text: String { Self.line(self, in: getenv("DM_GAME_MENU_TEXT").flatMap { String(validatingCString: $0) }) }
++
++    func formatted(_ argument: String) -> String {
++        let template = text
++        return template.contains("%@") ? template.replacingOccurrences(of: "%@", with: argument) : "\(argument), \(template)"
++    }
++}
++
++// Front ends supply DM_TOUCH_MENU_TEXT in this order for the Touch controls submenu. Keep each position stable for older front ends.
++enum TouchMenuText: Int, CaseIterable {
++    case size, opacity, swapFace, leftStick, dpad, rightStick, l3r3, reset
++
++    var english: String {
++        switch self {
++        case .size: return "Size"
++        case .opacity: return "Opacity"
++        case .swapFace: return "Swap A/B and X/Y"
++        case .leftStick: return "Left stick"
++        case .dpad: return "D-pad"
++        case .rightStick: return "Right stick"
++        case .l3r3: return "L3 / R3"
++        case .reset: return "Reset"
++        }
++    }
++
++    static func line(_ label: TouchMenuText, in payload: String?) -> String {
++        let lines = (payload ?? "").replacingOccurrences(of: "\\n", with: "\n").components(separatedBy: "\n")
++        guard label.rawValue < lines.count else { return label.english }
++        let text = lines[label.rawValue].trimmingCharacters(in: .whitespacesAndNewlines)
++        return text.isEmpty ? label.english : text
++    }
++
++    var text: String { Self.line(self, in: getenv("DM_TOUCH_MENU_TEXT").flatMap { String(validatingCString: $0) }) }
++}
++
++private let shellMenuAllowlist: Set<String> = [
++    "DM_OPMODE",
++    "DM_VIEWPORT_CUSTOM",
++    "DM_VIEWPORT_SCALE",
++    "DM_VIEWPORT_X",
++    "DM_VIEWPORT_Y",
++    "DM_ROTATION",
++    "DM_SHOW_FPS",
++    "DM_AUDIO_MIX",
++    "DM_AUDIO_MUTE",
++    "DM_METAL_HUD",
++]
++
++private struct ShellMenuPayload: Decodable {
++    let suiteName: String
++    let items: [ShellMenuItem]
++}
++
++private struct ShellMenuItem: Decodable {
++    let env, kind, label, effectiveDefault: String
++    let onValue, offValue: String?
++    let options: [[String]]?
++    let min, max, step: Double?
++    let needs: String?
++
++    var resolvedOnValue: String { onValue ?? "1" }
++    var resolvedOffValue: String { offValue ?? "0" }
++
++    var rangeSpec: (bounds: ClosedRange<Double>, step: Double)? {
++        guard kind == "range", let lo = min, let hi = max, let st = step,
++              lo.isFinite, hi.isFinite, st.isFinite, hi > lo, st > 0 else { return nil }
++        return (lo...hi, st)
++    }
++
++    func validRangeValue(_ v: String) -> Double? {
++        guard let spec = rangeSpec, let n = Double(v), n.isFinite, spec.bounds.contains(n) else { return nil }
++        return n
++    }
++
++    func accepts(_ v: String) -> Bool {
++        switch kind {
++        case "choice": return options?.contains { $0.count >= 2 && $0[0] == v } ?? false
++        case "toggle": return v == resolvedOnValue || v == resolvedOffValue
++        case "range": return validRangeValue(v) != nil
++        default: return false
++        }
++    }
++}
++
++private func currentShellMenu() -> ShellMenuPayload? {
++    guard let raw = getenv("DM_SHELL_MENU").map({ String(cString: $0) }),
++          let data = raw.data(using: .utf8) else { return nil }
++    return try? JSONDecoder().decode(ShellMenuPayload.self, from: data)
+ }
+ 
+ @_cdecl("dm_game_menu")
+ public func dmGameMenu() -> UnsafeMutableRawPointer {
+-    let title = gameMenuModel != nil ? GameMenuText.moreSettings.text : ""
++    let title = (gameMenuModel != nil || currentShellMenu() != nil) ? GameMenuText.moreSettings.text : ""
+     let menu = UIMenu(title: title, children: [UIDeferredMenuElement.uncached { done in done(gameMenuItems()) }])   // built each time it opens, so it shows the current choices
+     return Unmanaged.passRetained(menu).toOpaque()
+ }
+@@ -60,6 +149,31 @@ private func gameMenuItems() -> [UIMenuElement] {
+             }
+             if !rows.isEmpty { items.append(UIMenu(options: .displayInline, children: rows)) }
+         }
++    } else if let shell = currentShellMenu() {
++        let fixed = Set((getenv("DM_ENV_FILE_KEYS").map { String(cString: $0) } ?? "").split(separator: " ").map(String.init))
++        var resolvedValues: [String: String] = [:]
++        for item in shell.items {
++            let envValue = getenv(item.env).map { String(cString: $0) }
++            let initialNow = envValue.flatMap { item.accepts($0) ? $0 : nil } ?? item.effectiveDefault
++            resolvedValues[item.env] = (item.env == "DM_OPMODE" && dm_tv_connected()) ? "1" : initialNow
++        }
++        func shellVisible(_ item: ShellMenuItem) -> Bool {
++            guard let n = item.needs, let eq = n.firstIndex(of: "=") else { return true }
++            let key = String(n[n.startIndex..<eq]), want = String(n[n.index(after: eq)...])
++            guard let v = resolvedValues[key] else { return true }
++            return v == want
++        }
++        var rows: [UIMenuElement] = []
++        for item in shell.items where shellMenuAllowlist.contains(item.env) && shellVisible(item) && dm_setting_live(item.env, nil) {
++            if item.kind == "choice" || item.kind == "toggle" {
++                rows.append(shellMenuRow(shell, item, fixed: fixed))
++            } else if let range = shellMenuRange(shell, item, fixed: fixed) {
++                rows.append(range)
++            }
++        }
++        if !controls.isEmpty { items.append(UIMenu(options: .displayInline, children: controls)) }
++        placed = true
++        if !rows.isEmpty { items.append(UIMenu(options: .displayInline, children: rows)) }
+     }
+     if !placed && !controls.isEmpty { items.insert(UIMenu(options: .displayInline, children: controls), at: 0) }
+     if PrewarmUpload.available {
+@@ -72,6 +186,7 @@ private func gameMenuItems() -> [UIMenuElement] {
+     // First, above the layout and the settings: it is the one mid-game action a player reaches for often
+     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
+     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
++    items.append(UIMenu(options: .displayInline, children: [cheatsSubmenu()]))
+     items.append(Unmanaged<UIMenu>.fromOpaque(dm_quit_menu()).takeRetainedValue())   // Quit <game>, last and on its own: it opens the quit prompt (front_ios.m)
+     return items
+ }
+@@ -81,15 +196,20 @@ private func touchControlsMenu() -> UIMenu {
+     let scales = [80, 100, 120].map { pct in
+         UIAction(title: "\(pct)%", state: curScale == pct ? .on : .off) { _ in dm_pad_scale_set(Int32(pct)) }
+     }
+-    let size = UIMenu(title: "Size", options: .singleSelection, children: scales)
++    let size = UIMenu(title: TouchMenuText.size.text, options: .singleSelection, children: scales)
+     let curOpacity = dm_pad_opacity()
+     let opacities = [25, 50, 75, 100].map { pct in
+         UIAction(title: "\(pct)%", state: curOpacity == pct ? .on : .off) { _ in dm_pad_opacity_set(Int32(pct)) }
+     }
+-    let opacity = UIMenu(title: "Opacity", options: .singleSelection, children: opacities)
++    let opacity = UIMenu(title: TouchMenuText.opacity.text, options: .singleSelection, children: opacities)
+     let swapOn = dm_pad_swap_face()
+-    let swap = UIAction(title: "Swap A/B and X/Y", state: swapOn ? .on : .off) { _ in dm_pad_swap_face_set(!swapOn) }
+-    let toggles = [(Int32(0), "Left stick"), (Int32(1), "D-pad"), (Int32(2), "Right stick"), (Int32(3), "L3 / R3")].map { id, title in
++    let swap = UIAction(title: TouchMenuText.swapFace.text, state: swapOn ? .on : .off) { _ in dm_pad_swap_face_set(!swapOn) }
++    let toggles = [
++        (Int32(0), TouchMenuText.leftStick.text),
++        (Int32(1), TouchMenuText.dpad.text),
++        (Int32(2), TouchMenuText.rightStick.text),
++        (Int32(3), TouchMenuText.l3r3.text),
++    ].map { id, title in
+         let on = dm_pad_control_shown(id)
+         return UIAction(title: title, state: on ? .on : .off) { _ in dm_pad_control_set(id, !on) }
+     }
+@@ -99,7 +219,7 @@ private func touchControlsMenu() -> UIMenu {
+     ]
+     if dm_pad_custom_changed() {
+         groups.append(UIMenu(options: .displayInline, children: [
+-            UIAction(title: "Reset", attributes: .destructive) { _ in dm_pad_custom_reset() }
++            UIAction(title: TouchMenuText.reset.text, attributes: .destructive) { _ in dm_pad_custom_reset() }
+         ]))
+     }
+     return UIMenu(title: GameMenuText.touchControls.text, children: groups)
+@@ -117,7 +237,7 @@ private func gameMenuRow(_ m: LauncherModel, _ s: Setting) -> UIMenuElement {
+     let options = offeredOptions(s, current: now)
+     let current = options.first { $0[0] == now }?[1] ?? now
+     let actions = options.map { o in UIAction(title: o[1], attributes: attributes, state: o[0] == now ? .on : .off) { _ in pick(o[0]) } }
+-    return UIMenu(title: s.label, subtitle: fixed ? "\(current) · \(GameMenuText.fixedSetting.text)" : nil, options: .singleSelection, children: actions)
++    return UIMenu(title: s.label, subtitle: fixed ? GameMenuText.currentSetInEnvFile.formatted(current) : nil, options: .singleSelection, children: actions)
+ }
+ 
+ private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
+@@ -126,7 +246,7 @@ private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
+     if m.fixed.contains(s.env) {
+         let label = s.validRangeValue(now).map { m.rangeLabel(s, $0) } ?? now
+         let action = UIAction(title: s.label, attributes: .disabled) { _ in }
+-        action.subtitle = "\(label) · \(GameMenuText.fixedSetting.text)"
++        action.subtitle = GameMenuText.currentSetInEnvFile.formatted(label)
+         return action
+     }
+     let span = (spec.bounds.upperBound - spec.bounds.lowerBound) / spec.step
+@@ -143,3 +263,60 @@ private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
+     }
+     return UIMenu(title: s.label, options: .singleSelection, children: actions)
+ }
++
++private func shellMenuPick(_ shell: ShellMenuPayload, _ item: ShellMenuItem, _ v: String) {
++    setenv(item.env, v, 1)
++    _ = dm_setting_live(item.env, v)
++    if !shell.suiteName.isEmpty, let defaults = UserDefaults(suiteName: shell.suiteName) {
++        let key = "launcher." + item.env
++        if v == item.effectiveDefault { defaults.removeObject(forKey: key) } else { defaults.set(v, forKey: key) }
++    }
++    fputs("launcher: \(item.env)=\(v) (in-game menu)\n", stderr)
++}
++
++private func shellMenuRow(_ shell: ShellMenuPayload, _ item: ShellMenuItem, fixed: Set<String>) -> UIMenuElement {
++    let envValue = getenv(item.env).map { String(cString: $0) }
++    let initialNow = envValue.flatMap { item.accepts($0) ? $0 : nil } ?? item.effectiveDefault
++    let tvLocked = item.env == "DM_OPMODE" && dm_tv_connected()
++    let now = tvLocked ? "1" : initialNow
++    let isFixed = fixed.contains(item.env)
++    let attributes: UIMenuElement.Attributes = (isFixed || tvLocked) ? .disabled : []
++    if item.kind == "toggle" {
++        let on = item.resolvedOnValue, off = item.resolvedOffValue
++        let a = UIAction(title: item.label, attributes: attributes, state: now == on ? .on : .off) { _ in shellMenuPick(shell, item, now == on ? off : on) }
++        if isFixed { a.subtitle = GameMenuText.fixedSetting.text }
++        return a
++    }
++    let options = (item.options ?? []).filter { $0.count >= 2 }
++    let current = options.first { $0[0] == now }?[1] ?? now
++    let actions = options.map { o in UIAction(title: o[1], attributes: attributes, state: o[0] == now ? .on : .off) { _ in shellMenuPick(shell, item, o[0]) } }
++    return UIMenu(title: item.label, subtitle: isFixed ? GameMenuText.currentSetInEnvFile.formatted(current) : nil, options: .singleSelection, children: actions)
++}
++
++private func shellMenuRange(_ shell: ShellMenuPayload, _ item: ShellMenuItem, fixed: Set<String>) -> UIMenuElement? {
++    guard let spec = item.rangeSpec else { return nil }
++    let envValue = getenv(item.env).map { String(cString: $0) }
++    let now = envValue.flatMap { item.accepts($0) ? $0 : nil } ?? item.effectiveDefault
++    func rangeLabel(_ v: Double) -> String {
++        guard v.isFinite, let pct = Int(exactly: (v * 100).rounded()) else { return String(v) }
++        return "\(pct) %"
++    }
++    if fixed.contains(item.env) {
++        let label = item.validRangeValue(now).map(rangeLabel) ?? now
++        let action = UIAction(title: item.label, attributes: .disabled) { _ in }
++        action.subtitle = GameMenuText.currentSetInEnvFile.formatted(label)
++        return action
++    }
++    let span = (spec.bounds.upperBound - spec.bounds.lowerBound) / spec.step
++    guard span.isFinite, let steps = Int(exactly: span.rounded()), (1...100).contains(steps) else { return nil }
++    let actions = (0...steps).map { i in
++        let raw = min(spec.bounds.upperBound, spec.bounds.lowerBound + Double(i) * spec.step)
++        let n = abs(raw) < 1e-9 ? 0.0 : raw
++        let value = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), n)
++        let selected = abs((Double(now) ?? .nan) - n) < 1e-6
++        return UIAction(title: rangeLabel(n), state: selected ? .on : .off) { _ in
++            shellMenuPick(shell, item, value)
++        }
++    }
++    return UIMenu(title: item.label, options: .singleSelection, children: actions)
++}
+diff --git a/dm/ios/Sources/GameMenuCheats.swift b/dm/ios/Sources/GameMenuCheats.swift
+new file mode 100644
+index 00000000..25890221
+--- /dev/null
++++ b/dm/ios/Sources/GameMenuCheats.swift
+@@ -0,0 +1,1165 @@
++// In-game Cheats submenu and compact Memory Value Scanner overlay (UIKit only: linked in both DmIOS and DmShellGame).
++import UIKit
++
++enum ScanValueType: Int32, CaseIterable, Equatable {
++    case u8 = 1
++    case u16 = 2
++    case u32 = 3
++    case u64 = 4
++    case f32 = 5
++
++    var shortLabel: String {
++        switch self {
++        case .u8: return "u8"
++        case .u16: return "u16"
++        case .u32: return "u32"
++        case .u64: return "u64"
++        case .f32: return "f32"
++        }
++    }
++
++    var byteWidth: Int {
++        switch self {
++        case .u8: return 1
++        case .u16: return 2
++        case .u32, .f32: return 4
++        case .u64: return 8
++        }
++    }
++}
++
++enum ScanCompareMode: Int32, Equatable {
++    case eq = 0
++    case ne = 1
++    case gt = 2
++    case lt = 3
++    case increased = 4
++    case decreased = 5
++    case unchanged = 6
++    case changed = 7
++}
++
++struct CheatsMenuTextPayload: Decodable {
++    let cheatsTitle: String?
++    let memoryScannerMenu: String?
++    let masterSwitch: String?
++    let masterSubtitle: String?
++    let needsBuilderBake: String?
++    let unavailable: String?
++    let scannerTitle: String?
++    let hideButton: String?
++    let resetButton: String?
++    let valuePlaceholder: String?
++    let firstScanButton: String?
++    let equalsButton: String?
++    let increasedButton: String?
++    let decreasedButton: String?
++    let changedButton: String?
++    let unchangedButton: String?
++    let modifyAction: String?
++    let saveAction: String?
++    let cancelAction: String?
++    let confirmAction: String?
++    let saveConfirmAction: String?
++    let modifyTitle: String?
++    let modifyMessage: String?
++    let saveTitle: String?
++    let saveMessage: String?
++    let cheatNamePlaceholder: String?
++    let defaultCheatName: String?
++    let hitsSummary: String?
++    let hitsCappedNotice: String?
++    let emptyPrompt: String?
++    let noMatches: String?
++    let scanningStatus: String?
++    let invalidValueError: String?
++    let writeSuccess: String?
++    let writeFailed: String?
++    let saveSuccess: String?
++    let saveFailed: String?
++    let saveUnavailable: String?
++
++    static func current() -> CheatsMenuTextPayload {
++        if let raw = getenv("DM_CHEATS_MENU_TEXT").flatMap({ String(validatingCString: $0) }),
++           let data = raw.data(using: .utf8),
++           let decoded = try? JSONDecoder().decode(CheatsMenuTextPayload.self, from: data) {
++            return decoded
++        }
++        return CheatsMenuTextPayload(
++            cheatsTitle: nil, memoryScannerMenu: nil, masterSwitch: nil, masterSubtitle: nil,
++            needsBuilderBake: nil, unavailable: nil, scannerTitle: nil, hideButton: nil,
++            resetButton: nil, valuePlaceholder: nil, firstScanButton: nil, equalsButton: nil,
++            increasedButton: nil, decreasedButton: nil, changedButton: nil, unchangedButton: nil,
++            modifyAction: nil, saveAction: nil, cancelAction: nil, confirmAction: nil,
++            saveConfirmAction: nil, modifyTitle: nil, modifyMessage: nil, saveTitle: nil,
++            saveMessage: nil, cheatNamePlaceholder: nil, defaultCheatName: nil, hitsSummary: nil,
++            hitsCappedNotice: nil, emptyPrompt: nil, noMatches: nil, scanningStatus: nil,
++            invalidValueError: nil, writeSuccess: nil, writeFailed: nil, saveSuccess: nil,
++            saveFailed: nil, saveUnavailable: nil
++        )
++    }
++
++    private func pick(_ val: String?, _ fallback: String) -> String {
++        guard let v = val?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return fallback }
++        return v
++    }
++
++    var tCheatsTitle: String { pick(cheatsTitle, "Cheats") }
++    var tMemoryScannerMenu: String { pick(memoryScannerMenu, "Memory Scanner…") }
++    var tMasterSwitch: String { pick(masterSwitch, "Enable All Cheats") }
++    var tMasterSubtitle: String { pick(masterSubtitle, "Always on") }
++    var tNeedsBuilderBake: String { pick(needsBuilderBake, "Needs builder bake") }
++    var tUnavailable: String { pick(unavailable, "Unavailable") }
++    var tScannerTitle: String { pick(scannerTitle, "Memory Scanner") }
++    var tHideButton: String { pick(hideButton, "Hide") }
++    var tResetButton: String { pick(resetButton, "Reset") }
++    var tValuePlaceholder: String { pick(valuePlaceholder, "Enter value") }
++    var tFirstScanButton: String { pick(firstScanButton, "First Scan") }
++    var tEqualsButton: String { pick(equalsButton, "Equals") }
++    var tIncreasedButton: String { pick(increasedButton, "Increased") }
++    var tDecreasedButton: String { pick(decreasedButton, "Decreased") }
++    var tChangedButton: String { pick(changedButton, "Changed") }
++    var tUnchangedButton: String { pick(unchangedButton, "Unchanged") }
++    var tModifyAction: String { pick(modifyAction, "Modify") }
++    var tSaveAction: String { pick(saveAction, "Save") }
++    var tCancelAction: String { pick(cancelAction, "Cancel") }
++    var tConfirmAction: String { pick(confirmAction, "Apply") }
++    var tSaveConfirmAction: String { pick(saveConfirmAction, "Save") }
++    var tModifyTitle: String { pick(modifyTitle, "Modify Value") }
++    var tModifyMessage: String { pick(modifyMessage, "Address: %@") }
++    var tSaveTitle: String { pick(saveTitle, "Save as Cheat") }
++    var tSaveMessage: String { pick(saveMessage, "Adds this address to %@.txt and reloads cheats.") }
++    var tCheatNamePlaceholder: String { pick(cheatNamePlaceholder, "Cheat name") }
++    var tDefaultCheatName: String { pick(defaultCheatName, "Scan %@") }
++    var tHitsSummary: String { pick(hitsSummary, "%@ hits") }
++    var tHitsCappedNotice: String { pick(hitsCappedNotice, "Showing first %@ of %@ hits. Narrow down to refine.") }
++    var tEmptyPrompt: String { pick(emptyPrompt, "Choose a data type and enter a starting value to scan game memory.") }
++    var tNoMatches: String { pick(noMatches, "No matching addresses found. Try resetting the scan.") }
++    var tScanningStatus: String { pick(scanningStatus, "Scanning memory…") }
++    var tInvalidValueError: String { pick(invalidValueError, "Enter a valid value for the selected type.") }
++    var tWriteSuccess: String { pick(writeSuccess, "Updated %@ to %@") }
++    var tWriteFailed: String { pick(writeFailed, "Could not write to %@") }
++    var tSaveSuccess: String { pick(saveSuccess, "Saved \"%@\" and refreshed cheats") }
++    var tSaveFailed: String { pick(saveFailed, "Could not save cheat") }
++    var tSaveUnavailable: String { pick(saveUnavailable, "Saving cheats is unavailable without a build ID.") }
++
++    static func format(_ template: String, _ args: CVarArg...) -> String {
++        String(format: template, locale: .current, arguments: args)
++    }
++}
++
++enum ScanValueCodec {
++    static func encode(_ rawText: String, type: ScanValueType) -> UInt64? {
++        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { return nil }
++        if type == .f32 {
++            let normalized = trimmed.replacingOccurrences(of: ",", with: ".")
++            guard let f = Float(normalized), f.isFinite else { return nil }
++            return UInt64(f.bitPattern)
++        }
++        let lower = trimmed.lowercased()
++        let parsed: UInt64?
++        if lower.hasPrefix("0x") {
++            let digits = String(lower.dropFirst(2))
++            guard !digits.isEmpty, let v = UInt64(digits, radix: 16) else { return nil }
++            parsed = v
++        } else if lower.hasPrefix("-0x") {
++            return nil
++        } else if lower.hasPrefix("-") {
++            guard let signed = Int64(trimmed) else { return nil }
++            switch type {
++            case .u8:
++                guard signed >= Int64(Int8.min) else { return nil }
++                parsed = UInt64(UInt8(bitPattern: Int8(signed)))
++            case .u16:
++                guard signed >= Int64(Int16.min) else { return nil }
++                parsed = UInt64(UInt16(bitPattern: Int16(signed)))
++            case .u32:
++                guard signed >= Int64(Int32.min) else { return nil }
++                parsed = UInt64(UInt32(bitPattern: Int32(signed)))
++            case .u64:
++                parsed = UInt64(bitPattern: signed)
++            case .f32:
++                return nil
++            }
++            return parsed
++        } else {
++            parsed = UInt64(trimmed)
++        }
++        guard let value = parsed else { return nil }
++        switch type {
++        case .u8: return value <= UInt64(UInt8.max) ? value : nil
++        case .u16: return value <= UInt64(UInt16.max) ? value : nil
++        case .u32: return value <= UInt64(UInt32.max) ? value : nil
++        case .u64: return value
++        case .f32: return nil
++        }
++    }
++
++    static func decode(_ rawBits: UInt64, type: ScanValueType) -> String {
++        switch type {
++        case .u8: return String(UInt8(truncatingIfNeeded: rawBits))
++        case .u16: return String(UInt16(truncatingIfNeeded: rawBits))
++        case .u32: return String(UInt32(truncatingIfNeeded: rawBits))
++        case .u64: return String(rawBits)
++        case .f32:
++            let f = Float(bitPattern: UInt32(truncatingIfNeeded: rawBits))
++            guard f.isFinite else { return "0" }
++            if f.rounded() == f, abs(f) < 1e7 {
++                return String(format: "%.1f", f)
++            }
++            return String(format: "%.4g", f)
++        }
++    }
++
++    static func formatAddress(region: UInt8, offset: UInt64) -> String {
++        let prefix: String
++        switch region {
++        case 0: prefix = "main"
++        case 1: prefix = "heap"
++        default: prefix = "mem"
++        }
++        return String(format: "%@+0x%llX", prefix, offset)
++    }
++}
++
++struct CheatMenuEntrySnapshot: Equatable {
++    let index: Int
++    let name: String
++    let section: String
++    let isOn: Bool
++    let isMaster: Bool
++    let isDisabled: Bool
++    let isLabel: Bool
++    let isSectionMarker: Bool
++    let subtitle: String?
++}
++
++enum CheatMenuClassifier {
++    static let flagSectionStart: Int32 = 2
++    static let flagSectionEnd: Int32 = 4
++
++    static func compactReason(_ raw: String, bakedKind: Int32, kind: Int32, text: CheatsMenuTextPayload) -> String? {
++        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        if s.hasPrefix("("), s.hasSuffix(")"), s.count >= 2 {
++            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
++        }
++        if s.count > 48 {
++            let cut = s.index(s.startIndex, offsetBy: 47)
++            s = String(s[..<cut]) + "…"
++        }
++        if bakedKind == 3 {
++            return s.isEmpty ? text.tNeedsBuilderBake : s
++        }
++        if kind == 2 {
++            return s.isEmpty ? text.tUnavailable : s
++        }
++        return s.isEmpty ? nil : s
++    }
++
++    static func classifyAll(text: CheatsMenuTextPayload) -> [CheatMenuEntrySnapshot] {
++        let count = Int(dm_menu_cheats_count())
++        guard count > 0 else { return [] }
++        var result: [CheatMenuEntrySnapshot] = []
++        result.reserveCapacity(count)
++        for i in 0..<count {
++            let idx = Int32(i)
++            let kind = dm_menu_cheat_kind(idx)
++            let flags = dm_menu_cheat_flags(idx)
++            let bakedKind = dm_menu_cheat_baked_kind(idx)
++            let name = dm_menu_cheat_name(idx).map { String(cString: $0) } ?? ""
++            let section = dm_menu_cheat_section(idx).map { String(cString: $0) } ?? ""
++            let rawWhy = dm_menu_cheat_why(idx).map { String(cString: $0) } ?? ""
++            let on = dm_menu_cheat_on(idx)
++            let isLabel = kind == 3
++            let isSectionMarker = (flags & (flagSectionStart | flagSectionEnd)) != 0
++            if isLabel && (isSectionMarker || name.isEmpty) { continue }
++            let isMaster = kind == 1
++            let isDisabled = isLabel || isMaster || kind == 2 || bakedKind == 3
++            let displayOn: Bool
++            if isMaster {
++                displayOn = true
++            } else if kind == 2 || bakedKind == 3 || isLabel {
++                displayOn = false
++            } else {
++                displayOn = on
++            }
++            let subtitle: String?
++            if isMaster {
++                subtitle = text.tMasterSubtitle
++            } else if !isLabel {
++                subtitle = compactReason(rawWhy, bakedKind: bakedKind, kind: kind, text: text)
++            } else {
++                subtitle = nil
++            }
++            result.append(CheatMenuEntrySnapshot(
++                index: i,
++                name: name,
++                section: section,
++                isOn: displayOn,
++                isMaster: isMaster,
++                isDisabled: isDisabled,
++                isLabel: isLabel,
++                isSectionMarker: isSectionMarker,
++                subtitle: subtitle
++            ))
++        }
++        return result
++    }
++}
++
++func cheatsSubmenu() -> UIMenuElement {
++    let text = CheatsMenuTextPayload.current()
++    return UIMenu(
++        title: text.tCheatsTitle,
++        image: nil,
++        children: [UIDeferredMenuElement.uncached { done in
++            done(buildCheatsMenuElements())
++        }]
++    )
++}
++
++func buildCheatsMenuElements() -> [UIMenuElement] {
++    let text = CheatsMenuTextPayload.current()
++    let scanAction = UIAction(title: text.tMemoryScannerMenu, image: UIImage(systemName: "magnifyingglass")) { _ in
++        CheatScannerSession.shared.openPanel()
++    }
++    var topChildren: [UIMenuElement] = [scanAction]
++    let loaded = dm_menu_cheats_loaded()
++    let entries = loaded ? CheatMenuClassifier.classifyAll(text: text) : []
++    if loaded && dm_menu_cheats_count() > 0 {
++        let masterOn = dm_menu_cheats_master()
++        let masterAction = UIAction(title: text.tMasterSwitch, state: masterOn ? .on : .off) { _ in
++            dm_menu_cheats_set_master(!dm_menu_cheats_master())
++        }
++        topChildren.append(masterAction)
++    }
++    var groups: [UIMenuElement] = [UIMenu(options: .displayInline, children: topChildren)]
++    guard !entries.isEmpty else { return groups }
++
++    var currentSection: String? = nil
++    var currentItems: [UIMenuElement] = []
++    func flushGroup() {
++        guard !currentItems.isEmpty else { return }
++        let title = currentSection ?? ""
++        groups.append(UIMenu(title: title, options: .displayInline, children: currentItems))
++        currentItems.removeAll(keepingCapacity: true)
++    }
++
++    for entry in entries {
++        let sec = entry.section
++        if currentSection != sec {
++            flushGroup()
++            currentSection = sec
++        }
++        let attrs: UIMenuElement.Attributes = entry.isDisabled ? .disabled : []
++        let state: UIMenuElement.State = entry.isLabel ? .off : (entry.isOn ? .on : .off)
++        let idx = Int32(entry.index)
++        let action = UIAction(title: entry.name, attributes: attrs, state: state) { _ in
++            guard !entry.isDisabled else { return }
++            dm_menu_cheat_toggle(idx)
++        }
++        if let sub = entry.subtitle {
++            action.subtitle = sub
++        }
++        currentItems.append(action)
++    }
++    flushGroup()
++    return groups
++}
++
++// MARK: - Memory Scanner Session & Backend
++
++struct ScanHitItem: Equatable {
++    let region: UInt8
++    let type: ScanValueType
++    let offset: UInt64
++    var valueRaw: UInt64
++
++    var addressText: String {
++        ScanValueCodec.formatAddress(region: region, offset: offset)
++    }
++
++    var valueText: String {
++        ScanValueCodec.decode(valueRaw, type: type)
++    }
++}
++
++protocol CheatScannerBackend {
++    func startScan(type: ScanValueType, targetRaw: UInt64) -> (stored: Int, total: UInt64)
++    func refineScan(cmp: ScanCompareMode, targetRaw: UInt64) -> (stored: Int, total: UInt64)
++    func fetchHits(limit: Int, type: ScanValueType) -> [ScanHitItem]
++    func writeValue(region: UInt8, offset: UInt64, type: ScanValueType, valueRaw: UInt64) -> Bool
++    func appendCheat(name: String, region: UInt8, offset: UInt64, type: ScanValueType, valueRaw: UInt64) -> Bool
++    func canSaveCheat() -> Bool
++    func buildID() -> String
++    func resetScan()
++}
++
++struct EngineCheatScannerBackend: CheatScannerBackend {
++    func startScan(type: ScanValueType, targetRaw: UInt64) -> (stored: Int, total: UInt64) {
++        var total: UInt64 = 0
++        let stored = Int(dm_menu_scan_start(type.rawValue, targetRaw, &total))
++        return (max(0, stored), total)
++    }
++
++    func refineScan(cmp: ScanCompareMode, targetRaw: UInt64) -> (stored: Int, total: UInt64) {
++        var total: UInt64 = 0
++        let stored = Int(dm_menu_scan_refine(cmp.rawValue, targetRaw, &total))
++        return (max(0, stored), total)
++    }
++
++    func fetchHits(limit: Int, type: ScanValueType) -> [ScanHitItem] {
++        let count = min(limit, max(0, Int(dm_menu_scan_count())))
++        var items: [ScanHitItem] = []
++        items.reserveCapacity(count)
++        var hit = DmMenuScanHit()
++        for i in 0..<count {
++            if dm_menu_scan_get(Int32(i), &hit) {
++                let resolvedType = ScanValueType(rawValue: Int32(hit.type)) ?? type
++                items.append(ScanHitItem(region: hit.region, type: resolvedType, offset: hit.offset, valueRaw: hit.value))
++            }
++        }
++        return items
++    }
++
++    func writeValue(region: UInt8, offset: UInt64, type: ScanValueType, valueRaw: UInt64) -> Bool {
++        dm_menu_scan_write(region, offset, type.rawValue, valueRaw)
++    }
++
++    func appendCheat(name: String, region: UInt8, offset: UInt64, type: ScanValueType, valueRaw: UInt64) -> Bool {
++        dm_menu_scan_append_cheat(name, region, offset, type.rawValue, valueRaw)
++    }
++
++    func canSaveCheat() -> Bool {
++        dm_menu_cheats_can_save()
++    }
++
++    func buildID() -> String {
++        dm_menu_cheats_build_id().map { String(cString: $0) } ?? ""
++    }
++
++    func resetScan() {
++        dm_menu_scan_reset()
++    }
++}
++
++final class CheatScannerSession {
++    static let shared = CheatScannerSession(backend: EngineCheatScannerBackend())
++    static let maxDisplayedHits = 100
++
++    private let backend: CheatScannerBackend
++    private let workQueue = DispatchQueue(label: "org.nxnative.cheat-scanner", qos: .userInitiated)
++    private var observers: [NSObjectProtocol] = []
++
++    private(set) var generation: UInt64 = 0
++    private(set) var isSearching = false
++    private(set) var hasActiveScan = false
++    private(set) var selectedType: ScanValueType = .u32
++    var valueInput: String = ""
++    private(set) var totalHits: UInt64 = 0
++    private(set) var storedCount: Int = 0
++    private(set) var hits: [ScanHitItem] = []
++    private(set) var statusMessage: String?
++    private(set) var statusIsError = false
++
++    weak var activeController: CheatScannerViewController?
++    var onStateChanged: (() -> Void)?
++
++    init(backend: CheatScannerBackend, installNotifications: Bool = true) {
++        self.backend = backend
++        if installNotifications {
++            let nc = NotificationCenter.default
++            observers.append(nc.addObserver(forName: Notification.Name("DMShellDidReturnToLibrary"), object: nil, queue: .main) { [weak self] _ in
++                self?.teardown()
++            })
++            observers.append(nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
++                self?.teardown()
++            })
++        }
++    }
++
++    deinit {
++        for token in observers {
++            NotificationCenter.default.removeObserver(token)
++        }
++    }
++
++    func openPanel() {
++        let vc: CheatScannerViewController
++        if let existing = activeController {
++            vc = existing
++        } else {
++            vc = CheatScannerViewController(session: self)
++            activeController = vc
++        }
++        if vc.presentingViewController == nil {
++            dm_menu_present_view_controller(Unmanaged.passUnretained(vc).toOpaque())
++        }
++        vc.syncUI()
++    }
++
++    func hidePanel() {
++        guard let vc = activeController else { return }
++        if vc.presentingViewController != nil {
++            vc.dismiss(animated: true)
++        }
++    }
++
++    func setType(_ type: ScanValueType) {
++        guard !hasActiveScan && !isSearching else { return }
++        selectedType = type
++        statusMessage = nil
++        statusIsError = false
++        notifyChange()
++    }
++
++    func startInitialScan(rawText: String, text: CheatsMenuTextPayload = .current(), completion: (() -> Void)? = nil) {
++        valueInput = rawText
++        guard !isSearching else { completion?(); return }
++        guard let target = ScanValueCodec.encode(rawText, type: selectedType) else {
++            statusMessage = text.tInvalidValueError
++            statusIsError = true
++            notifyChange()
++            completion?()
++            return
++        }
++        generation &+= 1
++        let opGen = generation
++        let scanType = selectedType
++        isSearching = true
++        statusMessage = text.tScanningStatus
++        statusIsError = false
++        notifyChange()
++
++        workQueue.async { [weak self] in
++            guard let self else { return }
++            let result = self.backend.startScan(type: scanType, targetRaw: target)
++            let fetched = result.stored > 0 ? self.backend.fetchHits(limit: Self.maxDisplayedHits, type: scanType) : []
++            DispatchQueue.main.async {
++                guard self.generation == opGen else {
++                    completion?()
++                    return
++                }
++                self.isSearching = false
++                self.hasActiveScan = true
++                self.storedCount = result.stored
++                self.totalHits = result.total
++                self.hits = fetched
++                self.statusMessage = result.total == 0 ? text.tNoMatches : nil
++                self.statusIsError = false
++                self.notifyChange()
++                completion?()
++            }
++        }
++    }
++
++    func refineScan(mode: ScanCompareMode, rawText: String, text: CheatsMenuTextPayload = .current(), completion: (() -> Void)? = nil) {
++        valueInput = rawText
++        guard hasActiveScan && !isSearching else { completion?(); return }
++        let needsTarget = mode == .eq || mode == .ne || mode == .gt || mode == .lt
++        var target: UInt64 = 0
++        if needsTarget {
++            guard let encoded = ScanValueCodec.encode(rawText, type: selectedType) else {
++                statusMessage = text.tInvalidValueError
++                statusIsError = true
++                notifyChange()
++                completion?()
++                return
++            }
++            target = encoded
++        }
++
++        generation &+= 1
++        let opGen = generation
++        let scanType = selectedType
++        isSearching = true
++        statusMessage = text.tScanningStatus
++        statusIsError = false
++        notifyChange()
++
++        workQueue.async { [weak self] in
++            guard let self else { return }
++            let result = self.backend.refineScan(cmp: mode, targetRaw: target)
++            let fetched = result.stored > 0 ? self.backend.fetchHits(limit: Self.maxDisplayedHits, type: scanType) : []
++            DispatchQueue.main.async {
++                guard self.generation == opGen else {
++                    completion?()
++                    return
++                }
++                self.isSearching = false
++                self.storedCount = result.stored
++                self.totalHits = result.total
++                self.hits = fetched
++                self.statusMessage = result.total == 0 ? text.tNoMatches : nil
++                self.statusIsError = false
++                self.notifyChange()
++                completion?()
++            }
++        }
++    }
++
++    func writeHit(at row: Int, rawText: String, text: CheatsMenuTextPayload = .current()) -> Bool {
++        guard row >= 0 && row < hits.count else { return false }
++        let hit = hits[row]
++        guard let rawValue = ScanValueCodec.encode(rawText, type: hit.type) else {
++            statusMessage = text.tInvalidValueError
++            statusIsError = true
++            notifyChange()
++            return false
++        }
++        let ok = backend.writeValue(region: hit.region, offset: hit.offset, type: hit.type, valueRaw: rawValue)
++        if ok {
++            hits[row].valueRaw = rawValue
++            let decoded = ScanValueCodec.decode(rawValue, type: hit.type)
++            statusMessage = CheatsMenuTextPayload.format(text.tWriteSuccess, hit.addressText, decoded)
++            statusIsError = false
++        } else {
++            statusMessage = CheatsMenuTextPayload.format(text.tWriteFailed, hit.addressText)
++            statusIsError = true
++        }
++        notifyChange()
++        return ok
++    }
++
++    func saveHitAsCheat(at row: Int, name: String, rawText: String?, text: CheatsMenuTextPayload = .current()) -> Bool {
++        guard row >= 0 && row < hits.count else { return false }
++        guard backend.canSaveCheat() else {
++            statusMessage = text.tSaveUnavailable
++            statusIsError = true
++            notifyChange()
++            return false
++        }
++        let hit = hits[row]
++        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !cleanName.isEmpty else {
++            statusMessage = text.tSaveFailed
++            statusIsError = true
++            notifyChange()
++            return false
++        }
++        let valueRaw: UInt64
++        if let rawText {
++            guard let encoded = ScanValueCodec.encode(rawText, type: hit.type) else {
++                statusMessage = text.tInvalidValueError
++                statusIsError = true
++                notifyChange()
++                return false
++            }
++            valueRaw = encoded
++        } else {
++            valueRaw = hit.valueRaw
++        }
++        let ok = backend.appendCheat(name: cleanName, region: hit.region, offset: hit.offset, type: hit.type, valueRaw: valueRaw)
++        if ok {
++            statusMessage = CheatsMenuTextPayload.format(text.tSaveSuccess, cleanName)
++            statusIsError = false
++        } else {
++            statusMessage = text.tSaveFailed
++            statusIsError = true
++        }
++        notifyChange()
++        return ok
++    }
++
++    func canSaveCheat() -> Bool {
++        backend.canSaveCheat()
++    }
++
++    func buildID() -> String {
++        backend.buildID()
++    }
++
++    func reset() {
++        generation &+= 1
++        isSearching = false
++        hasActiveScan = false
++        totalHits = 0
++        storedCount = 0
++        hits.removeAll()
++        statusMessage = nil
++        statusIsError = false
++        backend.resetScan()
++        notifyChange()
++    }
++
++    func teardown() {
++        generation &+= 1
++        isSearching = false
++        hasActiveScan = false
++        selectedType = .u32
++        valueInput = ""
++        totalHits = 0
++        storedCount = 0
++        hits.removeAll()
++        statusMessage = nil
++        statusIsError = false
++        backend.resetScan()
++        if let vc = activeController {
++            activeController = nil
++            if vc.presentingViewController != nil {
++                vc.dismiss(animated: false)
++            }
++        }
++        notifyChange()
++    }
++
++    private func notifyChange() {
++        activeController?.syncUI()
++        onStateChanged?()
++    }
++}
++
++// MARK: - UIKit Compact Scanner Overlay
++
++final class CheatScannerViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
++    private let session: CheatScannerSession
++    private var text = CheatsMenuTextPayload.current()
++
++    private let backdropView = UIView()
++    private let cardView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
++    private let titleLabel = UILabel()
++    private let badgeLabel = UILabel()
++    private let resetButton = UIButton(type: .system)
++    private let hideButton = UIButton(type: .system)
++    private let typeSegment = UISegmentedControl(items: ScanValueType.allCases.map(\.shortLabel))
++    private let valueField = UITextField()
++    private let primaryScanButton = UIButton(type: .system)
++    private let spinner = UIActivityIndicatorView(style: .medium)
++    private let refineRow = UIStackView()
++    private var refineButtons: [(ScanCompareMode, UIButton)] = []
++    private let statusLabel = UILabel()
++    private let tableView = UITableView(frame: .zero, style: .plain)
++    private let emptyLabel = UILabel()
++    private let footerLabel = UILabel()
++
++    init(session: CheatScannerSession) {
++        self.session = session
++        super.init(nibName: nil, bundle: nil)
++        modalPresentationStyle = .overFullScreen
++        modalTransitionStyle = .crossDissolve
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        setupViews()
++        syncUI()
++    }
++
++    private func setupViews() {
++        view.backgroundColor = .clear
++        backdropView.backgroundColor = UIColor(white: 0, alpha: 0.48)
++        backdropView.translatesAutoresizingMaskIntoConstraints = false
++        let tap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTap))
++        backdropView.addGestureRecognizer(tap)
++        view.addSubview(backdropView)
++
++        cardView.translatesAutoresizingMaskIntoConstraints = false
++        cardView.layer.cornerRadius = 18
++        cardView.layer.masksToBounds = true
++        cardView.layer.borderWidth = 1
++        cardView.layer.borderColor = UIColor(white: 1, alpha: 0.14).cgColor
++        view.addSubview(cardView)
++
++        let content = cardView.contentView
++        titleLabel.font = .systemFont(ofSize: 16, weight: .bold)
++        titleLabel.textColor = .white
++        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
++
++        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
++        badgeLabel.textColor = UIColor(red: 0.96, green: 0.93, blue: 0.86, alpha: 0.92)
++        badgeLabel.backgroundColor = UIColor(white: 1, alpha: 0.1)
++        badgeLabel.layer.cornerRadius = 8
++        badgeLabel.layer.masksToBounds = true
++        badgeLabel.textAlignment = .center
++
++        configureCompactPill(resetButton, title: text.tResetButton, filled: false)
++        resetButton.addTarget(self, action: #selector(onReset), for: .touchUpInside)
++        resetButton.accessibilityIdentifier = "scanner.reset"
++
++        configureCompactPill(hideButton, title: text.tHideButton, filled: false)
++        hideButton.addTarget(self, action: #selector(onHide), for: .touchUpInside)
++        hideButton.accessibilityIdentifier = "scanner.hide"
++
++        let headerSpacer = UIView()
++        let headerRow = UIStackView(arrangedSubviews: [titleLabel, badgeLabel, headerSpacer, resetButton, hideButton])
++        headerRow.axis = .horizontal
++        headerRow.alignment = .center
++        headerRow.spacing = 8
++
++        typeSegment.selectedSegmentTintColor = UIColor(red: 0.96, green: 0.93, blue: 0.86, alpha: 1)
++        typeSegment.setTitleTextAttributes([.foregroundColor: UIColor(white: 0.86, alpha: 1), .font: UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)], for: .normal)
++        typeSegment.setTitleTextAttributes([.foregroundColor: UIColor(white: 0.08, alpha: 1), .font: UIFont.monospacedSystemFont(ofSize: 12, weight: .bold)], for: .selected)
++        typeSegment.addTarget(self, action: #selector(onTypeChanged), for: .valueChanged)
++        typeSegment.accessibilityIdentifier = "scanner.type"
++
++        valueField.backgroundColor = UIColor(white: 1, alpha: 0.1)
++        valueField.textColor = .white
++        valueField.tintColor = UIColor(red: 0.96, green: 0.93, blue: 0.86, alpha: 1)
++        valueField.font = .monospacedDigitSystemFont(ofSize: 14, weight: .medium)
++        valueField.layer.cornerRadius = 10
++        valueField.layer.borderWidth = 1
++        valueField.layer.borderColor = UIColor(white: 1, alpha: 0.14).cgColor
++        valueField.autocorrectionType = .no
++        valueField.autocapitalizationType = .none
++        valueField.keyboardType = .numbersAndPunctuation
++        valueField.returnKeyType = .search
++        valueField.clearButtonMode = .whileEditing
++        valueField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
++        valueField.leftViewMode = .always
++        valueField.delegate = self
++        valueField.attributedPlaceholder = NSAttributedString(
++            string: text.tValuePlaceholder,
++            attributes: [.foregroundColor: UIColor(white: 1, alpha: 0.4)]
++        )
++        valueField.addTarget(self, action: #selector(onValueChanged), for: .editingChanged)
++        valueField.accessibilityIdentifier = "scanner.input"
++
++        configureCompactPill(primaryScanButton, title: text.tFirstScanButton, filled: true)
++        primaryScanButton.addTarget(self, action: #selector(onPrimaryScan), for: .touchUpInside)
++        primaryScanButton.setContentCompressionResistancePriority(.required, for: .horizontal)
++        primaryScanButton.accessibilityIdentifier = "scanner.primary"
++
++        spinner.color = UIColor(red: 0.96, green: 0.93, blue: 0.86, alpha: 1)
++        spinner.hidesWhenStopped = true
++
++        let inputRow = UIStackView(arrangedSubviews: [valueField, primaryScanButton, spinner])
++        inputRow.axis = .horizontal
++        inputRow.alignment = .center
++        inputRow.spacing = 8
++
++        refineRow.axis = .horizontal
++        refineRow.distribution = .fillEqually
++        refineRow.spacing = 6
++        let modes: [(ScanCompareMode, String)] = [
++            (.increased, text.tIncreasedButton),
++            (.decreased, text.tDecreasedButton),
++            (.changed, text.tChangedButton),
++            (.unchanged, text.tUnchangedButton),
++        ]
++        for (mode, title) in modes {
++            let btn = UIButton(type: .system)
++            configureCompactPill(btn, title: title, filled: false)
++            btn.tag = Int(mode.rawValue)
++            btn.addTarget(self, action: #selector(onRefineMode(_:)), for: .touchUpInside)
++            refineRow.addArrangedSubview(btn)
++            refineButtons.append((mode, btn))
++        }
++
++        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
++        statusLabel.numberOfLines = 2
++        statusLabel.textColor = UIColor(white: 1, alpha: 0.78)
++
++        tableView.backgroundColor = .clear
++        tableView.separatorColor = UIColor(white: 1, alpha: 0.08)
++        tableView.separatorInset = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
++        tableView.dataSource = self
++        tableView.delegate = self
++        tableView.keyboardDismissMode = .onDrag
++        tableView.rowHeight = 46
++        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "HitCell")
++
++        emptyLabel.font = .systemFont(ofSize: 13, weight: .regular)
++        emptyLabel.textColor = UIColor(white: 1, alpha: 0.58)
++        emptyLabel.textAlignment = .center
++        emptyLabel.numberOfLines = 0
++        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
++        tableView.addSubview(emptyLabel)
++
++        footerLabel.font = .systemFont(ofSize: 11, weight: .medium)
++        footerLabel.textColor = UIColor(white: 1, alpha: 0.55)
++        footerLabel.textAlignment = .center
++        footerLabel.numberOfLines = 2
++
++        let topStack = UIStackView(arrangedSubviews: [headerRow, typeSegment, inputRow, refineRow, statusLabel])
++        topStack.axis = .vertical
++        topStack.spacing = 8
++        topStack.translatesAutoresizingMaskIntoConstraints = false
++
++        tableView.translatesAutoresizingMaskIntoConstraints = false
++        content.addSubview(topStack)
++        content.addSubview(tableView)
++
++        let preferredHeight = cardView.heightAnchor.constraint(equalToConstant: 460)
++        preferredHeight.priority = .defaultHigh
++        let preferredWidth = cardView.widthAnchor.constraint(equalToConstant: 520)
++        preferredWidth.priority = .defaultHigh
++
++        NSLayoutConstraint.activate([
++            backdropView.topAnchor.constraint(equalTo: view.topAnchor),
++            backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
++            backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
++            backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
++
++            cardView.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
++            cardView.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
++            cardView.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -10),
++            cardView.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
++            cardView.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
++            preferredWidth,
++            preferredHeight,
++
++            valueField.heightAnchor.constraint(equalToConstant: 36),
++            primaryScanButton.heightAnchor.constraint(equalToConstant: 36),
++            typeSegment.heightAnchor.constraint(equalToConstant: 30),
++
++            topStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
++            topStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
++            topStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
++
++            tableView.topAnchor.constraint(equalTo: topStack.bottomAnchor, constant: 8),
++            tableView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
++            tableView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
++            tableView.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
++
++            emptyLabel.centerXAnchor.constraint(equalTo: tableView.frameLayoutGuide.centerXAnchor),
++            emptyLabel.centerYAnchor.constraint(equalTo: tableView.frameLayoutGuide.centerYAnchor),
++            emptyLabel.widthAnchor.constraint(lessThanOrEqualTo: tableView.frameLayoutGuide.widthAnchor, constant: -24),
++        ])
++
++        let centerY = cardView.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor)
++        centerY.priority = .defaultLow
++        centerY.isActive = true
++    }
++
++    private func configureCompactPill(_ button: UIButton, title: String, filled: Bool) {
++        var cfg = filled ? UIButton.Configuration.filled() : UIButton.Configuration.tinted()
++        cfg.title = title
++        cfg.cornerStyle = .capsule
++        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
++        if filled {
++            cfg.baseBackgroundColor = UIColor(red: 0.96, green: 0.93, blue: 0.86, alpha: 1)
++            cfg.baseForegroundColor = UIColor(white: 0.08, alpha: 1)
++        } else {
++            cfg.baseBackgroundColor = UIColor(white: 1, alpha: 0.14)
++            cfg.baseForegroundColor = .white
++        }
++        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
++            var out = incoming
++            out.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
++            return out
++        }
++        button.configuration = cfg
++    }
++
++    func syncUI() {
++        guard isViewLoaded else { return }
++        text = CheatsMenuTextPayload.current()
++        titleLabel.text = text.tScannerTitle
++        if session.hasActiveScan {
++            let hitsText = CheatsMenuTextPayload.format(text.tHitsSummary, String(session.totalHits))
++            badgeLabel.text = "  \(session.selectedType.shortLabel) · \(hitsText)  "
++            badgeLabel.isHidden = false
++        } else {
++            badgeLabel.text = "  \(session.selectedType.shortLabel)  "
++            badgeLabel.isHidden = false
++        }
++
++        if let idx = ScanValueType.allCases.firstIndex(of: session.selectedType) {
++            typeSegment.selectedSegmentIndex = idx
++        }
++        typeSegment.isEnabled = !session.hasActiveScan && !session.isSearching
++        if valueField.text != session.valueInput {
++            valueField.text = session.valueInput
++        }
++        valueField.isEnabled = !session.isSearching
++        primaryScanButton.isEnabled = !session.isSearching
++        var pCfg = primaryScanButton.configuration
++        pCfg?.title = session.hasActiveScan ? text.tEqualsButton : text.tFirstScanButton
++        primaryScanButton.configuration = pCfg
++
++        refineRow.isHidden = !session.hasActiveScan
++        for (_, btn) in refineButtons {
++            btn.isEnabled = session.hasActiveScan && !session.isSearching
++        }
++        resetButton.isHidden = !session.hasActiveScan
++        resetButton.isEnabled = !session.isSearching
++
++        if session.isSearching {
++            spinner.startAnimating()
++        } else {
++            spinner.stopAnimating()
++        }
++
++        if let msg = session.statusMessage, !msg.isEmpty {
++            statusLabel.text = msg
++            statusLabel.textColor = session.statusIsError
++                ? UIColor(red: 1.0, green: 0.45, blue: 0.42, alpha: 1)
++                : UIColor(red: 0.62, green: 0.92, blue: 0.68, alpha: 1)
++            statusLabel.isHidden = false
++        } else {
++            statusLabel.text = nil
++            statusLabel.isHidden = true
++        }
++
++        if session.hits.isEmpty {
++            emptyLabel.isHidden = false
++            emptyLabel.text = session.hasActiveScan ? text.tNoMatches : text.tEmptyPrompt
++        } else {
++            emptyLabel.isHidden = true
++        }
++
++        if session.totalHits > UInt64(session.hits.count), !session.hits.isEmpty {
++            footerLabel.text = CheatsMenuTextPayload.format(text.tHitsCappedNotice, String(session.hits.count), String(session.totalHits))
++            footerLabel.frame = CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 34)
++            tableView.tableFooterView = footerLabel
++        } else {
++            tableView.tableFooterView = nil
++        }
++
++        tableView.reloadData()
++    }
++
++    @objc private func handleBackdropTap() {
++        view.endEditing(true)
++        session.hidePanel()
++    }
++
++    @objc private func onHide() {
++        view.endEditing(true)
++        session.hidePanel()
++    }
++
++    @objc private func onReset() {
++        view.endEditing(true)
++        session.reset()
++    }
++
++    @objc private func onTypeChanged() {
++        let idx = typeSegment.selectedSegmentIndex
++        guard idx >= 0 && idx < ScanValueType.allCases.count else { return }
++        session.setType(ScanValueType.allCases[idx])
++    }
++
++    @objc private func onValueChanged() {
++        session.valueInput = valueField.text ?? ""
++    }
++
++    @objc private func onPrimaryScan() {
++        view.endEditing(true)
++        let input = valueField.text ?? ""
++        if session.hasActiveScan {
++            session.refineScan(mode: .eq, rawText: input, text: text)
++        } else {
++            session.startInitialScan(rawText: input, text: text)
++        }
++    }
++
++    @objc private func onRefineMode(_ sender: UIButton) {
++        view.endEditing(true)
++        guard let mode = ScanCompareMode(rawValue: Int32(sender.tag)) else { return }
++        session.refineScan(mode: mode, rawText: valueField.text ?? "", text: text)
++    }
++
++    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
++        onPrimaryScan()
++        return true
++    }
++
++    // MARK: - UITableViewDataSource & Delegate
++
++    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
++        session.hits.count
++    }
++
++    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
++        let cell = tableView.dequeueReusableCell(withIdentifier: "HitCell", for: indexPath)
++        cell.backgroundColor = .clear
++        cell.selectionStyle = .none
++        let hit = session.hits[indexPath.row]
++
++        var content = UIListContentConfiguration.subtitleCell()
++        content.text = hit.addressText
++        content.textProperties.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
++        content.textProperties.color = .white
++        content.secondaryText = hit.valueText
++        content.secondaryTextProperties.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
++        content.secondaryTextProperties.color = UIColor(red: 0.96, green: 0.93, blue: 0.86, alpha: 0.85)
++        cell.contentConfiguration = content
++
++        let modBtn = UIButton(type: .system)
++        configureCompactPill(modBtn, title: text.tModifyAction, filled: false)
++        modBtn.tag = indexPath.row
++        modBtn.addTarget(self, action: #selector(onModifyHit(_:)), for: .touchUpInside)
++
++        let saveBtn = UIButton(type: .system)
++        configureCompactPill(saveBtn, title: text.tSaveAction, filled: true)
++        saveBtn.tag = indexPath.row
++        saveBtn.isEnabled = session.canSaveCheat()
++        saveBtn.addTarget(self, action: #selector(onSaveHit(_:)), for: .touchUpInside)
++
++        let accessory = UIStackView(arrangedSubviews: [modBtn, saveBtn])
++        accessory.axis = .horizontal
++        accessory.spacing = 6
++        let size = accessory.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
++        accessory.frame = CGRect(origin: .zero, size: size)
++        cell.accessoryView = accessory
++        return cell
++    }
++
++    @objc private func onModifyHit(_ sender: UIButton) {
++        let row = sender.tag
++        guard row >= 0 && row < session.hits.count else { return }
++        let hit = session.hits[row]
++        let alert = UIAlertController(
++            title: text.tModifyTitle,
++            message: CheatsMenuTextPayload.format(text.tModifyMessage, hit.addressText),
++            preferredStyle: .alert
++        )
++        alert.addTextField { tf in
++            tf.text = hit.valueText
++            tf.keyboardType = .numbersAndPunctuation
++            tf.clearButtonMode = .whileEditing
++        }
++        alert.addAction(UIAlertAction(title: text.tCancelAction, style: .cancel))
++        alert.addAction(UIAlertAction(title: text.tConfirmAction, style: .default) { [weak self, weak alert] _ in
++            guard let self, let val = alert?.textFields?.first?.text else { return }
++            _ = self.session.writeHit(at: row, rawText: val, text: self.text)
++        })
++        present(alert, animated: true)
++    }
++
++    @objc private func onSaveHit(_ sender: UIButton) {
++        let row = sender.tag
++        guard row >= 0 && row < session.hits.count else { return }
++        let hit = session.hits[row]
++        let bid = session.buildID()
++        let msg = bid.isEmpty ? hit.addressText : CheatsMenuTextPayload.format(text.tSaveMessage, bid)
++        let alert = UIAlertController(title: text.tSaveTitle, message: msg, preferredStyle: .alert)
++        alert.addTextField { [weak self] tf in
++            guard let self else { return }
++            tf.placeholder = self.text.tCheatNamePlaceholder
++            tf.text = CheatsMenuTextPayload.format(self.text.tDefaultCheatName, hit.addressText)
++            tf.clearButtonMode = .whileEditing
++        }
++        alert.addTextField { tf in
++            tf.text = hit.valueText
++            tf.keyboardType = .numbersAndPunctuation
++            tf.clearButtonMode = .whileEditing
++        }
++        alert.addAction(UIAlertAction(title: text.tCancelAction, style: .cancel))
++        alert.addAction(UIAlertAction(title: text.tSaveConfirmAction, style: .default) { [weak self, weak alert] _ in
++            guard let self else { return }
++            let name = alert?.textFields?.first?.text ?? ""
++            let val = alert?.textFields?.dropFirst().first?.text
++            _ = self.session.saveHitAsCheat(at: row, name: name, rawText: val, text: self.text)
++        })
++        present(alert, animated: true)
++    }
++}
++
++@_cdecl("dm_cheat_scanner_teardown")
++public func dmCheatScannerTeardown() {
++    if Thread.isMainThread {
++        CheatScannerSession.shared.teardown()
++    } else {
++        DispatchQueue.main.async {
++            CheatScannerSession.shared.teardown()
++        }
++    }
++}
+diff --git a/dm/ios/Sources/LauncherRow.swift b/dm/ios/Sources/LauncherRow.swift
+index f4e8fddd..414c878f 100644
+--- a/dm/ios/Sources/LauncherRow.swift
++++ b/dm/ios/Sources/LauncherRow.swift
+@@ -163,6 +163,8 @@ enum Symbols {
+         "DM_ROTATION": "rotate.right",
+         "DM_SHOW_FPS": "gauge.with.dots.needle.67percent",
+         "DM_TOUCH_HAPTICS": "hand.tap",
++        "DM_TOUCH_SIZE": "hand.point.up.left",
++        "DM_TOUCH_STICK": "dpad",
+         "DM_MENU_BUTTON": "gearshape",
+         "DM_RUMBLE": "water.waves",
+         "DM_RUMBLE_GAIN": "dial.medium",
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+index ce0e5de3..ed57ce10 100644
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -334,6 +334,13 @@ - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+ - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }   // Edge gestures need two swipes, to avoid accidental exits
+ - (BOOL)prefersStatusBarHidden { return YES; }
+ - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return dm_rotation_vc_mask(); }
++- (void)viewDidDisappear:(BOOL)animated {
++    [super viewDidDisappear:animated];
++    if (!self.view.window) dm_cheat_scanner_teardown();
++}
++- (void)dealloc {
++    dm_cheat_scanner_teardown();
++}
+ @end
+ UIViewController *front_ios_root(void) { return [DmRootVC new]; }
+ 
+@@ -1158,6 +1165,7 @@ static void quit_changed(hq_phase was, hq_phase now, GCController *holder) {
+         if (was == HQ_SETTLE) dm_gamepad_pads_read();   // the game reads the controllers again, as they are now
+         break;
+     case HQ_QUIT:
++        dm_cheat_scanner_teardown();
+         quit_now();
+         break;
+     }
+@@ -1227,3 +1235,90 @@ void front_ios_quit_controllers(void) {
+ #endif
+     static int said; if (!said++) LOG("front end: the Home button setting is read on iOS 27, the Home hold works where the system lets the press through");
+ }
++
++// ---- In-game Cheats submenu & Memory Scanner bridge (GameMenuCheats.swift -> hle_cheats.c) ----
++_Static_assert(sizeof(DmMenuScanHit) == sizeof(dm_scan_hit_t), "DmMenuScanHit layout must match dm_scan_hit_t");
++_Static_assert(DM_SCAN_U8 == 1 && DM_SCAN_U16 == 2 && DM_SCAN_U32 == 3 && DM_SCAN_U64 == 4 && DM_SCAN_F32 == 5, "DM_SCAN_* type mismatch");
++_Static_assert(DM_SCAN_EQ == 0 && DM_SCAN_NE == 1 && DM_SCAN_GT == 2 && DM_SCAN_LT == 3 &&
++               DM_SCAN_INCREASED == 4 && DM_SCAN_DECREASED == 5 && DM_SCAN_UNCHANGED == 6 && DM_SCAN_CHANGED == 7, "DM_SCAN_* cmp mismatch");
++
++bool dm_menu_cheats_loaded(void) { return dm_cheats_found() != 0 && dm_cheats_ncheats() > 0; }
++bool dm_menu_cheats_master(void) { return dm_cheats_master() != 0; }
++void dm_menu_cheats_set_master(bool on) { dm_cheats_master_set(on ? 1 : 0); }
++int dm_menu_cheats_count(void) { return dm_cheats_ncheats(); }
++const char *dm_menu_cheat_name(int i) { return dm_cheat_name_at(i); }
++bool dm_menu_cheat_on(int i) { return dm_cheat_on_at(i) != 0; }
++int dm_menu_cheat_kind(int i) { return dm_cheat_kind_at(i); }
++int dm_menu_cheat_flags(int i) { return dm_cheat_flags_at(i); }
++const char *dm_menu_cheat_section(int i) { return dm_cheat_section_at(i); }
++const char *dm_menu_cheat_why(int i) { return dm_cheat_why_at(i); }
++int dm_menu_cheat_baked_kind(int i) { return dm_cheat_baked_kind_at(i); }
++uint64_t dm_menu_cheat_key_mask(int i) { return dm_cheat_key_mask_at(i); }
++void dm_menu_cheat_toggle(int i) { dm_cheat_toggle(i); }
++bool dm_menu_cheats_can_save(void) {
++    const char *dir = dm_cheats_dir_path();
++    const char *bid = dm_cheats_build();
++    return dir && dir[0] != '\0' && bid && bid[0] != '\0';
++}
++const char *dm_menu_cheats_build_id(void) { return dm_cheats_build(); }
++
++int dm_menu_scan_start(int type, uint64_t target_raw, uint64_t *total_out) {
++    size_t total = 0;
++    int kept = dm_cheat_scan_start(type, target_raw, &total);
++    if (total_out) *total_out = (uint64_t)total;
++    return kept;
++}
++int dm_menu_scan_refine(int cmp, uint64_t target_raw, uint64_t *total_out) {
++    size_t total = 0;
++    int kept = dm_cheat_scan_refine(cmp, target_raw, &total);
++    if (total_out) *total_out = (uint64_t)total;
++    return kept;
++}
++int dm_menu_scan_count(void) { return dm_cheat_scan_count(); }
++bool dm_menu_scan_get(int index, DmMenuScanHit *out) {
++    if (!out) return false;
++    dm_scan_hit_t hit;
++    if (dm_cheat_scan_get(index, &hit) != 0) return false;
++    out->region = hit.region;
++    out->type = hit.type;
++    out->reserved = hit.reserved;
++    out->offset = hit.offset;
++    out->value = hit.value;
++    return true;
++}
++bool dm_menu_scan_write(uint8_t region, uint64_t offset, int type, uint64_t value_raw) {
++    return dm_cheat_scan_write(region, offset, type, value_raw) == 0;
++}
++bool dm_menu_scan_format_cheat(const char *name, uint8_t region, uint64_t offset, int type, uint64_t value_raw, char *out, int cap) {
++    if (!out || cap <= 0) return false;
++    return dm_cheat_scan_format_cheat(name, region, offset, type, value_raw, out, (size_t)cap) >= 0;
++}
++bool dm_menu_scan_append_cheat(const char *name, uint8_t region, uint64_t offset, int type, uint64_t value_raw) {
++    const char *dir = dm_cheats_dir_path();
++    if (dir && dir[0]) {
++        [NSFileManager.defaultManager createDirectoryAtPath:@(dir) withIntermediateDirectories:YES attributes:nil error:nil];
++    }
++    return dm_cheat_scan_append_cheat(name, region, offset, type, value_raw) == 0;
++}
++void dm_menu_scan_reset(void) { dm_cheat_scan_reset(); }
++
++void dm_menu_present_view_controller(void *view_controller) {
++    if (!view_controller) return;
++    UIViewController *panel = (__bridge UIViewController *)view_controller;
++    UIViewController *host = g_root;
++    if (!host) {
++        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
++            if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
++                for (UIWindow *w in ((UIWindowScene *)s).windows) {
++                    if (w.isKeyWindow || !host) host = w.rootViewController;
++                }
++            }
++        }
++    }
++    while (host.presentedViewController && !host.presentedViewController.isBeingDismissed) {
++        if (host.presentedViewController == panel) return;
++        host = host.presentedViewController;
++    }
++    if (!host || panel.presentingViewController) return;
++    [host presentViewController:panel animated:YES completion:nil];
++}
+diff --git a/dm/ios/project-framework.yml b/dm/ios/project-framework.yml
+index 1a9326e5..323bd24f 100644
+--- a/dm/ios/project-framework.yml
++++ b/dm/ios/project-framework.yml
+@@ -160,6 +160,7 @@ targets:
+       - path: Sources/DmGamepad.m
+       - path: Sources/GameMenu.swift
+       - path: Sources/PrewarmUpload.swift
++      - path: Sources/GameMenuCheats.swift
+       - path: Sources/LauncherSettings.swift
+       - path: Sources/CloudSaves.m
+       - path: Sources/DataBookmark.m
+diff --git a/dm/ios/tests/duo/Sources/DuoHarnessRuntime.h b/dm/ios/tests/duo/Sources/DuoHarnessRuntime.h
+index 9d0d779c..d50cd72e 100644
+--- a/dm/ios/tests/duo/Sources/DuoHarnessRuntime.h
++++ b/dm/ios/tests/duo/Sources/DuoHarnessRuntime.h
+@@ -38,4 +38,23 @@ int dm_opmode(void);
+ DuoHarnessState duo_harness_state(void);
+ void duo_harness_clear(void);
+ 
++typedef struct {
++    char name[128];
++    char section[128];
++    char why[80];
++    int kind;
++    int flags;
++    int on;
++    int baked_kind;
++    uint64_t key_mask;
++} DuoHarnessCheatStub;
++
++void duo_harness_cheats_set(int found, int master, const char *dir, const char *build,
++                            const DuoHarnessCheatStub *items, int count);
++int duo_harness_scan_reset_count(void);
++void duo_harness_scan_set_hits(const dm_scan_hit_t *hits, int count, size_t total);
++int duo_harness_scan_write_count(void);
++int duo_harness_scan_append_count(void);
++int duo_harness_portrait_narrow(void);
++
+ FOUNDATION_EXPORT NSString * const DuoHarnessInputDidChangeNotification;
+diff --git a/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m b/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m
+index dce1e0e5..afb4eec6 100644
+--- a/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m
++++ b/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m
+@@ -26,10 +26,19 @@ DuoHarnessState duo_harness_state(void) {
+     return value;
+ }
+ 
++typedef void (*duo_harness_clear_fn)(void);
++static duo_harness_clear_fn g_clear_hooks[16];
++static int g_clear_hook_count;
++
++void duo_harness_register_clear_hook(duo_harness_clear_fn fn) {
++    if (fn && g_clear_hook_count < 16) g_clear_hooks[g_clear_hook_count++] = fn;
++}
++
+ void duo_harness_clear(void) {
+     pthread_mutex_lock(&g_input_lock);
+     memset(&g_state, 0, sizeof(g_state));
+     pthread_mutex_unlock(&g_input_lock);
++    for (int i = 0; i < g_clear_hook_count; i++) g_clear_hooks[i]();
+ }
+ 
+ void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+diff --git a/dm/ios/tests/duo/Sources/DuoStubsCheats.m b/dm/ios/tests/duo/Sources/DuoStubsCheats.m
+new file mode 100644
+index 00000000..82f9fe4d
+--- /dev/null
++++ b/dm/ios/tests/duo/Sources/DuoStubsCheats.m
+@@ -0,0 +1,128 @@
++#import "DuoHarnessRuntime.h"
++#include "dm.h"
++#include <stdio.h>
++#include <string.h>
++
++extern void duo_harness_register_clear_hook(void (*fn)(void));
++
++// ---- Cheats & Memory Scanner stubs for DuoHarnessTests ----
++static int g_stub_cheats_found = 0;
++static int g_stub_cheats_master = 1;
++static char g_stub_cheats_dir[256] = "";
++static char g_stub_cheats_build[32] = "";
++static DuoHarnessCheatStub g_stub_cheats[32];
++static int g_stub_ncheats = 0;
++
++static dm_scan_hit_t g_stub_hits[64];
++static int g_stub_nhits = 0;
++static size_t g_stub_scan_total = 0;
++static int g_stub_scan_reset_calls = 0;
++static int g_stub_scan_write_calls = 0;
++static int g_stub_scan_append_calls = 0;
++
++void duo_harness_cheats_set(int found, int master, const char *dir, const char *build,
++                            const DuoHarnessCheatStub *items, int count) {
++    g_stub_cheats_found = found;
++    g_stub_cheats_master = master;
++    strlcpy(g_stub_cheats_dir, dir ? dir : "", sizeof g_stub_cheats_dir);
++    strlcpy(g_stub_cheats_build, build ? build : "", sizeof g_stub_cheats_build);
++    g_stub_ncheats = count > 32 ? 32 : (count < 0 ? 0 : count);
++    if (items && g_stub_ncheats > 0) memcpy(g_stub_cheats, items, (size_t)g_stub_ncheats * sizeof(*items));
++}
++
++int duo_harness_scan_reset_count(void) { return g_stub_scan_reset_calls; }
++void duo_harness_scan_set_hits(const dm_scan_hit_t *hits, int count, size_t total) {
++    g_stub_nhits = count > 64 ? 64 : (count < 0 ? 0 : count);
++    if (hits && g_stub_nhits > 0) memcpy(g_stub_hits, hits, (size_t)g_stub_nhits * sizeof(*hits));
++    g_stub_scan_total = total;
++}
++int duo_harness_scan_write_count(void) { return g_stub_scan_write_calls; }
++int duo_harness_scan_append_count(void) { return g_stub_scan_append_calls; }
++void dm_host_teardown_for_shell(void) {}
++void front_web_close(void) {}
++
++static void duo_harness_cheats_clear(void) {
++    g_stub_cheats_found = 0;
++    g_stub_cheats_master = 1;
++    g_stub_cheats_dir[0] = '\0';
++    g_stub_cheats_build[0] = '\0';
++    memset(g_stub_cheats, 0, sizeof g_stub_cheats);
++    g_stub_ncheats = 0;
++    memset(g_stub_hits, 0, sizeof g_stub_hits);
++    g_stub_nhits = 0;
++    g_stub_scan_total = 0;
++    g_stub_scan_reset_calls = 0;
++    g_stub_scan_write_calls = 0;
++    g_stub_scan_append_calls = 0;
++}
++
++int dm_cheats_found(void) { return g_stub_cheats_found; }
++int dm_cheats_ncheats(void) { return g_stub_ncheats; }
++const char *dm_cheats_build(void) { return g_stub_cheats_build; }
++const char *dm_cheats_dir_path(void) { return g_stub_cheats_dir; }
++const char *dm_cheat_name_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].name : ""; }
++const char *dm_cheat_why_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].why : ""; }
++int dm_cheat_kind_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].kind : 2; }
++int dm_cheat_flags_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].flags : 0; }
++const char *dm_cheat_section_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].section : ""; }
++int dm_cheat_on_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].on : 0; }
++int dm_cheat_baked_kind_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].baked_kind : 0; }
++uint64_t dm_cheat_key_mask_at(int i) { return (i >= 0 && i < g_stub_ncheats) ? g_stub_cheats[i].key_mask : 0; }
++void dm_cheat_toggle(int i) {
++    if (i >= 0 && i < g_stub_ncheats && g_stub_cheats[i].kind == 0) {
++        g_stub_cheats[i].on = !g_stub_cheats[i].on;
++    }
++}
++int dm_cheats_master(void) { return g_stub_cheats_master; }
++void dm_cheats_master_set(int on) { g_stub_cheats_master = on ? 1 : 0; }
++
++int dm_cheat_scan_start(int type, uint64_t target_raw, size_t *total_out) {
++    (void)type; (void)target_raw;
++    if (total_out) *total_out = g_stub_scan_total;
++    return g_stub_nhits;
++}
++int dm_cheat_scan_refine(int cmp, uint64_t target_raw, size_t *total_out) {
++    (void)cmp; (void)target_raw;
++    if (total_out) *total_out = g_stub_scan_total;
++    return g_stub_nhits;
++}
++int dm_cheat_scan_count(void) { return g_stub_nhits; }
++int dm_cheat_scan_get(int index, dm_scan_hit_t *out) {
++    if (!out || index < 0 || index >= g_stub_nhits) return -1;
++    *out = g_stub_hits[index];
++    return 0;
++}
++int dm_cheat_scan_write(uint8_t region, uint64_t offset, int type, uint64_t value_raw) {
++    (void)region; (void)offset; (void)type; (void)value_raw;
++    g_stub_scan_write_calls++;
++    return 0;
++}
++int dm_cheat_scan_format_cheat(const char *name, uint8_t region, uint64_t offset, int type, uint64_t value_raw, char *out, size_t cap) {
++    (void)type;
++    if (!name || !out || cap == 0) return -1;
++    return snprintf(out, cap, "[%s]\n04%X00000 %08llX %08X\n", name, (unsigned)region, (unsigned long long)offset, (uint32_t)value_raw);
++}
++int dm_cheat_scan_append_cheat(const char *name, uint8_t region, uint64_t offset, int type, uint64_t value_raw) {
++    (void)region; (void)offset; (void)type;
++    g_stub_scan_append_calls++;
++    if (g_stub_ncheats < 32 && name) {
++        DuoHarnessCheatStub *c = &g_stub_cheats[g_stub_ncheats++];
++        memset(c, 0, sizeof *c);
++        strlcpy(c->name, name, sizeof c->name);
++        c->kind = 0;
++        c->on = 0;
++        g_stub_cheats_found = 1;
++        (void)value_raw;
++    }
++    return 0;
++}
++void dm_cheat_scan_reset(void) {
++    g_stub_scan_reset_calls++;
++    g_stub_nhits = 0;
++    g_stub_scan_total = 0;
++}
++
++__attribute__((constructor))
++static void duo_stubs_cheats_register(void) {
++    duo_harness_register_clear_hook(duo_harness_cheats_clear);
++}
+diff --git a/dm/ios/tests/duo/Tests/DuoGameMenuTests.swift b/dm/ios/tests/duo/Tests/DuoGameMenuTests.swift
+index f578afa1..d24695f5 100644
+--- a/dm/ios/tests/duo/Tests/DuoGameMenuTests.swift
++++ b/dm/ios/tests/duo/Tests/DuoGameMenuTests.swift
+@@ -1,34 +1,303 @@
+ import XCTest
++import UIKit
+ @testable import DuoHarness
+ 
++private final class MockScannerBackend: CheatScannerBackend {
++    var startHandler: ((ScanValueType, UInt64) -> (stored: Int, total: UInt64))?
++    var refineHandler: ((ScanCompareMode, UInt64) -> (stored: Int, total: UInt64))?
++    var hits: [ScanHitItem] = []
++    var writeResult = true
++    var appendResult = true
++    var canSave = true
++    var bid = "1111111111111111"
++    var resetCalls = 0
++    var writeCalls: [(UInt8, UInt64, ScanValueType, UInt64)] = []
++    var appendCalls: [(String, UInt8, UInt64, ScanValueType, UInt64)] = []
++
++    func startScan(type: ScanValueType, targetRaw: UInt64) -> (stored: Int, total: UInt64) {
++        startHandler?(type, targetRaw) ?? (hits.count, UInt64(hits.count))
++    }
++
++    func refineScan(cmp: ScanCompareMode, targetRaw: UInt64) -> (stored: Int, total: UInt64) {
++        refineHandler?(cmp, targetRaw) ?? (hits.count, UInt64(hits.count))
++    }
++
++    func fetchHits(limit: Int, type: ScanValueType) -> [ScanHitItem] {
++        Array(hits.prefix(limit))
++    }
++
++    func writeValue(region: UInt8, offset: UInt64, type: ScanValueType, valueRaw: UInt64) -> Bool {
++        writeCalls.append((region, offset, type, valueRaw))
++        return writeResult
++    }
++
++    func appendCheat(name: String, region: UInt8, offset: UInt64, type: ScanValueType, valueRaw: UInt64) -> Bool {
++        appendCalls.append((name, region, offset, type, valueRaw))
++        return appendResult
++    }
++
++    func canSaveCheat() -> Bool { canSave }
++    func buildID() -> String { bid }
++    func resetScan() { resetCalls += 1 }
++}
++
+ final class DuoGameMenuTests: XCTestCase {
++    override func setUp() {
++        super.setUp()
++        unsetenv("DM_CHEATS_MENU_TEXT")
++        duo_harness_clear()
++        dm_cheat_scanner_teardown()
++    }
++
++    override func tearDown() {
++        unsetenv("DM_CHEATS_MENU_TEXT")
++        duo_harness_clear()
++        dm_cheat_scanner_teardown()
++        super.tearDown()
++    }
++
+     func testMenuLabelsAcceptLaunchAndEnvFilePayloads() {
+-        let words = ["Plus de réglages", "Disposition de la manette", "Tactile", "Défini dans env.txt", "Prendre une capture", "Commandes tactiles"]
++        let words = ["Plus de réglages", "Disposition de la manette", "Tactile", "Défini dans env.txt", "Prendre une capture", "Commandes tactiles", "%@, défini dans env.txt"]
+         for separator in ["\n", "\\n"] {
+             let payload = words.joined(separator: separator)
+             XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: payload) }, words)
+         }
+-        // Older front ends sending four or five lines keep their translations and fall back to English for newer entries.
++        // Older front ends sending four, five or six lines keep their translations and fall back to English for newer entries.
++        let six = Array(words.prefix(6))
++        for separator in ["\n", "\\n"] {
++            let payload = six.joined(separator: separator)
++            XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: payload) }, six + ["%@, set in env.txt"])
++        }
+         let five = Array(words.prefix(5))
+         for separator in ["\n", "\\n"] {
+             let payload = five.joined(separator: separator)
+-            XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: payload) }, five + ["Touch controls"])
++            XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: payload) }, five + ["Touch controls", "%@, set in env.txt"])
+         }
+         let four = Array(words.prefix(4))
+         for separator in ["\n", "\\n"] {
+             let payload = four.joined(separator: separator)
+-            XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: payload) }, four + ["Take Screenshot", "Touch controls"])
++            XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: payload) }, four + ["Take Screenshot", "Touch controls", "%@, set in env.txt"])
+         }
+     }
+ 
+     func testMissingMenuLabelsKeepTheirEnglishFallbacks() {
+-        let defaults = ["More settings on the start screen", "Controller layout", "Tap", "Set in env.txt", "Take Screenshot", "Touch controls"]
++        let defaults = ["More settings on the start screen", "Controller layout", "Tap", "Set in env.txt", "Take Screenshot", "Touch controls", "%@, set in env.txt"]
+         XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: nil) }, defaults)
+         let partial = "Plus de réglages\n \t\nTactile"
+         XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: partial) },
+-                       ["Plus de réglages", "Controller layout", "Tactile", "Set in env.txt", "Take Screenshot", "Touch controls"])
++                       ["Plus de réglages", "Controller layout", "Tactile", "Set in env.txt", "Take Screenshot", "Touch controls", "%@, set in env.txt"])
+         let legacy = "Plus de réglages\\nDisposition de la manette"
+         XCTAssertEqual(GameMenuText.allCases.map { GameMenuText.line($0, in: legacy) },
+-                       ["Plus de réglages", "Disposition de la manette", "Tap", "Set in env.txt", "Take Screenshot", "Touch controls"])
++                       ["Plus de réglages", "Disposition de la manette", "Tap", "Set in env.txt", "Take Screenshot", "Touch controls", "%@, set in env.txt"])
++    }
++
++    func testTouchMenuLabelsAcceptPayloadsAndFallBackToEnglish() {
++        let words = ["Taille", "Opacité", "Inverser A/B et X/Y", "Stick gauche", "Croix", "Stick droit", "L3 / R3", "Réinitialiser"]
++        for separator in ["\n", "\\n"] {
++            let payload = words.joined(separator: separator)
++            XCTAssertEqual(TouchMenuText.allCases.map { TouchMenuText.line($0, in: payload) }, words)
++        }
++        let defaults = ["Size", "Opacity", "Swap A/B and X/Y", "Left stick", "D-pad", "Right stick", "L3 / R3", "Reset"]
++        XCTAssertEqual(TouchMenuText.allCases.map { TouchMenuText.line($0, in: nil) }, defaults)
++        let partial = "Taille\n \t\nInverser"
++        XCTAssertEqual(TouchMenuText.allCases.map { TouchMenuText.line($0, in: partial) },
++                       ["Taille", "Opacity", "Inverser", "Left stick", "D-pad", "Right stick", "L3 / R3", "Reset"])
++    }
++
++    func testShellMenuOmitsRestartOnlyPictureShapeChoice() {
++        let suiteName = "com.nx2apple.tests.pictureshape.\(UUID().uuidString)"
++        let defaults = UserDefaults(suiteName: suiteName)!
++        defer { defaults.removePersistentDomain(forName: suiteName) }
++        let json = """
++        {"suiteName":"\(suiteName)","items":[{"env":"DM_SCREEN_ASPECT","kind":"choice","label":"Picture shape","effectiveDefault":"auto","options":[["auto","Match screen"],["portrait-full","Portrait full screen"],["1.43","iPhone Duo screen (1.43:1)"],["0","16:9 (Switch)"]]}]}
++        """
++        setenv("DM_SHELL_MENU", json, 1)
++        defer { unsetenv("DM_SHELL_MENU") }
++        let menu = Unmanaged<UIMenu>.fromOpaque(dmGameMenu()).takeRetainedValue()
++        XCTAssertEqual(menu.title, "More settings on the start screen")
++    }
++
++    func testCheatsSubmenuHasNoLeadingIcon() {
++        let defaultMenu = cheatsSubmenu() as? UIMenu
++        XCTAssertNotNil(defaultMenu)
++        XCTAssertEqual(defaultMenu?.title, "Cheats")
++        XCTAssertNil(defaultMenu?.image)
++
++        let payload = "{\"cheatsTitle\":\"金手指\"}"
++        setenv("DM_CHEATS_MENU_TEXT", payload, 1)
++        let localizedMenu = cheatsSubmenu() as? UIMenu
++        XCTAssertEqual(localizedMenu?.title, "金手指")
++        XCTAssertNil(localizedMenu?.image)
++    }
++
++    func testCheatsSubmenuClassificationAndDeferredState() {
++        var stubs: [DuoHarnessCheatStub] = [
++            makeStub(name: "Master Code", section: "", why: "", kind: 1, flags: 0, on: 1, baked: 1),
++            makeStub(name: "SectionStart", section: "Combat", why: "", kind: 3, flags: 2, on: 0, baked: 0),
++            makeStub(name: "Infinite HP", section: "Combat", why: "", kind: 0, flags: 0, on: 1, baked: 0),
++            makeStub(name: "Need Bake Code", section: "Combat", why: "", kind: 0, flags: 0, on: 0, baked: 3),
++            makeStub(name: "Broken Entry", section: "Combat", why: " (unsupported opcode 9)", kind: 2, flags: 0, on: 0, baked: 0),
++            makeStub(name: "Credits Label", section: "", why: "", kind: 3, flags: 1, on: 0, baked: 0),
++        ]
++        duo_harness_cheats_set(1, 1, "/tmp/cheats", "1111111111111111", &stubs, Int32(stubs.count))
++
++        let payload = CheatsMenuTextPayload.current()
++        let classified = CheatMenuClassifier.classifyAll(text: payload)
++        XCTAssertEqual(classified.count, 5)
++        XCTAssertEqual(classified[0].name, "Master Code")
++        XCTAssertTrue(classified[0].isOn)
++        XCTAssertTrue(classified[0].isDisabled)
++        XCTAssertEqual(classified[0].subtitle, "Always on")
++
++        XCTAssertEqual(classified[1].name, "Infinite HP")
++        XCTAssertEqual(classified[1].section, "Combat")
++        XCTAssertTrue(classified[1].isOn)
++        XCTAssertFalse(classified[1].isDisabled)
++
++        XCTAssertEqual(classified[2].name, "Need Bake Code")
++        XCTAssertFalse(classified[2].isOn)
++        XCTAssertTrue(classified[2].isDisabled)
++        XCTAssertEqual(classified[2].subtitle, "Needs builder bake")
++
++        XCTAssertEqual(classified[3].name, "Broken Entry")
++        XCTAssertFalse(classified[3].isOn)
++        XCTAssertTrue(classified[3].isDisabled)
++        XCTAssertEqual(classified[3].subtitle, "unsupported opcode 9")
++
++        XCTAssertEqual(classified[4].name, "Credits Label")
++        XCTAssertTrue(classified[4].isLabel)
++        XCTAssertTrue(classified[4].isDisabled)
++
++        let menuItems = buildCheatsMenuElements()
++        XCTAssertGreaterThanOrEqual(menuItems.count, 3)
++
++        // Toggle plain cheat updates C stub immediately
++        dm_menu_cheat_toggle(2)
++        XCTAssertFalse(dm_menu_cheat_on(2))
++
++        // Master switch toggle
++        dm_menu_cheats_set_master(false)
++        XCTAssertFalse(dm_menu_cheats_master())
++        dm_menu_cheats_set_master(true)
++        XCTAssertTrue(dm_menu_cheats_master())
++    }
++
++    func testScanValueCodecSupportsAllTypesAndRejectsInvalidInput() {
++        XCTAssertEqual(ScanValueCodec.encode("255", type: .u8), 255)
++        XCTAssertNil(ScanValueCodec.encode("256", type: .u8))
++        XCTAssertEqual(ScanValueCodec.encode("-1", type: .u8), 255)
++        XCTAssertEqual(ScanValueCodec.encode("0x1234", type: .u16), 0x1234)
++        XCTAssertNil(ScanValueCodec.encode("70000", type: .u16))
++        XCTAssertEqual(ScanValueCodec.encode("999999", type: .u32), 999999)
++        XCTAssertEqual(ScanValueCodec.encode("0x1122334455667788", type: .u64), 0x1122334455667788)
++        let fBits = ScanValueCodec.encode("12.5", type: .f32)
++        XCTAssertEqual(fBits, UInt64(Float(12.5).bitPattern))
++        XCTAssertEqual(ScanValueCodec.decode(fBits ?? 0, type: .f32), "12.5")
++        XCTAssertNil(ScanValueCodec.encode("nan", type: .f32))
++        XCTAssertNil(ScanValueCodec.encode("abc", type: .u32))
++        XCTAssertEqual(ScanValueCodec.formatAddress(region: 0, offset: 0x4920), "main+0x4920")
++        XCTAssertEqual(ScanValueCodec.formatAddress(region: 1, offset: 0x200), "heap+0x200")
++    }
++
++    func testScannerGenerationPreventsStaleBackgroundOverwrite() {
++        let backend = MockScannerBackend()
++        let started = expectation(description: "background scan started")
++        let release = DispatchSemaphore(value: 0)
++        backend.hits = [ScanHitItem(region: 1, type: .u32, offset: 0x200, valueRaw: 777)]
++        backend.startHandler = { _, _ in
++            started.fulfill()
++            release.wait()
++            return (1, 1)
++        }
++
++        let session = CheatScannerSession(backend: backend, installNotifications: false)
++        let done = expectation(description: "scan callback finished")
++        session.startInitialScan(rawText: "777") {
++            done.fulfill()
++        }
++        wait(for: [started], timeout: 2)
++        XCTAssertTrue(session.isSearching)
++
++        // Reset before background scan returns -> increments generation
++        session.reset()
++        XCTAssertFalse(session.isSearching)
++        XCTAssertFalse(session.hasActiveScan)
++        XCTAssertEqual(backend.resetCalls, 1)
++
++        release.signal()
++        wait(for: [done], timeout: 2)
++
++        // Stale scan result must NOT repopulate session
++        XCTAssertFalse(session.hasActiveScan)
++        XCTAssertTrue(session.hits.isEmpty)
++        XCTAssertEqual(session.totalHits, 0)
++    }
++
++    func testScannerSessionRetainsStateAcrossHideAndClearsOnTeardown() {
++        var hit = dm_scan_hit_t(region: 1, type: 3, reserved: 0, offset: 0x200, value: 900)
++        duo_harness_scan_set_hits(&hit, 1, 1)
++        duo_harness_cheats_set(1, 1, "/tmp/cheats", "1111111111111111", nil, 0)
++
++        let session = CheatScannerSession.shared
++        let scanDone = expectation(description: "initial scan completes")
++        session.startInitialScan(rawText: "900") {
++            scanDone.fulfill()
++        }
++        wait(for: [scanDone], timeout: 2)
++
++        XCTAssertTrue(session.hasActiveScan)
++        XCTAssertEqual(session.hits.count, 1)
++
++        // Layout check in portrait and landscape
++        let vc = CheatScannerViewController(session: session)
++        vc.loadViewIfNeeded()
++        vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
++        vc.view.setNeedsLayout()
++        vc.view.layoutIfNeeded()
++        vc.view.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
++        vc.view.setNeedsLayout()
++        vc.view.layoutIfNeeded()
++
++        // Hide preserves session
++        session.hidePanel()
++        XCTAssertTrue(session.hasActiveScan)
++        XCTAssertEqual(session.hits.count, 1)
++
++        // Modify & Save append cheat
++        XCTAssertTrue(session.writeHit(at: 0, rawText: "9999"))
++        XCTAssertEqual(session.hits[0].valueText, "9999")
++        XCTAssertEqual(duo_harness_scan_write_count(), 1)
++
++        XCTAssertTrue(session.saveHitAsCheat(at: 0, name: "Scanned Gold", rawText: "9999"))
++        XCTAssertEqual(duo_harness_scan_append_count(), 1)
++        XCTAssertEqual(dm_menu_cheats_count(), 1)
++
++        // Teardown clears session and invokes C reset
++        let resetsBefore = duo_harness_scan_reset_count()
++        dm_cheat_scanner_teardown()
++        XCTAssertFalse(session.hasActiveScan)
++        XCTAssertTrue(session.hits.isEmpty)
++        XCTAssertEqual(duo_harness_scan_reset_count(), resetsBefore + 1)
++    }
++
++    private func makeStub(name: String, section: String, why: String, kind: Int32, flags: Int32, on: Int32, baked: Int32) -> DuoHarnessCheatStub {
++        var stub = DuoHarnessCheatStub()
++        copyCString(name, into: &stub.name)
++        copyCString(section, into: &stub.section)
++        copyCString(why, into: &stub.why)
++        stub.kind = kind
++        stub.flags = flags
++        stub.on = on
++        stub.baked_kind = baked
++        return stub
++    }
++
++    private func copyCString<T>(_ string: String, into tuple: inout T) {
++        withUnsafeMutableBytes(of: &tuple) { buf in
++            buf.initializeMemory(as: UInt8.self, repeating: 0)
++            let utf8 = Array(string.utf8)
++            let count = min(utf8.count, buf.count - 1)
++            for i in 0..<count { buf[i] = utf8[i] }
++        }
+     }
+ }
+diff --git a/dm/ios/tests/duo/Tests/DuoHarnessTests-Bridging-Header.h b/dm/ios/tests/duo/Tests/DuoHarnessTests-Bridging-Header.h
+new file mode 100644
+index 00000000..dfa426e7
+--- /dev/null
++++ b/dm/ios/tests/duo/Tests/DuoHarnessTests-Bridging-Header.h
+@@ -0,0 +1,2 @@
++#import "DuoHarnessRuntime.h"
++#import "DmGameMenu.h"
+diff --git a/dm/ios/tests/duo/Tests/DuoHarnessTests.m b/dm/ios/tests/duo/Tests/DuoHarnessTests.m
+index 1b9b39c5..10af76cc 100644
+--- a/dm/ios/tests/duo/Tests/DuoHarnessTests.m
++++ b/dm/ios/tests/duo/Tests/DuoHarnessTests.m
+@@ -2801,6 +2801,7 @@ - (void)testPortraitFullScreenAspectExtendsPicturePastDynamicIslandAndLatchesSta
+         setenv("DM_SCREEN_ASPECT", "auto", 1);
+         front_ios_resolve_auto_screen_aspect(pmPortrait, pmInsets, 0, NO);
+         XCTAssertEqualObjects(@(getenv("DM_SCREEN_ASPECT")), @"1.333");
++        XCTAssertEqual(duo_harness_portrait_narrow(), 1);
+ 
+         // 2. DM_SCREEN_ASPECT=portrait-full resolves exact full-top slot ratio (440 / 478 = 0.921) even when window starts landscape.
+         setenv("DM_SCREEN_ASPECT", "portrait-full", 1);
+@@ -2808,17 +2809,20 @@ - (void)testPortraitFullScreenAspectExtendsPicturePastDynamicIslandAndLatchesSta
+         double resolved = atof(getenv("DM_SCREEN_ASPECT"));
+         XCTAssertEqualWithAccuracy(resolved, 440.0 / 478.0, 0.002);
+         XCTAssertGreaterThanOrEqual(resolved, 0.85);
++        XCTAssertEqual(duo_harness_portrait_narrow(), 1);
+ 
+         // 3. Landscape treats DM_SCREEN_ASPECT=portrait-full like auto (16:9 on phone) and clears narrow portrait flag.
+         setenv("DM_ROTATION", "landscape", 1);
+         setenv("DM_SCREEN_ASPECT", "portrait-full", 1);
+         front_ios_resolve_auto_screen_aspect(CGSizeMake(956, 440), UIEdgeInsetsMake(0, 62, 20, 62), 0, NO);
+         XCTAssertEqualObjects(@(getenv("DM_SCREEN_ASPECT")), @"0");
++        XCTAssertEqual(duo_harness_portrait_narrow(), 0);
+ 
+         // 4. iPad portrait (744x1133) keeps wide 1920px output (portrait_narrow == 0).
+         setenv("DM_ROTATION", "portrait", 1);
+         setenv("DM_SCREEN_ASPECT", "auto", 1);
+         front_ios_resolve_auto_screen_aspect(CGSizeMake(744, 1133), UIEdgeInsetsMake(24, 0, 20, 0), 0, NO);
++        XCTAssertEqual(duo_harness_portrait_narrow(), 0);
+ 
+         // 5. Explicit 1.43 and 0 stay unchanged in portrait and keep the standard 4:3 frame below the Dynamic Island.
+         setenv("DM_SCREEN_ASPECT", "1.43", 1);
+diff --git a/dm/ios/tests/duo/project.yml b/dm/ios/tests/duo/project.yml
+index 53ed1dfd..f76ecb08 100644
+--- a/dm/ios/tests/duo/project.yml
++++ b/dm/ios/tests/duo/project.yml
+@@ -14,6 +14,7 @@ targets:
+       - path: ../../Sources/DmHostingController.swift
+       - path: ../../Sources/GameMenu.swift
+       - path: ../../Sources/PrewarmUpload.swift
++      - path: ../../Sources/GameMenuCheats.swift
+       - path: ../../Sources/LauncherSettings.swift
+       - path: ../../Sources/DmGamepad.m
+       - path: ../../Sources/front_ios.m
+@@ -93,6 +94,7 @@ targets:
+           - $(SRCROOT)/Sources
+         TEST_HOST: $(BUILT_PRODUCTS_DIR)/DuoHarness.app/DuoHarness
+         BUNDLE_LOADER: $(TEST_HOST)
++        SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/Tests/DuoHarnessTests-Bridging-Header.h
+         CLANG_ENABLE_OBJC_ARC: YES
+         CODE_SIGN_STYLE: Automatic
+         DEVELOPMENT_TEAM: ""
+diff --git a/dm/tools/tests/test_launcher_settings.py b/dm/tools/tests/test_launcher_settings.py
+index fac294c4..a99349ed 100644
+--- a/dm/tools/tests/test_launcher_settings.py
++++ b/dm/tools/tests/test_launcher_settings.py
+@@ -220,6 +220,13 @@ class LauncherSettingsTests(unittest.TestCase):
+         self.assertNotIn('DM_BC6H_RGB9E5', build(BOTW, 'nvn'))   # no tex_bc_cpu in its profile
+         self.assertNotIn('DM_BC6H_RGB9E5', build('0100F2C0115B6000', 'vulkan'))
+ 
++    def test_touch_controls_size_and_stick_are_rows_of_a_standalone_app(self):   # #991: the shell's two touch-control choices, in a game's own app
++        rows = build(BOTW, 'nvn')
++        size, stick = rows['DM_TOUCH_SIZE'], rows['DM_TOUCH_STICK']
++        self.assertEqual((size['section'], size['default'], size['options']), ('Controls', 'medium', [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']]))
++        self.assertEqual((stick['section'], stick['default'], stick['options']), ('Controls', 'corner', [['corner', 'Corner'], ['higher', 'Higher'], ['inward', 'Inward']]))
++        self.assertFalse({'DM_TOUCH_SIZE', 'DM_TOUCH_STICK'} & set(build(BOTW, 'nvn', 'mac')))   # a Mac has no touch controls
++
+     def test_hold_frames_takes_on_and_off(self):   # the host reads DM_FPS_HOLD as on / off (hle_nvn.c), not 1 / 0
+         s = build(BOTW, 'nvn')['DM_FPS_HOLD']
+         self.assertEqual((s['on'], s['off'], s['default']), ('on', 'off', 'on'))
+@@ -242,7 +249,7 @@ class LauncherSettingsTests(unittest.TestCase):
+     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
+         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
+         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
+-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
++        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_TOUCH_SIZE', 'DM_TOUCH_STICK', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
+         menu = ios['DM_MENU_BUTTON']
+         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
+         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
+-- 
+2.54.0 (Apple Git-157)
+

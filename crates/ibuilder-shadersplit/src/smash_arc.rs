@@ -80,6 +80,141 @@ fn u32at(fs: &[u8], at: u64) -> Result<u64, String> {
     word(fs, at, 4)
 }
 
+fn v1_files(
+    fs: &[u8],
+    file_off: u64,
+    archive_size: u64,
+    regions: bool,
+    label: &str,
+) -> Result<Vec<Entry>, String> {
+    if fs.len() < 0x68 {
+        return Err(format!("{label}: truncated launch file system header"));
+    }
+    let c = |i: u64| u32at(fs, 4 * i);
+    let (size, ndir, noff, ndata, nchild, ninfo, noff2, ndata2, a, b) = (
+        c(0)?,
+        c(1)?,
+        c(2)?,
+        c(4)?,
+        c(6)?,
+        c(7)?,
+        c(8)?,
+        c(9)?,
+        c(10)?,
+        c(11)?,
+    );
+    if size != fs.len() as u64 || (a, b) != (0x10, 0x10) {
+        return Err(format!("{label}: unknown uncompressed file system layout"));
+    }
+    let nregion = fs[0x30] as u64;
+    let part1 = u32at(fs, 0x38)?;
+    let part2 = u32at(fs, 0x3c)?;
+    let music = u32at(fs, 0x40)?;
+    let dirs = 0x68 + part1 * 20 + part2 * 4 + music * 16 + nregion * 12;
+    let offsets = dirs + ndir * 0x34;
+    let infos = offsets + (noff + noff2) * 0x1c + nchild * 8;
+    let data = infos + ninfo * 40;
+    if data + (ndata + ndata2) * 16 > size {
+        return Err(format!(
+            "{label}: launch file system tables exceed their declared size"
+        ));
+    }
+    let mut shared_dirs = std::collections::HashMap::<u64, u64>::new();
+    for di in noff..(noff + noff2) {
+        let start = u32at(fs, offsets + di * 0x1c + 16)?;
+        let count = u32at(fs, offsets + di * 0x1c + 20)?;
+        if start + count > ndata2 {
+            return Err(format!(
+                "{label}: launch shared directory range out of bounds"
+            ));
+        }
+        for index in start..(start + count) {
+            if shared_dirs.insert(index, di).is_some() {
+                return Err(format!(
+                    "{label}: overlapping launch shared directory ranges"
+                ));
+            }
+        }
+    }
+    let read_info = |idx: u64| -> Result<[u64; 10], String> {
+        let mut r = [0u64; 10];
+        for (j, slot) in r.iter_mut().enumerate() {
+            *slot = u32at(fs, infos + 40 * idx + 4 * j as u64)?;
+        }
+        Ok(r)
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::<u128>::new();
+    for i in 0..ninfo {
+        let original = read_info(i)?;
+        let mut info = original;
+        let mut visited = HashSet::new();
+        visited.insert(i);
+        while (info[9] & 0x0030_0000) == 0x0030_0000 {
+            if info[8] >= ndata + ndata2 {
+                return Err(format!("{label}: launch redirect data index out of bounds"));
+            }
+            let target = u32at(fs, data + 16 * info[8] + 12)? & 0x00ff_ffff;
+            if target >= ninfo || !visited.insert(target) {
+                return Err(format!("{label}: invalid or cyclic launch file redirect"));
+            }
+            info = read_info(target)?;
+        }
+        let di = info[1] >> 8;
+        if di >= ndir {
+            return Err(format!("{label}: launch directory index out of bounds"));
+        }
+        let oi = u32at(fs, dirs + di * 0x34 + 4)? >> 8;
+        let regional = info[3] >> 8;
+        if regional != 0 && nregion == 0 {
+            return Err(format!("{label}: launch regional file with zero regions"));
+        }
+        let reg_count = if regions && regional != 0 { nregion } else { 1 };
+        for region in 0..reg_count {
+            let mut doi = if regional != 0 { oi + 1 + region } else { oi };
+            let fdi = if regional != 0 {
+                regional + region
+            } else {
+                info[8]
+            };
+            if doi >= noff + noff2 || fdi >= ndata + ndata2 {
+                return Err(format!("{label}: launch file data index out of bounds"));
+            }
+            let mut off = u32at(fs, data + fdi * 16)?;
+            let mut stored = u32at(fs, data + fdi * 16 + 4)?;
+            let mut raw = u32at(fs, data + fdi * 16 + 8)?;
+            let flags = u32at(fs, data + fdi * 16 + 12)?;
+            if (flags & 0x0800_0000) != 0 {
+                let shared = flags & 0x00ff_ffff;
+                let Some(&sdoi) = shared_dirs.get(&shared) else {
+                    return Err(format!("{label}: launch shared data index out of bounds"));
+                };
+                doi = sdoi;
+                off = u32at(fs, data + (ndata + shared) * 16)?;
+                stored = u32at(fs, data + (ndata + shared) * 16 + 4)?;
+                raw = u32at(fs, data + (ndata + shared) * 16 + 8)?;
+            }
+            let at =
+                file_off as u128 + word(fs, offsets + doi * 0x1c, 8)? as u128 + 4 * off as u128;
+            if at + stored as u128 > archive_size as u128 {
+                return Err(format!("{label}: launch file data exceeds the archive"));
+            }
+            if stored == 0 || !seen.insert(at) {
+                continue;
+            }
+            out.push(Entry {
+                path: original[0] | ((original[1] & 0xff) << 32),
+                at,
+                stored: stored as u32,
+                size: raw as u32,
+                ext: original[2] | ((original[3] & 0xff) << 32),
+            });
+        }
+    }
+    out.sort_by_key(|e| e.at);
+    Ok(out)
+}
+
 /// `smash_arc.files(path, regions)`: None when the file has not the magic; `Err` is the text the Python ends the split with (its `sys.exit`, or the exception a damaged table raises).
 /// `path` names the file as the Python's messages do. The table is decoded up to the size its header gives (one byte more, to tell a longer one), and never past
 /// [`crate::inflate::MAX_DECODED`]: a table that is larger is refused.
@@ -91,17 +226,38 @@ pub fn files(
 ) -> Result<Option<Vec<Entry>>, String> {
     let io = |e: std::io::Error| format!("OSError: {e}");
     let h = src.read(0, 0x38).map_err(io)?;
-    if h.len() < 8 || h[..8] != MAGIC {
+    if h.len() < 0x38 || h[..8] != MAGIC {
         return Ok(None);
     }
     let (file_off, fs_off) = (word(&h, 0x10, 8)?, word(&h, 0x20, 8)?);
+    let archive_size = src.len();
+    if fs_off.saturating_add(16) > archive_size {
+        return Err(format!(
+            "{path}: file system table offset exceeds the archive"
+        ));
+    }
     let th = src.read(fs_off, 16).map_err(io)?;
     if th.len() < 16 {
         return Err(format!(
             "struct.error: unpack requires a buffer of 16 bytes (the file system table's header at {fs_off:#x})"
         ));
     }
-    let (size, stored) = (u32at(&th, 4)?, u32at(&th, 8)?);
+    let (marker, size, stored) = (u32at(&th, 0)?, u32at(&th, 4)?, u32at(&th, 8)?);
+    if marker != 0x10 {
+        if marker < 0x68
+            || marker as usize > crate::inflate::MAX_DECODED
+            || fs_off.saturating_add(marker) > archive_size
+        {
+            return Err(format!("{path}: invalid uncompressed file system size"));
+        }
+        let fs = src.read(fs_off, marker as usize).map_err(io)?;
+        return v1_files(&fs, file_off, archive_size, regions, path).map(Some);
+    }
+    if fs_off.saturating_add(16).saturating_add(stored) > archive_size {
+        return Err(format!(
+            "{path}: compressed file system table exceeds the archive"
+        ));
+    }
     let raw = src.read(fs_off + 16, stored as usize).map_err(io)?;
     let cap = (size as usize).min(crate::inflate::MAX_DECODED) + 1;
     let fs = frames(zstd, &raw, Some(cap)).map_err(|e| format!("ZstdError: {e}"))?;

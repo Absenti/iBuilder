@@ -498,6 +498,11 @@ impl SparseInfo {
         self.generation != 0
     }
 
+    /// Absolute NCA offset of the sparse table, returning `None` on `u64` overflow.
+    pub fn checked_table_offset(&self) -> Option<u64> {
+        self.physical_offset.checked_add(self.table.offset)
+    }
+
     /// Absolute NCA offset of the sparse table.
     pub fn table_offset(&self) -> u64 {
         self.physical_offset + self.table.offset

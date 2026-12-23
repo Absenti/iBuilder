@@ -72,7 +72,7 @@ fn dlc_of(g: &Path) -> Vec<PathBuf> {
 
 /// split the game with a record, and its shader map
 fn split_with_record(g: &Path) -> (String, PathBuf) {
-    let out = std::env::temp_dir().join(format!(
+    let out = ibuilder_testkit::temp_dir().join(format!(
         "ibuilder-shadersplit-record-{}-{}",
         g.file_name().unwrap().to_string_lossy(),
         std::process::id()
@@ -153,6 +153,9 @@ fn which_synthetic_games_a_new_app_splits_again() {
             }
             SplitVerdict::Stale(why) => legacy_stale.push((name, why)),
             SplitVerdict::Current => panic!("{name}: the legacy revisions are not this build's"),
+            SplitVerdict::Unavailable(why) => {
+                panic!("{name}: the probe could not run on the fixture: {why}")
+            }
         }
     }
     let names: Vec<&str> = legacy_stale.iter().map(|(n, _)| n.as_str()).collect();
@@ -249,7 +252,7 @@ fn which_synthetic_games_a_new_app_splits_again() {
     }
 }
 
-/// A real game on this machine, read only: `RECORD_ROMFS=<RomFS image or folder> [RECORD_MAP=<its library's shader_map.tsv>] cargo test --release --test record -- --ignored`.
+/// A real game on this machine, read only: `RECORD_ROMFS=<RomFS image or folder> [RECORD_MAP=<its library's shader_map.tsv>] cargo test --release --test all record:: -- --ignored`.
 /// Prints what the probe finds and the verdict for a library split before records existed.
 #[test]
 #[ignore]

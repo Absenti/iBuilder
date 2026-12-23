@@ -1,7 +1,7 @@
 //! # hc-ota — packs de profils signés, installés hors-ligne
 //!
 //! Un pack `.ibota` transporte un ou plusieurs `game.tsv` (les profils de jeu de
-//! `crates/ibuilder-profile`, la disposition `Documents/games/<TitleID>/game.tsv`) plus un
+//! `crates/ibuilder-profile`, installés dans `Documents/profile-packs/<TitleID>/game.tsv`) plus un
 //! manifeste JSON qui les décrit. Le manifeste est signé **Ed25519** avec une clé privée qui ne
 //! quitte pas la machine de l'éditeur; le format ne porte pas la clé qui le vérifie: l'appelant
 //! la fournit ([`verify`]), et l'app essaie celles des éditeurs auxquels l'utilisateur fait
@@ -31,7 +31,7 @@
 //!     println!("{} v{} ({} octets)", p.path, p.version, p.size);
 //! }
 //! // dry-run: liste ce qui serait écrit, ne touche à rien
-//! let plan = hc_ota::install(&manifest, Path::new("Documents/games"), true)?;
+//! let plan = hc_ota::install(&manifest, Path::new("Documents/profile-packs"), true)?;
 //! for line in plan.lines() {
 //!     println!("{line}");
 //! }
@@ -81,13 +81,13 @@ pub use format::{
 pub use install::{Action, PlanEntry, Refusal, Report, install, stray_temps};
 pub use manifest::{
     FORMAT, MAX_PROFILE_BYTES, MAX_PROFILES, Manifest, PROFILE_FILE, ProfileEntry, ProfileMeta,
-    installed_revision, is_title_id, read_profile_meta, sha256,
+    is_title_id, read_profile_meta, sha256,
 };
 pub use packdir::manifest_from_dir;
 pub use sign::{SIG_DOMAIN, sign_manifest};
 pub use trusted::{
     Installed, InstalledPack, InstalledProfile, REGISTRY_FILE, TrustedError, TrustedPack,
-    install_trusted, registry, verify_trusted, verify_trusted_bytes,
+    install_trusted, profiles_dir, registry, verify_trusted, verify_trusted_bytes,
 };
 
 /// CRC-32 IEEE (le même calcul que `zlib.crc32` et que le CRC de `seed.ibseed`), exposé pour les

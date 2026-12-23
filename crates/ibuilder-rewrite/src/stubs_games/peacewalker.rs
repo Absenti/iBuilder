@@ -6,14 +6,16 @@
 
 use crate::stubs::RulePort;
 use crate::stubs_games::GamePort;
-use crate::stubs_games::engine::peace_walker_render_thread_sync_stub;
+use crate::stubs_games::engine::{
+    locate_peace_walker_render_thread_sync, peace_walker_render_thread_sync_stub,
+};
 
 const RULES: &[(&str, &[RulePort])] = &[(
     "main",
     &[RulePort {
         stub: peace_walker_render_thread_sync_stub,
         find: None,
-        locate: None,
+        locate: Some(locate_peace_walker_render_thread_sync),
     }],
 )];
 

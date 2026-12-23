@@ -171,6 +171,7 @@ fn ocarina_exefs() -> Option<PathBuf> {
 }
 
 #[test]
+#[ignore = "needs IBUILDER_OCARINA_EXEFS"]
 fn the_real_ocarina_main_loads() {
     let Some(dir) = ocarina_exefs() else {
         ibuilder_testkit::skip("no extracted Ocarina of Time ExeFS (set IBUILDER_OCARINA_EXEFS)");

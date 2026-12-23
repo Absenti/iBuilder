@@ -1,0 +1,16 @@
+# iBuilderNX (Claude) 2026-12-22: a physical keyboard works when the game is itself a presented screen, as in the app (every key was refused): only a screen over the one that holds the pad takes the keys (C-5.15).
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1265,7 +1265,10 @@
+     if (!window || !window.isKeyWindow) return NO;
+     UIWindowScene *scene = window.windowScene;
+     if (!scene || scene.activationState != UISceneActivationStateForegroundActive) return NO;
+-    if (window.rootViewController.presentedViewController) return NO;
++    // iBuilderNX: the game itself may be a presented screen (the app opens it over its library): only a screen over the one that holds the pad takes the keys
++    UIViewController *top = window.rootViewController;
++    while (top.presentedViewController) top = top.presentedViewController;
++    if (top && ![self isDescendantOfView:top.view]) return NO;
+     if (_menuIsOpen || _textEditing.anyObject != nil) return NO;
+     return YES;
+ }

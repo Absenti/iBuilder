@@ -31,11 +31,11 @@ fn output_ext(name: &str) -> Option<&'static str> {
 }
 
 /// The tables are made from the library folder the build's **Mac side** writes (`<key>_b.metal`, `<key>_b.json` and the geometry variants), which in source mode holds none of the
-/// iOS-only files (`<key>_bx` / `_bf` / `_bv` / `_bp`, the placeholder libraries the host compiles from source): the final image holds those too, so they are left out here.
+/// iOS-only files (`<key>_bx` / `_bf` / `_bv` / `_bp` / `_bd`, the side libraries the host compiles from source): the final image holds those too, so they are left out here.
 fn mac_side(name: &str) -> bool {
-    // `<16 hex>_b<stem>.<ext>`: stem x / f / v / p is iOS-only
+    // `<16 hex>_b<stem>.<ext>`: stem x / f / v / p / d is a side library (`_bd`: the bias-clamp depth library, vsunit.rs), not a shader of its own
     let stem = &name[18..name.rfind('.').unwrap_or(name.len())];
-    !matches!(stem, "x" | "f" | "v" | "p")
+    !matches!(stem, "x" | "f" | "v" | "p" | "d")
 }
 
 /// text_of: UTF-8, universal newlines
@@ -583,6 +583,19 @@ mod tests {
     use super::*;
 
     const HUGE: &str = "170141183460469231731687303715884105727"; // i128::MAX: 16 * (high + 1) wraps to 0
+
+    #[test]
+    fn side_libraries_are_not_mac_side_shaders() {
+        // R9-M12: `<key>_bd.metal` is the bias-clamp depth library of `<key>_b`, not a shader whose reflection is `<key>_bd_b.json`
+        for stem in ["x", "f", "v", "p", "d"] {
+            assert!(
+                !mac_side(&format!("0123456789abcdef_b{stem}.metal")),
+                "{stem}"
+            );
+        }
+        assert!(mac_side("0123456789abcdef_b.metal"));
+        assert!(mac_side("0123456789abcdef_bg0.metal"));
+    }
 
     #[test]
     fn a_c1_read_past_i128_is_not_proven() {

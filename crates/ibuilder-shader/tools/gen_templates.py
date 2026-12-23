@@ -27,6 +27,7 @@ full = rw.BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND
 pre, post = full.split('@@COLS@@')
 const('BLEND_ZERO_PRE', pre); const('BLEND_ZERO_POST', post)
 const('SPARSE_LIVE_FC', rw.SPARSE_LIVE_FC)
+if hasattr(rw, 'SB_FITS_FC'): const('SB_FITS_FC', rw.SB_FITS_FC)
 out.append(f'pub const BLEND_ZERO_BITS: u32 = {bits};\npub const BLEND_ROUND_BITS: u32 = {rb};\n')
 out.append(f'pub const UINT_FC: u32 = {abi.UINT_FC};\npub const TG_MAX: u32 = {abi.TG_MAX};\npub const CBSIZE_BANK: u32 = {abi.CBSIZE_BANK};\npub const SBLEN_BANK: u32 = {abi.SBLEN_BANK};\n')
 out.append(f'pub const BORDER_SAMPLERS: usize = {abi.BORDER_SAMPLERS};\npub const BORDER_FC: u32 = {abi.BORDER_FC};\npub const CAPTURE_SLOT: u32 = {geo.CAPTURE_SLOT};\npub const CAPTURE_WORDS: usize = {geo.WORDS};\n')

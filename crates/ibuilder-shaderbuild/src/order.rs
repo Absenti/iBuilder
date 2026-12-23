@@ -201,8 +201,8 @@ pub fn is_effect_source(src: &str) -> bool {
         || lower.contains("/particles/")
 }
 
-/// Selects a prioritized subset of shader keys for a fast-boot partial build, closed under
-/// paired pixel shaders in `pairs`. Returns `None` when `mode == Off`, when the game has
+/// Selects a prioritized subset of shader keys for a fast-boot partial build, closed under the
+/// pixel shaders its vertex shaders are paired with in `pairs`. Returns `None` when `mode == Off`, when the game has
 /// fewer than 64 shaders, or when the subset already covers >= 95% of the shader map.
 pub fn select_fast_boot_keys(
     map: &crate::game::ShaderMap,
@@ -243,13 +243,28 @@ pub fn select_fast_boot_keys(
         }
     }
 
-    // Close under the vertex <-> pixel pairs, both ways, to a fixed point: a selected vertex shader needs its pixel partners (`vs_pad` reads their MSL), and a selected pixel shader is
-    // only ever drawn with its vertex shaders, which would otherwise be missing from the library (and translated on demand, with a pause, the first time they are drawn).
+    // A selected vertex shader needs its pixel partners (`vs_pad` reads their MSL). The other way depends on what the selection is made from. With a list of the shaders a play met, the
+    // vertex shaders those pixel shaders are drawn with are on it too, and the pair table says something else: a game of single-stage programs pairs EVERY vertex shader with a cover of a
+    // few pixel shaders (Pokopia: 17,958 with 2), so one of these brought the whole table along (27,046 shaders for a list of 8,297). Only a pixel shader none of whose vertex shaders is
+    // selected brings them: it could not be drawn at all (a list made on another version of the game).
+    // Without such a list a pixel shader brings its vertex shaders, to a fixed point: a vertex shader missing from the library is drawn without until it is translated, in play or before the
+    // next start.
+    let from_a_play = mode == FastBootMode::SeenAndCore && has_seen;
     let mut vs_of: HashMap<&str, Vec<&str>> = HashMap::new();
     for (vs, ps_set) in pairs {
         for ps in ps_set {
             vs_of.entry(ps.as_str()).or_default().push(vs.as_str());
         }
+    }
+    if from_a_play {
+        let alone: Vec<&str> = vs_of
+            .iter()
+            .filter(|(ps, vs)| selected.contains(**ps) && !vs.iter().any(|v| selected.contains(*v)))
+            .flat_map(|(_, vs)| vs.iter().copied())
+            .filter(|v| map.loc.contains_key(*v))
+            .collect();
+        selected.extend(alone.into_iter().map(str::to_string));
+        vs_of.clear();
     }
     let mut work: Vec<String> = selected.iter().cloned().collect();
     while let Some(k) = work.pop() {
@@ -413,8 +428,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// With a list from a play a vertex shader brings its pixel shaders, and a pixel shader its vertex shaders only when none of them is selected; without one, both ways to a fixed point
     #[test]
-    fn fast_boot_closes_the_vertex_pixel_pairs_both_ways_to_a_fixed_point() {
+    fn fast_boot_closes_the_vertex_pixel_pairs() {
         let k = |i: u32| format!("{i:016x}");
         let mut map = crate::game::ShaderMap::default();
         // 100 shaders: 0..10 vertex, 10..100 pixel, none an effect; 5 compute
@@ -435,26 +451,36 @@ mod tests {
             };
             map.source_of.insert(k(i), src.into());
         }
-        // pixel 60 (an effect, not selected by itself) is drawn with vertex 7 (not selected either);
-        // vertex 7 also pairs with pixel 70, and pixel 70 with vertex 8: all of them come along
+        // pixel 60 is drawn with vertex 7; vertex 7 also pairs with pixel 70, and pixel 70 with vertex 8
         let mut pairs: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
         pairs.insert(k(7), [k(60), k(70)].into_iter().collect());
         pairs.insert(k(8), [k(70)].into_iter().collect());
+        // vertex 1..=4 are paired with a cover: the pixel shaders 80 and 81, whatever they are drawn with
+        for v in 1..=4 {
+            pairs.insert(k(v), [k(80), k(81)].into_iter().collect());
+        }
         let d = std::env::temp_dir().join(format!("ibsb-fastboot-closure-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        // the game asked for pixel shader 60 only (seen)
-        std::fs::write(d.join("seen.tsv"), format!("{}\n", k(60))).unwrap();
-        let prio = Priority::from_tables(&d.join("seen.tsv"), &d.join("missing")).unwrap();
-        let sub = select_fast_boot_keys(&map, Some(&prio), &pairs, FastBootMode::SeenAndCore)
-            .expect("subset");
-        for want in [60, 7, 70, 8, 5] {
-            assert!(
-                sub.contains(&k(want)),
-                "{want} belongs to the closure: {sub:?}"
-            );
-        }
-        assert_eq!(sub.len(), 5, "and nothing else: {sub:?}");
+        let picked = |seen: &[u32], mode| {
+            let text: String = seen.iter().map(|i| format!("{}\n", k(*i))).collect();
+            std::fs::write(d.join("seen.tsv"), text).unwrap();
+            let prio = Priority::from_tables(&d.join("seen.tsv"), &d.join("missing"));
+            select_fast_boot_keys(&map, prio.as_ref(), &pairs, mode)
+                .expect("subset")
+                .iter()
+                .map(|s| u32::from_str_radix(s, 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let seen = FastBootMode::SeenAndCore;
+        // the play met pixel 60 and no vertex shader of it: 7 comes, with the pixel shaders 7 needs, and nothing for 70, which can be drawn with 7 (5 is the compute shader)
+        assert_eq!(picked(&[60], seen), [5, 7, 60, 70]);
+        assert_eq!(picked(&[7, 60], seen), [5, 7, 60, 70]);
+        // the cover and one of its vertex shaders: not the three others
+        assert_eq!(picked(&[2, 80, 90], seen), [2, 5, 80, 81, 90]);
+        // no list: the whole of a pair group comes along (0..50 are no effects)
+        let all: Vec<u32> = (0..50).chain([60, 70, 80, 81]).collect();
+        assert_eq!(picked(&[], FastBootMode::NoEffects), all);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

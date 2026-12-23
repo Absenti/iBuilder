@@ -45,6 +45,10 @@ pub struct Reader {
 /// bethesda, bl, datnx, pak2, ppkg, renderdragon, spelunky, vc (new); apf 2 (the 2b67b381 entry checks); bahs 2 (agl's .sharcfb skipped, big-endian SARC), redengine 2 (REDengine 4's NVN2 caches, any `.cache`), ue3 4 (compact
 /// records without a control section), unity 3 (four more known trees, other renderers' compute variants left out, Unity 5.5 kernel names), unreal-pak 4 (UTF-16 directory markers, a
 /// directory without any supplies neither source, standalone GLSLC outputs).
+/// nxnative 4a226034 sync (SPLIT_REV 10: the target's NVN generation filters every game's shaders): ycd (new: Mina the Hollower's `.pak.yc`); forge 3 (block v2 u32 chunk sizes in v27 LZO
+/// forges), saber 2 (index entries with hash suffixes, `nx64_*.sdc`), trinity 3 (packs with no
+/// listed file skipped), ttdat 6 (duplicate CC4 hashes allowed unless a shader needs one), zip 6 (`nx64_*.sdc` members). generic stays at 1 (ROUL movie
+/// enhancement files, Retro RFRM walked by structure, NVN2 chunks): SPLIT_REV 10 covers them.
 pub const READERS: &[Reader] = &[
     Reader {
         name: "apf",
@@ -173,7 +177,7 @@ pub const READERS: &[Reader] = &[
     // Ubisoft's Anvil / Scimitar forges (forge.rs: 48781edc, c22289c0, 5e907fb8) and Anvil's loose ShaderDataNVN.bin
     Reader {
         name: "forge",
-        rev: 2, // 2: Oodle blocks
+        rev: 3, // 2: Oodle blocks; 3: block v2 with u32 chunk sizes in v27 LZO forges (4a226034)
         claims: &["#7363696d", ".forge", "#47505543"],
         tags: &["#GPUCODEONLY@", "#SCIMITAR:"],
     },
@@ -187,13 +191,15 @@ pub const READERS: &[Reader] = &[
     // Frostbite's superbundle tables: every .toc starts with the toc magic (the .cas files they name are taken with them)
     Reader {
         name: "frostbite",
-        rev: 2, // 2: Oodle Leviathan blocks (0x19)
+        rev: 3, // 2: Oodle Leviathan blocks (0x19); 3: nxnative 9f59267e (a54b63a0 + b6191ae3): the `Sprout` platform folder beside `NX` (EA SPORTS FC 26), Frostbite 2018 `.sb` superbundles (big-endian manifests, 4-byte cas ids: Plants vs. Zombies: Battle for Neighborville)
         claims: &["#00d1ce01"],
         tags: &[],
     },
     // everything no other family names: the blind scan of plain files and main, BNSH, BAHS, GLSLC, SARC, Yaz0, zstd and the other readers of scan_blob
     Reader {
         name: "generic",
+        // stays at 1: 4a226034's ROUL movie enhancement files, Retro RFRM chunks walked by structure and their NVN2 chunks for an NVN2 target come with SPLIT_REV 10,
+        // which splits every library again anyway (bumping generic would also mark every library without a record stale)
         rev: 1,
         claims: &[],
         tags: &[],
@@ -256,7 +262,7 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "ipk",
-        rev: 2,
+        rev: 3, // 3: 9f59267e sync
         claims: &["#50ec12ba"],
         tags: &[],
     },
@@ -284,6 +290,13 @@ pub const READERS: &[Reader] = &[
         name: "ktgl-databin",
         rev: 1,
         claims: &[],
+        tags: &[],
+    },
+    // Team Ninja .lnk archives (DEAD OR ALIVE Xtreme 3 Scarlet, ktgl_lnk_shaders)
+    Reader {
+        name: "ktgl-lnk",
+        rev: 1,
+        claims: &[".lnk"],
         tags: &[],
     },
     // Liquid Engine (Frostpunk) .idx/.str/.dat archives (100a5f2)
@@ -356,7 +369,7 @@ pub const READERS: &[Reader] = &[
     // Ryu Ga Gotoku PARC v2 archives and embedded SLLZ streams (100a5f2)
     Reader {
         name: "parc",
-        rev: 1,
+        rev: 2, // 2: 9f59267e sync
         claims: &["#50415243"],
         tags: &["#SLLZ@"],
     },
@@ -406,10 +419,17 @@ pub const READERS: &[Reader] = &[
         claims: &["#52504636"],
         tags: &[],
     },
+    // Glacier RPKG v2 base archives (Hitman / Switch 2 NVN2 MATE materials)
+    Reader {
+        name: "rpkg",
+        rev: 2, // 2: Glacier's quad vertex programs in main (`glslc::glacier_embedded`, scanned when main names `.rpkg`)
+        claims: &["#324b5052"],
+        tags: &[".MATE"],
+    },
     // Saber Interactive Switch shader caches inside ZIPs (100a5f2)
     Reader {
         name: "saber",
-        rev: 1,
+        rev: 2, // 2: index entries with hash suffixes, no +12 == 1 check, `nx64_*.sdc` (4a226034)
         claims: &[],
         tags: &["#SDC@"],
     },
@@ -430,13 +450,13 @@ pub const READERS: &[Reader] = &[
     // Super Smash Bros. Ultimate's data.arc (smash_arc.rs): its magic; the extension is MT Framework's ARC archives' too
     Reader {
         name: "smash-arc",
-        rev: 1,
+        rev: 2, // 2: 9f59267e sync
         claims: &["#10325476"],
         tags: &[],
     },
     Reader {
         name: "snowdrop",
-        rev: 3, // 3: SDF v23 BERG\x17 raw LZ4 cache blocks (100a5f2)
+        rev: 4, // 3: SDF v23 BERG\x17 raw LZ4 cache blocks (100a5f2); 4: WEST v43 + NVN2 single pass
         claims: &["#42455247"],
         tags: &["#SNOWDROP@"],
     },
@@ -464,7 +484,7 @@ pub const READERS: &[Reader] = &[
     // Game Freak's Trinity packs (trinity.rs): data.trpfs ('ONEPACK') and its descriptor data.trpfd
     Reader {
         name: "trinity",
-        rev: 2, // 2: Oodle Mermaid entries
+        rev: 3, // 2: Oodle Mermaid entries; 3: packs with no file the descriptor lists are skipped (4a226034)
         claims: &["#4f4e4550", ".trpfs", ".trpfd"],
         tags: &[".trpfs#"],
     },
@@ -472,7 +492,7 @@ pub const READERS: &[Reader] = &[
     // every library with any unknown .dat again)
     Reader {
         name: "ttdat",
-        rev: 5, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2); 4: layout -12 (12809b7d); 5: LZ2K, ZIPX, ZLIB and LZMA chunks
+        rev: 6, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2); 4: layout -12 (12809b7d); 5: LZ2K, ZIPX, ZLIB and LZMA chunks; 6: duplicate CC4 hashes (4a226034)
         claims: &[],
         tags: &[],
     },
@@ -488,9 +508,17 @@ pub const READERS: &[Reader] = &[
         claims: &["#556e6974"],
         tags: &[],
     },
+    // what `unity` left out until 2026-12-23 (`unity_bundle::left_out_before`): bundles over 1 GiB unpacked (Ori and the Blind Forest) and four Unity layouts (Fe, Boomerang Fu,
+    // Richman 4 Fun, LANGRISSER I & II). A family of its own, because `unity` 5 would split every Unity game again and no record says that a file was left out
+    Reader {
+        name: "unity-late",
+        rev: 1,
+        claims: &[],
+        tags: &[],
+    },
     Reader {
         name: "unreal-pak",
-        rev: 8, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d); 8: Gzip and Zstd IoStore blocks
+        rev: 9, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d); 8: Gzip and Zstd IoStore blocks; 9: UE4-mesh sage_record frequency table (9f59267e)
         claims: &[".pak", ".ushaderbytecode", ".utoc", ".ucas"],
         tags: &["#UE"],
     },
@@ -525,14 +553,21 @@ pub const READERS: &[Reader] = &[
     // Their early form (Ni no Kuni: Wrath of the White Witch), no shader found before
     Reader {
         name: "vfs3-early",
-        rev: 1,
+        rev: 2, // 2: 9f59267e sync (wide 40-byte records)
         claims: &["#56465333"],
         tags: &[],
     },
     Reader {
         name: "zip",
-        rev: 5, // 3: ZIP64, BZip2 (12), LZMA (14); 4: Saber padded stored members & .sdc caches (100a5f2); 5: CryEngine empty Deflate placeholders & backslash names (c0c465fa)
+        rev: 6, // 3: ZIP64, BZip2 (12), LZMA (14); 4: Saber padded stored members & .sdc caches (100a5f2); 5: CryEngine empty Deflate placeholders & backslash names (c0c465fa); 6: `nx64_*.sdc` (4a226034)
         claims: &["#504b0304", "#565a4950"],
+        tags: &[],
+    },
+    // Yacht Club Games' YCD v8 packs (`.pak.yc`, Mina the Hollower; 4a226034)
+    Reader {
+        name: "ycd",
+        rev: 1,
+        claims: &["#59434400", ".yc"],
         tags: &[],
     },
     // Tribute Games' raw-DEFLATE XNB (.zxnb) effects with MonoGame MGFX version 10 (3bcf8213, 551228c9)
@@ -717,6 +752,8 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("tiger");
     } else if h(0, 8) == crate::iga::MAGIC {
         out.push("iga");
+    } else if h(0, 8) == crate::ycd::MAGIC && lower.ends_with(".pak.yc") {
+        out.push("ycd");
     } else if h4 == b"PARC" && crate::parc::archive_endian(h(0, 12)).is_some() {
         out.push("parc");
     } else if h(0, 16) == crate::bpak::BPAK_SHADER {
@@ -739,6 +776,8 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         && matches!(lower.rsplit('/').next(), Some("databin" | "patchbin"))
     {
         out.push("ktgl-databin");
+    } else if crate::ktgl::is_ktgl_lnk(&head, &lower) {
+        out.push("ktgl-lnk");
     } else if h4 == crate::nxsd::MAGIC {
         out.push("nxsd");
     } else if h4 == crate::nlg::NLG_MAGIC {
@@ -832,6 +871,8 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("pdat");
     } else if h4 == crate::rpf6::MAGIC && len >= 16 {
         out.push("rpf6");
+    } else if h(0, 5) == crate::rpkg::MAGIC.as_slice() {
+        out.push("rpkg");
     } else if h4 == crate::cra::MAGIC || h(0, 6) == b"NARC\xfe\xff" {
         out.push("cra");
     } else if casc_name(&lower) {
@@ -854,6 +895,9 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         || (h(8, 11) == [0, 0, 0] && crate::unity::is_serialized(h(0, 48), len))
     {
         out.push("unity");
+        if crate::unity_bundle::left_out_before(rel, src) {
+            out.push("unity-late");
+        }
     } else if h4 == [0, 0, 0, 0]
         && len >= 8 + 0x50
         && matches!(crate::falcom::falcom_pkg(src), Ok(Some(_)))
@@ -972,7 +1016,7 @@ mod tests {
         r.add_unknown("", "00000000");
         assert_eq!(r.unknown_text(), "#00000000 .bin#*");
         assert!(r.text().starts_with(
-            "revs\tapf=2 bahs=3 bethesda=2 bl=1 bpak=1 casc=1 codecs=1 cpck=1 cpk=2 cra=3 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=2 ea=3 falcom=1 forge=2 fromsoft=1 frostbite=2 generic=1 glslcobj=1 godot-pck=1 halley=1 hbh1=1 hvp=1 idcl=1 idtech-res=1 iga=1 ipk=2 kha=1 kit=1 kpka=2 ktgl-databin=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=2 nndxdhsc=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=1 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 saber=1 shadercache-nx=1 sharc=1 smash-arc=1 snowdrop=3 spelunky=1 telltale=1 tiger=1 trinity=2 ttdat=5 ue3=6 unity=4 unreal-pak=8 vbf=1 vc=2 vfs2=1 vfs3=1 vfs3-early=1 zip=5 zxnb=2"
+            "revs\tapf=2 bahs=3 bethesda=2 bl=1 bpak=1 casc=1 codecs=1 cpck=1 cpk=2 cra=3 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=2 ea=3 falcom=1 forge=3 fromsoft=1 frostbite=3 generic=1 glslcobj=1 godot-pck=1 halley=1 hbh1=1 hvp=1 idcl=1 idtech-res=1 iga=1 ipk=3 kha=1 kit=1 kpka=2 ktgl-databin=1 ktgl-lnk=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=2 nndxdhsc=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=2 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 rpkg=2 saber=2 shadercache-nx=1 sharc=1 smash-arc=2 snowdrop=4 spelunky=1 telltale=1 tiger=1 trinity=3 ttdat=6 ue3=6 unity=4 unity-late=1 unreal-pak=9 vbf=1 vc=2 vfs2=1 vfs3=1 vfs3-early=2 ycd=1 zip=6 zxnb=2"
         ));
         let mut r2 = Record::default();
         r2.add_label("/c.fxcb#CPCKdeadbeef");

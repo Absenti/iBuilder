@@ -16,8 +16,37 @@ import Foundation
 /// the payload is removed only after that commit.  Blobs leave only through `gc`, which refuses to run when any snapshot's references are
 /// unknown.  Every mutation of a game's store holds that store's lock, so a GC never sees a half-made snapshot of this process.
 enum SaveVault {
+    /// One replacement of a live save at a time (a restore, a profile, an import), whichever screen asked, and a way for « Jouer » to wait for it:
+    /// they run off the main thread, so a game could be started over a save being swapped. Recursive: a change of profile restores.
+    final class LiveSaveGate: @unchecked Sendable {
+        private let serial = NSRecursiveLock()
+        private let state = NSLock()
+        private var inside = 0
+
+        /// A replacement runs or waits its turn.
+        var isBusy: Bool { state.lock(); defer { state.unlock() }; return inside > 0 }
+
+        func replace<T>(_ body: () -> T) -> T {
+            state.lock(); inside += 1; state.unlock()
+            serial.lock()
+            defer {
+                serial.unlock()
+                state.lock(); inside -= 1; state.unlock()
+            }
+            return body()
+        }
+    }
+
     static let format = 2
     static let method = "dedup"
+    /// C-4.3: companion device save folder and capacity sidecars beside `games/<id>/save` (user slot 1).
+    static let deviceSaveDirName = "save_device"
+    static let accountSizeFileName = "save.size"
+    static let deviceSizeFileName = "save_device.size"
+    static let sizeFileNames: [String] = [accountSizeFileName, deviceSizeFileName]
+    /// Reserved hidden subfolders inside materialized/exported save archives carrying device save & size sidecars.
+    static let archiveDeviceSubdir = ".ibuilder_save_device"
+    static let archiveMetaSubdir = ".ibuilder_save_meta"
 
     // MARK: - Model
 
@@ -49,17 +78,27 @@ enum SaveVault {
         var dirs: [String]?
         /// the method of the full copy a migrated snapshot came from
         var migratedFrom: String?
+        /// false when only `save_device` existed (no `save/` folder); nil means `save/` existed (backward-compatible).
+        var hasAccountSave: Bool?
+        /// C-4.3: optional device save (`games/<id>/save_device/`) captured alongside user 1's account save.
+        var deviceEntries: [FileEntry]?
+        var deviceDirs: [String]?
+        /// C-4.3: optional capacity sidecars beside `save/` and `save_device/` (`save.size`, `save_device.size`).
+        var sizeFiles: [FileEntry]?
 
         enum CodingKeys: String, CodingKey {
             case format, titleID, date, origin, label, pinned, bytes, files, method, app, note, entries, dirs, migratedFrom
+            case hasAccountSave, deviceEntries, deviceDirs, sizeFiles
         }
 
         init(format: Int? = nil, titleID: String? = nil, date: Date? = nil, origin: String? = nil, label: String? = nil, pinned: Bool? = nil,
              bytes: Int64? = nil, files: Int? = nil, method: String? = nil, app: String? = nil, note: String? = nil,
-             entries: [FileEntry]? = nil, dirs: [String]? = nil, migratedFrom: String? = nil) {
+             entries: [FileEntry]? = nil, dirs: [String]? = nil, migratedFrom: String? = nil,
+             hasAccountSave: Bool? = nil, deviceEntries: [FileEntry]? = nil, deviceDirs: [String]? = nil, sizeFiles: [FileEntry]? = nil) {
             self.format = format; self.titleID = titleID; self.date = date; self.origin = origin; self.label = label; self.pinned = pinned
             self.bytes = bytes; self.files = files; self.method = method; self.app = app; self.note = note
             self.entries = entries; self.dirs = dirs; self.migratedFrom = migratedFrom
+            self.hasAccountSave = hasAccountSave; self.deviceEntries = deviceEntries; self.deviceDirs = deviceDirs; self.sizeFiles = sizeFiles
         }
 
         /// Lenient on the date (format 1 wrote it without fractional seconds, an unreadable date is no date), strict on the rest.
@@ -79,6 +118,10 @@ enum SaveVault {
             entries = try c.decodeIfPresent([FileEntry].self, forKey: .entries)
             dirs = try c.decodeIfPresent([String].self, forKey: .dirs)
             migratedFrom = try c.decodeIfPresent(String.self, forKey: .migratedFrom)
+            hasAccountSave = try c.decodeIfPresent(Bool.self, forKey: .hasAccountSave)
+            deviceEntries = try c.decodeIfPresent([FileEntry].self, forKey: .deviceEntries)
+            deviceDirs = try c.decodeIfPresent([String].self, forKey: .deviceDirs)
+            sizeFiles = try c.decodeIfPresent([FileEntry].self, forKey: .sizeFiles)
         }
 
         func encode(to encoder: Encoder) throws {
@@ -97,10 +140,36 @@ enum SaveVault {
             try c.encodeIfPresent(entries, forKey: .entries)
             try c.encodeIfPresent(dirs, forKey: .dirs)
             try c.encodeIfPresent(migratedFrom, forKey: .migratedFrom)
+            try c.encodeIfPresent(hasAccountSave, forKey: .hasAccountSave)
+            try c.encodeIfPresent(deviceEntries, forKey: .deviceEntries)
+            try c.encodeIfPresent(deviceDirs, forKey: .deviceDirs)
+            try c.encodeIfPresent(sizeFiles, forKey: .sizeFiles)
         }
 
         /// A format-2 manifest: its content is `entries`, stored in the blobs.
         var isDeduplicated: Bool { (format ?? 1) >= 2 && entries != nil }
+        /// Whether this manifest captured an account `save/` tree (nil defaults to true for backward compatibility).
+        var includesAccountSave: Bool { hasAccountSave ?? true }
+        /// Whether this manifest captured a `save_device/` tree.
+        var hasDeviceSave: Bool { deviceEntries != nil }
+        /// Every blob-backed file entry referenced by this manifest (account save, device save, and capacity sidecars).
+        var allEntries: [FileEntry] { (entries ?? []) + (deviceEntries ?? []) + (sizeFiles ?? []) }
+        /// Combined entries for timeline diffs and exclusive-byte accounting (`save_device/<path>` for device save entries).
+        /// Identical to `entries` when no device save or size files are recorded.
+        var combinedEntries: [FileEntry]? {
+            guard let entries else { return nil }
+            if deviceEntries == nil && sizeFiles == nil { return entries }
+            var out = entries
+            if let deviceEntries {
+                out += deviceEntries.map {
+                    FileEntry(path: "\(SaveVault.deviceSaveDirName)/\($0.path)", hash: $0.hash, size: $0.size, mode: $0.mode, mtime: $0.mtime)
+                }
+            }
+            if let sizeFiles {
+                out += sizeFiles
+            }
+            return out
+        }
     }
 
     /// The files and folders of a tree, as a snapshot records them.
@@ -346,7 +415,7 @@ enum SaveVault {
         var payload: URL { dir.appendingPathComponent("save", isDirectory: true) }
         /// the blobs it names; nil when they cannot be known (an unreadable manifest and no legacy copy to fall back on)
         var references: Set<String>? {
-            if let m = manifest, m.isDeduplicated { return Set(m.entries!.map(\.hash)) }
+            if let m = manifest, m.isDeduplicated { return Set(m.allEntries.map(\.hash)) }
             if manifestUnreadable && !legacyPayload { return nil }
             if let m = manifest, (m.format ?? 1) >= 2 { return nil }   // a format 2 without entries: broken, references unknown
             return []
@@ -549,6 +618,48 @@ enum SaveVault {
         return Tree(entries: entries, dirs: w.dirs)
     }
 
+    /// Hashes allowed capacity sidecar files (`save.size`, `save_device.size`) in `gameDir` without storing blobs.
+    static func scanSizeFiles(in gameDir: URL, reuse: [String: FileEntry] = [:]) throws -> [FileEntry] {
+        let fm = FileManager.default
+        var out: [FileEntry] = []
+        for name in sizeFileNames {
+            let url = gameDir.appendingPathComponent(name)
+            guard let a = try? fm.attributesOfItem(atPath: url.path),
+                  (a[.type] as? FileAttributeType) == .typeRegular else { continue }
+            let sz = (a[.size] as? NSNumber)?.int64Value ?? 0
+            let mode = (a[.posixPermissions] as? NSNumber)?.intValue ?? 0o644
+            let mtime = (a[.modificationDate] as? Date)?.timeIntervalSince1970
+            if let prev = reuse[name], prev.size == sz, sameMtime(prev.mtime, mtime) {
+                out.append(FileEntry(path: name, hash: prev.hash, size: sz, mode: mode, mtime: mtime))
+                continue
+            }
+            let h = try sha256(url)
+            out.append(FileEntry(path: name, hash: h.hash, size: h.size, mode: mode, mtime: mtime))
+        }
+        return out
+    }
+
+    /// Ingests allowed capacity sidecar files (`save.size`, `save_device.size`) in `gameDir` into `store`.
+    static func ingestSizeFiles(in gameDir: URL, into store: Store, reuse: [String: FileEntry] = [:]) throws -> [FileEntry] {
+        let fm = FileManager.default
+        var out: [FileEntry] = []
+        for name in sizeFileNames {
+            let url = gameDir.appendingPathComponent(name)
+            guard let a = try? fm.attributesOfItem(atPath: url.path),
+                  (a[.type] as? FileAttributeType) == .typeRegular else { continue }
+            let sz = (a[.size] as? NSNumber)?.int64Value ?? 0
+            let mode = (a[.posixPermissions] as? NSNumber)?.intValue ?? 0o644
+            let mtime = (a[.modificationDate] as? Date)?.timeIntervalSince1970
+            if let prev = reuse[name], prev.size == sz, sameMtime(prev.mtime, mtime), fileSize(store.blob(prev.hash)) == sz {
+                out.append(FileEntry(path: name, hash: prev.hash, size: sz, mode: mode, mtime: mtime))
+                continue
+            }
+            let s = try storeBlob(copying: url, into: store)
+            out.append(FileEntry(path: name, hash: s.hash, size: s.size, mode: mode, mtime: mtime))
+        }
+        return out
+    }
+
     /// Every blob of `entries` is there with its size (`full`: and its bytes hash to its name).
     static func verifyBlobs(_ entries: [FileEntry], in store: Store, full: Bool) throws {
         for e in entries {
@@ -562,15 +673,14 @@ enum SaveVault {
         }
     }
 
-    /// Writes the files of a manifest into `dest` (which must not exist yet): folders first, each file a clone of its blob with its mode and
+    /// Writes `entries` and `dirs` into `dest` (which must not exist yet): folders first, each file a clone of its blob with its mode and
     /// mtime.  `verify`: each written file is hashed again.  On any failure the partial `dest` is removed.
-    static func materialize(_ manifest: Manifest, from store: Store, into dest: URL, verify: Bool) throws {
+    private static func materializeTree(entries: [FileEntry], dirs: [String], from store: Store, into dest: URL, verify: Bool) throws {
         let fm = FileManager.default
-        guard let entries = manifest.entries else { throw VaultError.io("manifest sans contenu") }
         guard !fm.fileExists(atPath: dest.path) else { throw VaultError.io("destination déjà là : \(dest.lastPathComponent)") }
         do {
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            for d in (manifest.dirs ?? []).sorted() {
+            for d in dirs.sorted() {
                 guard isSafeRelativePath(d) else { throw VaultError.unsafePath(d) }
                 try fm.createDirectory(at: dest.appendingPathComponent(d, isDirectory: true), withIntermediateDirectories: true)
             }
@@ -594,6 +704,45 @@ enum SaveVault {
             }
         } catch {
             try? fm.removeItem(at: dest)
+            throw error
+        }
+    }
+
+    /// Writes the account save files of a manifest into `dest` (which must not exist yet).
+    static func materialize(_ manifest: Manifest, from store: Store, into dest: URL, verify: Bool) throws {
+        guard let entries = manifest.entries else { throw VaultError.io("manifest sans contenu") }
+        try materializeTree(entries: entries, dirs: manifest.dirs ?? [], from: store, into: dest, verify: verify)
+    }
+
+    /// Writes the device save files (`save_device`) of a manifest into `dest` (which must not exist yet).
+    static func materializeDevice(_ manifest: Manifest, from store: Store, into dest: URL, verify: Bool) throws {
+        guard let entries = manifest.deviceEntries else { throw VaultError.io("manifest sans sauvegarde de console") }
+        try materializeTree(entries: entries, dirs: manifest.deviceDirs ?? [], from: store, into: dest, verify: verify)
+    }
+
+    /// Atomically materializes one capacity sidecar (`save.size` or `save_device.size`) into `destFile`.
+    private static func materializeSizeFile(_ entry: FileEntry, from store: Store, into destFile: URL, verify: Bool) throws {
+        guard sizeFileNames.contains(entry.path) else { throw VaultError.unsafePath(entry.path) }
+        guard isBlobName(entry.hash) else { throw VaultError.unsafePath(entry.hash) }
+        let fm = FileManager.default
+        let blob = store.blob(entry.hash)
+        guard fileSize(blob) != nil else { throw VaultError.missingBlob(entry.path) }
+        let tmp = destFile.deletingLastPathComponent().appendingPathComponent(".\(destFile.lastPathComponent).tmp-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: blob, to: tmp)
+            if verify {
+                let h = try sha256(tmp)
+                guard h.hash == entry.hash, h.size == entry.size else { throw VaultError.corruptBlob(entry.path) }
+            } else if fileSize(tmp) != entry.size {
+                throw VaultError.corruptBlob(entry.path)
+            }
+            var attrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: entry.mode)]
+            if let m = entry.mtime { attrs[.modificationDate] = Date(timeIntervalSince1970: m) }
+            try fm.setAttributes(attrs, ofItemAtPath: tmp.path)
+            fsyncPath(tmp)
+            try renameItem(tmp, destFile)
+        } catch {
+            try? fm.removeItem(at: tmp)
             throw error
         }
     }
@@ -634,24 +783,61 @@ enum SaveVault {
         case unchanged(folder: String)
     }
 
-    /// Snapshots `live` into `store`.  `skipIfUnchanged`: nothing is made when the newest snapshot (whatever its origin) has the same content.
+    /// Snapshots `live` (and optionally `deviceLive` + `sizeFilesDir` for user slot 1) into `store`.
+    /// `skipIfUnchanged`: nothing is made when the newest snapshot (whatever its origin) has the same content.
     static func takeSnapshot(live: URL, store: Store, titleID: String, origin: String, label: String?, pinned: Bool = false,
-                             skipIfUnchanged: Bool, now: Date = Date(), app: String?, note: String? = nil) throws -> TakeResult {
+                             skipIfUnchanged: Bool, now: Date = Date(), app: String?, note: String? = nil,
+                             deviceLive: URL? = nil, sizeFilesDir: URL? = nil) throws -> TakeResult {
         try withLock(store) {
             let fm = FileManager.default
+            let hasLive = isDirectory(live)
+            let hasDevice = deviceLive.map(isDirectory) ?? false
+            guard hasLive || hasDevice else { throw VaultError.notADirectory(live.lastPathComponent) }
             try fm.createDirectory(at: store.root, withIntermediateDirectories: true)
             _ = migrateAll(store)
             let existing = list(store)
-            let reuseFrom = existing.first { $0.isDeduplicated }?.manifest?.entries ?? []
-            let reuse = Dictionary(reuseFrom.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-            let tree = try ingest(live, into: store, reuse: reuse)
-            if skipIfUnchanged, let newest = existing.first, let m = newest.manifest, m.isDeduplicated,
-               sameContent(Tree(entries: m.entries!, dirs: m.dirs ?? []), tree) {
-                return .unchanged(folder: newest.folder)
+            let newestDedup = existing.first { $0.isDeduplicated }?.manifest
+            let reuse = Dictionary((newestDedup?.entries ?? []).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+            let tree = hasLive ? try ingest(live, into: store, reuse: reuse) : Tree(entries: [], dirs: [])
+            let deviceTree: Tree?
+            if hasDevice, let devURL = deviceLive {
+                let devReuse = Dictionary((newestDedup?.deviceEntries ?? []).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+                deviceTree = try ingest(devURL, into: store, reuse: devReuse)
+            } else {
+                deviceTree = nil
             }
+            let sizeEntries: [FileEntry]
+            if let sizeDir = sizeFilesDir {
+                let sizeReuse = Dictionary((newestDedup?.sizeFiles ?? []).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+                sizeEntries = try ingestSizeFiles(in: sizeDir, into: store, reuse: sizeReuse)
+            } else {
+                sizeEntries = []
+            }
+            if skipIfUnchanged, let newest = existing.first, let m = newest.manifest, m.isDeduplicated {
+                let accountSame = (m.includesAccountSave == hasLive)
+                    && sameContent(Tree(entries: m.entries!, dirs: m.dirs ?? []), tree)
+                let deviceSame: Bool = {
+                    switch (m.deviceEntries, deviceTree) {
+                    case (nil, nil): return true
+                    case (let oldEntries?, let newTree?):
+                        return sameContent(Tree(entries: oldEntries, dirs: m.deviceDirs ?? []), newTree)
+                    default: return false
+                    }
+                }()
+                let sizesSame = diff(from: m.sizeFiles ?? [], to: sizeEntries).isEmpty
+                if accountSame && deviceSame && sizesSame {
+                    return .unchanged(folder: newest.folder)
+                }
+            }
+            let totalBytes = tree.bytes + (deviceTree?.bytes ?? 0) + sizeEntries.reduce(0) { $0 + $1.size }
+            let totalFiles = tree.entries.count + (deviceTree?.entries.count ?? 0) + sizeEntries.count
             let manifest = Manifest(format: format, titleID: titleID, date: now, origin: origin, label: label, pinned: pinned ? true : nil,
-                                    bytes: tree.bytes, files: tree.entries.count, method: method, app: app, note: note,
-                                    entries: tree.entries, dirs: tree.dirs)
+                                    bytes: totalBytes, files: totalFiles, method: method, app: app, note: note,
+                                    entries: tree.entries, dirs: tree.dirs,
+                                    hasAccountSave: hasLive ? nil : false,
+                                    deviceEntries: deviceTree?.entries,
+                                    deviceDirs: deviceTree?.dirs,
+                                    sizeFiles: sizeEntries.isEmpty ? nil : sizeEntries)
             let folder = try commit(manifest, store: store, base: folderName(date: now, label: label))
             return .created(folder: folder, manifest: manifest)
         }
@@ -695,7 +881,7 @@ enum SaveVault {
             if let m = snap.manifest, m.isDeduplicated {
                 guard snap.legacyPayload else { return .alreadyDeduplicated }
                 // committed before: the blobs were verified then; check they are all still there before the copy goes
-                do { try verifyBlobs(m.entries!, in: store, full: false) } catch { return .skipped("\(error)") }
+                do { try verifyBlobs(m.allEntries, in: store, full: false) } catch { return .skipped("\(error)") }
                 return dropPayload(snap) ? .cleaned : .skipped("copie ancienne non retirée")
             }
             guard snap.legacyPayload else { return .skipped("ni manifest ni copie") }
@@ -706,11 +892,21 @@ enum SaveVault {
                 // the copy is read once more, straight from its files: what the manifest says is what the copy holds, now
                 let again = try scan(snap.payload)
                 guard sameContent(again, tree) else { throw VaultError.changedDuringMigration(snap.folder) }
+                // what a checkpoint made while playing holds beside `save` (`LiveSaveCopy`): the console's save and the capacity records
+                let deviceCopy = snap.dir.appendingPathComponent(deviceSaveDirName, isDirectory: true)
+                let device = isDirectory(deviceCopy) ? try ingest(deviceCopy, into: store, reuse: [:]) : nil
+                let sizes = try ingestSizeFiles(in: snap.dir, into: store)
+                try verifyBlobs((device?.entries ?? []) + sizes, in: store, full: true)
+                if let device {
+                    guard sameContent(try scan(deviceCopy), device) else { throw VaultError.changedDuringMigration(snap.folder) }
+                }
                 let old = snap.manifest
                 let manifest = Manifest(format: format, titleID: old?.titleID, date: snap.date, origin: snap.origin ?? "auto",
                                         label: old?.label ?? labelFromFolder(snap.folder), pinned: old?.pinned,
-                                        bytes: tree.bytes, files: tree.entries.count, method: method, app: old?.app, note: old?.note,
-                                        entries: tree.entries, dirs: tree.dirs, migratedFrom: old?.method ?? "inconnu")
+                                        bytes: tree.bytes + (device?.bytes ?? 0) + sizes.reduce(0) { $0 + $1.size },
+                                        files: tree.entries.count + (device?.entries.count ?? 0) + sizes.count, method: method, app: old?.app, note: old?.note,
+                                        entries: tree.entries, dirs: tree.dirs, migratedFrom: old?.method ?? "inconnu",
+                                        deviceEntries: device?.entries, deviceDirs: device?.dirs, sizeFiles: sizes.isEmpty ? nil : sizes)
                 // the commit: the new manifest replaces the old one in one rename
                 try atomicWrite(encoder.encode(manifest), to: snap.dir.appendingPathComponent("manifest.json"))
             } catch {
@@ -720,9 +916,17 @@ enum SaveVault {
         }
     }
 
-    /// The legacy `save/` leaves in one rename (to a hidden name), then is removed.
+    /// The legacy `save/` leaves in one rename (to a hidden name), then is removed.  What a checkpoint holds beside it goes first: as long as
+    /// `save/` is there, an interrupted drop is taken up again.
     private static func dropPayload(_ snap: Stored) -> Bool {
         let fm = FileManager.default
+        for name in [deviceSaveDirName] + sizeFileNames {
+            let u = snap.dir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: u.path) else { continue }
+            let aside = snap.dir.appendingPathComponent(".legacy-save-\(UUID().uuidString)")
+            guard (try? renameItem(u, aside)) != nil else { return false }
+            try? fm.removeItem(at: aside)
+        }
         let aside = snap.dir.appendingPathComponent(".legacy-save-\(UUID().uuidString)", isDirectory: true)
         guard (try? renameItem(snap.payload, aside)) != nil else { return false }
         try? fm.removeItem(at: aside)
@@ -771,7 +975,9 @@ enum SaveVault {
                     stored[b.lastPathComponent] = b
                 }
             }
-            guard let victims = unreferenced(stored: Set(stored.keys), referenced: list(store).map(\.references)) else { return nil }
+            // a folder that cannot be listed is not a folder without snapshots: every save copy would go
+            guard let dirs = try? fm.contentsOfDirectory(at: store.root, includingPropertiesForKeys: nil, options: []),
+                  let victims = unreferenced(stored: Set(stored.keys), referenced: dirs.compactMap(readStored).map(\.references)) else { return nil }
             var r = GCReport()
             for h in victims {
                 guard let u = stored[h] else { continue }
@@ -899,38 +1105,112 @@ enum SaveVault {
         return .liveAside(aside)
     }
 
-    /// Restores the snapshot in `dir` (read again from disk) as `live`: materialized and verified in a hidden staging folder of
-    /// `stagingParent` (same volume), then swapped in.  A snapshot that cannot be read completely replaces nothing.
-    static func restore(snapshotDir dir: URL, store: Store, live: URL, stagingParent: URL, ops: SwapOps = .real) -> RestoreOutcome {
+    /// Restores the snapshot in `dir` (read again from disk) as `live` (and optionally `deviceLive` + `sizeFilesDir` when present):
+    /// materialized and verified in hidden staging folders of `stagingParent` (same volume), then swapped in.
+    /// A snapshot whose account save, device save, or size sidecar cannot be read/verified completely replaces nothing.
+    static func restore(snapshotDir dir: URL, store: Store, live: URL, stagingParent: URL, ops: SwapOps = .real,
+                        deviceLive: URL? = nil, sizeFilesDir: URL? = nil) -> RestoreOutcome {
         withLock(store) {
             let fm = FileManager.default
-            guard let snap = readStored(dir) else { return .unreadable("snapshot absent") }
-            let staging = stagingParent.appendingPathComponent(".restauration-\(UUID().uuidString)", isDirectory: true)
+            guard var snap = readStored(dir) else { return .unreadable("snapshot absent") }
+            // a full copy goes back through the vault when it can: the console's save it may hold beside `save` comes with it
+            if !snap.isDeduplicated, case .migrated = migrate(snap, store: store), let again = readStored(dir) { snap = again }
+            var accountStaging: URL?
+            var deviceStaging: URL?
+            var sizeEntries: [FileEntry] = []
             do {
                 if let m = snap.manifest, m.isDeduplicated {
-                    try materialize(m, from: store, into: staging, verify: true)
+                    if m.includesAccountSave {
+                        let s = stagingParent.appendingPathComponent(".restauration-\(UUID().uuidString)", isDirectory: true)
+                        try materialize(m, from: store, into: s, verify: true)
+                        accountStaging = s
+                    }
+                    if deviceLive != nil, m.hasDeviceSave {
+                        let d = stagingParent.appendingPathComponent(".restauration-device-\(UUID().uuidString)", isDirectory: true)
+                        try materializeDevice(m, from: store, into: d, verify: true)
+                        deviceStaging = d
+                    }
+                    if sizeFilesDir != nil, let sz = m.sizeFiles, !sz.isEmpty {
+                        for e in sz {
+                            guard sizeFileNames.contains(e.path) else { throw VaultError.unsafePath(e.path) }
+                        }
+                        try verifyBlobs(sz, in: store, full: true)
+                        sizeEntries = sz
+                    }
                 } else if snap.legacyPayload {
-                    try fm.copyItem(at: snap.payload, to: staging)
+                    let s = stagingParent.appendingPathComponent(".restauration-\(UUID().uuidString)", isDirectory: true)
+                    accountStaging = s
+                    try fm.copyItem(at: snap.payload, to: s)
+                    let deviceCopy = snap.dir.appendingPathComponent(deviceSaveDirName, isDirectory: true)
+                    if deviceLive != nil, isDirectory(deviceCopy) {
+                        let d = stagingParent.appendingPathComponent(".restauration-device-\(UUID().uuidString)", isDirectory: true)
+                        deviceStaging = d
+                        try fm.copyItem(at: deviceCopy, to: d)
+                    }
                 } else {
                     return .unreadable("manifest illisible")
                 }
             } catch {
-                try? fm.removeItem(at: staging)
+                if let accountStaging { try? fm.removeItem(at: accountStaging) }
+                if let deviceStaging { try? fm.removeItem(at: deviceStaging) }
                 return .unreadable("\(error)")
             }
-            return .swap(swapIn(staging: staging, live: live, ops: ops))
+            if accountStaging == nil && deviceStaging == nil {
+                return .unreadable("aucune sauvegarde à restaurer")
+            }
+            if let accountStaging {
+                let accOut = swapIn(staging: accountStaging, live: live, ops: ops)
+                if accOut != .swapped {
+                    if let deviceStaging { try? fm.removeItem(at: deviceStaging) }
+                    return .swap(accOut)
+                }
+            }
+            if let deviceStaging, let deviceLive {
+                let devOut = swapIn(staging: deviceStaging, live: deviceLive, ops: ops)
+                if devOut != .swapped {
+                    // the account's save is already the snapshot's: « nothing was replaced » would leave two halves of two saves unsaid
+                    if devOut == .liveIntact, accountStaging != nil { return .swap(.liveAside(deviceLive)) }
+                    return .swap(devOut)
+                }
+            }
+            if let sizeDir = sizeFilesDir, !sizeEntries.isEmpty {
+                for e in sizeEntries {
+                    try? materializeSizeFile(e, from: store, into: sizeDir.appendingPathComponent(e.path), verify: false)
+                }
+            }
+            return .swap(.swapped)
         }
     }
 
     /// A folder holding the files of the snapshot in `dir`, for a reader (a zip, an upload): the legacy copy itself, or the snapshot
     /// materialized into a new folder under `scratchParent` that the caller removes (`temporary`).
-    static func readableFolder(snapshotDir dir: URL, store: Store, scratchParent: URL) throws -> (folder: URL, temporary: URL?) {
+    /// When `includeCompanions` is true and the manifest holds a device save or `.size` files, they are placed under the reserved
+    /// `.ibuilder_save_device/` and `.ibuilder_save_meta/` subfolders inside `folder`.
+    static func readableFolder(snapshotDir dir: URL, store: Store, scratchParent: URL, includeCompanions: Bool = true) throws -> (folder: URL, temporary: URL?) {
         try withLock(store) {
             guard let snap = readStored(dir) else { throw VaultError.io("snapshot absent : \(dir.lastPathComponent)") }
             if let m = snap.manifest, m.isDeduplicated {
                 let holder = scratchParent.appendingPathComponent("snapshot-\(UUID().uuidString)", isDirectory: true)
                 let folder = holder.appendingPathComponent("save", isDirectory: true)
-                do { try materialize(m, from: store, into: folder, verify: false) } catch { try? FileManager.default.removeItem(at: holder); throw error }
+                do {
+                    try materialize(m, from: store, into: folder, verify: false)
+                    if includeCompanions {
+                        if let devEntries = m.deviceEntries, (!devEntries.isEmpty || !(m.deviceDirs ?? []).isEmpty) {
+                            let devFolder = folder.appendingPathComponent(archiveDeviceSubdir, isDirectory: true)
+                            try materializeTree(entries: devEntries, dirs: m.deviceDirs ?? [], from: store, into: devFolder, verify: false)
+                        }
+                        if let sz = m.sizeFiles, !sz.isEmpty {
+                            let metaFolder = folder.appendingPathComponent(archiveMetaSubdir, isDirectory: true)
+                            try FileManager.default.createDirectory(at: metaFolder, withIntermediateDirectories: true)
+                            for e in sz where sizeFileNames.contains(e.path) {
+                                try materializeSizeFile(e, from: store, into: metaFolder.appendingPathComponent(e.path), verify: false)
+                            }
+                        }
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: holder)
+                    throw error
+                }
                 return (folder, holder)
             }
             guard snap.legacyPayload else { throw VaultError.io("manifest illisible : \(dir.lastPathComponent)") }

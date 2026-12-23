@@ -1,0 +1,883 @@
+# iBuilderNX (Claude and Gemini) 2026-12-23: bug hunt C2: nn::jit placement and vector instructions, modules mapped in a hole, low latency off, 2x after a refusal, GL and present views released at teardown, a hex program id, no deadlock on Quit, cheaper freeze watch, a cap on the slow frame lines
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -514,7 +514,7 @@ static uint64_t cb_commit(void) {
+ static uint32_t name_new(void ***tab, uint32_t *n, uint32_t *cap, size_t sz) {
+     for (uint32_t i = 1; i < *n; i++) if (!(*tab)[i]) { (*tab)[i] = zalloc(sz); return i; }
+     if (*n == 0) *n = 1;
+-    if (*n >= *cap) { *cap = *cap ? *cap * 2 : 256; *tab = realloc(*tab, *cap * sizeof **tab); memset(*tab + *n, 0, (*cap - *n) * sizeof **tab); }
++    if (*n >= *cap) { uint32_t c = *cap; *cap = c ? c * 2 : 256; *tab = realloc(*tab, *cap * sizeof **tab); memset(*tab + c, 0, (*cap - c) * sizeof **tab); }   // entry 0, which names nothing, too: dm_gl_teardown looks at every entry
+     (*tab)[*n] = zalloc(sz); return (*n)++;
+ }
+ static void *name_at(void ***tab, uint32_t *n, uint32_t *cap, uint32_t k, size_t sz) {   // the object of name k, made if it is not there
+diff --git a/dm/gfx/gl/hle_gl_teardown.inc b/dm/gfx/gl/hle_gl_teardown.inc
+--- a/dm/gfx/gl/hle_gl_teardown.inc
++++ b/dm/gfx/gl/hle_gl_teardown.inc
+@@ -34,9 +34,16 @@ void dm_gl_teardown(void) { @autoreleasepool {
+     }
+     context_activate(&g_default_context);
+     h_glUseProgram(0);
+-    state_release_buffers(&S);
++    state_release_objects(&S);
+     vao_release_buffers(&g_vao0);
+ 
++    // What holds others goes before them: a framebuffer keeps a count on its attachments and a vertex array one on its buffers, and an object whose name the game has deleted lives by that count alone
++    for (uint32_t i = 0; i < g_nfbs; i++) if (g_fbs[i]) { fb_release_attachments(g_fbs[i]); free(g_fbs[i]); }
++    free(g_fbs); g_fbs = NULL; g_nfbs = g_capfbs = 0;
++
++    for (uint32_t i = 0; i < g_nvaos; i++) if (g_vaos[i]) { vao_release_buffers(g_vaos[i]); free(g_vaos[i]); }
++    free(g_vaos); g_vaos = NULL; g_nvaos = g_capvaos = 0;
++
+     for (int i = 0; i < 64; i++) { g_arena[i].buf = nil; g_arena[i].used = 0; g_arena[i].serial = 0; }
+     g_narena = 0; g_cur_arena = -1;
+ 
+@@ -49,12 +56,6 @@ void dm_gl_teardown(void) { @autoreleasepool {
+     for (uint32_t i = 0; i < g_nrbs; i++) if (g_rbs[i]) { g_rbs[i]->tex = g_rbs[i]->linear_rt = nil; free(g_rbs[i]); }
+     free(g_rbs); g_rbs = NULL; g_nrbs = g_caprbs = 0;
+ 
+-    for (uint32_t i = 0; i < g_nfbs; i++) free(g_fbs[i]);
+-    free(g_fbs); g_fbs = NULL; g_nfbs = g_capfbs = 0;
+-
+-    for (uint32_t i = 0; i < g_nvaos; i++) if (g_vaos[i]) { vao_release_buffers(g_vaos[i]); free(g_vaos[i]); }
+-    free(g_vaos); g_vaos = NULL; g_nvaos = g_capvaos = 0;
+-
+     for (uint32_t i = 0; i < g_nsos; i++) free(g_sos[i]);
+     free(g_sos); g_sos = NULL; g_nsos = g_capsos = 0;
+ 
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -2535,6 +2535,7 @@ static void gfx_enter(void) {
+     dm_host_work++;
+ }
+ static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
++int dm_gfx_suspended(void) { pthread_mutex_lock(&g_susp_mu); int s = g_susp; pthread_mutex_unlock(&g_susp_mu); return s; }
+ void dm_gfx_enter(void) { gfx_enter(); }   // the same gate for the Vulkan layer's submits and presents (dm/gfx/vk)
+ void dm_gfx_leave(void) { gfx_leave(); }
+ __attribute__((weak)) void dm_vk_drain(void) {}   // dm/gfx/vk/hle_vk.m: wait for the Vulkan layer's queue (the graphics unit tests do not link it)
+@@ -3416,13 +3417,15 @@ static double srow(uint64_t f, const char *name, double dflt) {
+     return dflt;
+ }
+ // Dropped-frame definition: on-screen present interval > the frame's hold (pres_expect_ms: 16.7 ms at 60 fps, 33.3 ms at 30 or with the frame step at 2 vsyncs) ×1.5 or −1; without a window (no on-screen present time) fall back to the present call interval
++// A line is about 900 bytes, and the app writes them for every player: a game that misses every frame filled the log with 100 to 195 MB an hour, which the next start reads back whole
++#define SLOW_LINES 200
+ static void slow_emit(uint64_t f) {
+     static uint64_t judged, slow;
+     double pm = srow(f, "@presented_ms", 0), fr = srow(f, "@frame_ms", 0), lim = (g_pres_exp_last > 0 ? g_pres_exp_last : 1000.0 / mtl_fps_target()) * 1.5;   // called right after that frame's interval was recorded
+     int has = mtl_has_window(), bad = has ? (pm > lim || pm < 0) : fr > lim;
+     if (has ? pm != 0 : fr != 0) judged++;
+-    if (bad) {
+-        slow++;
++    if (bad && ++slow == SLOW_LINES + 1) fprintf(stderr, "[slowframe]\t#\t%d slow frames written one by one: the next ones are not, the line every 300 frames goes on counting them (slow=)\n", SLOW_LINES);
++    if (bad && slow <= SLOW_LINES) {
+         char b[4096]; size_t o = snprintf(b, sizeof b, "[slowframe]\t%llu", f);
+         __typeof__(g_sr[0]) *r = &g_sr[f % SRN];
+         for (int i = 0; i < r->n && o < sizeof b - 64; i++) o += snprintf(b + o, sizeof b - o, "\t%s=%.3f", r->k[i], r->v[i]);
+diff --git a/dm/gfx/nvn/nvn_fga.inc b/dm/gfx/nvn/nvn_fga.inc
+--- a/dm/gfx/nvn/nvn_fga.inc
++++ b/dm/gfx/nvn/nvn_fga.inc
+@@ -309,15 +309,20 @@ static int fga_too_big(NSUInteger w, NSUInteger h) { return w * h > FGA_MAX_PIXE
+ static void fga_setup(NSUInteger w0, NSUInteger h0, int more) {
+     int e = fg_engine(); char all[600] = "", why[200]; fga_ses *s = NULL;
+     const fga_maker *mk[2] = {e == FG_ENGINE_ANE ? &g_fga_ane : &g_fga_media, e == FG_ENGINE_AUTO ? &g_fga_ane : NULL};
+-    NSUInteger w, h; fga_size(w0, h0, &w, &h); int ready = fga_pipelines(all, sizeof all);
++    NSUInteger w, h; fga_size(w0, h0, &w, &h); int ready = fga_pipelines(all, sizeof all), back = 0;
+     for (int i = 0; i < 2 && ready && mk[i] && !s; i++) {
+         snprintf(why, sizeof why, "refused");
+-        if (i) { atomic_store(&g_fga_only_whole, 1); if (fga_too_big(w0, h0)) return; }   // a smaller snapshot may come
++        if (i && !atomic_load(&g_fga_only_whole)) {
++            // The media engine refused. Presents over 1280x720 go without it for the rest of the run once that is taken for what this device can do, so not when it made pictures before (or a
++            // session of it goes on), nor when the app is away, or was since the last picture: iOS takes the encoder from an app that leaves the screen
++            if (more || atomic_load(&g_gfx_teardown) || (back = atomic_load(&g_present_suspended) || atomic_exchange(&g_fga_resumed, 0)) || atomic_load(&g_fga_worked)) break;
++            atomic_store(&g_fga_only_whole, 1);
++        }
++        if (i && fga_too_big(w0, h0)) return;   // a smaller snapshot may come
+         if (!(s = fga_try(mk[i], w, h, why, sizeof why))) snprintf(all + strlen(all), sizeof all - strlen(all), "%sthe %s cannot do it here (%s)", *all ? ", " : "", mk[i]->name, why);
+     }
+     if (!s) {   // in the background nothing starts, and a maker that worked before will work again
+-        int away = atomic_load(&g_present_suspended);
+-        if (more || atomic_load(&g_gfx_teardown) || away) return;   // while there is no session, each present asks for one
++        if (more || atomic_load(&g_gfx_teardown) || back || atomic_load(&g_present_suspended) || atomic_exchange(&g_fga_resumed, 0)) return;   // while there is no session, each present asks for one
+         if (atomic_load(&g_fga_worked)) fga_pause(all); else fga_give_up(all);
+         return;
+     }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -25035,7 +25035,7 @@ static qos_class_t warm_tail_qos(int *bad) {
+ }
+ // The tail's walk, shared by its workers: the next task, the counts, the tasks done (a task left out by the position counts as done), the low-water mark of the done ones,
+ // and the time per kind of task (S, R, C, M) for the progress lines
+-@interface WarmTailRun : NSObject { @public void (^walk)(int boost); dispatch_group_t helpers; _Atomic int boosters; _Atomic long boosted; _Atomic long next, ran, left_out; _Atomic uint64_t last, ns[4], cnt[4]; _Atomic int hot_said; _Atomic uint8_t *done; long n, low; os_unfair_lock low_lock; } @end
++@interface WarmTailRun : NSObject { @public void (^walk)(int boost); dispatch_group_t helpers; _Atomic unsigned boosters; /* one bit for each load boost's worker: bit 0 is number 1 */ _Atomic long boosted; _Atomic long next, ran, left_out; _Atomic uint64_t last, ns[4], cnt[4]; _Atomic int hot_said; _Atomic uint8_t *done; long n, low; os_unfair_lock low_lock; } @end
+ @implementation WarmTailRun
+ - (void)dealloc { free(done); }
+ @end
+@@ -25092,9 +25092,11 @@ static void tail_boost_kick(void) {
+     os_unfair_lock_lock(&g_tail_run_lock);
+     WarmTailRun *r = g_tail_run;
+     if (r && atomic_load(&r->next) < r->n)
+-        for (int w = atomic_load(&r->boosters), want = boost_workers(); w < want; w++) {   // counted under the lock, so the tail's end sees every one of them (warm_tail_start)
+-            atomic_fetch_add(&r->boosters, 1);
+-            int me = w + 1; dispatch_group_async(r->helpers, q, ^{ @autoreleasepool { r->walk(me); } atomic_fetch_sub(&r->boosters, 1); });
++        for (int k = 0, want = boost_workers(); k < want; k++) {   // marked under the lock, so the tail's end sees every one of them (warm_tail_start)
++            // Each keeps its own number for as long as it runs. A count gave the next load's worker the number of one still in a long task, and none was number 1, the one that never
++            // waits for the CPU (load_boost_allowed): on a busy load both slept
++            if (atomic_fetch_or(&r->boosters, 1u << k) & (1u << k)) continue;
++            dispatch_group_async(r->helpers, q, ^{ @autoreleasepool { r->walk(k + 1); } atomic_fetch_and(&r->boosters, ~(1u << k)); });
+         }
+     os_unfair_lock_unlock(&g_tail_run_lock);
+ }
+@@ -25194,7 +25196,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+         walk(0);
+         for (int left = 1; left; ) {   // a boost can start workers until the tail is taken away under the lock
+             dispatch_group_wait(r->helpers, DISPATCH_TIME_FOREVER);
+-            os_unfair_lock_lock(&g_tail_run_lock); left = atomic_load(&r->boosters); if (!left) g_tail_run = nil; os_unfair_lock_unlock(&g_tail_run_lock);
++            os_unfair_lock_lock(&g_tail_run_lock); left = atomic_load(&r->boosters) != 0; if (!left) g_tail_run = nil; os_unfair_lock_unlock(&g_tail_run_lock);
+         }
+         r->walk = nil;
+         long ran = atomic_load(&r->ran), left_out = atomic_load(&r->left_out), at = warm_tail_position(r, tasks, seed, seed_end);
+@@ -39597,15 +39599,15 @@ static void hdr_layer_update(MTLPixelFormat src) {
+ // Present samples the raw bytes stored in the swapchain texture (the Switch's scan-out sends the stored bytes as they are): an sRGB source is replaced by a non-sRGB view of the same storage,
+ // otherwise sampling decodes to linear first, the BGRA8Unorm layer does not encode again, and the whole picture comes out dark. Other formats are returned as they are (Mario's swapchain is RGBA8 and does not come here).
+ // View cache of 4 entries: swapchain textures live long and are few; a view holds its parent, so an equal parent pointer means the same object. A replaced view is released after the submissions that used it complete (Metal 4 does not retain resources)
++static __strong id<MTLTexture> g_raw_views[4]; static int g_raw_next; static pthread_mutex_t g_raw_mu = PTHREAD_MUTEX_INITIALIZER;   // emptied by dm_gfx_teardown
+ static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
+     MTLPixelFormat pf = present_raw_pf(src.pixelFormat);
+     if (pf == MTLPixelFormatInvalid) return src;
+-    static __strong id<MTLTexture> views[4]; static int next; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+-    pthread_mutex_lock(&mu);
++    pthread_mutex_lock(&g_raw_mu);
+     id<MTLTexture> v = nil;
+-    for (int i = 0; i < 4 && !v; i++) if (views[i] && views[i].parentTexture == src) v = views[i];
+-    if (!v && (v = [src newTextureViewWithPixelFormat:pf])) { if (views[next]) defer_obj_unref(views[next]); views[next] = v; next = (next + 1) & 3; }
+-    pthread_mutex_unlock(&mu);
++    for (int i = 0; i < 4 && !v; i++) if (g_raw_views[i] && g_raw_views[i].parentTexture == src) v = g_raw_views[i];
++    if (!v && (v = [src newTextureViewWithPixelFormat:pf])) { if (g_raw_views[g_raw_next]) defer_obj_unref(g_raw_views[g_raw_next]); g_raw_views[g_raw_next] = v; g_raw_next = (g_raw_next + 1) & 3; }
++    pthread_mutex_unlock(&g_raw_mu);
+     if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)src.pixelFormat); return src; }
+     return v;
+ }
+@@ -40798,10 +40800,13 @@ static double link_gpu_lead(uint64_t frame, double t_in, double cb, double wk_cb
+ // GameApp (paches/engine/0206): the in-game menu's Low latency, while the game runs. Both switches at once, as the launcher's row sets them
+ // (the latch needs the drain). The display-link callback reads them on every tick, so the next frame follows; stored atomically from the
+ // main thread, read by the link's thread as before.
++// Off is what the player had before turning it on: on iOS the drain alone (0671), not no drain at all, which only DM_PRESENT_DRAIN=0 asks for
++static int link_drain_menu(int on, int mac) { return on ? LINK_DRAIN_ON : mac ? LINK_DRAIN_OFF : LINK_DRAIN_ONLY; }
+ void mtl_low_latency_set(int on) {
+-    __atomic_store_n(&g_link_drain_on, on ? 1 : 0, __ATOMIC_RELAXED);
++    const int drain = link_drain_menu(on, TARGET_OS_OSX);
++    __atomic_store_n(&g_link_drain_on, drain, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_link_latch_on, on ? 1 : 0, __ATOMIC_RELAXED);
+-    MLOG("display link: low latency %s (in-game menu): DM_PRESENT_DRAIN and DM_PRESENT_LATCH %s", on ? "on" : "off", on ? "on" : "off");
++    MLOG("display link: low latency %s (in-game menu): DM_PRESENT_DRAIN %s, DM_PRESENT_LATCH %s", on ? "on" : "off", drain == LINK_DRAIN_ON ? "on" : drain ? "as when it is not set" : "off", on ? "on" : "off");
+ }
+ int mtl_low_latency_on(void) { return link_drain_on() && link_latch_on(); }
+ // Once per frame the display-link callback takes (its thread): cb the callback's time, age how long the frame waited in the queue, tick the display link's actual tick period
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -865,6 +865,11 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     memset(&R, 0, sizeof R);
+     g_pq_used_q4 = 1;
+     g_present_queue_mode = FRONT_MAC_PQ_UNSET;
++    // The presents' views of the swapchain's textures: each holds the whole texture, which stayed in memory while the player was back in the library
++    pthread_mutex_lock(&g_raw_mu);
++    for (int i = 0; i < 4; i++) g_raw_views[i] = nil;
++    g_raw_next = 0;
++    pthread_mutex_unlock(&g_raw_mu);
+     g_q4 = nil; g_q = nil; g_dev = nil;
+     g_feedback_q = nil;
+     if (g_present_feedback_q) { dispatch_sync(g_present_feedback_q, ^{}); g_present_feedback_q = nil; }
+diff --git a/dm/gfx/tests/t_framegen.m b/dm/gfx/tests/t_framegen.m
+--- a/dm/gfx/tests/t_framegen.m
++++ b/dm/gfx/tests/t_framegen.m
+@@ -312,11 +312,12 @@ static int bench_case(void) {
+ 
+ // ---------- DM_FRAMEGEN_ENGINE: the pictures made apart from the snapshot (nvn_fga.inc) ----------
+ // "t_framegen jobs": the rules, with a maker of the test's own, so that it runs on a Mac without VideoToolbox's
+-static _Atomic int st_ms, st_open_ms, st_fail, st_no_open, st_runs, st_opens;   // how long run and open take, and whether they fail
++static _Atomic int st_ms, st_open_ms, st_fail, st_no_open, st_runs, st_opens, st_leaves;   // how long run and open take, and whether they fail; leaves: the app goes and comes back meanwhile
+ static _Atomic(void *) st_dead;   // a session the system ended: its requests fail from now on
+ static dispatch_semaphore_t st_gate;   // run waits for it (NULL: does not)
+ static int st_open(fga_ses *s, char *why, size_t n) {
+     atomic_fetch_add(&st_opens, 1); usleep((useconds_t)atomic_load(&st_open_ms) * 1000);
++    if (atomic_load(&st_leaves)) { mtl_set_present_suspended(1); mtl_set_present_suspended(0); }
+     if (atomic_load(&st_no_open)) { snprintf(why, n, "the test says so"); return 0; }
+     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:(s->w + 15) / 16 height:(s->h + 15) / 16 mipmapped:NO];
+     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+@@ -337,11 +338,14 @@ static int st_open(fga_ses *s, char *why, size_t n) {
+     CVPixelBufferUnlockBaseAddress(s->out, 0); CVPixelBufferUnlockBaseAddress(s->in[cur], kCVPixelBufferLock_ReadOnly); return 1;
+ }
+ static void st_close(fga_ses *s) { (void)s; }
++static int st_never(fga_ses *s, char *why, size_t n) { (void)s; snprintf(why, n, "not on this device"); return 0; }
+ static void show_kind(tex_t t, double period, uint64_t *own, uint64_t *gen) { present_enqueue(&t, period, NULL, 0, 0, NULL); int k = last_slot(); *own = g_snap[k].serial; *gen = g_snap[k].gen_ok ? g_snap[k].gen_serial : 0; }
+ static void fga_reset(int engine) {   // as a new run starts, with the test's makers
+     fga_drain(); while (atomic_load(&g_fga_setting)) usleep(1000);
+     fga_teardown(); g_fg_engine = engine; dispatch_sync(fga_queue(0), ^{});
+ }
++static void setup_at(NSUInteger w, NSUInteger h, int more) { dispatch_sync(fga_queue(1), ^{ fga_setup(w, h, more); }); }
++static int asks_on(void) { return !fga_too_big(1920, 1080) && atomic_load(&g_fga_state) == FGA_ON; }   // auto still goes to the media engine for a 1080p present
+ static void in_step(int i0, int n) { for (int i = 0; i < n; i++) { uint64_t o, g; show_kind(frame(i0 + i), 1 / 30.0, &o, &g); copied(); tick(); tick(); } }
+ static int jobs_case(void) {
+     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
+@@ -468,6 +472,23 @@ static int jobs_case(void) {
+     // A whole picture is not for a present larger than it
+     fga_reset(FG_ENGINE_ANE); CHECK("jobs: ane is not for presents over 1280x720", fga_too_big(1920, 1080) && !fga_too_big(1280, 720)); g_fg_engine = FG_ENGINE_MEDIA; CHECK("jobs: media is", !fga_too_big(1920, 1080));
+ 
++    // Auto, presents over 1280x720: the media engine refuses once. That says what the device can do only when nothing else explains it
++    atomic_store(&st_no_open, 1); fga_reset(FG_ENGINE_AUTO); atomic_store(&g_fga_worked, 1); opens = atomic_load(&st_opens); setup_at(1920, 1080, 0);
++    CHECK("jobs: refused once after it made pictures: asked again after a pause", asks_on() && fga_paused() && atomic_load(&st_opens) == opens + 1);
++    atomic_store(&st_no_open, 0); setup_at(1920, 1080, 0); CHECK("jobs: and then it makes them again", g_fga_new && g_fga_new->mk == &g_fga_media && g_fga_new->w == 1280);
++    atomic_store(&st_no_open, 1); fga_reset(FG_ENGINE_AUTO); setup_at(1920, 1080, 1); CHECK("jobs: refused beside a session that goes on: nothing changes", asks_on() && !fga_paused());
++    fga_reset(FG_ENGINE_AUTO); mtl_set_present_suspended(1); setup_at(1920, 1080, 0); mtl_set_present_suspended(0); CHECK("jobs: refused in the background: asked again", asks_on() && !fga_paused());
++    fga_reset(FG_ENGINE_AUTO); atomic_store(&st_leaves, 1); setup_at(1920, 1080, 0); atomic_store(&st_leaves, 0); CHECK("jobs: refused as the app left and came back: asked again", asks_on() && !fga_paused());
++    setup_at(1920, 1080, 0); CHECK("jobs: refused in front, never seen to work: the device cannot", fga_too_big(1920, 1080) && atomic_load(&g_fga_state) == FGA_ON);
++    for (int e = FG_ENGINE_MEDIA; e <= FG_ENGINE_AUTO; e++) {   // the same once it has made pictures: the next present asks again, and only a refusal in front brings the pause
++        fga_reset(e); atomic_store(&g_fga_worked, 1); atomic_store(&st_leaves, 1); setup_at(1280, 720, 0); atomic_store(&st_leaves, 0); int soon = !fga_paused();
++        setup_at(1280, 720, 0); CHECK("jobs: worked, and refused as the app came back: no pause for that", soon && fga_paused() && atomic_load(&g_fga_state) == FGA_ON);
++    }
++    // Where only the Neural Engine works, a new session is the Neural Engine's again, whatever has worked before
++    atomic_store(&st_no_open, 0); fga_reset(FG_ENGINE_AUTO); g_fga_media.open = st_never; setup_at(1280, 720, 0); int npu = g_fga_new && g_fga_new->mk == &g_fga_ane;
++    atomic_store(&g_fga_worked, 1); for (int m = 0; m < 2; m++) { fga_ses *was = g_fga_new; g_fga_new = NULL; setup_at(m ? 640 : 1280, m ? 360 : 720, m); npu &= g_fga_new && g_fga_new->mk == &g_fga_ane && g_fga_new->w == (m ? 640u : 1280u); fga_ses_drop(was); }
++    CHECK("jobs: a device with the Neural Engine alone goes on with it", npu && !fga_paused()); g_fga_media = media;
++
+     fga_reset(FG_ENGINE_GPU); present_drop_for_suspend(); mtl_drain();
+     printf("frame generation jobs: %d checks, %d failed\n", checks, failed); return failed != 0;
+ }
+diff --git a/dm/gfx/tests/t_gl_teardown.m b/dm/gfx/tests/t_gl_teardown.m
+--- a/dm/gfx/tests/t_gl_teardown.m
++++ b/dm/gfx/tests/t_gl_teardown.m
+@@ -119,9 +119,24 @@ int main(void) {
+         assert(pthread_join(th_waiter, NULL) == 0);
+         assert(atomic_load(&g_test_waiter_exited) == 0);   // exited via dm_teardown_check_current_thread() inside gl_enter()
+ 
++        // A framebuffer with two textures, one of them deleted by the game (it lives by the attachment alone), and a vertex array with two buffers, the same: all of it goes with the game,
++        // each once (built with -fsanitize=address this also shows an order that lets go of an object after it was freed)
++        __weak id<MTLTexture> tex[2]; __weak id<MTLBuffer> buf[2];
++        @autoreleasepool {
++            context_activate(&g_default_context); GLuint t[2], b[2], fb = name_new((void ***)&g_fbs, &g_nfbs, &g_capfbs, sizeof(fb_t)), va = name_new((void ***)&g_vaos, &g_nvaos, &g_capvaos, sizeof(vao_t));
++            for (int i = 0; i < 2; i++) {
++                t[i] = tex_new(); id<MTLTexture> m = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO]];
++                g_texs[t[i]]->tex = m; tex[i] = m; att_set(&g_fbs[fb]->col[i], (att_t){.kind = 1, .name = t[i], .tex = g_texs[t[i]]});
++                b[i] = name_new((void ***)&g_bufs, &g_nbufs, &g_capbufs, sizeof(buf_t)); g_bufs[b[i]]->refs = 1; id<MTLBuffer> n = [g_dev newBufferWithLength:64 options:0]; g_bufs[b[i]]->mb = n; buf[i] = n; buf_bind_set(&g_vaos[va]->b[i].buf, b[i], g_bufs[b[i]]);
++            }
++            tex_t *dt = g_texs[t[1]]; g_texs[t[1]] = NULL; tex_release(dt); buf_t *db = g_bufs[b[1]]; g_bufs[b[1]] = NULL; buf_release(db);
++        }
++        assert(tex[0] && tex[1] && buf[0] && buf[1]);
++
+         // Main teardown must acquire g_gl_mu without deadlocking and reset GL state cleanly.
+         atomic_store(&g_test_parking, 0);
+         dm_gl_teardown();
++        assert(!tex[0] && !tex[1] && !buf[0] && !buf[1] && !g_fbs && !g_vaos && !g_texs && !g_bufs);
+         assert(g_dev == nil);
+         assert(g_contexts == NULL);
+ 
+diff --git a/dm/gfx/tests/t_mtl_teardown.m b/dm/gfx/tests/t_mtl_teardown.m
+--- a/dm/gfx/tests/t_mtl_teardown.m
++++ b/dm/gfx/tests/t_mtl_teardown.m
+@@ -168,6 +168,18 @@ int main(void) {
+             assert(weakPkg == nil && weakTex == nil);
+         }
+ 
++        // The views the presents sample an sRGB swapchain through hold its textures: they go with the game
++        {
++            __weak id<MTLTexture> held[4] = {nil}; id<MTLDevice> dv = MTLCreateSystemDefaultDevice();
++            @autoreleasepool {
++                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:64 height:64 mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++                for (int i = 0; i < 4; i++) { id<MTLTexture> t = [dv newTextureWithDescriptor:d]; assert(present_raw_src(t).parentTexture == t && present_raw_src(t) == present_raw_src(t)); held[i] = t; }
++            }
++            for (int i = 0; i < 4; i++) assert(held[i] != nil);
++            dm_gfx_teardown();
++            for (int i = 0; i < 4; i++) assert(held[i] == nil);
++        }
++
+         // Case 6: a game thread's unbounded wait for a fence the GPU never reaches comes back within the teardown's half second, on the GPU's signal (g_ev) and on the feedback handler (g_cv);
+         // a wait of the host's own, or one on a thread that is not the game's, goes on until the fence is done
+         for (int ev = 0; ev < 2; ev++) {
+diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
+--- a/dm/gfx/tests/t_nvn.c
++++ b/dm/gfx/tests/t_nvn.c
+@@ -2588,6 +2588,13 @@ int main(void) {
+         setenv("DM_SLOWFRAME", "off", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=off is off", 0, slow_on());
+         setenv("DM_SLOWFRAME", "1", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=1 is on", 1, slow_on());
+         setenv("DM_SLOWFRAME", "on", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=on is on", 1, slow_on());
++        // every frame late, for 900 of them: 200 lines, one that says that it stops there, and the count every 300 frames, which has them all
++        char log[] = "/tmp/t_nvn_slow.XXXXXX"; int fd = mkstemp(log), err = dup(2); unlink(log); fflush(stderr); dup2(fd, 2);
++        for (uint64_t f = 1; f <= 900; f++) { trow(f, "@frame_ms", 100); trow(f, "@presented_ms", 100); slow_emit(f); }
++        fflush(stderr); dup2(err, 2); close(err);
++        static char text[4 << 20]; ssize_t got = pread(fd, text, sizeof text - 1, 0); text[got > 0 ? got : 0] = 0; close(fd);
++        int one = 0, stops = 0, counts = 0; for (char *l = strtok(text, "\n"); l; l = strtok(NULL, "\n")) if (!strncmp(l, "[slowframe]\t", 12)) { if (l[12] != '#') one++; else if (strstr(l, "slow=900")) counts++; else if (strstr(l, "written one by one")) stops++; }
++        EXPECT("DM_SLOWFRAME: at most 200 lines a session", 200, one); EXPECT("DM_SLOWFRAME: said once", 1, stops); EXPECT("DM_SLOWFRAME: the count goes on", 1, counts);
+         if (had) setenv("DM_SLOWFRAME", saved, 1); else unsetenv("DM_SLOWFRAME");
+         g_slow = -1;
+     }
+diff --git a/dm/gfx/tests/t_present_rescue.m b/dm/gfx/tests/t_present_rescue.m
+--- a/dm/gfx/tests/t_present_rescue.m
++++ b/dm/gfx/tests/t_present_rescue.m
+@@ -260,6 +260,10 @@ static void thirty(void) {   // A 30 fps target runs the link at 30 Hz, except i
+     // 0671: iOS with DM_PRESENT_DRAIN not set drains, and its link at 30 fps stays the 30 Hz one; set, the switch means what it does on the Mac
+     CHECK("DM_PRESENT_DRAIN not set: the drain on both systems, alone on iOS", link_drain_choice(NULL, 1) == LINK_DRAIN_ON && link_drain_choice(NULL, 0) == LINK_DRAIN_ONLY);
+     CHECK("DM_PRESENT_DRAIN set: the same on both", link_drain_choice("1", 0) == LINK_DRAIN_ON && link_drain_choice("1", 1) == LINK_DRAIN_ON && link_drain_choice("0", 0) == LINK_DRAIN_OFF && link_drain_choice("0", 1) == LINK_DRAIN_OFF);
++    // The in-game menu's Low latency, on then off: back to what an iPhone starts with, whose frames are drained
++    CHECK("low latency off in the menu: the drain alone on iOS, none on the Mac", link_drain_menu(0, 0) == link_drain_choice(NULL, 0) && link_drain_menu(0, 1) == LINK_DRAIN_OFF && link_drain_menu(1, 0) == LINK_DRAIN_ON && link_drain_menu(1, 1) == LINK_DRAIN_ON);
++    { int latch = g_link_latch_on; mtl_low_latency_set(1); int on = mtl_low_latency_on(), drain = g_link_drain_on; mtl_low_latency_set(0);
++        CHECK("the menu sets what it says", on && drain == LINK_DRAIN_ON && !mtl_low_latency_on() && g_link_drain_on == link_drain_menu(0, TARGET_OS_OSX) && !g_link_latch_on); g_link_latch_on = latch; }
+     g_link_drain_on = LINK_DRAIN_ONLY; link_sync(); CHECK("the drain alone keeps the 30 Hz link at 30 fps", g_link_mode == 3 && link.preferredFrameRateRange.preferred == 30);
+     memset(&g_link_drain, 0, sizeof g_link_drain); atomic_store(&g_link_drain_req, 0); atomic_store(&g_link_blocked_ns, 20000000);
+     for (int i = 0; i < 90 && !atomic_load(&g_link_drain_req); i++) link_drain_note(i / 30.0, 0.040, 1 / 30.0, 0, -1, -1, 0);
+diff --git a/dm/gfx/tests/t_pso_tail_workers.m b/dm/gfx/tests/t_pso_tail_workers.m
+--- a/dm/gfx/tests/t_pso_tail_workers.m
++++ b/dm/gfx/tests/t_pso_tail_workers.m
+@@ -356,7 +356,7 @@ int main(void) { @autoreleasepool {
+         [fm removeItemAtPath:g_state error:nil];
+         mtl_load_boost(1); EXPECT_TRUE("boost before the tail: it stands", boost_on());
+         log = start("2", "background", libs_upto(20) + 1, 30000); (void)dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+-        EXPECT_TRUE("boost before the tail: its workers start with it", g_tail_run && atomic_load(&g_tail_run->boosters) == want);
++        EXPECT_TRUE("boost before the tail: its workers start with it", g_tail_run && __builtin_popcount(atomic_load(&g_tail_run->boosters)) == want);
+         atomic_store(&g_boost_until, bp_now()); dispatch_semaphore_signal(g_gate->release);   // the limit, without waiting for it
+         t0 = bp_now(); while (g_tail_run && atomic_load(&g_tail_run->boosters) && bp_now() - t0 < 20000000000ull) usleep(500);
+         c1 = atomic_load(&g_gate->calls); EXPECT("boost at its limit: the tail finishes without it", 1, wait_idle(60)); (void)log_since();
+@@ -366,6 +366,22 @@ int main(void) { @autoreleasepool {
+         // the app in the background: none
+         mtl_load_boost(1); mtl_warm_pause(1); EXPECT_TRUE("boost with the graphics suspended: none", !boost_stands()); mtl_warm_pause(0); mtl_load_boost(0);
+     }
++    // ---- 8. the numbers of the load boost's workers: number 1 ends with its load while number 2 is still in a long task, and the next load needs a number 1 again (the others may be
++    //      told to wait for the CPU, nvn_load_boost.h); while it runs nobody else gets its number. The walk is the test's: it says who came and stays until it is let go
++    {
++        static _Atomic int came[8], here[8]; static dispatch_semaphore_t go[8]; for (int i = 0; i < 8; i++) go[i] = dispatch_semaphore_create(0);
++        WarmTailRun *r = [WarmTailRun new]; r->n = 1; r->helpers = dispatch_group_create();
++        r->walk = ^(int me) { atomic_fetch_add(&came[me & 7], 1); atomic_fetch_add(&here[me & 7], 1); dispatch_semaphore_wait(go[me & 7], dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)); atomic_fetch_sub(&here[me & 7], 1); };
++        os_unfair_lock_lock(&g_tail_run_lock); g_tail_run = r; os_unfair_lock_unlock(&g_tail_run_lock);
++        mtl_load_boost(1); uint64_t t0 = bp_now(); while ((!atomic_load(&here[1]) || !atomic_load(&here[2])) && bp_now() - t0 < 5000000000ull) usleep(500);
++        EXPECT_TRUE("numbers: workers 1 and 2 at the first load", atomic_load(&here[1]) == 1 && atomic_load(&here[2]) == 1);
++        mtl_load_boost(0); dispatch_semaphore_signal(go[1]); while (atomic_load(&here[1]) && bp_now() - t0 < 5000000000ull) usleep(500); usleep(50000);
++        mtl_load_boost(1); usleep(100000); mtl_load_boost(1); usleep(100000);
++        EXPECT("numbers: number 1 is there for the next load", 1, atomic_load(&here[1])); EXPECT("numbers: number 2 once", 1, atomic_load(&here[2])); EXPECT("numbers: nobody else", 3, atomic_load(&came[1]) + atomic_load(&came[2]));
++        mtl_load_boost(0); for (int i = 0; i < 8; i++) for (int k = 0; k < 4; k++) dispatch_semaphore_signal(go[i]);
++        dispatch_group_wait(r->helpers, DISPATCH_TIME_FOREVER); EXPECT("numbers: none left at the end", 0, atomic_load(&r->boosters));
++        os_unfair_lock_lock(&g_tail_run_lock); g_tail_run = nil; os_unfair_lock_unlock(&g_tail_run_lock); r->walk = nil;
++    }
+     g_dev = g_gate->device; g_warm_thermal = NULL;
+     [fm removeItemAtPath:g_dir error:nil];
+     printf("t_pso_tail_workers: %d checks, %d failed; %s\n", checks, failed, mode);
+diff --git a/dm/host/a64_interp.h b/dm/host/a64_interp.h
+--- a/dm/host/a64_interp.h
++++ b/dm/host/a64_interp.h
+@@ -480,7 +480,7 @@ static uint64_t a64_decode(const uint32_t *w, unsigned i, unsigned n) {
+         return step;
+     case 0x1b: return (in & 0xffe0fc00) == 0x9ba07c00 ? a64_op(A_UMULL, dz, nz, mz, 0) : step;
+     case 0x1e: {
+-        unsigned t = A64_BITS(in, 23, 22); if (sf || t > 1 || !(in & (1u << 21))) return step;
++        unsigned t = A64_BITS(in, 23, 22); if (in >> 29 || t > 1 || !(in & (1u << 21))) return step;   // bits 30 and 29 too: with one of them the word is a vector instruction (sha1h, sqxtun, suqadd)
+         if (A64_BITS(in, 11, 10) == 2 && A64_BITS(in, 15, 12) < 4) { static const uint8_t o[2][4] = {{A_FMULS, A_FDIVS, A_FADDS, A_FSUBS}, {A_FMULD, A_FDIVD, A_FADDD, A_FSUBD}}; return a64_op(o[t][A64_BITS(in, 15, 12)], rd, rn, rm, 0); }
+         if ((in & 0xff20fc1f) == 0x1e202000) return a64_op(t ? A_FCMPD : A_FCMPS, 0, rn, rm, 0);
+         if ((in & 0xff3ffc00) == 0x1e204000) return a64_op(t ? A_FMOVD : A_FMOVS, rd, rn, 0, 0);
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -404,6 +404,7 @@ void dm_cheat_scan_reset(void);
+ void dm_cheats_exit(void);            // a clean exit (hle_lifecycle.c, atexit): removes the safe-mode flag
+ // Graphics lifecycle (hle_nvn.c): on=1 closes submission and waits up to three seconds for the drain, on=0 requests reopening once the drain completes.
+ void dm_gfx_suspend(int on);
++int dm_gfx_suspended(void);   // hle_nvn.c: 1 from the start of a suspension until submission is open again
+ void dm_fstep_settle(void);   // hle_nvn.c: the window changed size, visibility, screen or fullscreen state, or graphics resumed (nvn_fstep.h settle)
+ int mtl_link_vrr_120_hz(int hz);   // nvn_mtl.m: in fullscreen the display link paces 60 and 30 fps on its 120 Hz link on a variable-refresh screen at this rate (front_mac.m screen_match_once)
+ void dm_gfx_quit(int wait_ms);   // hle_nvn.c: the process is ending (the graceful exit): what the pipeline archive has not written yet, written, waiting up to wait_ms
+diff --git a/dm/host/hle_jit.c b/dm/host/hle_jit.c
+--- a/dm/host/hle_jit.c
++++ b/dm/host/hle_jit.c
+@@ -43,6 +43,7 @@ typedef struct {
+     int here;                // the device's way: the plugin runs, the code memory is not executable but for the image's pages
+     uint64_t span, img;      // the part of the code memory that is mapped, and the image's part of that (0: no image)
+     uint64_t spare;          // with an image: where the next piece of code it lacks goes, after it
++    uint64_t low;            // the lowest place of a block whose size the game was told is 0 (outcode_move): its pointer never moves past that one, so nothing is written over it
+     unsigned hits, misses; int serial;
+ } jit_env;
+ 
+@@ -370,19 +371,25 @@ void jit_load_note(uint64_t played_ns, uint64_t interp_ns) {
+     g_capturing = 1; for (int i = 0; i < g_npiece; i++) piece_capture(e, &g_piece[i]);
+     pthread_mutex_unlock(&e->mu);
+ }
++// The game is told that the block lies at `to`, delta from where it asked, and to ask for the next one at the same place (outcode_move)
++static void jit_given(jit_env *e, uint64_t cmd, void *out, uint64_t out_size, uint64_t to, uint64_t at) {
++    outcode_move(cmd, out, out_size, (int64_t)(to - at)); if (to < e->low) e->low = to;
++}
+ // GenerateCode's code, which the plugin wrote at c for offset o0: found in the image or kept to be interpreted. *o0 becomes what the game is told
+ static void jit_place(jit_env *e, uint64_t cmd, uint32_t *c, jit_range *o0, const jit_range *o1, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t d32[32], size_t data_size,
+                       void *out, size_t out_size, int ret) {
+     uint64_t at = o0->offset, n = o0->size / 4, to = ~0ull; const uint32_t *mem = (const uint32_t *)e->rx; int moves = cmd < 8 && g_outcode[cmd].set;
+     if (o0->size & 3 || at & 3) die("jit: the plugin returned code at %#llx + %#llx", (unsigned long long)at, (unsigned long long)o0->size);
+     if (e->img) {
+-        if (at + o0->size <= e->img && jitrun_is_native(at) && jit_same(e, c, n, at, mem + at / 4, at)) { e->hits++; return; }   // where the game asked: nothing to do
++        if (at + o0->size <= e->img && jitrun_is_native(at) && jit_same(e, c, n, at, mem + at / 4, at)) {   // where the game asked: there is nothing to write
++            // Its size is 0 all the same: with it the game's pointer would move on into the image, over blocks this run was already given there, and the next one it lacks would be written over them
++            e->hits++; if (moves) jit_given(e, cmd, out, out_size, at, at); return;
++        }
+         int lo = 0, hi = g_nreq; while (lo < hi) { int k = (lo + hi) / 2; if (g_req[k].code_size < o0->size) lo = k + 1; else hi = k; }   // the image's pieces of this size
+         for (; lo < g_nreq && g_req[lo].code_size == o0->size; lo++) if (g_req[lo].code_off != at && g_req[lo].code_off + o0->size <= e->img && jit_same(e, c, n, at, mem + g_req[lo].code_off / 4, g_req[lo].code_off)) { to = g_req[lo].code_off; break; }
+-        if (to != ~0ull) {
+-            e->hits++;
+-            if (moves && to >= at) { outcode_move(cmd, out, out_size, (int64_t)(to - at)); o0->offset = to; return; }
+-            jit_private(e, at, o0->size); memcpy((void *)(e->rx + at), c, o0->size); jitrun_wrote(at, o0->size, to); return;
++        if (to != ~0ull && moves && to >= at) { e->hits++; jit_given(e, cmd, out, out_size, to, at); o0->offset = to; return; }
++        if (to != ~0ull && (!moves || at + o0->size <= e->low)) {   // else a block of the game's lies there: this one gets a place of its own, as one the image lacks
++            e->hits++; jit_private(e, at, o0->size); memcpy((void *)(e->rx + at), c, o0->size); jitrun_wrote(at, o0->size, to); return;
+         }
+     }
+     e->misses++;
+@@ -390,15 +397,18 @@ static void jit_place(jit_env *e, uint64_t cmd, uint32_t *c, jit_range *o0, cons
+     if (e->img && moves) {   // the game asks for the next block at the same place: this one gets a place of its own
+         if (!(q = malloc(o0->size))) die("jit: out of memory");
+         for (int i = 0; i < g_npiece; i++) if (g_piece[i].moved && g_piece[i].size == o0->size && memcpy(q, c, o0->size) && jit_move(e, q, n, at, g_piece[i].off) && !memcmp(q, (void *)(e->rx + g_piece[i].off), o0->size)) {
+-            free(q); outcode_move(cmd, out, out_size, (int64_t)(g_piece[i].off - at)); o0->offset = g_piece[i].off; return;   // met before in this run
++            free(q); jit_given(e, cmd, out, out_size, g_piece[i].off, at); o0->offset = g_piece[i].off; return;   // met before in this run
+         }
+         to = (e->spare + 63) & ~63ull; memcpy(q, c, o0->size);
+         moved = to >= at && to + o0->size <= e->span && jit_move(e, q, n, at, to);
+     }
+-    if (moved) { c = q; e->spare = to + o0->size; outcode_move(cmd, out, out_size, (int64_t)(to - at)); o0->offset = to; }
++    if (moved) { c = q; e->spare = to + o0->size; jit_given(e, cmd, out, out_size, to, at); o0->offset = to; }
+     else {   // where the game asked
+         to = at;
+         if (at + o0->size > e->span) die("jit: the code memory is full: %#llx + %#llx of %#llx mapped (DM_JIT_SPAN)", (unsigned long long)at, (unsigned long long)o0->size, (unsigned long long)e->span);
++        // A block that was given a size of 0 lies there, and the game may be running it: to stop here with the cause is better than a crash somewhere in the code written over it
++        if (e->img && moves && at + o0->size > e->low) die("jit: %#llx bytes of command %llu cannot be moved (or the code memory, %#llx mapped, is full: DM_JIT_SPAN), and a block in use lies where the game asked for them, at %#llx",
++                                                           (unsigned long long)o0->size, (unsigned long long)cmd, (unsigned long long)e->span, (unsigned long long)at);
+         jit_private(e, at, o0->size); if (at + o0->size > e->spare) e->spare = at + o0->size;
+     }
+     memcpy((void *)(e->rx + to), c, 4 * n); jitrun_wrote(to, 4 * n, ~0ull);
+@@ -456,7 +466,7 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
+     jit_env *e = calloc(1, sizeof *e);
+     pthread_mutex_init(&e->mu, NULL);
+     e->plugin = m;
+-    uint8_t *rx = NULL; e->span = rx_size;
++    uint8_t *rx = NULL; e->span = rx_size; e->low = ~0ull;
+     if (here) {
+         static int serial; e->here = 1; e->serial = ++serial;
+         if (serve) {   // inside the layout: the image first, then plain memory
+diff --git a/dm/host/hle_profile.c b/dm/host/hle_profile.c
+--- a/dm/host/hle_profile.c
++++ b/dm/host/hle_profile.c
+@@ -23,6 +23,13 @@ static uint64_t num(const char *v, uint64_t dflt) {
+     uint64_t r = strtoull(v, &e, 0);
+     return e && e != v ? r : dflt;
+ }
++// An ID, which is hexadecimal with or without 0x: a collection's table has 010049900F546001, which num takes for octal and stops at its first 9
++static uint64_t hex(const char *v, uint64_t dflt) {
++    if (!v || !*v) return dflt;
++    char *e = NULL;
++    uint64_t r = strtoull(v, &e, 16);
++    return e && e != v ? r : dflt;
++}
+ 
+ // ---- defaults: exactly what game_profile.h (generated from game.tsv) compiles in ----
+ // A profile header may be partial (the unit tests' synthetic one carries only the memory constants, and game.py leaves a macro
+@@ -181,7 +188,7 @@ static void set_kv(const char *k, const char *v) {
+     if (!strcmp(k, "title_id") || !strcmp(k, "id")) copy_str(P.id, sizeof P.id, v);
+     else if (!strcmp(k, "name")) copy_str(P.name, sizeof P.name, v);
+     else if (!strcmp(k, "romfs_marker")) copy_str(P.romfs_marker, sizeof P.romfs_marker, v);
+-    else if (!strcmp(k, "program_id")) P.program_id = num(v, P.program_id);
++    else if (!strcmp(k, "program_id")) P.program_id = hex(v, P.program_id);
+     else if (!strcmp(k, "modules")) {
+         P.nmod = 0; const char *p = v;
+         while (*p && P.nmod < DM_PROF_MAX_MOD) {
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -1279,8 +1279,8 @@ static int map_source_backed(uint64_t src, uint64_t size) {
+     if (memory_contains((uintptr_t)g_heap, g_heap_cur, src, size)) return 1;
+     int dm_ue_heap_owns(uint64_t a, uint64_t n);   // Unreal's heap on a host malloc zone outside the guest block (hle_uemalloc.c): Unreal allocates its threads' stacks there
+     if (dm_ue_heap_owns(src, size)) return 1;
+-    if (memory_contains((uintptr_t)g_alias, g_alias_cap, src, size))
+-        return !alias_unmapped(src - (uintptr_t)g_alias, size);
++    // What the game did not map there may still be a module the system put in a hole of the region (DM_AS_HOLES), whose data is asked about below
++    if (memory_contains((uintptr_t)g_alias, g_alias_cap, src, size) && !alias_unmapped(src - (uintptr_t)g_alias, size)) return 1;
+     module_t *m = module_of((void *)(uintptr_t)src);
+     // Active NRO data is valid backing too (FFX/X-2's launcher allocates thread stacks from its bss). Deactivation below checks borrowers under this same lock before reload can restore it.
+     if (!m || !m->loaded || !memory_contains((uintptr_t)m->base, m->size, src, size)) return 0;
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -276,7 +276,7 @@ int dm_yield_to_core_peers(int all) {
+     if (__atomic_load_n(&self->mask, __ATOMIC_RELAXED) & ~bit) return 0;
+     g_lock();
+     for (;;) {
+-        if (atomic_load(&g_teardown_park)) return waited;
++        if (atomic_load(&g_teardown_park)) teardown_exit_locked(self);   // as every wait does: a return here kept G, and the player's Quit waited for it
+         int busy = 0;
+         for (thr_t *t = g_all; t && !busy; t = t->all)
+             if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t) && (all || thr_in_handoff(t, self))) busy = 1;
+@@ -726,11 +726,16 @@ static void hitch_host_log(const hitch_host_t *h) {
+     if (hitch_host_format(h, line, sizeof line)) LOG("%s", line);
+ }
+ static _Atomic int g_hitch_end; static pthread_t g_hitch_th; static int g_hitch_on;
+-// iBuilderNX: the player quit: the thread looked for a missing frame every 2 ms for as long as the app stayed open. It is waited for (one look, or the dump it is writing): it walks the game's
++static pthread_mutex_t g_hitch_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_hitch_cv = PTHREAD_COND_INITIALIZER;   // wakes the thread for its end
++#ifndef dm_gfx_suspended   // t_hitch_dump has its own
++__attribute__((weak)) int dm_gfx_suspended(void) { return 0; }   // hle_nvn.c; the unit tests link this file without it
++#endif
++// iBuilderNX: the player quit: the thread looked for a missing frame for as long as the app stayed open. It is waited for (one look, or the dump it is writing): it walks the game's
+ // threads and names code by module, which the teardown frees next; the next play starts another
+ void dm_hitch_teardown(void) {
+     if (!g_hitch_on) return;
+-    atomic_store(&g_hitch_end, 1); pthread_join(g_hitch_th, NULL);
++    pthread_mutex_lock(&g_hitch_mu); atomic_store(&g_hitch_end, 1); pthread_cond_signal(&g_hitch_cv); pthread_mutex_unlock(&g_hitch_mu);
++    pthread_join(g_hitch_th, NULL);
+     g_hitch_on = 0; atomic_store(&g_hitch_end, 0);
+ }
+ static void *hitch_main(void *arg) {
+@@ -740,15 +745,24 @@ static void *hitch_main(void *arg) {
+     extern uint64_t g_t0_ns;
+     static hitch_t hs[256];
+     static hitch_host_t hh[64];
++    // An eighth of the limit is soon enough to see a stall, and 250 ms for the long ones: the app sets 2 s for a whole session, and a look every 2 ms woke a core 330 times a second
++    const uint64_t tick = lim / 8 > 250000000ull ? 250000000ull : lim / 8 < 2000000ull ? 2000000ull : lim / 8;
++    uint64_t since = 0, last = now_ns();   // since: when frames could come again after a suspension
+     while (n < 24) {
+-        { struct timespec ts = {0, 2000000}; nanosleep(&ts, 0); }
++        pthread_mutex_lock(&g_hitch_mu);
++        struct timespec ts = {0, (long)tick}; if (!atomic_load(&g_hitch_end)) pthread_cond_timedwait_relative_np(&g_hitch_cv, &g_hitch_mu, &ts);
++        pthread_mutex_unlock(&g_hitch_mu);
+         if (atomic_load(&g_hitch_end)) break;
+         uint64_t p = atomic_load(&dm_present_ns), now = now_ns();
+-        if (!p || p == seen || now - p < lim || now - g_t0_ns < skip) continue;
++        // No frame can come while graphics are suspended, nor while the system holds the whole process (this thread is then more than a second late too): that time is no stall of the game's
++        if (dm_gfx_suspended() || now - last > tick + 1000000000ull) since = now;
++        last = now;
++        uint64_t from = p > since ? p : since;
++        if (!p || p == seen || now - from < lim || now - g_t0_ns < skip) continue;
+         seen = p; n++;
+         int nh = hitch_host_grab(hh, 64), nt = 0;
+         g_lock(); for (thr_t *t = g_all; t && nt < 256; t = t->all) if (t->started && !t->exited) hitch_grab(t, &hs[nt++]); g_unlock();
+-        LOG("hitch dump %d: no present for %.1f ms", n, (now - p) / 1e6);
++        LOG("hitch dump %d: no present for %.1f ms", n, (now - from) / 1e6);
+         for (int k = 0; k < nh; k++) hitch_host_log(&hh[k]);
+         for (int k = 0; k < nt; k++) hitch_log(&hs[k]);
+     }
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -130,16 +130,19 @@ $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
+ $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
+ # The interpreter of a game's nn::jit code (a64_interp.h) against the CPU, and its ways in and out (hle_jit_run.c with crash.c's fault handler)
+-run: $(B)/t_a64_interp $(B)/t_jit_run run_jit
++run: $(B)/t_a64_interp $(B)/t_jit_run $(B)/t_jit_place run_jit
+ .PHONY: jit run_jit
+ jit: run_jit
+-run_jit: $(B)/t_a64_interp $(B)/t_jit_run
++run_jit: $(B)/t_a64_interp $(B)/t_jit_run $(B)/t_jit_place
+ 	$(B)/t_a64_interp 3000000
+ 	$(B)/t_jit_run $(QUIET)
++	$(B)/t_jit_place
+ $(B)/t_a64_interp: t_a64_interp.c ../a64_interp.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -o $@ t_a64_interp.c
+ $(B)/t_jit_run: t_jit_run.c ../hle_jit_run.c ../a64_interp.h ../crash.c ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_jit_run.c ../hle_jit_run.c ../crash.c
++$(B)/t_jit_place: t_jit_place.c ../hle_jit.c ../hle_jit_run.c ../a64_interp.h ../crash.c ../hle.h ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_jit_place.c ../hle_jit_run.c ../crash.c
+ run: $(B)/t_nro
+ run: $(B)/t_album
+ $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
+@@ -695,6 +698,8 @@ $(B)/t_handoff_wait: t_handoff_wait.c t_condvar_stub.c ../hle_thread.c ../dm.h $
+ handoff-wait: $(B)/t_handoff_wait
+ 	$(B)/t_handoff_wait
+ 	$(B)/t_handoff_wait --all-peers
++	$(B)/t_handoff_wait --quit
++	$(B)/t_handoff_wait --quit --all-peers
+ run: handoff-wait
+ 
+ # Sanitizer builds (../../sanitizers/sanitizers.mk): make asan runs every test of run under ASan and UBSan; make tsan-threads runs the tests that start threads under TSan
+diff --git a/dm/host/tests/t_a64_interp.c b/dm/host/tests/t_a64_interp.c
+--- a/dm/host/tests/t_a64_interp.c
++++ b/dm/host/tests/t_a64_interp.c
+@@ -61,6 +61,8 @@ static const cls_t k_cls[] = {
+     {0x5ac00000, 0x80001fff, "one source"}, {0x1ac00000, 0x801f3fff, "two sources"}, {0x1b000000, 0x80ffffff, "three sources"},
+     {0x18000000, 0xc40000ff, "literal"}, {0x28000000, 0xc7ffffff, "pairs"}, {0x38000000, 0xc7dfffff, "load / store, 9-bit offset"}, {0x39000000, 0xc7c01fff, "load / store, scaled offset"},
+     {0x38204800, 0xc7dfb3ff, "load / store, register offset"}, {0x08dffc00, 0xc00003ff, "ldar"}, {0x089ffc00, 0xc00003ff, "stlr"},
++    // the same words with bit 30 or 29 set are other instructions (sha1h, sqxtun, suqadd...): refused, not taken for floating point
++    {0x1e200000, 0x605fffff, "fp and its neighbours"},
+     {0x1f000000, 0x007fffff, "fmadd"}, {0x1e200800, 0x005ff3ff, "fp two sources"}, {0x1e200c00, 0x005ff3ff, "fcsel"}, {0x1e200400, 0x005ff3ff, "fccmp"}, {0x1e201000, 0x005fe01f, "fmov immediate"},
+     {0x1e202000, 0x005f03f8, "fcmp"}, {0x1e204000, 0x005f83ff, "fp one source"}, {0x1e200000, 0x805f03ff, "fp conversions"}, {0x9eae0000, 0x000103ff, "fmov upper half"},
+     {0x14000002, 0x80000000, "b / bl"}, {0x54000040, 0x0000000f, "b.cond"}, {0x34000040, 0x8100001f, "cbz / cbnz"}, {0x36000040, 0x81f8001f, "tbz / tbnz"}, {0xd61f0000, 0x006003e0, "br / blr / ret"},
+diff --git a/dm/host/tests/t_as_holes.c b/dm/host/tests/t_as_holes.c
+--- a/dm/host/tests/t_as_holes.c
++++ b/dm/host/tests/t_as_holes.c
+@@ -113,7 +113,14 @@ static void module_in_a_hole(void) {
+     put(m->base, m->size, 0);
+     query(m->base + 0x1000); assert(mi.state == 3 && mi.perm == 5 && mi.base == (uintptr_t)m->base && mi.size == 0x4000);
+     int seen = 0; for (uintptr_t a = (uintptr_t)alias + H0E; a < (uintptr_t)alias + ALIAS; a = mi.base + mi.size) { query((void *)a); assert(mi.size); seen += mi.base == (uintptr_t)m->base && mi.state == 3; }
+-    assert(seen == 1); *m = (module_t){0}; g_nmod = 0;
++    assert(seen == 1);
++    // Its data is memory of the game's like any module's: a thread's stack in its bss moves into the stack region and back, and a transfer memory can be made of it. Not its code, nor what lies beside it
++    uint8_t *bss = m->base + 0x8000, *stack = block + HEAP + 0x80000; memset(bss, 0x55, 0x4000);
++    assert(transfer_source_backed((uintptr_t)bss, 0x8000) && !transfer_source_backed((uintptr_t)m->base, 0x4000) && !transfer_source_backed((uintptr_t)bss + 0x4000, 0x8000) && !transfer_source_backed((uintptr_t)top, 0x4000));
++    assert(!call(0x04, (uintptr_t)stack, (uintptr_t)bss, 0x4000, 0, NULL) && all(stack, 0x4000, 0x55)); stack[1] = 0x66;
++    assert(!call(0x05, (uintptr_t)stack, (uintptr_t)bss, 0x4000, 0, NULL) && bss[0] == 0x55 && bss[1] == 0x66);
++    m->loaded = 0; assert(!transfer_source_backed((uintptr_t)bss, 0x4000));   // unloaded: no longer
++    *m = (module_t){0}; g_nmod = 0;
+ }
+ static void one_hole_of_the_blocks_own_size(void) {   // nothing is left of the hole, yet the heap and stack regions still lie in the alias region's range
+     pid_t p = fork(); assert(p >= 0);
+diff --git a/dm/host/tests/t_handoff_wait.c b/dm/host/tests/t_handoff_wait.c
+--- a/dm/host/tests/t_handoff_wait.c
++++ b/dm/host/tests/t_handoff_wait.c
+@@ -1,5 +1,6 @@
+ // Exercise notification and the timed recheck through real thread SVCs.
+ // --storm measures Catherine's rapid wake/block pattern without CI timing assertions.
++// --quit: the player quits while a thread waits in a handoff: every thread ends, and the thread lock with them is free.
+ #include "../dm.h"
+ #include <assert.h>
+ #include <signal.h>
+@@ -10,11 +11,12 @@ static int observe_handoff_wait(pthread_cond_t *, pthread_mutex_t *, const struc
+ #include "../hle_thread.c"
+ #undef pthread_cond_timedwait
+ 
+-enum { WAIT_STORM, WAIT_NOTIFY, WAIT_BACKSTOP };
++enum { WAIT_STORM, WAIT_NOTIFY, WAIT_BACKSTOP, WAIT_QUIT };
+ static _Atomic int wait_case, entered_wait;
+ static int observe_handoff_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
+     int phase = atomic_load(&wait_case);
+-    if (phase != WAIT_STORM && (cv == &g_hand_cv || cv == &cur()->hcv)) {
++    thr_t *me = pthread_getspecific(g_keythr);   // none: the thread that ends the others waits for them here too (dm_threads_park_all)
++    if (phase != WAIT_STORM && me && (cv == &g_hand_cv || cv == &me->hcv)) {
+         atomic_store(&entered_wait, 1);
+         // In the notification case a missing signal must fail the watchdog,
+         // even if a timer would have rescued the handoff in production.
+@@ -49,6 +51,7 @@ static void worker(uint64_t unused) {
+         } else {
+             // Stay guest-runnable until the signaller has reached its wait.
+             while (!atomic_load(&entered_wait)) sched_yield();
++            if (phase == WAIT_QUIT) while (!dm_teardown_is_parking()) sched_yield();   // busy until the end: the signaller is still in its handoff when the player quits
+             if (phase == WAIT_BACKSTOP) {
+                 pthread_mutex_lock(&host_mu);
+                 while (!host_resume) dm_guest_cond_wait_ns(&host_cv, &host_mu, 1000000000);  // sets sleeping without hand_signal
+@@ -79,11 +82,19 @@ static int storm(int n) {
+            (unsigned long long)handoffs, (now_ns() - t0) / 1e6, handoffs ? (g_preempt_ns - ns0) / 1e3 / handoffs : 0, (unsigned long long)polls, unordered);
+     return !unordered;
+ }
++static void *quits(void *unused) {   // a thread of the app's, as hle_lifecycle.c dm_host_teardown_for_shell runs on
++    (void)unused;
++    while (!atomic_load(&entered_wait)) sched_yield();
++    dm_threads_park_all();
++    g_lock(); int left = 0; for (thr_t *t = g_all; t; t = t->all) left++; g_unlock();
++    printf("%s: the player quits during a handoff, %d threads left\n", left ? "FAIL" : "PASS", left); fflush(stdout); _exit(left != 0);
++}
+ int main(int argc, char **argv) {
+-    int all = 0, measure = 0;
++    int all = 0, measure = 0, quit = 0;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--all-peers")) all = 1;
+         else if (!strcmp(argv[i], "--storm")) measure = 1;
++        else if (!strcmp(argv[i], "--quit")) quit = 1;
+         else abort();
+     }
+     signal(SIGALRM, timeout); alarm(20);
+@@ -98,6 +109,11 @@ int main(int argc, char **argv) {
+     c[0] = wh; assert(svc_thread(0x09, c) && c[0] == 0);
+     until_blocked(wh);
+     int ok = 1;
++    if (quit) {
++        pthread_t q; atomic_store(&wait_case, WAIT_QUIT); assert(!pthread_create(&q, NULL, quits, NULL));
++        signal_worker();   // ends in its handoff
++        for (;;) { uint64_t z[32] = {1000000}; svc_thread(0x0B, z); }
++    }
+     if (measure) {
+         ok &= storm(3000);
+         ok &= storm(3000);
+diff --git a/dm/host/tests/t_hitch_dump.c b/dm/host/tests/t_hitch_dump.c
+--- a/dm/host/tests/t_hitch_dump.c
++++ b/dm/host/tests/t_hitch_dump.c
+@@ -2,9 +2,17 @@
+ // verifies that a blocked named host thread is captured with its name and symbolized stack,
+ // active guest threads and the caller itself are excluded, and idle unnamed __workq_kernreturn
+ // pool threads are filtered out while named and non-idle unnamed host threads are kept.
++// And the thread behind it (hitch_main): how often it wakes, one dump for a stall, none for the time graphics or the whole process were suspended
++#define dm_gfx_suspended test_gfx_suspended
+ #include "../hle_thread.c"
++#undef dm_gfx_suspended
+ #include <assert.h>
++#include <signal.h>
+ #include <string.h>
++#include <sys/wait.h>
++
++static _Atomic int g_test_susp;
++int test_gfx_suspended(void) { return atomic_load(&g_test_susp); }
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+@@ -69,6 +77,30 @@ static void *dumper_thread(void *arg) {
+     return NULL;
+ }
+ 
++static int dumps(int fd) {   // the dumps the log holds so far
++    static char b[4 << 20]; ssize_t n = pread(fd, b, sizeof b - 1, 0); int k = 0;
++    b[n > 0 ? n : 0] = 0; for (const char *q = b; (q = strstr(q, "] hitch dump ")); q++) k++;
++    return k;
++}
++static void present(void) { atomic_store(&dm_present_ns, now_ns()); }
++static long wakes(void) { task_events_info_data_t e; mach_msg_type_number_t n = TASK_EVENTS_INFO_COUNT; assert(task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&e, &n) == KERN_SUCCESS); return e.csw; }
++static void hitch_thread_case(void) {
++    char log[] = "/tmp/t_hitch_dump.XXXXXX"; int fd = mkstemp(log), err = dup(2); assert(fd >= 0 && err >= 0 && dup2(fd, 2) == 2); unlink(log);
++    setenv("DM_HITCH_DUMP", "2000", 1); present(); hitch_init(); usleep(20000);   // the app's own limit, for a whole session
++    long w = wakes(); usleep(500000); w = wakes() - w; dm_hitch_teardown();
++    setenv("DM_HITCH_DUMP", "400", 1); present(); hitch_init();
++    usleep(900000); int stall = dumps(fd);   // a stall: said once
++    present(); atomic_store(&g_test_susp, 1); usleep(900000); atomic_store(&g_test_susp, 0); usleep(100000); present(); usleep(100000); int susp = dumps(fd);   // in the background
++    present(); pid_t me = getpid(), kid = fork(); assert(kid >= 0);   // the system stops the process, as iOS does a while after the app left the screen
++    if (!kid) { kill(me, SIGSTOP); usleep(1800000); kill(me, SIGCONT); _exit(0); }
++    int st; while (waitpid(kid, &st, 0) != kid) ;
++    usleep(100000); int held = dumps(fd);
++    usleep(900000); int after = dumps(fd);   // back, and no frame comes: that is a stall
++    dm_hitch_teardown(); unsetenv("DM_HITCH_DUMP"); assert(dup2(err, 2) == 2); close(err); close(fd);
++    printf("hitch thread: %ld wakes in 0.5 s; dumps after a stall %d, a suspension %d, the process held %d, a stall behind it %d\n", w, stall, susp, held, after);
++    assert(w < 40 && stall == 1 && susp == 1 && held == 1 && after == 2);
++}
++
+ int main(void) {
+     uint32_t main_h = svc_thread_main_init();
+     assert(main_h);
+@@ -146,6 +178,8 @@ int main(void) {
+     }
+     unsetenv("DM_HITCH_DUMP"); hitch_init(); dm_hitch_teardown();   // switched off: nothing to wait for
+ 
++    hitch_thread_case();
++
+     puts("t_hitch_dump: ok");
+     return 0;
+ }
+diff --git a/dm/host/tests/t_jit_place.c b/dm/host/tests/t_jit_place.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_jit_place.c
+@@ -0,0 +1,68 @@
++// hle_jit.c jit_place: which place each block the plugin made is given, when an image holds some of them (iOS, and the Mac with DM_JIT_INTERP=1 and DM_JIT_SERVE). The test plays the game:
++// it asks for each block where its code pointer is, takes the block's address from the output, and moves the pointer on by the size the output says (Super Mario 64, main+0x52640).
++// Whatever the order the blocks are met in, one the game was given keeps its code: an iPhone's image holds the blocks in the order of the run that made it, and the next run meets them in another
++#include <sys/wait.h>
++#include "../hle_jit.c"
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); exit(1); } } while (0)
++struct dm_flags g_flag; static module_t none[1]; module_t *g_mod = none; int g_nmod;
++module_t *module_of(const void *p) { (void)p; return NULL; }
++int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
++uint64_t now_ns(void) { return 0; }
++module_t *nro_find(const uint8_t *sha) { (void)sha; return NULL; }
++void nro_load_alone(module_t *m) { (void)m; }
++void nro_unload_alone(module_t *m) { (void)m; }
++void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
++const char *dm_jit_serve_dir(void) { return NULL; }
++uint8_t *dm_jit_layout_base(void) { return NULL; }
++uint64_t dm_jit_layout_span(void) { return 0; }
++uint64_t dm_jit_layout_code(void) { return 0; }
++
++enum { IMG = 0x8000, SPAN = 0x40000, BOOT = 0x2000, CMD = 4 };   // the boot's code, which every run places alike, then the blocks met in play
++typedef struct { uint32_t entry[4], count, size; } out_t;
++static uint8_t *g_mem; static jit_env g_env; static uint64_t g_ptr;
++static struct { uint64_t at, size; uint8_t code[0x200]; } g_has[32]; static int g_nhas;
++// Block k: n words that no other block has, then ret. fixed: one of them is an adr, which cannot run anywhere else
++static uint32_t *block(int k, uint64_t n, int fixed) {
++    static uint32_t w[128]; for (uint64_t i = 0; i + 1 < n; i++) w[i] = 0x91000000u | (uint32_t)(k * 128 + (int)i) << 10;   // add x0, x0, #
++    if (fixed) w[1] = 0x10000001; w[n - 1] = 0xd65f03c0; return w;
++}
++static void start(void) {   // a run with an image: A, B and C in the order of the run before it
++    g_mem = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); CHECK(g_mem != MAP_FAILED, "mmap");   // anew: a page jit_private replaced is not there in a forked child
++    static jit_req req[3]; static const int n[3] = {16, 32, 24}; uint64_t at = BOOT;
++    for (int k = 0; k < 3; k++) { memcpy(g_mem + at, block(k, (uint64_t)n[k], 0), 4 * (size_t)n[k]); req[k] = (jit_req){.cmd = CMD, .code_off = at, .code_size = 4 * (uint64_t)n[k]}; at += req[k].code_size; }
++    g_req = req; g_nreq = 3; qsort(g_req, 3, sizeof *g_req, req_by_size);
++    memset(g_outcode, 0, sizeof g_outcode); g_outcode[CMD].set = 1; g_outcode[CMD].entries = 0; g_outcode[CMD].count = offsetof(out_t, count); g_outcode[CMD].size = offsetof(out_t, size);
++    g_env = (jit_env){.rx = (uint64_t)g_mem, .rx_size = SPAN, .span = SPAN, .img = IMG, .spare = IMG, .low = ~0ull, .here = 1, .serial = 1};
++    jitrun_begin(g_mem, SPAN); jitrun_native(0, IMG, 1); g_ptr = BOOT; g_nhas = 0;
++}
++static uint64_t ask(int k, uint64_t n, int fixed) {   // the game meets block k: where its code is
++    out_t o = {.entry = {8, 12}, .count = 3, .size = 4 * (uint32_t)n}; jit_range o0 = {g_ptr, 4 * n}, o1 = {0}, in = {g_ptr, 0}; uint8_t d[32] = {0};
++    uint32_t w[128]; memcpy(w, block(k, n, fixed), 4 * n);
++    jit_place(&g_env, CMD, w, &o0, &o1, NULL, 0, &in, d, sizeof d, &o, sizeof o, 0);
++    uint64_t at = g_ptr + (int32_t)o.entry[0] - 8; CHECK(at == o0.offset && at + 4 == g_ptr + (int32_t)o.entry[1] - 8, "block %d: its entries and its place", k);
++    CHECK(!memcmp(g_mem + at, block(k, n, fixed), 4 * n), "block %d: its code is at %#llx", k, at);
++    g_has[g_nhas].at = at; g_has[g_nhas].size = 4 * n; memcpy(g_has[g_nhas++].code, g_mem + at, 4 * n);
++    g_ptr += o.size; return at;
++}
++static void all_there(const char *when) { for (int i = 0; i < g_nhas; i++) CHECK(!memcmp(g_mem + g_has[i].at, g_has[i].code, g_has[i].size), "%s: the block given at %#llx was written over", when, g_has[i].at); }
++
++int main(void) {
++    start();
++    uint64_t a = ask(0, 16, 0); CHECK(a == BOOT, "A where the image has it");
++    uint64_t c = ask(2, 24, 0); CHECK(c == BOOT + 48 * 4, "C is the image's too");
++    uint64_t b = ask(1, 32, 0); CHECK(b == BOOT + 16 * 4, "B is the image's too");
++    uint64_t a2 = ask(0, 16, 0); all_there("A made again"); CHECK(a2 == a, "A again");   // the game's pointer had come to C, and A, which the image has below it, was written there
++    uint64_t m = ask(7, 20, 0); CHECK(m >= IMG, "one the image lacks goes after it"); CHECK(ask(7, 20, 0) == m, "and is found again");
++    CHECK(ask(8, 28, 0) >= m + 80, "the next one behind it"); all_there("blocks the image lacks");
++    CHECK(g_ptr == BOOT, "the game's pointer stays"); CHECK(g_env.hits == 4 && g_env.misses == 3, "hits %u, misses %u", g_env.hits, g_env.misses);
++    jitrun_end();
++
++    // One that cannot be moved is written where the game asked while nothing of the game's lies there, and the game moves on behind it
++    start(); CHECK(ask(9, 16, 1) == BOOT && g_ptr == BOOT + 64, "a fixed block first"); ask(2, 24, 0); all_there("behind a fixed block"); jitrun_end();
++    // Over a block in use it is not: the host says so and stops
++    int p[2]; CHECK(!pipe(p), "pipe"); pid_t kid = fork();
++    if (!kid) { dup2(p[1], 2); start(); ask(0, 16, 0); ask(9, 16, 1); all_there("a fixed block over A"); _exit(0); }
++    close(p[1]); char txt[4096] = ""; size_t got = 0; ssize_t r; while (got < sizeof txt - 1 && (r = read(p[0], txt + got, sizeof txt - 1 - got)) > 0) got += (size_t)r;
++    int st = 0; waitpid(kid, &st, 0); CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && strstr(txt, "a block in use lies where the game asked"), "a fixed block over one in use (status %#x): %s", st, txt);
++    puts("ok: t_jit_place"); return 0;
++}
+diff --git a/dm/host/tests/t_profile_runtime.c b/dm/host/tests/t_profile_runtime.c
+--- a/dm/host/tests/t_profile_runtime.c
++++ b/dm/host/tests/t_profile_runtime.c
+@@ -51,6 +51,11 @@ static int child_env(void) {   // DM_PROF_<KEY> wins over the file and over the
+     CHECK(p->stdalloc_cap == 0x40000000ull && p->shader_skip_off == 0x30 && p->shader_skip_len == 0x10 && p->enc_thread == 1 && p->mem_39bit == 1);
+     return 0;
+ }
++static int child_id(const char *path) {   // a program ID as a collection's table writes it: hexadecimal without 0x
++    setenv("DM_PROFILE", path, 1);
++    CHECK(dm_profile()->program_id == 0x010049900F546001ull);
++    return 0;
++}
+ static int child_compiled(void) {   // no DM_PROFILE: exactly the header
+     unsetenv("DM_PROFILE");
+     const struct dm_profile *p = dm_profile();
+@@ -85,26 +90,28 @@ static int write_file(const char *path, const char *body) {
+ int main(int argc, char **argv) {
+     if (argc > 2 && !strcmp(argv[1], "file")) return child_file(argv[2]);
+     if (argc > 2 && !strcmp(argv[1], "none")) return child_none(argv[2]);
++    if (argc > 2 && !strcmp(argv[1], "id")) return child_id(argv[2]);
+     if (argc > 1 && !strcmp(argv[1], "env")) return child_env();
+     if (argc > 1 && !strcmp(argv[1], "compiled")) return child_compiled();
+     char dir[256]; snprintf(dir, sizeof dir, "%s/t_profile_runtime.XXXXXX", getenv("TMPDIR") ?: "/tmp");
+     if (!mkdtemp(dir)) { printf("[RED] mkdtemp failed\n"); return 1; }
+-    char full[300], none[300]; snprintf(full, sizeof full, "%s/full.tsv", dir); snprintf(none, sizeof none, "%s/none.tsv", dir);
++    char full[300], none[300], id[300]; snprintf(id, sizeof id, "%s/id.tsv", dir); if (write_file(id, "program_id\t010049900F546001\n")) return 1;
++    snprintf(full, sizeof full, "%s/full.tsv", dir); snprintf(none, sizeof none, "%s/none.tsv", dir);
+     if (write_file(full, "# values that differ from any compiled profile\n"
+             "title_id\t0100000000001234\nprogram_id\t0x0100000000001234\nname\tRuntime Test\nmodules\tmain subsdk0 sdk\ngame_args\t-foo=1 -bar\nmem_39bit\t1\n"
+             "stdalloc_cap\t0x180000000\nshader_key_skip\t0x770+0x78\ntex_bc_cpu\t1\nue_texture_pool\t1000\nenc_thread\t1\ncore_preempt\t1\nfps_target\t30\n"
+             "shared_font\tttf\ndevice_api\t55.12\nbuild\tabcd\t2.0.1\tdisplay\n"
+             "fps_max\t120\ninvalidate_wait\t1\nue_fps_cvar\tProject.FrameRateLimit\nlaunch_param\tlang8 f32:0.5 f32:1\nsnowdrop_pools\t1536 512 1024\n")) return 1;
+     if (write_file(none, "mem_39bit\t0\nshader_key_skip\t0x0+0x0\nshared_font\tauto\ndevice_api\t0.0\nstdalloc_cap\t0x0\ntex_bc_cpu\t0\nue_texture_pool\t0\nenc_thread\t0\nfps_max\t60\ninvalidate_wait\t0\nue_fps_cvar\tt.MaxFPS\nlaunch_param\t\n")) return 1;
+-    const char *cases[][2] = {{"file", full}, {"none", none}, {"env", NULL}, {"compiled", NULL}};
++    const char *cases[][2] = {{"file", full}, {"none", none}, {"id", id}, {"env", NULL}, {"compiled", NULL}};
+     int bad = 0;
+-    for (int i = 0; i < 4; i++) {
++    for (int i = 0; i < 5; i++) {
+         pid_t pid = fork();
+         if (!pid) { execl(argv[0], argv[0], cases[i][0], cases[i][1], (char *)NULL); _exit(3); }
+         int st = 0; waitpid(pid, &st, 0);
+         if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("%-8s FAILED\n", cases[i][0]); bad++; } else printf("%-8s OK\n", cases[i][0]);
+     }
+-    unlink(full); unlink(none); rmdir(dir);
++    unlink(full); unlink(none); unlink(id); rmdir(dir);
+     printf(bad ? "[RED] %d profile case(s) failed\n" : "runtime profile OK\n", bad);
+     return bad ? 1 : 0;
+ }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -498,7 +498,7 @@ DM_SHARED_FONT_EXT	path	Font file served for shared-font type 5, the Nintendo ex
+ DM_SHELL_MENU	switch	JSON descriptor of localized live settings and UserDefaults suite passed by the iOS shared shell to the in-game gear menu
+ DM_SHOW_FPS	player	`1` shows the frame-rate counter on the iPhone (frames put on screen per second, top left); at IPA build it sets `DMShowFPS` in `Info.plist`, which `Documents/env.txt` overrides
+ DM_SIX_DELAY	switch	`=0` (the default), `=auto` or `=<ms>` (up to 40): `DM_IMU_DELAY`'s playout delay for the six-axis states (`GetSixAxisSensorStates`) instead of the IMU samples. None by default: a Switch 1 game reads the newest state each frame (aiming, steering), so a delay only adds latency. Also through `DM_CTL`'s `env`
+-DM_SLOWFRAME	diagnostic	`=1` writes the per-frame timing breakdown to the log only for dropped frames (kept in a ring of the last 16 frames, judged 8 frames late)
++DM_SLOWFRAME	diagnostic	`=1` writes the per-frame timing breakdown to the log only for dropped frames (kept in a ring of the last 16 frames, judged 8 frames late), the first 200 of a session; a line every 300 frames counts them all
+ DM_SPIN	switch	`0` makes the rewriter's spin gate return at once, so guest poll loops spin with no sleep; the gate stays (on by default)
+ DM_SPIN_LIST	diagnostic	`=1` makes `patch_nso.py` print every guest poll loop it found and sends through a spin gate
+ DM_SPIN_POLL	switch	`=<µs>`: how long a spin-gate wait polls before it sleeps with the yield back-off (default 2000; `0` yields on every pass)

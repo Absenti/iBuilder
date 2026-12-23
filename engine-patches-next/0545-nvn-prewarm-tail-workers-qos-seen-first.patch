@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 19803fe..7441a58 100644
+index 4a3e6114..fee38355 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -21698,9 +21698,101 @@ void mtl_warm_pause(int on) {
+@@ -23938,9 +23938,101 @@ void mtl_warm_pause(int on) {
          MLOG("pipeline prewarm tail: %s", on ? "paused (graphics suspended: the app is in the background)" : "goes on (graphics resumed)");
  }
  static NSString *warm_tail_state_path(void) { NSString *u = pso_user_path(); return u ? [u.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_tail.tsv"] : nil; }
@@ -105,7 +106,7 @@ index 19803fe..7441a58 100644
  }
  static long warm_tail_resume_line(void) {   // the seed line the last start's tail got to (0: none, or another seed list)
      NSString *p = warm_tail_state_path(), *id_ = warm_seed_identity(); if (!p || !id_) return 0;
-@@ -21718,7 +21810,12 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+@@ -23958,7 +24050,12 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
  static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
      long n = (long)tasks.count, tail_lines = total_lines - head_lines;
      if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
@@ -119,7 +120,7 @@ index 19803fe..7441a58 100644
      atomic_store(&g_warm_bg, 1); atomic_store(&g_warm_running, 1);
      uint64_t t0 = bp_now();
      int bad_r = 0, bad_h = 0, resume = dm_env_flag("DM_PSO_TAIL_RESUME", 1, &bad_r), hot_ok = dm_env_flag("DM_PSO_TAIL_HOT", 0, &bad_h), seed = g_warm_seed_src;   // dm_envflag.h: on / off / 1 / 0 ...
-@@ -21728,46 +21825,73 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -23968,46 +24065,73 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
      if (user_only) { resume = 1; skip_line = LONG_MAX; }
      for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src != seed) continue; seed_tasks++; if (t->line >= seed_end) seed_end = t->line + 1; if (resume && t->line < skip_line) skipping++; }
      g_warm_tail_skipped = skipping > 0;
@@ -207,16 +208,16 @@ index 19803fe..7441a58 100644
      } });
  }
  static void warm_start(void) {
-@@ -21803,7 +21927,7 @@ static void warm_start(void) {
-     warm_budget_begin(!g_pre_tool && !compile_only);
-     atomic_store(&g_warm_running, 1);
-     if (prepare_on()) {
--        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
-+        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse_cap(paths, cap, &lines, &skipped), &lines);   // engine-patches/0545: shader_seen.tsv first
-         if (skipped_community) atomic_store(&g_warm_capped, 1);
-         if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
-             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
-@@ -21829,7 +21953,7 @@ static void warm_start(void) {
+@@ -24143,7 +24267,7 @@ static void warm_start(void) {
+                 MLOG("pipeline prepare: the prewarm lists hold nothing to build");
+             }
+         } else {
+-            long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
++            long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse_cap(paths, cap, &lines, &skipped), &lines);   // engine-patches/0545: shader_seen.tsv first
+             if (skipped_community) atomic_store(&g_warm_capped, 1);
+             if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
+                 MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
+@@ -24177,7 +24301,7 @@ static void warm_start(void) {
      dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
      atomic_store(&g_warm_bg, 1);
      bg_async(q, ^{ @autoreleasepool {
@@ -226,10 +227,10 @@ index 19803fe..7441a58 100644
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index e7b7481..a589f2c 100644
+index 748a2f97..a80f8784 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -881,6 +881,13 @@ t_pso_tail_resume: t_pso_tail_resume.m $(MTL_T_DEP)
+@@ -888,6 +888,13 @@ t_pso_tail_resume: t_pso_tail_resume.m $(MTL_T_DEP)
  check_t_pso_tail_resume: t_pso_tail_resume
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
@@ -244,7 +245,7 @@ index e7b7481..a589f2c 100644
  t_env_flag: t_env_flag.c ../../host/dm_envflag.h
  	clang -O1 -Wall -Wextra -Werror -o $@ t_env_flag.c
 diff --git a/dm/gfx/tests/t_pso_head.m b/dm/gfx/tests/t_pso_head.m
-index e728127..2c4c073 100644
+index e728127f..2c4c0733 100644
 --- a/dm/gfx/tests/t_pso_head.m
 +++ b/dm/gfx/tests/t_pso_head.m
 @@ -192,6 +192,7 @@ int main(void) { @autoreleasepool {
@@ -256,7 +257,7 @@ index e728127..2c4c073 100644
      char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_head.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
      if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; }
 diff --git a/dm/gfx/tests/t_pso_tail_resume.m b/dm/gfx/tests/t_pso_tail_resume.m
-index eb1da20..0a00016 100644
+index eb1da205..0a000168 100644
 --- a/dm/gfx/tests/t_pso_tail_resume.m
 +++ b/dm/gfx/tests/t_pso_tail_resume.m
 @@ -114,6 +114,7 @@ static long state_next(void) {
@@ -269,7 +270,7 @@ index eb1da20..0a00016 100644
      char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_tail_resume.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
 diff --git a/dm/gfx/tests/t_pso_tail_workers.m b/dm/gfx/tests/t_pso_tail_workers.m
 new file mode 100644
-index 0000000..693130b
+index 00000000..693130b9
 --- /dev/null
 +++ b/dm/gfx/tests/t_pso_tail_workers.m
 @@ -0,0 +1,307 @@
@@ -581,7 +582,7 @@ index 0000000..693130b
 +    return failed != 0;
 +} }
 diff --git a/dm/gfx/tests/t_pso_user_first.m b/dm/gfx/tests/t_pso_user_first.m
-index e8f0340..cd70fc6 100644
+index e8f03408..cd70fc6e 100644
 --- a/dm/gfx/tests/t_pso_user_first.m
 +++ b/dm/gfx/tests/t_pso_user_first.m
 @@ -122,6 +122,7 @@ int main(int argc, char **argv) { @autoreleasepool {
@@ -593,13 +594,13 @@ index e8f0340..cd70fc6 100644
      unsetenv("DM_PSO_PREPARE_PERCENT"); unsetenv("DM_PSO_PREPARE_TAIL");
      setenv("DM_PSO_TAIL_RESUME", "0", 1); setenv("DM_PSO_TAIL_HOT", "1", 1);   // engine-patches/0415: this test is 0413's; the tail's position file and heat wait are t_pso_tail_resume's
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index b0fc980..5f63a14 100644
+index 684360db..726f43ff 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -454,6 +454,9 @@ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game star
+@@ -419,6 +419,9 @@ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game star
  DM_PSO_PREPARE_THREADS	switch	`=<n>`: the workers of the prepare step that builds the prewarm lists before the first frame (default: the device's active cores)
  DM_PSO_PULL_ALL	diagnostic	`=1`: every draw that has a pulling pipeline draws with it, never with the pipeline for its vertex layout
- DM_PSO_RECORD	path	`=<file>`: appends the shaders and pipelines used in the run to that file, for re-recording the prewarm manifest
+ DM_PSO_RECORD	diagnostic	`=<file>`: appends the shaders and pipelines used in the run to that file, for re-recording the prewarm manifest
 +DM_PSO_SEEN_FIRST	switch	`0` keeps the prewarm seed list (`pso_manifest.tsv`) in its own order; by default, when `shader_seen.tsv` stands beside the shader map (the shaders the playtests asked for: the title, the opening, the first areas), the seed's tasks whose every shader it names are built first, then the shaders it names that no list holds, then the rest of the seed; this device's list (`pso_user.tsv`) stays before all of them, nothing is left out, and the order is part of the identity of the tail's saved position (`pso_tail.tsv`); no `shader_seen.tsv`, no change (engine-patches/0545)
 +DM_PSO_TAIL_QOS	switch	`utility` runs the prewarm tail's workers at utility QoS; default `background` (the Metal compiler service follows the requester's QoS, so the tail takes no CPU from the draws' own compiles and runs on the efficiency cores, and advances much slower on a loaded device); with `DM_PSO_TAIL_THREADS=1` that is the tail of engine-patches/0412 and 0415 (engine-patches/0545)
 +DM_PSO_TAIL_THREADS	switch	`=<1..8>`: the workers of the prewarm tail (the part of the lists after `DM_PSO_PREPARE_PERCENT`'s head), default 2, all taking the next task of the same list; one worker is the serial tail of engine-patches/0412; the tail's position kept for the next start (`pso_tail.tsv`) is held back by any task taken and not finished; the tail's log lines give the workers, the QoS, Metal's `maximumConcurrentCompilationTaskCount` and the time per kind of task (engine-patches/0545)

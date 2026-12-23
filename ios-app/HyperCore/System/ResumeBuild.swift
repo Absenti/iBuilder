@@ -39,7 +39,7 @@ final class ResumeBuild: ObservableObject {
             let text: String = withUnsafePointer(to: &p.text) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
             }
-            return String(localized: "l'étape \(Int(p.step)) sur \(Int(p.of)) · \(text)")
+            return String(localized: "l'étape \(Int(p.step)) sur \(Int(p.of)) · \(StageTextLogic.shown(text))")
         }
     }
 
@@ -128,7 +128,7 @@ final class ResumeBuild: ObservableObject {
     // MARK: Reading (the Library, the Build tab)
 
     /// Reads the note on disk.  The note is kept even when the game's file is not in the library (yet: the first scan of a launch may not be done);
-    /// the banner and the question appear only when `isResumable` finds the container.
+    /// the question at launch appears only when `isResumable` finds the container; the banner always does (it is the only way to dismiss the note).
     func load(library: LibraryStore) {
         guard let text = try? String(contentsOf: Self.killedURL, encoding: .utf8) else { note = nil; return }
         let game = Self.value("game", in: text)
@@ -162,11 +162,17 @@ final class ResumeBuild: ObservableObject {
         let from = note.continues
             ? String(localized: "Reprendre continue depuis ce qui était fini : le jeu n'est pas relu, la réécriture et les shaders déjà traduits ne sont pas refaits.")
             : String(localized: "Le build s'est arrêté pendant la lecture du jeu : Reprendre le recommence depuis le début (les shaders déjà traduits restent dans le cache).")
+        // the game's file is gone (deleted in Fichiers, a source unplugged): nothing to resume, but the note still refuses every change of game, so it can be dismissed
+        let resumable = isResumable(library)
+        let resumeAction: [TopPresenter.Action] = resumable
+            ? [.init(title: String(localized: "Reprendre")) { [weak self] in self?.resume(note, library: library, chain: chain, queue: queue) }] : []
+        // said only once the library has been read: before that, a file still there would be announced as gone
+        let missing = library.hasLoaded
+            ? "\n" + String(localized: "Le fichier du jeu (\(note.game)) n'est plus dans iBuilderNX. Ajoute-le à nouveau, puis touche ce bandeau pour reprendre ; ou écarte ce build.") : ""
         TopPresenter.alert(
             title: String(localized: "Reprendre \(note.display) ?"),
-            message: String(localized: "iOS a mis fin au build, faute de mémoire, à \(note.stageText).") + "\n" + from,
-            actions: [
-                .init(title: String(localized: "Reprendre")) { [weak self] in self?.resume(note, library: library, chain: chain, queue: queue) },
+            message: String(localized: "iOS a mis fin au build, faute de mémoire, à \(note.stageText).") + (resumable ? "\n" + from : missing),
+            actions: resumeAction + [
                 .init(title: String(localized: "Écarter"), kind: .destructive) { [weak self] in self?.dismiss() },
                 .init(title: String(localized: "Plus tard"), kind: .cancel),
             ], id: "resume-alert")
@@ -217,22 +223,32 @@ final class ResumeBuild: ObservableObject {
             RunJournal.app("reprise du build de \(note.game) (\(note.continues ? "depuis l'étape \(note.stage)" : "depuis le début"), tué par la mémoire)")
             // the same inputs as the build that was killed (Shelf.startNow / BuildQueue.startNext): the title id (else the file name's), the update
             // (an imported one, else one opened in place) and the DLCs opened in place; without them the resume built another game version
+            var started = false
             if let e = found.entry {
                 let tid = e.titleId ?? FolderScan.titleId(in: URL(fileURLWithPath: e.id).lastPathComponent)
                 let game = library.games.first { tid != nil && $0.id.caseInsensitiveCompare(tid!) == .orderedSame }
                 let upd = Shelf.updateFile(for: e, library: library)
-                chain.start(game: game, container: URL(fileURLWithPath: e.id), update: upd, titleId: tid,
+                started = chain.start(game: game, container: URL(fileURLWithPath: e.id), update: upd, titleId: tid,
                             externalUpdate: upd == nil ? Shelf.externalUpdate(for: tid, library: library) : nil,
                             externalDLCs: Shelf.externalDLCs(for: tid, library: library))
             } else if let x = found.external {
                 let tid = Shelf.tid(of: x)
                 let game = library.games.first { tid != nil && $0.id.caseInsensitiveCompare(tid!) == .orderedSame }
                 let upd = Shelf.updateFile(forTitleId: tid, library: library)
-                chain.start(game: game, container: nil, update: upd, external: x, titleId: tid,
+                started = chain.start(game: game, container: nil, update: upd, external: x, titleId: tid,
                             externalUpdate: upd == nil ? Shelf.externalUpdate(for: tid, library: library) : nil,
                             externalDLCs: Shelf.externalDLCs(for: tid, library: library))
             }
-            queue.startHeat()
+            // refused (a game opened in place whose file cannot be reached: a drive unplugged): `gameapp.killed` is still there and refuses every change of
+            // game, so its banner stays, and the continuation written above is not left for another build
+            guard started else {
+                try? fm.removeItem(at: Self.continueRunURL)
+                RunJournal.app("reprise de \(note.game) refusée : le build n'a pas démarré, la note reste")
+                TopPresenter.alert(title: String(localized: "Reprendre \(note.display) ?"),
+                                   message: String(localized: "Le fichier externe « \(note.display) » est introuvable : réimporte-le ou sélectionne-le à nouveau."),
+                                   actions: [.init(title: "OK", kind: .cancel)], id: "resume-blocked-alert")
+                return
+            }
             self?.note = nil
         }
     }
@@ -246,7 +262,7 @@ struct ResumeBanner: View {
     @EnvironmentObject private var queue: BuildQueue
 
     var body: some View {
-        if let note = resume.note, !chain.running, resume.isResumable(library) {
+        if let note = resume.note, !chain.running {
             Banner(text: String(localized: "iOS a mis fin au dernier build (mémoire) : \(note.display) · Reprendre"), level: .warn, symbol: "exclamationmark.triangle.fill") {
                 resume.ask(note, library: library, chain: chain, queue: queue)
             }

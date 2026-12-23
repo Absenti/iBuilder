@@ -141,6 +141,67 @@ impl Game {
         }
         Ok(out)
     }
+
+    /// `g.pairs(key)`: `"a=b c=d"` -> `[(a, b), (c, d)]`.
+    pub fn pairs(&self, key: &str) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for w in self.words(key)? {
+            let Some((k, v)) = w.split_once('=') else {
+                return fmt_err(format!("{}: {key} entry must be key=value: {w}", self.id));
+            };
+            out.push((k.to_string(), v.to_string()));
+        }
+        Ok(out)
+    }
+
+    /// `programs` key (`"1=010049900F546001 2=010049900F546002"`): sibling programs packed into
+    /// the same multi-program application, validated and returned in declaration order.
+    pub fn programs(&self) -> Result<Vec<(u16, String)>> {
+        let raw = self.get_or("programs", "");
+        if py_strip(&raw).is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<(u16, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for w in py_split_ws(&raw) {
+            let Some((idx_s, tid)) = w.split_once('=') else {
+                return fmt_err(format!(
+                    "{}: programs takes <index>=<title_id> entries: {w}",
+                    self.id
+                ));
+            };
+            let idx: u16 = idx_s.parse().map_err(|_| {
+                Error::Format(format!(
+                    "{}: programs index must be a positive integer: {w}",
+                    self.id
+                ))
+            })?;
+            if idx == 0 {
+                return fmt_err(format!(
+                    "{}: programs index must be > 0 (program 0 is this profile): {w}",
+                    self.id
+                ));
+            }
+            if tid.len() != 16 || !tid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return fmt_err(format!(
+                    "{}: programs title ID must be 16 hex digits: {w}",
+                    self.id
+                ));
+            }
+            if !seen.insert(idx) {
+                return fmt_err(format!("{}: programs repeats index {idx}: {w}", self.id));
+            }
+            out.push((idx, tid.to_ascii_uppercase()));
+        }
+        Ok(out)
+    }
+
+    /// `program_of`: the parent application/program ID when this profile is a sibling program.
+    pub fn program_of(&self) -> Option<String> {
+        let v = self.get_or("program_of", "");
+        let t = py_strip(&v);
+        (!t.is_empty()).then(|| t.to_string())
+    }
 }
 
 fn int0(v: &str) -> Result<i128> {
@@ -328,6 +389,7 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
             "{id}: tex_dirty_upload must be on or off, and needs tex_flush_upload on: {tdu}"
         ));
     }
+    let iw = onoff(g, "invalidate_wait", "off")?;
     let tbc = onoff(g, "tex_bc_cpu", "off")?;
     let tds = onoff(g, "tex_dyn_slots", "off")?;
     let vcr = onoff(g, "vconv_range", "off")?;
@@ -343,6 +405,32 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     if !["", "on", "off"].contains(&mml.as_str()) {
         return fmt_err(format!("{id}: mem_map_limit must be on or off: {mml}"));
     }
+    let m39 = onoff(g, "mem_39bit", "off")?;
+    let sp_s = g.get_or("snowdrop_pools", "");
+    let sp = py_split_ws(&sp_s);
+    let sp_mb: (i128, i128, i128) = if !sp.is_empty() {
+        let parsed: Option<Vec<i128>> = sp.iter().map(|x| py_int0(x)).collect();
+        match parsed {
+            Some(v)
+                if v.len() == 3 && v.iter().all(|&x| x > 0) && v.iter().sum::<i128>() < 4096 =>
+            {
+                (v[0], v[1], v[2])
+            }
+            _ => {
+                return fmt_err(format!(
+                    "{id}: snowdrop_pools takes the large, 512 KB and 64 KB ranges in MB, under 4 GB in all: {}",
+                    sp.join(" ")
+                ));
+            }
+        }
+    } else {
+        (2048, 512, 1280)
+    };
+    let gfx = g.get_or("graphics", "");
+    if !gfx.is_empty() && !["vulkan", "nvn", "gl"].contains(&gfx.as_str()) {
+        return fmt_err(format!("{id}: graphics must be vulkan, nvn or gl: {gfx}"));
+    }
+    let sl = onoff(g, "shaderless", "off")?;
     let dbr = choice(
         g,
         "draw_barriers",
@@ -467,6 +555,7 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     add("ARGS", q(&g.get_or("game_args", "")));
     add("ENV", q(&g.get_or("game_env", "")));
     add("LAUNCH_PARAM", q(&g.get_or("launch_param", "")));
+    add("MEM_39BIT", b(m39 == "on"));
     add(
         "MEM_MAP_LIMIT",
         if mml.is_empty() {
@@ -476,6 +565,13 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
         },
     );
     add("STDALLOC_CAP", ull(int0(&g.get_or("stdalloc_cap", "0"))?));
+    add("SNOWDROP_LARGE", ull(sp_mb.0 << 20));
+    add("SNOWDROP_512K", ull(sp_mb.1 << 20));
+    add("SNOWDROP_64K", ull(sp_mb.2 << 20));
+    add(
+        "SNOWDROP_POOLS",
+        q(&format!("{} {} {}", sp_mb.0, sp_mb.1, sp_mb.2)),
+    );
     let sa = g.get_or("screen_aspect", "off");
     add(
         "SCREEN_ASPECT",
@@ -537,6 +633,11 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     );
     add("SHADER_KEY_SKIP_OFF", hex(sko));
     add("SHADER_KEY_SKIP_LEN", hex(skl));
+    add("INVALIDATE_WAIT", b(iw == "on"));
+    if !gfx.is_empty() {
+        add("GRAPHICS", q(&gfx));
+    }
+    add("SHADERLESS", b(sl == "on"));
     add("TEX_DIRTY_UPLOAD", b(tdu == "on"));
     add("TEX_BC_CPU", b(tbc == "on"));
     add("TEX_DYN_SLOTS", b(tds == "on"));
@@ -621,7 +722,7 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
-const KEYS: [(&str, &str); 37] = [
+const KEYS: [(&str, &str); 45] = [
     ("title_id", "ID"),
     ("program_id", "PROGRAM_ID"),
     ("name", "NAME"),
@@ -635,10 +736,13 @@ const KEYS: [(&str, &str); 37] = [
     ("mem_used", "MEM_USED"),
     ("sys_resource", "SYS_RESOURCE"),
     ("mem_map_limit", "MEM_MAP_LIMIT"),
+    ("mem_39bit", "MEM_39BIT"),
+    ("snowdrop_pools", "SNOWDROP_POOLS"),
     ("present_interval", "PRESENT_DISPLAY"),
     ("core_preempt", "CORE_PREEMPT"),
     ("alloc_big_align", "ALLOC_BIG_ALIGN"),
     ("fps_target", "FPS_TARGET"),
+    ("fps_max", "FPS_MAX"),
     ("fps_hold", "FPS_HOLD"),
     ("present_snap", "PRESENT_SNAP"),
     ("pso_mtl4", "PSO_MTL4"),
@@ -650,15 +754,20 @@ const KEYS: [(&str, &str); 37] = [
     ("tex_flush_upload", "TEX_FLUSH_UPLOAD"),
     ("tex_dirty_upload", "TEX_DIRTY_UPLOAD"),
     ("tex_dyn_slots", "TEX_DYN_SLOTS"),
+    ("invalidate_wait", "INVALIDATE_WAIT"),
     ("gpu_timestamps", "GPU_TS_SEGMENT"),
     ("vconv_range", "VCONV_RANGE"),
     ("stdalloc_cap", "STDALLOC_CAP"),
     ("tex_bc_cpu", "TEX_BC_CPU"),
     ("ue_texture_pool", "UE_TEXTURE_POOL"),
+    ("ue_fps_cvar", "UE_FPS_CVAR"),
     ("enc_thread", "ENC_THREAD"),
     ("draw_barriers", "DRAW_BARRIERS_GAME"),
+    ("graphics", "GRAPHICS"),
+    ("shaderless", "SHADERLESS"),
     ("game_args", "ARGS"),
     ("game_env", "ENV"),
+    ("launch_param", "LAUNCH_PARAM"),
 ];
 
 /// `game.py profile <id>` as text.
@@ -691,6 +800,14 @@ pub fn render_profile(g: &Game) -> Result<Rendered> {
         val(&m, "SHADER_KEY_SKIP_OFF").unwrap_or_default(),
         val(&m, "SHADER_KEY_SKIP_LEN").unwrap_or_default()
     ));
+    // for the app itself (ibuilder-pipeline's sys::vm), not the host: the parts of the alias region the game never maps
+    let holes = g.get_or("mem_alias_holes", "");
+    if !holes.trim().is_empty() {
+        l.push(format!(
+            "mem_alias_holes\t{}",
+            holes.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
     let dv = m
         .iter()
         .rev()
@@ -700,10 +817,38 @@ pub fn render_profile(g: &Game) -> Result<Rendered> {
     for (bid, d) in display_versions(&dv) {
         l.push(format!("display_version\t{bid}\t{d}"));
     }
+    let progs = g.programs()?;
+    if !progs.is_empty() {
+        let joined = progs
+            .iter()
+            .map(|(idx, tid)| format!("{idx}={tid}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        l.push(format!("programs\t{joined}"));
+    }
+    if let Some(parent) = g.program_of() {
+        l.push(format!("program_of\t{parent}"));
+    }
     Ok(Rendered {
         text: l.join("\n") + "\n",
         warnings,
     })
+}
+
+/// Render program 0 and every sibling listed by `g.programs()` into `(program_index, Rendered)` pairs.
+/// Program 0 is always first, followed by each sibling in ascending program index order.
+pub fn render_multi_profiles<F>(g: &Game, load_sibling: F) -> Result<Vec<(u16, Rendered)>>
+where
+    F: Fn(&str) -> Result<Game>,
+{
+    let mut out = vec![(0u16, render_profile(g)?)];
+    let mut progs = g.programs()?;
+    progs.sort_by_key(|(idx, _)| *idx);
+    for (idx, tid) in progs {
+        let sibling = load_sibling(&tid)?;
+        out.push((idx, render_profile(&sibling)?));
+    }
+    Ok(out)
 }
 
 /// The `profile` subcommand: write `out` only when its text changes (keeps the mtime). Returns the row count the
@@ -714,7 +859,8 @@ pub fn write_profile(g: &Game, out: &Path) -> Result<(usize, Vec<String>)> {
         std::fs::create_dir_all(p)?;
     }
     if std::fs::read_to_string(out).ok().as_deref() != Some(r.text.as_str()) {
-        std::fs::write(out, &r.text)?;
+        hc_core::util::write_atomic(out, r.text.as_bytes())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
     Ok((py_splitlines(&r.text).len(), r.warnings))
 }
@@ -753,6 +899,108 @@ mod tests {
     }
 
     const MIN: &str = "# c\ntitle_id\t0100AAAAAAAAAAAA\nprogram_id\t0100AAAAAAAAAAAA\nname\tMy \"Game\"\nromfs_marker\tData/x\nmodules\tmain sdk\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv0\t1.0.0\tmain=abcd\tsdk=ef01\n";
+
+    /// The keys of [`KEYS`] the host does not take from the profile file, each with why. Any other key must be read by hle_profile.c `set_kv`.
+    const NOT_READ_BY_THE_HOST: [(&str, &str); 8] = [
+        (
+            "mem_map_limit",
+            "retired: MapPhysicalMemory enforces the pool for every game",
+        ),
+        ("alloc_big_align", "retired: on for every game"),
+        ("tex_flush_upload", "retired: on for every game"),
+        (
+            "tex_dyn_slots",
+            "retired: proved per shader by the translator",
+        ),
+        (
+            "vconv_range",
+            "retired: only the vertices a draw reads, for every game",
+        ),
+        (
+            "draw_barriers",
+            "retired: the game's own barriers, for every game",
+        ),
+        (
+            "graphics",
+            "not the host's: which shader library the build makes",
+        ),
+        (
+            "shaderless",
+            "not the host's: the build has no library to make",
+        ),
+    ];
+
+    /// The keys `set_kv` (dm/host/hle_profile.c) reads, from the series the host is built from: the file as the fork's patches make it, then as
+    /// engine-patches-next/ changes it.
+    fn keys_read_by_the_host() -> std::collections::BTreeSet<String> {
+        let series = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine-patches-next");
+        let patches = |d: PathBuf| {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&d)
+                .unwrap_or_else(|e| panic!("{}: {e}", d.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "patch"))
+                .collect();
+            v.sort();
+            v
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        for p in ["fork", "base", "."]
+            .iter()
+            .flat_map(|d| patches(series.join(d)))
+        {
+            let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            let mut ours = false;
+            for line in text.lines() {
+                if let Some(f) = line.strip_prefix("+++ ") {
+                    ours = f.trim_end().ends_with("dm/host/hle_profile.c");
+                } else if ours && !line.starts_with("---") {
+                    for k in line
+                        .split("!strcmp(k, \"")
+                        .skip(1)
+                        .filter_map(|t| t.split('"').next())
+                    {
+                        match line.as_bytes()[0] {
+                            b'+' => {
+                                keys.insert(k.to_string());
+                            }
+                            b'-' => {
+                                keys.remove(k);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    /// Every key the profile file carries reaches the host, or is listed with its reason. `launch_param`, `invalidate_wait`, `ue_fps_cvar` and `fps_max` were
+    /// written here and read by nothing for weeks: the host fell back to what it was compiled with, which for one host for every game is no game at all.
+    #[test]
+    fn the_host_reads_every_profile_key() {
+        let read = keys_read_by_the_host();
+        assert!(
+            read.contains("mem_reserve") && read.len() > 30,
+            "set_kv was not found in the series: {read:?}"
+        );
+        for key in
+            KEYS.iter()
+                .map(|(k, _)| *k)
+                .chain(["device_api", "shader_key_skip", "display_version"])
+        {
+            let reason = NOT_READ_BY_THE_HOST.iter().find(|(k, _)| *k == key);
+            match (read.contains(key), reason) {
+                (true, None) | (false, Some(_)) => {}
+                (false, None) => panic!(
+                    "{key} is written to the profile and set_kv does not read it: read it there, or say why not in NOT_READ_BY_THE_HOST"
+                ),
+                (true, Some((_, why))) => {
+                    panic!("{key} is listed as not read ({why}), and set_kv reads it")
+                }
+            }
+        }
+    }
 
     #[test]
     fn minimal_profile() {
@@ -949,5 +1197,134 @@ mod tests {
         assert!(sub.text.contains("\ngpu_timestamps\t0\n"), "{}", sub.text);
 
         assert!(render_profile(&game(&format!("{MIN}gpu_timestamps\tinvalid\n"))).is_err());
+    }
+
+    #[test]
+    fn parity_profile_keys_render_and_validate() {
+        // defaults on minimal profile
+        let base = render_profile(&game(MIN)).unwrap();
+        assert!(base.text.contains("\nfps_max\t60\n"), "{}", base.text);
+        assert!(
+            base.text.contains("\nue_fps_cvar\tt.MaxFPS\n"),
+            "{}",
+            base.text
+        );
+        assert!(base.text.contains("\nlaunch_param\t\n"), "{}", base.text);
+        assert!(
+            base.text.contains("\nsnowdrop_pools\t2048 512 1280\n"),
+            "{}",
+            base.text
+        );
+        assert!(
+            base.text.contains("\ninvalidate_wait\t0\n"),
+            "{}",
+            base.text
+        );
+        assert!(base.text.contains("\nmem_39bit\t0\n"), "{}", base.text);
+        assert!(base.text.contains("\nshaderless\t0\n"), "{}", base.text);
+        assert!(!base.text.contains("\ngraphics\t"), "{}", base.text);
+
+        // explicit values
+        let extra = "fps_max\t120\n\
+            ue_fps_cvar\tProject.FrameRateLimit\n\
+            launch_param\tlang8 u32:1\n\
+            snowdrop_pools\t1536\t512\t1024\n\
+            invalidate_wait\ton\n\
+            mem_39bit\ton\n\
+            graphics\tvulkan\n\
+            shaderless\ton\n";
+        let r = render_profile(&game(&format!("{MIN}{extra}"))).unwrap();
+        assert!(r.text.contains("\nfps_max\t120\n"), "{}", r.text);
+        assert!(
+            r.text.contains("\nue_fps_cvar\tProject.FrameRateLimit\n"),
+            "{}",
+            r.text
+        );
+        assert!(
+            r.text.contains("\nlaunch_param\tlang8 u32:1\n"),
+            "{}",
+            r.text
+        );
+        assert!(
+            r.text.contains("\nsnowdrop_pools\t1536 512 1024\n"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("\ninvalidate_wait\t1\n"), "{}", r.text);
+        assert!(r.text.contains("\nmem_39bit\t1\n"), "{}", r.text);
+        assert!(r.text.contains("\ngraphics\tvulkan\n"), "{}", r.text);
+        assert!(r.text.contains("\nshaderless\t1\n"), "{}", r.text);
+
+        // macros for snowdrop pools match game.py
+        let macros = header_macros(&game(&format!("{MIN}{extra}")), &mut Vec::new()).unwrap();
+        let find = |k: &str| macros.iter().find(|(m, _)| m == k).map(|(_, v)| v.as_str());
+        assert_eq!(find("DM_GAME_SNOWDROP_LARGE"), Some("0x60000000ull"));
+        assert_eq!(find("DM_GAME_SNOWDROP_512K"), Some("0x20000000ull"));
+        assert_eq!(find("DM_GAME_SNOWDROP_64K"), Some("0x40000000ull"));
+
+        // validation errors
+        let bad = |line: &str| {
+            render_profile(&game(&format!("{MIN}{line}")))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad("invalidate_wait\tyes\n").contains("invalidate_wait must be on or off"));
+        assert!(bad("mem_39bit\tyes\n").contains("mem_39bit must be on or off"));
+        assert!(bad("shaderless\tyes\n").contains("shaderless must be on or off"));
+        assert!(bad("graphics\tmetal\n").contains("graphics must be vulkan, nvn or gl"));
+        assert!(bad("snowdrop_pools\t2048 2048 512\n").contains("snowdrop_pools takes"));
+        assert!(bad("snowdrop_pools\t0 512 1024\n").contains("snowdrop_pools takes"));
+        assert!(bad("snowdrop_pools\t2048 512\n").contains("snowdrop_pools takes"));
+    }
+
+    #[test]
+    fn programs_and_render_multi_profiles() {
+        let root = game(&format!(
+            "{MIN}programs\t2=0100aaaaaaaaaa02 1=0100aaaaaaaaaa01\n"
+        ));
+        assert_eq!(
+            root.programs().unwrap(),
+            vec![
+                (2, "0100AAAAAAAAAA02".to_string()),
+                (1, "0100AAAAAAAAAA01".to_string()),
+            ]
+        );
+        let r = render_profile(&root).unwrap();
+        assert!(
+            r.text
+                .contains("\nprograms\t2=0100AAAAAAAAAA02 1=0100AAAAAAAAAA01\n"),
+            "{}",
+            r.text
+        );
+
+        let multi = render_multi_profiles(&root, |tid| {
+            let text = format!(
+                "title_id\t{tid}\nprogram_id\t{tid}\nprogram_of\t0100AAAAAAAAAAAA\nname\tSub {tid}\nromfs_marker\tData/x\nmodules\tmain\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv0\t1.0.0\tmain=1234\n"
+            );
+            Ok(Game::from_text(PathBuf::from(format!("/x/{tid}")), &text))
+        })
+        .unwrap();
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi[0].0, 0);
+        assert_eq!(multi[1].0, 1);
+        assert_eq!(multi[2].0, 2);
+        assert!(multi[1].1.text.contains("\nprogram_of\t0100AAAAAAAAAAAA\n"));
+        assert!(
+            multi[2]
+                .1
+                .text
+                .contains("\nprogram_id\t0x0100AAAAAAAAAA02\n")
+        );
+
+        // Invalid programs entries are refused
+        let bad = |line: &str| {
+            render_profile(&game(&format!("{MIN}{line}")))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad("programs\t0=0100AAAAAAAAAA00\n").contains("must be > 0"));
+        assert!(bad("programs\t1=nothex\n").contains("16 hex digits"));
+        assert!(bad("programs\t1=0100AAAAAAAAAA01 1=0100AAAAAAAAAA02\n").contains("repeats index"));
+        assert!(bad("programs\tbadtoken\n").contains("<index>=<title_id>"));
     }
 }

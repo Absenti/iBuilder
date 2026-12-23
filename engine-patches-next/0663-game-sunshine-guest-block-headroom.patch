@@ -1,0 +1,43 @@
+# iBuilderNX (Claude) 2026-12-21: Super Mario Sunshine keeps 0.25 GB more addresses for Metal on iOS without the memory entitlements; not tried on iPhone yet. 2026-12-22: 0.25 GB, not 0.5: with a 0.75 GB heap region the game stopped at its start (main+0xa81f0), on the Mac too
+diff --git a/dm/games/010049900F546002/README.md b/dm/games/010049900F546002/README.md
+--- a/dm/games/010049900F546002/README.md
++++ b/dm/games/010049900F546002/README.md
+@@ -14,7 +14,7 @@
+ | Setting | Where | Why |
+ |---|---|---|
+ | `launch_param lang8 f32:0.5 f32:1` | [`game.tsv`](game.tsv) | what the launcher hands over, for a run of this program alone; without one the game exits at boot |
+-| 6 GB layout: `mem_reserve 0x180000000`, `mem_alias 0x110000000`, `mem_stack 0x10000000`, `app_pool 0x50000000`, `sys_resource 0x800000` | `game.tsv` | see [Memory](#memory) |
++| 5.75 GB layout: `mem_reserve 0x170000000`, `mem_alias 0x110000000`, `mem_stack 0x10000000`, `app_pool 0x40000000`, `sys_resource 0x800000` | `game.tsv` | see [Memory](#memory) |
+ | Coroutine stack region 1 GB → 64 MB | [`patches.py`](patches.py), `main` build `b21e3733…` | see [Memory](#memory). Binding `build`: a size in Hagi's own code. 1.1.4 is the last update |
+ | `vk_capture.tsv` | profile | the keys of the SPIR-V modules Hagi generates, which end the NSP script's capture |
+ | `.nrolz` collected | [`nro_collect.py`](../../tools/nro_collect.py) | a big-endian u32 size, then one LZ4 block; the collector matches the unpacked image against the NRRs |
+@@ -22,7 +22,7 @@
+ 
+ ## Memory
+ 
+-Hagi maps the GameCube's 32-bit address space 1:1 in one 4 GB + 2 MB address region, then reserves its coroutine stacks as a second region of 1 GB (`main+0x151218`). The SDK-wide cuts ([The SDK's address-region node area](../../../docs/reference/memory.md#the-sdks-address-region-node-area)) already apply to this `sdk`, so the node area is 62 MB and regions align to 2 MB. Both regions and a heap do not fit the 6 GB iOS allows one reservation unless the second shrinks: Hagi hands its stacks out with a bump allocator and PR #193 measured under 2 MB of them on 1.0.0, so 64 MB is ample. The Mac runs the same layout. The heap region is 1.25 GB; about 450 MB of it was touched.
++Hagi maps the GameCube's 32-bit address space 1:1 in one 4 GB + 2 MB address region, then reserves its coroutine stacks as a second region of 1 GB (`main+0x151218`). The SDK-wide cuts ([The SDK's address-region node area](../../../docs/reference/memory.md#the-sdks-address-region-node-area)) already apply to this `sdk`, so the node area is 62 MB and regions align to 2 MB. Both regions and a heap do not fit the 6 GB iOS allows one reservation unless the second shrinks: Hagi hands its stacks out with a bump allocator and PR #193 measured under 2 MB of them on 1.0.0, so 64 MB is ample. The Mac runs the same layout. The heap region is 1 GB; about 450 MB of it was touched, but Hagi needs more at its start: with a region of 0.81 GB it stops there, with 0.88 GB it runs to Delfino Airstrip. It was 1.25 GB: in LiveContainer (no memory entitlements) the 6 GB block left Metal 0.37 GB of addresses.
+ 
+ ## Controls
+ 
+diff --git a/dm/games/010049900F546002/game.tsv b/dm/games/010049900F546002/game.tsv
+--- a/dm/games/010049900F546002/game.tsv
++++ b/dm/games/010049900F546002/game.tsv
+@@ -30,12 +30,13 @@
+ 
+ # ---- Memory ----
+ # The NPDM declares 8 MB of system resource (virtual address memory) and main sets a heap of the pool − 64 MB. Hagi reserves a 4 GB + 2 MB address region for the GameCube memory and a region for its
+-# coroutine stacks, cut to 64 MB (patches.py); with the SDK-wide cuts (the 62 MB node area, regions aligned to 2 MB) both end before +4.25 GB of the alias region. The block is the 6 GB iOS allows one
+-# reservation: 256 MB in front + 4.25 GB alias + 256 MB stack + 1.25 GB heap region (the heap touched about 450 MB in play)
+-mem_reserve	0x180000000
++# coroutine stacks, cut to 64 MB (patches.py); with the SDK-wide cuts (the 62 MB node area, regions aligned to 2 MB) both end before +4.25 GB of the alias region. The block is
++# 5.75 GB: 256 MB in front + 4.25 GB alias + 256 MB stack + 1 GB heap region (main takes what the pool has as one heap; it stops at its start with 0.81 GB, runs with 0.88 GB). Without the memory
++# entitlements (LiveContainer) iOS leaves about 6.4 GB: the 6 GB block of a 1.25 GB heap left Metal 0.37 GB, its 32 MB buffers were refused and the process died
++mem_reserve	0x170000000
+ mem_alias	0x110000000
+ mem_stack	0x10000000
+-app_pool	0x50000000
++app_pool	0x40000000
+ sys_resource	0x800000
+ 
+ # ---- Shader split ----

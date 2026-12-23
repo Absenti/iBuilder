@@ -65,6 +65,104 @@ fn exclusive_order_sites(img: &[u8], ranges: &[(i64, i64)]) -> Vec<i64> {
     out
 }
 
+/// `(offset, swpal, store, mov_zero)` of 4-instruction atomic-exchange loops with a frame-local stack spill
+/// between `ldaxr*` and `stlxr*`:
+///   L: `ldaxr[b|h] Rt, [Rn]`
+///      `str/stur   Rt, [sp|x29, #imm]`   (non-writeback spill of `Rt`)
+///      `stlxr[b|h] Ws, Rv, [Rn]`         (same width and `Rn`)
+///      `cbnz       Ws/Xs, L`
+/// Lowered in place to ARMv8.1-A LSE (`swpal[b|h]; <spill>; mov Ws, wzr; nop`).
+/// Candidates whose interior words (`+4`, `+8`, `+12`) are targeted by a direct branch in `ranges` are left alone.
+pub(crate) fn exclusive_swap_spill_sites(
+    img: &[u8],
+    ranges: &[(i64, i64)],
+) -> Vec<(i64, u32, u32, u32)> {
+    let mut cands: Vec<(i64, u32, u32, u32)> = Vec::new();
+    for &(s, e) in ranges {
+        let mut o = s;
+        while o + 16 <= e {
+            let w0 = rd32(img, o as usize);
+            if w0 & 0x3FFFFC00 == 0x085FFC00 {
+                let sz = (w0 >> 30) & 3;
+                let rn = (w0 >> 5) & 31;
+                let rt = w0 & 31;
+                if rt != 31 && rt != rn {
+                    let w1 = rd32(img, (o + 4) as usize);
+                    if w1 & 0x3FC00000 == 0x39000000 || w1 & 0x3FE00C00 == 0x38000000 {
+                        let rb = (w1 >> 5) & 31;
+                        if (rb == 29 || rb == 31) && (w1 & 31) == rt {
+                            let w2 = rd32(img, (o + 8) as usize);
+                            if w2 & 0x3FE0FC00 == 0x0800FC00 && ((w2 >> 30) & 3) == sz {
+                                let ws = (w2 >> 16) & 31;
+                                let rn2 = (w2 >> 5) & 31;
+                                let rv = w2 & 31;
+                                if rn2 == rn
+                                    && ws != 31
+                                    && ws != rn
+                                    && ws != rv
+                                    && ws != rb
+                                    && rv != rt
+                                    && rn != 18
+                                    && rt != 18
+                                    && rv != 18
+                                    && ws != 18
+                                {
+                                    let w3 = rd32(img, (o + 12) as usize);
+                                    if (w3 & 0x7FFFFFFF) == (0x35FFFFA0 | ws) {
+                                        let swpal =
+                                            (sz << 30) | 0x38E08000 | (rv << 16) | (rn << 5) | rt;
+                                        cands.push((o, swpal, w1, 0x2A1F03E0 | ws));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            o += 4;
+        }
+    }
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let mids: HashSet<i64> = cands
+        .iter()
+        .flat_map(|&(o, _, _, _)| [o + 4, o + 8, o + 12])
+        .collect();
+    let mut hit: HashSet<i64> = HashSet::new();
+    for &(s, e) in ranges {
+        let mut at = s;
+        while at + 4 <= e {
+            let w = rd32(img, at as usize);
+            let t = w >> 24;
+            let d: i64 = if (t == 0x54 && (w & 0x10) == 0) || (t & 0x7E) == 0x34 {
+                let raw = ((w >> 5) & 0x7FFFF) as i64;
+                raw - ((raw & 0x40000) << 1)
+            } else if (t & 0x7E) == 0x36 {
+                let raw = ((w >> 5) & 0x3FFF) as i64;
+                raw - ((raw & 0x2000) << 1)
+            } else if (t & 0x7C) == 0x14 {
+                let raw = (w & 0x3FFFFFF) as i64;
+                raw - ((raw & 0x2000000) << 1)
+            } else {
+                at += 4;
+                continue;
+            };
+            let dest = at + 4 * d;
+            if mids.contains(&dest) {
+                hit.insert(dest);
+            }
+            at += 4;
+        }
+    }
+    cands
+        .into_iter()
+        .filter(|&(o, _, _, _)| {
+            !hit.contains(&(o + 4)) && !hit.contains(&(o + 8)) && !hit.contains(&(o + 12))
+        })
+        .collect()
+}
+
 /// (sub offset, add offset, size) of stack frames whose size is not a multiple of 16 (see `odd_sp_frames` in patch_nso.py)
 fn odd_sp_frames(img: &[u8], ranges: &[(i64, i64)]) -> Vec<(i64, i64, u32)> {
     const WIN: i64 = 64;
@@ -728,6 +826,12 @@ pub fn run(rw: &mut Rw) -> Res<()> {
     // Data blocks in the text are not code: words there that read as rewrite sites are left alone
     crate::mark("starts");
     rw.data_blocks = crate::fde::data_blocks(&rw.img.b, text_end).map_err(Fail::new)?;
+    if !rw.exefs_data_ranges.is_empty() {
+        rw.data_blocks = crate::exefs_mod::merge_data_blocks(
+            std::mem::take(&mut rw.data_blocks),
+            &rw.exefs_data_ranges,
+        );
+    }
     crate::mark("data_blocks");
     let mut cr = Vec::new();
     let mut prev = 0i64;
@@ -748,6 +852,14 @@ pub fn run(rw: &mut Rw) -> Res<()> {
         rw.stats.push(("exclusive_ordered", ordered.len() as u64));
     }
     rw.ordered = ordered.into_iter().collect();
+    // atomic-exchange loops with a frame-local stack spill between ldaxr* and stlxr* -> LSE swpal*
+    for (o, swpal, st, clr) in exclusive_swap_spill_sites(&rw.img.b, &rw.code_ranges) {
+        rw.img.set(o, swpal);
+        rw.img.set(o + 4, st);
+        rw.img.set(o + 8, clr);
+        rw.img.set(o + 12, 0xD503201F);
+        rw.stat("exclusive_swap_spill");
+    }
     // opt-in: LL/SC loops (now all ordered) to LSE atomics, before anything reads the image
     rw.apple_silicon_turbo();
     // stack frames of a size that is not a multiple of 16
@@ -847,6 +959,7 @@ pub fn run(rw: &mut Rw) -> Res<()> {
     solver.prepare_only(rw);
     let mut newly_accepted: HashSet<i64> = HashSet::new();
     let mut rmid_all: HashSet<i64> = HashSet::new();
+    let mut split_mid: HashSet<i64> = HashSet::new();
     // the unwind functions' ends, for the conditional selects with an x18 source that need a proof about the rest of their function (`function_ends`, engine patch 0409)
     let function_ends: HashMap<i64, i64> = crate::fde::fde_ranges(&rw.img.b)
         .map_err(Fail::new)?
@@ -886,7 +999,7 @@ pub fn run(rw: &mut Rw) -> Res<()> {
             .pop_front()
             .expect("one decoded function per entry of funcs");
         let mut by_address: Option<HashMap<i64, &Ins>> = None;
-        let ws = windows::find_windows(&insl);
+        let (mut ws, sps) = windows::find_windows(&insl);
         for wseg in &ws {
             rw.windows.push(wseg.clone());
             for x in wseg {
@@ -894,6 +1007,26 @@ pub fn run(rw: &mut Rw) -> Res<()> {
             }
             if wseg.iter().any(|x| x.mn() == "b") {
                 newly_accepted.insert(wseg[0].address);
+            }
+        }
+        for (seg1, ft1, seg2) in sps {
+            let mut both = seg1.clone();
+            both.extend(seg2.iter().cloned());
+            if both.iter().any(|x| rw.done.contains(&x.address)) {
+                return Err(Fail::new(format!(
+                    "split window overlaps a window {:x}",
+                    seg1[0].address
+                )));
+            }
+            ws.push(both.clone());
+            rw.split_windows.push((seg1.clone(), seg2.clone()));
+            let ft2 = Some(seg2.last().unwrap().address + 4);
+            rw.retries.push(vec![(seg1, ft1), (seg2, ft2)]);
+            for x in &both {
+                rw.done.insert(x.address);
+            }
+            for x in &both[1..] {
+                split_mid.insert(x.address);
             }
         }
         for j in 0..insl.len() {
@@ -1037,8 +1170,8 @@ pub fn run(rw: &mut Rw) -> Res<()> {
                     }
                 }
                 rw.retries.push(vec![
-                    (rb.0.clone(), x.address + 4),
-                    (rb.1.clone(), wseg.last().unwrap().address + 4),
+                    (rb.0.clone(), Some(x.address + 4)),
+                    (rb.1.clone(), Some(wseg.last().unwrap().address + 4)),
                 ]);
                 for y in &rb.0 {
                     rw.done.insert(y.address);
@@ -1066,11 +1199,12 @@ pub fn run(rw: &mut Rw) -> Res<()> {
     }
     if !far_into.is_empty() {
         // functions analysed in pieces: their far b / bl, and every jump table's targets, may not land inside a window or a retry block
-        let win_mid: HashSet<i64> = rw
+        let mut win_mid: HashSet<i64> = rw
             .windows
             .iter()
             .flat_map(|w| w[1..].iter().map(|x| x.address))
             .collect();
+        win_mid.extend(split_mid.iter().copied());
         for &(at, to) in &far_into {
             if win_mid.contains(&to) || rmid_all.contains(&to) {
                 return Err(Fail::new(format!(
@@ -1088,6 +1222,12 @@ pub fn run(rw: &mut Rw) -> Res<()> {
                 )));
             }
         }
+    } else if !split_mid.is_empty() {
+        for (at, tgt) in rw.tabjumps.items.iter() {
+            if tgt.iter().any(|t| split_mid.contains(t)) {
+                return Err(Fail::new(format!("jump table target into window {at:x}")));
+            }
+        }
     }
 
     crate::mark("functions");
@@ -1102,12 +1242,13 @@ pub fn run(rw: &mut Rw) -> Res<()> {
             )));
         }
     }
-    let new_mid: HashSet<i64> = rw
+    let mut new_mid: HashSet<i64> = rw
         .windows
         .iter()
         .filter(|w| newly_accepted.contains(&w[0].address))
         .flat_map(|w| w[1..].iter().map(|x| x.address))
         .collect();
+    new_mid.extend(split_mid.iter().copied());
     // A table's targets in another function (or piece) are entries there that its proof did not see: prove those
     // functions again with them
     let range_of = |a: i64| -> Option<(i64, i64)> {
@@ -1302,7 +1443,7 @@ fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
             )));
         }
         rw.use_area(o.off);
-        let st = crate::sites::site_obs(rw, o.off, o.number, w, None)?;
+        let st = crate::sites::site_obs(rw, o.off, o.number, w, crate::sites::ObsReplay::Original)?;
         rw.put_branch(o.off, st)?;
         rw.stat("obs");
     }
@@ -1353,13 +1494,111 @@ fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
             rw.img.set(x1, 0xAA0003E1 | reg << 16);
         }
     }
+    // Snowdrop's three-pool allocator: two gates replace mov x0,#12 GB and mov w5,#0x10000 without replaying them
+    if let Some(s) = rw.snowdrop_sites.clone() {
+        let sd_param = (s.xs as i64) | ((s.xb as i64) << 5) | ((s.field >> 3) << 10);
+        for (off, oid, why) in [
+            (
+                s.total,
+                crate::rewriter::OBS_SNOWDROP_POOLS | (sd_param << 8),
+                format!(
+                    "Snowdrop three-pool allocator: x{}+{:#x}, end x{}, size x0 (hle_svc.c)",
+                    s.xs, s.field, s.xb
+                ),
+            ),
+            (
+                s.pages,
+                crate::rewriter::OBS_SNOWDROP_PAGES,
+                "Snowdrop three-pool allocator: large-allocator max 64 KB page count in w5 (hle_svc.c)"
+                    .into(),
+            ),
+        ] {
+            if !(rw.kind_at(off).is_none() && !rw.in_window(off)) {
+                return Err(Fail::new(format!(
+                    "Snowdrop pool gate conflicts with a rewrite site {off:#x}"
+                )));
+            }
+            region_obs.push(ObsRow {
+                off,
+                number: oid,
+                word: format!("{:08x}", rw.img.w(off)),
+                why,
+            });
+        }
+    }
+    // Monolith's 60 GB allocator wrapper: gate replaces mov x0, #0xf00000000 without replaying it
+    if let Some((off, count)) = rw.monolith_region {
+        let plural = if count != 1 { "s" } else { "" };
+        let why = format!(
+            "Monolith 60 GB allocator wrapper: size x0 ({count} container{plural}, hle_svc.c)"
+        );
+        if !(rw.kind_at(off).is_none() && !rw.in_window(off)) {
+            return Err(Fail::new(format!(
+                "Monolith allocator gate conflicts with a rewrite site {off:#x}"
+            )));
+        }
+        region_obs.push(ObsRow {
+            off,
+            number: crate::rewriter::OBS_MONOLITH_REGION | ((count as i64) << 8),
+            word: format!("{:08x}", rw.img.w(off)),
+            why,
+        });
+    }
+    // Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB): gates replace all three loads without replaying them
+    if let Some(sites) = rw.re_engine_region {
+        for (off, reg, is_gpu, label) in [
+            (
+                sites.va.0,
+                sites.va.1,
+                0u32,
+                "RE Engine Switch 2 virtual allocator size (32 GiB)",
+            ),
+            (
+                sites.qmi_pre.0,
+                sites.qmi_pre.1,
+                1u32,
+                "RE Engine Switch 2 startup GPU budget cap (16 GiB)",
+            ),
+            (
+                sites.qmi_ret.0,
+                sites.qmi_ret.1,
+                1u32,
+                "RE Engine Switch 2 GPU pool sizer cap (16 GiB)",
+            ),
+        ] {
+            let why = format!("{label}: x{reg} (hle_svc.c)");
+            if !(rw.kind_at(off).is_none() && !rw.in_window(off)) {
+                return Err(Fail::new(format!(
+                    "RE Engine allocator gate conflicts with a rewrite site {off:#x}"
+                )));
+            }
+            let param = (reg | (is_gpu << 5)) as i64;
+            region_obs.push(ObsRow {
+                off,
+                number: crate::rewriter::OBS_RE_ENGINE_REGION | (param << 8),
+                word: format!("{:08x}", rw.img.w(off)),
+                why,
+            });
+        }
+    }
     for o in &region_obs {
         rw.use_area(o.off);
         let w = u32::from_str_radix(&o.word, 16).unwrap();
         let replay = if o.number == crate::rewriter::OBS_UE_MALLOC {
-            rw.ue_malloc.as_ref().and_then(|f| f.publish)
+            match rw.ue_malloc.as_ref().and_then(|f| f.publish) {
+                Some((a, g)) => crate::sites::ObsReplay::UePublish(a, g),
+                None => crate::sites::ObsReplay::Original,
+            }
+        } else if matches!(
+            o.number & 0xff,
+            crate::rewriter::OBS_SNOWDROP_POOLS
+                | crate::rewriter::OBS_SNOWDROP_PAGES
+                | crate::rewriter::OBS_MONOLITH_REGION
+                | crate::rewriter::OBS_RE_ENGINE_REGION
+        ) {
+            crate::sites::ObsReplay::Skip
         } else {
-            None
+            crate::sites::ObsReplay::Original
         };
         let st = crate::sites::site_obs(rw, o.off, o.number, w, replay)?;
         rw.put_branch(o.off, st)?;
@@ -1404,5 +1643,89 @@ mod tests {
         // Missing MOD0 must still error
         img[0x20..0x24].copy_from_slice(b"NOPE");
         assert!(function_starts(&img, 0x100).is_err());
+    }
+
+    fn words_bytes(ws: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ws.len() * 4);
+        for &w in ws {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn exclusive_swap_spill_arceus_and_guards() {
+        use super::{exclusive_order_sites, exclusive_swap_spill_sites};
+        const NOP: u32 = 0xD503201F;
+        let ldaxr = |sz: u32, rt: u32, rn: u32| (sz << 30) | 0x085FFC00 | (rn << 5) | rt;
+        let ldxr = |sz: u32, rt: u32, rn: u32| (sz << 30) | 0x085F7C00 | (rn << 5) | rt;
+        let stlxr = |sz: u32, ws: u32, rv: u32, rn: u32| {
+            (sz << 30) | 0x0800FC00 | (ws << 16) | (rn << 5) | rv
+        };
+        let stxr = |sz: u32, ws: u32, rv: u32, rn: u32| {
+            (sz << 30) | 0x08007C00 | (ws << 16) | (rn << 5) | rv
+        };
+        let str_uimm = |sz: u32, rt: u32, rb: u32, imm: u32| {
+            (sz << 30) | 0x39000000 | ((imm >> sz) << 10) | (rb << 5) | rt
+        };
+        let stur = |sz: u32, rt: u32, rb: u32, simm: i32| {
+            (sz << 30) | 0x38000000 | (((simm as u32) & 0x1FF) << 12) | (rb << 5) | rt
+        };
+        let cbnz = |ws: u32, disp: i32, sf: u32| {
+            (sf << 31) | 0x35000000 | (((disp as u32) & 0x7FFFF) << 5) | ws
+        };
+        let b_rel = |disp: i32| 0x14000000 | ((disp as u32) & 0x3FFFFFF);
+
+        // Arceus 1.1.1 main+0x1e916b8
+        let code = words_bytes(&[NOP, 0xC85FFD09, 0xF90053E9, 0xC809FD1F, 0x35FFFFA9, NOP]);
+        let got = exclusive_swap_spill_sites(&code, &[(0, code.len() as i64)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], (4, 0xF8FF8109, 0xF90053E9, 0x2A1F03E9));
+
+        // Composes after exclusive_order_sites
+        let mut buf = words_bytes(&[
+            ldxr(3, 9, 8),
+            str_uimm(3, 9, 31, 0xa0),
+            stxr(3, 9, 31, 8),
+            cbnz(9, -3, 0),
+        ]);
+        assert!(exclusive_swap_spill_sites(&buf, &[(0, buf.len() as i64)]).is_empty());
+        for o in exclusive_order_sites(&buf, &[(0, buf.len() as i64)]) {
+            let w =
+                u32::from_le_bytes(buf[o as usize..o as usize + 4].try_into().unwrap()) | 0x8000;
+            put32(&mut buf, o as usize, w);
+        }
+        assert_eq!(
+            exclusive_swap_spill_sites(&buf, &[(0, buf.len() as i64)]).len(),
+            1
+        );
+
+        // Rejects non-stack store, x18 register, and interior branch target
+        let non_stack = words_bytes(&[
+            ldaxr(3, 8, 24),
+            str_uimm(3, 8, 21, 0),
+            stlxr(3, 8, 21, 24),
+            cbnz(8, -3, 0),
+        ]);
+        assert!(exclusive_swap_spill_sites(&non_stack, &[(0, non_stack.len() as i64)]).is_empty());
+
+        let has_x18 = words_bytes(&[
+            ldaxr(3, 9, 18),
+            stur(3, 9, 29, -8),
+            stlxr(3, 9, 31, 18),
+            cbnz(9, -3, 0),
+        ]);
+        assert!(exclusive_swap_spill_sites(&has_x18, &[(0, has_x18.len() as i64)]).is_empty());
+
+        let branch_mid = words_bytes(&[
+            b_rel(2), // jumps to offset 8 (+4 inside the loop at offset 4)
+            ldaxr(3, 9, 8),
+            str_uimm(3, 9, 31, 0xa0),
+            stlxr(3, 9, 31, 8),
+            cbnz(9, -3, 0),
+        ]);
+        assert!(
+            exclusive_swap_spill_sites(&branch_mid, &[(0, branch_mid.len() as i64)]).is_empty()
+        );
     }
 }

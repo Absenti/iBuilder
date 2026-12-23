@@ -21,7 +21,8 @@ use crate::error::{Error, Result};
 use crate::pake::{RecordType, SecureChannel, validate_pairing_code, write_raw_record};
 use crate::proto::{MAX_DATA_BYTES, MAX_FRAME_PAYLOAD, MAX_LIST_ENTRIES, MAX_STRING};
 use crate::server::{
-    AcceptErrorAction, DEFAULT_MAX_CONNECTIONS, classify_accept_error, try_acquire_slot,
+    AcceptErrorAction, DEFAULT_MAX_CONNECTIONS, DeadlineReader, classify_accept_error,
+    try_acquire_slot,
 };
 
 /// Artifact categories transferred from iPhone to iPad for a game.
@@ -387,13 +388,13 @@ fn decode_list_response(mut buf: &[u8]) -> Result<(String, Vec<PeerArtifact>)> {
 }
 
 fn encode_err(msg: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + msg.len());
-    out.push(OP_ERR);
     let trimmed = if msg.len() > MAX_STRING {
-        &msg[..MAX_STRING]
+        &msg[..msg.floor_char_boundary(MAX_STRING)]
     } else {
         msg
     };
+    let mut out = Vec::with_capacity(3 + trimmed.len());
+    out.push(OP_ERR);
     out.extend_from_slice(&(trimmed.len() as u16).to_le_bytes());
     out.extend_from_slice(trimmed.as_bytes());
     out
@@ -548,7 +549,9 @@ fn handle_peer_conn(
 ) {
     // Only a well-formed ClientHello is a guess of the code: a connection that closes, times out or sends
     // garbage before it (a port scan, an idle socket) must not consume a pairing attempt.
-    let Ok(hello) = SecureChannel::read_client_hello(&mut stream) else {
+    let Ok(hello) =
+        SecureChannel::read_client_hello(&mut DeadlineReader::new(&mut stream, opts.read_timeout))
+    else {
         return;
     };
 
@@ -570,7 +573,11 @@ fn handle_peer_conn(
         return;
     }
 
-    let mut chan = match SecureChannel::finish_server_handshake(&mut stream, pairing_code, hello) {
+    let mut chan = match SecureChannel::finish_server_handshake(
+        &mut DeadlineReader::new(&mut stream, opts.read_timeout),
+        pairing_code,
+        hello,
+    ) {
         Ok(c) => {
             failed_attempts.fetch_sub(1, Ordering::AcqRel);
             c
@@ -579,7 +586,9 @@ fn handle_peer_conn(
         Err(_) => return,
     };
 
-    while let Ok(req) = chan.recv_encrypted(&mut stream) {
+    while let Ok(req) =
+        chan.recv_encrypted(&mut DeadlineReader::new(&mut stream, opts.read_timeout))
+    {
         if req.is_empty() {
             break;
         }
@@ -834,6 +843,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encode_err_truncates_on_utf8_boundary() {
+        let mut msg = "a".repeat(MAX_STRING - 1);
+        msg.push('é');
+        msg.push_str(" suite");
+        let encoded = encode_err(&msg);
+        assert_eq!(encoded[0], OP_ERR);
+        let len = u16::from_le_bytes([encoded[1], encoded[2]]) as usize;
+        assert_eq!(len, MAX_STRING - 1);
+        let decoded = std::str::from_utf8(&encoded[3..]).expect("valid UTF-8");
+        assert_eq!(decoded.len(), MAX_STRING - 1);
+    }
+
+    #[test]
     fn data_past_the_listed_size_is_refused() {
         assert!(!exceeds_size_after(0, 10, 10));
         assert!(exceeds_size_after(0, 11, 10));
@@ -904,6 +926,95 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         let mut client = PeerClient::connect(addr, "123456", PeerClientOptions::default()).unwrap();
         let (tid, list) = client.list_artifacts().unwrap();
+        assert_eq!(tid, "0100CAFE00001000");
+        assert!(list.is_empty());
+
+        handle.stop();
+    }
+
+    #[test]
+    fn slow_dripping_peer_hits_record_deadline_and_frees_slot() {
+        use std::time::Instant;
+
+        let src = PeerGameSource {
+            title_id: "0100CAFE00001000".into(),
+            built_slot_dir: None,
+            shader_pack_dir: None,
+            saves_dir: None,
+        };
+        let opts = PeerServerOptions {
+            read_timeout: Duration::from_millis(160),
+            write_timeout: Duration::from_secs(2),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let server =
+            PeerServer::bind("127.0.0.1:0".parse().unwrap(), "123456".into(), &src, opts).unwrap();
+        let addr = server.local_addr();
+        let handle = server.spawn().unwrap();
+
+        // Phase 1: trickle a ClientHello header 1 byte every 35 ms (faster than SO_RCVTIMEO per
+        // byte, slower than the 160 ms per-record deadline for a 72-byte hello).
+        let mut drip = TcpStream::connect(addr).unwrap();
+        drip.set_nodelay(true).unwrap();
+        let hdr = crate::pake::encode_record_header(RecordType::PakeClientHello, 0, 0, 48);
+        let t0 = Instant::now();
+        let mut dropped = false;
+        for &b in hdr.iter().chain(std::iter::repeat_n(&0u8, 48)) {
+            if drip.write_all(&[b]).is_err() {
+                dropped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+            if t0.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+        }
+        // Even if kernel send buffers absorbed the last byte before RST, a fresh client must be
+        // able to acquire the single slot shortly after the 160 ms deadline.
+        let mut connected = None;
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            if let Ok(c) = PeerClient::connect(addr, "123456", PeerClientOptions::default()) {
+                connected = Some(c);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = dropped;
+        let mut client = connected.expect("slot must be freed after slow-dripping ClientHello");
+        drop(drip);
+
+        // Phase 2: after pairing, trickle an encrypted request header 1 byte every 35 ms and check
+        // that `recv_encrypted`'s per-record deadline also closes the session and frees the slot.
+        let enc_hdr = crate::pake::encode_record_header(RecordType::EncryptedApp, 0, 0, 64);
+        client.stream.set_nodelay(true).unwrap();
+        let t1 = Instant::now();
+        for &b in enc_hdr.iter().chain(std::iter::repeat_n(&0u8, 64)) {
+            if client.stream.write_all(&[b]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+            if t1.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+        }
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "slow-dripping encrypted request was not cut off: {:?}",
+            t1.elapsed()
+        );
+        let mut recovered = None;
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            if let Ok(c) = PeerClient::connect(addr, "123456", PeerClientOptions::default()) {
+                recovered = Some(c);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut peer2 = recovered.expect("slot must be freed after slow-dripping encrypted record");
+        let (tid, list) = peer2.list_artifacts().unwrap();
         assert_eq!(tid, "0100CAFE00001000");
         assert!(list.is_empty());
 

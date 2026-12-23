@@ -1,0 +1,1935 @@
+# iBuilderNX (Claude) 2026-12-22: nn::jit on iOS: the game's plugin runs there, what it writes is interpreted, an image is optional and only recognised (Super Mario 64)
+diff --git a/dm/games/010049900F546001/README.md b/dm/games/010049900F546001/README.md
+--- a/dm/games/010049900F546001/README.md
++++ b/dm/games/010049900F546001/README.md
+@@ -15,7 +15,7 @@ Tested on the Mac: the Mario head, the file select, a new file through Peach's l
+ | Setting | Where | Why |
+ |---|---|---|
+ | `launch_param lang8 f32:1.12 f32:2.24` | [`game.tsv`](game.tsv) | what the launcher hands over, for a run of this program alone; without one the game exits at boot |
+-| `jit_key_data 4:0-7,24-27`, `jit_out_code 4:entries=4,count=0x20004,size=0x20000` | `game.tsv` | the image an iPhone serves `nn::jit` from: command 4's request leaves 4 padding bytes uninitialised, and its output lists the entry points the game computes from the address it asked for ([`nn::jit` served from an image on iOS](../../../docs/reference/services.md#nnjit-served-from-an-image-on-ios)) |
++| `jit_key_data 4:0-7,24-27`, `jit_out_code 4:entries=4,count=0x20004,size=0x20000` | `game.tsv` | the image of the plugin's code: command 4's request leaves 4 padding bytes uninitialised, and its output lists the entry points the game computes from the address it asked for ([`nn::jit` served from an image without the plugin](../../../docs/reference/services.md#nnjit-served-from-an-image-without-the-plugin)) |
+ | `modules main sdk` | `game.tsv` | `subsdk0` (Vulkan), `subsdk1` (OpenGL) and `subsdk2` (GLSLC) are not loaded: the host supplies what `main` takes from them |
+ | 3.5 GB layout: `mem_reserve 0xe0000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `sys_resource 0` | `game.tsv` | `main` sets a heap of the pool − 64 MB − 520 MB of bss, then cuts it into fixed heaps: with a smaller pool the last size goes negative and the boot crashes |
+ 
+@@ -25,10 +25,10 @@ A closes text, B jumps, Y attacks; Plus starts at the head, Minus opens the laun
+ 
+ ## Found on this game
+ 
+-- [`nn::jit` taken over by the host](../../../docs/reference/services.md#nnjit-taken-over-by-the-host), [`nn::jit` served from an image on iOS](../../../docs/reference/services.md#nnjit-served-from-an-image-on-ios).
++- [`nn::jit` taken over by the host](../../../docs/reference/services.md#nnjit-taken-over-by-the-host), [`nn::jit` on iOS: the plugin runs, its code is interpreted](../../../docs/reference/services.md#nnjit-on-ios-the-plugin-runs-its-code-is-interpreted), [`nn::jit` served from an image without the plugin](../../../docs/reference/services.md#nnjit-served-from-an-image-without-the-plugin).
+ - Vulkan layer: [`VK_EXT_debug_report`](../../../docs/reference/rendering.md#vk_ext_debug_report), [Specialization constants](../../../docs/reference/rendering.md#specialization-constants), [Packed 16-bit and 8-bit formats](../../../docs/reference/rendering.md#packed-16-bit-and-8-bit-formats), [Image clears, dynamic stencil and line width](../../../docs/reference/rendering.md#image-clears-dynamic-stencil-and-line-width), [What a game tears down that it should not](../../../docs/reference/rendering.md#what-a-game-tears-down-that-it-should-not).
+ 
+ ## Open
+ 
+ - `[vk] [RED] shader 9da92c000ddbc3c8: set 1 is not bound`: untextured draws of its one fragment shader, which declares two samplers; the picture is right on the routes tried. Not looked into further.
+-- A course was not played through. An `nn::jit` request the iPhone's image lacks stops the app: play that part in a Mac build (its run command writes `jit_capture/play`) and pack again.
++- A course was not played through. What the JIT plugin makes there is interpreted on an iPhone, like the rest of its code.
+diff --git a/dm/host/a64_interp.h b/dm/host/a64_interp.h
+new file mode 100644
+--- /dev/null
++++ b/dm/host/a64_interp.h
+@@ -0,0 +1,637 @@
++// An A64 interpreter for the code a game's nn::jit plugin writes, on a host that runs no code made at run time (hle_jit.c, hle_jit_run.c). Plain C, no code generation.
++//
++// Two layers:
++//   a64_step   one instruction at a time, decoded from its word: the reference. Integer, load / store and scalar floating point. Floating point runs on the CPU's own
++//              instruction under the guest's FPCR / FPSR, which stay in the CPU's registers while the interpreter runs, so NaNs, denormals, rounding and the sticky flags are the CPU's
++//   a64_run    the loop. An instruction is decoded once into a 64-bit op, the first time it runs, and dispatched by computed goto. The frequent classes have an op of their own
++//              (Super Mario 64's plugin: movz / movk runs folded into one constant, loads, stores, add, sign extensions, branches); the others go through a64_step
++// What neither knows is not guessed: a64_run returns A64_UNKNOWN with pc at the instruction (the inventory of Super Mario 64's plugin, 3.55 million instructions, holds none).
++// Exclusive and LSE atomic instructions are in that case on purpose: the plugin emits none, and a load / store exclusive pair cannot be split over two interpreted steps faithfully.
++// Checked against the CPU by dm/host/tests/t_a64_interp.c (the same word run from a MAP_JIT page and here, with random operands).
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++#include <stdatomic.h>
++#include <arm_neon.h>
++
++enum { A64_SP = 31, A64_ZR = 32, A64_SINK = 33, A64_PAGE = 0x4000, A64_PAGE_OPS = A64_PAGE / 4 };
++typedef struct {   // the assembly in hle_jit_run.c knows these offsets
++    uint64_t r[34];    // +0: x0..x30, sp, then a slot that is always 0 (xzr read) and one nobody reads (xzr written)
++    uint64_t pc;       // +272
++    uint64_t nzcv;     // +280: PSTATE's bits 31..28
++    uint8x16_t v[32];  // +288
++} a64_state;
++_Static_assert(__builtin_offsetof(a64_state, pc) == 272 && __builtin_offsetof(a64_state, v) == 288, "a64_state layout");
++// The code that is interpreted: [base, base + size) less the 16 KB pages marked native, which the CPU runs itself. ops: per page, its decoded ops (made as they are met)
++typedef struct { uint64_t base, size; _Atomic(uint64_t *) *ops; _Atomic uint8_t *native; } a64_code;
++static inline int a64_inside(const a64_code *c, uint64_t pc) { uint64_t o = pc - c->base; return o < c->size && !c->native[o / A64_PAGE]; }
++
++enum { A64_UNKNOWN = -2, A64_DIRECT = -1 };   // a64_run's result: an unknown instruction, left by a direct branch or by running on, or (>= 0) the register whose branch left
++
++// ---- the reference: one instruction ----
++#define A64_BITS(w, hi, lo) (((w) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1))
++static inline int64_t a64_sx(uint64_t v, unsigned bits) { return (int64_t)(v << (64 - bits)) >> (64 - bits); }
++static inline uint64_t a64_mrs_nzcv(void) { uint64_t f; __asm__ volatile("mrs %0, nzcv" : "=r"(f)); return f; }
++static inline int a64_cond(unsigned c, uint64_t f) {   // bit n of a condition's row: does it hold with N Z C V = n
++    static const uint16_t t[16] = {0xf0f0, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555, 0x0c0c, 0xf3f3, 0xaa55, 0x55aa, 0x0a05, 0xf5fa, 0xffff, 0xffff};
++    return (t[c] >> ((f >> 28) & 15)) & 1;
++}
++#define A64_FLAGS(name, T, w, insn) static inline T name(T a, T b, uint64_t *f) { T d; __asm__ volatile(insn " %" w "0, %" w "2, %" w "3\n mrs %1, nzcv" : "=&r"(d), "=&r"(*f) : "r"(a), "r"(b) : "cc"); return d; }
++A64_FLAGS(a64_adds64, uint64_t, "x", "adds") A64_FLAGS(a64_subs64, uint64_t, "x", "subs") A64_FLAGS(a64_adds32, uint32_t, "w", "adds") A64_FLAGS(a64_subs32, uint32_t, "w", "subs")
++#define A64_CARRY(name, T, w, insn) static inline T name(T a, T b, uint64_t *f) { T d; __asm__ volatile("msr nzcv, %1\n " insn " %" w "0, %" w "2, %" w "3\n mrs %1, nzcv" : "=&r"(d), "+&r"(*f) : "r"(a), "r"(b) : "cc"); return d; }
++A64_CARRY(a64_adc64, uint64_t, "x", "adcs") A64_CARRY(a64_sbc64, uint64_t, "x", "sbcs") A64_CARRY(a64_adc32, uint32_t, "w", "adcs") A64_CARRY(a64_sbc32, uint32_t, "w", "sbcs")
++static inline uint64_t a64_logic_flags(uint64_t d, int sf) { return (sf ? d >> 63 : (d >> 31) & 1) << 31 | (uint64_t)(d == 0) << 30; }   // ands / bics: C and V clear
++
++// DecodeBitMasks (the and / orr / eor / ands immediate); 0 with *ok clear for a reserved encoding
++static uint64_t a64_bitmask(unsigned n, unsigned immr, unsigned imms, int sf, int *ok) {
++    unsigned v = n << 6 | (~imms & 0x3f); *ok = 0;
++    if (!v || (n && !sf)) return 0;
++    int len = 31 - __builtin_clz(v); if (len < 1) return 0;
++    unsigned levels = (1u << len) - 1, s = imms & levels, r = immr & levels, esize = 1u << len;
++    if (s == levels) return 0;
++    uint64_t welem = s + 1 >= 64 ? ~0ull : (1ull << (s + 1)) - 1, mask = esize == 64 ? ~0ull : (1ull << esize) - 1;
++    uint64_t e = r ? ((welem >> r) | (welem << (esize - r))) & mask : welem, out = 0;
++    for (unsigned i = 0; i < 64; i += esize) out |= e << i;
++    *ok = 1; return sf ? out : (uint32_t)out;
++}
++static inline uint64_t a64_shift(uint64_t v, unsigned type, unsigned n, int sf) {
++    if (!sf) {
++        uint32_t w = (uint32_t)v; n &= 31;
++        switch (type) { case 0: return w << n; case 1: return w >> n; case 2: return (uint32_t)((int32_t)w >> n); default: return n ? w >> n | w << (32 - n) : w; }
++    }
++    n &= 63;
++    switch (type) { case 0: return v << n; case 1: return v >> n; case 2: return (uint64_t)((int64_t)v >> n); default: return n ? v >> n | v << (64 - n) : v; }
++}
++static inline uint64_t a64_extend(uint64_t v, unsigned opt, unsigned sh) {
++    switch (opt) {
++        case 0: v = (uint8_t)v; break; case 1: v = (uint16_t)v; break; case 2: v = (uint32_t)v; break;
++        case 4: v = (uint64_t)(int8_t)v; break; case 5: v = (uint64_t)(int16_t)v; break; case 6: v = (uint64_t)(int32_t)v; break; default: break;
++    }
++    return v << sh;
++}
++// Scalar floating point on the CPU's own instruction. The result is the whole vector register, whose upper part a scalar write clears
++#define A64_V1(insn) __asm__ volatile(insn : "=w"(d) : "w"(n))
++#define A64_V2(insn) __asm__ volatile(insn : "=w"(d) : "w"(n), "w"(m))
++#define A64_V3(insn) __asm__ volatile(insn : "=w"(d) : "w"(n), "w"(m), "w"(a))
++#define A64_CMP(insn) __asm__ volatile(insn "\n mrs %0, nzcv" : "=r"(f) : "w"(n), "w"(m) : "cc")
++#define A64_V2G(insn) __asm__ volatile(insn : "=r"(g) : "w"(n))
++#define A64_G2V(insn) __asm__ volatile(insn : "=w"(d) : "r"(g))
++
++static inline uint64_t *a64_w(a64_state *s, unsigned rd) { return &s->r[rd == 31 ? A64_SINK : rd]; }
++static inline uint64_t a64_r(const a64_state *s, unsigned rn) { return s->r[rn == 31 ? A64_ZR : rn]; }
++
++static int a64_load(a64_state *s, unsigned rt, const void *p, unsigned size, unsigned opc, int fp) {   // size: log2 of the bytes; opc as in the encoding
++    if (fp) {
++        unsigned lg = size | (opc & 2) << 1; uint8x16_t q = vdupq_n_u8(0);
++        if (lg > 4) return 0;
++        memcpy(&q, p, 1u << lg); s->v[rt] = q; return 1;
++    }
++    uint64_t v = 0;
++    switch (size) { case 0: v = *(const uint8_t *)p; break; case 1: { uint16_t t; memcpy(&t, p, 2); v = t; break; } case 2: { uint32_t t; memcpy(&t, p, 4); v = t; break; } default: memcpy(&v, p, 8); }
++    if (opc >= 2) {
++        if (size == 3 || (size == 2 && opc == 3)) return 0;
++        v = (uint64_t)a64_sx(v, 8u << size); if (opc == 3) v = (uint32_t)v;
++    }
++    *a64_w(s, rt) = v; return 1;
++}
++static int a64_store(const a64_state *s, unsigned rt, void *p, unsigned size, unsigned opc, int fp) {
++    if (fp) { unsigned lg = size | (opc & 2) << 1; if (lg > 4) return 0; memcpy(p, &s->v[rt], 1u << lg); return 1; }
++    uint64_t v = a64_r(s, rt);
++    switch (size) { case 0: *(uint8_t *)p = (uint8_t)v; break; case 1: { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); break; } case 2: { uint32_t t = (uint32_t)v; memcpy(p, &t, 4); break; } default: memcpy(p, &v, 8); }
++    return 1;
++}
++
++static int a64_step_ls(a64_state *s, uint32_t w, uint64_t pc) {
++    unsigned rt = w & 31, rn = A64_BITS(w, 9, 5), size = w >> 30; int fp = (w >> 26) & 1;
++    if ((w & 0x3b000000) == 0x18000000) {   // literal
++        uint64_t a = pc + (uint64_t)(a64_sx(A64_BITS(w, 23, 5), 19) * 4);
++        if (fp) return size == 3 ? 0 : a64_load(s, rt, (const void *)a, size == 2 ? 0 : size + 2, size == 2 ? 3 : 1, 1);
++        if (size == 3) return 1;   // prfm
++        return size == 2 ? a64_load(s, rt, (const void *)a, 2, 2, 0) : a64_load(s, rt, (const void *)a, size + 2, 1, 0);
++    }
++    if ((w & 0x3a000000) == 0x28000000) {   // pairs: no-allocate, post, offset, pre
++        unsigned rt2 = A64_BITS(w, 14, 10), mode = A64_BITS(w, 24, 23), l = (w >> 22) & 1, lg;
++        if (fp) { if (size == 3) return 0; lg = 2 + size; } else { if (size == 3 || (size == 1 && (!l || !mode))) return 0; lg = size == 2 ? 3 : 2; }
++        if ((l && rt == rt2) || ((mode & 1) && !fp && rn != 31 && (rn == rt || rn == rt2))) return 0;   // unpredictable
++        int64_t off = a64_sx(A64_BITS(w, 21, 15), 7) * (1ll << lg);
++        uint64_t a = s->r[rn], at = mode == 1 ? a : a + (uint64_t)off;
++        unsigned es = fp && lg == 4 ? 0 : lg, opc = fp ? (lg == 4 ? 2 : 0) : 0;
++        if (l) {   // both are read before either is written
++            uint8x16_t b[2]; memcpy(b, (const void *)at, 2u << lg); const uint8_t *q = (const uint8_t *)b;
++            if (mode & 1) s->r[rn] = a + (uint64_t)off;
++            a64_load(s, rt, q, es, fp ? opc | 1 : size == 1 ? 2 : 1, fp); a64_load(s, rt2, q + (1u << lg), es, fp ? opc | 1 : size == 1 ? 2 : 1, fp);
++            return 1;
++        }
++        a64_store(s, rt, (void *)at, es, opc, fp); a64_store(s, rt2, (void *)(at + (1u << lg)), es, opc, fp);
++        if (mode & 1) s->r[rn] = a + (uint64_t)off;
++        return 1;
++    }
++    if ((w & 0x3a000000) != 0x38000000) {
++        if ((w & 0x3ffffc00) == 0x08dffc00) return a64_load(s, rt, (const void *)s->r[rn], size, 1, 0) ? (__atomic_thread_fence(__ATOMIC_ACQUIRE), 1) : 0;   // ldar
++        if ((w & 0x3ffffc00) == 0x089ffc00) { __atomic_thread_fence(__ATOMIC_RELEASE); a64_store(s, rt, (void *)s->r[rn], size, 0, 0); __atomic_thread_fence(__ATOMIC_SEQ_CST); return 1; }   // stlr
++        return 0;
++    }
++    unsigned opc = A64_BITS(w, 23, 22); int load = opc & 1 || (opc == 2 && !fp); uint64_t a; int wb = 0; int64_t off = 0;
++    unsigned lg = fp ? size | (opc & 2) << 1 : size; if (lg > 4) return 0;
++    if (w & (1u << 24)) a = s->r[rn] + ((uint64_t)A64_BITS(w, 21, 10) << lg);
++    else if (!(w & (1u << 21))) {
++        off = a64_sx(A64_BITS(w, 20, 12), 9); unsigned m = A64_BITS(w, 11, 10);
++        if (m == 2) return 0;   // ldtr / sttr
++        a = s->r[rn] + (m == 1 ? 0 : (uint64_t)off); wb = m & 1;
++    } else {
++        if (A64_BITS(w, 11, 10) != 2 || !(w & (1u << 14))) return 0;   // LSE atomics, pointer-authenticated loads
++        a = s->r[rn] + a64_extend(a64_r(s, A64_BITS(w, 20, 16)), A64_BITS(w, 15, 13), w & (1u << 12) ? lg : 0);
++    }
++    if (!fp && size == 3 && opc == 2) return wb ? 0 : 1;   // prfm
++    if (wb && !fp && rn != 31 && rn == rt) return 0;   // unpredictable
++    uint64_t base = s->r[rn] + (uint64_t)off;
++    if (load ? !a64_load(s, rt, (const void *)a, size, opc, fp) : !a64_store(s, rt, (void *)a, size, opc, fp)) return 0;
++    if (wb) s->r[rn] = base;
++    return 1;
++}
++
++static int a64_step_int(a64_state *s, uint32_t w, uint64_t pc) {
++    unsigned rd = w & 31, rn = A64_BITS(w, 9, 5), rm = A64_BITS(w, 20, 16); int sf = w >> 31; uint64_t v;
++#define A64_OUT(rdp, val) do { v = (val); *(rdp) = sf ? v : (uint32_t)v; return 1; } while (0)
++    switch (A64_BITS(w, 28, 24)) {
++    case 0x10: {   // adr, adrp
++        int64_t imm = a64_sx((uint64_t)A64_BITS(w, 23, 5) << 2 | A64_BITS(w, 30, 29), 21);
++        *a64_w(s, rd) = sf ? (pc & ~0xfffull) + (uint64_t)(imm * 4096) : pc + (uint64_t)imm; return 1;
++    }
++    case 0x11: {   // add / sub immediate
++        if (w & (1u << 23)) return 0;
++        uint64_t b = (uint64_t)A64_BITS(w, 21, 10) << (w & (1u << 22) ? 12 : 0), a = s->r[rn]; int sub = (w >> 30) & 1;
++        if (w & (1u << 29)) *a64_w(s, rd) = sf ? (sub ? a64_subs64(a, b, &s->nzcv) : a64_adds64(a, b, &s->nzcv)) : (sub ? a64_subs32((uint32_t)a, (uint32_t)b, &s->nzcv) : a64_adds32((uint32_t)a, (uint32_t)b, &s->nzcv));
++        else A64_OUT(&s->r[rd], sub ? a - b : a + b);
++        return 1;
++    }
++    case 0x12: {
++        unsigned opc = A64_BITS(w, 30, 29);
++        if (!(w & (1u << 23))) {   // logical immediate
++            int ok; uint64_t m = a64_bitmask((w >> 22) & 1, A64_BITS(w, 21, 16), A64_BITS(w, 15, 10), sf, &ok), a = a64_r(s, rn); if (!ok) return 0;
++            if (opc == 3) { v = a & m; if (!sf) v = (uint32_t)v; s->nzcv = a64_logic_flags(v, sf); *a64_w(s, rd) = v; return 1; }
++            A64_OUT(&s->r[rd], opc == 0 ? a & m : opc == 1 ? a | m : a ^ m);   // rd 31 is sp here
++        }
++        unsigned hw = A64_BITS(w, 22, 21); uint64_t imm = (uint64_t)A64_BITS(w, 20, 5) << (16 * hw); if (opc == 1 || (!sf && hw > 1)) return 0;
++        A64_OUT(a64_w(s, rd), opc == 0 ? ~imm : opc == 2 ? imm : (a64_r(s, rd) & ~(0xffffull << (16 * hw))) | imm);
++    }
++    case 0x13: {
++        unsigned opc = A64_BITS(w, 30, 29), n = (w >> 22) & 1, r = A64_BITS(w, 21, 16), i = A64_BITS(w, 15, 10), bits = sf ? 64 : 32; uint64_t a = a64_r(s, rn);
++        if (n != (unsigned)sf || (!sf && ((i & 32) || (r & 32) ))) return 0;
++        if (w & (1u << 23)) {   // extr
++            if (opc || (w & (1u << 21))) return 0;
++            uint64_t b = a64_r(s, rm); if (!sf) { a = (uint32_t)a; b = (uint32_t)b; }
++            A64_OUT(a64_w(s, rd), i ? b >> i | a << (bits - i) : b);
++        }
++        if (opc == 3) return 0;
++        unsigned width = i >= r ? i - r + 1 : i + 1, lsb = i >= r ? r : 0, pos = i >= r ? 0 : bits - r;
++        uint64_t mask = width >= 64 ? ~0ull : (1ull << width) - 1, f = (a >> lsb) & mask;
++        if (opc == 1) A64_OUT(a64_w(s, rd), (a64_r(s, rd) & ~(mask << pos)) | f << pos);
++        A64_OUT(a64_w(s, rd), (opc == 0 ? (uint64_t)a64_sx(f, width) : f) << pos);
++    }
++    case 0x0a: {   // logical, shifted register
++        unsigned opc = A64_BITS(w, 30, 29), sh = A64_BITS(w, 15, 10); if (!sf && sh > 31) return 0;
++        uint64_t a = a64_r(s, rn), b = a64_shift(a64_r(s, rm), A64_BITS(w, 23, 22), sh, sf); if (w & (1u << 21)) b = ~b;
++        v = opc == 0 || opc == 3 ? a & b : opc == 1 ? a | b : a ^ b; if (!sf) v = (uint32_t)v;
++        if (opc == 3) s->nzcv = a64_logic_flags(v, sf);
++        *a64_w(s, rd) = v; return 1;
++    }
++    case 0x0b: {   // add / sub, shifted or extended register
++        int sub = (w >> 30) & 1, S = (w >> 29) & 1, ext = (w >> 21) & 1; uint64_t a, b;
++        if (ext) { unsigned sh = A64_BITS(w, 12, 10); if (sh > 4 || A64_BITS(w, 23, 22)) return 0; a = s->r[rn]; b = a64_extend(a64_r(s, rm), A64_BITS(w, 15, 13), sh); }
++        else { unsigned sh = A64_BITS(w, 15, 10), t = A64_BITS(w, 23, 22); if (t == 3 || (!sf && sh > 31)) return 0; a = a64_r(s, rn); b = a64_shift(a64_r(s, rm), t, sh, sf); }
++        if (S) { *a64_w(s, rd) = sf ? (sub ? a64_subs64(a, b, &s->nzcv) : a64_adds64(a, b, &s->nzcv)) : (sub ? a64_subs32((uint32_t)a, (uint32_t)b, &s->nzcv) : a64_adds32((uint32_t)a, (uint32_t)b, &s->nzcv)); return 1; }
++        A64_OUT(ext ? &s->r[rd] : a64_w(s, rd), sub ? a - b : a + b);
++    }
++    case 0x1a: {
++        unsigned op = A64_BITS(w, 30, 29), op2 = A64_BITS(w, 23, 21), lo = A64_BITS(w, 15, 10); uint64_t a = a64_r(s, rn), b = a64_r(s, rm);
++        if (op2 == 0) {   // adc, sbc
++            if (lo) return 0;
++            uint64_t f = s->nzcv; v = sf ? (op & 2 ? a64_sbc64(a, b, &f) : a64_adc64(a, b, &f)) : (op & 2 ? a64_sbc32((uint32_t)a, (uint32_t)b, &f) : a64_adc32((uint32_t)a, (uint32_t)b, &f));
++            if (op & 1) s->nzcv = f;
++            *a64_w(s, rd) = v; return 1;
++        }
++        if (op2 == 2) {   // ccmp, ccmn
++            if (!(op & 1) || (w & 0x410)) return 0;
++            if (w & (1u << 11)) b = rm;
++            if (!a64_cond(A64_BITS(w, 15, 12), s->nzcv)) { s->nzcv = (uint64_t)(w & 15) << 28; return 1; }
++            if (op & 2) { if (sf) a64_subs64(a, b, &s->nzcv); else a64_subs32((uint32_t)a, (uint32_t)b, &s->nzcv); }
++            else { if (sf) a64_adds64(a, b, &s->nzcv); else a64_adds32((uint32_t)a, (uint32_t)b, &s->nzcv); }
++            return 1;
++        }
++        if (op2 == 4) {   // csel, csinc, csinv, csneg
++            if ((op & 1) || (w & (1u << 11))) return 0;
++            if (a64_cond(A64_BITS(w, 15, 12), s->nzcv)) A64_OUT(a64_w(s, rd), a);
++            int inc = (w >> 10) & 1; A64_OUT(a64_w(s, rd), op & 2 ? (inc ? -b : ~b) : b + (uint64_t)inc);
++        }
++        if (op2 != 6 || (op & 1)) return 0;
++        if (op & 2) {   // one source
++            if (rm) return 0;
++            switch (lo) {
++                case 0: { __asm__("rbit %0, %1" : "=r"(v) : "r"(a)); A64_OUT(a64_w(s, rd), sf ? v : v >> 32); }
++                case 1: A64_OUT(a64_w(s, rd), (a & 0x00ff00ff00ff00ffull) << 8 | (a >> 8 & 0x00ff00ff00ff00ffull));
++                case 2: A64_OUT(a64_w(s, rd), sf ? (uint64_t)__builtin_bswap32((uint32_t)a) | (uint64_t)__builtin_bswap32((uint32_t)(a >> 32)) << 32 : __builtin_bswap32((uint32_t)a));
++                case 3: if (!sf) return 0; A64_OUT(a64_w(s, rd), __builtin_bswap64(a));
++                case 4: A64_OUT(a64_w(s, rd), sf ? (a ? (uint64_t)__builtin_clzll(a) : 64) : ((uint32_t)a ? (uint64_t)__builtin_clz((uint32_t)a) : 32));
++                case 5: { uint64_t c; if (sf) __asm__("cls %0, %1" : "=r"(c) : "r"(a)); else __asm__("cls %w0, %w1" : "=r"(c) : "r"(a)); A64_OUT(a64_w(s, rd), c); }
++                default: return 0;
++            }
++        }
++        switch (lo) {
++            case 2: if (!sf) { a = (uint32_t)a; b = (uint32_t)b; } A64_OUT(a64_w(s, rd), b ? a / b : 0);
++            case 3: if (sf) A64_OUT(a64_w(s, rd), !b ? 0 : b == ~0ull ? -a : (uint64_t)((int64_t)a / (int64_t)b));
++                    A64_OUT(a64_w(s, rd), !(uint32_t)b ? 0 : (uint32_t)b == ~0u ? -(uint32_t)a : (uint32_t)((int32_t)a / (int32_t)b));
++            case 8: case 9: case 10: case 11: A64_OUT(a64_w(s, rd), a64_shift(a, lo & 3, (unsigned)b & (sf ? 63 : 31), sf));
++            default: return 0;
++        }
++    }
++    case 0x1b: {   // three sources
++        unsigned op31 = A64_BITS(w, 23, 21), o0 = (w >> 15) & 1; uint64_t a = a64_r(s, rn), b = a64_r(s, rm), c = a64_r(s, A64_BITS(w, 14, 10)), p;
++        if (A64_BITS(w, 30, 29)) return 0;
++        if (op31 == 0) { p = a * b; A64_OUT(a64_w(s, rd), o0 ? c - p : c + p); }
++        if (!sf) return 0;
++        if (op31 == 1 || op31 == 5) { p = op31 == 1 ? (uint64_t)((int64_t)(int32_t)a * (int32_t)b) : (uint64_t)(uint32_t)a * (uint32_t)b; *a64_w(s, rd) = o0 ? c - p : c + p; return 1; }
++        if (o0) return 0;
++        if (op31 == 2) { *a64_w(s, rd) = (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); return 1; }
++        if (op31 == 6) { *a64_w(s, rd) = (uint64_t)(((unsigned __int128)a * b) >> 64); return 1; }
++        return 0;
++    }
++    }
++    return 0;
++#undef A64_OUT
++}
++
++static int a64_step_fp(a64_state *s, uint32_t w) {   // scalar floating point, single and double
++    unsigned rd = w & 31, rn = A64_BITS(w, 9, 5), rm = A64_BITS(w, 20, 16), t = A64_BITS(w, 23, 22); int sf = w >> 31, D = t == 1;
++    uint8x16_t d, n = s->v[rn], m = s->v[rm]; uint64_t f, g;
++    if (t > 1 && (w & 0xfffefc00) != 0x9eae0000) return 0;   // half precision is not here; t = 2 with sf is fmov to and from the upper half
++#define SD(ins2) do { if (D) ins2("d"); else ins2("s"); } while (0)
++    if ((w & 0x7f000000) == 0x1f000000) {   // fmadd, fmsub, fnmadd, fnmsub
++        uint8x16_t a = s->v[A64_BITS(w, 14, 10)]; if (sf) return 0;
++        switch ((w >> 21 & 1) << 1 | (w >> 15 & 1)) {
++#define F(r) A64_V3("fmadd %" r "0, %" r "1, %" r "2, %" r "3")
++            case 0: SD(F); break;
++#undef F
++#define F(r) A64_V3("fmsub %" r "0, %" r "1, %" r "2, %" r "3")
++            case 1: SD(F); break;
++#undef F
++#define F(r) A64_V3("fnmadd %" r "0, %" r "1, %" r "2, %" r "3")
++            case 2: SD(F); break;
++#undef F
++#define F(r) A64_V3("fnmsub %" r "0, %" r "1, %" r "2, %" r "3")
++            default: SD(F); break;
++#undef F
++        }
++        s->v[rd] = d; return 1;
++    }
++    if ((w & 0x7f000000) != 0x1e000000 || !(w & (1u << 21))) return 0;   // fixed point conversions: not here
++    unsigned lo = A64_BITS(w, 11, 10);
++    if (lo == 2) {   // two sources
++        if (sf) return 0;
++#define OP(k, ins) case k: if (D) A64_V2(ins " %d0, %d1, %d2"); else A64_V2(ins " %s0, %s1, %s2"); break;
++        switch (A64_BITS(w, 15, 12)) { OP(0, "fmul") OP(1, "fdiv") OP(2, "fadd") OP(3, "fsub") OP(4, "fmax") OP(5, "fmin") OP(6, "fmaxnm") OP(7, "fminnm") OP(8, "fnmul") default: return 0; }
++#undef OP
++        s->v[rd] = d; return 1;
++    }
++    if (lo == 3) { if (sf) return 0; s->v[rd] = vandq_u8(a64_cond(A64_BITS(w, 15, 12), s->nzcv) ? n : m, D ? vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(~0ull), vcreate_u64(0))) : vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(0xffffffffull), vcreate_u64(0)))); return 1; }   // fcsel
++    if (lo == 1) {   // fccmp, fccmpe
++        if (sf) return 0;
++        if (!a64_cond(A64_BITS(w, 15, 12), s->nzcv)) { s->nzcv = (uint64_t)(w & 15) << 28; return 1; }
++        if (w & 16) { if (D) A64_CMP("fcmpe %d1, %d2"); else A64_CMP("fcmpe %s1, %s2"); } else { if (D) A64_CMP("fcmp %d1, %d2"); else A64_CMP("fcmp %s1, %s2"); }
++        s->nzcv = f; return 1;
++    }
++    if (w & (1u << 12)) {   // fmov immediate
++        if (sf || (w & 0x3e0)) return 0;
++        unsigned i = A64_BITS(w, 20, 13); uint64_t v = D ? (uint64_t)(i >> 7) << 63 | (uint64_t)(i & 0x40 ? 0xff : 0x100) << 54 | (uint64_t)(i & 0x3f) << 48 : (uint64_t)(i >> 7) << 31 | (uint64_t)(i & 0x40 ? 0x1f : 0x20) << 25 | (uint64_t)(i & 0x3f) << 19;
++        s->v[rd] = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(v), vcreate_u64(0))); return 1;
++    }
++    if (w & (1u << 13)) {   // fcmp, fcmpe
++        if (sf || (w & 0xc007)) return 0;
++        if (w & 8) { if (rm) return 0; m = vdupq_n_u8(0); }
++        if (w & 16) { if (D) A64_CMP("fcmpe %d1, %d2"); else A64_CMP("fcmpe %s1, %s2"); } else { if (D) A64_CMP("fcmp %d1, %d2"); else A64_CMP("fcmp %s1, %s2"); }
++        s->nzcv = f; return 1;
++    }
++    if (w & (1u << 14)) {   // one source
++        if (sf) return 0;
++#define OP(k, ins) case k: if (D) A64_V1(ins " %d0, %d1"); else A64_V1(ins " %s0, %s1"); break;
++        switch (A64_BITS(w, 20, 15)) { OP(0, "fmov") OP(1, "fabs") OP(2, "fneg") OP(3, "fsqrt") case 4: if (!D) return 0; A64_V1("fcvt %s0, %d1"); break; case 5: if (D) return 0; A64_V1("fcvt %d0, %s1"); break;
++            OP(8, "frintn") OP(9, "frintp") OP(10, "frintm") OP(11, "frintz") OP(12, "frinta") OP(14, "frintx") OP(15, "frinti") default: return 0; }
++#undef OP
++        s->v[rd] = d; return 1;
++    }
++    if (w & (1u << 15)) return 0;
++    // conversions between the register files
++    unsigned rmode = A64_BITS(w, 20, 19), op = A64_BITS(w, 18, 16); g = a64_r(s, rn);
++    if (t == 2) { if (!sf || rmode != 1 || op < 6) return 0; if (op == 6) *a64_w(s, rd) = vgetq_lane_u64(vreinterpretq_u64_u8(n), 1); else s->v[rd] = vreinterpretq_u8_u64(vsetq_lane_u64(g, vreinterpretq_u64_u8(s->v[rd]), 1)); return 1; }   // fmov xd, vn.d[1] / vd.d[1], xn
++#define X2(ins) do { if (sf) { if (D) A64_V2G(ins " %x0, %d1"); else A64_V2G(ins " %x0, %s1"); } else { if (D) A64_V2G(ins " %w0, %d1"); else A64_V2G(ins " %w0, %s1"); } *a64_w(s, rd) = g; return 1; } while (0)
++#define V2(ins) do { if (sf) { if (D) A64_G2V(ins " %d0, %x1"); else A64_G2V(ins " %s0, %x1"); } else { if (D) A64_G2V(ins " %d0, %w1"); else A64_G2V(ins " %s0, %w1"); } s->v[rd] = d; return 1; } while (0)
++    switch (rmode << 3 | op) {
++        case 0: X2("fcvtns"); case 1: X2("fcvtnu"); case 2: V2("scvtf"); case 3: V2("ucvtf"); case 4: X2("fcvtas"); case 5: X2("fcvtau");
++        case 6: if (sf != D) return 0; *a64_w(s, rd) = D ? vgetq_lane_u64(vreinterpretq_u64_u8(n), 0) : vgetq_lane_u32(vreinterpretq_u32_u8(n), 0); return 1;   // fmov to a general register
++        case 7: if (sf != D) return 0; s->v[rd] = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(D ? g : (uint32_t)g), vcreate_u64(0))); return 1;
++        case 8: X2("fcvtps"); case 9: X2("fcvtpu"); case 16: X2("fcvtms"); case 17: X2("fcvtmu"); case 24: X2("fcvtzs"); case 25: X2("fcvtzu");
++        default: return 0;
++    }
++#undef X2
++#undef V2
++#undef SD
++}
++
++// The hints that do nothing here: nop, yield, wfe, sev, sevl, bti. Not wfi (the CPU refuses it to a program) nor the pointer authentication ones, which change a register
++static inline int a64_hint(uint32_t w) { unsigned h = A64_BITS(w, 11, 5); return h <= 2 || h == 4 || h == 5 || (h & ~6u) == 32; }
++// One instruction that is no branch: 1 done, 0 unknown (nothing changed). pc: its address (adr, adrp and literal loads)
++static int a64_step(a64_state *s, uint32_t w, uint64_t pc) {
++    switch (A64_BITS(w, 28, 25)) {
++        case 8: case 9: case 5: case 13: return a64_step_int(s, w, pc);
++        case 4: case 6: case 12: case 14: return a64_step_ls(s, w, pc);
++        case 15: return a64_step_fp(s, w);
++        case 10: case 11:
++            if ((w & 0xfffff01f) == 0xd503201f) return a64_hint(w);
++            if ((w & 0xfffff0ff) == 0xd50330bf) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return 1; }   // dmb
++            if ((w & 0xfffff0ff) == 0xd503309f) { __asm__ volatile("dsb ish"); return 1; }   // dsb
++            if ((w & 0xfffff0ff) == 0xd50330df) return 1;                                   // isb
++            if ((w & 0xffffffe0) == 0xd53b4200) { *a64_w(s, w & 31) = s->nzcv; return 1; }   // mrs nzcv
++            if ((w & 0xffffffe0) == 0xd51b4200) { s->nzcv = a64_r(s, w & 31) & 0xf0000000u; return 1; }
++            return 0;
++    }
++    return 0;
++}
++
++// ---- the loop ----
++// An op: bits 0-7 which, 8-15 / 16-23 / 24-31 registers a, b, c (A64_ZR / A64_SINK for xzr), 32-63 a signed immediate. A_CONST keeps 48 bits of constant from bit 16 on
++#define A64_OPS(X) \
++    X(UNDEC) X(STEP) X(UNKNOWN) X(END) X(NOP) \
++    X(CONST1) X(CONST2) X(CONST3) X(CONST4) X(MOVK) X(MOVKW) \
++    X(B) X(BL) X(BC) X(CBZ) X(CBNZ) X(CBZW) X(CBNZW) X(TBZ) X(TBNZ) X(BR) X(BLR) X(FAR) X(FARL) X(FARC) \
++    X(LDX) X(LDW) X(LDH) X(LDB) X(LDSW) X(LDSH) X(LDSB) X(STX) X(STW) X(STH) X(STB) X(LDS) X(LDD) X(STS) X(STD) \
++    X(ADDI) X(ADDIW) X(ADDSI) X(ADDSIW) X(SUBSI) X(SUBSIW) X(ADD) X(ADDW) X(SUB) X(SUBW) X(ADDS) X(ADDSW) X(SUBS) X(SUBSW) \
++    X(ADDSXTW) X(ADDWSXTH) X(ADDWSXTW) X(SUBSX) \
++    X(AND) X(ORR) X(EOR) X(ANDW) X(ORRW) X(EORW) X(ANDI) X(ORRI) X(MVN) \
++    X(SBF) X(UBF) X(SBFW) X(UBFW) X(CSEL) X(CSINC) X(CSELW) X(CSINCW) X(UMULL) \
++    X(FADDS) X(FSUBS) X(FMULS) X(FDIVS) X(FADDD) X(FSUBD) X(FMULD) X(FDIVD) X(FCMPS) X(FCMPD) X(FMOVS) X(FMOVD)
++enum {
++#define X(n) A_##n,
++    A64_OPS(X)
++#undef X
++    A_COUNT
++};
++static inline uint64_t a64_op(unsigned op, unsigned a, unsigned b, unsigned c, int32_t imm) { return op | (uint64_t)a << 8 | (uint64_t)b << 16 | (uint64_t)c << 24 | (uint64_t)(uint32_t)imm << 32; }
++
++// The op of the instruction at index i of a page of code (w: the page's words, n of them)
++static uint64_t a64_decode(const uint32_t *w, unsigned i, unsigned n) {
++    uint32_t in = w[i]; unsigned rd = in & 31, rn = A64_BITS(in, 9, 5), rm = A64_BITS(in, 20, 16); int sf = in >> 31;
++    unsigned dz = rd == 31 ? A64_SINK : rd, nz = rn == 31 ? A64_ZR : rn, mz = rm == 31 ? A64_ZR : rm, tz = rd == 31 ? A64_ZR : rd;   // tz: rd / rt read
++    uint64_t step = a64_op(A_STEP, 0, 0, 0, (int32_t)in);
++    int64_t to; unsigned k;
++    // branches. Inside the page: the op distance; outside: a FAR op, whose immediate is the target's distance in instructions from this one
++    if ((in & 0x7c000000) == 0x14000000) {
++        to = a64_sx(in & 0x3ffffff, 26); int near_ = (int64_t)i + to >= 0 && (int64_t)i + to < n;
++        return a64_op(sf ? (near_ ? A_BL : A_FARL) : (near_ ? A_B : A_FAR), 0, 0, 0, (int32_t)to);
++    }
++    if ((in & 0xff000010) == 0x54000000 || (in & 0x7e000000) == 0x34000000) {
++        to = a64_sx(A64_BITS(in, 23, 5), 19); int near_ = (int64_t)i + to >= 0 && (int64_t)i + to < n;
++        if (!near_) return a64_op(A_FARC, 0, 0, 0, (int32_t)in);
++        if ((in >> 24) == 0x54) return a64_op(A_BC, in & 15, 0, 0, (int32_t)to);
++        return a64_op(sf ? (in & (1u << 24) ? A_CBNZ : A_CBZ) : (in & (1u << 24) ? A_CBNZW : A_CBZW), tz, 0, 0, (int32_t)to);
++    }
++    if ((in & 0x7e000000) == 0x36000000) {
++        to = a64_sx(A64_BITS(in, 18, 5), 14); int near_ = (int64_t)i + to >= 0 && (int64_t)i + to < n;
++        if (!near_) return a64_op(A_FARC, 0, 0, 0, (int32_t)in);
++        return a64_op(in & (1u << 24) ? A_TBNZ : A_TBZ, tz, (unsigned)sf << 5 | A64_BITS(in, 23, 19), 0, (int32_t)to);
++    }
++    if ((in & 0xfffffc1f) == 0xd61f0000 || (in & 0xfffffc1f) == 0xd65f0000) return a64_op(A_BR, rn, rn == 31 ? A64_ZR : rn, 0, 0);
++    if ((in & 0xfffffc1f) == 0xd63f0000) return a64_op(A_BLR, rn, rn == 31 ? A64_ZR : rn, 0, 0);
++    if ((in & 0xfe000000) == 0xd6000000 || (in & 0xff000000) == 0xd4000000) return a64_op(A_UNKNOWN, 0, 0, 0, (int32_t)in);
++    if ((in & 0xfffff01f) == 0xd503201f) return a64_hint(in) ? a64_op(A_NOP, 0, 0, 0, 0) : a64_op(A_UNKNOWN, 0, 0, 0, (int32_t)in);
++    // a constant: movz / movn and the movk that follow on the same register, as one op
++    if ((in & 0x1f800000) == 0x12800000 && (in & 0x60000000) != 0x20000000) {
++        unsigned hw = A64_BITS(in, 22, 21), opc = A64_BITS(in, 30, 29);
++        if (!sf && hw > 1) return a64_op(A_UNKNOWN, 0, 0, 0, (int32_t)in);
++        uint64_t imm = (uint64_t)A64_BITS(in, 20, 5);
++        if (opc == 3) return a64_op(sf ? A_MOVK : A_MOVKW, dz, tz, hw * 16, (int32_t)imm);
++        uint64_t v = imm << (16 * hw), best = 0; if (opc == 0) v = ~v; if (!sf) v = (uint32_t)v;
++        if (v >> 48 == 0) best = A_CONST1 | (uint64_t)dz << 8 | v << 16;
++        for (k = 1; k < 4 && i + k < n; k++) {
++            uint32_t x = w[i + k]; unsigned h = A64_BITS(x, 22, 21);
++            if ((x & 0x7f80001f) != (0x72800000u | rd) || (int)(x >> 31) != sf || (!sf && h > 1)) break;
++            v = (v & ~(0xffffull << (16 * h))) | (uint64_t)A64_BITS(x, 20, 5) << (16 * h);
++            if (v >> 48 == 0) best = (uint64_t)(A_CONST1 + k) | (uint64_t)dz << 8 | v << 16;
++        }
++        return best ? best : step;
++    }
++    // loads and stores: unsigned scaled offset, unscaled offset
++    if ((in & 0x3b000000) == 0x39000000 || (in & 0x3b200c00) == 0x38000000) {
++        unsigned size = in >> 30, opc = A64_BITS(in, 23, 22); int fp = (in >> 26) & 1;
++        int32_t off = in & (1u << 24) ? (int32_t)(A64_BITS(in, 21, 10) << (fp && opc >= 2 ? 4 : size)) : (int32_t)a64_sx(A64_BITS(in, 20, 12), 9);
++        if (fp) {
++            if (opc >= 2 || size < 2) return step;
++            return a64_op(size == 2 ? (opc ? A_LDS : A_STS) : (opc ? A_LDD : A_STD), rd, rn, 0, off);
++        }
++        static const uint8_t ld[4] = {A_LDB, A_LDH, A_LDW, A_LDX}, st[4] = {A_STB, A_STH, A_STW, A_STX}, ls[4] = {A_LDSB, A_LDSH, A_LDSW, A_UNKNOWN};
++        if (opc == 0) return a64_op(st[size], tz, rn, 0, off);
++        if (opc == 1) return a64_op(ld[size], dz, rn, 0, off);
++        if (opc == 2 && size < 3) return a64_op(ls[size], dz, rn, 0, off);
++        return step;
++    }
++    switch (A64_BITS(in, 28, 24)) {
++    case 0x11: {
++        if (in & (1u << 23)) return step;
++        int32_t imm = (int32_t)(A64_BITS(in, 21, 10) << (in & (1u << 22) ? 12 : 0)); int sub = (in >> 30) & 1;
++        if (in & (1u << 29)) return a64_op(sub ? (sf ? A_SUBSI : A_SUBSIW) : (sf ? A_ADDSI : A_ADDSIW), dz, rn, 0, imm);
++        return a64_op(sf ? A_ADDI : A_ADDIW, rd, rn, 0, sub ? -imm : imm);
++    }
++    case 0x12: {
++        if (in & (1u << 23)) return step;
++        unsigned opc = A64_BITS(in, 30, 29); int ok; uint64_t m = a64_bitmask((in >> 22) & 1, A64_BITS(in, 21, 16), A64_BITS(in, 15, 10), sf, &ok);
++        if (!ok) return a64_op(A_UNKNOWN, 0, 0, 0, (int32_t)in);
++        if (opc == 1 && rn == 31 && m >> 48 == 0) return A_CONST1 | (uint64_t)rd << 8 | m << 16;   // mov
++        if (m >> 31 || opc > 1 || (opc == 1 && !sf)) return step;
++        return a64_op(opc ? A_ORRI : A_ANDI, rd, nz, 0, (int32_t)m);
++    }
++    case 0x13: {
++        unsigned opc = A64_BITS(in, 30, 29), r = A64_BITS(in, 21, 16), s = A64_BITS(in, 15, 10), bits = sf ? 64 : 32;
++        if ((in & (1u << 23)) || opc == 1 || opc == 3 || ((in >> 22) & 1) != (unsigned)sf || (!sf && ((r | s) & 32))) return step;
++        unsigned L = bits - 1 - s, R = s >= r ? L + r : r - s - 1;   // shift left to the sign, then back to the place
++        return a64_op(opc ? (sf ? A_UBF : A_UBFW) : (sf ? A_SBF : A_SBFW), dz, nz, 0, (int32_t)(L | R << 8));
++    }
++    case 0x0a: {
++        unsigned opc = A64_BITS(in, 30, 29); if (A64_BITS(in, 23, 22) || A64_BITS(in, 15, 10) || opc == 3) return step;
++        if (in & (1u << 21)) return opc == 1 && rn == 31 && sf ? a64_op(A_MVN, dz, mz, 0, 0) : step;
++        static const uint8_t x[3] = {A_AND, A_ORR, A_EOR}, y[3] = {A_ANDW, A_ORRW, A_EORW};
++        return a64_op(sf ? x[opc] : y[opc], dz, nz, mz, 0);
++    }
++    case 0x0b: {
++        int sub = (in >> 30) & 1, S = (in >> 29) & 1;
++        if (in & (1u << 21)) {
++            unsigned opt = A64_BITS(in, 15, 13); if (A64_BITS(in, 12, 10) || A64_BITS(in, 23, 22)) return step;
++            if (!S && !sub && opt == 6) return a64_op(sf ? A_ADDSXTW : A_ADDWSXTW, rd, rn, mz, 0);
++            if (!S && !sub && opt == 5 && !sf) return a64_op(A_ADDWSXTH, rd, rn, mz, 0);
++            if (S && sub && sf && (opt == 7 || opt == 3)) return a64_op(A_SUBSX, dz, rn, mz, 0);
++            return step;
++        }
++        if (A64_BITS(in, 23, 22) || A64_BITS(in, 15, 10)) return step;
++        static const uint8_t o[2][2][2] = {{{A_ADDW, A_SUBW}, {A_ADDSW, A_SUBSW}}, {{A_ADD, A_SUB}, {A_ADDS, A_SUBS}}};
++        return a64_op(o[sf][S][sub], dz, nz, mz, 0);
++    }
++    case 0x1a:
++        if ((in & 0x7fe00800) == 0x1a800000) return a64_op(in & (1u << 10) ? (sf ? A_CSINC : A_CSINCW) : (sf ? A_CSEL : A_CSELW), dz, nz, mz, (int32_t)A64_BITS(in, 15, 12));
++        return step;
++    case 0x1b: return (in & 0xffe0fc00) == 0x9ba07c00 ? a64_op(A_UMULL, dz, nz, mz, 0) : step;
++    case 0x1e: {
++        unsigned t = A64_BITS(in, 23, 22); if (sf || t > 1 || !(in & (1u << 21))) return step;
++        if (A64_BITS(in, 11, 10) == 2 && A64_BITS(in, 15, 12) < 4) { static const uint8_t o[2][4] = {{A_FMULS, A_FDIVS, A_FADDS, A_FSUBS}, {A_FMULD, A_FDIVD, A_FADDD, A_FSUBD}}; return a64_op(o[t][A64_BITS(in, 15, 12)], rd, rn, rm, 0); }
++        if ((in & 0xff20fc1f) == 0x1e202000) return a64_op(t ? A_FCMPD : A_FCMPS, 0, rn, rm, 0);
++        if ((in & 0xff3ffc00) == 0x1e204000) return a64_op(t ? A_FMOVD : A_FMOVS, rd, rn, 0, 0);
++        return step;
++    }
++    }
++    return step;
++}
++
++// The page's ops, made on the first visit (all A_UNDEC, which is 0). One op past the end hands over to the next page
++static uint64_t *a64_page_ops(const a64_code *c, uint64_t page) {
++    uint64_t *p = atomic_load_explicit(&c->ops[page], memory_order_acquire), *none = NULL;
++    if (p) return p;
++    p = calloc(A64_PAGE_OPS + 1, sizeof *p); if (!p) return NULL;
++    p[A64_PAGE_OPS] = A_END;
++    if (!atomic_compare_exchange_strong_explicit(&c->ops[page], &none, p, memory_order_acq_rel, memory_order_acquire)) { free(p); p = none; }
++    return p;
++}
++// Code was written over [off, off + n): the ops made from what was there are forgotten. A run of constants folded into the instruction before the range is too
++static void a64_forget(const a64_code *c, uint64_t off, uint64_t n) {
++    if (!n) return;
++    uint64_t a = off / 4 >= 3 ? off / 4 - 3 : 0, b = (off + n + 3) / 4;
++    for (uint64_t i = a; i < b && i * 4 < c->size; ) {
++        uint64_t page = i / A64_PAGE_OPS, end = (page + 1) * A64_PAGE_OPS; uint64_t *p = atomic_load_explicit(&c->ops[page], memory_order_acquire);
++        if (end > b) end = b;
++        if (p) for (; i < end; i++) __atomic_store_n(&p[i % A64_PAGE_OPS], (uint64_t)A_UNDEC, __ATOMIC_RELAXED);
++        i = end;
++    }
++}
++
++// Runs from s->pc, which must be inside c, until pc leaves it (s->pc: where to). left: called with the state in s before a jump out, never here: the caller does what follows.
++// n: instructions run are added to it when not NULL (the count of a folded constant is its instructions)
++#ifdef A64_COUNT // -DA64_COUNT: a build that measures
++#define A64_N(k) (cnt += (k))
++#else
++#define A64_N(k) ((void)0)
++#endif
++static __attribute__((noinline)) int a64_run(const a64_code *c, a64_state *s, uint64_t *n) {
++    static const void *const L[A_COUNT] = {
++#define X(o) &&L_##o,
++        A64_OPS(X)
++#undef X
++    };
++    uint64_t *r = s->r, w, f = s->nzcv, pc = s->pc, cnt = 0; uint8x16_t *v = s->v; const uint64_t *ops, *ip; uint64_t base; int why = A64_DIRECT;
++    r[A64_ZR] = 0;
++#define RA ((w >> 8) & 0xff)
++#define RB ((w >> 16) & 0xff)
++#define RC ((w >> 24) & 0xff)
++#define IMM ((int64_t)w >> 32)
++#define GO() do { w = __atomic_load_n(ip, __ATOMIC_RELAXED); goto *L[w & 0xff]; } while (0)
++#define NEXT() do { ip++; A64_N(1); GO(); } while (0)
++#define PC() (base + (uint64_t)(ip - ops) * 4)
++enter: {
++        uint64_t o = pc - c->base, page = o / A64_PAGE;
++        if (o >= c->size || atomic_load_explicit(&c->native[page], memory_order_acquire)) goto out;
++        why = A64_DIRECT; ops = a64_page_ops(c, page); if (!ops) { why = A64_UNKNOWN; goto out; }
++        base = c->base + page * A64_PAGE; ip = ops + (o % A64_PAGE) / 4;
++        if (pc & 3) { why = A64_UNKNOWN; goto out; }
++        GO();
++    }
++L_UNDEC: { uint64_t x = a64_decode((const uint32_t *)base, (unsigned)(ip - ops), A64_PAGE_OPS); __atomic_store_n((uint64_t *)ip, x, __ATOMIC_RELAXED); w = x; goto *L[w & 0xff]; }
++L_STEP: s->nzcv = f; if (!a64_step(s, (uint32_t)(w >> 32), PC())) { pc = PC(); why = A64_UNKNOWN; goto out; } f = s->nzcv; NEXT();
++L_UNKNOWN: pc = PC(); why = A64_UNKNOWN; goto out;
++L_END: pc = base + A64_PAGE; goto enter;
++L_NOP: NEXT();
++L_CONST1: r[RA] = w >> 16; NEXT();
++L_CONST2: r[RA] = w >> 16; ip += 2; A64_N(2); GO();
++L_CONST3: r[RA] = w >> 16; ip += 3; A64_N(3); GO();
++L_CONST4: r[RA] = w >> 16; ip += 4; A64_N(4); GO();
++L_MOVK: r[RA] = (r[RB] & ~(0xffffull << RC)) | (uint64_t)IMM << RC; NEXT();
++L_MOVKW: r[RA] = (uint32_t)((r[RB] & ~(0xffffull << RC)) | (uint64_t)IMM << RC); NEXT();
++L_B: A64_N(1); ip += IMM; GO();
++L_BL: A64_N(1); r[30] = PC() + 4; ip += IMM; GO();
++L_BC: if (a64_cond(RA, f)) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_CBZ: if (!r[RA]) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_CBNZ: if (r[RA]) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_CBZW: if (!(uint32_t)r[RA]) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_CBNZW: if ((uint32_t)r[RA]) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_TBZ: if (!(r[RA] >> RB & 1)) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_TBNZ: if (r[RA] >> RB & 1) { A64_N(1); ip += IMM; GO(); } NEXT();
++L_BR: A64_N(1); pc = r[RB]; why = (int)RA; goto enter;
++L_BLR: A64_N(1); pc = r[RB]; why = (int)RA; r[30] = PC() + 4; goto enter;   // blr x30 goes to the old x30: read first
++L_FAR: A64_N(1); pc = PC() + (uint64_t)(IMM * 4); why = A64_DIRECT; goto enter;
++L_FARL: A64_N(1); pc = PC() + (uint64_t)(IMM * 4); r[30] = PC() + 4; why = A64_DIRECT; goto enter;
++L_FARC: {
++        uint32_t in = (uint32_t)(w >> 32); uint64_t t = (in & 31) == 31 ? 0 : r[in & 31]; int yes; int64_t to = a64_sx(A64_BITS(in, 23, 5), 19);
++        if ((in >> 24) == 0x54) yes = a64_cond(in & 15, f);
++        else if ((in & 0x7e000000) == 0x34000000) yes = ((in >> 31 ? t : (uint32_t)t) == 0) != (in >> 24 & 1);
++        else { yes = (int)(t >> (in >> 31 << 5 | A64_BITS(in, 23, 19)) & 1) == (int)(in >> 24 & 1); to = a64_sx(A64_BITS(in, 18, 5), 14); }
++        if (!yes) NEXT();
++        A64_N(1); pc = PC() + (uint64_t)(to * 4); why = A64_DIRECT; goto enter;
++    }
++#define AT(T) ((T *)(r[RB] + (uint64_t)IMM))
++#define MEM(o, body) L_##o: { body; } NEXT();
++    typedef uint64_t __attribute__((aligned(1), may_alias)) u64u; typedef uint32_t __attribute__((aligned(1), may_alias)) u32u; typedef uint16_t __attribute__((aligned(1), may_alias)) u16u; typedef uint8_t __attribute__((may_alias)) u8u;
++    MEM(LDX, r[RA] = *AT(u64u)) MEM(LDW, r[RA] = *AT(u32u)) MEM(LDH, r[RA] = *AT(u16u)) MEM(LDB, r[RA] = *AT(u8u))
++    MEM(LDSW, r[RA] = (uint64_t)(int32_t)*AT(u32u)) MEM(LDSH, r[RA] = (uint64_t)(int16_t)*AT(u16u)) MEM(LDSB, r[RA] = (uint64_t)(int8_t)*AT(u8u))
++    MEM(STX, *AT(u64u) = r[RA]) MEM(STW, *AT(u32u) = (uint32_t)r[RA]) MEM(STH, *AT(u16u) = (uint16_t)r[RA]) MEM(STB, *AT(u8u) = (uint8_t)r[RA])
++    MEM(LDS, v[RA] = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(*AT(u32u)), vcreate_u64(0)))) MEM(LDD, v[RA] = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(*AT(u64u)), vcreate_u64(0))))
++    MEM(STS, *AT(u32u) = vgetq_lane_u32(vreinterpretq_u32_u8(v[RA]), 0)) MEM(STD, *AT(u64u) = vgetq_lane_u64(vreinterpretq_u64_u8(v[RA]), 0))
++L_ADDI: r[RA] = r[RB] + (uint64_t)IMM; NEXT();
++L_ADDIW: r[RA] = (uint32_t)(r[RB] + (uint64_t)IMM); NEXT();
++L_ADDSI: r[RA] = a64_adds64(r[RB], (uint64_t)IMM, &f); NEXT();
++L_ADDSIW: r[RA] = a64_adds32((uint32_t)r[RB], (uint32_t)IMM, &f); NEXT();
++L_SUBSI: r[RA] = a64_subs64(r[RB], (uint64_t)IMM, &f); NEXT();
++L_SUBSIW: r[RA] = a64_subs32((uint32_t)r[RB], (uint32_t)IMM, &f); NEXT();
++L_ADD: r[RA] = r[RB] + r[RC]; NEXT();
++L_ADDW: r[RA] = (uint32_t)(r[RB] + r[RC]); NEXT();
++L_SUB: r[RA] = r[RB] - r[RC]; NEXT();
++L_SUBW: r[RA] = (uint32_t)(r[RB] - r[RC]); NEXT();
++L_ADDS: r[RA] = a64_adds64(r[RB], r[RC], &f); NEXT();
++L_ADDSW: r[RA] = a64_adds32((uint32_t)r[RB], (uint32_t)r[RC], &f); NEXT();
++L_SUBS: L_SUBSX: r[RA] = a64_subs64(r[RB], r[RC], &f); NEXT();
++L_SUBSW: r[RA] = a64_subs32((uint32_t)r[RB], (uint32_t)r[RC], &f); NEXT();
++L_ADDSXTW: r[RA] = r[RB] + (uint64_t)(int32_t)r[RC]; NEXT();
++L_ADDWSXTH: r[RA] = (uint32_t)(r[RB] + (uint64_t)(int16_t)r[RC]); NEXT();
++L_ADDWSXTW: r[RA] = (uint32_t)(r[RB] + r[RC]); NEXT();
++L_AND: r[RA] = r[RB] & r[RC]; NEXT();
++L_ORR: r[RA] = r[RB] | r[RC]; NEXT();
++L_EOR: r[RA] = r[RB] ^ r[RC]; NEXT();
++L_ANDW: r[RA] = (uint32_t)(r[RB] & r[RC]); NEXT();
++L_ORRW: r[RA] = (uint32_t)(r[RB] | r[RC]); NEXT();
++L_EORW: r[RA] = (uint32_t)(r[RB] ^ r[RC]); NEXT();
++L_ANDI: r[RA] = r[RB] & (uint64_t)IMM; NEXT();
++L_ORRI: r[RA] = r[RB] | (uint64_t)IMM; NEXT();
++L_MVN: r[RA] = ~r[RB]; NEXT();
++L_SBF: { unsigned k = (unsigned)(w >> 32); r[RA] = (uint64_t)((int64_t)(r[RB] << (k & 63)) >> (k >> 8 & 63)); } NEXT();
++L_UBF: { unsigned k = (unsigned)(w >> 32); r[RA] = r[RB] << (k & 63) >> (k >> 8 & 63); } NEXT();
++L_SBFW: { unsigned k = (unsigned)(w >> 32); r[RA] = (uint32_t)((int32_t)((uint32_t)r[RB] << (k & 31)) >> (k >> 8 & 31)); } NEXT();
++L_UBFW: { unsigned k = (unsigned)(w >> 32); r[RA] = (uint32_t)r[RB] << (k & 31) >> (k >> 8 & 31); } NEXT();
++L_CSEL: r[RA] = a64_cond((unsigned)IMM, f) ? r[RB] : r[RC]; NEXT();
++L_CSINC: r[RA] = a64_cond((unsigned)IMM, f) ? r[RB] : r[RC] + 1; NEXT();
++L_CSELW: r[RA] = (uint32_t)(a64_cond((unsigned)IMM, f) ? r[RB] : r[RC]); NEXT();
++L_CSINCW: r[RA] = (uint32_t)(a64_cond((unsigned)IMM, f) ? r[RB] : r[RC] + 1); NEXT();
++L_UMULL: r[RA] = (uint64_t)(uint32_t)r[RB] * (uint32_t)r[RC]; NEXT();
++#define FP2(o, ins, q) L_##o: { uint8x16_t d; __asm__ volatile(ins " %" q "0, %" q "1, %" q "2" : "=w"(d) : "w"(v[RB]), "w"(v[RC])); v[RA] = d; } NEXT();
++    FP2(FADDS, "fadd", "s") FP2(FSUBS, "fsub", "s") FP2(FMULS, "fmul", "s") FP2(FDIVS, "fdiv", "s") FP2(FADDD, "fadd", "d") FP2(FSUBD, "fsub", "d") FP2(FMULD, "fmul", "d") FP2(FDIVD, "fdiv", "d")
++L_FCMPS: __asm__ volatile("fcmp %s1, %s2\n mrs %0, nzcv" : "=r"(f) : "w"(v[RB]), "w"(v[RC]) : "cc"); NEXT();
++L_FCMPD: __asm__ volatile("fcmp %d1, %d2\n mrs %0, nzcv" : "=r"(f) : "w"(v[RB]), "w"(v[RC]) : "cc"); NEXT();
++L_FMOVS: v[RA] = vreinterpretq_u8_u32(vsetq_lane_u32(vgetq_lane_u32(vreinterpretq_u32_u8(v[RB]), 0), vdupq_n_u32(0), 0)); NEXT();
++L_FMOVD: v[RA] = vreinterpretq_u8_u64(vcombine_u64(vget_low_u64(vreinterpretq_u64_u8(v[RB])), vcreate_u64(0))); NEXT();
++out:
++    s->pc = pc; s->nzcv = f; if (n) *n += cnt; (void)cnt;
++    return why;
++#undef RA
++#undef RB
++#undef RC
++#undef IMM
++#undef GO
++#undef NEXT
++#undef PC
++#undef AT
++#undef MEM
++#undef FP2
++}
+diff --git a/dm/host/crash.c b/dm/host/crash.c
+--- a/dm/host/crash.c
++++ b/dm/host/crash.c
+@@ -243,6 +243,10 @@ void dm_guest_write_prepare(void *addr, size_t len) { for (int i = 0; i < g_nwri
+ // The diagnostics module (the probes in diag.c) and the thread state dump (hle_thread.c) each register themselves here: a unit test that links only this file does not depend on them
+ static int (*g_trap_hook)(ucontext_t *uc);
+ void crash_set_trap_hook(int (*fn)(ucontext_t *uc)) { g_trap_hook = fn; }
++// Code at an address the CPU may not execute (hle_jit_run.c: what a game's nn::jit plugin wrote, on a host that runs no code made at run time). Asked first: the page tracking hooks
++// look the faulting address up as data
++static int (*g_exec_hook)(ucontext_t *uc);
++void crash_set_exec_hook(int (*fn)(ucontext_t *uc)) { g_exec_hook = fn; }
+ void crash_set_dump_hook(void (*fn)(void)) { g_dump_hook = fn; }
+ void crash_set_wait_dump(void (*fn)(void)) { g_wait_dump = fn; }
+ // Dump the current state on demand (without exiting): the iOS app has no no-progress watchdog, so when the smoke test fails it sends dump through DM_LOG_PORT to trigger this -- what each guest thread is waiting on + the graphics-side wait points, the same thing the watchdog prints
+@@ -257,6 +261,7 @@ static void crash_gate(int sig) {
+     for (;;) pause();
+ }
+ __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
++__attribute__((weak)) void dm_jit_crash_note(FILE *f) { (void)f; }   // hle_jit_run.c: where this thread is in the code it interprets, if it does
+ __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
+ static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
+     if (byte_off < 0) {
+@@ -305,6 +310,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
+     ucontext_t *uc = uc_;
+     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
+     if (sig == SIGSEGV || sig == SIGBUS) {
++        if (g_exec_hook && g_exec_hook(uc)) return;
+         int is_write = (int)((uc->uc_mcontext->__es.__esr >> 6) & 1);   // The WnR bit of ESR
+         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
+     }
+@@ -363,6 +369,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
+             fputc('\n', stderr);
+         }
+     }
++    dm_jit_crash_note(stderr);
+     dm_backtrace(uc->uc_mcontext->__ss.__fp);
+     crash_dump_stack(stderr, uc->uc_mcontext->__ss.__fp, uc->uc_mcontext->__ss.__sp);
+     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
+@@ -442,6 +449,7 @@ void dm_crash_teardown(void) {
+     memset(g_write_prep, 0, sizeof g_write_prep);
+     g_res_report = NULL;
+     g_trap_hook = NULL;
++    g_exec_hook = NULL;
+     g_dump_hook = NULL;
+     g_wait_dump = NULL;
+     atomic_store(&g_crash_owner, 0);
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -201,7 +201,7 @@ int nro_refused(const uint8_t sha256[32]);      // an NRO the pack refused (an o
+ void nro_load(module_t *m);     // relocate an NRO against the loaded modules and bind the earlier modules' imports it defines (the caller runs its init)
+ void nro_load_alone(module_t *m);   // relocate an NRO against itself only: a JIT plugin, which on Horizon is not linked with the game (hle_jit.c)
+ void nro_unload_alone(module_t *m); // the end of a load alone (DestroyJitEnvironment): inactive again, after its fini; its memory stays mapped in the layout
+-const char *dm_jit_serve_dir(void); uint8_t *dm_jit_layout_base(void);   // a served nn::jit image and the layout the modules are mapped in for it (loader.c, hle_jit.c)
++const char *dm_jit_serve_dir(void); uint8_t *dm_jit_layout_base(void); uint64_t dm_jit_layout_span(void), dm_jit_layout_code(void);   // a served nn::jit image and the layout the modules are mapped in for it (loader.c, hle_jit.c)
+ #if TARGET_OS_IPHONE
+ struct mach_header_64;
+ const struct mach_header_64 *dm_game_image_header(void);   // Mach-O image carrying the game's embedded modules, NROs and JIT section (loader.c; defaults to DM_HOST_IMAGE)
+diff --git a/dm/host/hle_jit.c b/dm/host/hle_jit.c
+--- a/dm/host/hle_jit.c
++++ b/dm/host/hle_jit.c
+@@ -5,15 +5,24 @@
+ // The host has no service process, so it takes over the whole API: the plugin is one of the rewritten NROs (dm/tools/nro_collect.py finds it by the hash the game's NRR registers),
+ // loaded alone (loader.c nro_load_alone: on Horizon it is not linked with the game), and its entry points run on the calling thread. Its state lives in the transfer memory the game
+ // gives it (the work buffer's last part), as on Horizon. On the Mac the code memory is a MAP_JIT mapping at one address for the plugin and the game (yuzu maps it the same way), writable
+-// only while the plugin runs on that thread (pthread_jit_write_protect_np). iOS runs no code made at run time: there GenerateCode is served from a capture (below).
++// only while the plugin runs on that thread (pthread_jit_write_protect_np).
++//
++// iOS runs no code made at run time (the Mac behaves so with DM_JIT_INTERP=1). The plugin is ordinary code of the game, signed like its other modules, so it runs there too: only what it
++// writes does not execute. So every request goes to the plugin on both hosts, and there its code lands in plain memory, where hle_jit_run.c's interpreter runs it when the game jumps in.
++// What makes it fast is an image: the same code made position-independent (jit.img, below), which the app embeds signed and the host maps read + execute as the code memory's first
++// part. Each piece of code the plugin writes is compared with the image, word for word with the addresses made relative: the same, and the CPU runs the image's copy; not the same, and
++// it is interpreted and captured (DM_JIT_CAPTURE), so that the app's next build puts it into the image. So an image is never trusted, only recognised, and its absence costs speed, not
++// the game. The outputs are the plugin's own: nothing of them has to be captured nor relocated ("The device's way" below)
+ #include "hle.h"
+ #include <TargetConditionals.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <sys/mman.h>
+ #include <libkern/OSCacheControl.h>
++#include <mach/mach.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
++#include <dirent.h>
+ 
+ typedef struct { uint64_t offset, size; } jit_range;   // nn::jit::CodeRange: offset and size in the code (rx) or data (ro) memory
+ // The plugin's view of its memory (the JITConfiguration yuzu names): the game's code and data memory, the transfer memory, and the service's own mappings of the first two.
+@@ -30,6 +39,10 @@ typedef struct {
+     uint64_t (*ctl)(int *ret, jit_config *cfg, uint64_t cmd, const void *in, size_t in_size, void *out, size_t out_size);
+     pthread_mutex_t mu;   // one request at a time, as the service's session serves them
+     uint64_t ncalls[8], nbytes[8], ns[8];   // GenerateCode per command (0-7)
++    int here;                // the device's way: the plugin runs, the code memory is not executable but for the image's pages
++    uint64_t span, img;      // the part of the code memory that is mapped, and the image's part of that (0: no image)
++    uint64_t spare;          // with an image: where the next piece of code it lacks goes, after it
++    unsigned hits, misses; int serial;
+ } jit_env;
+ 
+ static int jit_log_all(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_JIT_LOG"); v = e && atoi(e); } return v; }
+@@ -91,6 +104,12 @@ static uint8_t g_keydata[8][32]; static uint8_t g_keydata_set[8];
+ // the code to be where it asked (Super Mario 64: entry = its own code pointer + offset, main+0x5256c, and it advances that pointer by the size, main+0x52640), so a request served
+ // elsewhere in the image gets its entry offsets moved by the difference and a size of 0: the game then always asks at the same offset, below every such request in the image
+ static struct { int set; uint32_t entries, count, size; } g_outcode[8];
++static void outcode_move(uint64_t cmd, void *out, uint64_t out_size, int64_t delta) {
++    uint32_t cnt = 0; uint8_t *o = out; const uint64_t en = g_outcode[cmd].entries;
++    if ((uint64_t)g_outcode[cmd].count + 4 <= out_size) memcpy(&cnt, o + g_outcode[cmd].count, 4);
++    for (uint32_t i = 1; i < cnt && en + 4 * (uint64_t)i <= out_size; i++) { uint32_t v; memcpy(&v, o + en + 4 * (i - 1), 4); v += (uint32_t)delta; memcpy(o + en + 4 * (i - 1), &v, 4); }
++    if ((uint64_t)g_outcode[cmd].size + 4 <= out_size) memset(o + g_outcode[cmd].size, 0, 4);
++}
+ static void jit_key(char hx[33], uint64_t cmd, const jit_range *c0_in, const void *in, size_t in_size, const uint8_t d32[32], size_t data_size, const uint8_t ish[32]) {
+     uint8_t w[32];
+     if (cmd < 8 && g_keydata_set[cmd]) for (int k = 0; k < 32; k++) w[k] = (k < (int)data_size ? d32[k] : 0) & g_keydata[cmd][k];
+@@ -106,15 +125,16 @@ typedef struct { char name[16]; uint64_t base, size, pre; } jit_region;
+ // jit.img is the code memory's first part (mapped read + execute at the layout's base, loader.c; on iOS the executable's __TEXT,__dm<tag>_jit section, as the modules are embedded),
+ // jit.tsv the requests by key (where each one's code lies in the image, its output and the output's host addresses to relocate) and jit.out the outputs
+ typedef struct { char key[33]; uint64_t cmd, code_off, code_size, ro_off, ro_size, out_off, out_size; int ret; uint32_t nrel; uint64_t *rel_at, *rel_off; int *rel_mod; } jit_req;
+-static jit_req *g_req; static int g_nreq; static const uint8_t *g_out; static size_t g_out_len; static uint64_t g_img_size, g_layout_rx, g_layout_ro;
++static jit_req *g_req; static int g_nreq; static const uint8_t *g_out; static size_t g_out_len; static uint64_t g_img_size, g_layout_rx, g_layout_ro; static char g_img_id[65];
+ static void *jit_grow(void *p, size_t n) { void *q = realloc(p, n); if (!q) die("jit: out of memory"); return q; }
+-static void jit_serve_load(const char *dir) {
++static void jit_serve_load(const char *dir, int outputs) {   // outputs: the plugin does not run, so they are needed
+     char path[1100]; snprintf(path, sizeof path, "%s/jit.tsv", dir);
+     FILE *f = fopen(path, "r"); if (!f) die("jit: no %s", path);
+     size_t cap = 0; char *line = NULL; ssize_t n;
+     while ((n = getline(&line, &cap, f)) > 0) {
+         unsigned long long a, b, c;
+         if (sscanf(line, "layout\t%llx\t%llx\t%llx", &a, &b, &c) == 3) { g_layout_rx = a; g_layout_ro = b; g_img_size = c; continue; }
++        if (sscanf(line, "image\t%llx\t%64s", &a, g_img_id) == 2) continue;   // the images this one grew from, itself last (crates/ibuilder-pipeline/src/jit.rs merge)
+         unsigned kc; char km[65];
+         if (sscanf(line, "keydata\t%u\t%64s", &kc, km) == 2 && kc < 8) { for (int k = 0; k < 32; k++) sscanf(km + 2 * k, "%2hhx", &g_keydata[kc][k]); g_keydata_set[kc] = 1; continue; }
+         unsigned oe, oc, os2;
+@@ -125,7 +145,7 @@ static void jit_serve_load(const char *dir) {
+         if (sscanf(line, "req\t%32s\t%llu\t%llx\t%llx\t%llx\t%llx\t%d\t%llx\t%llx\t%n", r->key, (unsigned long long *)&r->cmd, &co, &cs, &roo, &ros, &r->ret, &oo, &os, &off) < 9 || !off) die("%s: bad row", path);
+         r->code_off = co; r->code_size = cs; r->ro_off = roo; r->ro_size = ros; r->out_off = oo; r->out_size = os;
+         (void)rel;
+-        for (const char *q = line + off; *q && *q != '\n' && *q != '-';) {   // <out offset>=<region>+<offset>, comma-separated
++        for (const char *q = line + off; outputs && *q && *q != '\n' && *q != '-';) {   // <out offset>=<region>+<offset>, comma-separated
+             unsigned long long at, ro2; char nm[17]; int k = 0;
+             if (sscanf(q, "%llx=%16[^+]+%llx%n", &at, nm, &ro2, &k) != 3) die("%s: bad relocation in %s", path, r->key);
+             int mi = -1; if (strcmp(nm, "jit_rx")) { for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, nm)) mi = i; if (mi < 0) die("%s: relocation into %s, which is not loaded", path, nm); }
+@@ -135,64 +155,251 @@ static void jit_serve_load(const char *dir) {
+         }
+     }
+     free(line); fclose(f);
++    LOG("jit: %s holds %d requests and an image of %#llx bytes", dir, g_nreq, (unsigned long long)g_img_size);
++    if (!outputs) return;
+     snprintf(path, sizeof path, "%s/jit.out", dir);
+     int fd = open(path, O_RDONLY); struct stat st;
+     if (fd < 0 || fstat(fd, &st)) die("jit: no %s", path);
+     g_out_len = (size_t)st.st_size; g_out = g_out_len ? mmap(NULL, g_out_len, PROT_READ, MAP_PRIVATE, fd, 0) : NULL; close(fd);
+     if (g_out == MAP_FAILED) die("jit: cannot map %s", path);
+-    LOG("jit: serving %d requests from %s (image %#llx bytes, outputs %.1f MB): the plugin does not run", g_nreq, dir, (unsigned long long)g_img_size, g_out_len / 1048576.0);
+ }
++static int req_by_size(const void *a, const void *b) { const jit_req *x = a, *y = b; return x->code_size != y->code_size ? (x->code_size < y->code_size ? -1 : 1) : x->code_off < y->code_off ? -1 : x->code_off > y->code_off; }
+ static const jit_req *jit_find(const char *key) { for (int i = 0; i < g_nreq; i++) if (!strcmp(g_req[i].key, key)) return &g_req[i]; return NULL; }
+ // The image at the layout's base: the Mac maps jit.img read + execute, iOS remaps the game image's signed __TEXT,__dm<tag>_jit pages there (as loader.c remaps the modules)
+-#if TARGET_OS_IPHONE
+-#include <mach/mach.h>
+-#endif
+-static void jit_map_image(uint8_t *at, const char *dir) {
+-    if (!g_img_size) return;
++// NULL, or why it cannot be mapped (the pages at `at` are as they were)
++static const char *jit_map_image(uint8_t *at, const char *dir) {
++    if (!g_img_size) return "it is empty";
+ #if TARGET_OS_IPHONE
+     (void)dir; unsigned long z = 0; char sn[17]; const char *tg = getenv("DM_EMBED_TAG");   // an app of several programs tags each one's sections (gen_embed.py --tag)
+     snprintf(sn, sizeof sn, "__dm%s_jit", tg ? tg : "");
+     const uint8_t *sec = getsectiondata(dm_game_image_header(), "__TEXT", sn, &z);
+-    if (!sec || z < g_img_size || ((uintptr_t)sec & 0x3fff)) die("jit: the image is not in the game image (__TEXT,%s), or smaller than jit.tsv says", sn);
++    if (!sec || z < g_img_size || ((uintptr_t)sec & 0x3fff)) return "the game image does not hold it (__TEXT,__dm<tag>_jit), or less than jit.tsv says";
+     vm_address_t a = (vm_address_t)at; vm_prot_t cur = 0, max = 0;
+-    if (vm_remap(mach_task_self(), &a, g_img_size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)sec, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS || a != (vm_address_t)at || !(cur & VM_PROT_EXECUTE))
+-        die("jit: cannot remap the image to %p", at);
++    if (vm_remap(mach_task_self(), &a, g_img_size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)sec, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS || a != (vm_address_t)at) return "vm_remap refused it";
++    if (!(cur & VM_PROT_EXECUTE)) { mmap(at, g_img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0); return "its pages are not executable"; }
+ #else
+     char path[1100]; snprintf(path, sizeof path, "%s/jit.img", dir);
+     // As loader.c maps the modules on the Mac: copied into anonymous pages, then sealed read + execute (macOS refuses a fixed executable mapping of the file)
+-    int fd = open(path, O_RDONLY); if (fd < 0) die("jit: no %s", path);
++    int fd = open(path, O_RDONLY); if (fd < 0) return "jit.img is missing";
+     if (mmap(at, g_img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != at) die("jit: cannot map %s at %p", path, at);
+     if (read(fd, at, g_img_size) != (ssize_t)g_img_size) die("jit: cannot read %s", path);
+     close(fd);
+     if (mprotect(at, g_img_size, PROT_READ | PROT_EXEC)) die("jit: cannot seal the image at %p", at);
+     sys_icache_invalidate(at, g_img_size);
+ #endif
+-}   // pre: a module's patch area in front of its base (patch_off < 0)
+-static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t d32[32], size_t data_size, const void *out, size_t out_size,
+-                        int ret, const jit_range *o0, const jit_range *o1) {
+-    uint8_t ish[32]; in_sha(in, in_size, ish);
+-    char key[33]; jit_key(key, cmd, c0_in, in, in_size, d32, data_size, ish);
++    return NULL;
++}
++// One request into <dir>/<name>.jit: the code (at o0's place in the code memory), the data memory's bytes, the output (out_size 0: left out) and a small input
++static int capture_write(jit_env *e, const char *name, uint64_t cmd, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t ish[32], const uint8_t d32[32], size_t data_size,
++                         const void *code, const void *out, size_t out_size, int ret, const jit_range *o0, const jit_range *o1) {
+     uint8_t md[32]; data_mask(md, c0_in, in, in_size, d32, data_size);
+-    char p[1024], t[1100]; snprintf(p, sizeof p, "%s/%s.jit", jit_capture_dir(), key);
+-    if (access(p, F_OK) == 0) return;
+-    jit_region r[g_nmod + 3]; uint32_t nr = 0;
++    char p[1024], t[1100]; snprintf(p, sizeof p, "%s/%s.jit", jit_capture_dir(), name);
++    if (access(p, F_OK) == 0) return 0;
++    jit_region r[g_nmod + 3]; uint32_t nr = 0;   // pre: a module's patch area in front of its base (patch_off < 0)
+     for (int i = 0; i < g_nmod; i++) { strlcpy(r[nr].name, g_mod[i].name, 16); r[nr].base = (uint64_t)g_mod[i].base; r[nr].size = g_mod[i].size; r[nr].pre = g_mod[i].patch_off < 0 ? (uint64_t)-g_mod[i].patch_off : 0; nr++; }
+     strlcpy(r[nr].name, "jit_rx", 16); r[nr].base = e->rx; r[nr].size = e->rx_size; r[nr].pre = 0; nr++;
+     strlcpy(r[nr].name, "jit_ro", 16); r[nr].base = e->ro; r[nr].size = e->ro_size; r[nr].pre = 0; nr++;
+     strlcpy(r[nr].name, "jit_tmem", 16); r[nr].base = e->cfg.tmem.offset; r[nr].size = e->cfg.tmem.size; r[nr].pre = 0; nr++;
+     snprintf(t, sizeof t, "%s.%d.tmp", p, getpid());
+-    FILE *f = fopen(t, "wb"); if (!f) { static int red; if (!red++) LOG("[RED] jit capture cannot write to %s", jit_capture_dir()); return; }
++    FILE *f = fopen(t, "wb"); if (!f) { static int red; if (!red++) LOG("[RED] jit capture cannot write to %s", jit_capture_dir()); return 0; }
+     uint32_t c32 = (uint32_t)cmd; uint64_t hd[4] = {c0_in->offset, c0_in->size, in_size, data_size};
+     int ok = fwrite("DMJ5", 1, 4, f) == 4 && fwrite(&c32, 4, 1, f) && fwrite(hd, 8, 4, f) == 4 && fwrite(ish, 1, 32, f) == 32 && fwrite(md, 1, 32, f) == 32 && fwrite(d32, 1, 32, f) == 32;
+     uint64_t os = out_size; int32_t rv = ret;
+     ok = ok && fwrite(&os, 8, 1, f) && fwrite(&rv, 4, 1, f) && fwrite(o0, 16, 1, f) && fwrite(o1, 16, 1, f) && fwrite(&nr, 4, 1, f) && fwrite(r, sizeof *r, nr, f) == nr;
+-    if (o0->size) ok = ok && fwrite((void *)(e->rx + o0->offset), 1, o0->size, f) == o0->size;
++    if (o0->size) ok = ok && fwrite(code, 1, o0->size, f) == o0->size;
+     if (o1->size) ok = ok && fwrite((void *)(e->ro + o1->offset), 1, o1->size, f) == o1->size;
+     if (out_size) ok = ok && fwrite(out, 1, out_size, f) == out_size;
+-    if (in_size <= JIT_KEY_IN_MAX) ok = ok && fwrite(in, 1, in_size, f) == in_size;   // small inputs whole: the image keys on the part a request used
++    if (in && in_size <= JIT_KEY_IN_MAX) ok = ok && fwrite(in, 1, in_size, f) == in_size;   // small inputs whole: the image keys on the part a request used
+     ok &= fclose(f) == 0;
+     if (ok) rename(t, p); else unlink(t);   // whole files only: a capture run may be killed at any time
+-    static int n; if (n++ < 64) LOG("jit capture: command %llu → %s (%llu bytes of code)", (unsigned long long)cmd, key, (unsigned long long)o0->size);
++    static int n; if (ok && n++ < 64) LOG("jit capture: command %llu → %s (%llu bytes of code)", (unsigned long long)cmd, name, (unsigned long long)o0->size);
++    return ok;
++}
++static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t d32[32], size_t data_size, const void *out, size_t out_size,
++                        int ret, const jit_range *o0, const jit_range *o1) {
++    uint8_t ish[32]; in_sha(in, in_size, ish);
++    char key[33]; jit_key(key, cmd, c0_in, in, in_size, d32, data_size, ish);
++    capture_write(e, key, cmd, in, in_size, c0_in, ish, d32, data_size, (const void *)(e->rx + o0->offset), out, out_size, ret, o0, o1);
++}
++
++// ---- The device's way: the plugin runs, the CPU runs what an image holds of its code, and the interpreter the rest (iOS; the Mac with DM_JIT_INTERP=1) ----
++// The plugin writes a request's code into a window of plain memory (cfg.sys_rx: on Horizon too the service writes through a mapping of its own, and the addresses in the code are the
++// game's, cfg.user_rx). Then:
++//   · an image holds the same code where the game asked for it (the boot's requests), or elsewhere (a block compiled in play, whose place depends on the order they are met in): the
++//     game gets the image's copy. Elsewhere: with an outcode row its output is moved as jit_serve moves it; without one the block is also written where the game asked, as data, and a
++//     jump there is sent on to the image (hle_jit_run.c, a fault each time);
++//   · otherwise it is a miss: the code stays plain memory and is interpreted, where the game asked, or with an image and an outcode row after the image, at a place of its own.
++// "The same" is what the image's builder would have made of this code: the addresses into the layout as adrp + add, everything else word for word. It is checked against the bytes the CPU
++// will run, in the layout of this very run, so an address the builder took for a constant (or a constant it took for an address) shows as a miss and not as a wrong jump.
++void jitrun_begin(uint8_t *base, uint64_t size); void jitrun_end(void); void jitrun_native(uint64_t off, uint64_t size, int on); void jitrun_wrote(uint64_t off, uint64_t size, uint64_t to); void jitrun_log(const char *when);
++uint64_t jitrun_where(uint64_t off); int jitrun_is_native(uint64_t off);   // hle_jit_run.c
++static int jit_interp(void) {
++    static int v = -1;
++    if (v < 0) { const char *s = getenv("DM_JIT_INTERP"); v = s && *s ? atoi(s) != 0 : TARGET_OS_IPHONE; }
++    return v;
++}
++// movz xd, #, lsl #48; movk lsl #32; movk lsl #16; movk on one register at c[0..3]: the plugin's way to write an address
++static int seq64(const uint32_t *c, uint64_t n, uint64_t *v) {
++    if (n < 4 || (c[0] & 0xffe00000) != 0xd2e00000) return 0;
++    uint32_t rd = c[0] & 31;
++    if ((c[1] & 0xffe0001f) != (0xf2c00000 | rd) || (c[2] & 0xffe0001f) != (0xf2a00000 | rd) || (c[3] & 0xffe0001f) != (0xf2800000 | rd)) return 0;
++    *v = (uint64_t)(c[0] >> 5 & 0xffff) << 48 | (uint64_t)(c[1] >> 5 & 0xffff) << 32 | (uint64_t)(c[2] >> 5 & 0xffff) << 16 | (c[3] >> 5 & 0xffff); return 1;
++}
++// The distance in instructions of a PC-relative branch; bits: the width of its field, at bit 0 (b, bl) or 5. 0: no such branch. -1: a form the image does not move (adr, adrp, literal)
++static int branch_of(uint32_t w, int64_t *d) {
++    if ((w & 0x7c000000) == 0x14000000) { *d = (int64_t)((uint64_t)w << 38) >> 38; return 26; }
++    if ((w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000) { *d = (int64_t)((uint64_t)(w >> 5) << 45) >> 45; return 19; }
++    if ((w & 0x7e000000) == 0x36000000) { *d = (int64_t)((uint64_t)(w >> 5) << 50) >> 50; return 14; }
++    if ((w & 0x1f000000) == 0x10000000 || (w & 0x3b000000) == 0x18000000) return -1;
++    return 0;
++}
++static int branch_set(uint32_t *w, int bits, int64_t d) {
++    if (d < -(1ll << (bits - 1)) || d >= 1ll << (bits - 1)) return 0;
++    uint32_t m = ((1u << bits) - 1) << (bits == 26 ? 0 : 5); *w = (*w & ~m) | ((uint32_t)d << (bits == 26 ? 0 : 5) & m); return 1;
++}
++// Is img, at code memory offset `to`, the image's form of the n words c the plugin made for offset `at`?
++static int jit_same(const jit_env *e, const uint32_t *c, uint64_t n, uint64_t at, const uint32_t *img, uint64_t to) {
++    uint64_t span = dm_jit_layout_span();
++    for (uint64_t i = 0; i < n; i++) {
++        uint64_t v; uint32_t w = c[i];
++        if (seq64(c + i, n - i, &v) && v - e->rx < span) {
++            uint64_t off = v - e->rx, p = to + 4 * i; off = off - at < 4 * n ? off + to - at : jitrun_where(off);
++            int64_t pages = (int64_t)(off >> 12) - (int64_t)(p >> 12); uint32_t rd = w & 31;
++            if (img[i] != (0x90000000u | ((uint32_t)pages & 3) << 29 | ((uint32_t)(pages >> 2) & 0x7ffff) << 5 | rd) || img[i + 1] != (0x91000000u | (uint32_t)(off & 0xfff) << 10 | rd << 5 | rd)
++                || img[i + 2] != 0xd503201f || img[i + 3] != 0xd503201f) return 0;
++            i += 3; continue;
++        }
++        if (img[i] == w && (w & 0x1c000000) != 0x14000000) continue;   // no branch: most of the code
++        int64_t d; int bits = branch_of(w, &d);
++        if (bits < 0) return 0;
++        if (bits && (uint64_t)((int64_t)i + d) >= n) { uint64_t t = jitrun_where(at + 4 * (uint64_t)((int64_t)i + d)); if (!branch_set(&w, bits, ((int64_t)t - (int64_t)(to + 4 * i)) / 4)) return 0; }
++        if (img[i] != w) return 0;
++    }
++    return 1;
++}
++// The same code for another place: its addresses into itself, and its branches out of itself. 0: a form that cannot be moved
++static int jit_move(const jit_env *e, uint32_t *c, uint64_t n, uint64_t at, uint64_t to) {
++    for (uint64_t i = 0; i < n; i++) {
++        uint64_t v;
++        if (seq64(c + i, n - i, &v)) {
++            if (v - e->rx - at < 4 * n) { v += to - at; for (int k = 0; k < 4; k++) c[i + (uint64_t)k] = (c[i + (uint64_t)k] & ~(0xffffu << 5)) | (uint32_t)(v >> (48 - 16 * k) & 0xffff) << 5; }
++            i += 3; continue;
++        }
++        int64_t d; int bits = branch_of(c[i], &d);
++        if (bits < 0) return 0;
++        if (bits && (uint64_t)((int64_t)i + d) >= n && !branch_set(&c[i], bits, d - ((int64_t)to - (int64_t)at) / 4)) return 0;
++    }
++    return 1;
++}
++// [off, off + size) is about to be written: the image's pages in it become plain copies, which the interpreter runs. Each is replaced in one step, as another thread may be running it
++static void jit_private(jit_env *e, uint64_t off, uint64_t size) {
++    for (uint64_t p = off & ~0x3fffull; p < off + size; p += 0x4000) {
++        if (!jitrun_is_native(p)) continue;
++        vm_address_t tmp = 0, to = (vm_address_t)(e->rx + p); vm_prot_t cur = 0, max = 0;
++        if (vm_allocate(mach_task_self(), &tmp, 0x4000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("jit: no memory for a page of code");
++        memcpy((void *)tmp, (void *)to, 0x4000); jitrun_native(p, 0x4000, 0);
++        if (vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), tmp, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS) die("jit: cannot replace the image's page at +%#llx", (unsigned long long)p);
++        vm_deallocate(mach_task_self(), tmp, 0x4000);
++    }
++}
++// What a capture folder of the device holds beside its .jit files, written before the first of them: `base`, the image the run had (its size and name; 0 and - without one: offsets below
++// that size are the image's) and the modules' sizes. A folder is used again by every run with the same image (boot.rs names it after the image), and only what it lacks is added; one whose
++// `base` says something else, as the game was rewritten since, is emptied
++static int capture_folder(jit_env *e, const char *dir) {
++    static int state, of; if (of == e->serial) return state;
++    of = e->serial; state = 0; if (!dir || !*dir) return 0;
++    if (e->img && !g_img_id[0]) { uint8_t h[32]; CC_SHA256((const void *)e->rx, (CC_LONG)e->img, h); for (int k = 0; k < 32; k++) snprintf(g_img_id + 2 * k, 3, "%02x", h[k]); }   // an image without a name (the script's): its bytes
++    size_t cap = 256 + 96 * (size_t)g_nmod, n = 0, got = 0; char *want = malloc(cap), *have = calloc(1, cap + 1), p[1024]; if (!want || !have) die("jit: out of memory");
++    n += (size_t)snprintf(want + n, cap - n, "base\t%#llx\t%s\n", (unsigned long long)e->img, e->img ? g_img_id : "-");
++    for (int i = 0; i < g_nmod; i++) n += (size_t)snprintf(want + n, cap - n, "mod\t%s\t%#llx\t%#llx\n", g_mod[i].name, (unsigned long long)g_mod[i].size, g_mod[i].patch_off < 0 ? (unsigned long long)-g_mod[i].patch_off : 0);
++    mkdir(dir, 0755); snprintf(p, sizeof p, "%s/base", dir);
++    FILE *f = fopen(p, "r"); if (f) { got = fread(have, 1, cap, f); fclose(f); }
++    if (got != n || memcmp(have, want, n)) {
++        DIR *d = opendir(dir); struct dirent *de; int gone = 0; char q[1300];
++        while (d && (de = readdir(d))) { size_t l = strlen(de->d_name); if (l > 4 && !strcmp(de->d_name + l - 4, ".jit")) { snprintf(q, sizeof q, "%s/%s", dir, de->d_name); gone += unlink(q) == 0; } }
++        if (d) closedir(d);
++        if (gone) LOG("jit capture: %s was made with another image or other modules: its %d requests are dropped", dir, gone);
++        f = fopen(p, "w"); state = f && fwrite(want, 1, n, f) == n; if (f && fclose(f)) state = 0;
++        if (!state) LOG("[RED] jit capture cannot write to %s", dir);
++    } else state = 1;
++    free(want); free(have); return state;
++}
++// A name for a piece of code that is the same in every run: its command, its place, and the start of the SHA-256 of its words with each address as (region, offset)
++static void piece_name(const jit_env *e, uint64_t cmd, const uint32_t *c, uint64_t n, uint64_t at, char name[64]) {
++    uint32_t *q = malloc(4 * n + 4); uint8_t h[32]; if (!q) die("jit: out of memory");
++    for (uint64_t i = 0; i < n; i++) {
++        uint64_t v; q[i] = c[i]; if (!seq64(c + i, n - i, &v)) continue;
++        int reg = v - e->rx < e->rx_size ? 0 : -1; uint64_t base = e->rx;
++        for (int k = 0; k < g_nmod && reg < 0; k++) { uint64_t b = (uint64_t)g_mod[k].base, pre = g_mod[k].patch_off < 0 ? (uint64_t)-g_mod[k].patch_off : 0; if (v - (b - pre) < pre + g_mod[k].size) { reg = k + 1; base = b; } }
++        for (int k = 1; k < 4; k++) q[i + (uint64_t)k] = c[i + (uint64_t)k];
++        if (reg >= 0) { q[i + 1] = (uint32_t)reg; q[i + 2] = (uint32_t)(v - base); q[i + 3] = (uint32_t)((v - base) >> 32); }
++        i += 3;
++    }
++    CC_SHA256_CTX x; CC_SHA256_Init(&x); CC_SHA256_Update(&x, q, (CC_LONG)(4 * n)); CC_SHA256_Final(h, &x); free(q);
++    snprintf(name, 64, "%llu-%08llx-%02x%02x%02x%02x%02x%02x", (unsigned long long)cmd, (unsigned long long)at, h[0], h[1], h[2], h[3], h[4], h[5]);   // the folder's order is the code memory's
++}
++// The pieces of code the image lacks, which the interpreter runs from the code memory: for a request that comes again, and to be captured
++typedef struct { uint64_t off, size, cmd, in_size, data_size; jit_range c0_in, o1; uint8_t ish[32], d32[32]; int ret, moved, kept; } jit_piece; static jit_piece *g_piece; static int g_npiece;
++// The interpreter's share of the time played, in hundredths of a core, from which on an image is worth its place: DM_JIT_IMAGE_LOAD (default 10; 0: always). Super Mario 64 stays at 3 or 4:
++// its precompiled code is ordinary code, and what the plugin makes only calls it. Below, nothing is written
++static int image_load(void) { static int v = -1; if (v < 0) { const char *s = getenv("DM_JIT_IMAGE_LOAD"); v = s && *s ? atoi(s) : 10; if (v < 0) v = 0; } return v; }
++static int g_capturing;   // the share was reached, or the run has an image already: each piece is captured as it comes
++static void piece_capture(jit_env *e, jit_piece *q) {
++    const char *dir = jit_capture_dir(); if (q->kept || !capture_folder(e, dir)) return;
++    const uint32_t *code = (const uint32_t *)(e->rx + q->off); const jit_range o0 = {q->off, q->size}; char name[64];
++    piece_name(e, q->cmd, code, q->size / 4, q->off, name); q->kept = 1;
++    capture_write(e, name, q->cmd, NULL, q->in_size, &q->c0_in, q->ish, q->d32, q->data_size, code, NULL, 0, q->ret, &o0, &q->o1);
++}
++static void piece_add(jit_env *e, jit_piece q) {
++    int k = 0; for (int i = 0; i < g_npiece; i++) if (!(g_piece[i].off < q.off + q.size && q.off < g_piece[i].off + g_piece[i].size)) g_piece[k++] = g_piece[i];   // written over: gone
++    g_npiece = k; g_piece = jit_grow(g_piece, (size_t)(g_npiece + 1) * sizeof *g_piece); g_piece[g_npiece++] = q;
++    if (e->img || !image_load()) g_capturing = 1;
++    if (g_capturing) piece_capture(e, &g_piece[g_npiece - 1]);
++}
++// The interpreter's share so far (hle_jit_run.c, about twice a minute of play, on the interpreter's stack)
++void jit_load_note(uint64_t played_ns, uint64_t interp_ns) {
++    jit_env *e = g_jit_env; double pc = played_ns ? 100.0 * (double)interp_ns / (double)played_ns : 0; static int n;
++    if (!e) return;
++    if (!n++ || jit_log_all()) LOG("jit: %.0f s played, %.2f s of them in the interpreter (%.1f %% of a core)", played_ns / 1e9, interp_ns / 1e9, pc);
++    if (g_capturing || pc < image_load() || !jit_capture_dir() || pthread_mutex_trylock(&e->mu)) return;
++    LOG("jit: the interpreter takes %.1f %% of a core (%d is the most without an image): what the plugin made is captured in %s for the app's next build", pc, image_load(), jit_capture_dir());
++    g_capturing = 1; for (int i = 0; i < g_npiece; i++) piece_capture(e, &g_piece[i]);
++    pthread_mutex_unlock(&e->mu);
++}
++// GenerateCode's code, which the plugin wrote at c for offset o0: found in the image or kept to be interpreted. *o0 becomes what the game is told
++static void jit_place(jit_env *e, uint64_t cmd, uint32_t *c, jit_range *o0, const jit_range *o1, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t d32[32], size_t data_size,
++                      void *out, size_t out_size, int ret) {
++    uint64_t at = o0->offset, n = o0->size / 4, to = ~0ull; const uint32_t *mem = (const uint32_t *)e->rx; int moves = cmd < 8 && g_outcode[cmd].set;
++    if (o0->size & 3 || at & 3) die("jit: the plugin returned code at %#llx + %#llx", (unsigned long long)at, (unsigned long long)o0->size);
++    if (e->img) {
++        if (at + o0->size <= e->img && jitrun_is_native(at) && jit_same(e, c, n, at, mem + at / 4, at)) { e->hits++; return; }   // where the game asked: nothing to do
++        int lo = 0, hi = g_nreq; while (lo < hi) { int k = (lo + hi) / 2; if (g_req[k].code_size < o0->size) lo = k + 1; else hi = k; }   // the image's pieces of this size
++        for (; lo < g_nreq && g_req[lo].code_size == o0->size; lo++) if (g_req[lo].code_off != at && g_req[lo].code_off + o0->size <= e->img && jit_same(e, c, n, at, mem + g_req[lo].code_off / 4, g_req[lo].code_off)) { to = g_req[lo].code_off; break; }
++        if (to != ~0ull) {
++            e->hits++;
++            if (moves && to >= at) { outcode_move(cmd, out, out_size, (int64_t)(to - at)); o0->offset = to; return; }
++            jit_private(e, at, o0->size); memcpy((void *)(e->rx + at), c, o0->size); jitrun_wrote(at, o0->size, to); return;
++        }
++    }
++    e->misses++;
++    uint32_t *q = NULL; int moved = 0;
++    if (e->img && moves) {   // the game asks for the next block at the same place: this one gets a place of its own
++        if (!(q = malloc(o0->size))) die("jit: out of memory");
++        for (int i = 0; i < g_npiece; i++) if (g_piece[i].moved && g_piece[i].size == o0->size && memcpy(q, c, o0->size) && jit_move(e, q, n, at, g_piece[i].off) && !memcmp(q, (void *)(e->rx + g_piece[i].off), o0->size)) {
++            free(q); outcode_move(cmd, out, out_size, (int64_t)(g_piece[i].off - at)); o0->offset = g_piece[i].off; return;   // met before in this run
++        }
++        to = (e->spare + 63) & ~63ull; memcpy(q, c, o0->size);
++        moved = to >= at && to + o0->size <= e->span && jit_move(e, q, n, at, to);
++    }
++    if (moved) { c = q; e->spare = to + o0->size; outcode_move(cmd, out, out_size, (int64_t)(to - at)); o0->offset = to; }
++    else {   // where the game asked
++        to = at;
++        if (at + o0->size > e->span) die("jit: the code memory is full: %#llx + %#llx of %#llx mapped (DM_JIT_SPAN)", (unsigned long long)at, (unsigned long long)o0->size, (unsigned long long)e->span);
++        jit_private(e, at, o0->size); if (at + o0->size > e->spare) e->spare = at + o0->size;
++    }
++    memcpy((void *)(e->rx + to), c, 4 * n); jitrun_wrote(to, 4 * n, ~0ull);
++    jit_piece p = {.off = to, .size = 4 * n, .cmd = cmd, .in_size = in_size, .data_size = data_size, .c0_in = *c0_in, .o1 = *o1, .ret = ret, .moved = moved};
++    in_sha(in, in_size, p.ish); memcpy(p.d32, d32, 32); piece_add(e, p); free(q);
+ }
+ 
+ HLE_FORCE("_ZN2nn3jit10InitializeEv", "connects to the jit service; the host runs the plugin itself", Result, h_jit_Initialize, void) {
+@@ -210,42 +417,71 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
+     uint64_t rx_size = cfg[0], ro_size = cfg[1], tmem_size = plug[4];
+     if (((uintptr_t)work | rx_size | ro_size | tmem_size) & 0x1fffff || rx_size + ro_size + tmem_size > work_size) die("jit::CreateJitEnvironment: sizes %#llx / %#llx / %#llx, work %p + %#llx (the SDK aborts)",
+         (unsigned long long)rx_size, (unsigned long long)ro_size, (unsigned long long)tmem_size, work, (unsigned long long)work_size);
+-    const char *serve = dm_jit_serve_dir();
++    // The NRO is one of the two buffers (the NRR the other; Super Mario 64 passes the NRR first)
++    const uint8_t *nro = NULL; uint64_t nro_size = 0;
++    for (int k = 0; k < 2; k++) { const uint8_t *b = (const uint8_t *)plug[2 * k]; if (b && plug[2 * k + 1] >= 0x80 && !memcmp(b + 0x10, "NRO0", 4)) { nro = b; nro_size = plug[2 * k + 1]; } }
++    uint32_t n = nro ? *(const uint32_t *)(nro + 0x18) : 0; if (n > nro_size) n = (uint32_t)nro_size;
++    uint8_t sha[32] = {0}; if (nro) CC_SHA256(nro, n, sha);
++    char hx[17]; for (int k = 0; k < 8; k++) snprintf(hx + 2 * k, 3, "%02x", sha[k]);
++    module_t *m = nro ? nro_find(sha) : NULL;
++    int here = jit_interp() && m;   // the device's way needs the plugin
++    const char *serve = dm_jit_serve_dir(); uint8_t *base = serve ? dm_jit_layout_base() : NULL;
+     if (serve) {
+-        if (!g_nreq) jit_serve_load(serve);
+-        uint8_t *base = dm_jit_layout_base();
+-        if (!base || rx_size != g_layout_rx || ro_size != g_layout_ro) die("jit: the game asks for %#llx bytes of code memory and %#llx of data memory, the image was built for %#llx / %#llx",
+-            (unsigned long long)rx_size, (unsigned long long)ro_size, (unsigned long long)g_layout_rx, (unsigned long long)g_layout_ro);
++        if (!g_nreq) jit_serve_load(serve, !here);
++        if (!base || rx_size != g_layout_rx || ro_size != g_layout_ro) {
++            LOG("[RED] jit: the game asks for %#llx bytes of code memory and %#llx of data memory, the image was built for %#llx / %#llx", (unsigned long long)rx_size, (unsigned long long)ro_size,
++                (unsigned long long)g_layout_rx, (unsigned long long)g_layout_ro);
++            if (!here) die("jit: the image is for another version of the game");
++            serve = NULL;
++        }
++    }
++    if (serve && !here) {
+         jit_env *e = calloc(1, sizeof *e); pthread_mutex_init(&e->mu, NULL);
+-        jit_map_image(base, serve);
++        const char *why = jit_map_image(base, serve); if (why) die("jit: the image in %s: %s", serve, why);
+         uint8_t *ro = mmap(NULL, ro_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+         if (ro == MAP_FAILED) die("jit: data memory of %#llx bytes", (unsigned long long)ro_size);
+         e->rx = (uint64_t)base; e->rx_size = rx_size; e->ro = (uint64_t)ro; e->ro_size = ro_size;
+         e->cfg = (jit_config){{e->rx, rx_size}, {e->ro, ro_size}, {(uint64_t)(work + rx_size + ro_size), tmem_size}, {e->rx, rx_size}, {e->ro, ro_size}};
+         *out = e; g_jit_env = e;
+-        LOG("jit::CreateJitEnvironment: served from %s: code memory %p + %#llx (the image's first %#llx bytes), data memory %p + %#llx", serve, base, (unsigned long long)rx_size,
++        LOG("jit::CreateJitEnvironment: served from %s, the plugin does not run: code memory %p + %#llx (the image's first %#llx bytes), data memory %p + %#llx", serve, base, (unsigned long long)rx_size,
+             (unsigned long long)g_img_size, ro, (unsigned long long)ro_size);
+         return 0;
+     }
+-    // The NRO is one of the two buffers (the NRR the other; Super Mario 64 passes the NRR first)
+-    const uint8_t *nro = NULL; uint64_t nro_size = 0;
+-    for (int k = 0; k < 2; k++) { const uint8_t *b = (const uint8_t *)plug[2 * k]; if (b && plug[2 * k + 1] >= 0x80 && !memcmp(b + 0x10, "NRO0", 4)) { nro = b; nro_size = plug[2 * k + 1]; } }
+     if (!nro) die("jit::CreateJitEnvironment: no NRO among the plugin buffers");
+-    uint32_t n = *(const uint32_t *)(nro + 0x18); if (n > nro_size) n = (uint32_t)nro_size;
+-    uint8_t sha[32]; CC_SHA256(nro, n, sha);
+-    char hx[17]; for (int k = 0; k < 8; k++) snprintf(hx + 2 * k, 3, "%02x", sha[k]);
+-    module_t *m = nro_find(sha);
+     if (!m) die("jit::CreateJitEnvironment: no rewritten NRO with SHA-256 %s… (%u bytes): the plugin is not in the patched modules' nro.tsv", hx, n);
+     jit_env *e = calloc(1, sizeof *e);
+     pthread_mutex_init(&e->mu, NULL);
+     e->plugin = m;
+-    uint8_t *rx = NULL;
++    uint8_t *rx = NULL; e->span = rx_size;
++    if (here) {
++        static int serial; e->here = 1; e->serial = ++serial;
++        if (serve) {   // inside the layout: the image first, then plain memory
++            rx = base; e->span = dm_jit_layout_code() < rx_size ? dm_jit_layout_code() : rx_size;
++            if (mprotect(rx, e->span, PROT_READ | PROT_WRITE)) die("jit: cannot open the layout's code memory at %p", rx);
++            const char *why = jit_map_image(rx, serve);
++            if (why) { LOG("[RED] jit: the image in %s is not used: %s", serve, why); memset(g_outcode, 0, sizeof g_outcode); }
++            else { e->img = g_img_size; e->spare = (g_img_size + 0x3fff) & ~0x3fffull; qsort(g_req, (size_t)g_nreq, sizeof *g_req, req_by_size); }
++        } else {
++            memset(g_outcode, 0, sizeof g_outcode);   // an image that is not used has no say
++            // Address space, not memory: Nintendo's N64 layer asks for 384 MB and Super Mario 64 fills 14 of them. In LiveContainer addresses are what a big game runs out of, so
++            // 128 MB are taken unless DM_JIT_SPAN says more
++            const char *sp = getenv("DM_JIT_SPAN"); uint64_t want = (uint64_t)(sp && atoi(sp) > 0 ? atoi(sp) : 128) << 20; if (want < e->span) e->span = want;
++            while ((rx = mmap(NULL, e->span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)) == MAP_FAILED && e->span > 0x4000000) e->span /= 2;
++            if (rx == MAP_FAILED) die("jit: no room for %#llx bytes of code memory", (unsigned long long)e->span);
++        }
++        jitrun_begin(rx, e->span); if (e->img) jitrun_native(0, e->img, 1);
++    } else {
+ #if TARGET_OS_IPHONE
+-    die("jit::CreateJitEnvironment: iOS runs no code generated at run time");
++        die("jit::CreateJitEnvironment: iOS runs no code generated at run time");
+ #else
+-    rx = mmap(NULL, rx_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+-    if (rx == MAP_FAILED) die("jit: MAP_JIT mapping of %#llx bytes failed", (unsigned long long)rx_size);
++        // Another place at each capture: beside the guest block a mapping of this size finds room only from 0x7000000000 on, the same address in every run, and two captures tell the
++        // addresses in an output from other words by their difference (jit_capture.py). macOS ignores an address asked for a MAP_JIT mapping, so what is there first is taken: 2 MB to
++        // 4 GB of addresses, no memory
++        if (jit_capture_dir()) mmap((void *)0x7000000000ull, (1 + (size_t)arc4random_uniform(2048)) << 21, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        rx = mmap(NULL, rx_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
++        if (rx == MAP_FAILED) die("jit: MAP_JIT mapping of %#llx bytes failed", (unsigned long long)rx_size);
+ #endif
++    }
+     uint8_t *ro = mmap(NULL, ro_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+     if (ro == MAP_FAILED) die("jit: data memory of %#llx bytes", (unsigned long long)ro_size);
+     e->rx = (uint64_t)rx; e->rx_size = rx_size; e->ro = (uint64_t)ro; e->ro_size = ro_size;
+@@ -267,8 +503,11 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
+     ((void (*)(uint32_t *))cf)(&flags);
+     ((void (*)(jit_config *))op)(&e->cfg);
+     *out = e; g_jit_env = e;
+-    LOG("jit::CreateJitEnvironment: plugin %s (SHA-256 %s…, %u bytes) loaded; code memory %p + %#llx (MAP_JIT), data memory %p + %#llx, plugin state %p + %#llx (the work buffer's last part)",
+-        m->name, hx, n, rx, (unsigned long long)rx_size, ro, (unsigned long long)ro_size, (void *)e->cfg.tmem.offset, (unsigned long long)tmem_size);
++    LOG("jit::CreateJitEnvironment: plugin %s (SHA-256 %s…, %u bytes) loaded; code memory %p + %#llx (%s), data memory %p + %#llx, plugin state %p + %#llx (the work buffer's last part)",
++        m->name, hx, n, rx, (unsigned long long)rx_size, e->here ? "not executable" : "MAP_JIT", ro, (unsigned long long)ro_size, (void *)e->cfg.tmem.offset, (unsigned long long)tmem_size);
++    if (e->here && !e->img) serve = NULL;
++    if (e->here) LOG("jit: this host runs no code made at run time: %#llx bytes of the code memory mapped; %s%s", (unsigned long long)e->span,
++                     e->img ? "what the image holds runs on the CPU, the rest in the interpreter; image " : "no image, so all of it runs in the interpreter", e->img ? serve : "");
+     return 0;
+ }
+ 
+@@ -279,7 +518,8 @@ HLE_FORCE_DIRECT("_ZN2nn3jit21DestroyJitEnvironmentENS0_9JitHandleE", "unload th
+     if (e->plugin) {
+         if (e->plugin->fini) ((void (*)(void))(e->plugin->base + e->plugin->fini))();
+         nro_unload_alone(e->plugin);   // the loader's: under its locks, with its check of stacks borrowing the plugin's data
+-        munmap((void *)e->rx, e->rx_size);
++        if (e->here) { LOG("jit: %u pieces of code found in the image, %u not", e->hits, e->misses); jitrun_end(); free(g_piece); g_piece = NULL; g_npiece = g_capturing = 0; }
++        if (!e->img) munmap((void *)e->rx, e->here ? e->span : e->rx_size);
+     }   // a served image stays mapped in the layout
+     munmap((void *)e->ro, e->ro_size); if (g_jit_env == e) g_jit_env = NULL;
+     pthread_mutex_destroy(&e->mu); free(e);
+@@ -306,6 +546,7 @@ static int jit_serve(jit_env *e, jit_range *c0_out, jit_range *c1_out, uint64_t
+         if (c1_out) *c1_out = (jit_range){0, 0};
+         return -1;
+     }
++    if (!r->out_size && out_size) die("jit: request %s has no output in the image (one made on an iPhone, where the plugin runs beside it: DM_JIT_INTERP=1 on the Mac)", key);
+     if (r->out_size > out_size || r->out_off + r->ro_size + r->out_size > g_out_len || r->ro_off + r->ro_size > e->ro_size) die("jit: request %s does not fit the buffers the game gave", key);
+     if (r->ro_size) memcpy((void *)(e->ro + r->ro_off), g_out + r->out_off, r->ro_size);
+     if (r->out_size) memcpy(out, g_out + r->out_off + r->ro_size, r->out_size);
+@@ -314,13 +555,9 @@ static int jit_serve(jit_env *e, jit_range *c0_out, jit_range *c1_out, uint64_t
+         memcpy((uint8_t *)out + r->rel_at[i], &v, 8);
+     }
+     if (cmd < 8 && g_outcode[cmd].set) {
+-        int64_t delta = (int64_t)r->code_off - (int64_t)c0_in->offset; uint32_t cnt = 0;
++        int64_t delta = (int64_t)r->code_off - (int64_t)c0_in->offset;
+         if (delta < 0) die("jit: request %s lies at %#llx in the image, below the offset the game asks for (%#llx)", key, (unsigned long long)r->code_off, (unsigned long long)c0_in->offset);
+-        if (g_outcode[cmd].count + 4 <= r->out_size) memcpy(&cnt, (uint8_t *)out + g_outcode[cmd].count, 4);
+-        for (uint32_t i = 1; i < cnt && g_outcode[cmd].entries + 4 * i <= r->out_size; i++) {
+-            uint32_t v; memcpy(&v, (uint8_t *)out + g_outcode[cmd].entries + 4 * (i - 1), 4); v += (uint32_t)delta; memcpy((uint8_t *)out + g_outcode[cmd].entries + 4 * (i - 1), &v, 4);
+-        }
+-        if (g_outcode[cmd].size + 4 <= r->out_size) memset((uint8_t *)out + g_outcode[cmd].size, 0, 4);
++        outcode_move(cmd, out, r->out_size, delta);
+     } else if (r->code_off != c0_in->offset) die("jit: request %s lies at %#llx in the image, not at %#llx where the game asks, and the image has no outcode row for command %llu", key,
+                                                 (unsigned long long)r->code_off, (unsigned long long)c0_in->offset, (unsigned long long)cmd);
+     unsigned long k = ++nserved;
+@@ -358,17 +595,31 @@ HLE_FORCE_DIRECT("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPK
+     if (!e->plugin) return jit_serve(e, c0_out, c1_out, cmd, in, in_size, c0_in, d32, data_size, out, out_size);
+     uint64_t t0 = now_ns();
+     pthread_mutex_lock(&e->mu);
++    uint8_t *win = NULL; uint64_t page = c0_in->offset & ~0x3fffull, wsize = 0;
++    if (e->here) {   // the window: what is mapped of the code memory from the asked place on, 64 MB at most, so that a plugin that writes past the mapped part is told here
++        if (page >= e->span) die("jit: the code memory is full (%#llx mapped, DM_JIT_SPAN)", (unsigned long long)e->span);
++        wsize = e->span - page < 0x4000000 ? e->span - page : 0x4000000;
++        win = mmap(NULL, wsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (win == MAP_FAILED) die("jit: no room for a window of %#llx bytes", (unsigned long long)wsize);
++        e->cfg.sys_rx.offset = (uint64_t)win - page;
++    }
+ #if !TARGET_OS_IPHONE
+-    pthread_jit_write_protect_np(0);
++    else pthread_jit_write_protect_np(0);
+ #endif
+     uint64_t w = e->gen(&ret, &o0, &o1, &e->cfg, cmd, in, in_size, c0_in, c1_in, d32, data_size, out, out_size);
+ #if !TARGET_OS_IPHONE
+-    pthread_jit_write_protect_np(1);
++    if (!e->here) pthread_jit_write_protect_np(1);
+ #endif
+     if (!w && !ret && o0.size) {
+         if (!range_ok(&o0, e->rx_size)) die("jit::GenerateCode: the plugin returned code range %#llx + %#llx beyond the code memory", (unsigned long long)o0.offset, (unsigned long long)o0.size);
+-        sys_icache_invalidate((void *)(e->rx + o0.offset), o0.size);
++        if (!e->here) sys_icache_invalidate((void *)(e->rx + o0.offset), o0.size);
++        else if (o0.offset < page || o0.offset + o0.size > page + wsize) die("jit::GenerateCode: code at %#llx + %#llx, asked for at %#llx", (unsigned long long)o0.offset, (unsigned long long)o0.size, (unsigned long long)c0_in->offset);
++        else {
++            unsigned h = e->hits;
++            jit_place(e, cmd, (uint32_t *)(win + (o0.offset - page)), &o0, &o1, in, in_size, c0_in, d32, data_size, out, out_size, ret);
++            if (e->hits == h && e->img) LOG("jit: command %llu's code (%#llx bytes) is not in the image: interpreted from %#llx (miss %u)", (unsigned long long)cmd, (unsigned long long)o0.size, (unsigned long long)o0.offset, e->misses);
++        }
+     }
++    if (win) munmap(win, wsize);
+     uint64_t dt = now_ns() - t0; unsigned c = cmd < 8 ? (unsigned)cmd : 0;
+     uint64_t k = ++e->ncalls[c]; e->nbytes[c] += o0.size; e->ns[c] += dt;
+     pthread_mutex_unlock(&e->mu);
+@@ -380,7 +631,7 @@ HLE_FORCE_DIRECT("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPK
+             (unsigned long long)cmd, (unsigned long long)e->nbytes[c], e->ns[c] / 1e6);
+     if (w) { LOG("[RED] jit::GenerateCode: the plugin's wrapper failed (command %llu)", (unsigned long long)cmd); die("jit::GenerateCode failed (the SDK aborts)"); }
+     if (ret) LOG("[RED] jit::GenerateCode command %llu: the plugin returned %d (the service fails the request)", (unsigned long long)cmd, ret);
+-    if (jit_capture_dir()) jit_capture(e, cmd, in, in_size, c0_in, d32, data_size, out, out_size, ret, &o0, &o1);
++    if (jit_capture_dir() && !e->here) jit_capture(e, cmd, in, in_size, c0_in, d32, data_size, out, out_size, ret, &o0, &o1);
+     if (c0_out) *c0_out = o0;
+     if (c1_out) *c1_out = o1;
+     return ret;
+diff --git a/dm/host/hle_jit_run.c b/dm/host/hle_jit_run.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/hle_jit_run.c
+@@ -0,0 +1,194 @@
++// Runs the code a game's nn::jit plugin wrote where the host executes no code made at run time (iOS; the Mac with DM_JIT_INTERP=1): the interpreter of a64_interp.h, and the ways in
++// and out of it. hle_jit.c owns the code memory and says which of its pages the CPU runs itself (a signed image's) and which it does not.
++//
++// In: the game calls or jumps to an address of the code memory whose page is not executable. The instruction fetch faults, and the fault handler (crash.c, before the page tracking hooks)
++//   hands it here (jit_exec_fault): the registers go from the signal's context into the thread's jit_ctx, and the thread leaves the handler into dm_jit_resume. So the interpreter
++//   runs outside the signal, and a load or store of its own that hits a page the graphics layer watches faults and is retried as the game's would be. It runs on a small stack of its own,
++//   not below the game's sp: the code it runs moves that sp down over whatever lies there.
++// Out: when pc leaves the interpreted pages, dm_jit_leave_<n> restores every register and branches through the register n that holds the target, as the game's own br / blr / ret did: no
++//   register is lost. (A direct branch, or a target its register no longer holds, goes through x16, which a call may change.) x18 is the platform's: the code uses none.
++// Back: a call out of the interpreted code would return into a page that is not executable: a fault for each call, and Super Mario 64's plugin calls main for every load and store of the
++//   N64 code. So the return address given is dm_jit_pad, which saves the registers and goes on interpreting at the address the call should have returned to. That address waits on a
++//   stack of the thread's own (jit_ctx.ret) beside the stack pointer of the call, which is what the pad finds it by: a callee returns with the sp it was called with, a frame that a
++//   longjmp skipped is dropped, and fibers sharing a thread do not mix.
++#include "hle.h"
++#include "a64_interp.h"
++#include <sys/ucontext.h>
++#include <sys/mman.h>
++#include <stddef.h>
++#include <mach/mach_time.h>
++
++enum { RETS = 256 };
++typedef struct {
++    a64_state s;           // first: the assembly below knows its offsets
++    uint8_t *stack;        // +800: the top of the interpreter's stack
++    uint64_t faults, runs, instrs, ns;   // ns: time in the interpreter, from one stretch in 256
++    struct { uint64_t pc, sp; } ret[RETS]; unsigned nret;
++    _Atomic int used;
++} jit_ctx;
++_Static_assert(offsetof(jit_ctx, s) == 0 && offsetof(jit_ctx, stack) == 800, "the assembly's offsets");
++
++void jitrun_begin(uint8_t *base, uint64_t size); void jitrun_end(void); void jitrun_native(uint64_t off, uint64_t size, int on); void jitrun_wrote(uint64_t off, uint64_t size, uint64_t to); void jitrun_log(const char *when);   // hle_jit.c
++uint64_t jitrun_where(uint64_t off); int jitrun_is_native(uint64_t off);
++static int g_log;   // DM_JIT_LOG
++static a64_code g_code;                     // the code memory
++// Blocks the image holds elsewhere than the game thinks, in the order of their addresses: a fault there goes on in the image. Read in the fault handler, so an entry is added at the
++// end in place or into a new table, and an old table is never freed (a table of 1,024 blocks more each time)
++typedef struct { uint64_t at, size, to; } moved_t; typedef struct { _Atomic int n; int cap; moved_t m[]; } moved_tab;
++static _Atomic(moved_tab *) g_moved;
++static _Atomic uint64_t g_faults, g_runs, g_redirects, g_instrs; static uint64_t g_ns0;
++static jit_ctx *g_ctx; enum { NCTX = 256, CTX_STACK = 1 << 16 };   // one per thread that ever ran such code: taken in a signal handler, so from a table and not from malloc
++static pthread_key_t g_key; __attribute__((used)) uint64_t dm_jit_key_off;      // the thread's context: the assembly reads it at tpidrro_el0 + 8 * key, as the loader checks the layout
++static void ctx_drop(void *p) { jit_ctx *c = p; atomic_fetch_add(&g_faults, c->faults); atomic_fetch_add(&g_runs, c->runs); atomic_fetch_add(&g_instrs, c->instrs); __atomic_fetch_add(&g_ns0, c->ns, __ATOMIC_RELAXED); atomic_store_explicit(&c->used, 0, memory_order_release); }
++
++extern const uint32_t dm_jit_leave[31]; extern const char dm_jit_pad[], dm_jit_resume[];
++// The common part of a leave: the vector registers, the flags and sp; then variant n, which keeps the context's address in xn until xn itself is read
++#define LDV(a, b) "  ldp q" #a ", q" #b ", [x2], #32\n"
++#define STV(a, b) "  stp q" #a ", q" #b ", [x1], #32\n"
++#define ALLV(o) o(0, 1) o(2, 3) o(4, 5) o(6, 7) o(8, 9) o(10, 11) o(12, 13) o(14, 15) o(16, 17) o(18, 19) o(20, 21) o(22, 23) o(24, 25) o(26, 27) o(28, 29) o(30, 31)
++__asm__(".text\n.p2align 4\n"
++        ".macro dm_jit_ldx r, n\n  .if \\r - \\n\n  ldr x\\r, [x\\n, #(8 * \\r)]\n  .endif\n.endm\n"
++        ".macro dm_jit_ld2 a, b, n\n  .if (\\a - \\n) && (\\b - \\n)\n  ldp x\\a, x\\b, [x\\n, #(8 * \\a)]\n  .else\n  dm_jit_ldx \\a, \\n\n  dm_jit_ldx \\b, \\n\n  .endif\n.endm\n");
++#define L2(a, b, n) "  dm_jit_ld2 " #a ", " #b ", " #n "\n"
++#define LEAVE(n) "  .p2align 7\n  mov x" #n ", x0\n" L2(2, 3, n) L2(4, 5, n) L2(6, 7, n) L2(8, 9, n) L2(10, 11, n) L2(12, 13, n) L2(14, 15, n) L2(16, 17, n) L2(20, 21, n) L2(22, 23, n) L2(24, 25, n) \
++    L2(26, 27, n) L2(28, 29, n) "  dm_jit_ldx 19, " #n "\n  dm_jit_ldx 30, " #n "\n" L2(0, 1, n) "  ldr x" #n ", [x" #n ", #(8 * " #n ")]\n  br x" #n "\n"
++__asm__(".globl _dm_jit_leave\n.p2align 7\n_dm_jit_leave:\n"
++        LEAVE(0) LEAVE(1) LEAVE(2) LEAVE(3) LEAVE(4) LEAVE(5) LEAVE(6) LEAVE(7) LEAVE(8) LEAVE(9) LEAVE(10) LEAVE(11) LEAVE(12) LEAVE(13) LEAVE(14) LEAVE(15) LEAVE(16) LEAVE(17)
++        "  .p2align 7\n  brk #0x18\n"   // x18 is never the target
++        LEAVE(19) LEAVE(20) LEAVE(21) LEAVE(22) LEAVE(23) LEAVE(24) LEAVE(25) LEAVE(26) LEAVE(27) LEAVE(28) LEAVE(29) LEAVE(30)
++        "  .p2align 7\n"
++        // from the fault: x0 = the context. The game's x29 is still there, so a backtrace walks into the game's frames
++        ".globl _dm_jit_resume\n_dm_jit_resume:\n  bl _dm_jit_go\n  b _dm_jit_out\n"
++        // x0 = the context, x1 = the variant. A symbol of its own: the linker may move each part apart
++        ".globl _dm_jit_out\n_dm_jit_out:\n  add x2, x0, #288\n" ALLV(LDV) "  ldr x2, [x0, #280]\n  msr nzcv, x2\n  ldr x2, [x0, #248]\n  mov sp, x2\n  br x1\n"
++        // a call out of the interpreted code returned: every register is the callee's to keep or change, so all are saved before one is used. Below sp nothing of the game's lives
++        ".p2align 4\n.globl _dm_jit_pad\n_dm_jit_pad:\n  stp x16, x17, [sp, #-16]!\n  mrs x16, tpidrro_el0\n  and x16, x16, #~7\n  adrp x17, _dm_jit_key_off@PAGE\n  ldr x17, [x17, _dm_jit_key_off@PAGEOFF]\n"
++        "  ldr x16, [x16, x17]\n  stp x0, x1, [x16]\n  ldp x0, x1, [sp], #16\n  stp x0, x1, [x16, #128]\n  stp x2, x3, [x16, #16]\n  stp x4, x5, [x16, #32]\n  stp x6, x7, [x16, #48]\n"
++        "  stp x8, x9, [x16, #64]\n  stp x10, x11, [x16, #80]\n  stp x12, x13, [x16, #96]\n  stp x14, x15, [x16, #112]\n  stp x18, x19, [x16, #144]\n  stp x20, x21, [x16, #160]\n  stp x22, x23, [x16, #176]\n"
++        "  stp x24, x25, [x16, #192]\n  stp x26, x27, [x16, #208]\n  stp x28, x29, [x16, #224]\n  mov x0, sp\n  stp x30, x0, [x16, #240]\n  mrs x0, nzcv\n  str x0, [x16, #280]\n  add x1, x16, #288\n" ALLV(STV)
++        "  mov x0, x16\n  ldr x1, [x16, #800]\n  mov sp, x1\n  bl _dm_jit_back\n  b _dm_jit_out\n");
++
++typedef struct { jit_ctx *c; const void *leave; } jit_out;   // x0, x1
++static void die_unknown(jit_ctx *c) {
++    uint32_t w = 0; uint64_t off = c->s.pc - g_code.base; if (off < g_code.size && !(c->s.pc & 3)) memcpy(&w, (const void *)c->s.pc, 4);
++    LOG("[RED] jit: the interpreter does not know the instruction %08x at code memory +%#llx (lr %#llx, sp %#llx)", w, (unsigned long long)off, (unsigned long long)c->s.r[30], (unsigned long long)c->s.r[31]);
++    die("jit: unknown instruction %08x in the code the game made", w);
++}
++// What the interpreter costs. One stretch in 256 is timed (a stretch is some 20 ns, about a tick of the counter: right on average), saving and loading the registers and the fault that
++// brings the game in are added as measured on an M1 Pro. The time played is the time between timed stretches, a pause not counted
++enum { TIMED = 256, CROSS_NS = 15, FAULT_NS = 3000 };
++static _Atomic uint64_t g_last, g_played, g_noted;
++static uint64_t ticks_ns(uint64_t t) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return t * tb.numer / tb.denom; }
++static void timed(jit_ctx *c, uint64_t t0, uint64_t t1) {
++    extern void jit_load_note(uint64_t played_ns, uint64_t interp_ns);
++    c->ns += ticks_ns(t1 - t0) * TIMED + CROSS_NS * TIMED;
++    uint64_t last = atomic_exchange(&g_last, t1), gap = last && t1 > last ? ticks_ns(t1 - last) : 0, played = atomic_fetch_add(&g_played, gap < 1000000000ull ? gap : 0), noted = atomic_load(&g_noted);
++    if (played - noted < 30000000000ull || !atomic_compare_exchange_strong(&g_noted, &noted, played)) return;
++    uint64_t ns = g_ns0, f = g_faults; for (int i = 0; i < NCTX; i++) if (atomic_load(&g_ctx[i].used)) { ns += g_ctx[i].ns; f += g_ctx[i].faults; }
++    jit_load_note(played, ns + (f + atomic_load(&g_redirects)) * FAULT_NS);
++}
++// Runs from s.pc to the first address outside, and says how to go there
++__attribute__((used)) jit_out dm_jit_go(jit_ctx *c) {
++    a64_state *s = &c->s; c->runs++;
++    if (g_log && !(c->runs & 0xfffff)) jitrun_log("so far");
++    uint64_t t0 = c->runs % TIMED ? 0 : mach_absolute_time();
++    int why = a64_run(&g_code, s, &c->instrs);
++    if (t0) timed(c, t0, mach_absolute_time());
++    if (why == A64_UNKNOWN) die_unknown(c);
++    if (a64_inside(&g_code, s->r[30])) {   // the callee is to come back here: through the pad
++        while (c->nret && c->ret[c->nret - 1].sp == s->r[31]) c->nret--;   // the same stack pointer: that call is over (left by a jump, not by its return)
++        if (c->nret == RETS) { memmove(c->ret, c->ret + 1, sizeof *c->ret * (RETS - 1)); c->nret--; }   // a code that never comes back to its calls: the oldest goes
++        c->ret[c->nret].pc = s->r[30]; c->ret[c->nret++].sp = s->r[31]; s->r[30] = (uint64_t)dm_jit_pad;
++    }
++    if (why < 0 || s->r[why] != s->pc) { why = 16; s->r[16] = s->pc; }
++    return (jit_out){c, (const char *)dm_jit_leave + 128 * why};
++}
++__attribute__((used)) jit_out dm_jit_back(jit_ctx *c) {
++    uint64_t sp = c->s.r[31]; unsigned n = c->nret;
++    while (n && c->ret[n - 1].sp != sp) n--;
++    if (!n) { LOG("[RED] jit: a call returned to the interpreter with sp %#llx, which none of its %u calls had", (unsigned long long)sp, c->nret); die("jit: a return without its call"); }
++    c->nret = n - 1; c->s.pc = c->s.r[30] = c->ret[n - 1].pc;   // x30 as the call left it
++    return dm_jit_go(c);
++}
++
++// In the fault handler. 1: the thread goes on in the interpreter, or in the image where the block lies
++static int jit_exec_fault(ucontext_t *uc) {
++    struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss; uint64_t pc = __darwin_arm_thread_state64_get_pc(*ss);
++    if (!g_code.size || !a64_inside(&g_code, pc)) return 0;
++    uint64_t off = pc - g_code.base;
++    uint64_t at = jitrun_where(off);
++    if (at != off) { __darwin_arm_thread_state64_set_pc_fptr(*ss, (void *)(g_code.base + at)); atomic_fetch_add_explicit(&g_redirects, 1, memory_order_relaxed); return 1; }
++    jit_ctx *c = pthread_getspecific(g_key);
++    if (!c) {
++        for (int i = 0; i < NCTX && !c; i++) { int no = 0; if (atomic_compare_exchange_strong(&g_ctx[i].used, &no, 1)) c = &g_ctx[i]; }
++        if (!c) return 0;   // the crash report says where
++        c->nret = 0; c->faults = c->runs = c->instrs = c->ns = 0; pthread_setspecific(g_key, c);
++    }
++    c->faults++;
++    for (int i = 0; i < 29; i++) c->s.r[i] = ss->__x[i];   // x29 stays in place for a backtrace
++    c->s.r[29] = __darwin_arm_thread_state64_get_fp(*ss); c->s.r[30] = __darwin_arm_thread_state64_get_lr(*ss); c->s.r[31] = __darwin_arm_thread_state64_get_sp(*ss);
++    c->s.nzcv = ss->__cpsr & 0xf0000000u; c->s.pc = pc; memcpy(c->s.v, uc->uc_mcontext->__ns.__v, sizeof c->s.v);   // FPCR and FPSR stay the thread's
++    ss->__x[0] = (uint64_t)c; __darwin_arm_thread_state64_set_sp(*ss, c->stack); __darwin_arm_thread_state64_set_pc_fptr(*ss, (void *)dm_jit_resume);
++    return 1;
++}
++
++
++// The code memory [base, base + size): nothing in it is the CPU's until jitrun_native says so
++void jitrun_begin(uint8_t *base, uint64_t size) {
++    extern void crash_set_exec_hook(int (*fn)(ucontext_t *uc));
++    uint64_t pages = (size + A64_PAGE - 1) / A64_PAGE;
++    if (!g_ctx) {
++        if (pthread_key_create(&g_key, ctx_drop)) die("jit: thread key");
++        dm_jit_key_off = 8 * (uint64_t)g_key; g_ctx = calloc(NCTX, sizeof *g_ctx);
++        uint8_t *st = mmap(NULL, (size_t)NCTX * CTX_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);   // only what is used takes memory
++        if (!g_ctx || st == MAP_FAILED) die("jit: out of memory");
++        for (int i = 0; i < NCTX; i++) g_ctx[i].stack = st + (size_t)(i + 1) * CTX_STACK;
++    }
++    g_code.ops = calloc(pages, sizeof *g_code.ops); g_code.native = calloc(pages, 1); if (!g_code.ops || !g_code.native) die("jit: out of memory");
++    g_code.base = (uint64_t)base; atomic_thread_fence(memory_order_release); g_code.size = size;
++    const char *lg = getenv("DM_JIT_LOG"); g_log = lg && atoi(lg);
++    crash_set_exec_hook(jit_exec_fault);
++}
++// The environment is gone (no thread runs its code any more, as the game destroys it)
++void jitrun_end(void) {
++    uint64_t pages = (g_code.size + A64_PAGE - 1) / A64_PAGE; if (!g_code.size) return;
++    jitrun_log("end"); g_code.size = 0;
++    for (uint64_t i = 0; i < pages; i++) free(atomic_load(&g_code.ops[i]));
++    free(g_code.ops); free((void *)g_code.native); g_code = (a64_code){0}; atomic_store(&g_moved, NULL);
++}
++// Whether the CPU runs the pages of [off, off + size) itself
++void jitrun_native(uint64_t off, uint64_t size, int on) { for (uint64_t p = off / A64_PAGE; p * A64_PAGE < off + size; p++) atomic_store_explicit(&g_code.native[p], (uint8_t)on, memory_order_release); }
++int jitrun_is_native(uint64_t off) { return off < g_code.size && atomic_load_explicit(&g_code.native[off / A64_PAGE], memory_order_relaxed); }
++// Where the block at off runs: in the image, when it holds it elsewhere
++uint64_t jitrun_where(uint64_t off) {
++    const moved_tab *t = atomic_load(&g_moved);
++    for (int lo = 0, hi = t ? atomic_load(&t->n) : 0; lo < hi; ) { int k = (lo + hi) / 2; const moved_t *m = &t->m[k]; if (off < m->at) hi = k; else if (off >= m->at + m->size) lo = k + 1; else return m->to + (off - m->at); }
++    return off;
++}
++// Code was written at [off, off + size): what was known of the range is forgotten. to: where the image holds the same block, or ~0
++void jitrun_wrote(uint64_t off, uint64_t size, uint64_t to) {
++    a64_forget(&g_code, off, size);
++    moved_tab *t = atomic_load(&g_moved); int n = t ? t->n : 0, over = 0;
++    for (int i = 0; i < n; i++) over += t->m[i].at < off + size && off < t->m[i].at + t->m[i].size;
++    if (!over && to == ~0ull) return;
++    if (over || !t || n == t->cap || (n && t->m[n - 1].at > off)) {
++        moved_tab *q = malloc(sizeof *q + (size_t)(n + 1024) * sizeof *q->m); if (!q) die("jit: out of memory");
++        int k = 0; for (int i = 0; i < n; i++) if (!(t->m[i].at < off + size && off < t->m[i].at + t->m[i].size)) q->m[k++] = t->m[i];
++        int at = k; if (to != ~0ull) { while (at && q->m[at - 1].at > off) { q->m[at] = q->m[at - 1]; at--; } q->m[at] = (moved_t){off, size, to}; k++; }
++        q->cap = n + 1024; atomic_store(&q->n, k); atomic_store_explicit(&g_moved, q, memory_order_release); return;
++    }
++    t->m[n] = (moved_t){off, size, to}; atomic_store_explicit(&t->n, n + 1, memory_order_release);
++}
++// For the crash report: the interpreter keeps the game's pc to itself while it runs, so its own pc says nothing of where the game is
++void dm_jit_crash_note(FILE *f) {
++    const jit_ctx *c = g_ctx ? pthread_getspecific(g_key) : NULL; if (!c || !g_code.size) return;
++    fprintf(f, "[dm] jit: this thread ran the game's generated code last from +%#llx of the code memory, with calls out from", (unsigned long long)(c->s.pc - g_code.base));
++    for (unsigned i = c->nret; i && i + 8 > c->nret; i--) fprintf(f, " +%#llx (sp %#llx)", (unsigned long long)(c->ret[i - 1].pc - g_code.base), (unsigned long long)c->ret[i - 1].sp);
++    fprintf(f, "%s; x27 %#llx x28 %#llx\n", c->nret ? "" : " nowhere", (unsigned long long)c->s.r[27], (unsigned long long)c->s.r[28]);
++}
++void jitrun_log(const char *when) {
++    uint64_t f = g_faults, r = g_runs, k = g_instrs, th = 0;
++    for (int i = 0; g_ctx && i < NCTX; i++) if (atomic_load(&g_ctx[i].used)) { f += g_ctx[i].faults; r += g_ctx[i].runs; k += g_ctx[i].instrs; th++; }
++    if (f || r) LOG("jit interpreter (%s): %llu entries from the game's code, %llu stretches%s%llu, %llu entries sent on to the image, %llu threads", when, (unsigned long long)f, (unsigned long long)r,
++                    k ? ", instructions " : ", instructions not counted ", (unsigned long long)k, (unsigned long long)g_redirects, (unsigned long long)th);
++}
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -1083,7 +1083,9 @@ void nro_unload(module_t *m) {
+ // A host that runs no code made at run time (iOS; the Mac with DM_JIT_SERVE=<dir>) serves the JIT plugin's output from an image built on the Mac. Its code reaches the modules
+ // with PC-relative addresses, so the modules are mapped at the image's canonical layout: one reservation holding the code memory at 0 and every module at the offset jit.tsv gives
+ // it (mod rows), the distances the image was built for. Modules the layout does not name are mapped as before
+-static uint8_t *g_jit_base; static uint64_t g_jit_span;
++static uint8_t *g_jit_base; static uint64_t g_jit_span, g_jit_code;   // g_jit_code: how much of the code memory the layout holds (jit.tsv span; all of it without that row)
++static int g_jit_unfit;   // the image was built with other modules, or found no room: not used
++static int g_jit_placed;  // modules placed in the layout (iOS, where a layout no module is in goes back to the system)
+ static struct { char name[16]; uint64_t off, size, pre; } g_jit_mod[256]; static int g_njit_mod;
+ // Where the image is: DM_JIT_SERVE; on iOS also the folder "jit" beside the RomFS folder (the app's jit/, staged with the RomFS). NULL: the plugin runs (the Mac's default)
+ const char *dm_jit_serve_dir(void) {
+@@ -1099,9 +1101,11 @@ const char *dm_jit_serve_dir(void) {
+         }
+ #endif
+     }
+-    return dir[0] ? dir : NULL;
++    return dir[0] && !g_jit_unfit ? dir : NULL;
+ }
+ uint8_t *dm_jit_layout_base(void) { return g_jit_base; }
++uint64_t dm_jit_layout_span(void) { return g_jit_span; }   // 0 without a layout
++uint64_t dm_jit_layout_code(void) { return g_jit_code; }
+ static void jit_layout_init(void) {
+     const char *d = dm_jit_serve_dir(); if (!d) return;
+     char path[1100], line[512]; snprintf(path, sizeof path, "%s/jit.tsv", d);
+@@ -1109,7 +1113,8 @@ static void jit_layout_init(void) {
+     unsigned long long rx = 0, ro = 0, img = 0;
+     while (fgets(line, sizeof line, f)) {
+         char nm[32]; unsigned long long off, size, pre;
+-        if (sscanf(line, "layout	%llx	%llx	%llx", &rx, &ro, &img) == 3) continue;
++        if (sscanf(line, "layout	%llx	%llx	%llx", &rx, &ro, &img) == 3) { if (!g_jit_code) g_jit_code = rx; continue; }
++        if (sscanf(line, "span	%llx", &size) == 1) { g_jit_code = size; continue; }
+         if (sscanf(line, "mod	%31s	%llx	%llx	%llx", nm, &off, &size, &pre) == 4 && g_njit_mod < 256) {
+             strlcpy(g_jit_mod[g_njit_mod].name, nm, 16); g_jit_mod[g_njit_mod].off = off; g_jit_mod[g_njit_mod].size = size; g_jit_mod[g_njit_mod].pre = pre; g_njit_mod++;
+             if (off + size > g_jit_span) g_jit_span = off + size;
+@@ -1120,19 +1125,30 @@ static void jit_layout_init(void) {
+     if (!rx || !g_njit_mod) die("%s: no layout", path);
+ #if TARGET_OS_IPHONE
+     vm_address_t a = 0;
+-    if (vm_allocate(mach_task_self(), &a, g_jit_span, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("jit layout: cannot reserve %#llx bytes", (unsigned long long)g_jit_span);
++    if (vm_allocate(mach_task_self(), &a, g_jit_span, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) a = 0;
+     g_jit_base = (uint8_t *)a;
+ #else
+     g_jit_base = mmap(NULL, g_jit_span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+-    if (g_jit_base == MAP_FAILED) die("jit layout: cannot reserve %#llx bytes", (unsigned long long)g_jit_span);
++    if (g_jit_base == MAP_FAILED) g_jit_base = NULL;
+ #endif
++    if (!g_jit_base) {   // the image is not needed (hle_jit.c interprets what it does not have), and the modules find places of their own
++        LOG("[RED] jit layout: no %#llx bytes of addresses in one piece: the image in %s is not used", (unsigned long long)g_jit_span, d);
++        g_jit_unfit = 1; g_jit_span = 0; g_njit_mod = 0; return;
++    }
+     LOG("jit layout (%s): code memory and %d modules in %#llx bytes at %p", path, g_njit_mod, (unsigned long long)g_jit_span, g_jit_base);
+ }
+ // The place of module m in the layout (its base), NULL when the layout does not name it. Its size and front patch area must be those the image was built with
+ static uint8_t *jit_slot(module_t *m, uint64_t size, uint64_t pre) {
+     for (int i = 0; g_jit_base && i < g_njit_mod; i++) if (!strcmp(g_jit_mod[i].name, m->name)) {
+-        if (g_jit_mod[i].size != size || g_jit_mod[i].pre != pre) die("jit layout: %s is %#llx + %#llx bytes here, %#llx + %#llx in the image: rebuild the image (dm/tools/jit_capture.py)", m->name,
+-            (unsigned long long)size, (unsigned long long)pre, (unsigned long long)g_jit_mod[i].size, (unsigned long long)g_jit_mod[i].pre);
++        if (g_jit_mod[i].size != size || g_jit_mod[i].pre != pre) {   // the game was rewritten again since: the image's addresses into this module would be wrong
++            if (!g_jit_unfit++) LOG("[RED] jit layout: %s is %#llx + %#llx bytes here, %#llx + %#llx in the image: the image is not used, it has to be made again", m->name,
++                (unsigned long long)size, (unsigned long long)pre, (unsigned long long)g_jit_mod[i].size, (unsigned long long)g_jit_mod[i].pre);
++#if TARGET_OS_IPHONE
++            if (!g_jit_placed) { vm_deallocate(mach_task_self(), (vm_address_t)g_jit_base, (vm_size_t)g_jit_span); g_jit_base = NULL; g_jit_span = 0; }
++#endif
++            return NULL;
++        }
++        g_jit_placed++;
+         return g_jit_base + g_jit_mod[i].off;
+     }
+     return NULL;
+diff --git a/dm/host/loader_teardown.inc b/dm/host/loader_teardown.inc
+--- a/dm/host/loader_teardown.inc
++++ b/dm/host/loader_teardown.inc
+@@ -42,6 +42,7 @@ void dm_modules_teardown(void) {
+ #endif
+         g_jit_base = NULL; g_jit_span = 0;
+     }
++    g_jit_code = 0; g_jit_unfit = g_jit_placed = 0;
+     memset(g_jit_mod, 0, sizeof g_jit_mod);
+     g_njit_mod = 0;
+     memset(g_refused, 0, sizeof g_refused);
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -129,6 +129,17 @@ $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
+ 	$(CLANG) -O2 -Wall -Werror -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
+ $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
++# The interpreter of a game's nn::jit code (a64_interp.h) against the CPU, and its ways in and out (hle_jit_run.c with crash.c's fault handler)
++run: $(B)/t_a64_interp $(B)/t_jit_run run_jit
++.PHONY: jit run_jit
++jit: run_jit
++run_jit: $(B)/t_a64_interp $(B)/t_jit_run
++	$(B)/t_a64_interp 3000000
++	$(B)/t_jit_run $(QUIET)
++$(B)/t_a64_interp: t_a64_interp.c ../a64_interp.h | $(B)
++	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -o $@ t_a64_interp.c
++$(B)/t_jit_run: t_jit_run.c ../hle_jit_run.c ../a64_interp.h ../crash.c ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_jit_run.c ../hle_jit_run.c ../crash.c
+ run: $(B)/t_nro
+ run: $(B)/t_album
+ $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
+diff --git a/dm/host/tests/t_a64_interp.c b/dm/host/tests/t_a64_interp.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_a64_interp.c
+@@ -0,0 +1,179 @@
++// a64_interp.h against the CPU: the same instruction word runs from a MAP_JIT page and in the interpreter (its loop, and its one-instruction reference), from the same random
++// registers, flags, FPCR and memory, and must leave the same registers, flags, FPSR and memory, and go on at the same place.
++//   t_a64_interp [cases] [seed] [file of instruction words]      the file: words to add to the generated ones (a game's own inventory: never in the repository)
++// The generated words cover every class the interpreter knows, with all fields random; a word it refuses is only counted, a word it takes and the CPU refuses (SIGILL) is a failure
++#include <stdio.h>
++#include <signal.h>
++#include <stdint.h>
++#include <pthread.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/ucontext.h>
++#include <libkern/OSCacheControl.h>
++#include "../a64_interp.h"
++
++typedef struct { a64_state s; uint64_t host_sp, target, taken, fpcr, fpsr; } nat_t;   // the assembly below knows these offsets: 800 on
++_Static_assert(__builtin_offsetof(nat_t, host_sp) == 800, "nat_t layout");
++void nat_run(nat_t *n); extern uint32_t nat_tail0[], nat_tail1[];
++// x28 holds the state while the word runs, and x30 its address: the generator uses neither x28 nor x18 (the platform's), and expects x30 to be the word's address
++__asm__(".text\n.p2align 4\n.globl _nat_run\n_nat_run:\n"
++        "  sub sp, sp, #176\n  stp x19, x20, [sp]\n  stp x21, x22, [sp, #16]\n  stp x23, x24, [sp, #32]\n  stp x25, x26, [sp, #48]\n  stp x27, x28, [sp, #64]\n  stp x29, x30, [sp, #80]\n"
++        "  stp d8, d9, [sp, #96]\n  stp d10, d11, [sp, #112]\n  stp d12, d13, [sp, #128]\n  stp d14, d15, [sp, #144]\n"
++        "  mov x28, x0\n  mov x9, sp\n  str x9, [x28, #800]\n  add x9, x28, #288\n"
++        "  ldp q0, q1, [x9], #32\n  ldp q2, q3, [x9], #32\n  ldp q4, q5, [x9], #32\n  ldp q6, q7, [x9], #32\n  ldp q8, q9, [x9], #32\n  ldp q10, q11, [x9], #32\n  ldp q12, q13, [x9], #32\n"
++        "  ldp q14, q15, [x9], #32\n  ldp q16, q17, [x9], #32\n  ldp q18, q19, [x9], #32\n  ldp q20, q21, [x9], #32\n  ldp q22, q23, [x9], #32\n  ldp q24, q25, [x9], #32\n  ldp q26, q27, [x9], #32\n"
++        "  ldp q28, q29, [x9], #32\n  ldp q30, q31, [x9]\n"
++        "  ldr x9, [x28, #824]\n  msr fpcr, x9\n  msr fpsr, xzr\n  ldr x9, [x28, #280]\n  msr nzcv, x9\n  ldr x9, [x28, #248]\n  mov sp, x9\n"
++        "  ldp x0, x1, [x28]\n  ldp x2, x3, [x28, #16]\n  ldp x4, x5, [x28, #32]\n  ldp x6, x7, [x28, #48]\n  ldp x8, x9, [x28, #64]\n  ldp x10, x11, [x28, #80]\n  ldp x12, x13, [x28, #96]\n"
++        "  ldp x14, x15, [x28, #112]\n  ldp x16, x17, [x28, #128]\n  ldr x19, [x28, #152]\n  ldp x20, x21, [x28, #160]\n  ldp x22, x23, [x28, #176]\n  ldp x24, x25, [x28, #192]\n  ldp x26, x27, [x28, #208]\n"
++        "  ldr x29, [x28, #232]\n  ldr x30, [x28, #808]\n  br x30\n"
++        ".globl _nat_tail1\n_nat_tail1:\n  str x28, [x28, #816]\n"
++        ".globl _nat_tail0\n_nat_tail0:\n"
++        "  stp x0, x1, [x28]\n  stp x2, x3, [x28, #16]\n  stp x4, x5, [x28, #32]\n  stp x6, x7, [x28, #48]\n  stp x8, x9, [x28, #64]\n  stp x10, x11, [x28, #80]\n  stp x12, x13, [x28, #96]\n"
++        "  stp x14, x15, [x28, #112]\n  stp x16, x17, [x28, #128]\n  str x19, [x28, #152]\n  stp x20, x21, [x28, #160]\n  stp x22, x23, [x28, #176]\n  stp x24, x25, [x28, #192]\n  stp x26, x27, [x28, #208]\n"
++        "  stp x29, x30, [x28, #232]\n  mov x9, sp\n  str x9, [x28, #248]\n  mrs x9, nzcv\n  str x9, [x28, #280]\n  mrs x9, fpsr\n  str x9, [x28, #832]\n  msr fpcr, xzr\n  add x9, x28, #288\n"
++        "  stp q0, q1, [x9], #32\n  stp q2, q3, [x9], #32\n  stp q4, q5, [x9], #32\n  stp q6, q7, [x9], #32\n  stp q8, q9, [x9], #32\n  stp q10, q11, [x9], #32\n  stp q12, q13, [x9], #32\n"
++        "  stp q14, q15, [x9], #32\n  stp q16, q17, [x9], #32\n  stp q18, q19, [x9], #32\n  stp q20, q21, [x9], #32\n  stp q22, q23, [x9], #32\n  stp q24, q25, [x9], #32\n  stp q26, q27, [x9], #32\n"
++        "  stp q28, q29, [x9], #32\n  stp q30, q31, [x9]\n  ldr x9, [x28, #800]\n  mov sp, x9\n"
++        "  ldp d8, d9, [sp, #96]\n  ldp d10, d11, [sp, #112]\n  ldp d12, d13, [sp, #128]\n  ldp d14, d15, [sp, #144]\n"
++        "  ldp x19, x20, [sp]\n  ldp x21, x22, [sp, #16]\n  ldp x23, x24, [sp, #32]\n  ldp x25, x26, [sp, #48]\n  ldp x27, x28, [sp, #64]\n  ldp x29, x30, [sp, #80]\n  add sp, sp, #176\n  ret\n");
++
++static uint64_t g_seed = 0x9e3779b97f4a7c15ull;
++static uint64_t rnd(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 7; g_seed ^= g_seed << 17; return g_seed * 0x2545f4914f6cdd1dull; }
++static uint64_t rint_(void) {   // integers: the edges as often as anything
++    static const uint64_t e[] = {0, 1, 2, ~0ull, ~1ull, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffff80000000, 0xffffffff7fffffff, 0x7fff, 0x8000, 0xffff, 0x80, 0x7f, 0xff};
++    uint64_t r = rnd(); switch (r & 7) { case 0: case 1: return e[(r >> 8) % (sizeof e / 8)]; case 2: return (r >> 8) & 0xff; case 3: return (uint64_t)(int32_t)(r >> 16); case 4: return (uint32_t)(r >> 16); default: return rnd(); }
++}
++static uint64_t rflt(void) {   // the low lane as single or double: NaNs of both kinds with payloads and signs, denormals, infinities, zeros, integers in and out of range, ordinary numbers
++    static const uint32_t s[] = {0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7f800001, 0xffbfffff, 0x7fc00000, 0xffc12345, 0x3f800000, 0xbf800000, 0x4f000000, 0xcf000000, 0x5f000000, 0x3f000000, 0x3fc00000, 0x40200000, 0x4effffff, 0x4f800000};
++    static const uint64_t d[] = {0, 1ull << 63, 1, 0x800fffffffffffffull, 0x0010000000000000ull, 0x7fefffffffffffffull, 0x7ff0000000000000ull, 0xfff0000000000000ull, 0x7ff0000000000001ull, 0xfff7ffffffffffffull, 0x7ff8000000000000ull, 0xfff8000012345678ull,
++        0x3ff0000000000000ull, 0xbff0000000000000ull, 0x41e0000000000000ull, 0xc1e0000000200000ull, 0x43e0000000000000ull, 0xc3e0000000000000ull, 0x3fe0000000000000ull, 0x3ff8000000000000ull, 0x36a0000000000000ull, 0x380fffffffffffffull, 0x47efffffffffffffull, 0x41f0000000000000ull};
++    uint64_t r = rnd(); double dv; float fv;
++    switch (r & 7) { case 0: case 1: return s[(r >> 8) % (sizeof s / 4)] | (r & 0xffff00000000ull ? rnd() << 32 : 0); case 2: case 3: return d[(r >> 8) % (sizeof d / 8)];
++        case 4: dv = (double)(int64_t)rint_() / 7; memcpy(&r, &dv, 8); return r; case 5: fv = (float)(int32_t)rint_() / 3; { uint32_t x; memcpy(&x, &fv, 4); return x; } default: return rnd(); }
++}
++
++typedef struct { uint32_t fix, var; const char *name; } cls_t;   // the word: fix | random & var
++static const cls_t k_cls[] = {
++    {0x10000000, 0xe0ffffff, "adr / adrp"}, {0x11000000, 0xe07fffff, "add / sub immediate"}, {0x12000000, 0xe07fffff, "logical immediate"}, {0x12800000, 0xe07fffff, "movn / movz / movk"},
++    {0x13000000, 0xe07fffff, "bitfield"}, {0x13800000, 0x807fffff, "extr"}, {0x0a000000, 0xe0ffffff, "logical register"}, {0x0b000000, 0xe0dfffff, "add / sub register"},
++    {0x0b200000, 0xe01fffff, "add / sub extended"}, {0x1a000000, 0xe01f03ff, "adc / sbc"}, {0x3a400000, 0xc01ffbef, "ccmp / ccmn"}, {0x1a800000, 0xc01ff7ff, "csel"},
++    {0x5ac00000, 0x80001fff, "one source"}, {0x1ac00000, 0x801f3fff, "two sources"}, {0x1b000000, 0x80ffffff, "three sources"},
++    {0x18000000, 0xc40000ff, "literal"}, {0x28000000, 0xc7ffffff, "pairs"}, {0x38000000, 0xc7dfffff, "load / store, 9-bit offset"}, {0x39000000, 0xc7c01fff, "load / store, scaled offset"},
++    {0x38204800, 0xc7dfb3ff, "load / store, register offset"}, {0x08dffc00, 0xc00003ff, "ldar"}, {0x089ffc00, 0xc00003ff, "stlr"},
++    {0x1f000000, 0x007fffff, "fmadd"}, {0x1e200800, 0x005ff3ff, "fp two sources"}, {0x1e200c00, 0x005ff3ff, "fcsel"}, {0x1e200400, 0x005ff3ff, "fccmp"}, {0x1e201000, 0x005fe01f, "fmov immediate"},
++    {0x1e202000, 0x005f03f8, "fcmp"}, {0x1e204000, 0x005f83ff, "fp one source"}, {0x1e200000, 0x805f03ff, "fp conversions"}, {0x9eae0000, 0x000103ff, "fmov upper half"},
++    {0x14000002, 0x80000000, "b / bl"}, {0x54000040, 0x0000000f, "b.cond"}, {0x34000040, 0x8100001f, "cbz / cbnz"}, {0x36000040, 0x81f8001f, "tbz / tbnz"}, {0xd61f0000, 0x006003e0, "br / blr / ret"},
++    {0xd503201f, 0x00000fe0, "hints"}, {0xd50330bf, 0x00000f00, "dmb"}, {0xd503309f, 0x00000f00, "dsb"}, {0xd53b4200, 0x0000001f, "mrs nzcv"}, {0xd51b4200, 0x0000001f, "msr nzcv"},
++};
++enum { NCLS = sizeof k_cls / sizeof *k_cls, SLOTS = A64_PAGE / 16, MEM = 1 << 17 };
++static uint32_t *g_code; static uint8_t *g_mem, *g_m0; static volatile sig_atomic_t g_ill; static uint32_t g_word;
++static void on_ill(int sig, siginfo_t *si, void *uc_) {
++    ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
++    if (pc - (uint64_t)g_code >= 2 * A64_PAGE) { fprintf(stderr, "signal %d outside the tested code: pc %#llx, address %p, word %08x\n", sig, pc, si->si_addr, g_word); _exit(3); }
++    g_ill = sig; uc->uc_mcontext->__ss.__pc = (uint64_t)nat_tail0; }
++
++static int fix_reg(unsigned r) { return r == 18 ? 17 : r == 28 ? 24 : (int)r; }
++// The word with its register fields kept off x18 and x28, and a base or branch register off x30, which holds the word's address. The fields of vector registers are changed alike:
++// nothing is lost but two vector registers as operands
++static uint32_t fix_word(uint32_t w) {
++    unsigned g = A64_BITS(w, 28, 25);
++    if ((w & 0x7c000000) == 0x14000000) return w;
++    if ((w & 0xff000000) == 0x54000000 || (w & 0xfffff01f) == 0xd503201f || (w & 0xffffe01f) == 0xd503201f || (w & 0xfffff000) == 0xd5033000) return w;
++    if (((w >> 25) & 5) == 4 || (w & 0xfe000000) == 0xd6000000) if (A64_BITS(w, 9, 5) == 30) w ^= 3u << 5;   // x29
++    uint32_t o = (w & ~31u) | (uint32_t)fix_reg(w & 31);
++    int branch1 = (w & 0x7c000000) == 0x34000000, branchr = (w & 0xfe000000) == 0xd6000000, wide = (w & 0x1f800000) == 0x12800000 || (w & 0x1f000000) == 0x10000000;
++    if (branch1 || wide || (w & 0xffd00000) == 0xd5100000) return o;
++    if (branchr) return (w & ~0x3e0u) | (uint32_t)fix_reg(A64_BITS(w, 9, 5)) << 5;
++    o = (o & ~0x3e0u) | (uint32_t)fix_reg(A64_BITS(w, 9, 5)) << 5;
++    int lsuimm = (w & 0x3b000000) == 0x39000000, lspair = (w & 0x3a000000) == 0x28000000, ls9 = (w & 0x3b200000) == 0x38000000, lit = (w & 0x3b000000) == 0x18000000, imm = (g & 14) == 8;
++    if (lit) return (w & ~31u) | (uint32_t)fix_reg(w & 31);
++    if (lspair) return (o & ~0x7c00u) | (uint32_t)fix_reg(A64_BITS(w, 14, 10)) << 10;
++    if (lsuimm || ls9 || (imm && (w & 0x1f800000) != 0x13800000)) return o;
++    if ((w & 0x3f000000) == 0x08000000) return o;
++    o = (o & ~0x1f0000u) | (uint32_t)fix_reg(A64_BITS(w, 20, 16)) << 16;
++    if ((w & 0x1f000000) == 0x1b000000) o = (o & ~0x7c00u) | (uint32_t)fix_reg(A64_BITS(w, 14, 10)) << 10;
++    return o;
++}
++static int is_ls(uint32_t w) { return ((w >> 25) & 5) == 4 && (w & 0x3b000000) != 0x18000000; }
++static int is_branch(uint32_t w) { return (w & 0x1c000000) == 0x14000000 && (w & 0xff000000) != 0xd5000000; }
++
++static void dump(const char *what, uint32_t w, const char *name, const nat_t *in, const nat_t *a, const nat_t *b) {
++    fprintf(stderr, "FAIL %s: %08x (%s)\n", what, w, name);
++    for (int i = 0; i < 32; i++) if (a->s.r[i] != b->s.r[i]) fprintf(stderr, "  x%d: in %#llx, CPU %#llx, interpreter %#llx\n", i, in->s.r[i], a->s.r[i], b->s.r[i]);
++    for (int i = 0; i < 32; i++) if (memcmp(&a->s.v[i], &b->s.v[i], 16)) { const uint64_t *p = (const void *)&in->s.v[i], *q = (const void *)&a->s.v[i], *r = (const void *)&b->s.v[i]; fprintf(stderr, "  v%d: in %llx:%llx, CPU %llx:%llx, interpreter %llx:%llx\n", i, p[1], p[0], q[1], q[0], r[1], r[0]); }
++    fprintf(stderr, "  nzcv in %#llx, CPU %#llx, interpreter %#llx; fpsr CPU %#llx, interpreter %#llx (fpcr %#llx); taken CPU %d, interpreter %d\n", in->s.nzcv, a->s.nzcv, b->s.nzcv, a->fpsr, b->fpsr, in->fpcr, a->taken != 0, b->taken != 0);
++    for (unsigned i = 0; i < 3; i++) { unsigned r = i == 0 ? A64_BITS(w, 9, 5) : i == 1 ? A64_BITS(w, 20, 16) : w & 31; const uint64_t *p = (const void *)&in->s.v[r]; fprintf(stderr, "  field %s r%u: x %#llx v %llx\n", i == 0 ? "n" : i == 1 ? "m" : "d", r, in->s.r[r], p[0]); }
++}
++
++int main(int argc, char **argv) {
++    uint64_t want = argc > 1 ? strtoull(argv[1], NULL, 0) : 2000000; if (argc > 2) g_seed += (strtoull(argv[2], NULL, 0) << 1) * 0xbf58476d1ce4e5b9ull;   // odd: never the generator's fixed point 0
++    uint32_t *extra = NULL; size_t nextra = 0;
++    if (argc > 3) { FILE *f = fopen(argv[3], "rb"); if (!f) { perror(argv[3]); return 2; } fseek(f, 0, SEEK_END); nextra = (size_t)ftell(f) / 4; rewind(f); extra = malloc(nextra * 4); if (fread(extra, 4, nextra, f) != nextra) return 2; fclose(f); }
++    g_code = mmap(NULL, 2 * A64_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
++    if (g_code == MAP_FAILED) { perror("MAP_JIT"); return 2; }
++    g_mem = mmap(NULL, 2 * MEM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); g_m0 = g_mem + MEM;
++    for (int i = 0; i < MEM / 8; i++) ((uint64_t *)g_mem)[i] = rint_();
++    memcpy(g_m0, g_mem, MEM);
++    static uint8_t alt[65536]; stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, NULL);
++    struct sigaction sa = {.sa_sigaction = on_ill, .sa_flags = SA_SIGINFO | SA_ONSTACK}; sigaction(SIGILL, &sa, NULL); sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGTRAP, &sa, NULL);
++    _Atomic(uint64_t *) pages[1] = {NULL}; _Atomic uint8_t native[1] = {0}; a64_code c = {(uint64_t)g_code, A64_PAGE, pages, native};
++    uint64_t known[NCLS + 1] = {0}, refused[NCLS + 1] = {0}, done = 0, fails = 0, xi = 0; static uint32_t words[SLOTS]; static uint8_t cls[SLOTS];
++    uint32_t *stub = g_code + A64_PAGE / 4;   // two far jumps to the tails, in reach of the slots
++    while (done < want && fails < 10) {
++        for (int i = 0; i < SLOTS; i++) {
++            int k = extra && (i & 1) ? NCLS : (int)(rnd() % NCLS); cls[i] = (uint8_t)k;
++            uint32_t w = k == NCLS ? extra[xi++ % nextra] : k_cls[k].fix | ((uint32_t)rnd() & k_cls[k].var);
++            if (is_branch(w) && k == NCLS) {   // every branch of the inventory goes 8 bytes on here
++                if ((w & 0x7c000000) == 0x14000000) w = (w & 0xfc000000) | 2; else if ((w & 0x7e000000) == 0x36000000) w = (w & 0xfff8001f) | 2 << 5; else if ((w & 0xfe000000) != 0xd6000000) w = (w & 0xff00001f) | 2 << 5;
++            }
++            if ((w & 0x3b000000) == 0x18000000) w = (w & 0xff00001f) | (uint32_t)(((SLOTS - 1 - i) * 4 + (int)(rnd() % 4) * 0) & 0x7ffff) << 5;   // literal: the last slot's words
++            words[i] = fix_word(w);
++        }
++        words[SLOTS - 1] = 0xd503201f; cls[SLOTS - 1] = 0;
++        pthread_jit_write_protect_np(0);
++        for (int t = 0; t < 2; t++) { uint64_t a = (uint64_t)(t ? nat_tail1 : nat_tail0); uint32_t *q = stub + 8 * t;   // through [sp]-free code: x28's spare slot holds x16
++            q[0] = 0xf9000000u | (848 / 8) << 10 | 28 << 5 | 16; q[1] = 0xd2e00010u | (uint32_t)(a >> 48 & 0xffff) << 5; q[2] = 0xf2c00010u | (uint32_t)(a >> 32 & 0xffff) << 5; q[3] = 0xf2a00010u | (uint32_t)(a >> 16 & 0xffff) << 5; q[4] = 0xf2800010u | (uint32_t)(a & 0xffff) << 5; q[5] = 0xd61f0200u; }
++        for (int i = 0; i < SLOTS; i++) { g_code[4 * i] = words[i]; for (int t = 0; t < 2; t++) g_code[4 * i + 1 + t] = 0x14000000u | ((uint32_t)(stub + 8 * t - (g_code + 4 * i + 1 + t)) & 0x3ffffff); g_code[4 * i + 3] = 0xd503201f; }
++        pthread_jit_write_protect_np(1); sys_icache_invalidate(g_code, 2 * A64_PAGE); a64_forget(&c, 0, A64_PAGE);
++        for (int i = 0; i < SLOTS - 1 && fails < 10; i++) for (int rep = 0; rep < 16; rep++) {
++            uint32_t w = words[i]; const char *name = cls[i] == NCLS ? "inventory" : k_cls[cls[i]].name; static struct { nat_t n; uint64_t x16; } in, a, b, r; uint64_t pc = (uint64_t)(g_code + 4 * i);
++            for (int k = 0; k < 31; k++) in.n.s.r[k] = rint_();
++            for (int k = 0; k < 32; k++) in.n.s.v[k] = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(rflt()), vcreate_u64(rnd())));
++            in.n.s.r[A64_SP] = (uint64_t)g_mem + MEM / 2 + (rnd() & 0xff0); in.n.s.r[A64_ZR] = in.n.s.r[A64_SINK] = 0; in.n.s.pc = pc; in.n.target = pc; in.n.taken = 0; in.n.s.nzcv = rnd() & 0xf0000000u; in.n.s.r[30] = pc;
++            in.n.fpcr = rnd() & 1 ? 0 : rnd() & 0x03c00000u;   // rounding mode, flush to zero, default NaN
++            if (is_ls(w)) {   // the base inside the buffer, the index small
++                unsigned bn = A64_BITS(w, 9, 5), bm = A64_BITS(w, 20, 16); in.n.s.r[bn] = (uint64_t)g_mem + MEM / 2 + (rnd() & 0xff0) + (bn == 31 || (w & 0x3f000000) == 0x08000000 ? 0 : rnd() & 15);
++                if ((w & 0x3b200c00) == 0x38200800 && bm != 31 && bm != bn) in.n.s.r[bm] = (uint64_t)(int64_t)(int32_t)((int32_t)(rnd() & 0x7ff) - (A64_BITS(w, 15, 13) == 2 ? 0 : 1024));   // uxtw: no negative index
++                if ((w & 0x3b200c00) == 0x38200800 && (bm == bn || bm == 30)) continue;
++            }
++            if ((w & 0xfe000000) == 0xd6000000) { unsigned bn = A64_BITS(w, 9, 5); if (bn == 31) continue; in.n.s.r[bn] = pc + 8; }
++            in.x16 = in.n.s.r[16]; done++; g_word = w;
++            // the interpreter first: a word it refuses is not run
++            uint64_t stops[2] = {(uint64_t)stub, (uint64_t)(stub + 8)};
++            b = in; __asm__ volatile("msr fpcr, %0\n msr fpsr, xzr" :: "r"(in.n.fpcr)); int why = a64_run(&c, &b.n.s, NULL); __asm__ volatile("mrs %0, fpsr\n msr fpcr, xzr" : "=r"(b.n.fpsr));
++            if (why == A64_UNKNOWN) { refused[cls[i]]++; if (cls[i] == NCLS) { fprintf(stderr, "FAIL the inventory's %08x is refused\n", w); fails++; } break; }
++            known[cls[i]]++;
++            b.n.taken = b.n.s.pc == stops[1]; if (b.n.s.pc != stops[0] && b.n.s.pc != stops[1]) { fprintf(stderr, "FAIL %08x (%s): left for %#llx\n", w, name, b.n.s.pc); fails++; break; }
++            int mem = is_ls(w);
++            uint8_t near_b[MEM / 4]; if (mem) { memcpy(near_b, g_mem + MEM * 3 / 8, sizeof near_b); memcpy(g_mem + MEM * 3 / 8, g_m0 + MEM * 3 / 8, sizeof near_b); }
++            // the reference step alone
++            if (!is_branch(w)) {
++                r = in; __asm__ volatile("msr fpcr, %0\n msr fpsr, xzr" :: "r"(in.n.fpcr)); int ok = a64_step(&r.n.s, w, pc); __asm__ volatile("mrs %0, fpsr\n msr fpcr, xzr" : "=r"(r.n.fpsr)); r.n.s.pc = b.n.s.pc; r.n.taken = b.n.taken;
++                int same = ok && !memcmp(r.n.s.r, b.n.s.r, 32 * 8) && r.n.s.nzcv == b.n.s.nzcv && !memcmp(r.n.s.v, b.n.s.v, sizeof r.n.s.v) && r.n.fpsr == b.n.fpsr;
++                if (same && mem) same = !memcmp(near_b, g_mem + MEM * 3 / 8, sizeof near_b);
++                if (mem) memcpy(g_mem + MEM * 3 / 8, g_m0 + MEM * 3 / 8, sizeof near_b);
++                if (!same) { dump("the reference step (shown as the CPU) and the loop differ", w, name, &in.n, &r.n, &b.n); fails++; break; }
++            }
++            a = in; g_ill = 0; nat_run(&a.n); a.n.s.r[16] = g_ill ? a.n.s.r[16] : a.x16;
++            if (g_ill) { fprintf(stderr, "FAIL %08x (%s): the interpreter takes it, the CPU raises signal %d\n", w, name, (int)g_ill); fails++; break; }
++            a.n.taken = a.n.taken != 0;
++            int same = !memcmp(a.n.s.r, b.n.s.r, 18 * 8) && !memcmp(a.n.s.r + 19, b.n.s.r + 19, 9 * 8) && !memcmp(a.n.s.r + 29, b.n.s.r + 29, 3 * 8) && a.n.s.nzcv == b.n.s.nzcv && !memcmp(a.n.s.v, b.n.s.v, sizeof a.n.s.v) && a.n.taken == b.n.taken && a.n.fpsr == b.n.fpsr;
++            if (mem) { if (memcmp(near_b, g_mem + MEM * 3 / 8, sizeof near_b)) { fprintf(stderr, "memory differs\n"); same = 0; } memcpy(g_mem + MEM * 3 / 8, g_m0 + MEM * 3 / 8, sizeof near_b); }
++            if (!same) { a.n.s.r[28] = b.n.s.r[28]; a.n.s.r[18] = b.n.s.r[18]; dump("the CPU and the interpreter differ", w, name, &in.n, &a.n, &b.n); fails++; break; }
++        }
++    }
++    if (argc > 2 || fails) for (int k = 0; k <= NCLS; k++) if (known[k] || refused[k]) printf("  %-32s %10llu cases, %llu words refused\n", k == NCLS ? "inventory file" : k_cls[k].name, known[k], refused[k]);
++    printf("%s: %llu cases, %llu failures\n", fails ? "FAIL" : "ok", done, fails);
++    return fails != 0;
++}
+diff --git a/dm/host/tests/t_jit_run.c b/dm/host/tests/t_jit_run.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_jit_run.c
+@@ -0,0 +1,108 @@
++// hle_jit_run.c with crash.c's fault handler: code in memory that is not executable, called as the game calls what its nn::jit plugin wrote. Entered by the fault, left through every
++// register, calls out and back (nested, skipped by longjmp), the graphics layer's page tracking under the interpreter's stores, blocks an image holds elsewhere, code written over, threads
++#include "../hle.h"
++#include <setjmp.h>
++#include <signal.h>
++#include <sys/wait.h>
++#include <sys/mman.h>
++#include <sys/ucontext.h>
++#include <libkern/OSCacheControl.h>
++void jitrun_begin(uint8_t *base, uint64_t size); void jitrun_end(void); void jitrun_native(uint64_t off, uint64_t size, int on); void jitrun_wrote(uint64_t off, uint64_t size, uint64_t to);
++uint64_t jitrun_where(uint64_t off); void crash_install(void); void crash_thread_init(void); void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc));
++void jit_load_note(uint64_t played_ns, uint64_t interp_ns) { (void)played_ns; (void)interp_ns; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); exit(1); } } while (0)
++enum { SIZE = 1 << 20 };
++static uint8_t *g_mem; static uint32_t *W; static uint64_t g_at;
++static void e(uint32_t w) { W[g_at / 4] = w; g_at += 4; }
++static void mov64(unsigned r, uint64_t v) { e(0xd2e00000u | (uint32_t)(v >> 48) << 5 | r); e(0xf2c00000u | (uint32_t)(v >> 32 & 0xffff) << 5 | r); e(0xf2a00000u | (uint32_t)(v >> 16 & 0xffff) << 5 | r); e(0xf2800000u | (uint32_t)(v & 0xffff) << 5 | r); }
++static void *begin(uint64_t at) { g_at = at; return g_mem + at; }
++static void end(void *p) { uint64_t a = (uint64_t)((uint8_t *)p - g_mem); jitrun_wrote(a, g_at - a, ~0ull); }
++enum { RET = 0xd65f03c0, PUSH = 0xa9bf7bfd /* stp x29, x30, [sp, #-16]! */, POP = 0xa8c17bfd };
++
++// Calls fn(a, b) with x19-x28 and d8-d15 set to known values, which code that keeps to the calling convention hands back: 0, or the first register that differs
++uint64_t call_checked(void *fn, uint64_t a, uint64_t b, uint64_t *out);
++__asm__(".text\n.p2align 2\n.globl _call_checked\n_call_checked:\n  sub sp, sp, #192\n  stp x19, x20, [sp]\n  stp x21, x22, [sp, #16]\n  stp x23, x24, [sp, #32]\n  stp x25, x26, [sp, #48]\n  stp x27, x28, [sp, #64]\n"
++        "  stp x29, x30, [sp, #80]\n  stp d8, d9, [sp, #96]\n  stp d10, d11, [sp, #112]\n  stp d12, d13, [sp, #128]\n  stp d14, d15, [sp, #144]\n  stp x3, x0, [sp, #160]\n"
++        "  mov x16, x0\n  mov x0, x1\n  mov x1, x2\n  .irp r, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28\n  mov x\\r, #(0x1000 + \\r)\n  .endr\n  .irp r, 8, 9, 10, 11, 12, 13, 14, 15\n  fmov d\\r, #\\r\n  .endr\n"
++        "  blr x16\n  mov x9, x0\n  mov x0, #0\n  .irp r, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19\n  mov x10, #(0x1000 + \\r)\n  mov x11, #\\r\n  cmp x10, x\\r\n  csel x0, x0, x11, eq\n  .endr\n"
++        "  .irp r, 8, 9, 10, 11, 12, 13, 14, 15\n  fmov d0, #\\r\n  mov x11, #(100 + \\r)\n  fcmp d0, d\\r\n  csel x0, x0, x11, eq\n  .endr\n  ldr x3, [sp, #160]\n  str x9, [x3]\n"
++        "  ldp x19, x20, [sp]\n  ldp x21, x22, [sp, #16]\n  ldp x23, x24, [sp, #32]\n  ldp x25, x26, [sp, #48]\n  ldp x27, x28, [sp, #64]\n  ldp x29, x30, [sp, #80]\n"
++        "  ldp d8, d9, [sp, #96]\n  ldp d10, d11, [sp, #112]\n  ldp d12, d13, [sp, #128]\n  ldp d14, d15, [sp, #144]\n  add sp, sp, #192\n  ret\n");
++// Every register the convention lets a call change, changed
++__attribute__((naked)) static uint64_t rude(uint64_t a) {
++    __asm__("add x0, x0, #7\n .irp r, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17\n mov x\\r, #-1\n .endr\n .irp r, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n movi v\\r\\().16b, #0xff\n .endr\n ret");
++}
++static uint64_t call(void *fn, uint64_t a, uint64_t b) { uint64_t r = 0, bad = call_checked(fn, a, b, &r); CHECK(!bad, "register %llu is not what it was", bad); return r; }
++
++static void *g_inner; static jmp_buf g_jb;
++static uint64_t again(uint64_t n) { return n ? ((uint64_t (*)(uint64_t))g_inner)(n - 1) + 1 : 100; }   // the interpreted code calls this, and this the interpreted code
++static uint64_t jump(uint64_t v) { longjmp(g_jb, (int)v); }
++static uint8_t *g_page; static _Atomic int g_hooked;
++static int on_page(void *addr, int is_write, void *uc) { (void)uc; if ((uint8_t *)addr < g_page || (uint8_t *)addr >= g_page + 0x4000 || !is_write) return 0; g_hooked++; mprotect(g_page, 0x4000, PROT_READ | PROT_WRITE); return 1; }
++static void *g_loop;
++static void *worker(void *a) {
++    crash_thread_init(); uint64_t k = (uint64_t)a;
++    for (int i = 0; i < 20000; i++) { uint64_t r = call(g_loop, k + (uint64_t)i, 5); CHECK(r == k + (uint64_t)i + 5 * 8, "thread %llu: %llu", k, r); }
++    return NULL;
++}
++
++int main(void) {
++    crash_install(); dm_fault_hook_register(on_page);
++    g_mem = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); W = (uint32_t *)g_mem; jitrun_begin(g_mem, SIZE);
++    // in and out, code written over, across a page
++    void *f = begin(0x100); e(0x8b010000); e(RET); end(f);   // add x0, x0, x1
++    CHECK(call(f, 40, 2) == 42, "add");
++    f = begin(0x100); e(0xcb010000); e(RET); end(f);   // sub
++    CHECK(call(f, 40, 2) == 38, "the code before is still run");
++    f = begin(0x3ff8); mov64(0, 0x123456789abcull); e(RET); end(f); CHECK(call(f, 0, 0) == 0x123456789abcull, "a constant over the page's end");
++    // out through each register: mov xN, x1; br xN (x30 is the return address, x18 the platform's); the callee returns to the caller of the interpreted code
++    for (unsigned r = 0; r < 30; r++) {
++        if (r == 18 || r == 0 || r >= 19) continue;
++        f = begin(0x1000 + 64 * r); e(0xaa0103e0u | r); e(0xd61f0000u | r << 5); end(f);
++        CHECK(call(f, 35, (uint64_t)rude) == 42, "br x%u", r);
++    }
++    for (unsigned r = 19; r < 29; r++) {   // the callee-saved ones, saved around it: str xN, [sp, #-16]!; push; mov xN, x1; blr xN; pop; ldr xN
++        f = begin(0x2000 + 64 * r); e(0xf81f0fe0u | r); e(PUSH); e(0xaa0103e0u | r); e(0xd63f0000u | r << 5); e(POP); e(0xf84107e0u | r); e(RET); end(f);
++        CHECK(call(f, 35, (uint64_t)rude) == 42, "blr x%u", r);
++    }
++    f = begin(0x2f00); e(PUSH); e(0xaa0103fe); e(0xd63f03c0); e(POP); e(RET); end(f);   // blr x30
++    CHECK(call(f, 35, (uint64_t)rude) == 42, "blr x30");
++    // nested: interpreted -> host -> interpreted ..., 60 deep
++    g_inner = begin(0x5000); e(PUSH); mov64(8, (uint64_t)again); e(0xd63f0100); e(0x91000400); e(POP); e(RET); end(g_inner);
++    CHECK(call(g_inner, 60, 0) == 100 + 60 + 61, "nested calls: %llu", call(g_inner, 60, 0));
++    // a call that never returns: the next ones still find their way
++    f = begin(0x5100); e(PUSH); mov64(8, (uint64_t)jump); e(0xd63f0100); e(POP); e(RET); end(f);
++    for (int i = 1; i < 1000; i++) { int v = setjmp(g_jb); if (!v) call(f, (uint64_t)i, 0); CHECK(v == i, "longjmp"); }
++    CHECK(call(g_inner, 3, 0) == 107, "after longjmp");
++    // a store to a page the graphics layer watches
++    g_page = mmap(NULL, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
++    f = begin(0x5200); e(0xf9000001); e(0xf9400000); e(RET); end(f);   // str x1, [x0]; ldr x0, [x0]
++    CHECK(call(f, (uint64_t)g_page + 64, 77) == 77 && g_hooked == 1, "the page hook under the interpreter (%d)", g_hooked);
++    // floating point through a call: fadd d0, d8, d9 with the caller's d8 and d9
++    f = begin(0x5300); e(0x1e692900); e(0x9e660000); e(RET); end(f);   // fmov x0, d0
++    double d = 17; uint64_t db; memcpy(&db, &d, 8); CHECK(call(f, 0, 0) == db, "fadd");
++    // an image: a page the CPU runs, which holds at 0x8000 the block the game knows at 0x6000
++    f = begin(0x8000); mov64(1, 5); e(0x8b010000); e(RET);
++    memcpy(g_mem + 0x6000, f, 24); CHECK(!mprotect(g_mem + 0x8000, 0x4000, PROT_READ | PROT_EXEC), "seal"); sys_icache_invalidate(g_mem + 0x8000, 0x4000); jitrun_native(0x8000, 0x4000, 1);
++    jitrun_wrote(0x6000, 24, 0x8000); jitrun_wrote(0x5800, 16, 0x8100); jitrun_wrote(0x7000, 16, 0x8200);   // in any order
++    CHECK(jitrun_where(0x6004) == 0x8004 && jitrun_where(0x5800) == 0x8100 && jitrun_where(0x700c) == 0x820c && jitrun_where(0x7010) == 0x7010 && jitrun_where(0x5000) == 0x5000, "where");
++    W[0x6000 / 4 + 4] = 0;   // the copy is spoilt: only the image's gives the answer
++    CHECK(call(g_mem + 0x6000, 1, 0) == 6, "sent on to the image");
++    f = begin(0x6400); e(PUSH); mov64(8, (uint64_t)g_mem + 0x8000); e(0xd63f0100); e(POP); e(RET); end(f); CHECK(call(f, 10, 0) == 15, "interpreted code calls the image's");
++    f = begin(0x6000); e(0x91000800); e(RET); end(f); CHECK(jitrun_where(0x6000) == 0x6000 && call(f, 1, 0) == 3, "written over: no longer the image's");
++    // threads: a loop of eight calls out each
++    g_loop = begin(0x9000 - 0x4000 + 0x7000); e(PUSH); e(0xa9bf53f3); e(0xaa0103f4); e(0xd2800113);   // stp x19, x20; mov x20, x1; mov x19, #8
++    uint64_t top = g_at; e(0xd1001c00); mov64(8, (uint64_t)rude); e(0xd63f0100); e(0x8b140000); e(0xf1000673); e(0x54000001u | ((uint32_t)((int64_t)(top - g_at) / 4) & 0x7ffff) << 5); e(0xa8c153f3); e(POP); e(RET); end(g_loop);   // sub #7, call, add, subs, b.ne
++    pthread_t th[8]; for (uint64_t i = 0; i < 8; i++) pthread_create(&th[i], NULL, worker, (void *)(i * 1000)); for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
++    // the crash report of a load the interpreter makes from nowhere says where the game's code was
++    f = begin(0x5400); e(PUSH); e(0xf9400000); e(POP); e(RET); end(f);
++    char rep[] = "/tmp/t_jit_run.XXXXXX"; int fd = mkstemp(rep); pid_t kid = fork();
++    if (!kid) { dup2(fd, 2); call(f, 0x40, 0); _exit(0); }
++    int st = 0; waitpid(kid, &st, 0); static char txt[1 << 16]; ssize_t got = pread(fd, txt, sizeof txt - 1, 0); close(fd); unlink(rep);
++    CHECK(got > 0 && WIFEXITED(st) && WEXITSTATUS(st) > 128 && strstr(txt, "generated code last from +0x5400"), "the crash report (status %#x, %zd bytes)", st, got);
++    jitrun_end();
++    puts("ok: t_jit_run");
++    return 0;
++}
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -700,7 +700,8 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - selecting a title logs `init takeover: jit::Initialize`, then aborts at `main+0x8f1eb4` before `CreateJitEnvironment`. → [JIT initialization returns a result](../reference/services.md#jit-initialization-returns-a-result)
+ - a second `nn::jit::CreateJitEnvironment` for the same plugin, after `DestroyJitEnvironment`, crashes with SIGSEGV in `nro_load_alone` (a `memcpy` from address 0) right after `NRO <name> loaded alone (load 2, …)`. → [A JIT plugin loaded a second time crashed](../reference/services.md#a-jit-plugin-loaded-a-second-time-crashed)
+ - none seen on a game. A JIT plugin's undefined weak import could end up pointing into a game NRO, though the plugin runs, on Horizon, in the jit service's own process and links with nothing of the game's; a second `CreateJitEnvironment` before the first was destroyed reset the live plugin's data under it; a plugin's deactivation skipped the loader's locks and its check of stacks borrowing NRO data. → [A JIT plugin loaded alone took bindings from the game's NROs](../reference/services.md#a-jit-plugin-loaded-alone-took-bindings-from-the-games-nros)
+-- `[RED] jit::GenerateCode command <n>: request <key> … is not in the image …: capture it on the Mac (DM_JIT_CAPTURE) and rebuild the image`, then the game crashes there (the iPhone, or the Mac with `DM_JIT_SERVE`). → [`nn::jit` served from an image on iOS](../reference/services.md#nnjit-served-from-an-image-on-ios)
++- `FATAL jit::CreateJitEnvironment: iOS runs no code generated at run time`, or a game that starts only with an image made on a Mac and stops at the first block that image lacks. → [`nn::jit` on iOS: the plugin runs, its code is interpreted](../reference/services.md#nnjit-on-ios-the-plugin-runs-its-code-is-interpreted)
++- `[RED] jit::GenerateCode command <n>: request <key> … is not in the image …: capture it on the Mac (DM_JIT_CAPTURE) and rebuild the image`, then the game crashes there (the iPhone, or the Mac with `DM_JIT_SERVE`). → [`nn::jit` served from an image without the plugin](../reference/services.md#nnjit-served-from-an-image-without-the-plugin)
+ - controller-button icons in text show as `?`. → [Nintendo-extension glyphs for button icons](../reference/services.md#nintendo-extension-glyphs-for-button-icons)
+ - on a phone, `GetSharedFontLoadState` would report "not loaded". → [Shared fonts on iOS](../reference/services.md#shared-fonts-on-ios)
+ - a crash after the shared fonts load, looking up the "?" glyph (`nro0+0xaef8a8`, a null pointer from nn::font's texture cache), with `ScalableFontEngine::LoadFont` returning 201 on one engine and 0 on another, and `SetFont` 301. → [Shared font stand-ins sized for the game's font engines](../reference/services.md#shared-font-stand-ins-sized-for-the-games-font-engines)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -137,10 +137,13 @@ DM_JC1	switch	`0` stops the Mac host from reading original (Switch 1) Joy-Cons f
+ DM_JC1_LOG	diagnostic	`=1` logs each Joy-Con's handshake, its factory IMU and stick calibrations and its failed output reports; `=2` adds one line a second with the gravity and the rotation the host hands the game, per Joy-Con, `=3` the raw counts against the origin and the learned rest instead; each also logs every handshake the watchdog repeats; Mac only
+ DM_JC1_SIDE	switch	`=L` or `=R` picks which half of a pair of original Joy-Cons also feeds the player's merged six-axis stream, which a game that supports no Joy-Con style reads (the default: the right one, or the left one when the right one is not streaming); each half always feeds its own Joy-Con's stream; Mac only
+ DM_JCMS_LOG	diagnostic	`=1` logs the game's Joy-Con mouse sensor and pointer calls (JcmsState reads, Nmouse handles, states and positions), at most once a second each
+-DM_JIT_CAPTURE	path	Folder the Mac host writes what a game's `nn::jit` plugin makes to, one `<key>.jit` per request, for `dm/tools/jit_capture.py`; the NSP script sets it
+-DM_JIT_LOG	diagnostic	`1` logs every `nn::jit` `GenerateCode` request
++DM_JIT_CAPTURE	path	Folder for what a game's `nn::jit` plugin makes. The Mac host writes one `<key>.jit` per request, for `dm/tools/jit_capture.py`; the NSP script sets it. On an iPhone (and with `DM_JIT_INTERP=1`) the code an image lacks, once the interpreter takes `DM_JIT_IMAGE_LOAD` percent of a core; the app sets it
++DM_JIT_IMAGE_LOAD	switch	The share of a core, in percent, that the interpreter must take before what a game's `nn::jit` plugin made is captured for the app's next build (default 10; `0`: from the start)
++DM_JIT_INTERP	switch	`1` (Mac) runs a game's `nn::jit` code as an iPhone does: the plugin writes to memory that is not executable, and the interpreter runs it, or the CPU a `DM_JIT_SERVE` image's copy; the default on iOS
++DM_JIT_LOG	diagnostic	`1` logs every `nn::jit` `GenerateCode` request and, about every million calls out of the interpreter, what it has run
+ DM_JIT_MISS_DUMP	diagnostic	Folder for the input of each `nn::jit` request a served image lacks
+-DM_JIT_SERVE	path	Folder of a `nn::jit` image (`jit.img`, `jit.tsv`, `jit.out`): the Mac serves requests from it as the iOS app does, and the plugin does not run
++DM_JIT_SERVE	path	Folder of a `nn::jit` image (`jit.img`, `jit.tsv`, `jit.out`). On an iPhone, and with `DM_JIT_INTERP=1`, the CPU runs what the image holds of the plugin's code and the interpreter the rest; otherwise the Mac answers requests from it and the plugin does not run
++DM_JIT_SPAN	switch	Megabytes of address space taken for a game's `nn::jit` code memory where that code is interpreted (default 128, never more than the game asks for)
+ DM_KBD	diagnostic	`=<text>`: the system keyboard returns that text as OK without showing an input box; unset with no window, it returns cancel
+ DM_KBD_PLAYER	player	`own` makes the Mac keyboard player 1 on its own, with controllers from player 2 on (by default the first controller shares player 1 with the keyboard). `separate` gives all keyboards one separate player slot claimed on first mapped key press. `each` reads each physical keyboard through IOKit HID (`kbd_hid_mac.h`) so every keyboard joins as a player of its own on first mapped key press, playing as `separate` until macOS Input Monitoring is granted and the app restarts. Combine with `DM_PAD_PRESS_TO_JOIN=1` to pick player order across keyboards and controllers. Launcher setting (Keyboard mode)
+ DM_KEEP_ALIAS_CUTS	diagnostic	`=1` (Mac): keeps rewriter cuts marked `ALIAS_CUT` in place at load instead of restoring the original bytes on a 64 GB alias region (`loader.c` `undo_alias_cuts`); `scripts/build_ipa_from_nsp.py`'s `region_check` sets it so derived-profile checks measure the iPhone binary's reservations
+diff --git a/docs/reference/services.md b/docs/reference/services.md
+--- a/docs/reference/services.md
++++ b/docs/reference/services.md
+@@ -2180,14 +2180,31 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
+ - **Found on:** no game; the audit of the review's JIT fix (step 15). [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md) is the one game that loads a plugin.
+ - **Check:** `t_nro`: with the plugin loaded alone, a linked NRO that defines the plugin's undefined weak import is loaded (the main module's import is bound to it, the plugin's stays 0) and unloaded; a second load alone while it is loaded is refused in a child process and leaves its data as it was; `nro_unload_alone` ends it, and the reload is as rewritten; a module with no initialized data reloads with a zero bss. Without the rebind change the isolation check fails.
+ 
+-### `nn::jit` served from an image on iOS
++### `nn::jit` on iOS: the plugin runs, its code is interpreted
++
++- **Symptom:** `FATAL jit::CreateJitEnvironment: iOS runs no code generated at run time`, or a game that starts only with an image made on a Mac and stops at the first block that image lacks.
++- **Cause:** iOS executes only signed code. The plugin is signed (one of the game's rewritten NROs); what it writes is not.
++- **Fix:** the plugin runs on the device as on the Mac, and writes into plain memory: a window that is its `sys_rx` mapping, while the addresses in the code are the game's, `user_rx` (Horizon's service keeps two mappings too). Its outputs are used as they are. Its code lies in the code memory, which is readable and writable but not executable, and `a64_interp.h` interprets it:
++  - *In.* The game calls or jumps there, the instruction fetch faults, and `crash.c` asks `jit_exec_fault` (`hle_jit_run.c`) before the page tracking hooks. The registers go into the thread's context and the thread leaves the signal handler into the interpreter, on a small stack of its own (the code moves the game's sp).
++  - *Out and back.* A jump out restores every register and leaves through the register that held the target. A call out gets `dm_jit_pad` as its return address, which goes on interpreting where the call returns: no fault for a return. The addresses wait on a stack beside the sp of their call.
++  - *The interpreter.* One 64-bit op an instruction, decoded the first time it runs, dispatched by computed goto; `movz` + `movk` runs are one op. Floating point runs on the CPU's own instruction under the game's FPCR. An instruction it does not know stops the app by name: `[RED] jit: the interpreter does not know the instruction …`. Atomics are not known on purpose; Super Mario 64's plugin emits none (3.56 million instructions, 43,743 distinct words, all known).
++  - *An image* (optional) holds the code signed, position-independent (`jit.img`, next section), mapped read + execute at the code memory's start. Each piece the plugin writes is compared with it in the layout of that run, addresses as `adrp` + `add` and everything else word for word: found, the CPU runs the image's copy (elsewhere than the game asked: the output is moved by the `jit_out_code` row, or a jump there is sent on by the fault handler); not found, it is interpreted. An image of another build, of other modules or without room in the address space is said in red and left alone.
++  - *Captures.* When the interpreter takes `DM_JIT_IMAGE_LOAD` percent of a core (10), what the plugin made goes to `DM_JIT_CAPTURE`: `.jit` files without outputs, `base` (the image and modules of the run). One capture is enough, as no output has to be told from an address. The app's next build makes or extends the image (iBuilderNX `jit_device.rs`).
++- **Measured** (M1 Pro, 60 s from the title to the castle grounds, no image): the emulation thread takes 4.6 s of CPU instead of 2.9, the game keeps its 30 fps. 36,000 stretches a frame of 9 instructions each: Super Mario 64's own code is precompiled in an NRO, and what the plugin makes only calls it. So Super Mario 64 stays at 3 to 4 % of a core and nothing is captured.
++- **Try it on the Mac:** `DM_JIT_INTERP=1`, with `DM_JIT_SERVE=<dir>` for an image. `DM_JIT_LOG=1` counts entries and stretches.
++- **Check:** `make -C dm/host/tests GAME=<id> jit`: `t_a64_interp` runs the same words on the CPU (a `MAP_JIT` page) and in the interpreter with random registers, flags, FPCR, NaNs and denormals; `t_jit_run` enters, leaves through every register, nests, skips frames with `longjmp`, stores to a watched page, runs eight threads.
++- **Open:** not run on a device yet. A block met in play by a game without a `jit_out_code` row is interpreted even with an image when it shares a 16 KB page with one the image lacks.
++- **Found on:** [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md).
++
++### `nn::jit` served from an image without the plugin
+ 
+ - **Symptom:** `[RED] jit::GenerateCode command <n>: request <key> … is not in the image …: capture it on the Mac (DM_JIT_CAPTURE) and rebuild the image`, then the game crashes there (the iPhone, or the Mac with `DM_JIT_SERVE`).
+-- **Cause:** iOS runs no code made at run time, so the plugin's output must come from the Mac. That output depends on where the code memory and the modules are (the plugin builds every host address as `movz` + three `movk`), and two things only the game's code tells: which bytes of a request's data make the request, and where its output lists the code's entry points, which the game computes from the address it asked for.
+-- **Fix:** the Mac host captures each request once with the layout it was made in (`DM_JIT_CAPTURE=<dir>`, `<key>.jit`; the key is the command, the data size, the data and the input's SHA-256, an input over 1 MB by size only). `dm/tools/jit_capture.py` builds the image (`jit.img`, `jit.tsv`, `jit.out`): each address sequence into the code memory or a module becomes `adrp` + `add` + two `nop`s to a canonical layout (the code memory at 0, the modules after it, 16 KB aligned); requests the captures placed differently go after the others, with their branches out of the block moved; output words that are host addresses become relocations, found as the words that differ between two captures in different layouts (a request captured once must hold none). The profile keys `jit_key_data` and `jit_out_code` say the rest ([dm/games/README.md, Keys](../../dm/games/README.md#keys)). Serving (iOS; the Mac with `DM_JIT_SERVE=<dir>`): the plugin is never loaded; the image is mapped at the layout's base (iOS: the executable's `__TEXT,__dm<tag>_jit` section, `gen_embed.py --jit`), and every module it names at its offset in one reservation (`loader.c` `jit_layout_init`; the image's layout must match each module's size, else the host stops); `Control` does nothing, and `GenerateCode` finds the request by its key and returns the image's code range, the data bytes and the output with its relocations applied. The NSP script's iPhone build of a program whose `main` imports `nn::jit::CreateJitEnvironment` boots it twice headless with `DM_JIT_CAPTURE` (`capture_jit`) and adds every other folder in `jit_capture/`; a Mac build's run command captures play into `jit_capture/play`. A request already in the folder is not captured again, so a session whose code memory lies elsewhere than every earlier one's (one that started after an in-process program switch) may hold only its later requests, whose code calls boot code it did not capture: the builder leaves such a session out with a red line (`capture session <base> left out …`, with how many of its requests no other session has) and builds from the rest. `DM_JIT_MISS_DUMP=<dir>` writes a missing request's input.
++- **Cause:** a host that does not run the plugin (the Mac with `DM_JIT_SERVE` alone; the iPhone before it interpreted the plugin's code, above) needs the plugin's output from a capture. That output depends on where the code memory and the modules are (the plugin builds every host address as `movz` + three `movk`), and two things only the game's code tells: which bytes of a request's data make the request, and where its output lists the code's entry points, which the game computes from the address it asked for.
++- **Fix:** the Mac host captures each request once with the layout it was made in (`DM_JIT_CAPTURE=<dir>`, `<key>.jit`; the key is the command, the data size, the data and the input's SHA-256, an input over 1 MB by size only). `dm/tools/jit_capture.py` builds the image (`jit.img`, `jit.tsv`, `jit.out`): each address sequence into the code memory or a module becomes `adrp` + `add` + two `nop`s to a canonical layout (the code memory at 0, the modules after it, 16 KB aligned); requests the captures placed differently go after the others, with their branches out of the block moved; output words that are host addresses become relocations, found as the words that differ between two captures in different layouts (a request captured once must hold none). The profile keys `jit_key_data` and `jit_out_code` say the rest ([dm/games/README.md, Keys](../../dm/games/README.md#keys)). Serving (the Mac with `DM_JIT_SERVE=<dir>`): the plugin is never loaded; the image is mapped at the layout's base (iOS: the executable's `__TEXT,__dm<tag>_jit` section, `gen_embed.py --jit`), and every module it names at its offset in one reservation (`loader.c` `jit_layout_init`; the image's layout must match each module's size, else the host stops); `Control` does nothing, and `GenerateCode` finds the request by its key and returns the image's code range, the data bytes and the output with its relocations applied. The NSP script's iPhone build of a program whose `main` imports `nn::jit::CreateJitEnvironment` boots it twice headless with `DM_JIT_CAPTURE` (`capture_jit`) and adds every other folder in `jit_capture/`; a Mac build's run command captures play into `jit_capture/play`. A request already in the folder is not captured again, so a session whose code memory lies elsewhere than every earlier one's (one that started after an in-process program switch) may hold only its later requests, whose code calls boot code it did not capture: the builder leaves such a session out with a red line (`capture session <base> left out …`, with how many of its requests no other session has) and builds from the rest. `DM_JIT_MISS_DUMP=<dir>` writes a missing request's input.
+ - **Found on:** [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md): command 4's request struct leaves 4 padding bytes uninitialised, which differed once the plugin no longer ran; the image is about 14 MB, and the JIT layout a second reservation of 0.96 GB on the iPhone.
+ - **Check:** `test_jit_capture.py` (`dm/tools/tests`).
+-- **Note:** a request the image lacks stops the app there: play that part on the Mac and pack again. Not run on a device yet.
++- **Note:** two captures must differ in where the code memory is. Beside the guest block a mapping of this size finds room only at `0x7000000000`, the same address in every run, and the builder stopped with `may be a host address and the request was captured once`: a capture run now takes a random stretch of addresses there first (macOS ignores an address asked for a `MAP_JIT` mapping).
++
+ ### Nintendo-extension glyphs for button icons
+ 
+ - **Symptom:** controller-button icons in text show as `?`.

@@ -21,38 +21,71 @@ struct LogPane: View {
     let title: Text
     let source: Source
     var maxLines = 400
+    var errorsOnly = false
     @State private var copied = false
+    /// The tail of a `.file`, read off the main thread and again every 2 s while the pane is shown (a build appends to it).
+    @State private var fileText = ""
 
-    init(title: Text, source: Source, maxLines: Int = 400) { self.title = title; self.source = source; self.maxLines = maxLines }
+    init(title: Text, source: Source, maxLines: Int = 400, errorsOnly: Bool = false) {
+        self.title = title
+        self.source = source
+        self.maxLines = maxLines
+        self.errorsOnly = errorsOnly
+    }
     /// A literal title is a localization key: « Dernière partie ».  A file name is NOT: `LogPane(title: Text(verbatim: "gameapp.chain.log"), ...)`.
-    init(title: LocalizedStringKey, source: Source, maxLines: Int = 400) { self.init(title: Text(title), source: source, maxLines: maxLines) }
+    init(title: LocalizedStringKey, source: Source, maxLines: Int = 400, errorsOnly: Bool = false) {
+        self.init(title: Text(title), source: source, maxLines: maxLines, errorsOnly: errorsOnly)
+    }
+
+    static func isErrorOrWarningLine(_ line: Substring) -> Bool {
+        line.contains("[RED]")
+            || line.contains("[ORANGE]")
+            || line.localizedCaseInsensitiveContains("fail")
+            || line.localizedCaseInsensitiveContains("error")
+            || line.localizedCaseInsensitiveContains("warn")
+            || line.localizedCaseInsensitiveContains("refused")
+    }
+
+    static func filterLines(_ text: String, errorsOnly: Bool) -> String {
+        guard errorsOnly else { return text }
+        let matched = text.split(separator: "\n", omittingEmptySubsequences: false).filter(isErrorOrWarningLine)
+        return matched.joined(separator: "\n")
+    }
 
     private var text: String {
         switch source {
         case .text(let t):
             return t
-        case .file(let name):
-            let url = Engine.documents.appendingPathComponent(name)
-            guard let h = try? FileHandle(forReadingFrom: url) else { return "" }
-            defer { try? h.close() }
-            // The chain's logs are append-only and can be megabytes: read only the tail via seek.
-            let cap: UInt64 = 96 * 1024
-            let size = (try? h.seekToEnd()) ?? 0
-            let from = size > cap ? size - cap : 0
-            try? h.seek(toOffset: from)
-            let slice = (try? h.readToEnd()) ?? Data()
-            let s = String(decoding: slice, as: UTF8.self)
-            return from == 0 ? s : "…\n" + s
+        case .file:
+            return fileText
         }
     }
 
+    nonisolated private static func readTail(_ url: URL) -> String {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? h.close() }
+        // The chain's logs are append-only and can be megabytes: read only the tail via seek.
+        let cap: UInt64 = 96 * 1024
+        let size = (try? h.seekToEnd()) ?? 0
+        let from = size > cap ? size - cap : 0
+        try? h.seek(toOffset: from)
+        let slice = (try? h.readToEnd()) ?? Data()
+        let s = String(decoding: slice, as: UTF8.self)
+        return from == 0 ? s : "…\n" + s
+    }
+
+    private var displayedText: String {
+        Self.filterLines(text, errorsOnly: errorsOnly)
+    }
+
     var body: some View {
+        let shown = displayedText
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 title.font(.hyper(13, .semibold)).foregroundStyle(Theme.text)
                 Spacer()
                 Button {
-                    UIPasteboard.general.string = LogRedactor.redact(tail(text))   // what is pasted elsewhere is scrubbed, as a shared zip is
+                    UIPasteboard.general.string = LogRedactor.redact(tail(shown))   // what is pasted elsewhere is scrubbed, as a shared zip is
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
                 } label: {
@@ -76,15 +109,23 @@ struct LogPane: View {
             }
 
             ScrollView {
-                (text.isEmpty ? Text("vide") : Text(verbatim: tail(text)))
+                (shown.isEmpty ? Text("vide") : Text(verbatim: tail(shown)))
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(text.isEmpty ? Theme.dim : Theme.muted)
+                    .foregroundStyle(shown.isEmpty ? Theme.dim : Theme.muted)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
             }
             .frame(maxHeight: 220)
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.28)))
+        }
+        .task(id: source) {
+            guard case .file = source, let url = source.url else { return }
+            while !Task.isCancelled {
+                let now = await Task.detached(priority: .userInitiated) { Self.readTail(url) }.value
+                if now != fileText { fileText = now }
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 

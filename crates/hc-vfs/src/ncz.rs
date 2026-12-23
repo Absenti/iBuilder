@@ -575,12 +575,21 @@ impl Ncz {
             });
         }
 
-        // The spans must tile the NCA from 0x4000: sorted, gapless, non-overlapping.  Anything else
-        // means the stream's byte *i* is not the NCA's byte 0x4000 + i, which is the one assumption
-        // every read below makes.
+        // The spans must tile the NCA contiguously. Most NCAs start their first section at 0x4000,
+        // but small NCAs (especially DLC `.nsz`/`.xcz`, C2-C-2.36) start at 0xC00 (right after the
+        // 0xC00-byte NCA header). Bytes 0x0000..0x4000 are stored uncompressed at the front of the
+        // `.ncz`, so any section overlap in [0xC00..0x4000) is still encrypted on disk and must be
+        // decrypted here so `read_at` always returns plaintext section bytes across the 0x4000 seam.
         let mut spans = sections.clone();
         spans.sort_by_key(|s| s.offset);
-        let mut at = HEADER_LEN as u64;
+        let start = spans[0].offset;
+        if !(0xC00..=HEADER_LEN as u64).contains(&start) {
+            return Err(Error::Spans(format!(
+                "non contiguës: la première section commence à 0x{start:x}, attendu entre 0xc00 et 0x{:x}",
+                HEADER_LEN
+            )));
+        }
+        let mut at = start;
         for s in &spans {
             if s.offset != at {
                 return Err(Error::Spans(format!(
@@ -588,12 +597,45 @@ impl Ncz {
                     s.offset
                 )));
             }
-            at += s.size;
+            at = at
+                .checked_add(s.size)
+                .ok_or_else(|| Error::Implausible("taille totale des sections déborde".into()))?;
         }
         let len = at;
-        let stream = len - HEADER_LEN as u64;
+        let stream = len.saturating_sub(HEADER_LEN as u64);
         if stream == 0 {
             return Err(Error::Implausible("aucune donnée après l'en-tête".into()));
+        }
+        for s in &spans {
+            if s.offset >= HEADER_LEN as u64 {
+                break;
+            }
+            let slice_start = s.offset as usize;
+            let slice_end = s.offset.saturating_add(s.size).min(HEADER_LEN as u64) as usize;
+            if slice_start < slice_end && s.crypto == Crypto::Ctr {
+                let upper = u64::from_be_bytes(s.counter[..8].try_into().unwrap());
+                let aligned = (s.offset / 0x10) * 0x10;
+                let skip = (s.offset - aligned) as usize;
+                if skip == 0 {
+                    crate::ctr::Ctr::decrypt(
+                        &s.key,
+                        upper,
+                        s.offset,
+                        &mut header[slice_start..slice_end],
+                    );
+                } else {
+                    let cipher = ibuilder_shadersplit::aes::Aes128::new(&s.key);
+                    let mut counter = [0u8; 16];
+                    counter[..8].copy_from_slice(&upper.to_be_bytes());
+                    counter[8..].copy_from_slice(&(aligned / 0x10).to_be_bytes());
+                    crate::ctr::xor_keystream_from(
+                        &cipher,
+                        &mut counter,
+                        skip,
+                        &mut header[slice_start..slice_end],
+                    );
+                }
+            }
         }
 
         let mut b = [0u8; BLOCK_HEADER];
@@ -612,6 +654,13 @@ impl Ncz {
                 stream,
             }
         } else if b[..8] == BLOCK_MAGIC {
+            if body_at + BLOCK_HEADER as u64 > size {
+                return Err(Error::TooShort {
+                    what: "en-tête NCZBLOCK",
+                    need: body_at + BLOCK_HEADER as u64,
+                    have: size,
+                });
+            }
             file.read_exact_at(&mut b, base + body_at)?;
             let (version, kind, exp) = (b[8], b[9], b[11]);
             let blocks = u32::from_le_bytes(b[12..16].try_into().unwrap());
@@ -1123,7 +1172,7 @@ mod tests {
     fn open_bytes(bytes: &[u8]) -> (std::path::PathBuf, Ncz) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let mut p = std::env::temp_dir();
+        let mut p = ibuilder_testkit::temp_dir();
         p.push(format!(
             "hc-vfs-ncz-{}-{}.bin",
             std::process::id(),
@@ -1272,10 +1321,50 @@ mod tests {
         assert!(matches!(open_bytes_try(&bad), Err(Error::Implausible(_))));
     }
 
+    #[test]
+    fn accepts_dlc_section_starting_at_0xc00_and_decrypts_header_prefix() {
+        // C2-C-2.36: DLC NCAs can start their first section at 0xC00. Bytes [0xC00..0x4000) live
+        // encrypted inside the uncompressed 0x4000-byte NCZ header, while [0x4000..len) come from
+        // the decrypted zstd stream.
+        let key = [0xABu8; 16];
+        let upper = 0x0001_0002_0003_0004u64;
+        let mut counter = [0u8; 16];
+        counter[..8].copy_from_slice(&upper.to_be_bytes());
+
+        let prefix_plain: Vec<u8> = (0..(HEADER_LEN - 0xC00))
+            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let tail_plain = payload(0x2000);
+        let total_section_len = (prefix_plain.len() + tail_plain.len()) as u64;
+
+        let mut raw = vec![0u8; HEADER_LEN];
+        raw[0xC00..HEADER_LEN].copy_from_slice(&prefix_plain);
+        crate::ctr::Ctr::decrypt(&key, upper, 0xC00, &mut raw[0xC00..HEADER_LEN]);
+
+        raw.extend_from_slice(b"NCZSECTN");
+        raw.extend_from_slice(&le64(1));
+        raw.extend_from_slice(&le64(0xC00));
+        raw.extend_from_slice(&le64(total_section_len));
+        raw.extend_from_slice(&le64(3)); // Crypto::Ctr
+        raw.extend_from_slice(&le64(0));
+        raw.extend_from_slice(&key);
+        raw.extend_from_slice(&counter);
+        raw.extend_from_slice(&zstd::bulk::compress(&tail_plain, 1).unwrap());
+
+        let (p, ncz) = open_bytes(&raw);
+        let _guard = std::fs::remove_file(&p);
+        assert_eq!(ncz.len(), 0xC00 + total_section_len);
+
+        let mut got = vec![0u8; total_section_len as usize];
+        ncz.read_at(0xC00, &mut got).unwrap();
+        assert_eq!(&got[..prefix_plain.len()], &prefix_plain[..]);
+        assert_eq!(&got[prefix_plain.len()..], &tail_plain[..]);
+    }
+
     fn open_bytes_try(bytes: &[u8]) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let mut p = std::env::temp_dir();
+        let mut p = ibuilder_testkit::temp_dir();
         p.push(format!(
             "hc-vfs-ncz-bad-{}-{}.bin",
             std::process::id(),
@@ -1295,7 +1384,7 @@ mod tests {
     fn write_tmp(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let mut p = std::env::temp_dir();
+        let mut p = ibuilder_testkit::temp_dir();
         p.push(format!(
             "hc-vfs-ncz-{tag}-{}-{}.bin",
             std::process::id(),
@@ -1503,6 +1592,31 @@ mod tests {
         // More blocks than stored bytes after the table: refused before the table is built.
         let e = block_entry(12, 2, 0x1001, &[0, 0], &[], 0x1001);
         assert!(matches!(open_bytes_try(&e), Err(Error::TooShort { .. })));
+
+        // G-2.10: truncated NCZBLOCK header (has the 8-byte magic, fewer than 24 header bytes)
+        // must fail with TooShort both standalone and inside a larger container slice.
+        let full = block_entry(12, 1, 0x1000, &[0x1000], &vec![0u8; 0x1000], 0x1000);
+        let body_at = (HEADER_LEN + 0x10 + SECTION_LEN) as u64;
+        let trunc_len = (body_at + 12) as usize;
+        assert!(matches!(
+            open_bytes_try(&full[..trunc_len]),
+            Err(Error::TooShort {
+                what: "en-tête NCZBLOCK",
+                need,
+                have,
+            }) if need == body_at + BLOCK_HEADER as u64 && have == trunc_len as u64
+        ));
+        let p = write_tmp("nczblock-hdr-slice", &full);
+        let f = File::open(&p).unwrap();
+        assert!(matches!(
+            Ncz::open_with(&f, 0, trunc_len as u64, "e.ncz", Envelope::Pfs0, true),
+            Err(Error::TooShort {
+                what: "en-tête NCZBLOCK",
+                need,
+                have,
+            }) if need == body_at + BLOCK_HEADER as u64 && have == trunc_len as u64
+        ));
+        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -1613,5 +1727,81 @@ mod tests {
         );
 
         std::fs::remove_file(&p).ok();
+    }
+
+    /// `NCZBLOCK` version 1 (older nsz writers) and multi-section `NCZSECTN` inside an `.xcz`
+    /// (`Envelope::Hfs0` with explicit opt-in) decode identically across block and section boundaries.
+    #[test]
+    fn nczblock_v1_and_multisection_hfs0_decode_across_boundaries() {
+        let body = payload(3 * (1 << 14) + 513);
+        let mut block = block_body(&body, 14);
+        block[0] = 1; // NCZBLOCK version 1
+        let sections = [
+            (0x4000u64, 0x6000u64),
+            (0xa000u64, 0x4000u64),
+            (0xe000u64, body.len() as u64 - 0xa000),
+        ];
+        let entry = build(&sections, &block, false);
+        let p = write_tmp("v1-hfs0", &entry);
+        let ncz = open_path(&p, entry.len() as u64, true).unwrap();
+        assert_eq!(ncz.sections().len(), 3);
+        assert_eq!(
+            ncz.layout(),
+            Layout::Blocks {
+                block_size: 1 << 14,
+                blocks: 4,
+            }
+        );
+
+        // Read across both section boundaries and 16 KiB block boundaries.
+        let mut got = vec![0u8; body.len()];
+        let mut at = 0usize;
+        for step in [777usize, 0x4001, 0x5555, body.len()] {
+            if at >= body.len() {
+                break;
+            }
+            let n = step.min(body.len() - at);
+            ncz.read_at(0x4000 + at as u64, &mut got[at..at + n])
+                .unwrap();
+            at += n;
+        }
+        assert_eq!(got, body);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Single-block `NCZBLOCK` whose payload is smaller than one block (both raw and zstd-compressed).
+    #[test]
+    fn nczblock_single_short_block_decodes_raw_and_zstd() {
+        let raw_payload = payload(1024);
+        let raw_entry = block_entry(
+            14,
+            1,
+            raw_payload.len() as u64,
+            &[raw_payload.len() as u32],
+            &raw_payload,
+            raw_payload.len() as u64,
+        );
+        let (p1, n1) = open_bytes(&raw_entry);
+        let mut buf = vec![0u8; raw_payload.len()];
+        n1.read_at(0x4000, &mut buf).unwrap();
+        assert_eq!(buf, raw_payload);
+        std::fs::remove_file(p1).ok();
+
+        let zstd_payload = vec![0x42u8; 4096];
+        let comp = zstd::bulk::compress(&zstd_payload, 3).unwrap();
+        assert!(comp.len() < zstd_payload.len());
+        let zstd_entry = block_entry(
+            14,
+            1,
+            zstd_payload.len() as u64,
+            &[comp.len() as u32],
+            &comp,
+            zstd_payload.len() as u64,
+        );
+        let (p2, n2) = open_bytes(&zstd_entry);
+        let mut buf2 = vec![0u8; zstd_payload.len()];
+        n2.read_at(0x4000, &mut buf2).unwrap();
+        assert_eq!(buf2, zstd_payload);
+        std::fs::remove_file(p2).ok();
     }
 }

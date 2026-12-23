@@ -94,7 +94,7 @@ fn a_profile_pack_through_the_ffi() {
         assert_eq!(rc, E_PACK_UNTRUSTED);
     }
     assert!(
-        !docs.join("games").exists(),
+        !hc_ota::profiles_dir(&docs).exists() && !docs.join("games").exists(),
         "a refused pack writes nothing"
     );
 
@@ -115,7 +115,10 @@ fn a_profile_pack_through_the_ffi() {
     assert_eq!(j["publisher_name"], "Moi");
     assert_eq!(j["profiles"][0]["action"], "create");
     assert_eq!(j["installable"], true);
-    assert!(!docs.join("games").exists(), "assess writes nothing");
+    assert!(
+        !hc_ota::profiles_dir(&docs).exists() && !docs.join("games").exists(),
+        "assess writes nothing"
+    );
 
     // install, then the list
     let rc = unsafe {
@@ -128,7 +131,15 @@ fn a_profile_pack_through_the_ffi() {
         )
     };
     assert_eq!(rc, 0, "{}", text(&buf));
-    assert!(docs.join("games/0100AAAAAAAAAAAA/game.tsv").is_file());
+    assert!(
+        hc_ota::profiles_dir(&docs)
+            .join("0100AAAAAAAAAAAA/game.tsv")
+            .is_file()
+    );
+    assert!(
+        !docs.join("games").exists(),
+        "profile packs must never create ghost game folders under Documents/games"
+    );
     let need =
         unsafe { ibuilder_profiles_installed(d.as_ptr(), buf.as_mut_ptr(), buf.len() as i32) };
     let j: serde_json::Value = serde_json::from_str(&text(&buf)).unwrap();

@@ -63,7 +63,7 @@ struct ExperimentalRow: Equatable {
         ExperimentalRow(key: "memless", offValue: "0", onValues: ["1"], onPrefix: nil),
         ExperimentalRow(key: "mip_skip", offValue: "off", onValues: ["1", "2", "3", "512", "256"], onPrefix: nil),
         ExperimentalRow(key: "upscaler", offValue: "off", onValues: [], onPrefix: "metalfx_"),
-        ExperimentalRow(key: "framegen", offValue: "off", onValues: ["on", "perf", "ultra"], onPrefix: nil),
+        ExperimentalRow(key: "framegen", offValue: "off", onValues: ["on", "perf", "ultra", "eco"], onPrefix: nil),
         ExperimentalRow(key: "pso_mtl4", offValue: "off", onValues: ["bases", "full"], onPrefix: nil),
     ]
 }
@@ -140,6 +140,16 @@ enum FlagDoctorLogic {
 
     static func markerIsBootOnly(_ markerText: String) -> Bool {
         markerText.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "bootonly=1" }
+    }
+
+    /// The game of a session in `gameapp.events.ndjson`: the `title_id` of its `start` line, the last one with this pid (pids come back).
+    static func sessionTitle(pid: Int, in events: String) -> String? {
+        for raw in events.split(whereSeparator: \.isNewline).reversed() {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+                  obj["ev"] as? String == "start", obj["pid"] as? Int == pid else { continue }
+            return obj["title_id"] as? String
+        }
+        return nil
     }
 
     /// `gameapp.config` with `boot_seconds=<seconds>` (the line replaced, or added when the file has none).  The app writes `boot_seconds=0`

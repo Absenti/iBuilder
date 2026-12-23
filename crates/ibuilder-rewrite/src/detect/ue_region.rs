@@ -12,7 +12,11 @@ use ibuilder_a64::bits::rd32;
 use ibuilder_a64::cs::{self, Ins, OP_IMM, OP_MEM, OP_REG, reg_name};
 use std::collections::{BTreeSet, HashMap};
 
-const OPTION: &[u8] = b"SwitchVirtualAddressSpaceSize";
+const OPTIONS: &[&[u8]] = &[
+    b"SwitchVirtualAddressSpaceSize",
+    b"SageVirtualAddressSpaceSize",
+    b"Switch2VirtualAddressSpaceSize",
+];
 const ALLOCATE: &str = "_ZN2nn2os21AllocateAddressRegionEPmm";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -29,6 +33,41 @@ fn is_branch(i: &Ins) -> bool {
     ) || i.mn().starts_with("b.")
 }
 
+/// A separate size doubles as the reserved flag. The same word must guard the call and receive the default just before it.
+fn guarded_size(img: &[u8], start: i64, a: i64, call: i64, last: &HashMap<String, i64>) -> bool {
+    if a < start + 8 {
+        return false;
+    }
+    let guard = cs::disasm(&img[(a - 8) as usize..a as usize], a - 8);
+    if guard.len() != 2 {
+        return false;
+    }
+    let (load, skip) = (&guard[0], &guard[1]);
+    if load.mn() != "ldr" || load.writeback || load.ops.len() < 2 || load.ops[1].ty != OP_MEM {
+        return false;
+    }
+    let size = load.ops[0].reg;
+    let src = &load.ops[1];
+    if !reg_name(size).starts_with('x') || size == src.base || src.index != 0 {
+        return false;
+    }
+    if skip.mn() != "cbnz"
+        || skip.ops.len() < 2
+        || skip.ops[0].reg != size
+        || skip.ops[1].imm != call + 4
+    {
+        return false;
+    }
+    let Some(store) = cs::decode(word(img, call - 4), call - 4) else {
+        return false;
+    };
+    if store.ops.len() < 2 || store.ops[1].ty != OP_MEM {
+        return false;
+    }
+    let dst = &store.ops[1];
+    src.base == dst.base && src.disp == dst.disp && !last.contains_key(reg_name(src.base))
+}
+
 /// (offset of the size store, its register S, the offset of a later instruction that sets x1 to the same constant, or
 /// None) for the bl at `call`, or a reason it is not the engine region's reservation
 fn size_store(
@@ -38,7 +77,7 @@ fn size_store(
 ) -> Result<(i64, Option<u32>, Option<i64>), String> {
     let mut a = call;
     while a - 4 >= start && a - call > -64 {
-        let Some(i) = cs::decode(rd32(img, (a - 4) as usize), a - 4) else {
+        let Some(i) = cs::decode(word(img, a - 4), a - 4) else {
             return Err("StopIteration: undecodable word before the call".into());
         };
         if is_branch(&i) {
@@ -106,9 +145,23 @@ fn size_store(
     let Some(V::Lo(x0)) = vals.get("x0").copied() else {
         return Err("x0 is no base variable".into());
     };
-    stores.retain(|s| s.2 == x0 + 8);
-    let Some(&(off, s, _, val)) = stores.last() else {
-        return Err("no store of the size beside the base variable".into());
+    let adjacent: Vec<_> = stores.iter().copied().filter(|s| s.2 == x0 + 8).collect();
+    let (off, s, val) = if let Some(&(off, s, _, val)) = adjacent.last() {
+        (off, s, val)
+    } else {
+        let no = "no store of the size beside the base variable or to its reservation flag";
+        if stores.len() != 1 {
+            return Err(no.into());
+        }
+        let (off, s, _, val) = stores[0];
+        if off != call - 4
+            || !matches!(val, Some(V::C(_)))
+            || val != vals.get("x1").copied()
+            || !guarded_size(img, start, a, call, &last)
+        {
+            return Err(no.into());
+        }
+        (off, s, val)
     };
     let Some(s) = s else {
         return Err("the size stored is xzr".into());
@@ -223,7 +276,10 @@ pub type Region = (Option<i64>, Option<u32>, Option<i64>, Option<i64>, String);
 type RegionHit = (i64, i64, i64, u32, Option<i64>);
 
 pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Region {
-    if find(img, OPTION, ro_off, data_off).is_none() {
+    if !OPTIONS
+        .iter()
+        .any(|o| find(img, o, ro_off, data_off).is_some())
+    {
         return (None, None, None, None, "no engine region option".into());
     }
     let syms = defined(img);
@@ -279,7 +335,7 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
     } else {
         let mut v = vec![entry];
         let mut a = entry;
-        while a < entry + sym.1 {
+        while a < entry.saturating_add(sym.1).min(text_end) {
             if w(a) >> 26 == 0x25 {
                 v.push(target(a));
             }
@@ -324,4 +380,43 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
         msg.push_str(&format!(", x1 set from it at {x:#x}"));
     }
     (Some(off), Some(s), x1_mov, Some(call), msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(buf: &mut [u8], off: usize, w: u32) {
+        buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    #[test]
+    fn recognizes_switch2_options() {
+        for opt in [
+            b"SageVirtualAddressSpaceSize".as_slice(),
+            b"Switch2VirtualAddressSpaceSize".as_slice(),
+        ] {
+            let mut img = vec![0u8; 0x200];
+            img[0x100..0x100 + opt.len()].copy_from_slice(opt);
+            let (site, _, _, _, why) = find_region(&img, 0x100, 0x100, 0x180);
+            assert!(site.is_none());
+            // Should get past the option check and fail on missing nninitStartup
+            assert!(why.contains("nninitStartup"), "{why}");
+        }
+    }
+
+    #[test]
+    fn size_store_accepts_guarded_size_flag() {
+        // ldr x8, [x19, #0x10]; cbnz x8, call+4; adrp x0, #0; add x0, x0, #0x100; mov x1, #0xf80000000; str x1, [x19, #0x10]; bl #0
+        let mut img = vec![0u8; 0x40];
+        put(&mut img, 0x00, 0xF940_0A68); // ldr x8, [x19, #0x10]
+        put(&mut img, 0x04, 0xB500_00C8); // cbnz x8, +0x18 (0x1c = call+4)
+        put(&mut img, 0x08, 0x9000_0000); // adrp x0, #0
+        put(&mut img, 0x0c, 0x9104_0000); // add x0, x0, #0x100
+        put(&mut img, 0x10, 0xB261_13E1); // mov x1, #0xf80000000
+        put(&mut img, 0x14, 0xF900_0A61); // str x1, [x19, #0x10]
+        put(&mut img, 0x18, 0x9400_0000); // bl #0 (call = 0x18)
+        let got = size_store(&img, 0x18, 0x00).expect("guarded_size should match");
+        assert_eq!(got, (0x14, Some(1), None));
+    }
 }

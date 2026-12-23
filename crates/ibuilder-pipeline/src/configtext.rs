@@ -30,6 +30,8 @@ pub struct ConfigParams {
     pub player: Option<PlayerPaths>,
     /// the game is a Switch 2 `.nup` that exists in Documents: the chain reads it itself
     pub nup_path: Option<PathBuf>,
+    /// the game is an unpacked dump folder (`base/`/`updates/`/`dlc/` or KaiDump): the chain packs it itself
+    pub dump_path: Option<PathBuf>,
     /// the build script's id (`GameAppBuild.Id`)
     pub app_build: String,
     /// the build script's framework id (`GameAppBuild.FrameworkId`): stamped with the framework; an app whose framework id is the same boots it without a rebuild
@@ -69,6 +71,8 @@ pub fn config_text(p: &ConfigParams) -> String {
                 documents.join("shaders").display()
             ));
         }
+    } else if let Some(dump) = &p.dump_path {
+        extra = vec![format!("dump={}", dump.display())];
     } else if let Some(nup) = &p.nup_path {
         // A Switch 2 package: the chain reads it itself (extract_nup) before the profile.
         extra = vec![format!("nup={}", nup.display())];

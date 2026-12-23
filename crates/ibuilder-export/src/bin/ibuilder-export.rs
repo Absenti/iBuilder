@@ -80,6 +80,7 @@ fn main() {
         host_label: None,
         include_shaders: !no_shaders,
         include_romfs: true,
+        include_system: false,
         entitlement_mask: None,
         aoc_full: Vec::new(),
     };

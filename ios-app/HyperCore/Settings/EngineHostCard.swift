@@ -567,7 +567,7 @@ struct EngineHostCard: View {
         guard !downloadingRemotePack else { return }
         // said, not swallowed (the rows are disabled too, but a build may start between a render and the tap)
         guard !busy, !batch.running else {
-            remotePackError = String(localized: "Un build ou un réassemblage est en cours : l'installation attendra qu'il soit fini.")
+            remotePackError = String(localized: "Un build ou un réassemblage est en cours : réessaie quand il sera fini.")
             return
         }
         let cancel = CancelFlag()
@@ -694,7 +694,7 @@ private struct RemoteHostPacksSheet: View {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(Theme.body(13)).foregroundStyle(Theme.error)
                 } else if blocked && !downloading {
-                    Label("Un build ou un réassemblage est en cours : l'installation attendra qu'il soit fini.", systemImage: "hourglass")
+                    Label("Un build ou un réassemblage est en cours : réessaie quand il sera fini.", systemImage: "hourglass")
                         .font(Theme.body(13)).foregroundStyle(Theme.warn)
                 }
                 if !loading {

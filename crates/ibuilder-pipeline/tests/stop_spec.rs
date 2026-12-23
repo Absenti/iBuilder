@@ -109,6 +109,7 @@ fn adapters(rw: Arc<dyn Rewriter>, shaders: Arc<dyn ShaderBackend>) -> Adapters 
     Adapters {
         nup: None,
         nsp: None,
+        dump: None,
         profile: Arc::new(MockProfile::new(TID, "main subsdk0 sdk")),
         rewriter: rw,
         shaders: Some(shaders),
@@ -847,4 +848,78 @@ fn withdrawn_pause_after_cancelled_build_keeps_work_and_resumes_split() {
         1,
         "resumed build must reuse split.ok without re-splitting"
     );
+}
+
+/// A signer during which the player stops the build.
+struct StoppingSigner(u8);
+impl Signer for StoppingSigner {
+    fn sign(&self, framework_dir: &std::path::Path, exe: &str, v: &View<'_>) -> SignOutcome {
+        stop::request(self.0);
+        MockSigner { rc: 0 }.sign(framework_dir, exe, v)
+    }
+}
+
+/// C2-C-2.12: a rebuild cancelled while its framework is signed leaves the game the library it had; paused there it is a finished build, with its own
+#[test]
+fn a_stop_during_the_signature_of_a_rebuild_and_the_games_library() {
+    let _g = serial();
+    for (kind, rc, lib) in [
+        (stop::CANCEL, RC_CANCELLED, "OLD"),
+        (stop::PAUSE, RC_OK, "MOCK-IMAGE"),
+    ] {
+        stop::clear();
+        let mut c = chain("", plain_rw(), plain_shaders());
+        let pack = c.fx.p(&format!("shaders/{TID}"));
+        write(pack.join("b-cc0f2129e1de.img"), "OLD");
+        write(pack.join("shader_map.tsv"), rows(3));
+        write(
+            pack.join("pack.txt"),
+            "made\ton this device\nsplit\tolder\n",
+        );
+        c.fx.ctx.adapters.signer = Arc::new(StoppingSigner(kind));
+        let rep = run_chain(&mut c.fx.ctx);
+        assert_eq!(rep.rc, rc, "{:?}", c.fx.log.lines());
+        assert_eq!(
+            fs::read_to_string(pack.join("b-cc0f2129e1de.img")).unwrap(),
+            lib
+        );
+        // the app removes the work folder of a cancelled build
+        assert_eq!(
+            c.fx.p(&format!("shaders/{TID}.work/staged")).exists(),
+            kind == stop::CANCEL
+        );
+    }
+    stop::clear();
+}
+
+/// C-5.21: a pause that comes while the framework is signed finds a finished build: it is kept as one (its Resume assembled it again). A cancel stays a cancel.
+#[test]
+fn a_pause_during_the_signature_leaves_the_finished_build() {
+    let _g = serial();
+    let mut c = chain("boot_after_build=1", plain_rw(), plain_shaders());
+    let boot = Arc::new(MockBoot::default());
+    c.fx.ctx.adapters.boot = Some(boot.clone());
+    c.fx.ctx.adapters.signer = Arc::new(StoppingSigner(stop::PAUSE));
+    c.fx.ctx.boot_enabled = true;
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_OK, "{:?}", c.fx.log.lines());
+    assert!(rep.all_ok());
+    assert!(c.fx.p("gameapp.framework").is_file() && c.fx.p("pipeline.boot").is_file());
+    assert!(!c.fx.p("gameapp.running").exists());
+    assert!(
+        !c.fx.log.contains("booting the guest"),
+        "{:?}",
+        c.fx.log.lines()
+    );
+
+    stop::clear();
+    let mut c = chain("", plain_rw(), plain_shaders());
+    c.fx.ctx.adapters.signer = Arc::new(StoppingSigner(stop::CANCEL));
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_CANCELLED, "{:?}", c.fx.log.lines());
+    // nothing says there is a game to play: the app's cancel removes the partial build only when it is not stamped (`PartialBuild.discardAfterCancel`)
+    for f in ["gameapp.framework", "pipeline.boot"] {
+        assert!(!c.fx.p(f).exists(), "{f}");
+    }
+    assert!(!c.fx.p(&format!("games/{TID}/source.txt")).exists());
 }

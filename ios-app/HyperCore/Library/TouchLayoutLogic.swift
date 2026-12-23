@@ -208,6 +208,18 @@ enum TouchLayoutLogic {
         return min(min(s.height / 430.0, s.width / 700.0), 1.3)
     }
 
+    /// The small button at the top that opens the app's own bar (`PlayerView`).
+    static let barButton = CGSize(width: 44, height: 24)
+
+    /// Where that button goes from the top centre. The engine's menu button is there with − and + beside it, and the app's covered it: sideways it goes
+    /// past the +, at the largest size the controls can have. Held upright the engine's controls are in the lower half and the middle is free; but with
+    /// the picture on a TV they take the whole phone (`dm_layout_pad_only`), with no room beside the +: it goes under the menu button.
+    static func barButtonShift(_ screen: Screen, onTV: Bool) -> CGSize {
+        let u = min(screen.size.height / 430, 1.3) * 1.2
+        if !screen.isPortrait { return CGSize(width: (52 + 25 + 8) * u + barButton.width / 2, height: 0) }
+        return CGSize(width: 0, height: onTV ? (22 + 24) * u + 2 : 0)
+    }
+
     /// The size's scale: DM_TOUCH_SIZE (small 0.8, medium 1, large 1.2), or the game's DmPadScale override (80, 100, 120 %).
     static func sizeScale(_ size: String?, override percent: Int? = nil) -> CGFloat {
         if let percent, [80, 100, 120].contains(percent) { return CGFloat(percent) / 100 }

@@ -1152,9 +1152,26 @@ pub fn check_space(
     }
     let (mut missing, mut all_there) = (0u64, true);
     for (img, d) in &images {
-        let there = std::fs::metadata(img)
-            .map(|m| image_size(n, *d).map(|w| w == m.len()).unwrap_or(false))
+        let ents = romfs::entries(n, *d);
+        let want_direct = direct_mode(n, &ents, opts).is_ok();
+        let magic_ok = std::fs::File::open(img)
+            .and_then(|mut f| {
+                let mut m = [0u8; 8];
+                std::io::Read::read_exact(&mut f, &mut m)?;
+                Ok(m)
+            })
+            .map(|m| {
+                if want_direct {
+                    &m == crate::romfs_src::IMG_MAGIC_SOURCE
+                } else {
+                    &m == crate::romfs::MAGIC
+                }
+            })
             .unwrap_or(false);
+        let there = magic_ok
+            && std::fs::metadata(img)
+                .map(|m| image_size(n, *d).map(|w| w == m.len()).unwrap_or(false))
+                .unwrap_or(false);
         if !there {
             all_there = false;
             missing = missing.saturating_add(image_need(n, *d, opts)?);

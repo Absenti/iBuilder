@@ -1,0 +1,44 @@
+# iBuilderNX (Claude) 2026-12-22: Super Mario Sunshine names the parts of its alias region it never maps (hard-coded in its main; measured on the Mac up to Delfino Airstrip), so it starts in LiveContainer; the layout of an iPhone 15 Pro was played on the Mac, not on the iPhone yet
+diff --git a/dm/games/010049900F546002/README.md b/dm/games/010049900F546002/README.md
+--- a/dm/games/010049900F546002/README.md
++++ b/dm/games/010049900F546002/README.md
+@@ -16,6 +16,7 @@ Tested on the Mac, 30 fps: the opening, the file select, a new file's plane scen
+ | `launch_param lang8 f32:0.5 f32:1` | [`game.tsv`](game.tsv) | what the launcher hands over, for a run of this program alone; without one the game exits at boot |
+ | 5.75 GB layout: `mem_reserve 0x170000000`, `mem_alias 0x110000000`, `mem_stack 0x10000000`, `app_pool 0x40000000`, `sys_resource 0x800000` | `game.tsv` | see [Memory](#memory) |
+ | Coroutine stack region 1 GB → 64 MB | [`patches.py`](patches.py), `main` build `b21e3733…` | see [Memory](#memory). Binding `build`: a size in Hagi's own code. 1.1.4 is the last update |
++| Load barrier in the GX command buffer's reader | `patches.py`, `main+0x9a198` | the recompiled code stores commands, then the write pointer with a store-release; the GX thread reads the pointer with a plain load, so an Apple core may read the commands from before it. Stale bytes are then parsed as commands: a crash at `main+0x220978` or `main+0xc0280` (an indexed XF load with addresses out of range). Found in the code after four such crashes in 95 runs on the Mac (at the file select, three or four runs at once), none in 41 with it. One more run froze in the plane movie; whether it has the same cause is not known |
+ | `vk_capture.tsv` | profile | the keys of the SPIR-V modules Hagi generates, which end the NSP script's capture |
+ | `.nrolz` collected | [`nro_collect.py`](../../tools/nro_collect.py) | a big-endian u32 size, then one LZ4 block; the collector matches the unpacked image against the NRRs |
+ | `pad_layout full`, `op_mode handheld` | `game.tsv` | as Galaxy: a 3D pad, and Hagi's preset (`hagi.config`) has its pointer on the touch screen in handheld mode. Sunshine reads only the pad |
+@@ -24,6 +25,17 @@ Tested on the Mac, 30 fps: the opening, the file select, a new file's plane scen
+ 
+ Hagi maps the GameCube's 32-bit address space 1:1 in one 4 GB + 2 MB address region, then reserves its coroutine stacks as a second region of 1 GB (`main+0x151218`). The SDK-wide cuts ([The SDK's address-region node area](../../../docs/reference/memory.md#the-sdks-address-region-node-area)) already apply to this `sdk`, so the node area is 62 MB and regions align to 2 MB. Both regions and a heap do not fit the 6 GB iOS allows one reservation unless the second shrinks: Hagi hands its stacks out with a bump allocator and PR #193 measured under 2 MB of them on 1.0.0, so 64 MB is ample. The Mac runs the same layout. The heap region is 1 GB; about 450 MB of it was touched, but Hagi needs more at its start: with a region of 0.81 GB it stops there, with 0.88 GB it runs to Delfino Airstrip. It was 1.25 GB: in LiveContainer (no memory entitlements) the 6 GB block left Metal 0.37 GB of addresses.
+ 
++The 5.75 GB still do not fit there once the four programs of the collection are loaded (5.17 GB in one piece), and the game quit by itself when the end of the alias region was cut. Of the 4.13 GB of the two regions Hagi maps 27 MB: `mem_alias_holes` in `game.tsv` names the rest, and the app lays the block out around it ([An alias region with holes](../../../docs/reference/memory.md#an-alias-region-with-holes)): 4.38 GB in one piece, the heap and stacks inside the first hole, 1.85 GB held in all. Checked on the Mac with the addresses the iPhone would use and the holes filled (`DM_AS_HOLE_FILL=1`): Delfino Airstrip, Mario in control. Not tried on an iPhone yet.
++
++| Alias offset | GameCube address | Mapped |
++|---|---|---|
++| `0x0` | (the SDK's node area) | 4 KB |
++| `0x4000000` | `0x00000000` | 4 KB |
++| `0x84000000` | `0x80000000`, main memory | 24 MB |
++| `0xE4000000` | `0xE0000000`, locked cache | 16 KB |
++| `0x103F00000` | `0xFFF00000` | 2 MB |
++| `0x104400000` | (coroutine stacks) | 60 KB each, 13 of them |
++
+ ## Controls
+ 
+ A talks and picks a block at the file select (stand under one: Mario starts between A and B, where A only jumps), Plus skips scenes; B closes a talk; Minus opens the launcher's pause page.
+diff --git a/dm/games/010049900F546002/game.tsv b/dm/games/010049900F546002/game.tsv
+--- a/dm/games/010049900F546002/game.tsv
++++ b/dm/games/010049900F546002/game.tsv
+@@ -38,6 +38,10 @@ mem_alias	0x110000000
+ mem_stack	0x10000000
+ app_pool	0x40000000
+ sys_resource	0x800000
++# What Hagi never maps of the alias region, so that an iPhone without the memory entitlements can leave it to Metal (docs/reference/memory.md « An alias region with holes »: the 5.75 GB found one free range
++# of 5.17 GB in LiveContainer). Every map up to Delfino Airstrip (DM_SVC=1, from an alias region on a 2 MB boundary): the node area +0x0; then in the GameCube's 4 GB region at +0x4000000 its address 0
++# (4 KB), 0x80000000 (24 MB of main memory), 0xE0000000 (16 KB of locked cache) and 0xFFF00000 (2 MB); the coroutine stacks at +0x104400000 (64 MB region, 0.8 MB used). Kept around them: 8 to 32 MB, the uncached mirror 0xC0000000 and the hardware registers 0xCC000000, which nothing mapped
++mem_alias_holes	0x6000000+0x7c000000 0x86000000+0x3e000000 0xc6000000+0xa000000 0xd0200000+0x11e00000 0xe6000000+0x1c000000 0x108800000+0x7800000
+ 
+ # ---- Shader split ----
+ shader_groups	/data/=data /MarioSunshine/=mariosunshine /.nrr/=nrr

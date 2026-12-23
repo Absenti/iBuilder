@@ -28,6 +28,7 @@ bad()  { printf '  FAIL %s\n' "$1"; FAIL=$((FAIL+1)); }
 skip() { printf '  SKIP %s -- %s\n' "$1" "$2"; skipped=$((skipped+1)); }
 # The claim `$2` is a fixed script text: the values it reads (paths, Info.plist strings) reach it as exported
 # variables, never spliced into its code, so a quote in a path or a forged plist value cannot run anything.
+# the checks pipe into a plain grep, not grep -q: under pipefail, grep -q can stop before the command has written all, and the check failed now and then
 check(){ if bash -o pipefail -c "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
 export IPA WORK APP PLIST TID BID EXE_NAME FW MAN
 
@@ -53,7 +54,7 @@ check "executable $EXE_NAME exists and is executable" "[ -x \"\$APP/\$EXE_NAME\"
 check "the executable keeps its x bit in the archive" "unzip -Z \"\$IPA\" | grep -E \"^-rwx.* Payload/[^/]+\\.app/\$EXE_NAME\$\""
 check "the app's document types, URL schemes, and background tasks stayed behind" \
       "! plutil -extract CFBundleDocumentTypes raw \"\$PLIST\" && ! plutil -extract CFBundleURLTypes raw \"\$PLIST\" && ! plutil -extract LSApplicationQueriesSchemes raw \"\$PLIST\" && ! plutil -extract BGTaskSchedulerPermittedIdentifiers raw \"\$PLIST\""
-check "the executable is arm64" "file -b \"\$APP/\$EXE_NAME\" | grep -q 'Mach-O 64-bit executable arm64'"
+check "the executable is arm64" "file -b \"\$APP/\$EXE_NAME\" | grep 'Mach-O 64-bit executable arm64'"
 nm -gU "$APP/$EXE_NAME" >"$WORK/exe.syms" 2>/dev/null || true   # a missing or non-Mach-O executable: the checks below FAIL, the run goes on
 check "Rust core is linked in the player (ibuilder_version)" "grep -q ' _ibuilder_version$' \"\$WORK/exe.syms\""
 check "engine host is embedded (host-prebuilt.dylib)" "[ -f \"\$APP/host-prebuilt.dylib\" ]"
@@ -61,7 +62,7 @@ check "engine host is embedded (host-prebuilt.dylib)" "[ -f \"\$APP/host-prebuil
 # ---- the game ------------------------------------------------------------------------------------------------------
 FW="$APP/Frameworks/DmGameProbe.framework"
 check "the game is Frameworks/DmGameProbe.framework/DmGameProbe (Mach-O arm64 dylib)" \
-      "file -b \"\$FW/DmGameProbe\" | grep -q 'Mach-O 64-bit dynamically linked shared library arm64'"
+      "file -b \"\$FW/DmGameProbe\" | grep 'Mach-O 64-bit dynamically linked shared library arm64'"
 check "the game framework has its own Info.plist and id" \
       "[ \"\$(plutil -extract CFBundleIdentifier raw \"\$FW/Info.plist\")\" = \"\$BID.DmGameProbe\" ]"
 MAN="$APP/ExportedGame/manifest.tsv"
@@ -70,10 +71,10 @@ check "the manifest says how the game's files travel (romfs full|reference)" "gr
 check "the rewritten modules travel (ExportedGame/extract/flat)" "[ -n \"\$(ls \"\$APP/ExportedGame/extract/flat\" 2>/dev/null)\" ]"
 check "the shader library travels (ExportedGame/pack)" "[ -n \"\$(ls \"\$APP/ExportedGame/pack\" 2>/dev/null)\" ]"
 if grep -q $'^romfs\tfull$' "$MAN"; then
-  check "a full image is DMROMFS1" "head -c 8 \"\$APP/ExportedGame/extract/RomFS.img\" | grep -q DMROMFS1"
+  check "a full image is DMROMFS1" "head -c 8 \"\$APP/ExportedGame/extract/RomFS.img\" | grep DMROMFS1"
 else
   check "the index of a DirectArchive image travels (RomFS.img.sparse + .src)" \
-        "head -c 8 \"\$APP/ExportedGame/extract/RomFS.img.sparse\" | grep -q DMROMFS2 && [ -f \"\$APP/ExportedGame/extract/RomFS.img.src\" ]"
+        "head -c 8 \"\$APP/ExportedGame/extract/RomFS.img.sparse\" | grep DMROMFS2 && [ -f \"\$APP/ExportedGame/extract/RomFS.img.src\" ]"
 fi
 check "the stamp is a player's (no signature=adhoc-export)" \
       "[ -f \"\$APP/ExportedGame/documents/gameapp.framework\" ] && ! grep -q '^signature=' \"\$APP/ExportedGame/documents/gameapp.framework\""
@@ -97,7 +98,10 @@ SPAWN_BAD=""
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   rel="${f#"$APP"/}"
-  spawn_scan "$f" || continue
+  if ! spawn_scan "$f"; then
+    SPAWN_BAD="$SPAWN_BAD $rel:unreadable"
+    continue
+  fi
   for sym in $SCAN_HITS; do
     spawn_allow_reason "$rel" "$sym" >/dev/null && continue
     [ "$rel" = Frameworks/DmGameProbe.framework/DmGameProbe ] && [ "$sym" = _popen ] && continue
@@ -127,9 +131,9 @@ case "$ENT" in
 esac
 
 if [ "$MODE" = adhoc ]; then
-  check "the executable's signature is ad hoc" "codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep -q 'flags=0x2(adhoc)'"
-  check "its identifier is the bundle id" "codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep -q \"^Identifier=\$BID\$\""
-  check "the Info.plist is bound (Info.plist entries=... not 'not bound')" "! codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep -q 'Info.plist=not bound'"
+  check "the executable's signature is ad hoc" "codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep 'flags=0x2(adhoc)'"
+  check "its identifier is the bundle id" "codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep \"^Identifier=\$BID\$\""
+  check "the Info.plist is bound (Info.plist entries=... not 'not bound')" "! codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep 'Info.plist=not bound'"
   check "the resource seal is there (_CodeSignature/CodeResources)" "[ -f \"\$APP/_CodeSignature/CodeResources\" ]"
   check "codesign --verify --strict --deep on the .app" "codesign --verify --strict --deep \"\$APP\""
 else

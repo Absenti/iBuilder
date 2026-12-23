@@ -148,6 +148,37 @@ fn the_verdict_follows_the_readers_the_game_needs() {
 }
 
 #[test]
+fn files_a_reader_left_out_without_a_word_are_asked_of_the_game() {
+    // `phyre-late`: a family for what `phyre` skipped before; no record names it, and it claims no kind of file
+    const V: &[(&str, u32, &[&str])] = &[
+        ("generic", 1, &[]),
+        ("phyre", 1, &["#52594850"]),
+        ("phyre-late", 1, &[]),
+    ];
+    let pack = "split\tmocksplit001\nsplit-revs\tgeneric=1 phyre=1\nsplit-uses\tgeneric phyre\nsplit-unknown\t.bin#00000000\n";
+    let now = |probe| backend(revs(V, &["phyre-late"]), None, probe);
+    let left_out = now(Some("uses\tgeneric phyre phyre-late\nunknown\t\n"));
+    assert!(
+        matches!(verdict(&left_out, pack), SplitVerdict::Stale(w) if w.contains("reader phyre-late"))
+    );
+    // the same game without such a file: looked at once, then written down
+    let whole = now(Some("uses\tgeneric phyre\nunknown\t\n"));
+    let SplitVerdict::Kept(rows) = verdict(&whole, pack) else {
+        panic!("kept");
+    };
+    assert_eq!(rows[0].1, "generic=1 phyre=1 phyre-late=1");
+    assert_eq!(rows[1].1, "generic phyre");
+    assert_eq!(rows[2].1, ".bin#00000000");
+    assert_eq!(whole.probes.load(Ordering::SeqCst), 1);
+    // a game that never used that reader is not asked
+    let other = pack.replace("generic phyre\n", "generic\n");
+    assert!(matches!(verdict(&whole, &other), SplitVerdict::Kept(_)));
+    assert_eq!(whole.probes.load(Ordering::SeqCst), 1);
+    // no game files to look at (an exported game): it plays on, and nothing says they were looked at
+    assert_eq!(verdict(&now(None), pack), SplitVerdict::Current);
+}
+
+#[test]
 fn a_library_from_before_records_is_probed_once() {
     // legacy: no split-revs row; the backend classifies the game's files again
     let pack = "made\ton this device, x\nsplit\tmocksplit001\n";

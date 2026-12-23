@@ -183,6 +183,34 @@ fn draw_sources(rng: &mut Rng, fx: &Fx, drawn: &mut Drawn) {
     }
 }
 
+/// The start-time lists of a collection's other programs (`merge_program_lists`): named by a `programs` row, of any size, damaged, or named and absent
+fn draw_programs(rng: &mut Rng, fx: &Fx, drawn: &mut Drawn) {
+    if !rng.chance(1, 3) {
+        return;
+    }
+    let ids = [
+        format!("{}1", &TID[..15]),
+        format!("04{}2", &TID[2..15]),
+        "not-an-id".to_string(),
+    ];
+    let row = format!("programs\t1={} 2={} x={}\n", ids[0], ids[1], ids[2]);
+    let games = fx.ctx.bundle.join("dm/games");
+    let table = games.join(TID).join("game.tsv");
+    let own = fs::read_to_string(&table).unwrap_or(format!("title_id\t{TID}\n"));
+    write(&table, own + &row);
+    for (i, id) in ids[..2].iter().enumerate() {
+        for (name, gz) in [(SEED_GZ, true), (SEED_TSV, false)] {
+            if rng.coin() {
+                put_seed(rng, &games.join(id).join(name), gz, 30 + i as u64);
+                drawn.note(format!(
+                    "program {id}/{name}: {:?} lines",
+                    seed_list_lines(&games.join(id).join(name)).ok()
+                ));
+            }
+        }
+    }
+}
+
 /// `Documents/profiles-refresh/<id>/`: a record valid or not, refreshed seed lists, and the pack's stamp current or stale
 fn draw_refresh(rng: &mut Rng, fx: &Fx, pack: &Path, drawn: &mut Drawn) {
     if rng.chance(1, 3) {
@@ -334,6 +362,7 @@ fn world(rng: &mut Rng, pack_state: PackState) -> World {
         }
     }
     draw_sources(rng, &fx, &mut drawn);
+    draw_programs(rng, &fx, &mut drawn);
     draw_refresh(rng, &fx, &pack, &mut drawn);
     World { fx, pack, drawn }
 }

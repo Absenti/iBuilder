@@ -1,0 +1,112 @@
+# iBuilderNX (Claude) 2026-12-22: the MTLDevice's pipeline archive (0414, 0648) turned itself off because Metal 4 was asked for, before arch_admit refused it for lack of address space (LiveContainer): neither archive kept anything and every pipeline was compiled again at every start. It now waits for pso4_init's answer, and pso4_on() is 0 once Metal 4 is refused, which also gives the MTLDevice path its fragment functions without a depth output back (typed_fn's nd) (C-1.5).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -190,6 +190,7 @@
+ // It is a cache, never a condition of drawing: a lookup that misses (or finds the archive busy) is the compile made before, and any failure but a write turns it off for the run.
+ enum { DVA_PENDING_MAX = 512, DVA_TICK_MS = 2000, DVA_HOT_BATCH = 8, DVA_FAIL_MAX = 3, DVA_BG_ADD_MS = 4000, DVA_QUIET_S = 10, DVA_RETRY_S = 10, DVA_DEFER_MAX_S = 300 };
+ static int pso4_on(void);
++static _Atomic int g_pso4_state;   // pso4_init's answer: 0 not asked yet, 1 the Metal 4 compiler is there, 2 it is not (refused by arch_admit, or none made): pso4_on() is 0 from then on
+ static int ser_begin(void); static void ser_end(void);
+ static int ser_try_begin(void);   // the serialization gate only when no compile is under way and no other serialization wants it (no wait)
+ extern _Atomic uint64_t dm_present_ns;   // hle_thread.c, set by present_enqueue: when the last frame was presented (host monotonic ns)
+@@ -350,7 +351,13 @@
+     if (!DVA_ST()) @autoreleasepool {
+         const char *e = getenv("DM_PSO_BINARY_ARCHIVE");
+         if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) { DVA_ST_SET(2); MLOG("pipeline binary archive (DM_PSO_BINARY_ARCHIVE): off"); }
+-        else if (pso4_on()) DVA_ST_SET(2);   // the Metal 4 pipeline archive keeps the pipelines (arch_*)
++        else if (pso4_on()) {   // Metal 4 is asked for: its archive keeps the pipelines (arch_*), once pso4_init has admitted it
++            // 0669: asked for is not granted: where the address space is short (LiveContainer), arch_admit refuses it, and with this archive already off every pipeline was compiled again at every start
++            // (Super Mario Odyssey: 373 of them, 7 s of an 8 s start). Before pso4_init's answer nothing is decided: the few pipelines of the host's own made that early go without an archive.
++            // pso4_init is not called from here: it takes its own lock, opens archives and may itself build a pipeline, all under this lock
++            if (atomic_load_explicit(&g_pso4_state, memory_order_acquire) == 1) DVA_ST_SET(2);
++            else { os_unfair_lock_unlock(&g_dva_init_lk); return 0; }
++        }
+         else if (!g_dev || ![g_dev respondsToSelector:@selector(newBinaryArchiveWithDescriptor:error:)]) dva_off("this device makes no MTLBinaryArchive");
+         else {
+             const char *d = getenv("DM_PSO_BINARY_DIR"), *save = getenv("DM_SAVE");
+@@ -19109,7 +19116,7 @@
+         int need = dual ? 0 : pso_cls(k, fs, &cls), lo = k->logic && fs->u_logic, du = dual && fs->u_dual;
+         // Classic MTLDevice pipelines reject a fragment shader that writes [[depth(...)]] when depthAttachmentPixelFormat is Invalid; Maxwell discards the depth write, and Metal 4
+         // descriptors name no depth format. Omit the depth output through main0_u on the MTLDevice path only, keeping Metal 4 bases shared across depth and depthless passes.
+-        int nd = !k->dfmt && fs->u_depth && !pso4_on();
++        int nd = !k->dfmt && fs->u_depth && !pso4_compiler();   // 0669: the answer, not the request: this may be the first to need it (a game without a prewarm list)
+         int at = k->atest && fs->u_alpha && (need || lo || du || nd);
+         id<MTLFunction> tf = need || lo || du || nd ? typed_fn(fs, cls, at, lo, du, nd, targets) : nil;
+         if (tf) { d.fragmentFunction = tf; typed = 1; typed_at = at; dual_fn = du; }
+@@ -19280,7 +19287,7 @@
+             else MLOG("render pipelines from Metal 4 bases and the pipeline archive (Metal cannot capture GPU frames in this run)");
+         }
+     }
+-    return v;
++    return v && atomic_load_explicit(&g_pso4_state, memory_order_acquire) != 2;   // 0669: asked for but not granted: every pipeline goes through the MTLDevice
+ }
+ // g_comp4: the compiler of what the archive does not capture (specializations, and every compile without an archive folder); compiles the archive captures go through the current
+ // flush period's own compiler (ArchEpoch)
+@@ -21121,6 +21128,7 @@
+         int freeze = !g_pre_tool;
+         if (freeze) guest_clock_freeze_for(4, 1);
+         pso4_init_once();
++        atomic_store_explicit(&g_pso4_state, g_comp4 ? 1 : 2, memory_order_release);   // 0669
+         if (freeze) guest_clock_freeze_for(4, 0);
+     }
+     os_unfair_lock_unlock(&g_pso4_lk);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -425,6 +425,7 @@
+     os_unfair_lock_unlock(&g_warm_lock);
+     atomic_store(&g_warm_prepare_detached, 0);
+     atomic_store(&g_dva_ending, 0); atomic_store(&g_dva_saving, 0);
++    { int off = 2; atomic_compare_exchange_strong(&g_dva_state, &off, 0); }   // 0669: the next start asks pso4_init again, so this one too
+     pthread_mutex_lock(&g_fn_mu);
+     g_warm_later = nil;
+     pthread_mutex_unlock(&g_fn_mu);
+@@ -785,7 +786,7 @@
+     g_copy_t2t_samp[0] = nil; g_copy_t2t_samp[1] = nil; g_copy_t2t_at = nil; g_copy_t2t_dss = nil; g_copy_t2t_dss_s = nil; g_copy_t2t_failed = 0;
+     g_draw_tex_pso = nil; g_draw_tex_vf = nil; g_draw_tex_ff = nil; g_draw_tex_at = nil; g_draw_tex_failed = 0;
+     memset(g_gcp_prev, 0, sizeof g_gcp_prev);
+-    os_unfair_lock_lock(&g_pso4_lk); if (g_arch_lock_fd >= 0) { close(g_arch_lock_fd); g_arch_lock_fd = -1; } g_pso4_done = 0; os_unfair_lock_unlock(&g_pso4_lk);
++    os_unfair_lock_lock(&g_pso4_lk); if (g_arch_lock_fd >= 0) { close(g_arch_lock_fd); g_arch_lock_fd = -1; } g_pso4_done = 0; atomic_store(&g_pso4_state, 0); os_unfair_lock_unlock(&g_pso4_lk);
+     os_unfair_lock_lock(&g_arch_retire_lk); g_arch_retire_dir = nil; g_arch_retire_init = 0; os_unfair_lock_unlock(&g_arch_retire_lk);
+     os_unfair_lock_lock(&g_cv_desc_lock);
+     g_cv_desc_cache = nil;
+diff --git a/dm/gfx/tests/t_pso_admission.m b/dm/gfx/tests/t_pso_admission.m
+--- a/dm/gfx/tests/t_pso_admission.m
++++ b/dm/gfx/tests/t_pso_admission.m
+@@ -51,6 +51,7 @@
+ @end
+ @implementation AdmissionDevice
+ - (id)architecture { return [AdmissionGPU new]; }
++- (id)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error { return [NSObject new]; }   // empty: a lookup misses without asking it
+ - (id)newArchiveWithURL:(NSURL *)url error:(NSError **)error { opens++; return [NSObject new]; }
+ - (id)newCompilerWithDescriptor:(id)descriptor error:(NSError **)error { compilers++; return nil; }
+ - (id)newRenderPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error { renders++; return pipeline; }
+@@ -87,7 +88,19 @@
+     [@"keep this stamp\n" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+     setenv("DM_PSO_BUNDLE", bundle.UTF8String, 1); setenv("DM_PSO_ARCHIVE", device.UTF8String, 1); setenv("DM_PSO_MTL4", "1", 1);
+     AdmissionDevice *dev = [AdmissionDevice new]; dev->pipeline = [NSObject new]; g_dev = (id)dev;
++    setenv("DM_PSO_BINARY_DIR", tmp, 1);
++    EXPECT("the MTLDevice's archive waits for the admission", 0, dva_on()); EXPECT("and is not turned off by it", 0, DVA_ST());
++    if (!admit) {   // 0669: a pipeline described before anything asked for Metal 4: a depth output without a depth target is left out only when the MTLDevice builds it, so it asks
++        NvShader *fs = [NvShader new]; fs->fn = [[MTLCreateSystemDefaultDevice() newLibraryWithSource:@"#include <metal_stdlib>\nfragment metal::float4 f() { return 0; }" options:nil error:nil] newFunctionWithName:@"f"];
++        fs->u_depth = 1; pso_key pk; memset(&pk, 0, sizeof pk);
++        EXPECT("described", 1, pso_desc(&pk, nil, fs, nil, 0) != nil); EXPECT("the refusal is known by then", 2, atomic_load(&g_pso4_state));
++    }
+     pso4_init();
++    // 0669: exactly one of the two archives keeps the pipelines (g_comp4 stands in for the compiler this device does not make)
++    if (admit) { g_comp4 = (id)[NSObject new]; atomic_store(&g_pso4_state, 1); }
++    EXPECT("Metal 4 asked for and refused: pso4_on says so", admit, pso4_on());
++    EXPECT("the MTLDevice's archive is on when Metal 4 is refused", !admit, dva_on());
++    if (admit) { g_comp4 = nil; atomic_store(&g_pso4_state, 2); }
+     EXPECT("archive set admitted together", admit ? 3 : 0, dev->opens);
+     EXPECT("no compiler on rejection", admit ? 1 : 0, dev->compilers);
+     EXPECT("no serializer on rejection", 0, g_arch_cap);
+@@ -118,6 +131,7 @@
+     EXPECT("render device call", 1, dev->renders); EXPECT("compute device call", 1, dev->computes);
+     if (!empty) for (NSString *p in paths) EXPECT("valid archive preserved", 1, [NSFileManager.defaultManager fileExistsAtPath:p]);
+     EXPECT("prebuild stamp preserved", 1, [[NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"keep this stamp\n"]);
++    if (g_dva_q) dispatch_sync(g_dva_q, ^{ DVA_ST_SET(2); });   // the stand-in archive takes nothing: no write at exit
+     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
+     printf("t_pso_admission %s: %d checks, %d failed\n", argv[1], checks, failed);
+     return failed != 0;

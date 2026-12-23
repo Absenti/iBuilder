@@ -33,12 +33,13 @@ enum HostCapabilities {
 
     /// The settings of the in-game menu and of the game's sheet, and what each one needs.
     enum Setting: String, CaseIterable {
-        case counter, consoleMode, pictureFit, lowLatency, sharpness, liveShaders, rumble, touchFeedback, padLayout, fpsCap
+        case counter, consoleMode, heatGears, pictureFit, lowLatency, sharpness, liveShaders, rumble, touchFeedback, padLayout, fpsCap
 
         /// The engine symbol the setting is applied through during a game; nil when the app does it alone (counter, live shaders) or only at launch.
         var liveSymbol: String? {
             switch self {
             case .consoleMode: return "dm_set_opmode"
+            case .heatGears: return "dm_heat_gears_set"
             case .pictureFit: return "dm_front_set_picture_fit"
             case .lowLatency: return "mtl_low_latency_set"
             case .sharpness: return "mtl_present_sharp_milli_set"
@@ -53,6 +54,7 @@ enum HostCapabilities {
             switch self {
             case .counter: return String(localized: "Compteur à l'écran")
             case .consoleMode: return String(localized: "Mode console (portable / docké)")
+            case .heatGears: return String(localized: "Image allégée quand ça chauffe")
             case .pictureFit: return String(localized: "Cadrage (ajuster / remplir / étirer)")
             case .lowLatency: return String(localized: "Faible latence")
             case .sharpness: return String(localized: "Netteté")
@@ -136,8 +138,12 @@ enum HostCapabilities {
         case "dm_amiibo_name": return String(localized: "lit le nom d'un amiibo")
         case "dm_amiibo_remove": return String(localized: "retire un amiibo")
         case "dm_amiibo_scan": return String(localized: "lit un amiibo (appel ponctuel)")
+        case "dm_as_holes_version": return String(localized: "laisse au système les adresses que le jeu n'utilise pas, au démarrage")
+        case "dm_audio_reset": return String(localized: "refait les sorties audio quand iOS relance son service audio")
+        case "dm_audio_route_changed": return String(localized: "prévient le moteur d'une nouvelle sortie audio")
         case "dm_audio_suspend": return String(localized: "suspend ou reprend l'audio en arrière-plan")
         case "dm_focus_set": return String(localized: "informe le jeu de la perte ou de la reprise du focus")
+        case "dm_front_live_shaders_get", "dm_front_live_shaders_set": return String(localized: "mode des shaders manquants, partagé avec le menu du jeu")
         case "dm_front_pad_create": return String(localized: "crée l'écran tactile au démarrage")
         case "dm_front_pad_layout": return String(localized: "place l'écran tactile au démarrage")
         case "dm_front_pad_layout_tv": return String(localized: "place l'écran tactile, variante TV")
@@ -146,6 +152,7 @@ enum HostCapabilities {
         case "dm_front_picture_mode_set": return String(localized: "cadrage ajuster/remplir/étirer, en jeu")
         case "dm_front_set_layer": return String(localized: "la CAMetalLayer, une fois au démarrage")
         case "dm_front_set_picture_fit": return String(localized: "cadrage remplir/ajuster, en jeu")
+        case "dm_front_show_fps_set": return String(localized: "met le compteur d'images du menu du jeu d'accord avec l'app")
         case "dm_front_tv_attached": return String(localized: "un écran externe est branché")
         case "dm_game_menu": return String(localized: "ouvre le menu du jeu")
         case "dm_gamepad_active": return String(localized: "réactive les manettes au retour au premier plan")
@@ -153,16 +160,22 @@ enum HostCapabilities {
         case "dm_gamepad_opmode_changed": return String(localized: "replace l'écran tactile après un changement de mode")
         case "dm_gamepad_teardown": return String(localized: "arrête manettes, mouvement et écran tactile avant l'arrêt dans l'app")
         case "dm_gamepad_touch_feedback": return String(localized: "retour tactile de l'écran, en jeu")
+        case "dm_gamepad_touch_feedback_on": return String(localized: "lit l'état du retour tactile")
         case "dm_gfx_memtrim": return String(localized: "rend la mémoire GPU (gouverneur d'échelle)")
         case "dm_gfx_suspend": return String(localized: "suspend ou reprend le rendu Metal en arrière-plan")
+        case "dm_haptics_apple_init": return String(localized: "met en route les vibrations du jeu, sur le téléphone et les manettes")
         case "dm_haptics_enabled": return String(localized: "lit l'état des vibrations")
         case "dm_haptics_set_enabled": return String(localized: "vibrations, en jeu")
+        case "dm_haptics_suspend": return String(localized: "rend les vibrations du jeu après une coupure du son")
+        case "dm_heat_gear", "dm_heat_gears_on", "dm_heat_gears_set": return String(localized: "image allégée quand l'appareil chauffe, en jeu")
+        case "dm_heat_tv": return String(localized: "l'image du jeu est sur un écran externe : elle n'est pas allégée")
         case "dm_host_probe_boot": return String(localized: "sonde du moteur au démarrage")
         case "dm_host_teardown_for_shell": return String(localized: "arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)")
         case "dm_lan_apply_saved_peers", "dm_lan_discovery_start": return String(localized: "multijoueur local, au démarrage")
         case "dm_lan_discovery_stop": return String(localized: "multijoueur local : arrête la découverte quand le joueur quitte")
         case "dm_movie_active": return String(localized: "signale l'état actif au décodeur vidéo iOS")
         case "dm_nvn_frame_count": return String(localized: "compteur d'images du HUD")
+        case "dm_oe_request_exit": return String(localized: "demande au jeu d'enregistrer avant de le quitter")
         case "dm_oodle_close", "dm_oodle_decode", "dm_oodle_open": return String(localized: "décompression Oodle, par appel (moteur next)")
         case "dm_opmode": return String(localized: "lit le mode courant (docké/portable)")
         case "dm_pad_layout": return String(localized: "lit la disposition courante")
@@ -170,16 +183,20 @@ enum HostCapabilities {
         case "dm_pad_layout_set": return String(localized: "disposition des boutons, en jeu")
         case "dm_romfs_set_fs_ops": return String(localized: "point d'entrée RomFS, une fois")
         case "dm_set_opmode": return String(localized: "mode docké/portable, appliqué en jeu")
+        case "front_capture_stop", "front_capture_stop_closing", "front_capture_writing": return String(localized: "arrête l'enregistrement d'écran quand on quitte le jeu")
+        case "front_web_close": return String(localized: "ferme la page web du jeu quand on le quitte")
         case "guest_clock_freeze_for": return String(localized: "gèle l'horloge du jeu en arrière-plan")
         case "mtl_gpu_ms": return String(localized: "mesure GPU du HUD")
         case "mtl_link_mode_set": return String(localized: "mode de liaison de l'écran, une fois")
         case "mtl_low_latency_on": return String(localized: "lit l'état de la faible latence")
         case "mtl_low_latency_set": return String(localized: "active ou désactive la faible latence en jeu")
+        case "mtl_present_count": return String(localized: "compte les images affichées (temps de jeu)")
         case "mtl_present_sharp_milli_get": return String(localized: "lit la netteté courante")
         case "mtl_present_sharp_milli_set": return String(localized: "netteté (RCAS) en jeu, en millièmes")
         case "mtl_warm_pause": return String(localized: "met en pause ou reprend le préchauffage des pipelines")
         case "nvn_live_ready", "nvn_live_set": return String(localized: "couche NVN live, une fois")
         case "save_sync_flush": return String(localized: "écrit la sauvegarde avant la suspension")
+        case "save_sync_report_user": return String(localized: "compare la sauvegarde locale et iCloud (DMSYNC1)")
         default: return nil
         }
     }
@@ -223,5 +240,33 @@ enum PictureFitFallback {
         var w = bounds.width, h = bounds.height
         if w / h > aspect { h = w / aspect } else { w = h * aspect }
         return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
+    }
+
+    /// Custom landscape viewport (`DM_VIEWPORT_CUSTOM`, matching `DmLayout.h` `dm_layout_custom_picture`):
+    /// scales the aspect-fitted landscape picture to `0.60...1.00` and moves it within `bounds` by signed
+    /// fractions of available travel (`-1` left/top, `0` center, `+1` right/bottom). Portrait stays fitted.
+    static func customLandscapeFrame(
+        in bounds: CGRect,
+        scale rawScale: CGFloat,
+        x rawX: CGFloat,
+        y rawY: CGFloat,
+        aspect: CGFloat = defaultAspect
+    ) -> CGRect {
+        guard bounds.width > bounds.height, aspect > 0, bounds.height > 0 else { return bounds }
+        let scale = rawScale.isFinite ? min(max(rawScale, 0.60), 1.00) : 1.00
+        let x = rawX.isFinite ? min(max(rawX, -1.00), 1.00) : 0.0
+        let y = rawY.isFinite ? min(max(rawY, -1.00), 1.00) : 0.0
+        let fitW = bounds.width / bounds.height > aspect ? bounds.height * aspect : bounds.width
+        let fitH = fitW / aspect
+        let w = fitW * scale
+        let h = fitH * scale
+        let freeX = max(bounds.width - w, 0)
+        let freeY = max(bounds.height - h, 0)
+        return CGRect(
+            x: bounds.minX + freeX * (1 + x) / 2,
+            y: bounds.minY + freeY * (1 + y) / 2,
+            width: w,
+            height: h
+        )
     }
 }

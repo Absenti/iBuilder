@@ -6,8 +6,8 @@ Les 72 fichiers que `dmsh_chain.py` hache (`FILES`) y sont **octet pour octet ce
 aucun fichier de la chaîne) : l'identifiant `ce42b3f44d72` est celui de l'amont, et l'oracle de ce portage est le Python de l'amont à ce commit. De même, les fichiers de chaîne de l'hôte
 livré (`target/host-work/engine`) sont exactement ceux de 033793f0 (`6c53446391cc`).
 
-> **Mise à jour.** La chaîne de l'étape 3 est maintenant `da51882ee408` : nxnative **2b67b381**, le pin de NX2Apple **v1.5.3**. Les sections 1 à 10 décrivent le portage
-> 033793f0 → 34a7b06 (`ce42b3f44d72`) ; le portage 34a7b06 → 2b67b381 est au **§11**.
+> **Mise à jour.** La chaîne courante de l'étape 3 est maintenant `bfe61e92d46e` (nxnative **9f59267e**, voir `docs/ENGINE-UPSTREAM-SYNC.md` §14). Les sections 1 à 10 décrivent le portage initial
+> 033793f0 → 34a7b06 (`ce42b3f44d72`) ; le portage 34a7b06 → 2b67b381 (`da51882ee408`, NX2Apple v1.5.3) est au **§11**.
 
 ## 1. Résumé
 
@@ -16,7 +16,7 @@ livré (`target/host-work/engine`) sont exactement ceux de 033793f0 (`6c53446391
 | Commits de chaîne `033793f0..34a7b06` | **41** (`git log` sur l'union des `FILES` de `dmsh_chain.py` aux deux bouts : 71 + `dmsh_metalwa.py`), aucune fusion |
 | Classement | 21 lecteurs du split seuls ; 12 finisseur / réécritures / ABI seuls ; 2 finisseur + split ; 4 traducteur C# seul ; 2 traducteur + finisseur (dont 1 aussi split) |
 | Porté | **tout** ce qui change la sortie d'une bibliothèque faite par le pilote du téléphone (`shader_device.build`, mode source) ; 4 commits sans effet sur cette sortie sont notés « — » (§3), et 410f0c9e, hors des 41, est porté |
-| Chaîne par défaut | **la nouvelle** : `ibuilder_shader::CHAIN = "ce42b3f44d72"` ; l'étape estampille ses bibliothèques avec SA chaîne et refuse, par son nom, une construction pour une autre (celle de l'hôte, `shader_chain` lu dans le dylib) ; `scripts/rust-shader-chain.txt` = `ce42b3f44d72` (un test vérifie l'accord) |
+| Chaîne par défaut | **la nouvelle** : `ibuilder_shader::CHAIN` (alors `"ce42b3f44d72"`, aujourd'hui `"bfe61e92d46e"`) ; l'étape estampille ses bibliothèques avec SA chaîne et refuse, par son nom, une construction pour une autre (celle de l'hôte, `shader_chain` lu dans le dylib) ; `scripts/rust-shader-chain.txt` suit la même valeur (un test vérifie l'accord) |
 | Ancienne chaîne | **non conservée** (pas « bon marché » : deux ABI, deux gabarits, deux jeux de réécritures). Conséquence : avec l'hôte livré (`6c53446391cc`), l'étape 3 de cette app refuse de construire, par nom (§6) |
 | Traducteur | `shader-bridge/` recompilé depuis les sources Ryujinx et `Program.cs` de l'arbre neuf (`scripts/build-shader-bridge.sh both` : OK, appareil + simulateur) ; son `--source-sha` est `f1523485f5de798c`, celui de l'amont (`dmsh_chain.lock xlate_source`) |
 | Preuve | §7 : oracles committés refaits par le Python 34a7b06 et tests verts ; 31 000 cas différentiels identiques ; **Grizzy** (21 990 shaders) : split identique (à une ligne de commentaire documentée près), image **sha256-identique** au Python (`8720355838da96f9…`), avec le `dmsh_xlate` de l'amont comme avec le traducteur du pont ; **Ocarina** (sous-ensemble, 3 889 shaders dont 500 mesh / 20 task) : image sha256-identique (`240f91c20702c745…`) ; **le code du nouvel hôte charge toutes ces bibliothèques** (21 990 + 3 889 shaders, 0 refus, 0 échec de compilation) et refuse par nom un json d'une autre chaîne |

@@ -872,6 +872,44 @@ pub fn write_image_with_progress(
     write_image_of(spec, keys, image, opts, progress)
 }
 
+/// Writes an empty valid DMROMFS1 image (root directory only, 0 files) atomically via `<image>.part`.
+/// Used when a programme NCA has no RomFS section (e.g. ANIMAL WELL 1.0.10, C2-C-2.37).
+pub fn write_empty_image(image: &Path) -> Result<u64> {
+    use std::io::Write;
+    let root = [Entry {
+        name: Vec::new(),
+        node: 0,
+        is_dir: true,
+        a: 1,
+        b: 0,
+    }];
+    let (head, idx) = layout(&root, HEAD_SIZE as u64)?;
+    if let Some(dir) = image.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut part = image.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let total = (head.len() + idx.len()) as u64;
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)?;
+        f.write_all(&head)?;
+        f.write_all(&idx)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, image)?;
+    Ok(total)
+}
+
 /// [`write_image`] for the add-on content `title_id` of `container`: the full DMROMFS1 image of its Data NCA's RomFS (the fallback when DirectArchive is refused).
 pub fn write_aoc_image(
     container: &Path,

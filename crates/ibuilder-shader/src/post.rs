@@ -100,6 +100,7 @@ impl PostError {
                 "shared_store_msl" => "shared store rewrite failed",
                 "pool_arrays" => "pool rewrite failed",
                 "uniform_tests" => "uniform tests rewrite failed",
+                "sb_fits" => "storage bounds specialization failed",
                 "tg_spill" => "shared memory rewrite failed",
                 "compute_loops" => "compute loop containment failed",
                 _ => "exception",
@@ -185,6 +186,22 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         step!(cur, n);
     }
     step!(cur, utest::uniform_tests(&cur)?);
+    if let Some(res) = job.res {
+        let bounded_sbufs: Vec<&serde_json::Value> = res
+            .get("sbufs")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("flags").and_then(|x| x.as_i64()).unwrap_or(0) & 2 != 0)
+            .collect();
+        if !bounded_sbufs.is_empty()
+            && bounded_sbufs
+                .iter()
+                .all(|b| b.get("cb_slot").and_then(|x| x.as_i64()) == Some(0))
+        {
+            step!(cur, guards::sb_fits(&cur)?);
+        }
+    }
     let mut blend0 = 0;
     if ps {
         let (n, k) = blend::blend_zero(&cur)?;

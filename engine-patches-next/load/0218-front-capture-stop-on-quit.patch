@@ -1,0 +1,152 @@
+C-3.4: front_capture_stop, for the app to call as the player leaves a game (front_capture_stop_closing when the app closes too): ReplayKit's clip buffer stops with its choice kept, and a clip being
+recorded ends and is offered back in the app (preview sheet once the game's screen is gone), or goes to Photos when the app closes too.
+
+--- a/load/front_capture.m
++++ b/load/front_capture.m
+@@ -1,6 +1,7 @@
+ // load/front_capture.m — capture, in the in-game menu (the way Delta has it): "Screenshot" saves the game's picture to Photos,
+ // "Record a clip" records the screen with ReplayKit and offers its preview sheet (save, share), "Save the last 30 s" exports what
+ // ReplayKit's clip buffer kept. A controller's Share / Capture button takes a screenshot (paches/0013 calls dm_pad_share_pressed).
++// front_capture_stop ends the recording and the buffer when the player leaves the game.
+ //
+ // Photos is used add-only (PHAccessLevelAddOnly: the app can put pictures there and cannot read the library), which is what
+ // NSPhotoLibraryAddUsageDescription in gameapp/Info.plist.fragment asks the player about. ReplayKit records the screen, so the touch
+@@ -72,7 +73,17 @@
+ @end
+ static FrontPreviewDelegate *g_preview_delegate;
+ static BOOL g_recording;
++static BOOL g_ended;   // front_capture_stop: the game is being left, nothing starts any more
+ 
++static void preview_present(RPPreviewViewController *pv) {
++    if (!g_preview_delegate) g_preview_delegate = [FrontPreviewDelegate new];
++    pv.previewControllerDelegate = g_preview_delegate;
++    UIViewController *top = front_top_vc();
++    if (pv.popoverPresentationController) { pv.popoverPresentationController.sourceView = top.view; pv.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1); }
++    [top presentViewController:pv animated:YES completion:nil];
++    fprintf(stderr, "[front_pad] clip recorded: the preview sheet is up\n");
++}
++
+ static void toggle_recording(void) {
+     RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
+     if (!g_recording) {
+@@ -81,6 +92,7 @@
+         [r startRecordingWithHandler:^(NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 if (e) { fprintf(stderr, "[front_pad] recording did not start: %s\n", e.localizedDescription.UTF8String); front_toast(front_l10n(@"L'enregistrement n'a pas démarré", @"Recording did not start")); return; }
++                if (g_ended) { [r stopRecordingWithHandler:^(RPPreviewViewController *pv, NSError *e2) { (void) pv; (void) e2; }]; return; }   // the game was left while iOS asked the player
+                 g_recording = YES;
+                 fprintf(stderr, "[front_pad] recording a clip\n");
+                 front_toast(front_l10n(@"Enregistrement en cours : ouvre le menu et touche Arrêter l'enregistrement", @"Recording: open the menu and tap Stop recording"));
+@@ -91,12 +103,7 @@
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 g_recording = NO;
+                 if (e || !pv) { fprintf(stderr, "[front_pad] recording ended without a clip: %s\n", e.localizedDescription.UTF8String ?: "none"); front_toast(front_l10n(@"Aucun clip n'a été conservé", @"No clip was kept")); return; }
+-                if (!g_preview_delegate) g_preview_delegate = [FrontPreviewDelegate new];
+-                pv.previewControllerDelegate = g_preview_delegate;
+-                UIViewController *top = front_top_vc();
+-                if (pv.popoverPresentationController) { pv.popoverPresentationController.sourceView = top.view; pv.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1); }
+-                [top presentViewController:pv animated:YES completion:nil];
+-                fprintf(stderr, "[front_pad] clip recorded: the preview sheet is up\n");
++                preview_present(pv);
+             });
+         }];
+     }
+@@ -114,6 +121,7 @@
+         r.microphoneEnabled = NO;
+         [r startClipBufferingWithCompletionHandler:^(NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
++                if (g_ended) { [r stopClipBufferingWithCompletionHandler:^(NSError *e2) { (void) e2; }]; return; }
+                 g_buffering = e == nil;
+                 [NSUserDefaults.standardUserDefaults setBool:g_buffering forKey:k_buffer_key];
+                 fprintf(stderr, "[front_pad] clip buffer %s\n", e ? e.localizedDescription.UTF8String : "on (the last seconds are kept)");
+@@ -127,6 +135,19 @@
+         }];
+     }
+ }
++// A clip's file goes to Photos and is removed once it is there; one Photos refused stays where it is.
++static void clip_to_photos(NSURL *url, NSString *saved) {
++    with_photos_access(^{
++        [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{ [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url]; }
++                                        completionHandler:^(BOOL ok, NSError *e) {
++            (void) e; if (ok) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
++            dispatch_async(dispatch_get_main_queue(), ^{
++                fprintf(stderr, "[front_pad] clip %s\n", ok ? "saved to Photos" : "not saved");
++                front_toast(ok ? saved : front_l10n(@"Impossible d'enregistrer le clip", @"The clip could not be saved"));
++            });
++        }];
++    });
++}
+ static void export_clip(NSTimeInterval seconds) API_AVAILABLE(ios(15.0)) {
+     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"clip-%u.mp4", arc4random()]]];
+     [RPScreenRecorder.sharedRecorder exportClipToURL:url duration:seconds completionHandler:^(NSError *e) {
+@@ -137,25 +158,60 @@
+                 fprintf(stderr, "[front_pad] the clip could not be exported: %s\n", e.localizedDescription.UTF8String);
+                 front_toast(front_l10n(@"Aucun clip enregistré : le buffer était désactivé ou vide", @"No clip could be saved: the buffer was off or empty")); return;
+             }
+-            with_photos_access(^{
+-                [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{ [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url]; }
+-                                                completionHandler:^(BOOL ok, NSError *e2) {
+-                    (void) e2; [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+-                    dispatch_async(dispatch_get_main_queue(), ^{
+-                        fprintf(stderr, "[front_pad] the last %.0f s: %s\n", seconds, ok ? "saved to Photos" : "not saved");
+-                        front_toast(ok ? [NSString stringWithFormat:front_l10n(@"Les %lld dernières secondes sont dans Photos", @"The last %lld seconds are in Photos"), (long long)llround(seconds)] : front_l10n(@"Impossible d'enregistrer le clip", @"The clip could not be saved"));
+-                    });
+-                }];
+-            });
++            clip_to_photos(url, [NSString stringWithFormat:front_l10n(@"Les %lld dernières secondes sont dans Photos", @"The last %lld seconds are in Photos"), (long long)llround(seconds)]);
+         });
+     }];
+ }
+ 
+ // With the pad (dm_front_pad_create): the buffer comes back if the player left it on.
+ void front_capture_pad_up(void) {
++    g_ended = NO;
+     if (@available(iOS 15.0, *)) if ([NSUserDefaults.standardUserDefaults boolForKey:k_buffer_key]) buffer_set(YES);
+ }
+ 
++// The sheet waits for the game's screen to be gone: presented over it, it would be dismissed with it and the clip lost.
++static void preview_after_game(RPPreviewViewController *pv, int tries) {
++    if (front_pad_view().window && tries > 0) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ preview_after_game(pv, tries - 1); });
++        return;
++    }
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ preview_present(pv); });   // after the closing animation
++}
++// The app calls this on the main thread as the player leaves the game, before the engine stops: ReplayKit would go on recording the
++// app with no button left to stop it. The clip buffer stops and its choice is kept for the next game. A clip being recorded ends here:
++// front_capture_stop when the app stays open, the preview sheet offers it once the game's screen is gone; front_capture_stop_closing
++// when the app closes with the game, there is no time for a sheet and the clip goes straight to Photos (or stays in Documents/clips
++// when Photos refuses it). A second call does nothing.
++static void capture_end(BOOL app_closes) {
++    g_ended = YES;
++    RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
++    if (g_buffering) if (@available(iOS 15.0, *)) {
++        g_buffering = NO;
++        [r stopClipBufferingWithCompletionHandler:^(NSError *e) { fprintf(stderr, "[front_pad] clip buffer stopped with the game%s%s\n", e ? ": " : "", e.localizedDescription.UTF8String ?: ""); }];
++    }
++    if (!g_recording) return;
++    g_recording = NO;
++    if (app_closes) {
++        NSString *dir = [front_documents_dir() stringByAppendingPathComponent:@"clips"];
++        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++        NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"clip-%lld.mp4", (long long) NSDate.date.timeIntervalSince1970]]];
++        [r stopRecordingWithOutputURL:url completionHandler:^(NSError *e) {
++            if (e) { fprintf(stderr, "[front_pad] the clip was not kept: %s\n", e.localizedDescription.UTF8String); return; }
++            clip_to_photos(url, front_l10n(@"Clip enregistré dans Photos", @"Clip saved to Photos"));
++        }];
++        return;
++    }
++    [r stopRecordingWithHandler:^(RPPreviewViewController *pv, NSError *e) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (e || !pv) { fprintf(stderr, "[front_pad] recording ended without a clip: %s\n", e.localizedDescription.UTF8String ?: "none"); return; }
++            fprintf(stderr, "[front_pad] recording stopped with the game: the clip is offered back in the app\n");
++            preview_after_game(pv, 120);   // 30 s, past the engine's own time to stop
++        });
++    }];
++}
++__attribute__((visibility("default"))) void front_capture_stop(void) { capture_end(NO); }
++__attribute__((visibility("default"))) void front_capture_stop_closing(void) { capture_end(YES); }
++
+ NSArray<UIMenuElement *> *front_capture_menu_elements(void) {
+     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+     [items addObject:[UIAction actionWithTitle:front_l10n(@"Capture d'écran", @"Screenshot") image:[UIImage systemImageNamed:@"camera.viewfinder"] identifier:nil handler:^(UIAction *x) {

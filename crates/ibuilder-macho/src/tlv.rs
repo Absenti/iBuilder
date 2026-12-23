@@ -42,6 +42,14 @@ pub fn find_section<R: ReadAt + ?Sized>(
                     .ok_or_else(|| Error::invalid("truncated segment command"))?,
             );
             let nsects = rd_u32(&area, off + 64)?;
+            let need_cmd = u64::from(nsects)
+                .checked_mul(80)
+                .and_then(|s| s.checked_add(72));
+            if need_cmd.is_none_or(|need| need > cs as u64) {
+                return Err(Error::invalid(format!(
+                    "segment command has {nsects} sections exceeding cmdsize {cs}"
+                )));
+            }
             let mut so = off + 72;
             if seg == segname.as_bytes() {
                 for _ in 0..nsects {

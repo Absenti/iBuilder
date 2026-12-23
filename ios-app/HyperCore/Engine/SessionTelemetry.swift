@@ -9,6 +9,30 @@ struct SessionPoint: Codable, Equatable {
     var memMB: Int
 }
 
+/// The game's frame rate between two readings of the engine's counters.  A game that draws with NVN counts its own frames (`dm_nvn_frame_count`); one that uses OpenGL or
+/// Vulkan leaves that counter at 0, and the pictures put on screen are all there is (`mtl_present_count`).
+struct FrameRateCounter: Equatable {
+    /// Closer than this, two readings measure nothing (the one `stop` adds).
+    static let minInterval: TimeInterval = 0.4
+
+    private var last: UInt64 = 0
+    private var lastAt: TimeInterval
+    private var countsNVN = false
+
+    init(startedAt: TimeInterval) { lastAt = startedAt }
+
+    /// nil: nothing drawn yet, the first reading of a counter (it only sets the base), or a reading too close to the last one.  0: a second with no new picture.
+    mutating func reading(nvnFrames: UInt64, presents: UInt64, at now: TimeInterval) -> Double? {
+        let dt = now - lastAt
+        guard dt >= Self.minInterval else { return nil }
+        let nvn = nvnFrames > 0, current = nvn ? nvnFrames : presents
+        let base = nvn == countsNVN ? last : 0
+        (last, lastAt, countsNVN) = (current, now, nvn)
+        guard base > 0, current >= base else { return nil }
+        return Double(current - base) / dt
+    }
+}
+
 /// Persisted summary & timeline of a game's most recent play session (`Documents/games/<tid>/last_session.json`).
 struct SessionRecord: Codable, Equatable {
     var recordedAt: Date

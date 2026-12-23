@@ -353,7 +353,7 @@ fn packdir_refuses_a_folder_that_contradicts_the_title_id() {
 }
 
 #[test]
-fn packdir_refuses_missing_revision_and_empty_folder() {
+fn packdir_refuses_an_empty_folder_and_a_file_without_title() {
     let t = Tmp::new("packdir2");
     let empty = t.join("empty");
     fs::create_dir_all(&empty).unwrap();
@@ -362,13 +362,9 @@ fn packdir_refuses_missing_revision_and_empty_folder() {
 
     let src = t.join("games");
     fs::create_dir_all(src.join("0100AAAAAAAAAAAA")).unwrap();
-    fs::write(
-        src.join("0100AAAAAAAAAAAA/game.tsv"),
-        b"title_id\t0100AAAAAAAAAAAA\nname\tsans build\n",
-    )
-    .unwrap();
+    fs::write(src.join("0100AAAAAAAAAAAA/game.tsv"), b"name\tsans titre\n").unwrap();
     let err = hc_ota::manifest_from_dir(&src, None, 1).unwrap_err();
-    assert!(err.to_string().contains("version 0"), "{err}");
+    assert!(err.to_string().contains("title_id"), "{err}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -422,18 +418,77 @@ fn install_replaces_an_older_profile() {
     let dest = t.join("games-installed");
     let target = dest.join(&manifest.profiles[0].path);
     fs::create_dir_all(target.parent().unwrap()).unwrap();
-    fs::write(&target, tsv("0100AAAAAAAAAAAA", 1, "1.0.0", "vieux")).unwrap();
+    // C-5.2: un profil d'un jeu plus récent (`build v99`) que celui du pack ne le refuse pas: ce n'est pas une révision de profil
+    fs::write(&target, tsv("0100AAAAAAAAAAAA", 99, "9.9.9", "vieux")).unwrap();
 
     let report = hc_ota::install(&manifest, &dest, false).unwrap();
     assert_eq!(report.count(Action::Replace), 1);
     assert_eq!(report.count(Action::Create), 1);
     assert_eq!(fs::read(&target).unwrap(), manifest.profiles[0].bytes);
 
-    // aucune version supérieure écrasée: la révision installée est celle du profil du pack
-    assert_eq!(
-        hc_ota::installed_revision(&fs::read(&target).unwrap()),
-        manifest.profiles[0].version
-    );
+    // une correction du profil, pour la même version du jeu, dans la révision suivante du pack
+    fs::write(
+        src.join("0100AAAAAAAAAAAA/game.tsv"),
+        tsv("0100AAAAAAAAAAAA", 2, "2.0.0", "corrigé"),
+    )
+    .unwrap();
+    let fixed = revision(&src, "Lot de test", 8);
+    let report = hc_ota::install(&fixed, &dest, false).unwrap();
+    assert_eq!(report.count(Action::Replace), 1);
+    assert_eq!(report.count(Action::Unchanged), 1);
+    assert_eq!(fs::read(&target).unwrap(), fixed.profiles[0].bytes);
+    // l'ancienne révision ne revient plus, même par un profil inchangé entre les deux
+    assert!(hc_ota::install(&manifest, &dest, false).is_err());
+    // un autre pack n'a pas de révision à comparer
+    fs::write(
+        src.join("0100AAAAAAAAAAAA/game.tsv"),
+        tsv("0100AAAAAAAAAAAA", 2, "2.0.0", "autre"),
+    )
+    .unwrap();
+    let other = revision(&src, "Un autre lot", 1);
+    hc_ota::install(&other, &dest, false).unwrap();
+    // et son passage ne rouvre pas la porte à la vieille révision du premier; la dernière, si
+    match hc_ota::install(&manifest, &dest, false) {
+        Err(Error::VersionConflict { existing: 8, .. }) => {}
+        r => panic!("{r:?}"),
+    }
+    hc_ota::install(&fixed, &dest, false).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), fixed.profiles[0].bytes);
+}
+
+/// Des octets identiques: le pack qui a posé le profil en reste le propriétaire, et une vieille révision reste refusée.
+#[test]
+fn identical_bytes_neither_move_the_owner_nor_let_an_old_revision_back() {
+    let t = Tmp::new("identical");
+    let src = t.join("games");
+    fixture(&src);
+    let dest = t.join("installed");
+    hc_ota::install(&revision(&src, "A", 5), &dest, false).unwrap();
+    let b = hc_ota::install(&revision(&src, "B", 1), &dest, false).unwrap();
+    assert_eq!(b.count(Action::Unchanged), 2);
+    match hc_ota::install(&revision(&src, "A", 1), &dest, false) {
+        Err(Error::VersionConflict {
+            existing: 5,
+            incoming: 1,
+            ..
+        }) => {}
+        r => panic!("{r:?}"),
+    }
+    // la même révision de A au contenu différent est toujours refusée: A est encore le propriétaire
+    fs::write(
+        src.join("0100AAAAAAAAAAAA/game.tsv"),
+        tsv("0100AAAAAAAAAAAA", 2, "2.0.0", "autre contenu"),
+    )
+    .unwrap();
+    match hc_ota::install(&revision(&src, "A", 5), &dest, false) {
+        Err(Error::SameVersionConflict { version: 5, .. }) => {}
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Le contenu de `dir` dans la révision `version` du pack `title`.
+fn revision(dir: &Path, title: &str, version: u32) -> Manifest {
+    hc_ota::manifest_from_dir(dir, Some(title), version).unwrap()
 }
 
 #[test]
@@ -442,19 +497,22 @@ fn install_refuses_a_higher_installed_version_and_writes_nothing() {
     let src = t.join("games");
     fixture(&src);
     let pack = t.join("p.ibota");
-    let manifest = build(&src, &pack); // révision 2 pour A, 1 pour B
+    let manifest = build(&src, &pack); // révision 7 du pack
     let dest = t.join("games-installed");
+    // la révision 99 du même pack n'avait que le premier jeu
+    let future = t.join("future");
+    fs::create_dir_all(future.join("0100AAAAAAAAAAAA")).unwrap();
+    let old_bytes = tsv("0100AAAAAAAAAAAA", 1, "1.0.0", "futur").into_bytes();
+    fs::write(future.join("0100AAAAAAAAAAAA/game.tsv"), &old_bytes).unwrap();
+    hc_ota::install(&revision(&future, "Lot de test", 99), &dest, false).unwrap();
     let newer = dest.join(&manifest.profiles[0].path);
-    fs::create_dir_all(newer.parent().unwrap()).unwrap();
-    let old_bytes = tsv("0100AAAAAAAAAAAA", 99, "9.9.9", "futur").into_bytes();
-    fs::write(&newer, &old_bytes).unwrap();
 
     match hc_ota::install(&manifest, &dest, false) {
         Err(Error::VersionConflict {
             existing, incoming, ..
         }) => {
             assert_eq!(existing, 99);
-            assert_eq!(incoming, manifest.profiles[0].version);
+            assert_eq!(incoming, manifest.version);
         }
         other => panic!("version supérieure: {other:?}"),
     }
@@ -475,13 +533,15 @@ fn install_refuses_same_revision_with_different_content() {
     let manifest = build(&src, &pack);
     let dest = t.join("games-installed");
     let target = dest.join(&manifest.profiles[0].path);
-    fs::create_dir_all(target.parent().unwrap()).unwrap();
-    // même révision (2) mais un contenu déjà installé, différent de celui du pack
+    // même révision (7) du même pack, mais un contenu déjà installé, différent de celui-ci
+    let other = t.join("other");
+    fs::create_dir_all(other.join("0100AAAAAAAAAAAA")).unwrap();
     let installed = tsv("0100AAAAAAAAAAAA", 2, "2.0.0", "autre contenu").into_bytes();
-    fs::write(&target, &installed).unwrap();
+    fs::write(other.join("0100AAAAAAAAAAAA/game.tsv"), &installed).unwrap();
+    hc_ota::install(&revision(&other, "Lot de test", 7), &dest, false).unwrap();
 
     match hc_ota::install(&manifest, &dest, false) {
-        Err(Error::SameVersionConflict { version, .. }) => assert_eq!(version, 2),
+        Err(Error::SameVersionConflict { version, .. }) => assert_eq!(version, 7),
         other => panic!("même révision: {other:?}"),
     }
     assert_eq!(fs::read(&target).unwrap(), installed);
@@ -581,9 +641,14 @@ fn dry_run_writes_nothing_and_lists_the_plan() {
 
     // et un refus est *listé* sans lever d'erreur en dry-run
     let blocked = t.join("blocked");
-    let target = blocked.join(&manifest.profiles[0].path);
-    fs::create_dir_all(target.parent().unwrap()).unwrap();
-    fs::write(&target, tsv("0100AAAAAAAAAAAA", 99, "9.9.9", "futur")).unwrap();
+    let future = t.join("future");
+    fs::create_dir_all(future.join("0100AAAAAAAAAAAA")).unwrap();
+    fs::write(
+        future.join("0100AAAAAAAAAAAA/game.tsv"),
+        tsv("0100AAAAAAAAAAAA", 1, "1.0.0", "futur"),
+    )
+    .unwrap();
+    hc_ota::install(&revision(&future, "Lot de test", 99), &blocked, false).unwrap();
     let report = hc_ota::install(&manifest, &blocked, true).unwrap();
     assert_eq!(report.count(Action::Refused), 1);
     assert!(report.lines()[0].contains("refusé"));

@@ -8,12 +8,15 @@ import Foundation
 ///
 ///   * `isPlayer`: the bundle carries `ExportedGame/manifest.tsv` (written by `ibuilder-export`, read as `KEY<TAB>value`);
 ///   * `frameworkURL`: where the boot finds the game (the bundle, not `Documents/DmGameProbe.framework`);
-///   * an export « sans les shaders » (`shadersAbsent`, manifest `shaders absent`) carries no shader library: the player cannot translate the game's shaders
-///     (the IPA has neither the game's `ExeFS/main` nor the translator), so it is given the `<id>.shaders.tar` the main app made (`installShaderPack`, or the file
+///   * the shader translator travels (`translates`): a shader the library lacks is translated while the game runs, as in iBuilderNX;
+///   * an export « sans les shaders » (`shadersAbsent`, manifest `shaders absent`) carries no shader library: the player cannot make it whole
+///     (the IPA has no `ExeFS/main` of the game), so it is given the `<id>.shaders.tar` the main app made (`installShaderPack`, or the file
 ///     dropped in Documents, which the boot unpacks by itself) and refuses to boot until a library is there (`shaderLibrary`);
 ///   * `installIfNeeded()`: at the launch, the game's small files go into Documents (the stamp, the profile, the game's
-///     folder: never over a file the player already has, so settings stay), and the big ones (the rewritten modules, the shader
-///     library, the game's files) are cloned there once per export (APFS clone: the same blocks, no second copy).
+///     folder: never over the player's own, `ExportInstallLogic`, so settings stay), and the big ones (the rewritten modules, the shader
+///     library, the game's files) are cloned there once per export (APFS clone: the same blocks, no second copy);
+///   * a light export over an older one: the RomFS.img and the shader library already imported are compared with this export's (`romfsOutdated`,
+///     `shaderPackOutdated`), and asked for again when they are another version's.
 ///
 /// Nothing here runs in the app itself: with no manifest `isPlayer` is false and every call returns at once.
 enum ExportedGame {
@@ -29,6 +32,9 @@ enum ExportedGame {
         }
         return out["title_id"] == nil ? nil : out
     }()
+
+    /// A shader the library lacks can be translated during the game: always in iBuilderNX, in an exported app when its IPA carries the translator.
+    static var translates: Bool { !isPlayer || ShaderBridge.frameworkPresent }
 
     static var isPlayer: Bool { manifest != nil }
     /// « Shaders OpenGL gardés d'une session à l'autre » (`shader_gl_capture`, the chain's crate::glcapture): the export carries the app's choice (manifest
@@ -52,18 +58,36 @@ enum ExportedGame {
         return head == Data("DMROMFS1".utf8)
     }
 
-    /// Ensures `Documents/extract/RomFS.img` is a valid full `DMROMFS1` image; if dropped at `Documents/RomFS.img`, moves it into `Documents/extract/RomFS.img`.
+    /// A full image, and the one this export was made with (its size): the files of another version of the game with this one's code would not play.
+    static func isThisRomfs(_ url: URL) -> Bool {
+        let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        return isValidFullRomfs(url) && ExportInstallLogic.romfsFits(size: size, expected: omittedRomfsBytes)
+    }
+
+    private static var romfsImage: URL { Engine.documents.appendingPathComponent("extract/RomFS.img") }
+
+    /// The RomFS.img in place is the one of another version of the game (imported for an earlier export).
+    static var romfsOutdated: Bool { romfsAbsent && isValidFullRomfs(romfsImage) && !isThisRomfs(romfsImage) }
+
+    static var romfsOutdatedText: String {
+        String(localized: "Ce RomFS.img n'est pas celui de cette version du jeu : importe celui qui a été écrit avec cet export.")
+    }
+
+    /// Ensures `Documents/extract/RomFS.img` is this export's full `DMROMFS1` image; if dropped at `Documents/RomFS.img`, moves it into `Documents/extract/RomFS.img`.
     static func ensureRomfsInPlace() -> Bool {
-        let target = Engine.documents.appendingPathComponent("extract/RomFS.img")
-        if isValidFullRomfs(target) { return true }
+        let target = romfsImage
+        if isThisRomfs(target) { return true }
         let rootCandidates = ["RomFS.img", "romfs.img"]
         for name in rootCandidates {
             let candidate = Engine.documents.appendingPathComponent(name)
-            if isValidFullRomfs(candidate) {
+            if isThisRomfs(candidate) {
                 try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? fm.removeItem(at: target)
-                try? fm.removeItem(at: Engine.documents.appendingPathComponent("extract/RomFS.img.src"))
-                if (try? fm.moveItem(at: candidate, to: target)) != nil {
+                // swapped in one step: what was there is only dropped once the new image is in place
+                let moved = fm.fileExists(atPath: target.path)
+                    ? (try? fm.replaceItemAt(target, withItemAt: candidate)) != nil
+                    : (try? fm.moveItem(at: candidate, to: target)) != nil
+                if moved {
+                    try? fm.removeItem(at: Engine.documents.appendingPathComponent("extract/RomFS.img.src"))
                     RunJournal.app("export : RomFS.img déplacé vers extract/RomFS.img")
                     return true
                 }
@@ -122,6 +146,23 @@ enum ExportedGame {
         }
     }
 
+    /// The library in Documents is not the one this export was made with (imported for an earlier export): `pack.txt` of the export's small tables against its own.
+    static func shaderPackOutdated() -> Bool {
+        guard shadersAbsent, let tid = titleId else { return false }
+        func text(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }
+        return !ExportInstallLogic.samePack(export: text(root.appendingPathComponent("shader-tables/pack.txt")), installed: text(installedPack(tid).appendingPathComponent("pack.txt")))
+    }
+
+    private static func installedPack(_ tid: String) -> URL {
+        Engine.documents.appendingPathComponent("shaders/\(cacheProfile)/\(tid.uppercased())", isDirectory: true)
+    }
+
+    /// The installed library, told apart from the one that replaces it: its folder, which an install swaps whole (a pack may have no `pack.txt`); nil: none.
+    static func shaderPackIdentity() -> UInt64? {
+        guard let tid = titleId else { return nil }
+        return (try? fm.attributesOfItem(atPath: installedPack(tid).path)[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+
     /// `ibuilder_shader_pack_install`: unpacks the waiting `<id>.shaders.tar` into the player's own `Documents/shaders/<cache profile>/<id>`. Slow for a big library (off the
     /// main thread). `nil`: the library is there; else why not (already localized by the core in French, shown as is).
     nonisolated static func installShaderPack() -> String? {
@@ -164,11 +205,17 @@ enum ExportedGame {
             say("shaders OpenGL gardés d'une session à l'autre : activé comme dans iBuilderNX")
         }
 
-        // 1. the small files: build-owned files overwrite when `fresh == true`, while user settings/saves stay
+        // 1. the small files: the build's are replaced by a new export, the player's stay (`ExportInstallLogic.owner`). A copy that fails leaves the marker unwritten: done again
+        // at the next launch
+        var ok = true
         let small = root.appendingPathComponent("documents", isDirectory: true)
+        if fresh, !mergeLearned(tid, from: small) {
+            ok = false
+            say("shaders traduits en jeu : liste non mise à jour")
+        }
         let smallRoot = small.resolvingSymlinksInPath().path + "/"
         if let walker = fm.enumerator(at: small, includingPropertiesForKeys: [.isDirectoryKey]) {
-            var copied = 0
+            var copied = 0, carried: Set<String> = []
             for case let url as URL in walker {
                 if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
                 let resolvedPath = url.resolvingSymlinksInPath().path
@@ -176,20 +223,34 @@ enum ExportedGame {
                 let rel = String(resolvedPath.dropFirst(smallRoot.count))
                 // the NAS link (`NASLink`) is read from the bundle once, never copied where a backup of Documents could take it
                 if rel.hasSuffix("/" + NASLink.fileName) { continue }
+                carried.insert(rel)
                 let dest = docs.appendingPathComponent(rel)
-                // hyperflags.tsv (the cache profile the shaders were built for) follows the IPA: the player has no screen to change it
-                let isUserOwned = rel.hasSuffix("/settings.tsv") || rel.hasSuffix("/mods.tsv") || rel.contains("/mods/") || rel.contains("/save/") || rel.contains("/saves/") || rel.contains("/save_device/") || rel.contains("/snapshots/") || rel.hasSuffix("/save.size") || rel.hasSuffix("/save_device.size")
-                let shouldOverwrite = rel == "gameapp.framework" || (fresh && !isUserOwned)
-                if fm.fileExists(atPath: dest.path) && !shouldOverwrite { continue }
-                try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? fm.removeItem(at: dest)
-                if (try? fm.copyItem(at: url, to: dest)) != nil { copied += 1 }
+                guard ExportInstallLogic.copies(rel, fresh: fresh, exists: fm.fileExists(atPath: dest.path)) else { continue }
+                do {
+                    try swapIn(url, to: dest)
+                    copied += 1
+                } catch {
+                    ok = false
+                    say("\(rel) : copie impossible (\(error.localizedDescription))")
+                }
             }
             if copied > 0 { say("\(copied) petit(s) fichier(s) dans Documents (profil, tampon, dossier du jeu)") }
+            if fresh {
+                // an earlier export's: the images of a DLC or of another program of the game, a table of the game this export takes from its own bundle
+                let left = ["games/\(tid)/aoc", "extract/romfs_programs", "profile-derived/\(tid)", "profiles-cache/\(tid)", "profile-packs/\(tid)"].flatMap { filesUnder($0, in: docs) }
+                for rel in ExportInstallLogic.leftBehind(installed: left, carried: carried, sparse: m["aoc_sparse"]) {
+                    try? fm.removeItem(at: docs.appendingPathComponent(rel))
+                }
+                if !installMods(tid, from: small, say: say) { ok = false }
+                let profiles = CustomProfilesStore.load(from: small.appendingPathComponent(ExportInstallLogic.profilesFile))
+                if !CustomProfilesStore.merge(profiles, into: docs.appendingPathComponent(ExportInstallLogic.profilesFile)) {
+                    ok = false
+                    say("\(ExportInstallLogic.profilesFile) : copie impossible")
+                }
+            }
         }
         guard fresh else { return said }
 
-        var ok = true
         // Reconstruct any sparse DirectArchive AOC images from `.sparse` pieces stored under `aoc-sparse/`
         if let aocSpec = m["aoc_sparse"], !aocSpec.isEmpty {
             for entry in aocSpec.split(separator: ";") {
@@ -214,15 +275,17 @@ enum ExportedGame {
         if !replace(root.appendingPathComponent("extract/flat"), with: docs.appendingPathComponent("extract/flat"), what: "modules réécrits", say: say) {
             ok = false
         }
-        let bundledNacp = root.appendingPathComponent("extract/control.nacp")
-        let dstNacp = docs.appendingPathComponent("extract/control.nacp")
-        if fm.fileExists(atPath: bundledNacp.path) {
-            if !replace(bundledNacp, with: dstNacp, what: "données de contrôle (control.nacp)", say: say) {
-                ok = false
+        // … and what the boot reads beside them: this export's, or none (an earlier export's would be read with these modules)
+        for (rel, what) in [("extract/control.nacp", "données de contrôle (control.nacp)"), ("extract/html", "pages hors ligne du jeu"),
+                            ("extract/romfs-defaults", "fichiers du jeu modifiés par le build"), ("extract/programs.tsv", "premier programme de la collection")] {
+            let from = root.appendingPathComponent(rel), to = docs.appendingPathComponent(rel)
+            if fm.fileExists(atPath: from.path) {
+                if !replace(from, with: to, what: what, say: say) { ok = false }
+            } else {
+                try? fm.removeItem(at: to)
             }
-        } else {
-            try? fm.removeItem(at: dstNacp)
         }
+        try? fm.removeItem(at: docs.appendingPathComponent("games/\(tid)/romfs-defaults"))   // where an earlier export had them
 
         // 3. the shader library, where the boot looks for it
         if m["shaders"] == "absent" {
@@ -231,7 +294,7 @@ enum ExportedGame {
             let tables = root.appendingPathComponent("shader-tables", isDirectory: true)
             let derived = docs.appendingPathComponent("profile-derived/\(tid)", isDirectory: true)
             var copied = 0
-            for name in ["bf_want.tsv", "dual_want.tsv", "geo_mesh.tsv", "shader_facts_manual.tsv", "pso_manifest.tsv", "pso_manifest.tsv.gz", "shader_seen.tsv", "bench.tsv"] {
+            for name in ["bf_want.tsv", "dual_want.tsv", "geo_mesh.tsv", "shader_facts_manual.tsv", "pso_manifest.tsv", "pso_manifest.tsv.gz", "shader_seen.tsv", "bench.tsv", "bc3_keep_rgba8.tsv"] {
                 let src = tables.appendingPathComponent(name), dest = derived.appendingPathComponent(name)
                 guard fm.fileExists(atPath: src.path) else { continue }
                 try? fm.createDirectory(at: derived, withIntermediateDirectories: true)
@@ -261,7 +324,7 @@ enum ExportedGame {
             try? fm.removeItem(at: dstSrc)
             do {
                 try fm.copyItem(at: src, to: dstSrc)
-                say("le jeu n'est pas dans l'export : \(m["containers"] ?? "son conteneur") (+ prod.keys pour un .nsp/.xci) doit être dans les Documents de cette app")
+                say("le jeu n'est pas dans l'export : \(m["containers"].map { ExportPlanInfo.containerNames($0).joined(separator: ", ") } ?? "son conteneur") (+ prod.keys pour un .nsp/.xci) doit être dans les Documents de cette app")
             } catch {
                 ok = false
                 say("RomFS.img.src : copie impossible (\(error.localizedDescription))")
@@ -271,8 +334,9 @@ enum ExportedGame {
             if fm.fileExists(atPath: image.path) && !isValidFullRomfs(image) {
                 try? fm.removeItem(at: image)
             }
-            _ = ensureRomfsInPlace()
-            say("export sans RomFS.img : place RomFS.img dans Documents/extract/RomFS.img avant de jouer")
+            let ready = ensureRomfsInPlace()
+            say(ready ? "export sans RomFS.img : celui déjà importé est le bon"
+                : "export sans RomFS.img : \(romfsOutdated ? "celui déjà importé est d'une autre version du jeu, " : "")à importer avant de jouer")
         default:
             say("aucun fichier de jeu dans cet export")
         }
@@ -282,14 +346,96 @@ enum ExportedGame {
         return said
     }
 
-    /// `to` becomes a clone of `from`: the old folder (an earlier export) is removed first.
+    /// The shaders this app translated in play, beside those a new export brings: its list gets the export's rows. Translated by another compiler, they go instead: their bytes
+    /// (`raw/`) stay, and the next start translates them again. Before the files are copied: the list is the player's once it is there (`ExportInstallLogic.owner`).
+    private static func mergeLearned(_ tid: String, from small: URL) -> Bool {
+        let fm = FileManager.default, rel = "games/\(tid)/learned_shaders"
+        let brought = small.appendingPathComponent(rel), here = Engine.documents.appendingPathComponent(rel)
+        func text(_ dir: URL, _ name: String) -> String? { try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8) }
+        var ok = true
+        for chain in (try? fm.contentsOfDirectory(atPath: brought.path)) ?? [] where chain.hasPrefix("b-") {
+            let from = brought.appendingPathComponent(chain), to = here.appendingPathComponent(chain)
+            guard fm.fileExists(atPath: to.path) else { continue }
+            guard ["air_emit.txt", "air_emit_fp.txt"].allSatisfy({ text(from, $0) == text(to, $0) }) else {
+                if (try? fm.removeItem(at: to)) == nil { ok = false }
+                continue
+            }
+            guard let theirs = text(from, ExportInstallLogic.learnedMap), let own = text(to, ExportInstallLogic.learnedMap) else { continue }
+            let all = ExportInstallLogic.mergeLearnedMap(player: own, export: theirs)
+            if all != own, (try? all.write(to: to.appendingPathComponent(ExportInstallLogic.learnedMap), atomically: true, encoding: .utf8)) == nil { ok = false }
+        }
+        return ok
+    }
+
+    /// The mods of a new export: each one it carries replaces the folder of the same name, one that an earlier export brought and this one lacks goes, and `mods.tsv` gets the rows the
+    /// player has none of. `.exported-mods-<id>` keeps the names this export brought: without it (an export installed by an older version) nothing is removed.
+    private static func installMods(_ tid: String, from small: URL, say: (String) -> Void) -> Bool {
+        let docs = Engine.documents
+        let bundled = small.appendingPathComponent("games/\(tid)", isDirectory: true), game = docs.appendingPathComponent("games/\(tid)", isDirectory: true)
+        let carried = ((try? fm.contentsOfDirectory(atPath: bundled.appendingPathComponent("mods").path)) ?? []).filter { $0 != ".DS_Store" }.sorted()
+        let record = docs.appendingPathComponent(".exported-mods-\(tid)")
+        let recorded = ((try? String(contentsOf: record, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        let gone = ExportInstallLogic.goneMods(recorded: recorded, carried: carried)
+        guard !carried.isEmpty || !gone.isEmpty else { return true }
+        var ok = true
+        for name in gone {
+            let dir = game.appendingPathComponent("mods").appendingPathComponent(name)
+            if fm.fileExists(atPath: dir.path), (try? fm.removeItem(at: dir)) == nil { ok = false }
+        }
+        for name in carried {
+            do {
+                try swapIn(bundled.appendingPathComponent("mods").appendingPathComponent(name), to: game.appendingPathComponent("mods").appendingPathComponent(name))
+            } catch {
+                ok = false
+                say("mod \(name) : copie impossible (\(error.localizedDescription))")
+            }
+        }
+        let state = game.appendingPathComponent("mods.tsv")
+        func text(_ url: URL) -> String { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } ?? "" }
+        let had = text(state)
+        let merged = ExportInstallLogic.mergeModState(player: had, export: text(bundled.appendingPathComponent("mods.tsv")), gone: gone)
+        if merged != had, (try? Data(merged.utf8).write(to: state, options: .atomic)) == nil { ok = false }
+        if ok, (try? Data(carried.map { $0 + "\n" }.joined().utf8).write(to: record, options: .atomic)) == nil { ok = false }
+        say("mods : \(carried.count) de cet export en place\(gone.isEmpty ? "" : ", \(gone.count) retiré(s) depuis l'export d'avant")")
+        return ok
+    }
+
+    /// The files under `rel`, as paths relative to `base`.
+    private static func filesUnder(_ rel: String, in base: URL) -> [String] {
+        let dir = base.appendingPathComponent(rel, isDirectory: true)
+        guard let walker = fm.enumerator(atPath: dir.path) else { return [] }
+        return walker.compactMap { $0 as? String }.filter {
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: dir.appendingPathComponent($0).path, isDirectory: &isDir) && !isDir.boolValue
+        }.map { "\(rel)/\($0)" }
+    }
+
+    /// `to` becomes a clone of `from`. The clone is made beside it (`.<name>.part`) and swapped in one step: a kill or a full disk
+    /// during the copy leaves the old folder (an earlier export) whole, never half of each.
+    private static func swapIn(_ from: URL, to: URL) throws {
+        try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let part = to.deletingLastPathComponent().appendingPathComponent(".\(to.lastPathComponent).part")
+        try? fm.removeItem(at: part)
+        do {
+            try fm.copyItem(at: from, to: part)
+            if fm.fileExists(atPath: to.path) {
+                _ = try fm.replaceItemAt(to, withItemAt: part)
+            } else {
+                try? fm.removeItem(at: to)   // a link to nothing: not « there », and in the way
+                try fm.moveItem(at: part, to: to)
+            }
+        } catch {
+            try? fm.removeItem(at: part)
+            throw error
+        }
+    }
+
+    /// `swapIn` of one piece of the export, said in the journal.
     @discardableResult
     private static func replace(_ from: URL, with to: URL, what: String, say: (String) -> Void) -> Bool {
         guard fm.fileExists(atPath: from.path) else { say("\(what) : absent de l'export"); return false }
-        try? fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? fm.removeItem(at: to)
         do {
-            try fm.copyItem(at: from, to: to)
+            try swapIn(from, to: to)
             say("\(what) installés (clone APFS)")
             return true
         } catch {
@@ -313,22 +459,50 @@ enum ExportedGame {
 
     @discardableResult
     private static func rebuildSparse(piece: URL, total: UInt64, indexOff: UInt64, into image: URL, say: (String) -> Void) -> Bool {
-        guard let data = try? Data(contentsOf: piece), data.count > 32, total > indexOff else {
+        guard let data = try? Data(contentsOf: piece), data.count > 32 else {
+            say("index du jeu illisible : image non recréée")
+            return false
+        }
+        let indexLen = UInt64(data.count - 32)
+        guard total > indexOff, indexLen <= total - indexOff else {
             say("index du jeu illisible : image non recréée")
             return false
         }
         try? fm.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? fm.removeItem(at: image)
-        let fd = open(image.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        let part = image.appendingPathExtension("part")
+        try? fm.removeItem(at: part)
+        let fd = open(part.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else { say("RomFS.img : création impossible (errno \(errno))"); return false }
+        func pwriteAll(_ ptr: UnsafeRawPointer, count: Int, offset: off_t) -> Bool {
+            var written = 0
+            while written < count {
+                let n = pwrite(fd, ptr.advanced(by: written), count - written, offset + off_t(written))
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
         var ok = ftruncate(fd, off_t(total)) == 0
         ok = ok && data.withUnsafeBytes { raw -> Bool in
-            let base = raw.baseAddress!
-            return pwrite(fd, base, 32, 0) == 32
-                && pwrite(fd, base + 32, data.count - 32, off_t(indexOff)) == data.count - 32
+            guard let base = raw.baseAddress else { return false }
+            return pwriteAll(base, count: 32, offset: 0)
+                && pwriteAll(base.advanced(by: 32), count: data.count - 32, offset: off_t(indexOff))
         }
         close(fd)
-        if !ok { try? fm.removeItem(at: image) }
+        if ok {
+            try? fm.removeItem(at: image)
+            do {
+                try fm.moveItem(at: part, to: image)
+            } catch {
+                ok = false
+            }
+        }
+        if !ok { try? fm.removeItem(at: part) }
         say(ok ? "index du jeu recréé (\(data.count - 32) octets d'index, image de \(total) octets, trou compris)" : "RomFS.img : écriture impossible (errno \(errno))")
         return ok
     }

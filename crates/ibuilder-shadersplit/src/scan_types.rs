@@ -94,6 +94,25 @@ impl FileResult {
     }
 }
 
+/// `_filter_target_nvn2(res, want)` (nxnative 4a226034): with a known target generation, only the shaders of that generation (NVN2 control section or not) stay, and the pairs that
+/// name a key left out go too (`'-'` stands for no key in a mesh triple). A deferred Unity scan and an unreadable file are left as they are
+pub fn filter_target_nvn2(mut r: FileResult, want: Option<bool>) -> FileResult {
+    let Some(want) = want else { return r };
+    if r.uniq.is_empty() || !matches!(r.extra, Extra::Trees(_)) {
+        return r;
+    }
+    let n = r.uniq.len();
+    r.uniq.retain(|(_, v)| crate::ctl::nvn2_ctl(&v.ctl) == want);
+    if r.uniq.len() == n {
+        return r;
+    }
+    let kept: std::collections::HashSet<&str> = r.uniq.iter().map(|(k, _)| k.as_str()).collect();
+    let ok = |k: &str| k == "-" || kept.contains(k);
+    r.pairs
+        .retain(|p| ok(&p.a) && ok(&p.b) && (p.kind != PairKind::Mesh || ok(&p.c)));
+    r
+}
+
 /// What a scan job needs besides the bytes: the profile's key rule, the zstd, Unity's common strings and borrowed trees, the dictionaries, the log, and the files of the roots
 /// (the readers that go through a sibling file: `.dict` beside `.data`, `.pkiswitch` beside `.pkdswitch`, ...). One per job (the BAHS variation labels are local to it).
 pub struct Ctx<'a> {
@@ -110,6 +129,9 @@ pub struct Ctx<'a> {
     pub oodle: Option<&'a dyn OodleDecoder>,
     /// `BAHS_VAR`: BAHS entry label to the program variation it belongs to
     pub bahs_var: RefCell<HashMap<String, String>>,
+    /// `TARGET_NVN2` (nxnative 4a226034): whether the target program's SDK is Switch 2 (`Some(true)`: Ounce / NVN2), Switch 1 (`Some(false)`), or unknown (`None`, no `sdk` beside
+    /// main). Retro Studios' RFRM forms are read for their NVN2 chunks when it is `Some(true)`, for their SNVN chunks otherwise
+    pub target_nvn2: Option<bool>,
 }
 
 impl<'a> Ctx<'a> {
@@ -143,4 +165,48 @@ pub fn uniq_keys(cx: &Ctx<'_>, found: Vec<Shader>) -> Res<Vec<(String, Shader)>>
         uniq.push((key, s));
     }
     Ok(uniq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bethesda::testkit::{nvn2, shader};
+
+    /// nxnative 4a226034 (`_filter_target_nvn2`): the other generation's shaders and the pairs that name them go; no target keeps everything; a deferred scan is left alone
+    #[test]
+    fn target_generation_filter() {
+        let (c1, k1) = shader(1, St::Vs, 0x100);
+        let (c2, k2) = nvn2(2, St::Vs, 0xd8, 0x100);
+        let (c3, k3) = nvn2(3, St::Ps, 0xd8, 0x100);
+        let r = FileResult {
+            rel: "a".into(),
+            uniq: vec![
+                ("k1".into(), Shader::new("/a#1", St::Vs, &c1, &k1)),
+                ("k2".into(), Shader::new("/a#2", St::Vs, &c2, &k2)),
+                ("k3".into(), Shader::new("/a#3", St::Ps, &c3, &k3)),
+            ],
+            pairs: vec![
+                Pair::new("k1", "k3", PairKind::Var),
+                Pair::new("k2", "k3", PairKind::Var),
+                Pair {
+                    a: "-".into(),
+                    b: "k2".into(),
+                    kind: PairKind::Mesh,
+                    c: "k1".into(),
+                },
+            ],
+            extra: Extra::Trees(Trees::new()),
+        };
+        let keys = |r: &FileResult| r.uniq.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        let two = filter_target_nvn2(r.clone(), Some(true));
+        assert_eq!(keys(&two), ["k2", "k3"]);
+        assert_eq!(two.pairs, [Pair::new("k2", "k3", PairKind::Var)]);
+        let one = filter_target_nvn2(r.clone(), Some(false));
+        assert_eq!(keys(&one), ["k1"]);
+        assert!(one.pairs.is_empty());
+        assert_eq!(filter_target_nvn2(r.clone(), None).uniq.len(), 3);
+        let mut d = r;
+        d.extra = Extra::Defer(Trees::new(), None);
+        assert_eq!(filter_target_nvn2(d, Some(true)).uniq.len(), 3);
+    }
 }

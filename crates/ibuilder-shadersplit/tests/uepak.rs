@@ -279,3 +279,39 @@ fn an_archive_with_oodle_shaders_is_refused() {
         other => panic!("{:?}", other.map(|v| v.len())),
     }
 }
+
+/// Two patches carry the same shader code archive: the one mounted last wins (`_10_P` over `_2_P`, a patch over the base), whatever their names' alphabetical order
+#[test]
+fn the_archive_of_the_last_mounted_pak_wins() {
+    use ibuilder_shadersplit::image::Loc;
+    use ibuilder_shadersplit::scan::FileRef;
+    let g = data().join("games/ue-v11");
+    let base = g.join("RomFS/Proj/Content/Paks/Shaders-Switch.pak");
+    let patch = g.join("update/v1/RomFS/Proj/Content/Paks/Shaders-Switch_1_P.pak");
+    // the archive `archives` keeps of these paks, given in the order `walk_root` lists files
+    let kept = |paks: &[(&str, &Path)]| {
+        let mut files: Vec<FileRef> = paks
+            .iter()
+            .map(|(rel, p)| FileRef {
+                root: 0,
+                rel: rel.to_string(),
+                loc: Loc::Path(p.to_path_buf(), std::fs::metadata(p).unwrap().len()),
+            })
+            .collect();
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let refs: Vec<&FileRef> = files.iter().collect();
+        let path = |f: &FileRef| f.rel.clone();
+        uepak::archives(&refs, &path, &Ruzstd, &g.join("main"), &|_| None, None).unwrap()
+    };
+    let (old, new) = (kept(&[("a.pak", &base)]), kept(&[("a.pak", &patch)]));
+    assert_eq!(old[0].0, new[0].0);
+    assert_ne!(old, new);
+    for (first, last) in [
+        ("P/S_2_P.pak", "P/S_10_P.pak"),
+        ("P/S_P.pak", "P/S_1_P.pak"),
+        ("P/S_extra.pak", "P/S_P.pak"),
+    ] {
+        assert_eq!(kept(&[(first, &base), (last, &patch)]), new, "{last}");
+        assert_eq!(kept(&[(first, &patch), (last, &base)]), old, "{last}");
+    }
+}

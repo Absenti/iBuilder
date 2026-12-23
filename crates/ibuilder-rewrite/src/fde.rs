@@ -3,6 +3,7 @@
 //! (`loader_census.got_values`). All of them read the module image only.
 
 use ibuilder_a64::bits::rd32;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 pub const DATA_MIN: i64 = 0x1000;
@@ -379,9 +380,14 @@ pub fn data_blocks(img: &[u8], text_end: i64) -> Result<Vec<(i64, i64)>, String>
         if e - s < DATA_MIN {
             continue;
         }
-        let undecodable = (s..e)
-            .step_by(4)
-            .filter(|&a| !ibuilder_a64::cs::decodes(rd32(img, a as usize), a))
+        // tens of MiB in a module whose functions have no FDEs: the words are counted on every core
+        let undecodable = (0..((e - s) / 4) as usize)
+            .into_par_iter()
+            .with_min_len(1024)
+            .filter(|&i| {
+                let a = s + 4 * i as i64;
+                !ibuilder_a64::cs::decodes(rd32(img, a as usize), a)
+            })
             .count() as i64;
         if undecodable * 4 > (e - s) / 4 {
             out.push((s, e));

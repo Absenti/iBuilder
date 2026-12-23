@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 679cf08..28af6aa 100644
+index 6825a2a4..b3303523 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -617,9 +617,17 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -638,9 +638,17 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_snap_res = nil; g_snap_ev = nil;
  
      defer_drain_wait();
@@ -24,7 +25,7 @@ index 679cf08..28af6aa 100644
  
      os_unfair_lock_lock(&g_rh_lk);
 diff --git a/dm/gfx/tests/t_mtl_teardown.m b/dm/gfx/tests/t_mtl_teardown.m
-index 4b64ad9..2bcca05 100644
+index 873dff95..ce791f55 100644
 --- a/dm/gfx/tests/t_mtl_teardown.m
 +++ b/dm/gfx/tests/t_mtl_teardown.m
 @@ -132,6 +132,28 @@ int main(void) {

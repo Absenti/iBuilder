@@ -412,9 +412,108 @@ pub fn select_guards(src: &str) -> Result<Cow<'_, str>, PostError> {
     Ok(cur)
 }
 
+/// `dmsh_rewrite.sb_fits` (nxnative a98616da): gate `DMSH_SBLEN_BANK` length-table tests behind `dm_sb_fits` (FC 223);
+/// unchanged MSL for a shader without them.
+pub fn sb_fits(src: &str) -> Result<Cow<'_, str>, PostError> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static SBTEST_RE: OnceLock<Regex> = OnceLock::new();
+    static TESTS_RE: OnceLock<Regex> = OnceLock::new();
+    static HEAD_RE: OnceLock<Regex> = OnceLock::new();
+
+    let marker = format!("_c{})._m0[", t::SBLEN_BANK);
+    if !contains(src, &marker) || contains(src, "dm_sb_fits_on") {
+        return Ok(Cow::Borrowed(src));
+    }
+    let tests_re = TESTS_RE.get_or_init(|| {
+        Regex::new(&format!(
+            r" < \(\*spvDescriptorSet0\.[a-z]+_c{}\)\._m0\[",
+            t::SBLEN_BANK
+        ))
+        .unwrap()
+    });
+    let tests = tests_re.find_iter(src).count();
+    let sbtest_re = SBTEST_RE.get_or_init(|| {
+        let stable = format!(
+            r"\(\*spvDescriptorSet0\.[a-z]+_c{}\)\._m0\[\d+\]\.[xyzw]",
+            t::SBLEN_BANK
+        );
+        Regex::new(&format!(
+            r"(?:\(uint\([^()\n]+\) \+ {stable}\)|_\d+ \+ {stable}) < {stable}"
+        ))
+        .unwrap()
+    });
+    let mut n = 0usize;
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut at = 0usize;
+    for m in sbtest_re.find_iter(src) {
+        n += 1;
+        out.push_str(&src[at..m.start()]);
+        out.push_str("(dm_sb_fits_on || ");
+        out.push_str(m.as_str());
+        out.push(')');
+        at = m.end();
+    }
+    if n != tests {
+        return Err(failed(
+            "sb_fits",
+            format!(
+                "storage bounds specialization: {} of {} length-table tests not in a recognized form",
+                tests as isize - n as isize,
+                tests
+            ),
+        ));
+    }
+    if n == 0 {
+        return Ok(Cow::Borrowed(src));
+    }
+    out.push_str(&src[at..]);
+    let head_re = HEAD_RE.get_or_init(|| Regex::new(r"(?m)^using namespace metal;\n").unwrap());
+    let Some(head) = head_re.find(&out) else {
+        return Err(failed(
+            "sb_fits",
+            "storage bounds specialization: no \"using namespace metal;\" to put dm_sb_fits after",
+        ));
+    };
+    out.insert_str(head.end(), t::SB_FITS_FC);
+    Ok(Cow::Owned(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sb_fits_gates_length_table_tests_and_is_idempotent() {
+        let src = concat!(
+            "using namespace metal;\n",
+            "kernel void main0()\n{\n",
+            "    bool _1 = (uint(_0) + (*spvDescriptorSet0.cs_c27)._m0[0].x) < (*spvDescriptorSet0.cs_c27)._m0[0].y;\n",
+            "    bool _2 = _9 + (*spvDescriptorSet0.cs_c27)._m0[1].z < (*spvDescriptorSet0.cs_c27)._m0[1].w;\n",
+            "}\n",
+        );
+        let out = sb_fits(src).unwrap();
+        assert!(out.contains("constant bool dm_sb_fits [[function_constant(223)]];\n"));
+        assert!(out.contains("(dm_sb_fits_on || (uint(_0) + (*spvDescriptorSet0.cs_c27)._m0[0].x) < (*spvDescriptorSet0.cs_c27)._m0[0].y)"));
+        assert!(out.contains("(dm_sb_fits_on || _9 + (*spvDescriptorSet0.cs_c27)._m0[1].z < (*spvDescriptorSet0.cs_c27)._m0[1].w)"));
+        // idempotent
+        assert_eq!(sb_fits(&out).unwrap().as_ref(), out.as_ref());
+    }
+
+    #[test]
+    fn sb_fits_rejects_unrecognized_length_table_test() {
+        let src = concat!(
+            "using namespace metal;\n",
+            "kernel void main0()\n{\n",
+            "    bool _1 = foo < (*spvDescriptorSet0.cs_c27)._m0[0].y;\n",
+            "}\n",
+        );
+        let Err(PostError::Failed { step, msg }) = sb_fits(src) else {
+            panic!("expected sb_fits failure");
+        };
+        assert_eq!(step, "sb_fits");
+        assert!(msg.contains("1 of 1 length-table tests not in a recognized form"));
+    }
 
     #[test]
     fn the_guard_message_is_cut_by_characters_after_the_match_end() {

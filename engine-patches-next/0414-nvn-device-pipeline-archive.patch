@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 680c3ad9d5c0b82b362e08feaa8f53be502e75d4 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:21:20 +0100
@@ -11,7 +12,7 @@ Subject: [PATCH] 0414: nvn device pipeline archive
  create mode 100644 dm/gfx/tests/t_pso_binary_archive.m
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 73d1fdb..66665e0 100644
+index 06f90519..2a73749b 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -161,6 +161,398 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
@@ -410,10 +411,10 @@ index 73d1fdb..66665e0 100644
 +#define dev_cps(f, out) dva_cps(f, out)
 +#define dev_rps(d, out) dva_rps(d, out)
 +#define dev_mps(d, out) dva_mps(d, out)
- // The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, the present: dm/gfx/msl), compiled when the host is built and loaded by
- // name (host_msl_lib), so none is compiled at run time. The diagnostic overrides (DM_NVN_HILITE, DM_NVN_MAGSCAN, DM_NVN_TEXDUMP) still compile theirs from source
- static id<MTLLibrary> host_lib_from(id<MTL4Compiler> compiler, const char *name, NSError **out) {
-@@ -18596,6 +18988,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+ // The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, bias clamp, the present: dm/gfx/msl), compiled when the host is built and loaded by
+ // name (host_msl_lib), so none is compiled at run time. Tagged via lib_tag_host so any archived pipeline referencing a host shader (e.g. bias_clamp) gets a stable content-hashed arch_key (#4007).
+ // The diagnostic overrides (DM_NVN_HILITE, DM_NVN_TEXDUMP) still compile theirs from source
+@@ -19868,6 +20260,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
  // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
  // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
  void mtl_arch_save(int wait_ms, int ending) {
@@ -422,10 +423,10 @@ index 73d1fdb..66665e0 100644
      if (!g_arch_cap) return;
      uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index f36c709..9e4a5fc 100644
+index e0bb4045..62d08ea2 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -847,6 +847,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
+@@ -850,6 +850,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
  check_t_pso_user_first: t_pso_user_first
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_user_first
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_user_first
@@ -440,7 +441,7 @@ index f36c709..9e4a5fc 100644
  t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
 new file mode 100644
-index 0000000..2bd56e2
+index 00000000..2bd56e20
 --- /dev/null
 +++ b/dm/gfx/tests/t_pso_binary_archive.m
 @@ -0,0 +1,379 @@
@@ -823,6 +824,3 @@ index 0000000..2bd56e2
 +    printf("t_pso_binary_archive: %d sessions, %d failed; orchestrator %d checks, %d failed\n", runs, bad, checks, failed);
 +    return bad || failed;
 +} }
--- 
-2.54.0 (Apple Git-157)
-

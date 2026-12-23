@@ -1,29 +1,40 @@
-//! Hyrule Warriors: Age of Calamity (01002B00111A2000): `FRAME_STEP` (1.3.0, by build ID: the addresses found there) and `MATCH_FRAME_STEP` (any other build, placed by its
-//! four functions) of `dm/games/01002B00111A2000/patches.py`. The game steps a fixed amount per update from two 30 fps values; its updates are not held by the presents, so the
+//! Hyrule Warriors: Age of Calamity (01002B00111A2000): `MATCH_FRAME_STEP` of `dm/games/01002B00111A2000/patches.py`,
+//! placed structurally across its four functions (KIDS frame task, nnMain device config, scene cutscene counters, and frame-rate block writer).
+//! The game steps a fixed amount per update from two 30 fps values; its updates are not held by the presents, so the
 //! stubs run them at the cap and the host's frame step paces only the presents: the KIDS frame task's fps and the frame-rate block become the cap, the update's vsyncs are marked
 //! (+0x28) and the device frame rate becomes 59.94 / those vsyncs; the object's steps are scaled by its fps x vsyncs / 60 and the vsyncs are counted; the event cutscenes' two
 //! counters move on every other update at a 60 fps cap.
 
-use crate::stubs::{RulePort, StubCtx};
+use crate::matching::{Image, MatchError};
+use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, f32_bits};
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{self, b};
+use ibuilder_a64::bits::rd32;
 
 pub static PORT: GamePort = GamePort {
     profile: "01002B00111A2000",
-    digest: "4d29f25150d5d6ab",
-    frame_step: &[("c3cf52bf2b05d7310884971b50bcccb8", frame_step_1_3_0)],
+    digest: "64078c83934c85b8",
+    frame_step: &[],
     stubs: &[],
     match_frame_step: &[(
         "main",
         &[RulePort {
             stub: matched_frame_step,
             find: None,
-            locate: None,
+            locate: Some(locate_aoc_frame_step),
         }],
     )],
     match_stubs: &[],
 };
+
+fn found_off(ctx: &StubCtx, key: &str, default: i64) -> i64 {
+    ctx.found
+        .as_ref()
+        .and_then(|f| f.get(key))
+        .and_then(|v| v.first().copied())
+        .unwrap_or(default)
+}
 
 /// The frame step at the KIDS frame task (`kids`), nnMain's device config (`nn_main`), the scene update's event counters (`scene`), the game's frame-rate block (`block`: its four
 /// words) and the global holding the KTGL device (`device`); `rate` is 59.94's float in read-only data, or None to make it in a register (one instruction more)
@@ -41,7 +52,9 @@ fn stub(
     }
     let more: u32 = if rate.is_some() { 0 } else { 1 }; // the forward branches over the device part
     let st = ctx.state;
-    let (s_task, s_steps, s_device) = (kids + 0x134, kids + 0x2e0, nn_main + 0x1e60);
+    let s_task = kids + found_off(ctx, "task", 0x134);
+    let s_steps = kids + found_off(ctx, "steps", 0x2e0);
+    let s_device = nn_main + found_off(ctx, "device_cfg", 0x1e60);
     ctx.site(s_task, "68734339")?;
     ctx.site(s_steps, "e83640b9")?;
     ctx.site(s_device, "4900c0f2")?;
@@ -165,11 +178,13 @@ fn stub(
     // adds 1 to the frame and takes 1 from the frames left, whatever the update's length, so at a 60 fps cap the cameras and animations ran at twice their speed while voices and
     // subtitles kept real time. Both counters now move on every other update at a 60 fps cap (the state page's vsyncs per update = 1, on even counted vsyncs, +0x30, which the stub
     // at main+0x166dc60 steps once per update); at a 30 fps cap or with the frame step off they move on every update, as the game does. x16, x17 and the flags are dead at both sites
-    ctx.site(scene + 0x86c, "4a050011")?;
-    ctx.site(scene + 0x890, "4a050051")?;
+    let sc_add = scene + found_off(ctx, "scene_add", 0x86c);
+    let sc_sub = scene + found_off(ctx, "scene_sub", 0x890);
+    ctx.site(sc_add, "4a050011")?;
+    ctx.site(sc_sub, "4a050051")?;
     for (site, step, what) in [
-        (scene + 0x86c, 0x1100054au32, "frame"),
-        (scene + 0x890, 0x5100054a, "frames left"),
+        (sc_add, 0x1100054au32, "frame"),
+        (sc_sub, 0x5100054a, "frames left"),
     ] {
         let start = ctx.here();
         let w = asm::adrp(16, ctx.here(), st)?;
@@ -192,22 +207,182 @@ fn stub(
     Ok(())
 }
 
-/// 1.3.0 (v327680): the addresses found there; its main is not on the drives to fingerprint, so it keeps this build entry
-fn frame_step_1_3_0(ctx: &mut StubCtx) -> Res<()> {
-    stub(
-        ctx,
-        0x166d980,
-        0x8d94b0 - 0x1e60,
-        0x857510,
-        0x269e150,
-        0x2bac798,
-        Some(0x1ef5f3c),
+fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
+    let lim = text_end.min(img.len() as i64).max(0) as usize;
+    let byte_len = pat.len() * 4;
+    if lim < byte_len {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut pos = 0usize;
+    while pos + byte_len <= lim {
+        if pat
+            .iter()
+            .enumerate()
+            .all(|(k, &w)| rd32(img, pos + k * 4) == w)
+        {
+            hits.push(pos as i64);
+        }
+        pos += 4;
+    }
+    hits
+}
+
+fn locate_aoc_frame_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
+    let (img, text_end) = (module.image, module.text_end);
+    let mut fns: Vec<(i64, i64)> = module.function_list.clone();
+    fns.sort_unstable_by_key(|&(s, _)| s);
+    let fn_of = |addr: i64| -> Option<(i64, i64)> {
+        let idx = fns.partition_point(|&(s, _)| s <= addr);
+        if idx == 0 {
+            return None;
+        }
+        let (s, e) = fns[idx - 1];
+        (s <= addr && addr < e).then_some((s, e))
+    };
+
+    // 1. KIDS frame task: unique frame-rate wait check (`ldrb w8,[x27,#0xdc]; ldr w20,[x27,#0xc8]; str w8,[sp,#0xc]`)
+    // paired with step scaling (`ldr w8,[x23,#0x34]; str w8,[x19,#0x18]; ldr s0,[x23,#0x44]`) and KTGL device read.
+    let task_hits = scan_words(img, text_end, &[0x3943_7368, 0xb940_cb74, 0xb900_0fe8]);
+    let Some((kids_s, kids_e)) = (task_hits.len() == 1)
+        .then(|| fn_of(task_hits[0]))
+        .flatten()
+    else {
+        return Err(MatchError(format!(
+            "expected 1 KIDS frame task site, found {}",
+            task_hits.len()
+        )));
+    };
+    let task_at = task_hits[0];
+
+    let mut step_hits = Vec::new();
+    let mut p = task_at;
+    while p < kids_e - 12 {
+        let u = p as usize;
+        if [rd32(img, u), rd32(img, u + 4), rd32(img, u + 8)]
+            == [0xb940_36e8, 0xb900_1a68, 0xbd40_46e0]
+        {
+            step_hits.push(p);
+        }
+        p += 4;
+    }
+    if step_hits.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 KIDS step scaling site, found {}",
+            step_hits.len()
+        )));
+    }
+    let steps_at = step_hits[0];
+
+    let mut dev_hits = Vec::new();
+    let mut p = steps_at;
+    while p < kids_e - 32 {
+        let u = p as usize;
+        if (rd32(img, u) & 0x9f00_001f) == 0x9000_0013
+            && (rd32(img, u + 4) & 0xffc0_03ff) == 0xf940_0268
+            && (rd32(img, u + 8) & 0xff00_001f) == 0xb400_0008
+            && [
+                rd32(img, u + 16),
+                rd32(img, u + 20),
+                rd32(img, u + 24),
+                rd32(img, u + 28),
+            ] == [0xb96a_9109, 0xb96a_9508, 0x9101_43e0, 0x290b_23e9]
+        {
+            dev_hits.push(p);
+        }
+        p += 4;
+    }
+    if dev_hits.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 KTGL device global read in KIDS task, found {}",
+            dev_hits.len()
+        )));
+    }
+    let dev_at = dev_hits[0];
+
+    // 2. nnMain: unique KTGL device config initializer with interval 2 (`movk x9, #2, lsl #32`).
+    let nn_hits = scan_words(
+        img,
+        text_end,
+        &[
+            0xd280_00a9,
+            0xf2c0_0049,
+            0x9104_e3e1,
+            0xa914_abe9,
+            0xb260_03e9,
+            0xa915_a7e8,
+        ],
+    );
+    let Some((nn_s, _)) = (nn_hits.len() == 1).then(|| fn_of(nn_hits[0])).flatten() else {
+        return Err(MatchError(format!(
+            "expected 1 nnMain KTGL device config site, found {}",
+            nn_hits.len()
+        )));
+    };
+    let nn_at = nn_hits[0] + 4;
+
+    // 3. scene update: unique event cutscene frame + frames-left pair (`add w10,w10,#1` / `sub w10,w10,#1`).
+    let sc_hits: Vec<i64> = scan_words(img, text_end, &[0x3940_0d2b, 0x1100_054a, 0x3730_004b])
+        .into_iter()
+        .filter(|&p| {
+            let u = p as usize;
+            p + 48 <= text_end
+                && [rd32(img, u + 36), rd32(img, u + 40), rd32(img, u + 44)]
+                    == [0x3940_0d2b, 0x5100_054a, 0x3730_004b]
+        })
+        .collect();
+    let Some((sc_s, _)) = (sc_hits.len() == 1).then(|| fn_of(sc_hits[0])).flatten() else {
+        return Err(MatchError(format!(
+            "expected 1 AoC scene update event counter pair, found {}",
+            sc_hits.len()
+        )));
+    };
+    let (sc_add_at, sc_sub_at) = (sc_hits[0] + 4, sc_hits[0] + 40);
+
+    // 4. frame-rate block writer: unique `60 / divider -> ucvtf -> adrp+str` writer.
+    let bw_hits: Vec<i64> = scan_words(
+        img,
+        text_end,
+        &[0x5304_7d29, 0x321e_0fea, 0x1ac9_094a, 0x1e23_0140],
     )
+    .into_iter()
+    .filter(|&p| {
+        let u = p as usize;
+        p + 24 <= text_end
+            && (rd32(img, u + 16) & 0x9f00_001f) == 0x9000_000b
+            && (rd32(img, u + 20) & 0xffc0_03ff) == 0xb900_016a
+    })
+    .collect();
+    let Some((bw_s, _)) = (bw_hits.len() == 1).then(|| fn_of(bw_hits[0])).flatten() else {
+        return Err(MatchError(format!(
+            "expected 1 AoC frame-rate block writer, found {}",
+            bw_hits.len()
+        )));
+    };
+    let bw_at = bw_hits[0] + 16;
+
+    let found = Found {
+        values: vec![
+            ("task", vec![task_at - kids_s]),
+            ("steps", vec![steps_at - kids_s]),
+            ("device_load", vec![dev_at - kids_s]),
+            ("device_cfg", vec![nn_at - nn_s]),
+            ("scene_add", vec![sc_add_at - sc_s]),
+            ("scene_sub", vec![sc_sub_at - sc_s]),
+            ("block_store", vec![bw_at - bw_s]),
+        ],
+        others: vec![
+            ("nnMain", nn_s),
+            ("scene update", sc_s),
+            ("frame-rate block writer", bw_s),
+        ],
+    };
+    Ok((kids_s, found))
 }
 
 /// Any build whose KIDS frame task, nnMain, scene update and frame-rate block writer match: all four or nothing, as a part alone runs the game at the wrong speed (the locator
-/// prints a red line for the one not found). The KTGL device's global comes from the task's own load of it (+0xd70), the frame-rate block from its writer's store of the fps
-/// (+0x3c); 59.94 is made in a register
+/// prints a red line for the one not found). The KTGL device's global comes from the task's own load of it, the frame-rate block from its writer's store of the fps; 59.94 is
+/// made in a register
 fn matched_frame_step(ctx: &mut StubCtx) -> Res<()> {
     let (Some(nn_main), Some(scene), Some(writer)) = (
         ctx.other("nnMain"),
@@ -216,8 +391,10 @@ fn matched_frame_step(ctx: &mut StubCtx) -> Res<()> {
     ) else {
         return Ok(());
     };
+    let block_store = ctx.found_get("block_store")?[0];
+    let device_load = ctx.found_get("device_load")?[0];
     let kids = ctx.base;
-    let block = ctx.address(writer + 0x3c, None)?;
-    let device = ctx.address(kids + 0xd70, None)?;
+    let block = ctx.address(writer + block_store, None)?;
+    let device = ctx.address(kids + device_load, None)?;
     stub(ctx, kids, nn_main, scene, block, device, None)
 }

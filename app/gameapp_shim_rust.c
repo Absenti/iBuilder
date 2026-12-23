@@ -15,6 +15,7 @@
  * Sources of the parts kept as they were: the Keychain code and device_identity_sign come from the original gameapp_shim.c
  * (app/SNAPSHOT.tsv names it in docs/APP-RUST.md); the pad entries keep its log lines and return codes.
  */
+#define __STDC_WANT_LIB_EXT1__ 1
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -133,7 +134,33 @@ static int identity_file_path(char *out, size_t n)
     return 0;
 }
 
-/* The identity blob (a binary plist {p12, passphrase}) from the Keychain, else from the file; NULL when neither. *where: 1 Keychain, 2 file. */
+/* The identity as last read or stored by this process, in memory only. The item is readable while the phone is unlocked only: a build that reaches the signing step with the
+ * screen locked signs with what was read when it started, instead of taking "locked" for "no certificate" (the game was then built for export only). */
+static pthread_mutex_t g_identity_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFDataRef g_identity;
+static int g_identity_where;
+
+static void identity_remember(CFDataRef blob, int where)
+{
+    pthread_mutex_lock(&g_identity_lock);
+    CFDataRef old = g_identity;
+    g_identity = blob ? (CFDataRef) CFRetain(blob) : NULL;
+    g_identity_where = blob ? where : 0;
+    pthread_mutex_unlock(&g_identity_lock);
+    if (old) CFRelease(old);
+}
+
+/* The phone is locked: what this process already read, else NULL with *where = 3 (there may be an identity; it cannot be read now). */
+static CFDataRef identity_remembered(int *where)
+{
+    pthread_mutex_lock(&g_identity_lock);
+    CFDataRef blob = g_identity ? (CFDataRef) CFRetain(g_identity) : NULL;
+    if (where) *where = blob ? g_identity_where : 3;
+    pthread_mutex_unlock(&g_identity_lock);
+    return blob;
+}
+
+/* The identity blob (a binary plist {p12, passphrase}) from the Keychain, else from the file; NULL when neither. *where: 0 none, 1 Keychain, 2 file, 3 locked. */
 static CFDataRef identity_blob_copy(int *where)
 {
     if (where) *where = 0;
@@ -147,22 +174,29 @@ static CFDataRef identity_blob_copy(int *where)
     if (query) CFRelease(query);
     if (status == errSecSuccess && item != NULL && CFGetTypeID(item) == CFDataGetTypeID()) {
         if (where) *where = 1;
+        identity_remember((CFDataRef) item, 1);
         return (CFDataRef) item;
     }
     if (item) CFRelease(item);
+    if (status == errSecInteractionNotAllowed) return identity_remembered(where);
     char path[PATH_MAX];
     if (identity_file_path(path, sizeof path) != 0) return NULL;
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        if (errno == EPERM || errno == EACCES) return identity_remembered(where);   /* class A, locked */
+        identity_remember(NULL, 0);
+        return NULL;
+    }
     struct stat st;
     CFDataRef data = NULL;
     if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (16 << 20)) {
         UInt8 *buf = malloc((size_t) st.st_size);
         if (buf && read(fd, buf, (size_t) st.st_size) == st.st_size) data = CFDataCreate(NULL, buf, st.st_size);
-        if (buf) { memset(buf, 0, (size_t) st.st_size); free(buf); }
+        if (buf) { memset_s(buf, (size_t) st.st_size, 0, (size_t) st.st_size); free(buf); }
     }
     close(fd);
     if (data && where) *where = 2;
+    if (data) identity_remember(data, 2);
     return data;
 }
 
@@ -186,7 +220,7 @@ static int identity_file_write(CFDataRef blob)
     return 0;
 }
 
-/* Where the identity is kept now: 0 nowhere, 1 this app's Keychain, 2 the protected file (the Keychain refused). */
+/* Where the identity is kept now: 0 nowhere, 1 this app's Keychain, 2 the protected file (the Keychain refused), 3 unknown: the phone is locked and this process never read it. */
 int gameapp_identity_where(void)
 {
     int where = 0;
@@ -382,30 +416,17 @@ static int device_identity_sign_with(const char *framework, const char *exe, con
 {
     int where = 0;
     CFTypeRef item = identity_blob_copy(&where);
+    if (item == NULL && where == 3) {
+        logln("[gameapp] identity: the phone is locked and the certificate was not read before: not signing now");
+        return 15;
+    }
     if (item == NULL) {
         logln("[gameapp] identity: no certificate in the Keychain (nor in the protected file)");
         return 12;
     }
     if (where == 2) logln("[gameapp] identity: read from the protected file (this install's Keychain refused it)");
-    CFDataRef data = (CFDataRef) item;
-    CFIndex blobLen = CFDataGetLength(data);
-    UInt8 *blob = malloc((size_t) blobLen);
-    if (blob == NULL) {
-        logln("[gameapp] identity: no memory to read the certificate item (%ld bytes)", (long) blobLen);
-        CFRelease(item);
-        return 11;
-    }
-    CFDataGetBytes(data, CFRangeMake(0, blobLen), blob);
+    CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, (CFDataRef) item, 0, NULL, NULL);
     CFRelease(item);
-    CFDataRef blobData = CFDataCreate(NULL, blob, blobLen);
-    if (blobData == NULL) {
-        logln("[gameapp] identity: no memory to read the certificate item (%ld bytes)", (long) blobLen);
-        memset(blob, 0, (size_t) blobLen);
-        free(blob);
-        return 11;
-    }
-    CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, blobData, 0, NULL, NULL);
-    CFRelease(blobData);
     const uint8_t *p12 = NULL; size_t p12Len = 0; char pass[512] = {0};
     if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
         CFDictionaryRef d = (CFDictionaryRef) pl;
@@ -415,23 +436,20 @@ static int device_identity_sign_with(const char *framework, const char *exe, con
         /* A "passphrase" that is not a string (a damaged item) is refused like one that does not fit: CFStringGetCString below would read garbage. */
         if (passs && CFGetTypeID(passs) != CFStringGetTypeID()) {
             logln("[gameapp] identity: the .p12's passphrase in the item is not a string: not signing with a wrong one");
-            memset(pass, 0, sizeof pass);
+            memset_s(pass, sizeof pass, 0, sizeof pass);
             CFRelease(pl);
-            free(blob);
             return 14;
         }
         /* A passphrase that does not fit the buffer (511 bytes of UTF-8) used to be handed over cut or empty, and zsign then said "wrong password" with no hint why: refuse, and say so. */
         if (passs && !CFStringGetCString(passs, pass, sizeof pass, kCFStringEncodingUTF8)) {
             logln("[gameapp] identity: the .p12's passphrase is longer than %zu bytes of UTF-8 (or cannot be converted): not signing with a wrong one", sizeof pass - 1);
-            memset(pass, 0, sizeof pass);
+            memset_s(pass, sizeof pass, 0, sizeof pass);
             CFRelease(pl);
-            free(blob);
             return 14;
         }
     }
     if (p12 == NULL || p12Len == 0) {
         if (pl) CFRelease(pl);
-        free(blob);
         return 13;
     }
     logln("[gameapp] identity: .p12 read from the Keychain, %zu bytes, in memory only", p12Len);
@@ -443,8 +461,7 @@ static int device_identity_sign_with(const char *framework, const char *exe, con
                                                     export_cancel_cb, NULL, err, (int) sizeof err);
     logln("[gameapp] nxpocket_zsign_sign_memory -> %d%s%s", rc, err[0] ? ": " : "", err);
     if (pl) CFRelease(pl);
-    free(blob);
-    memset(pass, 0, sizeof pass);
+    memset_s(pass, sizeof pass, 0, sizeof pass);
     if (rc == NXPOCKET_SIGN_CANCELLED) return 21;
     return rc == 0 ? 0 : 20;
 }
@@ -483,9 +500,10 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
 int gameapp_identity_status(size_t *p12Len)
 {
     if (p12Len) *p12Len = 0;
-    CFTypeRef item = identity_blob_copy(NULL);
+    int where = 0;
+    CFTypeRef item = identity_blob_copy(&where);
     if (item == NULL) {
-        ibuilder_set_has_signing_cert(0);
+        if (where != 3) ibuilder_set_has_signing_cert(0);
         return 0;
     }
 
@@ -550,12 +568,14 @@ int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *pas
     if (status == errSecSuccess) {
         char path[PATH_MAX];
         if (identity_file_path(path, sizeof path) == 0) unlink(path);   /* the Keychain holds it now: no file left */
+        identity_remember(blob, 1);
         CFRelease(blob);
         ibuilder_set_has_signing_cert(1);
         return 0;
     }
     /* errSecMissingEntitlement: this install has no Keychain access group. The identity goes into the protected file instead; 1 tells the app where. */
     int rc = (status == errSecMissingEntitlement && identity_file_write(blob) == 0) ? 1 : (int) status;
+    if (rc == 1) identity_remember(blob, 2);
     CFRelease(blob);
     if (rc == 1) ibuilder_set_has_signing_cert(1);
     return rc;
@@ -638,7 +658,7 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
         fill(mode, mode_cap, "device(zsign, in-memory .p12)");   /* where the rights come from is in the log */
         int rc = device_identity_sign(framework_dir, exe, ident);
 #if !TARGET_OS_SIMULATOR
-        if (rc == 11 || rc == 13 || rc == 14 || rc == 20) {
+        if (rc == 11 || rc == 13 || rc == 14 || rc == 15 || rc == 20) {
             const char *relaxed = detect_relaxed_signing_env();
             if (relaxed != NULL) {
                 logln("[gameapp] identity sign failed (rc=%d), falling back to ad hoc in relaxed environment (%s)", rc, relaxed);
@@ -764,9 +784,14 @@ int gameapp_gpu_bc_textures(void)
 
 /* The game view's CAMetalLayer, from the managed side. Retained here (the view lives on the main thread; the host keeps this pointer from a
  * thread of its own while the guest runs) and handed to the Rust library, which gives it to the host's dm_front_set_layer right after the dlopen. */
+static _Atomic(void *) g_game_layer;
+
 void gameapp_set_game_layer(void *layer)
 {
-    if (layer != NULL) CFRetain(layer);
+    /* The same layer again is not retained twice. A previous layer is never released: the host got its pointer at the dlopen and may
+     * still draw on it from its own thread (no later dm_front_set_layer tells it otherwise), so one kept layer is the safe cost. */
+    void *prev = atomic_exchange(&g_game_layer, layer);
+    if (layer != NULL && layer != prev) CFRetain(layer);
     ibuilder_set_game_layer(layer);
     logln("[gameapp] the game view's layer is %p: it goes to the host right after the framework is dlopen'd", layer);
 }
@@ -890,11 +915,19 @@ int gameapp_glslang(int argc, const char **argv, char **out_stdout, char **out_s
 static int xlate_tool(int argc, const char **argv, char **out_stdout, char **out_stderr)
 {
     gameapp_tool_fn fn = atomic_load(&g_xlate_fn);
-    *out_stdout = NULL; *out_stderr = NULL;
-    if (fn == NULL) { *out_stderr = strdup("the translator is not registered (the managed side did not start it)"); return 127; }
-    if (argc < 1) { *out_stderr = strdup("no program name"); return 2; }
+    if (out_stdout) *out_stdout = NULL;
+    if (out_stderr) *out_stderr = NULL;
+    if (fn == NULL) {
+        if (out_stderr) *out_stderr = strdup("the translator is not registered (the managed side did not start it)");
+        return 127;
+    }
+    if (argc < 1) {
+        if (out_stderr) *out_stderr = strdup("no program name");
+        return 2;
+    }
     ibuilder_qos_follow();   /* the build screen's Mode, changed during the build: this worker follows it (patch 0103) */
-    return fn(argc - 1, argv + 1, out_stdout, out_stderr);
+    /* hc_ryujinx_translate follows ibuilder_tool_fn (argv[0] = program name) and strips argv[0] itself. */
+    return fn(argc, argv, out_stdout, out_stderr);
 }
 
 static int spirv_cross_tool(int argc, const char **argv, char **out_stdout, char **out_stderr)

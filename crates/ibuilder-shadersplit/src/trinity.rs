@@ -201,8 +201,12 @@ fn reaches(size: u128, step: f64) -> bool {
 }
 
 /// `trpfs_jobs(files)`: every `.trpfs` with the magic and a `.trpfd` beside it, its packs in 64 ranges of about equal size (the descriptor's pack sizes), in offset order.
-/// → (the jobs, the files taken: the pack file and its descriptor). A pack the descriptor does not list ends the split, as a damaged descriptor does (the Python's `red`, or its exception).
-pub fn plan(files: &[FileRef]) -> Result<crate::smash_arc::Planned<TrinityJob>, SplitError> {
+/// → (the jobs, the files taken: the pack file and its descriptor). A pack none of whose files the descriptor lists is skipped (the game cannot read it through this descriptor:
+/// files moved out to the loose RomFS by a mod descriptor, nxnative 4a226034); a file whose packs are all such, or a damaged descriptor, ends the split (the Python's `red`, or its exception).
+pub fn plan(
+    files: &[FileRef],
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<crate::smash_arc::Planned<TrinityJob>, SplitError> {
     let io = |e: std::io::Error| SplitError::Io(e.to_string());
     let (mut jobs, mut taken) = (Vec::new(), Vec::new());
     for f in files {
@@ -218,8 +222,14 @@ pub fn plan(files: &[FileRef]) -> Result<crate::smash_arc::Planned<TrinityJob>, 
             continue;
         }
         let fd = df.loc.open().and_then(|s| s.read_all()).map_err(io)?;
-        let packs = packs_of(&f.rel, &MemSource(&fd), &src).map_err(SplitError::Red)?;
+        let (packs, skipped) = packs_of(&f.rel, &MemSource(&fd), &src).map_err(SplitError::Red)?;
         drop(fd);
+        if skipped > 0 {
+            log(&format!(
+                "{}: skipped {skipped} pack(s) with no file listed in the descriptor",
+                f.rel
+            ));
+        }
         let total: u128 = packs.iter().map(|p| p.2 as u128).sum();
         let step = total as f64 / PARTS as f64;
         let (mut cur, mut size) = (Vec::new(), 0u128);
@@ -246,12 +256,16 @@ pub fn plan(files: &[FileRef]) -> Result<crate::smash_arc::Planned<TrinityJob>, 
     Ok((jobs, taken))
 }
 
-/// The packs of one data.trpfs: (offset, name, size) sorted as the Python's `sorted(packs)`
+/// One pack of a data.trpfs: (offset, name, size)
+pub type Pack = (u64, String, u64);
+
+/// The packs of one data.trpfs: (offset, name, size) sorted as the Python's `sorted(packs)`, and how many packs were skipped. A pack is named through the first of its files the
+/// descriptor lists; a pack with none is skipped, and a file whose every pack is skipped is refused
 pub fn packs_of(
     rel: &str,
     desc: &dyn Source,
     fs: &dyn Source,
-) -> Result<Vec<(u64, String, u64)>, String> {
+) -> Result<(Vec<Pack>, usize), String> {
     let d = View::new(desc);
     let fr = d.root(0)?;
     let (hst, hn) = d.vec(fr, 0)?;
@@ -275,27 +289,28 @@ pub fn packs_of(
     for t in d.refs(fr, 3)? {
         match d.field(t, 0)? {
             Some(p) => sizes.push(d.u64(p)?),
-            None => {
-                return Err("TypeError: a pack info without its size (unpack_from of None)".into());
-            }
+            None => sizes.push(0),
         }
     }
     let v = View::new(fs);
     let sr = v.root(v.u64(8)? as i128)?;
     let (st, n) = v.vec(sr, 1)?;
-    let mut packs = Vec::new();
+    let (mut packs, mut skipped) = (Vec::new(), 0usize);
     for off in v.u64s(st, n)? {
         let pr = v.root(off as i128)?;
         let (h0, hn) = v.vec(pr, 0)?;
-        let i = if hn == 0 {
-            None
-        } else {
-            pack_of.get(&v.u64(h0)?).copied()
-        };
+        let mut i = None;
+        if hn != 0 {
+            for h in v.u64s(h0, hn)? {
+                if let Some(&x) = pack_of.get(&h) {
+                    i = Some(x);
+                    break;
+                }
+            }
+        }
         let Some(i) = i else {
-            return Err(format!(
-                "{rel}: the pack at {off:#x} has no file the descriptor lists"
-            ));
+            skipped += 1;
+            continue;
         };
         let (Some(name), Some(size)) = (
             usize::try_from(i).ok().and_then(|i| names.get(i)),
@@ -305,8 +320,11 @@ pub fn packs_of(
         };
         packs.push((off, name.clone(), *size));
     }
+    if n != 0 && packs.is_empty() {
+        return Err(format!("{rel}: no pack has any file the descriptor lists"));
+    }
     packs.sort();
-    Ok(packs)
+    Ok((packs, skipped))
 }
 
 /// a read's error as the Python's exception in a job: the range's shaders are left out

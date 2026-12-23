@@ -2,3 +2,4 @@
 # path (relative to the engine's dm folder's parent: dm/...)	sha256 of the engine file it replaces (- = a file the engine does not have)	what it is
 # gen_patch_tables.py stops when the engine's file no longer has that sha256 (or a new file appears in the engine) and differs from this copy: the engine moved, redo the port
 # (an engine file equal to this copy is fine: remove the row and the file then). The Rust tables (src/tables.rs) and coverage.tsv are generated from the engine plus this folder.
+dm/tools/engine_patches.py	b909816f270fe6e050067dc4ec329c2087db405f8ee177cc97861a7b092ff39e	upstream 4cf671e2: Kirby and the Forgotten Land, the HAL Basil stub that holds back the OnSetup calls of InitializeBaseSystem until InitializeInfo is done

@@ -39,7 +39,7 @@ Le backend AIR doit reproduire exactement l'interface attendue par `nvn_mtl.m` e
 - **Bindings :** argument buffers (`spvDescriptorSetBuffer*`), buffers directs `[[buffer(N)]]`, textures `[[texture(N)]]`, samplers `[[sampler(N)]]`.
 - **Function constants :** `[[function_constant(N)]]` (tag public `CNST` + globale `air.fc_initializer` dans le bitcode).
 - **Points d'entrée multiples :** `main0` (et `main0_z` pour `vs_depth`, `main0_u` / `main0_f` / `main0_a` / `main0_l` pour les variantes fragment).
-- **Identité de chaîne :** `DMSH_CHAIN` (`ce42b3f44d72` dans `crates/ibuilder-shader/src/lib.rs`).
+- **Identité de chaîne :** `DMSH_CHAIN` (`bfe61e92d46e` dans `crates/ibuilder-shader/src/lib.rs`).
 
 ### 2.2 Structure `airbc` + `mtlb` (référence `xenios-jp/spirv2air`, BSD-3-Clause)
 - **`mtlb`** : écrit le conteneur binaire `.metallib` (en-tête `0x58` octets `MTLB`, plateforme iOS `0x82`, sections liste de fonctions avec tags `NAME`, `TYPE`, `HASH` SHA-256, `MDSZ`, `OFFT`, `VERS`, `TESS`, métadonnées publiques `CNST`/`VATT`/`VATY`, puis blobs bitcode).

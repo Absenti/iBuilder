@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): adapted on 9f59267e
 diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
-index 63fb62b..43342b9 100644
+index 63fb62b1..43342b93 100644
 --- a/dm/gfx/msl/present.metal
 +++ b/dm/gfx/msl/present.metal
 @@ -10,7 +10,7 @@ using namespace metal;
@@ -46,10 +47,10 @@ index 63fb62b..43342b9 100644
          if (c.pq.z > 0.5f) {   // FXAA first, then RCAS (if on) sharpens the anti-aliased centre against the raw cross taps: at full strength it gives back part of the edge contrast
              float3 a = fxaa_sample(t, s, uv, 1.0f / size, c.edge);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 41dbbcf..48a2f80 100644
+index ac8b6a2d..4a28babb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -36268,6 +36268,12 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+@@ -38794,6 +38794,12 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
  static int present_color_val(void) { static const char *const k[] = {"off", "vivid", "cinema", "neutral"}; return present_env_opt(&g_present_color, "DM_PRESENT_COLOR", k, 4); }
  void mtl_present_color_set(int mode) { atomic_store_explicit(&g_present_color, mode >= 0 && mode <= 3 ? mode : 0, memory_order_release); }
  int mtl_present_color_get(void) { return present_color_val(); }
@@ -62,7 +63,7 @@ index 41dbbcf..48a2f80 100644
  // Why the present pass must draw the picture itself (it changes its pixels), NULL when it would only copy it: then MetalFX may write the drawable directly (present_encode_m4)
  static const char *present_pass_why(void) {
      if (present_sharp_val() > 1e-4f) return "DM_PRESENT_SHARP sharpens it";
-@@ -36276,7 +36282,7 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+@@ -38802,7 +38808,7 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
      return NULL;
  }
  // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
@@ -71,7 +72,7 @@ index 41dbbcf..48a2f80 100644
  static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
      NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
      memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
-@@ -36296,6 +36302,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+@@ -38822,6 +38828,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
      u[13] = present_sharp_val();
      u[14] = (float)present_aa_val();
      u[15] = route == ROUTE_COPY ? (float)present_color_val() : 0.0f;   // the HDR routes and PQ-to-SDR take no colour profile
@@ -79,7 +80,7 @@ index 41dbbcf..48a2f80 100644
  }
  // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
  static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
-@@ -36378,6 +36385,13 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh)
+@@ -38904,6 +38911,13 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh)
      if (fabs((dw / dh) / (pw / ph) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
      return vp;
  }
@@ -92,20 +93,20 @@ index 41dbbcf..48a2f80 100644
 +}
  // The shape the picture is shown in, whatever part of the texture it comes from. The Switch's compositor stretches a buffer's crop to the layer, so a crop only picks texels: Super
  // Mario Galaxy 2 draws its storybook cutscenes anamorphically into 1200x960 of a 1920x1080 swapchain (800x640 handheld). The layer fills the display, 16:9, unless the game sized it
- // (vi::CreateLayer with a size, hle_vi.c). A screen of another shape than 16:9 (DM_SCREEN_ASPECT, loader.c) counts only for a crop or a texture of its shape: only builds with
-@@ -36407,7 +36421,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
+ // (vi::CreateLayer with a size, hle_vi.c).
+@@ -38927,7 +38941,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
      NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
      double dw = dst.width, dh = dst.height, pw, ph;
-     present_shape(src, crop, &pw, &ph);
+     present_shape(&pw, &ph);
 -    MTLViewport vp = present_viewport(pw, ph, dw, dh);
 +    MTLViewport vp = present_filter_vp(present_viewport(pw, ph, dw, dh), r, dw, dh);
      NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
      static uint64_t last_crop[8]; uint64_t meta[8] = {src.width, src.height, cx, cy, cw, ch, dst.width, dst.height};
      if (memcmp(meta, last_crop, sizeof meta)) { memcpy(last_crop, meta, sizeof meta);
-@@ -36860,9 +36874,10 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+@@ -39381,9 +39395,10 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
      id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
      double dw = dst.width, dh = dst.height, pw, ph;
-     present_shape(src, crop, &pw, &ph);
+     present_shape(&pw, &ph);
 -    MTLViewport vp = present_viewport(pw, ph, dw, dh);
 +    MTLViewport vp = present_filter_vp(present_viewport(pw, ph, dw, dh), r, dw, dh);
      int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
@@ -115,10 +116,10 @@ index 41dbbcf..48a2f80 100644
      // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
      // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 9d8e2b3..b97cbd7 100644
+index 6a90af2c..4e50f38e 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -693,6 +693,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -714,6 +714,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
      atomic_store_explicit(&g_present_aa, -1, memory_order_release);
      atomic_store_explicit(&g_present_color, -1, memory_order_release);
@@ -127,7 +128,7 @@ index 9d8e2b3..b97cbd7 100644
      atomic_store(&g_fstep_fine, 0);
      g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
 diff --git a/dm/gfx/tests/t_present_filters.m b/dm/gfx/tests/t_present_filters.m
-index 074dab9..f055afd 100644
+index 074dab97..f055afd7 100644
 --- a/dm/gfx/tests/t_present_filters.m
 +++ b/dm/gfx/tests/t_present_filters.m
 @@ -115,6 +115,72 @@ static void test_color(void) {

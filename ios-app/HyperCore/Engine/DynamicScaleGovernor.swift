@@ -52,7 +52,8 @@ final class DynamicScaleGovernor {
         if let link = getenv("DM_PRESENT_LINK").map({ String(cString: $0) }), link == "0" || link == "1" {
             return false
         }
-        return getenv("DM_FPS_TARGET").map { String(cString: $0) } == "60"
+        let target = getenv("DM_FPS_TARGET").map { String(cString: $0) }
+        return target == "60" || target == "120"
     }
 
     static func nominalFpsCap() -> Int {
@@ -121,9 +122,10 @@ final class DynamicScaleGovernor {
 
         let fpsTarget = GameSettingsFile.effective(gid, "fps")?.value ?? "30"
         switch fpsTarget {
-        case "60": gpuBudgetMs = 13.5
-        case "40": gpuBudgetMs = 20.0
-        default:   gpuBudgetMs = 25.5
+        case "120": gpuBudgetMs = 7.0
+        case "60":  gpuBudgetMs = 13.5
+        case "40":  gpuBudgetMs = 20.0
+        default:    gpuBudgetMs = 25.5
         }
     }
 

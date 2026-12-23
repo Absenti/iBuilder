@@ -68,11 +68,13 @@ fn run(set: &str) {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn jobs_of_the_300_shader_sample_are_the_pythons() {
     run("jobs-s300");
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn jobs_of_the_1800_shader_sample_are_the_pythons() {
     run("jobs-s1800");
 }
@@ -80,6 +82,7 @@ fn jobs_of_the_1800_shader_sample_are_the_pythons() {
 /// `job_for` over a captured build (local real data, never committed): `$JOBS_CAPTURE/<key>/{job.json, <key>.bin, c1.hex}` are what an instrumented copy of `dmsh_build.py`
 /// wrote right after `job_for`, `$JOBS_PKG` the split packages and `$JOBS_PROFILE` the game's profile folder (`shader_map.tsv`, `shader_facts.tsv`). Skips when unset.
 #[test]
+#[ignore = "needs JOBS_CAPTURE"]
 fn jobs_of_a_captured_build_are_the_pythons() {
     let (Some(cap), Some(pkg), Some(prof)) = (
         std::env::var_os("JOBS_CAPTURE"),

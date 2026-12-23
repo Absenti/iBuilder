@@ -80,6 +80,7 @@ final class HeatGate: ObservableObject {
         let id = UUID()
         let what: String
         let action: () -> Void
+        let cancelled: (() -> Void)?
     }
 
     struct Waiter: Identifiable {
@@ -98,10 +99,10 @@ final class HeatGate: ObservableObject {
 
     var currentChip: String? { BuildHeat.chip(BuildHeat.state) }
 
-    /// Runs `action` now unless the phone is hot, in which case the alert asks.
-    func gate(_ what: String, _ action: @escaping () -> Void) {
+    /// Runs `action` now unless the phone is hot, in which case the alert asks.  `cancelled`: « Annuler », in the alert or in the wait that follows it.
+    func gate(_ what: String, cancelled: (() -> Void)? = nil, _ action: @escaping () -> Void) {
         guard BuildHeat.shouldAsk(BuildHeat.state) else { action(); return }
-        ask = Ask(what: what, action: action)
+        ask = Ask(what: what, action: action, cancelled: cancelled)
         RunJournal.app("chaleur : l'iPhone est chaud (état \(BuildHeat.state)), « \(what) » demande avant de démarrer")
     }
 
@@ -117,7 +118,14 @@ final class HeatGate: ObservableObject {
     func wait() {
         guard let a = ask else { return }
         ask = nil
-        whenCool(a.what, a.action)
+        whenCool(a.what, cancelled: a.cancelled, a.action)
+    }
+
+    /// The alert closed with no answer that goes on.  The other two buttons take `ask` first.
+    func cancelAsk(_ id: UUID) {
+        guard let a = ask, a.id == id else { return }
+        ask = nil
+        a.cancelled?()
     }
 
     /// Runs `action` when the thermal state is back to fair or nominal (now, if it already is).
@@ -161,7 +169,10 @@ final class HeatGate: ObservableObject {
         waiters = []
         unwatch()
         RunJournal.app("chaleur : refroidi, démarrage")
-        ready.forEach { $0.action() }
+        // one at a time: a build and a game that waited together must each see the other (`busyElsewhere` follows a moment later), or the game's screen opens over the build
+        for (i, w) in ready.enumerated() {
+            if i == 0 { w.action() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(i), execute: w.action) }
+        }
     }
 }
 
@@ -170,10 +181,14 @@ struct HeatAlert: ViewModifier {
     @ObservedObject private var gate = HeatGate.shared
 
     func body(content: Content) -> some View {
-        content.alert("Contrôle de chaleur", isPresented: Binding(get: { gate.ask != nil }, set: { if !$0 { gate.ask = nil } })) {
+        content.alert("Contrôle de chaleur", isPresented: Binding(get: { gate.ask != nil }, set: { shown in
+            // the setter can run before the tapped button's action: the question is dropped once the tap is over
+            guard !shown, let id = gate.ask?.id else { return }
+            DispatchQueue.main.async { gate.cancelAsk(id) }
+        })) {
             Button("Démarrer quand même", role: .destructive) { gate.startAnyway() }
             Button("Attendre") { gate.wait() }
-            Button("Annuler", role: .cancel) { gate.ask = nil }
+            Button("Annuler", role: .cancel) { if let id = gate.ask?.id { gate.cancelAsk(id) } }
         } message: {
             Text("Ton \(DeviceCompat.deviceWord) est chaud : attendre qu'il refroidisse avant de lancer « \(gate.ask?.what ?? "") » ? Il tournera plus lentement d'ici là. « Attendre » démarre tout seul quand l'\(DeviceCompat.deviceWord) est tiède ou nominal.")
         }

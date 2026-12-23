@@ -62,6 +62,9 @@ pub const BLEND_ZERO_POST: &str = r######"}
 pub const SPARSE_LIVE_FC: &str = r######"constant bool dm_sparse_off [[function_constant(219)]];
 constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;
 "######;
+pub const SB_FITS_FC: &str = r######"constant bool dm_sb_fits [[function_constant(223)]];
+constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;
+"######;
 pub const BLEND_ZERO_BITS: u32 = 2;
 pub const BLEND_ROUND_BITS: u32 = 3;
 pub const UINT_FC: u32 = 208;
@@ -214,13 +217,26 @@ template<typename P> static inline __attribute__((always_inline)) uint dm_buffer
 "######;
 pub const ROW_POOL_READ: &str = r######"template<typename P> static inline __attribute__((always_inline)) auto dm_pool_read_1d(constant P* p, uint i, uint2 xy, uint lod)
 {
+    constant auto* r = p->rows;
+    using R = decltype((&r->e[0])[0].read(xy, lod));
     constant auto* b = p->buffers;
     uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
     if (lead != uint(-1)) {
         uint c = xy.x | (xy.y << 14);
-        return (&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1));
+        return as_type<R>((&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
     }
-    constant auto* r = p->rows;
+    constant auto* ub = p->ubuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&ub->e[0])[dm_pool_mark(ub, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
+    constant auto* sb = p->sbuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&sb->e[0])[dm_pool_mark(sb, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
     return (&r->e[0])[dm_pool_mark(r, i)].read(xy, lod);
 }
 

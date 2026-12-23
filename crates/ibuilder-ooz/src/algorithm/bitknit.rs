@@ -38,7 +38,8 @@ impl<const F: usize, const A: usize, const L: usize> Base<F, A, L> {
     fn fill_lut(&mut self) -> Res<()> {
         let mut p = 0;
         for (v, i) in self.a[1..].iter().zip(0u16..) {
-            let p_end = (((v - 1) >> Self::SHIFT) + 1) as usize;
+            ensure!(*v > 0);
+            let p_end = (((*v - 1) >> Self::SHIFT) + 1) as usize;
             self.lookup
                 .get_mut(p..p_end)
                 .message(|_| format!("{}..{} can't index [{}]", p, p_end, L))?
@@ -76,10 +77,18 @@ impl<const F: usize, const A: usize, const L: usize> Base<F, A, L> {
             sym += 1;
             self.assert_lt(sym + 1, A)?;
         }
-        sym += self.a[sym + 1..].iter().position(|&v| v > masked).err()?;
+        sym += self
+            .a
+            .get(sym + 1..)
+            .err()?
+            .iter()
+            .position(|&v| v > masked)
+            .err()?;
         let s = *self.a.get(sym).err()? as u32;
         let s1 = *self.a.get(sym + 1).err()? as u32;
-        *bits = masked as u32 + (*bits >> 15) * (s1 - s) - s;
+        ensure!(s1 >= s && (masked as u32) >= s);
+        let prod = (*bits >> 15).checked_mul(s1 - s).err()?;
+        *bits = prod.checked_add(masked as u32 - s).err()?;
         *self.freq.get_mut(sym).err()? += 31;
         self.adapt_interval -= 1;
         if self.adapt_interval == 0 {
@@ -226,8 +235,9 @@ impl<'a> Bitknit<'a> {
     fn write_sym(&mut self, sym: u8) -> Res<()> {
         self.assert_lt(self.dst, self.output.len())?;
         if let Some(&m) = self
-            .output
-            .get(self.dst - self.state.last_match_dist as usize)
+            .dst
+            .checked_sub(self.state.last_match_dist as usize)
+            .and_then(|idx| self.output.get(idx))
         {
             if let Some(dst) = self.output.get_mut(self.dst) {
                 *dst = sym.wrapping_add(m);
@@ -251,8 +261,12 @@ impl<'a> Bitknit<'a> {
         copy_length: usize,
         match_dist: usize,
     ) -> Res<()> {
+        ensure!(match_dist > 0);
         self.assert_le(match_dist, self.dst)?;
-        self.assert_le(self.dst + copy_length, self.output.len())?;
+        ensure!(self
+            .dst
+            .checked_add(copy_length)
+            .is_some_and(|e| e <= self.output.len()));
         for i in 0..copy_length / CHUNK_SIZE {
             let dst = self.dst + i * CHUNK_SIZE;
             let src = dst - match_dist;
@@ -369,7 +383,11 @@ impl<'a> Bitknit<'a> {
                 if nb >= 0x10 {
                     match_dist = (match_dist << 16) | self.read_2().at(self)?;
                 }
-                match_dist = (32 << nb) + (match_dist << 5) + sym as u32 - 39;
+                match_dist = (32u32 << nb)
+                    .checked_add(match_dist << 5)
+                    .and_then(|v| v.checked_add(sym as u32))
+                    .and_then(|v| v.checked_sub(39))
+                    .err()?;
 
                 let i1 = (recent_mask >> 21) & 7;
                 let i2 = (recent_mask >> 18) & 7;
@@ -387,6 +405,13 @@ impl<'a> Bitknit<'a> {
                 recent_mask = (recent_mask & mask) | ((idx + 8 * recent_mask) & !mask);
             }
 
+            ensure!(match_dist > 0);
+            self.assert_le(match_dist as usize, self.dst)?;
+            ensure!(self
+                .dst
+                .checked_add(copy_length)
+                .is_some_and(|e| e <= self.output.len()));
+
             if match_dist == 1 {
                 let v = self.output.get_copy(self.dst - 1)?;
                 self.output.slice_mut(self.dst, Len(copy_length))?.fill(v);
@@ -402,7 +427,7 @@ impl<'a> Bitknit<'a> {
             } else {
                 #[allow(clippy::indexing_slicing)]
                 for i in 0..copy_length {
-                    self.assert_le(self.dst + i, self.output.len())?;
+                    self.assert_lt(self.dst + i, self.output.len())?;
                     self.assert_le(match_dist as usize, self.dst + i)?;
                     self.output[self.dst + i] = self.output[self.dst + i - match_dist as usize];
                 }

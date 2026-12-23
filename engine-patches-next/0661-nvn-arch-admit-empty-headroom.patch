@@ -1,0 +1,43 @@
+From: iBuilderNX <dev@ibuilder.app>
+Subject: [PATCH] nvn_mtl: require minimum archive headroom in arch_admit so empty caches do not trigger unusable prebuilds
+
+On unentitled iOS (e.g. LiveContainer without increased-memory-limit, 6 GiB VA),
+a 4 GiB guest leaves a largest free address-space gap of exactly 2048.0 MiB —
+identical to arch_admit()'s 2 GiB runtime reserve. On the very first launch of a
+game, pso_archive is empty (bytes == 0), so `reserve <= largest - bytes`
+evaluated `2048 MiB <= 2048 MiB` as true and admitted Metal 4 with 0 MiB of
+address space left for archives.
+
+The engine then ran the full pre-first-frame pipeline prebuild (e.g. 32,864
+pairs in Super Mario Odyssey, stalling the first launch for ~14 minutes), wrote
+hundreds of megabytes of .mtl4a files that could not even be opened in the same
+run, and on the second launch rejected all of them because `bytes > 0` now
+exceeded `largest - reserve`.
+
+Require at least 256 MiB of archive budget above the 2 GiB runtime reserve
+(`need = max(bytes, 256 MiB)`). Unentitled 6 GiB runs fall back cleanly to
+MTLDevice on the first launch as well, while entitled iOS (48 GiB VA) and macOS
+admit Metal 4 unchanged.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -17611,10 +17611,15 @@
+     // Leave 2 GiB for growth after this early reading: the #2444 BotW Mac census held about 1.8 GiB in Metal shader caches, shared GPU buffers, malloc and stacks beside
+     // the guest and archives. This is a conservative host policy, not a measured phone requirement. Requiring the entire set plus that reserve in one gap also bounds the
+     // simultaneous opens without assuming that fragmented free space can fit their mappings. Even an empty cache must leave room for the compiler and its later captures.
++    // 0661: an empty or tiny cache still needs room to map the archives this run will compile (e.g. a 150-336 MiB prebuild). On unentitled iOS (LiveContainer, 6 GiB VA,
++    // 4 GiB guest), largest == 2 GiB exactly: with bytes == 0, `reserve <= largest - bytes` passed with 0 MiB left, triggering a multi-minute prebuild whose outputs were
++    // immediately rejected on the next launch (and could not even be opened in the same run). Require at least 256 MiB of archive budget above the 2 GiB runtime reserve.
+     const uint64_t reserve = 2ull << 30;
+-    int ok = bytes <= largest && reserve <= largest - bytes;
+-    MLOG("archive admission: %u files, %.1f MiB; free address space %.1f MiB, largest gap %.1f MiB, runtime reserve %.1f MiB: %s", files, bytes / 1048576.0,
+-         free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
++    const uint64_t min_archive = 256ull << 20;
++    uint64_t need = bytes > min_archive ? bytes : min_archive;
++    int ok = need <= largest && reserve <= largest - need;
++    MLOG("archive admission: %u files, %.1f MiB (budget %.1f MiB); free address space %.1f MiB, largest gap %.1f MiB, runtime reserve %.1f MiB: %s", files, bytes / 1048576.0,
++         need / 1048576.0, free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
+     return ok;
+ }
+ // Parses "<gpu>-part-<NN>-of-<MM>.mtl4a" (1 <= NN <= MM, MM >= 2, digits only); returns 1 on match

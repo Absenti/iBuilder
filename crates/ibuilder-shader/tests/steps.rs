@@ -74,6 +74,7 @@ fn fixtures_match_the_engines_python() {
 
 /// replays `<corpus>/cases.tsv` through `difftest::run` and compares with `<corpus>/res/py.tsv` (status, same flag, length, crc32, meta)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn corpora_match_the_stored_python_results() {
     let root = std::env::var("SHADER_DIFFTEST_ROOT")
         .unwrap_or_else(|_| format!("{}/f1", ibuilder_testkit::SCRATCH));

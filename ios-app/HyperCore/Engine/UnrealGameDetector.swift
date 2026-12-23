@@ -61,8 +61,10 @@ enum UnrealGameDetector {
         let fm = FileManager.default
 
         func resolveGameTsv() -> String? {
+            // C2-G-1.24: installed OTA profile packs take precedence ahead of profile-derived, bundle, and profiles-cache.
             var candidates: [URL] = [
                 documentsDir.appendingPathComponent("games/\(tid)/game.tsv"),
+                documentsDir.appendingPathComponent("profile-packs/\(tid)/game.tsv"),
                 documentsDir.appendingPathComponent("profile-derived/\(tid)/game.tsv"),
             ]
             if let bundleDir {
@@ -189,12 +191,13 @@ enum UnrealGameDetector {
         return false
     }
 
-    /// The game's table (`game.tsv`): the game's folder, the profile-derived one, the app's bundle, then the profiles cache (the order of `isUnreal`).
+    /// The game's table (`game.tsv`): the game's folder, installed profile packs, the profile-derived one, the app's bundle, then the profiles cache (C2-G-1.24).
     static func gameTsvText(titleID: String, documentsDir: URL, bundleDir: URL?) -> String? {
         let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !tid.isEmpty else { return nil }
         var candidates: [URL] = [
             documentsDir.appendingPathComponent("games/\(tid)/game.tsv"),
+            documentsDir.appendingPathComponent("profile-packs/\(tid)/game.tsv"),
             documentsDir.appendingPathComponent("profile-derived/\(tid)/game.tsv"),
         ]
         if let bundleDir { candidates.append(bundleDir.appendingPathComponent("dm/games/\(tid)/game.tsv")) }
@@ -240,6 +243,23 @@ enum UnrealGameDetector {
             if f.count >= 2, f[0] == "present_interval", f[1] == "display" { return true }
         }
         return false
+    }
+
+    /// The positive `fps_target` declared by `game.tsv` (e.g. `60` when the profile unlocks a game to 60 fps), or nil (C2-C-4.4).
+    static func gameTsvFpsTarget(_ text: String) -> Int? {
+        for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
+            let f = line.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            if f.count >= 2, f[0] == "fps_target", let v = Int(f[1]), v > 0 { return v }
+        }
+        return nil
+    }
+
+    /// The game's speed was checked at 120 images/s (`fps_max<TAB>120`): the engine honours `DM_FPS_TARGET=120`.
+    static func gameTsvChecked120(_ text: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { line in
+            let f = line.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            return f.count >= 2 && f[0] == "fps_max" && f[1] == "120"
+        }
     }
 
     private static func readHeaderChunk(url: URL) -> String? {

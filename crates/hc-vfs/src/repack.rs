@@ -226,7 +226,7 @@ pub fn run(src: &Path, plan: &Plan, dest: &Path, progress: Progress<'_>) -> Resu
         Plan::XczToNsz => {
             let f = File::open(src)?;
             let len = f.metadata()?.len();
-            let root = hfs0::xci_root_offset(&head(&f, 0x200)?)
+            let root = hfs0::xci_root_offset(&head(&f, 0x1200)?)
                 .ok_or_else(|| Error::Bad("XCI: en-tête HEAD absent".into()))?;
             let entries = secure_entries(&f, root, len)?;
             write_nsz(&f, &entries, ncz::Envelope::Hfs0, &part, progress)
@@ -926,7 +926,7 @@ mod tests {
         let f = File::open(path).unwrap();
         let len = f.metadata().unwrap().len();
         let entries: Vec<Item> = if xci {
-            let root = hfs0::xci_root_offset(&head(&f, 0x200).unwrap()).unwrap();
+            let root = hfs0::xci_root_offset(&head(&f, 0x1200).unwrap()).unwrap();
             secure_entries(&f, root, len).unwrap()
         } else {
             read_pfs0(&f, 0, len)

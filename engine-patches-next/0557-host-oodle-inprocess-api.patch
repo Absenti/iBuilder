@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_oodle.c b/dm/host/hle_oodle.c
-index 6c34135..16d01cb 100644
+index 6c341350..16d01cb2 100644
 --- a/dm/host/hle_oodle.c
 +++ b/dm/host/hle_oodle.c
 @@ -11,33 +11,57 @@
@@ -315,10 +316,10 @@ index 6c34135..16d01cb 100644
 +    pthread_mutex_unlock(&g_oodle_mu);
 +}
 diff --git a/dm/host/loader_teardown.inc b/dm/host/loader_teardown.inc
-index 1642ca0..b92420c 100644
+index 244b388a..e3d80083 100644
 --- a/dm/host/loader_teardown.inc
 +++ b/dm/host/loader_teardown.inc
-@@ -56,4 +56,6 @@ void dm_modules_teardown(void) {
+@@ -68,4 +68,6 @@ void dm_modules_teardown(void) {
      g_state_page = NULL; dm_fps_state = NULL; g_fps_mod = NULL;
      dm_fps_step_max = 0; g_render_scale_max = 1.0f; g_fstep_t120 = 0; g_fps_cut_active = 0;
      g_rtld_manual_lookup = NULL;

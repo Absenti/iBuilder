@@ -153,7 +153,7 @@ while IFS= read -r line; do
           if [ "$rel" = "${EXCL_FILE[$i]}" ] && [ "$pat" = "${EXCL_PAT[$i]}" ]; then
             need="${EXCL_NEED[$i]}"
             case "$text" in
-              *"$need"*) pat_allowed=1; printf '%s|%s\n' "${EXCL_FILE[$i]}" "${EXCL_PAT[$i]}" >>"$EXCL_USED" ;;
+              *"$need"*) pat_allowed=1; printf '%s\n' "$i" >>"$EXCL_USED" ;;
             esac
           fi
           i=$((i + 1))
@@ -170,7 +170,7 @@ done <"$HITS"
 STALE=0
 i=0
 while [ "$i" -lt "${#EXCL_FILE[@]}" ]; do
-  if ! grep -qxF "${EXCL_FILE[$i]}|${EXCL_PAT[$i]}" "$EXCL_USED"; then
+  if ! grep -qxF "$i" "$EXCL_USED"; then
     STALE=1
     printf '  note: stale exception, nothing matched: %s [%s] -- %s\n' "${EXCL_FILE[$i]}" "${EXCL_PAT[$i]}" "${EXCL_WHY[$i]}"
   fi

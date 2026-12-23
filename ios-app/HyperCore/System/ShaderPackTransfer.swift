@@ -24,7 +24,11 @@ enum ShaderPackTransfer {
     /// The only file name a pack may have in Documents: `<16 hex digits>.shaders.tar`.
     static func isPackFileName(_ name: String) -> Bool { ShaderPackNames.isPackFileName(name) }
 
-    /// A pack is translated shader text and tables: a few hundred MB at the very most.
+    static var unfinishedText: String {
+        String(localized: "Ce fichier est incomplet : son export a été interrompu. Refais l'export dans iBuilderNX et garde l'app ouverte jusqu'au bout.")
+    }
+
+    /// What the optional HTTPS mirror may send. A file the player brings has the wider limit of the NAS sync (`ShaderPackSyncLogic.maxPackBytes`): Pokopia's pack is 10 GB.
     static let maxPackBytes: Int64 = 1 << 30
 
     static func cacheProfileDir(flags: UInt32) -> String {
@@ -48,33 +52,58 @@ enum ShaderPackTransfer {
         return candidates.contains { fm.fileExists(atPath: $0.path) }
     }
 
-    /// `to`: where the pack is written (default: a temporary file for the share sheet).
-    /// `cancellable`: the pack an export writes beside its IPA, stopped by « Annuler l'export » (`ibuilder_export_cancel`).
-    static func exportPack(titleID: String, flags: UInt32, to destination: URL? = nil, cancellable: Bool = false) async -> Result<URL, Error> {
+    /// Writes the pack to `destination` (default: a temporary file for the share sheet), its big files compressed. `progress`: 0 to 1, a few times a second, on any thread.
+    /// Below the interface's priority: reading 10 GB at the interface's own made the whole app stutter.
+    static func exportPack(titleID: String, flags: UInt32, to destination: URL? = nil, cancel: CancelFlag = CancelFlag(),
+                           progress: (@Sendable (Double) -> Void)? = nil) async -> Result<URL, Error> {
         let tid = titleID.uppercased()
         guard isTitleID(tid) else { return .failure(PackError.failed(String(localized: "Échec de l'export du pack de shaders."))) }
         let docsPath = Engine.documents.path
         let prof = cacheProfileDir(flags: flags)
         let outURL = destination ?? FileManager.default.temporaryDirectory.appendingPathComponent("\(tid).shaders.tar")
-        return await Task.detached(priority: .userInitiated) {
-            var errBuf = [CChar](repeating: 0, count: 512)
-            let rc = docsPath.withCString { d in
-                tid.withCString { t in
-                    prof.withCString { p in
-                        outURL.path.withCString { o in
-                            cancellable
-                                ? ibuilder_export_shader_pack(d, t, p, o, &errBuf, Int32(errBuf.count))
-                                : ibuilder_shader_pack_export(d, t, p, o, &errBuf, Int32(errBuf.count))
-                        }
-                    }
-                }
+        return await Task.detached(priority: .utility) {
+            let bytes = packBytes(titleID: tid, profile: prof)
+            let need = ShaderPackNames.roomToExport(bytes), free = Engine.freeBytes
+            if free >= 0, free < need {
+                RunJournal.app("pack de shaders \(tid) : pas assez de place (\(byteText(free)) libres, \(byteText(need)) demandés)")
+                return .failure(PackError.failed(String(localized: "Place insuffisante : il faut environ \(byteText(need)) libres pour ce pack.")))
             }
+            let start = Date()
+            RunJournal.app("pack de shaders \(tid) : export de \(byteText(bytes)) commencé")
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let counters = UnsafeMutablePointer<Int64>.allocate(capacity: 2)
+            counters.initialize(repeating: 0, count: 2)
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.schedule(deadline: .now() + 0.3, repeating: 0.3)
+            timer.setEventHandler {
+                let total = hc_atomic_load_i64(counters + 1)
+                if total > 0 { progress?(min(1, Double(hc_atomic_load_i64(counters)) / Double(total))) }
+            }
+            // the counters are freed once no tick can read them any more
+            timer.setCancelHandler { counters.deallocate() }
+            timer.resume()
+            let rc = cancel.bridgingToCore(partPath: nil, total: 0, progress: nil) { flag in
+                ibuilder_shader_pack_share(docsPath, tid, prof, outURL.path, flag, counters, &errBuf, Int32(errBuf.count))
+            }
+            timer.cancel()
+            let secs = Int(Date().timeIntervalSince(start))
             if rc == 0 {
+                RunJournal.app("pack de shaders \(tid) : prêt en \(secs) s, \(byteText(SourceStore.liveFileSize(atPath: outURL.path)))")
                 return .success(outURL)
             }
             let msg = String(cString: errBuf)
+            RunJournal.app("pack de shaders \(tid) : arrêté après \(secs) s (\(rc)) \(msg)")
+            if rc == SFTP.cancelled { return .failure(PackError.failed(String(localized: "export annulé"))) }
             return .failure(PackError.failed(msg.isEmpty ? String(localized: "Échec de l'export du pack de shaders.") : msg))
         }.value
+    }
+
+    /// The installed library's size, from the folder `exportPack` reads.
+    private static func packBytes(titleID: String, profile: String) -> Int64 {
+        let root = Engine.documents.appendingPathComponent("shaders", isDirectory: true)
+        let own = root.appendingPathComponent(profile, isDirectory: true).appendingPathComponent(titleID, isDirectory: true)
+        let dir = !profile.isEmpty && FileManager.default.fileExists(atPath: own.path) ? own : root.appendingPathComponent(titleID, isDirectory: true)
+        return Storage.sizeOffMain(dir)
     }
 
     static func tryDownloadFromMirror(titleID: String, chain: String, log: @escaping (String) -> Void) async -> Bool {
@@ -244,5 +273,75 @@ enum ShaderPackTransfer {
             return true
         }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// « Partager le pack de shaders »: one export at a time for the whole app, that goes on when the game's page is closed, with its progress and « Annuler ».
+@MainActor
+final class ShaderPackShare: ObservableObject {
+    static let shared = ShaderPackShare()
+
+    struct Running: Equatable {
+        let titleID: String
+        var fraction: Double
+    }
+    enum Outcome {
+        case ready(URL)
+        case failed(String)
+    }
+
+    @Published private(set) var running: Running?
+    /// The last export's result, until the page of its game takes it (`take`).
+    @Published private(set) var ended: (titleID: String, outcome: Outcome)?
+    private var cancelFlag: CancelFlag?
+
+    private func discardEnded() {
+        if case .ready(let oldURL) = ended?.outcome {
+            try? FileManager.default.removeItem(at: oldURL)
+        }
+        ended = nil
+    }
+
+    func start(titleID: String, flags: UInt32) {
+        guard running == nil else { return }
+        let tid = titleID.uppercased()
+        let cancel = CancelFlag(), job = LongJob("shader-pack")
+        cancelFlag = cancel
+        discardEnded()
+        running = Running(titleID: tid, fraction: 0)
+        Task {
+            let r = await ShaderPackTransfer.exportPack(titleID: tid, flags: flags, cancel: cancel) { f in
+                Task { @MainActor in
+                    guard ShaderPackShare.shared.running?.titleID == tid else { return }
+                    ShaderPackShare.shared.running?.fraction = f
+                }
+            }
+            job.end()
+            running = nil
+            cancelFlag = nil
+            switch r {
+            case .success(let url):
+                if cancel.isSet {
+                    try? FileManager.default.removeItem(at: url)
+                } else {
+                    discardEnded()
+                    ended = (tid, .ready(url))
+                }
+            case .failure(let err): if !cancel.isSet { ended = (tid, .failed(err.localizedDescription)) }
+            }
+        }
+    }
+
+    func cancel() { cancelFlag?.set() }
+
+    func reset() {
+        cancelFlag?.set()
+        discardEnded()
+    }
+
+    func take(titleID: String) -> Outcome? {
+        guard let e = ended, e.titleID == titleID.uppercased() else { return nil }
+        ended = nil
+        return e.outcome
     }
 }

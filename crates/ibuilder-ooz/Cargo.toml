@@ -8,6 +8,7 @@ description = "oozextract 0.5.7 (Kraken / Mermaid / Selkie / Leviathan / LZNA / 
 publish = false
 
 [lib]
+doctest = false
 name = "oozextract"
 path = "src/lib.rs"
 

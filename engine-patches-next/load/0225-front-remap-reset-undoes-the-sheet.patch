@@ -1,0 +1,61 @@
+C-5.16: "Reset" for one controller also undoes the button map the game's sheet sets for every controller: a controller's own entries are what differs from
+that map, no longer from the identity.
+
+--- a/load/pad_remap.h
++++ b/load/pad_remap.h
+@@ -49,10 +49,10 @@
+ }
+ // The map for a controller: the identity with the player's entries on top.
+ static inline void pr_map_for(id root, const char *name, pad_map *out) { pad_map_default(out); pr_overlay(root, name, out); }
+-// The entries of a map that differ from the identity, as the JSON holds them.
+-static inline NSDictionary *pr_entries(const pad_map *m) {
++// The entries of a map that differ from `base`, as the JSON holds them.
++static inline NSDictionary *pr_entries(const pad_map *m, const pad_map *base) {
+     NSMutableDictionary *d = [NSMutableDictionary dictionary];
+-    for (int s = 0; s < IM_BUTTONS; s++) if (m->to[s] != s) d[@(im_names[s])] = pr_target_name(m->to[s]);
++    for (int s = 0; s < IM_BUTTONS; s++) if (m->to[s] != base->to[s]) d[@(im_names[s])] = pr_target_name(m->to[s]);
+     return d;
+ }
+ // Puts `action` on the physical button that sends `src` by default. The button that sent `action` until now takes what `src`
+@@ -85,13 +85,16 @@
+     for (int s = 0; s < IM_BUTTONS; s++) if (m->to[s] == action) return s;
+     return -1;
+ }
+-// The JSON for a root with this controller's map replaced (the other models' entries are kept).
++// The JSON for a root with this controller's map replaced (the other models' entries are kept). A model is read on top of "*", the map
++// the game's sheet sets for every controller, so its entries are what differs from THAT: a button put back to itself is written too
++// ("A":"A"), or the reset of one controller would leave the sheet's map on it.
+ static inline NSData *pr_json_with(id root, const char *name, const pad_map *m) {
+     NSMutableDictionary *r = [NSMutableDictionary dictionary], *c = [NSMutableDictionary dictionary];
+     NSDictionary *old = [root isKindOfClass:NSDictionary.class] ? root[@"controllers"] : nil;
+     if ([old isKindOfClass:NSDictionary.class]) [c addEntriesFromDictionary:old];
+     NSString *key = name && *name ? @(name) : @"*";
+-    NSDictionary *e = pr_entries(m);
++    pad_map base; pr_map_for([key isEqualToString:@"*"] ? nil : root, NULL, &base);
++    NSDictionary *e = pr_entries(m, &base);
+     if (e.count) c[key] = e; else [c removeObjectForKey:key];
+     r[@"version"] = @1; r[@"controllers"] = c;
+     return [NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+--- a/load/tests/test_pad_remap.m
++++ b/load/tests/test_pad_remap.m
+@@ -54,6 +54,20 @@
+         if (x.to[0] != 0 || x.to[1] != 1 || x.to[2] != 63 || x.to[3] != -1) FAIL("junk entries should be skipped and good ones kept (%d %d %d %d)", x.to[0], x.to[1], x.to[2], x.to[3]);
+         pr_map_for(@[@1], "x", &x); pr_map_for(nil, "x", &x);
+         if (!pad_map_is_default(&x)) FAIL("a non-dictionary root should give the identity");
++        // "Reset" on one controller undoes the map the game's sheet set for all of them, on that one only
++        root = @{@"version": @1, @"controllers": @{@"*": @{@"A": @"B", @"B": @"A"}}};
++        pad_map_default(&m);
++        root = [NSJSONSerialization JSONObjectWithData:pr_json_with(root, "Xbox Wireless Controller", &m) options:0 error:nil];
++        pr_map_for(root, "Xbox Wireless Controller", &x);
++        if (!pad_map_is_default(&x)) FAIL("reset leaves the sheet's map on (A->%d B->%d)", x.to[0], x.to[1]);
++        pr_map_for(root, "DualSense Wireless Controller", &x);
++        if (x.to[0] != 1 || x.to[1] != 0) FAIL("reset of one controller took the sheet's map from another");
++        pr_map_for(root, NULL, &m);   // back to the sheet's map: no entry of its own is left
++        root = [NSJSONSerialization JSONObjectWithData:pr_json_with(root, "Xbox Wireless Controller", &m) options:0 error:nil];
++        if (root[@"controllers"][@"Xbox Wireless Controller"]) FAIL("a map equal to the sheet's is written again");
++        pad_map_default(&m);
++        root = [NSJSONSerialization JSONObjectWithData:pr_json_with(root, "", &m) options:0 error:nil];
++        if ([root[@"controllers"] count]) FAIL("reset of the shared map keeps it");
+         // the menu's rows: a Switch 2 pad beside a GameController one, by player, one still waiting for its first press last
+         pr_seat s[3] = {{1, "Xbox Wireless Controller"}, {-1, "DualSense Wireless Controller"}, {0, "Pro Controller 2"}};
+         NSArray *want = @[@[@"Pro Controller 2", @"Pro Controller 2", @0], @[@"Xbox Wireless Controller", @"Xbox Wireless Controller", @1],

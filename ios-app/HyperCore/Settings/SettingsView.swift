@@ -33,6 +33,27 @@ struct SettingsView: View {
     /// Newest first, all of them: the card shows the three latest and counts the rest.
     @State private var snapshots: [String: [Saves.Snapshot]] = [:]
     @State private var restoreCandidate: Saves.Snapshot?
+    @State private var deleteCandidate: Saves.Snapshot?
+    @State private var saveBusy = false
+    @State private var measuringExports = false
+    @State private var sysdataBusy = false
+    @AppStorage("ibuilder.allowDamaged") private var allowDamaged = false
+    @State private var pickingMiiDb = false
+    @State private var pickingSysdata = false
+    @State private var consoleNote = ""
+    @State private var lastSessionEvent: RunJournal.SessionEvent? = nil
+    @State private var miiPresent = false
+    @State private var sysdataCount = 0
+    @State private var albumCount = 0
+    @State private var sdmcCount = 0
+    @State private var pickingCloudSaves = false
+    @State private var cloudActive = false
+    @State private var cloudFolderName = ""
+    @State private var cloudStale = false
+    @State private var cloudMode = CloudSavesBookmark.choiceMode
+    @State private var cloudNote = ""
+    @State private var prewarmOptIn = PrewarmShare.isOptedIn
+    @State private var prewarmEndpoint = PrewarmShare.configuredEndpoint
     /// JKSV: the game an import is for, while the picker is up
     @State private var jksvTarget: Saves.Entry?
     @State private var jksvPicking = false
@@ -82,7 +103,7 @@ struct SettingsView: View {
                             SectionHeader(title: "Noyau Rust")
                             InfoRow(label: Text(verbatim: "ABI"), value: "v\(Engine.abi)")
                             InfoRow(label: "Version", value: Engine.version, mono: true, tint: Theme.dim)
-                            InfoRow(label: "Mémoire", value: Engine.memoryLine, mono: true, tint: Theme.dim)
+                            InfoRow(label: "Mémoire", value: Engine.memoryText, mono: true, tint: Theme.dim)
                             InfoRow(label: "Espace disque", value: byteText(library.freeBytes))
                             InfoRow(label: "Adressage", value: addressSpace, mono: true, tint: Theme.dim)
                         })
@@ -120,6 +141,10 @@ struct SettingsView: View {
                     Theme.card(
                         VStack(alignment: .leading, spacing: 8) {
                             SectionHeader(title: "Diagnostic", caption: "à m'envoyer")
+                            if let ev = lastSessionEvent {
+                                InfoRow(label: "Dernier événement session", value: ev.summaryLine, mono: true,
+                                        tint: ev.outcome == "quit" ? Theme.ok : Theme.warn)
+                            }
                             Button {
                                 UIPasteboard.general.string = diagnosticText()
                                 copiedDiagnostic = true
@@ -159,17 +184,25 @@ struct SettingsView: View {
                             if saves.isEmpty {
                                 Text("Aucune sauvegarde : une partie en crée une.").font(.hyper(11)).foregroundStyle(Theme.dim)
                             }
-                            ForEach(saves) { save in
+                            ForEach(saves, id: \.rowID) { save in
                                 saveBlock(save)
                             }
                             HStack(spacing: 8) {
                                 Button { Saves.openInFiles() } label: { pill("Ouvrir Exports") }
                                 Button {
                                     guard !exportsBusy else { freed = (Self.exportsBusyText, false); return }
-                                    clearingExports = Storage.size(of: Saves.exportsDir)
+                                    guard !measuringExports else { return }
+                                    measuringExports = true
+                                    Task {
+                                        let bytes = await Task.detached(priority: .userInitiated) { Storage.size(of: Saves.exportsDir) }.value
+                                        measuringExports = false
+                                        guard !exportsBusy else { freed = (Self.exportsBusyText, false); return }
+                                        clearingExports = bytes
+                                    }
                                 } label: { pill("Vider les exports") }
                                     .disabled(exportsBusy)
-                                    .opacity(exportsBusy ? 0.4 : 1)
+                                    .disabled(measuringExports)
+                                    .opacity((exportsBusy || measuringExports) ? 0.4 : 1)
                             }
                             .buttonStyle(.plain)
                         })
@@ -235,8 +268,166 @@ struct SettingsView: View {
                             Text("Un fichier déposé dans Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Games apparaît dans la Bibliothèque, sans sélecteur ni copie.")
                                 .font(.hyper(11)).foregroundStyle(Theme.dim)
                                 .fixedSize(horizontal: false, vertical: true)
+                            Toggle(isOn: $allowDamaged) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Tolérer les dumps endommagés").font(.hyper(12, .semibold)).foregroundStyle(Theme.text)
+                                    Text("Continue l'extraction malgré une erreur de hash (--allow-damaged).").font(.hyper(11)).foregroundStyle(Theme.dim)
+                                }
+                            }
+                            .tint(Theme.tint)
                         })
                     .settingsAnchor("games")
+
+                    Theme.card(
+                        VStack(alignment: .leading, spacing: 10) {
+                            SectionHeader(title: "Console, Miis & dossiers", caption: "DM_SYSTEM_DIR · Album · SD")
+                            InfoRow(label: "Base Miis (MiiDatabase.dat)", value: miiPresent ? String(localized: "Présent") : String(localized: "Absent"),
+                                    mono: true, tint: miiPresent ? Theme.ok : Theme.dim)
+                            InfoRow(label: "Archives sysdata", value: "\(sysdataCount)", mono: true, tint: sysdataCount > 0 ? Theme.ok : Theme.dim)
+                            InfoRow(label: "Captures Album (Documents/album)", value: "\(albumCount)", mono: true, tint: Theme.dim)
+                            InfoRow(label: "Carte SD virtuelle (Documents/sdmc)", value: "\(sdmcCount)", mono: true, tint: Theme.dim)
+                            HStack(spacing: 8) {
+                                Button { pickingMiiDb = true } label: {
+                                    Label("Importer MiiDatabase.dat", systemImage: "person.crop.circle.badge.plus")
+                                        .font(.hyper(11, .semibold))
+                                        .frame(maxWidth: .infinity).padding(.vertical, 9)
+                                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
+                                        .foregroundStyle(Theme.text)
+                                }
+                                .buttonStyle(.plain)
+                                Button { pickingSysdata = true } label: {
+                                    Label("Importer dossier sysdata", systemImage: "folder.badge.plus")
+                                        .font(.hyper(11, .semibold))
+                                        .frame(maxWidth: .infinity).padding(.vertical, 9)
+                                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
+                                        .foregroundStyle(Theme.text)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(sysdataBusy)
+                                .opacity(sysdataBusy ? 0.4 : 1)
+                            }
+                            if !consoleNote.isEmpty {
+                                Text(consoleNote)
+                                    .font(.hyper(11)).foregroundStyle(Theme.dim)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        })
+                    .settingsAnchor("console")
+                    .safeFileImporter(isPresented: $pickingMiiDb, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                        switch result {
+                        case .success(let urls):
+                            if let url = urls.first { importMiiDatabase(url) }
+                        case .failure(let error):
+                            if (error as? CocoaError)?.code != .userCancelled {
+                                consoleNote = String(localized: "Import MiiDatabase.dat impossible : \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                    .safeFileImporter(isPresented: $pickingSysdata, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                        switch result {
+                        case .success(let urls):
+                            if let url = urls.first { importSysdataFolder(url) }
+                        case .failure(let error):
+                            if (error as? CocoaError)?.code != .userCancelled {
+                                consoleNote = String(localized: "Import sysdata impossible : \(error.localizedDescription)")
+                            }
+                        }
+                    }
+
+                    Theme.card(
+                        VStack(alignment: .leading, spacing: 10) {
+                            SectionHeader(title: "Sync iCloud Drive & Prewarm", caption: "DMSYNC1 · prewarm-filtered-v2")
+                            InfoRow(
+                                label: "Dossier iCloud (DMSYNC1)",
+                                value: cloudActive ? cloudFolderName : (cloudStale ? String(localized: "Signet expiré") : String(localized: "Désactivé")),
+                                mono: true,
+                                tint: cloudActive ? Theme.ok : (cloudStale ? Theme.warn : Theme.dim)
+                            )
+                            HStack(spacing: 8) {
+                                Button { pickingCloudSaves = true } label: {
+                                    Label("Choisir dossier iCloud…", systemImage: "icloud.and.arrow.up")
+                                        .font(.hyper(11, .semibold))
+                                        .frame(maxWidth: .infinity).padding(.vertical, 9)
+                                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
+                                        .foregroundStyle(Theme.text)
+                                }
+                                .buttonStyle(.plain)
+                                if cloudActive || cloudStale {
+                                    Button {
+                                        CloudSavesBookmark.clear()
+                                        refreshConsoleFolders()
+                                        cloudNote = String(localized: "Sync iCloud Drive désactivée.")
+                                    } label: {
+                                        Label("Désactiver", systemImage: "xmark.circle")
+                                            .font(.hyper(11, .semibold))
+                                            .padding(.horizontal, 12).padding(.vertical, 9)
+                                            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
+                                            .foregroundStyle(Theme.warn)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            if cloudActive {
+                                HStack {
+                                    Text("Conflit sauvegarde").font(.hyper(12)).foregroundStyle(Theme.muted)
+                                    Spacer()
+                                    Picker("Conflit sauvegarde", selection: $cloudMode) {
+                                        Text("Auto (plus récent)").tag("")
+                                        Text("Ne pas écraser").tag("ask")
+                                        Text("Hors-ligne").tag("offline")
+                                    }
+                                    .pickerStyle(.menu)
+                                    .onChange(of: cloudMode) { _, newValue in
+                                        CloudSavesBookmark.choiceMode = newValue
+                                    }
+                                }
+                            }
+                            if !cloudNote.isEmpty {
+                                Text(cloudNote).font(.hyper(11)).foregroundStyle(Theme.dim)
+                            }
+                            Divider().overlay(Theme.line)
+                            Toggle(isOn: $prewarmOptIn) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Partage communautaire prewarm").font(.hyper(13, .semibold)).foregroundStyle(Theme.text)
+                                    Text("Désactivé par défaut. Envoie uniquement les clés de pipelines filtrées (prewarm-filtered-v2) si tu le déclenches.")
+                                        .font(.hyper(11)).foregroundStyle(Theme.dim)
+                                }
+                            }
+                            .tint(Theme.accent)
+                            .onChange(of: prewarmOptIn) { _, newValue in
+                                PrewarmShare.isOptedIn = newValue
+                            }
+                            if prewarmOptIn {
+                                TextField("URL inbox prewarm (https://script.google.com/…)", text: $prewarmEndpoint)
+                                    .font(.hyper(11, .regular))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(8)
+                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
+                                    .foregroundStyle(Theme.text)
+                                    .onChange(of: prewarmEndpoint) { _, newValue in
+                                        PrewarmShare.configuredEndpoint = newValue
+                                    }
+                            }
+                        })
+                    .settingsAnchor("icloud")
+                    .safeFileImporter(isPresented: $pickingCloudSaves, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                        switch result {
+                        case .success(let urls):
+                            if let url = urls.first {
+                                if CloudSavesBookmark.store(url) {
+                                    refreshConsoleFolders()
+                                    cloudNote = String(localized: "Dossier iCloud Drive enregistré pour DMSYNC1.")
+                                } else {
+                                    cloudNote = String(localized: "Impossible d'enregistrer le signet de ce dossier.")
+                                }
+                            }
+                        case .failure(let error):
+                            if (error as? CocoaError)?.code != .userCancelled {
+                                cloudNote = String(localized: "Sélection dossier iCloud impossible : \(error.localizedDescription)")
+                            }
+                        }
+                    }
 
                     Theme.card(
                         VStack(alignment: .leading, spacing: 10) {
@@ -248,7 +439,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             SectionHeader(title: "Certificat", caption: "pour jouer dans l'app")
                             InfoRow(label: "Identité", value: identityStatus, mono: true, tint: identityTint)
-                            InfoRow(label: Text(verbatim: "Play in iBuilder"), value: playInApp.label, mono: true,
+                            InfoRow(label: Text("Jouer dans iBuilderNX"), value: playInApp.label, mono: true,
                                     tint: playInApp.can == true ? Theme.ok : Theme.warn)
                             HStack(spacing: 8) {
                                 Button {
@@ -394,13 +585,25 @@ struct SettingsView: View {
                         freed = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
                         return
                     }
-                    let outcome = Saves.restore(snap)
-                    freed = (outcome.message, outcome.ok)
-                    reloadSaves()
+                    guard !saveBusy else { return }
+                    saveBusy = true
+                    Task {
+                        let outcome = await Task.detached(priority: .userInitiated) { Saves.restoreChosen(snap) }.value
+                        saveBusy = false
+                        freed = (outcome.message, outcome.ok)
+                        reloadSaves()
+                    }
                 }
                 Button("Annuler", role: .cancel) {}
             } message: { snap in
                 Text("Celle du \(Saves.humanStamp.string(from: snap.date)) remplacera la sauvegarde actuelle. L'état actuel sera d'abord conservé en « avant-restauration ».")
+            }
+            .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
+                   presenting: deleteCandidate) { snap in
+                Button("Supprimer", role: .destructive) { deleteSnapshot(snap) }
+                Button("Annuler", role: .cancel) {}
+            } message: { snap in
+                Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.")
             }
             .safeFileImporter(isPresented: $jksvPicking, allowedContentTypes: JKSV.zipTypes, allowsMultipleSelection: false) { result in
                 guard case .success(let urls) = result, let url = urls.first, let save = jksvTarget else { return }
@@ -617,6 +820,7 @@ struct SettingsView: View {
         prov_expiry \(s.expirationSummary ?? "-")
         mode       \((SigningInspector.current.hasMismatch || SigningInspector.current.isWildcard) ? "copie" : "sur place")
         keys       \(library.keysPresent)
+        last_event \(RunJournal.latestSessionEvent()?.summaryLine ?? "-")
         --- sélecteur ---
         \(PickerLog.shared.text)
         --- dernier run ---
@@ -630,10 +834,15 @@ struct SettingsView: View {
     /// One game: its live save, the two actions on it, then the three latest snapshots.
     @ViewBuilder
     private func saveBlock(_ save: Saves.Entry) -> some View {
-        let snaps = snapshots[save.id] ?? []
+        let snaps = snapshots[save.rowID] ?? []
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(save.name).font(.hyper(13, .semibold)).foregroundStyle(Theme.text)
+                if let account = save.account {
+                    // several accounts of this game have a save: each one is its own block
+                    Label { Text(verbatim: account) } icon: { Image(systemName: "person.crop.circle") }
+                        .font(.hyper(10, .medium)).foregroundStyle(Theme.dim).lineLimit(1)
+                }
                 Spacer(minLength: 6)
                 Text(save.hasSave ? sizeText(save.bytes) : String(localized: "Aucune sauvegarde")).font(.hyper(10)).foregroundStyle(Theme.dim)
             }
@@ -643,16 +852,17 @@ struct SettingsView: View {
             }
             HStack(spacing: 6) {
                 Button { takeSnapshot(save) } label: { smallPill("Snapshot maintenant") }
-                    .disabled(!save.hasSave).opacity(save.hasSave ? 1 : 0.4)
+                    .disabled(!save.hasSave || saveBusy).opacity((save.hasSave && !saveBusy) ? 1 : 0.4)
                 Button { exportSave(save) } label: { smallPill("Exporter") }
-                    .disabled(!save.hasSave).opacity(save.hasSave ? 1 : 0.4)
+                    .disabled(!save.hasSave || saveBusy).opacity((save.hasSave && !saveBusy) ? 1 : 0.4)
                 Menu {
-                    Button { exportJKSV(game: save.name, folder: Saves.liveSave(save.id)) } label: { Label("Exporter vers JKSV", systemImage: "square.and.arrow.up") }
-                        .disabled(!save.hasSave)
+                    Button { exportJKSV(game: save.name, folder: Saves.liveSave(save.id, user: save.user)) } label: { Label("Exporter vers JKSV", systemImage: "square.and.arrow.up") }
+                        .disabled(!save.hasSave || saveBusy)
                     Button { jksvTarget = save; jksvPicking = true } label: { Label("Importer une sauvegarde JKSV…", systemImage: "square.and.arrow.down") }
-                        .disabled(chain.running)
+                        .disabled(chain.running || saveBusy)
                 } label: { smallPill(verbatim: "JKSV") }
-                    .accessibilityIdentifier("jksv-menu-\(save.id)")
+                    .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
+                    .accessibilityIdentifier(save.account == nil ? "jksv-menu-\(save.id)" : "jksv-menu-\(save.rowID)")
                 Spacer(minLength: 0)
             }
             .buttonStyle(.plain)
@@ -667,7 +877,7 @@ struct SettingsView: View {
                     }
                 }
                 if snaps.count > 3 {
-                    Text(verbatim: snaps.count - 3 == 1 ? String(localized: "+ 1 autre dans Fichiers › Saves") : String(localized: "+ \(snaps.count - 3) autres dans Fichiers › Saves"))
+                    Text(verbatim: snaps.count - 3 == 1 ? String(localized: "+ 1 autre : ouvre la fiche du jeu, puis « Frise »") : String(localized: "+ \(snaps.count - 3) autres : ouvre la fiche du jeu, puis « Frise »"))
                         .font(.hyper(10)).foregroundStyle(Theme.dim)
                 }
             }
@@ -695,10 +905,14 @@ struct SettingsView: View {
             }
             HStack(spacing: 6) {
                 Button { restoreCandidate = snap } label: { smallPill("Restaurer") }
+                    .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
                 Button { exportSnapshot(snap) } label: { smallPill("Exporter") }
+                    .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
                 Button { exportJKSV(game: saves.first { $0.id == snap.titleID }?.name ?? snap.titleID, snapshot: snap) } label: { smallPill(verbatim: "JKSV") }
+                    .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
                 SendToSourceMenu(file: snap.payload, kind: .save, title: snap.folder, components: UploadStore.components(for: snap)) { smallPill("Envoyer") }
-                Button { deleteSnapshot(snap) } label: { smallPill("Supprimer", tint: Theme.error) }
+                Button { deleteCandidate = snap } label: { smallPill("Supprimer", tint: Theme.error) }
+                    .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
                 Spacer(minLength: 0)
             }
             .buttonStyle(.plain)
@@ -724,57 +938,103 @@ struct SettingsView: View {
     }
 
     private func takeSnapshot(_ save: Saves.Entry) {
-        if let snap = Saves.snapshot(save) {
-            freed = (String(localized: "Snapshot créé : \(snap.folder) · \(byteText(snap.bytes)) · \(snap.method)"), true)
-        } else {
-            freed = (String(localized: "Snapshot impossible : le dossier save est absent."), false)
+        guard !saveBusy else { return }
+        saveBusy = true
+        let tid = save.id
+        let user = save.user
+        Task {
+            let taken = await Task.detached(priority: .userInitiated) { Saves.snapshotOutcome(titleID: tid, user: user) }.value
+            saveBusy = false
+            if let snap = taken.snapshot {
+                freed = (String(localized: "Snapshot créé : \(snap.folder) · \(byteText(snap.bytes)) · \(snap.method)"), true)
+            } else if case .failed(let reason) = taken {
+                freed = (String(localized: "Copie impossible : \(reason)"), false)
+            } else {
+                freed = (String(localized: "Snapshot impossible : le dossier save est absent."), false)
+            }
+            reloadSaves()
         }
-        reloadSaves()
     }
 
     private func exportSave(_ save: Saves.Entry) {
-        let r = Saves.exportArchive(save)
-        if let url = r.url {
-            freed = (String(localized: "Sauvegarde exportée : \(url.lastPathComponent)"), true)
-            reloadSaves()   // exports and the storage totals, off the main thread
-            shareURL = url
-        } else {
-            freed = (r.message, false)
+        guard !saveBusy else { return }
+        saveBusy = true
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.exportArchive(save) }.value
+            saveBusy = false
+            if let url = r.url {
+                freed = (String(localized: "Sauvegarde exportée : \(url.lastPathComponent)"), true)
+                reloadSaves()   // exports and the storage totals, off the main thread
+                shareURL = url
+            } else {
+                freed = (r.message, false)
+            }
         }
     }
 
     private func exportSnapshot(_ snap: Saves.Snapshot) {
+        guard !saveBusy else { return }
+        saveBusy = true
         let gameName = saves.first { $0.id == snap.titleID }?.name
-        let r = Saves.exportArchive(snap, gameName: gameName)
-        if let url = r.url {
-            freed = (String(localized: "Snapshot exporté : \(url.lastPathComponent)"), true)
-            reloadSaves()   // exports and the storage totals, off the main thread
-            shareURL = url
-        } else {
-            freed = (r.message, false)
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.exportArchive(snap, gameName: gameName) }.value
+            saveBusy = false
+            if let url = r.url {
+                freed = (String(localized: "Snapshot exporté : \(url.lastPathComponent)"), true)
+                reloadSaves()   // exports and the storage totals, off the main thread
+                shareURL = url
+            } else {
+                freed = (r.message, false)
+            }
         }
     }
 
     private func deleteSnapshot(_ snap: Saves.Snapshot) {
-        freed = Saves.delete(snap)
-            ? (String(localized: "Snapshot supprimé : \(snap.folder)"), true)
-            : (String(localized: "Suppression impossible : \(snap.folder)"), false)
-        reloadSaves()
+        guard !saveBusy else { return }
+        saveBusy = true
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) { Saves.delete(snap) }.value
+            saveBusy = false
+            freed = ok
+                ? (String(localized: "Snapshot supprimé : \(snap.folder)"), true)
+                : (String(localized: "Suppression impossible : \(snap.folder)"), false)
+            reloadSaves()
+        }
     }
 
     // MARK: - JKSV
 
     /// A snapshot's files, materialized for the zip when it is deduplicated.
     private func exportJKSV(game: String, snapshot snap: Saves.Snapshot) {
-        guard let r = Saves.withReadableFolder(snap, { JKSV.export(game: game, folder: $0) }) else {
-            freed = (String(localized: "Snapshot illisible ou abîmé : rien n'a été exporté."), false)
-            return
+        guard !saveBusy else { return }
+        saveBusy = true
+        let safeGame = JKSV.safeName(game)
+        let rootDir = JKSV.root
+        Task {
+            let r = await Task.detached(priority: .userInitiated) {
+                Saves.withReadableFolder(snap, includeCompanions: false) { Saves.exportJKSVOffMain(game: game, safeGame: safeGame, rootDir: rootDir, folder: $0) }
+            }.value
+            saveBusy = false
+            guard let r else {
+                freed = (String(localized: "Snapshot illisible ou abîmé : rien n'a été exporté."), false)
+                return
+            }
+            showJKSVExport(r)
         }
-        showJKSVExport(r)
     }
 
     private func exportJKSV(game: String, folder: URL) {
-        showJKSVExport(JKSV.export(game: game, folder: folder))
+        guard !saveBusy else { return }
+        saveBusy = true
+        let safeGame = JKSV.safeName(game)
+        let rootDir = JKSV.root
+        Task {
+            let r = await Task.detached(priority: .userInitiated) {
+                Saves.exportJKSVOffMain(game: game, safeGame: safeGame, rootDir: rootDir, folder: folder)
+            }.value
+            saveBusy = false
+            showJKSVExport(r)
+        }
     }
 
     private func showJKSVExport(_ r: JKSV.Outcome) {
@@ -785,18 +1045,25 @@ struct SettingsView: View {
 
     private func importJKSV(_ url: URL, into save: Saves.Entry) {
         guard !chain.running else { freed = (String(localized: "Un build ou un jeu tourne : importe quand il est fini."), false); return }
+        guard !saveBusy else { return }
+        saveBusy = true
         let saveID = save.id
         let saveName = save.name
+        let saveUser = save.user
         jksvTarget = nil
-        Task.detached(priority: .userInitiated) {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let r = JKSV.importBackup(from: url, titleID: saveID, gameName: saveName)
-            await MainActor.run {
-                freed = (r.message, r.ok)
-                if r.ok { SaveSyncCheck.shared.clear(titleID: saveID) }
-                reloadSaves()
+        let scoped = url.startAccessingSecurityScopedResource()
+        Task {
+            let r = await Task.detached(priority: .userInitiated) {
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return JKSV.importBackup(from: url, titleID: saveID, gameName: saveName, user: saveUser)
+            }.value
+            saveBusy = false
+            freed = (r.message, r.ok)
+            if r.ok {
+                SaveSyncCheck.shared.clear(titleID: saveID)
+                CloudSavesBookmark.clearBlankStart(titleID: saveID, user: saveUser)
             }
+            reloadSaves()
         }
     }
 
@@ -854,7 +1121,7 @@ struct SettingsView: View {
             guard let bar = job.key.firstIndex(of: "|") else { return false }
             return URL(fileURLWithPath: String(job.key[job.key.index(after: bar)...])).resolvingSymlinksInPath().path.hasPrefix(dir)
         }
-        return chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || prep.clearing || uploading
+        return saveBusy || chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || prep.clearing || uploading
     }
 
     private static var exportsBusyText: String {
@@ -876,9 +1143,17 @@ struct SettingsView: View {
         guard library.hasLoaded else { usage = nil; return }
         let games = library.games
         let keep = StorageOptimizer.buildsToKeep(chain: chain, games: games)
-        let transfers = !SourceStore.shared.downloads.isEmpty
+        // A paused NAS/LAN download keeps its `.part` for « Reprendre », same rule as `StorageOptimizer.optimize`.
+        let transfers = !SourceStore.shared.downloads.isEmpty || !SourceStore.shared.pausedDownloads.isEmpty
         let report = await StorageOptimizer.report(games: games, imports: library.imports, keepWorkFor: keep, transfersRunning: transfers,
-                                                   snapshotsOf: { Saves.snapshots(for: $0) }, liveSave: { Saves.liveSave($0) })
+                                                   snapshotsOf: { tid in (1...AccountUsersLogic.maxUsers).flatMap { Saves.snapshots(for: tid, user: $0) } },
+                                                   liveSave: { tid in
+                                                       // C2-G-4.4: include device save (`save_device/`), capacity sidecars, and `save.users` alongside account saves 1..8.
+                                                       let gdir = Engine.gamesDir.appendingPathComponent(tid, isDirectory: true)
+                                                       return (1...AccountUsersLogic.maxUsers).map { Saves.liveSave(tid, user: $0) }
+                                                           + [Saves.deviceSave(tid), AccountUsersLogic.registryURL(gameDir: gdir)]
+                                                           + SaveVault.sizeFileNames.map { gdir.appendingPathComponent($0) }
+                                                   })
         // the games changed meanwhile: the measure their change started is the one that counts
         guard library.games.map(\.id) == games.map(\.id) else { return }
         usage = report
@@ -886,7 +1161,7 @@ struct SettingsView: View {
 
     private var optimizeMessage: String {
         guard let plan = usage?.plan else { return "" }
-        return String(localized: "Libère \(sizeText(plan.bytes)) : \(plan.folders.count + plan.files.count) reste(s) de travail, de copie ou de build abandonnés, \(plan.oldSnapshots.count) snapshot(s) automatique(s) au-delà des dix derniers. Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel, aucun build en pause n'est touché.")
+        return String(localized: "Libère \(sizeText(plan.bytes)) : \(plan.folders.count + plan.files.count) reste(s) de travail ou de copie abandonnés, \(plan.oldSnapshots.count) snapshot(s) automatique(s) hors de la règle de conservation (tout sur 24 h, un par jour sur 2 semaines, un par semaine ensuite). Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel ou épinglé n'est touché.")
     }
 
     private func runOptimization() {
@@ -919,10 +1194,10 @@ struct SettingsView: View {
         savesGeneration += 1
         let generation = savesGeneration
         let loaded = await Task.detached(priority: .userInitiated) {
-            let s = Saves.all(includeWithoutSave: true)
+            let s = Saves.all(includeWithoutSave: true, allUsers: true)
             let ex = Saves.exports()
             var map: [String: [Saves.Snapshot]] = [:]
-            for save in s { map[save.id] = Saves.snapshots(for: save.id) }
+            for save in s { map[save.rowID] = Saves.snapshots(for: save.id, user: save.user) }
             let st = Storage.breakdown()
             return (s, ex, map, st)
         }.value
@@ -987,6 +1262,105 @@ struct SettingsView: View {
         } else {
             identityStatus = eval.label
             identityTint = eval.health.isHealthy ? Theme.ok : (eval.health.isProblem ? Theme.warn : Theme.dim)
+        }
+        refreshConsoleFolders()
+    }
+
+    private func refreshConsoleFolders() {
+        let fm = FileManager.default
+        let docs = Engine.documents
+        lastSessionEvent = RunJournal.latestSessionEvent()
+        let miiPath = docs.appendingPathComponent("system/save/8000000000000030/MiiDatabase.dat")
+        miiPresent = fm.fileExists(atPath: miiPath.path)
+        let sysdataDir = docs.appendingPathComponent("system/sysdata")
+        let sysEntries = (try? fm.contentsOfDirectory(at: sysdataDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        sysdataCount = sysEntries.filter { u in
+            let name = u.lastPathComponent
+            return name.count == 16 && name.allSatisfy(\.isHexDigit)
+        }.count
+        let albumDir = docs.appendingPathComponent("album")
+        let albumEntries = (try? fm.contentsOfDirectory(at: albumDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        albumCount = albumEntries.filter { $0.pathExtension.lowercased() == "png" }.count
+        let sdmcDir = docs.appendingPathComponent("sdmc")
+        let sdmcEntries = (try? fm.contentsOfDirectory(at: sdmcDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        sdmcCount = sdmcEntries.count
+        let cloud = CloudSavesBookmark.statusSummary()
+        cloudActive = cloud.active
+        cloudFolderName = cloud.folderName ?? ""
+        cloudStale = cloud.stale
+        cloudMode = CloudSavesBookmark.choiceMode
+        prewarmOptIn = PrewarmShare.isOptedIn
+        prewarmEndpoint = PrewarmShare.configuredEndpoint
+    }
+
+    private func importMiiDatabase(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+        let dstDir = Engine.documents.appendingPathComponent("system/save/8000000000000030")
+        let dst = dstDir.appendingPathComponent("MiiDatabase.dat")
+        do {
+            try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+            let data = try Data(contentsOf: url)
+            guard !data.isEmpty else {
+                consoleNote = String(localized: "Fichier MiiDatabase.dat vide.")
+                return
+            }
+            try data.write(to: dst, options: .atomic)
+            refreshConsoleFolders()
+            consoleNote = String(localized: "MiiDatabase.dat importé dans Documents/system.")
+        } catch {
+            consoleNote = String(localized: "Import MiiDatabase.dat impossible : \(error.localizedDescription)")
+        }
+    }
+
+    private func importSysdataFolder(_ folder: URL) {
+        guard !sysdataBusy else { return }
+        sysdataBusy = true
+        let scoped = folder.startAccessingSecurityScopedResource()
+        let dstRoot = Engine.documents.appendingPathComponent("system/sysdata")
+        Task {
+            let note = await Task.detached(priority: .userInitiated) { () -> String in
+                defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+                let fm = FileManager.default
+                let name = folder.lastPathComponent
+                let isHex16: (String) -> Bool = { $0.count == 16 && $0.allSatisfy(\.isHexDigit) }
+                var sources: [URL] = []
+                if isHex16(name) {
+                    sources = [folder]
+                } else {
+                    let sub = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+                    sources = sub.filter { isHex16($0.lastPathComponent) }
+                }
+                guard !sources.isEmpty else {
+                    return String(localized: "Aucun dossier sysdata (16 caractères hexadécimaux) trouvé.")
+                }
+                do {
+                    try fm.createDirectory(at: dstRoot, withIntermediateDirectories: true)
+                    var copied = 0
+                    var failures: [String] = []
+                    for src in sources {
+                        // C-3.24: engine looks up sysdata archive folders in lowercase on case-sensitive APFS.
+                        let dst = dstRoot.appendingPathComponent(src.lastPathComponent.lowercased())
+                        if src.resolvingSymlinksInPath().standardizedFileURL == dst.resolvingSymlinksInPath().standardizedFileURL {
+                            copied += 1
+                            continue
+                        }
+                        // copied next to it first, then put in place: a failed copy leaves the archive that was there
+                        let r: (found: [Bool], refusal: String?) = DLCImportStaging.importFile(src, to: dst,
+                            place: { try fm.copyItem(at: $0, to: $1) }, check: { _ in ([true], nil) })
+                        if let why = r.refusal { failures.append(why) } else { copied += 1 }
+                    }
+                    return failures.isEmpty
+                        ? String(localized: "\(copied) archive(s) sysdata importée(s) dans Documents/system/sysdata.")
+                        : String(localized: "Import sysdata impossible : \(failures.joined(separator: ", "))")
+                } catch {
+                    return String(localized: "Import sysdata impossible : \(error.localizedDescription)")
+                }
+            }.value
+            sysdataBusy = false
+            refreshConsoleFolders()
+            consoleNote = note
         }
     }
 

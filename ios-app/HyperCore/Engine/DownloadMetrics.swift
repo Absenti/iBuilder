@@ -17,6 +17,8 @@ struct DownloadSpeedTracker {
     }
 
     mutating func record(bytes: Int64, total: Int64, at now: TimeInterval) -> (speedBytesPerSec: Double, etaSeconds: Double?) {
+        // nothing is known while a transfer connects: counted as a sample, that 0 made all a resumed upload had already sent look sent at once
+        guard bytes > 0 || total > 0 else { return (0, nil) }
         if let last = samples.last, bytes < last.bytes {
             samples.removeAll(keepingCapacity: true)
             smoothedRate = 0
@@ -56,21 +58,63 @@ struct DownloadSpeedTracker {
     }
 }
 
+/// What one NAS download did, for the journal: the numbers that tell a slow server or line from a slow iPhone (a download that ran 10 times slower until it was paused and
+/// resumed, 2026-12-21, had left nothing to judge by).
+struct DownloadReport {
+    private(set) var values: [String: Int64] = [:]
+
+    init(parsing text: String) {
+        for pair in text.split(separator: " ") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2, let v = Int64(kv[1]) { values[String(kv[0])] = v }
+        }
+    }
+
+    /// One line; `beside`: what else used the line when it started or ended.
+    func line(beside: String) -> String? {
+        guard let bytes = values["bytes"], bytes > 0 else { return nil }
+        func v(_ k: String) -> Int64 { values[k] ?? 0 }
+        let ms = max(1, v("wait_ms") + v("write_ms"))
+        let rate = Double(bytes) / Double(ms) / 1000
+        let kb = { (n: Int64) in "\((n + 512) / 1024)" }
+        return String(format: "%.1f Mo/s", rate)
+            + " (\(bytes / 1_000_000) Mo en \(ms / 1000) s à partir de \(v("from") / 1_000_000) Mo ; connexion \(v("connect_ms")) ms, attente du serveur \(v("wait_ms") / 1000) s, écriture \(v("write_ms") / 1000) s"
+            + " ; réponses du serveur : \(v("replies")), la première de \(kb(v("first"))) Kio, de \(kb(v("min"))) à \(kb(v("max"))) Kio, relancées \(v("reprobes")) fois ; \(beside))"
+    }
+}
+
 /// Human-readable formatting for active download speed, ETA, and transferred ratio.
 enum DownloadMetricsFormatter {
+    private static let formatterLock = NSLock()
+    private static let oneDecimalFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.minimumFractionDigits = 1
+        f.maximumFractionDigits = 1
+        return f
+    }()
+    private nonisolated(unsafe) static let byteCountFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowsNonnumericFormatting = false
+        return f
+    }()
+
+    private static func formatOneDecimal(_ value: Double) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return oneDecimalFormatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
+    }
+
     static func formatSpeed(_ bytesPerSec: Double) -> String {
         guard bytesPerSec > 0 else { return "—" }
-        let mbPerSec = bytesPerSec / Double(1 << 20)
+        let mbPerSec = bytesPerSec / 1_000_000.0
         if mbPerSec >= 1.0 {
-            let f = NumberFormatter()
-            f.numberStyle = .decimal
-            f.minimumFractionDigits = 1
-            f.maximumFractionDigits = 1
-            let num = f.string(from: NSNumber(value: mbPerSec)) ?? String(format: "%.1f", mbPerSec)
-            return "\(num) Mo/s"
+            let num = formatOneDecimal(mbPerSec)
+            return String(localized: "\(num) Mo/s")
         }
-        let kbPerSec = max(1, Int((bytesPerSec / 1024.0).rounded()))
-        return "\(kbPerSec) Ko/s"
+        let kbPerSec = max(1, Int((bytesPerSec / 1_000.0).rounded()))
+        return String(localized: "\(kbPerSec) Ko/s")
     }
 
     static func formatETA(_ seconds: Double?) -> String {
@@ -79,41 +123,39 @@ enum DownloadMetricsFormatter {
         }
         let totalSecs = Int(seconds.rounded(.up))
         if totalSecs < 60 {
-            return "\(totalSecs) s rest."
+            return String(localized: "\(totalSecs) s rest.")
         }
         let mins = totalSecs / 60
         let secs = totalSecs % 60
         if mins < 60 {
-            return secs > 0 ? "\(mins) min \(secs) rest." : "\(mins) min rest."
+            return secs > 0
+                ? String(localized: "\(mins) min \(secs) rest.")
+                : String(localized: "\(mins) min rest.")
         }
         let hours = mins / 60
         let remMins = mins % 60
-        return String(format: "%ld h %02ld rest.", hours, remMins)
+        let paddedMins = String(format: "%02ld", remMins)
+        return String(localized: "\(hours) h \(paddedMins) rest.")
     }
 
     static func formatTransferred(done: Int64, total: Int64) -> String {
         guard total > 0 else {
-            let f = ByteCountFormatter()
-            f.countStyle = .file
-            f.allowsNonnumericFormatting = false
-            return f.string(fromByteCount: max(0, done))
+            formatterLock.lock()
+            defer { formatterLock.unlock() }
+            return byteCountFormatter.string(fromByteCount: max(0, done))
         }
         let gb: Double = 1_000_000_000
         let mb: Double = 1_000_000
         if Double(total) >= gb {
             let doneGB = Double(max(0, done)) / gb
             let totalGB = Double(total) / gb
-            let f = NumberFormatter()
-            f.numberStyle = .decimal
-            f.minimumFractionDigits = 1
-            f.maximumFractionDigits = 1
-            let dStr = f.string(from: NSNumber(value: doneGB)) ?? String(format: "%.1f", doneGB)
-            let tStr = f.string(from: NSNumber(value: totalGB)) ?? String(format: "%.1f", totalGB)
-            return "\(dStr) / \(tStr) Go"
+            let dStr = formatOneDecimal(doneGB)
+            let tStr = formatOneDecimal(totalGB)
+            return String(localized: "\(dStr) / \(tStr) Go")
         }
         let doneMB = Int((Double(max(0, done)) / mb).rounded())
         let totalMB = max(1, Int((Double(total) / mb).rounded()))
-        return "\(doneMB) / \(totalMB) Mo"
+        return String(localized: "\(doneMB) / \(totalMB) Mo")
     }
 }
 
@@ -155,5 +197,66 @@ enum TransferProgressMath {
             target = last >= units ? units : min(units - 1, last + 1)
         }
         return target
+    }
+}
+
+/// Pure scheduling rules for parallel companion (update / DLC) downloads and pause/resume behavior (`SourceStore`).
+enum CompanionDownloadScheduler {
+    /// Maximum concurrent downloads auto-started from the companion queue (base + updates/DLCs).
+    static let maxParallelDownloads = 4
+
+    struct QueueEntry: Equatable {
+        let id: String
+        let baseId: String
+    }
+
+    /// Selects the next queued companion indices to start immediately, up to `maxParallel`, skipping entries whose `baseId` is currently paused.
+    static func nextIndicesToStart(
+        queue: [QueueEntry],
+        activeCount: Int,
+        pausedBaseIds: Set<String>,
+        maxParallel: Int = maxParallelDownloads
+    ) -> [Int] {
+        let slots = max(0, maxParallel - max(0, activeCount))
+        guard slots > 0 else { return [] }
+        var picked: [Int] = []
+        picked.reserveCapacity(slots)
+        for (idx, entry) in queue.enumerated() {
+            if pausedBaseIds.contains(entry.baseId) { continue }
+            picked.append(idx)
+            if picked.count >= slots { break }
+        }
+        return picked
+    }
+
+    /// A paused or queued download as it was saved, with what is still true of it at launch.
+    struct SavedEntry: Equatable {
+        let id: String
+        let baseId: String
+        /// what it had received when it was saved
+        var done: Int64 = 0
+        var hasSource = true
+        var hasPart = false
+        var onDevice = false
+    }
+
+    /// The saved pauses and queue at launch, where nothing starts by itself: the pauses to keep, the companions that go on waiting behind a paused game, and the ones
+    /// whose game is not paused (it ended, or ran when the app was killed): paused too, as when the transfers are stopped out of sight, else the next drain starts them.
+    static func atLaunch(paused: [SavedEntry], queued: [SavedEntry]) -> (paused: [String], waiting: [String], parked: [String]) {
+        // a pause with bytes needs its `.part` (the storage sweep may have removed an old one); one that had received nothing never had a part
+        let kept = paused.filter { $0.hasSource && ($0.hasPart || ($0.done == 0 && !$0.onDevice)) }.map(\.id)
+        let held = Set(kept)
+        let left = queued.filter { $0.hasSource && !$0.onDevice && !held.contains($0.id) }
+        return (kept, left.filter { held.contains($0.baseId) }.map(\.id), left.filter { !held.contains($0.baseId) }.map(\.id))
+    }
+
+    /// Cancelling a base game drops its queued companions; cancelling one companion leaves the rest of the queue running.
+    static func shouldDropQueuedCompanionsOnCancel(isBase: Bool) -> Bool {
+        isBase
+    }
+
+    /// Appends a failed companion id to the retry list without duplicating existing entries, preserving order.
+    static func appendFailedRetryId(_ id: String, to existing: [String]) -> [String] {
+        existing.contains(id) ? existing : existing + [id]
     }
 }

@@ -17,54 +17,74 @@
 # (`if let`, `?`), donc un hote qui ne les a pas ne plante pas — il degrade en silence et rien ne le
 # dit. `scripts/gate-host-surface.sh` re-verifie chaque colonne contre le depot et affiche la liste.
 # Regenerer ce fichier (a la main, ou en corrigeant le gate) quand un symbole est ajoute ou retire.
-dm_amiibo_name	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	none	no	lit le nom d'un amiibo
-dm_amiibo_remove	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	none	no	retire un amiibo
-dm_amiibo_scan	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	none	no	lit un amiibo (appel ponctuel)
-dm_audio_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0414-nvn-device-pipeline-archive.patch	no	suspend ou reprend l'audio en arriere-plan
-dm_focus_set	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	none	no	informe le jeu de la perte ou reprise de focus
-dm_front_pad_create	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	cree l'ecran tactile au demarrage
+dm_amiibo_name	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch,0036-host-nfc-use-NX2Apple-as-default-amiibo-nickname-and.patch	no	lit le nom d'un amiibo
+dm_amiibo_remove	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	0034-hid-games-0400A3A01EE4C000-add-virtual-Switch-2-Nmou.patch,0036-host-nfc-use-NX2Apple-as-default-amiibo-nickname-and.patch	no	retire un amiibo
+dm_amiibo_scan	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch,0034-hid-games-0400A3A01EE4C000-add-virtual-Switch-2-Nmou.patch	no	lit un amiibo (appel ponctuel)
+dm_as_holes_version	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0740-alias-region-with-holes.patch,0750-block-with-holes-and-the-main-threads-stack.patch	no	l'hote sait poser un bloc d'adresses a trous (DM_AS_HOLES) ; sans lui l'app garde un bloc d'un seul tenant
+dm_audio_reset	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	refait les sorties audio quand iOS a relance son service audio
+dm_audio_route_changed	fn	ios-app/HyperCore/App/GameAudioSession.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	une nouvelle sortie audio : le moteur relit le nombre de canaux
+dm_audio_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0020-front_mac-keep-focus-while-unfocused-Home-menu-and-b.patch,0026-ios-fix-bigstack-exit-crash-guest-quit-to-shell-and-.patch	no	suspend ou reprend l'audio en arriere-plan
+dm_focus_set	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch,0009-Support-Steam-Controller-and-shared-Mac-control-mapp.patch	no	informe le jeu de la perte ou reprise de focus
+dm_front_live_shaders_get	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0222-front-menus-share-one-state.patch	yes	lit le mode des shaders manquants, partage avec le menu de l'hote
+dm_front_live_shaders_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0222-front-menus-share-one-state.patch	yes	donne au menu de l'hote le mode des shaders manquants
+dm_front_pad_create	fn	app/gameapp_shim_rust.c	build-host,gate	0218-front-capture-stop-on-quit.patch,0229-front-review-fixes.patch	no	cree l'ecran tactile au demarrage
 dm_front_pad_layout	fn	app/gameapp_shim_rust.c	build-host,gate	0207-front-pad-live-menu-actions.patch,0208-front-pad-v154-picture-layout.patch	no	place l'ecran tactile au demarrage
-dm_front_pad_layout_tv	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	place l'ecran tactile, variante TV
+dm_front_pad_layout_tv	fn	app/gameapp_shim_rust.c	build-host,gate	0217-front-web-page-and-no-silent-stand-in.patch,0229-front-review-fixes.patch	no	place l'ecran tactile, variante TV
 dm_front_set_layer	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host,gate	none	no	la CAMetalLayer, une fois au demarrage
 dm_front_picture_aspect	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch	yes	lit la forme de l'image du jeu
-dm_front_picture_mode_get	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch	yes	lit le cadrage courant
-dm_front_picture_mode_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch	yes	cadrage ajuster/remplir/etirer, en jeu
+dm_front_picture_mode_get	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch,0221-front-own-frame-and-pad-layout-per-game.patch	yes	lit le cadrage courant
+dm_front_picture_mode_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch,0230-front-bug-hunt-c2.patch	yes	cadrage ajuster/remplir/etirer, en jeu
 dm_front_set_picture_fit	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	cadrage remplir/ajuster, en jeu
-dm_front_tv_attached	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	un ecran externe est branche
-dm_game_menu	fn	app/gameapp_shim_rust.c	build-host,gate	0207-front-pad-live-menu-actions.patch	no	ouvre le menu du jeu
-dm_gamepad_active	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0012-touch-layout-hook.patch	no	reactivation des manettes au retour au premier plan
-dm_gamepad_inactive	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	none	no	relache les entrees manette a la perte de focus
-dm_gamepad_opmode_changed	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch	yes	l'ecran tactile se replace apres un changement de mode
-dm_gamepad_teardown	fn	ios-app/HyperCore/Engine/Engine.swift	none	none	no	arrete manettes, mouvement et ecran tactile avant l'arret dans l'app
-dm_gamepad_touch_feedback	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch,0214-front-pad-l10n.patch	yes	retour tactile de l'ecran, en jeu
-dm_gfx_memtrim	fn	ios-app/HyperCore/Engine/DynamicScaleGovernor.swift	none	0525-nvn-memory-idle-spares-and-texture-eviction.patch	no	rend la memoire GPU (gouverneur d'echelle)
-dm_gfx_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0412-nvn-prepare-head-then-background.patch,0414-nvn-device-pipeline-archive.patch	no	suspend ou reprend le rendu Metal en arriere-plan
-dm_haptics_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch,0215-front-pad-hdr-and-picture-stretch.patch	yes	lit l'etat des vibrations
-dm_haptics_set_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch,0215-front-pad-hdr-and-picture-stretch.patch	yes	vibrations, en jeu
+dm_front_show_fps_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0226-front-show-fps-shared-with-the-app.patch	yes	met le compteur d'images du menu du jeu d'accord avec l'app
+dm_front_tv_attached	fn	app/gameapp_shim_rust.c	build-host,gate	0227-front-tv-keeps-the-mode-picked-on-it.patch,0229-front-review-fixes.patch	no	un ecran externe est branche
+dm_game_menu	fn	app/gameapp_shim_rust.c	build-host,gate	0023-ios-support-standalone-touch-settings-and-localized-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	ouvre le menu du jeu
+dm_gamepad_active	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch,0012-touch-layout-hook.patch	no	reactivation des manettes au retour au premier plan
+dm_gamepad_inactive	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	relache les entrees manette a la perte de focus
+dm_gamepad_opmode_changed	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0012-ios-customizable-touch-control-size-stick-placement-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	yes	l'ecran tactile se replace apres un changement de mode
+dm_gamepad_teardown	fn	ios-app/HyperCore/Engine/Engine.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	arrete manettes, mouvement et ecran tactile avant l'arret dans l'app
+dm_gamepad_touch_feedback	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch,0022-ios-build-per-game-dynamic-frameworks-with-Team-ID-s.patch	yes	retour tactile de l'ecran, en jeu
+dm_gamepad_touch_feedback_on	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0222-front-menus-share-one-state.patch,0230-front-bug-hunt-c2.patch	yes	lit l'etat du retour tactile
+dm_gfx_memtrim	fn	ios-app/HyperCore/Engine/DynamicScaleGovernor.swift	none	0034-hid-games-0400A3A01EE4C000-add-virtual-Switch-2-Nmou.patch,0525-nvn-memory-idle-spares-and-texture-eviction.patch	no	rend la memoire GPU (gouverneur d'echelle)
+dm_gfx_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0020-front_mac-keep-focus-while-unfocused-Home-menu-and-b.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	suspend ou reprend le rendu Metal en arriere-plan
+dm_haptics_apple_init	fn	ios-app/HyperCore/External/GameScreen.swift	none	0009-Support-Steam-Controller-and-shared-Mac-control-mapp.patch,0022-ios-build-per-game-dynamic-frameworks-with-Team-ID-s.patch	no	met en route les vibrations du jeu, sur le telephone et les manettes
+dm_haptics_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0038-mac-localize-game-menus-across-10-languages-and-add-.patch,0214-front-pad-l10n.patch	yes	lit l'etat des vibrations
+dm_haptics_set_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0025-ios-audio-add-DM_AUDIO_MIX-audio-session-mixing-opti.patch,0038-mac-localize-game-menus-across-10-languages-and-add-.patch	yes	vibrations, en jeu
+dm_haptics_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0009-Support-Steam-Controller-and-shared-Mac-control-mapp.patch	no	rend les vibrations du jeu apres une coupure du son
+dm_heat_gear	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0711-heat-gearbox-handheld-picture-before-30fps.patch,0712-loading-screen-boosts-the-prewarm-tail.patch	yes	lit ou en est la boite de vitesses thermique : 0 rien, 1 image portable, 2 cadence limitee (avis en jeu)
+dm_heat_gears_on	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0711-heat-gearbox-handheld-picture-before-30fps.patch,0712-loading-screen-boosts-the-prewarm-tail.patch	yes	lit le reglage « image allegee quand ca chauffe »
+dm_heat_gears_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0711-heat-gearbox-handheld-picture-before-30fps.patch,0712-loading-screen-boosts-the-prewarm-tail.patch	yes	« image allegee quand ca chauffe », en jeu
+dm_heat_tv	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0711-heat-gearbox-handheld-picture-before-30fps.patch,0712-loading-screen-boosts-the-prewarm-tail.patch	no	l'image du jeu part sur une TV ou en revient : elle n'y est pas allegee
 dm_host_probe_boot	fn	app/gameapp_shim_rust.c,crates/ibuilder-pipeline/src/sys/boot.rs,ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	none	no	sonde de l'hote au demarrage
-dm_host_teardown_for_shell	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0561-host-ue-scalability-cvars.patch	no	arrete l'hote dans l'app quand le joueur quitte (sinon l'app se ferme)
-dm_lan_apply_saved_peers	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local, au demarrage
-dm_lan_discovery_start	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local, au demarrage
-dm_lan_discovery_stop	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local : arrete la decouverte quand le joueur quitte
-dm_movie_active	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0527-host-clock-freeze-prepare-archive-open.patch	no	signale l'etat actif au decodeur video iOS
-dm_nvn_frame_count	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	0504-host-stall-watchdog-live-thread-dump.patch,0527-host-clock-freeze-prepare-archive-open.patch	no	compteur d'images du HUD
+dm_host_teardown_for_shell	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0023-ios-support-standalone-touch-settings-and-localized-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	arrete l'hote dans l'app quand le joueur quitte (sinon l'app se ferme)
+dm_lan_apply_saved_peers	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0001-ios-support-external-game-data-folder-and-slim-IPA-p.patch	no	multijoueur local, au demarrage
+dm_lan_discovery_start	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	multijoueur local, au demarrage
+dm_lan_discovery_stop	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	multijoueur local : arrete la decouverte quand le joueur quitte
+dm_movie_active	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	signale l'etat actif au decodeur video iOS
+dm_nvn_frame_count	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch,0504-host-stall-watchdog-live-thread-dump.patch	no	compteur d'images du HUD
+dm_oe_request_exit	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0673-host-profile-keys-read.patch,0711-heat-gearbox-handheld-picture-before-30fps.patch	no	demande au jeu de partir avant l'arret : certains n'ecrivent leur sauvegarde qu'a ce moment (sans lui, elle est perdue)
 dm_oodle_close	fn	crates/ibuilder-pipeline/src/sys/oodle.rs	build-host:next	0557-host-oodle-inprocess-api.patch	no	decompression Oodle, par appel (moteur next)
 dm_oodle_decode	fn	crates/ibuilder-pipeline/src/sys/oodle.rs	build-host:next	0557-host-oodle-inprocess-api.patch,0597-next-base-test-keys-sparse-and-spec-fn.patch	no	decompression Oodle, par appel (moteur next)
 dm_oodle_open	fn	crates/ibuilder-pipeline/src/sys/oodle.rs	build-host:next	0557-host-oodle-inprocess-api.patch,0597-next-base-test-keys-sparse-and-spec-fn.patch	no	decompression Oodle, par appel (moteur next)
-dm_opmode	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch,0538-gl-vk-msl-source-libraries.patch	yes	lit le mode courant (docke/portable)
-dm_pad_layout	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0211-nx2apple-main-spirv-cross-and-one-pad-layout.patch,0214-front-pad-l10n.patch	yes	lit la disposition courante
+dm_opmode	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0004-host-read-game-profile-constants-at-run-time-for-sha.patch,0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch	yes	lit le mode courant (docke/portable)
+dm_pad_layout	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch,0211-nx2apple-main-spirv-cross-and-one-pad-layout.patch	yes	lit la disposition courante
 dm_pad_layout_offered	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0211-nx2apple-main-spirv-cross-and-one-pad-layout.patch,0214-front-pad-l10n.patch	yes	lit la disposition proposee par le jeu
 dm_pad_layout_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0211-nx2apple-main-spirv-cross-and-one-pad-layout.patch,0214-front-pad-l10n.patch	yes	disposition des boutons, en jeu
 dm_romfs_set_fs_ops	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host,gate	0550-romfs-source-nca.patch	no	point d'entree RomFS, une fois
-dm_set_opmode	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch	yes	mode docke/portable, applique en jeu
-guest_clock_freeze_for	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0527-host-clock-freeze-prepare-archive-open.patch,0559-nvn-seed-gz-dva-and-progress.patch	no	gele l'horloge du jeu en arriere-plan
+dm_set_opmode	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0012-ios-customizable-touch-control-size-stick-placement-.patch,0038-mac-localize-game-menus-across-10-languages-and-add-.patch	yes	mode docke/portable, applique en jeu
+guest_clock_freeze_for	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch,0527-host-clock-freeze-prepare-archive-open.patch	no	gele l'horloge du jeu en arriere-plan
 mtl_gpu_ms	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	0521-nvn-shader-code-pools-file-wire-late-30fps.patch,0528-nvn-fstep-stalls-and-named-pauses.patch	no	mesure GPU du HUD
 mtl_link_mode_set	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	none	no	mode de liaison de l'ecran, une fois
 mtl_low_latency_on	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0206-live-low-latency.patch,0207-front-pad-live-menu-actions.patch	yes	lit l'etat de la faible latence
 mtl_low_latency_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0206-live-low-latency.patch,0207-front-pad-live-menu-actions.patch	yes	active/desactive la faible latence en jeu
+mtl_present_count	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch,0038-mac-localize-game-menus-across-10-languages-and-add-.patch	no	images montrees, quelle que soit l'API : le temps de jeu
 mtl_present_sharp_milli_get	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch,0214-front-pad-l10n.patch	yes	lit la nettete courante
 mtl_present_sharp_milli_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch,0214-front-pad-l10n.patch	yes	nettete (RCAS) en jeu, en milliemes
 mtl_warm_pause	fn	ios-app/HyperCore/Engine/DynamicScaleGovernor.swift	none	0415-nvn-prewarm-tail-resume-and-heat.patch,0545-nvn-prewarm-tail-workers-qos-seen-first.patch	no	rechauffe les pipelines apres une reprise
-nvn_live_ready	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host	0008-live-shaders.patch	no	couche NVN live, une fois
-nvn_live_set	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host	0008-live-shaders.patch	no	couche NVN live, une fois
-save_sync_flush	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	none	no	vide la sauvegarde avant la suspension
+nvn_live_ready	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host	0008-live-shaders.patch,0699-tests-live-shader-refused-after-wait.patch	no	couche NVN live, une fois
+nvn_live_set	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host	0008-live-shaders.patch,0699-tests-live-shader-refused-after-wait.patch	no	couche NVN live, une fois
+save_sync_flush	fn	crates/ibuilder-pipeline/src/sys/boot.rs,ios-app/HyperCore/Engine/GameLifecycle.swift	none	0007-iOS-quit-a-game-from-the-in-game-menu-or-by-holding-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	vide la sauvegarde avant la suspension
+save_sync_report_user	fn	ios-app/HyperCore/Engine/CloudSaves.swift	none	0753-upstream-fixes-of-december-22.patch	no	compare la sauvegarde locale et iCloud (DMSYNC1) avant le lancement
+front_capture_stop	fn	ios-app/HyperCore/Engine/Engine.swift	none	0218-front-capture-stop-on-quit.patch,0229-front-review-fixes.patch	no	arrete l'enregistrement ReplayKit quand on quitte le jeu
+front_capture_stop_closing	fn	ios-app/HyperCore/Engine/Engine.swift	none	0218-front-capture-stop-on-quit.patch,0229-front-review-fixes.patch	no	idem quand l'app se ferme avec le jeu : le clip va dans Photos
+front_capture_writing	fn	ios-app/HyperCore/Engine/Engine.swift	none	0229-front-review-fixes.patch	no	le clip est encore en cours d'ecriture : l'app attend avant de se fermer
+front_web_close	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0023-ios-support-standalone-touch-settings-and-localized-.patch,0024-ios-full-host-teardown-ObjC-class-isolation-and-asyn.patch	no	ferme la page web du jeu apres son arret dans l'app (sinon elle et son minuteur restent)

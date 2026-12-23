@@ -15,8 +15,8 @@ pub const FORMAT_VERSION: &str = "prewarm-filtered-v2";
 /// Hard cap per game so a malformed or hostile list cannot saturate device prewarm.
 pub const MAX_ENTRIES_PER_GAME: usize = 20_000;
 
-/// Maximum byte length of a single pipeline key line.
-const MAX_LINE_BYTES: usize = 512;
+/// Maximum byte length of a single pipeline key line (render/mesh rows reach ~1046 bytes).
+const MAX_LINE_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrewarmPackage {
@@ -102,6 +102,24 @@ pub fn is_upload_enabled() -> bool {
     ENABLED_BY_DEFAULT
 }
 
+/// Prepares a serialized upload payload ONLY when `explicit_opt_in` is true AND `policy_enabled` is true.
+pub fn prepare_upload_payload_with_policy(
+    game_id: &str,
+    shader_chain: &str,
+    raw_tsv: &str,
+    explicit_opt_in: bool,
+    policy_enabled: bool,
+) -> Option<String> {
+    if !explicit_opt_in || !policy_enabled {
+        return None;
+    }
+    let pkg = build_package(game_id, shader_chain, raw_tsv);
+    if pkg.entries.is_empty() {
+        return None;
+    }
+    Some(serialize(&pkg))
+}
+
 /// Prepares a serialized upload payload ONLY when `explicit_opt_in` is true AND `is_upload_enabled()`.
 /// Always returns `None` while `ENABLED_BY_DEFAULT` is false so no network upload can occur.
 pub fn prepare_upload_payload(
@@ -110,14 +128,13 @@ pub fn prepare_upload_payload(
     raw_tsv: &str,
     explicit_opt_in: bool,
 ) -> Option<String> {
-    if !explicit_opt_in || !is_upload_enabled() {
-        return None;
-    }
-    let pkg = build_package(game_id, shader_chain, raw_tsv);
-    if pkg.entries.is_empty() {
-        return None;
-    }
-    Some(serialize(&pkg))
+    prepare_upload_payload_with_policy(
+        game_id,
+        shader_chain,
+        raw_tsv,
+        explicit_opt_in,
+        is_upload_enabled(),
+    )
 }
 
 #[cfg(test)]
@@ -152,5 +169,21 @@ vs_003\tps_004\tBGRA8\n";
         let b = vec!["k2\tRGBA8".into(), "k3\tRGBA8".into(), "../bad".into()];
         let m = merge_lists(&a, &b);
         assert_eq!(m, vec!["k1\tRGBA8", "k2\tRGBA8", "k3\tRGBA8"]);
+    }
+
+    #[test]
+    fn accepts_render_and_mesh_pipeline_rows_over_512_bytes() {
+        let hex864 = "a".repeat(864);
+        let hex1024 = "b".repeat(1024);
+        let r_row = format!("R\t{hex864}");
+        let m_row = format!("M\t0123456789abcdef_b\t{hex1024}");
+        assert!(r_row.len() > 512);
+        assert!(m_row.len() > 1024);
+        assert!(is_valid_pso_row(&r_row));
+        assert!(is_valid_pso_row(&m_row));
+        let raw = format!("{r_row}\n{m_row}\n");
+        let pkg = build_package("0100abcd00001000", "c154", &raw);
+        assert_eq!(pkg.entries.len(), 2);
+        assert_eq!(pkg.dropped_invalid, 0);
     }
 }

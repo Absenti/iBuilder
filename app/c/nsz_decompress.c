@@ -129,6 +129,7 @@ static int ncz_to_nca(FILE *in, uint64_t base, uint64_t csize, FILE *out, uint64
     nca_sink k = { .out = out, .ecb_sec = -1, .err = err, .errlen = errlen };
     ZSTD_DStream *zd = NULL; uint8_t *ibuf = NULL, *obuf = NULL; int rc = -1;
     CC_SHA256_Init(&k.sha);
+    if (csize < 0x4010) { fail(err, errlen, "short NCZ entry"); goto out; }
     if (read_at(in, base, head, 0x4000) != 0) { fail(err, errlen, "short NCZ header"); goto out; }
     if (fwrite(head, 1, 0x4000, out) != 0x4000) { fail(err, errlen, "write failed (%s)", strerror(errno)); goto out; }
     CC_SHA256_Update(&k.sha, head, 0x4000);
@@ -137,7 +138,7 @@ static int ncz_to_nca(FILE *in, uint64_t base, uint64_t csize, FILE *out, uint64
     uint8_t m[16];
     if (read_at(in, base + 0x4000, m, 16) != 0 || memcmp(m, "NCZSECTN", 8) != 0) { fail(err, errlen, "no NCZSECTN: not an NCZ"); goto out; }
     uint64_t count = le64(m + 8);
-    if (count == 0 || count > 100000) {   /* an update's BKTR sections come one per counter: 709 measured */ fail(err, errlen, "NCZ with %llu sections", (unsigned long long) count); goto out; }
+    if (count == 0 || count > 100000 || count > (csize - 0x4010) / 0x40) {   /* an update's BKTR sections come one per counter: 709 measured */ fail(err, errlen, "NCZ with %llu sections", (unsigned long long) count); goto out; }
     k.sec = calloc((size_t) count, sizeof *k.sec); k.nsec = (int) count;
     if (k.sec == NULL) { fail(err, errlen, "no memory"); goto out; }
     uint64_t total = 0x4000;
@@ -152,6 +153,7 @@ static int ncz_to_nca(FILE *in, uint64_t base, uint64_t csize, FILE *out, uint64
     }
     qsort(k.sec, (size_t) count, sizeof *k.sec, sec_cmp);
     uint64_t data = base + 0x4010 + 0x40 * count, data_end = base + csize;
+    if (data > data_end || data_end - data < 8) { fail(err, errlen, "short NCZ body"); goto out; }
     uint8_t bm[24];
     if (read_at(in, data, bm, 8) != 0) { fail(err, errlen, "short NCZ body"); goto out; }
 
@@ -175,7 +177,7 @@ static int ncz_to_nca(FILE *in, uint64_t base, uint64_t csize, FILE *out, uint64
         for (uint32_t i = 0; i < nblocks; i++) {
             sizes[i] = le32(raw + 4 * i);
             size_t w = i + 1 < nblocks ? bsize : (size_t) (dsize - (uint64_t) bsize * (nblocks - 1));
-            if (sizes[i] > bsize) { free(sizes); free(raw); fail(err, errlen, "NCZBLOCK block %u out of range", i); goto out; }
+            if (sizes[i] > w) { free(sizes); free(raw); fail(err, errlen, "NCZBLOCK block %u out of range", i); goto out; }
             if (sizes[i] > maxin) maxin = sizes[i];
             if (sizes[i] < w) any_compressed = 1;
             stored += sizes[i];
@@ -189,7 +191,7 @@ static int ncz_to_nca(FILE *in, uint64_t base, uint64_t csize, FILE *out, uint64
         uint64_t at = data + 24 + 4 * (uint64_t) nblocks;
         for (uint32_t i = 0; i < nblocks; i++) {
             size_t want = i + 1 < nblocks ? bsize : (size_t) (dsize - (uint64_t) bsize * (nblocks - 1));
-            if (want > bsize || sizes[i] > bsize) { free(sizes); fail(err, errlen, "NCZBLOCK block %u out of range", i); goto out; }
+            if (want > bsize || sizes[i] > want) { free(sizes); fail(err, errlen, "NCZBLOCK block %u out of range", i); goto out; }
             if (read_at(in, at, ibuf, sizes[i]) != 0) { free(sizes); fail(err, errlen, "short NCZ block %u", i); goto out; }
             at += sizes[i];
             uint8_t *src = ibuf;
@@ -322,7 +324,8 @@ int gameapp_nsz_to_nsp(const char *src, const char *dst, char *err, int errlen, 
     size_t padded = (hsize + 0x1f) & ~(size_t) 0x1f;
     hdr = calloc(1, padded);
     if (hdr == NULL) { fail(err, errlen, "no memory"); goto done; }
-    snprintf(part, sizeof part, "%s.part", dst);
+    int part_n = snprintf(part, sizeof part, "%s.part", dst);
+    if (part_n < 0 || (size_t) part_n >= sizeof part) { fail(err, errlen, "output path too long"); goto done; }
     out = fopen(part, "wb");
     if (out == NULL) { fail(err, errlen, "cannot write %s: %s", part, strerror(errno)); goto done; }
     if (fwrite(hdr, 1, padded, out) != padded) { fail(err, errlen, "write failed (%s)", strerror(errno)); goto done; }

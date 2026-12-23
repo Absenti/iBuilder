@@ -75,6 +75,18 @@ fn real_machos(f: &Fixture) {
         &f.app.join("Frameworks/OpenSSL.framework/OpenSSL"),
         "@rpath/OpenSSL.framework/OpenSSL",
     );
+    // the shader translator every export carries: the app's own (10 MB, .NET NativeAOT) where it was built, it is not a file `cc` makes
+    let bridge = f
+        .app
+        .join("Frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge");
+    let real = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dist/frameworks/device/RyujinxShaderBridge.framework/RyujinxShaderBridge");
+    if fs::copy(&real, &bridge).is_err() {
+        dylib(
+            &bridge,
+            "@rpath/RyujinxShaderBridge.framework/RyujinxShaderBridge",
+        );
+    }
     dylib(
         &f.docs.join("DmGameProbe.framework/DmGameProbe"),
         "@rpath/DmGameProbe.framework/DmGameProbe",
@@ -93,7 +105,7 @@ fn request<'a>(f: &'a Fixture) -> Request<'a> {
         shader_pack: &f.pack,
         romfs: Romfs::Reference,
         icons: vec![],
-        keep_bridge: false,
+        keep_bridge: true, // as the app asks for every export
         bundle_id: None,
         containers: vec![],
         free_bytes: None,
@@ -102,6 +114,7 @@ fn request<'a>(f: &'a Fixture) -> Request<'a> {
         host_label: None,
         include_shaders: true,
         include_romfs: true,
+        include_system: false,
         entitlement_mask: None,
         aoc_full: Vec::new(),
     }
@@ -152,6 +165,10 @@ fn adhoc_bundle_passes_codesign_verify() {
         fw.contains("Identifier=dev.ibuildernx.game.0100dfa027504000.DmGameProbe"),
         "{fw}"
     );
+    let bridge = sh(Command::new("codesign")
+        .arg("-dv")
+        .arg(app.join("Frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge")));
+    assert!(bridge.contains("flags=0x2(adhoc)"), "{bridge}");
     // the whole bundle verifies, strictly, nested code included
     let v = Command::new("codesign")
         .args(["--verify", "--strict", "--deep", "--verbose=2"])
@@ -240,6 +257,7 @@ fn p12_mode_signs_through_the_identity() {
         "HyperCore",
         "host-prebuilt.dylib",
         "Frameworks/OpenSSL.framework/OpenSSL",
+        "Frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge",
         "Frameworks/DmGameProbe.framework/DmGameProbe",
     ] {
         let t = sh(Command::new("codesign").arg("-dvv").arg(app.join(rel)));

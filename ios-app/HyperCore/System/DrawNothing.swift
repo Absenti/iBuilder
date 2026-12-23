@@ -67,8 +67,8 @@ enum DrawNothing {
 
     static func accepted(_ titleID: String) -> Bool { UserDefaults.standard.bool(forKey: acceptedKey(titleID)) }
 
-    /// The play guard: `proceed` runs at once for a game that will draw, else after the person said « Jouer quand même ».
-    static func guardPlay(_ game: GameEntry, proceed: @escaping () -> Void) {
+    /// The play guard: `proceed` runs at once for a game that will draw, else after the person said « Jouer quand même »; any other answer is `cancelled`.
+    static func guardPlay(_ game: GameEntry, cancelled: @escaping () -> Void = {}, proceed: @escaping () -> Void) {
         let c = check(titleID: game.id, flags: game.flags)
         guard c.unsupported, !accepted(game.id) else { proceed(); return }
         RunJournal.app("jeu \(game.name) : aucun shader, alerte « ne dessinera rien » avant de jouer")
@@ -79,8 +79,8 @@ enum DrawNothing {
                     UserDefaults.standard.set(true, forKey: acceptedKey(game.id))
                     proceed()
                 },
-                .init(title: String(localized: "Partager le log")) { shareLogs() },
-                .init(title: String(localized: "Annuler"), kind: .cancel),
+                .init(title: String(localized: "Partager le log")) { cancelled(); shareLogs() },
+                .init(title: String(localized: "Annuler"), kind: .cancel) { cancelled() },
             ], id: "draw-nothing-alert")
         if !shown { proceed() }   // nothing to present on: never block a game on an alert that cannot show
     }

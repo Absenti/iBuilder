@@ -634,6 +634,17 @@ pub fn evaluate_with(
             outliers_32: ab.metrics.outliers_32,
             outliers_limit,
         }))
+    } else if !p4_local {
+        // Custom thresholds can fail P4 across >= 50% of windows while P2/P3 still pass:
+        // never return Validated when a gate in GateReport is false.
+        Verdict::Failed(Failure::TileCluster(TileClusterFailure {
+            tile: tiles
+                .worst
+                .expect("un échec P4 implique au moins une fenêtre"),
+            limit: thresholds.p4_max_net_bad,
+            failing_windows: tiles.failing,
+            windows: tiles.windows,
+        }))
     } else {
         Verdict::Validated
     };

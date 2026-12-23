@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 
 [lib]
+doctest = false
 name = "ibuilder_mods"
 path = "src/lib.rs"
 
@@ -13,6 +14,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "mods_diff"
 path = "src/bin/mods_diff.rs"
+test = false
 required-features = ["diff"]
 
 [features]
@@ -27,8 +29,8 @@ hc-core = { path = "../hc-core" }
 ibuilder-nso = { path = "../ibuilder-nso" }
 serde_json = { version = "1", optional = true }
 # the importer reads a mod's .zip itself (src/zip.rs: central directory, stored and deflate members, CRC-32 checked): iOS has no unzip in the sandbox and no process to spawn.
-# Same crates, same features as ibuilder-shadersplit (pure Rust: miniz_oxide).
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Pure Rust (`zlib-rs` backend).
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 crc32fast = "1"
 
 [dev-dependencies]

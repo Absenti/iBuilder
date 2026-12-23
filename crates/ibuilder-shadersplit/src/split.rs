@@ -11,12 +11,12 @@ use crate::ctl::*;
 use crate::error::{Failure, SplitError};
 use crate::game::{Game, Profile};
 use crate::image::{Entry, Loc, walk_root};
-use crate::memo::{JobMemo, write_atomic};
+use crate::memo::{JobMemo, MemoSpan, write_atomic};
 use crate::oodle::OodleDecoder;
 use crate::scan::*;
 use crate::scan_types::*;
 use crate::source::Source;
-use crate::spill::{At, Spill};
+use crate::spill::{ShaderLoc, ShaderStore};
 use crate::unity::{self, Trees};
 use crate::zstd::Zstd;
 use std::cell::RefCell;
@@ -38,7 +38,9 @@ use std::time::{Duration, Instant};
 /// 7: nxnative 12809b7d (main CGSB + NVN2 FXP raw_shaders, loose .nvn + #NVN@, roulibr bare tables + SARC CTL_MAGIC, Diesel bundles, FromSoftware DCX KRAK/BND4/CGSB, Unity Switch 2 NVN2, UE LSLG RT + LZ4 sage_record, KPKA 4th SDF layout, TT CC4 -12, Bethesda NVN2 FXP + BSA padding, PAK2 v1.1 header)
 /// 8: memo fingerprint uses file basename instead of full path (C-4.10)
 /// 9: nxnative c0c465fa (id Tech 6 RES v5, Godot 4 W4 PCK v3, CryEngine CPCK v10 + LZSS, Kha/Kinc base64 in main, Level-5 NNDXDHSC, NLG1/HSOG, PACx402 chunked, DRP YS\x0e\x7f Oodle pack, NARC BOM \xfe\xff guard)
-pub const SPLIT_REV: u32 = 9;
+/// 10: nxnative 4a226034 (NX2Apple v1.5.5 c2a619b3: the target's NVN generation from the SDK beside main keeps only that generation's shaders, `sdk_target_nvn2`; Retro RFRM walked by
+///     structure + NVN2 chunks; ROUL; YCD v8; Saber nx64_ SDC index suffixes; forge block v2; Trinity packs with no listed file skipped; TT duplicate CC4 hashes; `/program/` in merge_keys)
+pub const SPLIT_REV: u32 = 10;
 
 /// The shader split this build runs, as a short digest (`ShaderBackend::split_version`): the GLOBAL revision. A change to one reader bumps its revision in
 /// `record::READERS` instead, and only the games that need that reader are split again. The crate version in the digest is the one it started with (0.1.0): a release of the
@@ -137,6 +139,9 @@ pub struct SplitOptions<'a> {
     pub versions: Vec<(&'a Path, &'a Path)>,
     /// add-on content roots (`aoc/<index>.img` images or folders)
     pub dlc: Vec<&'a Path>,
+    /// sibling program RomFS roots (`--sibling-roms`: Switch 1 RomFS images or folders whose NVN2 shaders
+    /// a Switch 2 target reads, tagged `program/<name>/...`; only scanned when `sdk_target_nvn2` is `Some(true)`)
+    pub sibling_roms: Vec<&'a Path>,
     pub pkg_dir: &'a Path,
     pub tables_dir: &'a Path,
     /// the game's own profile folder (it holds `game.tsv`) or the folder that holds `<game_id>/`
@@ -235,6 +240,7 @@ impl<'a> SplitOptions<'a> {
         SplitOptions {
             versions: vec![(romfs, main)],
             dlc: vec![],
+            sibling_roms: vec![],
             pkg_dir,
             tables_dir,
             profile_dir,
@@ -312,12 +318,63 @@ fn nro_files(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// One merged shader: where it first appeared, its stage, where its bytes are in the spill file, and a content hash to skip spill reads on identical duplicates
+/// One merged shader: where it first appeared, its stage, where its bytes live (spill or memo `.job`),
+/// a content hash to skip reads on identical duplicates, and (for pixel shaders) the 32-bit generic input bitmask.
 struct Held {
     label: String,
     st: St,
-    at: At,
+    loc: ShaderLoc,
     content_hash: [u8; 32],
+    ps_inputs: Option<u32>,
+}
+
+fn make_held(
+    label: String,
+    st: St,
+    ctl: &[u8],
+    code: &[u8],
+    loc: ShaderLoc,
+    content_hash: [u8; 32],
+) -> Held {
+    let ps_inputs = if st == St::Ps {
+        crate::scan::ps_inputs_mask(crate::ctl::nvn2_ctl(ctl), code)
+    } else {
+        None
+    };
+    Held {
+        label,
+        st,
+        loc,
+        content_hash,
+        ps_inputs,
+    }
+}
+
+/// Lazily registers a committed `.job` file path in [`ShaderStore`] the first time a shader from
+/// that job is kept during merge.
+struct PendingMemoJob {
+    path: Option<PathBuf>,
+    job_id: Option<u32>,
+}
+
+impl PendingMemoJob {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            job_id: None,
+        }
+    }
+
+    fn id(&mut self, store: &mut ShaderStore) -> u32 {
+        if let Some(id) = self.job_id {
+            id
+        } else {
+            let path = self.path.take().expect("memo job path registered once");
+            let id = store.register_memo_file(path);
+            self.job_id = Some(id);
+            id
+        }
+    }
 }
 
 fn shader_content_hash(ctl: &[u8], code: &[u8]) -> [u8; 32] {
@@ -330,14 +387,14 @@ fn shader_content_hash(ctl: &[u8], code: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The merged shaders of the whole split: `key → first copy`, and where each came from. The bytes are in the spill file (`spill.rs`), the map holds only what the merge and the
+/// The merged shaders of the whole split: `key → first copy`, and where each came from. The bytes live in committed memo `.job` files or the fallback spill file (`spill.rs`); the map holds only what the merge and the
 /// package order need.
 struct Merged<'r> {
     keys: HashMap<String, Held>,
     /// the keys in the order they were first found (a Python dict's order: `per_src` counts the groups in it)
     order: Vec<String>,
     pairs: BTreeSet<Pair>,
-    spill: Spill,
+    store: ShaderStore,
     /// scratch for the first copy of a key being compared with a later one
     old: Vec<u8>,
     /// `DM_SPLIT_REGISTERED_MAP`: (key, stage name) → the source the registered shader map names
@@ -369,22 +426,58 @@ pub fn read_registered_sources(path: Option<&Path>) -> Result<Registered, SplitE
 }
 
 impl Merged<'_> {
-    /// `merge_keys` for one file's result: a key found more than once keeps its first copy, except that the game's own copy takes the place of an add-on's (`/aoc/<index>/`), and that a copy
-    /// at the source the registered map names is preferred (chosen in `finish_preferred`, once every copy has been checked)
+    /// `merge_keys` for one non-memoized source (appends kept shaders to the fallback spill file).
     fn add(
         &mut self,
         cx: &Ctx<'_>,
         uniq: Vec<(String, Shader)>,
         pairs: Vec<Pair>,
     ) -> Result<(), SplitError> {
+        self.add_with_memo(cx, uniq, pairs, None, None)
+    }
+
+    /// `merge_keys` for one file's result: a key found more than once keeps its first copy, except that the game's own copy takes the place of an add-on's (`/aoc/<index>/`), and that a copy
+    /// at the source the registered map names is preferred (chosen in `finish_preferred`, once every copy has been checked).
+    /// When `spans` and `memo_job` are present, kept shaders reference their bytes directly in the committed `.job` file instead of duplicating them into `Spill`.
+    fn add_with_memo(
+        &mut self,
+        cx: &Ctx<'_>,
+        uniq: Vec<(String, Shader)>,
+        pairs: Vec<Pair>,
+        spans: Option<&[MemoSpan]>,
+        mut memo_job: Option<&mut PendingMemoJob>,
+    ) -> Result<(), SplitError> {
+        if let Some(sp) = spans {
+            debug_assert_eq!(sp.len(), uniq.len());
+        }
         self.pairs.extend(pairs);
-        for (key, v) in uniq {
+        for (idx, (key, v)) in uniq.into_iter().enumerate() {
             let vhash = shader_content_hash(&v.ctl, &v.code);
+            let span = spans.map(|sp| sp[idx]);
+            let store_loc = |store: &mut ShaderStore,
+                             memo_job: &mut Option<&mut PendingMemoJob>,
+                             ctl: &[u8],
+                             code: &[u8]|
+             -> Result<ShaderLoc, SplitError> {
+                if let (Some(sp), Some(mj)) = (span, memo_job.as_deref_mut()) {
+                    debug_assert_eq!(sp.nctl as usize, ctl.len());
+                    debug_assert_eq!(sp.ncode as usize, code.len());
+                    let job_id = mj.id(store);
+                    Ok(ShaderLoc::Memo {
+                        job_id,
+                        ctl_off: sp.ctl_off,
+                        nctl: sp.nctl,
+                        code_off: sp.code_off,
+                        ncode: sp.ncode,
+                    })
+                } else {
+                    store.append_spill(ctl, code).map_err(io)
+                }
+            };
             if let Some(old) = self.keys.get(&key) {
-                let (old_at, old_label) = (old.at, old.label.clone());
-                if vhash != old.content_hash {
-                    self.spill.read(old_at, &mut self.old).map_err(io)?;
-                    let (octl, ocode) = self.old.split_at(old_at.nctl as usize);
+                let (old_loc, old_hash, old_label) = (old.loc, old.content_hash, old.label.clone());
+                if vhash != old_hash {
+                    let (octl, ocode) = self.store.read(old_loc, &mut self.old).map_err(io)?;
                     if !same_shader(cx.rules, (octl, ocode), (&v.ctl, &v.code))
                         .map_err(|e| red(e.to_string()))?
                     {
@@ -394,20 +487,15 @@ impl Merged<'_> {
                         )));
                     }
                 }
-                if old_label.starts_with("/aoc/")
+                // nxnative 4a226034: a sibling program's copy (`/program/<name>/`) gives way to the game's own copy, as an add-on's does
+                if (old_label.starts_with("/aoc/") || old_label.starts_with("/program/"))
                     && !v.label.starts_with("/aoc/")
+                    && !v.label.starts_with("/program/")
                     && !v.label.starts_with("/glslc_play/")
                 {
-                    let at = self.spill.append(&v.ctl, &v.code).map_err(io)?;
-                    self.keys.insert(
-                        key,
-                        Held {
-                            label: v.label,
-                            st: v.st,
-                            at,
-                            content_hash: vhash,
-                        },
-                    );
+                    let loc = store_loc(&mut self.store, &mut memo_job, &v.ctl, &v.code)?;
+                    self.keys
+                        .insert(key, make_held(v.label, v.st, &v.ctl, &v.code, loc, vhash));
                 } else if !self.registered.is_empty()
                     && v.label != old_label
                     && !self.preferred.contains_key(&key)
@@ -416,30 +504,16 @@ impl Merged<'_> {
                         .get(&(key.clone(), v.st.name().to_string()))
                         .is_some_and(|s| *s == v.label)
                 {
-                    let at = self.spill.append(&v.ctl, &v.code).map_err(io)?;
-                    self.preferred.insert(
-                        key,
-                        Held {
-                            label: v.label,
-                            st: v.st,
-                            at,
-                            content_hash: vhash,
-                        },
-                    );
+                    let loc = store_loc(&mut self.store, &mut memo_job, &v.ctl, &v.code)?;
+                    self.preferred
+                        .insert(key, make_held(v.label, v.st, &v.ctl, &v.code, loc, vhash));
                 }
                 continue;
             }
-            let at = self.spill.append(&v.ctl, &v.code).map_err(io)?;
+            let loc = store_loc(&mut self.store, &mut memo_job, &v.ctl, &v.code)?;
             self.order.push(key.clone());
-            self.keys.insert(
-                key,
-                Held {
-                    label: v.label,
-                    st: v.st,
-                    at,
-                    content_hash: vhash,
-                },
-            );
+            self.keys
+                .insert(key, make_held(v.label, v.st, &v.ctl, &v.code, loc, vhash));
         }
         Ok(())
     }
@@ -468,6 +542,41 @@ impl Merged<'_> {
     }
 }
 
+/// `sdk_target_nvn2(main_v)` (nxnative 4a226034): the target's shader generation from the SDK modules beside each main: `Some(true)` when `sdk` or a `subsdk0`..`subsdk7` was built
+/// for Switch 2 (`spec: Ounce` in its image), `Some(false)` when an `sdk` is there and none is, `None` when no `sdk` is beside any main
+pub fn sdk_target_nvn2(mains: &[&Path]) -> Result<Option<bool>, SplitError> {
+    let mut saw_sdk = false;
+    for main in mains {
+        let main = std::path::absolute(main).unwrap_or_else(|_| main.to_path_buf());
+        let Some(exefs) = main.parent() else { continue };
+        for name in std::iter::once("sdk".to_string()).chain((0..8).map(|i| format!("subsdk{i}"))) {
+            let p = exefs.join(&name);
+            if !p.is_file() {
+                continue;
+            }
+            if name == "sdk" {
+                saw_sdk = true;
+            }
+            let img = ibuilder_nso::read(&p)
+                .map_err(|e| red(e.to_string()))?
+                .image;
+            if crate::bytes::find(&img, b"spec: Ounce", 0).is_some() {
+                return Ok(Some(true));
+            }
+        }
+    }
+    Ok(saw_sdk.then_some(false))
+}
+
+/// `True if args[1].startswith('program/') else TARGET_NVN2`: a sibling program (`program/<name>/`) is always read for NVN2
+fn want_nvn2(rel: &str, target: Option<bool>) -> Option<bool> {
+    if rel.starts_with("program/") {
+        Some(true)
+    } else {
+        target
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // one borrowed handle per input of the split context
 fn make_cx<'a>(
     prof: &'a Profile,
@@ -478,6 +587,7 @@ fn make_cx<'a>(
     log: &'a (dyn Fn(&str) + Sync),
     files: &'a FileIndex,
     oodle: Option<&'a dyn OodleDecoder>,
+    target_nvn2: Option<bool>,
 ) -> Ctx<'a> {
     Ctx {
         rules: &prof.rules,
@@ -489,6 +599,7 @@ fn make_cx<'a>(
         files,
         oodle,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2,
     }
 }
 
@@ -515,6 +626,8 @@ enum Work {
     Ttdat(crate::ttdat::TtJob),
     /// 2b67b381: a range of one TT Games / Double Eleven .DATNX archive's members, or its index's error (LEGO Harry Potter Collection)
     Datnx(crate::datnx::DatnxJob),
+    /// Snowdrop v43+ WEST .sdftoc indexed .mcache shader records (Star Wars Outlaws)
+    Snowdrop(crate::snowdrop::SnowdropJob),
     /// 2b67b381: a 128 MiB range of one Visual Concepts numbered ZIP store
     Vc(crate::vc::VcJob),
     /// 100a5f2: Liquid Engine indexed `.idx`/`.str`/`.dat` archive (Frostpunk)
@@ -530,8 +643,41 @@ enum Work {
 }
 
 type Results = Vec<FileResult>;
+/// One worker job's output plus optional committed `.job` file backing so `Merged` can avoid
+/// writing memoized shaders a second time into `Spill`.
+struct JobOut {
+    results: Results,
+    memo_backing: Option<(PathBuf, Vec<Vec<MemoSpan>>)>,
+}
 /// One main result: (the named shaders, the pairs).
 type MainResult = (Vec<(String, Shader)>, Vec<Pair>);
+
+/// Applies [`filter_target_nvn2`] while keeping parallel [`MemoSpan`] entries aligned with `r.uniq`.
+fn filter_with_spans(
+    r: FileResult,
+    spans: Option<Vec<MemoSpan>>,
+    want: Option<bool>,
+) -> (FileResult, Option<Vec<MemoSpan>>) {
+    let spans = match (spans, want) {
+        (Some(sp), Some(w)) if !r.uniq.is_empty() && matches!(r.extra, Extra::Trees(_)) => {
+            debug_assert_eq!(sp.len(), r.uniq.len());
+            Some(
+                r.uniq
+                    .iter()
+                    .zip(sp)
+                    .filter(|((_, v), _)| crate::ctl::nvn2_ctl(&v.ctl) == w)
+                    .map(|(_, s)| s)
+                    .collect(),
+            )
+        }
+        (sp, _) => sp,
+    };
+    let r = filter_target_nvn2(r, want);
+    if let Some(ref sp) = spans {
+        debug_assert_eq!(sp.len(), r.uniq.len());
+    }
+    (r, spans)
+}
 
 /// Runs `n` jobs on `nthreads` threads and hands each result to `sink` **in job order**
 #[allow(clippy::too_many_arguments)]
@@ -547,6 +693,7 @@ fn work_file(w: &Work) -> Option<&FileRef> {
         Work::Frostbite(j) => &j.file,
         Work::Ttdat(j) => &j.file,
         Work::Datnx(j) => &j.file,
+        Work::Snowdrop(j) => &j.file,
         Work::Vc(j) => &j.file,
         Work::Liquid(j) => &j.file,
         Work::Halley(j) => &j.file,
@@ -716,6 +863,15 @@ pub fn split(
     gate: &dyn JobGate,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<SplitStats, SplitError> {
+    split_inner(opts, zstd, gate, log).map(|(stats, _)| stats)
+}
+
+fn split_inner(
+    opts: &SplitOptions<'_>,
+    zstd: &dyn Zstd,
+    gate: &dyn JobGate,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<(SplitStats, u64), SplitError> {
     let cancel = opts.cancel.as_deref();
     if is_cancelled(cancel) {
         return Err(SplitError::Cancelled);
@@ -726,22 +882,24 @@ pub fn split(
     if opts.versions.is_empty() {
         return Err(SplitError::Input("no RomFS and main were given".into()));
     }
+    // `TARGET_NVN2 = sdk_target_nvn2(main_v)` (nxnative 4a226034)
+    let mains: Vec<&Path> = opts.versions.iter().map(|(_, m)| *m).collect();
+    let target_nvn2 = sdk_target_nvn2(&mains)?;
     let memo = match opts.memo_dir {
         Some(d) => {
             let m = JobMemo::open(d).map_err(io)?;
-            let file_content_tag = |p: &Path| -> (u64, u64) {
-                use sha2::{Digest, Sha256};
+            let hash_file_into = |p: &Path, h: &mut sha2::Sha256| -> u64 {
+                use sha2::Digest;
                 const FOUR: u64 = 4 * 1024 * 1024;
                 let Ok(meta) = fs::metadata(p) else {
-                    return (0, 0);
+                    return 0;
                 };
                 let len = meta.len();
                 let Ok(mut f) = fs::File::open(p) else {
-                    return (len, 0);
+                    return len;
                 };
-                let mut h = Sha256::new();
                 let mut buf = vec![0u8; (len.min(FOUR)) as usize];
-                let mut read_chunk = |f: &mut fs::File, h: &mut Sha256| {
+                let mut read_chunk = |f: &mut fs::File, h: &mut sha2::Sha256| {
                     let mut got = 0usize;
                     while got < buf.len() {
                         match std::io::Read::read(f, &mut buf[got..]) {
@@ -751,13 +909,56 @@ pub fn split(
                     }
                     h.update(&buf[..got]);
                 };
-                read_chunk(&mut f, &mut h);
+                read_chunk(&mut f, h);
                 if len > 2 * FOUR {
                     let _ = std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(len - FOUR));
                 }
                 if len > FOUR {
-                    read_chunk(&mut f, &mut h);
+                    read_chunk(&mut f, h);
                 }
+                len
+            };
+            let file_content_tag = |p: &Path| -> (u64, u64) {
+                use sha2::{Digest, Sha256};
+                let Ok(meta) = fs::metadata(p) else {
+                    return (0, 0);
+                };
+                let mut h = Sha256::new();
+                if meta.is_dir() {
+                    // R10-12: recursively fingerprint directory contents (sorted relative paths + sizes + head/tail bytes)
+                    let mut files: Vec<(String, PathBuf)> = Vec::new();
+                    let mut stack = vec![(String::new(), p.to_path_buf())];
+                    while let Some((prefix, dir)) = stack.pop() {
+                        let Ok(rd) = fs::read_dir(&dir) else { continue };
+                        for entry in rd.flatten() {
+                            let ep = entry.path();
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let rel = if prefix.is_empty() {
+                                name
+                            } else {
+                                format!("{prefix}/{name}")
+                            };
+                            if ep.is_dir() {
+                                stack.push((rel, ep));
+                            } else if ep.is_file() {
+                                files.push((rel, ep));
+                            }
+                        }
+                    }
+                    files.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut total = 0u64;
+                    for (rel, fp) in files {
+                        h.update(rel.as_bytes());
+                        h.update(b"\0");
+                        let flen = hash_file_into(&fp, &mut h);
+                        h.update(flen.to_le_bytes());
+                        total = total.saturating_add(flen);
+                    }
+                    let digest = h.finalize();
+                    let sig = u64::from_le_bytes(digest[..8].try_into().unwrap());
+                    return (total, sig);
+                }
+                let len = hash_file_into(p, &mut h);
                 let digest = h.finalize();
                 let sig = u64::from_le_bytes(digest[..8].try_into().unwrap());
                 (len, sig)
@@ -785,6 +986,22 @@ pub fn split(
                     .unwrap_or_default();
                 fp_inputs.push((format!("dlc{i}:{name}"), len, sig));
             }
+            if target_nvn2 == Some(true) {
+                for (i, sib) in opts.sibling_roms.iter().enumerate() {
+                    let (len, sig) = file_content_tag(sib);
+                    let name = sib
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    fp_inputs.push((format!("sib{i}:{name}"), len, sig));
+                }
+            }
+            let nvn2_tag = match target_nvn2 {
+                Some(true) => 2u64,
+                Some(false) => 1u64,
+                None => 0u64,
+            };
+            fp_inputs.push(("target_nvn2".to_string(), nvn2_tag, 0));
             let fp_refs: Vec<(&str, u64, u64)> = fp_inputs
                 .iter()
                 .map(|(s, l, t)| (s.as_str(), *l, *t))
@@ -877,6 +1094,7 @@ pub fn split(
             log,
             &index_placeholder,
             opts.oodle,
+            target_nvn2,
         );
         let bl = bl_data.as_deref().map(|d| (d, bl_label.as_str()));
         let mut found = scan_main_image(&cx, &img, &lbl, bl).map_err(|e| match e {
@@ -997,6 +1215,10 @@ pub fn split(
                 }
             }
         }
+        // nxnative 4a226034: only the target generation's shaders of main (and of what is scanned with it)
+        if let Some(t) = target_nvn2 {
+            found.retain(|x| crate::ctl::nvn2_ctl(&x.ctl) == t);
+        }
         // `uniq_keys(found)` (the rebased engine; the older one built `{skey(c, k): (w, s, c, k) for ...}` and let the LAST copy of a key win, at the position of the first): the first copy of a key
         // in main's list stays, and a later copy that is not the same shader is `red()`
         let mut order: Vec<String> = Vec::new();
@@ -1079,6 +1301,55 @@ pub fn split(
             });
         }
     }
+    let zdict_roots = root_paths.len();
+    let sib_roms: &[&Path] = if target_nvn2 == Some(true) {
+        &opts.sibling_roms
+    } else {
+        &[]
+    };
+    for romfs in sib_roms {
+        if is_cancelled(cancel) {
+            return Err(SplitError::Cancelled);
+        }
+        // R10-18: derive the sibling tag from `<name>` in `program/<name>/{RomFS.img,romfs}`
+        // instead of the basename `RomFS.img` / `romfs` so multiple siblings never collide on `program/RomFS`.
+        let name = romfs
+            .components()
+            .next_back()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let prog_label = {
+            let comps: Vec<String> = romfs
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let from_program_dir = comps
+                .windows(2)
+                .rev()
+                .find(|w| w[0] == "program")
+                .map(|w| w[1].clone());
+            if let Some(lbl) = from_program_dir
+                && comps.last().map(String::as_str) != Some(lbl.as_str())
+            {
+                lbl
+            } else if crate::image::is_image(romfs) {
+                name.strip_suffix(".img").unwrap_or(&name).to_string()
+            } else {
+                name
+            }
+        };
+        let tag = format!("program/{prog_label}");
+        let root = root_paths.len();
+        root_paths.push(romfs.to_path_buf());
+        root_names.push(tag.clone());
+        for e in walk_root(romfs).map_err(SplitError::Input)? {
+            files.push(FileRef {
+                root,
+                rel: format!("{tag}/{}", e.rel),
+                loc: e.loc,
+            });
+        }
+    }
     let findex = FileIndex {
         map: files
             .iter()
@@ -1087,9 +1358,9 @@ pub fn split(
     };
     // sibling lookups use the path below the root: for a version or DLC root the rels carry the tag, so the index is by those rels as well
 
-    // Tears of the Kingdom's zstd dictionaries: Pack/ZsDic.pack.zs of every root
+    // Tears of the Kingdom's zstd dictionaries: Pack/ZsDic.pack.zs of every version and DLC root (not sibling_roms, matching shader_split.py)
     let mut zdicts: HashMap<u32, Vec<u8>> = HashMap::new();
-    for (ri, _) in root_paths.iter().enumerate() {
+    for (ri, _) in root_paths[..zdict_roots].iter().enumerate() {
         let tag = &root_names[ri];
         let want = if tag.is_empty() {
             "Pack/ZsDic.pack.zs".to_string()
@@ -1193,6 +1464,8 @@ pub fn split(
     let (tt_jobs, tt_taken) = crate::ttdat::plan(&files, &path_of)?;
     // 2b67b381: TT Games / Double Eleven .DATNX archives (`dn_jobs`, after the DAT jobs, before Falcom's)
     let (dn_jobs, dn_taken) = crate::datnx::plan(&files, &path_of)?;
+    // Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws), indexed .mcache shader records
+    let (sd_jobs, sd_taken) = crate::snowdrop::plan(&files)?;
     // EA's BIG4 / EASF / chunk / NXSHADER files (`ea_jobs`, after the LINKDATA jobs and before the others); their keys come from their own version's main
     let (ea_jobs, ea_taken) = crate::easf::plan(&files, opts.versions.len())?;
     let ea = crate::easf::EaShared::new(crate::easf::Keyring::new(
@@ -1213,6 +1486,7 @@ pub fn split(
                 && !fb_taken.contains(&k)
                 && !tt_taken.contains(&k)
                 && !dn_taken.contains(&k)
+                && !sd_taken.contains(&k)
         })
         .cloned()
         .collect();
@@ -1235,6 +1509,7 @@ pub fn split(
     batches.extend(kit_jobs.into_iter().map(Work::Kit));
     batches.extend(tt_jobs.into_iter().map(Work::Ttdat));
     batches.extend(dn_jobs.into_iter().map(Work::Datnx));
+    batches.extend(sd_jobs.into_iter().map(Work::Snowdrop));
     batches.extend(pka_jobs.into_iter().map(Work::Pka));
     batches.extend(idcl_jobs.into_iter().map(Work::Idcl));
     batches.extend(idtech_res_jobs.into_iter().map(Work::IdtechRes));
@@ -1248,7 +1523,7 @@ pub fn split(
         keys: HashMap::new(),
         order: Vec::new(),
         pairs: BTreeSet::new(),
-        spill: Spill::create(opts.pkg_dir).map_err(io)?,
+        store: ShaderStore::create(opts.pkg_dir).map_err(io)?,
         old: Vec::new(),
         registered: &registered,
         preferred: HashMap::new(),
@@ -1262,6 +1537,7 @@ pub fn split(
         log,
         &findex,
         opts.oodle,
+        target_nvn2,
     );
     for (uniq, pairs) in results0 {
         merged.add(&mcx, uniq, pairs)?;
@@ -1303,6 +1579,7 @@ pub fn split(
                 log,
                 &findex,
                 opts.oodle,
+                target_nvn2,
             );
             match job {
                 Work::Batch(b) => {
@@ -1320,6 +1597,7 @@ pub fn split(
                 Work::Frostbite(j) => Ok(vec![crate::frostbite::scan(&cx, j)?]),
                 Work::Ttdat(j) => Ok(vec![crate::ttdat::scan(&cx, j)?]),
                 Work::Datnx(j) => Ok(vec![crate::datnx::scan(&cx, j)?]),
+                Work::Snowdrop(j) => Ok(vec![crate::snowdrop::scan(&cx, j)?]),
                 Work::Vc(j) => Ok(vec![crate::vc::scan(&cx, j)?]),
                 Work::Liquid(j) => Ok(vec![crate::liquid::scan(&cx, j)?]),
                 Work::Halley(j) => Ok(vec![crate::halley_pack::run(&cx, j)?]),
@@ -1328,7 +1606,15 @@ pub fn split(
                 Work::Diesel(j) => Ok(vec![crate::diesel::scan(&cx, j)?]),
             }
         };
-    let jmv = job_memo_version(opts.oodle);
+    let jmv = format!(
+        "{};nvn2={}",
+        job_memo_version(opts.oodle),
+        match target_nvn2 {
+            Some(true) => "2",
+            Some(false) => "1",
+            None => "0",
+        }
+    );
     let job_key = |kind: &str, fs_: &[FileRef]| -> String {
         let mut parts: Vec<String> = vec![kind.to_string(), jmv.clone()];
         for f in fs_ {
@@ -1338,7 +1624,7 @@ pub fn split(
         JobMemo::key(&refs)
     };
     {
-        let work = |i: usize| -> Result<Results, String> {
+        let work = |i: usize| -> Result<JobOut, String> {
             let job = &batches[i];
             let key = match job {
                 Work::Batch(b) => job_key("scan_batch", &b.files),
@@ -1390,6 +1676,12 @@ pub fn split(
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
+                Work::Snowdrop(j) => {
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
+                    parts.extend(j.identity());
+                    let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                    JobMemo::key(&refs)
+                }
                 Work::Vc(j) => {
                     let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
@@ -1428,24 +1720,42 @@ pub fn split(
                 }
             };
             if let Some(m) = &memo
-                && let Some(hit) = m.get(&key)
+                && let Some((hit, path, spans)) = m.get_with_spans(&key)
             {
-                return Ok(hit);
+                return Ok(JobOut {
+                    results: hit,
+                    memo_backing: Some((path, spans)),
+                });
             }
             let misses_before = opts.oodle.map_or(0, |d| d.misses());
             let mut res: Option<Result<Results, String>> = None;
             gate.run(&mut || res = Some(scan_batch(job, &empty_trees, &zdicts)));
-            let res = res.unwrap();
+            let results = res.unwrap()?;
             let misses_after = opts.oodle.map_or(0, |d| d.misses());
-            if let (Some(m), Ok(r)) = (&memo, &res)
+            let memo_backing = if let Some(m) = &memo
                 && misses_after == misses_before
             {
-                m.put(&key, r);
-            }
-            res
+                m.put_with_spans(&key, &results)
+            } else {
+                None
+            };
+            Ok(JobOut {
+                results,
+                memo_backing,
+            })
         };
-        let mut sink = |i: usize, results: Results| -> Result<(), SplitError> {
-            for r in results {
+        let mut sink = |i: usize, out: JobOut| -> Result<(), SplitError> {
+            let (mut memo_job, mut span_iter) = match out.memo_backing {
+                Some((path, all_spans)) => {
+                    debug_assert_eq!(all_spans.len(), out.results.len());
+                    (Some(PendingMemoJob::new(path)), Some(all_spans.into_iter()))
+                }
+                None => (None, None),
+            };
+            for r in out.results {
+                let spans = span_iter.as_mut().and_then(Iterator::next);
+                let want = want_nvn2(&r.rel, target_nvn2);
+                let (r, spans) = filter_with_spans(r, spans, want);
                 if !r.uniq.is_empty() {
                     romfs_found_any = true;
                     match (&batches[i], work_file(&batches[i])) {
@@ -1492,13 +1802,25 @@ pub fn split(
                             }
                             _ => {}
                         }
-                        merged.add(&mcx, r.uniq, r.pairs)?;
+                        merged.add_with_memo(
+                            &mcx,
+                            r.uniq,
+                            r.pairs,
+                            spans.as_deref(),
+                            memo_job.as_mut(),
+                        )?;
                     }
                     Extra::Trees(t) => {
                         for (k, v) in t {
                             trees.insert(k, v);
                         }
-                        merged.add(&mcx, r.uniq, r.pairs)?;
+                        merged.add_with_memo(
+                            &mcx,
+                            r.uniq,
+                            r.pairs,
+                            spans.as_deref(),
+                            memo_job.as_mut(),
+                        )?;
                     }
                     Extra::Unreadable { why, count } => {
                         unreadable.push((why, count));
@@ -1514,7 +1836,13 @@ pub fn split(
                             _ => {}
                         }
                         // an Unreal pak job keeps the shaders of the packages that read (`lost or trees`): the others' results carry none
-                        merged.add(&mcx, r.uniq, r.pairs)?;
+                        merged.add_with_memo(
+                            &mcx,
+                            r.uniq,
+                            r.pairs,
+                            spans.as_deref(),
+                            memo_job.as_mut(),
+                        )?;
                     }
                 }
             }
@@ -1536,7 +1864,7 @@ pub fn split(
         }
         let borrowed = &trees;
         let again = &defer;
-        let work = |i: usize| -> Result<Results, String> {
+        let work = |i: usize| -> Result<JobOut, String> {
             let key = match &again[i] {
                 Again::File(p) => job_key("scan_file", std::slice::from_ref(&files[*p])),
                 Again::Cpk(j) => {
@@ -1547,9 +1875,12 @@ pub fn split(
                 }
             };
             if let Some(m) = &memo
-                && let Some(hit) = m.get(&key)
+                && let Some((hit, path, spans)) = m.get_with_spans(&key)
             {
-                return Ok(hit);
+                return Ok(JobOut {
+                    results: hit,
+                    memo_backing: Some((path, spans)),
+                });
             }
             let misses_before = opts.oodle.map_or(0, |d| d.misses());
             let mut res: Option<Result<Results, String>> = None;
@@ -1563,6 +1894,7 @@ pub fn split(
                     log,
                     &findex,
                     opts.oodle,
+                    target_nvn2,
                 );
                 res = Some(match &again[i] {
                     Again::File(p) => scan_file(&cx, &files[*p]).map(|r| vec![r]),
@@ -1572,17 +1904,32 @@ pub fn split(
                     }
                 });
             });
-            let res = res.unwrap();
+            let results = res.unwrap()?;
             let misses_after = opts.oodle.map_or(0, |d| d.misses());
-            if let (Some(m), Ok(r)) = (&memo, &res)
+            let memo_backing = if let Some(m) = &memo
                 && misses_after == misses_before
             {
-                m.put(&key, r);
-            }
-            res
+                m.put_with_spans(&key, &results)
+            } else {
+                None
+            };
+            Ok(JobOut {
+                results,
+                memo_backing,
+            })
         };
-        let mut sink = |i: usize, results: Results| -> Result<(), SplitError> {
-            for r in results {
+        let mut sink = |i: usize, out: JobOut| -> Result<(), SplitError> {
+            let (mut memo_job, mut span_iter) = match out.memo_backing {
+                Some((path, all_spans)) => {
+                    debug_assert_eq!(all_spans.len(), out.results.len());
+                    (Some(PendingMemoJob::new(path)), Some(all_spans.into_iter()))
+                }
+                None => (None, None),
+            };
+            for r in out.results {
+                let spans = span_iter.as_mut().and_then(Iterator::next);
+                let want = want_nvn2(&r.rel, target_nvn2);
+                let (r, spans) = filter_with_spans(r, spans, want);
                 let f = match &again[i] {
                     Again::File(p) => &files[*p],
                     Again::Cpk(j) => &j.file,
@@ -1602,7 +1949,13 @@ pub fn split(
                         unreadable.push((why, count));
                         unreadable_files.insert((f.root, f.rel.clone()));
                     }
-                    Extra::Trees(_) => merged.add(&mcx, r.uniq, r.pairs)?,
+                    Extra::Trees(_) => merged.add_with_memo(
+                        &mcx,
+                        r.uniq,
+                        r.pairs,
+                        spans.as_deref(),
+                        memo_job.as_mut(),
+                    )?,
                 }
             }
             Ok(())
@@ -1686,7 +2039,7 @@ pub fn split(
     let Merged {
         keys,
         pairs: mut all_pairs,
-        mut spill,
+        mut store,
         ..
     } = merged;
     // `any(k in keys and keys[k][0].startswith('/glslc_play/') for k in pair[:3])`: the tuple's first three items (a tag, or a mesh triple's pixel key, is the third)
@@ -1744,30 +2097,15 @@ pub fn split(
         .collect();
     let mut sp: BTreeSet<(String, String)> = BTreeSet::new();
     let mut cover: Vec<String> = Vec::new();
-    let read_ps_inputs = |spill: &mut Spill,
-                          k: &String,
-                          s: &Held,
-                          prefix: &mut Vec<u8>|
-     -> Result<(String, BTreeSet<u32>), SplitError> {
-        spill.read_ctl_prefix(s.at, 8, prefix).map_err(io)?;
-        let nvn2 = s.at.nctl as usize >= crate::ctl::NVN2_KEY_CTL
-            && prefix.len() == 8
-            && prefix[..4] == crate::ctl::CTL_MAGIC
-            && prefix[4..8] == [0xc9, 0, 0, 0];
-        spill
-            .read_code_prefix(s.at, crate::scan::PS_INPUTS_PREFIX, prefix)
-            .map_err(io)?;
-        let set = crate::scan::ps_inputs_pub(nvn2, prefix).map_err(|e| red(e.to_string()))?;
-        Ok((k.clone(), set))
-    };
-    let mut prefix: Vec<u8> = Vec::new();
     if !single.is_empty() {
-        let mut ins: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut ins: BTreeMap<&str, u32> = BTreeMap::new();
         for (k, s) in keys.iter().filter(|(_, s)| s.st == St::Ps) {
-            let (kk, set) = read_ps_inputs(&mut spill, k, s, &mut prefix)?;
-            ins.insert(kk, set);
+            let mask = s
+                .ps_inputs
+                .ok_or_else(|| red("IndexError: index out of range"))?;
+            ins.insert(k.as_str(), mask);
         }
-        cover = crate::scan::pixel_cover_of_inputs(&ins);
+        cover = crate::scan::pixel_cover_of_masks(&ins);
         for v in &single {
             for p in &cover {
                 sp.insert(((*v).clone(), p.clone()));
@@ -1814,12 +2152,14 @@ pub fn split(
         })
         .collect();
     if !bnsh_vs.is_empty() && !bnsh_ps_keys.is_empty() {
-        let mut ins: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut ins: BTreeMap<&str, u32> = BTreeMap::new();
         for (k, s) in bnsh_ps_keys {
-            let (kk, set) = read_ps_inputs(&mut spill, k, s, &mut prefix)?;
-            ins.insert(kk, set);
+            let mask = s
+                .ps_inputs
+                .ok_or_else(|| red("IndexError: index out of range"))?;
+            ins.insert(k.as_str(), mask);
         }
-        let bnsh_cover = crate::scan::pixel_cover_of_inputs(&ins);
+        let bnsh_cover = crate::scan::pixel_cover_of_masks(&ins);
         for v in &bnsh_vs {
             for p in &bnsh_cover {
                 sp.insert(((*v).clone(), p.clone()));
@@ -1876,8 +2216,7 @@ pub fn split(
     let write_result = (|| -> Result<(), SplitError> {
         for (group, key, s) in &order {
             let name = format!("{}_{}.bin", s.st.short(), group);
-            spill.read(s.at, &mut bytes).map_err(io)?;
-            let (ctl, code) = bytes.split_at(s.at.nctl as usize);
+            let (ctl, code) = store.read(s.loc, &mut bytes).map_err(io)?;
             let rec = record(key, ctl, code).map_err(red)?;
             let idx = counts.entry(name.clone()).or_insert(0);
             rows.push((
@@ -1913,6 +2252,8 @@ pub fn split(
         }
         Ok(())
     })();
+    let spill_bytes = store.spill_bytes();
+    drop(store);
     if let Err(e) = write_result {
         // the Python writes nothing when a record cannot be cut: do not leave half a package behind
         drop(writers);
@@ -1934,6 +2275,7 @@ pub fn split(
             && !w.contains("#SDF#")
             && !w.contains("#GLSLC@")
             && !w.contains("#SNVN@")
+            && !w.contains("#NVN2@")
             && !w.contains("#BSHD#")
     };
     let kinds: Vec<&str> = [
@@ -1944,6 +2286,7 @@ pub fn split(
         ("Monolith HCPS / SLCT", any(&|w| w.contains("#HCPS@"))),
         ("Unity Shader", any(&unity_shader)),
         ("Retro Studios SNVN", any(&|w| w.contains("#SNVN@"))),
+        ("Retro Studios NVN2", any(&|w| w.contains("#NVN2@"))),
         ("phx PMAP", any(&|w| w.contains("#PMAP@"))),
         ("MSHD", any(&|w| w.contains("#MSHD#"))),
         ("GLSLC", any(&|w| w.contains("#GLSLC@"))),
@@ -2107,16 +2450,19 @@ pub fn split(
             )
         })
         .unwrap_or((0, 0));
-    Ok(SplitStats {
-        shaders: rows.len(),
-        jobs_reused: reused,
-        jobs_ran: ran,
-        unreadable: n_unreadable,
-        by_stage: stat
-            .iter()
-            .map(|(s, n)| (St::from_short(s).unwrap().name().to_string(), *n))
-            .collect(),
-    })
+    Ok((
+        SplitStats {
+            shaders: rows.len(),
+            jobs_reused: reused,
+            jobs_ran: ran,
+            unreadable: n_unreadable,
+            by_stage: stat
+                .iter()
+                .map(|(s, n)| (St::from_short(s).unwrap().name().to_string(), *n))
+                .collect(),
+        },
+        spill_bytes,
+    ))
 }
 
 /// A carved file's result: the shaders that are new to the file, their pairs, and what the carve cost
@@ -2194,6 +2540,7 @@ fn carve_pass(
                 env.zdicts,
                 log,
                 env.findex,
+                None,
                 None,
             );
             let mut out = Vec::new();
@@ -2450,5 +2797,368 @@ mod run_pool_tests {
             JobMemo::key(&["scan_batch", &v_builtin, "0:a.pak:100"]),
             JobMemo::key(&["scan_batch", &v_both, "0:a.pak:100"])
         );
+    }
+}
+
+#[cfg(test)]
+mod memo_and_cover_tests {
+    use super::*;
+    use crate::Ruzstd;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = ibuilder_testkit::temp_dir().join(format!(
+            "ibuilder-shadersplit-c5-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn lcg(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect()
+    }
+
+    fn mk_shader(seed: u64, st: St, ncode: usize, ps_mask: Option<u32>) -> (Vec<u8>, Vec<u8>) {
+        let n = 0x850usize;
+        let mut code = lcg(seed, ncode);
+        let mut ctl = lcg(seed + 1, n);
+        ctl[..4].copy_from_slice(&CTL_MAGIC);
+        ctl[0x20..0x24].copy_from_slice(&(n as u32).to_le_bytes());
+        ctl[0x704..0x708].copy_from_slice(&(ncode as u32).to_le_bytes());
+        if st == St::Cs {
+            code[..4].copy_from_slice(&CS_MAGIC);
+            ctl[0x748..0x758].copy_from_slice(&[64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        } else {
+            code[..4].copy_from_slice(&GFX_MAGIC);
+            let w: u32 = if st == St::Vs { 0x461 } else { 1 | (5 << 10) };
+            code[0x30..0x34].copy_from_slice(&w.to_le_bytes());
+            if let Some(mask) = ps_mask {
+                for bit in 0..32usize {
+                    if let Some(slot) = code.get_mut(0x48 + bit) {
+                        *slot = u8::from((mask & (1u32 << bit)) != 0);
+                    }
+                }
+            }
+        }
+        for buf in [&mut ctl[4..], &mut code[..]] {
+            let mut i = 0;
+            while let Some(p) = buf[i..].windows(4).position(|w| w == CTL_MAGIC) {
+                buf[i + p] ^= 0x55;
+                i += p + 1;
+            }
+        }
+        (ctl, code)
+    }
+
+    fn mk_glslc(ctl: &[u8], code: &[u8]) -> Vec<u8> {
+        let hdr = 0x90 + 0x90;
+        let total = hdr + ctl.len() + code.len();
+        let mut d = vec![0u8; total];
+        d[..4].copy_from_slice(&GLSLC_MAGIC);
+        d[0x44..0x48].copy_from_slice(&(total as u32).to_le_bytes());
+        d[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
+        d[0x90..0x94].copy_from_slice(&((ctl.len() + code.len()) as u32).to_le_bytes());
+        d[0x94..0x98].copy_from_slice(&(hdr as u32).to_le_bytes());
+        d[0x90 + 0x34..0x90 + 0x38].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
+        d[0x90 + 0x38..0x90 + 0x3c].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        d[0x90 + 0x3c..0x90 + 0x40].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
+        d[hdr..hdr + ctl.len()].copy_from_slice(ctl);
+        d[hdr + ctl.len()..].copy_from_slice(code);
+        d
+    }
+
+    fn mk_bnsh(vs: (&[u8], &[u8]), ps: (&[u8], &[u8])) -> Vec<u8> {
+        let mut d = vec![0u8; 0x100];
+        d[..8].copy_from_slice(b"BNSH\0\0\0\0");
+        d[0x60..0x64].copy_from_slice(b"grsc");
+        d[0x7c..0x80].copy_from_slice(&1u32.to_le_bytes());
+        d[0x80..0x88].copy_from_slice(&0x100u64.to_le_bytes());
+        d.extend_from_slice(&[0u8; 0x40]);
+        let prog = d.len();
+        d.extend_from_slice(&[0u8; 0x50]);
+        d[0x110..0x118].copy_from_slice(&(prog as u64).to_le_bytes());
+        for (si, (ctl, code)) in [(0usize, vs), (4, ps)] {
+            let sc = d.len();
+            d.extend_from_slice(&[0u8; 0x20]);
+            let pctl = d.len();
+            d.extend_from_slice(ctl);
+            let pcode = d.len();
+            d.extend_from_slice(code);
+            d[sc + 8..sc + 16].copy_from_slice(&(pctl as u64).to_le_bytes());
+            d[sc + 16..sc + 24].copy_from_slice(&(pcode as u64).to_le_bytes());
+            d[sc + 24..sc + 28].copy_from_slice(&(code.len() as u32).to_le_bytes());
+            d[sc + 28..sc + 32].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
+            d[prog + 8 + 8 * si..prog + 16 + 8 * si].copy_from_slice(&(sc as u64).to_le_bytes());
+        }
+        let n = d.len() as u32;
+        d[0x1c..0x20].copy_from_slice(&n.to_le_bytes());
+        d
+    }
+
+    fn empty_nso() -> Vec<u8> {
+        let mut nso = b"NSO0".to_vec();
+        nso.resize(0x100, 0);
+        nso
+    }
+
+    fn dir_snapshot(d: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<_> = fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    fs::read(&p).unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn short_ps_inputs_error_is_lazy_until_cover_is_consulted() {
+        let d = temp_dir("lazy-ps-err");
+        let (romfs, main, prof) = (d.join("RomFS"), d.join("main"), d.join("profile"));
+        fs::create_dir_all(romfs.join("Data")).unwrap();
+        fs::create_dir_all(prof.join("0100TESTTEST0000")).unwrap();
+        fs::write(&main, empty_nso()).unwrap();
+        fs::write(
+            prof.join("0100TESTTEST0000/game.tsv"),
+            "title_id\t0100TESTTEST0000\nshader_groups\t/Data/=data\nshader_note\tlazy ps\n",
+        )
+        .unwrap();
+
+        // A valid NVN1 pixel shader whose code area is 0x40 bytes: valid for sph_stage/check,
+        // but shorter than 0x48 + 32 (= 0x68), so `ps_inputs` returns IndexError if consulted.
+        let (ps_ctl, ps_code) = mk_shader(10, St::Ps, 0x40, None);
+        let (vs_ctl, vs_code) = mk_shader(20, St::Vs, 0x100, None);
+        fs::write(
+            romfs.join("Data/paired.bnsh"),
+            mk_bnsh((&vs_ctl, &vs_code), (&ps_ctl, &ps_code)),
+        )
+        .unwrap();
+
+        // No single-stage VS and no unpaired BNSH VS: cover is NOT computed -> split succeeds!
+        let (pkg1, tab1) = (d.join("o1/pkg"), d.join("o1/tables"));
+        let mut opts1 =
+            SplitOptions::single(&romfs, &main, &pkg1, &tab1, &prof, "0100TESTTEST0000");
+        opts1.jobs = 2;
+        opts1.carve = Carve::Off;
+        let (stats, _) = split_inner(&opts1, &Ruzstd, &NoGate, &|_| {}).unwrap();
+        assert_eq!(stats.shaders, 2);
+
+        // Now add a single-stage `#GLSLC@` VS so pixel cover IS consulted -> must return the
+        // exact lazy `IndexError: index out of range` error.
+        let (svs_ctl, svs_code) = mk_shader(30, St::Vs, 0x100, None);
+        fs::write(
+            romfs.join("Data/single.glslc"),
+            mk_glslc(&svs_ctl, &svs_code),
+        )
+        .unwrap();
+        let (pkg2, tab2) = (d.join("o2/pkg"), d.join("o2/tables"));
+        let mut opts2 =
+            SplitOptions::single(&romfs, &main, &pkg2, &tab2, &prof, "0100TESTTEST0000");
+        opts2.jobs = 2;
+        opts2.carve = Carve::Off;
+        let err = split_inner(&opts2, &Ruzstd, &NoGate, &|_| {}).unwrap_err();
+        assert!(
+            matches!(&err, SplitError::Red(m) if m == "IndexError: index out of range"),
+            "expected lazy IndexError, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn memo_backed_split_skips_spill_and_matches_no_memo_byte_for_byte() {
+        let d = temp_dir("memo-zero-spill");
+        let (romfs, main, prof) = (d.join("RomFS"), d.join("main"), d.join("profile"));
+        fs::create_dir_all(romfs.join("Data")).unwrap();
+        fs::create_dir_all(prof.join("0100TESTTEST0000")).unwrap();
+        fs::write(&main, empty_nso()).unwrap();
+        // Enable shader_key_skip so we also exercise hash-mismatch duplicate verification via ShaderLoc::Memo.
+        fs::write(
+            prof.join("0100TESTTEST0000/game.tsv"),
+            "title_id\t0100TESTTEST0000\nshader_groups\t/Data/=data\nshader_key_skip\t0x770+0x10\nshader_note\tmemo zero spill\n",
+        )
+        .unwrap();
+
+        // 18 files => 2 scan_batch jobs (16 + 2), with BNSH pairs, single-stage GLSLC shaders
+        // (exercising cached `ps_inputs` cover), and a masked-bytes duplicate across batches.
+        let (dup_vs_ctl, dup_vs_code) = mk_shader(1000, St::Vs, 0x100, None);
+        let (dup_ps_ctl, dup_ps_code) = mk_shader(1001, St::Ps, 0x100, Some(0b0011_0101));
+        for i in 0..16u64 {
+            let (vctl, vcode) = mk_shader(100 + i * 2, St::Vs, 0x100, None);
+            let (pctl, pcode) = mk_shader(101 + i * 2, St::Ps, 0x100, Some(1u32 << (i % 8)));
+            fs::write(
+                romfs.join(format!("Data/f_{i:02}.bnsh")),
+                mk_bnsh((&vctl, &vcode), (&pctl, &pcode)),
+            )
+            .unwrap();
+        }
+        // Put the original in batch 0 and a copy with modified skipped bytes (0x770..0x780) in batch 1.
+        fs::write(
+            romfs.join("Data/a_dup_orig.bnsh"),
+            mk_bnsh((&dup_vs_ctl, &dup_vs_code), (&dup_ps_ctl, &dup_ps_code)),
+        )
+        .unwrap();
+        let mut alt_ps_ctl = dup_ps_ctl.clone();
+        alt_ps_ctl[0x770] ^= 0xff;
+        fs::write(
+            romfs.join("Data/z_dup_masked.bnsh"),
+            mk_bnsh((&dup_vs_ctl, &dup_vs_code), (&alt_ps_ctl, &dup_ps_code)),
+        )
+        .unwrap();
+        // Single-stage VS + CS GLSLC files in batch 1 to test cover + compute facts via ShaderLoc::Memo.
+        let (svs_ctl, svs_code) = mk_shader(2000, St::Vs, 0x100, None);
+        let (cs_ctl, cs_code) = mk_shader(2001, St::Cs, 0x100, None);
+        fs::write(
+            romfs.join("Data/z_single_vs.glslc"),
+            mk_glslc(&svs_ctl, &svs_code),
+        )
+        .unwrap();
+        fs::write(romfs.join("Data/z_cs.glslc"), mk_glslc(&cs_ctl, &cs_code)).unwrap();
+
+        let run_case = |out_name: &str, jobs: usize, memo_dir: Option<&Path>| {
+            let out = d.join(out_name);
+            let (pkg, tables) = (out.join("pkg"), out.join("tables"));
+            let mut opts =
+                SplitOptions::single(&romfs, &main, &pkg, &tables, &prof, "0100TESTTEST0000");
+            opts.jobs = jobs;
+            opts.memo_dir = memo_dir;
+            opts.carve = Carve::Off;
+            let (stats, spill_bytes) = split_inner(&opts, &Ruzstd, &NoGate, &|_| {}).unwrap();
+            (
+                stats,
+                spill_bytes,
+                dir_snapshot(&pkg),
+                dir_snapshot(&tables),
+            )
+        };
+
+        // 1. Baseline without memo: uses Spill.
+        let (base_stats, base_spill, want_pkg, want_tables) = run_case("no_memo", 2, None);
+        assert!(base_spill > 0, "expected Spill usage when memo_dir is None");
+        assert_eq!(base_stats.shaders, 16 * 2 + 2 + 2);
+
+        // 2. Cold run with memo_dir: writes `.job` files and keeps Spill at 0 bytes!
+        let memo = d.join("memo");
+        let (cold_stats, cold_spill, cold_pkg, cold_tables) = run_case("cold", 4, Some(&memo));
+        assert_eq!(
+            cold_spill, 0,
+            "cold memo-only split must write 0 bytes to Spill"
+        );
+        assert_eq!((cold_stats.jobs_reused, cold_stats.jobs_ran), (0, 2));
+        assert_eq!(cold_pkg, want_pkg);
+        assert_eq!(cold_tables, want_tables);
+
+        // 3. Warm resume run with memo_dir: reuses `.job` files and keeps Spill at 0 bytes!
+        let (warm_stats, warm_spill, warm_pkg, warm_tables) = run_case("warm", 4, Some(&memo));
+        assert_eq!(
+            warm_spill, 0,
+            "warm memo-only split must write 0 bytes to Spill"
+        );
+        assert_eq!((warm_stats.jobs_reused, warm_stats.jobs_ran), (2, 0));
+        assert_eq!(warm_pkg, want_pkg);
+        assert_eq!(warm_tables, want_tables);
+
+        // 4. Fallback to Spill when `JobMemo::put_with_spans` fails (target `.job` paths blocked by dirs).
+        let blocked_memo = d.join("blocked_memo");
+        fs::create_dir_all(&blocked_memo).unwrap();
+        fs::copy(
+            memo.join("scan-fingerprint.txt"),
+            blocked_memo.join("scan-fingerprint.txt"),
+        )
+        .unwrap();
+        for e in fs::read_dir(&memo).unwrap() {
+            let name = e.unwrap().file_name();
+            if name.to_string_lossy().ends_with(".job") {
+                fs::create_dir(blocked_memo.join(name)).unwrap();
+            }
+        }
+        let (fb_stats, fb_spill, fb_pkg, fb_tables) =
+            run_case("put_failed", 2, Some(&blocked_memo));
+        assert!(
+            fb_spill > 0,
+            "failed JobMemo::put must transparently fall back to Spill"
+        );
+        assert_eq!((fb_stats.jobs_reused, fb_stats.jobs_ran), (0, 2));
+        assert_eq!(fb_pkg, want_pkg);
+        assert_eq!(fb_tables, want_tables);
+
+        // 5. Fallback to Spill when `memo_dir` is read-only before validate_or_invalidate.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_memo = d.join("ro_memo");
+            fs::create_dir_all(&ro_memo).unwrap();
+            fs::set_permissions(&ro_memo, fs::Permissions::from_mode(0o555)).unwrap();
+            let (_, ro_spill, ro_pkg, ro_tables) = run_case("ro_memo_out", 2, Some(&ro_memo));
+            fs::set_permissions(&ro_memo, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(ro_pkg, want_pkg);
+            assert_eq!(ro_tables, want_tables);
+            // Non-root cannot write into 0o555, so memo is set aside and Spill is used.
+            if !ro_memo.join("scan-fingerprint.txt").exists() {
+                assert!(ro_spill > 0);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn filter_with_spans_keeps_memo_spans_aligned_across_nvn2_filtering() {
+        let (c1, k1) = crate::bethesda::testkit::shader(1, St::Vs, 0x100);
+        let (c2, k2) = crate::bethesda::testkit::nvn2(2, St::Vs, 0xd8, 0x100);
+        let (c3, k3) = crate::bethesda::testkit::nvn2(3, St::Ps, 0xd8, 0x100);
+        let fr = FileResult {
+            rel: "Data/mixed.bin".into(),
+            uniq: vec![
+                ("k1".into(), Shader::new("/a#1", St::Vs, &c1, &k1)),
+                ("k2".into(), Shader::new("/a#2", St::Vs, &c2, &k2)),
+                ("k3".into(), Shader::new("/a#3", St::Ps, &c3, &k3)),
+            ],
+            pairs: vec![Pair::new("k2", "k3", PairKind::Var)],
+            extra: Extra::Trees(Trees::new()),
+        };
+        let sp = vec![
+            MemoSpan {
+                ctl_off: 100,
+                nctl: c1.len() as u32,
+                code_off: 100 + c1.len() as u64 + 4,
+                ncode: k1.len() as u32,
+            },
+            MemoSpan {
+                ctl_off: 2000,
+                nctl: c2.len() as u32,
+                code_off: 2000 + c2.len() as u64 + 4,
+                ncode: k2.len() as u32,
+            },
+            MemoSpan {
+                ctl_off: 4000,
+                nctl: c3.len() as u32,
+                code_off: 4000 + c3.len() as u64 + 4,
+                ncode: k3.len() as u32,
+            },
+        ];
+
+        let (r_nvn2, sp_nvn2) = filter_with_spans(fr.clone(), Some(sp.clone()), Some(true));
+        assert_eq!(r_nvn2.uniq.len(), 2);
+        assert_eq!(sp_nvn2.unwrap(), vec![sp[1], sp[2]]);
+
+        let (r_nvn1, sp_nvn1) = filter_with_spans(fr, Some(sp.clone()), Some(false));
+        assert_eq!(r_nvn1.uniq.len(), 1);
+        assert_eq!(sp_nvn1.unwrap(), vec![sp[0]]);
     }
 }

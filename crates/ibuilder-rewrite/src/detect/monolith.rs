@@ -1,80 +1,13 @@
-//! Monolith's integer frame interval through reviewed engine functions (`monolith_fps.py`): whole unwind-function
-//! fingerprints (see `matching`), addresses from relative relocations, never a build or title ID.
+//! Find Monolith's integer frame interval structurally from engine invariants (`monolith_fps.py`).
+//!
+//! No whole-function hashes, build IDs, or title IDs are used; a missing or ambiguous invariant leaves the engine
+//! untouched.
 
 use crate::fde::{Rel, try_got_values};
 use crate::matching::{Image, MatchError};
 use ibuilder_a64::bits::{adrp_page, rd32};
 use ibuilder_a64::cs;
 use std::collections::{BTreeSet, HashMap};
-
-struct Signature {
-    size: usize,
-    fingerprint: &'static str,
-}
-struct Implementation {
-    name: &'static str,
-    wait: Signature,
-    duration: Signature,
-    setter: Signature,
-    margin_literal: Option<(i64, i64)>,
-}
-
-fn sig(size: usize, fingerprint: &'static str) -> Signature {
-    Signature { size, fingerprint }
-}
-
-fn reviewed() -> Vec<Implementation> {
-    vec![
-        Implementation {
-            name: "Monolith X",
-            wait: sig(
-                292,
-                "117445a6c8a8990b03e8a0e8af7a1e52dbee46f8efac38e7f1fb9596981ef86e",
-            ),
-            duration: sig(
-                152,
-                "74a04be38c6f48c37b3ad9a1e3e341e35d0d19f0802f15a46d218517ebef526e",
-            ),
-            setter: sig(
-                32,
-                "5b3276a0309456b63d7a5ebf4477d5b4249b49b769e9033d540beb29823345ce",
-            ),
-            margin_literal: None,
-        },
-        Implementation {
-            name: "Monolith 2",
-            wait: sig(
-                448,
-                "86b7a37806e9cc4aa4840fe5517c9ee620c5becea0839ab48bbe2335bc788536",
-            ),
-            duration: sig(
-                96,
-                "e4096168156c605e698a4d5cadbb39819fcf1b6bbbc3f1621dbc4f1c25e569aa",
-            ),
-            setter: sig(
-                32,
-                "87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac",
-            ),
-            margin_literal: Some((0x70, 0x7c)),
-        },
-        Implementation {
-            name: "Monolith 3",
-            wait: sig(
-                292,
-                "12c6abb0e0a13b604256f1d30b2d32c3f1f54d064e2d26112cf249e363af4a5f",
-            ),
-            duration: sig(
-                100,
-                "e71a92e3001a7622d9e715d446c065457ebfd2c4b0463b1894a65274c323c2e8",
-            ),
-            setter: sig(
-                32,
-                "87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac",
-            ),
-            margin_literal: None,
-        },
-    ]
-}
 
 const RET: u32 = 0xd65f03c0;
 const PERIOD: u32 = 0x3c888889;
@@ -83,25 +16,6 @@ const MARGIN: u32 = 0x3f7f3b64;
 type Res<T> = Result<T, MatchError>;
 fn me<T>(s: &str) -> Res<T> {
     Err(MatchError(s.to_string()))
-}
-
-fn matches(module: &mut Image, s: &Signature) -> Vec<i64> {
-    // size filtering avoids disassembling unrelated functions in a large main
-    let mut out = Vec::new();
-    module.prefetch_size(s.size);
-    // by index: `fingerprint` needs the module mutably (its caches), and the list never changes
-    for i in 0..module.function_list.len() {
-        let (start, end) = module.function_list[i];
-        if (end - start) as usize != s.size {
-            continue;
-        }
-        if let Ok(f) = module.fingerprint(start)
-            && f == s.fingerprint
-        {
-            out.push(start);
-        }
-    }
-    out
 }
 
 /// loader_census.adrp: (rd, page)
@@ -285,112 +199,279 @@ fn period(module: &Image, start: i64, ro_off: i64, data_off: i64) -> bool {
     false
 }
 
+/// 32-byte functions whose instructions match ADRP/LDR setup + `ldr w` + `str w0` + `str w` + `ret`.
+fn raw_setter_candidates(module: &Image) -> Vec<i64> {
+    let mut fns: Vec<(i64, i64)> = module.functions.iter().map(|(&s, &e)| (s, e)).collect();
+    fns.sort_unstable_by_key(|x| x.0);
+    let mut out = Vec::new();
+    for (s, e) in fns {
+        if e - s != 32 {
+            continue;
+        }
+        let w = |k: i64| rd32(module.image, (s + k * 4) as usize);
+        if w(7) == RET
+            && (w(4) & 0xffc0_0000) == 0xb940_0000
+            && (w(5) & 0xffc0_001f) == 0xb900_0000
+            && (w(6) & 0xffc0_0000) == 0xb900_0000
+        {
+            let adrps = (0..4).filter(|&k| adrp(w(k), s + k * 4).is_some()).count();
+            let ldrs = (0..4).filter(|&k| ldr64(w(k)).is_some()).count();
+            if adrps == 2 && ldrs == 2 {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Locate the unique 32-byte Monolith interval setter saving `previous` beside `current`.
+pub fn locate_interval_setter(module: &Image, expected_current: Option<i64>) -> Res<i64> {
+    let cands = raw_setter_candidates(module);
+    let relocs = if cands.is_empty() {
+        Rel::default()
+    } else {
+        try_got_values(module.image)
+            .map_err(|e| MatchError(format!("the module's relocations cannot be read ({e})")))?
+    };
+    let mut hits = Vec::new();
+    for s in cands {
+        if let Ok((current, _)) = setter_fields(module, s, &relocs)
+            && (expected_current.is_none() || expected_current == Some(current))
+        {
+            hits.push(s);
+        }
+    }
+    if hits.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 Monolith interval setter, found {}",
+            hits.len()
+        )));
+    }
+    Ok(hits[0])
+}
+
+/// Return every 32-bit float literal loaded from rodata via `ADRP + LDR sD, [xB, #lo]` in `start`.
+fn wait_rodata_float_literals(module: &Image, start: i64, ro_off: i64, data_off: i64) -> Vec<u32> {
+    let mut pages: HashMap<u32, i64> = HashMap::new();
+    let mut vals = Vec::new();
+    let end = module.functions[&start];
+    for ins in cs::disasm(&module.image[start as usize..end as usize], start) {
+        let w = ins.word;
+        let p = adrp(w, ins.address);
+        if (w & 0xffc0_0000) == 0xbd40_0000 {
+            let rn = (w >> 5) & 31;
+            if let Some(&pg) = pages.get(&rn) {
+                let va = pg + (((w >> 10) & 0xfff) * 4) as i64;
+                if ro_off <= va && va <= data_off - 4 {
+                    vals.push(rd32(module.image, va as usize));
+                }
+            }
+        }
+        if let Some((_, writes)) = &ins.regs {
+            for &reg in writes {
+                let name = cs::reg_name(reg);
+                if (name.starts_with('x') || name.starts_with('w'))
+                    && name.len() > 1
+                    && name[1..].bytes().all(|c| c.is_ascii_digit())
+                {
+                    pages.remove(&name[1..].parse().unwrap());
+                }
+            }
+        }
+        if let Some((rd, pg)) = p {
+            pages.insert(rd, pg);
+        }
+        match ins.mn() {
+            "bl" | "blr" => {
+                for r in 0..19 {
+                    pages.remove(&r);
+                }
+            }
+            "b" | "br" | "ret" => pages.clear(),
+            _ => {}
+        }
+    }
+    vals
+}
+
+/// Verify `start` computes `context->period() * (interval or 2)` without division.
+fn is_duration_getter(module: &Image, start: i64) -> bool {
+    let end = module.functions[&start];
+    if !(0x24..=0x100).contains(&(end - start)) {
+        return false;
+    }
+    let (mut has_blr, mut has_scvtf, mut has_fmul_s0, mut has_fdiv_or_ucvtf) =
+        (false, false, false, false);
+    let (mut has_fadd_s0, mut has_fmov_2, mut has_fcsel) = (false, false, false);
+    let mut at = start;
+    while at < end {
+        let w = rd32(module.image, at as usize);
+        if (w & 0xffff_fc1f) == 0xd63f_0000 {
+            has_blr = true;
+        }
+        if matches!(w & 0xffff_fc00, 0x1e22_0000 | 0x5e21_d800) {
+            has_scvtf = true;
+        }
+        if (w & 0xffe0_fc1f) == 0x1e20_0800 {
+            has_fmul_s0 = true;
+        }
+        if (w & 0xffe0_fc00) == 0x1e20_1800 || (w & 0xffff_fc00) == 0x1e23_0000 {
+            has_fdiv_or_ucvtf = true;
+        }
+        if w == 0x1e20_2800 {
+            has_fadd_s0 = true;
+        }
+        if (w & 0xffff_ffe0) == 0x1e20_1000 {
+            has_fmov_2 = true;
+        }
+        if (w & 0xffe0_0c00) == 0x1e20_0c00 {
+            has_fcsel = true;
+        }
+        at += 4;
+    }
+    let has_two = has_fadd_s0 || (has_fmov_2 && has_fcsel);
+    has_blr && has_scvtf && has_fmul_s0 && has_two && !has_fdiv_or_ucvtf
+}
+
 /// (interval offset, evidence), or (None, why); a broken match is [RED].
 pub fn find(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> (Option<i64>, String) {
-    let Ok(mut module) = Image::new(img, text_end) else {
+    let Ok(module) = Image::new(img, text_end) else {
         return (
             None,
             "no Monolith frame interval (no complete function boundaries)".into(),
         );
     };
-    let (mut found, mut failures): (Vec<(i64, String)>, Vec<String>) = (Vec::new(), Vec::new());
-    let mut relocations: Option<Rel> = None;
-    for imp in reviewed() {
-        let waits = matches(&mut module, &imp.wait);
-        if waits.is_empty() {
-            continue;
-        }
-        let r: Res<(i64, String)> = (|| {
-            if waits.len() != 1 {
-                return Err(MatchError(format!("{} matching waits", waits.len())));
-            }
-            let (duration, setter) = (
-                matches(&mut module, &imp.duration),
-                matches(&mut module, &imp.setter),
-            );
-            if duration.len() != 1 || setter.len() != 1 {
-                return Err(MatchError(format!(
-                    "{} duration getters and {} setters",
-                    duration.len(),
-                    setter.len()
-                )));
-            }
-            let (wait, duration, setter) = (waits[0], duration[0], setter[0]);
-            if relocations.is_none() {
-                relocations = Some(try_got_values(img).map_err(|e| {
-                    MatchError(format!("the module's relocations cannot be read ({e})"))
-                })?);
-            }
-            let rel = relocations.as_ref().unwrap();
-            let (current, previous) = setter_fields(&module, setter, rel)?;
-            if current & 3 != 0 || !(data_off <= current && current <= img.len() as i64 - 8) {
-                return me("interval pair is outside writable module data");
-            }
-            for off in [current, previous] {
-                let v = rd32(img, off as usize) as i32;
-                if !matches!(v, -1..=4) {
-                    return me("interval pair has unexpected initial values");
-                }
-            }
-            let shared: BTreeSet<i64> = got_refs(&module, wait, rel)
-                .intersection(&got_refs(&module, duration, rel))
-                .copied()
-                .collect();
-            if !shared.contains(&current) || shared.len() != 2 {
-                return me("wait and duration getter do not share the interval and context");
-            }
-            let context = *shared.iter().find(|&&x| x != current).unwrap();
-            if context & 7 != 0 || !(data_off <= context && context <= img.len() as i64 - 8) {
-                return me("context pointer is outside writable module data");
-            }
-            let tables: Vec<i64> = rel
-                .iter()
-                .filter(|&(slot, target)| {
-                    target == wait
-                        && slot >= ro_off + 24
-                        && period(&module, rel.get(slot - 24).unwrap_or(-1), ro_off, data_off)
-                })
-                .map(|(s, _)| s)
-                .collect();
-            if tables.is_empty() {
-                return me("wait has no context vtable with a 1/60 period");
-            }
-            if let Some((a, b)) = imp.margin_literal {
-                let at = literal(img, wait + a, wait + b)?;
-                if !(ro_off <= at && at <= data_off - 4) || rd32(img, at as usize) != MARGIN {
-                    return me("wait margin literal is not 0.997");
-                }
-            }
-            Ok((
-                current,
+    let raw_setters = raw_setter_candidates(&module);
+    if raw_setters.is_empty() {
+        return (None, "no Monolith frame interval".into());
+    }
+    let rel = match try_got_values(img) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                None,
                 format!(
-                    "{} frame interval at {current:#x}: setter {setter:#x}, duration {duration:#x}, wait {wait:#x}, context {context:#x}",
-                    imp.name
+                    "[RED] Monolith frame interval: the module's relocations cannot be read ({e})"
                 ),
-            ))
-        })();
-        match r {
-            Ok(f) => found.push(f),
-            Err(e) => failures.push(format!("{}: {}", imp.name, e.0)),
+            );
+        }
+    };
+    let period_fns: BTreeSet<i64> = module
+        .functions
+        .iter()
+        .filter(|&(&s, &e)| (e - s == 12 || e - s == 16) && period(&module, s, ro_off, data_off))
+        .map(|(&s, _)| s)
+        .collect();
+    let vtable_waits: Vec<i64> = {
+        let mut s: BTreeSet<i64> = BTreeSet::new();
+        for (slot, target) in rel.iter() {
+            if slot >= ro_off + 24
+                && module.functions.contains_key(&target)
+                && rel.get(slot - 24).is_some_and(|p| period_fns.contains(&p))
+            {
+                s.insert(target);
+            }
+        }
+        s.into_iter().collect()
+    };
+
+    let mut valid_setters: Vec<(i64, i64, i64)> = Vec::new();
+    let mut setter_errors: Vec<String> = Vec::new();
+    for s in raw_setters {
+        match setter_fields(&module, s, &rel) {
+            Ok((cur, prev)) => valid_setters.push((s, cur, prev)),
+            Err(e) => setter_errors.push(e.0),
         }
     }
-    if !failures.is_empty() {
-        return (
-            None,
-            format!("[RED] Monolith frame interval: {}", failures.join("; ")),
-        );
+    if valid_setters.is_empty() {
+        if !vtable_waits.is_empty() {
+            return (
+                None,
+                format!(
+                    "[RED] Monolith frame interval: {}",
+                    setter_errors.join("; ")
+                ),
+            );
+        }
+        return (None, "no Monolith frame interval".into());
     }
-    if found.len() > 1 {
-        return (
-            None,
+
+    let r: Res<(i64, String)> = (|| {
+        if valid_setters.len() != 1 {
+            return Err(MatchError(format!(
+                "{} interval setters",
+                valid_setters.len()
+            )));
+        }
+        let (setter, current, previous) = valid_setters[0];
+        if current & 3 != 0 || !(data_off <= current && current <= img.len() as i64 - 8) {
+            return me("interval pair is outside writable module data");
+        }
+        for off in [current, previous] {
+            let v = rd32(img, off as usize) as i32;
+            if !matches!(v, -1..=4) {
+                return me("interval pair has unexpected initial values");
+            }
+        }
+        if vtable_waits.is_empty() {
+            return me("wait has no context vtable with a 1/60 period");
+        }
+        if vtable_waits.len() != 1 {
+            return Err(MatchError(format!("{} matching waits", vtable_waits.len())));
+        }
+        let wait = vtable_waits[0];
+        let wait_refs = got_refs(&module, wait, &rel);
+        if !wait_refs.contains(&current) {
+            return me("wait and duration getter do not share the interval and context");
+        }
+        for lit in wait_rodata_float_literals(&module, wait, ro_off, data_off) {
+            if lit != MARGIN {
+                return me("wait margin literal is not 0.997");
+            }
+        }
+        let cur_pages: BTreeSet<i64> = rel
+            .iter()
+            .filter(|&(_, target)| target == current)
+            .map(|(slot, _)| slot & !0xfff)
+            .collect();
+        let mut fns: Vec<(i64, i64)> = module.functions.iter().map(|(&s, &e)| (s, e)).collect();
+        fns.sort_unstable_by_key(|x| x.0);
+        let mut durations: Vec<(i64, i64)> = Vec::new();
+        for (s, e) in fns {
+            if s == wait || s == setter || !(0x24..=0x100).contains(&(e - s)) {
+                continue;
+            }
+            let touches_cur = (s..e).step_by(4).any(|at| {
+                adrp(rd32(img, at as usize), at).is_some_and(|(_, pg)| cur_pages.contains(&pg))
+            });
+            if !touches_cur || !is_duration_getter(&module, s) {
+                continue;
+            }
+            let refs = got_refs(&module, s, &rel);
+            if refs.len() != 2 || !refs.contains(&current) {
+                continue;
+            }
+            let ctx_cand = *refs.iter().find(|&&x| x != current).unwrap();
+            if wait_refs.contains(&ctx_cand) {
+                durations.push((s, ctx_cand));
+            }
+        }
+        if durations.len() != 1 {
+            return Err(MatchError(format!("{} duration getters", durations.len())));
+        }
+        let (duration, context) = durations[0];
+        if context & 7 != 0 || !(data_off <= context && context <= img.len() as i64 - 8) {
+            return me("context pointer is outside writable module data");
+        }
+        Ok((
+            current,
             format!(
-                "[RED] Monolith frame interval: {} complete implementations qualify",
-                found.len()
+                "Monolith frame interval at {current:#x}: setter {setter:#x}, duration {duration:#x}, wait {wait:#x}, context {context:#x}"
             ),
-        );
-    }
-    match found.pop() {
-        Some((o, w)) => (Some(o), w),
-        None => (None, "no reviewed Monolith frame interval".into()),
+        ))
+    })();
+    match r {
+        Ok((o, w)) => (Some(o), w),
+        Err(e) => (None, format!("[RED] Monolith frame interval: {}", e.0)),
     }
 }

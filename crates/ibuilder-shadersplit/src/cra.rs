@@ -807,7 +807,7 @@ fn undo_at(zstd: &dyn crate::zstd::Zstd, d: &[u8], depth: usize) -> R<Vec<u8>> {
         let size = u32at(d, 4)?;
         let b = &d[8..];
         // 715a9403: more than LZ4 can encode is not an allocation to make
-        if size > LZ4_RATIO * b.len() as u64 {
+        if size > LZ4_RATIO * b.len() as u64 || size > crate::inflate::MAX_DECODED as u64 {
             return Err(CraErr::Cra(format!(
                 "an LZ4 member of {} bytes that would expand to {size}",
                 b.len()

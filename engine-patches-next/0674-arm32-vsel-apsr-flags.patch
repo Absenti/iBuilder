@@ -1,0 +1,56 @@
+# iBuilderNX (Claude) 2026-12-22: 0657 made a VSEL select on FPSCR's flags, what the last VCMP wrote. The instruction reads the APSR's, as every conditional one: `cmp r2, r3; vsel` (an integer `x < y ? a : b` in
+# floating point) took the side the last floating-point compare said, in every 32-bit game (Ni no Kuni, New Super Mario Bros. U Deluxe, Luigi's Mansion 2 HD, Pikmin 3). The three instructions around the
+# FCSEL go, as before 0657; t_arm32_xlate runs eq / vs / ge / gt in f32 and f64 with the two sets of flags apart. crates/ibuilder-rewrite/c/tools/arm32_xlate.c is the same file (C-3.1).
+diff --git a/dm/host/tests/t_arm32_xlate.c b/dm/host/tests/t_arm32_xlate.c
+--- a/dm/host/tests/t_arm32_xlate.c
++++ b/dm/host/tests/t_arm32_xlate.c
+@@ -259,6 +259,32 @@
+         assert(g_last_hle == 1u);
+         assert(ctx.r[0] == 57u);
+         printf("PASS test 2 (VFP s0..s3 lane coherence, vadd/vmul/vcmp/vmrs/vcvt, HLE trampoline, pop {pc})\n");
++    }
++
++    // Test 2b: `cond ? a : b` on integers (cmp, vsel): VSEL selects on the APSR's flags, whatever the last VCMP left in FPSCR, and changes neither. eq, vs, ge, gt in f32 and f64
++    {
++        static const int32_t pair[][2] = { { 3, 5 }, { 5, 3 }, { 4, 4 }, { INT32_MAX, -1 }, { INT32_MIN, 1 } };
++        for (int c = 0; c < 4; c++) for (int i = 0; i < 5; i++) for (int less = 0; less < 2; less++) {
++            arm32_ctx_t ctx = {0};
++            ctx.r[13] = 0x10080000u;
++            float f_a = 111.0f, f_b = 222.0f, f32, f64; int64_t d = (int64_t)pair[i][0] - pair[i][1];
++            memcpy(&ctx.r[0], &f_a, 4); memcpy(&ctx.r[1], &f_b, 4); ctx.r[2] = (uint32_t)pair[i][0]; ctx.r[3] = (uint32_t)pair[i][1];
++            const uint32_t prog[] = {
++                0xEE000A10u, 0xEE001A90u, // vmov s0, r0 (111); vmov s1, r1 (222)
++                0xEEB74AC0u, 0xEEB75AE0u, // vcvt.f64.f32 d4, s0; vcvt.f64.f32 d5, s1
++                less ? 0xEEB40AE0u : 0xEEF40AC0u,   // vcmpe.f32 s0, s1 (less) / s1, s0 (greater), without a VMRS
++                0xE1520003u, // cmp r2, r3
++                0xFE002A20u | (uint32_t)c << 20, 0xFE046B05u | (uint32_t)c << 20,   // vsel<c>.f32 s4, s0, s1; vsel<c>.f64 d6, d4, d5
++                0x03A06001u, // moveq r6, #1: the flags are still cmp's
++                0xEEF72BC6u, 0xEE124A10u, 0xEE125A90u, // vcvt.f32.f64 s5, d6; vmov r4, s4; vmov r5, s5
++                0xE12FFF1Eu, // bx lr
++            };
++            run_arm32_prog(prog, sizeof(prog)/4, &ctx, 0x00400000u);
++            memcpy(&f32, &ctx.r[4], 4); memcpy(&f64, &ctx.r[5], 4);
++            float want = (c == 0 ? d == 0 : c == 1 ? d != (int32_t)d : c == 2 ? d >= 0 : d > 0) ? f_a : f_b;
++            if (f32 != want || f64 != want || ctx.r[6] != (d == 0)) { printf("FAIL test 2b: cc %d, %d against %d, vcmp %s: f32 %g f64 %g, want %g; eq %u\n", c, pair[i][0], pair[i][1], less ? "less" : "greater", f32, f64, want, ctx.r[6]); return 1; }
++        }
++        printf("PASS test 2b (vsel eq / vs / ge / gt on the integer compare's flags, f32 and f64)\n");
+     }
+ 
+     // Test 3: Nested guest -> HLE -> guest callback -> return -> return!
+diff --git a/dm/tools/arm32_xlate.c b/dm/tools/arm32_xlate.c
+--- a/dm/tools/arm32_xlate.c
++++ b/dm/tools/arm32_xlate.c
+@@ -844,12 +844,8 @@
+             int cond = cc_map[op1 & 3];
+             if (dp) { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); }
+             else    { emit_load_s(e, 16, vn); emit_load_s(e, 17, vm); }
+-            // VSEL reads FPSCR.NZCV (what VCMP wrote), FCSEL reads NZCV: select on FPSCR's flags, then put CPSR's back
+-            emit(e, a64_mrs_nzcv(REG_X25));
+-            emit(e, a64_ldr_uimm(2, REG_X15, REG_CTX, ARM32_CTX_FPSCR_NZCV_OFF));
+-            emit(e, a64_msr_nzcv(REG_X15));
++            // VSEL reads the APSR's flags as every conditional instruction does (a VCMP counts only once VMRS has copied its result there), and so does FCSEL: the guest's are in NZCV
+             emit(e, 0x1E200C00u | ftype | (17u << 16) | ((uint32_t)cond << 12) | (16u << 5) | 18u); // FCSEL
+-            emit(e, a64_msr_nzcv(REG_X25));
+             if (dp) emit_store_d(e, vd, 18); else emit_store_s(e, vd, 18);
+             return 1;
+         }

@@ -5,7 +5,7 @@
 //! `.pac` members: mode 0 stored, mode 3 u32 decoded length + a zstd 0.4 frame, older than the standard format. Ni no Kuni's archive is 1.3 GB with two `.pac` of 2.7 MB in all, so
 //! only the tables and those members are read.
 
-use crate::bytes::{i32le, u32le};
+use crate::bytes::{i32le, u32le, u64le};
 use crate::error::{Failure, Res};
 use crate::glslc::glslc_shaders;
 use crate::red;
@@ -129,16 +129,41 @@ pub fn shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
         red!("{wh}: not an early VFS3 archive");
     }
     let align = u32le(&head, 4)? as u64;
-    if align != 1 && align != 16 {
+    if align != 1 && align != 16 && align != 32 {
         red!("{label}: invalid VFS alignment {align}");
     }
     let ndir = u32le(&head, 8)? as u64;
     let dirs = read_table(src, 12, ndir * 20, &format!("{wh} directory table"))?;
     let files_at = 12 + ndir * 20 + 4;
     let nfile = u32le(&read(src, files_at - 4, 4, &wh)?, 0)? as u64;
-    let files = read_table(src, files_at, nfile * 24 + 4, &format!("{wh} file table"))?;
-    let names_off = u32le(&files, files.len() - 4)? as u64;
-    let data_start = (files_at + nfile * 24 + 4).next_multiple_of(align);
+    // Both VFS3 layouts can use 16-byte alignment. Identify 40-byte wide records by the
+    // 64-bit pointer after them and the matching count at the name table.
+    let wide_at = files_at.saturating_add(nfile.saturating_mul(40));
+    let mut wide = false;
+    if wide_at.saturating_add(8) <= len
+        && let Ok(pb) = read(src, wide_at, 8, &wh)
+        && let Ok(ptr) = u64le(&pb, 0)
+        && ptr >= wide_at + 8
+        && ptr.checked_add(4).is_some_and(|e| e <= len)
+        && let Ok(cb) = read(src, ptr, 4, &wh)
+        && u32le(&cb, 0).ok() == Some(nfile as u32)
+    {
+        wide = true;
+    }
+    let rec_len = if wide { 40u64 } else { 24u64 };
+    let ptr_len = if wide { 8u64 } else { 4u64 };
+    let files = read_table(
+        src,
+        files_at,
+        nfile * rec_len + ptr_len,
+        &format!("{wh} file table"),
+    )?;
+    let names_off = if wide {
+        u64le(&files, files.len() - 8)?
+    } else {
+        u32le(&files, files.len() - 4)? as u64
+    };
+    let data_start = (files_at + nfile * rec_len + ptr_len).next_multiple_of(align);
     if names_off == 0 {
         return Ok(Vec::new()); // no names: nothing says which members are .pac
     }
@@ -164,9 +189,25 @@ pub fn shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
     let mut cache = HashMap::new();
     let mut found = Vec::new();
     for (i, name) in fnames.iter().enumerate() {
-        let r = i * 24;
-        let (flags, dir) = (u32le(&files, r + 8)?, u32le(&files, r + 12)? as usize);
-        let (off, size) = (u32le(&files, r + 16)? as u64, u32le(&files, r + 20)? as u64);
+        let (flags, dir, off, size, raw_len) = if wide {
+            let r = i * 40;
+            (
+                u32le(&files, r + 32)?,
+                u32le(&files, r + 36)? as usize,
+                u64le(&files, r)?,
+                u64le(&files, r + 8)?,
+                u64le(&files, r + 16)?,
+            )
+        } else {
+            let r = i * 24;
+            (
+                u32le(&files, r + 8)?,
+                u32le(&files, r + 12)? as usize,
+                u32le(&files, r + 16)? as u64,
+                u32le(&files, r + 20)? as u64,
+                0u64,
+            )
+        };
         if ndir != 0 && dir >= ndir {
             red!("{wh}: entry #{i} names directory {dir} of {ndir}");
         }
@@ -174,6 +215,53 @@ pub fn shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
             red!(
                 "{wh}: entry {name} ({size:#x} bytes at {off:#x}) lies outside the {span:#x}-byte data section"
             );
+        }
+        if wide {
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".vs")
+                || lower.ends_with(".ps")
+                || lower.ends_with(".gs")
+                || lower.ends_with(".cs")
+                || lower.ends_with(".cache"))
+            {
+                continue;
+            }
+            let folder = if ndir != 0 {
+                dir_path(dir, &parents, &dnames, &mut cache, &wh)?
+            } else {
+                String::new()
+            };
+            let member = if folder.is_empty() {
+                format!("{label}/{name}")
+            } else {
+                format!("{label}/{folder}/{name}")
+            };
+            if raw_len == 0 || raw_len > MAX_PACK as u64 {
+                red!("{member}: invalid VFS3 decoded length {raw_len}");
+            }
+            if size > MAX_PACK as u64 {
+                red!("{member}: {size:#x} stored bytes is more than the {MAX_PACK:#x} allowed");
+            }
+            let mode = flags & 7;
+            let raw = read(src, data_start + off, size, &member)?;
+            let body = if mode == 0 && size == raw_len {
+                raw
+            } else if mode == 3 {
+                let out = zstd::bulk::decompress(&raw, raw_len as usize).map_err(|e| {
+                    Failure::Red(format!("{member}: invalid VFS3 zstd frame ({e})"))
+                })?;
+                if out.len() as u64 != raw_len {
+                    red!(
+                        "{member}: VFS3 zstd gave {} bytes of the {raw_len} expected",
+                        out.len()
+                    );
+                }
+                out
+            } else {
+                red!("{member}: invalid VFS3 encoding {mode} or stored length {size}");
+            };
+            found.extend(glslc_shaders(&body, &member, true, &[])?);
+            continue;
         }
         if !name.ends_with(".pac") {
             continue;

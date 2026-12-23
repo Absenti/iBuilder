@@ -1,0 +1,214 @@
+# iBuilderNX (Claude) 2026-12-22: the shaders translated in play are kept as .metallib when the library is AIR (the default on iOS), but only text files were read from DM_MSL_LEARNED: each one was translated, then failed to load (Dead or Alive's menu text). lib_from_file and msl_has now look there for the names the library lacks (G-1.2). Goes with host/0007 and 0008, re-cut on it; t_msl_source checks the order on the copy they are applied to.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -13901,6 +13901,15 @@
+         romfs_image_close(old);
+     }
+ }
++// 0667: the shaders translated while the game ran (engine-patches-next/host/0008) and kept for its next starts are loose files of their own folder, DM_MSL_LEARNED
++// (Documents/games/<id>/learned_shaders/b-<chain>). Every reader of the library asks it for the names the library itself lacks, so the library's own copy of a name always wins.
++// → where the file is there, nil when that folder has none
++static NSString *msl_learned(NSString *path) {
++    static NSString *dir; static dispatch_once_t once;
++    dispatch_once(&once, ^{ const char *e = getenv("DM_MSL_LEARNED"); if (e && *e) dir = @(e); });
++    NSString *f = dir ? [dir stringByAppendingPathComponent:path.lastPathComponent] : nil;
++    return f && !access(f.fileSystemRepresentation, F_OK) ? f : nil;
++}
+ static NSData *msl_data(NSString *path) {   // a file of the library, nil when it has none
+     NSData *d = [NSData dataWithContentsOfFile:path];
+     if (d) return d;
+@@ -13910,6 +13919,8 @@
+         if (romfs_image_read(m->fd, o.mutableBytes, (size_t)x->b, (off_t)x->a)) return o;
+     }
+     if ((d = msl_trailer_data(path))) return d;
++    NSString *ln = msl_learned(path);
++    if (ln && (d = [NSData dataWithContentsOfFile:ln])) return d;
+     if (!x) {
+         NSString *live = live_artifact(path.lastPathComponent);
+         return live ? [NSData dataWithContentsOfFile:live] : nil;
+@@ -14487,7 +14498,9 @@
+         }
+         int in_trailer = 0;
+         if (msl_trailer_lib_map(path, &f, &in_trailer)) return lib_from_map(f, err);
+-        NSString *live = !x && !in_trailer ? live_artifact(path.lastPathComponent) : nil;
++        NSString *ln = !x && !in_trailer ? msl_learned(path) : nil;   // 0667: a shader learned in play is a .metallib too when the library is AIR
++        if (ln) fd = open(ln.fileSystemRepresentation, O_RDONLY);
++        NSString *live = fd < 0 && !x && !in_trailer ? live_artifact(path.lastPathComponent) : nil;
+         if (live) {
+             fd = open(live.fileSystemRepresentation, O_RDONLY);
+             if (fd < 0) {
+@@ -14505,7 +14518,7 @@
+                 }
+             }
+         }
+-        else if (!x && !in_trailer) errno = open_errno;
++        else if (fd < 0 && !x && !in_trailer) errno = open_errno;
+     }
+     if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return nil; }
+     size_t len = (size_t)st.st_size; void *m = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0); int map_errno = errno; close(fd);
+@@ -22221,7 +22234,9 @@
+ // run, a name in the library, under g_pre_fail_lock
+ static _Atomic int g_pre_nolib; static NSString *g_pre_nolib_file;
+ // Whether the library has the file: in its folder, in its image (msl_image_file), or in the DM_ROMFS shader trailer
+-static int msl_has(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL || msl_trailer_has_path(path); }
++static int msl_own(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL || msl_trailer_has_path(path); }
++// ... or among the shaders learned in play (msl_learned), which lib_from_file reads after it
++static int msl_has(NSString *path) { return msl_own(path) || msl_learned(path) != nil; }
+ // 1 (and the file noted) when the library lacks <key><suffix>
+ static int pre_lib_absent(NSString *key, NSString *suffix) {
+     NSString *name = [key stringByAppendingString:suffix];
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -433,6 +433,14 @@
+     g_pre_known = nil; g_pre_fails = nil; g_pre_nolib_file = nil; g_pre_nolib = 0;
+     g_arch_bundles = nil; g_arch_bundle_whole = 1; g_bundle_dir = nil; g_arch_dir = nil;
+     g_shlib = nil; g_sib_libs = nil;
++    // 0667: what paches/0007 (libraries compiled from source, and the sources that did not compile) and 0008 (shaders translated in play, and those refused) keep, in the copy of nvn_mtl.m they are
++    // applied to: with the game gone, and not in the next play's way. The background compiles are over (bg_group, above)
++#ifdef HOST_SRC_TEARDOWN
++    HOST_SRC_TEARDOWN();
++#endif
++#ifdef HOST_LIVE_TEARDOWN
++    HOST_LIVE_TEARDOWN();
++#endif
+     for (int i = 0; i < 4; i++) { g_fb_src[i] = nil; g_fb_use[i] = nil; g_fb_rid[i] = 0; g_fb_dtt[i] = 0; }
+     g_fb_n = 0; g_fb_rebind = 0; g_fb_seq = 0; g_fb_count = 0;
+     atomic_store(&g_has_rect_tex, 0);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -859,6 +859,11 @@
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ t_library_data: $(OBJ_DIR)/t/t_library_data.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++# engine-patches-next/0667: the host-level patches' reading of the library (host/0007, 0008). They change a copy of nvn_mtl.m only, so the test needs that copy:
++# make t_msl_source GAME=... NVN_MTL=<absolute path of the patched nvn_mtl.m> (build-host.sh leaves it in <HOST_WORK>/out-ios/patched-src-ios/dm/gfx/nvn)
++t_msl_source: t_msl_source.m $(NVN_MTL) $(MTL_T_OBJ)
++	$(if $(NVN_MTL),,$(error t_msl_source needs NVN_MTL=<the nvn_mtl.m copy the host-level patches were applied to>))
++	clang $(CFLAGS) -I../nvn -I.. -DNVN_MTL='"$(NVN_MTL)"' -fobjc-arc -o $@ t_msl_source.m $(MTL_T_OBJ) $(FW)
+ t_pkg_edges_oom: $(OBJ_DIR)/t/t_pkg_edges_oom.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_pso_admission
+diff --git a/dm/gfx/tests/t_library_data.m b/dm/gfx/tests/t_library_data.m
+--- a/dm/gfx/tests/t_library_data.m
++++ b/dm/gfx/tests/t_library_data.m
+@@ -68,7 +68,8 @@
+ 
+ int main(void) { @autoreleasepool {
+     char tmp[] = "/tmp/t_library_data.XXXXXX"; if (!mkdtemp(tmp)) return 2;
+-    NSString *root = @(tmp), *folder = [root stringByAppendingPathComponent:@"msl"];
++    NSString *root = @(tmp), *folder = [root stringByAppendingPathComponent:@"msl"], *learned = [root stringByAppendingPathComponent:@"learned"];
++    setenv("DM_MSL_LEARNED", learned.fileSystemRepresentation, 1);   // read once; the folder is made for the last cases only
+     NSString *file = [folder stringByAppendingPathComponent:@"fixture.metallib"];
+     NSString *file2 = [folder stringByAppendingPathComponent:@"fixture2.metallib"];
+     [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+@@ -271,6 +272,25 @@
+ 
+     EXPECT("library data count includes all succeeded loads", 206, atomic_load(&g_lib_data_n));
+     EXPECT("library data bytes include all succeeded loads", 206 * bytes.length, atomic_load(&g_lib_data_bytes));
++
++    // 0667: DM_MSL_LEARNED, the .metallib files of the shaders translated in play, for the names the library lacks; before, only its text files were read (msl_data)
++    NSString *only = [folder stringByAppendingPathComponent:@"learned_b.metallib"];
++    [NSFileManager.defaultManager createDirectoryAtPath:learned withIntermediateDirectories:YES attributes:nil error:nil];
++    EXPECT("learned fixture written", 1, [bytes2 writeToFile:[learned stringByAppendingPathComponent:only.lastPathComponent] atomically:YES]);
++    EXPECT("learned copy of a library's name written", 1, [bytes2 writeToFile:[learned stringByAppendingPathComponent:file.lastPathComponent] atomically:YES]);
++    [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingString:@".img"] error:nil];
++    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
++    EXPECT("library fixture written again", 1, [bytes writeToFile:file atomically:YES]);
++    g_lib_copy_mode = 1; loose = 1; map_budget = 64 * pages(bytes.length); error = nil;
++    id ll = lib_from_file(only, &error);
++    EXPECT("a library only the learned folder has loads", 1, ll != nil && [objc_getAssociatedObject(ll, &g_lib_tag) isEqual:lib_digest(bytes2.bytes, bytes2.length)]);
++    EXPECT("and counts as there", 1, msl_has(only));
++    EXPECT("but not as the library's own", 0, msl_own(only));
++    ll = lib_from_file(file, &error);
++    EXPECT("the library's own copy wins over the learned one", 1, ll != nil && [objc_getAssociatedObject(ll, &g_lib_tag) isEqual:lib_digest(bytes.bytes, bytes.length)]);
++    NSString *none = [folder stringByAppendingPathComponent:@"none_b.metallib"]; error = nil;
++    EXPECT("a library neither has is absent", 0, msl_has(none));
++    EXPECT("and its error still says no such file", 1, lib_from_file(none, &error) == nil && error.code == ENOENT);
+ 
+     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
+     printf("t_library_data: %d checks, %d failed\n", checks, failed); return failed != 0;
+diff --git a/dm/gfx/tests/t_msl_source.m b/dm/gfx/tests/t_msl_source.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_msl_source.m
+@@ -0,0 +1,77 @@
++// The host-level patches' reading of the library (iBuilderNX engine-patches-next/host/0007, 0008), which are applied to a COPY of nvn_mtl.m: this test takes that copy (NVN_MTL, see the Makefile).
++// (1) where a name comes from: the library's .metallib, then its .metal, then the .metallib learned in play (DM_MSL_LEARNED, 0667), then the learned .metal. (2) a compile that lost Metal's compiler
++// service says nothing of the source: compiled again, SRC_DIED_MAX times in all, while a source Metal refuses is compiled once. A synthetic device; no GPU, no game files.
++#import <Metal/Metal.h>
++#include NVN_MTL
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { checks++; uint64_t w_ = (want), g_ = (got); if (w_ != g_) { failed++; fprintf(stderr, "%s: expected %llu, got %llu\n", name, (unsigned long long)w_, (unsigned long long)g_); } } while (0)
++static _Atomic int compiles, deaths, refuse; static NSString *last;   // what the device was given last: a source's text, or "lib:" and a library's bytes
++
++@interface SourceDevice : NSObject
++@end
++@implementation SourceDevice
++- (id)newLibraryWithData:(dispatch_data_t)d error:(NSError **)error {
++    (void)error; const void *p = NULL; size_t n = 0; dispatch_data_t m = dispatch_data_create_map(d, &p, &n);
++    last = [@"lib:" stringByAppendingString:[[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding]]; (void)m;
++    return [NSObject new];
++}
++- (id)newLibraryWithSource:(NSString *)s options:(MTLCompileOptions *)o error:(NSError **)error {
++    (void)o; compiles++; last = s;
++    if (deaths > 0) { deaths--; if (error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED."}]; return nil; }
++    if (refuse) { if (error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3 userInfo:@{NSLocalizedDescriptionKey: @"program_source:1:1: error"}]; return nil; }
++    return [NSObject new];
++}
++@end
++static void put(NSString *dir, NSString *name, NSString *text) { [text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
++
++int main(void) { @autoreleasepool {
++    char tmp[] = "/tmp/t_msl_source.XXXXXX"; if (!mkdtemp(tmp)) return 2;
++    NSString *root = @(tmp), *own = [root stringByAppendingPathComponent:@"own"], *learned = [root stringByAppendingPathComponent:@"learned"];
++    for (NSString *d in @[own, learned]) [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
++    setenv("DM_MSL_LEARNED", learned.fileSystemRepresentation, 1);
++    g_dev = (id)[SourceDevice new]; g_lib_copy_mode = 1;
++    // bit 0: the library's .metallib, 1: its .metal, 2: the learned .metallib, 3: the learned .metal; the first there, in that order, is the one read
++    for (int i = 0; i < 16; i++) {
++        NSString *k = [NSString stringWithFormat:@"k%d_b", i], *want = nil;
++        NSString *dirs[4] = {own, own, learned, learned}, *ext[4] = {@"metallib", @"metal", @"metallib", @"metal"};
++        for (int b = 3; b >= 0; b--) if (i >> b & 1) {
++            NSString *t = [NSString stringWithFormat:@"%d %d", i, b]; put(dirs[b], [k stringByAppendingPathExtension:ext[b]], t);
++            want = b & 1 ? t : [@"lib:" stringByAppendingString:t];
++        }
++        NSString *path = [own stringByAppendingPathComponent:[k stringByAppendingString:@".metallib"]]; NSError *e = nil; last = nil;
++        id lib = lib_from_file(path, &e);
++        char what[64]; snprintf(what, sizeof what, "files %d%d%d%d: loaded", i & 1, i >> 1 & 1, i >> 2 & 1, i >> 3); EXPECT(what, i != 0, lib != nil);
++        snprintf(what, sizeof what, "files %d%d%d%d: from the right one", i & 1, i >> 1 & 1, i >> 2 & 1, i >> 3); EXPECT(what, 1, want ? [last isEqual:want] : last == nil && e != nil);
++        EXPECT("msl_has says whether there is one", i != 0, msl_has(path));
++    }
++
++    NSString *(^src)(NSString *) = ^(NSString *n) { put(own, [n stringByAppendingString:@".metal"], n); return [own stringByAppendingPathComponent:[n stringByAppendingString:@".metallib"]]; };
++    NSError *e = nil; compiles = 0; deaths = 2;
++    EXPECT("the compiler service lost twice: the same ask still gets its library", 1, lib_from_file(src(@"twice"), &e) != nil);
++    EXPECT("after three compiles", 3, compiles);
++    compiles = 0; deaths = 100; NSString *always = src(@"always");
++    EXPECT("lost each time: no library", 1, lib_from_file(always, &e) == nil && e != nil);
++    EXPECT("SRC_DIED_MAX compiles", SRC_DIED_MAX, compiles);
++    EXPECT("then remembered", 1, lib_from_file(always, &e) == nil && compiles == SRC_DIED_MAX);
++    compiles = 0; deaths = 0; refuse = 1; NSString *bad = src(@"bad");
++    EXPECT("a refused source: no library", 1, lib_from_file(bad, &e) == nil && lib_from_file(bad, &e) == nil && e.code == 3);
++    EXPECT("compiled once", 1, compiles);
++
++    // the player quits: nothing of this play is kept, so what failed is tried again in the next one
++    g_live_map = [@{@"0123456789abcdef": @""} mutableCopy]; g_live_refused = 1;
++    dm_gfx_teardown();
++    EXPECT("teardown: no library, no failure, no lost compile remembered", 0, g_src_libs.count + g_src_bad.count + g_src_busy.count + g_src_died.count);
++    EXPECT("teardown: no refused translation remembered", 0, g_live_map.count + g_live_refused);
++    g_dev = (id)[SourceDevice new]; refuse = 0; compiles = 0;
++    EXPECT("next play: the source refused before compiles", 1, lib_from_file(bad, &e) != nil && compiles == 1);
++
++    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
++    printf("t_msl_source: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }

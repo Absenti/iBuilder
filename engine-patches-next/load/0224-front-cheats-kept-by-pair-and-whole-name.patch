@@ -1,0 +1,153 @@
+C-5.8: a cheat toggled in the gear's menu writes the other half of an on / off pair to mods.tsv too, so both are not on at the next start.
+A cheat with a name longer than the engine keeps, or with the name of another one, finds its own row. Goes with engine-patches-next/0690.
+
+--- a/load/cheats_keep.h
++++ b/load/cheats_keep.h
+@@ -0,0 +1,34 @@
++// load/cheats_keep.h — a cheat toggled in the in-game menu, written back to mods.tsv: text in, text out (tested on the Mac:
++// load/tests/test_cheats_keep.m).
++#pragma once
++#import <Foundation/Foundation.h>
++
++// The engine keeps the first 127 bytes of a cheat's name, cut on a character (hle_cheats.c parse_file).
++static inline NSString *ck_engine_name(NSString *s) {
++    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
++    if (d.length <= 127) return s;
++    const unsigned char *b = d.bytes; NSUInteger n = 127;
++    while (n && (b[n] & 0xC0) == 0x80) n--;
++    return [[NSString alloc] initWithBytes:b length:n encoding:NSUTF8StringEncoding] ?: s;
++}
++// @[mod, name in the mod's file] for the nth cheat the engine calls `name` (0 for the first), from <build>.origin.tsv, whose rows are
++// "joined name, mod, name" in the file's order. nil: not a cheat of a mod.
++static inline NSArray<NSString *> *ck_origin(NSString *origin, NSString *name, int nth) {
++    NSArray<NSString *> *last = nil;
++    for (NSString *line in [origin componentsSeparatedByString:@"\n"]) {
++        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
++        if (c.count < 3 || ![ck_engine_name(c[0]) isEqualToString:name]) continue;
++        last = @[c[1], c[2]];
++        if (nth-- == 0) break;
++    }
++    return last;
++}
++// mods.tsv with the row `cheat<TAB>mod<TAB>name<TAB>0|1` replaced or added.
++static inline NSString *ck_set(NSString *text, NSArray<NSString *> *cheat, BOOL on) {
++    NSString *prefix = [NSString stringWithFormat:@"cheat\t%@\t%@\t", cheat[0], cheat[1]];
++    NSMutableArray<NSString *> *lines = [NSMutableArray array];
++    for (NSString *line in [text componentsSeparatedByString:@"\n"])
++        if (line.length && ![line hasPrefix:prefix]) [lines addObject:line];
++    [lines addObject:[prefix stringByAppendingString:on ? @"1" : @"0"]];
++    return [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
++}
+--- a/load/cheats_menu.m
++++ b/load/cheats_menu.m
+@@ -9,6 +9,8 @@
+ //
+ // Included by load/front_pad.m (one translation unit with the gear menu, so no other build script changes); main thread only.
+ 
++#include "cheats_keep.h"
++
+ // The engine's cheats API (dm/host/dm.h). Weak: a host built without hle_cheats.c shows no menu rather than failing to load.
+ extern int dm_cheats_found(void) __attribute__((weak_import));
+ extern int dm_cheats_ncheats(void) __attribute__((weak_import));
+@@ -16,31 +18,37 @@
+ extern const char *dm_cheat_why_at(int i) __attribute__((weak_import));
+ extern int dm_cheat_kind_at(int i) __attribute__((weak_import));   // 0 a plain row, 1 master, 2 disabled, 3 a label
+ extern int dm_cheat_on_at(int i) __attribute__((weak_import));
++extern int dm_cheat_pair_at(int i) __attribute__((weak_import));   // the other half of an "on" / "off" pair, -1 none
+ extern void dm_cheat_toggle(int i) __attribute__((weak_import));
+ extern const char *dm_cheats_dir_path(void) __attribute__((weak_import));
+ extern const char *dm_cheats_build(void) __attribute__((weak_import));
+ 
+-// Write one cheat's state into mods.tsv (the folder's parent holds it): a row `cheat<TAB>mod<TAB>name<TAB>0|1`, replaced or added.
+-static void cheats_menu_keep(NSString *joined, BOOL on)
++// Which cheat of which mod the engine's row i is (ck_origin), nil for a file somebody put in DM_CHEATS by hand.
++static NSArray<NSString *> *cheats_menu_origin(NSString *origin, int i)
+ {
++    const char *name = dm_cheat_name_at(i);
++    int nth = 0;
++    for (int k = 0; k < i; k++) if (dm_cheat_kind_at(k) != 1 && !strcmp(dm_cheat_name_at(k), name)) nth++;   // {masters} have no row there
++    return ck_origin(origin, @(name) ?: @"", nth);
++}
++// Keep row i's new state in mods.tsv (the folder's parent holds it). An "on" / "off" pair is one switch for the engine, which turns
++// the other half off by itself: its row is written too, or both halves would be on at the next start and the last of the file would win.
++static void cheats_menu_keep(int i)
++{
+     if (!dm_cheats_dir_path || !dm_cheats_build) return;
+     NSString *dir = [NSString stringWithUTF8String:dm_cheats_dir_path()];
+     NSString *origin = [NSString stringWithContentsOfFile:[dir stringByAppendingFormat:@"/%s.origin.tsv", dm_cheats_build()] encoding:NSUTF8StringEncoding error:nil];
+-    NSString *mod = nil, *name = nil;
+-    for (NSString *line in [origin componentsSeparatedByString:@"\n"]) {
+-        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+-        if (c.count >= 3 && [c[0] isEqualToString:joined]) { mod = c[1]; name = c[2]; break; }
+-    }
+-    if (!mod) return;   // not a cheat of a mod (a file somebody put in DM_CHEATS by hand): nothing to keep
++    NSArray<NSString *> *cheat = cheats_menu_origin(origin, i);
++    if (!cheat) return;
+     NSString *path = [dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"mods.tsv"];
+     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+-    NSString *prefix = [NSString stringWithFormat:@"cheat\t%@\t%@\t", mod, name];
+-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+-    for (NSString *line in [text componentsSeparatedByString:@"\n"])
+-        if (line.length && ![line hasPrefix:prefix]) [lines addObject:line];
+-    [lines addObject:[prefix stringByAppendingString:on ? @"1" : @"0"]];
+-    [[[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+-    fprintf(stderr, "[cheats] menu: %s -> %s (kept in mods.tsv)\n", joined.UTF8String, on ? "on" : "off");
++    BOOL on = dm_cheat_on_at(i) != 0;
++    text = ck_set(text, cheat, on);
++    int half = dm_cheat_pair_at ? dm_cheat_pair_at(i) : -1;
++    NSArray<NSString *> *other = half >= 0 ? cheats_menu_origin(origin, half) : nil;
++    if (other && ![other isEqual:cheat]) text = ck_set(text, other, NO);   // off, or on for the one pass that puts the game's code back
++    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    fprintf(stderr, "[cheats] menu: %s -> %s (kept in mods.tsv)\n", dm_cheat_name_at(i), on ? "on" : "off");
+ }
+ 
+ // `items` plus a "Cheats" submenu when the engine loaded a cheat file for this game's build; `items` as they were otherwise.
+@@ -58,7 +66,7 @@
+                                           image:nil identifier:nil handler:^(UIAction *x) {
+             (void) x;
+             dm_cheat_toggle(i);
+-            cheats_menu_keep(name, dm_cheat_on_at(i) != 0);
++            cheats_menu_keep(i);
+         }];
+         a.state = kind == 0 && dm_cheat_on_at(i) ? UIMenuElementStateOn : UIMenuElementStateOff;
+         if (kind == 2) a.attributes = UIMenuElementAttributesDisabled;   // broken, or one the VM cannot run: the engine says why
+--- a/load/tests/run_tests.sh
++++ b/load/tests/run_tests.sh
+@@ -9,7 +9,7 @@
+ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+ rc=0
+ INC=(-I"$ENGINE/dm/ios/tests/pad_geometry" -I"$ENGINE/dm/ios/Sources" -I"$ENGINE/dm/host" -I"$HERE/..")
+-for t in touch_layout pad_remap front_logic; do
++for t in touch_layout pad_remap front_logic cheats_keep; do
+     [ -f "$HERE/test_$t.m" ] || continue
+     clang -x objective-c -fobjc-arc -Wall -Werror -Wno-unused-function "${INC[@]}" "$HERE/test_$t.m" -framework Foundation -framework CoreGraphics -o "$T/$t" || { echo "FAIL: $t did not build"; rc=1; continue; }
+     "$T/$t" || rc=1
+--- a/load/tests/test_cheats_keep.m
++++ b/load/tests/test_cheats_keep.m
+@@ -0,0 +1,26 @@
++// load/cheats_keep.h on the Mac. Built and run by load/tests/run_tests.sh; every line starting with FAIL is a broken rule.
++#import "cheats_keep.h"
++#include <stdio.h>
++
++static int g_fail;
++#define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
++#define SAME(a, b) do { NSString *x = (a); if (![x isEqualToString:(b)]) FAIL("line %d: %s", __LINE__, x.UTF8String); } while (0)
++
++int main(void) {
++    @autoreleasepool {
++        SAME(ck_set(@"mod\tM\t1\ncheat\tM\tY - on\t1\n", @[@"M", @"Y - on"], NO), @"mod\tM\t1\ncheat\tM\tY - on\t0\n");
++        // the pair, as the menu does it: the half picked, then the other one off
++        NSString *t = ck_set(@"cheat\tM\tY - on\t1\n", @[@"M", @"Y - off"], YES);
++        SAME(ck_set(t, @[@"M", @"Y - on"], NO), @"cheat\tM\tY - off\t1\ncheat\tM\tY - on\t0\n");
++        // a name the engine cut still finds its mod, and two with one beginning are told apart by their order; the cut keeps whole characters
++        NSString *same = [@"" stringByPaddingToLength:126 withString:@"n" startingAtIndex:0];
++        NSString *a = [same stringByAppendingString:@"\u00e9 one"], *b = [same stringByAppendingString:@"\u00e9 two"];
++        NSString *origin = [NSString stringWithFormat:@"Short\tM\tShort\n%@\tM\t%@\n%@\tN\t%@\n", a, a, b, b];
++        SAME(ck_engine_name(a), same);
++        if (![ck_origin(origin, same, 0) isEqual:@[@"M", a]] || ![ck_origin(origin, same, 1) isEqual:@[@"N", b]]) FAIL("a cut name did not find its own row");
++        if (![ck_origin(origin, @"Short", 0) isEqual:@[@"M", @"Short"]]) FAIL("a whole name did not find its row");
++        if (ck_origin(origin, @"Other", 0) || ck_origin(nil, @"Short", 0)) FAIL("a row for a cheat of no mod");
++        if (g_fail == 0) printf("ok: cheats kept\n");
++    }
++    return g_fail > 100 ? 100 : g_fail;
++}

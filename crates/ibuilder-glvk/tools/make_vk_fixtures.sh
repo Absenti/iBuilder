@@ -15,6 +15,7 @@ glslangValidator -V -o "$F/in/sub/c" "$F/src/c.comp" >/dev/null
 glslangValidator -V -o "$F/in/sub/d.frag" "$F/src/d.frag" >/dev/null
 glslangValidator -V -o "$F/in/sub/k.frag" "$F/src/k.frag" >/dev/null
 glslangValidator -V -o "$F/in/h.geom" "$F/src/h.geom" >/dev/null
+glslangValidator -V -o "$F/in/m.frag" "$F/src/m.frag" >/dev/null
 spirv-as -o "$F/in/e.geom" "$F/src/e.geom.spvasm"
 spirv-as -o "$F/in/sub/f.vert" "$F/src/f.vert.spvasm"
 glslangValidator -V -o "$F/g.spv" "$F/src/g.vert" >/dev/null

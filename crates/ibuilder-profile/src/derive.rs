@@ -471,9 +471,8 @@ fn write_provisional(
     l.extend(key("shader_groups", Some(&default_groups)));
     l.push(format!("shader_note\t{name} shaders"));
     let gtsv_path = pdir.join("game.tsv");
-    let gtsv_tmp = pdir.join("game.tsv.tmp");
-    std::fs::write(&gtsv_tmp, l.join("\n") + "\n")?;
-    std::fs::rename(&gtsv_tmp, &gtsv_path)?;
+    hc_core::util::write_atomic(&gtsv_path, (l.join("\n") + "\n").as_bytes())
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     for (n, text) in EMPTY_TABLES {
         if keep_tables && pdir.join(n).is_file() {
             continue;
@@ -736,7 +735,8 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             let new = std::fs::read_to_string(&gtsv)?;
             let (fresh, keys) = with_device_keys(&new, old);
             if fresh != new {
-                std::fs::write(&gtsv, fresh)?;
+                hc_core::util::write_atomic(&gtsv, fresh.as_bytes())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
                 log(&format!(
                     "  this device's heap check carried over: {}",
                     if keys.is_empty() {

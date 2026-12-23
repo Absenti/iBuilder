@@ -393,6 +393,7 @@ done:
 static int spvc_parse_args(int argc, const char **argv, args_t *a, sbuf *se, int *out_rc)
 {
 	memset(a, 0, sizeof *a);
+	if (argc > 1 && !argv) { sb_str(se, "spirv_cross: NULL argv\n"); *out_rc = 2; return 1; }
 	for (int i = 1; i < argc; i++) {
 		const char *f = argv[i];
 		if (!f) { sb_str(se, "spirv_cross: NULL argument\n"); *out_rc = 2; return 1; }
@@ -406,35 +407,35 @@ static int spvc_parse_args(int argc, const char **argv, args_t *a, sbuf *se, int
 		else if (!strcmp(f, "--fixup-clipspace")) a->fixup = 1;
 		else if (!strcmp(f, "--flip-vert-y")) a->yflip = 1;
 		else if (!strcmp(f, "--msl-argument-buffer-tier")) {
-			if (i + 1 >= argc || !parse_uint(argv[++i], &a->msl_abtier)) goto usage;
+			if (i + 1 >= argc || !argv[i + 1] || !parse_uint(argv[++i], &a->msl_abtier)) goto usage;
 		}
 		else if (!strcmp(f, "--msl-discrete-descriptor-set")) {
-			if (i + 1 >= argc || a->ndiscrete >= MAX_SETS || !parse_uint(argv[++i], &a->discrete[a->ndiscrete])) goto usage;
+			if (i + 1 >= argc || !argv[i + 1] || a->ndiscrete >= MAX_SETS || !parse_uint(argv[++i], &a->discrete[a->ndiscrete])) goto usage;
 			a->ndiscrete++;
 		}
 		else if (!strcmp(f, "--msl-dynamic-buffer")) {
-			if (i + 2 >= argc || a->ndyn >= MAX_SETS || !parse_uint(argv[i + 1], &a->dyn_set[a->ndyn]) || !parse_uint(argv[i + 2], &a->dyn_binding[a->ndyn])) goto usage;
+			if (i + 2 >= argc || !argv[i + 1] || !argv[i + 2] || a->ndyn >= MAX_SETS || !parse_uint(argv[i + 1], &a->dyn_set[a->ndyn]) || !parse_uint(argv[i + 2], &a->dyn_binding[a->ndyn])) goto usage;
 			i += 2; a->ndyn++;
 		}
 		else if (!strcmp(f, "--output")) {
-			if (i + 1 >= argc) goto usage;
+			if (i + 1 >= argc || !argv[i + 1]) goto usage;
 			a->output = argv[++i];
 		}
 		else if (!strcmp(f, "--msl-version")) {
-			if (i + 1 >= argc || !parse_uint(argv[++i], &a->msl_version)) goto usage;
+			if (i + 1 >= argc || !argv[i + 1] || !parse_uint(argv[++i], &a->msl_version)) goto usage;
 			a->set_msl_version = 1;
 		}
 		else if (!strcmp(f, "--version")) {
-			if (i + 1 >= argc || !parse_uint(argv[++i], &a->version)) goto usage;
+			if (i + 1 >= argc || !argv[i + 1] || !parse_uint(argv[++i], &a->version)) goto usage;
 			a->set_version = 1;
 		}
 		else if (!strcmp(f, "--reflect")) {
 			/* the next word is the format unless it starts with "--" (upstream's default: json) */
-			if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) a->reflect = argv[++i];
+			if (i + 1 < argc && argv[i + 1] && strncmp(argv[i + 1], "--", 2) != 0) a->reflect = argv[++i];
 			else a->reflect = "json";
 		}
 		else if (!strcmp(f, "--rename-entry-point")) {
-			if (i + 3 >= argc) goto usage;
+			if (i + 3 >= argc || !argv[i + 1] || !argv[i + 2] || !argv[i + 3]) goto usage;
 			a->ren_old = argv[i + 1]; a->ren_new = argv[i + 2];
 			a->ren_model = stage_model(argv[i + 3]);
 			i += 3;

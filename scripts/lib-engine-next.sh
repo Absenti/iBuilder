@@ -2,8 +2,8 @@
 # scripts/lib-engine-next.sh -- the ONE switch between the shipped engine and the next one. Sourced (never run) by build-host.sh, bundle-data.sh and package-ipa.sh,
 # after scripts/local.env and with $ROOT set.
 #
-#   unset / 1 / true           (default: IBUILDER_ENGINE_NEXT:-1) the next base (nxnative c0c465fa + LNPANDY/NX2Apple main 65e00769 + engine-patches-next/base, `scripts/make-next-base.sh`),
-#                              engine-patches-next/ instead of engine-patches/, the host-level patches of engine-patches-next/host, shader chain 802d58183c87,
+#   unset / 1 / true           (default: IBUILDER_ENGINE_NEXT:-1) the next base (nxnative 9f59267e + LNPANDY/NX2Apple v1.5.5 c2a619b3 re-cut in engine-patches-next/fork + engine-patches-next/base, `scripts/make-next-base.sh`),
+#                              engine-patches-next/ instead of engine-patches/, the host-level patches of engine-patches-next/host, shader chain bfe61e92d46e,
 #                              its own work folder (target/host-work-next), its own output folder (dist/host-next: dist/host is never touched),
 #                              and the data of the IPA (game tables, host sources, chain id) from the patched tree that build left in the work folder.
 #   0 / false / no / off / ""  the shipped engine, exactly as before (none of this file's exports is made).
@@ -15,7 +15,7 @@
 #   NXPOCKET_ENGINE_BASE        the next base tree (target/engine-sync/base-next)
 #   ENGINE_PATCH_DIR            engine-patches-next/ (04NN / 05NN, name order)
 #   HOST_PACHES_DIR             engine-patches-next/host (paches/0006 .. 0013 re-cut; 0014 and up: iBuilderNX, nvn_mtl.m after 0009, engine-patches-next/load/0210)
-#   EXPECT_CHAIN                802d58183c87, the pin's shader chain (1c374d88f11f on 3eaf86bc)
+#   EXPECT_CHAIN                bfe61e92d46e, the nxnative 9f59267e shader chain (was 52ce8b6964cb on 4a226034, 802d58183c87 on c0c465fa)
 #   HOST_WORK / HOST_OUT        target/host-work-next / dist/host-next
 #   DM_DATA_ADDR                0x30000000: the host's __DATA. dyld takes the image's whole span in ONE piece, the unused gap included, and an iPhone app without the memory entitlements (LiveContainer)
 #                               has one 6.00 GB hole for the image AND the guest's 5 GB block: at the recipe's 0x80000000 the image took 2.04 GB and 3.96 GB were left ("reserve guest AS", 2026-12-16)
@@ -41,7 +41,7 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   export NXPOCKET_ENGINE_BASE="${NXPOCKET_ENGINE_BASE:-$ROOT/target/engine-sync/base-next}"
   export ENGINE_PATCH_DIR="${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"
   export HOST_PACHES_DIR="${HOST_PACHES_DIR:-$ROOT/engine-patches-next/host}"
-  export EXPECT_CHAIN="${EXPECT_CHAIN:-802d58183c87}"
+  export EXPECT_CHAIN="${EXPECT_CHAIN:-bfe61e92d46e}"
   export HOST_WORK="${HOST_WORK:-$ROOT/target/host-work-next}"
   export HOST_OUT="${HOST_OUT:-$ROOT/dist/host-next}"
   export DM_DATA_ADDR="${DM_DATA_ADDR:-0x30000000}"
@@ -58,12 +58,14 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   # v1.5.3 (nxnative 2b67b381): _dm_fs_clone_committed, _guest_thread_set_id, _own_notes_take are internal symbols removed/renamed upstream (none consumed by app, load/ or contracts/).
   # v1.5.4 (nxnative 100a5f2f): _mtl_set_present_fill, _own_alias_takeover_gen are internal symbols removed/made static upstream (none consumed by app, load/ or contracts/).
   # fdbc3d0d (NX2Apple ee669d76): _mtl_pool_add (SIMULATOR host only: stand-in no longer referenced by simulator sources; real export on device host).
-  export HOST_EXPORTS_ALLOW_LOST="${HOST_EXPORTS_ALLOW_LOST:-_OBJC_IVAR_\$_NvShader.fn_d _dm_guest_clock_advanced _dm_haptics_apple_controller_locality _dm_haptics_has_output _dm_vi_override_layer _mtl_mem_pressure_request _mtl_mem_pressure_tick _pg_commit_ext _pg_sub_begin_ext _mtl_drain _mtl_present_screen_wait _mtl_snap_acquire_wait _mtl_pool_add _dm_fs_clone_committed _guest_thread_set_id _own_notes_take _mtl_set_present_fill _own_alias_takeover_gen}"
+  # v1.5.5 (nxnative 4a226034, NX2Apple c2a619b3): _mtl_cs_ro_mask (SIMULATOR host only: upstream's nvn_queue.inc no longer calls it, so the recipe generates no stand-in; real export on device host).
+  # nxnative main (9f59267e): internal symbols removed by upstream switch retirements (bcc66f48, c0495993, 8cd1c1e9, 1569b3ff) and audio mute cleanup (_dm_audio_set_muted) — none consumed by app, load/ or contracts/.
+  export HOST_EXPORTS_ALLOW_LOST="${HOST_EXPORTS_ALLOW_LOST:-_OBJC_IVAR_\$_NvShader.fn_d _dm_audio_set_muted _dm_guest_clock_advanced _dm_haptics_apple_controller_locality _dm_haptics_has_output _dm_vi_override_layer _mtl_mem_pressure_request _mtl_mem_pressure_tick _pg_commit_ext _pg_sub_begin_ext _mtl_drain _mtl_present_screen_wait _mtl_snap_acquire_wait _mtl_pool_add _dm_fs_clone_committed _guest_thread_set_id _own_notes_take _mtl_set_present_fill _own_alias_takeover_gen _mtl_cs_ro_mask _dm_fps_variable _OBJC_CLASS_\$_WarmCpsItem _OBJC_IVAR_\$_WarmCpsItem.off _OBJC_METACLASS_\$_WarmCpsItem _dm_guest_spawn_selftest _dm_mtl_l3_sample _dm_mtl_l3_tick _dm_screen_set_portrait_narrow _loader_hash_log _ms_after _ms_note _mtl_present_screen _mtl_probe_ramp_on _nvn_ext_swap_itv_set}"
   # switches the app sets that the next host does not carry a string for, each looked at (docs/ENGINE-UPSTREAM-SYNC.md, section 4):
-  # DM_NVN_MFX_DIRECT: the app sets it with HYPER_EXP_METALFX_UPSCALER (crates/hc-flags engine_env, ios-app MetalFXPlan), but it only feeds the game's-own-upscaler-through-MetalFX path
-  # (up_mfx_encode), which is compiled behind DM_GAME_UPSCALER_N, and the generic host is built against a synthetic profile where that is 0 (host-gen/inc/game_profile.h, shipped host and next
-  # host alike): the path is unreachable in both, the shipped host only kept the string. The live path of the flag, DM_PRESENT_UPSCALE=metalfx (the present pass), is read by the next host.
-  export HOST_ENV_ALLOW_LOST="${HOST_ENV_ALLOW_LOST:-DM_NVN_MFX_DIRECT}"
+  # DM_NVN_MFX_DIRECT: retired upstream in nxnative bcc66f48 and removed from crates/hc-flags (ed06fe33); still referenced in ios-app (MetalFXPlan.swift, EnvFile.swift), so kept in
+  # HOST_ENV_ALLOW_LOST. The live path of the flag, DM_PRESENT_UPSCALE=metalfx (the present pass), is read by the next host.
+  # nxnative main (9f59267e): DM_SCREEN_ASPECT (c0495993) and DM_VARIABLE_STEP (8cd1c1e9) were retired upstream; GameSettingsCard only displays them when a game's launcher.json offers them.
+  export HOST_ENV_ALLOW_LOST="${HOST_ENV_ALLOW_LOST:-DM_NVN_MFX_DIRECT DM_SCREEN_ASPECT DM_VARIABLE_STEP}"
   # the reference hosts to compare exports/switches against: prefer dist/host, else $HOST_OUT/previous (build-host.sh fails if none exists unless IBUILDER_NO_OLD_HOST_OK=1)
   if [ -z "${HOST_OLD_IOS:-}" ]; then
     if [ -f "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib" ]; then
@@ -87,10 +89,10 @@ if [ "$ENGINE_NEXT" = 1 ]; then
     export HOST_TESTS_EXTRA="${HOST_TESTS_EXTRA:-ms_fuse memless memless_ab mem_headroom chain_refuse prep_libs oom_relief pso_skip_safe present_rcas pso_warm_stall pso_seed_gz perf_tuning vk_spirv}"
   fi
   export NEXT_HOST_DIR="$HOST_OUT"
-  export NEXT_ENGINE_DESC="${NEXT_ENGINE_DESC:-nxnative c0c465fae981 + NX2Apple 65e00769}"
+  export NEXT_ENGINE_DESC="${NEXT_ENGINE_DESC:-nxnative 9f59267e + NX2Apple c2a619b3 (rebased)}"
   # the patched tree build-host.sh leaves in its work folder: base + engine-patches-next + paches/0006. IBUILDER_ENGINE_NEXT_DM points the data of the bundle at another one (IBUILDER_ENGINE_DM, which
   # names the SHIPPED engine's tree, is not read with the switch on)
   export NEXT_ENGINE_TREE="${IBUILDER_ENGINE_NEXT_DM:-$HOST_WORK/engine}"
-  # the shader chain the Rust stage 3 (crates/ibuilder-shader*) implements: scripts/rust-shader-chain.txt, which the port of the chain to the next engine changes to the next host's (1c374d88f11f since NX2Apple main 3eaf86bc, 2026-12-10; ce42b3f44d72 before)
+  # the shader chain the Rust stage 3 (crates/ibuilder-shader*) implements: scripts/rust-shader-chain.txt (bfe61e92d46e since nxnative 9f59267e, 2026-12-19)
   export NEXT_RUST_CHAIN="${IBUILDER_RUST_CHAIN:-$(grep -v '^#' "$ROOT/scripts/rust-shader-chain.txt" 2>/dev/null | head -1 | tr -d '[:space:]')}"
 fi

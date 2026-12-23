@@ -30,6 +30,14 @@ pub trait NspReader: Send + Sync {
     fn extract_nsp(&self, v: &View<'_>) -> Result<String>;
 }
 
+/// `extract_dump`: an unpacked console dump or Switch 2 KaiDump folder (`base/`, `updates/<ver>/`,
+/// `dlc/`, flat `exefs/`+`romfs/`, or `game_switch1/`+`game_switch2/`) into the same `extract/`
+/// layout as `extract_nsp` (`extract/ExeFS`, `extract/RomFS.img`, `control.nacp`, `icon.jpg`,
+/// optional `aoc/<index>.img` and `romfs_programs/<index>.img`). Returns the 16-hex-digit title id.
+pub trait DumpReader: Send + Sync {
+    fn extract_dump(&self, v: &View<'_>) -> Result<String>;
+}
+
 // ---- stage 0/1: the profile ----------------------------------------------------------------------------------------------
 
 pub trait ProfileDeriver: Send + Sync {
@@ -53,10 +61,72 @@ pub struct RewriteRequest<'a> {
     pub target_aspect: Option<&'a str>,
     /// True when `main.npdm` has `Is64BitInstruction == 0` (32-bit ARM module translated via `arm32_xlate`).
     pub arm32: bool,
+    /// Original unpatched NSO when an ExeFS mod (IPS / `.pchtxt`) produced `src`: used to keep inline mod data in `.text` intact.
+    pub exefs_orig: Option<&'a Path>,
+    /// Optional directory holding Atmosphère cheat files (`<build_id_16>.txt`) to bake into `main` as trampolines.
+    pub cheat_dir: Option<&'a Path>,
 }
 
 pub trait Rewriter: Send + Sync {
     fn rewrite(&self, req: &RewriteRequest<'_>, v: &View<'_>) -> Result<()>;
+
+    /// The version of the rewriter's code, in the key of a cached rewrite (`crate::rewrite::rewrite_key`): the framework id does not change with it.
+    /// Empty: not known, the key does not name it.
+    fn code_version(&self) -> &str {
+        ""
+    }
+
+    /// The files of the game's RomFS (`romfs`: a `DMROMFS1` image, a registered `DMROMFS2` descriptor or a folder), for the NRO modules its NRR files register
+    /// (`crate::nro`). `Ok(None)`: this rewriter cannot read a RomFS (the games that load NROs then fail at `nn::ro::LoadModule`, as before).
+    fn romfs_files(&self, romfs: &Path, v: &View<'_>) -> Result<Option<Vec<RomfsFile>>> {
+        let _ = (romfs, v);
+        Ok(None)
+    }
+
+    /// Decompress a Zstandard frame (optionally with a raw zstd dictionary), for `.nro.zs`/`.nro.zst` and `Pack/ZsDic.pack.zs` (`crate::nro`).
+    /// `Ok(None)`: this rewriter has no zstd decoder (compressed zstd NROs are skipped).
+    fn zstd_decompress(&self, data: &[u8], dict: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        let _ = (data, dict);
+        Ok(None)
+    }
+}
+
+/// Positional reads of one RomFS file.
+pub trait RomfsRead: Send + Sync {
+    /// Read up to `buf.len()` bytes at `off`; fewer only at the end of the file.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize>;
+}
+
+/// One file of a RomFS ([`Rewriter::romfs_files`]).
+#[derive(Clone)]
+pub struct RomfsFile {
+    /// The path in the RomFS, `/`-separated, no leading `/`.
+    pub path: String,
+    pub len: u64,
+    pub data: Arc<dyn RomfsRead>,
+}
+
+impl RomfsFile {
+    /// `n` bytes at `off`, fewer at the end of the file.
+    pub fn read(&self, off: u64, n: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        let mut got = 0;
+        while got < n {
+            let k = self.data.read_at(off + got as u64, &mut buf[got..])?;
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        buf.truncate(got);
+        Ok(buf)
+    }
+}
+
+impl std::fmt::Debug for RomfsFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RomfsFile({}, {} bytes)", self.path, self.len)
+    }
 }
 
 // ---- stage 2 and the boot: mods ------------------------------------------------------------------------------------------------------------
@@ -111,11 +181,15 @@ pub trait ModsHost: Send + Sync {
     ) -> std::result::Result<Option<PathBuf>, ModsFailure>;
     /// `remove_patched`: the copies go.
     fn remove_patched(&self, docs: &Path, tid: &str);
-    /// `mark_applied`: what this rewrite saw, for the sheet's "Rebuild to apply".
+    /// `exefs_signature`: the enabled mods as they are now. Stage 2 takes it before it plans, so a mod changed while the build runs still asks for a rebuild.
+    fn signature(&self, docs: &Path, tid: &str) -> std::result::Result<String, ModsFailure>;
+    /// `mark_applied`: what this rewrite saw, for the sheet's "Rebuild to apply". `seen`: the [`ModsHost::signature`] taken before the plan; `None`: it could not be
+    /// computed then, the files are read now.
     fn mark_applied(
         &self,
         docs: &Path,
         tid: &str,
+        seen: Option<&str>,
         log: &dyn Log,
     ) -> std::result::Result<(), ModsFailure>;
     /// `apply_boot`: `DM_ROMFS_OVERLAY` and `DM_CHEATS` into `env` (a switch the environment already names wins). Returns what it set.
@@ -249,6 +323,8 @@ pub struct SplitRequest<'a> {
     pub profile_dir: &'a Path,
     pub game_id: &'a str,
     pub dlc: &'a [PathBuf],
+    /// sibling program RomFS roots/images for Switch 2 Editions (`--sibling-roms` in `shader_split.py`)
+    pub sibling_roms: &'a [PathBuf],
     /// reading threads
     pub jobs: usize,
     /// where finished jobs are kept (`<work>/splitjobs`): an interrupted split resumed gives the same bytes as one that was not
@@ -257,6 +333,12 @@ pub struct SplitRequest<'a> {
     pub gate: &'a Arc<ShaderMemoryGate>,
     /// optional Oodle / LZ5 decoder callback when the game's containers use Oodle
     pub oodle: Option<OodleDecodeFn>,
+    /// optional runtime GLSLC capture directory (`DM_GLSLC_CAPTURE` / `<game_dir>/glslc_capture`)
+    pub glslc_capture: Option<&'a Path>,
+    /// optional `glslc_play.json` list of runtime-captured GLSLC outputs
+    pub glslc_play: Option<&'a Path>,
+    /// the files no reader opens are searched byte by byte whatever the game's format (`shaderpack::shader_carve_wanted`, recorded in `pack.txt` from the same value)
+    pub carve: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -382,9 +464,14 @@ pub trait ShaderBackend: Send + Sync {
 
 /// [`ShaderBackend::build_layer`]'s inputs: the roots the engine's NSP script gives `vk_shaders.py` / `gl_shaders.py`
 pub struct LayerRequest<'a> {
+    /// The layer the game's profile names (`vk`, `gl`: `layers::named_by_profile`); `None`: the backend decides from what `main` imports, which says nothing for a game that links
+    /// several (Mewgenics: NVN and Vulkan)
+    pub named: Option<&'static str>,
     pub romfs: &'a Path,
     pub main_nso: &'a Path,
     pub dlc: &'a [PathBuf],
+    /// Optional runtime Vulkan SPIR-V capture folder (`Documents/games/<tid>/vk_capture`, `DM_VK_CAPTURE`).
+    pub vk_capture: Option<&'a Path>,
     /// the pack folder being made: the library goes to `<out_dir>/vk/` or `<out_dir>/gl/`
     pub out_dir: &'a Path,
     /// scratch files of the tools
@@ -410,6 +497,14 @@ pub struct LayerResult {
 
 // ---- stage 4: assemble and sign ----------------------------------------------------------------------------------------------
 
+/// One sibling program's flat directory and modules for multi-program Mach-O assembly (`p<N>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssembleProgram {
+    pub tag: String,
+    pub flat: PathBuf,
+    pub modules: Vec<String>,
+}
+
 pub struct AssembleRequest<'a> {
     /// the prebuilt host dylib the assembler grafts the game onto
     pub host: &'a Path,
@@ -418,6 +513,10 @@ pub struct AssembleRequest<'a> {
     /// `<name>.patched.bin` + `.fixups.tsv` (+ `.gates.tsv` ...) per module
     pub flat: &'a Path,
     pub modules: &'a [String],
+    /// Section/segment tag for the primary program (`""` for single-program, `"p0"` for multi-program).
+    pub tag: &'a str,
+    /// Additional sibling programs (`p1`, `p2`, …) to embed into the same Mach-O dylib.
+    pub extra_programs: &'a [AssembleProgram],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -506,6 +605,8 @@ pub struct Adapters {
     pub nup: Option<Arc<dyn NupReader>>,
     /// `.nsp` / `.xci` (cfg `nsp`); `None`: no container reader in this build
     pub nsp: Option<Arc<dyn NspReader>>,
+    /// unpacked dump folder (`base/`/`updates/`/`dlc/` or KaiDump, cfg `dump`); `None`: no dump reader in this build
+    pub dump: Option<Arc<dyn DumpReader>>,
     pub profile: Arc<dyn ProfileDeriver>,
     pub rewriter: Arc<dyn Rewriter>,
     pub shaders: Option<Arc<dyn ShaderBackend>>,
@@ -526,6 +627,7 @@ impl Adapters {
         Adapters {
             nup: None,
             nsp: None,
+            dump: None,
             profile: Arc::new(Unwired("ibuilder-profile")),
             rewriter: Arc::new(Unwired("ibuilder-rewrite")),
             shaders: None,

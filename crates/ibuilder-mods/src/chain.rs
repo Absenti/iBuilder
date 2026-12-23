@@ -6,12 +6,49 @@ use crate::nso::{nso_build_id, patch_nso};
 use crate::patch::{Patch, bid_matches, exefs_patches};
 use crate::pyfmt::{self, os_error};
 use crate::store::{exefs_signature, game_dir};
-use crate::{APPLIED_NAME, BUILD_IDS_NAME, NSO_HEADER, PATCHED_DIR};
+use crate::{APPLIED_NAME, BUILD_IDS_NAME, MODS_REF_DIR, NSO_HEADER, PATCHED_DIR};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Maximum number of saved `main` NSO reference images kept in `games/<tid>/mods-ref/` (current + previous build only).
+const MAX_MODS_REFS: usize = 2;
+
+/// True when the game has at least one stored mod or cheat file (`mods/<mod>/`, `cheats/*.txt`, or `cheats-run/*.txt`).
+/// Unmodded games skip saving `main` NSO copies in `mods-ref/` to avoid wasting storage.
+pub(crate) fn game_has_mods_or_cheats(gdir: &Path) -> bool {
+    let mods_root = gdir.join("mods");
+    if let Ok(rd) = fs::read_dir(&mods_root) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with('.') && mods_root.join(&name).is_dir() {
+                return true;
+            }
+        }
+    }
+    for sub in ["cheats", crate::CHEATS_DIR] {
+        let dir = gdir.join(sub);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.filter_map(|e| e.ok()) {
+                let Ok(name) = e.file_name().into_string() else {
+                    continue;
+                };
+                if !name.starts_with('.')
+                    && name.to_ascii_lowercase().ends_with(".txt")
+                    && dir.join(&name).is_file()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// A module name from the configuration (`modules`) is joined to the ExeFS folder and to `mods-exefs/`: only a plain file name is (not empty, not
 /// `.` or `..`, no `/`, `\` or NUL), so a hand-edited configuration cannot make the chain read or write outside them. The Python joins it as it is.
@@ -48,8 +85,9 @@ impl ModPlan {
 }
 
 /// `record_build_ids`: `Documents/games/<id>/build_ids.txt`: `<module>\t<build id hex>` of the NSOs in ExeFS, which the importer reads to keep only what
-/// matches this game (ExeFS is removed after a build, so the ids are kept here). A file name that is not ASCII is a `UnicodeEncodeError` in Python (`open(path,
-/// 'w', encoding='ascii')`), which propagates.
+/// matches this game (ExeFS is removed after a build, so the ids are kept here). When the game has mods or cheats, also saves the raw `main` NSO to
+/// `mods-ref/<bid16>.bin` (pruning older references to keep only the current and previous build) so cheat relocation across game updates can read both
+/// `main` images after ExeFS is dropped. A file name that is not ASCII is a `UnicodeEncodeError` in Python (`open(path, 'w', encoding='ascii')`), which propagates.
 pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
     let Ok(rd) = fs::read_dir(exe_dir) else {
         return Ok(());
@@ -60,6 +98,7 @@ pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
         .collect();
     names.sort();
     let mut rows = Vec::new();
+    let mut main_bid16: Option<String> = None;
     for n in names {
         let Ok(f) = fs::File::open(exe_dir.join(&n)) else {
             continue;
@@ -69,6 +108,9 @@ pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
             continue;
         }
         if let Some(bid) = nso_build_id(&head) {
+            if n == "main" && bid[..8].iter().any(|&b| b != 0) {
+                main_bid16 = Some(pyfmt::hex_upper(&bid[..8]));
+            }
             rows.push(format!("{n}\t{}", pyfmt::hex_upper(bid)));
         }
     }
@@ -76,28 +118,104 @@ pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
         return Ok(());
     }
     let text = rows.join("\n") + "\n";
-    match fs::File::create(path) {
-        Ok(mut f) => {
-            if !text.is_ascii() {
-                return Err(ModsError::unhandled(
-                    "UnicodeEncodeError",
-                    "'ascii' codec can't encode characters in a build id row",
-                ));
-            }
-            use std::io::Write;
-            if let Err(e) = f.write_all(text.as_bytes()) {
-                log(&format!(
-                    "mods: build ids not recorded ({})",
-                    os_error(&e, path)
-                ));
-            }
+    if !text.is_ascii() {
+        return Err(ModsError::unhandled(
+            "UnicodeEncodeError",
+            "'ascii' codec can't encode characters in a build id row",
+        ));
+    }
+    if let Err(e) = hc_core::util::write_atomic(path, text.as_bytes()) {
+        log(&format!("mods: build ids not recorded ({e})"));
+        return Ok(());
+    }
+    if let Some(bid16) = main_bid16 {
+        let gdir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if game_has_mods_or_cheats(gdir) {
+            save_main_ref(&exe_dir.join("main"), &gdir.join(MODS_REF_DIR), &bid16, log);
         }
-        Err(e) => log(&format!(
-            "mods: build ids not recorded ({})",
-            os_error(&e, path)
-        )),
     }
     Ok(())
+}
+
+/// Save the raw `main` NSO to `ref_dir/<bid16>.bin` atomically (unique temp + fsync + rename), skipping when already present and non-empty,
+/// and prune older `.bin` files in `ref_dir` to keep at most `MAX_MODS_REFS` build IDs (by mtime, always preserving `<bid16>.bin`).
+fn save_main_ref(main_path: &Path, ref_dir: &Path, bid16: &str, log: Log) {
+    let keep_name = format!("{bid16}.bin");
+    let dst = ref_dir.join(&keep_name);
+    let already_present = fs::metadata(&dst).is_ok_and(|md| md.is_file() && md.len() > 0);
+    if !already_present {
+        let copy_res = (|| -> io::Result<()> {
+            fs::create_dir_all(ref_dir)?;
+            let tmp = hc_core::util::temp_path(&dst);
+            let written = (|| -> io::Result<()> {
+                let mut src = fs::File::open(main_path)?;
+                let mut out = fs::File::create(&tmp)?;
+                io::copy(&mut src, &mut out)?;
+                out.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = written {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Ok(dir) = fs::File::open(ref_dir) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            log(&format!("mods: main reference not saved ({e})"));
+            return;
+        }
+    }
+    prune_main_refs(ref_dir, &keep_name, MAX_MODS_REFS);
+}
+
+fn prune_main_refs(ref_dir: &Path, keep_name: &str, max_keep: usize) {
+    let Ok(rd) = fs::read_dir(ref_dir) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    let mut keep_present = false;
+    for entry in rd.filter_map(|e| e.ok()) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".bin") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        if name == keep_name {
+            keep_present = true;
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        others.push((mtime, name, entry.path()));
+    }
+    let keep_other = max_keep.saturating_sub(usize::from(keep_present));
+    if others.len() <= keep_other {
+        return;
+    }
+    // Newest first; deterministic tie-break on filename when filesystem mtimes match.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in others.into_iter().skip(keep_other) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// `plan`: what the enabled mods' exefs patches do to each module: `{module: (digest, [Patch])}` for the modules some patch names by build id. Only the NSO
@@ -187,7 +305,7 @@ pub fn plan(
         if rows.is_empty() {
             let _ = fs::remove_file(&report);
         } else {
-            let _ = fs::write(&report, rows.join("\n") + "\n");
+            let _ = hc_core::util::write_atomic(&report, (rows.join("\n") + "\n").as_bytes());
         }
         for p in &patches {
             if p.on && !matched.contains(&(p.mod_name.clone(), p.source.clone(), p.name.clone())) {
@@ -283,13 +401,21 @@ pub fn remove_patched(docs: &Path, tid: &str) {
 /// `mark_applied`: after a rewrite, remember what it saw, for the sheet's "Rebuild to apply". The file is opened (emptied) before the signature is computed,
 /// as in Python: a failure inside leaves it empty.
 pub fn mark_applied(docs: &Path, tid: &str, log: Log) -> Result<()> {
+    mark_applied_as(docs, tid, None, log)
+}
+
+/// [`mark_applied`] with the signature the caller took before its rewrite read the mods: one changed during the build then still asks for a rebuild.
+pub fn mark_applied_as(docs: &Path, tid: &str, seen: Option<&str>, log: Log) -> Result<()> {
     if tid.is_empty() {
         return Ok(());
     }
     let path = game_dir(docs, tid).join(APPLIED_NAME);
     let run = || -> Result<()> {
         let mut f = fs::File::create(&path).map_err(|e| ModsError::Os(os_error(&e, &path)))?;
-        let sig = exefs_signature(docs, tid)?;
+        let sig = match seen {
+            Some(s) => s.to_string(),
+            None => exefs_signature(docs, tid)?,
+        };
         use std::io::Write;
         f.write_all(sig.as_bytes())
             .map_err(|e| ModsError::Os(os_error(&e, &path)))
@@ -300,5 +426,176 @@ pub fn mark_applied(docs: &Path, tid: &str, log: Log) -> Result<()> {
             Ok(())
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn make_nso(bid16: &str, text: &[u8]) -> Vec<u8> {
+        let mut h = vec![0u8; NSO_HEADER];
+        h[..4].copy_from_slice(b"NSO0");
+        h[0x10..0x14].copy_from_slice(&(NSO_HEADER as u32).to_le_bytes());
+        h[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        h[0x18..0x1C].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        let end = (text.len() as u32 + 0xFFF) & !0xFFF;
+        let fo_end = NSO_HEADER as u32 + text.len() as u32;
+        for i in 1..3 {
+            h[0x10 + i * 0x10..0x14 + i * 0x10].copy_from_slice(&fo_end.to_le_bytes());
+            h[0x14 + i * 0x10..0x18 + i * 0x10].copy_from_slice(&end.to_le_bytes());
+        }
+        for i in 0..8 {
+            h[0x40 + i] = u8::from_str_radix(&bid16[2 * i..2 * i + 2], 16).unwrap();
+        }
+        h.extend_from_slice(text);
+        h
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn ref_names(ref_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(ref_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn record_build_ids_skips_mods_ref_without_mods_or_cheats() {
+        let root = std::env::temp_dir().join(format!(
+            "ibuilder-mods-chain-ref-nomod-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let exe = root.join("ExeFS");
+        let gdir = root.join("games/0100ABCDEF012000");
+        fs::create_dir_all(&exe).unwrap();
+        let main_bid = "1111222233334444";
+        fs::write(
+            exe.join("main"),
+            make_nso(main_bid, &[0x1F, 0x20, 0x03, 0xD5]),
+        )
+        .unwrap();
+
+        record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |_| {}).unwrap();
+        assert!(gdir.join(BUILD_IDS_NAME).is_file());
+        assert!(
+            !gdir.join(MODS_REF_DIR).exists(),
+            "games without mods or cheats must not keep main NSO copies in mods-ref"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_build_ids_saves_main_ref_and_skips_nonempty_existing() {
+        let root = std::env::temp_dir().join(format!(
+            "ibuilder-mods-chain-ref-save-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let exe = root.join("ExeFS");
+        let gdir = root.join("games/0100ABCDEF012000");
+        fs::create_dir_all(&exe).unwrap();
+        fs::create_dir_all(gdir.join("mods/fps_pack/cheats")).unwrap();
+        let main_bid = "1111222233334444";
+        let sub_bid = "9999888877776666";
+        let main_bytes = make_nso(main_bid, &[0x1F, 0x20, 0x03, 0xD5]);
+        fs::write(exe.join("main"), &main_bytes).unwrap();
+        fs::write(exe.join("subsdk0"), make_nso(sub_bid, &[0xAA; 16])).unwrap();
+
+        let mut logs = Vec::new();
+        record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |l| {
+            logs.push(l.to_string())
+        })
+        .unwrap();
+        assert!(logs.is_empty(), "unexpected logs: {logs:?}");
+
+        let ref_dir = gdir.join(MODS_REF_DIR);
+        let ref_file = ref_dir.join(format!("{main_bid}.bin"));
+        assert_eq!(fs::read(&ref_file).unwrap(), main_bytes);
+        assert!(
+            !ref_dir.join(format!("{sub_bid}.bin")).exists(),
+            "only main should be saved in mods-ref"
+        );
+        assert!(hc_core::util::stray_temps(&ref_dir, &format!("{main_bid}.bin")).is_empty());
+
+        // Existing non-empty reference is skipped (not rewritten).
+        fs::write(&ref_file, b"sentinel").unwrap();
+        record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |l| {
+            logs.push(l.to_string())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&ref_file).unwrap(), b"sentinel");
+
+        // An empty (0-byte) file is replaced with the valid NSO.
+        fs::write(&ref_file, b"").unwrap();
+        record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |l| {
+            logs.push(l.to_string())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&ref_file).unwrap(), main_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_build_ids_prunes_mods_ref_to_current_and_previous_and_preserves_current() {
+        let root = std::env::temp_dir().join(format!(
+            "ibuilder-mods-chain-ref-prune-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let exe = root.join("ExeFS");
+        let gdir = root.join("games/0100ABCDEF012000");
+        let ref_dir = gdir.join(MODS_REF_DIR);
+        fs::create_dir_all(&exe).unwrap();
+        fs::create_dir_all(gdir.join("mods/fps_pack/cheats")).unwrap();
+
+        let b1 = "1111111111111111";
+        let b2 = "2222222222222222";
+        let b3 = "3333333333333333";
+        let b4 = "4444444444444444";
+
+        for (bid, mtime) in [(b1, 100), (b2, 200)] {
+            fs::write(exe.join("main"), make_nso(bid, &[0x11; 32])).unwrap();
+            record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |_| {}).unwrap();
+            set_mtime(&ref_dir.join(format!("{bid}.bin")), mtime);
+        }
+        assert_eq!(
+            ref_names(&ref_dir),
+            vec![format!("{b1}.bin"), format!("{b2}.bin")]
+        );
+
+        // Adding a 3rd build prunes the oldest (b1) and keeps only previous + current (b2, b3).
+        fs::write(exe.join("main"), make_nso(b3, &[0x33; 32])).unwrap();
+        record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |_| {}).unwrap();
+        set_mtime(&ref_dir.join(format!("{b3}.bin")), 300);
+        assert_eq!(
+            ref_names(&ref_dir),
+            vec![format!("{b2}.bin"), format!("{b3}.bin")]
+        );
+
+        // Current build ID is ALWAYS preserved even when its mtime is oldest among existing refs.
+        set_mtime(&ref_dir.join(format!("{b2}.bin")), 10);
+        fs::write(ref_dir.join(format!("{b4}.bin")), make_nso(b4, &[0x44; 32])).unwrap();
+        set_mtime(&ref_dir.join(format!("{b4}.bin")), 500);
+        fs::write(exe.join("main"), make_nso(b2, &[0x22; 32])).unwrap();
+        record_build_ids(&exe, &gdir.join(BUILD_IDS_NAME), &mut |_| {}).unwrap();
+        assert_eq!(
+            ref_names(&ref_dir),
+            vec![format!("{b2}.bin"), format!("{b4}.bin")],
+            "current build {b2} must be preserved and oldest non-current {b3} pruned"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

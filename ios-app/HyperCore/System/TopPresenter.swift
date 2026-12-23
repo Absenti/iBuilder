@@ -69,14 +69,21 @@ enum TopPresenter {
         }
     }
 
+    private static var sharing = false
+
     /// The system share sheet for files (the journal, an exported save).
     static func share(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        _ = presentWhenReady { host in
+        guard !urls.isEmpty, !sharing else { return }
+        sharing = true
+        let ok = presentWhenReady { host in
             let vc = UIActivityViewController(activityItems: urls, applicationActivities: nil)
             vc.popoverPresentationController?.sourceView = host.view
             vc.popoverPresentationController?.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.midY, width: 1, height: 1)
+            vc.completionWithItemsHandler = { _, _, _, _ in
+                Task { @MainActor in sharing = false }
+            }
             return vc
         }
+        if !ok { sharing = false }
     }
 }

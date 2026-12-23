@@ -35,7 +35,7 @@ pub const REFRESH_INTERVAL_SECS: u64 = 24 * 3600;
 pub const MAX_REFRESH_FILE_BYTES: u64 = MAX_FILE_BYTES;
 /// One refreshed folder at most.
 pub const MAX_REFRESH_GAME_BYTES: u64 = MAX_TOTAL_BYTES;
-/// The listing of `dm/games` (293 folders on 2026-11-28, about 250 KB of JSON): 4 MiB leaves room for ten times that.
+/// The listing of `dm/games` (1,895 folders on 2026-12-22, about 500 KB of JSON): 4 MiB leaves room for eight times that.
 const MAX_INDEX_LISTING_BYTES: u64 = 4 << 20;
 const MAX_LISTING_BYTES: u64 = 1 << 20;
 const MAX_SHA_BYTES: u64 = 4096;
@@ -118,9 +118,8 @@ impl Index {
 
     fn write(&self, root: &Path) -> std::io::Result<()> {
         fs::create_dir_all(root)?;
-        let tmp = root.join(format!(".{INDEX}.part"));
-        fs::write(&tmp, self.to_text())?;
-        fs::rename(&tmp, root.join(INDEX))
+        hc_core::util::write_atomic(&root.join(INDEX), self.to_text().as_bytes())
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 }
 
@@ -191,6 +190,9 @@ impl Net<'_> {
 
 /// The index: the one in `Documents/profiles-refresh` when it is under a day old (and no `force`), else ask for the commit, and only when the
 /// commit is not the index's, for the listing and the chain header. `(index, whether a request was made)`.
+///
+/// The listing is the git trees API's, walked down to `dm/games`: the contents API gives the first 1,000 entries of a folder and says nothing of the rest, so nearly half of the games
+/// (Tears of the Kingdom) were never looked at and reported up to date (C-5.3). An index of exactly that many games was cut so, and is asked again.
 fn ensure_index(
     up: &Upstream,
     net: &mut Net,
@@ -199,7 +201,9 @@ fn ensure_index(
     now: u64,
     log: &mut dyn FnMut(&str),
 ) -> Result<(Index, bool), RefreshErr> {
-    let cur = Index::read(root).filter(|i| i.git_ref == up.git_ref);
+    const CONTENTS_API_LIMIT: usize = 1000;
+    let cur = Index::read(root)
+        .filter(|i| i.git_ref == up.git_ref && i.games.len() != CONTENTS_API_LIMIT);
     if let Some(c) = &cur
         && !force
         && now.saturating_sub(c.fetched_unix) < REFRESH_INTERVAL_SECS
@@ -232,26 +236,19 @@ fn ensure_index(
         ));
         return Ok((c, true));
     }
-    let url = format!("{}/repos/{REPO}/contents/dm/games?ref={head}", up.api_base);
-    net.ok(&url, "application/vnd.github+json", MAX_INDEX_LISTING_BYTES)?;
-    let entries: Vec<serde_json::Value> = match serde_json::from_slice(&net.body()) {
-        Ok(serde_json::Value::Array(a)) => a,
-        _ => {
-            return Err(RefreshErr::plain(format!(
-                "{url}: the listing is not a folder"
-            )));
-        }
-    };
-    let mut games = BTreeMap::new();
-    for e in &entries {
-        let name = e["name"].as_str().unwrap_or("");
-        let sha = e["sha"].as_str().unwrap_or("").to_ascii_lowercase();
-        if e["type"].as_str() == Some("dir") && is_title_id(name) && is_commit(&sha) {
-            games.insert(name.to_string(), sha);
-        }
+    let mut tree = head.clone();
+    for name in ["dm", "games"] {
+        tree = tree_folders(up, net, &tree)?.remove(name).ok_or_else(|| {
+            RefreshErr::plain(format!("{REPO}@{}: no {name} folder", &head[..12]))
+        })?;
     }
+    let mut games = tree_folders(up, net, &tree)?;
+    games.retain(|name, _| is_title_id(name));
     if games.is_empty() {
-        return Err(RefreshErr::plain(format!("{url}: no game folder in it")));
+        return Err(RefreshErr::plain(format!(
+            "{REPO}@{}: no game folder in dm/games",
+            &head[..12]
+        )));
     }
     // the shader chain of that commit: a note, never a reason to refuse (a table of another chain still names mostly the same shaders)
     let curl = format!("{}/{REPO}/{head}/{CHAIN_HEADER_PATH}", up.raw_base);
@@ -279,6 +276,36 @@ fn ensure_index(
         }
     ));
     Ok((idx, true))
+}
+
+/// The folders of one git tree (a commit's SHA names its root), by name with their own tree SHA. An answer the server cut short (`truncated`) is refused: a game missing from it would
+/// pass for one with nothing new.
+fn tree_folders(
+    up: &Upstream,
+    net: &mut Net,
+    tree: &str,
+) -> Result<BTreeMap<String, String>, RefreshErr> {
+    let url = format!("{}/repos/{REPO}/git/trees/{tree}", up.api_base);
+    net.ok(&url, "application/vnd.github+json", MAX_INDEX_LISTING_BYTES)?;
+    let v: serde_json::Value = serde_json::from_slice(&net.body()).unwrap_or_default();
+    let Some(entries) = v["tree"].as_array() else {
+        return Err(RefreshErr::plain(format!(
+            "{url}: the listing is not a folder"
+        )));
+    };
+    if v["truncated"].as_bool() != Some(false) {
+        return Err(RefreshErr::plain(format!(
+            "{url}: the listing is cut short"
+        )));
+    }
+    Ok(entries
+        .iter()
+        .filter(|e| e["type"].as_str() == Some("tree"))
+        .filter_map(|e| {
+            let sha = e["sha"].as_str()?.to_ascii_lowercase();
+            is_commit(&sha).then(|| Some((e["path"].as_str()?.to_string(), sha)))?
+        })
+        .collect())
 }
 
 // ---- reading a table ------------------------------------------------------------------------------------------------------------------
@@ -709,7 +736,7 @@ pub struct PassOptions {
     pub max_titles: usize,
     /// only the index (and the titles), no game
     pub index_only: bool,
-    /// the shader chain of this app's host (`ce42b3f44d72`); empty = unknown
+    /// the shader chain of this app's host (e.g. `bfe61e92d46e`); empty = unknown
     pub own_chain: String,
     pub now: u64,
 }
@@ -953,16 +980,19 @@ fn fetch_titles(
     let mut changed = false;
     // what this pass learned is kept even when it stops early (offline, rate limit): else the same folders are asked again each time
     let mut stopped = None;
-    for (id, tree) in &idx.games {
-        if got >= limit {
-            break;
-        }
-        if bundle_games.join(id).join("game.tsv").is_file()
-            || up.cache_root.join(id).join("game.tsv").is_file()
-            || titles.get(id).is_some_and(|(t, _)| t == tree)
-        {
-            continue;
-        }
+    // C2-G-5.7: ask folders absent from the app bundle first (more likely to hold a new game's
+    // game.tsv), and count every network request (including 404) against `limit`.
+    let mut candidates: Vec<(&String, &String)> = idx
+        .games
+        .iter()
+        .filter(|(id, tree)| {
+            !bundle_games.join(id).join("game.tsv").is_file()
+                && !up.cache_root.join(id).join("game.tsv").is_file()
+                && !titles.get(*id).is_some_and(|(t, _)| t == *tree)
+        })
+        .collect();
+    candidates.sort_by_key(|(id, _)| (bundle_games.join(id).exists(), id.as_str()));
+    for (id, tree) in candidates.into_iter().take(limit) {
         let url = format!(
             "{}/{REPO}/{}/dm/games/{id}/game.tsv",
             up.raw_base, idx.commit
@@ -1015,6 +1045,39 @@ fn text_of(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok()
 }
 
+/// Picks the highest human-readable game version from a table's `build` rows (C2-C-3.29),
+/// ignoring placeholder labels (`?`, `v0`, `v655360`, or `key=val` tokens).
+fn highest_build_version(builds: Option<&Vec<String>>) -> Option<String> {
+    let builds = builds?;
+    let mut best: Option<(u64, usize, String)> = None;
+    for (idx, row) in builds.iter().enumerate() {
+        let mut cols = row.split('\t');
+        let patch_col = cols.next().unwrap_or("").trim();
+        let ver_col = cols.next().unwrap_or("").trim();
+        let is_placeholder = ver_col.is_empty()
+            || ver_col == "?"
+            || ver_col.contains('=')
+            || (ver_col.starts_with('v')
+                && ver_col.len() > 1
+                && ver_col[1..].bytes().all(|b| b.is_ascii_digit()));
+        if is_placeholder {
+            continue;
+        }
+        let patch_num = patch_col
+            .strip_prefix('v')
+            .and_then(|d| d.parse::<u64>().ok())
+            .unwrap_or(0);
+        let candidate = (patch_num, idx, ver_col.to_string());
+        if best
+            .as_ref()
+            .is_none_or(|b| (candidate.0, candidate.1) >= (b.0, b.1))
+        {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, v)| v)
+}
+
 fn first_note(game_tsv: &str) -> Option<String> {
     game_tsv
         .lines()
@@ -1036,7 +1099,7 @@ fn first_note(game_tsv: &str) -> Option<String> {
 pub enum ProfileState {
     /// in the app's bundle
     Bundled,
-    /// upstream has one (read there for its title), or the app holds it in its cache
+    /// upstream has one (read there for its title), or the app holds it in its cache or from an installed profile pack
     Online,
     /// no profile known, a pipeline list at most: the game is built with the provisional profile
     None,
@@ -1091,11 +1154,12 @@ pub struct GamesList {
 /// Reads local files only (no request).
 pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
     let cache = docs.join(crate::upstream::CACHE_DIR);
+    let packs = docs.join(ibuilder_pipeline::profilepack::PROFILE_PACKS); // installed profile packs: the table a build uses first
     let root = docs.join(PROFILES_REFRESH);
     let idx = Index::read(&root).unwrap_or_default();
     let titles = read_titles(&root);
     let mut ids: BTreeSet<String> = idx.games.keys().cloned().collect();
-    for base in [bundle_games, cache.as_path()] {
+    for base in [bundle_games, cache.as_path(), packs.as_path()] {
         if let Ok(rd) = fs::read_dir(base) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
@@ -1115,24 +1179,27 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
     let mut games = Vec::new();
     for id in ids {
         let bundled = bundle_games.join(&id).join("game.tsv").is_file();
-        let cached = cache.join(&id).join("game.tsv").is_file();
+        let cached = [&cache, &packs]
+            .iter()
+            .any(|d| d.join(&id).join("game.tsv").is_file());
         let rec = Record::read(&root.join(&id)).filter(|r| r.id == id);
-        let table = [bundle_games.join(&id), cache.join(&id)]
+        let table = [packs.join(&id), bundle_games.join(&id), cache.join(&id)]
             .into_iter()
             .map(|d| d.join("game.tsv"))
             .find_map(|p| text_of(&p));
         let rows = table.as_deref().map(game_rows).unwrap_or_default();
+        // C2-C-3.29: hide sub-programs of multi-program collections (`program_of` row) from the
+        // compatible-games count so collections are counted once as games, not once per sub-program.
+        if rows.contains_key("program_of") {
+            continue;
+        }
         let one = |k: &str| {
             rows.get(k)
                 .and_then(|v| v.first())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-        let version = rows
-            .get("build")
-            .and_then(|v| v.first())
-            .and_then(|r| r.split('\t').nth(1).map(|s| s.trim().to_string()))
-            .filter(|s| !s.is_empty() && !s.contains('='));
+        let version = highest_build_version(rows.get("build"));
         let pick = |name: &str| -> Option<PathBuf> {
             let mut c: Vec<PathBuf> = Vec::new();
             if let Some(r) = &rec
@@ -1322,6 +1389,50 @@ mod tests {
         assert_eq!(st.keyed, 1);
         assert_eq!(st.unread, 0);
         assert_eq!(st.other, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn highest_build_version_picks_highest_non_placeholder() {
+        let rows = vec![
+            "v0\t?\tmain=aaa".to_string(),
+            "v65536\tv65536\tmain=bbb".to_string(),
+            "v131072\t1.0.2\tmain=ccc".to_string(),
+            "v262144\t1.2.0\tmain=ddd".to_string(),
+            "v196608\t1.1.0\tmain=eee".to_string(),
+        ];
+        assert_eq!(highest_build_version(Some(&rows)).as_deref(), Some("1.2.0"));
+        let only_placeholders = vec![
+            "v0\tv0\tmain=aaa".to_string(),
+            "v0\t?\tmain=bbb".to_string(),
+        ];
+        assert_eq!(highest_build_version(Some(&only_placeholders)), None);
+    }
+
+    #[test]
+    fn games_list_hides_collection_subprograms_and_picks_highest_version() {
+        let dir = std::env::temp_dir().join(format!("ibp-ref-c2-329-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs = dir.join("docs");
+        let bundle = dir.join("bundle");
+        let main_id = "010049900F546000";
+        let sub_id = "010049900F546001";
+        fs::create_dir_all(bundle.join(main_id)).unwrap();
+        fs::create_dir_all(bundle.join(sub_id)).unwrap();
+        fs::write(
+            bundle.join(main_id).join("game.tsv"),
+            "name\tSuper Mario 3D All-Stars\nbuild\tv0\t1.0.0\tmain=1\nbuild\tv196608\t1.1.1\tmain=2\n",
+        )
+        .unwrap();
+        fs::write(
+            bundle.join(sub_id).join("game.tsv"),
+            "name\tSuper Mario 64\nprogram_of\t010049900F546000\nbuild\tv0\t1.0.0\tmain=3\n",
+        )
+        .unwrap();
+        let list = games_list(&docs, &bundle);
+        assert_eq!(list.games.len(), 1);
+        assert_eq!(list.games[0].id, main_id);
+        assert_eq!(list.games[0].version.as_deref(), Some("1.1.1"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

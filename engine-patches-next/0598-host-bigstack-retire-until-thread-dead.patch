@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_bigstack.c b/dm/host/hle_bigstack.c
-index 22e4e4a..6db471d 100644
+index 22e4e4ad..6db471d4 100644
 --- a/dm/host/hle_bigstack.c
 +++ b/dm/host/hle_bigstack.c
 @@ -15,6 +15,8 @@
@@ -85,7 +86,7 @@ index 22e4e4a..6db471d 100644
  
  // sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch)
 diff --git a/dm/host/tests/t_bigstack.c b/dm/host/tests/t_bigstack.c
-index b06c734..054cae1 100644
+index b06c734b..054cae14 100644
 --- a/dm/host/tests/t_bigstack.c
 +++ b/dm/host/tests/t_bigstack.c
 @@ -5,6 +5,8 @@

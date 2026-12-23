@@ -91,23 +91,58 @@ enum AmiiboBridge {
         return data[0x0C] == 0xF1 && data[0x0D] == 0x10 && data[0x0E] == 0xFF && data[0x0F] == 0xEE && data[0x5B] == 0x02
     }
 
-    static func importAndScan(url: URL, replaceActive: Bool = false) -> AmiiboScanOutcome {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+    enum ReadError: LocalizedError {
+        case invalidSize(Int)
+        case unreadable
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidSize:
+                return String(localized: "Ce fichier n'est pas une image Amiibo brute (.bin de 520 à 572 octets).")
+            case .unreadable:
+                return String(localized: "Le fichier choisi n'a pas pu être lu depuis Fichiers.")
+            }
+        }
+    }
+
+    /// Reads a picked Amiibo `.bin` file off the main thread through `NSFileCoordinator`,
+    /// holding its security-scoped resource open for the full coordinated read (C2-G-5.5).
+    static func readTagAsync(from url: URL) async -> Result<Data, Error> {
+        await Task.detached(priority: .userInitiated) { () -> Result<Data, Error> in
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+                if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
+            }
+            var coordError: NSError?
+            var result: Result<Data, Error> = .failure(ReadError.unreadable)
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { readURL in
+                do {
+                    if let size = try? readURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, !(520...4096).contains(size) {
+                        result = .failure(ReadError.invalidSize(size))
+                        return
+                    }
+                    let fh = try FileHandle(forReadingFrom: readURL)
+                    defer { try? fh.close() }
+                    let data = try fh.read(upToCount: 4097) ?? Data()
+                    result = .success(data)
+                } catch {
+                    result = .failure(error)
+                }
+            }
+            if let coordError { return .failure(coordError) }
+            return result
+        }.value
+    }
+
+    static func importAndScan(data: Data, suggestedName: String, replaceActive: Bool = false) -> AmiiboScanOutcome {
+        guard isValidNTAG215(data) else {
+            return .invalidDump
+        }
         let fm = FileManager.default
         do {
-            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, !(520...4096).contains(size) {
-                return .invalidDump
-            }
-            let fh = try FileHandle(forReadingFrom: url)
-            defer { try? fh.close() }
-            let data = try fh.read(upToCount: 4097) ?? Data()
-            guard isValidNTAG215(data) else {
-                return .invalidDump
-            }
             try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            let rawName = url.deletingPathExtension().lastPathComponent
-            let clean = rawName
+            let clean = suggestedName
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: ":", with: "_")
                 .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
@@ -118,6 +153,25 @@ enum AmiiboBridge {
                 remove()
             }
             return scan(path: dest.path)
+        } catch {
+            return .ioFailed(error.localizedDescription)
+        }
+    }
+
+    static func importAndScan(url: URL, replaceActive: Bool = false) -> AmiiboScanOutcome {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
+        }
+        do {
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, !(520...4096).contains(size) {
+                return .invalidDump
+            }
+            let fh = try FileHandle(forReadingFrom: url)
+            defer { try? fh.close() }
+            let data = try fh.read(upToCount: 4097) ?? Data()
+            return importAndScan(data: data, suggestedName: url.deletingPathExtension().lastPathComponent, replaceActive: replaceActive)
         } catch {
             return .ioFailed(error.localizedDescription)
         }
@@ -134,8 +188,8 @@ enum AmiiboBridge {
     }
 }
 
-/// Builds localized JSON payloads for the host's in-game Amiibo picker (`DM_AMIIBO_MENU_TEXT`)
-/// and Cheats + Memory Scanner submenu (`DM_CHEATS_MENU_TEXT`, NX2Apple patches 0075 & 0083).
+/// The texts the host shows in the game, in the app's language.  The two JSON payloads are those of NX2Apple's own front end (its Amiibo picker and its cheats
+/// submenu, patches 0075 & 0083): the host this app loads does not carry it, so they are not sent.
 enum InGameMenuLocalization {
     static func amiiboMenuJSON() -> String? {
         let dict: [String: String] = [
@@ -185,7 +239,7 @@ enum InGameMenuLocalization {
             "cheatNamePlaceholder": String(localized: "Nom du code"),
             "defaultCheatName": String(localized: "Scan %@"),
             "hitsSummary": String(localized: "%@ résultats"),
-            "hitsCappedNotice": String(localized: "Affichage des %@ premiers résultats sur %@. Affinez la recherche."),
+            "hitsCappedNotice": String(localized: "Affichage des %@ premiers résultats sur %@. Affine la recherche."),
             "emptyPrompt": String(localized: "Lance un premier scan pour chercher une valeur en mémoire."),
             "noMatches": String(localized: "Aucun résultat."),
             "scanningStatus": String(localized: "Recherche en cours…"),
@@ -201,10 +255,8 @@ enum InGameMenuLocalization {
     }
 
     static func environmentPairs() -> [(String, String)] {
-        var pairs: [(String, String)] = []
-        if let amiibo = amiiboMenuJSON() { pairs.append(("DM_AMIIBO_MENU_TEXT", amiibo)) }
-        if let cheats = cheatsMenuJSON() { pairs.append(("DM_CHEATS_MENU_TEXT", cheats)) }
-        return pairs
+        // DmGamepad.m: shown over the right stick's area when a game starts, in English without this
+        [("DM_TOUCH_HINT", String(localized: "Stick droit : glisse ici"))]
     }
 }
 

@@ -349,10 +349,21 @@ impl Core<'_> {
                     ..Default::default()
                 })?
             }
-            let mut n = 0;
-            while n < bytes {
-                buf.copy_within(src.index + n..src.index + bytes.min(n + 8), dest.index + n);
-                n += 8;
+            if dest.index > src.index {
+                let dist = dest.index - src.index;
+                if dist == 1 {
+                    let byte = buf[src.index];
+                    buf[dest.index..dest.index + bytes].fill(byte);
+                } else {
+                    let mut n = 0;
+                    while n < bytes {
+                        let chunk = dist.min(bytes - n);
+                        buf.copy_within(src.index + n..src.index + n + chunk, dest.index + n);
+                        n += chunk;
+                    }
+                }
+            } else {
+                buf.copy_within(src.index..src.index + bytes, dest.index);
             }
             Ok(())
         }
@@ -496,5 +507,29 @@ impl Core<'_> {
         }
         .fill(v);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_copy_64_repeats_short_overlapping_distances() {
+        for dist in 1..=7 {
+            let mut out = vec![0xEEu8; 32];
+            for i in 0..dist {
+                out[i] = (i as u8) + 1;
+            }
+            let mut scratch = [];
+            let mut tmp = [];
+            let mut core = Core::new(&[], &mut out, &mut scratch, &mut tmp, 0, 0);
+            let src = output(0);
+            let dst = output(dist);
+            core.repeat_copy_64(dst, src, 20).unwrap();
+            for i in 0..dist + 20 {
+                assert_eq!(out[i], ((i % dist) as u8) + 1, "dist={dist} idx={i}");
+            }
+        }
     }
 }

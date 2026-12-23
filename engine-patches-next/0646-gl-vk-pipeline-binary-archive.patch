@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 5d7f45470827f9097c67232386ec2e0384fe095a Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 20:10:10 +0100
@@ -18,7 +19,7 @@ The OpenGL and Vulkan layers built every pipeline again on each launch (a hitch 
  create mode 100644 dm/gfx/tests/t_layer_pso_archive.m
 
 diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
-index d6d5093..9da3f05 100644
+index de641062..de0f6ac2 100644
 --- a/dm/gfx/gl/hle_gl.m
 +++ b/dm/gfx/gl/hle_gl.m
 @@ -48,6 +48,7 @@
@@ -39,10 +40,10 @@ index d6d5093..9da3f05 100644
          else g_n_pso++;
      }
 diff --git a/dm/gfx/gl/hle_gl_teardown.inc b/dm/gfx/gl/hle_gl_teardown.inc
-index 1abe253..b1a0089 100644
+index 95ef0b99..f065d445 100644
 --- a/dm/gfx/gl/hle_gl_teardown.inc
 +++ b/dm/gfx/gl/hle_gl_teardown.inc
-@@ -116,6 +116,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
+@@ -125,6 +125,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
      g_map_wait_ns = 10000000000ull;
      g_gl_error = 0; g_compiles = 0;
  
@@ -52,7 +53,7 @@ index 1abe253..b1a0089 100644
      g_samp0 = nil;
 diff --git a/dm/gfx/layer_pso_archive.h b/dm/gfx/layer_pso_archive.h
 new file mode 100644
-index 0000000..42a39bf
+index 00000000..85ccaa7a
 --- /dev/null
 +++ b/dm/gfx/layer_pso_archive.h
 @@ -0,0 +1,391 @@
@@ -448,10 +449,10 @@ index 0000000..42a39bf
 +}
 +#endif
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index 3cf1673..27ee3e9 100644
+index 36272dbd..053a6d09 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -2263,8 +2263,32 @@ static void gfx_drain_worker(void *unused) {
+@@ -2552,8 +2552,32 @@ static void gfx_drain_worker(void *unused) {
      if (background) LOG("[nvn] graphics suspended: in-flight GPU work drained");
      else LOG("[nvn] graphics resumed: in-flight GPU work drained");
  }
@@ -484,7 +485,7 @@ index 3cf1673..27ee3e9 100644
      mtl_arch_save(0, 0);
      atomic_store(&g_archive_handoff, 0);
  }
-@@ -2340,8 +2354,17 @@ __attribute__((constructor)) static void stall_watch_start(void) {
+@@ -2629,8 +2653,17 @@ __attribute__((constructor)) static void stall_watch_start(void) {
      if (bad) LOG("[nvn] DM_STALL_DUMP=%s is not on / off: the stall watchdog runs (the default)", getenv("DM_STALL_DUMP"));
      pthread_t th; if (!pthread_create(&th, NULL, stall_watch, NULL)) pthread_detach(th);
  }
@@ -505,7 +506,7 @@ index 3cf1673..27ee3e9 100644
  // One submission at a time: the Metal replay keeps one command buffer and one upload batch for the submission in progress (nvn_mtl.m g_cb). Fire Emblem: Three Houses initializes two queues and
  // submits on both from two threads; the second submission arrived while the first was replaying and the host stopped with "submit re-entered" at the ninth frame. NVN orders work on different queues only
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 6b66751..082f81f 100644
+index 1ae37482..8da7ae3a 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
 @@ -16,7 +16,7 @@ CLANG = $(CCACHE) clang
@@ -517,7 +518,7 @@ index 6b66751..082f81f 100644
  .DEFAULT_GOAL := t_nvn   # the profile header rule comes first, so keep the default goal as before
  # Regenerated on every make (host_msl_force), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
  $(GAME_H): host_msl_force
-@@ -1293,6 +1293,12 @@ t_gl_msl_src: t_gl_msl_src.m ../gl/hle_gl.m ../gl/gl_aliases.h ../layer_msl.h ..
+@@ -1295,6 +1295,12 @@ t_gl_msl_src: t_gl_msl_src.m ../gl/hle_gl.m ../gl/gl_aliases.h ../layer_msl.h ..
  	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_msl_src.m ../../host/hle.c $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
  check_t_gl_msl_src: t_gl_msl_src
  	MTL_DEBUG_LAYER=1 ./t_gl_msl_src && MTL_DEBUG_LAYER=1 ./t_gl_msl_src off
@@ -532,7 +533,7 @@ index 6b66751..082f81f 100644
  	MTL_DEBUG_LAYER=1 ./t_gl_imports
 diff --git a/dm/gfx/tests/t_layer_pso_archive.m b/dm/gfx/tests/t_layer_pso_archive.m
 new file mode 100644
-index 0000000..42013f0
+index 00000000..c31ddb3c
 --- /dev/null
 +++ b/dm/gfx/tests/t_layer_pso_archive.m
 @@ -0,0 +1,159 @@
@@ -696,7 +697,7 @@ index 0000000..42013f0
 +    }
 +}
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 1472e54..52e65ec 100644
+index 883df194..c692c73e 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
 @@ -43,6 +43,7 @@
@@ -707,7 +708,7 @@ index 1472e54..52e65ec 100644
  static int g_log;
  #define OLOG(...) do { if (g_log) VLOG(__VA_ARGS__); } while (0)
  
-@@ -1995,7 +1996,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -2000,7 +2001,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
              memcpy(p->sc, vs->pScissors, p->nviewport * sizeof *p->sc);
          }
          NSError *err = nil;
@@ -716,7 +717,7 @@ index 1472e54..52e65ec 100644
          if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
          else if ((!tess && !ab_init(p, ST_VERT, pd.vertexFunction, p->vs)) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
              p->pso = nil; ab_free(p); LOG("[vk] [RED] graphics pipeline %s refused: argument-buffer initialization failed", keys);
-@@ -2028,7 +2029,7 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
+@@ -2033,7 +2034,7 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
      }
      @autoreleasepool {
          id<MTLFunction> fn = spec_fn(shader_lib(m, si), stage_fn, st->pSpecializationInfo); NSError *err = nil;
@@ -726,7 +727,7 @@ index 1472e54..52e65ec 100644
          NSUInteger n = p->wg.width * p->wg.height * p->wg.depth;
          if (n > p->cpso.maxTotalThreadsPerThreadgroup) {
 diff --git a/dm/gfx/vk/hle_vk_teardown.inc b/dm/gfx/vk/hle_vk_teardown.inc
-index dc984ef..c81a282 100644
+index dc984efe..c81a2820 100644
 --- a/dm/gfx/vk/hle_vk_teardown.inc
 +++ b/dm/gfx/vk/hle_vk_teardown.inc
 @@ -118,6 +118,7 @@ void dm_vk_teardown(void) { @autoreleasepool {
@@ -737,6 +738,3 @@ index dc984ef..c81a282 100644
      g_lib = nil; lmsl_teardown();   // engine-patches/0538
      dm_msl_trailer_teardown();
      g_ts_set = nil; g_ts_scratch = nil; g_ts_ev = nil; g_ts_ev_val = 0; g_ts_ok = 0;
--- 
-2.54.0 (Apple Git-157)
-

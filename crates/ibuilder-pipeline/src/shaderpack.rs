@@ -97,9 +97,10 @@ pub enum LibraryState {
 pub fn library_state(ctx: &Ctx, tid: &str) -> LibraryState {
     let tid = tid.to_uppercase();
     let tar = format!("{tid}{SHADER_PACK_SUFFIX}");
-    if list_names(ctx.docs.root())
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&tar))
+    if packs_are_the_apps(ctx)
+        && list_names(ctx.docs.root())
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&tar))
     {
         return LibraryState::TarWaiting;
     }
@@ -216,6 +217,8 @@ struct Member {
 }
 
 const MAX_PACK_MEMBERS: usize = 250_000;
+/// What an install leaves free on the disk.
+const INSTALL_MARGIN: u64 = 256 << 20;
 
 fn safe_rel_path(rel: &str) -> Option<PathBuf> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
@@ -232,9 +235,12 @@ fn safe_rel_path(rel: &str) -> Option<PathBuf> {
 }
 
 fn list_members(path: &Path) -> io::Result<Vec<Member>> {
-    let mut ar = tar::Archive::new(fs::File::open(path)?);
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut ar = tar::Archive::new(file);
     let mut out = Vec::new();
-    for e in ar.entries()? {
+    // from header to header by seeking: a pack of 10 GB is not read to be listed
+    for e in ar.entries_with_seek()? {
         if out.len() >= MAX_PACK_MEMBERS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -243,6 +249,7 @@ fn list_members(path: &Path) -> io::Result<Vec<Member>> {
         }
         let e = e?;
         let t = e.header().entry_type();
+        crate::packtar::check_inside(e.raw_file_position(), e.header().entry_size()?, len)?;
         if t.is_pax_global_extensions()
             || t.is_pax_local_extensions()
             || t.is_gnu_longname()
@@ -258,7 +265,7 @@ fn list_members(path: &Path) -> io::Result<Vec<Member>> {
         out.push(Member {
             name,
             is_dir,
-            is_file: t.is_file() || t.is_contiguous(),
+            is_file: crate::packtar::is_file_entry(t),
         });
     }
     Ok(out)
@@ -272,10 +279,63 @@ fn waiting_pack_tars(ctx: &Ctx) -> Vec<String> {
         .collect()
 }
 
-/// The title id a waiting pack's members all sit under, or why the install refuses the whole pack (nothing is deleted on a refusal): what `install_shader_packs` checks before it unpacks.
-fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
-    let members = list_members(path)
-        .map_err(|e| format!("shader pack {name} could not be installed: {e}"))?;
+fn io_error_is_corrupt(e: &io::Error) -> bool {
+    // Any OS-level error (ENOSPC, EACCES, EROFS, EIO, ENOENT, ...) is environmental/transient,
+    // even when wrapped by the `tar` crate's `TarError` (whose `kind()` is `Other`).
+    if e.raw_os_error().is_some() {
+        return false;
+    }
+    if matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = e.get_ref().map(|r| r as _);
+    while let Some(err) = cur {
+        if let Some(ioe) = err.downcast_ref::<io::Error>() {
+            if ioe.raw_os_error().is_some() {
+                return false;
+            }
+            if matches!(
+                ioe.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        cur = err.source();
+    }
+    // `tar` 0.4 reports format/truncation errors (bad checksum, truncated block, size overflow,
+    // non-numeric header field) as `ErrorKind::Other` with no OS error in the chain.
+    e.kind() == io::ErrorKind::Other
+}
+
+fn quarantine_pack_tar(ctx: &Ctx, name: &str, path: &Path, reason: &str) {
+    let mut bad_name = path.as_os_str().to_owned();
+    bad_name.push(".bad");
+    let bad_path = PathBuf::from(bad_name);
+    let _ = fs::remove_file(&bad_path);
+    if fs::rename(path, &bad_path).is_ok() {
+        ctx.log(&format!(
+            "shader pack {name} could not be installed: {reason} (renamed to {name}.bad)"
+        ));
+    } else {
+        ctx.log(&format!(
+            "shader pack {name} could not be installed: {reason}"
+        ));
+    }
+}
+
+/// The title id a waiting pack's members all sit under, or why the install refuses the whole pack (`corrupt == true` when the archive itself is corrupt or truncated and should be quarantined; `false` on a layout refusal or transient I/O error).
+fn pack_tar_id(name: &str, path: &Path) -> Result<String, (String, bool)> {
+    let members = list_members(path).map_err(|e| {
+        let corrupt = io_error_is_corrupt(&e);
+        (
+            format!("shader pack {name} could not be installed: {e}"),
+            corrupt,
+        )
+    })?;
     let mut tops: Vec<String> = members
         .iter()
         .map(|m| m.name.split('/').next().unwrap_or("").to_string())
@@ -301,8 +361,11 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
         } else {
             bad.iter().take(3).copied().collect::<Vec<_>>().join(", ")
         };
-        return Err(format!(
-            "shader pack {name} refused: its members must all sit in one <id>/ folder ({what})"
+        return Err((
+            format!(
+                "shader pack {name} refused: its members must all sit in one <id>/ folder ({what})"
+            ),
+            false,
         ));
     }
     let tid = tops[0].to_uppercase();
@@ -311,8 +374,11 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c)))
     {
-        return Err(format!(
-            "shader pack {name} refused: its folder '{tid}' is not a title id (make it with tools/make_shader_pack.sh)"
+        return Err((
+            format!(
+                "shader pack {name} refused: its folder '{tid}' is not a title id (make it with tools/make_shader_pack.sh)"
+            ),
+            false,
         ));
     }
     Ok(tid)
@@ -326,12 +392,13 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
     fs::create_dir_all(tmp)?;
     let file = fs::File::open(path)?;
     // a pack is a plain (uncompressed) tar: its members can never hold more bytes than the tar itself, so the tar's own size bounds the unpacking (a fixed 16 GiB cap refused
-    // real packs of ~32 GB, issue #36) and still refuses headers that claim more than the file holds (the skeleton counts sizes from headers without reading them)
+    // real packs of ~32 GB, issue #36) and still refuses headers that claim more than the file holds (the skeleton counts sizes from headers without reading them). A packed member
+    // (crate::packtar) says its own size, which it must keep to; the install has checked that the disk has room for all of them.
     let max_bytes = file.metadata()?.len();
     let mut ar = tar::Archive::new(file);
     let mut extracted_members = 0usize;
     let mut extracted_bytes = 0u64;
-    for e in ar.entries()? {
+    for e in ar.entries_with_seek()? {
         extracted_members += 1;
         if extracted_members > MAX_PACK_MEMBERS {
             return Err(io::Error::new(
@@ -348,7 +415,7 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
         {
             continue;
         }
-        if !(t.is_dir() || t.is_file() || t.is_contiguous()) {
+        if !(t.is_dir() || crate::packtar::is_file_entry(t)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "shader pack contains unsupported entry type",
@@ -389,20 +456,30 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
         if let Some(p) = target.parent() {
             fs::create_dir_all(p)?;
         }
+        let stored = e.header().entry_size()?;
         let remaining = max_bytes.saturating_sub(extracted_bytes);
-        let mut out = fs::File::create(&target)?;
-        let n = if skeleton && rel_str.starts_with("b-") {
-            e.header().size()?
-        } else {
-            io::copy(&mut (&mut e as &mut dyn Read).take(remaining + 1), &mut out)?
-        };
-        if n > remaining {
+        if stored > remaining {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("shader pack exceeded its own size ({max_bytes} bytes) when unpacked"),
+                format!(
+                    "shader pack entry '{rel_str}' claims {stored} bytes (exceeds remaining {remaining} bytes)"
+                ),
             ));
         }
-        extracted_bytes += n;
+        crate::packtar::check_inside(e.raw_file_position(), stored, max_bytes)?;
+        extracted_bytes += stored;
+        let mut out = fs::File::create(&target)?;
+        if skeleton && rel_str.starts_with("b-") {
+            continue;
+        }
+        let (expected, head) = crate::packtar::entry_size(&mut e)?;
+        let n = crate::packtar::copy_entry(&mut e, expected, head, &mut out)?;
+        if n != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("shader pack entry '{rel_str}' truncated ({n} of {expected} bytes)"),
+            ));
+        }
     }
     Ok(())
 }
@@ -411,6 +488,9 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
 /// inside one `<id>/` folder; anything else refuses the whole pack (nothing is deleted on a refusal). Returns the ids installed.
 pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
     let mut done = Vec::new();
+    if !packs_are_the_apps(ctx) {
+        return done;
+    }
     if ctx
         .cfg
         .get_or(crate::previous_engine::PREVIOUS_ENGINE_CFG, "0")
@@ -427,7 +507,11 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
         let path = ctx.docs.join(&name);
         let tid = match pack_tar_id(&name, &path) {
             Ok(tid) => tid,
-            Err(why) => {
+            Err((why, true)) => {
+                quarantine_pack_tar(ctx, &name, &path, &why);
+                continue;
+            }
+            Err((why, false)) => {
                 ctx.log(&why);
                 continue;
             }
@@ -436,14 +520,33 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
         let mut tmp_name = dest.as_os_str().to_owned();
         tmp_name.push(".part");
         let tmp = PathBuf::from(tmp_name);
-        // `Err((e, true))`: the archive itself is refused (corrupt or not a pack); `false`: a passing failure (disk full,
-        // the install's rename) that leaves the archive as it is for the next try
+        // `Err((e, true))`: the archive itself is refused (corrupt, truncated, or not a pack: `InvalidData` / `UnexpectedEof`); `false`: a passing or environmental failure
+        // (disk full, permission, read-only fs, transient I/O) that leaves the archive as it is for the next try.
         let result = (|| -> Result<(), (io::Error, bool)> {
+            // the pack in place stays until the new one is whole: room for all of it, or nothing is written (this runs before every boot, and it filled the disk each time)
+            let need = crate::packtar::unpacked_size(&path)
+                .map_err(|e| {
+                    let corrupt = io_error_is_corrupt(&e);
+                    (e, corrupt)
+                })?
+                .saturating_add(INSTALL_MARGIN);
+            let free = crate::sys::free_bytes(ctx.docs.root());
+            if free >= 0 && (free as u64) < need {
+                return Err((
+                    io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        format!(
+                            "place insuffisante : il faut {} et il reste {}",
+                            gib_text(need as f64),
+                            gib_text(free as f64)
+                        ),
+                    ),
+                    false,
+                ));
+            }
             unpack_pack_tar(&path, &tid, &tmp, false).map_err(|e| {
-                let passing = e.kind() == io::ErrorKind::StorageFull
-                    || e.raw_os_error() == Some(libc::ENOSPC)
-                    || e.raw_os_error() == Some(libc::EDQUOT);
-                (e, !passing)
+                let corrupt = io_error_is_corrupt(&e);
+                (e, corrupt)
             })?;
             crate::shaders::install_pack(&tmp, &dest).map_err(|e| (e, false))?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
             Ok(())
@@ -469,18 +572,7 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
                 rmtree(&tmp); // a half-extracted `.part` is of no use to anyone and takes the room of the next try
                 // Quarantine the corrupt/refused archive so the app does not treat it as an installed pack
                 // and every subsequent build does not fail on it again.
-                let mut bad_name = path.as_os_str().to_owned();
-                bad_name.push(".bad");
-                let bad_path = PathBuf::from(bad_name);
-                let _ = fs::remove_file(&bad_path);
-                let quarantined = fs::rename(&path, &bad_path).is_ok();
-                if quarantined {
-                    ctx.log(&format!(
-                        "shader pack {name} could not be installed: {e} (renamed to {name}.bad)"
-                    ));
-                } else {
-                    ctx.log(&format!("shader pack {name} could not be installed: {e}"));
-                }
+                quarantine_pack_tar(ctx, &name, &path, &e.to_string());
             }
         }
     }
@@ -534,7 +626,8 @@ pub fn pending_install_view(ctx: &Ctx, tid: &str) -> Option<ScratchDir> {
 /// the shader map: engine-patches/0545's `DM_PSO_SEEN_FIRST` builds the seed's tasks that name them first; without it the seed keeps its own order) and `bench.tsv`.
 /// `pso_manifest.tsv.gz` is the same seed list gzipped (NX2Apple v1.5.3 ships it so for 326 of its 327 games; the host reads it BEFORE `pso_manifest.tsv`: [`crate::seedlist`]).
 /// The split's own tables (`shader_map`, `shader_pairs`, `pso_pairs`, `shader_facts`, `c1_full`, `cb_extent`) are never in this list: they belong to the library they were made with.
-pub const PACK_INPUT_TABLES: [&str; 8] = [
+/// `bc3_keep_rgba8.tsv` (the BC3 textures kept as RGBA8 on a GPU without BC, read by `nvn_mtl.m keep_load` BESIDE the shader map; `DM_NO_BC_ASTC_KEEP_TABLE` overrides the path).
+pub const PACK_INPUT_TABLES: [&str; 9] = [
     "bf_want.tsv",
     "dual_want.tsv",
     "geo_mesh.tsv",
@@ -543,6 +636,7 @@ pub const PACK_INPUT_TABLES: [&str; 8] = [
     "pso_manifest.tsv",
     "shader_seen.tsv",
     "bench.tsv",
+    "bc3_keep_rgba8.tsv",
 ];
 
 /// A table bigger than this is not copied by a top-up (the largest registered `pso_manifest.tsv` is about 3 MiB, Ocarina of Time's upstream one about 25 MB with its pipeline rows, and
@@ -575,6 +669,8 @@ fn table_changes_the_build(name: &str, text: &str) -> bool {
 /// Then, for the three start-time tables only (`pso_manifest.tsv`, `shader_seen.tsv`, `bench.tsv`), a NEWER copy the upstream refresh kept in `Documents/profiles-refresh/<id>/` replaces the pack's own
 /// ([`refresh_pack_tables`]: atomic, the old file kept as `<name>.prev`, the `G` rows and the shader chain handled as that function says): the one exception to "never overwrites".
 ///
+/// Last, the start-time lists of a collection's other programs are added to the pack's own ([`merge_program_lists`]).
+///
 /// What it cannot do is make the library use a table it was built without: a table that the BUILD reads (`bf_want`, `geo_mesh`, `shader_facts_manual`, the `G` rows of
 /// `pso_manifest`) and that was absent when this pack was built means the library lacks the variants it names; that is said ([ORANGE]) with the way to build it again. `pso_manifest.tsv`'s
 /// seed list and `bench.tsv` are read at a start, so they take effect at the next boot.
@@ -597,7 +693,7 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
     let sources = crate::tsv::game_table_sources(&ctx.docs.profile_derived(), &ctx.bundle, tid);
     for name in PACK_INPUT_TABLES {
         let is_seed = matches!(name, crate::seedlist::SEED_GZ | crate::seedlist::SEED_TSV);
-        let replacing_empty_seed = is_seed && pfs.has_seed() && pfs.seed_lines() == Some(0);
+        let replacing_empty_seed = is_seed && pfs.has_seed() && pfs.own_seed_lines() == Some(0);
         if is_seed && pfs.has_seed() && !replacing_empty_seed {
             continue; // keep existing non-empty .tsv (for refresh_pack_tables census+merge) or .gz (never pull obsolete .tsv beside it)
         }
@@ -654,6 +750,7 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
         }
     }
     refresh_pack_tables(ctx, tid, pfs, &mut added, &mut build_inputs);
+    merge_program_lists(ctx, tid, pfs);
     if !added.is_empty() {
         pfs.say(ctx, &format!("shader pack: Documents/shaders/{tid} topped up with its game's tables it lacked: {} (files the pack has were not touched)", added.join(", ")));
     }
@@ -672,6 +769,7 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
 /// `Documents/shaders/<id>/refresh-applied.txt`: which refreshed table each file of the pack was made from, one `name<TAB>blob<TAB>commit<TAB>status` line each
 /// (`applied`, `same` as the pack's, `kept` the pack's own because the new one names fewer of the library's shaders). A table whose blob the stamp already holds is
 /// not read again, so a start with nothing new costs one small file. Not a `.tsv`: no stage reads it as a table.
+/// `programs:<name>` lines are [`merge_program_lists`]'s: the fingerprints of the lists it read and of the one it wrote.
 pub const REFRESH_STAMP: &str = "refresh-applied.txt";
 
 pub(crate) type Stamp = BTreeMap<String, (String, String, String)>;
@@ -781,6 +879,9 @@ fn census(path: &Path, name: &str, keys: &std::collections::HashSet<String>) -> 
             return Ok(c);
         }
         let l = line.trim_ascii();
+        if l == PROGRAMS_MARK.as_bytes() {
+            return Ok(c); // the other programs' rows: a refreshed list of this program is weighed against its own
+        }
         if l.is_empty() || l[0] == b'#' {
             continue;
         }
@@ -812,61 +913,213 @@ fn census(path: &Path, name: &str, keys: &std::collections::HashSet<String>) -> 
 }
 
 /// `new`'s rows without its `G` rows, then `old`'s `G` rows: the seed rows of the newer manifest and the mesh pairs the library was built from.
-fn write_merged_manifest(new: &Path, old: &Path, to: &Path, gzip_out: bool) -> io::Result<()> {
-    use io::{BufRead, Write};
-    fn copy_merged<W: Write>(new: &Path, old: &Path, out: &mut W) -> io::Result<()> {
-        let mut line = Vec::new();
-        let mut r = io::BufReader::with_capacity(64 << 10, crate::seedlist::open_list(new)?);
-        let mut ends_open = false;
-        loop {
-            line.clear();
-            if r.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            if line.starts_with(b"G\t") {
-                continue;
-            }
-            out.write_all(&line)?;
-            ends_open = !line.ends_with(b"\n");
+fn copy_merged(new: &Path, old: &Path, out: &mut impl io::Write) -> io::Result<()> {
+    use io::BufRead;
+    let mut line = Vec::new();
+    let mut r = io::BufReader::with_capacity(64 << 10, crate::seedlist::open_list(new)?);
+    let mut ends_open = false;
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            break;
         }
-        if ends_open {
-            out.write_all(b"\n")?;
+        if line.starts_with(b"G\t") {
+            continue;
         }
-        let mut r = io::BufReader::with_capacity(64 << 10, crate::seedlist::open_list(old)?);
-        loop {
-            line.clear();
-            if r.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            if line.starts_with(b"G\t") {
-                out.write_all(&line)?;
-                if !line.ends_with(b"\n") {
-                    out.write_all(b"\n")?;
-                }
-            }
-        }
-        Ok(())
+        out.write_all(&line)?;
+        ends_open = !line.ends_with(b"\n");
     }
+    if ends_open {
+        out.write_all(b"\n")?;
+    }
+    let mut r = io::BufReader::with_capacity(64 << 10, crate::seedlist::open_list(old)?);
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.starts_with(b"G\t") {
+            out.write_all(&line)?;
+            if !line.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes a list with `rows`, gzipped or plain
+fn write_list(
+    to: &Path,
+    gzip_out: bool,
+    rows: impl Fn(&mut dyn io::Write) -> io::Result<()>,
+) -> io::Result<()> {
+    use io::Write;
     let file = fs::File::create(to)?;
     if gzip_out {
         let mut gz =
             flate2::write::GzEncoder::new(io::BufWriter::new(file), flate2::Compression::default());
-        copy_merged(new, old, &mut gz)?;
+        rows(&mut gz)?;
         gz.finish()?.flush()
     } else {
         let mut out = io::BufWriter::new(file);
-        copy_merged(new, old, &mut out)?;
+        rows(&mut out)?;
         out.flush()
     }
 }
 
+/// The line a merged list has before the rows of the collection's other programs ([`merge_program_lists`])
+const PROGRAMS_MARK: &str = "# the other programs of this collection";
+
+/// `own` (a list as the pack holds it, merged before or not) with the rows of `programs` it lacks after [`PROGRAMS_MARK`]. Their `G` rows (mesh pairs, stage 3's input) are left out:
+/// the library was not built from them.
+fn with_program_rows(own: &[u8], programs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(own.len());
+    for line in own.split_inclusive(|b| *b == b'\n') {
+        if line.trim_ascii() == PROGRAMS_MARK.as_bytes() {
+            break;
+        }
+        out.extend_from_slice(line);
+    }
+    if out.last().is_some_and(|b| *b != b'\n') {
+        out.push(b'\n');
+    }
+    let own = out.clone();
+    fn lines(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+        list.split(|b| *b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+    }
+    let mut have: std::collections::HashSet<&[u8]> = lines(&own).collect();
+    let mut marked = false;
+    for row in programs.iter().flat_map(|p| lines(p)) {
+        if row.is_empty() || row[0] == b'#' || row.starts_with(b"G\t") || !have.insert(row) {
+            continue;
+        }
+        if !marked {
+            marked = true;
+            out.extend_from_slice(PROGRAMS_MARK.as_bytes());
+            out.push(b'\n');
+        }
+        out.extend_from_slice(row);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The start-time lists of a collection's other programs (Assassin's Creed: The Ezio Collection: Brotherhood and Revelations have their own table folders, `<id>` + 1, + 2...) added to the
+/// pack's own (C2-C-3.30): every program draws with the one library, and the host reads the one list beside its shader map, whichever program is started. The seed list is made when the
+/// first program has none; `shader_seen.tsv` is not: it says which shaders come first, and with only another program's this one's own would come last. Done again when a refresh or an app
+/// update changed one of the lists; else a start reads their fingerprints and writes nothing. Real or dry as `pfs` is.
+fn merge_program_lists(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) {
+    use crate::seedlist::{SEED_GZ, SEED_TSV};
+    use crate::shaders::file_fingerprint;
+    let derived = ctx.docs.profile_derived();
+    let tables = |id: &str| crate::tsv::game_table_sources(&derived, &ctx.bundle, id);
+    // the profile's `programs` row (« 1=0100670014482001 2=0100670014482002 »; a Switch 2 edition's id is not this one's + 1); the derived table of an earlier app may lack it
+    let programs: Vec<Vec<PathBuf>> = tables(tid)
+        .iter()
+        .filter_map(|d| crate::tsv::Game::load(d).ok())
+        .map(|g| g.get_or("programs", ""))
+        .find(|row| !row.trim().is_empty())
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| Some(p.split_once('=')?.1.to_uppercase()))
+        .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id != tid)
+        .map(|id| tables(&id))
+        .collect();
+    if programs.is_empty() {
+        return;
+    }
+    // a list made here is the plain one: beside a `.gz` the game's own `.tsv`, bundled or refreshed later, is never taken
+    let seed = if pfs.is_file(SEED_GZ) {
+        SEED_GZ
+    } else {
+        SEED_TSV
+    };
+    for (name, forms) in [
+        (seed, &[SEED_GZ, SEED_TSV][..]),
+        ("shader_seen.tsv", &["shader_seen.tsv"][..]),
+    ] {
+        let absent = pfs.lstat(name).is_none();
+        if absent && name != seed {
+            continue;
+        }
+        let lists: Vec<PathBuf> = programs
+            .iter()
+            .filter_map(|dirs| {
+                dirs.iter()
+                    .flat_map(|d| forms.iter().map(|f| d.join(f)))
+                    .find(|p| is_file(p))
+            })
+            .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= TOP_UP_MAX_BYTES))
+            .collect();
+        if lists.is_empty() {
+            continue;
+        }
+        let key = format!("programs:{name}");
+        let read: Vec<String> = lists.iter().map(|p| file_fingerprint(p)).collect();
+        let stamp_of = |written: Option<&Path>| {
+            let written = written.map(file_fingerprint).unwrap_or_default();
+            (read.join(","), written, "merged".to_string())
+        };
+        if let Some(p) = pfs.path(name)
+            && pfs.stamp.get(&key) == Some(&stamp_of(Some(&p)))
+        {
+            continue;
+        }
+        let own = match pfs.list_bytes(name) {
+            Some(text) => text,
+            None if absent => Vec::new(),
+            None => continue, // damaged, or not a file of ours: the host cannot read it either
+        };
+        let rows: Vec<Vec<u8>> = lists
+            .iter()
+            .filter_map(|p| crate::seedlist::read_list(p))
+            .collect();
+        let merged = with_program_rows(&own, &rows);
+        if merged != own {
+            let lines = data_lines(&merged) - data_lines(&with_program_rows(&own, &[]));
+            match pfs.put(name, Planned::Bytes(merged), Put::new_file(name == SEED_GZ)) {
+                Ok(()) => pfs.say(
+                    ctx,
+                    &format!(
+                        "shader pack: {name} of {tid} holds {lines} rows of the collection's other programs too ({} list(s)): they draw with the same library",
+                        lists.len()
+                    ),
+                ),
+                Err(e) => {
+                    pfs.say(
+                        ctx,
+                        &format!("shader pack: {name} of {tid} could not take the rows of the collection's other programs: {e}"),
+                    );
+                    continue;
+                }
+            }
+        }
+        let written = pfs.path(name);
+        pfs.stamp.insert(key, stamp_of(written.as_deref()));
+        if !pfs.dry {
+            write_stamp(pfs.pack, &pfs.stamp);
+        }
+    }
+}
+
+/// The data lines of a list, as the host counts them (`seedlist::count_rows`)
+fn data_lines(list: &[u8]) -> u64 {
+    list.split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty() && l[0] != b'#')
+        .count() as u64
+}
+
 // ---- one pack folder, written or only planned ---------------------------------------------------------------------------------------------
 
-/// A file a dry run would have written into the pack: a copy of `src`, or a seed list merged from the newer `new` and the pack's own `old` (its `G` rows: [`write_merged_manifest`]).
+/// A file a dry run would have written into the pack: a copy of `src`, a seed list merged from the newer `new` and the pack's own `old` (its `G` rows: [`copy_merged`]), or a list's
+/// text.
 #[derive(Clone, Debug)]
 enum Planned {
     Copy(PathBuf),
     Merged { new: PathBuf, old: PathBuf },
+    Bytes(Vec<u8>),
 }
 
 /// How [`PackFs::put`] puts a file in place
@@ -979,8 +1232,20 @@ impl<'a> PackFs<'a> {
     fn path(&self, name: &str) -> Option<PathBuf> {
         match self.over.get(name) {
             Some(Planned::Copy(p)) => Some(p.clone()),
-            Some(Planned::Merged { .. }) => None,
+            Some(Planned::Merged { .. } | Planned::Bytes(_)) => None,
             None => self.disk(name).filter(|p| fs::symlink_metadata(p).is_ok()),
+        }
+    }
+    /// The text of the pack's list `name`, inflated (`None`: absent, or damaged)
+    fn list_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        match self.over.get(name) {
+            Some(Planned::Merged { new, old }) => {
+                let mut text = Vec::new();
+                copy_merged(new, old, &mut text).ok()?;
+                Some(text)
+            }
+            Some(Planned::Bytes(text)) => Some(text.clone()),
+            _ => crate::seedlist::read_list(&self.path(name)?),
         }
     }
     /// The shader keys of the pack's map ([`shader_map_keys`])
@@ -1001,6 +1266,7 @@ impl<'a> PackFs<'a> {
                     crate::seedlist::count_rows(new)?;
                     crate::seedlist::count_rows(old)?;
                 }
+                Planned::Bytes(_) => {}
             }
             self.over.insert(name.to_string(), what);
             return Ok(());
@@ -1010,7 +1276,10 @@ impl<'a> PackFs<'a> {
         let r = (|| -> io::Result<()> {
             match &what {
                 Planned::Copy(src) => fs::copy(src, &tmp).map(|_| ())?,
-                Planned::Merged { new, old } => write_merged_manifest(new, old, &tmp, how.gz)?,
+                Planned::Merged { new, old } => {
+                    write_list(&tmp, how.gz, |mut out| copy_merged(new, old, &mut out))?
+                }
+                Planned::Bytes(text) => write_list(&tmp, how.gz, |out| out.write_all(text))?,
             }
             if how.exclusive && fs::symlink_metadata(&dest).is_ok() {
                 return Err(io::Error::new(
@@ -1032,8 +1301,18 @@ impl<'a> PackFs<'a> {
         }
         r
     }
+    /// [`PackFs::seed_lines`] without the rows [`merge_program_lists`] added: a list that holds only those still takes the game's own
+    fn own_seed_lines(&self) -> Option<u64> {
+        let name = [crate::seedlist::SEED_GZ, crate::seedlist::SEED_TSV]
+            .into_iter()
+            .find(|n| self.is_file(n))?;
+        if !self.stamp.contains_key(&format!("programs:{name}")) {
+            return self.seed_lines();
+        }
+        Some(data_lines(&with_program_rows(&self.list_bytes(name)?, &[])))
+    }
     /// The data lines of the seed list the host reads beside this pack's shader map (`seedlist::seed_in`: the `.gz` when it is a file, else the `.tsv`), counted as the host counts
-    /// them; a planned merge is counted as [`write_merged_manifest`] writes it: the newer list's rows but its `G` rows, then the pack's own `G` rows. `None`: no list it can read.
+    /// them; a planned merge is counted as [`copy_merged`] writes it: the newer list's rows but its `G` rows, then the pack's own `G` rows. `None`: no list it can read.
     fn seed_lines(&self) -> Option<u64> {
         let name = if self.is_file(crate::seedlist::SEED_GZ) {
             crate::seedlist::SEED_GZ
@@ -1048,6 +1327,7 @@ impl<'a> PackFs<'a> {
                 );
                 Some(n.data - n.g + o.g)
             }
+            Some(Planned::Bytes(text)) => Some(data_lines(text)),
             Some(Planned::Copy(p)) => crate::profile::seed_list_lines(p).ok(),
             None => crate::profile::seed_list_lines(&self.disk(name)?).ok(),
         }
@@ -1413,6 +1693,8 @@ static TOOL_MEMO: AtomicBool = AtomicBool::new(false);
 static FAST_BOOT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static MSL_MINIFY: AtomicBool = AtomicBool::new(false);
 static LIB_DEDUP: AtomicBool = AtomicBool::new(false);
+/// stage 3's build checks the free space once it knows what it has to translate (off outside it: a live translation writes a few shaders)
+static SPACE_GATE: AtomicBool = AtomicBool::new(false);
 static SINGLE_FILE_CAS: AtomicBool = AtomicBool::new(false);
 static LAZY_VARIANTS: AtomicBool = AtomicBool::new(false);
 static PIPELINED_PREP: AtomicBool = AtomicBool::new(false);
@@ -1477,6 +1759,12 @@ pub fn set_lib_dedup(on: bool) {
 }
 pub fn lib_dedup() -> bool {
     LIB_DEDUP.load(Ordering::Relaxed)
+}
+pub fn set_space_gate(on: bool) {
+    SPACE_GATE.store(on, Ordering::Relaxed);
+}
+pub fn space_gate() -> bool {
+    SPACE_GATE.load(Ordering::Relaxed)
 }
 pub fn set_single_file_cas(on: bool) {
     SINGLE_FILE_CAS.store(on, Ordering::Relaxed);
@@ -1561,16 +1849,37 @@ pub fn fast_boot_wanted(ctx: &Ctx) -> u8 {
 pub fn msl_minify_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_minify")
 }
+/// Identical files of the library share one range of the image: on, unless the run's config says `shader_dedup=0`. No shader changes, only the image's size (five libraries: 14 to 83 % less).
+/// The app's `shader_dedup` row is not read: older versions wrote it with the minify switch (0 when that went off), so it never said what the player wanted of this.
 pub fn lib_dedup_wanted(ctx: &Ctx) -> bool {
-    app_bool_setting(ctx, "shader_dedup")
+    ctx.cfg.get_or("shader_dedup", "1").trim() != "0"
 }
 /// FP16 relaxation of the pixel shaders: the app's `shader_fp16_relax` (Réglages › Expérimental), or a developer's `DM_SHADER_FP16=1`. Off by default.
 pub fn fp16_relax_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_fp16_relax") || experimental_env("DM_SHADER_FP16")
 }
 /// Structural deduplication of the `.metal` outputs: the app's `shader_struct_dedup` (Réglages › Expérimental). Off by default.
+/// Nothing to gain on the games measured (2026-12-23): Asterix's 20,956 shaders have no two sources that differ by naming only, nor have the `.metal` files of four other games'
+/// libraries (Horizon Chase 2, Super Mario 3D All-Stars, DOA Xtreme 3 Scarlet, Plants vs. Zombies BfN); equal sources are equal bytes, which the library keeps once with or without it.
 pub fn struct_dedup_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_struct_dedup")
+}
+/// The translator without its DebugMode: the app's « Traducteur optimisé (expérimental) » (`xlate_optimized`, Réglages). Off by default.
+pub fn xlate_optimized_wanted(ctx: &Ctx) -> bool {
+    app_bool_setting(ctx, "xlate_optimized")
+}
+/// The byte by byte search of the files no reader opens, forced on every game: the app's « Recherche générique de shaders (expérimental) » (`shader_carve`), else a
+/// developer's `IBUILDER_SHADER_CARVE`. The split gets it as `SplitRequest::carve`; its default, the search only when a format is not recognized, counts as off.
+pub fn shader_carve_wanted(ctx: &Ctx) -> bool {
+    crate::shaders::app_setting(ctx, "shader_carve")
+        .filter(|v| !v.is_empty())
+        .or_else(|| crate::env::rust_option("IBUILDER_SHADER_CARVE"))
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "yes" | "true"
+            )
+        })
 }
 /// OpenGL shaders kept from one session to the next: the app's « Shaders OpenGL gardés d'une session à l'autre (expérimental) » (`shader_gl_capture`). Off by
 /// default. On, every boot of a game with an NVN or GL layer pack captures the GLSL it compiles (`DM_GL_CAPTURE`) and the next boot translates it (crate::glcapture).
@@ -1598,7 +1907,7 @@ pub fn air_emit_wanted(ctx: &Ctx) -> bool {
 /// `ibuilder_shader_pack_sync_key`): the same sources in the same order, so what the sync matches and what stage 3 builds cannot drift apart.
 pub fn air_emit_wanted_for(ctx: &Ctx, tid: Option<&str>) -> bool {
     if let Some(tid) = tid
-        && let Ok(text) = std::fs::read_to_string(ctx.docs.game_dir(tid).join("settings.tsv"))
+        && let Ok(text) = crate::util::read_text(&ctx.docs.game_dir(tid).join("settings.tsv"))
     {
         for line in text.lines() {
             let trimmed = line.trim();
@@ -1789,10 +2098,18 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
         ctx.log(&format!("shader cache: [RED] {} cannot be made ({e}): this build keeps its cache in its work folder", dir.display()));
         return None;
     }
+    let own_tid = ctx.title_id().unwrap_or_default();
+    let other_paused = crate::shaders::other_paused_work_exists(&ctx.shader_packs, &own_tid);
     for name in list_names(&dir) {
         let Some(why) = stale_cache_reason(&name, chain) else {
             continue;
         };
+        if other_paused {
+            ctx.log(&format!(
+                "shader cache: {name} kept for another paused build ({why})"
+            ));
+            continue;
+        }
         let path = dir.join(&name);
         // `remove_file` cannot remove a folder (and `remove_dir_all` follows no link: a symlink is a file here)
         let removed = if fs::symlink_metadata(&path)
@@ -1810,7 +2127,7 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
     }
     let limit = cache_limit_bytes(ctx) as f64;
     let have = folder_bytes(&dir);
-    if have as f64 > limit && cache_keep_effective(ctx) && !resuming {
+    if have as f64 > limit && cache_keep_effective(ctx) && !resuming && !other_paused {
         // a kept cache that outgrew its limit loses its least recently used entries, not all of them
         let st = prune_lru(&dir, limit as u64);
         ctx.log(&format!(
@@ -1820,11 +2137,16 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
             st.removed_files,
             gib_text(st.removed_bytes as f64)
         ));
-    } else if have as f64 > limit && resuming {
+    } else if have as f64 > limit && (resuming || other_paused) {
         ctx.log(&format!(
-            "shader cache: {} is over the {} limit, kept for now: this build resumes an interrupted one that left its shaders in it",
+            "shader cache: {} is over the {} limit, kept for now: {}",
             gib_text(have as f64),
-            gib_text(limit)
+            gib_text(limit),
+            if resuming {
+                "this build resumes an interrupted one that left its shaders in it"
+            } else {
+                "another paused build still needs its shaders in it"
+            }
         ));
     } else if have as f64 > limit {
         rmtree(&dir);
@@ -2098,6 +2420,97 @@ mod stale_cache_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// C2-C-3.30: the lists of a collection's other programs are in the shared pack, once, whatever the first program has, and stay there when its own list changes
+    #[test]
+    fn a_collections_pack_lists_the_shaders_of_every_program() {
+        use crate::testutil::write;
+        let d = crate::testutil::TempDir::new("programs-lists");
+        let mut ctx = Ctx::builder(d.path()).build();
+        ctx.bundle = d.join("app");
+        let (tid, two, three) = (
+            "0100670014482000",
+            "0100670014482001",
+            "0400670014482002", // a Switch 2 edition: another prefix
+        );
+        let games = ctx.bundle.join("dm/games");
+        write(
+            games.join(tid).join("game.tsv"),
+            format!("programs\t1={two} 2={three}\n"),
+        );
+        write(
+            games.join(two).join("pso_manifest.tsv"),
+            "# head\r\nR\taa\r\nR\tbb\r\nG\tv\tf\r\n",
+        );
+        write(
+            games.join(two).join("shader_seen.tsv"),
+            "key\tstage\ns2\tv\n",
+        );
+        write(games.join(three).join("pso_manifest.tsv"), "R\tbb\nR\tcc");
+        let pack = ctx.shader_packs.join(tid);
+        write(
+            pack.join("shader_map.tsv"),
+            "package\tindex\tstage\tdm_ctl_sha16\tsource\np\t0\tv\tabc\ts\n",
+        );
+        let listed = |name: &str| -> Vec<String> {
+            crate::seedlist::read_list_text(&pack.join(name))
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        };
+        // the first program has no list at all: the others' make one, a plain one that the game's own takes the place of in either form; `shader_seen.tsv` is an order, and is not made
+        top_up_pack(&ctx, tid, &pack);
+        assert_eq!(listed("pso_manifest.tsv"), ["R\taa", "R\tbb", "R\tcc"]);
+        let plain = games.join(tid).join("pso_manifest.tsv");
+        write(&plain, "R\t00\n");
+        top_up_pack(&ctx, tid, &pack);
+        assert_eq!(
+            listed("pso_manifest.tsv"),
+            ["R\t00", "R\taa", "R\tbb", "R\tcc"]
+        );
+        fs::remove_file(&plain).unwrap();
+        for f in ["pso_manifest.tsv", REFRESH_STAMP] {
+            fs::remove_file(pack.join(f)).unwrap();
+        }
+        top_up_pack(&ctx, tid, &pack);
+        assert!(!pack.join("shader_seen.tsv").exists());
+        // an app that carries its own list: it takes the place of that one, and the others' follow it
+        let own = "# own\nR\t11\nR\taa\nG\tx\ty";
+        crate::testutil::write(games.join(tid).join("pso_manifest.tsv.gz"), own);
+        write(
+            games.join(tid).join("shader_seen.tsv"),
+            "key\tstage\ns1\tv\n",
+        );
+        top_up_pack(&ctx, tid, &pack);
+        let all = ["R\t11", "R\taa", "G\tx\ty", "R\tbb", "R\tcc"];
+        assert_eq!(listed("pso_manifest.tsv.gz"), all);
+        assert_eq!(listed("shader_seen.tsv"), ["key\tstage", "s1\tv", "s2\tv"]);
+        assert_eq!(predicted_seed_lines(&ctx, tid), Some(5), "all of them");
+        // nothing changed: nothing is written
+        let before = crate::testutil::tree_listing(&pack);
+        let modified = || {
+            fs::metadata(pack.join("pso_manifest.tsv.gz"))
+                .and_then(|m| m.modified())
+                .unwrap()
+        };
+        let at = modified();
+        top_up_pack(&ctx, tid, &pack);
+        assert_eq!(crate::testutil::tree_listing(&pack), before);
+        assert_eq!(modified(), at);
+        // a list replaced under it (a refresh): the others' rows are added again
+        write(pack.join("pso_manifest.tsv.gz"), "R\t22\n");
+        top_up_pack(&ctx, tid, &pack);
+        assert_eq!(
+            listed("pso_manifest.tsv.gz"),
+            ["R\t22", "R\taa", "R\tbb", "R\tcc"]
+        );
+        // a game that is no collection: untouched
+        write(games.join(tid).join("game.tsv"), "name\tx\n");
+        write(pack.join("pso_manifest.tsv.gz"), "R\t33\n");
+        top_up_pack(&ctx, tid, &pack);
+        assert_eq!(listed("pso_manifest.tsv.gz"), ["R\t33"]);
+    }
+
     #[test]
     fn top_up_pack_replaces_empty_seed_tsv_with_non_empty_tsv_but_skips_empty_source() {
         let root = std::env::temp_dir().join(format!("hc-empty-seed-tsv-{}", std::process::id()));
@@ -2337,6 +2750,54 @@ mod stale_cache_tests {
         )
         .unwrap();
         assert_eq!(crate::profile::pso_nowait_default(&ctx, tid), "0");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncated_pack_tar_is_quarantined_to_bad() {
+        let root =
+            std::env::temp_dir().join(format!("ibuilder-shaderpack-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("Documents");
+        let bundle = root.join("Bundle");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+
+        let tid = "0100000000010000";
+        let tar_path = docs.join(format!("{tid}{SHADER_PACK_SUFFIX}"));
+        {
+            let mut builder = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+            let payload = vec![b'A'; 4096];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("{tid}/shader_map.tsv"), &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        // Truncate inside the entry payload (header is 512 bytes, keep only 1024 bytes total).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tar_path)
+            .unwrap()
+            .set_len(1024)
+            .unwrap();
+
+        let ctx = Ctx::builder(&docs).bundle(&bundle).build();
+        let installed = install_shader_packs(&ctx);
+        assert!(installed.is_empty());
+        assert!(
+            !tar_path.exists(),
+            "truncated .shaders.tar must be quarantined"
+        );
+        let bad_path = docs.join(format!("{tid}{SHADER_PACK_SUFFIX}.bad"));
+        assert!(
+            bad_path.exists(),
+            "truncated .shaders.tar must be renamed to .bad"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

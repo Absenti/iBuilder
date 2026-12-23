@@ -291,3 +291,59 @@ pub fn scan(n: &Nup, program: Option<u32>) -> Result<Scan> {
         siblings,
     })
 }
+
+/// Summary of one program inside a `.nup` container (R9-H9: `--program` / `--package`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NupProgramInfo {
+    pub index: u32,
+    pub program_id: u64,
+    pub has_base: bool,
+    pub versions: Vec<u32>,
+}
+
+/// List every program and its available update versions inside `n`, sorted by program index.
+pub fn list_programs(n: &Nup) -> Result<Vec<NupProgramInfo>> {
+    let sc = scan(n, None)?;
+    let mut out = Vec::with_capacity(1 + sc.siblings.len());
+    let primary_idx = (sc.program_id & 0xfff) as u32;
+    out.push(NupProgramInfo {
+        index: primary_idx,
+        program_id: sc.program_id,
+        has_base: sc.base.is_some(),
+        versions: sc.versions.keys().copied().collect(),
+    });
+    for (&idx, sib) in &sc.siblings {
+        out.push(NupProgramInfo {
+            index: idx,
+            program_id: sib.program_id,
+            has_base: sib.base.is_some(),
+            versions: sib.updates.keys().copied().collect(),
+        });
+    }
+    out.sort_by_key(|p| p.index);
+    Ok(out)
+}
+
+/// Format all programs and update versions in the `.nup` at `path` as TSV lines:
+/// `<index>\t<program_id_hex>\t<has_base:0|1>\t<v1,v2,...>` (R9-H9).
+pub fn list_programs_tsv(path: &std::path::Path) -> Result<String> {
+    let n = Nup::open(path)?;
+    let progs = list_programs(&n)?;
+    let mut text = String::new();
+    for p in progs {
+        let vers = p
+            .versions
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        text.push_str(&format!(
+            "{}\t{:016X}\t{}\t{}\n",
+            p.index,
+            p.program_id,
+            if p.has_base { 1 } else { 0 },
+            vers
+        ));
+    }
+    Ok(text)
+}

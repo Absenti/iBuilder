@@ -171,6 +171,7 @@ FORCE_INLINE int LZ5_decompress_generic(
             if (ip + length > iend || op + length > oend) { LZ5_LOG_DECOMPRESS("UNCOMPRESSED  ip[%p]+length[%d] > iend[%p]\n", ip, length, iend); goto _output_error; }
             memcpy(op, ip, length);
             op += length;
+            outputSize -= (int)length;
             ip += length;
             if ((partialDecoding) && (op >= oexit)) break;
 #ifdef LZ5_STATS

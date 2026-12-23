@@ -124,5 +124,8 @@ fn run() -> Result<(), String> {
     if let Some(m) = &r.match_tsv {
         w(p("match.tsv"), m)?;
     }
+    if let Some(t) = &r.cheat_trampolines {
+        w(outdir.join("cheat_trampolines.tsv"), t)?;
+    }
     Ok(())
 }

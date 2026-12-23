@@ -197,11 +197,18 @@ scan() {   # scan <rule> <detail> <ERE>
     text_hit_allowed "$PREFIX$p" "$sz" || hit "$1" "$p" "$2"
   done
 }
-scan private-key 'holds a private key block' 'BEGIN [A-Z0-9 ]*PRIVATE KEY'
-scan key-line    'has a master_key line (prod.keys format)'        'master_key_[0-9a-f]{2}[[:space:]]*='
-scan key-line    'has a header_key line (prod.keys format)'        'header_key[[:space:]]*='
-scan key-line    'has a titlekek line (prod.keys format)'          'titlekek_[0-9a-f]{2}[[:space:]]*='
-scan key-line    'has a key_area_key line (prod.keys format)'      'key_area_key_[a-z]+_[0-9a-f]{2}[[:space:]]*='
+scan_icase() {   # scan_icase <rule> <detail> <ERE>
+  [ -s "$SCAN" ] || return 0
+  xargs -0 grep -IilE -e "$3" -- < "$SCAN" 2>/dev/null | while IFS= read -r p; do
+    sz="$(wc -c < "$p")"; sz="${sz// /}"
+    text_hit_allowed "$PREFIX$p" "$sz" || hit "$1" "$p" "$2"
+  done
+}
+scan       private-key 'holds a private key block' 'BEGIN [A-Z0-9 ]*PRIVATE KEY'
+scan_icase key-line    'has a master_key line (prod.keys format)'        'master_key_[0-9a-f]{2}[[:space:]]*='
+scan_icase key-line    'has a header_key line (prod.keys format)'        'header_key[[:space:]]*='
+scan_icase key-line    'has a titlekek line (prod.keys format)'          'titlekek_[0-9a-f]{2}[[:space:]]*='
+scan_icase key-line    'has a key_area_key line (prod.keys format)'      'key_area_key_[a-z]+_[0-9a-f]{2}[[:space:]]*='
 
 # ---- report ----------------------------------------------------------------------------------------------------------------------------------------------------
 if [ -s "$HITS" ]; then

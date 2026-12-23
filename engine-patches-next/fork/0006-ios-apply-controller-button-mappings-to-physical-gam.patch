@@ -1,0 +1,233 @@
+From 43ba8edb962d5f280f5c519c7c10f4fd12e0087c Mon Sep 17 00:00:00 2001
+From: Haseenesss <Haseenesss@gmail.com>
+Date: Mon, 2 Nov 2026 17:58:55 +0900
+Subject: [PATCH 06/45] ios: apply controller button mappings to physical
+ gamepads
+
+Upstream-Status: forwarded seedds/nxnative#955 (on #386, patch 0009)
+Reason: the iOS host ignores DM_PAD_MAP, so the shell's button mapping (global and per game) never reaches physical controllers. The Mac host applies it already
+Issue: LNPANDY/NX2Apple#494
+---
+ dm/ios/Sources/DmGamepad.m | 184 +++++++++++++++++++++++++------------
+ 1 file changed, 125 insertions(+), 59 deletions(-)
+
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 36a19704..4e0e034f 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -41,80 +41,143 @@
+ enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+-static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
+-static int g_kbd_w, g_kbd_a, g_kbd_s, g_kbd_d;
+-static int g_kbd_rl, g_kbd_ru, g_kbd_rr, g_kbd_rd;   // arrow keys pressed with Shift held: right stick (released as right stick regardless of Shift state)
++static uint64_t g_touch_btn, g_shake_btn;
++static key_map g_keymap;
++static key_state g_kstate;
++static int g_keymap_ready;
+ static int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
+ static int32_t axis_pick(int32_t a, int32_t b) { return abs(b) > abs(a) ? b : a; }
+ static void publish(void) {   // touch gamepad, physical keyboard and shake; the host ORs them with player 1's controller and takes whichever stick is deflected more (hle_hid.c)
+     pthread_mutex_lock(&g_mu);
+-    int32_t klx = (g_kbd_d - g_kbd_a) * DM_STICK_MAX, kly = (g_kbd_w - g_kbd_s) * DM_STICK_MAX;
+-    int32_t krx = (g_kbd_rr - g_kbd_rl) * DM_STICK_MAX, kry = (g_kbd_ru - g_kbd_rd) * DM_STICK_MAX;
+-    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn,
++    uint64_t kbtn = key_state_buttons(g_kstate.held);
++    int32_t klx = 0, kly = 0, krx = 0, kry = 0;
++    key_state_sticks(g_kstate.held, &klx, &kly, &krx, &kry);
++    dm_input_set(g_touch_btn | g_shake_btn | kbtn,
+                  axis_pick(g_touch_lx, klx), axis_pick(g_touch_ly, kly),
+                  axis_pick(g_touch_rx, krx), axis_pick(g_touch_ry, kry));
+     pthread_mutex_unlock(&g_mu);
+ }
+ 
+-// ---- Physical keyboard (GCKeyboard, Mac key map from front_mac.m) ----
+-static uint64_t kbd_button(GCKeyCode code) {
+-    if (code == GCKeyCodeKeyJ) return DM_BTN_A;
+-    if (code == GCKeyCodeKeyK) return DM_BTN_B;
+-    if (code == GCKeyCodeKeyU) return DM_BTN_X;
+-    if (code == GCKeyCodeKeyI) return DM_BTN_Y;
+-    if (code == GCKeyCodeKeyF) return DM_BTN_LS;
+-    if (code == GCKeyCodeKeyG) return DM_BTN_RS;
+-    if (code == GCKeyCodeKeyQ) return DM_BTN_L;
+-    if (code == GCKeyCodeKeyE) return DM_BTN_R;
+-    if (code == GCKeyCodeKeyZ) return DM_BTN_ZL;
+-    if (code == GCKeyCodeKeyC) return DM_BTN_ZR;
+-    if (code == GCKeyCodeReturnOrEnter) return DM_BTN_PLUS;
+-    if (code == GCKeyCodeTab) return DM_BTN_MINUS;
+-    if (code == GCKeyCodeLeftArrow) return DM_BTN_LEFT;
+-    if (code == GCKeyCodeUpArrow) return DM_BTN_UP;
+-    if (code == GCKeyCodeRightArrow) return DM_BTN_RIGHT;
+-    if (code == GCKeyCodeDownArrow) return DM_BTN_DOWN;
+-    if (code == GCKeyCodeOpenBracket) return DM_BTN_RSL;
+-    if (code == GCKeyCodeCloseBracket) return DM_BTN_RSR;
+-    if (code == GCKeyCodeSpacebar) return DM_BTN_SHAKE;
+-    return 0;
+-}
+-static int *kbd_rstick_axis(GCKeyCode code) {
+-    if (code == GCKeyCodeLeftArrow) return &g_kbd_rl;
+-    if (code == GCKeyCodeUpArrow) return &g_kbd_ru;
+-    if (code == GCKeyCodeRightArrow) return &g_kbd_rr;
+-    if (code == GCKeyCodeDownArrow) return &g_kbd_rd;
+-    return NULL;
++// ---- Physical keyboard (GCKeyboard, Mac key map + DM_KEYMAP via input_map.h) ----
++static int kbd_gc_to_mac_vk(GCKeyCode code) {
++    if (code == GCKeyCodeKeyA) return 0x00;
++    if (code == GCKeyCodeKeyS) return 0x01;
++    if (code == GCKeyCodeKeyD) return 0x02;
++    if (code == GCKeyCodeKeyF) return 0x03;
++    if (code == GCKeyCodeKeyH) return 0x04;
++    if (code == GCKeyCodeKeyG) return 0x05;
++    if (code == GCKeyCodeKeyZ) return 0x06;
++    if (code == GCKeyCodeKeyX) return 0x07;
++    if (code == GCKeyCodeKeyC) return 0x08;
++    if (code == GCKeyCodeKeyV) return 0x09;
++    if (code == GCKeyCodeNonUSBackslash) return 0x0A;
++    if (code == GCKeyCodeKeyB) return 0x0B;
++    if (code == GCKeyCodeKeyQ) return 0x0C;
++    if (code == GCKeyCodeKeyW) return 0x0D;
++    if (code == GCKeyCodeKeyE) return 0x0E;
++    if (code == GCKeyCodeKeyR) return 0x0F;
++    if (code == GCKeyCodeKeyY) return 0x10;
++    if (code == GCKeyCodeKeyT) return 0x11;
++    if (code == GCKeyCodeOne) return 0x12;
++    if (code == GCKeyCodeTwo) return 0x13;
++    if (code == GCKeyCodeThree) return 0x14;
++    if (code == GCKeyCodeFour) return 0x15;
++    if (code == GCKeyCodeSix) return 0x16;
++    if (code == GCKeyCodeFive) return 0x17;
++    if (code == GCKeyCodeEqualSign) return 0x18;
++    if (code == GCKeyCodeNine) return 0x19;
++    if (code == GCKeyCodeSeven) return 0x1A;
++    if (code == GCKeyCodeHyphen) return 0x1B;
++    if (code == GCKeyCodeEight) return 0x1C;
++    if (code == GCKeyCodeZero) return 0x1D;
++    if (code == GCKeyCodeCloseBracket) return 0x1E;
++    if (code == GCKeyCodeKeyO) return 0x1F;
++    if (code == GCKeyCodeKeyU) return 0x20;
++    if (code == GCKeyCodeOpenBracket) return 0x21;
++    if (code == GCKeyCodeKeyI) return 0x22;
++    if (code == GCKeyCodeKeyP) return 0x23;
++    if (code == GCKeyCodeReturnOrEnter) return 0x24;
++    if (code == GCKeyCodeKeyL) return 0x25;
++    if (code == GCKeyCodeKeyJ) return 0x26;
++    if (code == GCKeyCodeQuote) return 0x27;
++    if (code == GCKeyCodeKeyK) return 0x28;
++    if (code == GCKeyCodeSemicolon) return 0x29;
++    if (code == GCKeyCodeBackslash) return 0x2A;
++    if (code == GCKeyCodeComma) return 0x2B;
++    if (code == GCKeyCodeSlash) return 0x2C;
++    if (code == GCKeyCodeKeyN) return 0x2D;
++    if (code == GCKeyCodeKeyM) return 0x2E;
++    if (code == GCKeyCodePeriod) return 0x2F;
++    if (code == GCKeyCodeTab) return 0x30;
++    if (code == GCKeyCodeSpacebar) return 0x31;
++    if (code == GCKeyCodeGraveAccentAndTilde) return 0x32;
++    if (code == GCKeyCodeDeleteOrBackspace) return 0x33;
++    if (code == GCKeyCodeEscape) return 0x35;
++    if (code == GCKeyCodeKeypadPeriod) return 0x41;
++    if (code == GCKeyCodeKeypadAsterisk) return 0x43;
++    if (code == GCKeyCodeKeypadPlus) return 0x45;
++    if (code == GCKeyCodeKeypadNumLock) return 0x47;
++    if (code == GCKeyCodeKeypadSlash) return 0x4B;
++    if (code == GCKeyCodeKeypadEnter) return 0x4C;
++    if (code == GCKeyCodeKeypadHyphen) return 0x4E;
++    if (code == GCKeyCodeKeypadEqualSign) return 0x51;
++    if (code == GCKeyCodeKeypad0) return 0x52;
++    if (code == GCKeyCodeKeypad1) return 0x53;
++    if (code == GCKeyCodeKeypad2) return 0x54;
++    if (code == GCKeyCodeKeypad3) return 0x55;
++    if (code == GCKeyCodeKeypad4) return 0x56;
++    if (code == GCKeyCodeKeypad5) return 0x57;
++    if (code == GCKeyCodeKeypad6) return 0x58;
++    if (code == GCKeyCodeKeypad7) return 0x59;
++    if (code == GCKeyCodeKeypad8) return 0x5B;
++    if (code == GCKeyCodeKeypad9) return 0x5C;
++    if (code == GCKeyCodeF5) return 0x60;
++    if (code == GCKeyCodeF6) return 0x61;
++    if (code == GCKeyCodeF7) return 0x62;
++    if (code == GCKeyCodeF3) return 0x63;
++    if (code == GCKeyCodeF8) return 0x64;
++    if (code == GCKeyCodeF9) return 0x65;
++    if (code == GCKeyCodeF11) return 0x67;
++    if (code == GCKeyCodeF10) return 0x6D;
++    if (code == GCKeyCodeF12) return 0x6F;
++    if (code == GCKeyCodeHome) return 0x73;
++    if (code == GCKeyCodePageUp) return 0x74;
++    if (code == GCKeyCodeDeleteForward) return 0x75;
++    if (code == GCKeyCodeF4) return 0x76;
++    if (code == GCKeyCodeEnd) return 0x77;
++    if (code == GCKeyCodeF2) return 0x78;
++    if (code == GCKeyCodePageDown) return 0x79;
++    if (code == GCKeyCodeF1) return 0x7A;
++    if (code == GCKeyCodeLeftArrow) return 0x7B;
++    if (code == GCKeyCodeRightArrow) return 0x7C;
++    if (code == GCKeyCodeDownArrow) return 0x7D;
++    if (code == GCKeyCodeUpArrow) return 0x7E;
++    return -1;
++}
++static void kbd_load_keymap_locked(void) {
++    key_map_default(&g_keymap);
++    key_state_clear(&g_kstate);
++    const char *km = getenv("DM_KEYMAP");
++    if (km && *km) {
++        int bad = key_map_parse(&g_keymap, km);
++        LOG("front end: keyboard keys from DM_KEYMAP (%s)%s", km, bad ? ", malformed entries left out" : "");
++    }
++    g_keymap_ready = 1;
+ }
+ static BOOL kbd_key(GCKeyCode code, BOOL pressed, BOOL shift) {
+-    int down = pressed ? 1 : 0;
+-    uint64_t button = kbd_button(code);
+-    int *rs = kbd_rstick_axis(code);
++    int vk = kbd_gc_to_mac_vk(code);
++    if (vk < 0) return NO;
+     pthread_mutex_lock(&g_mu);
+-    if (code == GCKeyCodeKeyW) g_kbd_w = down;
+-    else if (code == GCKeyCodeKeyA) g_kbd_a = down;
+-    else if (code == GCKeyCodeKeyS) g_kbd_s = down;
+-    else if (code == GCKeyCodeKeyD) g_kbd_d = down;
+-    else if (rs) {
+-        // Shift + arrow drives the right stick; releasing an arrow clears both right stick and D-pad so modifier transitions never leave either stuck.
+-        if (down && shift) { *rs = 1; g_kbd_btn &= ~button; }
+-        else if (down) { *rs = 0; g_kbd_btn |= button; }
+-        else { *rs = 0; g_kbd_btn &= ~button; }
+-    } else if (button) {
+-        g_kbd_btn = down ? (g_kbd_btn | button) : (g_kbd_btn & ~button);
+-    } else {
+-        pthread_mutex_unlock(&g_mu);
+-        return NO;
+-    }
++    if (!g_keymap_ready) kbd_load_keymap_locked();
++    BOOL mapped = key_map_fn(&g_keymap, (unsigned)vk) >= 0;
++    int changed = key_state_event(&g_kstate, &g_keymap, (unsigned)vk, pressed ? 1 : 0, shift ? 1 : 0);
+     pthread_mutex_unlock(&g_mu);
+-    publish();
+-    return YES;
++    if (changed) publish();
++    return mapped;
+ }
+ static BOOL kbd_clear_locked(void) {
+-    BOOL had = g_kbd_btn || g_kbd_w || g_kbd_a || g_kbd_s || g_kbd_d || g_kbd_rl || g_kbd_ru || g_kbd_rr || g_kbd_rd;
+-    g_kbd_btn = 0;
+-    g_kbd_w = g_kbd_a = g_kbd_s = g_kbd_d = 0;
+-    g_kbd_rl = g_kbd_ru = g_kbd_rr = g_kbd_rd = 0;
++    BOOL had = g_kstate.held != 0;
++    key_state_clear(&g_kstate);
+     return had;
+ }
+ static void kbd_reset(void) {
+@@ -1154,6 +1217,9 @@ static void pad_lights(GCController *c, int p) {
+ static const dm_switch2_front g_s2front;
+ static int g_s2_off;   // the app is in the background or resigning: no Switch 2 input reaches the game
+ static void pads_start(void) {
++    pthread_mutex_lock(&g_mu);
++    kbd_load_keymap_locked();
++    pthread_mutex_unlock(&g_mu);
+     pad_map_default(&g_padmap);
+     const char *pm = getenv("DM_PAD_MAP");
+     if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -115,6 +115,7 @@ fn run_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
         files: &files,
         oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2: None,
     };
     f(&cx)
 }

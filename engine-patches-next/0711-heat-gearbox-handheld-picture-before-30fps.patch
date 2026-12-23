@@ -1,0 +1,847 @@
+# iBuilderNX (Claude) 2026-12-22: a hot device: the game renders its own handheld picture first, the 30 fps cap only a minute later; back in the opposite order; controllers do not move; live switch DM_HEAT_GEARS / dm_heat_gears_set
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -4912,6 +4912,7 @@ static void uni_read(GLuint pr, GLint loc, void *out, int as_int) {
+ #define EGL_FALSE 0
+ static struct { int init; int surface; uint32_t w, h; } g_egl;
+ static uint64_t g_frames;
++__attribute__((weak)) void dm_heat_present(uint64_t frame, int w, int h, double gpu_ms, uint64_t gpu_ns, uint64_t bytes) { (void)frame; (void)w; (void)h; (void)gpu_ms; (void)gpu_ns; (void)bytes; }   // hle_nvn.c, for every graphics API
+ // Every 300 frames: draws, passes, uploads; every 1800: memory (the process footprint, Metal's allocations, the GL objects alive), as the NVN layer's memory report
+ static void frame_end(void) {
+     static uint64_t pd, pp, pu, pb, pc;
+@@ -4937,6 +4938,7 @@ static void frame_end(void) {
+              (unsigned long long)f, foot / 1048576.0, g_dev.currentAllocatedSize / 1048576.0, nt, nb, bb / 1048576.0, g_narena);
+     }
+     dm_guest_frame_tick();
++    dm_heat_present(f, (int)g_egl.w, (int)g_egl.h, -1, 0, 0);   // the GPU's time is not measured in this layer
+ }
+ EGL(eglGetDisplay, EGLDisplay, void *native) { (void)native; dev_init(); return (EGLDisplay)&g_egl; }
+ EGL(eglInitialize, EGLBoolean, EGLDisplay d, EGLint *major, EGLint *minor) { (void)d; dev_init(); g_egl.init = 1; if (major) *major = 1; if (minor) *minor = 5; return EGL_TRUE; }
+diff --git a/dm/gfx/hle_vi.c b/dm/gfx/hle_vi.c
+--- a/dm/gfx/hle_vi.c
++++ b/dm/gfx/hle_vi.c
+@@ -160,10 +160,11 @@ static int display_res_override(void) {   // DM_DISPLAY_RES's tier in k_buf_max_
+     if (!atomic_exchange(&bad, 1)) LOG("[RED] DM_DISPLAY_RES=%s is not 720, 1080, 1440, 2160 or auto: using display size", e);
+     return -1;
+ }
++__attribute__((weak)) int dm_opmode_told(void) { return dm_opmode(); }   // hle_oe.c: handheld too while the heat gearbox says so; unit tests have the plain mode
+ static uint32_t buf_max_res(int *w, int *h, int *fixed) {
+     *w = *h = 0;
+     if (fixed) *fixed = 0;
+-    if (dm_opmode() != 1) return 1;
++    if (dm_opmode_told() != 1) return 1;
+     int ov = display_res_override();
+     if (ov >= 0) { if (fixed) *fixed = 1; return (uint32_t)ov; }
+     if (!front_display_pixels(w, h)) return 1;
+@@ -174,7 +175,7 @@ static uint32_t buf_max_res(int *w, int *h, int *fixed) {
+ }
+ // The docked TV's resolution for a Switch 2 game (nn::oe::GetDefaultDisplayResolution, hle_oe.c): the tier QueryDisplayBufferMaxResolution and ListDisplays report. 0 when not docked.
+ int dm_vi_docked_res(int *w, int *h) {
+-    if (dm_opmode() != 1) return 0;
++    if (dm_opmode_told() != 1) return 0;
+     int dw, dh, fixed; uint32_t r = buf_max_res(&dw, &dh, &fixed);
+     if (r > 3) return 0;
+     if (w) *w = k_buf_max_res[r][0]; if (h) *h = k_buf_max_res[r][1]; return 1;
+@@ -243,7 +244,7 @@ HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolution
+     static atomic_int once;
+     if (!atomic_exchange(&once, 1)) {
+         if (fixed) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (docked, DM_DISPLAY_RES)", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+-        else LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
++        else LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode_told() == 1 ? "docked" : "handheld", w, h);
+     }
+     if (out) *out = r; return RES_OK;
+ }
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -9,6 +9,7 @@
+ // Every implementation gets a compile-time signature check against the prototypes in nvn_protos.h (NVNboolean parameters are received as uint32_t, only the low 8 bits are looked at).
+ // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
+ #include "../../host/hle.h"
++#include "../../host/heat_gear.h"
+ #include "../../host/dm_envflag.h"   // engine-patches/0415: one reading of on / off switches (0503, 0504)
+ #include "nvn_stall_watch.h"   // engine-patches/0504: the stall watchdog's decision (pure C; dm/gfx/tests/t_stall_watch.c)
+ #include "nvn_protos.h"
+@@ -3630,29 +3631,59 @@ __attribute__((weak)) int dm_fps_cut_active(void) { return 0; }   // loader.c: r
+ __attribute__((weak)) void dm_ue_cvar_tick(void) {}   // hle_uecvar.c: Unreal's texture streaming pool (profile ue_texture_pool)
+ int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing, 0 when none; graphics unit tests have no movie decoder
+ __attribute__((weak)) void dm_movie_present(uint64_t presents, int target) { (void)presents; (void)target; }
+-// Thermal cap (iOS): while the device is thermally serious or worse (NSProcessInfo thermalState >= 2) the frame step holds 30 fps, and it goes back to the cap after the device
+-// has been fair or better for THERMAL_CALM_NS, so it does not flap. At "serious" iOS caps the GPU clock to about a third: Breath of the Wild's vistas (about 3,000 G-buffer draws)
+-// then took 17-26 ms a frame and dropped a frame in most windows; a steady 30 instead also lets the device cool. DM_THERMAL_CAP=0 turns it off; the Mac reports no thermal state
+-#define THERMAL_CALM_NS 30000000000ull
++// The heat gearbox (host/heat_gear.h decides, and says why; docs/reference/frame-rate.md "The heat gearbox"). Hot (NSProcessInfo thermalState serious or critical), a docked game is first
++// told that the console left its dock (hle_oe.c dm_heat_undock), so that it renders its own handheld picture, and the frame step holds 30 fps only when that is not enough a minute later,
++// or when the game cannot change (the cap alone, the only answer before 0711). It goes back in the opposite order once the device is fair or better for 30 s, then 3 minutes.
++// At "serious" iOS caps the GPU clock to about a third: Breath of the Wild's vistas (about 3,000 G-buffer draws) then took 17-26 ms a frame and dropped a frame in most windows.
++// DM_HEAT_GEARS=0 leaves the cap alone (dm_heat_gears_set changes it while the game runs), DM_THERMAL_CAP=0 turns the cap off; the Mac reports no thermal state (DM_OE_SCRIPT thermal=2 sets one)
++__attribute__((weak)) int dm_heat_undock_refused(void) { return HEAT_NO_HOST; }   // hle_oe.c; graphics unit tests have no console mode
++__attribute__((weak)) void dm_heat_undock(int on) { (void)on; }
++__attribute__((weak)) int dm_heat_undocked(void) { return 0; }
++__attribute__((weak)) int dm_heat_took(uint64_t now, uint64_t *ns) { (void)now; (void)ns; return 0; }
++__attribute__((weak)) int dm_thermal_script(void) { return -1; }
++static pthread_mutex_t g_heat_mu = PTHREAD_MUTEX_INITIALIZER;
++static heat_gear g_heat; static unsigned g_heat_todo;   // under g_heat_mu; g_heat_todo: the dock changes the next present makes (dm_heat_present)
++static int g_heat_thermal = -1; static double g_heat_share = -1;   // the last sample's thermal state; the GPU's share of the time, over the last seconds, -1 unknown
++static _Atomic int g_heat_gears = -1, g_heat_shown;
++int dm_heat_gears_on(void) {
++    int v = atomic_load(&g_heat_gears);
++    if (v < 0) { const char *e = getenv("DM_HEAT_GEARS"); int exp = -1; atomic_compare_exchange_strong(&g_heat_gears, &exp, !(e && !strcmp(e, "0"))); v = atomic_load(&g_heat_gears); }
++    return v;
++}
++void dm_heat_gears_set(int on) { dm_heat_gears_on(); if (atomic_exchange(&g_heat_gears, on != 0) != (on != 0)) LOG("[nvn] heat gearbox: %s (the player, while the game runs)", on ? "on" : "off"); }
++static uint64_t heat_speed(void) {   // DM_HEAT_SPEED=<1..60> (diagnostic): the gearbox's waits run that many times faster, so that a whole cycle fits in a bench run
++    static int v; if (!v) { const char *e = getenv("DM_HEAT_SPEED"); int n = e ? atoi(e) : 1; v = n >= 1 && n <= 60 ? n : 1; } return (uint64_t)v;
++}
++int dm_heat_gear(void) { return atomic_load(&g_heat_shown); }   // for the front end's notice: 0 none, 1 the game renders its handheld picture, 2 the frame rate is held down
++static int fps_high(void); static int fps40_game(void);
++static int heat_cap_possible(void) { return dm_fps_state || fps_high() || fps40_game(); }   // something follows the cap: a frame step, or a rate the host presents at
+ static int thermal_capped(void) {
+     // Acquire, present and the display-link configuration can ask on different
+     // threads. Serialize the sample and its recovery timer as one transition;
+     // take the clock inside the lock so samples cannot arrive out of order.
+-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+-    static int on = -1, capped; static uint64_t last, calm_since;
+-    pthread_mutex_lock(&mu);
+-    if (on < 0) { const char *e = getenv("DM_THERMAL_CAP"); on = !(e && !strcmp(e, "0")); }
+-    if (on) {
+-        uint64_t now = now_ns();
+-        if (now - last >= 1000000000ull) {   // the thermal state is read once a second
+-            last = now;
+-            int th = dm_thermal_now();
+-            if (th >= 2) { calm_since = 0; if (!capped) { capped = 1; LOG("[nvn] thermal state %d: the frame step holds 30 fps until the device is fair again for %llu s (DM_THERMAL_CAP=0 turns this off)", th, THERMAL_CALM_NS / 1000000000ull); } }
+-            else if (capped) { if (!calm_since) calm_since = now; else if (now - calm_since >= THERMAL_CALM_NS) { capped = 0; LOG("[nvn] thermal state %d for %llu s: back to the frame rate cap", th, THERMAL_CALM_NS / 1000000000ull); } }
++    static int cap_on = -1; static uint64_t last;
++    pthread_mutex_lock(&g_heat_mu);
++    if (cap_on < 0) { const char *e = getenv("DM_THERMAL_CAP"); cap_on = !(e && !strcmp(e, "0")); }
++    uint64_t real = now_ns(), now = real * heat_speed();
++    if (now - last >= 1000000000ull) {   // the thermal state is read once a second
++        last = now;
++        heat_in in = {.cap_on = cap_on && heat_cap_possible(), .refused = dm_heat_undock_refused()};
++        in.gears_on = in.refused != HEAT_NO_HOST && dm_heat_gears_on();
++        if (in.cap_on || in.gears_on || g_heat.low) {
++            in.thermal = dm_thermal_script(); if (in.thermal < 0) in.thermal = dm_thermal_now();
++            if (in.refused == HEAT_CAN && !g_heat.low && g_heat_share >= 0 && g_heat_share < HEAT_GPU_SHARE) in.refused = HEAT_GPU_IDLE;
++            if (g_heat.low && !(g_heat_todo & HEAT_ACT_UNDOCK)) { in.taken = !dm_heat_undocked(); in.took = dm_heat_took(real, NULL); }
++            g_heat_thermal = in.thermal;
++            int hot = in.thermal >= 2; static int why_was = -1;
++            unsigned act = heat_step(&g_heat, &in, now), dock = act & (HEAT_ACT_UNDOCK | HEAT_ACT_DOCK);
++            if (dock) g_heat_todo = g_heat_todo & (HEAT_ACT_UNDOCK | HEAT_ACT_DOCK) & ~dock ? 0 : dock;   // the opposite of a change no present has made yet: neither
++            if (act & HEAT_ACT_CAP) LOG("[nvn] thermal state %d: the frame step holds 30 fps until the device is fair again for %llu s (DM_THERMAL_CAP=0 turns this off)", in.thermal, HEAT_CALM_NS / 1000000000ull);
++            if (act & HEAT_ACT_UNCAP) LOG("[nvn] thermal state %d%s: back to the frame rate cap", in.thermal, hot ? ", the game's handheld picture first" : " for 30 s");
++            if (hot && in.gears_on && !g_heat.low && in.refused != why_was) { why_was = in.refused; LOG("[nvn] heat gearbox: thermal state %d, no change to the handheld picture: %s", in.thermal, g_heat.deaf ? "this game does not follow a change while it runs" : heat_refused_name(in.refused)); }
+         }
+     }
+-    int result = capped;
+-    pthread_mutex_unlock(&mu);
++    int result = g_heat.cap;
++    pthread_mutex_unlock(&g_heat_mu);
+     return result;
+ }
+ // 120 fps (profile fps_max 120, DM_FPS_TARGET=120): an engine limiter the host writes (hle_fpslock.c) follows the frame step, counted here in ticks of 1/120 s: hold 1 is 120 fps, hold 2 is 60.
+@@ -3801,6 +3832,52 @@ static int fps40_generic(void) {   // 40 while this game can take it and the scr
+     }
+     return rate;
+ }
++// The gearbox once a present, on the game's present thread (NVN's here, Vulkan's in hle_vk.m) with no lock of the graphics held: it makes the dock changes a sample decided, measures the GPU's share of the time, and says
++// what a change gave: one line when it is made and one HEAT_AFTER_NS later, with what the GPU, the frame rate, the picture and the attachment traffic were before and are now
++#define HEAT_AFTER_NS 10000000000ull
++typedef struct { double gpu, fps, mb; int w, h; } heat_view;
++static double heat_gpu_ms(void) {   // mean GPU time of the last frames measured, at most 60; -1 none
++    uint64_t hi = g_hn, n = hi < 60 ? hi : 60; double s = 0; for (uint64_t i = hi - n; i < hi; i++) s += g_hr[i % HRN]; return n ? s / (double)n : -1;
++}
++static int heat_cap_useful(void) { return fps_high() || fps40_game() || (dm_fps_state && nvn_fstep_target(dm_fps_state) > 30); }   // the cap changes this game's rate
++void mtl_gpu_stretch_set(int pct); int mtl_gpu_stretch(void);
++// gpu_ms: the GPU time of a frame where the graphics layer measures it by frame (NVN), else -1 and gpu_ns, the GPU time so far (hle_vk.m); bytes: attachments stored so far
++void dm_heat_present(uint64_t frame, int w, int h, double gpu_ms, uint64_t gpu_ns, uint64_t bytes) {
++    static uint64_t t0, f0, st0, g0, after, hot0; static heat_view v, before; static int why, tell = -1;
++    uint64_t now = now_ns();
++    if (now - t0 >= 1000000000ull) {   // one look a second
++        double s = (now - t0) / 1e9, nf = frame > f0 ? (double)(frame - f0) : 0;
++        if (t0 && s < 5) { v.fps = nf / s; v.mb = nf > 0 ? (double)(bytes - st0) / 1048576.0 / nf : 0; } else v.fps = 0;
++        v.gpu = gpu_ms >= 0 ? gpu_ms : gpu_ns > g0 && v.fps > 0 ? (gpu_ns - g0) / 1e6 / nf : -1; v.w = w; v.h = h; t0 = now; f0 = frame; st0 = bytes; g0 = gpu_ns;
++        if (v.gpu >= 0 && v.fps > 0) { pthread_mutex_lock(&g_heat_mu); double x = v.gpu * v.fps / 1000; g_heat_share = g_heat_share < 0 ? x : g_heat_share + (x - g_heat_share) * 0.2; pthread_mutex_unlock(&g_heat_mu); }
++        thermal_capped();   // games without a frame step have no other caller
++        if (tell < 0) { const char *e = getenv("DM_HEAT_GPU_TIME"); tell = e && atoi(e); if (tell) LOG("[nvn] DM_HEAT_GPU_TIME: while the device is hot the GPU times the game reads are told up to half longer (nvn_gpu_stretch.h)"); }
++        if (tell) {   // a step of 1.15 every 15 s of heat, one back every 30 s without
++            pthread_mutex_lock(&g_heat_mu); int th = g_heat_thermal; pthread_mutex_unlock(&g_heat_mu);
++            int hot = th >= 2, p = mtl_gpu_stretch(), to = p; uint64_t wait = hot ? 15000000000ull : 30000000000ull;
++            if (now - hot0 >= wait) { to = hot ? (p < 115 ? 115 : p < 130 ? 130 : 150) : (p > 130 ? 130 : p > 115 ? 115 : 100); hot0 = now; }
++            if (to != p) { mtl_gpu_stretch_set(to); LOG("[nvn] heat gearbox: the GPU times the game reads are told %d %% of what they are (thermal state %d, GPU %.1f ms a frame, picture %dx%d)", to, th, v.gpu, v.w, v.h); }
++        }
++    }
++    if (heat_speed() > 1) thermal_capped();
++    pthread_mutex_lock(&g_heat_mu);
++    unsigned todo = g_heat_todo; g_heat_todo = 0; int low = g_heat.low, cap = g_heat.cap, th = g_heat_thermal;
++    pthread_mutex_unlock(&g_heat_mu);
++    atomic_store_explicit(&g_heat_shown, cap && heat_cap_useful() ? 2 : low ? 1 : 0, memory_order_relaxed);
++    if (todo) {
++        int out = (todo & HEAT_ACT_UNDOCK) != 0;
++        dm_heat_undock(out); before = v; after = now + HEAT_AFTER_NS; why = out;
++        LOG("[nvn] heat gearbox: %s (thermal state %d, %.0f s after launch, frame %llu): GPU %.1f ms a frame, %.1f frames a second, picture %dx%d before (DM_HEAT_GEARS=0 turns this off)",
++            out ? "the game is told the console left its dock: handheld picture" : "the game is told the console is back in its dock", th, (now - g_t0_ns) / 1e9, (unsigned long long)frame, v.gpu, v.fps, v.w, v.h);
++    }
++    if (after && now >= after) {
++        after = 0; uint64_t ns = 0; int took = dm_heat_took(now, &ns); char t[96];
++        if (took > 0) snprintf(t, sizeof t, "the game took it after %.2f s", ns / 1e9); else snprintf(t, sizeof t, "the game has not asked for the mode yet");
++        char store[64] = ""; if (before.mb > 0 || v.mb > 0) snprintf(store, sizeof store, ", attachments stored %.0f → %.0f MB a frame", before.mb, v.mb);   // NVN only
++        LOG("[nvn] heat gearbox: 10 s after the %s (thermal state %d): GPU %.1f → %.1f ms a frame, %.1f → %.1f frames a second, picture %dx%d → %dx%d%s; %s",
++            why ? "change to the handheld picture" : "return to the dock", th, before.gpu, v.gpu, before.fps, v.fps, before.w, before.h, v.w, v.h, store, t);
++    }
++}
+ static nvn_fstep g_fs;   // present thread only
+ static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fstep_gpu_slowed)
+ static nvn_fstep_screen g_fscr;   // present snapshots' on-screen lateness judge and hold-change epoch (nvn_fstep_screen_verdict)
+@@ -4188,6 +4265,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+         LOG("[nvn] frame step cap %d → %d fps at present %llu%s%s", was, c, (unsigned long long)o->presents, why, kw); was = c; } }
+     if (c) fstep_tick(o, c);
+     dm_fps_lock_tick();   // after the frame step: at 120 fps the target follows the hold just decided
++    { int pw = 0, ph = 0; if (idx >= 0 && idx < o->ntex && idx < 4) { const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc); pw = crop[2] ? crop[2] : (int)t->d.width; ph = crop[3] ? crop[3] : (int)t->d.height; }
++      uint64_t ld, st, fu; mtl_bw(&ld, &st, &fu); dm_heat_present(g_frame, pw, ph, heat_gpu_ms(), 0, st); }
+     static uint64_t prev_in, prev_out, prev_pass, prev_draw;
+     present_cfg(o);
+     {
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -16,7 +16,7 @@ CLANG = $(CCACHE) clang
+ DEBUG ?= -g
+ CFLAGS=-O1 $(DEBUG) -Wall -Wno-unused-function -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
+ GFX=$(filter-out ../nvn/hle_nvn.c,$(sort $(wildcard ../nvn/*.c ../nvn/*.m ../nvn/*.S ../tex/*.c ../tex/*.m)))
+-GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../layer_pso_archive.h ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
++GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../layer_pso_archive.h ../../host/hle.h ../../host/heat_gear.h ../../host/registration.h $(GAME_H) $(MSL_H)
+ .DEFAULT_GOAL := t_nvn   # the profile header rule comes first, so keep the default goal as before
+ # Regenerated on every make (host_msl_force), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
+ $(GAME_H): host_msl_force
+@@ -342,6 +342,8 @@ check_t_lod_clamp: t_lod_clamp
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_lod_clamp
+ t_pace: t_pace.c ../nvn/nvn_pace.h
+ 	clang -O1 -Wall -o $@ t_pace.c
++t_heat_gear: t_heat_gear.c ../../host/heat_gear.h
++	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ t_gpu_stretch: t_gpu_stretch.c ../nvn/nvn_gpu_stretch.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
+@@ -376,6 +378,7 @@ t_thermal_tsan: $(OBJ_DIR)/tsan/t/t_thermal.c.o $(MTL_T_TSAN_OBJ) $(NVN_MTL_TSAN
+ check_t_thermal: t_thermal
+ 	./t_thermal
+ 	DM_THERMAL_CAP=0 ./t_thermal
++	DM_HEAT_GEARS=0 ./t_thermal
+ thermal-tsan: t_thermal_tsan
+ 	./t_thermal_tsan
+ 	DM_THERMAL_CAP=0 ./t_thermal_tsan
+diff --git a/dm/gfx/tests/t_heat_gear.c b/dm/gfx/tests/t_heat_gear.c
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_heat_gear.c
+@@ -0,0 +1,68 @@
++// The heat gearbox's decisions (host/heat_gear.h) with a fake thermal state and a fake clock, one sample a second as hle_nvn.c takes them
++#include "../../host/heat_gear.h"
++#include <stdio.h>
++#include <string.h>
++static int checks, fails;
++#define CHECK(name, ok) do { int ok_ = !!(ok); checks++; fails += !ok_; if (!ok_) printf("FAIL %s (line %d)\n", name, __LINE__); } while (0)
++#define S 1000000000ull
++static heat_gear g; static heat_in in; static uint64_t now; static int ups, downs, caps, uncaps;
++static void fresh(void) { g = (heat_gear){0}; in = (heat_in){.thermal = 0, .gears_on = 1, .cap_on = 1, .refused = HEAT_CAN}; now = 100 * S; ups = downs = caps = uncaps = 0; }
++static unsigned step(void) {
++    now += S; if (g.low) { if (!in.took) in.took = 1; } else in.took = 0;
++    unsigned a = heat_step(&g, &in, now);
++    downs += !!(a & HEAT_ACT_UNDOCK); ups += !!(a & HEAT_ACT_DOCK); caps += !!(a & HEAT_ACT_CAP); uncaps += !!(a & HEAT_ACT_UNCAP);
++    if ((a & HEAT_ACT_UNDOCK) && (a & HEAT_ACT_DOCK)) CHECK("never out and in at once", 0);
++    return a;
++}
++static void run(int secs, int thermal) { in.thermal = thermal; while (secs--) step(); }
++static int secs_to(int thermal, unsigned act, int most) { in.thermal = thermal; for (int i = 1; i <= most; i++) if (step() & act) return i; return -1; }
++
++int main(void) {
++    // Hot: the handheld picture at once, the 30 fps cap a minute later, back in the opposite order
++    fresh(); run(60, 1); CHECK("fair changes nothing", !g.low && !g.cap && !downs && !caps);
++    CHECK("serious: out of the dock with the first sample", secs_to(2, HEAT_ACT_UNDOCK, 5) == 1 && g.low && !g.cap && heat_gear_n(&g) == 1);
++    CHECK("still serious: the cap 60 s later", secs_to(2, HEAT_ACT_CAP, 100) == 60 && g.low && g.cap && heat_gear_n(&g) == 2);
++    run(600, 2); CHECK("hot for ten minutes: nothing more", downs == 1 && caps == 1 && !ups && !uncaps);
++    CHECK("cool: the cap goes first, after 30 s", secs_to(1, HEAT_ACT_UNCAP, 100) == 31 && g.low && !g.cap);
++    CHECK("then the dock, 180 s after the heat", secs_to(1, HEAT_ACT_DOCK, 400) == 150 && !g.low);
++    // Enough on its own: never the cap
++    fresh(); run(50, 2); run(400, 1); CHECK("50 s of heat: the handheld picture was enough, no cap", !caps && downs == 1 && ups == 1);
++    // Critical: both at once
++    fresh(); run(1, 3); CHECK("critical: both gears at once", g.low && g.cap);
++    // Heat that comes and goes every 20 s must not move anything twice
++    fresh(); for (int i = 0; i < 60; i++) { run(20, 2); run(20, 1); }
++    CHECK("20 s hot / 20 s cool for 40 minutes: one change", downs == 1 && !ups && caps <= 1);
++    // A device that cannot hold the docked picture: the wait doubles, so the changes thin out
++    fresh(); int at[16] = {0}, n = 0; for (int i = 0; i < 4 * 3600; i++) { in.thermal = g.low ? 1 : 2; if (step() & HEAT_ACT_DOCK && n < 16) at[n++] = i; }
++    CHECK("heat back at once after each return: six returns in four hours, not eighty", n >= 5 && n <= 11);
++    CHECK("and further apart each time, half an hour at most", at[1] - at[0] >= 355 && at[2] - at[1] >= 715 && at[n - 1] - at[n - 2] <= 1810);
++    // Long after a return, the wait does not grow
++    fresh(); run(5, 2); run(200, 0); CHECK("back in the dock", ups == 1); run(700, 0); run(5, 2); CHECK("heat 11 minutes later: the first wait again", g.low && g.wait == HEAT_DOCK_NS);
++    // Games that cannot change: today's rule
++    for (int why = HEAT_NO_HOST; why < HEAT_REFUSED_N; why++) {
++        fresh(); in.refused = why; CHECK("refused: the cap at once", secs_to(2, HEAT_ACT_CAP, 5) == 1 && !g.low && !downs);
++        CHECK("refused: 30 s without heat lift it", secs_to(1, HEAT_ACT_UNCAP, 100) == 31 && !ups);
++        CHECK("a reason is a sentence", strlen(heat_refused_name(why)) > 5);
++    }
++    fresh(); in.gears_on = 0; run(100, 2); CHECK("setting off: the cap alone, at once", g.cap && !g.low && !downs);
++    fresh(); in.cap_on = 0; run(300, 2); CHECK("no cap in this game: the handheld picture alone", g.low && !g.cap);
++    fresh(); in.cap_on = 0; in.gears_on = 0; run(300, 3); CHECK("both off: nothing", !g.low && !g.cap);
++    // The setting changed while playing
++    fresh(); run(100, 2); in.gears_on = 0; CHECK("turned off while hot: back in the dock at once, the cap stays", step() & HEAT_ACT_DOCK && !g.low && g.cap);
++    in.gears_on = 1; { unsigned a = step(); CHECK("turned on while hot and capped: the handheld picture, and it gets its minute without the cap", (a & HEAT_ACT_UNDOCK) && (a & HEAT_ACT_UNCAP) && g.low && !g.cap); }
++    CHECK("then the cap, if that was not enough", secs_to(2, HEAT_ACT_CAP, 100) == 60);
++    // The player picks a mode, or a TV takes the picture
++    fresh(); run(10, 2); in.taken = 1; in.refused = HEAT_BY_HAND; { unsigned a = step(); CHECK("a mode picked by hand: no change of ours on top", !(a & (HEAT_ACT_DOCK | HEAT_ACT_UNDOCK)) && !g.low); }
++    CHECK("and the cap answers the heat from then on", g.cap); in.taken = 0; run(1000, 0); run(10, 2); CHECK("not asked again in this session", downs == 1 && !ups);
++    // A game that does not take the change
++    fresh(); run(5, 2); in.took = -1; { unsigned a = step(); CHECK("not taken: back in the dock and the cap instead", (a & HEAT_ACT_DOCK) && (a & HEAT_ACT_CAP) && !g.low && g.cap); }
++    in.took = 0; run(600, 0); run(600, 2); CHECK("not taken: never asked again", downs == 1);
++    // No samples for ten minutes (the app in the background): the heat before does not count as heat since
++    fresh(); run(30, 2); now += 600 * S; run(1, 2); CHECK("back from the background hot: the cap waits for the rest of its minute", g.low && !g.cap);
++    CHECK("which is what was left of it", secs_to(2, HEAT_ACT_CAP, 100) >= 25);
++    fresh(); run(100, 2); run(2, 1); now += 600 * S; run(1, 1); CHECK("ten minutes away and cool: the gears go", !g.low && !g.cap);
++    // The Mac: no thermal state
++    fresh(); run(3600, -1); CHECK("no thermal state: nothing", !downs && !caps);
++    printf("== %d checks, %d failed ==\n", checks, fails);
++    return fails != 0;
++}
+diff --git a/dm/gfx/tests/t_thermal.c b/dm/gfx/tests/t_thermal.c
+--- a/dm/gfx/tests/t_thermal.c
++++ b/dm/gfx/tests/t_thermal.c
+@@ -1,6 +1,7 @@
+ // Exercise the production frame-cap getter with a controlled clock and thermal
+ // source. No game files or GPU; concurrent readers model acquire and present.
+ #include "../../host/hle.h"
++#include "../../host/heat_gear.h"
+ #include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
+@@ -14,6 +15,8 @@ static _Atomic uint64_t test_now;
+ static _Atomic int test_thermal = -1, thermal_reads;
+ uint64_t now_ns(void) { return atomic_load(&test_now); }
+ int dm_thermal_now(void) { atomic_fetch_add(&thermal_reads, 1); return atomic_load(&test_thermal); }
++static _Atomic int can = HEAT_NO_HOST;   // hle_oe.c's answer: no console mode, until the gearbox's own checks at the end
++int dm_heat_undock_refused(void) { return atomic_load(&can); }
+ void *front_metal_layer(void) { return NULL; }
+ module_t *module_of(const void *p) { (void)p; return NULL; }
+ module_t *g_mod; int g_nmod;
+@@ -95,7 +98,18 @@ int main(void) {
+         at(202, 2); CHECK("a serious device holds 30 during a 60-picture movie", nvn_game_fps() == 30);
+         movie(0);
+ 
+-        at(202, 2);
++        // The heat gearbox (heat_gear.h): a game that can render its handheld picture keeps its frame rate for a minute of heat; the setting off (DM_HEAT_GEARS=0, or live) gives today's cap
++        at(203, 0); (void)nvn_game_fps(); at(240, 0); CHECK("cool again before the gearbox checks", nvn_game_fps() == 60);
++        atomic_store(&can, HEAT_CAN); int gears = dm_heat_gears_on(); const char *ge = getenv("DM_HEAT_GEARS");
++        CHECK("the gearbox is on unless DM_HEAT_GEARS=0", gears == !(ge && !strcmp(ge, "0")));
++        at(241, 2); CHECK("hot: the handheld picture first, the frame rate stays", nvn_game_fps() == (gears ? 60 : 30));
++        for (int s = 242; s <= 300; s++) { at(s, 2); (void)nvn_game_fps(); }
++        CHECK("59 s later: still", nvn_game_fps() == (gears ? 60 : 30));
++        at(301, 2); CHECK("a minute of heat: the cap too", nvn_game_fps() == 30);
++        dm_heat_gears_set(0); at(302, 2); CHECK("the setting off while hot: the cap stays", nvn_game_fps() == 30);
++        atomic_store(&can, HEAT_NO_HOST); dm_heat_gears_set(1);
++
++        at(303, 2);
+         pthread_t threads[4];
+         for (unsigned i = 0; i < 4; i++) if (pthread_create(&threads[i], NULL, reader, NULL)) return 2;
+         while (atomic_load(&ready) != 4) sched_yield();
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -962,7 +962,8 @@ static int image_view_formats_supported(const void *next) {
+ VK(vkGetImageSparseMemoryRequirements, void, VkDevice d, VkImage i, uint32_t *n, VkSparseImageMemoryRequirements *r) { (void)d; (void)i; (void)r; *n = 0; }
+ 
+ // ---------- Surface ----------
+-static VkExtent2D surf_ext(void) { return dm_opmode() ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720}; }
++__attribute__((weak)) int dm_opmode_told(void) { return dm_opmode(); }   // hle_oe.c: handheld too while the heat gearbox says so; unit tests have the plain mode
++static VkExtent2D surf_ext(void) { return dm_opmode_told() ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720}; }
+ VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
+     (void)i; (void)a; VkSurfaceKHR s = zalloc(sizeof *s); s->win = ci->window; *out = s;
+     VLOG("CreateViSurfaceNN window %p", ci->window); return VK_SUCCESS;
+@@ -4082,6 +4083,7 @@ static void done_advance(uint64_t v) {
+     pthread_cond_broadcast(&g_done_cv);
+     pthread_mutex_unlock(&g_done_mu);
+ }
++static _Atomic uint64_t g_gpu_busy_ns;   // GPU time of every command buffer completed
+ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence, int last) {
+     uint64_t v = ++g_ev_val;
+     uint32_t ts_from = q->ts_seg_start, ts_count = q->nts - ts_from;
+@@ -4091,6 +4093,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
+         uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
++        if (c.GPUEndTime > c.GPUStartTime && c.GPUStartTime > 0) atomic_fetch_add_explicit(&g_gpu_busy_ns, (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9), memory_order_relaxed);   // the heat gearbox's measure
+         const uint64_t *visibility = q->vis.contents;
+         NSData *tsd = (q->ts_buf && ts_count) ? [q->ts_buf resolveCounterRange:NSMakeRange(ts_from, ts_count)] : nil;
+         const MTLCounterResultTimestamp *tsr = tsd.bytes;
+@@ -4531,6 +4534,7 @@ static int vk_pace_wait(uint64_t dl, uint64_t *next_acq_out) {
+     }
+ }
+ static uint64_t g_frames;
++__attribute__((weak)) void dm_heat_present(uint64_t frame, int w, int h, double gpu_ms, uint64_t gpu_ns, uint64_t bytes) { (void)frame; (void)w; (void)h; (void)gpu_ms; (void)gpu_ns; (void)bytes; }   // hle_nvn.c, for every graphics API
+ static void frame_end(void) {
+     static uint64_t pd, pp, ps, pc, pdisp, pq, psdisp;
+     uint64_t f = ++g_frames, dr = g_n_draw, pa = g_n_pass, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
+@@ -4544,12 +4548,14 @@ static void frame_end(void) {
+ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
+     (void)q; dm_gfx_enter();
+     pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu);
++    int hw = 0, hh = 0;   // the picture shown last, for the heat gearbox's lines
+     int crop[4]; dm_vi_layer_crop(crop);   // the vi layer crop (hle_vi.c): Super Mario Galaxy shows the top-left 1280x720 of its 1920x1080 swapchain in handheld mode
+     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+         VkSwapchainKHR sc = pi->pSwapchains[i]; uint32_t k = pi->pImageIndices[i];
+         uint32_t n = umin(sc->n, (uint32_t)(sizeof sc->img / sizeof *sc->img));
+         int fit = crop[2] > 0 && crop[3] > 0 && k < n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
+         if (k < n) {
++            hw = fit ? crop[2] : (int)sc->img[k]->w; hh = fit ? crop[3] : (int)sc->img[k]->h;
+             uint64_t tk = mtl_present_ext(sc->img[k]->serial, 1.0 / mtl_fps_target(), (__bridge void *)g_ev, v, fit ? crop : NULL, 0);   // top row first
+             pthread_mutex_lock(&sc->mu);
+             sc->ticket[k] = tk;
+@@ -4561,6 +4567,7 @@ static void frame_end(void) {
+     }
+     dm_gfx_leave();
+     frame_end();
++    dm_heat_present(g_frames, hw, hh, -1, atomic_load_explicit(&g_gpu_busy_ns, memory_order_relaxed), 0);
+     return VK_SUCCESS;
+ }
+ 
+diff --git a/dm/host/heat_gear.h b/dm/host/heat_gear.h
+new file mode 100644
+--- /dev/null
++++ b/dm/host/heat_gear.h
+@@ -0,0 +1,71 @@
++// The automatic gearbox: what the host gives up, and in which order, while the device is hot (pure function, unit test dm/gfx/tests/t_heat_gear.c; hle_nvn.c heat_sample feeds it).
++// Two gears, each a state of its own:
++//   low   the game is told that the console left its dock (hle_oe.c dm_heat_undock): it renders its handheld picture, often 1280x720 for 1920x1080, 2.25 times fewer pixels, and
++//         the present scales it up as it does any other size. The frame rate stays.
++//   cap   the frame step holds 30 fps (hle_nvn.c thermal_capped), the only answer before 0711.
++// Hot is thermal state serious or critical. Hot with a game that can go to handheld mode: low at once, and the cap only when the device is still hot HEAT_CAP_NS later, or critical.
++// Hot with a game that cannot: the cap at once, as before. Cooling goes back in the opposite order: the cap after HEAT_CALM_NS without heat, then the dock after `wait` without heat.
++// `wait` starts at HEAT_DOCK_NS and doubles each time the heat comes back within HEAT_SOON_NS of a return to the dock (HEAT_DOCK_MAX_NS at most): a mode change makes the game
++// build its render targets again and can hitch, so a device that cannot hold the docked picture stops trying it. A game that did not take the change (heat_in.took < 0) is put back
++// in its dock and not asked again.
++#pragma once
++#include <stdint.h>
++
++#define HEAT_CALM_NS     30000000000ull    // cool this long: the 30 fps cap goes
++#define HEAT_CAP_NS      60000000000ull    // hot this long in handheld mode: the cap comes too
++#define HEAT_DOCK_NS     180000000000ull   // cool this long: back in the dock, the first time
++#define HEAT_DOCK_MAX_NS 1800000000000ull
++#define HEAT_SOON_NS     600000000000ull   // heat this soon after a return to the dock doubles the next wait
++#define HEAT_GAP_NS      5000000000ull     // no sample for this long (the app in the background, a long load): the time in between was not spent rendering
++#define HEAT_TAKE_NS     30000000000ull    // a game that neither fetched the notification nor asked for the mode this long after the change does not follow it
++
++// Why a game cannot be sent to handheld mode now (dm_heat_undock_refused); 0: it can
++enum { HEAT_CAN, HEAT_NO_HOST, HEAT_IS_HANDHELD, HEAT_BY_HAND, HEAT_ON_TV, HEAT_DEAF, HEAT_GPU_IDLE, HEAT_REFUSED_N };
++static inline const char *heat_refused_name(int why) {
++    static const char *const n[HEAT_REFUSED_N] = {"it can", "no console mode here", "the game runs in handheld mode already", "the player picked the console mode in this session",
++        "the picture is on a TV", "the game neither turned the mode change notification on nor asks for the mode while it runs", "the GPU does little of the work"};
++    return why >= 0 && why < HEAT_REFUSED_N ? n[why] : "?";
++}
++// The GPU's share of the time below which fewer pixels would not cool anything: its work is not what heats the device (the sun, the charger, a CPU-bound game). At "serious" iOS runs the
++// GPU at about a third of its clock, so a share this low there is a very light picture
++#define HEAT_GPU_SHARE 0.08
++
++typedef struct {
++    int thermal;    // NSProcessInfoThermalState: 0 nominal, 1 fair, 2 serious, 3 critical; -1 unknown (the Mac)
++    int gears_on;   // the player's setting (DM_HEAT_GEARS, dm_heat_gears_set)
++    int cap_on;     // DM_THERMAL_CAP
++    int refused;    // HEAT_CAN, or why not (enum above)
++    int taken;      // the dock state is no longer the gearbox's: the player picked a mode, or a TV took the picture (dm_set_opmode, dm_heat_tv)
++    int took;       // since low: 1 the game took the change, 0 not yet, -1 it does not follow
++} heat_in;
++typedef struct { int low, cap, deaf; uint64_t last, hot_since, calm_since, low_at, dock_at, wait; } heat_gear;
++enum { HEAT_ACT_UNDOCK = 1, HEAT_ACT_DOCK = 2, HEAT_ACT_CAP = 4, HEAT_ACT_UNCAP = 8 };
++
++static inline int heat_gear_n(const heat_gear *g) { return g->cap ? 2 : g->low ? 1 : 0; }   // what the front end shows: 0 none, 1 handheld picture, 2 the 30 fps cap (with or without it)
++// One sample (hle_nvn.c: at most once a second). Returns what changed (HEAT_ACT_*)
++static inline unsigned heat_step(heat_gear *g, const heat_in *in, uint64_t now) {
++    unsigned act = 0;
++    if (g->last && now - g->last > HEAT_GAP_NS) {   // the time in handheld mode counts only while frames are drawn; cooling counts whatever the app does
++        uint64_t gap = now - g->last; if (g->hot_since) g->hot_since += gap; if (g->low_at) g->low_at += gap;
++    }
++    g->last = now;
++    int hot = in->thermal >= 2;
++    if (hot) { g->calm_since = 0; if (!g->hot_since) g->hot_since = now; }
++    else { g->hot_since = 0; if (!g->calm_since) g->calm_since = now; }
++    if (g->low && in->taken) g->low = 0;   // the mode is already the player's
++    else if (g->low && (!in->gears_on || in->took < 0)) { g->low = 0; g->deaf |= in->took < 0; act |= HEAT_ACT_DOCK; }
++    if (hot) {
++        if (!g->low && in->gears_on && !g->deaf && in->refused == HEAT_CAN) {
++            if (!g->wait) g->wait = HEAT_DOCK_NS;
++            else if (g->dock_at && now - g->dock_at < HEAT_SOON_NS) g->wait = g->wait * 2 < HEAT_DOCK_MAX_NS ? g->wait * 2 : HEAT_DOCK_MAX_NS;
++            g->low = 1; g->low_at = now; act |= HEAT_ACT_UNDOCK;
++            if (g->cap && in->thermal < 3) { g->cap = 0; act |= HEAT_ACT_UNCAP; }   // the gear that was not there when the cap came: it gets its time first
++        }
++        uint64_t since = g->low && g->low_at > g->hot_since ? g->low_at : g->hot_since;
++        if (!g->cap && in->cap_on && (!g->low || in->thermal >= 3 || now - since >= HEAT_CAP_NS)) { g->cap = 1; act |= HEAT_ACT_CAP; }
++    } else {
++        if (g->cap && now - g->calm_since >= HEAT_CALM_NS) { g->cap = 0; act |= HEAT_ACT_UNCAP; }
++        if (g->low && !g->cap && now - g->calm_since >= g->wait) { g->low = 0; g->dock_at = now; act |= HEAT_ACT_DOCK; }
++    }
++    return act;
++}
+diff --git a/dm/host/hle.h b/dm/host/hle.h
+--- a/dm/host/hle.h
++++ b/dm/host/hle.h
+@@ -127,6 +127,14 @@ typedef struct { const char *name; sf_answer answer; } sf_service_ent;
+ // Operation mode (0 handheld / 1 docked): owned by hle_oe.c, and the hid controller style follows it; the front end can switch it at runtime
+ int dm_opmode(void);
+ void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
++int dm_opmode_told(void);           // the mode the game is told: dm_opmode's, or handheld while the heat gearbox (heat_gear.h) has it render its handheld picture
++int dm_heat_undock_refused(void);   // hle_oe.c, for hle_nvn.c dm_heat_present: whether the game can be told so now (heat_gear.h HEAT_CAN, or why not),
++void dm_heat_undock(int on);        // tell it (1) or take it back (0),
++int dm_heat_undocked(void);         // whether that stands,
++int dm_heat_took(uint64_t now, uint64_t *ns);   // and whether the game took it
++void dm_heat_tv(int on);            // a TV shows the picture (front end, before its own dm_set_opmode): no handheld picture there
++int dm_thermal_script(void);        // DM_OE_SCRIPT thermal=<state>; -1: the device's own state counts
++int dm_heat_gears_on(void); void dm_heat_gears_set(int on); int dm_heat_gear(void);   // hle_nvn.c: the setting, live, and the gear now (0 none, 1 handheld picture, 2 frame rate held)
+ void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
+ int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
+ // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -3,8 +3,9 @@
+ // Environment switches: DM_OPMODE=0 handheld / 1 console (default: the profile's op_mode, console unless set; console corresponds to the console-mode render profile); DM_LANG=language code (default: first supported language in control.nacp, else en-US; the apps set it from Info.plist DMLanguage).
+ #include "hle.h"
+ #include "front.h"
++#include "heat_gear.h"
+ 
+-// The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
++// The operation mode is runtime state (the front end can change it: the in-game menu, a TV): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
+ #include <stdatomic.h>
+ #include <errno.h>
+ #include <TargetConditionals.h>
+@@ -35,6 +36,14 @@ int dm_opmode(void) {
+     if (m < 0) { const char *e = getenv("DM_OPMODE"); int v = e ? atoi(e) : dm_profile()->opmode; int exp = -1; atomic_compare_exchange_strong(&g_opmode, &exp, v); m = g_opmode; }
+     return m;
+ }
++// What the game is told, which the player's choice above is not always: the heat gearbox (heat_gear.h, hle_nvn.c heat_sample) tells it handheld while the device is too hot for the docked
++// picture. The controllers do not follow that: player 1 stays on No1 (hle_hid.c connected_id reads dm_opmode, the player's). On the console that is a real state, the one the game was
++// tested in: lifted out of the dock with a wireless controller in hand, the mode is Handheld and the controller stays No1. Moving player 1 to the Handheld npad instead, as the menu's
++// change does, disconnects No1 for the game, and a game may answer that with its "controller disconnected" page, for heat the player did nothing about
++static _Atomic int g_undocked;         // 1: the gearbox took the console out of its dock
++static _Atomic int g_mode_by_hand;     // the player picked a mode in this session (the in-game menus' dm_set_opmode): the gearbox leaves it alone from then on
++static _Atomic int g_heat_tv;          // the front end shows the picture on a TV (dm_heat_tv)
++int dm_opmode_told(void) { return atomic_load(&g_undocked) ? 0 : dm_opmode(); }
+ // ---------- System notification queue (AppletMessage): front end state changes → fetched by the game every frame with TryPopNotificationMessage ----------
+ // Message numbers the host sends: 4 exit (the player quit while the game holds the exit lock), 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
+ enum { MSG_EXIT = 4, MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
+@@ -135,14 +144,60 @@ int dm_oe_request_exit(void (*done)(void)) {
+     }
+     return 1;
+ }
+-void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
+-    int old = dm_opmode(); if (old == m) return;
+-    g_opmode = m;
+-    LOG("oe operation mode %d → %d", old, m);
+-    dm_hid_opmode_changed();   // player 1's npad moved: the style events first, so the game finds the new npads when the notification sends it to look
++static void mode_notify(void) {
+     if (g_ntf_opmode) mq_push(MSG_OPMODE);
+     if (g_ntf_perfmode) mq_push(MSG_PERFMODE);
+ }
++static pthread_mutex_t g_mode_lock = PTHREAD_MUTEX_INITIALIZER;   // the player's change (the front end's thread) against the gearbox's (the present thread)
++static _Atomic uint64_t g_undock_ns; static _Atomic uint64_t g_took_ns = 1;   // the gearbox's last change, and when the game first fetched it or asked for the mode after it (0: not yet; 1: no change made)
++void dm_set_opmode(int m) {   // called by the front end: change the state and push 30 / 31 according to the switches the game has turned on
++    pthread_mutex_lock(&g_mode_lock);
++    int old = dm_opmode(), told = dm_opmode_told(), heat = atomic_exchange(&g_undocked, 0);   // a mode picked is the player's again, whatever the heat asked for
++    if (old != m) g_opmode = m;
++    if ((old != m || heat) && !atomic_load(&g_heat_tv)) atomic_store(&g_mode_by_hand, 1);
++    pthread_mutex_unlock(&g_mode_lock);
++    if (old == m && !heat) return;
++    LOG("oe operation mode %d → %d%s", old, m, heat ? " (the heat gearbox had the game in handheld mode)" : "");
++    if (old != m) dm_hid_opmode_changed();   // player 1's npad moved: the style events first, so the game finds the new npads when the notification sends it to look
++    if (told != m) mode_notify();
++}
++// ---------- The heat gearbox's first gear (heat_gear.h decides, hle_nvn.c calls these from the present) ----------
++// Only a game that will see the change is asked: one that turned the operation or performance mode notification on, or one that asks for the mode while it runs. The second is read from
++// its calls: a mode query (GetOperationMode, GetPerformanceMode, GetDefaultDisplayResolution) in at least HEAT_POLL_SECS of the last 8 samples, one a second. A game that asked at its
++// start alone would keep the docked picture for good, and one that asks again at the next loading screen would change in the middle of nothing the player did
++#define HEAT_POLL_SECS 6
++static _Atomic unsigned g_mode_reads;
++static void mode_took(void) { uint64_t none = 0; atomic_compare_exchange_strong(&g_took_ns, &none, now_ns() | 1); }
++static void mode_read(void) { atomic_fetch_add_explicit(&g_mode_reads, 1, memory_order_relaxed); if (!atomic_load_explicit(&g_took_ns, memory_order_relaxed)) mode_took(); }
++int dm_heat_undock_refused(void) {   // once a second, from one thread: HEAT_CAN, or why not
++    static unsigned was, polls; unsigned n = atomic_load(&g_mode_reads); polls = (polls << 1 | (n != was)) & 0xff; was = n;
++    if (atomic_load(&g_heat_tv)) return HEAT_ON_TV;
++    if (atomic_load(&g_mode_by_hand)) return HEAT_BY_HAND;
++    if (dm_opmode() == 0) return HEAT_IS_HANDHELD;
++    return g_ntf_opmode || g_ntf_perfmode || __builtin_popcount(polls) >= HEAT_POLL_SECS ? HEAT_CAN : HEAT_DEAF;
++}
++int dm_heat_undocked(void) { return atomic_load(&g_undocked); }
++void dm_heat_undock(int on) {   // 1: out of the dock, 0: back in it
++    pthread_mutex_lock(&g_mode_lock);
++    int told = dm_opmode_told();
++    if (on && dm_opmode() == 0) on = 0;   // the player has just picked handheld
++    int changed = atomic_exchange(&g_undocked, on) != on;
++    if (changed) { atomic_store(&g_undock_ns, now_ns()); atomic_store(&g_took_ns, 0); }
++    pthread_mutex_unlock(&g_mode_lock);
++    if (changed && dm_opmode_told() != told) mode_notify();
++}
++// Whether the game took the last change: 1 and the time it needed, 0 not yet, -1 not within HEAT_TAKE_NS
++int dm_heat_took(uint64_t now, uint64_t *ns) {
++    uint64_t t = atomic_load(&g_took_ns), at = atomic_load(&g_undock_ns);
++    if (t) { if (ns) *ns = t > at ? t - at : 0; return 1; }
++    return now > at && now - at >= HEAT_TAKE_NS ? -1 : 0;
++}
++// The front end shows the picture on a TV, or no longer does; called before its own dm_set_opmode. On a TV the docked picture is what a console in its dock draws and a 1280x720 one is
++// large on the wall, and the front end's docked mode for the TV is not a choice of the player's: the gearbox gives the dock back first, and its cap alone answers the heat there
++void dm_heat_tv(int on) {
++    if (on && atomic_load(&g_undocked)) { LOG("oe: a TV takes the picture: the heat gearbox gives the dock back"); dm_heat_undock(0); }
++    atomic_store(&g_heat_tv, on != 0);
++}
+ // FocusState: 1 InFocus, 2 OutOfFocus, 3 Background. The front end calls dm_focus_set (iOS lifecycle / Mac window losing focus)
+ static _Atomic int g_focus = 1; static _Atomic uint64_t g_focus_in_ns;   // the front end's state; time of its most recent entry into InFocus
+ // Focus handling mode the game set (-1: none). The SDK's oe::SetFocusHandlingMode (SDK 18 sdk+0x3c5770) turns it into am's SetFocusHandlingMode(notify, ?, suspend) and
+@@ -182,7 +237,7 @@ void dm_focus_set(int st) {
+     if (atomic_exchange(&g_focus, st) == st) return;
+     focus_sync(0);
+ }
+-static int opmode(void) { return dm_opmode(); }
++static int opmode(void) { mode_read(); return dm_opmode_told(); }   // the game asks
+ 
+ // oe::Initialize is replaced by the host, so SDK wrappers must never access its
+ // uncreated am ApplicationFunctions. These two only toggle Horizon's crash-report
+@@ -457,7 +512,7 @@ HLE_FORCE("_ZN2nn2oe17SetCopyrightImageEPKvmiiiiNS0_16WindowOriginModeE", "copyr
+ HLE_FORCE("_ZN2nn2oe22SetCopyrightVisibilityEb", "copyright overlay visibility; the host has no system screenshot", void, h_oe_CopyrightVisible, int on) { (void)on; }
+ 
+ // OperationMode: 0 Handheld, 1 Console; PerformanceMode: 0 Normal, 1 Boost (one-to-one with the operation mode)
+-HLE_FORCE("_ZN2nn2oe16GetOperationModeEv", "operation mode query; a fixed value from DM_OPMODE", int, h_oe_GetOpMode, void) { return opmode(); }
++HLE_FORCE("_ZN2nn2oe16GetOperationModeEv", "operation mode query; the player's (DM_OPMODE), handheld while the heat gearbox says so", int, h_oe_GetOpMode, void) { return opmode(); }
+ // Profile perf_mode boost: Boost whatever the operation mode, a combination a Switch 1 never reports, so a profile choice and not a default. Rhythm Heaven Groove keeps one flag per mode
+ //   (main+0xa764 / main+0xa784): console means a TV, which gets a latency calibration (main+0x20d0, scene script main+0x4c0820), and Boost alone picks its 1920x1080 draw size
+ //   (table main+0xada6d0, else 1280x720). Handheld with Boost: no TV calibration on a phone, full-size drawing
+@@ -523,7 +578,8 @@ HLE_FORCE("_ZN2nn2oe27SetPerformanceConfigurationEi", "set the CPU/GPU clock con
+     LOG("oe::SetPerformanceConfiguration cfg=%#x (ignored)", cfg);
+ }
+ 
+-// Scripted state changes (verify lifecycle / overheat downgrade without a window): DM_OE_SCRIPT="focus=3@10,focus=1@20,opmode=0@30" (second N); bg=1 / bg=0 run the whole background round trip (see script_bg)
++// Scripted state changes (verify lifecycle / overheat downgrade without a window): DM_OE_SCRIPT="focus=3@10,focus=1@20,opmode=0@30" (second N); bg=1 / bg=0 run the whole background round trip (see script_bg);
++// thermal=2 / thermal=0 set the thermal state the heat gearbox reads, tv=1 / tv=0 what a front end does when a TV takes the picture
+ // Time counts from the game's first notification fetch. Coexists with front end calls.
+ #include <unistd.h>
+ // bg=1 / bg=0: the whole "to background / back to foreground" sequence, in the same order as the scene lifecycle in front_ios.m (resign active -> enter background; enter foreground -> become active), minus the audio session reset iOS does on returning.
+@@ -532,6 +588,8 @@ static void script_bg(int on) {
+     if (on) { dm_focus_set(2); dm_focus_set(3); dm_audio_suspend(1); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); }
+     else { dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); dm_audio_suspend(0); dm_focus_set(2); dm_focus_set(1); }
+ }
++static _Atomic int g_script_thermal = -1;   // thermal=<state>: the state the heat gearbox reads in place of the device's (0 nominal, 1 fair, 2 serious, 3 critical), so it can be driven on the Mac
++int dm_thermal_script(void) { return atomic_load(&g_script_thermal); }
+ static void *oe_script(void *arg) {
+     char *buf = arg; uint64_t t0 = now_ns();
+     for (char *save, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+@@ -542,7 +600,9 @@ static void *oe_script(void *arg) {
+         if (!strcmp(key, "focus")) dm_focus_set(v);
+         else if (!strcmp(key, "opmode")) dm_set_opmode(v);
+         else if (!strcmp(key, "bg")) script_bg(v);
+-        else die("DM_OE_SCRIPT unknown key '%s' (focus / opmode / bg)", key);
++        else if (!strcmp(key, "thermal")) { LOG("DM_OE_SCRIPT: thermal state %d", v); atomic_store(&g_script_thermal, v); }
++        else if (!strcmp(key, "tv")) { dm_heat_tv(v); if (v) dm_set_opmode(1); }
++        else die("DM_OE_SCRIPT unknown key '%s' (focus / opmode / bg / thermal / tv)", key);
+     }
+     return NULL;
+ }
+@@ -570,6 +630,7 @@ static unsigned mq_pop(uint32_t *msg, int block) {
+     if (ok) { *msg = g_mq[g_mqh]; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
+     mq_ev_sync();   // also clear a stale signal when a pop finds the queue empty
+     pthread_mutex_unlock(&g_mq_lock);
++    if (ok && (*msg == MSG_OPMODE || *msg == MSG_PERFMODE)) mode_took();
+     if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
+     return ok;
+ }
+diff --git a/dm/host/tests/t_oe.c b/dm/host/tests/t_oe.c
+--- a/dm/host/tests/t_oe.c
++++ b/dm/host/tests/t_oe.c
+@@ -7,7 +7,7 @@
+ #include <signal.h>
+ #include <sys/wait.h>
+ void *guest_sym(const char *name) { (void)name; return NULL; }   // queue-only test, without the guest scheduler
+-uint64_t now_ns(void) { return 0; }
++static _Atomic uint64_t test_now; uint64_t now_ns(void) { return test_now; }
+ void dm_audio_suspend(int on) { (void)on; }   // stubs for the bg item of DM_OE_SCRIPT (hle_audio.c / hle_os.c / hle_nvn.c)
+ static int applet_suspended;
+ void guest_clock_freeze_for(int reason, int on) { if (reason == DM_CLOCK_APPLET) applet_suspended = on; }
+@@ -27,13 +27,13 @@ static int hid_moves;   // hle_hid.c signals the npads' style events there; here
+ void dm_hid_opmode_changed(void) { hid_moves++; }
+ static int ounce, tv_w, tv_h;   // a Switch 2 SDK (loader.c) and the docked TV tier (hle_vi.c): 0 when the tier is not known
+ int dm_sdk_ounce(void) { return ounce; }
+-int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
++int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode_told() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
+ static unsigned pushed_users;
+ unsigned dm_account_pushed_users(void) { return pushed_users; }
+ static int checks, fails;
+ #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
+ static void reset(void) {
+-    g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1;
++    g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_undocked = g_mode_by_hand = g_heat_tv = 0; g_took_ns = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1;
+     pthread_mutex_lock(&g_exit_lock);
+     g_exit_depth = g_exit_asked = g_exit_logs = 0; g_exit_done = NULL; g_exit_t0 = 0;
+     pthread_mutex_unlock(&g_exit_lock);
+@@ -235,6 +235,50 @@ static void exit_request_checks(void) {
+     }
+     CHECK(race_ok, "concurrent LeaveExitRequestHandlingSection vs dm_oe_request_exit is race-free");
+ }
++// The heat gearbox tells the game handheld (hle_oe.c dm_heat_undock): 30 then 31 as at a real change, no npad moves, the player's own mode stays what the front end shows, and a mode
++// the player picks, or a TV, takes the mode back from it
++static void heat_checks(void) {
++    reset(); g_ntf_opmode = g_ntf_perfmode = 1; hid_moves = 0; test_now = 1000000000ull;
++    CHECK(dm_heat_undock_refused() == HEAT_CAN, "heat: a game with the notifications on can be told");
++    dm_heat_undock(1);
++    CHECK(dm_opmode_told() == 0 && dm_opmode() == 1 && dm_heat_undocked(), "heat: the game is told handheld, the player's mode stays docked");
++    CHECK(hid_moves == 0, "heat: no npad moves (a controller on No1 stays there: nothing is disconnected)");
++    test_now += 200000000ull; uint64_t took = 0;
++    CHECK(dm_heat_took(test_now, &took) == 0, "heat: not taken before the game looks");
++    CHECK(pop_is(30) && pop_is(31) && empty(), "heat: the operation mode first, then the performance mode, once each");
++    CHECK(dm_heat_took(test_now, &took) == 1 && took >= 200000000ull && took < 201000000ull, "heat: taken when the game fetched it, with the time it needed");
++    CHECK(h_oe_GetOpMode() == 0 && h_oe_GetPerfMode() == 0, "heat: both queries answer handheld");
++    int w = 0, h = 0; h_oe_DefRes(&w, &h); CHECK(w == 1280 && h == 720, "heat: the default display is the console's own screen");
++    dm_heat_undock(1); CHECK(empty(), "heat: told twice, said once");
++    dm_heat_undock(0); CHECK(pop_is(30) && pop_is(31) && empty() && h_oe_GetOpMode() == 1 && h_oe_GetPerfMode() == 1, "heat: back in the dock, the same pair");
++    dm_heat_undock(1); dm_heat_undock(0); CHECK(pop_is(30) && pop_is(31) && empty() && h_oe_GetOpMode() == 1, "heat: out and in before the game looked: one pair, the state now");
++    // the player picks the mode shown already, while the game renders its handheld picture: the dock comes back, for good
++    dm_heat_undock(1); (void)(pop_is(30) && pop_is(31)); dm_set_opmode(1);
++    CHECK(!dm_heat_undocked() && hid_moves == 0 && pop_is(30) && pop_is(31) && empty() && h_oe_GetOpMode() == 1, "heat: docked picked again by hand: the game is docked again, no npad moved");
++    CHECK(dm_heat_undock_refused() == HEAT_BY_HAND, "heat: a mode picked by hand is left alone in this session");
++    reset(); g_ntf_opmode = 1; hid_moves = 0; dm_heat_undock(1); (void)pop_is(30); dm_set_opmode(0);
++    CHECK(empty() && hid_moves == 1 && dm_opmode() == 0 && !dm_heat_undocked(), "heat: handheld picked while told handheld: the npad moves, the game is told nothing it knows");
++    dm_heat_undock(1); CHECK(!dm_heat_undocked() && empty(), "heat: nothing to undock in handheld mode");
++    // a TV: the dock comes back before the front end's own change, which is no choice of the player's
++    reset(); g_ntf_opmode = 1; dm_heat_undock(1); (void)pop_is(30); dm_heat_tv(1); dm_set_opmode(1);
++    CHECK(pop_is(30) && empty() && h_oe_GetOpMode() == 1 && dm_heat_undock_refused() == HEAT_ON_TV, "heat: a TV takes the picture: docked again, and not asked there");
++    dm_set_opmode(1); dm_heat_tv(0); CHECK(dm_heat_undock_refused() == HEAT_CAN, "heat: the TV gone: allowed again, the TV's mode was not the player's");
++    reset(); g_ntf_opmode = 1; g_opmode = 0; dm_heat_tv(1); dm_set_opmode(1); dm_set_opmode(0); dm_heat_tv(0);
++    CHECK(dm_heat_undock_refused() == HEAT_IS_HANDHELD, "heat: a game in handheld mode is refused");
++    // a game without the notifications: only when it asks for the mode while it runs
++    reset(); for (int i = 0; i < 9; i++) (void)dm_heat_undock_refused();
++    CHECK(dm_heat_undock_refused() == HEAT_DEAF, "heat: no notification and no query: the game would not see the change");
++    int first = -1; for (int i = 0; i < 9 && first < 0; i++) { (void)h_oe_GetOpMode(); if (dm_heat_undock_refused() == HEAT_CAN) first = i; }
++    CHECK(first == HEAT_POLL_SECS - 1, "heat: asked in six samples of the last eight: it follows by itself");
++    test_now += 1000000000ull; dm_heat_undock(1); CHECK(empty() && dm_heat_took(test_now, &took) == 0, "heat: no notification for it");
++    test_now += 1000000000ull; CHECK(h_oe_GetOpMode() == 0 && dm_heat_took(test_now, &took) == 1, "heat: taken at its next query");
++    for (int i = 0; i < 4; i++) (void)dm_heat_undock_refused();
++    CHECK(dm_heat_undock_refused() == HEAT_DEAF, "heat: the queries stopped: not a game that asks while it runs");
++    // turned on and never fetched
++    reset(); g_ntf_opmode = 1; dm_heat_undock(1); test_now += HEAT_TAKE_NS - 1; CHECK(dm_heat_took(test_now, NULL) == 0, "heat: 30 s to take it");
++    test_now += 1; CHECK(dm_heat_took(test_now, NULL) == -1, "heat: then the game does not follow");
++    reset(); test_now = 0; hid_moves = 0;
++}
+ int main(void) {
+     // 0673: a program of a collection started by itself gets its profile's launch parameter, once; before, only the compiled game's was looked at, and a generic host has none
+     unsetenv("DM_LAUNCH_PARAM"); setenv("DM_PROF_LAUNCH_PARAM", "f32:0.5 u32:7 hex:0a0b", 1);
+@@ -371,6 +415,7 @@ int main(void) {
+     ounce = 0; tv_w = 0;
+     reset(); h_oe_EnableCrashReport(); h_oe_DisableCrashReport();
+     CHECK(empty() && h_oe_GetFocus() == 1, "crash-report service switches require no SDK proxy or notifications");
++    heat_checks();
+     plan_checks();
+     lang_checks();
+     exit_request_checks();
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -406,6 +406,7 @@ static void tv_attach(void) {
+     [g_tv.rootViewController.view addSubview:v]; [g_tv.rootViewController.view setNeedsLayout]; [g_root.view setNeedsLayout];   // the phone's pad takes the whole screen
+     CGRect f = dm_aspect_fit(g_tv.bounds, g_picture_aspect); CGFloat scale = MIN(g_tv.windowScene.screen.nativeScale, 1920.0 / MAX(f.size.width, 1));
+     if (g_tv_mode_was < 0) g_tv_mode_was = dm_opmode();
++    dm_heat_tv(1);   // before the TV's own docked mode, which is no choice of the player's (hle_oe.c)
+     dm_set_opmode(1); dm_gamepad_opmode_changed();
+     LOG("front end: TV connected (%.0fx%.0f points), the picture moves there at %.0fx%.0f, console mode", g_tv.bounds.size.width, g_tv.bounds.size.height, f.size.width * scale, f.size.height * scale);
+ }
+@@ -417,6 +418,7 @@ static void tv_detach(void) {
+         [g_root.view setNeedsLayout];
+     }
+     if (g_tv_mode_was >= 0) { dm_set_opmode(g_tv_mode_was); g_tv_mode_was = -1; dm_gamepad_opmode_changed(); }
++    dm_heat_tv(0);
+     LOG("front end: TV disconnected, the picture is back on the phone");
+ }
+ void front_picture_shape(int w, int h) {   // front.h: the views take the presented picture's shape (a sized vi::CreateLayer's) instead of 16:9
+diff --git a/dm/ios/Sources/player_env.h b/dm/ios/Sources/player_env.h
+--- a/dm/ios/Sources/player_env.h
++++ b/dm/ios/Sources/player_env.h
+@@ -21,6 +21,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
+         "DM_FX_DIRECT", "DM_FX_INPLACE", "DM_GAME_ENV", "DM_GAME_MENU_TEXT",
+         "DM_GIP_PADS", "DM_GPU_KEEP", "DM_GUEST_FILE", "DM_GUEST_FILE_CHUNK",
+         "DM_GUEST_FILE_DIR", "DM_GUEST_FILE_HOST", "DM_GUEST_FILE_MIN_FREE", "DM_HDR",
++        "DM_HEAT_GEARS", "DM_HEAT_GPU_TIME",
+         "DM_HID_MAP", "DM_HID_PADS", "DM_HOME_MENU", "DM_HOME_MENU_LAUNCHER",
+         "DM_HOME_QUIT", "DM_HOME_QUIT_TEXT", "DM_HTML", "DM_HUD_PER_LAYER",
+         "DM_IMU_DELAY", "DM_JC1", "DM_JC1_SIDE", "DM_KBD_PLAYER",
+diff --git a/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m b/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m
+--- a/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m
++++ b/dm/ios/tests/duo/Sources/DuoRuntimeStubs.m
+@@ -108,6 +108,7 @@ void dm_motion_clear(int player) {
+ static int g_opmode;   // handheld, until a test or the in-game menu docks it
+ int dm_opmode(void) { return g_opmode; }
+ void dm_set_opmode(int mode) { g_opmode = mode; }
++void dm_heat_tv(int on) { (void)on; }   // hle_oe.c: the heat gearbox stands back while a TV shows the picture
+ static int g_rumble = 1;
+ void dm_haptics_set_enabled(int on) { g_rumble = on; }
+ int duo_harness_rumble(void) { return g_rumble; }
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -914,6 +914,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - `scripts/regress.py` reports a hang (`no frame after … s`, a state dump with every game thread waiting) in some runs of Tears of the Kingdom, baseline and candidate alike; the log's last focus line before it is `oe focus state → 2`, with no `→ 1` after it. → [A regress run stops when another app takes the key window](../reference/frame-rate.md#a-regress-run-stops-when-another-app-takes-the-key-window)
+ - otherwise stationary gameplay benchmarks show roughly 125–135 ms frame spikes at their verification screenshots; adaptive-cap results vary between runs. → [Benchmark captures perturb the measured frame pacing](../reference/frame-rate.md#benchmark-captures-perturb-the-measured-frame-pacing)
+ - `scripts/regress.py check` reports a screenshot `REGRESSION` between two runs of one revision when `first_frame_s` varies: on Ocarina of Time's moving title screen, `shots 350,385` landed on different points of the camera path and scored 23–24 and 31 dHash bits apart against the 12-bit tolerance on M5 Max (first frames 292–348 s), while warm runs 0.4 s apart scored 0 bits. → [A route's screenshots compared different points of the game between two runs of one revision](../reference/frame-rate.md#a-routes-screenshots-compared-different-points-of-the-game-between-two-runs-of-one-revision)
++- the only answer to heat was the 30 fps cap (A thermally serious iPhone holds 30 fps): a 60 fps game lost half its frames at once, and a game without a frame step got no answer at all, though a docked game has a lighter picture of its own (handheld mode: often 1280x720 for 1920x1080, 2.25 times fewer pixels), which the present scales up as any other. → [The heat gearbox](../reference/frame-rate.md#the-heat-gearbox)
+ - on an iPhone, a game with the frame step at 60 fps drops a frame in most windows after a few minutes, and its GPU time per frame roughly doubles to triples (17-26 ms for the same scenes). → [A thermally serious iPhone holds 30 fps](../reference/frame-rate.md#a-thermally-serious-iphone-holds-30-fps)
+ - in a game the host steps (`FRAME_STEP`), a prerendered movie plays at the wrong speed, and the frame step's rate is not the movie's picture rate. Too fast: at 60 fps a 30-picture movie plays at twice its speed, its sound falls behind, and the log has `[movie]` lines with pictures 33 ms apart (`time 0 / 33000 / 67000 µs`) and no frame step cap change at the movie. Too slow: at a 30 fps cap (`DM_FPS_TARGET=30`) a 60-picture movie plays at half speed, and its `[movie] … decoder …: N s of pictures in M s` lines show half as much movie as time. → [The frame step follows a movie's picture rate](../reference/frame-rate.md#the-frame-step-follows-a-movies-picture-rate)
+ - with `DM_FPS_TARGET=30`, the cap lifts `30 → 60 fps` for a whole gameplay level or race while a 60-picture video plays inside the scene (for example a looping in-world screen), causing hold-1/hold-2 thrashing and late frames on a GPU that cannot hold 60 fps; the log shows `[codec] VP9 decoder …: 640x360`, `frame step cap 30 → 60 fps at present … (a movie of 60 pictures a second)`, and repeating `end of stream` lines while the scene renders full 3D draws. → [A time-paced 60-picture video lifts a 30 fps cap](../reference/frame-rate.md#a-time-paced-60-picture-video-lifts-a-30-fps-cap)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -111,6 +111,9 @@ DM_GUEST_FILE_HOST	switch	`=<size>` (whole MB, K / M / G; `0` for none): the hos
+ DM_GUEST_FILE_MIN_FREE	switch	`=<size>` (whole MB, K / M / G; default 2G, `0` never): with `DM_GUEST_FILE=1`, the game is stopped (exit code 87) when the guest files' disk has less room than that: its free space less what the files' dirty pages may still take. When `f_bavail` alone is short it counts what the system can purge (`NSURLVolumeAvailableCapacityForImportantUsageKey`), as long as `f_bavail` keeps half the minimum
+ DM_GUEST_FILE_PUNCH	diagnostic	`0` keeps the disk blocks of guest memory the game gives back (with `DM_GUEST_FILE=1`); by default they are punched out (`F_PUNCHHOLE`, which also drops the pages): the heap's at once, the alias region's by a sweep every 10 s once they have stayed given back over a whole interval
+ DM_HDR	player	The launcher's HDR, on a screen with EDR headroom (`nvn_mtl.m`, HDR output): `1` (BT.2446) presents in an RGBA16Float layer with extended range content; vi reports SDR, so every game renders SDR and every window takes the BT.2446-A inverse tone map (SDR 100 nits in, L_HDR = the screen's headroom, smoothed and taken in 5 % steps, x 203 out, within PQ's range of 10000 nits, so white reaches the screen's peak; each pixel's target luminance is never below its SDR luminance, and no grey ends darker). `2` (Game's HDR): the same layer, and `vi::QueryDisplayHdrStatus` reports HDR output with a peak of that headroom x 203 nits (`hle_vi.c`), so a Switch 2 game that renders HDR (Ocarina of Time) writes a PQ window, converted from BT.2020 to BT.709 (a colour outside it kept) and shown as Off shows its colours (extended linear sRGB) with its 203-nit paper white at the screen's SDR white; an 8-bit window takes the inverse tone map. The menus offer `2` when main or an NRO imports `nn::vi::QueryDisplayHdrStatus`; a game that never asks vi keeps its SDR window, which takes the inverse tone map, so `2` gives it the picture of `1`. The Mac's Window › HDR menu sets it while the game runs (⌃⌘H cycles) and keeps it as the saved choice. `0` (Off, the default): the SDR present, vi reports SDR and nothing new is logged. `1` or `2` on a screen without EDR headroom: the SDR present too, vi reports SDR, and the log has the import, headroom and vi lines. Read at every present and query, so `DM_CTL`'s `env` changes it while the game runs. With `1` or `2` the vi answer and the layer HDR metadata the game sets are logged when they change, each at most once a second
++DM_HEAT_GEARS	player	`0` leaves the thermal cap alone to answer the heat; by default, while the device reports a serious or critical thermal state, a docked game that follows a console mode change is first told that the console left its dock and renders its handheld picture, and the frame step holds 30 fps only when the device is still hot a minute later (`host/heat_gear.h`; engine-patches-next/0711). The front end changes it while the game runs (`dm_heat_gears_set`)
++DM_HEAT_GPU_TIME	switch	`1`: while the device is hot, the GPU times a game reads from its counter reports are told up to half longer (`nvn_gpu_stretch.h`: 1.15, 1.3, 1.5, a step every 15 s), so that a game with a dynamic resolution lowers it before the GPU is out of time; off by default (a frame's start can then read earlier than the CPU time the game submitted it at; engine-patches-next/0710)
++DM_HEAT_SPEED	diagnostic	`=<1..60>`: the heat gearbox's waits run that many times faster, so that a whole cycle fits in a bench run (with `DM_OE_SCRIPT` `thermal=`)
+ DM_HID_LOG	diagnostic	`1` logs the HID button usage number of each button pressed on a raw HID gamepad (`pad_hid_mac.h`), to write a `DM_HID_MAP`; on Valve's Steam Controller, each change of its button bits (`PAD_STEAM_*`, `pad_steam.h`) with where the thumb last was on the left pad and the Switch buttons they press, and over Bluetooth its first 16 reports but the status, as bytes
+ DM_HID_MAP	switch	`=<map>` such as `A=1,B=2,X=4,Y=5`: which HID button usage presses each Switch button on a raw HID gamepad (names A B X Y LS RS L R ZL ZR PLUS MINUS LEFT UP RIGHT DOWN; default 8BitDo's D-input numbering by position, the Switch wired HID layout on USB `0f0d:00f0` (HORI Taiko Drum), `0e6f:0185` (PDP Wired Fight Pad Pro) and `20d6:a711` (PowerA Core (Plus) Wired Controller), `pad_hid.h`); Mac only
+ DM_HID_PADS	switch	`0` stops reading raw HID gamepads that GameController does not list, such as an 8BitDo in its own mode (`pad_hid_mac.h`); Mac only
+@@ -347,7 +350,7 @@ DM_NVN_WAITS	diagnostic	`=1` turns on the wait ledger: every place a host or gam
+ DM_NVN_WT_SUBREGION	switch	`1` (default) stages block-linear `nvnTextureWriteTexels` sub-region updates on already-uploaded packaged textures directly into reusable shared staging slabs and blits only the updated rectangles to Metal on submission start; `0` falls back to patching guest pool storage and full texture re-upload
+ DM_NVN_ZBLOCK	diagnostic	`=1` logs (`[zb]`) the all-zero blocks per level of each ASTC texture uploaded on the CPU (magenta when drawn); `=<folder>` also writes the raw storage of the first one per format and size
+ DM_OBSOLETE	path	Folder the pipeline archive moves the files no pipeline was taken from into, under `<date time> <archive folder>/` (`arch_sweep`); the Mac run command sets `<id>_build/obsolete`, which the NSP script's next successful build empties. Unset (the app), they are removed
+-DM_OE_SCRIPT	diagnostic	Scripted applet state changes at given seconds, `key=value@seconds,…` with keys `focus`, `opmode` and `bg` (`bg=1` / `bg=0` run the whole background round trip), e.g. `bg=1@20,bg=0@25`
++DM_OE_SCRIPT	diagnostic	Scripted applet state changes at given seconds, `key=value@seconds,…` with keys `focus`, `opmode`, `bg` (`bg=1` / `bg=0` run the whole background round trip), `thermal` (the thermal state the heat gearbox reads: 0 nominal to 3 critical) and `tv` (a TV takes the picture, 1 / 0), e.g. `bg=1@20,bg=0@25`
+ DM_OODLE_HOST	path	The Mac host binary that `shader_split.py` runs in its Oodle tool mode to decode Trinity packs (`ONEPACK` files); set by the NSP script
+ DM_OODLE_JOB	path	`=<job file>`: the host runs the game's own Oodle decoder on every record of the job file right before `nnMain`, writes `<job file>.out` and exits (Unreal shader archives)
+ DM_OODLE_MODULES	path	The rewritten modules the Mac host's Oodle tool mode loads when `shader_split.py` decodes Trinity packs; set by the NSP script
+@@ -529,7 +532,7 @@ DM_TEST_STUCK_DRAW	test	In t_pso_archive's SIGTERM and hand-over cases, holds a
+ DM_TEST_TESS	test	Path to the native t_tess executable that test_dmsh_tess.py runs the tessellation layout and expansion kernel through on the GPU (`make check_t_tess` sets it)
+ DM_TEST_TRANSFORM_FEEDBACK	test	Path to the native t_transform_feedback executable used by the Python feedback tests
+ DM_TEST_UP_LOST	diagnostic	`=<batch index>` treats that batch of uploads as dropped, to exercise the re-upload path
+-DM_THERMAL_CAP	switch	`0` turns off the thermal cap, which holds the frame step at 30 fps (also from 40) while iOS reports a serious or critical thermal state (on by default)
++DM_THERMAL_CAP	switch	`0` turns off the thermal cap, which holds the frame step at 30 fps (also from 40) while iOS reports a serious or critical thermal state (on by default), a minute after the handheld picture when the game has one to change to (`DM_HEAT_GEARS`)
+ DM_THR	diagnostic	`=1` logs each SVC (except `SleepThread`) with its first four arguments, and each `CreateThread` with entry, stack, priority and core
+ DM_THRCPU	diagnostic	`=<tsv path>[,<seconds>]` writes each thread's CPU time (100% = one core) and the total every interval (default 10 s); on iOS a relative path is under `Documents`, and `Documents/env.txt` can set it
+ DM_TOUCH_HAPTICS	player	`0` turns off the light haptic tap when a touch control is pressed (on by default); launcher setting
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -93,11 +93,21 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) ([issue #3513](https://github.com/seedds/nxnative/issues/3513)).
+ - **Open:** the issue's second item stands: the `dhash_bits` tolerance is a fixed 12 bits and does not widen with baseline noise.
+ 
++### The heat gearbox
++
++- **Symptom:** the only answer to heat was the 30 fps cap ([A thermally serious iPhone holds 30 fps](#a-thermally-serious-iphone-holds-30-fps)): a 60 fps game lost half its frames at once, and a game without a frame step got no answer at all, though a docked game has a lighter picture of its own (handheld mode: often 1280x720 for 1920x1080, 2.25 times fewer pixels), which the present scales up as any other.
++- **Fix:** `host/heat_gear.h` (pure) decides, `thermal_capped` / `dm_heat_present` in `hle_nvn.c` feed it once a second from the present of every graphics API and make the changes, `hle_oe.c` tells the game. Serious or critical: the game is told that the console left its dock (notifications 30 and 31, `GetOperationMode`, `GetPerformanceMode`, the default display resolution). Still hot 60 s later, or critical: the 30 fps cap as well. Fair or better for 30 s: the cap goes; for 180 s: the console is back in its dock. That last wait doubles (30 minutes at most) each time the heat comes back within 10 minutes of a return, since each change makes the game build its render targets again.
++- **The controllers do not move.** The front end's own mode change moves player 1 from No1 to Handheld (`dm_hid_opmode_changed`), which disconnects No1 for the game. Under heat the npads keep the player's mode (`dm_opmode`), and only what the game is told changes (`dm_opmode_told`): the state of a console lifted out of its dock with a wireless controller in hand, one every game was made for.
++- **Not asked:** a game in handheld mode already; one whose mode the player picked in this session (`dm_set_opmode` from an in-game menu, for the rest of the session); one that would not see it, which is a game that turned neither mode notification on and does not query the mode while it runs (queries in 6 of the last 8 seconds; read from its calls); a picture on a TV (`dm_heat_tv`), where the docked picture is what the TV's size asks for and the front end changes the mode itself; a game whose GPU works less than 8% of the time. Those keep the cap alone. A game that neither fetches the notification nor asks for the mode within 30 s is put back in its dock and not asked again.
++- **The second gear for dynamic resolution** (`DM_HEAT_GPU_TIME=1`, off by default): the GPU durations a game reads from its counter reports are told up to half longer (`nvn_gpu_stretch.h`), by moving a frame's start back into the time the GPU stood idle before it. Reports stay in order, none lies in the future, and the clock keeps its rate; but a start can then lie before the CPU time the game submitted it at, which a game comparing the two clocks as unsigned numbers would misread, so it is not every game's.
++- **Log:** one line when a change is made and one 10 s later: `heat gearbox: … (thermal state 2, 31 s after launch, frame 885): GPU 4.0 ms a frame, 30.0 frames a second, picture 1920x1080 before` and `10 s after the change to the handheld picture …: GPU 4.0 → 1.5 ms a frame, 30.0 → 30.0 frames a second, picture 1920x1080 → 1280x720 …; the game took it after 0.00 s`; `no change to the handheld picture: <why>` when it is not asked.
++- **Check:** `make -C dm/gfx/tests GAME=<id> t_heat_gear t_gpu_stretch check_t_thermal`, `dm/host/tests/t_oe.c` (`heat_checks`). In a game on the Mac, which has no thermal state: `DM_HEAT_SPEED=10 DM_OE_SCRIPT=thermal=2@22,thermal=1@40`. Super Mario Sunshine of [Super Mario 3D All-Stars](../../dm/games/010049900F546002/README.md) started docked: 1920x1080, then 1280x720, then 1920x1080 again, the cutscene going on throughout. The collection's own menu takes the notifications but draws 1920x1080 in both modes. Not measured on a device.
++
+ ### A thermally serious iPhone holds 30 fps
+ 
+ - **Symptom:** on an iPhone, a game with the frame step at 60 fps drops a frame in most windows after a few minutes, and its GPU time per frame roughly doubles to triples (17-26 ms for the same scenes).
+ - **Cause:** at thermal state serious (`NSProcessInfo` `thermalState` 2) iOS caps the GPU clock to about a third: the median of the frame's tiny passes, a clock proxy from `DM_NVN_GPUPROF`, rose from about 6 to 22 µs. A frame with thousands of draws no longer fits 16.7 ms, and running the GPU flat out keeps the device hot.
+-- **Fix:** `thermal_capped` in `hle_nvn.c`: while the device is serious or worse, `fps_step_cap` holds 30 fps; it goes back to the cap after the device has been fair or better for 30 s (`THERMAL_CALM_NS`), so it does not flap. The thermal state is read once a second (`dm_thermal_now`). The log says `thermal state 2: the frame step holds 30 fps …` and `frame step cap 60 → 30 fps … (thermal state serious)`. `DM_THERMAL_CAP=0` turns it off. The Mac reports no thermal state, so it never applies there.
++- **Fix:** `thermal_capped` in `hle_nvn.c`: while the device is serious or worse, `fps_step_cap` holds 30 fps; it goes back to the cap after the device has been fair or better for 30 s (`HEAT_CALM_NS`), so it does not flap. The thermal state is read once a second (`dm_thermal_now`). The log says `thermal state 2: the frame step holds 30 fps …` and `frame step cap 60 → 30 fps … (thermal state serious)`. `DM_THERMAL_CAP=0` turns it off. The Mac reports no thermal state, so it never applies there.
+ - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (iPhone 17 Pro Max, docked at 60 fps: serious after 226 s from a cold start, after 64 s from a warm one; at 30 fps the frames held with no drops).
+ - **Resolved: movies interrupted thermal recovery, and acquire/present callers raced.** The cap getter short-circuited thermal sampling while a movie or a 30 fps target applied. A serious interval during a movie could leave an earlier calm timer intact and release the cap too soon; cooling during a movie instead added another 30 s hold after playback. Thermal sampling now runs independently of those caps, with a mutex protecting the sample, cached result and recovery timer across acquire/present threads.
+ - **Check:** `make -C dm/gfx/tests GAME=01007EF00011E000 check_t_thermal thermal-tsan` drives the production cap getter with a controlled clock and thermal source: serious/critical, recovery interrupted by heat, cooling and heating during movies or a 30 fps target, one-second sampling, disabled/inactive caps, the Mac's absent thermal state, and concurrent readers under ThreadSanitizer. No new device gameplay run or on-device recovery observation is claimed.

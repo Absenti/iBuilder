@@ -70,7 +70,6 @@ fn ocarina_starts_at_memory_saver_and_other_games_at_standard() {
             ("DM_SPIN_POLL", "250"),
             ("DM_YIELD_BACKOFF", "500:300"),
             ("DM_BC6H_RGB9E5", "1"),
-            ("DM_UE_TEXTURE_POOL", "512"),
         ]
     );
 }
@@ -143,7 +142,7 @@ fn another_game_keeps_its_defaults_and_offers_the_profile() {
 fn ocarina_with_no_choice_gets_the_whole_memory_set() {
     let fx = game(OOT);
     let set = apply_preset(&fx.ctx);
-    assert_eq!(set.len(), 21, "{set:?}");
+    assert_eq!(set.len(), 20, "{set:?}");
     let mut want: std::collections::BTreeMap<&str, &str> =
         preset_values(PRESET_MEMORY).iter().copied().collect();
     for (k, v) in preset_game_extras(OOT, PRESET_MEMORY) {
@@ -205,7 +204,7 @@ fn another_game_sets_nothing_unless_memory_saver_is_chosen() {
     assert_eq!(fx.env.get("DM_LOW_MEMORY"), None);
     let fx = game(OTHER);
     settings(&fx, OTHER, "DM_PRESET\tmemory\n");
-    assert_eq!(apply_preset(&fx.ctx).len(), 19);
+    assert_eq!(apply_preset(&fx.ctx).len(), 18);
     assert!(
         fx.log
             .any(|l| l.starts_with("game profile: memory (chosen in the game's settings)")),
@@ -302,7 +301,7 @@ fn rows_text(name: &str, tid: &str) -> String {
 fn a_profile_names_the_sheets_rows_it_sets() {
     assert_eq!(
         rows_text(PRESET_MEMORY, OOT),
-        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t2\nmemless\t1\nprewarm\tlow\ncoolboost\tbalanced\ngfx_scale\t1\nue_tex_pool\t512\nlow_memory\t1\n"
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t2\nmemless\t1\nprewarm\tlow\ncoolboost\tbalanced\ngfx_scale\t1\nlow_memory\t1\n"
     );
     assert_eq!(
         rows_text(PRESET_PERF_8GB, OOT),
@@ -314,11 +313,11 @@ fn a_profile_names_the_sheets_rows_it_sets() {
     );
     assert_eq!(
         rows_text(PRESET_TURBO_FPS, OOT),
-        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_performance\nmip_skip\t1\nmemless\t1\nprewarm\tlow\nframegen\tperf\npso_nowait\t1\ncoolboost\tbalanced\npresent_snap\t1\nshader_prefetch\t0\nue_tex_pool\t512\npresent_sharp\t0.25\n"
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_performance\nmip_skip\t1\nmemless\t1\nprewarm\tlow\nframegen\tperf\npso_nowait\t1\ncoolboost\tbalanced\npresent_snap\t1\nshader_prefetch\t0\npresent_sharp\t0.25\n"
     );
     assert_eq!(
         rows_text(PRESET_COOLBOOST, OOT),
-        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t1\nmemless\t1\nprewarm\tlow\nframegen\toff\npso_nowait\t1\ncoolboost\tmax\ngfx_scale\t1\nshader_prefetch\t0\nue_tex_pool\t512\npresent_sharp\t0.25\n"
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t1\nmemless\t1\nprewarm\tlow\nframegen\toff\npso_nowait\t1\ncoolboost\tmax\ngfx_scale\t1\nshader_prefetch\t0\npresent_sharp\t0.25\n"
     );
     // the same for a game that has no extras of its own (no DM_DYNAMIC_RESOLUTION row anyway)
     assert_eq!(

@@ -145,7 +145,7 @@ From the cheapest question to the dearest; each step that finds nothing new stop
 
 1. **A day.** Per game and for the index, at most one comparison a day. « Mettre à jour maintenant » may ask again, but still starts with step 2.
 2. **One request for the commit** `main` is at (`commits/main`, `Accept: ...sha`). The same commit as the index of the last pass: nothing changed anywhere, nothing more is asked.
-3. **One request for `dm/games`** at that commit (`contents/dm/games?ref=<commit>`, about 250 KB): every game folder with its git **tree SHA**. A game whose tree is the one its record holds is skipped with no request. This listing is also the upstream list of « Jeux compatibles ». One more small request reads `dm/gfx/nvn/dmsh_chain.h` (the engine's shader chain at that commit).
+3. **One request for `dm/games`** at that commit (`git/trees/<commit>:dm/games`; the contents API stops at 1,000 folders, and an answer marked truncated is refused): every game folder with its git **tree SHA**. A game whose tree is the one its record holds is skipped with no request. This listing is also the upstream list of « Jeux compatibles ». One more small request reads `dm/gfx/nvn/dmsh_chain.h` (the engine's shader chain at that commit).
 4. **A game whose tree changed** (or never compared): its listing, then each refreshable file's git **blob SHA** against the bundle's file (or the upstream cache's), hashed locally, and against the one already refreshed. Only a file that differs from both is downloaded.
 5. Every download is checked against the listing's size and blob SHA-1 and read as UTF-8 text; any failure leaves the folder as it was (written in `.<id>.part-*`, renamed whole, the old folder moved aside and put back if the rename fails).
 
@@ -181,7 +181,7 @@ The stage-3 build itself still reads the bundle's tables: a rebuild of a library
 
 The check is on the keys, not on the chain id alone. A seed row names a shader by its control-section key (`S`/`C` rows, `<16 hex>_<suffix>`), which is
 column 4 of the library's `shader_map.tsv`; an `R` row names two of them inside its `pso_skey`, whose size stayed 512 bytes (see "Version coupling"). Against
-upstream tables at a commit whose chain (`DMSH_CHAIN`) differs from the app's (`scripts/rust-shader-chain.txt`, `ce42b3f44d72`):
+upstream tables at a commit whose chain (`DMSH_CHAIN`) differs from the app's (`scripts/rust-shader-chain.txt`, `bfe61e92d46e`):
 
 * the pass **reads the chain at the index's commit and logs a mismatch** (Réglages shows it too); the tables are taken all the same, because most seed keys name the same game shaders;
 * a row the host cannot parse (a `pso_skey` layout outside 864/880/1008/1024 hex, a row of an unknown kind) is **counted when downloaded** (`pso_manifest.tsv: n of m pipeline rows ...`, in the record's notes and the log), as `validate_dir` does for a cached table;
@@ -249,7 +249,7 @@ links to the game's folder on the repository's site (`status_in_readme`), a link
   game's tree the same: the `dm/games` listing and not the game's; the tree changed: only the changed table; a file already refreshed is kept, not downloaded; a changed byte, a non-UTF-8 table, a timeout, a rate limit
   (the pass stops at the first refused request), an 80 MiB table: the folder and record as they were, no `.part-` left; a budget of 2 games out of 5 leaves 3 for the next pass; a differing chain is logged and unreadable pipeline rows
   are counted; off means no request and no file; the list (bundle, index, titles, seed/seen counts, the README pointer, no invented status); the status for Réglages.
-- `cargo test -p ibuilder-pipeline --test pipeline_spec refreshed_tables` (5 tests): a newer seed list replaces the pack's, the old stays as `.prev`, applied once (a second start logs nothing); `G` rows stay the pack's and a difference is
+- `cargo test -p ibuilder-pipeline --test all pipeline_spec::refreshed_tables` (5 tests): a newer seed list replaces the pack's, the old stays as `.prev`, applied once (a second start logs nothing); `G` rows stay the pack's and a difference is
   `[ORANGE]`; a list naming fewer of the library's shaders is kept, said once; the seen list is replaced and `bf_want` never; a truncated refresh file changes nothing.
 - `ibuilder-ffi` (`--features real-stages`): the three entry points answer from local files; a NULL fetch is "off" and writes nothing.
 

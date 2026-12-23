@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index ced5c32..777a1ef 100644
+index b7653cbb..472da824 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
 @@ -249,7 +249,7 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
@@ -12,7 +13,7 @@ index ced5c32..777a1ef 100644
      uint64_t pid = dm_profile()->program_id;   // engine-patches/0579: a generic host (DM_GAME_PROGRAM_ID 0) takes the runtime profile's program ID
      return pid ? pid : DM_GAME_PROGRAM_ID;
 diff --git a/dm/host/lan_discovery.m b/dm/host/lan_discovery.m
-index 1304546..c9c110c 100644
+index 13045460..c9c110ce 100644
 --- a/dm/host/lan_discovery.m
 +++ b/dm/host/lan_discovery.m
 @@ -211,6 +211,7 @@ static void ensure_instance(void) {
@@ -35,10 +36,10 @@ index 1304546..c9c110c 100644
      g_running = 0;
      g_advertise = 0;
 diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
-index 2a730b8..e7b819c 100644
+index e750050c..14897368 100644
 --- a/dm/host/tests/Makefile
 +++ b/dm/host/tests/Makefile
-@@ -372,8 +372,8 @@ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_tr
+@@ -379,8 +379,8 @@ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_tr
  	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
  # HTTP discovery's TXT rule for DM_NETWORK=lan: the same title, or a LocalCommunicationId both games' control data list
  run: $(B)/t_lan_discovery
@@ -50,7 +51,7 @@ index 2a730b8..e7b819c 100644
  $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
  	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c ../hle_profile.c
 diff --git a/dm/host/tests/t_lan_discovery.m b/dm/host/tests/t_lan_discovery.m
-index 2cb5eae..d1fc64e 100644
+index 2cb5eae3..d1fc64e2 100644
 --- a/dm/host/tests/t_lan_discovery.m
 +++ b/dm/host/tests/t_lan_discovery.m
 @@ -105,6 +105,16 @@ static void check_lcid_set(void) {

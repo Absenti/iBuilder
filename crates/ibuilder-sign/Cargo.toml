@@ -20,3 +20,4 @@ path = "src/lib.rs"
 [[bin]]
 name = "ibuilder-sign"
 path = "src/bin/ibuilder-sign.rs"
+test = false

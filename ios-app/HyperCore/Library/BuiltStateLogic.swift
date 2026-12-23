@@ -11,10 +11,20 @@ enum BuiltStateLogic {
     /// What the shader preparation writes in `games/<ID>/` (ibuilder-pipeline prepare.rs: the state, the pack sidecar, the done markers).
     static let preparationFiles: Set<String> = ["prepare.tsv", "prepare.pack", "prepare.done", "prepare.start.done"]
 
-    /// The entries of a game folder (`games/<ID>/`, hidden ones included) are only what a shader preparation leaves: the leftover of a deleted game, not a game to build.
+    /// Runtime capture / cache folders or per-game settings written under `games/<ID>/` without a ROM or build
+    /// (e.g. a sibling program's `vk_capture/`, or `settings.tsv` written before building without `prod.keys`, C2-K.4).
+    static let runtimeSidecarFiles: Set<String> = [
+        "vk_capture", "gl_capture", "glslc_capture", "learned_shaders",
+        "pso_archive", "pso", "pso_user.tsv", "temp",
+        "jit",          // a sibling program's nn::jit image, put there by hand (`010049900F546001/jit`)
+        "settings.tsv", // settings saved before any build; alone it is not a standalone game card (C2-K.4)
+    ]
+
+    /// The entries of a game folder (`games/<ID>/`, hidden ones included) are only shader-preparation state or runtime capture/cache sidecars
+    /// (leftover of a deleted game or a sibling sub-program like `010049900F546002/vk_capture`): not a game to build.
     static func isPreparationLeftover(_ names: [String]) -> Bool {
         let seen = names.filter { $0 != ".DS_Store" }
-        return !seen.isEmpty && seen.allSatisfy { preparationFiles.contains($0) }
+        return !seen.isEmpty && seen.allSatisfy { preparationFiles.contains($0) || runtimeSidecarFiles.contains($0) }
     }
 
     /// The kept build of a game, as `BuildSlots.hasSlot` sees it.

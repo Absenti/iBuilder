@@ -71,7 +71,7 @@ fn vk_build_is_the_python_s() {
         let e = std::fs::read_to_string(exp.join("msl").join(name)).unwrap();
         assert!(*text == e, "{name} differs from the Python's");
     }
-    assert_eq!(layer.shaders, 8);
+    assert_eq!(layer.shaders, 9);
     assert_eq!(
         layer.log[0],
         "[RED] skipped unsupported shader stages: geom 1"

@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 68e673a8caff7291b9a8ffbdd6ff9a08093c4bc7 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 20:32:08 +0100
@@ -13,7 +14,7 @@ A game translated on the phone ships its GL / Vulkan shaders as Metal source (05
  create mode 100644 dm/gfx/tests/t_vk_air.m
 
 diff --git a/dm/gfx/layer_msl.h b/dm/gfx/layer_msl.h
-index a78ce5b..202fffa 100644
+index a78ce5b1..202fffa0 100644
 --- a/dm/gfx/layer_msl.h
 +++ b/dm/gfx/layer_msl.h
 @@ -8,6 +8,9 @@
@@ -98,10 +99,10 @@ index a78ce5b..202fffa 100644
  }
  #endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 082f81f..79fe1c4 100644
+index 8da7ae3a..7d181e4f 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1289,6 +1289,12 @@ t_vk_msl_src: t_vk_msl_src.m ../vk/hle_vk.m ../layer_msl.h $(MTL_T_DEP)
+@@ -1291,6 +1291,12 @@ t_vk_msl_src: t_vk_msl_src.m ../vk/hle_vk.m ../layer_msl.h $(MTL_T_DEP)
  .PHONY: check_t_vk_msl_src check_t_gl_msl_src
  check_t_vk_msl_src: t_vk_msl_src
  	MTL_DEBUG_LAYER=1 ./t_vk_msl_src && MTL_DEBUG_LAYER=1 ./t_vk_msl_src off
@@ -116,7 +117,7 @@ index 082f81f..79fe1c4 100644
  check_t_gl_msl_src: t_gl_msl_src
 diff --git a/dm/gfx/tests/t_vk_air.m b/dm/gfx/tests/t_vk_air.m
 new file mode 100644
-index 0000000..8f0099b
+index 00000000..8f0099bc
 --- /dev/null
 +++ b/dm/gfx/tests/t_vk_air.m
 @@ -0,0 +1,111 @@
@@ -232,7 +233,7 @@ index 0000000..8f0099b
 +    return fails != 0;
 +}}
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 52e65ec..88fa524 100644
+index c692c73e..8912f467 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
 @@ -363,6 +363,7 @@ static void sh_load(void) {
@@ -243,6 +244,3 @@ index 52e65ec..88fa524 100644
      } else {
          int mapped = 0;
          g_lib = dm_msl_trailer_new_library(g_dev, "vk/vk_shaders.metallib", &mapped, &err);
--- 
-2.54.0 (Apple Git-157)
-

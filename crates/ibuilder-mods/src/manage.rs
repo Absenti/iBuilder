@@ -17,7 +17,8 @@
 use crate::patch::{bid_hex_matches, parse_pchtxt, stem_bid};
 use crate::pyfmt;
 use crate::store::{
-    ModState, exefs_signature, files, game_dir, list_mods, mods_dir, read_state, state_path,
+    ModState, exefs_signature, files, game_dir, list_mods, mods_dir, normalize_applied_signature,
+    read_state, state_path,
 };
 use crate::zip::Zip;
 use crate::{APPLIED_NAME, BUILD_IDS_NAME, cheat_sections, is_module_name};
@@ -124,7 +125,16 @@ pub fn delete(docs: &Path, tid: &str, module: &str) -> Result<(), String> {
     s.mods.remove(module);
     s.patch.retain(|(m, _), _| m != module);
     s.cheat.retain(|(m, _), _| m != module);
-    write_state(docs, tid, &s).map_err(|e| format!("mods.tsv non écrit : {e}"))
+    write_state(docs, tid, &s).map_err(|e| format!("mods.tsv non écrit : {e}"))?;
+    // C2-C-1.19: once no mods and no hand-placed cheats remain, reclaim `mods-ref/` (up to 2 copies of `main`).
+    let gdir = game_dir(docs, tid);
+    if !crate::chain::game_has_mods_or_cheats(&gdir) {
+        let ref_dir = gdir.join(crate::MODS_REF_DIR);
+        if ref_dir.is_dir() {
+            let _ = fs::remove_dir_all(&ref_dir);
+        }
+    }
+    Ok(())
 }
 
 // ---- reading ---------------------------------------------------------------------------------------------------------------------------------------
@@ -260,11 +270,11 @@ pub fn list_tsv(docs: &Path, tid: &str) -> String {
     out
 }
 
-/// `ExefsChangedSinceBuild`: the enabled mods' exefs patches differ from what the last rewrite applied (`mods.applied`): the game has to be rebuilt for them.
+/// `ExefsChangedSinceBuild`: the enabled mods' exefs patches or code-cheat files differ from what the last rewrite applied (`mods.applied`): the game has to be rebuilt for them.
 pub fn rebuild_needed(docs: &Path, tid: &str) -> bool {
     let applied = fs::read_to_string(game_dir(docs, tid).join(APPLIED_NAME)).unwrap_or_default();
     match exefs_signature(docs, tid) {
-        Ok(sig) => applied != sig,
+        Ok(sig) => normalize_applied_signature(docs, tid, &applied) != sig,
         Err(_) => true,
     }
 }
@@ -486,6 +496,21 @@ fn folder_entries(root: &Path) -> Vec<Entry> {
     out
 }
 
+/// Whether `games/<tid>/mods-ref/<bid16>.bin` exists and is non-empty for a cheat file's build id,
+/// so an older-version cheat can be imported after an update and relocated at boot / rewrite.
+fn has_saved_ref(docs: &Path, tid: &str, cheat_file: &str) -> bool {
+    let Some(bid16) = crate::boot::cheat_file_bid(cheat_file) else {
+        return false;
+    };
+    if bid16.bytes().all(|b| b == b'0') {
+        return false;
+    }
+    let path = game_dir(docs, tid)
+        .join(crate::MODS_REF_DIR)
+        .join(format!("{bid16}.bin"));
+    fs::metadata(&path).is_ok_and(|md| md.is_file() && md.len() > 0)
+}
+
 struct Placed {
     module: String,
     kind: &'static str,
@@ -509,10 +534,22 @@ fn import(
     let known = build_ids(docs, tid);
     let mut placed: Vec<Placed> = Vec::new();
     let mut other_titles = BTreeSet::new();
+    let mut exefs_binaries = BTreeSet::new();
     let (mut other_builds, mut unrecognised, mut ips_no_bid, mut unusable) =
         (0usize, 0usize, 0usize, 0usize);
     for (idx, e) in entries.iter().enumerate() {
         let Some(c) = classify(&e.path) else {
+            // C2-C-2.10: detect raw ExeFS binaries (e.g. `exefs/subsdk9`, `exefs/main`) that
+            // `classify` skips because only `.ips` and `.pchtxt` patches are supported, so they
+            // are reported in `notes` even when the mod also brings RomFS/cheat files.
+            let seg: Vec<&str> = e.path.split('/').collect();
+            if let Some((file, dirs)) = seg.split_last()
+                && dirs.iter().any(|d| d.eq_ignore_ascii_case("exefs"))
+                && !file.is_empty()
+                && !(ends(file, ".ips") || ends(file, ".pchtxt"))
+            {
+                exefs_binaries.insert((*file).to_string());
+            }
             unrecognised += 1;
             continue;
         };
@@ -541,7 +578,7 @@ fn import(
                 None
             };
             let keep = if let Some(b) = bid {
-                matches_any(&b, &known)
+                matches_any(&b, &known) || (c.kind == "cheats" && has_saved_ref(docs, tid, &file))
             } else if c.kind == "exefs" {
                 // a .pchtxt: kept when some @nsobid- in it is one of ours
                 let text =
@@ -594,6 +631,14 @@ fn import(
     if unusable > 0 {
         notes.push(format!("laissé de côté : {unusable} fichier(s) .pchtxt illisible(s) (valeur entre guillemets non prise en charge)"));
     }
+    if !exefs_binaries.is_empty() {
+        let shown: Vec<&str> = exefs_binaries.iter().take(4).map(String::as_str).collect();
+        notes.push(format!(
+            "laissé de côté : binaire(s) exefs non pris en charge ({}{}) — seuls les patchs .ips et .pchtxt sont pris en charge",
+            shown.join(", "),
+            if exefs_binaries.len() > 4 { ", ..." } else { "" }
+        ));
+    }
     if placed.is_empty() {
         let why = if notes.is_empty() {
             String::new()
@@ -628,7 +673,10 @@ fn import(
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
+    // where a mod of the same name waits until its new version is in place (the `.import-` prefix: the storage sweep finds a killed import)
+    let replaced = stage.with_extension("old");
     let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_dir_all(&replaced);
     let write_all = |src: &mut Source| -> Result<(), String> {
         for p in &placed {
             if !single_normal_component(&p.module) {
@@ -646,6 +694,7 @@ fn import(
     };
     // the staging folder goes whatever happens after the copy (an unreadable mods.tsv, a mod that cannot be replaced or moved in): it was left
     // behind, a copy of up to 4 GiB in the game's mods/ that nothing cleans
+    let mut keep_replaced = false;
     let mut move_in = || -> Result<Vec<String>, String> {
         write_all(&mut src)?;
         let mut state = state_of(docs, tid)?;
@@ -660,10 +709,23 @@ fn import(
                 return Err(format!("nom de mod invalide : {name}"));
             }
             let dest = root.join(name);
-            if dest.exists() {
-                remove_dir_all_under(&root, &dest).map_err(|e| format!("{name} : {e}"))?; // the same name again: the new files replace the old ones
+            // the same name again: the new files replace the old ones, which come back if the new ones cannot be moved in
+            let old = replaced.join(name);
+            let had = dest.exists();
+            if had {
+                fs::create_dir_all(&replaced).map_err(|e| format!("{name} : {e}"))?;
+                fs::rename(&dest, &old).map_err(|e| format!("{name} : {e}"))?;
             }
-            fs::rename(stage.join(name), &dest).map_err(|e| format!("{name} : {e}"))?;
+            if let Err(e) = fs::rename(stage.join(name), &dest) {
+                if had && let Err(back) = fs::rename(&old, &dest) {
+                    keep_replaced = true; // the only copy left of the old mod
+                    return Err(format!(
+                        "{name} : {e} ; ancienne version gardée dans {} : {back}",
+                        old.display()
+                    ));
+                }
+                return Err(format!("{name} : {e}"));
+            }
             state.mods.entry(name.clone()).or_insert(true);
         }
         write_state(docs, tid, &state).map_err(|e| format!("mods.tsv non écrit : {e}"))?;
@@ -671,6 +733,9 @@ fn import(
     };
     let moved = move_in();
     let _ = fs::remove_dir_all(&stage);
+    if !keep_replaced {
+        let _ = fs::remove_dir_all(&replaced);
+    }
     let mut names = moved?;
     names.sort();
     Ok(ImportReport {
@@ -753,6 +818,122 @@ mod atomic_state_tests {
         assert!(
             err.contains(".pchtxt"),
             "expected oversized pchtxt to be skipped, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn import_accepts_older_cheat_when_mods_ref_exists() {
+        let d = std::env::temp_dir().join(format!(
+            "ibuilder-mods-import-mods-ref-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        let docs = d.join("docs");
+        let src_dir = d.join("src");
+        let tid = "0100ABCDEF012000";
+        let gdir = game_dir(&docs, tid);
+        let ref_dir = gdir.join(crate::MODS_REF_DIR);
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::create_dir_all(src_dir.join("OldPack/cheats")).unwrap();
+        fs::create_dir_all(src_dir.join("OldPack/exefs")).unwrap();
+
+        // Installed game is on cur_bid; old_bid has a saved reference in mods-ref/, empty_bid has a 0-byte ref.
+        let cur_bid = "AAAABBBBCCCCDDDD1111222233334444555566667777888899990000ABCDEF12";
+        let old_bid = "1111222233334444";
+        let empty_bid = "2222333344445555";
+        let unknown_bid = "FFFFFFFFFFFFFFFF";
+        fs::write(gdir.join(BUILD_IDS_NAME), format!("main\t{cur_bid}\n")).unwrap();
+        fs::write(ref_dir.join(format!("{old_bid}.bin")), b"NSO0refbytes").unwrap();
+        fs::write(ref_dir.join(format!("{empty_bid}.bin")), b"").unwrap();
+
+        let cheat_body = "[60 FPS]\n04000000 00000030 52800780\n";
+        fs::write(
+            src_dir.join(format!("OldPack/cheats/{}.txt", old_bid.to_lowercase())),
+            cheat_body,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join(format!("OldPack/cheats/{empty_bid}.txt")),
+            cheat_body,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join(format!("OldPack/cheats/{unknown_bid}.txt")),
+            cheat_body,
+        )
+        .unwrap();
+        // IPS for old_bid must still be rejected (IPS patches are not relocated across updates).
+        fs::write(
+            src_dir.join(format!("OldPack/exefs/{old_bid}.ips")),
+            b"PATCH\x00\x01\x00\x00\x01\xaaEOF",
+        )
+        .unwrap();
+
+        let report = import_path(&docs, tid, &src_dir).unwrap();
+        assert_eq!(report.mods, vec!["OldPack".to_string()]);
+        assert_eq!(report.kept, 1, "{report:?}");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("3 fichier(s) d'une autre version")),
+            "expected 3 other-version files skipped, got: {:?}",
+            report.notes
+        );
+        let mod_root = mods_dir(&docs, tid).join("OldPack");
+        assert!(
+            mod_root
+                .join(format!("cheats/{}.txt", old_bid.to_lowercase()))
+                .is_file()
+        );
+        assert!(!mod_root.join("exefs").exists());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn delete_last_mod_removes_mods_ref_and_unsupported_exefs_binary_is_noted() {
+        let d =
+            std::env::temp_dir().join(format!("ibuilder-mods-c2-manage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let docs = d.join("docs");
+        let src = d.join("src");
+        let tid = "0100ABCDEF012000";
+        fs::create_dir_all(src.join("ComboMod/romfs")).unwrap();
+        fs::create_dir_all(src.join("ComboMod/exefs")).unwrap();
+        fs::write(src.join("ComboMod/romfs/a.bin"), b"ok").unwrap();
+        fs::write(src.join("ComboMod/exefs/subsdk9"), b"NSO0").unwrap();
+
+        let report = import_path(&docs, tid, &src).unwrap();
+        assert_eq!(report.kept, 1);
+        assert!(
+            report.notes.iter().any(|n| n.contains("subsdk9")),
+            "expected unsupported exefs binary note even with romfs files placed, got: {:?}",
+            report.notes
+        );
+
+        let ref_dir = game_dir(&docs, tid).join(crate::MODS_REF_DIR);
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join("1111222233334444.bin"), b"NSO0").unwrap();
+        // Hand-placed cheat under games/<tid>/cheats/ must keep mods-ref/ alive even after deleting the last mod.
+        let manual_cheats = game_dir(&docs, tid).join("cheats");
+        fs::create_dir_all(&manual_cheats).unwrap();
+        let manual_cheat_file = manual_cheats.join("1111222233334444.txt");
+        fs::write(&manual_cheat_file, "[Test]\n04000000 00000010 00000001\n").unwrap();
+        delete(&docs, tid, "ComboMod").unwrap();
+        assert!(
+            ref_dir.exists(),
+            "deleting the last mod must keep mods-ref/ while hand-placed cheats remain"
+        );
+
+        // Once the hand-placed cheat is gone and a second mod is deleted, mods-ref/ is reclaimed.
+        fs::remove_file(&manual_cheat_file).unwrap();
+        fs::create_dir_all(mods_dir(&docs, tid).join("TempMod")).unwrap();
+        delete(&docs, tid, "TempMod").unwrap();
+        assert!(
+            !ref_dir.exists(),
+            "deleting the last mod with no remaining cheats must clean up mods-ref/"
         );
         let _ = fs::remove_dir_all(&d);
     }

@@ -264,6 +264,13 @@ fn lan_transfer_resume_and_malformed_refusal() {
         hex(a.sha256.unwrap())
     );
 
+    // ---- a part of another version of the file: fetched again from the start in the same call --
+    fs::remove_file(&report.path).unwrap();
+    fs::write(&part, vec![0x5Au8; MIB]).unwrap();
+    let again = resume_client.download(GAME_A, &dest).unwrap();
+    assert_eq!(again.resumed_from, 0);
+    assert_eq!(fs::read(&again.path).unwrap(), bytes_a);
+
     // ---- second game, full 4 MiB chunking ----------------------------------------------------
     let report_b = resume_client.download(GAME_B, &dest).unwrap();
     println!(

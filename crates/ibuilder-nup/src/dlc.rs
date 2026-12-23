@@ -215,6 +215,16 @@ fn hex(b: &[u8]) -> String {
 
 /// Every file of a mounted descriptor read through it: the number of files and bytes (the same bytes the host will be given).
 pub fn read_all(mount: &Mount, image: &Path) -> Result<(usize, u64)> {
+    read_all_cancellable(mount, image, &|| false)
+}
+
+/// Like [`read_all`], polling `cancelled` between chunks so cancelling a large DLC returns
+/// [`Error::Cancelled`] immediately instead of reading the entire image first (C2-G-5.9).
+pub fn read_all_cancellable(
+    mount: &Mount,
+    image: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(usize, u64)> {
     let index = romfs_nca::image_index(image)?;
     let mut buf = vec![0u8; 1 << 20];
     let (mut files, mut bytes) = (0usize, 0u64);
@@ -224,6 +234,9 @@ pub fn read_all(mount: &Mount, image: &Path) -> Result<(usize, u64)> {
         }
         let mut done = 0u64;
         while done < size {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let n = ((size - done) as usize).min(buf.len());
             let got = mount.read_image_at(at + done, &mut buf[..n])?;
             if got != n {
@@ -396,6 +409,7 @@ pub fn write(
                 say: None,
                 title: None,
             };
+            let mut replaced = false;
             match romfs_nca::write_aoc_descriptor(
                 root,
                 &c.container,
@@ -405,6 +419,7 @@ pub fn write(
                 &d,
             )
             .and_then(|r| {
+                replaced = true;
                 // mounted again as the host will: a descriptor that does not serve its files fails now, with the full image left to write
                 let m = Mount::open(
                     root,
@@ -413,7 +428,7 @@ pub fn write(
                     hc_vfs::direct::Config::default(),
                 )
                 .map_err(|e| Error::Msg(format!("the descriptor does not mount: {e}")))?;
-                let (files, bytes) = read_all(&m, &image)?;
+                let (files, bytes) = read_all_cancellable(&m, &image, cancelled)?;
                 if bytes > r.identity.len {
                     bail!(
                         "the files read through the mount hold {bytes} bytes, the RomFS has {}",
@@ -434,13 +449,25 @@ pub fn write(
                     ));
                     done = Some((true, files, r.image_len));
                 }
+                Err(Error::Cancelled) => {
+                    // If `write_aoc_descriptor` already replaced `&image`, keep the new descriptor in place (its stamp
+                    // was removed above so the next build re-verifies/rebuilds it); only clean up unfinished `.part` files.
+                    let _ = std::fs::remove_file(part(&image));
+                    let _ = std::fs::remove_file(part(&sidecar_path(&image)));
+                    return Err(Error::Cancelled);
+                }
                 Err(e) => {
                     say(&format!(
                         "dlc: index {}: DirectArchive refused, the full image is written instead: {e}",
                         c.index
                     ));
                     refused = Some(e.to_string());
-                    remove_image_files(&image);
+                    if replaced {
+                        remove_image_files(&image);
+                    } else {
+                        let _ = std::fs::remove_file(part(&image));
+                        let _ = std::fs::remove_file(part(&sidecar_path(&image)));
+                    }
                 }
             }
         }

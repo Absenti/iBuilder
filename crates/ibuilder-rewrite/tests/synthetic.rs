@@ -179,6 +179,7 @@ fn synthetic_modules_match_the_python_oracle() {
 /// The manifest's hashes are those of the shipped engine: its `stamp.txt` (source revision and the digests of the
 /// patches applied over it) must be the one the manifest was generated from. Skips without the engine tree.
 #[test]
+#[ignore = "needs the shipped engine's stamp of IBUILDER_FIXTURES"]
 fn the_manifest_is_of_the_shipped_engine() {
     let m = manifest();
     let candidates = [

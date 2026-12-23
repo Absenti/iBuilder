@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 use hc_vfs::ctr::Ctr;
 use hc_vfs::testgen::{self, Section};
 use ibuilder_ffi::remote_cover::{
-    Item, Outcome, Stats, cached, parse_items, read_cover, run_batch,
+    Item, Outcome, Stats, cached, file_title_id, ibuilder_file_title_id, parse_items, read_cover,
+    run_batch,
 };
 
 fn jpeg(n: usize) -> Vec<u8> {
@@ -605,8 +606,12 @@ fn patch_nca_header(nca: &mut [u8], f: impl FnOnce(&mut [u8])) {
 
 fn make_ticket(enc_title_key: [u8; 16], personalized: bool) -> Vec<u8> {
     let mut t = vec![0u8; 0x2C0];
-    t[0x141] = u8::from(personalized);
+    // Real eShop tickets carry the ASCII issuer string at 0x140 ("Root-CA..."), so t[0x141] is 'o'
+    // (0x6f), while TitleKeyType sits at 0x281 (0x140 signature + 0x141 body offset, C2-G-1.8).
+    let issuer = b"Root-CA00000003-XS00000020";
+    t[0x140..0x140 + issuer.len()].copy_from_slice(issuer);
     t[0x180..0x190].copy_from_slice(&enc_title_key);
+    t[0x281] = u8::from(personalized);
     t
 }
 
@@ -957,4 +962,172 @@ fn read_cover_and_arch_detects_arm32_and_arm64() {
     );
     assert!(matches!(out_mixed, Outcome::Icon { .. }));
     assert_eq!(arch_mixed, None);
+}
+
+// ---- the title a file is, whatever its name says ----------------------------------------------------------------------------------------------------
+
+const GAME: u64 = 0x0100_5350_1297_4000;
+const UPDATE: u64 = GAME | 0x800;
+
+/// A content meta NCA of `id` under a file name.
+fn meta(n: u8, id: u64) -> (String, Vec<u8>) {
+    let kind = match id & 0xFFF {
+        0 => 0x80,
+        0x800 => 0x81,
+        _ => 0x82,
+    };
+    (
+        format!("{}.cnmt.nca", format!("{n:02x}").repeat(16)),
+        testgen::meta_nca(kind, id, 0x10000, (kind != 0x80).then_some(GAME), &[]),
+    )
+}
+
+/// A ticket named after the rights id of `id` (its content is not looked at).
+fn tik(id: u64) -> (String, Vec<u8>) {
+    (format!("{id:016x}000000000000000a.tik"), vec![0u8; 0x2C0])
+}
+
+fn title(files: &[(String, Vec<u8>)], keys: Option<&hc_keys::Keys>) -> Option<u64> {
+    let (src, _) = reader(testgen::pfs0_owned(files), 4 << 20);
+    file_title_id(&*src, keys)
+}
+
+#[test]
+fn a_file_says_which_title_it_is() {
+    let keys = testgen::keys();
+    let keys = Some(&keys);
+    let dlc = |n: u64| GAME + 0x1000 + n;
+    // « Hades.nsp » and « Hades v589824.nsp »
+    assert_eq!(title(&[meta(1, GAME), tik(GAME)], keys), Some(GAME));
+    assert_eq!(title(&[meta(1, UPDATE), tik(UPDATE)], keys), Some(UPDATE));
+    // a game that also holds its update and a DLC is the game; an update beside DLC the update; DLC alone their first
+    let all = [
+        meta(1, UPDATE),
+        meta(2, dlc(2)),
+        meta(3, GAME),
+        meta(4, UPDATE),
+    ];
+    assert_eq!(title(&all, keys), Some(GAME));
+    assert_eq!(title(&all[..2], keys), Some(UPDATE));
+    assert_eq!(
+        title(&[meta(1, dlc(7)), meta(2, dlc(2))], keys),
+        Some(dlc(2))
+    );
+    // several games, updates of two games, DLC of two games: the file does not stand for one title
+    let other = 0x0100_0000_1000_0000;
+    assert_eq!(title(&[meta(1, GAME), meta(2, other)], keys), None);
+    assert_eq!(
+        title(&[meta(1, UPDATE), meta(2, other | 0x800)], keys),
+        None
+    );
+    assert_eq!(
+        title(&[meta(1, dlc(1)), meta(2, other + 0x1001)], keys),
+        None
+    );
+    // a meta that cannot be read may be the game's: no answer
+    let bad = ("ee.cnmt.nca".to_string(), vec![0x33; 4096]);
+    assert_eq!(title(&[meta(1, UPDATE), bad, tik(UPDATE)], keys), None);
+    // more metas than are looked at, no meta at all, not a container
+    let many: Vec<_> = (1..=65).map(|n| meta(n, dlc(n.into()))).collect();
+    assert_eq!(title(&many, keys), None);
+    assert_eq!(title(&many[..64], keys), Some(dlc(1)));
+    assert_eq!(title(&[tik(GAME)], keys), None);
+    let (src, _) = reader(vec![0u8; 100_000], 4 << 20);
+    assert_eq!(file_title_id(&*src, keys), None);
+    // an .xci, by its secure partition
+    let (name, nca) = meta(1, GAME);
+    let (src, _) = reader(testgen::xci(&[(name.as_str(), nca)]), 4 << 20);
+    assert_eq!(file_title_id(&*src, keys), Some(GAME));
+}
+
+#[test]
+fn without_keys_the_ticket_says_it_when_it_cannot_be_another_title() {
+    assert_eq!(title(&[meta(1, GAME), tik(GAME)], None), Some(GAME));
+    assert_eq!(title(&[meta(1, UPDATE), tik(UPDATE)], None), Some(UPDATE));
+    // a game from a cartridge has no ticket: beside its update, the only ticket is the update's
+    assert_eq!(
+        title(&[meta(1, GAME), meta(2, UPDATE), tik(UPDATE)], None),
+        None
+    );
+    assert_eq!(title(&[meta(1, GAME)], None), None);
+    assert_eq!(title(&[meta(1, GAME), tik(GAME), tik(UPDATE)], None), None);
+    let odd = ("ticket.tik".to_string(), vec![0u8; 0x2C0]);
+    assert_eq!(title(&[meta(1, GAME), odd], None), None);
+}
+
+#[test]
+fn a_batch_gives_the_title_even_when_the_cover_fails() {
+    let dir = std::env::temp_dir().join(format!("ibuilder-title-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // the header key alone: no cover, as with keys older than the game
+    let head_only: String = testgen::keys_text()
+        .lines()
+        .filter(|l| l.starts_with("header_key"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let head_only = hc_keys::Keys::parse(&head_only).unwrap();
+    let icon = jpeg(20_000);
+    let file = |id: u64| {
+        let (name, nca) = meta(1, id);
+        testgen::pfs0(&[
+            ("cccccccccccccccccccccccccccccccc.nca", control(Some(&icon))),
+            (name.as_str(), nca),
+        ])
+    };
+    let items = parse_items("game\t/Hades.nsp\t0\tnsp\nupdate\t/Hades v589824.nsp\t0\tnsp\n");
+    let run = |keys: &hc_keys::Keys| -> Vec<Vec<String>> {
+        let mut open = |it: &Item| {
+            let f = file(if it.key == "game" { GAME } else { UPDATE });
+            let size = f.len() as u64;
+            let fetch: ibuilder_ffi::remote_cover::Fetch = Box::new(move |off, len| {
+                Ok(f[off as usize..(off as usize + len).min(f.len())].to_vec())
+            });
+            Ok((fetch, size))
+        };
+        run_batch(&items, Some(keys), &dir, 4 << 20, &|| false, &mut open)
+            .lines()
+            .map(|l| l.split('\t').map(String::from).collect())
+            .collect()
+    };
+    // C2-C-1.18: missing KAEK on an NCA without rights_id returns "failed" (retryable once prod.keys is updated) instead of permanent "none".
+    for (keys, status) in [(testgen::keys(), "icon"), (head_only, "failed")] {
+        let lines = run(&keys);
+        assert_eq!(lines.len(), 2);
+        for (l, id) in lines.iter().zip([GAME, UPDATE]) {
+            assert_eq!(l.len(), 9, "{l:?}");
+            assert_eq!(l[1], status, "{l:?}");
+            assert_eq!(l[8], format!("{id:016X}"), "{l:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_local_door_reads_the_title_of_a_file() {
+    use std::ffi::CString;
+    let dir = std::env::temp_dir().join(format!("ibuilder-title-door-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = |p: &std::path::Path| CString::new(p.to_str().unwrap()).unwrap();
+    let (game, bare, keys) = (dir.join("a.nsp"), dir.join("b.nsp"), dir.join("k"));
+    std::fs::write(&game, testgen::pfs0_owned(&[meta(1, UPDATE)])).unwrap();
+    std::fs::write(&bare, testgen::pfs0(&[("x.nca", vec![0u8; 64])])).unwrap();
+    std::fs::write(&keys, testgen::keys_text()).unwrap();
+    let ask = |p: &std::path::Path, k: Option<&std::path::Path>| {
+        let (p, k) = (c(p), k.map(c));
+        let mut id = 0u64;
+        // SAFETY: NUL-terminated strings and a valid `id`.
+        let rc = unsafe {
+            ibuilder_file_title_id(
+                p.as_ptr(),
+                k.as_ref().map_or(std::ptr::null(), |k| k.as_ptr()),
+                &mut id,
+            )
+        };
+        (rc, id)
+    };
+    assert_eq!(ask(&game, Some(&keys)), (1, UPDATE));
+    assert_eq!(ask(&game, None), (0, 0), "no ticket, no keys");
+    assert_eq!(ask(&bare, Some(&keys)), (0, 0));
+    assert!(ask(&dir.join("gone.nsp"), Some(&keys)).0 < 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

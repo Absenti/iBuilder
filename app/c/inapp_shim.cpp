@@ -41,6 +41,8 @@ void fail(char *error, int length, const char *message) {
 
 bool present(const char *value) { return value && *value; }
 
+constexpr const char *kFreshSuffix = ".nxpocket-fresh";
+
 // Replaces `path` with a byte-identical copy written by write(2), under a new inode.
 //
 // zsign signs in place through a MAP_SHARED, PROT_WRITE mapping (ZMachO::OpenFile). The file on disk comes out
@@ -55,29 +57,55 @@ bool rewriteAsFreshFile(const std::string &path, std::string &reason) {
         reason = "the signed binary is gone: " + std::string(strerror(errno));
         return false;
     }
-    std::string bytes;
-    if (!ZFile::ReadFile(path.c_str(), bytes) || bytes.size() != static_cast<size_t>(info.st_size)) {
-        reason = "the signed binary could not be read back";
+    int srcFd = open(path.c_str(), O_RDONLY);
+    if (srcFd < 0) {
+        reason = "the signed binary could not be read back: " + std::string(strerror(errno));
         return false;
     }
-    const std::string fresh = path + ".nxpocket-fresh";
+    const std::string fresh = path + kFreshSuffix;
     unlink(fresh.c_str());
     int fd = open(fresh.c_str(), O_WRONLY | O_CREAT | O_EXCL, info.st_mode & 07777);
     if (fd < 0) {
         reason = "the fresh copy could not be created: " + std::string(strerror(errno));
+        close(srcFd);
         return false;
     }
-    size_t written = 0;
-    while (written < bytes.size()) {
-        ssize_t n = write(fd, bytes.data() + written, bytes.size() - written);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            reason = "the fresh copy could not be written: " + std::string(strerror(errno));
+    // Stream in 1 MiB chunks instead of loading the whole 100-300+ MiB Mach-O into RAM on iOS.
+    constexpr size_t kChunk = 1024 * 1024;
+    std::vector<uint8_t> buf(kChunk);
+    off_t copied = 0;
+    while (true) {
+        ssize_t r = read(srcFd, buf.data(), buf.size());
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            reason = "the signed binary could not be read back: " + std::string(strerror(errno));
+            close(srcFd);
             close(fd);
             unlink(fresh.c_str());
             return false;
         }
-        written += static_cast<size_t>(n);
+        if (r == 0) break;
+        size_t off = 0;
+        while (off < static_cast<size_t>(r)) {
+            ssize_t w = write(fd, buf.data() + off, static_cast<size_t>(r) - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                reason = "the fresh copy could not be written: " + std::string(strerror(errno));
+                close(srcFd);
+                close(fd);
+                unlink(fresh.c_str());
+                return false;
+            }
+            off += static_cast<size_t>(w);
+        }
+        copied += r;
+    }
+    close(srcFd);
+    if (copied != info.st_size) {
+        reason = "the signed binary could not be read back";
+        close(fd);
+        unlink(fresh.c_str());
+        return false;
     }
     // both always run: a failed fsync must not skip the close (the descriptor would leak)
     const int syncErr = fsync(fd) != 0 ? errno : 0;
@@ -222,6 +250,12 @@ bool writeCodeResources(const std::string &framework, const std::string &executa
         reason = "signing cancelled";
         return false;
     }
+    // Remove any stale temp copy left behind if a previous signing run was killed during rewriteAsFreshFile;
+    // otherwise EnumFolder would seal it into CodeResources and rewriteAsFreshFile would unlink it moments later,
+    // invalidating the bundle signature.
+    const std::string freshName = executableName + kFreshSuffix;
+    unlink((framework + "/" + freshName).c_str());
+
     std::set<std::string> files;
     ZFile::EnumFolder(framework.c_str(), true, NULL, [&](bool isFolder, const std::string &path) {
         if (isCancelRequested(isCancelled, cancelUser)) {
@@ -237,6 +271,7 @@ bool writeCodeResources(const std::string &framework, const std::string &executa
     }
     files.erase("_CodeSignature/CodeResources");
     files.erase(executableName);
+    files.erase(freshName);
 
     std::string first = "<dict>";
     std::string second = "<dict>";

@@ -7,6 +7,7 @@ use ibuilder_shader::romfs::Image;
 use serde_json::Value;
 
 #[test]
+#[ignore = "needs REFLECT_CAPTURE"]
 fn reflection_over_a_captured_library() {
     let (Ok(lines), Ok(cap), Ok(img)) = (
         std::env::var("REFLECT_CAPTURE"),

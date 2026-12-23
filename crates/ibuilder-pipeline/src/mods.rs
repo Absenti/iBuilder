@@ -4,6 +4,7 @@
 
 use crate::adapters::{ModPlanEntry, ModsHost};
 use crate::ctx::Ctx;
+use crate::env::MapEnv;
 use crate::error::{PipelineError, Result};
 use crate::util::is_dir;
 use std::collections::BTreeMap;
@@ -67,15 +68,64 @@ pub fn apply_mods(ctx: &Ctx) -> BTreeMap<String, String> {
     }
 }
 
-/// What stage 2 does after the last module: the patched copies go, and what this rewrite saw is remembered (the sheet's "Rebuild to apply" compares with it).
-pub fn finish_rewrite(ctx: &Ctx) -> Result<()> {
-    let Some(tid) = ctx.title_id() else {
-        return Ok(());
+/// The game's build ids written before [`mods_signature`] reads them: it leaves out the cheat files of other versions, which it cannot tell before the first build (a pack with one file per
+/// version then asked for a rebuild right after the build). It is stage 2's own plan, made once more just after with its log.
+pub fn record_build_ids(ctx: &Ctx, exe_dir: &Path, modules: &[String]) {
+    if let (Some(tid), Some(host)) = (ctx.title_id(), ctx.adapters.mods.clone()) {
+        let _ = host.plan(
+            ctx.docs.root(),
+            &tid,
+            exe_dir,
+            modules,
+            &crate::log::NullLog,
+            false,
+        );
+    }
+}
+
+/// The enabled mods as stage 2 is about to read them (`ModsHost::signature`); None without a title id, a host, or when it cannot be computed.
+pub fn mods_signature(ctx: &Ctx) -> Option<String> {
+    let host = ctx.adapters.mods.clone()?;
+    host.signature(ctx.docs.root(), &ctx.title_id()?).ok()
+}
+
+/// The enabled mods' cheats joined into `cheats-run/` before stage 2 reads it (`rewrite::cheat_dir`: the code cheats are baked into `main`). Only the boot wrote that folder, so a
+/// cheat added before the first play was in no build until the one after it (C-5.7). The boot's own step, on an environment of its own; run after the plan, which records the build id
+/// the cheat files are picked by. A failure costs the cheats, not the build, as at the boot.
+pub fn prepare_cheats(ctx: &Ctx) {
+    let (Some(tid), Some(host)) = (ctx.title_id(), ctx.adapters.mods.clone()) else {
+        return;
     };
-    let Some(host) = ctx.adapters.mods.clone() else {
-        return Ok(());
+    if let Err(f) = host.apply_boot(ctx.docs.root(), &tid, &*ctx.log, &MapEnv::new()) {
+        ctx.log(&format!(
+            "mods: the cheats could not be read for the rewrite ({}: {})",
+            f.exc, f.msg
+        ));
+    }
+}
+
+/// What stage 2 does after the last module: the patched copies go, and what this rewrite saw is kept for [`mark_applied`].
+/// `seen`: [`mods_signature`] as it was before the plan.
+pub fn finish_rewrite(ctx: &mut Ctx, seen: Option<String>) {
+    let (Some(tid), Some(host)) = (ctx.title_id(), ctx.adapters.mods.clone()) else {
+        return;
     };
     host.remove_patched(ctx.docs.root(), &tid);
-    host.mark_applied(ctx.docs.root(), &tid, &*ctx.log)
-        .map_err(|f| PipelineError::failed(format!("mods: {f}")))
+    ctx.mods_seen = Some(seen);
+}
+
+/// The framework holding this run's rewrite is stamped: its mods are the applied ones (the sheet's "Rebuild to apply" compares with them). Not after stage 2: a build stopped later
+/// leaves the previous framework, whose code is not these mods' (C-5.9). Nothing without a rewrite in this run (a hot re-assembly).
+pub fn mark_applied(ctx: &mut Ctx) {
+    let Some(seen) = ctx.mods_seen.take() else {
+        return;
+    };
+    let (Some(tid), Some(host)) = (ctx.title_id(), ctx.adapters.mods.clone()) else {
+        return;
+    };
+    if let Err(f) = host.mark_applied(ctx.docs.root(), &tid, seen.as_deref(), &*ctx.log) {
+        ctx.log(&format!(
+            "mods: could not record what this build applied ({f}): the game's sheet will ask for a rebuild"
+        ));
+    }
 }

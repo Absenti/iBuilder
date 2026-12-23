@@ -1,23 +1,58 @@
-//! Paper Mario: The Thousand-Year Door 1.0.1 main (0100ECD018EBE000): `FRAME_STEP` of `dm/games/0100ECD018EBE000/patches.py`.
+//! Paper Mario: The Thousand-Year Door (0100ECD018EBE000): `MATCH_FRAME_STEP` of `dm/games/0100ECD018EBE000/patches.py`.
 
 use crate::Res;
-use crate::stubs::StubCtx;
-use crate::stubs_games::GamePort;
+use crate::matching::{Function, Image, MatchError};
+use crate::stubs::{Found, RulePort, StubCtx};
+use crate::stubs_games::{GamePort, word_hex};
 use ibuilder_a64::asm::{self, b};
 
 pub static PORT: GamePort = GamePort {
     profile: "0100ECD018EBE000",
-    digest: "3e95811b9093c606",
-    frame_step: &[("0effe4af1dec3a7966b934d4a7c3d2bf", ttyd_frame_step)],
+    digest: "0a1224844dc62186",
+    frame_step: &[],
     stubs: &[],
-    match_frame_step: &[],
+    match_frame_step: &[(
+        "main",
+        &[RulePort {
+            stub: frame_step,
+            find: Some(find_frame_step),
+            locate: None,
+        }],
+    )],
     match_stubs: &[],
 };
 
+fn find_frame_step(_module: &mut Image, func: &Function) -> Result<Found, MatchError> {
+    let ws = &func.words;
+    let mut hits = Vec::new();
+    for i in 1..ws.len().saturating_sub(2) {
+        if ws[i - 1] == 0x91008260 // add x0, x19, #0x20
+            && ws[i] == 0xbd004660 // str s0, [x19, #0x44]
+            && (ws[i + 1] & 0xfc000000) == 0x94000000
+            && ws[i + 2] == 0x91016260
+        // add x0, x19, #0x58
+        {
+            hits.push((i * 4) as i64);
+        }
+    }
+    if hits.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 Paper Mario base clock step store, found {}",
+            hits.len()
+        )));
+    }
+    Ok(Found {
+        values: vec![("step_delta", vec![hits[0]]), ("orig", vec![0xbd004660])],
+        others: Vec::new(),
+    })
+}
+
 /// the base clock steps by the host's vsyncs
-pub fn ttyd_frame_step(ctx: &mut StubCtx) -> Res<()> {
+fn frame_step(ctx: &mut StubCtx) -> Res<()> {
     let st = ctx.state;
-    ctx.site(0x2e77f8, "604600bd")?;
+    let site = ctx.base + ctx.found_get("step_delta")?[0];
+    let orig = word_hex(ctx.found_get("orig")?[0] as u32);
+    ctx.site(site, &orig)?;
     let start = ctx.here();
     let w = asm::adrp(16, ctx.here(), st)?;
     ctx.emit(w);
@@ -36,9 +71,13 @@ pub fn ttyd_frame_step(ctx: &mut StubCtx) -> Res<()> {
     ctx.emit(w);
     ctx.emit(0xf9001a30); // str x16,[x17,#0x30]    vsyncs stepped
     ctx.emit(0xbd004660); // orig: str s0,[x19,#0x44]; back
-    let w = b(ctx.here(), 0x2e77fc)?;
+    let w = b(ctx.here(), site + 4)?;
     ctx.emit(w);
-    let w = b(0x2e77f8, start)?;
-    ctx.put(0x2e77f8, &[w], "frame step: the base clock steps by the host's vsyncs (state page target fps; 0 = the game's measured step)");
+    let w = b(site, start)?;
+    ctx.put(
+        site,
+        &[w],
+        "frame step: the base clock steps by the host's vsyncs (state page target fps; 0 = the game's measured step)",
+    );
     Ok(())
 }

@@ -522,50 +522,6 @@ pub fn write_image_with_origins(
 
 /// Streams a `DMROMFS1` library image while deduplicating identical file payloads by SHA-256.
 /// Returns `(image_bytes, file_count, saved_bytes)`.
-fn read_source_bytes(name: &str, src: &Source) -> std::io::Result<Vec<u8>> {
-    match src {
-        Source::Bytes(b) => Ok(b.clone()),
-        Source::PackCas {
-            pack,
-            digest,
-            name: entry_name,
-            ..
-        } => {
-            let (_, entry_files) =
-                pack.get(digest)
-                    .map_err(std::io::Error::from)?
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!("pack entry missing for {name}"),
-                        )
-                    })?;
-            entry_files
-                .into_iter()
-                .find(|(n, _)| n == entry_name)
-                .map(|(_, b)| b)
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("file missing in pack entry for {name}"),
-                    )
-                })
-        }
-        Source::Packed { path, off: at, len } => {
-            let raw = crate::cache::read_unpacked(path)?;
-            raw.get(*at as usize..(*at + *len) as usize)
-                .map(|s| s.to_vec())
-                .ok_or_else(|| std::io::Error::other(format!("short packed {name}")))
-        }
-        Source::Range { path, off: at, len } => {
-            let fh = File::open(path)?;
-            let mut data = vec![0u8; *len as usize];
-            fh.read_exact_at(&mut data, *at)?;
-            Ok(data)
-        }
-    }
-}
-
 pub fn write_image_dedup(
     files: Vec<(String, Source)>,
     dst: &Path,
@@ -608,13 +564,16 @@ pub fn write_image_dedup_with_origins(
         let mut saved_bytes = 0u64;
         const ZERO_PAD: [u8; 16] = [0u8; 16];
 
-        for chunk in files.chunks(512) {
+        // as `write_image_with_origins`: a chunk holds its files' bytes and, for plain entries, an open file each (iOS gives a process 256)
+        for chunk in files.chunks(128) {
             // Pre-decompress each distinct PackCas digest and Packed file in this chunk ONCE in parallel
             // instead of 3-4x per shader (one per _b.json / _b.* / _bx / _bf file).
             let mut pack_keys: Vec<(&Arc<crate::packcas::PackCas>, &str)> = Vec::new();
             let mut seen_pack: HashMap<(usize, &str), usize> = HashMap::new();
             let mut packed_paths: Vec<&PathBuf> = Vec::new();
             let mut seen_packed: HashMap<&PathBuf, usize> = HashMap::new();
+            let mut range_paths: Vec<&PathBuf> = Vec::new();
+            let mut seen_range: HashMap<&PathBuf, usize> = HashMap::new();
             for (_, src) in chunk {
                 match src {
                     Source::PackCas { pack, digest, .. } => {
@@ -632,9 +591,20 @@ pub fn write_image_dedup_with_origins(
                             idx
                         });
                     }
+                    Source::Range { path, .. } => {
+                        seen_range.entry(path).or_insert_with(|| {
+                            let idx = range_paths.len();
+                            range_paths.push(path);
+                            idx
+                        });
+                    }
                     _ => {}
                 }
             }
+            let range_files: Vec<File> = range_paths
+                .iter()
+                .map(File::open)
+                .collect::<std::io::Result<Vec<_>>>()?;
             let unpacked_pack: Vec<std::io::Result<HashMap<String, Vec<u8>>>> = pack_keys
                 .par_iter()
                 .map(|(pack, digest)| {
@@ -692,10 +662,23 @@ pub fn write_image_dedup_with_origins(
                             .ok_or_else(|| std::io::Error::other(format!("short packed {name}")))?;
                         Ok((None, Sha256::digest(slice).into()))
                     }
-                    _ => {
-                        let data = read_source_bytes(name, src)?;
-                        let hash: [u8; 32] = Sha256::digest(&data).into();
-                        Ok((Some(data), hash))
+                    Source::Bytes(b) => Ok((None, Sha256::digest(b).into())),
+                    Source::Range { path, off: at, len } => {
+                        let f = &range_files[seen_range[path]];
+                        let mut buf = vec![0u8; *len as usize];
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::FileExt;
+                            f.read_exact_at(&mut buf, *at)?;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let mut f2 = File::open(path)?;
+                            f2.seek(SeekFrom::Start(*at))?;
+                            f2.read_exact(&mut buf)?;
+                        }
+                        let hash: [u8; 32] = Sha256::digest(&buf).into();
+                        Ok((Some(buf), hash))
                     }
                 })
                 .collect();
@@ -717,6 +700,7 @@ pub fn write_image_dedup_with_origins(
                 }
                 let slice: &[u8] = match (&owned_data, src) {
                     (Some(d), _) => d.as_slice(),
+                    (None, Source::Bytes(b)) => b.as_slice(),
                     (
                         None,
                         Source::PackCas {

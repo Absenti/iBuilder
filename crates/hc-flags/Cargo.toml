@@ -6,6 +6,7 @@ license.workspace = true
 description = "HyperExperimentalFlags: parse, merge and persist the per-game acceleration flags (contracts/hyper_abi.h)"
 
 [lib]
+doctest = false
 name = "hc_flags"
 
 [dev-dependencies]

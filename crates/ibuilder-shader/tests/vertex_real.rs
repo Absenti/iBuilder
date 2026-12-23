@@ -31,6 +31,7 @@ fn dumps(v: &J) -> String {
 }
 
 #[test]
+#[ignore = "needs VERTEX_REAL"]
 fn real_vertex_shaders() {
     let Ok(dir) = std::env::var("VERTEX_REAL") else {
         return ibuilder_testkit::skip(
@@ -85,6 +86,9 @@ fn real_vertex_shaders() {
             }
             if let Some(v) = &got.vin {
                 side.set("vin", v.clone());
+            }
+            if let Some(bd) = &got.bias_depth {
+                side.set("bias_depth", bd.clone());
             }
             let log: Vec<String> = want["log"]
                 .as_array()

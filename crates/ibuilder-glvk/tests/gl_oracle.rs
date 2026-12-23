@@ -48,6 +48,12 @@ fn gl_shaders_as_python() {
     let want = std::fs::read_to_string(exp.join("gl_shaders.tsv")).unwrap();
     let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), layer.table.lines().collect());
     assert_eq!(w.len(), g.len(), "table lines\n{}", layer.table);
+    // the reflection of Homebrew's spirv-cross names a depth sampler `sampler2DShadow`, the engine's pinned one `sampler2D`
+    let other_tools = w.get(2) != g.get(2);
+    let row = |l: &str| match other_tools {
+        true => l.replace(":sampler2DShadow", ":sampler2D"),
+        false => l.to_string(),
+    };
     for (k, (a, b)) in w.iter().zip(&g).enumerate() {
         if k == 2 && a != b && a.starts_with("# Glslang") {
             eprintln!(
@@ -55,7 +61,7 @@ fn gl_shaders_as_python() {
             );
             continue;
         }
-        assert_eq!(a, b, "table line {}", k + 1);
+        assert_eq!(row(a), row(b), "table line {}", k + 1);
     }
     assert!(layer.table.ends_with('\n'));
     let order: Vec<String> = std::fs::read_to_string(exp.join("msl.order"))
@@ -69,7 +75,7 @@ fn gl_shaders_as_python() {
         let want = std::fs::read_to_string(exp.join("msl").join(name)).unwrap();
         assert!(want == *text, "{name} differs");
     }
-    assert_eq!(layer.shaders, 14);
+    assert_eq!(layer.shaders, 35);
     assert!(
         layer.log.iter().any(|l| l.starts_with(
             "[RED] /bad/b.frag (80fefd25de58827d) does not translate: frag: glslang: ERROR: "
@@ -102,7 +108,7 @@ fn fixed_function_and_empty_inputs() {
     assert_eq!(
         l.table,
         format!(
-            "# GL shader ABI 2\n{comment}\n# Fixed-function OpenGL uses the host Metal shaders\n"
+            "# GL shader ABI 5\n{comment}\n# Fixed-function OpenGL uses the host Metal shaders\n"
         )
     );
     assert_eq!(

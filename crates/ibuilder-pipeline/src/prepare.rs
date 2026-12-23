@@ -497,6 +497,31 @@ fn is_side_library(file: &str) -> bool {
         || file.ends_with("_bp.metal")
 }
 
+/// A side library SOURCE (`<key>_bx.metal`, `_bf`, `_bv`, `_bp`, `_bd`) of a unit whose main library the pack holds as AIR (`<key>_b.metallib`). The AIR pack's sources are only those
+/// sides the AIR emitter could not make (vertex pulling `_bp`, bias-clamp depth `_bd`, a few `_bv` / `_bf`): ~15,000 for Super Mario Odyssey, of which a whole session compiled 8 (2026-12-20,
+/// ~50 ms each, on a worker, no draw waited). A run that compiles them all costs minutes of CPU and battery for libraries the game almost never asks for, and fills Metal's compile cache ring with
+/// them; the engine compiles the rare one it needs at its first use and the cache keeps it. So a plan leaves them out (except a learned one: the game did ask for it, and [`is_used_shadow_source`]).
+fn is_air_side_source(file: &str, air_names: &HashSet<String>) -> bool {
+    for sfx in [
+        "_bx.metal",
+        "_bf.metal",
+        "_bv.metal",
+        "_bp.metal",
+        "_bd.metal",
+    ] {
+        if let Some(key) = file.strip_suffix(sfx) {
+            return air_names.contains(&format!("{key}_b.metallib"));
+        }
+    }
+    false
+}
+
+/// The integer-input side (`_bv`) of a shader the game has shown (its own list or a playtest's): the vertex layouts that need it come back with the shader (121 of Pokopia's 1,979
+/// recorded pipelines), and the AIR emitter refuses some of them (`bad_shadow`), so the draw waited for its Metal compile (C-2.15).
+fn is_used_shadow_source(file: &str, group: Group) -> bool {
+    file.ends_with("_bv.metal") && matches!(group, Group::Played | Group::Seen)
+}
+
 /// The libraries of one library name (`<key>_b` -> its file `<key>_b.metal` and its side libraries `<key>_bx.metal`, `_bf.metal`, `_bv.metal`, `_bp.metal`), in the order a draw asks for them.
 fn with_sides(
     base: &str,
@@ -711,6 +736,8 @@ pub struct Plan {
     pub huge_skipped_bytes: u64,
     /// libraries over [`HUGE_LIBRARY_BYTES`] that a list names: they stay in `items`; their names and sizes, for the log
     pub huge_named: Vec<(String, u64)>,
+    /// side library sources of units the pack holds as AIR, left out of `items` ([`is_air_side_source`]): compiled by the engine at their first use, if ever
+    pub air_sides_skipped: usize,
 }
 
 impl Plan {
@@ -941,6 +968,7 @@ pub fn plan_with(
         Ok(l) => l,
         Err(p) => return *p,
     };
+    forget_replaced_pack(&l.game, &l.pack, chain);
     let mut p = Plan {
         title: tid.to_ascii_uppercase(),
         chain: chain.to_string(),
@@ -956,8 +984,16 @@ pub fn plan_with(
     let seen = names_from_seen(&read_text(&l.pack.join("shader_seen.tsv")));
     p.pipelines = pl1 + pl2;
     let ordered = order_libraries(&l.packed, &l.learned, &played, &seen, &seed);
+    let learned_set: HashSet<&str> = l.learned.iter().map(String::as_str).collect();
     let mut items: Vec<Item> = Vec::with_capacity(ordered.len());
     for (n, g) in ordered {
+        if !learned_set.contains(n.as_str())
+            && !is_used_shadow_source(&n, g)
+            && is_air_side_source(&n, &l.air_names)
+        {
+            p.air_sides_skipped += 1;
+            continue;
+        }
         if let Some(mut it) = l.spans.remove(&n) {
             it.group = g;
             items.push(it);
@@ -1000,6 +1036,12 @@ pub fn plan_with(
         kept.push(it);
     }
     p.items = kept;
+    if p.items.is_empty() && p.air_sides_skipped > 0 {
+        p.nothing = Some(format!(
+            "rien à compiler : ce paquet est déjà en .metallib (AIR) ; ses {} variantes .metal restantes sont compilées à la demande pendant le jeu",
+            p.air_sides_skipped
+        ));
+    }
     let mut counts: HashMap<Group, usize> = HashMap::new();
     for it in &p.items {
         *counts.entry(it.group).or_insert(0) += 1;
@@ -1064,6 +1106,14 @@ pub fn boot_head(docs: &Path, shaders_root: &Path, tid: &str, chain: &str) -> Bo
         .collect();
     let missing = missing.len();
     let mut items = Vec::new();
+    // the AIR units' side sources are compiled at their first use, not before every start (`is_air_side_source`),
+    // except learned ones the game actually asked for during play and the integer-input ones (`is_used_shadow_source`).
+    let learned_set: HashSet<&str> = l.learned.iter().map(String::as_str).collect();
+    wanted.retain(|(n, g)| {
+        learned_set.contains(n.as_str())
+            || is_used_shadow_source(n, *g)
+            || !is_air_side_source(n, &l.air_names)
+    });
     for (n, g) in wanted.into_iter().take(BOOT_REFILL_MAX) {
         if let Some(mut it) = l.spans.remove(&n) {
             it.group = g;
@@ -1709,6 +1759,11 @@ fn run(job: Arc<Job>, workers: usize) {
         RunState::Done
     };
     if st == RunState::Done {
+        if saved_pack.is_some() && !pack_unchanged {
+            // the markers of an earlier run are the library's it prepared, not this one's: without this, naming the new library below made them say it too
+            let _ = fs::remove_file(sh.state_path.with_file_name("prepare.done"));
+            let _ = fs::remove_file(sh.state_path.with_file_name(START_DONE_FILE));
+        }
         if let Some(id) = current_pack {
             write_pack_identity(&pack_sidecar, id);
         }
@@ -2048,6 +2103,20 @@ fn read_pack_identity(path: &Path) -> Option<(u64, u64, u32)> {
     Some((len, secs, nanos))
 }
 
+/// The library of `pack` is another file than the one the last preparation went through (`prepare.pack`): its done markers go. After a rebuild with new shaders the card said
+/// « Préparé » and refused a new preparation (C-5.6). [`plan_with`] calls it: it is what the card asks first, and it knows the pack in use (`Documents/shaders/<cache profile>/<id>`).
+/// Nothing when either file cannot be read (a GL / Vulkan pack has no image).
+fn forget_replaced_pack(game: &Path, pack: &Path, chain: &str) {
+    let saved = read_pack_identity(&game.join("prepare.pack"));
+    let now = pack_identity(&pack.join(format!("b-{chain}.img")));
+    if let (Some(was), Some(now)) = (saved, now)
+        && was != now
+    {
+        let _ = fs::remove_file(game.join("prepare.done"));
+        let _ = fs::remove_file(game.join(START_DONE_FILE));
+    }
+}
+
 fn write_pack_identity(path: &Path, id: (u64, u64, u32)) {
     let _ = fs::write(path, format!("{}\t{}\t{}\n", id.0, id.1, id.2));
 }
@@ -2211,7 +2280,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
+        let d = ibuilder_testkit::temp_dir().join(format!(
             "ibuilder-prep-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -4517,6 +4586,97 @@ mod tests {
     }
 
     #[test]
+    fn side_sources_of_air_units_are_left_to_play_and_the_rest_is_prepared() {
+        let d = crate::testutil::TempDir::new("prepare_air_sides");
+        let docs = d.path().join("docs");
+        let shaders = docs.join("shaders");
+        let tid = "0100AAAA00000000";
+        let folder = shaders.join(tid).join("b-cc");
+        let game = docs.join("games").join(tid);
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        let src = b"vertex float4 main0() { return 1; }";
+        // unit 1 is AIR: its main and one side are .metallib, its pulling / depth / shadow sides stayed .metal
+        fs::write(folder.join("aaaa000000000001_b.metallib"), b"MTLB").unwrap();
+        fs::write(folder.join("aaaa000000000001_bx.metallib"), b"MTLB").unwrap();
+        for s in ["bp", "bd", "bv", "bf"] {
+            fs::write(folder.join(format!("aaaa000000000001_{s}.metal")), src).unwrap();
+        }
+        // unit 2 is not AIR: its main and its side stay in the plan
+        fs::write(folder.join("aaaa000000000002_b.metal"), src).unwrap();
+        fs::write(folder.join("aaaa000000000002_bp.metal"), src).unwrap();
+        // this device's list names unit 1: still left to play, it is an AIR unit
+        fs::write(
+            game.join("pso_user.tsv"),
+            "S\taaaa000000000001_b\tvs\nS\taaaa000000000002_b\tvs\n",
+        )
+        .unwrap();
+        let p = plan(&docs, &shaders, tid, "cc");
+        let names: Vec<&str> = p.items.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(p.air_sides_skipped, 3, "{names:?}");
+        assert!(names.contains(&"aaaa000000000002_b.metal"), "{names:?}");
+        assert!(names.contains(&"aaaa000000000002_bp.metal"), "{names:?}");
+        // C-2.15: the integer-input side of a shader the game shows is one its pipelines ask for
+        let unit1 = |names: Vec<&str>| {
+            names
+                .iter()
+                .filter(|n| n.starts_with("aaaa000000000001"))
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unit1(names), ["aaaa000000000001_bv.metal"]);
+        assert!(p.nothing.is_none());
+        let head = boot_head(&docs, &shaders, tid, "cc");
+        assert_eq!(
+            unit1(head.items.iter().map(|it| it.name.as_str()).collect()),
+            ["aaaa000000000001_bv.metal"]
+        );
+        // a shader nothing asked for keeps all its sides out
+        fs::write(game.join("pso_user.tsv"), "S\taaaa000000000002_b\tvs\n").unwrap();
+
+        // an all-AIR pack whose only sources are sides: nothing to prepare, and the card says why
+        fs::remove_file(folder.join("aaaa000000000002_b.metal")).unwrap();
+        fs::remove_file(folder.join("aaaa000000000002_bp.metal")).unwrap();
+        let p2 = plan(&docs, &shaders, tid, "cc");
+        assert!(p2.items.is_empty());
+        assert_eq!(p2.air_sides_skipped, 4);
+        assert!(
+            p2.nothing.as_deref().unwrap_or("").contains("à la demande"),
+            "{:?}",
+            p2.nothing
+        );
+
+        // a learned side of an AIR unit (the game asked for it while it ran) is still prepared,
+        // even when its base unit is also listed in pso_user.tsv (which gives it Group::Played).
+        fs::remove_file(folder.join("aaaa000000000001_bv.metal")).unwrap();
+        let ldir = game.join("learned_shaders").join("b-cc");
+        fs::create_dir_all(&ldir).unwrap();
+        fs::write(ldir.join("aaaa000000000003_bp.metal"), src).unwrap();
+        fs::write(folder.join("aaaa000000000003_b.metallib"), b"MTLB").unwrap();
+        fs::write(
+            game.join("pso_user.tsv"),
+            "S\taaaa000000000001_b\tvs\nS\taaaa000000000003_b\tvs\n",
+        )
+        .unwrap();
+        let p3 = plan(&docs, &shaders, tid, "cc");
+        assert_eq!(
+            p3.items
+                .iter()
+                .map(|it| it.name.as_str())
+                .collect::<Vec<_>>(),
+            ["aaaa000000000003_bp.metal"]
+        );
+        let bh3 = boot_head(&docs, &shaders, tid, "cc");
+        assert_eq!(
+            bh3.items
+                .iter()
+                .map(|it| it.name.as_str())
+                .collect::<Vec<_>>(),
+            ["aaaa000000000003_bp.metal"]
+        );
+    }
+
+    #[test]
     fn worker_stays_alive_to_drain_retry_queue_when_effective_drops_to_one() {
         let d = tmp("xpc_retry_in_flight");
         let (docs, shaders) = game(
@@ -4608,12 +4768,13 @@ mod tests {
     fn modified_pack_recompiles_changed_library_on_resume() {
         let d = tmp("pack_identity_resume");
         let docs = d.join("docs");
-        let shaders = d.join("shaders");
+        let shaders = docs.join("shaders/classic_v1"); // the app's packs are in the flags' cache profile, not in Documents/shaders itself
         let tid = "0100AAAA00000000";
         let pack = shaders.join(tid);
         fs::create_dir_all(&pack).unwrap();
         fs::create_dir_all(docs.join("games").join(tid)).unwrap();
         let img = pack.join("b-cc.img");
+        let done = || done_cap_mib(&docs, tid, "cc", true, "test");
 
         let lib_a = "fragment float4 a() { return 1; }";
         let lib_b_v1 = "fragment float4 b() { return 2; }";
@@ -4633,6 +4794,8 @@ mod tests {
         assert_eq!(j1.wait(Duration::from_secs(10)), Some(RunState::Done));
         j1.join();
         assert_eq!(fake1.order.lock().unwrap().len(), 2);
+        plan(&docs, &shaders, tid, "cc");
+        assert_eq!(done(), Some(0), "the same library: still prepared");
 
         // Modify b-cc.img with a different size & mtime, keeping lib_a unchanged and changing lib_b.
         std::thread::sleep(Duration::from_millis(20));
@@ -4645,11 +4808,14 @@ mod tests {
         )
         .unwrap();
 
+        // C-5.6: a rebuilt library is not the one that was prepared: the card (its plan, then the marker) offers the preparation again
         let fake2 = Fake::new(20);
         let p2 = plan(&docs, &shaders, tid, "cc");
+        assert_eq!(done(), None);
         let j2 = start(cfg(&docs, &shaders, 1, 0), p2, fake2.clone());
         assert_eq!(j2.wait(Duration::from_secs(10)), Some(RunState::Done));
         j2.join();
+        assert_eq!(done(), Some(0));
         let compiled_run2 = fake2.order.lock().unwrap().clone();
         assert_eq!(
             compiled_run2,

@@ -212,10 +212,23 @@ fn pchtxt() {
             .writes,
         vec![w(0x400, &[0xaa])]
     );
-    // py: "pchtxt: a quoted string value is refused"
+    // Quoted string value is parsed (matching dm/tools/exefs_patch.py); unterminated quote is refused
+    assert_eq!(
+        parse_pchtxt(
+            &format!(
+                "@nsobid-{}\n@enabled\n00001000 \"hello\"\n",
+                "11".repeat(16)
+            ),
+            "",
+            ""
+        )
+        .unwrap()[0]
+            .writes,
+        vec![w(0x0f00, b"hello")]
+    );
     assert!(is_mod_err(parse_pchtxt(
         &format!(
-            "@nsobid-{}\n@enabled\n00001000 \"hello\"\n",
+            "@nsobid-{}\n@enabled\n00001000 \"unterminated\n",
             "11".repeat(16)
         ),
         "",

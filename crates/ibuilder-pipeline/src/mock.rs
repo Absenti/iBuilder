@@ -379,6 +379,7 @@ pub fn mock_adapters(title_id: &str) -> Adapters {
     Adapters {
         nup: None,
         nsp: None,
+        dump: None,
         profile: Arc::new(MockProfile::new(title_id, "main subsdk0 sdk")),
         rewriter: Arc::new(MockRewriter::default()),
         shaders: Some(Arc::new(MockShaders {

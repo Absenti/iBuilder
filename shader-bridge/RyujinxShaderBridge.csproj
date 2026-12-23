@@ -35,6 +35,8 @@
     <StripSymbols>true</StripSymbols>
     <IlcTrimMetadata>false</IlcTrimMetadata>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- The concurrent collector stops the translating threads again and again (2 threads 13.9 -> 7.2 s, 4 threads 7.7 -> 3.2 s on a Mac without it); about 75 to 100 MB more at the peak. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="src/**/*.cs" />

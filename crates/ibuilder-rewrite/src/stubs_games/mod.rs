@@ -9,15 +9,17 @@
 use crate::stubs::{RulePort, StubFn};
 use crate::tables;
 
-mod acnh;
 mod aoc;
 mod astral;
 mod botw;
+mod crossworlds;
 mod cyberpunk;
 mod cybersleuth;
 mod darksouls;
 mod engine;
 mod f0e0;
+mod fe3h;
+mod fefw;
 mod ff7;
 mod ffcc;
 mod fft;
@@ -41,7 +43,6 @@ mod sports;
 mod starfield;
 mod storm4;
 mod stormconn;
-mod tetris;
 mod tomodachi;
 mod torna;
 mod totk;
@@ -77,13 +78,13 @@ pub static PORTS: &[&GamePort] = &[
     &j5::PORT,
     &aoc::PORT,
     &fft::PORT,
-    &storm4::PORT,
     &storm4::PORT_EU,
     &xenox::PORT,
     &darksouls::PORT,
     &vc4::PORT,
     &tomodachi::PORT,
-    &acnh::PORT,
+    &fe3h::PORT,
+    &crossworlds::PORT,
     &xc3::PORT,
     &astral::PORT,
     &botw::PORT,
@@ -101,7 +102,6 @@ pub static PORTS: &[&GamePort] = &[
     &stormconn::PORT,
     &sports::PORT,
     &luigi3::PORT,
-    &tetris::PORT,
     &ruina::PORT,
     &torna::PORT_XC2,
     &ttyd::PORT,
@@ -109,6 +109,7 @@ pub static PORTS: &[&GamePort] = &[
     &f0e0::PORT,
     &totk::PORT,
     &ocarina::PORT,
+    &fefw::PORT,
     &starfield::PORT,
     &pokopia::PORT,
     &mkworld::PORT,

@@ -1,7 +1,7 @@
 # hc-ota — packs de profils signés
 
 Un pack `.ibota` transporte un ou plusieurs `game.tsv` (profils de jeu, disposition
-`Documents/games/<TitleID>/game.tsv`) et un manifeste JSON signé **Ed25519**. L'app vérifie le
+`Documents/profile-packs/<TitleID>/game.tsv`) et un manifeste JSON signé **Ed25519**. L'app vérifie le
 pack hors-ligne contre les clés publiques des éditeurs auxquels l'utilisateur fait confiance
 (`src/trusted.rs`; aucune clé n'est épinglée dans le binaire), puis l'installe de façon atomique.
 

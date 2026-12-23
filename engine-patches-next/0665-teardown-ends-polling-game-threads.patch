@@ -1,0 +1,208 @@
+# iBuilderNX (Claude) 2026-12-21: quitting a game whose thread polls (nvnSyncWait after nvnSyncWait, each back at once) closed the whole app: the thread was still running when the guest memory was unmapped. Every call from the game now ends its thread once the teardown parks (hle_bigstack.c), and a game thread's GPU wait looks at the teardown every 250 ms (nvn_mtl.m).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -6815,13 +6815,22 @@
+     if (atomic_load_explicit(&g_done, memory_order_acquire) >= fence) return;
+     post_complete(fence, 0, 0);
+ }
++// A game thread's own wait looks at the teardown four times a second, inside the half second the teardown gives it to leave: with a GPU that never finishes, it stayed here until its stack was unmapped.
++// It comes back as a timeout; the thread ends at its next call into the host (hle_bigstack.c dm_bigstack_top), as a caller here may hold a lock. The host's own waits are left alone
++#define WAIT_LOOK_MS 250u
+ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
+     if (g_done >= fence) { if (ws_on()) ws_put(site, 0, 0); return 1; }
+     if (timeout_ns > 0 && fence <= g_fence) rec_wake_for_fence(fence);
+     uint64_t w0 = ws_t0();
++    int game = (site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && dm_teardown_is_guest_thread();
+     if ((site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && fast_wake() && g_ev && fence <= g_fence) {   // the game's own wait: wake on the GPU's signal (rec_signal(g_ev, fence) after each submission)
+         uint64_t ms = timeout_ns / 1000000ull; if (ms > 3600000ull) ms = 3600000ull;
+-        if ([g_ev waitUntilSignaledValue:fence timeoutMS:ms]) post_early(fence);
++        for (;;) {
++            uint64_t step = game && ms > WAIT_LOOK_MS ? WAIT_LOOK_MS : ms;
++            if ([g_ev waitUntilSignaledValue:fence timeoutMS:step]) { post_early(fence); break; }
++            if (!(ms -= step)) break;
++            if (dm_teardown_is_parking()) { if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); } return 0; }   // more than one step: a game thread
++        }
+         int ok = g_done >= fence;
+         if (ok || timeout_ns < 1000000ull) {
+             if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
+@@ -6846,7 +6855,14 @@
+     struct timespec said; clock_gettime(CLOCK_REALTIME, &said); said.tv_sec += 10; int told = timeout_ns != UINT64_MAX;
+     while (g_done < fence) {
+         int late = !told && (dl.tv_sec > said.tv_sec || (dl.tv_sec == said.tv_sec && dl.tv_nsec > said.tv_nsec));
+-        if (!(r = pthread_cond_timedwait(&g_cv, &g_mu, late ? &said : &dl))) continue;
++        const struct timespec *until = late ? &said : &dl; struct timespec look; int looks = 0;
++        if (game) {
++            if (dm_teardown_is_parking()) break;
++            clock_gettime(CLOCK_REALTIME, &look);
++            if ((look.tv_nsec += WAIT_LOOK_MS * 1000000l) >= 1000000000l) { look.tv_sec++; look.tv_nsec -= 1000000000l; }
++            if (look.tv_sec < until->tv_sec || (look.tv_sec == until->tv_sec && look.tv_nsec < until->tv_nsec)) { until = &look; looks = 1; }
++        }
++        if (!(r = pthread_cond_timedwait(&g_cv, &g_mu, until)) || looks) continue;
+         if (!late) break;
+         told = 1; static _Atomic int n;
+         if (atomic_fetch_add(&n, 1) < 4) {
+diff --git a/dm/gfx/tests/t_host_stubs.c b/dm/gfx/tests/t_host_stubs.c
+--- a/dm/gfx/tests/t_host_stubs.c
++++ b/dm/gfx/tests/t_host_stubs.c
+@@ -19,6 +19,7 @@
+ __attribute__((weak)) int vk_spirv_translate(const void *code, unsigned long code_size, const char *key, void *out) { (void)code; (void)code_size; (void)key; (void)out; return 0; }   // no C++ SPIRV-Cross runtime fallback in standalone C tests
+ __attribute__((weak)) void vk_spirv_free(void *out) { (void)out; }
+ __attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }
++__attribute__((weak)) int dm_teardown_is_guest_thread(void) { return 0; }
+ __attribute__((weak)) void dm_guest_clock_wake_teardown(void) {}
+ __attribute__((weak)) void dm_oe_wake_teardown(void) {}
+ __attribute__((weak)) void dm_gfx_wake_teardown(void) {}
+diff --git a/dm/gfx/tests/t_mtl_teardown.m b/dm/gfx/tests/t_mtl_teardown.m
+--- a/dm/gfx/tests/t_mtl_teardown.m
++++ b/dm/gfx/tests/t_mtl_teardown.m
+@@ -36,6 +36,20 @@
+     return NULL;
+ }
+ 
++// The teardown's side, in place of the weak ones
++static _Atomic int g_test_parking;
++static __thread int t_game;
++int dm_teardown_is_parking(void) { return atomic_load(&g_test_parking); }
++int dm_teardown_is_guest_thread(void) { return t_game; }
++static struct { uint64_t fence; int site, game; } g_fw;
++static _Atomic int g_fw_done;
++static void *fence_wait_thread(void *arg) {
++    (void)arg; t_game = g_fw.game;
++    int ok = mtl_wait_at(g_fw.fence, UINT64_MAX, g_fw.site);
++    atomic_store(&g_fw_done, ok ? 2 : 1);
++    return NULL;
++}
++
+ static void *wait_pso_thread(void *arg) {
+     pso_key *k = arg;
+     id<MTLRenderPipelineState> ps = pso_pend_take(k);
+@@ -45,7 +59,7 @@
+ 
+ int main(void) {
+     @autoreleasepool {
+-        alarm(10);
++        alarm(20);
+ 
+         // Case 1: g_link_started == 1 && g_link_rl == NULL while link thread is exiting
+         pthread_t th;
+@@ -154,6 +168,29 @@
+             assert(weakPkg == nil && weakTex == nil);
+         }
+ 
++        // Case 6: a game thread's unbounded wait for a fence the GPU never reaches comes back within the teardown's half second, on the GPU's signal (g_ev) and on the feedback handler (g_cv);
++        // a wait of the host's own, or one on a thread that is not the game's, goes on until the fence is done
++        for (int ev = 0; ev < 2; ev++) {
++            id<MTLDevice> dv = MTLCreateSystemDefaultDevice();
++            g_ev = ev ? [dv newSharedEvent] : nil;
++            for (int k = 0; k < 3; k++) {
++                pthread_mutex_lock(&g_mu); uint64_t f = atomic_load(&g_done) + 1; g_fence = f; pthread_mutex_unlock(&g_mu);
++                g_fw.fence = f; g_fw.site = k == 1 ? WS_FINISH : WS_SYNC; g_fw.game = k != 2;
++                atomic_store(&g_fw_done, 0); atomic_store(&g_test_parking, 0);
++                assert(pthread_create(&th, NULL, fence_wait_thread, NULL) == 0);
++                usleep(300000);
++                assert(atomic_load(&g_fw_done) == 0);   // not a timeout of its own
++                atomic_store(&g_test_parking, 1);
++                usleep(400000);
++                assert(atomic_load(&g_fw_done) == (k == 0 ? 1 : 0));
++                pthread_mutex_lock(&g_mu); atomic_store(&g_done, f); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
++                if (ev) g_ev.signaledValue = f;
++                pthread_join(th, NULL);
++                assert(atomic_load(&g_fw_done) == (k == 0 ? 1 : 2));
++            }
++        }
++        atomic_store(&g_test_parking, 0); g_ev = nil;
++
+         printf("t_mtl_teardown passed\n");
+         return 0;
+     }
+diff --git a/dm/host/hle_bigstack.c b/dm/host/hle_bigstack.c
+--- a/dm/host/hle_bigstack.c
++++ b/dm/host/hle_bigstack.c
+@@ -94,10 +94,18 @@
+ }
+ static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) die("big stack pthread_key_create"); }
+ 
+-// sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch)
+-uintptr_t dm_bigstack_top(uintptr_t sp);
+-uintptr_t dm_bigstack_top(uintptr_t sp) {
++__attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }   // hle_thread_teardown.inc; the unit tests link this file without it
++__attribute__((weak)) void dm_teardown_check_current_thread(void) {}
++static void log_emit(const char *fmt, va_list *ap) __attribute__((used));
++
++// sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch). fn: the implementation about to run.
++// The teardown gives the game's threads half a second to leave, then the guest memory goes. A game that polls (Unity's GPUEndFrameThread: SyncWait after SyncWait, each one back at once) never blocks in a
++// call that looks at the teardown, so it was still running when its stack was unmapped: SIGSEGV on the way out of the host call (ldr x19, [sp, #0x98] in dm_bigstack_ret), the app gone with the game.
++// Every call from the game looks here instead: it comes from a guest stack, so nothing of the host is under it and no host lock is held. A log line is not one: host code may log with a lock held
++uintptr_t dm_bigstack_top(uintptr_t sp, const void *fn);
++uintptr_t dm_bigstack_top(uintptr_t sp, const void *fn) {
+     if (!dm_guest_as_contains(sp)) return 0;
++    if (__builtin_expect(dm_teardown_is_parking(), 0) && fn != (const void *)log_emit) dm_teardown_check_current_thread();
+     pthread_once(&g_bs_once, bs_init);
+     uint8_t *top = pthread_getspecific(g_bs_key);
+     if (!top) {
+@@ -141,6 +149,7 @@
+     "    stp d6, d7, [sp, #0x80]\n"
+     "    stp x17, x19, [sp, #0x90]\n"
+     "    mov x0, sp\n"
++    "    mov x1, x16\n"
+     "    bl _dm_bigstack_top\n"
+     "    mov x17, x0\n"
+     "    ldp x0, x1, [sp, #0x00]\n"
+@@ -193,7 +202,6 @@
+ 
+ // A log line (dm.h LOG). The variable arguments stay where the caller put them (on its stack, which stays mapped); only the formatting moves: log_emit is entered through
+ // dm_bigstack_enter as a take-over is, with the argument list by address, so on a guest stack it runs on the host stack and anywhere else it is jumped to directly
+-static void log_emit(const char *fmt, va_list *ap) __attribute__((used));
+ static void log_emit(const char *fmt, va_list *ap) {
+     flockfile(stderr); vfprintf(stderr, fmt, *ap); fputc('\n', stderr); funlockfile(stderr);
+ }
+diff --git a/dm/host/tests/t_bigstack.c b/dm/host/tests/t_bigstack.c
+--- a/dm/host/tests/t_bigstack.c
++++ b/dm/host/tests/t_bigstack.c
+@@ -95,6 +95,26 @@
+     return NULL;
+ }
+ 
++// The teardown's side (hle_thread_teardown.inc), in place of hle_bigstack.c's weak ones: a game thread that looks while it parks ends there
++static _Atomic int g_parking, g_polls;
++static __thread int t_game;
++int dm_teardown_is_parking(void) { return g_parking; }
++void dm_teardown_check_current_thread(void) { if (g_parking && t_game) pthread_exit((void *)(uintptr_t)33); }
++// A game thread that polls (Unity's GPUEndFrameThread): one short host call after another, none of them blocks
++static void *poll_worker(void *p) {
++    (void)p; t_game = 1;
++    for (int i = 0; i < 4000; i++) { call_on(1, 2, 0.0, g_hi, probe_bs); g_polls++; usleep(500); }
++    return NULL;
++}
++// A log line from a guest stack while the teardown parks: host code may hold a lock there, so the thread goes on; its next call ends it
++static _Atomic int g_logged;
++static void *log_worker(void *p) {
++    (void)p; t_game = 1;
++    g_logged = (int)call_on(41, 0, 0.0, g_hi, logs);
++    call_on(1, 2, 0.0, g_hi, probe_bs);
++    return NULL;
++}
++
+ static void *plain_worker(void *p) {
+     (void)p;
+     call_on(1, 2, 0.0, g_hi, probe_bs);
+@@ -165,6 +185,18 @@
+     kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri, &rc, &ro);
+     CHECK(kr != KERN_SUCCESS || ra > g_slow_fp, "the host stack is unmapped once its thread is gone");
+ 
++    // the teardown parks: a thread that only polls leaves at its next call, one that logs does not leave there, and a thread that is not the game's is not touched
++    pthread_t th4, th5; void *ret4 = NULL, *ret5 = NULL;
++    CHECK(pthread_create(&th4, NULL, poll_worker, NULL) == 0, "spawn the polling thread");
++    while (g_polls < 3) usleep(500);
++    g_parking = 1;
++    CHECK(pthread_join(th4, &ret4) == 0 && (uintptr_t)ret4 == 33, "a polling game thread leaves at its next host call once the teardown parks");
++    CHECK(pthread_create(&th5, NULL, log_worker, NULL) == 0, "spawn the logging thread");
++    CHECK(pthread_join(th5, &ret5) == 0 && g_logged == 42 && (uintptr_t)ret5 == 33, "a log line does not end the thread, its next call does");
++    CHECK(call_on(5, 7, 2.0, g_hi, probe_bs) == 5 * 3 + 7 + 2 + 3, "a thread that is not the game's keeps its calls while the teardown parks");
++    g_parking = 0;
++    dm_bigstack_teardown();
++
+     printf("big-stack entry: %d/%d checks %s\n", checks - fails, checks, fails ? "✗" : "✓");
+     return fails != 0;
+ }

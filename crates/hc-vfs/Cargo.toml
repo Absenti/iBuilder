@@ -17,3 +17,46 @@ sha2 = { workspace = true }
 zstd = { version = "0.14", default-features = false }
 # `statvfs`: a solid `.ncz` spills its decoded stream to disk only when the volume has room (`ncz::Spill`).
 libc = { workspace = true }
+
+[dev-dependencies]
+ibuilder-testkit = { path = "../ibuilder-testkit" }
+
+[[bin]]
+name = "extract"
+path = "src/bin/extract.rs"
+test = false
+
+[[bin]]
+name = "extract_update"
+path = "src/bin/extract_update.rs"
+test = false
+
+[[bin]]
+name = "ncafiles"
+path = "src/bin/ncafiles.rs"
+test = false
+
+[[bin]]
+name = "ncainfo"
+path = "src/bin/ncainfo.rs"
+test = false
+
+[[bin]]
+name = "nczinfo"
+path = "src/bin/nczinfo.rs"
+test = false
+
+[[bin]]
+name = "nspinfo"
+path = "src/bin/nspinfo.rs"
+test = false
+
+[[bin]]
+name = "romfsck"
+path = "src/bin/romfsck.rs"
+test = false
+
+[[bin]]
+name = "sparseinfo"
+path = "src/bin/sparseinfo.rs"
+test = false

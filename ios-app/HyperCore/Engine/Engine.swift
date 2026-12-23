@@ -194,6 +194,18 @@ enum Engine {
         text { ibuilder_mem_line(documents.path, $0, $1) }
     }
 
+    /// `memoryLine` for the screen: the line itself is English in every language, it is what the logs carry.
+    static var memoryText: String {
+        let raw = memoryLine   // « Used 739 MB, Available 2100 MB | free 35.52 GiB »
+        let n = raw.split { !($0.isNumber || $0 == ".") }.compactMap { Double($0) }
+        guard raw.hasPrefix("Used "), n.count == 3 else { return raw }
+        let used = n[0].formatted(.number.precision(.fractionLength(0))), left = n[1].formatted(.number.precision(.fractionLength(0)))
+        let disk = byteText(Int64(n[2] * Double(1 << 30)))
+        // 0: this system says no limit (the simulator)
+        return n[1] <= 0 ? String(localized: "\(used) Mo utilisés · disque : \(disk) libres")
+                         : String(localized: "\(used) Mo utilisés, encore \(left) Mo permis · disque : \(disk) libres")
+    }
+
     static var freeBytes: Int64 { ibuilder_free_bytes(documents.path) }
 
     // MARK: - HyperExperimentalFlags (per game, owned by the Rust core)
@@ -350,10 +362,12 @@ enum Engine {
 
     /// Whether this flag word asks for MetalFX's present scaler.  It is the condition of the run's
     /// present path: A1 keeps the drawable `framebufferOnly`, A2 needs it readable.
+    /// `metalfx_game` and `metalfx_temporal` scale inside the game's frame: the core turns the present scaler off for them (`DM_PRESENT_UPSCALE=off`, settings.rs), and a
+    /// TV must not get the 4K drawable only that scaler fills.
     static func metalFXActive(word: UInt32, gameID: String? = nil) -> Bool {
         if let gid = gameID, !gid.isEmpty {
             if let up = GameSettingsFile.effective(gid, "upscaler")?.value {
-                return up.hasPrefix("metalfx_")
+                return up.hasPrefix("metalfx_") && up != "metalfx_game" && up != "metalfx_temporal"
             }
             if let fg = GameSettingsFile.effective(gid, "framegen")?.value, fg == "perf" || fg == "ultra" {
                 return true
@@ -476,6 +490,66 @@ enum Engine {
         return NupHead(titleId: titleId, icon: data)
     }
 
+    /// One program inside a Switch 2 `.nup` package (`ibuilder_nup_programs`, R9-H9).
+    struct NupProgramInfo: Hashable {
+        let index: Int
+        let programId: String
+        let hasBase: Bool
+        let versions: [UInt32]
+    }
+
+    /// Parse TSV lines emitted by `ibuilder_nup_programs`:
+    /// `<index>\t<program_id_hex>\t<has_base:0|1>\t<v1,v2,...>`
+    nonisolated static func parseNupPrograms(_ tsv: String) -> [NupProgramInfo] {
+        var out: [NupProgramInfo] = []
+        for raw in tsv.split(whereSeparator: \.isNewline) {
+            let cols = raw.split(separator: "\t", omittingEmptySubsequences: false)
+            guard cols.count >= 4, let idx = Int(cols[0]) else { continue }
+            let pid = String(cols[1])
+            let hasBase = cols[2] == "1"
+            let vers = cols[3].split(separator: ",").compactMap { UInt32($0) }
+            out.append(NupProgramInfo(index: idx, programId: pid, hasBase: hasBase, versions: vers))
+        }
+        return out
+    }
+
+    /// Read the programs and update versions inside a local `.nup` file (no keys needed; R9-H9).
+    static func readNupPrograms(path: String) -> [NupProgramInfo]? {
+        var rc: Int32 = 0
+        let out = path.withCString { p in text { buf, cap in rc = ibuilder_nup_programs(p, buf, cap); return rc } }
+        guard rc >= 0 else { return nil }
+        return parseNupPrograms(out)
+    }
+
+    /// Per-game `.nup` program index / version selection persisted in `UserDefaults` (R9-H9).
+    enum NupSelectionStore {
+        private static func progKey(_ id: String) -> String { "nup_program.\(id.uppercased())" }
+        private static func verKey(_ id: String) -> String { "nup_version.\(id.uppercased())" }
+
+        static func program(for id: String?) -> Int? {
+            guard let id, !id.isEmpty, UserDefaults.standard.object(forKey: progKey(id)) != nil else { return nil }
+            return UserDefaults.standard.integer(forKey: progKey(id))
+        }
+
+        static func setProgram(_ value: Int?, for id: String) {
+            guard !id.isEmpty else { return }
+            if let value { UserDefaults.standard.set(value, forKey: progKey(id)) }
+            else { UserDefaults.standard.removeObject(forKey: progKey(id)) }
+        }
+
+        static func version(for id: String?) -> UInt32? {
+            guard let id, !id.isEmpty, UserDefaults.standard.object(forKey: verKey(id)) != nil else { return nil }
+            let raw = UserDefaults.standard.integer(forKey: verKey(id))
+            return raw >= 0 ? UInt32(raw) : nil
+        }
+
+        static func setVersion(_ value: UInt32?, for id: String) {
+            guard !id.isEmpty else { return }
+            if let value { UserDefaults.standard.set(Int(value), forKey: verKey(id)) }
+            else { UserDefaults.standard.removeObject(forKey: verKey(id)) }
+        }
+    }
+
     // MARK: - What a .nsp / .xci says it is (its content metas), read from its headers with the keys of loadDirectKeys
 
     /// The content metas of `path` (`ibuilder_content_meta`): container and NCA headers and the small meta sections only.  nil when the keys are not
@@ -485,6 +559,24 @@ enum Engine {
         let out = path.withCString { p in text { buf, cap in rc = ibuilder_content_meta(p, buf, cap); return rc } }
         guard rc >= 0 else { return nil }
         return PackageMetaLogic.parse(out)
+    }
+
+    /// The title id a `.nsp` / `.xci` / `.nsz` says it is (`ibuilder_file_title_id`), whatever its name: a few small reads at its head.  Works with keys
+    /// older than the game and, for a file with a ticket, without keys.  Blocking: call it off the main thread.
+    static func fileTitleId(path: String) -> String? {
+        var id: UInt64 = 0
+        let rc = path.withCString { p in
+            keysPresent ? keysURL.path.withCString { ibuilder_file_title_id(p, $0, &id) } : ibuilder_file_title_id(p, nil, &id)
+        }
+        return rc == 1 && id != 0 ? PackageMetaLogic.hex(id) : nil
+    }
+
+    /// Inspects an unpacked console dump or Switch 2 KaiDump folder (`ibuilder_dump_inspect`, `hc_vfs::dump::scan`).
+    static func inspectDump(path: String) -> DumpFolderLogic.DumpInfo? {
+        var rc: Int32 = 0
+        let out = path.withCString { p in text { buf, cap in rc = ibuilder_dump_inspect(p, buf, cap); return rc } }
+        guard rc >= 0 else { return nil }
+        return DumpFolderLogic.parseInspectOutput(out)
     }
 
     // MARK: - A game file made usable once, at import (`ibuilder_import_normalize`)
@@ -553,7 +645,7 @@ enum Engine {
     /// The player's Quit.  By default the host tears itself down in this process (`ibuilder_quit_game_in_process`: audio, graphics, the guest's threads and its
     /// address space) and the player is back in the app: `onBackInApp` runs on the main actor once that is done.  The old way, the process ends
     /// (`quitGameGracefully`), when the player asked for it (Réglages › « Fermer l'app en quittant un jeu »), when this host has no teardown or no game is running
-    /// here, or when the teardown has not come back in 20 s (a stuck teardown must not leave the player on a frozen game).
+    /// here, or when the teardown has not come back in `GameQuitLogic.inAppLimit` seconds (a stuck teardown must not leave the player on a frozen game).
     @MainActor
     static func quitGame(onBackInApp: @escaping @MainActor () -> Void) {
         // the game screen's lifecycle events stop telling the host anything: its save flush and teardown below must not meet a background's save_sync_flush
@@ -567,6 +659,7 @@ enum Engine {
         PerfMeter.shared.flushSessionSnapshot(sync: true)
         // The perf meter's 1 s timer and the scale governor call the host through pointers they cached: they stop before the host goes, not when the chain comes back after it
         PerfMeter.shared.stop()
+        stopHostCapture()
         // The host's touch screen, motion and controllers stop first, on the main thread, as the engine's own quit does before its teardown
         // (`dm_gamepad_teardown` touches UIKit; the host's teardown does not do it, and the screen's views would keep reading a gone game).
         if let p = "dm_gamepad_teardown".withCString({ ibuilder_host_symbol($0) }) {
@@ -576,15 +669,18 @@ enum Engine {
         let token = UUID()
         inProcessQuit = token
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(GameQuitLogic.inAppLimit))
             guard inProcessQuit == token else { return }
-            RunJournal.app("le jeu ne s'est pas arrêté en 20 s dans l'app : l'app se ferme elle-même")
+            RunJournal.app("le jeu ne s'est pas arrêté en \(GameQuitLogic.inAppLimit) s dans l'app : l'app se ferme elle-même")
             if RunJournal.running { RunJournal.finish() }
             _exit(0)
         }
         Task.detached(priority: .userInitiated) {
             // the host's own save upload first, while it is still there (as « Appliquer et quitter » does)
             LiveSaveCopy.flushHostSaves(timeoutMs: 5_000)
+            // then its verdict on the iCloud save, which only a loaded host gives: the game's page offers the choice
+            CloudSavesBookmark.recordConflictBeforeTeardown()
+            // asks the game to leave first, and waits (15 s at most) for the save some games only write then; the host's saves go out again after it
             let rc = docs.withCString { ibuilder_quit_game_in_process($0) }
             await MainActor.run {
                 guard inProcessQuit == token else { return }
@@ -600,6 +696,16 @@ enum Engine {
         }
     }
 
+    /// The game is over and the app stays: the host's screen recording and its « dernières 30 s » buffer stop with it.  ReplayKit belongs to the process, so it
+    /// went on filming the app, with no button left to stop it.  Main thread, before the host's teardown; a second call does nothing.  `appCloses`: a clip being
+    /// recorded goes to Photos, there is no app left to offer it in.
+    @MainActor
+    static func stopHostCapture(appCloses: Bool = false) {
+        guard ibuilder_host_torn_down() == 0,
+              let p = appCloses ? "front_capture_stop_closing".withCString({ ibuilder_host_symbol($0) }) : "front_capture_stop".withCString({ ibuilder_host_symbol($0) }) else { return }
+        unsafeBitCast(p, to: (@convention(c) () -> Void).self)()
+    }
+
     /// The Quit confirmation's words: what Quit does depends on Réglages › « Fermer l'app en quittant un jeu ».
     static var quitAlertTitle: String {
         UIPrefs.quitClosesApp ? String(localized: "Quitter ferme l'app") : String(localized: "Quitter le jeu")
@@ -607,6 +713,7 @@ enum Engine {
     static var quitAlertMessage: String {
         UIPrefs.quitClosesApp
             ? String(localized: "Le jeu s'arrête et l'app se ferme : iOS ne laisse pas une app se relancer seule. Un nouveau lancement repart du build déjà fait.")
+            : ExportedGame.isPlayer ? String(localized: "Le jeu s'arrête et tu reviens à l'accueil de l'app. Pour rejouer ensuite, il faudra la fermer puis la rouvrir.")
             : String(localized: "Le jeu s'arrête et tu reviens dans iBuilderNX. Pour lancer un autre jeu ensuite, il faudra fermer puis rouvrir l'app.")
     }
 
@@ -620,17 +727,66 @@ enum Engine {
     /// The player's in-process Quit tore the host down (`Engine.quitGame`): a game that ended, not a failure.
     static var hostTornDownInProcess: Bool { ibuilder_host_torn_down() != 0 }
 
+    /// The engine is in this process: a game runs, is about to, or ran.  Before that, Quit has nothing to tear down (`ChainRunner.quitPlay`).
+    static var engineLoaded: Bool {
+        engineSpentInProcess || "dm_host_probe_boot".withCString { ibuilder_host_symbol($0) } != nil
+    }
+
     /// Stops the running game via the host's graceful quit path and guarantees process termination
-    /// after 12.0 s (strictly past `DM_QUIT_ARCH_MS + EXIT_LATE_MS = 10.5 s`) without dismissing the
+    /// 12 s after it (strictly past `DM_QUIT_ARCH_MS + EXIT_LATE_MS = 10.5 s`) without dismissing the
     /// game cover.
+    @MainActor
     static func quitGameGracefully() {
-        PerfMeter.shared.flushSessionSnapshot(sync: true)
-        ibuilder_quit_game(documents.path)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) {
+        stopHostCapture(appCloses: true)
+        // the session's record, the 3D size « Réglage auto » found, and no more 1 s timer calling a host that is closing
+        PerfMeter.shared.stop()
+        guard clipBeingWritten() else { closeWithGame(); return }
+        // ReplayKit finishes the clip after `front_capture_stop_closing` returned: the SIGTERM would cut the file short.  3 s at most
+        Task { @MainActor in
+            let limit = Date().addingTimeInterval(3)
+            while clipBeingWritten(), Date() < limit { try? await Task.sleep(nanoseconds: 100_000_000) }
+            closeWithGame()
+        }
+    }
+
+    /// The host still writes the clip it was asked to end.  Main thread; false for a host without the entry.
+    @MainActor
+    private static func clipBeingWritten() -> Bool {
+        guard ibuilder_host_torn_down() == 0, let p = "front_capture_writing".withCString({ ibuilder_host_symbol($0) }) else { return false }
+        return unsafeBitCast(p, to: (@convention(c) () -> Int32).self)() != 0
+    }
+
+    @MainActor
+    private static func closeWithGame() {
+        // no engine yet: nothing answers the SIGTERM with a graceful exit, and the marker left behind would read as a run iOS ended
+        if !engineLoaded, RunJournal.running { RunJournal.finish() }
+        guard engineLoaded, CloudSavesBookmark.titleToProbe != nil else { endProcess(); return }
+        // the iCloud conflict is read first, as in `quitGame`, a second at most: past it the app closes without it, and the next session reads it
+        DispatchQueue.global(qos: .userInitiated).async {
+            let probe = DispatchGroup()
+            DispatchQueue.global(qos: .userInitiated).async(group: probe) { CloudSavesBookmark.recordConflictBeforeTeardown(waitMs: 800) }
+            _ = probe.wait(timeout: .now() + 1)
+            DispatchQueue.main.async { endProcess() }
+        }
+    }
+
+    /// The SIGTERM the engine answers, and the app's own end when it does not.
+    private static func endProcess() {
+        let docs = documents.path
+        // off the main thread: the core may wait here for the save a game writes when it is asked to leave, and the 12 s count from the SIGTERM
+        DispatchQueue.global(qos: .userInitiated).async {
+            ibuilder_quit_game(docs)
+            closeProcess(after: 12)
+        }
+        closeProcess(after: GameQuitLogic.inAppLimit)
+    }
+
+    private static func closeProcess(after seconds: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds)) {
             // the app ends the process itself: the game's run marker goes, or the next launch would judge this quit a kill
             // (« Appliquer et quitter » would then refuse its relaunch as a crash loop)
             if RunJournal.running {
-                RunJournal.app("le jeu n'a pas quitté en 12 s : l'app se ferme elle-même")
+                RunJournal.app("le jeu n'a pas quitté en \(seconds) s : l'app se ferme elle-même")
                 RunJournal.finish()
             }
             _exit(0)

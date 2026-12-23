@@ -1,5 +1,5 @@
-//! The GL port's text rewrites against the Python's own functions (`gl_shaders.fixups`, `promote_legacy`, `legacy_desktop_io`, `function_semicolons`,
-//! `explicit_sampler_bindings`, `is_standalone_glsl`, `rename_identifier`, `active_default_uniforms`, `game_names`) on synthetic texts: `tests/fixtures/gl/text_cases.json`,
+//! The GL port's text rewrites against the Python's own functions (`gl_shaders.fixups`, `promote_legacy`, `legacy_desktop_io`, `empty_declarations`,
+//! `variable_offsets`, `mask_clip_distances`, `explicit_sampler_bindings`, `is_standalone_glsl`, `rename_identifier`, `active_default_uniforms`, `game_names`) on synthetic texts: `tests/fixtures/gl/text_cases.json`,
 //! written by `tools/make_gl_fixtures.py`. Results and the names each call renamed are equal; where the Python raises `ValueError` the Rust fails.
 use ibuilder_glvk::gl;
 use serde_json::Value;
@@ -29,9 +29,36 @@ fn text_rewrites_as_python() {
         let want = &c["out"];
         let mut renamed = HashMap::new();
         let got: Result<Value, String> = match s(&c["fn"]) {
-            "fixups" => gl::fixups(s(&a[0]), s(&a[1]), &mut renamed)
+            "fixups" => gl::fixups(s(&a[0]), s(&a[1]), &mut renamed, a[2].as_bool().unwrap())
                 .map(Value::String)
                 .map_err(|e| e.0),
+            "variable_offsets" => gl::variable_offsets(s(&a[0]), s(&a[1]))
+                .map(Value::String)
+                .map_err(|e| e.0),
+            "lower_shadow_tex" => gl::lower_shadow_tex(s(&a[0]))
+                .map(Value::String)
+                .map_err(|e| e.0),
+            "empty_declarations" => Ok(Value::String(gl::empty_declarations(s(&a[0])))),
+            "lower_legacy_frag_color" => Ok(Value::String(gl::lower_legacy_frag_color(s(&a[0])))),
+            "es_float_literal_swizzles" => {
+                Ok(Value::String(gl::es_float_literal_swizzles(s(&a[0]))))
+            }
+            "scalar_bool_mix" => Ok(Value::String(gl::scalar_bool_mix(s(&a[0])))),
+            "strip_legacy_precision" => Ok(Value::String(gl::strip_legacy_precision(
+                s(&a[0]),
+                a[1].as_bool().unwrap(),
+            ))),
+            "explicitly_bound_blocks" => Ok(Value::from(
+                gl::explicitly_bound_blocks(s(&a[0]))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )),
+            "mask_clip_distances" => Ok(Value::from(gl::mask_clip_distances(s(&a[0]), s(&a[1])))),
+            "active_bool_uniforms" => {
+                let mut v: Vec<String> = gl::active_bool_uniforms(s(&a[0])).into_iter().collect();
+                v.sort();
+                Ok(Value::from(v))
+            }
             "promote_legacy" => Ok(Value::String(gl::promote_legacy(
                 s(&a[0]),
                 s(&a[1]),
@@ -39,7 +66,6 @@ fn text_rewrites_as_python() {
                 a[2].as_bool().unwrap(),
             ))),
             "legacy_desktop_io" => Ok(Value::String(gl::legacy_desktop_io(s(&a[0]), s(&a[1])))),
-            "function_semicolons" => Ok(Value::String(gl::function_semicolons(s(&a[0])))),
             "explicit_sampler_bindings" => gl::explicit_sampler_bindings(s(&a[0]))
                 .map(|m| {
                     let mut v: Vec<(String, u128)> = m.into_iter().collect();
@@ -100,5 +126,5 @@ fn text_rewrites_as_python() {
         n += 1;
     }
     assert_eq!(n, cases.len());
-    assert!(n > 200);
+    assert!(n > 700);
 }

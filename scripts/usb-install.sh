@@ -60,8 +60,20 @@ fi
 # The executable's own (ad hoc) signature carries the entitlements and the OLD identifier; Xcode keeps both when it signs again, and an identifier that is not the bundle id is refused at install
 # (0xe8008016). So the copy's executable is signed ad hoc once more, with the new identifier and the same entitlements; Xcode then signs everything with the team's certificate.
 EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$COPY/Info.plist" 2>/dev/null || echo "$NAME")"
-codesign -d --entitlements :- "$COPY/$EXE" > "$W/entitlements.plist" 2>/dev/null
-[ -s "$W/entitlements.plist" ] && grep -q '<plist' "$W/entitlements.plist" || echo '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>' > "$W/entitlements.plist"
+codesign -d --entitlements - --xml "$COPY/$EXE" > "$W/entitlements.plist" 2>/dev/null || true
+if ! { [ -s "$W/entitlements.plist" ] && grep -q 'com\.apple\.developer\.kernel\.increased-memory-limit' "$W/entitlements.plist"; }; then
+  if command -v ldid >/dev/null 2>&1; then
+    ldid -e "$COPY/$EXE" > "$W/entitlements.ldid.plist" 2>/dev/null || true
+    if [ -s "$W/entitlements.ldid.plist" ] && grep -q '<plist' "$W/entitlements.ldid.plist"; then
+      mv "$W/entitlements.ldid.plist" "$W/entitlements.plist"
+    fi
+  fi
+fi
+if ! { [ -s "$W/entitlements.plist" ] && grep -q '<plist' "$W/entitlements.plist"; }; then
+  die "could not extract entitlements from $APP/$EXE"
+fi
+grep -q 'com\.apple\.developer\.kernel\.increased-memory-limit' "$W/entitlements.plist" \
+  || die "extracted entitlements for $EXE lack com.apple.developer.kernel.increased-memory-limit"
 codesign --force --sign - --timestamp=none --identifier "$BUNDLE_ID" --entitlements "$W/entitlements.plist" "$COPY/$EXE" >/dev/null 2>&1 || die "could not re-sign the executable with the new identifier"
 # the nested frameworks: the installer wants each one's signing identifier to be its own CFBundleIdentifier, and Xcode keeps the identifier the signature already has
 for fw in "$COPY"/Frameworks/*.framework; do

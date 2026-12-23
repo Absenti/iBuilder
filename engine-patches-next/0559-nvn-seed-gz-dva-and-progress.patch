@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 7227a52a7a80838b75e91804f1fb95aed82bbec7 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:22:38 +0100
@@ -12,7 +13,7 @@ Subject: [PATCH] 0559: nvn seed gz dva and progress
  create mode 100644 dm/gfx/tests/t_pso_seed_gz.m
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3cefe81..d7b86b7 100644
+index 812de7f5..87581a2f 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -123,6 +123,9 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
@@ -106,7 +107,7 @@ index 3cefe81..d7b86b7 100644
          dva_bg_end(task);
      } });
      if (wait_ms <= 0) return;
-@@ -13570,9 +13593,6 @@ static void c1_store(NvShader *o) {
+@@ -13870,9 +13893,6 @@ static void c1_store(NvShader *o) {
  static os_unfair_lock g_warm_lock = OS_UNFAIR_LOCK_INIT;
  static _Atomic int g_warm_ready;
  static uint64_t g_warm_t0;
@@ -116,31 +117,33 @@ index 3cefe81..d7b86b7 100644
  static _Atomic uint64_t g_warm_shaders, g_warm_rps, g_warm_mps, g_warm_cps, g_warm_skip_fz, g_warm_skip_stale;   // the prewarm's workers count into them
  static _Atomic int g_warm_compile_only;   // Metal 4 archive compile-only prewarm: check archive index, compile only what it lacks, keep no pipelines in memory (#4007)
  static _Atomic uint64_t g_warm_arch_hits, g_warm_compiled;   // rows already in the archive index / newly compiled in compile-only mode
-@@ -21674,13 +21694,19 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+@@ -23511,17 +23531,20 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+         else st->live_workers--;
          os_unfair_lock_unlock(&st->lock);
      });
-     int shown = 0, detached = 0;
--    long last_done = atomic_load(&g_warm_done);
--    uint64_t last_progress = t0, stop_t0 = 0;
-+    long last_done = atomic_load(&g_warm_done), last_log_done = last_done;
-+    uint64_t last_progress = t0, stop_t0 = 0, last_log_t = t0;
+-    long last_done = warm_prog_done(prog);
+-    uint64_t last_progress = bp_now(), stop_t0 = 0;
++    long last_done = warm_prog_done(prog), last_log_done = last_done;
++    uint64_t last_progress = bp_now(), stop_t0 = 0, last_log_t = prog->t0;
      while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
 -        // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes)
 +        // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes), or past 1.5 s unconditionally
-         uint64_t now = bp_now(), el = now - t0; long done = atomic_load(&g_warm_done); double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
+         uint64_t now = bp_now(), el = now - prog->t0;
+         long done = warm_prog_done(prog);
+         double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
          if (done != last_done) { last_done = done; last_progress = now; }
--        if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
-+        if (!shown && el >= 500000000ull && (rest >= 3e8 || el >= 1500000000ull)) {
-+            shown = 1; last_log_t = now; last_log_done = done;
-+            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9);
-+        } else if (shown && done != last_log_done && now - last_log_t >= 1000000000ull) {
+-        if (!prog->shown && el >= 500000000ull && rest >= 3e8) {
+-            prog->shown = 1;
++        if (!prog->shown && el >= 500000000ull && (rest >= 3e8 || el >= 1500000000ull)) {
++            prog->shown = 1; last_log_t = now; last_log_done = done;
+             MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
++        } else if (prog->shown && done != last_log_done && now - last_log_t >= 1000000000ull) {
 +            last_log_t = now; last_log_done = done;
-+            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s", done, lines, el / 1e9);
-+        }
-         if (shown) front_progress("Preparing shaders", done, lines);
++            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s", done, prog->total, el / 1e9);
+         }
+         if (prog->shown) front_progress("Preparing shaders", done, prog->total);
          int stopping = atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown);
-         if (stopping && !stop_t0) stop_t0 = now;
-@@ -22650,13 +22676,37 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -24538,13 +24561,37 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
          }
      } });
  }
@@ -179,16 +182,16 @@ index 3cefe81..d7b86b7 100644
          NSUInteger ix = sp ? [paths indexOfObject:sp] : NSNotFound; g_warm_seed_src = ix == NSNotFound ? -1 : (int)ix;
          g_warm_seed_path = g_warm_seed_src >= 0 ? sp : nil;
      }
-@@ -22683,7 +22733,7 @@ static void warm_start(void) {
-     warm_budget_begin(!g_pre_tool && !compile_only);
-     atomic_store(&g_warm_running, 1);
-     if (prepare_on()) {
--        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse_cap(paths, cap, &lines, &skipped), &lines);   // engine-patches/0545: shader_seen.tsv first
-+        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_cap_tasks(warm_seen_first(warm_parse(paths, &lines), &lines), cap, &lines, &skipped);   // engine-patches/0545: shader_seen.tsv first before cap
-         if (skipped_community) atomic_store(&g_warm_capped, 1);
-         if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
-             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
-@@ -22710,7 +22760,7 @@ static void warm_start(void) {
+@@ -24671,7 +24718,7 @@ static void warm_start(void) {
+                 MLOG("pipeline prepare: the prewarm lists hold nothing to build");
+             }
+         } else {
+-            long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse_cap(paths, cap, &lines, &skipped), &lines);   // engine-patches/0545: shader_seen.tsv first
++            long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_cap_tasks(warm_seen_first(warm_parse(paths, &lines), &lines), cap, &lines, &skipped);   // engine-patches/0545: shader_seen.tsv first before cap
+             if (skipped_community) atomic_store(&g_warm_capped, 1);
+             if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
+                 MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
+@@ -24706,7 +24753,7 @@ static void warm_start(void) {
      dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
      atomic_store(&g_warm_bg, 1);
      bg_async(q, ^{ @autoreleasepool {
@@ -198,10 +201,10 @@ index 3cefe81..d7b86b7 100644
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 9a57919..3f42b9b 100644
+index 968b0d98..29d8e99b 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -46,7 +46,7 @@ static void mtl_session_reset(void) {
+@@ -53,7 +53,7 @@ static void mtl_session_reset(void) {
      if (g_pso_user_fd >= 0) close(g_pso_user_fd);
      g_pso_user_fd = -1; g_pso_user_checked = 0; g_pso_user_seen = nil;
      os_unfair_lock_unlock(&g_pso_user_lock);
@@ -210,7 +213,7 @@ index 9a57919..3f42b9b 100644
  }
  
  void dm_gfx_teardown(void) { @autoreleasepool {
-@@ -405,6 +405,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -414,6 +414,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store_explicit(&g_warm_ready, 0, memory_order_release);
      os_unfair_lock_unlock(&g_warm_lock);
      atomic_store(&g_warm_prepare_detached, 0);
@@ -219,10 +222,10 @@ index 9a57919..3f42b9b 100644
      g_warm_later = nil;
      pthread_mutex_unlock(&g_fn_mu);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 31aa960..9459a59 100644
+index f8a6555a..6bf444a1 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1639,3 +1639,10 @@ t_pso_warm_stall: t_pso_warm_stall.m $(MTL_T_DEP)
+@@ -1650,3 +1650,10 @@ t_pso_warm_stall: t_pso_warm_stall.m $(MTL_T_DEP)
  .PHONY: check_t_pso_warm_stall
  check_t_pso_warm_stall: t_pso_warm_stall
  	MTL_DEBUG_LAYER=1 ./t_pso_warm_stall
@@ -235,7 +238,7 @@ index 31aa960..9459a59 100644
 +	MTL_DEBUG_LAYER=1 ./t_pso_seed_gz
 diff --git a/dm/gfx/tests/t_pso_seed_gz.m b/dm/gfx/tests/t_pso_seed_gz.m
 new file mode 100644
-index 0000000..a1d3754
+index 00000000..a1d37547
 --- /dev/null
 +++ b/dm/gfx/tests/t_pso_seed_gz.m
 @@ -0,0 +1,130 @@
@@ -369,6 +372,3 @@ index 0000000..a1d3754
 +        return failed ? 1 : 0;
 +    }
 +}
--- 
-2.54.0 (Apple Git-157)
-

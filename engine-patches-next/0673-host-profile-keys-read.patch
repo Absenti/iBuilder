@@ -1,0 +1,346 @@
+# iBuilderNX (Claude) 2026-12-22: the app writes these keys of a game's profile and the host, one for every game, took them from what it was compiled with, i.e. from no game (C-3.6, C-3.7, and C-3.3 / C-3.5 at the engine's end):
+#   fps_max          ten games checked at 120 fps could never run at 120
+#   ue_fps_cvar      Shin Megami Tensei V: Vengeance keeps its frame limit in its own variable: the 60 fps cap did not hold
+#   invalidate_wait  Donkey Kong Bananza's missing grass (#4049)
+#   launch_param     Super Mario 3D All-Stars' games started by themselves quit without it
+#   snowdrop_pools   (two games, with the default's values so far)
+# and nn::oe::RestartProgram restarted program 0 of a collection instead of the one running. crates/ibuilder-profile compares its keys with set_kv from now on.
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3669,8 +3669,8 @@
+     int v = __atomic_load_n(&g_fps_high, __ATOMIC_RELAXED);
+     if (v < 0) {
+         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : dm_prof()->fps_target;
+-        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && (dm_fps_lock_engine() || display_mode());
+-        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes, and display mode is off");
++        v = t == 120 && dm_prof()->fps_max >= 120 && !dm_fps_state && (dm_fps_lock_engine() || display_mode());
++        if (t == 120 && dm_prof()->fps_max >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes, and display mode is off");
+         __atomic_store_n(&g_fps_high, v, __ATOMIC_RELAXED);
+     }
+     return v;
+diff --git a/dm/gfx/nvn/nvn_queue.inc b/dm/gfx/nvn/nvn_queue.inc
+--- a/dm/gfx/nvn/nvn_queue.inc
++++ b/dm/gfx/nvn/nvn_queue.inc
+@@ -109,7 +109,7 @@
+     int v = atomic_load_explicit(&on, memory_order_relaxed);
+     if (__builtin_expect(v < 0, 0)) {
+         const char *e = getenv("DM_NVN_INVALIDATE_WAIT");
+-        v = (e && *e) ? (atoi(e) != 0) : DM_GAME_INVALIDATE_WAIT;
++        v = (e && *e) ? (atoi(e) != 0) : dm_prof()->invalidate_wait;
+         atomic_store_explicit(&on, v, memory_order_relaxed);
+     }
+     return v;
+diff --git a/dm/gfx/tests/t_link_ticks.m b/dm/gfx/tests/t_link_ticks.m
+--- a/dm/gfx/tests/t_link_ticks.m
++++ b/dm/gfx/tests/t_link_ticks.m
+@@ -25,10 +25,10 @@
+ #undef pthread_cond_timedwait
+ #undef clock_gettime
+ #define g_ft g_ft_hle
+-#undef DM_GAME_FPS_MAX
+-static int test_fps_max = 120;
+-#define DM_GAME_FPS_MAX test_fps_max
++// The profile's fps_max, 120 here (hle_profile.c reads it; the compiled game's is most often 60)
++__attribute__((constructor)) static void test_fps_max_120(void) { setenv("DM_PROF_FPS_MAX", "120", 1); }
+ #include "../nvn/hle_nvn.c"
++static void test_fps_max(int v) { ((struct dm_profile *)dm_profile())->fps_max = v; }
+ #undef g_ft
+ int test_screen_hz, test_capable_hz, test_low_power;   // t_link_ticks_screen.c: the screen's current / native rate (0 = not known) and Low Power Mode
+ static void *test_layer;   // a window only while the 40 fps screen check runs (fps40_refused); the acquires below run without one
+@@ -291,12 +291,12 @@
+     acquire_ticks(120, 1, 1, 1, "no limiter, display mode: a screen below 120 Hz: hold 2 is one tick of a 60 Hz link");
+     CHECK(nvn_game_fps() == 60, "no limiter, display mode: a screen below 120 Hz configures a 60 Hz link");
+     g_link_mode = 1; g_engine_stub = 1; nvn_present_config(120, 0);
+-    g_link_mode = 2; test_fps_max = 60; g_present_cap = -1; g_fps_high = -1;
++    g_link_mode = 2; test_fps_max(60); g_present_cap = -1; g_fps_high = -1;
+     CHECK(!fps_high(), "a game not checked at 120 does not take it");
+     atomic_store(&g_fs_k, 0);
+     acquire_ticks(60, 0, 1, 2, "a game not checked at 120 presents at 60");
+     CHECK(nvn_game_fps() == 60, "a game not checked at 120 reports 60");
+-    test_fps_max = 120; setenv("DM_FPS_TARGET", "0", 1); g_present_cap = -1; g_fps_high = -1;
++    test_fps_max(120); setenv("DM_FPS_TARGET", "0", 1); g_present_cap = -1; g_fps_high = -1;
+     g_link_mode = 1;
+     CHECK(mtl_link_rate() == 60, "a 60 Hz link reports 60");
+     a = per_wait(0, 1);
+diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
+--- a/dm/gfx/tests/t_nvn.c
++++ b/dm/gfx/tests/t_nvn.c
+@@ -1,9 +1,8 @@
+ // NVN null device unit tests: look up addresses from nvnBootstrapLoader the way the game does and go all the way to present; all expected values are hand-calculated, without calling the implementation under test.
+ // For build and run see dm/gfx/tests/Makefile (make -C dm/gfx/tests).
+-#include "game_profile.h"   // the profile's macros first: as t_link_ticks.m, the tests decide whether the game was checked at 120
+-#undef DM_GAME_FPS_MAX
+-static int test_fps_max = 120;
+-#define DM_GAME_FPS_MAX test_fps_max
++#include <stdlib.h>
++// The profile's fps_max, 120 here (hle_profile.c reads it; the compiled game's is most often 60)
++__attribute__((constructor)) static void test_fps_max_120(void) { setenv("DM_PROF_FPS_MAX", "120", 1); }
+ #include "../nvn/hle_nvn.c"
+ #include "../tex/nvn_deswizzle.h"
+ #include <time.h>
+diff --git a/dm/host/hle_fpslock.c b/dm/host/hle_fpslock.c
+--- a/dm/host/hle_fpslock.c
++++ b/dm/host/hle_fpslock.c
+@@ -341,7 +341,7 @@
+     static char what[4][48]; int n = 0, have = 0;
+     if (m->ue_fixed_ptr && m->ue_fixed_flag) out[n++] = (lock_t){ "Unreal fixed frame rate (GEngine->FixedFrameRate)", m->ue_fixed_ptr, m->ue_fixed_field, FPS_F32, 1, 0, m->ue_fixed_flag };
+     for (int k = 0; k < m->n_ue_cvar && n < 4; k++) {
+-        const char *name = m->ue_cvar[k].name; int fps = !strcmp(name, DM_GAME_UE_FPS_CVAR);
++        const char *name = m->ue_cvar[k].name; int fps = !strcmp(name, dm_profile()->ue_fps_cvar);
+         if (!fps && strcmp(name, "rhi.SyncInterval") && strcmp(name, "nvn.SyncInterval")) continue;
+         have |= fps; snprintf(what[n], sizeof what[n], "Unreal %s", name);
+         out[n] = (lock_t){ what[n], m->ue_cvar[k].off + 0x10, 0, fps ? FPS_F32 : VSYNCS_I32, 2, 0 }; n++;
+@@ -564,9 +564,9 @@
+         if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !fs_flip.base && !ue_missing) return;
+         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : dm_profile()->fps_target; g_fps_tick_src = e ? "DM_FPS_TARGET" : "game profile fps_target";
+         if (t != 0 && t != 30 && t != 60 && t != 120) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30, 60 or 120; leaving the game's frame limit", e); t = 0; }
+-        if (t == 120 && DM_GAME_FPS_MAX < 120) { LOG("[RED] DM_FPS_TARGET=120: this game's speed at 120 fps is not checked (profile fps_max); running at 60"); t = 60; }
++        if (t == 120 && dm_profile()->fps_max < 120) { LOG("[RED] DM_FPS_TARGET=120: this game's speed at 120 fps is not checked (profile fps_max); running at 60"); t = 60; }
+         g_fps_tick_high = t == 120;
+-        if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", DM_GAME_UE_FPS_CVAR);
++        if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", dm_profile()->ue_fps_cvar);
+         if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !fs_flip.base) return;
+         if (!t) {
+             int native_sv = unity_nvn[1].field && unity_nvn[1].kind == SINGLE_VBLANK_SECS_F32;
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -224,7 +224,7 @@
+ HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: what the program that started this one handed over, else the profile's launch_param; once", unsigned, h_oe_PopLaunchParam, size_t *out, uint8_t *buf, size_t n) {
+     static _Atomic int popped; if (out) *out = 0;
+     const char *f = getenv("DM_LAUNCH_PARAM");
+-    if ((!(f && *f) && !*DM_GAME_LAUNCH_PARAM) || atomic_exchange(&popped, 1)) return 0;
++    if ((!(f && *f) && !*dm_profile()->launch_param) || atomic_exchange(&popped, 1)) return 0;
+     if (f && *f) {
+         FILE *fp = fopen(f, "rb");
+         if (!fp) { LOG("[RED] oe::TryPopLaunchParameter: cannot open DM_LAUNCH_PARAM %s", f); return 0; }
+@@ -234,7 +234,7 @@
+         if (out) *out = got;
+         return 1;
+     }
+-    uint8_t p[256]; size_t len = 0; char spec[512]; strlcpy(spec, DM_GAME_LAUNCH_PARAM, sizeof spec);
++    uint8_t p[256]; size_t len = 0; char spec[512]; strlcpy(spec, dm_profile()->launch_param, sizeof spec);
+     for (char *t = strtok(spec, " "); t && len < sizeof p - 8; t = strtok(NULL, " ")) {
+         if (!strcmp(t, "lang8")) { uint64_t v = h_oe_GetLang(); memcpy(p + len, &v, 8); len += 8; }
+         else if (!strncmp(t, "f32:", 4)) { float v = strtof(t + 4, NULL); memcpy(p + len, &v, 4); len += 4; }
+@@ -244,7 +244,7 @@
+     }
+     if (len > n) len = n;
+     memcpy(buf, p, len); if (out) *out = len;
+-    LOG("oe::TryPopLaunchParameter: %zu bytes from the profile (%s)", len, DM_GAME_LAUNCH_PARAM);
++    LOG("oe::TryPopLaunchParameter: %zu bytes from the profile (%s)", len, dm_profile()->launch_param);
+     return 1;
+ }
+ // Tears of the Kingdom (SDK 20.5.22): the index of the program that launched this one in a multi-program application. The SDK asks the applet proxy, which the host never opens
+@@ -427,7 +427,7 @@
+ HLE_FORCE("_ZN2nn2oe14ExecuteProgramEiPKvm", "end this program and start another of the application (DM_PROGRAMS on the Mac); never returns", void, h_oe_ExecProgram, int index, const void *param, size_t n) { dm_oe_execute(index, param, n); }
+ // DELTARUNE launches its chapters by restarting the current program with a command line.
+ HLE_FORCE("_ZN2nn2oe14RestartProgramEPKvm", "restart the current program with its launch parameter; never returns", void, h_oe_RestartProgram, const void *param, size_t n) {
+-    oe_start((int)(DM_GAME_PROGRAM_ID & 0xfff), param, n, OE_RESTART);
++    oe_start((int)(dm_profile()->program_id & 0xfff), param, n, OE_RESTART);
+ }
+ // Super Smash Bros. Ultimate 13.0.5 calls it after Options > Language > Yes ("the software will restart"), once the new language is saved. The SDK asks the am application proxy, which the
+ // host never opens: applet::RequestToLaunchApplication read through the null proxy (sdk+0x804c8, SIGSEGV at address 0)
+diff --git a/dm/host/hle_profile.c b/dm/host/hle_profile.c
+--- a/dm/host/hle_profile.c
++++ b/dm/host/hle_profile.c
+@@ -117,6 +117,18 @@
+ #ifndef DM_GAME_ARGS
+ #define DM_GAME_ARGS ""
+ #endif
++#ifndef DM_GAME_FPS_MAX
++#define DM_GAME_FPS_MAX 60
++#endif
++#ifndef DM_GAME_INVALIDATE_WAIT
++#define DM_GAME_INVALIDATE_WAIT 0
++#endif
++#ifndef DM_GAME_UE_FPS_CVAR
++#define DM_GAME_UE_FPS_CVAR "t.MaxFPS"
++#endif
++#ifndef DM_GAME_LAUNCH_PARAM
++#define DM_GAME_LAUNCH_PARAM ""
++#endif
+ #ifndef DM_GAME_ENV
+ #define DM_GAME_ENV ""
+ #endif
+@@ -158,6 +170,9 @@
+     P.tex_bc_cpu = DM_GAME_TEX_BC_CPU; P.ue_texture_pool = DM_GAME_UE_TEXTURE_POOL; P.enc_thread = DM_GAME_ENC_THREAD;
+     copy_str(P.args, sizeof P.args, DM_GAME_ARGS);
+     copy_str(P.genv, sizeof P.genv, DM_GAME_ENV);
++    P.fps_max = DM_GAME_FPS_MAX; P.invalidate_wait = DM_GAME_INVALIDATE_WAIT;
++    copy_str(P.ue_fps_cvar, sizeof P.ue_fps_cvar, DM_GAME_UE_FPS_CVAR);
++    copy_str(P.launch_param, sizeof P.launch_param, DM_GAME_LAUNCH_PARAM);
+     copy_str(P.source, sizeof P.source, "compiled game_profile.h");
+ }
+ 
+@@ -201,6 +216,7 @@
+     else if (!strcmp(k, "present_interval")) P.present_display = strchr("dD1", *v) != NULL && (!strcmp(v, "display") || isdigit((unsigned char)*v));
+     else if (!strcmp(k, "core_preempt")) P.core_preempt = truthy(v);
+     else if (!strcmp(k, "fps_target")) P.fps_target = (int)num(v, (uint64_t)P.fps_target);
++    else if (!strcmp(k, "fps_max")) P.fps_max = (int)num(v, (uint64_t)P.fps_max);
+     else if (!strcmp(k, "fps_hold")) P.fps_hold = truthy(v);
+     else if (!strcmp(k, "present_snap")) P.present_snap = truthy(v);
+     else if (!strcmp(k, "pso_mtl4")) P.pso_mtl4 = truthy(v);
+@@ -213,6 +229,10 @@
+     else if (!strcmp(k, "gpu_timestamps")) P.gpu_ts_segment = !strcmp(v, "segment") || !strcmp(v, "1");
+     else if (!strcmp(k, "device_api")) { char *e; P.nvn_api_major = (int)strtol(v, &e, 10); if (e && *e == '.') P.nvn_api_minor = atoi(e + 1); }
+     else if (!strcmp(k, "stdalloc_cap")) P.stdalloc_cap = num(v, P.stdalloc_cap);
++    else if (!strcmp(k, "snowdrop_pools")) {   // game.tsv's form: the three pools in MB, large, 512 KB, 64 KB
++        unsigned l, m, s;
++        if (sscanf(v, "%u %u %u", &l, &m, &s) == 3) { P.snowdrop_large = (uint64_t)l << 20; P.snowdrop_512k = (uint64_t)m << 20; P.snowdrop_64k = (uint64_t)s << 20; }
++    }
+     else if (!strcmp(k, "snowdrop_large")) P.snowdrop_large = num(v, P.snowdrop_large);
+     else if (!strcmp(k, "snowdrop_512k")) P.snowdrop_512k = num(v, P.snowdrop_512k);
+     else if (!strcmp(k, "snowdrop_64k")) P.snowdrop_64k = num(v, P.snowdrop_64k);
+@@ -226,6 +246,9 @@
+     else if (!strcmp(k, "enc_thread")) P.enc_thread = truthy(v);
+     else if (!strcmp(k, "game_args")) copy_str(P.args, sizeof P.args, v);
+     else if (!strcmp(k, "game_env")) copy_str(P.genv, sizeof P.genv, v);
++    else if (!strcmp(k, "invalidate_wait")) P.invalidate_wait = truthy(v);
++    else if (!strcmp(k, "ue_fps_cvar")) copy_str(P.ue_fps_cvar, sizeof P.ue_fps_cvar, v);
++    else if (!strcmp(k, "launch_param")) copy_str(P.launch_param, sizeof P.launch_param, v);
+     // any other key (ipa, zip_store, shader_*, build, package, ...) is not a host constant: ignored
+ }
+ 
+@@ -260,7 +283,8 @@
+     static const char *keys[] = {"TITLE_ID","NAME","ROMFS_MARKER","PROGRAM_ID","MODULES","MEM_RESERVE","MEM_ALIAS","MEM_ALIAS_ALIGN","MEM_STACK","APP_POOL",
+         "MEM_USED","SYS_RESOURCE","MEM_39BIT","PRESENT_INTERVAL","CORE_PREEMPT","FPS_TARGET","FPS_HOLD","PRESENT_SNAP",
+         "PSO_MTL4","SHARED_FONT","PAD_LAYOUT","OP_MODE","PERF_MODE","FEEDBACK_SNAP","TEX_DIRTY_UPLOAD",
+-        "TEX_DYN_SLOTS","GPU_TIMESTAMPS","DEVICE_API","STDALLOC_CAP","SHADER_KEY_SKIP","TEX_BC_CPU","UE_TEXTURE_POOL","ENC_THREAD","GAME_ARGS","GAME_ENV", NULL};
++        "TEX_DYN_SLOTS","GPU_TIMESTAMPS","DEVICE_API","STDALLOC_CAP","SHADER_KEY_SKIP","TEX_BC_CPU","UE_TEXTURE_POOL","ENC_THREAD","GAME_ARGS","GAME_ENV",
++        "FPS_MAX","INVALIDATE_WAIT","UE_FPS_CVAR","LAUNCH_PARAM","SNOWDROP_POOLS", NULL};
+     char k[64], name[96];
+     for (int i = 0; keys[i]; i++) {
+         snprintf(k, sizeof k, "%s", keys[i]);
+@@ -303,4 +327,5 @@
+         p->nvn_api_major, p->nvn_api_minor, p->nver);
+     LOG("  more stdalloc_cap %#llx key_skip %#x+%#x bc_cpu %d ue_pool %d enc_thread %d",
+         (unsigned long long)p->stdalloc_cap, p->shader_skip_off, p->shader_skip_len, p->tex_bc_cpu, p->ue_texture_pool, p->enc_thread);
++    LOG("  and fps_max %d ue_fps_cvar %s invalidate_wait %d launch_param \"%s\"", p->fps_max, p->ue_fps_cvar, p->invalidate_wait, p->launch_param);
+ }
+diff --git a/dm/host/hle_profile.h b/dm/host/hle_profile.h
+--- a/dm/host/hle_profile.h
++++ b/dm/host/hle_profile.h
+@@ -35,6 +35,9 @@
+     uint32_t shader_skip_off, shader_skip_len;   // shader_key_skip <offset>+<length>: control bytes the shader keys hash as zeros (len 0 = none)
+     int tex_bc_cpu, ue_texture_pool, enc_thread;   // ue_texture_pool in MB (0 = the game's own pool)
+     char args[512], genv[1024];  // game_args / game_env
++    int fps_max, invalidate_wait;   // 60 or 120 fps at most (hle_fpslock.c, hle_nvn.c fps_high); InvalidateMappedRange waits for queued GPU writes (nvn_queue.inc)
++    char ue_fps_cvar[96];        // the console variable of an Unreal game's frame limit (hle_fpslock.c ue_rows)
++    char launch_param[512];      // launch_param: what oe::TryPopLaunchParameter gives a program started by itself (hle_oe.c)
+     char source[512];            // DM_PROFILE, or "compiled defaults"
+ };
+ 
+diff --git a/dm/host/tests/t_fpslock.c b/dm/host/tests/t_fpslock.c
+--- a/dm/host/tests/t_fpslock.c
++++ b/dm/host/tests/t_fpslock.c
+@@ -2,12 +2,12 @@
+ // a target frame rate the game steps by from the field it names there (FPS_TARGET_PTR, FPS_TARGET_FIELD), Unreal's fixed frame rate on GEngine (UE_FIXED_RATE_PTR / _FIELD), and
+ // Unity's targetFrameRate and vSyncCount from its internal-call table (UNITY_*), and Monolith's native interval (MONOLITH_INTERVAL).
+ #include "../hle.h"
+-#undef DM_GAME_FPS_MAX
+-static int test_fps_max = 120;
+-#define DM_GAME_FPS_MAX test_fps_max
++// The profile's fps_max, 120 here (hle_profile.c reads it; the compiled game's is most often 60)
++__attribute__((constructor)) static void test_fps_max_120(void) { setenv("DM_PROF_FPS_MAX", "120", 1); }
+ static int test_high = 120;   // what the frame step's hold allows (hle_nvn.c)
+ int nvn_fps_high_now(void) { return test_high; }
+ #include "../hle_fpslock.c"
++static void test_fps_max(int v) { ((struct dm_profile *)dm_profile())->fps_max = v; }
+ #include <assert.h>
+ #include <math.h>
+ #include <sys/mman.h>
+@@ -153,7 +153,7 @@
+     strcpy(g_mod[0].build_id, "94ceae325c205c4b9d6f7235552f28fd");
+     setenv("DM_FPS_TARGET", which == 27 ? "0" : which == 26 ? "120" : which >= 25 ? "60" : which == 22 || which == 24 ? "60" : which >= 19 ? "120" : which == 1 || which == 10 || which == 18 ? "30" : which == 2 || which == 11 ? "0" : "60", 1);
+     if (which >= 30) setenv("DM_FPS_TARGET", which == 31 || which == 34 ? "30" : which == 32 ? "0" : "60", 1);
+-    if (which == 20) test_fps_max = 60;
++    if (which == 20) test_fps_max(60);
+     int32_t *unity = (int32_t *)(base + 0x4afc868);
+     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
+     uint8_t object[0x500] = {0};
+@@ -315,7 +315,7 @@
+         f = (float *)(base + 0x13c94dc); *f = 1000.0f / 30;
+     } else if (which == 8) {   // Octopath Traveler 0: the frame limit and the present interval, and a variable the host does not write
+         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+-        cvar("r.Streaming.PoolSize", 0x7c71608); cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
++        cvar("r.Streaming.PoolSize", 0x7c71608); cvar(dm_profile()->ue_fps_cvar, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
+         *(uintptr_t *)(base + 0x7c738d0 + 0x10) = (uintptr_t)object;
+         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+         f = (float *)object; f[0] = f[1] = 30;
+@@ -334,7 +334,7 @@
+         if (which == 16) *(uint64_t *)(object + 8) = 0;   // the cache word holds something else
+     } else if (which == 21) {   // Unreal at 120: the frame limit follows, and the present interval stays one vsync (60 / 120 is no interval)
+         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+-        cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
++        cvar(dm_profile()->ue_fps_cvar, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);
+         *(uintptr_t *)(base + 0x7c738d0 + 0x10) = (uintptr_t)object;
+         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+         f = (float *)object; f[0] = f[1] = 30;
+@@ -342,7 +342,7 @@
+     } else if (which == 22 || which == 23 || which == 24) {   // DRAGON BALL: Sparking! ZERO: GEngine->FixedFrameRate (+0x9c8), which the Switch frame pace sets to 30, and the present interval;
+         // bUseFixedFrameRate (bit 0x40 of +0x9c4) set, except in 24 (an engine stepping by the time that passed, Princess Peach: Showtime!)
+         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+-        cvar(DM_GAME_UE_FPS_CVAR, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);   // t.MaxFPS registered but never set: 0 stays
++        cvar(dm_profile()->ue_fps_cvar, 0x7c738d0); cvar("rhi.SyncInterval", 0x7b32690);   // t.MaxFPS registered but never set: 0 stays
+         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+         g_mod[0].ue_fixed_ptr = 0x9aefa30; g_mod[0].ue_fixed_field = 0x9c8;
+diff --git a/dm/host/tests/t_oe.c b/dm/host/tests/t_oe.c
+--- a/dm/host/tests/t_oe.c
++++ b/dm/host/tests/t_oe.c
+@@ -236,6 +236,11 @@
+     CHECK(race_ok, "concurrent LeaveExitRequestHandlingSection vs dm_oe_request_exit is race-free");
+ }
+ int main(void) {
++    // 0673: a program of a collection started by itself gets its profile's launch parameter, once; before, only the compiled game's was looked at, and a generic host has none
++    unsetenv("DM_LAUNCH_PARAM"); setenv("DM_PROF_LAUNCH_PARAM", "f32:0.5 u32:7 hex:0a0b", 1);
++    { uint8_t b[64] = {0}; size_t n = 0; float f = 0.5f; uint32_t u = 7;
++      CHECK(h_oe_PopLaunchParam(&n, b, sizeof b) == 1 && n == 10 && !memcmp(b, &f, 4) && !memcmp(b + 4, &u, 4) && b[8] == 0x0a && b[9] == 0x0b, "the profile's launch_param is handed over");
++      CHECK(!h_oe_PopLaunchParam(&n, b, sizeof b) && !n, "once"); }
+     unsetenv("DM_OE_SCRIPT"); reset();
+     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "inactivity extension starts disabled");
+     h_oe_InactivityExtSafe(1);
+diff --git a/dm/host/tests/t_profile_runtime.c b/dm/host/tests/t_profile_runtime.c
+--- a/dm/host/tests/t_profile_runtime.c
++++ b/dm/host/tests/t_profile_runtime.c
+@@ -30,6 +30,8 @@
+     CHECK(p->shader_skip_off == 0x770 && p->shader_skip_len == 0x78);
+     CHECK(p->tex_bc_cpu == 1 && p->ue_texture_pool == 1000 && p->enc_thread == 1 && p->core_preempt == 1 && p->fps_target == 30);
+     CHECK(p->shared_font_ttf == 1 && p->nvn_api_major == 55 && p->nvn_api_minor == 12);
++    CHECK(p->fps_max == 120 && p->invalidate_wait == 1 && !strcmp(p->ue_fps_cvar, "Project.FrameRateLimit") && !strcmp(p->launch_param, "lang8 f32:0.5 f32:1"));
++    CHECK(p->snowdrop_large == 1536ull << 20 && p->snowdrop_512k == 512ull << 20 && p->snowdrop_64k == 1024ull << 20);
+     CHECK(p->nver == 1 && !strcmp(p->ver[0].build, "abcd") && !strcmp(p->ver[0].ver, "2.0.1"));
+     return 0;
+ }
+@@ -39,6 +41,7 @@
+     const struct dm_profile *p = dm_profile();
+     CHECK(p->shader_skip_len == 0 && p->shared_font_ttf == -1 && p->nvn_api_major == 0 && p->stdalloc_cap == 0 && p->mem_39bit == 0);
+     CHECK(p->tex_bc_cpu == 0 && p->ue_texture_pool == 0 && p->enc_thread == 0);
++    CHECK(p->fps_max == 60 && p->invalidate_wait == 0 && !strcmp(p->ue_fps_cvar, "t.MaxFPS") && !p->launch_param[0]);
+     return 0;
+ }
+ static int child_env(void) {   // DM_PROF_<KEY> wins over the file and over the compiled profile
+@@ -90,8 +93,9 @@
+     if (write_file(full, "# values that differ from any compiled profile\n"
+             "title_id\t0100000000001234\nprogram_id\t0x0100000000001234\nname\tRuntime Test\nmodules\tmain subsdk0 sdk\ngame_args\t-foo=1 -bar\nmem_39bit\t1\n"
+             "stdalloc_cap\t0x180000000\nshader_key_skip\t0x770+0x78\ntex_bc_cpu\t1\nue_texture_pool\t1000\nenc_thread\t1\ncore_preempt\t1\nfps_target\t30\n"
+-            "shared_font\tttf\ndevice_api\t55.12\nbuild\tabcd\t2.0.1\tdisplay\n")) return 1;
+-    if (write_file(none, "mem_39bit\t0\nshader_key_skip\t0x0+0x0\nshared_font\tauto\ndevice_api\t0.0\nstdalloc_cap\t0x0\ntex_bc_cpu\t0\nue_texture_pool\t0\nenc_thread\t0\n")) return 1;
++            "shared_font\tttf\ndevice_api\t55.12\nbuild\tabcd\t2.0.1\tdisplay\n"
++            "fps_max\t120\ninvalidate_wait\t1\nue_fps_cvar\tProject.FrameRateLimit\nlaunch_param\tlang8 f32:0.5 f32:1\nsnowdrop_pools\t1536 512 1024\n")) return 1;
++    if (write_file(none, "mem_39bit\t0\nshader_key_skip\t0x0+0x0\nshared_font\tauto\ndevice_api\t0.0\nstdalloc_cap\t0x0\ntex_bc_cpu\t0\nue_texture_pool\t0\nenc_thread\t0\nfps_max\t60\ninvalidate_wait\t0\nue_fps_cvar\tt.MaxFPS\nlaunch_param\t\n")) return 1;
+     const char *cases[][2] = {{"file", full}, {"none", none}, {"env", NULL}, {"compiled", NULL}};
+     int bad = 0;
+     for (int i = 0; i < 4; i++) {
+diff --git a/dm/host/tests/t_resolution.c b/dm/host/tests/t_resolution.c
+--- a/dm/host/tests/t_resolution.c
++++ b/dm/host/tests/t_resolution.c
+@@ -1,5 +1,6 @@
+ // Exercise production memory policy with native/old/wrong-build images, at
+ // every FPS choice. No game assets or executable guest code are needed.
++int nvn_fps_high_now(void) { return 60; }   // hle_nvn.c: asked for only at a target of 120
+ #include "../hle_fpslock.c"
+ static module_t modules[1];
+ module_t *g_mod = modules; int g_nmod = 1;

@@ -28,7 +28,7 @@ const USAGE: &str = "usage: ibuilder (--exefs <ExeFS dir> | --nup <game.nup> | -
   --title ID        the application to build when --nsp holds several (a collection's SuperNSP: one base CNMT per game), 16 hex digits: its own base
                     programme, merged with its own update when the container (or --update) holds it -- never another title's. Without it such a container
                     builds its largest application and logs the others; `ibuilder titles FILE` lists them
-  --dlc FILE        a DLC for --nsp (repeatable): a .nsp of one DLC, or the SuperXCI that holds them all (the same file again). Paired with the game by title id (a file of
+  --dlc FILE        a DLC for --nsp, --nup or --dump (repeatable): a .nsp of one DLC, or the SuperXCI that holds them all (the same file again). Paired with the game by title id (a file of
                     another game is refused by name); each becomes <out>/games/<title id>/aoc/<index>.img, which the host's add-on content service reads
                     With IBUILDER_ROMFS_SOURCE set, --nsp writes extract/RomFS.img as a DirectArchive descriptor (DMROMFS2 + RomFS.img.src, the data stays in the container,
                     which must be under the Documents root: IBUILDER_DOCS_ROOT, else ~/Documents); any refusal extracts the image in full, with the reason in the log
@@ -69,8 +69,12 @@ exit codes: 0 every stage ok, 1 a stage failed (stage 3 with no library included
             130 cancelled, 131 paused";
 
 fn parse() -> Result<CliArgs, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+fn parse_from(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String> {
     let mut a = CliArgs::default();
-    let mut it = std::env::args().skip(1).peekable();
+    let mut it = args.into_iter().peekable();
     let need = |name: &str, it: &mut dyn Iterator<Item = String>| {
         it.next().ok_or_else(|| format!("{name} needs a value"))
     };
@@ -79,7 +83,39 @@ fn parse() -> Result<CliArgs, String> {
             "--exefs" => a.exefs = need("--exefs", &mut it)?.into(),
             "--out" => a.out = need("--out", &mut it)?.into(),
             "--nup" => a.nup = Some(PathBuf::from(need("--nup", &mut it)?)),
+            "--program" => {
+                a.nup_program = Some(
+                    need("--program", &mut it)?
+                        .parse()
+                        .map_err(|_| "--program needs a program index integer".to_string())?,
+                )
+            }
+            "--package" => {
+                let raw = need("--package", &mut it)?;
+                let trimmed = raw.trim();
+                let v = if trimmed.eq_ignore_ascii_case("base") {
+                    0
+                } else {
+                    trimmed
+                        .strip_prefix('v')
+                        .or_else(|| trimmed.strip_prefix('V'))
+                        .unwrap_or(trimmed)
+                        .parse::<u32>()
+                        .map_err(|_| {
+                            "--package needs 'base', 'v<N>', or a version integer".to_string()
+                        })?
+                };
+                a.nup_version = Some(v);
+            }
             "--nsp" => a.nsp = Some(PathBuf::from(need("--nsp", &mut it)?)),
+            "--dump" => a.dump = Some(PathBuf::from(need("--dump", &mut it)?)),
+            "--dump-version" => {
+                let v = need("--dump-version", &mut it)?;
+                a.dump_version = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("--dump-version {v}: expected a decimal integer"))?,
+                );
+            }
             "--keys" => a.keys = Some(PathBuf::from(need("--keys", &mut it)?)),
             "--update" => a.update = Some(PathBuf::from(need("--update", &mut it)?)),
             "--title" => {
@@ -87,6 +123,8 @@ fn parse() -> Result<CliArgs, String> {
                 a.title = Some(parse_title(&v)?);
             }
             "--dlc" => a.dlc.push(PathBuf::from(need("--dlc", &mut it)?)),
+            "--aoc-dir" => a.aoc_dir = Some(PathBuf::from(need("--aoc-dir", &mut it)?)),
+            "--allow-damaged" => a.allow_damaged = true,
             "--bundle" => a.bundle = Some(PathBuf::from(need("--bundle", &mut it)?)),
             "--host" => a.host = Some(PathBuf::from(need("--host", &mut it)?)),
             "--romfs" => a.romfs = Some(PathBuf::from(need("--romfs", &mut it)?)),
@@ -145,10 +183,12 @@ fn parse() -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if (a.exefs.as_os_str().is_empty() && a.nup.is_none() && a.nsp.is_none())
+    if (a.exefs.as_os_str().is_empty() && a.nup.is_none() && a.nsp.is_none() && a.dump.is_none())
         || a.out.as_os_str().is_empty()
     {
-        return Err("--exefs (or --nup, or --nsp with --keys) and --out are required".into());
+        return Err(
+            "--exefs (or --nup, or --nsp with --keys, or --dump) and --out are required".into(),
+        );
     }
     Ok(a)
 }
@@ -330,5 +370,30 @@ impl ibuilder_profile::upstream::Fetcher for Curl {
             .ok()
             .filter(|s| *s >= 100)
             .ok_or_else(|| "curl: no HTTP status".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_dump_with_out() {
+        let a = parse_from(
+            [
+                "--dump",
+                "/tmp/game_dump",
+                "--dump-version",
+                "2",
+                "--out",
+                "/tmp/out",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("--dump with --out must be accepted");
+        assert_eq!(a.dump.as_deref(), Some(Path::new("/tmp/game_dump")));
+        assert_eq!(a.dump_version, Some(2));
+        assert_eq!(a.out, Path::new("/tmp/out"));
     }
 }

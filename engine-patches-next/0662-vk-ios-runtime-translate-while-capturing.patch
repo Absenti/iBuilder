@@ -1,0 +1,53 @@
+From: iBuilderNX <ibuilder@local>
+Subject: [PATCH 0662] vk: keep runtime SPIR-V translation enabled while capturing on iOS
+
+On macOS, `DM_VK_CAPTURE` without a prebuilt `vk/vk_shaders.tsv` library is used for
+offline capture runs (e.g., Super Mario Galaxy's 3,089 GX shaders) and intentionally
+skips runtime SPIR-V translation so modules are not compiled twice.
+
+On iOS, `assemble.rs` and `profile.rs` enable `DM_VK_CAPTURE` automatically for games
+whose profile ships `vk_capture.tsv` (such as Super Mario Sunshine `010049900F546002`
+and 7 other Vulkan titles) during interactive play. Skipping runtime translation when
+`capturing && !g_lib` left every shader missing (`shader ... is not in the library`,
+`pipeline has no usable vertex shader`).
+
+On `TARGET_OS_IPHONE`, keep `sh_capture` active so `.spv` files are still collected for
+subsequent builds, while keeping runtime SPIR-V translation enabled. macOS keeps the
+offline capture-only shortcut unchanged.
+
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -28,6 +28,7 @@
+ #import <Metal/Metal.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <CoreFoundation/CoreFoundation.h>
++#include <TargetConditionals.h>
+ #include "../msl_mount.h"
+ #include "../layer_msl.h"   // engine-patches/0538: the shaders from Metal source (layer_fn)
+ #include <dispatch/dispatch.h>
+@@ -1600,7 +1601,15 @@ VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *
+     char rterr[256] = "";
+     // Pure offline capture runs (DM_VK_CAPTURE without a prebuilt library) only collect SPIR-V to disk, avoiding
+     // compiling thousands of boot-captured modules twice (e.g., Super Mario Galaxy's 3,089 GX shaders).
+-    if (!m->si && !(capturing && !g_lib)) {
++    // On iOS, DM_VK_CAPTURE is active during interactive play (vk_capture.tsv), so runtime SPIR-V translation
++    // stays enabled while capturing; macOS keeps the offline capture-only shortcut.
++#if TARGET_OS_IPHONE
++    (void)capturing;
++    int capture_only = 0;
++#else
++    int capture_only = (capturing && !g_lib);
++#endif
++    if (!m->si && !capture_only) {
+         m->rt = rt_shader_get(m->key, ci->pCode, ci->codeSize, rterr);
+         if (m->rt) {
+             m->si = &m->rt->entries[0].info;
+@@ -1608,7 +1617,7 @@ VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *
+                 if (!m->si->entry[0]) m->fn = [m->rt->entries[0].lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
+             }
+         }
+-    } else if (m->si && !m->fn && !m->si->entry[0] && !m->si->geom_vp && !m->si->tess_domain && !(capturing && !g_lib)) {
++    } else if (m->si && !m->fn && !m->si->entry[0] && !m->si->geom_vp && !m->si->tess_domain && !capture_only) {
+         // engine-patches/0538: a simple entry of the table whose Metal function failed (a vk/msl/<key>.metal the compiler rejects): the runtime translator's, if it has one
+         vk_rt_mod *rt = rt_shader_get(m->key, ci->pCode, ci->codeSize, rterr);
+         if (rt && !rt->entries[0].info.entry[0]) {

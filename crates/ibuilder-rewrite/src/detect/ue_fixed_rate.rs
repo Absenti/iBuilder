@@ -35,23 +35,43 @@ fn fields(img: &[u8], ro_off: i64, data_off: i64, rel: &Rel) -> Vec<(i64, i64)> 
     }
     let mut out = Vec::new();
     for (o, v) in rel.iter() {
-        if !names.contains(&v) || o < data_off || o + 64 > img.len() as i64 {
+        if !names.contains(&v)
+            || o < data_off
+            || o.checked_add(64).is_none_or(|e| e > img.len() as i64)
+        {
             continue;
         }
         let ou = o as usize;
-        let (kind, dim) = (
-            img[ou + 24],
-            i32::from_le_bytes(img[ou + 32..ou + 36].try_into().unwrap()),
-        );
-        if kind != FLOAT || dim != 1 {
+        if img[ou + 24] != FLOAT {
             continue;
         }
-        let a = u32::from_le_bytes(img[ou + 36..ou + 40].try_into().unwrap());
-        let f = if a != 0 {
-            a
+        let dim32 = u32::from_le_bytes(img[ou + 32..ou + 36].try_into().unwrap());
+        let f = if dim32 == 1 {
+            let a = u32::from_le_bytes(img[ou + 36..ou + 40].try_into().unwrap());
+            if a != 0 {
+                a
+            } else {
+                u32::from_le_bytes(img[ou + 56..ou + 60].try_into().unwrap())
+            } // UE 4.22-5.0, else UE 5.1+
         } else {
-            u32::from_le_bytes(img[ou + 56..ou + 60].try_into().unwrap())
-        }; // UE 4.22-5.0, else UE 5.1+
+            // Packed layout (Demon Slayer): two optional accessor pointers at +32/+40,
+            // then u16 array size at +48 and u16 offset at +50.
+            let dim16 = u16::from_le_bytes(img[ou + 48..ou + 50].try_into().unwrap());
+            let off16 = u16::from_le_bytes(img[ou + 50..ou + 52].try_into().unwrap());
+            if dim16 != 1 {
+                continue;
+            }
+            let bad_accessor = [o + 32, o + 40].into_iter().any(|at| {
+                let p = rel.get(at).unwrap_or_else(|| {
+                    u64::from_le_bytes(img[at as usize..at as usize + 8].try_into().unwrap()) as i64
+                });
+                p != 0 && (!(0 < p && p < ro_off) || p % 4 != 0)
+            });
+            if bad_accessor {
+                continue;
+            }
+            off16 as u32
+        };
         if f != 0 && f % 4 == 0 && f < 0x4000 {
             out.push((o, f as i64));
         }
@@ -175,6 +195,29 @@ fn value(img: &[u8], rel: &Rel, i: i64, r: u32, depth: u32) -> Option<i64> {
     None
 }
 
+/// The page of the nearest `adrp xr` before `i` that the next instruction uses as `[xr, #lo]`
+/// (64-bit `str`, or `ldr` into another register so `xr` keeps the page), or `None`.
+fn same_slot_page(img: &[u8], i: i64, r: u32, lo: i64) -> Option<i64> {
+    let stop = 0.max(i - BACK_REACH);
+    let mut k = i - 4;
+    while k > stop {
+        let u = word(img, k);
+        if is_adrp(u) && (u & 31) == r {
+            let n = word(img, k + 4);
+            let op = n & 0xFFC0_0000;
+            if (op == 0xF940_0000 || op == 0xF900_0000)
+                && (op == 0xF900_0000 || (n & 31) != r)
+                && ((n >> 5) & 31) == r
+                && (((n >> 10) & 0xFFF) * 8) as i64 == lo
+            {
+                return Some(adrp_page(u, k));
+            }
+        }
+        k -= 4;
+    }
+    None
+}
+
 /// {GEngine candidate: [store offsets]}, in the order found
 fn engine_global(
     img: &[u8],
@@ -216,7 +259,7 @@ fn engine_global(
                 k += 4;
                 continue; // blr
             }
-            let b = value(img, rel, k, r, 0);
+            let b = value(img, rel, k, r, 0).or_else(|| same_slot_page(img, k, r, lo));
             if let Some(b) = b
                 && b + lo >= data_off
                 && (b + lo) % 8 == 0

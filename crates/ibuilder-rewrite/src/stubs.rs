@@ -37,9 +37,11 @@ pub struct StubCtx<'a, 'o> {
     pub others: Vec<(&'static str, Option<i64>)>,
     /// `ctx.found` of an anchored rule: what its `find` returned
     pub found: Option<Found>,
+    /// `ctx.scratch`: the address of the zero-filled bytes the rule asked for (`MatchRule::scratch`), 0: none
+    pub scratch: i64,
     /// plain stubs or frame step stubs: the reason suffix of `put` and the stat name
-    suffix: &'static str,
-    stat: &'static str,
+    pub(crate) suffix: &'static str,
+    pub(crate) stat: &'static str,
 }
 
 impl StubCtx<'_, '_> {
@@ -386,14 +388,7 @@ fn locate_one(
         return Ok((start, Some(others), Some(res)));
     }
     let (start, sites) = if let Some(calls) = rule.calls {
-        let callers = module.callers(calls);
-        if callers.len() != 1 {
-            return Err(MatchError(format!(
-                "{} functions call {calls} (need exactly one)",
-                callers.len()
-            )));
-        }
-        callers.into_iter().next().unwrap()
+        module.locate_callers(calls)?
     } else {
         let v = effective(rule.fingerprints);
         let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
@@ -457,7 +452,7 @@ fn locate_group(
     let (i, start, anchored, got) = found.remove(0);
     let rule = rules[i].0;
     let how = if let Some(c) = rule.calls {
-        format!(" (the one that calls {c})")
+        format!(" (the one that calls {})", c.join(" and "))
     } else if let Some(a) = rule.anchor {
         format!(" ({a})")
     } else {
@@ -839,8 +834,158 @@ fn emit_fps_cuts(rw: &mut Rw) -> Res<()> {
     Ok(())
 }
 
+/// Emit Liquid Engine render-limit loads and Level-5 startup interval trampoline via `TIMING_PAGE`.
+fn emit_timing_page_stubs(rw: &mut Rw) -> Res<()> {
+    use ibuilder_a64::asm;
+    if let Some(tls_calls) = rw.ue_malloc.as_ref().map(|f| f.tls_calls.clone()) {
+        for (b_off, vslot) in tls_calls {
+            let orig4 = rw.img.orig_word(b_off).to_le_bytes();
+            if rw.img.b.get(b_off as usize..b_off as usize + 4) != Some(&orig4[..]) {
+                return Err(Fail::new(format!(
+                    "FMallocBinned3 devirtualized TLS callback original bytes mismatch {b_off:#x}"
+                )));
+            }
+            if rw.kind_at(b_off).is_some() || rw.in_window(b_off) {
+                return Err(Fail::new(format!(
+                    "FMallocBinned3 devirtualized TLS callback site is a rewrite site {b_off:#x}"
+                )));
+            }
+            rw.use_area(b_off);
+            let entry = rw.here();
+            rw.emit(asm::ldrx(16, 0, 0));
+            rw.emit(asm::ldrx(16, 16, vslot as u32));
+            rw.emit(asm::br(16));
+            let old = crate::matching::hex(&orig4);
+            let wb = rw.bx(b_off, entry)?; // through a hop when the patch area is past a b's reach
+            rw.img.set(b_off, wb);
+            let new = crate::matching::hex(&wb.to_le_bytes());
+            rw.cuts.push(crate::rewriter::CutRow {
+                off: b_off,
+                old,
+                new,
+                why: format!(
+                    "FMallocBinned3 devirtualized TLS callback → vtable slot {vslot} (ue_malloc.py)"
+                ),
+            });
+            rw.stat("ue_malloc_tls");
+            let name = rw.name.clone();
+            rw.say(format!(
+                "{name}: FMallocBinned3 devirtualized TLS callback at {name}+{b_off:#x} → vtable slot {vslot} (ue_malloc.py)"
+            ));
+        }
+    }
+    let timing_page = rw.key_page_off + 0x4000;
+    if let Some((s0, s1)) = rw.liquid_sites {
+        for (off, reg) in [(s0, 8u32), (s1, 9u32)] {
+            let mut expect = [0u8; 8];
+            expect[0..4].copy_from_slice(&(0x528a_aaa0u32 | reg).to_le_bytes());
+            expect[4..8].copy_from_slice(&(0x72a8_40a0u32 | reg).to_le_bytes());
+            if rw.img.b.get(off as usize..off as usize + 8) != Some(&expect[..]) {
+                return Err(Fail::new(format!(
+                    "Liquid Engine render limit original bytes mismatch {off:#x}"
+                )));
+            }
+            if rw.kind_at(off).is_some()
+                || rw.in_window(off)
+                || rw.kind_at(off + 4).is_some()
+                || rw.in_window(off + 4)
+            {
+                return Err(Fail::new(format!(
+                    "Liquid Engine render limit conflicts with a rewrite site {off:#x}"
+                )));
+            }
+            let old = crate::matching::hex(&expect);
+            let w0 = asm::adrp(reg, off, timing_page)?;
+            let w1 = 0xb940_0000 | (reg << 5) | reg;
+            rw.img.set(off, w0);
+            rw.img.set(off + 4, w1);
+            let new = crate::matching::hex(&rw.img.b[off as usize..off as usize + 8]);
+            rw.cuts.push(crate::rewriter::CutRow {
+                off,
+                old,
+                new,
+                why: "Liquid Engine: read the render period in milliseconds".into(),
+            });
+            rw.stat("liquid_render_limit");
+        }
+    }
+    if let Some((off, interval)) = rw.level5_startup {
+        let mut orig8 = [0u8; 8];
+        orig8[0..4].copy_from_slice(&rw.img.orig_word(off).to_le_bytes());
+        orig8[4..8].copy_from_slice(&rw.img.orig_word(off + 4).to_le_bytes());
+        if rw.img.b.get(off as usize..off as usize + 8) != Some(&orig8[..]) {
+            return Err(Fail::new(format!(
+                "Level-5 startup interval original bytes mismatch {off:#x}"
+            )));
+        }
+        if rw.kind_at(off).is_some()
+            || rw.in_window(off)
+            || rw.kind_at(off + 4).is_some()
+            || rw.in_window(off + 4)
+        {
+            return Err(Fail::new(format!(
+                "Level-5 startup interval conflicts with a rewrite site {off:#x}"
+            )));
+        }
+        rw.use_area(off);
+        let entry = rw.here();
+        let w = asm::adrp(8, rw.here(), timing_page)?;
+        rw.emit(w);
+        rw.emit(0x3940_0114); // ldrb w20, [x8]
+        let w = asm::cbnzw(20, rw.here(), entry + 20)?;
+        rw.emit(w);
+        let w = asm::adrp(8, rw.here(), interval)?;
+        rw.emit(w);
+        rw.emit(0x3940_0114 | (((interval & 0xfff) as u32) << 10));
+        rw.emit_bx(off + 8)?;
+        let old = crate::matching::hex(&orig8);
+        let wb = rw.bx(off, entry)?;
+        rw.img.set(off, wb);
+        rw.img.set(off + 4, asm::NOP);
+        let new = crate::matching::hex(&rw.img.b[off as usize..off as usize + 8]);
+        rw.cuts.push(crate::rewriter::CutRow {
+            off,
+            old,
+            new,
+            why: "Level-5: select interval before the engine caches it".into(),
+        });
+        rw.stat("level5_startup_interval");
+        let name = rw.name.clone();
+        rw.say(format!(
+            "{name}: Level-5 startup frame interval read at main+{off:#x} (fps_target.py)"
+        ));
+    }
+    Ok(())
+}
+
+/// whether a matched stub keeps its state on the timing page, which must then be there (`HAS_STUB_SCRATCH`)
+pub fn has_scratch(rw: &Rw) -> bool {
+    rw.stub_matches
+        .iter()
+        .chain(&rw.shared_stub_matches)
+        .any(|m| m.rule.scratch > 0)
+}
+
+/// `alloc_stub_scratch`: the next `size` bytes of the timing page (0: none asked for)
+fn alloc_scratch(rw: &Rw, next: &mut i64, size: i64) -> Res<i64> {
+    if size == 0 {
+        return Ok(0);
+    }
+    let (page, off) = (rw.key_page_off + 0x4000, *next);
+    *next += (size + 15) & !15;
+    if *next > page + 0x4000 {
+        return Err(Fail::new(format!(
+            "{}: stub scratch overflow ({:#x} > 0x4000)",
+            rw.name,
+            *next - page
+        )));
+    }
+    Ok(off)
+}
+
 /// The frame step stubs, the build's stubs and the shared matched stubs, in that order
 pub fn emit(rw: &mut Rw) -> Res<()> {
+    emit_timing_page_stubs(rw)?;
     emit_fps_cuts(rw)?;
     if rw.name == "main" && has_frame_step(rw) {
         // the build's stubs (FRAME_STEP of its patches.py), or those placed by their function (MATCH_FRAME_STEP: ctx.base is its start)
@@ -890,6 +1035,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             ue_cvars: Vec::new(),
             others,
             found,
+            scratch: 0,
             suffix,
             stat: "frame_step",
         };
@@ -910,6 +1056,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             rw.fs_state_off = 0;
         }
     }
+    let mut scratch_next = rw.key_page_off + 0x4000 + 0x100; // `STUB_SCRATCH_CUR`: past the timing page's own data
     let registered = patches::stubs_profile(&rw.build_id);
     if let Some(profile) = registered {
         let Some(f) = stubs_games::stubs(&rw.build_id) else {
@@ -936,6 +1083,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             ue_cvars,
             others: Vec::new(),
             found: None,
+            scratch: 0,
             suffix: "",
             stat: "stub",
         };
@@ -959,6 +1107,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
         let matches = std::mem::take(&mut rw.stub_matches);
         let mut fps_ready_names: Vec<&'static str> = Vec::new();
         for m in matches {
+            let scratch = alloc_scratch(rw, &mut scratch_next, m.rule.scratch)?;
             rw.use_area(m.start);
             let unity_qs = stub_unity_qs(rw);
             let unity_target = stub_unity_target(rw);
@@ -980,6 +1129,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
                 ue_cvars,
                 others: m.others,
                 found: m.found,
+                scratch,
                 suffix: " [function match]",
                 stat: "stub",
             };
@@ -1002,6 +1152,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
     // the shared (engine-wide) matched stubs: placed by their function, ctx.base its start
     let shared = std::mem::take(&mut rw.shared_stub_matches);
     for m in shared {
+        let scratch = alloc_scratch(rw, &mut scratch_next, m.rule.scratch)?;
         rw.use_area(m.start);
         let unity_qs = stub_unity_qs(rw);
         let unity_target = stub_unity_target(rw);
@@ -1019,10 +1170,63 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             ue_cvars: Vec::new(),
             others: m.others,
             found: m.found,
+            scratch,
             suffix: " [function match]",
             stat: "stub",
         };
         (m.stub)(&mut ctx)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rewriter::{Img, Options};
+    use crate::sites::tests::minimal_rw;
+    use ibuilder_a64::asm;
+
+    /// The timing page's trampolines with a patch area past a `b`'s reach (an Unreal text of more than 128 MiB): both ways go through padding words, instead of failing the whole module
+    #[test]
+    fn the_timing_page_stubs_reach_a_far_patch_area_through_hops() {
+        let opts = Options::default();
+        let mut rw = minimal_rw(&opts);
+        let (level5, tls) = (0x100usize, 0x180usize);
+        let mut img = vec![0u8; 0xC000];
+        // a function that ends at 0x2fe0, padding up to the next one at 0x3000: the words a hop may take
+        img[0x2fe0..0x2fe4].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        img[level5..level5 + 8].copy_from_slice(&[0x11; 8]);
+        img[tls..tls + 4].copy_from_slice(&[0x22; 4]);
+        rw.img = Img::new(img, 0x4000);
+        rw.starts = vec![0x3000];
+        rw.patch_off = 0x0800_1000;
+        rw.key_page_off = 0x0810_0000;
+        rw.level5_startup = Some((level5 as i64, 0x9000));
+        rw.ue_malloc = Some(crate::detect::ue_malloc::Found {
+            calls: Vec::new(),
+            vtable: 0,
+            slot: 0,
+            publish: None,
+            tls_calls: vec![(tls as i64, 3)],
+        });
+        emit_timing_page_stubs(&mut rw).unwrap();
+        let dest = |at: i64, w: u32| {
+            assert_eq!(w >> 26, 5, "a b at {at:#x}: {w:#010x}");
+            at + i64::from(((w << 6) as i32) >> 4)
+        };
+        // the TLS callback's three words are first in the patch area, Level-5's eight after them
+        for (site, entry) in [
+            (tls as i64, rw.patch_off),
+            (level5 as i64, rw.patch_off + 12),
+        ] {
+            let hop = dest(site, rw.img.w(site));
+            assert!((0x2fe4..0x3000).contains(&hop), "{hop:#x}");
+            assert_eq!(dest(hop, rw.img.w(hop)), entry);
+        }
+        assert_eq!(rw.img.w(level5 as i64 + 4), asm::NOP);
+        let back = rw.patch_front.len() as i64 - 4;
+        let w = u32::from_le_bytes(rw.patch_front[back as usize..].try_into().unwrap());
+        let hop = dest(rw.patch_off + back, w);
+        assert_eq!(dest(hop, rw.img.w(hop)), level5 as i64 + 8);
+    }
 }

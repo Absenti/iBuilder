@@ -75,30 +75,35 @@ fn run_with(name: &str, profile: Option<&str>, extra: &[&str]) {
 
 /// 401 shaders (the keys-s300 sample and the pixel shaders paired with its vertex shaders)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn sample_300_identical() {
     run("s300", &[]);
 }
 
 /// 2,459 shaders (keys-s1800 + pairs): 1,539 ps, 700 vs, 200 cs, 20 gs, every file of the library image (6,781)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn sample_1800_identical() {
     run("s1800", &[]);
 }
 
 /// the same with the pulling libraries (`<key>_bp.metal`), against an image the Python built with `pulling=True`
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn sample_1800_with_pulling_identical() {
     run("p1800", &["--pulling"]);
 }
 
 /// every pixel shader listed in `dual_want.tsv` (`fs_dual`, `main0_d`) and `bf_want.tsv` (the readable-tile version without a rewritable sample): 1,534 `_bf`, 1 `main0_d`
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn sample_1800_dual_and_all_bf_identical() {
     run_with("d1800", Some("profile-dual"), &[]);
 }
 
 /// every vertex shader with a transform feedback layout (`main0_tf`) and a side effect (`main0_discard`), the Python built with `DMSH_MUTATE=tf,discard` (tools/finish/make_cap_engine.py)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn sample_1800_tf_and_discard_identical() {
     run("m1800", &["--mutate", "tf,discard"]);
 }

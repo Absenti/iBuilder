@@ -177,6 +177,15 @@ fn sx(v: i128, bits: u32) -> i128 {
 /// `relayout_module(mod)`: `(module, D, notes)`. `D == 0` (and no notes) when data already sits on its own 16 KB page: the module is returned as it was. `Err` is the
 /// `mod_layout.Error` message (the rewrite stops with `[RED] <name>: <message>`).
 pub fn relayout_module(m: Module) -> Result<(Module, u64, Vec<String>), String> {
+    relayout_module_with_data_blocks(m, &[])
+}
+
+/// `relayout_module(mod, extra_data_blocks=...)`: same as [`relayout_module`], additionally skipping
+/// inline data ranges written by ExeFS mods in `.text`.
+pub fn relayout_module_with_data_blocks(
+    m: Module,
+    extra_data_blocks: &[(i64, i64)],
+) -> Result<(Module, u64, Vec<String>), String> {
     let [(to, tsz), (ro, rsz), (dof, dsz)] = m.segments;
     let d = shift_needed(tsz as u64, dof as u64);
     if d == 0 {
@@ -353,6 +362,7 @@ pub fn relayout_module(m: Module) -> Result<(Module, u64, Vec<String>), String> 
     // text: adrp / adr / literal loads into the moved part. The MOD0 offset at +4 is never code; the data blocks in text are skipped, and so are the words of the
     // small literal pools that in-text literal loads read
     let mut blocks = crate::fde::data_blocks(old, tsz as i64)?;
+    blocks.extend_from_slice(extra_data_blocks);
     blocks.push((4, 8));
     if m0 < tsz {
         blocks.push((m0 as i64, tsz.min(m0 + 28) as i64)); // MOD0 in text: b"MOD0" (0x30444f4d) matches the adr bit pattern

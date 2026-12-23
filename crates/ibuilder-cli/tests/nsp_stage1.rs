@@ -5,7 +5,7 @@
 //!
 //!   ```
 //!   IBUILDER_NSP=/path/game.nsp IBUILDER_XCI=/path/game.xci IBUILDER_PROD_KEYS=/path/prod.keys \
-//!     cargo test --release -p ibuilder-cli --test nsp_stage1 -- --ignored --nocapture
+//!     cargo test --release -p ibuilder-cli --test all nsp_stage1:: -- --ignored --nocapture
 //!   ```
 //!
 //!   Each one writes the minimal `gameapp.config` the app would write (`extract_out`, `nsp`, `keys`, no `nup`), runs stage 1, and prints the files it left, the `stage 1/5`
@@ -53,7 +53,7 @@ fn fixture(var: &str) -> Option<PathBuf> {
 /// A folder that goes away with the process's test run (`/tmp` unless TMPDIR says otherwise).
 fn scratch(name: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let p = std::env::temp_dir().join(format!(
+    let p = ibuilder_testkit::temp_dir().join(format!(
         "ibuilder-nsp-stage1-{name}-{}-{}",
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)

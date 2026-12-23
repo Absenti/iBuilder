@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index d21b690..b3630f1 100644
+index eb28651d..2c290fa6 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -601,6 +601,14 @@ static void tail_floor_case(void) {
+@@ -1000,6 +1000,14 @@ static void tail_floor_case(void) {
      warm_tail_floor_begin();
      EXPECT("DM_PSO_TAIL_FLOOR_MB=2048 sets the tail floor", 2048, (long)(atomic_load(&g_warm_avail_floor) >> 20));
      EXPECT("a pressure stop is not lifted by the tail", 1, atomic_load(&g_warm_budget_stop));
@@ -18,10 +19,10 @@ index d21b690..b3630f1 100644
      warm_load_begin(); warm_budget_begin(0); warm_tail_floor_begin();
      EXPECT("unbounded prewarm: no tail floor", 0, (long)atomic_load(&g_warm_avail_floor));
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index 31001e8..afeb1cc 100644
+index 6a426d54..b326d531 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -516,6 +516,19 @@ static void check_profile_lcid(void) {
+@@ -523,6 +523,19 @@ static void check_profile_lcid(void) {
      CHECK(ldn_resolve_lcid(&ctx, 0x0100123456780000ull) == 0x0100123456780000ull, "ldn_resolve_lcid preserves explicit lcid");
  }
  
@@ -41,7 +42,7 @@ index 31001e8..afeb1cc 100644
  int main(void) {
      check_profile_lcid();
      check_offline_hooks();
-@@ -523,6 +536,7 @@ int main(void) {
+@@ -530,6 +543,7 @@ int main(void) {
      check_pktinfo_send();
      check_nacp_lcid();
      check_loopback_room();

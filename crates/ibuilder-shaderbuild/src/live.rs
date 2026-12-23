@@ -374,6 +374,7 @@ pub fn live_translate(
     o.tables = false;
     o.pulling = false;
     o.air_emit = air_emit;
+    o.pack_limit_bytes = 0; // a few shaders: they never cut the cache a paused build goes on from (the next build bounds it)
     o.follow_stop = false; // the game is running: a Pause or Cancel of the chain that came late (after its last check) is not for the shaders the game is waiting on
     let env = BuildEnv {
         tools,
@@ -396,12 +397,40 @@ pub fn live_translate(
         .cloned()
         .collect();
     for k in gone {
-        out.bad
-            .insert(k.clone(), "the build wrote no library for it".into());
+        out.bad.insert(k.clone(), no_library_reason(&k, &rep));
         out.ok.remove(&k);
     }
     let _ = Sha256::new();
     Ok(out)
+}
+
+/// Why the partial build of a live translation left `key` out of its library: the build's own failure (status and detail, as its log says it) when it
+/// recorded one, else what it built. The device log showed only "the build wrote no library for it" (DOA, 0.0 s, three keys), with nothing to act on.
+fn no_library_reason(key: &str, rep: &crate::build::BuildReport) -> String {
+    const MAX: usize = 400;
+    match rep.failures.iter().find(|f| f.key == key) {
+        Some(f) => {
+            let detail = f.detail.trim();
+            let mut why = if detail.is_empty() {
+                format!("the build refused it ({})", f.status)
+            } else {
+                format!("the build refused it ({}: {detail})", f.status)
+            };
+            if why.len() > MAX {
+                let mut cut = MAX;
+                while !why.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                why.truncate(cut);
+                why.push_str("...)");
+            }
+            why
+        }
+        None => format!(
+            "the build wrote no library for it (built {} of {} shader(s), {} file(s), no failure recorded for this key)",
+            rep.ok, rep.shaders, rep.files
+        ),
+    }
 }
 
 fn is_valid_gl_stage(stage: &str) -> bool {
@@ -475,6 +504,24 @@ pub fn live_gl_persist(
 #[cfg(test)]
 mod live_gl_tests {
     use super::*;
+
+    #[test]
+    fn no_library_reason_names_the_build_failure() {
+        let mut rep = crate::build::BuildReport {
+            ok: 0,
+            shaders: 1,
+            ..Default::default()
+        };
+        assert!(no_library_reason("aa", &rep).contains("no failure recorded"));
+        rep.failures.push(crate::build::ShaderResult {
+            key: "aa".into(),
+            status: "xlate".into(),
+            detail: "x".repeat(1000),
+        });
+        let why = no_library_reason("aa", &rep);
+        assert!(why.starts_with("the build refused it (xlate: xxx"));
+        assert!(why.len() <= 404 && why.ends_with("...)"));
+    }
 
     #[test]
     fn live_gl_persist_is_deterministic_and_deduplicates() {

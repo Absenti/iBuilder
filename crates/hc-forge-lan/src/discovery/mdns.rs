@@ -119,10 +119,22 @@ fn responder_loop(socket: UdpSocket, records: Records, stop: Arc<AtomicBool>) {
                 }
             }
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
                 thread::sleep(Duration::from_millis(20))
             }
-            Err(_) => return,
+            Err(_) => {
+                // Transient Wi-Fi / interface flaps can surface as EHOSTUNREACH / ENETDOWN:
+                // back off briefly and stay alive until `stop` is signalled.
+                thread::sleep(Duration::from_millis(100))
+            }
         }
     }
 }

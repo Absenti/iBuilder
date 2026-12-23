@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index 777a1ef..31eb35e 100644
+index 472da824..a2aa88fb 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
 @@ -242,17 +242,27 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
@@ -38,10 +39,10 @@ index 777a1ef..31eb35e 100644
  
  static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index afeb1cc..20fea19 100644
+index b326d531..356b86da 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -447,6 +447,7 @@ static void check_nacp_lcid(void) {
+@@ -454,6 +454,7 @@ static void check_nacp_lcid(void) {
      char nacp_path[128];
      snprintf(nacp_path, sizeof nacp_path, "/tmp/t_ldn_nacp_%d.nacp", (int)getpid());
      const uint64_t shared_lcid = (DM_GAME_PROGRAM_ID ^ 0x0000123400002000ull) | 0x0100000000000000ull;
@@ -49,7 +50,7 @@ index afeb1cc..20fea19 100644
  
      // 1. Valid control.nacp with non-zero LocalCommunicationId[0] at +0x30B0 overrides DM_GAME_PROGRAM_ID
      uint8_t nacp[0x4000];
-@@ -497,16 +498,23 @@ static void check_nacp_lcid(void) {
+@@ -504,16 +505,23 @@ static void check_nacp_lcid(void) {
      if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
      CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "zero LocalCommunicationId[0] falls back to DM_GAME_PROGRAM_ID");
  
@@ -79,7 +80,7 @@ index afeb1cc..20fea19 100644
  }
  
  static void check_profile_lcid(void) {
-@@ -530,6 +538,8 @@ static void check_shell_teardown(void) {
+@@ -537,6 +545,8 @@ static void check_shell_teardown(void) {
  }
  
  int main(void) {

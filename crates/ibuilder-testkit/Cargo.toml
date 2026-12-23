@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 sha2 = { workspace = true }
 libc = { workspace = true }

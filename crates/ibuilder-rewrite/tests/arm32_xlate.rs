@@ -88,7 +88,7 @@ fn compile_upstream_xlate(engine: &Path, dst_dir: &Path) -> PathBuf {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
+    let p = ibuilder_testkit::temp_dir().join(format!(
         "ibuilder_arm32_{tag}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -325,4 +325,37 @@ fn arm32_refuses_truncated_and_invalid_inputs_cleanly() {
     assert!(err.contains("incomplete Thumb block"), "{err}");
 
     let _ = fs::remove_dir_all(&work);
+}
+
+/// `vseleq.f32 s0, s1, s2` selects on the APSR's flags, as every conditional instruction (ARM ARM, VSEL: ConditionHolds on PSTATE), never on
+/// FPSCR's: `cmp r0, r1; vseleq` is how a compiler writes `x == y ? a : b`. The guest's APSR flags live in NZCV, which FCSEL reads, so nothing may
+/// load others before it (0657 did: Ni no Kuni and the other 32-bit games selected on their last floating-point compare). The engine's
+/// t_arm32_xlate runs the translated code (test 2b).
+#[test]
+fn vsel_selects_on_apsr_flags() {
+    let work = temp_dir("vsel");
+    let text: Vec<u8> = [0xFE00_0A81u32, 0xE12F_FF1E] // vseleq.f32 s0, s1, s2; bx lr
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let (tr, idx) = (work.join("t.tr"), work.join("t.idx"));
+    ibuilder_rewrite::arm32::translate_raw(&text, &tr, &idx).unwrap();
+    let code: Vec<u32> = fs::read(&tr)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let _ = fs::remove_dir_all(&work);
+    const FCSEL_S18_EQ: u32 = 0x1E31_0E12; // fcsel s18, s16, s17, eq
+    let at = code
+        .iter()
+        .position(|&w| w == FCSEL_S18_EQ)
+        .expect("the FCSEL");
+    const MSR_NZCV: u32 = 0xD51B_4200; // msr nzcv, x<t>
+    assert!(
+        code[..=at + 1].iter().all(|w| w & !0x1F != MSR_NZCV),
+        "the guest's flags are replaced around the FCSEL"
+    );
 }

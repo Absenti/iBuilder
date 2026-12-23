@@ -1888,15 +1888,12 @@ fn rd32(s: &[u8], o: i128) -> Option<u32> {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-/// `_maxwell_sections(s, k, control_size)`: (control section, code area)
-fn maxwell_sections(s: &[u8], k: i128, control_size: Option<u32>) -> Option<(&[u8], &[u8])> {
+/// `_maxwell_sections(s, k)`: (control section, code area)
+fn maxwell_sections(s: &[u8], k: i128) -> Option<(&[u8], &[u8])> {
     if k < 8 || k + 0x708 > s.len() as i128 {
         return None;
     }
     let (nctl, ncode) = (rd32(s, k - 4)?, rd32(s, k + 0x704)?);
-    if control_size.is_some_and(|c| c != nctl) {
-        return None;
-    }
     let c = k - 4 - ncode as i128;
     if c < 4 || rd32(s, c - 4)? != ncode || k + nctl as i128 > s.len() as i128 {
         return None;
@@ -1911,7 +1908,7 @@ pub fn lslg(s: &[u8]) -> Option<(String, &[u8], &[u8])> {
         return None;
     }
     let k = find(s, &CTL_MAGIC, 0).map(|x| x as i128).unwrap_or(-1);
-    let (ctl, code) = maxwell_sections(s, k, None)?;
+    let (ctl, code) = maxwell_sections(s, k)?;
     let tag: String = sl(s, 4, 6).iter().map(|&c| c as char).collect();
     Some((tag, ctl, code))
 }
@@ -1961,7 +1958,8 @@ pub fn lslg_rt_records(s: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     Some(records)
 }
 
-/// `raw_record(s)`: an untagged Switch record with a 0x880-byte control section, when exactly one layout fits
+/// `raw_record(s)`: an untagged Switch record, when exactly one layout fits. Its control section is 0x880 bytes, or longer when NV assembly text follows (+0x878: four FP64
+/// compute shaders of Professor Layton and the New World of Steam, 0x8188 to 0xe4ba8 bytes); its own length (+0x20) must be the record's.
 pub fn raw_record(s: &[u8]) -> Option<(&[u8], &[u8])> {
     if starts(s, b"LSLG") {
         return None;
@@ -1971,9 +1969,12 @@ pub fn raw_record(s: &[u8]) -> Option<(&[u8], &[u8])> {
         if eq_at(s, k, &CTL_NVN2) {
             continue;
         }
-        let Some(sec) = maxwell_sections(s, k as i128, Some(0x880)) else {
+        let Some(sec) = maxwell_sections(s, k as i128) else {
             continue;
         };
+        if sec.0.len() < 0x880 || rd32(sec.0, 0x20) != Some(sec.0.len() as u32) {
+            continue;
+        }
         if found.is_some() {
             return None;
         }
@@ -2386,6 +2387,11 @@ pub fn decoded_shaders(
 
 /// `ue_shaders(d, label)` over decoded shaders
 pub fn ue_shaders(shaders: &[(u8, Vec<u8>)], label: &str) -> Res<Vec<Shader>> {
+    // R10-10: UE 4.26.1 mesh-shader frequency table (FF7 Rebirth) uses 0..7 including HS=3, DS=4,
+    // PS=5, GS=6, CS=7 whenever any sage_record in the archive has frequency 6 or 7; UE5 uses 0..5.
+    let ue4_mesh_sage = shaders
+        .iter()
+        .any(|(fr, s)| (*fr == 6 || *fr == 7) && sage_record(s).is_some());
     let mut out = Vec::new();
     for (i, (fr, s)) in shaders.iter().enumerate() {
         let fr = *fr;
@@ -2427,14 +2433,28 @@ pub fn ue_shaders(shaders: &[(u8, Vec<u8>)], label: &str) -> Res<Vec<Shader>> {
             (ctl, code) = (c, k);
         } else if let Some((c, k)) = sage_record(s) {
             st = nvn2_stage(c, k);
-            let ok: &[St] = match fr {
-                0 => &[St::Vs],
-                1 => &[St::Ms],
-                2 => &[St::Ts],
-                3 => &[St::Ps],
-                4 => &[St::Gs],
-                5 => &[St::Cs],
-                _ => &[],
+            let ok: &[St] = if ue4_mesh_sage {
+                match fr {
+                    0 => &[St::Vs],
+                    1 => &[St::Ms],
+                    2 => &[St::Ts],
+                    3 => &[St::Hs],
+                    4 => &[St::Ds],
+                    5 => &[St::Ps],
+                    6 => &[St::Gs],
+                    7 => &[St::Cs],
+                    _ => &[],
+                }
+            } else {
+                match fr {
+                    0 => &[St::Vs],
+                    1 => &[St::Ms],
+                    2 => &[St::Ts],
+                    3 => &[St::Ps],
+                    4 => &[St::Gs],
+                    5 => &[St::Cs],
+                    _ => &[],
+                }
             };
             if !st.is_some_and(|s| ok.contains(&s)) {
                 red!(
@@ -2625,13 +2645,13 @@ pub fn archives(
             }
         }
     }
-    // ---- the paks' shader code archives
+    // ---- the paks' shader code archives, in mount order: the last archive of a name wins, and `_10_P` sorts before `_2_P` by name
     let mut paks: Vec<&FileRef> = files
         .iter()
         .copied()
         .filter(|f| f.rel.ends_with(".pak"))
         .collect();
-    paks.sort_by(|a, b| a.rel.cmp(&b.rel));
+    paks.sort_by_cached_key(|f| pak_mount_order(&f.rel));
     for f in paks {
         let Ok(src) = f.loc.open() else { continue };
         let path = path_of(f);
@@ -2808,6 +2828,42 @@ mod tests {
         assert_eq!(shaders[0].st, St::Rt);
         assert_eq!(shaders[1].label, "/rt.ushaderbytecode#UE0#RT1");
         assert_eq!(shaders[1].st, St::Rt);
+    }
+
+    /// An untagged record: header, code length, code, control length, control (its own length at +0x20 as `own`), tail.
+    fn untagged(ext: &[u8], own: Option<u32>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut code = CS_MAGIC.to_vec();
+        code.resize(code.len() + 0x3c, 0);
+        let mut ctl = vec![0u8; 0x880];
+        ctl[..CTL_MAGIC.len()].copy_from_slice(&CTL_MAGIC);
+        ctl.extend_from_slice(ext);
+        let own = own.unwrap_or(ctl.len() as u32);
+        ctl[0x20..0x24].copy_from_slice(&own.to_le_bytes());
+        ctl[0x704..0x708].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let mut rec = vec![0u8; 32];
+        rec.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&code);
+        rec.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&ctl);
+        rec.extend_from_slice(&[0u8; 33]);
+        (rec, ctl, code)
+    }
+
+    #[test]
+    fn an_untagged_record_may_have_a_longer_control_section() {
+        let mut text = b"!!NVcp5.0\n".to_vec();
+        text.resize(0x100, 0);
+        for ext in [&[][..], &text] {
+            let (rec, ctl, code) = untagged(ext, None);
+            assert_eq!(raw_record(&rec), Some((ctl.as_slice(), code.as_slice())));
+            let shaders = ue_shaders(&[(5, rec)], "A").unwrap();
+            assert_eq!(shaders.len(), 1);
+            assert_eq!(shaders[0].st, St::Cs);
+        }
+        // the section's own length must be the record's
+        assert_eq!(raw_record(&untagged(&text, Some(0x880)).0), None);
+        assert_eq!(raw_record(&untagged(&[], Some(0x980)).0), None);
+        assert_eq!(raw_record(&b"no record here".repeat(8)), None);
     }
 
     #[test]

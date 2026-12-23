@@ -366,3 +366,106 @@ fn air_counts_include_cas_cache_hits_on_resumed_build() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The free space is asked once the build knows what it has to translate: a build that cannot fit stops there, with what it needs and what there is, and one that fits is not touched
+#[test]
+fn a_build_that_cannot_fit_is_refused_before_the_first_translation() {
+    let root = scratch("space");
+    let n = 300;
+    write_game(&root, n, &[], &[]);
+    let fin = Coded {
+        fp: "fp",
+        calls: AtomicUsize::new(0),
+    };
+    let try_build = |o: &BuildOptions| {
+        build(
+            o,
+            &BuildEnv {
+                tools: &tools(0),
+                finisher: &fin,
+                log: &|_: &str| {},
+                cancel: None,
+            },
+        )
+    };
+    let mut o = options(&root, "out", &root.join("cas"));
+    o.free_space = Some(|_| 1 << 20);
+    let e = try_build(&o).unwrap_err();
+    assert!(
+        e.starts_with(ibuilder_pipeline::shaders::NO_SPACE) && e.contains("GB free"),
+        "{e}"
+    );
+    assert_eq!(fin.calls.load(Ordering::SeqCst), 0);
+    assert!(!root.join("out/_work/stage").exists() && !root.join("out/_work/tmp").exists());
+    // free space that cannot be read stops nothing
+    o.free_space = Some(|_| -1);
+    let (r, _) = run(&o, &fin);
+    assert_eq!(r.ok, n);
+    // everything is in the cache: only the library is left to write, and the build does not guess
+    o.free_space = Some(|_| 1);
+    let (r, _) = run(&o, &fin);
+    assert_eq!((r.ok, r.cache_miss), (n, 0));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Shared ranges in the image change where the files lie, never what a reader gets, and the next build takes its shaders from such an image as from any other
+#[test]
+fn a_library_with_shared_ranges_holds_the_same_files_and_serves_the_next_build() {
+    use ibuilder_shader::romfs::Image;
+    let root = scratch("ranges");
+    let n = 40;
+    write_game(&root, n, &[], &[]);
+    let fin = Coded {
+        fp: "fp",
+        calls: AtomicUsize::new(0),
+    };
+    let (plain, _) = run(&options(&root, "plain", &root.join("cas0")), &fin);
+    let mut o = options(&root, "shared", &root.join("cas1"));
+    o.dedup_extents = true;
+    let (shared, _) = run(&o, &fin);
+    let files = |p: &Path| {
+        let b = fs::read(p).unwrap();
+        let i = Image::open(&b).unwrap();
+        let v: Vec<(String, Vec<u8>)> = i
+            .files
+            .iter()
+            .map(|f| (f.name.clone(), i.bytes(f).to_vec()))
+            .collect();
+        v
+    };
+    assert_eq!(files(&shared.image), files(&plain.image));
+    assert!(shared.bytes < plain.bytes, "the reflections are the same");
+    // the pipeline's own reader of the index (« Préparer les shaders ») gives the same names, sizes and bytes
+    let raw = fs::read(&shared.image).unwrap();
+    let read: Vec<(String, Vec<u8>)> = ibuilder_pipeline::prepare::read_image_index(&shared.image)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            (
+                f.name,
+                raw[f.offset as usize..(f.offset + f.size) as usize].to_vec(),
+            )
+        })
+        .collect();
+    assert_eq!(read, files(&plain.image));
+    // the next build, with no cache: every shader comes from the image, and both kinds of image come out as before
+    let calls = fin.calls.load(Ordering::SeqCst);
+    for (out, dedup, want) in [
+        ("next0", false, &plain.image),
+        ("next1", true, &shared.image),
+    ] {
+        let prev = root.join(out).join("prev");
+        fs::create_dir_all(&prev).unwrap();
+        for ext in ["img", "img.digests"] {
+            let name = format!("b-{CHAIN}.{ext}");
+            fs::hard_link(root.join("shared").join(&name), prev.join(&name)).unwrap();
+        }
+        let mut o = options(&root, out, &root.join(format!("cas-{out}")));
+        o.dedup_extents = dedup;
+        let (r, _) = run(&o, &fin);
+        assert_eq!(r.cache_hit, n);
+        assert_eq!(fs::read(&r.image).unwrap(), fs::read(want).unwrap());
+    }
+    assert_eq!(fin.calls.load(Ordering::SeqCst), calls);
+    fs::remove_dir_all(&root).unwrap();
+}

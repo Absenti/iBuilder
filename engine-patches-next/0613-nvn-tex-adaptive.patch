@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From c269d3d374f65b4eb454cf2f4ca8e8995adaa51b Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:23:16 +0100
@@ -11,12 +12,12 @@ Subject: [PATCH] 0613: nvn tex adaptive
  create mode 100644 dm/gfx/tests/t_tex_adaptive.m
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 1e45f51..646f864 100644
+index 8eaf92a9..176a20e9 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -7897,6 +7897,21 @@ static dispatch_queue_t mp_census_queue(void) {
- }
+@@ -8024,6 +8024,21 @@ static dispatch_queue_t mp_census_queue(void) {
  static _Atomic int g_mp_census_busy;
+ static uint64_t g_mp_census_ns;
  static void mp_census_drain(void) { dispatch_sync(mp_census_queue(), ^{}); }
 +// engine-patches-next/0613, DM_TEX_ADAPTIVE=0|1: the eviction above made adaptive. Under memory pressure (the system's warn / critical at mp_act_level, as before, and also while
 +// 0549's headroom watermark tier stands at that level: it sets no g_mp_cur) the uploaded textures nothing used for DM_TEX_ADAPTIVE_IDLE_S seconds go (default 10, 5..30) instead of
@@ -34,9 +35,9 @@ index 1e45f51..646f864 100644
 +static uint32_t ad_idle(uint32_t idle_ds) { return ad_on() && g_ad_idle_ds < idle_ds ? g_ad_idle_ds : idle_ds; }   // a pressure trim's idle threshold
 +static int ad_tier(void) { return ad_on() ? __atomic_load_n(&g_mw_last_tier, __ATOMIC_RELAXED) : 0; }   // 0549's standing watermark tier (0 off)
  static void mem_trim(void) {
+     if (atomic_load(&g_gfx_teardown)) return;
      int lv = atomic_exchange(&g_mp_want, 0);
-     int from_budget = 0;
-@@ -7926,6 +7941,7 @@ static void mem_trim(void) {
+@@ -8053,6 +8068,7 @@ static void mem_trim(void) {
      movie_trim(1);   // idle direct-upload movie staging buffers
      wt_trim(1);      // idle WriteTexels sub-region staging slabs
      uint32_t idle_ds = lv >= 2 ? PKG_IDLE_CRIT_DS : PKG_IDLE_DS;
@@ -44,12 +45,12 @@ index 1e45f51..646f864 100644
      unsigned en = 0; uint64_t eb = pkg_evict_idle(idle_ds, &en);   // uploaded textures idle for 30 s (5 s on critical pressure)
      g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
      unsigned gn = 0; uint64_t gb = geo_big_trim(0, &gn);   // completed geometry scratch blocks waiting in the pool
-@@ -23929,11 +23945,13 @@ static void pkg_sweep(void) {
+@@ -25911,11 +25927,13 @@ static void pkg_sweep(void) {
      }
      int mp_lv = mp_act_level();
      int mp_cur = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
 +    if (g_ad_mode) { int wt = ad_tier(); if (wt > mp_cur) mp_cur = wt; }   // 0613 DM_TEX_ADAPTIVE: the watermark's tier counts as pressure
-     int bp = mp_lv ? res_budget_pressure(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
+     int bp = mp_lv ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
      int under_pressure = (mp_lv && mp_cur >= mp_lv) || bp >= 1;
      if ((!g_sweep_on && !under_pressure) || (g_sweep_last && g_tu_now >= g_sweep_last && g_tu_now - g_sweep_last < PKG_SWEEP_DS)) return;
      g_sweep_last = g_tu_now;
@@ -59,10 +60,10 @@ index 1e45f51..646f864 100644
      if (!n) return;
      if (!g_sweep_on) {
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index f803243..907c42f 100644
+index 0f28feef..e9240a9b 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1028,6 +1028,12 @@ t_tex_lossy: t_tex_lossy.m $(MTL_T_DEP)
+@@ -1031,6 +1031,12 @@ t_tex_lossy: t_tex_lossy.m $(MTL_T_DEP)
  .PHONY: check_t_tex_lossy
  check_t_tex_lossy: t_tex_lossy
  	MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_tex_lossy
@@ -77,7 +78,7 @@ index f803243..907c42f 100644
  	clang $(CFLAGS) -fobjc-arc -o $@ t_memless_ab.m $(MTL_T_SRC) $(FW)
 diff --git a/dm/gfx/tests/t_tex_adaptive.m b/dm/gfx/tests/t_tex_adaptive.m
 new file mode 100644
-index 0000000..1f4f2b5
+index 00000000..1f4f2b5a
 --- /dev/null
 +++ b/dm/gfx/tests/t_tex_adaptive.m
 @@ -0,0 +1,114 @@
@@ -195,6 +196,3 @@ index 0000000..1f4f2b5
 +    printf("t_tex_adaptive: %d checks, %d failed\n", checks, failed);
 +    return failed != 0;
 +} }
--- 
-2.54.0 (Apple Git-157)
-

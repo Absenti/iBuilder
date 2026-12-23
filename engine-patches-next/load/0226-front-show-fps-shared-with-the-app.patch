@@ -1,0 +1,56 @@
+The gear's "Show FPS" had no effect in the app, which draws its own counter: one state, dm_front_show_fps_get / _set, and DmFrontSettingChanged (DM_SHOW_FPS)
+when the gear changes it.
+
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -72,8 +72,13 @@
+ static __weak UIView *g_fps_pad;
+ static CGRect g_fps_frame;
+ 
++// One state for the counter: the gear's switch, and the app's own counter (off, frame rate, performance bar), which is drawn by the app.
++static int g_fps_choice = -1;    // this game's last choice, -1 none yet
++static BOOL g_fps_by_app;        // the app draws the counter: no label here
++
+ static BOOL fps_wanted(void)
+ {
++    if (g_fps_choice >= 0) return g_fps_choice != 0;
+     const char *env = getenv("DM_SHOW_FPS");   // the game's settings (gameapp_pipeline.apply_game_settings), then the last in-game choice
+     if (env && *env) return atoi(env) != 0;
+     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+@@ -83,7 +88,7 @@
+ static void fps_set(BOOL on)
+ {
+     UIView *pad = g_fps_pad;
+-    if (on && !g_fps && pad) {
++    if (on && !g_fps && pad && !g_fps_by_app) {
+         UILabel *l = [UILabel new];
+         l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor;
+         l.textAlignment = NSTextAlignmentCenter; l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+@@ -105,6 +110,15 @@
+         [g_fps removeFromSuperview]; g_fps = nil;
+         fprintf(stderr, "[front_pad] frame-rate counter off\n");
+     }
++}
++
++// The app's counter shows the frame rate (1) or not (0): called as its game screen opens and at each change. Main thread.
++DM_EXPORT int dm_front_show_fps_get(void) { return fps_wanted(); }
++DM_EXPORT void dm_front_show_fps_set(int on)
++{
++    g_fps_choice = on != 0;
++    g_fps_by_app = YES;
++    fps_set(NO);
+ }
+ 
+ UIView *front_pad_view(void) { return g_fps_pad; }
+@@ -433,9 +447,11 @@
+         UIAction *fps = [UIAction actionWithTitle:front_l10n(@"Afficher les fps", @"Show FPS") image:nil identifier:nil handler:^(UIAction *x) {
+             (void) x;
+             BOOL on = !fps_wanted();
++            g_fps_choice = on;
+             [NSUserDefaults.standardUserDefaults setBool:on forKey:@"DMShowFPS"];
+             setting_keep("DM_SHOW_FPS", on ? "1" : "0");   // the game's settings file too: the next boot reads it first (fps_wanted)
+             fps_set(on);
++            setting_tell(@"DM_SHOW_FPS", on ? @"1" : @"0");   // the app's counter follows
+         }];
+         fps.state = fps_wanted() ? UIMenuElementStateOn : UIMenuElementStateOff;
+         UIAction *amiibo = [UIAction actionWithTitle:@"Amiibo (NFC)" image:[UIImage systemImageNamed:@"wave.3.right.circle"] identifier:nil handler:^(UIAction *x) {

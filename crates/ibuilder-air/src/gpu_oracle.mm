@@ -557,7 +557,7 @@ int ibuilder_air_oracle_render_textured(const uint8_t *vs_lib, size_t vs_len,
     id<MTLBuffer> uboBuf = [dev newBufferWithBytes:uboVals length:sizeof(uboVals) options:MTLResourceStorageModeShared];
 
     const NSUInteger size = 64;
-    MTLTextureDescriptor *inTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:size height:size mipmapped:NO];
+    MTLTextureDescriptor *inTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:size height:size mipmapped:YES];
     inTd.storageMode = MTLStorageModeShared;
     inTd.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> srcTex = [dev newTextureWithDescriptor:inTd];
@@ -573,10 +573,16 @@ int ibuilder_air_oracle_render_textured(const uint8_t *vs_lib, size_t vs_len,
       }
     }
     [srcTex replaceRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:0 withBytes:texBytes.data() bytesPerRow:size * 4];
+    // The smaller mips have a colour of their own: a wrong derivative shows as a wrong colour.
+    for (NSUInteger level = 1, w = size / 2; level < srcTex.mipmapLevelCount; ++level, w /= 2) {
+      std::vector<uint8_t> mip(w * w * 4, static_cast<uint8_t>(255 - 30 * level));
+      [srcTex replaceRegion:MTLRegionMake2D(0, 0, w, w) mipmapLevel:level withBytes:mip.data() bytesPerRow:w * 4];
+    }
 
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterNearest;
     sd.supportArgumentBuffers = YES;
     id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
 
@@ -722,16 +728,29 @@ int ibuilder_air_oracle_verify_pso(const uint8_t *metallib, size_t len,
         write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "FC specialization failed");
         return 4;
       }
-      // Exact nvn_mtl.m:8421 / 12904 check: turning off dm_border_off (216) / dm_blend_off (217) / dm_pool_mark_off (218) must specialize too
-      if (fcs[@"dm_border_off"] || fcs[@"dm_blend_off"] || fcs[@"dm_pool_mark_off"]) {
+      // The constants nvn_mtl.m sets (fn_load, fn_off) must specialize too: 216, 218, 219 and 223 to true, the blend words 217 and 221 to 0
+      NSDictionary<NSString *, NSNumber *> *host = @{@"dm_border_off": @216, @"dm_pool_mark_off": @218, @"dm_sparse_off": @219,
+                                                     @"dm_sb_fits": @223, @"dm_bz_fc": @217, @"dm_rop_fc": @221};
+      BOOL any_host = NO;
+      for (NSString *k in host) any_host = any_host || fcs[k];
+      if (any_host) {
         MTLFunctionConstantValues *off_cv = [cv copy];
         BOOL yes = YES;
-        if (fcs[@"dm_border_off"]) [off_cv setConstantValue:&yes type:MTLDataTypeBool atIndex:216];
-        if (fcs[@"dm_blend_off"]) [off_cv setConstantValue:&yes type:MTLDataTypeBool atIndex:217];
-        if (fcs[@"dm_pool_mark_off"]) [off_cv setConstantValue:&yes type:MTLDataTypeBool atIndex:218];
+        uint32_t none = 0;
+        for (NSString *k in host) {
+          MTLFunctionConstant *fc = fcs[k];
+          if (!fc) continue;
+          BOOL word = [k isEqualToString:@"dm_bz_fc"] || [k isEqualToString:@"dm_rop_fc"];
+          MTLDataType type = word ? MTLDataTypeUInt : MTLDataTypeBool;
+          if (fc.type != type || fc.index != host[k].unsignedIntegerValue || fc.required) {
+            write_err(err_buf, err_cap, "a host function constant has another type or index, or is required");
+            return 4;
+          }
+          [off_cv setConstantValue:word ? (const void *)&none : (const void *)&yes type:type atIndex:fc.index];
+        }
         id<MTLFunction> off_fn = [lib newFunctionWithName:ename constantValues:off_cv error:&err];
         if (!off_fn) {
-          write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "dm_*_off FC specialization failed");
+          write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "host FC specialization failed");
           return 4;
         }
       }

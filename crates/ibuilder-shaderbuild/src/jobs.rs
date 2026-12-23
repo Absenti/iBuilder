@@ -369,6 +369,7 @@ pub fn job_for(
             ];
             v.extend([ctl[0xb4] as u32, ctl[0xb5] as u32]);
             v.extend(&push[1..]);
+            v.extend([ctl[0xb6] as u32, ctl[0xb7] as u32]);
             extra.push(("nvn2_cs".into(), json!(v)));
         }
         if stage == "ts" || stage == "ms" {

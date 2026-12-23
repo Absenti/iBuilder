@@ -1,0 +1,70 @@
+# iBuilderNX (Claude) 2026-12-22: DM_PRESENT_DRAIN on by default on iOS (C-1.10). NOT TRIED ON A PHONE: it comes from a log. Dead or Alive on an iPhone 15 Pro: after one frame of 1,020 ms the time from the game's present to the screen
+# went from 65.2 to 97.6 ms (median) and stayed there for the whole play, with "standing frames drained 0 times": two frames had reached the queue before one tick and one of them stands there for good.
+# The drain (nvn_link_drain.h, on the Mac since its start) makes the game's next acquire wait that tick once, when the game has kept up with room to spare for 2 s; no frame is dropped.
+# Alone: the late latch (DM_PRESENT_LATCH) stays off on iOS, and a 30 fps target keeps the 30 Hz display link, which the switch replaces by the 60 Hz one when it is SET to 1 (as the menu's
+# Low latency does, unchanged). DM_PRESENT_DRAIN=0 is the behaviour before. To look at on a phone: "display link up to tick" (its p50 and the drained count) after a long hitch, and that
+# a game under load does not stutter every few seconds from drains.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -40635,11 +40635,14 @@
+ // +4.17 ms offset), even at 2 ms GPU, SDR, no HUD, and classic Metal 3. Set by link_sync; also read by link_on, NvMetalDisplayLinkDelegate and link_watchdog_active without g_pq_mu
+ static _Atomic int g_vrr_no_link;
+ static int link_watchdog_active(void) { return dm_focus_now() == 1 && !atomic_load(&g_covered) && !front_window_covered() && !atomic_load(&g_vrr_no_link); }
+-// DM_PRESENT_DRAIN=1 / 0: whether frames standing in the present queue are drained (nvn_link_drain.h). On by default on the Mac; off on iOS, where it has not been measured
++// DM_PRESENT_DRAIN=1 / 0: whether frames standing in the present queue are drained (nvn_link_drain.h). On by default on the Mac, and since 0671 on iOS too, there without what else the
++// switch brings when it is set: the 30 Hz link of a 30 fps target stays (LINK_DRAIN_ONLY, link_30hz), and the latch keeps its own switch
++enum { LINK_DRAIN_OFF = 0, LINK_DRAIN_ON = 1, LINK_DRAIN_ONLY = 2 };
+ static int g_link_drain_on = -1;   // -1 = not read yet (file-level so that t_present_rescue can set it)
++static int link_drain_choice(const char *e, int mac) { return e ? (atoi(e) != 0 ? LINK_DRAIN_ON : LINK_DRAIN_OFF) : mac ? LINK_DRAIN_ON : LINK_DRAIN_ONLY; }
+ static int link_drain_on(void) {
+     if (g_link_drain_on < 0) {
+-        const char *e = getenv("DM_PRESENT_DRAIN"); g_link_drain_on = e ? atoi(e) != 0 : TARGET_OS_OSX;
++        g_link_drain_on = link_drain_choice(getenv("DM_PRESENT_DRAIN"), TARGET_OS_OSX);
+         MLOG("display link: frames standing in the present queue are %s (DM_PRESENT_DRAIN)", g_link_drain_on ? "drained: the acquire waits them out once the game has kept up for 2 s" : "left standing");
+     }
+     return g_link_drain_on;
+@@ -40943,11 +40946,11 @@
+ // 16.5-25 callbacks a second over stretches of 300 frames, also on frames with under 1 ms of GPU, and each skipped tick kept a frame on screen 66.7 ms (a 180 s walk: 388 and 996
+ // frames over 50 ms; 3-4 in a window, where the same link held 30.0). Why is open (docs/reference/frame-rate.md). The 60 Hz link paces the 30 through the present interval, as it
+ // does interval-2 frames (two ticks per acquire, mtl_link_wait_tick; each frame held for its period, g_link_hold_until): 7 frames over 50 ms on the same walk
+-// In a window the 30 Hz link is kept only while standing frames are not drained (DM_PRESENT_DRAIN=0, iOS) or present snapshots run the game ahead. With the drain a
++// In a window the 30 Hz link is kept only while standing frames are not drained (DM_PRESENT_DRAIN=0), on iOS unless DM_PRESENT_DRAIN=1 asks for it (0671), or while present snapshots run the game ahead. With the drain a
+ // frame presented right after a tick waits one tick of the link whatever the frame rate, and the drain moves the game onto the 60 Hz ticks between the callback's takes:
+ // 15.5 ms in the queue at 30 fps on the 60 Hz link against 32.2 ms on the 30 Hz one (Ocarina of Time in a window: 65 against 82 ms from the game's present to the screen),
+ // for 60 callbacks a second instead of 30. Without the drain the 60 Hz link gains nothing reliably: the takes stay on the acquire's ticks or not as the last late frame left them
+-static int link_30hz(void) { return front_fullscreen() ? front_screen_variable_refresh() : !link_drain_on() || mtl_snap_on(); }
++static int link_30hz(void) { return front_fullscreen() ? front_screen_variable_refresh() : link_drain_on() != LINK_DRAIN_ON || mtl_snap_on(); }
+ // Fullscreen on a variable-refresh screen whose rate is a multiple of 120 Hz (a ProMotion screen), unless DM_PRESENT_LINK chose the mode:
+ // - The 60 Hz display link misses targets there (every present +8.33 ms late and every other tick skipped -> 40 fps on M5 Pro at latency 2; 1 -> 2 -> 3 vsync steps at latency 1, #347).
+ // - The 120 Hz display link (mode 2) avoids the 40 fps miss initially, but on macOS 27.2.1 (M2 Max and M4 Pro, #3816) presenting every 2nd tick shifts CAMetalDisplayLink's own
+diff --git a/dm/gfx/tests/t_present_rescue.m b/dm/gfx/tests/t_present_rescue.m
+--- a/dm/gfx/tests/t_present_rescue.m
++++ b/dm/gfx/tests/t_present_rescue.m
+@@ -257,6 +257,14 @@
+     test_fullscreen = 1; test_variable_refresh = 1; link_sync(); CHECK("with the drain variable-refresh fullscreen at 30 fps still takes the 30 Hz link", g_link_mode == 3);
+     test_variable_refresh = 0; link_sync(); CHECK("with the drain fixed-rate fullscreen at 30 fps keeps the 60 Hz link", g_link_mode == 1);
+     test_fullscreen = 0; link_sync(); CHECK("with the drain, back in a window: the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
++    // 0671: iOS with DM_PRESENT_DRAIN not set drains, and its link at 30 fps stays the 30 Hz one; set, the switch means what it does on the Mac
++    CHECK("DM_PRESENT_DRAIN not set: the drain on both systems, alone on iOS", link_drain_choice(NULL, 1) == LINK_DRAIN_ON && link_drain_choice(NULL, 0) == LINK_DRAIN_ONLY);
++    CHECK("DM_PRESENT_DRAIN set: the same on both", link_drain_choice("1", 0) == LINK_DRAIN_ON && link_drain_choice("1", 1) == LINK_DRAIN_ON && link_drain_choice("0", 0) == LINK_DRAIN_OFF && link_drain_choice("0", 1) == LINK_DRAIN_OFF);
++    g_link_drain_on = LINK_DRAIN_ONLY; link_sync(); CHECK("the drain alone keeps the 30 Hz link at 30 fps", g_link_mode == 3 && link.preferredFrameRateRange.preferred == 30);
++    memset(&g_link_drain, 0, sizeof g_link_drain); atomic_store(&g_link_drain_req, 0); atomic_store(&g_link_blocked_ns, 20000000);
++    for (int i = 0; i < 90 && !atomic_load(&g_link_drain_req); i++) link_drain_note(i / 30.0, 0.040, 1 / 30.0, 0, -1, -1, 0);
++    CHECK("and drains the frame that stands there", atomic_load(&g_link_drain_req) == 1);
++    memset(&g_link_drain, 0, sizeof g_link_drain); atomic_store(&g_link_drain_req, 0); atomic_store(&g_link_blocked_ns, 0); g_link_drain_on = LINK_DRAIN_ON;
+     test_game_fps = 60; link_sync(); CHECK("60 fps in a window: the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
+     g_link = nil; g_link_started = 0;
+ }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -368,7 +368,7 @@
+ DM_PREFLIGHT	switch	Set: a Mac app exits at once with status 0, before it reads its Info.plist, rolls its log or touches the saves, so a front end can open a new build through LaunchServices and macOS runs its first-start check of the bundle then (`launcher.c`, docs/frontends.md)
+ DM_PRELOAD	diagnostic	Set: on the Mac, runs the host's early background loading (`dm_host_preload_start`) as the iOS app does, to exercise that path
+ DM_PRESENT_DEPTH	switch	`=<n>` (default 1): without the display link (`DM_PRESENT_LINK=0`), the acquire waits until at most n presents queued are not yet on screen or dropped, as the drawables' presented handlers report, so a frame cap the game holds no longer piles frames up in the present queue and the layer's drawables (not with present snapshots); `0` is the Switch's double buffering, which a Mac holds only below the screen's rate (about 40 fps at most at a 60 fps cap). Each 300 shown frames the log gives the time from the game's enqueue to the screen (`present: game enqueue to screen`) and these waits
+-DM_PRESENT_DRAIN	switch	`1` / `0`: whether frames standing in the display link's present queue are drained (the acquire waits them out once, after the game has kept up for 2 s; no frame is dropped), and whether a 30 fps target keeps the 60 Hz display link in a window, where the drain halves a frame's wait for its tick; default on on the Mac, off on iOS
++DM_PRESENT_DRAIN	switch	`1` / `0`: whether frames standing in the display link's present queue are drained (the acquire waits them out once, after the game has kept up for 2 s; no frame is dropped), and whether a 30 fps target keeps the 60 Hz display link in a window, where the drain halves a frame's wait for its tick; default on on the Mac; not set on iOS: the frames are drained and the 30 Hz link stays
+ DM_PRESENT_FIFO	switch	`0` makes the display link take the newest queued frame each tick, as before; by default it shows frames in order, at most one tick behind
+ DM_PRESENT_HZ	switch	`=<N>`: the frequency of presentation pacing (default 60); `0` means no frame limit and is for performance profiling only
+ DM_PRESENT_INTERVAL	player	`display` presents one frame per display-link tick whatever interval the game sets, `game` follows the game's present interval (default: the profile's `present_interval`)

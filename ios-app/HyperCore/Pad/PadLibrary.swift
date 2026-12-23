@@ -14,8 +14,10 @@ struct PadLibrary: View {
     @EnvironmentObject private var sources: SourceStore
     @EnvironmentObject private var queue: BuildQueue
     @EnvironmentObject private var shelf: Shelf
+    @Environment(\.padLibraryActive) private var padLibraryActive
     @State private var selectedID: String?
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var filter: LibraryView.LibraryFilter = .all
     @State private var sortMode: LibrarySort = LibrarySort(rawValue: UIPrefs.librarySort) ?? .recent
 
@@ -54,6 +56,7 @@ struct PadLibrary: View {
                     Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.muted)
                     TextField("Rechercher…", text: $searchText)
                         .font(Theme.body(14)).foregroundStyle(Theme.text).autocorrectionDisabled()
+                        .focused($searchFocused)
                     if !searchText.isEmpty {
                         Button { searchText = "" } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -113,12 +116,13 @@ struct PadLibrary: View {
                 grid(selected: hero.id, list: shown)
             }
         }
-        // Return and Space press the selected game's main button, as iBuilderRust's key commands did; only while nothing is on top
+        // Return and Space press the selected game's main button, as iBuilderRust's key commands did; only while the library tab is active and nothing is on top (C2-G-2.5)
         .background(
             Group {
                 Button("Jouer ou construire le jeu sélectionné") { guard !shown.isEmpty else { return }; primary(hero) }.keyboardShortcut(.return, modifiers: [])
                 Button("Lancer le jeu sélectionné (espace)") { guard !shown.isEmpty else { return }; primary(hero) }.keyboardShortcut(.space, modifiers: [])
             }
+            .disabled(!padLibraryActive || shelf.sheet != nil || shelf.playing != nil || searchFocused)
             .opacity(0).allowsHitTesting(false).accessibilityHidden(true))
     }
 
@@ -217,7 +221,7 @@ struct PadLibrary: View {
         guard AppActions.keysAreFree, !chain.running || item.state == .notBuilt else { return }
         switch item.state {
         case .built: shelf.play(item)
-        case .notBuilt where library.keysPresent || item.kind == "NUP": shelf.build(item, library: library, chain: chain, queue: queue)
+        case .notBuilt where library.keysPresent || !item.needsProdKeys: shelf.build(item, library: library, chain: chain, queue: queue)
         case .paused: shelf.resume(item, library: library, chain: chain, queue: queue)
         case .cloudOnly: if let r = item.remote { sources.download(r) }
         default: break

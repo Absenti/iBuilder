@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/games/0400A3A01EE4C000/patches.py b/dm/games/0400A3A01EE4C000/patches.py
-index 1f2100c..ab5d766 100644
+index 1f2100cf..ab5d766d 100644
 --- a/dm/games/0400A3A01EE4C000/patches.py
 +++ b/dm/games/0400A3A01EE4C000/patches.py
 @@ -22,7 +22,7 @@ def render_scale(ctx):

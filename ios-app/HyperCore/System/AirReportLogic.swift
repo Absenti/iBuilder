@@ -452,9 +452,168 @@ enum LogExcerptLogic {
         var whole: Bool { head == 0 && tailFrom == 0 }
     }
 
+    /// Tokens identifying critical diagnostic lines preserved from the skipped middle of a truncated log.
+    static let criticalTokens: [String] = [
+        "CRASH", "FATAL", "SIGABRT", "SIGSEGV", "SIGBUS", "Exception", "[RED]"
+    ]
+    /// Half of them the first ones (where it began), half the last ones: a crash after a flood of `[RED]` lines is kept.
+    static let maxCriticalLines = 64
+    static let maxCriticalBytes = 16 * 1024
+    static let maxCriticalLineBytes = 1024
+
+    /// True when `line` contains any critical diagnostic marker.
+    static func isCriticalLine(_ line: String) -> Bool {
+        criticalTokens.contains { line.contains($0) }
+    }
+
+    /// Streaming scanner for extracting critical diagnostic lines from the skipped middle chunk in O(1) memory.
+    struct CriticalLineScanner {
+        private static let tokenBytes: [[UInt8]] = criticalTokens.map { Array($0.utf8) }
+        private var first: [String] = []
+        private var firstBytes = 0
+        private var firstFull = false
+        private var last: [String] = []
+        private var lastBytes = 0
+        /// The kept lines, in the log's order (what is missing was between the first and the last ones).
+        var lines: [String] { first + last }
+        private(set) var omittedCount: Int = 0
+        private var pending = Data()
+        private var pendingTruncated = false
+
+        mutating func feed(_ chunk: Data) {
+            chunk.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                let count = raw.count
+                var segStart = 0
+                var i = 0
+                while i < count {
+                    if base[i] == 0x0A {
+                        if pending.isEmpty && !pendingTruncated {
+                            processRawLine(base + segStart, length: i - segStart)
+                        } else {
+                            appendToPending(base + segStart, length: i - segStart)
+                            flushPending()
+                        }
+                        segStart = i + 1
+                    }
+                    i += 1
+                }
+                if segStart < count {
+                    appendToPending(base + segStart, length: count - segStart)
+                }
+            }
+        }
+
+        mutating func finish() {
+            if !pending.isEmpty || pendingTruncated {
+                flushPending()
+            }
+        }
+
+        private mutating func appendToPending(_ ptr: UnsafePointer<UInt8>, length: Int) {
+            guard length > 0 else { return }
+            let room = LogExcerptLogic.maxCriticalLineBytes - pending.count
+            if room > 0 {
+                pending.append(ptr, count: min(room, length))
+            }
+            if length > room {
+                pendingTruncated = true
+            }
+        }
+
+        private mutating func flushPending() {
+            let wasTruncated = pendingTruncated
+            let lineData = pending
+            pending.removeAll(keepingCapacity: true)
+            pendingTruncated = false
+            lineData.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                processRawLine(base, length: raw.count, alreadyTruncated: wasTruncated)
+            }
+        }
+
+        private mutating func processRawLine(_ ptr: UnsafePointer<UInt8>, length rawLen: Int, alreadyTruncated: Bool = false) {
+            var len = rawLen
+            if len > 0, ptr[len - 1] == 0x0D { len -= 1 }
+            guard len > 0 else { return }
+            let scanLen = min(len, LogExcerptLogic.maxCriticalLineBytes)
+            guard Self.containsCriticalToken(ptr, length: scanLen) else { return }
+            var line = String(decoding: Data(bytes: ptr, count: scanLen), as: UTF8.self)
+            if alreadyTruncated || len > scanLen {
+                line += "…"
+            }
+            let cost = line.utf8.count + 1
+            let maxLines = LogExcerptLogic.maxCriticalLines / 2, maxBytes = LogExcerptLogic.maxCriticalBytes / 2
+            if !firstFull, first.count < maxLines, firstBytes + cost <= maxBytes {
+                first.append(line)
+                firstBytes += cost
+                return
+            }
+            firstFull = true
+            last.append(line)
+            lastBytes += cost
+            while last.count > maxLines || lastBytes > maxBytes {
+                lastBytes -= last.removeFirst().utf8.count + 1
+                omittedCount += 1
+            }
+        }
+
+        private static func containsCriticalToken(_ ptr: UnsafePointer<UInt8>, length: Int) -> Bool {
+            guard length >= 5 else { return false }
+            var i = 0
+            while i < length {
+                let b = ptr[i]
+                // First bytes of criticalTokens: 'C'(67), 'E'(69), 'F'(70), 'S'(83), '['(91).
+                if b == 67 || b == 69 || b == 70 || b == 83 || b == 91 {
+                    for tok in tokenBytes {
+                        let tlen = tok.count
+                        guard tok[0] == b, i + tlen <= length else { continue }
+                        var match = true
+                        var j = 1
+                        while j < tlen {
+                            if ptr[i + j] != tok[j] { match = false; break }
+                            j += 1
+                        }
+                        if match { return true }
+                    }
+                }
+                i += 1
+            }
+            return false
+        }
+    }
+
+    /// Scans an in-memory middle chunk and returns preserved critical lines (capped at `maxCriticalLines` / `maxCriticalBytes`).
+    static func extractCriticalLines(from data: Data) -> (lines: [String], omitted: Int) {
+        var scanner = CriticalLineScanner()
+        scanner.feed(data)
+        scanner.finish()
+        return (scanner.lines, scanner.omittedCount)
+    }
+
+    /// Exact byte range skipped by `join(head:tail:size:)` (aligned to line boundaries so lines straddling `head` or `tailFrom` are scanned whole).
+    static func skippedRange(head: Data, tail: Data, tailFrom: UInt64, size: UInt64) -> Range<UInt64> {
+        let start = head.lastIndex(of: 0x0A).map { UInt64($0 - head.startIndex) + 1 } ?? 0
+        let end = min(size, tail.firstIndex(of: 0x0A).map { tailFrom + UInt64($0 - tail.startIndex) + 1 } ?? size)
+        return start < end ? start..<end : start..<start
+    }
+
     /// The marker written between the head and the tail.
     static func gapMarker(skipped: UInt64) -> String {
         "\n[iBuilderNX] … \(skipped / 1024) KB of the log skipped here (the head and the tail are kept) …\n"
+    }
+
+    /// Marker block holding critical lines preserved from the skipped middle.
+    static func criticalBlock(lines: [String], omitted: Int = 0) -> String {
+        guard !lines.isEmpty else { return "" }
+        let suffix = omitted > 0 ? " (+\(omitted) more omitted between the first and the last ones)" : ""
+        var block = "[iBuilderNX] --- \(lines.count) critical line(s) preserved from skipped middle\(suffix) ---\n"
+        for line in lines {
+            block += line
+            block += "\n"
+        }
+        block += "[iBuilderNX] --- end of preserved critical lines ---\n"
+        return block
     }
 
     /// A file of `size` bytes within `budget`: whole; above it, a quarter of the budget from the head and the rest from the tail.
@@ -465,7 +624,8 @@ enum LogExcerptLogic {
     }
 
     /// The head cut after its last full line, the tail started after its first (partial) line: no cut multi-byte character or half a secret is shared.
-    static func join(head: Data, tail: Data, size: UInt64) -> Data {
+    /// Any `criticalLines` extracted from the skipped middle are placed inside a clear marker block between head and tail.
+    static func join(head: Data, tail: Data, size: UInt64, criticalLines: [String] = [], omittedCritical: Int = 0) -> Data {
         var h = head
         if let nl = h.lastIndex(of: 0x0A) { h = h.prefix(through: nl) } else { h = Data() }
         var t = tail
@@ -474,6 +634,9 @@ enum LogExcerptLogic {
         let skipped = size > kept ? size - kept : 0
         var out = h
         out.append(Data(gapMarker(skipped: skipped).utf8))
+        if !criticalLines.isEmpty {
+            out.append(Data(criticalBlock(lines: criticalLines, omitted: omittedCritical).utf8))
+        }
         out.append(t)
         return out
     }

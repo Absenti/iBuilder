@@ -53,6 +53,7 @@ enum CustomProfilesStore {
         "low_memory": ["auto"],
         "pso_warm_max": ["auto"],
         "thermal_cap": ["auto"],
+        "heat_gears": ["auto"],
         "present_sharp": ["auto", "0"],
         "ue_tex_pool": ["auto", "0"],
         "ue_view_distance": ["1.0"],
@@ -68,6 +69,14 @@ enum CustomProfilesStore {
         "present_dither": ["0"],
         "tex_adaptive": ["0"],
         "audio_mute": ["0"],
+        "audio_mix": ["0"],
+        "rotation": ["auto"],
+        "stick_deadzone_l": ["default"],
+        "stick_deadzone_r": ["default"],
+        "sw2_controllers": ["0"],
+        "motion": ["1"],
+        "phone_motion": ["auto"],
+        "metal_hud": ["0"],
         "virtual_nmouse": ["1"],
         "no_bc_astc": ["auto", "all"],
         "mem_purge_mb": ["0"],
@@ -100,10 +109,13 @@ enum CustomProfilesStore {
     }
 
     static func load(from url: URL) -> [CustomProfile] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+        (try? Data(contentsOf: url)).flatMap(decode) ?? []
+    }
+
+    private static func decode(_ data: Data) -> [CustomProfile]? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([CustomProfile].self, from: data)) ?? []
+        return try? decoder.decode([CustomProfile].self, from: data)
     }
 
     @discardableResult
@@ -127,11 +139,21 @@ enum CustomProfilesStore {
         guard !clean.isEmpty else { return nil }
         var filtered = rows
         filtered.removeValue(forKey: "DM_PRESET")
+        guard StoreGuard.mayOverwrite(url, reads: { decode($0) != nil }) else { return nil }
         let profile = CustomProfile(name: clean, basePreset: basePreset, rows: filtered)
         var all = load(from: url)
         all.append(profile)
         guard save(all, to: url) else { return nil }
         return profile
+    }
+
+    /// The profiles a new export brought, beside the exported app's own: those stay as they are, and one already there is not added twice.
+    static func merge(_ brought: [CustomProfile], into url: URL) -> Bool {
+        var have = Set(load(from: url).map(\.id))
+        let new = brought.filter { have.insert($0.id).inserted }
+        guard !new.isEmpty else { return true }
+        guard StoreGuard.mayOverwrite(url, reads: { decode($0) != nil }) else { return false }
+        return save(load(from: url) + new, to: url)
     }
 
     @discardableResult
@@ -161,8 +183,11 @@ enum CustomProfilesStore {
         supportsDynRes: Bool,
         gfxFeatures: GameGfxFeatures = .all,
         supportsSupersample: Bool = false,
-        accepted: [String: [String]]
+        supports120: Bool = false,
+        accepted: [String: [String]] = [:],
+        accepts: ((String, String) -> Bool)? = nil
     ) -> [String: String] {
+        let isAccepted: (String, String) -> Bool = accepts ?? { k, v in accepted[k]?.contains(v) == true }
         var out: [String: String] = [:]
         for (k, rawVal) in profile.rows {
             if k == "DM_PRESET" { continue }
@@ -170,12 +195,15 @@ enum CustomProfilesStore {
             if !supports40 && k == "fps" && v == "40" {
                 v = "30"
             }
+            if !supports120 && k == "fps" && v == "120" {
+                v = "60"
+            }
             if !supportsSwitch2 && k == "gfx_scale" { continue }
             if !supportsUnreal && unrealOnlyKeys.contains(k) { continue }
-            if !supportsDynRes && ((k == "upscaler" && v == "metalfx_auto") || k == "res_trickle") { continue }
+            if !supportsDynRes && k == "upscaler" && v == "metalfx_auto" { continue }
             if !gfxFeatures.supports(key: k) { continue }
             if !supportsSupersample && k == "render_scale" && supersampleScales.contains(v) { continue }
-            guard accepted[k]?.contains(v) == true else { continue }
+            guard isAccepted(k, v) else { continue }
             out[k] = v
         }
         return out
@@ -198,7 +226,7 @@ enum CustomProfilesStore {
             chips.append("MetalFX")
         }
         if let fg = r["framegen"] {
-            chips.append(fg == "perf" || fg == "ultra" ? "2× \(fg)" : "2×")
+            chips.append(["perf", "ultra", "eco"].contains(fg) ? "2× \(fg)" : "2×")
         }
         if let lod = r["lod_bias"] {
             chips.append("LOD +\(lod)")
@@ -242,7 +270,9 @@ enum CustomProfilesStore {
         supportsDynRes: Bool,
         gfxFeatures: GameGfxFeatures = .all,
         supportsSupersample: Bool = false,
-        accepted: [String: [String]]
+        supports120: Bool = false,
+        accepted: [String: [String]] = [:],
+        accepts: ((String, String) -> Bool)? = nil
     ) -> Bool {
         guard profile.basePreset == basePreset else { return false }
         let want = canonicalNonDefaultRows(applicableRows(
@@ -253,7 +283,9 @@ enum CustomProfilesStore {
             supportsDynRes: supportsDynRes,
             gfxFeatures: gfxFeatures,
             supportsSupersample: supportsSupersample,
-            accepted: accepted
+            supports120: supports120,
+            accepted: accepted,
+            accepts: accepts
         ))
         if want.isEmpty && !canonicalNonDefaultRows(profile.rows).isEmpty {
             return false
@@ -262,7 +294,7 @@ enum CustomProfilesStore {
         for (k, v) in canonicalNonDefaultRows(effectiveRows) {
             if !supportsSwitch2 && k == "gfx_scale" { continue }
             if !supportsUnreal && unrealOnlyKeys.contains(k) { continue }
-            if !supportsDynRes && ((k == "upscaler" && v == "metalfx_auto") || k == "res_trickle") { continue }
+            if !supportsDynRes && k == "upscaler" && v == "metalfx_auto" { continue }
             if !gfxFeatures.supports(key: k) { continue }
             got[k] = v
         }
@@ -376,5 +408,27 @@ enum MergedSettings {
             case .fast: return (false, false, true, true)
             }
         }
+    }
+}
+
+/// A list kept in one file is read as empty when the file cannot be read or decoded.  Before such a list is written back, the file is
+/// copied beside itself (`<name>.bad`), so what it held is never lost to the next save.
+enum StoreGuard {
+    /// Whether `url` may be replaced: it is absent, `reads` accepts it, or a copy of it was kept.  False: leave the file alone.
+    static func mayOverwrite(_ url: URL, reads: (Data) -> Bool) -> Bool {
+        if let data = try? Data(contentsOf: url), data.isEmpty || reads(data) { return true }
+        return keepAside(url)
+    }
+
+    /// Copies `url` to `<name>.bad` (the last bad copy only); true also when there is no such file.
+    static func keepAside(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return true }
+        let bad = url.appendingPathExtension("bad")
+        let tmp = url.appendingPathExtension("bad.part")
+        try? fm.removeItem(at: tmp)
+        guard (try? fm.copyItem(at: url, to: tmp)) != nil else { return false }
+        try? fm.removeItem(at: bad)
+        return (try? fm.moveItem(at: tmp, to: bad)) != nil
     }
 }

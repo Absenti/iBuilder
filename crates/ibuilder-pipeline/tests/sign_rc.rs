@@ -9,6 +9,7 @@ fn every_rc_the_shim_returns_names_its_cause() {
         (12, "Keychain"),
         (13, "no .p12"),
         (14, "passphrase"),
+        (15, "locked"),
     ] {
         let s = sign_failure_reason(rc, "ignored");
         assert!(

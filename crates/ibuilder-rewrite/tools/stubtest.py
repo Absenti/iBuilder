@@ -74,6 +74,12 @@ def load_patch_file(eng, profile):
     return m
 
 
+def load_shared(eng, name):
+    spec = importlib.util.spec_from_file_location('p_' + name, os.path.join(eng, 'tools', name + '.py'))
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
+
+
 def entries(eng, only=None):
     out = []
     for prof in sorted(os.listdir(os.path.join(eng, 'games'))):
@@ -85,18 +91,45 @@ def entries(eng, only=None):
         for k in ('MATCH_FRAME_STEP', 'MATCH_STUBS'):
             for mod, rules in getattr(m, k, {}).items():
                 for i, r in enumerate(rules):
-                    if 'locate' in r or ('find' in r and 'calls' not in r): continue
+                    if ('locate' in r or ('find' in r and 'calls' not in r)) and (prof, k, mod, i) not in CUSTOM_PLANS:
+                        continue
                     out.append(dict(kind=k, profile=prof, module=mod, index=i, rule=r, fn=r['stub']))
+    # the engine-wide rules (engine_patches.py) that have a plan here, run as the game the plan names
+    for name, (prof, plan_fn, cases) in SHARED_PLANS.items():
+        if only and prof != only: continue
+        m = load_shared(eng, 'engine_patches')
+        i, r = next((i, r) for i, r in enumerate(m.MATCH_STUBS['main']) if r['name'] == name)
+        out.append(dict(kind='MATCH_STUBS', profile=prof, module='main', index=i, rule=r, fn=r['stub'], mod=m, shared=name))
     return out
 
 
 class Layout:
     """where the synthetic functions go (matched rules) and what is poked"""
-    def __init__(self): self.functions, self.pokes, self.imports, self.names = [], {}, [], {}
+    def __init__(self):
+        self.functions, self.pokes, self.imports, self.names = [], {}, [], {}
+        self.rodata, self.relocs, self.post_pokes = bytearray(), [], []
 
     def poke(self, off, w):
         assert off % 4 == 0 and self.pokes.get(off, w) == w, f'poke conflict at {off:#x}'
         self.pokes[off] = w & 0xFFFFFFFF
+
+    def add_rodata(self, data, align=4):
+        pad = (-len(self.rodata)) % align
+        self.rodata += b'\0' * pad
+        off = len(self.rodata)
+        self.rodata += data
+        return off
+
+
+def arm_b(at, to): return 0x14000000 | (((to - at) >> 2) & 0x3ffffff)
+def arm_bl(at, to): return 0x94000000 | (((to - at) >> 2) & 0x3ffffff)
+def arm_adrp(rd, at, target):
+    imm = ((target & ~0xfff) - (at & ~0xfff)) >> 12
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+def arm_add_imm(rd, rn, imm12): return 0x91000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd
+def arm_ldr64(rt, rn, off): return 0xf9400000 | (((off & 0xfff) // 8) << 10) | (rn << 5) | rt
+def arm_str64(rt, rn, off): return 0xf9000000 | (((off & 0xfff) // 8) << 10) | (rn << 5) | rt
+def arm_ldr_s(rt, rn, off): return 0xbd400000 | (((off & 0xfff) // 4) << 10) | (rn << 5) | rt
 
 
 def le(hexs): return [struct.unpack('<I', bytes.fromhex(hexs[i:i + 8]))[0] for i in range(0, len(hexs), 8)]
@@ -173,13 +206,409 @@ def plan_totk(entry, case):
     return lay, rec, bytes(16), 'main', (pos + 0x1000 + 0xfff) & ~0xfff
 
 
-ANCHORED_PLANS = {'0100F2C0115B6000': (plan_totk, ['miss', 'dup', 'usesv16', 'v142'] + [f'miss-other{i}' for i in range(5)])}
+def plan_ttyd(entry, case):
+    """Paper Mario: TTYD's anchored MATCH_FRAME_STEP (calls GetProgramTotalActiveTime + ConvertToTick; find_frame_step + MATCH_CUTS floor)."""
+    lay = Layout()
+    pos = 0x1000
+    def place(label, size):
+        nonlocal pos
+        start = pos; pos = (pos + size + 0x100 + 0xff) & ~0xff
+        lay.functions.append((start, size)); lay.names[label] = start
+        return start
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    main = place('main', 0x200)
+    helper = place('helper', 0x20)
+    plt_active = pos; pos += 0x20
+    plt_tick = pos; pos += 0x20
+    lay.imports.append(('_ZN2nn2oe25GetProgramTotalActiveTimeEv', plt_active))
+    lay.imports.append(('_ZN2nn2os13ConvertToTickENS_8TimeSpanE', plt_tick))
+    if case != 'miss':
+        lay.poke(main + 0x20, arm_bl(main + 0x20, plt_active))
+    lay.poke(main + 0x24, arm_bl(main + 0x24, plt_tick))
+    # MATCH_CUTS (_find_frame_step_floor): mov w9,#2; cmp w8,#2; csel w8,w8,w9,gt
+    put(main + 0x40, [0x52800049, 0x7100091f, 0x1a89c108])
+    # MATCH_FRAME_STEP (_find_frame_step): add x0,x19,#0x20; str s0,[x19,#0x44]; bl helper; add x0,x19,#0x58
+    put(main + 0xa4, [0x91008260, 0xbd004660, arm_bl(main + 0xac, helper), 0x91016260])
+    if case == 'nostore':
+        lay.pokes[main + 0xa8] = NOP
+    elif case == 'dup':
+        put(main + 0xc4, [0x91008260, 0xbd004660, arm_bl(main + 0xcc, helper), 0x91016260])
+    rec = Rec(base=main, found={'step_delta': 0xa8, 'orig': '604600bd'})
+    entry['fn'](rec)
+    return lay, rec, bytes(16), 'main', (pos + 0x1000 + 0xfff) & ~0xfff
+
+
+def plan_grime2(entry, case):
+    """GRIME II's structural MATCH_STUBS (_locate_order_first_run_loads): Bootstrap.<Preload>.MoveNext + splash coroutine."""
+    lay = Layout()
+    pos = 0x1000
+    def place(label, size):
+        nonlocal pos
+        start = pos; pos = (pos + size + 0x100 + 0xff) & ~0xff
+        lay.functions.append((start, size)); lay.names[label] = start
+        return start
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    movenext = place('main', 0x200)
+    get_accepted = place('get_accepted', 0x20)
+    splash = place('splash', 0x100)
+    # State dispatch header: ldr w8,[x19,#0x10]; mov w0,wzr; cmp w8,#2; ldr x20,[x19,#0x28]
+    put(movenext + 0x10, [0xb9401268, 0x2a1f03e0, 0x7100091f, 0xf9401674])
+    # splashFinished read: ldrb w8,[x20,#0x48]
+    lay.poke(movenext + 0x24, 0x39400000 | (0x48 << 10) | (20 << 5) | 8)
+    # State 4 -> state 5 resume dispatch: mov w8,#4; b store_return; cmp w8,#5; b.ne +8
+    store_return = movenext + 0x180
+    put(movenext + 0x40, [0x52800088, arm_b(movenext + 0x44, store_return), 0x7100151f, 0x54000041])
+    # preloadFinished store: strb w0,[x22,#0x49]
+    lay.poke(movenext + 0x80, 0x39000000 | (0x49 << 10) | (22 << 5) | 0)
+    # load_site (+0x88): adrp x8, data+0x100; ldr x0,[x8,#lo]
+    def patch_load(info):
+        slot = info['data_off'] + 0x100
+        return {movenext + 0x88: arm_adrp(8, movenext + 0x88, slot),
+                movenext + 0x8c: arm_ldr64(0, 8, slot & 0xfff)}
+    lay.post_pokes.append(patch_load)
+    # Priority=0x64 anchor at +0x98
+    if case != 'miss':
+        put(movenext + 0x98, [0x2a1f03e1, 0x2a1f03e2, 0x52800c83, 0x2a1f03e4, 0xaa1f03e5])
+    # Coroutine return tail at store_return: str w8,[x19,#0x10]; mov w0,#1
+    put(store_return, [0xb9001268, 0x52800020])
+    # Adjacent splash coroutine calling GUI_EulaHandler.get_Accepted
+    if case != 'noaccepted':
+        put(splash + 0x10, [0xaa1f03e0, arm_bl(splash + 0x14, get_accepted), 0x36000040,
+                            0x39000000 | (0x48 << 10) | (22 << 5) | 0])
+    rec = Rec(base=movenext)
+    rec.sites.append((movenext + 0x48, '1f150071'))
+    return lay, rec, bytes(16), 'main', (pos + 0x1000 + 0xfff) & ~0xfff
+
+
+def plan_peace_walker(entry, case):
+    """Peace Walker's structural MATCH_STUBS (_locate_peace_walker_render_thread_sync, H11)."""
+    lay = Layout()
+    pos = 0x1000
+    def place(label, size):
+        nonlocal pos
+        start = pos; pos = (pos + size + 0x100 + 0xff) & ~0xff
+        lay.functions.append((start, size)); lay.names[label] = start
+        return start
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    # Event thunks (4-byte unconditional branches to PLT)
+    sig_thunk = pos; pos += 0x10
+    wait_thunk = pos; pos += 0x10
+    clr_thunk = pos; pos += 0x10
+    clr_wrap = place('clr_wrap', 8)
+    sig_wrap = place('sig_wrap', 8)
+    wait_wrap = place('wait_wrap', 0x20)
+    wait_render = place('wait_render', 0x70)
+    render_thread = place('render_thread', 0x80)
+    kick_render = place('kick_render', 0x1a4)
+    plt_sig = pos; pos += 0x20
+    plt_wait = pos; pos += 0x20
+    plt_clr = pos; pos += 0x20
+    lay.imports.append(('_ZN2nn2os11SignalEventEPNS0_9EventTypeE', plt_sig))
+    lay.imports.append(('_ZN2nn2os9WaitEventEPNS0_9EventTypeE', plt_wait))
+    lay.imports.append(('_ZN2nn2os10ClearEventEPNS0_9EventTypeE', plt_clr))
+    lay.poke(sig_thunk, arm_b(sig_thunk, plt_sig))
+    lay.poke(wait_thunk, arm_b(wait_thunk, plt_wait))
+    lay.poke(clr_thunk, arm_b(clr_thunk, plt_clr))
+    # 8-byte wrappers (override default RET at +4)
+    put(clr_wrap, [0xf9400000, NOP if case == 'miss' else arm_b(clr_wrap + 4, clr_thunk)])
+    put(sig_wrap, [0xf9400000, arm_b(sig_wrap + 4, sig_thunk)])
+    put(wait_wrap, [0xf9400000, arm_bl(wait_wrap + 4, wait_thunk), 0x52800020])
+    # wait_render (done_off=0x480, wait_epi_off=0x60)
+    put(wait_render + 0x10, [0x52800909, 0x9ba90114])
+    put(wait_render + 0x50, [0x91000273 | (0x480 << 10), 0x2a1f03e1, 0xaa1303e0, arm_bl(wait_render + 0x5c, wait_wrap)])
+    put(wait_render + 0x60, [0xaa1303e0, 0xa9414ff4, 0xa8c27bfd, arm_b(wait_render + 0x6c, clr_wrap)])
+    # render_thread (kick_off=0x470, do_render_off=0x454)
+    put(render_thread + 0x10, [0x91000014 | (0x470 << 10), 0x91000275 | (0x480 << 10)])
+    put(render_thread + 0x20, [arm_bl(render_thread + 0x20, wait_wrap),
+                               arm_bl(render_thread + 0x24, clr_wrap),
+                               arm_bl(render_thread + 0x28, sig_wrap)])
+    put(render_thread + 0x30, [0x39400268 | (0x454 << 10), 0x7100011f])
+    # kick_render (end_off=0x190, slot_base=0x180 -> x23_kick_off=0x2f0)
+    put(kick_render, [NOP if case == 'miss-kick' else 0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd, 0xaa0003f3])
+    put(kick_render + 0x18, [0x39000001 | (0x454 << 10), 0x91000000 | (0x470 << 10), arm_bl(kick_render + 0x20, sig_wrap),
+                             0xb9400268, 0xaa1303e0, 0x92400114])
+    lay.poke(kick_render + 0x34, 0x91000277 | (0x180 << 10))
+    put(kick_render + 0x190, [0xa9434ff4, 0xa94257f6, 0xa9415ff8, 0xa8c47bfd, arm_b(kick_render + 0x1a0, wait_render)])
+    rec = Rec(base=kick_render)
+    rec.sites.append((kick_render + 0x18, (0x39000001 | (0x454 << 10)).to_bytes(4, 'little').hex()))
+    return lay, rec, bytes(16), 'main', (pos + 0x1000 + 0xfff) & ~0xfff
+
+
+def plan_bf2_camera(entry, case):
+    """Xenoblade Chronicles 2 / Torna structural MATCH_STUBS (_locate_bf2_camera_step, H11)."""
+    lay = Layout()
+    pos = 0x1000
+    def place(label, size):
+        nonlocal pos
+        start = pos; pos = (pos + size + 0x100 + 0xff) & ~0xff
+        lay.functions.append((start, size)); lay.names[label] = start
+        return start
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    orbit = place('orbit', 0x100)
+    caller = place('caller', 0x20)
+    caller2 = place('caller2', 0x20) if case == 'dup-caller' else None
+    setter = place('setter', 0x20)
+    if case != 'miss':
+        put(orbit + 0x20, [0x528a5c09, 0xbc696900, NOP, NOP, NOP, 0x1e200929, 0xbd40ba60, 0x1e202900, 0xbd00be60, 0x1e212000])
+    lay.poke(caller, arm_bl(caller, orbit))
+    if caller2 is not None:
+        lay.poke(caller2, arm_bl(caller2, orbit))
+    # 32-byte Monolith interval setter: current at bss+0x100, previous at bss+0x104
+    lay.relocs.append((0x100, ('bss', 0x100)))
+    lay.relocs.append((0x108, ('bss', 0x104)))
+    def patch_setter(info):
+        s_cur = info['data_off'] + 0x100
+        s_prev = info['data_off'] + 0x108
+        return {
+            setter + 0x00: arm_adrp(8, setter, s_cur),
+            setter + 0x04: arm_ldr64(8, 8, s_cur & 0xfff),
+            setter + 0x08: arm_adrp(9, setter + 8, s_prev),
+            setter + 0x0c: arm_ldr64(9, 9, s_prev & 0xfff),
+        }
+    lay.post_pokes.append(patch_setter)
+    put(setter + 0x10, [0xb940010a, 0xb9000100, 0xb900012a, NOP if case == 'miss-setter' else RET])
+    rec = Rec(base=orbit)
+    rec.sites.append((orbit + 0x34, '2909201e'))
+    return lay, rec, bytes(16), 'main', (pos + 0x1000 + 0xfff) & ~0xfff
+
+
+def plan_botw_render_scale(entry, case):
+    """Breath of the Wild's structural MATCH_STUBS (locate_render_scale).
+    Includes the VFR clock layout so ctx.state is allocated and render_step emits both stubs."""
+    lay, _, bid, mod, text_size = plan_botw_clock(entry, 'ok')
+    pos = text_size - 0x1000
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    str_off = lay.add_rodata(b'uking_dynamic_resolution_ratio\x00' if case != 'miss' else b'other_uniform\x00')
+    fn = pos
+    lay.functions.append((fn, 0x100)); lay.names['render_scale'] = fn
+    pos = (fn + 0x200 + 0xff) & ~0xff
+    put(fn + 0x10, [0x394a0268, 0x37200008 | (((0x30 - 0x14) // 4) << 5), arm_b(fn + 0x18, fn + 0x80),
+                    0x1e2c1000, 0x1e2d1001, 0x1e200c28])
+    put(fn + 0x30, [0xf940ae88, 0xbd400260, 0xbd400261, 0x1e280800])
+    def patch_str(info):
+        va = info['rodata_off'] + str_off
+        return {fn + 0x40: arm_adrp(0, fn + 0x40, va), fn + 0x44: arm_add_imm(0, 0, va & 0xfff)}
+    lay.post_pokes.append(patch_str)
+    lay.poke(fn + 0x78, 0xb9028260)
+    lay.poke(fn + 0x80, 0x52800008)
+    rec = Rec(base=fn)
+    rec.sites.append((fn + 0x30, '88ae40f9'))
+    return lay, rec, bid, mod, (pos + 0x1000 + 0xfff) & ~0xfff
+
+
+def plan_botw_clock(entry, case):
+    """Breath of the Wild's anchored MATCH_FRAME_STEP (find_clock: GPU gates, vtable/setter/getter, interval floor, VFR, menu repeat, Havok worlds/bodies)."""
+    lay = Layout()
+    pos = 0x1000
+    def place(label, size):
+        nonlocal pos
+        start = pos; pos = (pos + size + 0x100 + 0xff) & ~0xff
+        lay.functions.append((start, size)); lay.names[label] = start
+        return start
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    f09_off = lay.add_rodata(struct.pack('<f', 0.9))
+    f10_off = lay.add_rodata(struct.pack('<f', 1.0))
+
+    gpu = place('main', 0x200)
+    gpu_helper = place('gpu_helper', 0x20)
+    getter = place('getter', 8)
+    getter_read = place('getter_read', 8)
+    setter = place('setter', 0x20)
+    setter_write = place('setter_write', 0x20)
+    freq_init = place('freq_init', 0x20)
+    floor = place('interval_floor', 0x100)
+    vfr_update = place('update', 0x40)
+    vfr_c1 = place('vfr_c1', 0x30)
+    vfr_c2 = place('vfr_c2', 0x30)
+    menu = place('menu', 0x80)
+    world_st = place('world_st', 0x80)
+    world_mt = place('world_mt', 0x80)
+    body_free = place('body_free', 0x200)
+    body_constr = place('body_constr', 0x200)
+
+    plts = {}
+    for sym in ('_ZN2nn2oe25TryPopNotificationMessageEPj', '_ZN2nn2oe16GetOperationModeEv',
+                '_ZN2nn2oe18GetPerformanceModeEv', '_ZN2nn2os13GetSystemTickEv',
+                '_ZN2nn2os22GetSystemTickFrequencyEv', 'fmodf', 'powf'):
+        plts[sym] = pos; pos += 0x20
+        lay.imports.append((sym, plts[sym]))
+
+    # Framework vtable at data+0x200, GOT slots at data+0x100/0x108, world_mt reloc at data+0x110
+    lay.relocs += [
+        (0x2e0, floor), (0x2e8, gpu), (0x330, setter), (0x338, getter),
+        (0x100, ('bss', 0x100)), (0x108, ('rodata', f10_off)), (0x110, world_mt),
+    ]
+
+    # 1. gpu (procFrame_ anchor + 2 GPU-time gates)
+    if case != 'miss':
+        lay.poke(gpu + 0x20, arm_bl(gpu + 0x20, plts['_ZN2nn2oe25TryPopNotificationMessageEPj']))
+    put(gpu + 0x24, [arm_bl(gpu + 0x24, plts['_ZN2nn2oe16GetOperationModeEv']),
+                     arm_bl(gpu + 0x28, plts['_ZN2nn2oe18GetPerformanceModeEv']),
+                     arm_bl(gpu + 0x2c, plts['_ZN2nn2os13GetSystemTickEv']),
+                     arm_bl(gpu + 0x30, plts['_ZN2nn2os13GetSystemTickEv'])])
+    put(gpu + 0x4c, [0xf9400280, 0xb4000080, arm_bl(gpu + 0x54, gpu_helper), 0x36000040])
+    put(gpu + 0x88, [0xf9011273, 0xf9400280, 0xb40000a0, arm_bl(gpu + 0x94, gpu_helper), 0x36000060,
+                     0x91088001 | (19 << 5), NOP, arm_bl(gpu + 0xa4, plts['_ZN2nn2os13GetSystemTickEv'])])
+
+    # 2. getter / getter_read / setter / setter_write
+    put(getter, [0x91000000 | (0x228 << 10), arm_b(getter + 4, getter_read)])
+    put(getter_read, [0xb9400000 | ((0x40 // 4) << 10), RET])
+    put(setter, [0xa9be7bfd, 0x91000000 | (0x228 << 10), arm_bl(setter + 8, setter_write), 0xa8c27bfd, RET])
+    put(setter_write, [0x7100043f, 0x1e2e1000, NOP, NOP, NOP, NOP, 0xb9000000 | ((0x40 // 4) << 10) | 1, RET])
+
+    # 3. freq_init + interval_floor
+    lay.poke(freq_init, arm_bl(freq_init, plts['_ZN2nn2os22GetSystemTickFrequencyEv']))
+    put(floor + 0x14, [0xf9407408, 0xf9409808, 0x1e2e100a, 0x1e20100b])
+    lay.poke(floor + 0x24, 0x52800078)
+    put(floor + 0x30, [0x1e204000 | (11 << 5), 0x7100081f | (27 << 5), 0x5400004b, 0x1e220001, 0x1e220000 | (27 << 5), 0x1e212000])
+    put(floor + 0x50, [0x71000c1f | (8 << 5), 0xb9027000 | (19 << 5) | 8, 0x1a80c000 | (24 << 16) | (8 << 5) | 9,
+                       0x51000400 | (9 << 5) | 9, 0xb9027400 | (19 << 5) | 9])
+    put(floor + 0x70, [0xb9427400 | (19 << 5) | 9, 0x71000c1f | (9 << 5), 0xb9027000 | (19 << 5) | 9, 0x5400004b])
+
+    # 4. VFR update + 2 callers
+    put(vfr_update, [0xa9be7bfd, 0x3940a408, 0xb9402c09, 0x1a890028, 0xbd415000, 0xbd003000, 0xbd003c00])
+    for cfn in (vfr_c1, vfr_c2):
+        put(cfn + 0x08, [0xf9400134, 0xf9409c08, 0xd63f0100, 0x2a0003e1, 0xaa1403e0,
+                         NOP if (case == 'miss-vfr' and cfn == vfr_c2) else arm_bl(cfn + 0x1c, vfr_update)])
+
+    # 5. menu repeat
+    put(menu + 0x18, [0xbd400108, 0x52800008, 0xbd400260])
+    put(menu + 0x30, [0x1e202008, 0x1e230001, NOP if case == 'miss-menu' else arm_bl(menu + 0x38, plts['fmodf']),
+                      0x1e202000 | (8 << 16), 0x54000045])
+
+    # 6. Havok worlds (ST + MT)
+    for wf in (world_st, world_mt):
+        if case == 'miss-world' and wf == world_mt: continue
+        put(wf + 0x10, [0x394fbd0a, 0x11000409 | (10 << 5), 0x11001400 | (10 << 5) | 10, 0x390fbd09,
+                        0x394fb50a, 0x52000100 | (10 << 5) | 10, 0x521f0100 | (10 << 5) | 10,
+                        0x12000d29, 0x35000069, NOP, 0x390fbd1f])
+
+    # 7. Havok bodies (free + constrained)
+    for bf, xm, load_w in ((body_free, 20, 0xf85883a8), (body_constr, 26, 0xf9401fe8)):
+        if case == 'miss-body' and bf == body_constr: continue
+        put(bf + 0x10, [0x39403408 | (xm << 5), 0x11000508, 0x39003408 | (xm << 5), 0x12000509,
+                        0x35000009 | (((0x120 - 0x10) // 4) << 5)])
+        put(bf + 0x24, [0x12000d09, 0x7104011f, 0x3900341f | (xm << 5)])
+        put(bf + 0x30, [0x39433000 | (xm << 5) | 12, load_w, 0x8b001400 | (12 << 16) | (8 << 5) | 13,
+                        0x91000000 | (0x74 << 10) | (13 << 5) | 13])
+        put(bf + 0x130, [0x52800008, 0x52800009])
+
+    def patch_refs(info):
+        out = {}
+        freq_bss = info['bss_off'] + 0x100
+        vfr_bss = info['bss_off'] + 0x200
+        got_freq = info['data_off'] + 0x100
+        got_f10 = info['data_off'] + 0x108
+        f09_va = info['rodata_off'] + f09_off
+        out[freq_init + 4] = arm_adrp(8, freq_init + 4, freq_bss)
+        out[freq_init + 8] = arm_str64(0, 8, freq_bss & 0xfff)
+        out[floor + 4] = arm_adrp(8, floor + 4, got_freq)
+        out[floor + 8] = arm_ldr64(8, 8, got_freq & 0xfff)
+        out[floor + 0xc] = arm_adrp(9, floor + 0xc, f09_va)
+        out[floor + 0x10] = arm_ldr_s(0, 9, f09_va & 0xfff)
+        for cfn in (vfr_c1, vfr_c2):
+            out[cfn] = arm_adrp(9, cfn, vfr_bss)
+            out[cfn + 4] = arm_add_imm(9, 9, vfr_bss & 0xfff)
+        out[menu + 0x10] = arm_adrp(8, menu + 0x10, got_f10)
+        out[menu + 0x14] = arm_ldr64(8, 8, got_f10 & 0xfff)
+        return out
+    lay.post_pokes.append(patch_refs)
+
+    rec = Rec(base=gpu)
+    rec.sites.append((floor + 0x30, struct.pack('<I', 0x1e204000 | (11 << 5)).hex()))
+    return lay, rec, bytes(16), 'main', (pos + 0x1000 + 0xfff) & ~0xfff
+
+
+HAL_BAD = ['drop_add_hash', 'drop_exec_hash', 'drop_cm_hash', 'split_reg_fns', 'exec_args', 'drop_ldr10', 'drop_vt_reloc', 'runner_prologue', 'runner_layout', 'drop_onsetup_str',
+           'extra_onsetup_call']
+
+
+def plan_hal_basil(entry, case):
+    """HAL Basil's engine-wide rule (upstream 4cf671e2; Kirby and the Forgotten Land, Dream Buffet): the functions of upstream's test_hal_basil_init.py `Locator`, as a module:
+    the native-method registration (hash, then adrp + add of the method), Parallel.Manager Add / ExecuteAndWait, the task runner, UiSys.Manager.CreateMaster and
+    UiSys.Master's OnSetup. `args88`: the second layout, with other registers. HAL_BAD's cases break one thing each: the rule must leave the module alone, with the same line."""
+    m = entry['mod']
+    lay = Layout()
+    alt = case == 'args88'
+    args, exec_pro, runner_pro, hr, fr, cr, ar = (0x88, 0xa9bd7bfd, 0xd10783ff, 24, 25, 9, 10) if alt else (0x80, 0xa9bd57f6, 0xd10743ff, 22, 23, 8, 8)
+    if case == 'runner_prologue': runner_pro = NOP
+    pos = 0x1000
+    def place(label, size):
+        nonlocal pos
+        start = pos; pos = (pos + size + 0x100 + 0xff) & ~0xff
+        lay.functions.append((start, size)); lay.names[label] = start
+        return start
+    def put(at, words):
+        for i, w in enumerate(words): lay.poke(at + 4 * i, w)
+    def pair(rd, at, target): return [arm_adrp(rd, at, target), arm_add_imm(rd, rd, target & 0xfff)]
+    reg, reg2 = place('main', 0x80), place('reg2', 0x40)
+    add, execute, runner, create, onsetup = place('add', 0x40), place('execute', 0x40), place('runner', 0x40), place('create', 0x40), place('onsetup', 0x40)
+    def register(fn, methods):
+        at = fn
+        for h, target in methods:
+            put(at, [0x52800000 | (h & 0xffff) << 5 | hr, 0x72a00000 | (h >> 16) << 5 | hr] + pair(fr, at + 8, target)); at += 16
+    split = case == 'split_reg_fns'
+    register(reg, [x for x, on in [((m._hal_basil_add_hash, add), case != 'drop_add_hash'), ((m._hal_basil_exec_hash, execute), case != 'drop_exec_hash' and not split),
+                                   ((m._hal_basil_create_master_hash, create), case != 'drop_cm_hash')] if on])
+    register(reg2, [(m._hal_basil_exec_hash, execute)] if split else [])
+    put(add, [0xd10203ff, arm_ldr64(cr, 0, 0)])
+    put(add + 16, [arm_ldr64(ar, cr, args), 0xa9402413 | ar << 5, NOP if case == 'drop_ldr10' else arm_ldr64(10, ar, 0x10)])
+    put(execute, [exec_pro, arm_ldr64(cr, 0, 0), arm_ldr64(ar, cr, args + 8 if case == 'exec_args' else args), arm_ldr64(19, ar, 0)])
+    put(runner, [runner_pro, 0xaa0003f3, arm_ldr64(8, 19, 0x10) if alt else 0xa9410a68, NOP if case == 'runner_layout' else 0xf85f8108, 0xf9400501])
+    put(create + 8, [arm_bl(create + 8, onsetup)] + ([arm_bl(create + 12, onsetup)] if case == 'extra_onsetup_call' else []))
+    lay.poke(onsetup, 0xd10703ff)
+    fmt = lay.add_rodata(b'%s.Other(UiSys.Master)\0' if case == 'drop_onsetup_str' else m._hal_basil_onsetup_fmt)
+    vt = 0x200
+    if case != 'drop_vt_reloc': lay.relocs.append((vt + 0x18, runner))
+    def refs(info):
+        out = {}
+        for at, rd, target in [(add + 8, 11, info['data_off'] + vt), (onsetup + 4, 0, info['rodata_off'] + fmt)]:
+            out[at], out[at + 4] = pair(rd, at, target)
+        return out
+    lay.post_pokes.append(refs)
+    rec = Rec(base=add)
+    rec.sites.append((add, 'ff0302d1'))
+    # `page`: the key page then ends where the patch area would start, which moves up to leave the timing page its place
+    return lay, rec, bytes(16), 'main', ((pos + 0x1000 + 0xfff) & ~0xfff) + (0x4000 if case == 'page' else 0)
+
+
+# engine-wide rules by name: (the game they run as, plan, cases besides ok / mismatch / far)
+SHARED_PLANS = {
+    'HAL Basil BaseSystem initialization precedes Info setup': ('01004D300C5AE000', plan_hal_basil, ['args88', 'page'] + HAL_BAD),
+}
+
+CUSTOM_PLANS = {
+    ('0100F2C0115B6000', 'MATCH_FRAME_STEP', 'main', 0): (plan_totk, ['miss', 'dup', 'usesv16', 'v142'] + [f'miss-other{i}' for i in range(5)]),
+    ('0100ECD018EBE000', 'MATCH_FRAME_STEP', 'main', 0): (plan_ttyd, ['miss', 'nostore', 'dup']),
+    ('01007EF00011E000', 'MATCH_FRAME_STEP', 'main', 0): (plan_botw_clock, ['miss', 'miss-vfr', 'miss-menu', 'miss-world', 'miss-body']),
+    ('01007EF00011E000', 'MATCH_STUBS', 'main', 0): (plan_botw_render_scale, ['miss']),
+    ('010003402954C000', 'MATCH_STUBS', 'main', 0): (plan_grime2, ['miss', 'noaccepted']),
+    ('010099801C4FA001', 'MATCH_STUBS', 'main', 0): (plan_peace_walker, ['miss', 'miss-kick']),
+    ('0100C6F01C4F8001', 'MATCH_STUBS', 'main', 0): (plan_peace_walker, ['miss', 'miss-kick']),
+    ('0100C9F009F7A000', 'MATCH_STUBS', 'main', 0): (plan_bf2_camera, ['miss', 'dup-caller', 'miss-setter']),
+    ('0100E95004038000', 'MATCH_STUBS', 'main', 0): (plan_bf2_camera, ['miss', 'dup-caller', 'miss-setter']),
+}
+
+
+def custom_plan_key(entry):
+    if 'rule' not in entry: return None
+    if 'shared' in entry: return entry['shared']
+    k = (entry['profile'], entry['kind'], entry['module'], entry['index'])
+    return k if k in CUSTOM_PLANS else None
 
 
 def plan(entry, case=None):
     """(layout, recording, build id, module, text size) of an entry's `ok` case; the matched rules' functions are placed and their rule data kept"""
-    if 'rule' in entry and 'calls' in entry['rule'] and entry['profile'] in ANCHORED_PLANS:
-        return ANCHORED_PLANS[entry['profile']][0](entry, case)
+    ck = custom_plan_key(entry)
+    if 'shared' in entry: return SHARED_PLANS[ck][1](entry, case)
+    if ck is not None:
+        return CUSTOM_PLANS[ck][0](entry, case)
     lay = Layout()
     if 'key' in entry:
         bid = bytes.fromhex(entry['key'])
@@ -296,7 +725,7 @@ class Worker:
 
     def run_python(self, nso_bytes, prof, module, subst, qs=None):
         # a registered fingerprint is in the game's patches.py, or in the engine file it imports the rule or function from (engine_patches.py, monolith_fps.py)
-        paths = [self.patches_path(prof)] + sorted(os.path.join(self.tools, f) for f in os.listdir(self.tools) if f.endswith('.py'))
+        paths = [p for p in [self.patches_path(prof)] if os.path.isfile(p)] + sorted(os.path.join(self.tools, f) for f in os.listdir(self.tools) if f.endswith('.py'))
         origs = {path: open(path, encoding='utf-8').read() for path in paths}
         texts = dict(origs)
         for a, b in subst.items():
@@ -329,7 +758,7 @@ class Worker:
 
     def run_rust(self, nso_bytes, prof, module):   # --no-relayout: the engine's patch_nso.py has no mod_layout (src/layout.rs, tests/layout.rs)
         nso = os.path.join(self.root, 'in-rs.nso'); out = os.path.join(self.root, 'rs')
-        open(nso, 'wb').write(nso_bytes)
+        open(nso, 'wb').write(compress(nso_bytes))
         shutil.rmtree(out, ignore_errors=True)
         env = dict(os.environ); env.pop('DM_GAMES_DIR', None)
         p = subprocess.run([self.args.rust, '--threads', '2', '--no-relayout', '--game', prof, nso, out, module], capture_output=True, text=True, env=env)
@@ -348,8 +777,10 @@ def uses_unity_qs(entry):
 
 def cases_of(entry):
     base = ['ok', 'mismatch']
-    if 'rule' in entry and 'calls' in entry['rule'] and entry['profile'] in ANCHORED_PLANS:
-        base += ANCHORED_PLANS[entry['profile']][1]
+    ck = custom_plan_key(entry)
+    if 'shared' in entry: base += SHARED_PLANS[ck][2]
+    elif ck is not None:
+        base += CUSTOM_PLANS[ck][1]
     elif 'rule' in entry:
         rule = entry['rule']
         base += ['miss', 'dup'] if 'calls' not in rule else ['miss', 'nosize', 'usesx16']
@@ -362,16 +793,15 @@ def cases_of(entry):
 
 
 def run_case(w, entry, case, export):
-    name = f"{entry['profile']}-{entry['kind'].lower()}-{entry.get('key', '')[:8] or entry['module'] + str(entry['index'])}-{case}"
+    name = f"{'engine_patches' if 'shared' in entry else entry['profile']}-{entry['kind'].lower()}-{entry.get('key', '')[:8] or entry['module'] + str(entry['index'])}-{case}"
     qs = FAKE_QS if case.startswith('qs-') else None
     if qs: case = case[3:]
     lay, rec, bid, module, text_size = plan(entry, case)
-    own_plan = 'rule' in entry and 'calls' in entry['rule'] and entry['profile'] in ANCHORED_PLANS   # the plan made its cases
+    own_plan = custom_plan_key(entry) is not None   # the plan made its cases
     if case == 'sdkname': module = 'sdk'
     subst = {}
     funcs = list(lay.functions)
     bss = 0x1000
-    pokes_extra = {}
     if case == 'far': bss = 0x8000000
     if 'rule' in entry and 'calls' in entry['rule'] and not own_plan:
         main_start = lay.names['main']
@@ -382,9 +812,9 @@ def run_case(w, entry, case, export):
     if case == 'mismatch' and rec.sites:
         off, orig = rec.sites[0]
         lay.pokes[off] ^= flip_bit(lay.pokes[off])      # one bit of the first site word
-    if 'rule' in entry:
+    if 'rule' in entry and 'fingerprints' in entry['rule']:
         mark_functions(lay, funcs)
-        if case == 'dup' and 'calls' not in entry['rule']:
+        if case == 'dup':
             main_start, main_size = funcs[0]
             copy_start = (text_size + 0xff) & ~0xff
             text_size = (copy_start + main_size + 0x1000 + 0xfff) & ~0xfff
@@ -395,9 +825,10 @@ def run_case(w, entry, case, export):
                     to = o + 4 * ((word & 0x3ffffff) - ((word & 0x2000000) << 1))
                     word = (word & 0xfc000000) | (((to - (copy_start + (o - main_start))) >> 2) & 0x3ffffff)
                 lay.pokes[copy_start + (o - main_start)] = word
-    nso, info = stubsynth.build(funcs, lay.pokes, text_size, bid, bss=bss, imports=lay.imports)
+    nso, info = stubsynth.build(funcs, lay.pokes, text_size, bid, bss=bss, imports=lay.imports,
+                                rodata=bytes(lay.rodata), relocs=lay.relocs, post_pokes=lay.post_pokes)
     fpmap = {}
-    if 'rule' in entry and 'calls' not in entry['rule']:
+    if 'rule' in entry and 'fingerprints' in entry['rule']:
         fp = w.fingerprints(nso, funcs)
         rule = entry['rule']
         main_start = lay.names['main']

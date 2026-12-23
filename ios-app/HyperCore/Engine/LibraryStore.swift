@@ -23,8 +23,9 @@ struct ImportEntry: Identifiable, Hashable {
     let id: String          // absolute path
     var name: String
     var size: Int64
-    var kind: String        // NSP, XCI, NSZ, NUP
-    /// a `.nup`'s head id, else the own id of the file's main content meta (`meta`); nil when neither was read (the file name's `[ID]` is `Shelf.tid`'s fallback)
+    var kind: String        // NSP, XCI, NSZ, NUP, DUMP (an unpacked dump folder)
+    /// a `.nup`'s head id, else the own id of the file's main content meta (`meta`), else the id its headers say (`Engine.fileTitleId`: no keys, or keys older
+    /// than the game); nil when none was read (the file name's `[ID]` is `Shelf.tid`'s fallback)
     var titleId: String?
     var icon: Data?
     /// what a `.nsp` / `.xci` / `.nsz` says it is, from its content metas (`PackageMetaLogic.primary`); nil without keys or when none could be read
@@ -62,6 +63,12 @@ final class LibraryStore: ObservableObject {
     private nonisolated static let metaLock = NSLock()
     /// `.some(nil)`: read and nothing found (not a readable container, or no meta these keys open), not asked again for the same file and keys
     private nonisolated(unsafe) static var metaCache: [MetaCacheKey: PackageMeta?] = [:]
+    private struct FileIdCacheKey: Hashable {
+        let file: NupHeadCacheKey
+        let keys: NupHeadCacheKey?
+    }
+    /// The ids of the files whose metas could not be read, as `metaCache`.
+    private nonisolated(unsafe) static var fileIdCache: [FileIdCacheKey: String?] = [:]
 
     init() {
         // a slot appeared, changed or went: which games are playable is read again
@@ -95,6 +102,13 @@ final class LibraryStore: ObservableObject {
                 self.hasLoaded = true
                 if let localNames { SourceStore.shared.noteLocalGames(localNames) }
             }
+            // the games opened in place: which title each is, asked to its file once.  After the lists are shown, since a file on a share can be slow to answer
+            let ids = ExternalLibrary.readTitleIds()
+            guard !ids.isEmpty else { return }
+            await MainActor.run {
+                ExternalLibrary.setTitleIds(ids)
+                self?.externals = ExternalLibrary.all()
+            }
         }
     }
 
@@ -119,6 +133,8 @@ final class LibraryStore: ObservableObject {
             let hasIdentity = fm.fileExists(atPath: dir.appendingPathComponent("name.txt").path)
                 || fm.fileExists(atPath: dir.appendingPathComponent("game.tsv").path)
             guard id.count >= 8 || hasIdentity else { return nil }
+            // an unpacked dump dropped in games/ is an import (`dumpEntry`, kind DUMP), not a built game: no ghost entry beside it
+            guard !isDumpImport(dir, gamesDir: Engine.gamesDir) else { return nil }
             let iconURL = dir.appendingPathComponent("icon.jpg")
             let nameURL = dir.appendingPathComponent("name.txt")
             let saved = (try? String(contentsOf: nameURL, encoding: .utf8))?
@@ -159,10 +175,10 @@ final class LibraryStore: ObservableObject {
                 let entries = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
                 let reason = BuiltStateLogic.notBuiltReason(id: id, owner: BuildSlots.owner(), activeWhole: BuildSlots.activeIsWhole(),
                                                             slot: BuildSlots.slotState(id), entries: entries)
-                // only the state a shader preparation keeps: a game deleted from the library whose queued preparation made the folder again. Not a game to build.
+                // only shader preparation state or runtime capture/cache sidecars (e.g. a sibling program's vk_capture folder). Not a game to build.
                 if BuiltStateLogic.isPreparationLeftover(entries) {
                     if Self.builtStateMemo.changed(id, "leftover " + reason) {
-                        RunJournal.app(BuiltStateLogic.line(id: id, verdict: "pas affiché", reason: "reste d'une préparation de shaders d'un jeu supprimé ; " + reason))
+                        RunJournal.app(BuiltStateLogic.line(id: id, verdict: "pas affiché", reason: "seulement des captures ou des caches, pas un jeu ; " + reason))
                     }
                     return nil
                 }
@@ -212,6 +228,8 @@ final class LibraryStore: ObservableObject {
     /// picker refuses the type (measured on a distribution-signed build).
     nonisolated static func scanImportsOffMain() -> [ImportEntry] {
         let fm = FileManager.default
+        // C2-G-1.27a: move `.xcz` dropped at Documents/ or Documents/imports/ into Documents/games/ so GamesFolder converts it.
+        GamesFolder.adoptRootXcz(into: Engine.gamesRootDir, fm: fm)
         var files: [URL] = []
         for dir in [Engine.importsDir, Engine.gamesRootDir, Engine.documents] {
             if let found = try? fm.contentsOfDirectory(
@@ -227,7 +245,8 @@ final class LibraryStore: ObservableObject {
             return keysReady!
         }
         return files.compactMap { url in
-            guard !isDirectory(url) else { return nil }
+            // an unpacked dump folder dropped here (Files app, or moved out of Inbox): a game like a file
+            if isDirectory(url) { return dumpEntry(url) }
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let size = vals?.fileSize.map(Int64.init) ?? 0
             let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
@@ -238,12 +257,14 @@ final class LibraryStore: ObservableObject {
             // A .nsp/.xci's kind, own id and version from its content metas (headers and the small meta NCA only), cached by (path, size, mtime, prod.keys).
             let file = NupHeadCacheKey(path: url.path, size: size, mtime: mtime)
             let meta = kind == "NUP" ? nil : keysStamp.flatMap { cachedMeta(file: file, keys: $0, keysLoaded: keysLoaded) }
+            // no meta could be read: the file's headers still say which title it is, so an update with no id in its name is not a second game
+            let fileId = kind == "NUP" || meta != nil ? nil : cachedFileId(file: file, keys: keysStamp)
             return ImportEntry(
                 id: url.path,
                 name: url.deletingPathExtension().lastPathComponent,
                 size: size,
                 kind: kind,
-                titleId: head.flatMap { $0.titleId == 0 ? nil : String(format: "%016llX", $0.titleId) } ?? meta?.titleIdHex,
+                titleId: head.flatMap { $0.titleId == 0 ? nil : String(format: "%016llX", $0.titleId) } ?? meta?.titleIdHex ?? fileId,
                 icon: head?.icon,
                 meta: meta)
         }
@@ -292,6 +313,93 @@ final class LibraryStore: ObservableObject {
         return meta
     }
 
+    nonisolated private static func cachedFileId(file: NupHeadCacheKey, keys: NupHeadCacheKey?) -> String? {
+        let key = FileIdCacheKey(file: file, keys: keys)
+        metaLock.lock()
+        if let hit = fileIdCache[key] {
+            metaLock.unlock()
+            return hit
+        }
+        metaLock.unlock()
+        let id = Engine.fileTitleId(path: file.path)
+        metaLock.lock()
+        if fileIdCache.count > 256 { fileIdCache.removeAll(keepingCapacity: true) }
+        fileIdCache[key] = .some(id)
+        metaLock.unlock()
+        return id
+    }
+
+    private struct DumpCacheKey: Hashable {
+        let path: String
+        /// `dumpStamp`: the modification dates of the folders whose content changes the title id or the size
+        let stamp: String
+    }
+
+    /// The mtimes of a dump's root and of the folders a dump is made of (`base/`, `updates/` and each `updates/<v>/`, `dlc/` and each
+    /// `dlc/<n>/`, `game_switch1/2/`, `exefs/`, `romfs/`): an update or a DLC added or removed inside changes one of them, not the
+    /// root's.  Nil when the root's date cannot be read: nothing is cached then (no key of `0`).
+    nonisolated static func dumpStamp(_ url: URL) -> String? {
+        func mtime(_ u: URL) -> TimeInterval? {
+            (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
+        }
+        guard let root = mtime(url) else { return nil }
+        var parts = ["\(root)"]
+        let fm = FileManager.default
+        for sub in ["base", "updates", "dlc", "game_switch1", "game_switch2", "exefs", "romfs"] {
+            let d = url.appendingPathComponent(sub, isDirectory: true)
+            guard let m = mtime(d) else { continue }
+            parts.append("\(sub)=\(m)")
+            guard sub == "updates" || sub == "dlc" else { continue }
+            let kids = ((try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? [])
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for k in kids { parts.append("\(sub)/\(k.lastPathComponent)=\(mtime(k) ?? 0)") }
+        }
+        return parts.joined(separator: "|")
+    }
+    private nonisolated static let dumpLock = NSLock()
+    private nonisolated(unsafe) static var dumpCache: [DumpCacheKey: (titleId: String?, size: Int64)] = [:]
+
+    /// A dump folder's library entry (kind `DUMP`), or nil when the folder is not a dump. Its title id
+    /// (`ibuilder_dump_inspect`) and size are read once per (path, mtime): a scan never walks it again.
+    /// A folder the library lists as a DUMP import: a dump layout (`DumpFolderLogic.isDumpFolder`) that, in `games/`, carries no
+    /// built game's identity (`name.txt` / `game.tsv`).  `scanGamesOffMain` skips exactly these, `Storage.detailedBreakdown` counts
+    /// them as games and not as builds.
+    nonisolated static func isDumpImport(_ url: URL, gamesDir: URL) -> Bool {
+        if url.deletingLastPathComponent().standardizedFileURL.path == gamesDir.standardizedFileURL.path {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: url.appendingPathComponent("name.txt").path)
+                || fm.fileExists(atPath: url.appendingPathComponent("game.tsv").path) { return false }
+        }
+        return DumpFolderLogic.isDumpFolder(url)
+    }
+
+    nonisolated private static func dumpEntry(_ url: URL) -> ImportEntry? {
+        guard isDumpImport(url, gamesDir: Engine.gamesDir) else { return nil }
+        let key = dumpStamp(url).map { DumpCacheKey(path: url.path, stamp: $0) }
+        dumpLock.lock()
+        var hit = key.flatMap { dumpCache[$0] }
+        dumpLock.unlock()
+        if hit == nil {
+            let tid = Engine.inspectDump(path: url.path)?.titleId ?? FolderScan.titleId(in: url.lastPathComponent)
+            let read = (titleId: tid.flatMap { $0.isEmpty ? nil : $0.uppercased() }, size: Storage.size(of: url))
+            if let key {
+                dumpLock.lock()
+                if dumpCache.count > 64 { dumpCache.removeAll(keepingCapacity: true) }
+                dumpCache[key] = read
+                dumpLock.unlock()
+            }
+            hit = read
+        }
+        return ImportEntry(
+            id: url.path,
+            name: url.lastPathComponent,
+            size: hit?.size ?? 0,
+            kind: "DUMP",
+            titleId: hit?.titleId,
+            icon: nil,
+            meta: nil)
+    }
+
     nonisolated private static func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
     }
@@ -327,6 +435,13 @@ final class LibraryStore: ObservableObject {
         let stdPath = url.resolvingSymlinksInPath().standardizedFileURL.path
         let docsPrefix = Engine.documents.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         let inbox = stdPath.contains("/Documents/Inbox/")
+        let lowerName = url.lastPathComponent.lowercased()
+        let isShaderPack = lowerName.hasSuffix(".shaders.tar") || ShaderPackNames.isUnfinishedPackName(url.lastPathComponent)
+        if isShaderPack && (!stdPath.hasPrefix(docsPrefix) || inbox || stdPath.contains("/Documents/tmp/import/")) {
+            IncomingFileRouter.shared.handle(url: url, openInPlace: false)
+            refresh()
+            return
+        }
         if stdPath.hasPrefix(docsPrefix) && !inbox {
             // Already an adopted local copy inside Documents (e.g. Documents/games/<file>); do not also bookmark as external.
             refresh()

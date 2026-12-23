@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 description = "Rust port of the engine's per-shader MSL finishing step (dmsh_build.py finish(): the post-rewrites of dmsh_rewrite / dmsh_fetch / dmsh_entry / dmsh_side / dmsh_wide)"
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
+
+[lib]
+doctest = false
 
 [dependencies]
 rayon = { workspace = true }
@@ -22,21 +26,30 @@ ibuilder-testkit = { path = "../ibuilder-testkit" }
 [[bin]]
 name = "shader_post"
 path = "src/bin/shader_post.rs"
+test = false
 
 [[bin]]
 name = "shader_tables"
 path = "src/bin/shader_tables.rs"
+test = false
 
 [[bin]]
 name = "step_diff"
 path = "src/bin/step_diff.rs"
+test = false
 
 [[bin]]
 name = "air_audit"
 path = "src/bin/air_audit.rs"
+test = false
 
 # Mac only (drives the dmsh_xlate / spirv-cross binaries as child processes): the verification harness of `finish` (docs/shaders/SHADER-FINISH-RUST.md). Cargo found it
 # by auto-discovery before; it is declared like the other three
 [[bin]]
 name = "shader_finish"
 path = "src/bin/shader_finish.rs"
+test = false
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

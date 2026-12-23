@@ -334,7 +334,11 @@ impl Parser<'_> {
     fn err(&self, m: &str) -> ParseError {
         ParseError {
             msg: m.to_string(),
-            pos: self.text[..self.i.min(self.text.len())].chars().count(),
+            // counted on the bytes: after a backslash the position can be inside a multi-byte character
+            pos: self.b[..self.i.min(self.b.len())]
+                .iter()
+                .filter(|&&c| c & 0xc0 != 0x80)
+                .count(),
         }
     }
     fn ws(&mut self) {
@@ -617,5 +621,11 @@ mod tests {
         );
         assert!(loads("{\"a\":1,}").is_err());
         assert!(loads("[1 2]").is_err());
+    }
+
+    /// Found by random inputs: an error inside a multi-byte character is an error, not a panic.
+    #[test]
+    fn an_error_inside_a_character_is_reported() {
+        assert_eq!(loads("[\"\\é\"]").unwrap_err().pos, 4);
     }
 }

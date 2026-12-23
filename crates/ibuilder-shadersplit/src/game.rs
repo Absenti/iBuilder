@@ -117,12 +117,10 @@ impl Profile {
         } else {
             Vec::new()
         };
-        let note = game.get("shader_note").ok_or_else(|| {
-            format!(
-                "{} has no key shader_note",
-                game.dir.join("game.tsv").display()
-            )
-        })?;
+        // only a comment of the tables, and 11 of the engine's games do not have it (LIMBO, The Talos Principle: Vulkan, no NVN shader): the note ibuilder-profile gives a derived profile
+        let note = game
+            .get("shader_note")
+            .unwrap_or_else(|| format!("{} shaders", game.get_or("name", &game.id)));
         let rules = KeyRules::parse(&game.get_or("shader_key_skip", "0+0"))?;
         let manual_facts = game.table("shader_facts_manual.tsv");
         Ok(Profile {
@@ -164,6 +162,30 @@ mod tests {
         assert!(p.groups.is_empty());
         assert_eq!(p.group("romfs/Content/x.vert"), "other");
         assert_eq!(p.group("main"), "main");
+    }
+
+    #[test]
+    fn a_profile_without_a_note_gets_one_from_its_name() {
+        let note = |text: &str| {
+            let g = Game::from_text(
+                PathBuf::from("/x/01009C8009026000"),
+                "01009C8009026000".into(),
+                text,
+            );
+            Profile::from_game(g).unwrap().note
+        };
+        assert_eq!(
+            note("title_id\t01009C8009026000\nname\tLIMBO\n"),
+            "LIMBO shaders"
+        );
+        assert_eq!(
+            note("title_id\t01009C8009026000\n"),
+            "01009C8009026000 shaders"
+        );
+        assert_eq!(
+            note("name\tLIMBO\nshader_note\ta note of its own\n"),
+            "a note of its own"
+        );
     }
 
     #[test]

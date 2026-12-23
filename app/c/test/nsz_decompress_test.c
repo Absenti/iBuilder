@@ -208,6 +208,16 @@ int main(void)
       CHECK(rc == 0, "rc %d (%s)", rc, err); CHECK(nca_body_is(plain, sizeof plain), "the decompressed body differs");
       printf("  rc %d, output %zu bytes\n", rc, out); }
 
+    puts("10. NCZBLOCK final block larger than its decompressed tail (want < sizes[i] <= bsize): refused");
+    { uint64_t sec[1][2] = { { 0x4000, 10 } };
+      memset(body, 0, sizeof body); memcpy(body, "NCZBLOCK", 8); body[8] = 2; body[9] = 1; body[11] = 12;
+      p32(body + 12, 1); p64(body + 16, 10); p32(body + 24, 16);
+      memcpy(body + 28, "0123456789abcdef", 16);
+      size_t n = build(F, 1, (const uint64_t (*)[2]) sec, body, 44);
+      int rc = run(F, n, err, &out);
+      CHECK(rc != 0 && out == 0 && strstr(err, "out of range"), "rc %d out %zu (%s)", rc, out, err);
+      printf("  rc %d: %s\n", rc, err); }
+
     printf("%s (%d failures)\n", g_bad ? "FAILED" : "ALL OK", g_bad);
     return g_bad != 0;
 }

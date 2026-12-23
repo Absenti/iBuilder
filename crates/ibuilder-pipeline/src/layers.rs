@@ -53,8 +53,24 @@ pub fn none_marker_misses_layers(text: &str, version: &str) -> bool {
     version != "-" && !text.contains(&none_line(version))
 }
 
-/// The NVN split found nothing: try the layers. `Some(pack)` when the pack now holds a layer library; `None`: not a GL / Vulkan game, or its library could not be
-/// made (logged), and the caller writes the `.none` marker as before.
+/// The profile says the game draws through the host's Vulkan or GL layer (`graphics vulkan` / `gl`) whatever else it ships: Mewgenics carries NVN shaders its engine never asks for, and
+/// the split built a library of those (C-4.5). The layer's folder (`vk`, `gl`); `None` from a backend without layers, which can only do the split.
+pub fn named_by_profile(ctx: &Ctx, tid: &str, version: &str) -> Option<&'static str> {
+    if version == "-" {
+        return None;
+    }
+    let g = crate::tsv::Game::load(&crate::profile::table_dir(ctx, tid)?).ok()?;
+    match g.get_or("graphics", "").as_str() {
+        "vulkan" => Some("vk"),
+        "gl" => Some("gl"),
+        _ => None,
+    }
+}
+
+/// The NVN split found nothing, or the profile names a layer ([`named_by_profile`]): try the layers.
+/// - `Ok(Some(pack))`: the pack now holds a layer library.
+/// - `Ok(None)`: not a GL / Vulkan game (caller may write `.none`).
+/// - `Err(why)`: transient/backend/filesystem failure (logged; caller must NOT write `.none`).
 #[allow(clippy::too_many_arguments)]
 pub fn try_layers(
     ctx: &Ctx,
@@ -71,24 +87,29 @@ pub fn try_layers(
     work: &Path,
     jobs: usize,
     pack: &Path,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
     let version = backend.layer_version();
     if version == "-" {
-        return None;
+        return Ok(None);
     }
     let mut tmp = pack.as_os_str().to_owned();
     tmp.push(".part");
     let tmp = PathBuf::from(tmp);
     rmtree(&tmp);
     if let Err(e) = fs::create_dir_all(&tmp) {
-        ctx.log(&format!("stage 3 shaders: [RED] {}: {e}", tmp.display()));
-        return None;
+        let msg = format!("{}: {e}", tmp.display());
+        ctx.log(&format!("stage 3 shaders: [RED] {msg}"));
+        return Err(msg);
     }
     let lwork = work.join("layer");
+    let vk_cap_dir = ctx.docs.game_dir(tid).join("vk_capture");
+    let vk_capture = vk_cap_dir.is_dir().then_some(vk_cap_dir.as_path());
     let req = LayerRequest {
+        named: named_by_profile(ctx, tid, &version),
         romfs,
         main_nso,
         dlc,
+        vk_capture,
         out_dir: &tmp,
         work: &lwork,
         jobs,
@@ -101,18 +122,22 @@ pub fn try_layers(
         Ok(Some(r)) => r,
         Ok(None) => {
             rmtree(&tmp);
-            return None;
+            return Ok(None);
         }
         Err(e) => {
-            ctx.log(&format!(
-                "stage 3 shaders: [RED] the GL / Vulkan layer library could not be made: {e}"
-            ));
+            let msg = format!("the GL / Vulkan layer library could not be made: {e}");
+            ctx.log(&format!("stage 3 shaders: [RED] {msg}"));
             rmtree(&tmp);
-            return None;
+            return Err(msg);
         }
     };
     for l in &r.lines {
         ctx.log(&format!("stage 3 shaders: {l}"));
+    }
+    if r.api == "vk" && r.shaders == 0 {
+        // a game that makes its shaders while it runs (Super Mario Galaxy): the boot captures them when this folder is there (`profile::set_game_env`), whatever the profile
+        // carries, and what it holds then makes this library stale (`shaders::captures_stale`)
+        let _ = fs::create_dir_all(&vk_cap_dir);
     }
     let romfs_fp = crate::shaders::file_fingerprint(romfs);
     let main_fp = crate::shaders::file_fingerprint(main_nso);
@@ -127,6 +152,15 @@ pub fn try_layers(
     }
     if main_fp != "-" {
         info.push_str(&format!("main_fp\t{main_fp}\n"));
+    }
+    // a collection's other programs beside the RomFS: without the row `shaders::siblings_stale` read them as new and the pack was made again at every build (C-5.10)
+    let siblings_fp = crate::shaders::siblings_fingerprint(romfs);
+    if siblings_fp != "-" {
+        info.push_str(&format!("siblings_fp\t{siblings_fp}\n"));
+    }
+    let captures_fp = crate::shaders::captures_fingerprint(ctx);
+    if captures_fp != "-" {
+        info.push_str(&format!("captures_fp\t{captures_fp}\n"));
     }
     // built with AIR wanted: recorded as the NVN packs record it, or `shaders::stale_air_emit` sets the pack aside at every run ("built without AIR")
     if req.air {
@@ -143,10 +177,9 @@ pub fn try_layers(
     let done = fs::write(tmp.join("pack.txt"), info).and_then(|_| install_pack(&tmp, pack));
     if let Err(e) = done {
         rmtree(&tmp);
-        ctx.log(&format!(
-            "stage 3 shaders: [RED] the layer pack could not be installed: {e}"
-        ));
-        return None;
+        let msg = format!("the layer pack could not be installed: {e}");
+        ctx.log(&format!("stage 3 shaders: [RED] {msg}"));
+        return Err(msg);
     }
     ctx.log(&format!(
         "stage 3 shaders: Documents/shaders/{tid} holds the game's {} layer library ({} shaders, Metal source{}): the host's {} layer reads it",
@@ -159,7 +192,7 @@ pub fn try_layers(
         },
         if r.api == "vk" { "Vulkan" } else { "GL" }
     ));
-    Some(pack.to_path_buf())
+    Ok(Some(pack.to_path_buf()))
 }
 
 #[cfg(test)]

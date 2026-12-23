@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
-index 9ab8a1a..191eb23 100644
+index 9ab8a1ac..191eb23a 100644
 --- a/dm/gfx/nvn/nvn_aniso.h
 +++ b/dm/gfx/nvn/nvn_aniso.h
 @@ -10,6 +10,7 @@
@@ -32,7 +33,7 @@ index 9ab8a1a..191eb23 100644
 +    return b < -16.0f ? -16.0f : b > 15.99f ? 15.99f : b;
 +}
 diff --git a/dm/gfx/nvn/nvn_mip_skip.h b/dm/gfx/nvn/nvn_mip_skip.h
-index c636fba..dd3dd44 100644
+index c636fba9..dd3dd447 100644
 --- a/dm/gfx/nvn/nvn_mip_skip.h
 +++ b/dm/gfx/nvn/nvn_mip_skip.h
 @@ -34,7 +34,7 @@ static inline unsigned nvn_mip_skip_parse(const char *s) {
@@ -67,10 +68,10 @@ index c636fba..dd3dd44 100644
          return s;
      }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 2576ba5..0cbdde4 100644
+index 87581a2f..c6a7e486 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -218,7 +218,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -219,7 +219,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  //    DVA_FAIL_SESSIONS such runs in a row the next start begins with an empty archive;
  //  * L1: DM_PSO_ARCHIVE_MB and DM_PSO_ARCHIVE_SECS (1..86400) are bounded, so no shift or multiplication overflows.
  enum { DVA_LOOKUP_WAIT_US = 30000, DVA_ADD_GAP_US = 1000, DVA_BG_FIRST_ADD_MS = 500, DVA_FAIL_SESSIONS = 2, DVA_MB_DEFAULT = 24, DVA_COUNT_DEFAULT = 400, DVA_GUARD_MB_DEFAULT = 150 };
@@ -79,7 +80,7 @@ index 2576ba5..0cbdde4 100644
  static _Atomic uint64_t g_dva_count, g_dva_since_write;   // pipelines in the archive (the file's, from its .hdr, + those added in this run); added since the last good write
  static _Atomic int g_dva_writing;   // dva_write holds or wants g_dva_rw: a lookup misses at once
  static _Atomic int g_dva_ending, g_dva_saving;
-@@ -325,6 +325,7 @@ static int dva_on(void) {
+@@ -326,6 +326,7 @@ static int dva_on(void) {
                  g_dva_secs = dva_env_u("DM_PSO_ARCHIVE_SECS", 60, 1, 86400);
                  g_dva_count_cap = dva_env_u("DM_PSO_ARCHIVE_COUNT", DVA_COUNT_DEFAULT, 1, 100000);
                  g_dva_guard = dva_env_u("DM_PSO_ARCHIVE_GUARD_MB", DVA_GUARD_MB_DEFAULT, 0, 65536) << 20;
@@ -87,7 +88,7 @@ index 2576ba5..0cbdde4 100644
                  NSMutableString *gpu = [NSMutableString string];
                  NSString *an = nil; if (@available(iOS 14.0, macOS 11.0, *)) an = g_dev.architecture.name;
                  NSString *w = an ?: g_dev.name; for (NSUInteger i = 0; i < w.length && gpu.length < 24; i++) { unichar c = [w characterAtIndex:i]; if (isalnum(c)) [gpu appendFormat:@"%C", c]; }
-@@ -470,12 +471,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+@@ -471,12 +472,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
           (unsigned long long)atomic_load(&g_dva_count), (unsigned long long)g_dva_count_cap, atomic_load(&g_dva_size) / 1048576.0, g_dva_cap / 1048576.0);
  }
  static int dva_add(NSArray *it) {   // one descriptor into the archive, under the write lock; 1 when added
@@ -109,7 +110,7 @@ index 2576ba5..0cbdde4 100644
      @autoreleasepool {
          if (kind == 0) ok = [g_dva_ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
          else if (kind == 1) ok = [g_dva_ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err];
-@@ -562,9 +568,30 @@ static void dva_offer(int kind, id d) {
+@@ -563,9 +569,30 @@ static void dva_offer(int kind, id d) {
      if (!dva_storable(kind, d)) return;
      os_unfair_lock_lock(&g_dva_lk);
      if (g_dva_capped) { os_unfair_lock_unlock(&g_dva_lk); return; }
@@ -143,7 +144,7 @@ index 2576ba5..0cbdde4 100644
      os_unfair_lock_unlock(&g_dva_lk);
  }
  // mtl_arch_save's part (going to the background, the graceful exit, atexit). Going to the background (wait_ms <= 0, nothing waits for it): inside a background task, what is already
-@@ -15859,7 +15886,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -16525,7 +16552,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
      d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
      float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
      d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
@@ -159,7 +160,7 @@ index 2576ba5..0cbdde4 100644
      if (g_aniso_floor < 0) {
          g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
          if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
-@@ -31824,8 +31858,8 @@ static void dispatch_(const p_dispatch *dp) {
+@@ -34301,8 +34335,8 @@ static void dispatch_(const p_dispatch *dp) {
      image_prepare(pr, 0x20);
      // NDVE needs the prepared bindings and sees the whole sequence even when a translated pipeline is unavailable.
      if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;
@@ -170,10 +171,10 @@ index 2576ba5..0cbdde4 100644
      // in the frame: the replay waits for the GPU (as an indirect-count multi-draw does, mdi_wait) and reads it. Mario Kart World's spilled dispatches are all direct, of 1 to 3 workgroups
      uint64_t tg_groups = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 5d5e67d..1d21bdc 100644
+index 6bf444a1..a5101311 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1640,3 +1640,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
+@@ -1657,3 +1657,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
  .PHONY: check_t_pso_seed_gz
  check_t_pso_seed_gz: t_pso_seed_gz
  	MTL_DEBUG_LAYER=1 ./t_pso_seed_gz
@@ -186,7 +187,7 @@ index 5d5e67d..1d21bdc 100644
 +	./t_perf_tuning
 diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
 new file mode 100644
-index 0000000..5936e53
+index 00000000..5936e53c
 --- /dev/null
 +++ b/dm/gfx/tests/t_perf_tuning.m
 @@ -0,0 +1,44 @@
@@ -235,10 +236,10 @@ index 0000000..5936e53
 +    return 0;
 +}
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
-index ff19a73..cfc1efa 100644
+index ba4878db..9f331272 100644
 --- a/dm/host/hle_svc.c
 +++ b/dm/host/hle_svc.c
-@@ -217,12 +217,6 @@ static void *guest_file_thread(void *arg) {
+@@ -174,12 +174,6 @@ static void *guest_file_thread(void *arg) {
      for (unsigned sec = 1; !bg_sleep(1); sec++) {
          struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
          if (g_gf_n && sec % 10 == 0) guest_file_sweep();
@@ -251,7 +252,7 @@ index ff19a73..cfc1efa 100644
          int fs_ok = 0;
          if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
          else {
-@@ -231,7 +225,22 @@ static void *guest_file_thread(void *arg) {
+@@ -188,7 +182,22 @@ static void *guest_file_thread(void *arg) {
              if (nb > 0 && g_gf_bss[0].nfds > 0) fs_ok = !fstatfs(g_gf_bss[0].fds[0], &fs);
              pthread_mutex_unlock(&g_gf_bss_mu);
          }
@@ -275,7 +276,7 @@ index ff19a73..cfc1efa 100644
          if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
              if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
              if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
-@@ -253,9 +262,11 @@ static void *guest_file_thread(void *arg) {
+@@ -209,9 +218,11 @@ static void *guest_file_thread(void *arg) {
          pthread_mutex_unlock(&g_gf_bss_mu);
          int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
          if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);

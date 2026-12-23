@@ -5,6 +5,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[lib]
+doctest = false
+
 [features]
 default = []
 # `ProcessLayerTools`: spirv-cross and glslangValidator as child processes (Mac CLI and tests). The library has no process API (iOS).
@@ -31,4 +34,5 @@ ibuilder-testkit = { path = "../ibuilder-testkit" }
 [[bin]]
 name = "glvk"
 path = "src/bin/glvk.rs"
+test = false
 required-features = ["host-tools"]

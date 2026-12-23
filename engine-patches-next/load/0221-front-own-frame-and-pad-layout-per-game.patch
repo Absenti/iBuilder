@@ -1,0 +1,157 @@
+G-4.3: the player's own landscape frame (DM_VIEWPORT_CUSTOM, _SCALE, _X, _Y) is applied to the pad's layout, so touches are read on the picture as the app shows it.
+C-4.4: the pad / Tap pick is kept in the game's settings (row pad_layout_preset, "2d" or "tap", read back as DM_PROF_PAD_LAYOUT). Needs engine-patches-next/0681.
+
+--- a/load/front_logic.h
++++ b/load/front_logic.h
+@@ -1,6 +1,40 @@
+ // load/front_logic.h — what the host's front end decides without UIKit, as pure functions (tested on the Mac:
+ // load/tests/test_front_logic.m).
+ #pragma once
++#import <UIKit/UIKit.h>
++#include <math.h>
++#include <stdlib.h>
++#import "DmLayout.h"
+ 
+ // The rate a game can be shown at on a screen: Low Power Mode holds a ProMotion screen at 60 Hz.
+ static inline int front_screen_rate(int max_fps, int low_power) { return low_power && max_fps > 60 ? 60 : max_fps; }
++
++// The player's own landscape frame (DM_VIEWPORT_CUSTOM=1 and its SCALE, X, Y, each NULL when not set).
++typedef struct { BOOL on; double scale, x, y; } FrontViewport;
++static inline double front_number(const char *s, double fallback) {
++    char *end = NULL; double v = s && *s ? strtod(s, &end) : fallback;
++    return end && end != s && isfinite(v) ? v : fallback;
++}
++static inline FrontViewport front_viewport(const char *custom, const char *scale, const char *x, const char *y) {
++    return (FrontViewport){custom && !strcmp(custom, "1"), front_number(scale, 1), front_number(x, 0), front_number(y, 0)};
++}
++
++// Where the picture goes, on top of the engine's own layout (the whole picture, centred): the player's own landscape frame, else the
++// framing (0 Fit, 1 Fill, 2 Stretch). The app sizes its game view by the same rules (GameScreen.swift, PictureFitFallback) and the
++// gamepad reads a touch on this rectangle, so both must agree.
++static inline DmLayout front_picture_layout(DmLayout l, CGRect b, CGFloat aspect, int mode, FrontViewport v) {
++    BOOL overlay = !l.separated && b.size.width > b.size.height;
++    if (v.on && overlay) return dm_layout_custom_picture(l, b, v.scale, v.x, v.y);
++    if (mode == 2 && overlay) {
++        l.game = b; l.gameClip = b;   // the app's game view covers the screen and Core Animation scales the picture to it
++    } else if (mode == 1 && aspect > 0) {
++        CGRect box = l.separated ? l.gameClip : b;
++        if (box.size.width > 0 && box.size.height > 0) {
++            CGFloat w = box.size.width, h = box.size.height;
++            if (w / h > aspect) h = w / aspect; else w = h * aspect;
++            l.game = CGRectMake(floor(CGRectGetMidX(box) - w / 2), floor(CGRectGetMidY(box) - h / 2), w, h);
++            l.gameClip = box;
++        }
++    }
++    return l;
++}
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -218,18 +218,9 @@
+     BOOL duoPortrait = NO;
+     UIEdgeInsets gameInsets = dm_game_safe_insets(b, UIEdgeInsetsMake(top, left, bottom, right), duoPortrait);
+     DmLayout layout = dm_layout(b, gameInsets, NO, CGRectNull, aspect);
+-    int pmode = dm_front_picture_mode_get();   // kept for app compatibility after upstream v1.5.4 removed dm_layout_picture
+-    if (pmode == 2 && !layout.separated && width > height) {
+-        layout.game = b; layout.gameClip = b;   // the app's game view covers the screen and Core Animation scales the picture to it
+-    } else if (pmode == 1 && aspect > 0) {
+-        CGRect box = layout.separated ? layout.gameClip : b;
+-        if (box.size.width > 0 && box.size.height > 0) {
+-            CGFloat w = box.size.width, h = box.size.height;
+-            if (w / h > aspect) h = w / aspect; else w = h * aspect;
+-            layout.game = CGRectMake(floor(CGRectGetMidX(box) - w / 2), floor(CGRectGetMidY(box) - h / 2), w, h);
+-            layout.gameClip = box;
+-        }
+-    }
++    // no pad: the app asks where the picture goes on a TV, which the player's own frame on the phone does not change
++    FrontViewport own = pad ? front_viewport(getenv("DM_VIEWPORT_CUSTOM"), getenv("DM_VIEWPORT_SCALE"), getenv("DM_VIEWPORT_X"), getenv("DM_VIEWPORT_Y")) : (FrontViewport){0};
++    layout = front_picture_layout(layout, b, aspect, dm_front_picture_mode_get(), own);
+     layout.customControlsFullBounds = dm_layout_custom_controls_full_bounds(b, NO);
+     if (pad != NULL) {
+         UIView *view = (__bridge UIView *) pad;
+@@ -282,6 +273,19 @@
+     fprintf(stderr, "[front_pad] in-game menu: %s=%s (now, and kept for the next start)\n", env, value);
+ }
+ 
++// The pad layout is the game's: Tap picked in one handheld game must not start every other one without buttons, which is what the
++// engine's own preference (DmPadLayout, one for the whole app) did. DmGamepad.m asks with -1 and tells a pick (0 the pad, 2 Tap);
++// at the start it reads DM_PROF_PAD_LAYOUT, which the game's settings give from this same row.
++int dm_pad_layout_keep(int layout)
++{
++    if (layout >= 0) {
++        const char *v = layout == 2 ? "tap" : "2d";
++        setting_keep("pad_layout_preset", v);
++        setenv("DM_PROF_PAD_LAYOUT", v, 1);   // a pad made again before the next start
++    }
++    return 1;
++}
++
+ static BOOL env_on(const char *env, BOOL fallback)
+ {
+     const char *e = getenv(env);
+--- a/load/tests/run_tests.sh
++++ b/load/tests/run_tests.sh
+@@ -9,7 +9,7 @@
+ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+ rc=0
+ INC=(-I"$ENGINE/dm/ios/tests/pad_geometry" -I"$ENGINE/dm/ios/Sources" -I"$ENGINE/dm/host" -I"$HERE/..")
+-for t in touch_layout pad_remap; do
++for t in touch_layout pad_remap front_logic; do
+     [ -f "$HERE/test_$t.m" ] || continue
+     clang -x objective-c -fobjc-arc -Wall -Werror -Wno-unused-function "${INC[@]}" "$HERE/test_$t.m" -framework Foundation -framework CoreGraphics -o "$T/$t" || { echo "FAIL: $t did not build"; rc=1; continue; }
+     "$T/$t" || rc=1
+--- a/load/tests/test_front_logic.m
++++ b/load/tests/test_front_logic.m
+@@ -0,0 +1,53 @@
++// load/front_logic.h on the Mac. Built and run by load/tests/run_tests.sh; every line starting with FAIL is a broken rule.
++#import "front_logic.h"
++#include <stdio.h>
++
++static int g_fail;
++#define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
++static BOOL near_rect(CGRect a, CGRect b) {
++    return fabs(a.origin.x - b.origin.x) < 1.01 && fabs(a.origin.y - b.origin.y) < 1.01 && fabs(a.size.width - b.size.width) < 0.01 && fabs(a.size.height - b.size.height) < 0.01;
++}
++// The app's frame: HostCapabilities.swift PictureFitFallback.customLandscapeFrame, in C
++static CGRect app_frame(CGRect b, double s, double x, double y, double aspect) {
++    s = fmin(fmax(s, 0.6), 1); x = fmin(fmax(x, -1), 1); y = fmin(fmax(y, -1), 1);
++    double fw = b.size.width / b.size.height > aspect ? b.size.height * aspect : b.size.width, w = fw * s, h = fw / aspect * s;
++    return CGRectMake(fmax(b.size.width - w, 0) * (1 + x) / 2, fmax(b.size.height - h, 0) * (1 + y) / 2, w, h);
++}
++
++int main(void) {
++    @autoreleasepool {
++        CGRect land = CGRectMake(0, 0, 932, 430), pad = CGRectMake(0, 0, 1194, 834), port = CGRectMake(0, 0, 430, 932);
++        UIEdgeInsets in = UIEdgeInsetsMake(0, 59, 21, 59);
++        FrontViewport off = {0};
++        double aspects[2] = {16.0 / 9.0, 4.0 / 3.0};
++
++        // the player's own frame: the rectangle the app gives its game view, whatever the framing says, and touches are read on it
++        const char *vals[4][3] = {{"0.60", "-1.00", "0.50"}, {"0.8", "1", "-1"}, {"5", "0", "nan"}, {NULL, "", "x"}};
++        double want[4][3] = {{0.6, -1, 0.5}, {0.8, 1, -1}, {5, 0, 0}, {1, 0, 0}};
++        for (int k = 0; k < 4; k++) for (int a = 0; a < 2; a++) for (int mode = 0; mode < 3; mode++) for (int s = 0; s < 2; s++) {
++            CGRect b = s ? pad : land;
++            DmLayout l = front_picture_layout(dm_layout(b, in, NO, CGRectNull, aspects[a]), b, aspects[a], mode, front_viewport("1", vals[k][0], vals[k][1], vals[k][2]));
++            CGRect r = app_frame(b, want[k][0], want[k][1], want[k][2], aspects[a]);
++            if (!near_rect(l.game, r) || !l.customPicture) FAIL("own frame %d mode %d: %g %g %g %g, the app has %g %g %g %g", k, mode, l.game.origin.x, l.game.origin.y, l.game.size.width, l.game.size.height, r.origin.x, r.origin.y, r.size.width, r.size.height);
++            CGPoint c = dm_game_touch_point(l.game, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)));
++            if (fabs(c.x - 0.5) > 0.01 || fabs(c.y - 0.5) > 0.01) FAIL("a touch at the picture's centre reads %g %g", c.x, c.y);
++        }
++        if (front_viewport("0", "0.6", "1", "1").on || front_viewport(NULL, "0.6", NULL, NULL).on) FAIL("the frame is on without DM_VIEWPORT_CUSTOM=1");
++
++        // portrait keeps the engine's split layout
++        DmLayout p0 = dm_layout(port, in, NO, CGRectNull, DM_PICTURE_16_9), p1 = front_picture_layout(p0, port, DM_PICTURE_16_9, 0, front_viewport("1", "0.6", "1", "1"));
++        if (!CGRectEqualToRect(p0.game, p1.game) || p1.customPicture) FAIL("portrait took the landscape frame");
++
++        // the framings, as before
++        DmLayout f = dm_layout(pad, in, NO, CGRectNull, DM_PICTURE_16_9);
++        if (!CGRectEqualToRect(front_picture_layout(f, pad, DM_PICTURE_16_9, 0, off).game, f.game)) FAIL("Fit moved the picture");
++        if (!CGRectEqualToRect(front_picture_layout(f, pad, DM_PICTURE_16_9, 2, off).game, pad)) FAIL("Stretch does not cover the screen");
++        CGRect fill = front_picture_layout(f, pad, DM_PICTURE_16_9, 1, off).game;
++        if (fill.size.height != pad.size.height || fill.size.width <= pad.size.width) FAIL("Fill does not cover the screen");
++
++        // the screen's rate
++        if (front_screen_rate(120, 0) != 120 || front_screen_rate(120, 1) != 60 || front_screen_rate(60, 1) != 60 || front_screen_rate(30, 1) != 30) FAIL("screen rate");
++        if (g_fail == 0) printf("ok: front logic\n");
++    }
++    return g_fail > 100 ? 100 : g_fail;
++}

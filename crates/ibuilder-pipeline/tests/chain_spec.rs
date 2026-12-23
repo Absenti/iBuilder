@@ -46,6 +46,7 @@ fn chain_fixture(extra_cfg: &str) -> Chain {
     fx.ctx.adapters = Adapters {
         nup: None,
         nsp: None,
+        dump: None,
         profile: Arc::new(MockProfile::new(TID, "main subsdk0 sdk")),
         rewriter: rw.clone(),
         shaders: Some(shaders.clone()),
@@ -1076,7 +1077,7 @@ fn the_ad_hoc_fallback_is_for_no_identity_only() {
     for rc in [10, 12, 13] {
         assert!(adhoc_fallback(rc), "rc {rc}: no identity on this install");
     }
-    for rc in [0, 11, 14, 20, 1, -1] {
+    for rc in [0, 11, 14, 15, 20, 1, -1] {
         assert!(!adhoc_fallback(rc), "rc {rc}: not a missing identity");
     }
 }
@@ -1249,4 +1250,299 @@ fn a_gpu_without_bc_boots_with_tex_bc_cpu_and_a_gpu_with_them_is_unchanged() {
     forced.fx.ctx.gpu_without_bc = true;
     assert!(run_chain(&mut forced.fx.ctx).all_ok());
     assert_eq!(forced.fx.env.get(BC_CPU_ENV).as_deref(), Some("1"));
+}
+
+/// A backend whose split counts every copy of a shader (40) while the build makes the distinct ones, and with a GL / Vulkan layer that answers as told.
+struct LayerBackend {
+    mock: MockShaders,
+    layer: Option<Result<bool, &'static str>>,
+    layers: std::sync::atomic::AtomicUsize,
+    named: std::sync::Mutex<Option<&'static str>>,
+    version: std::sync::Mutex<&'static str>,
+    /// a Vulkan game that makes its shaders while it runs: as many as its capture folder holds
+    runtime: bool,
+}
+impl LayerBackend {
+    fn new(shaders: usize, layer: Option<Result<bool, &'static str>>) -> Arc<LayerBackend> {
+        Arc::new(LayerBackend {
+            mock: MockShaders {
+                shaders,
+                ..Default::default()
+            },
+            layer,
+            layers: Default::default(),
+            named: Default::default(),
+            version: std::sync::Mutex::new("lv"),
+            runtime: false,
+        })
+    }
+}
+impl ShaderBackend for LayerBackend {
+    fn split_version(&self) -> String {
+        self.mock.split_version()
+    }
+    fn split(
+        &self,
+        req: &SplitRequest<'_>,
+        log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::error::Result<SplitResult> {
+        let r = self.mock.split(req, log)?;
+        Ok(SplitResult {
+            shaders: r.shaders * 8,
+            ..r
+        })
+    }
+    fn build(
+        &self,
+        req: &BuildRequest<'_>,
+        progress: &mut dyn FnMut(&str),
+    ) -> ibuilder_pipeline::error::Result<std::path::PathBuf> {
+        let r = self.mock.build(req, progress);
+        progress("compiling RT library: 0/2 shaders");
+        r
+    }
+    fn live_translate(
+        &self,
+        req: &LiveRequest<'_>,
+        log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::error::Result<LiveResult> {
+        self.mock.live_translate(req, log)
+    }
+    fn layer_version(&self) -> String {
+        if self.layer.is_some() {
+            self.version.lock().unwrap().to_string()
+        } else {
+            "-".into()
+        }
+    }
+    fn build_layer(
+        &self,
+        req: &LayerRequest<'_>,
+        _log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::error::Result<Option<LayerResult>> {
+        self.layers.fetch_add(1, Ordering::SeqCst);
+        *self.named.lock().unwrap() = req.named;
+        match self.layer {
+            Some(Ok(true)) => {
+                let n = match req.vk_capture {
+                    _ if !self.runtime => 1,
+                    Some(d) => fs::read_dir(d)?.count(),
+                    None => 0,
+                };
+                write(
+                    req.out_dir.join("vk/vk_shaders.tsv"),
+                    format!("# table\n{}", "k\tvert\n".repeat(n)),
+                );
+                Ok(Some(LayerResult {
+                    api: "vk".into(),
+                    shaders: n,
+                    ..Default::default()
+                }))
+            }
+            Some(Err(why)) => Err(ibuilder_pipeline::error::PipelineError::failed(why)),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// C-2.16: pack.txt counts the shaders of the library, not every copy the split met.
+#[test]
+fn the_pack_says_how_many_shaders_were_built() {
+    let mut c = chain_fixture("");
+    c.fx.ctx.adapters.shaders = Some(LayerBackend::new(5, None));
+    let rep = run_chain(&mut c.fx.ctx);
+    assert!(rep.all_ok(), "{:?}", c.fx.log.lines());
+    let t = fs::read_to_string(c.fx.p(&format!("shaders/{TID}/pack.txt"))).unwrap();
+    assert!(t.contains("\nshaders\t5\n"), "{t}");
+}
+
+/// C-5.21: a GL / Vulkan library that could not be made is a failed build, not « nothing to build ».
+#[test]
+fn a_layer_library_that_fails_is_a_failed_build() {
+    let mut c = chain_fixture("");
+    c.fx.ctx.adapters.shaders = Some(LayerBackend::new(0, Some(Err("glslang refused"))));
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_NO_SHADER_LIBRARY, "{:?}", rep.status);
+    assert!(rep.status["shaders"].contains("glslang refused"));
+    assert!(!c.fx.p("gameapp.framework").exists(), "not « ready »");
+    assert!(
+        !c.fx.p(&format!("shaders/{TID}.none")).exists(),
+        "the next build tries again"
+    );
+    // a backend that finds no such shader either: nothing to build, as before
+    let mut c = chain_fixture("");
+    c.fx.ctx.adapters.shaders = Some(LayerBackend::new(0, Some(Ok(false))));
+    assert_eq!(run_chain(&mut c.fx.ctx).rc, RC_OK);
+}
+
+/// C2-C-2.12, stages 3 to 4: a rebuild whose framework cannot be made (here: not signed) leaves the game the library its kept framework is played with; the new one waits, serves the next
+/// build, which translates nothing, and takes the old one's place with the framework it was made for.
+#[test]
+fn the_new_library_takes_its_place_with_the_framework() {
+    use ibuilder_pipeline::shaders::{ensure_shaders_for_boot, shaders_will_build};
+    const NEW: &str = "b-cc0f2129e1de.img";
+    // (the library the game has, what the rebuild makes: a library, or « no shader »)
+    for (old, shaders) in [(NEW, 5), ("b-19d183a2b462.img", 5), (NEW, 0), ("", 5)] {
+        let mut c = chain_fixture("keep_exefs=1\n");
+        let pack = c.fx.p(&format!("shaders/{TID}"));
+        let staged = c.fx.p(&format!("shaders/{TID}.work/staged"));
+        let marker = c.fx.p(&format!("shaders/{TID}.none"));
+        if old.is_empty() {
+            write(&marker, "the split found 0 shaders\ndlc -\nsplit older\n");
+        } else {
+            write(pack.join(old), "OLD");
+            write(pack.join("shader_map.tsv"), rows(3));
+            write(
+                pack.join("pack.txt"),
+                "made\ton this device\nsplit\tolder\n",
+            );
+        }
+        let mock = Arc::new(MockShaders {
+            shaders,
+            ..Default::default()
+        });
+        c.fx.ctx.adapters.shaders = Some(mock.clone());
+        c.fx.ctx.adapters.signer = Arc::new(MockSigner { rc: 12 });
+        let before = ibuilder_pipeline::testutil::tree_listing(&pack);
+        let rep = run_chain(&mut c.fx.ctx);
+        assert_eq!(rep.rc, RC_NO_FRAMEWORK, "{:?}", c.fx.log.lines());
+        assert_eq!(
+            ibuilder_pipeline::testutil::tree_listing(&pack),
+            before,
+            "{old} {shaders}"
+        );
+        assert_eq!(marker.exists(), old.is_empty());
+        assert!(staged.is_dir());
+        if old == NEW {
+            // « Jouer » on the kept game meanwhile: its own library, and the other one still waits
+            let r = ensure_shaders_for_boot(&mut c.fx.ctx).unwrap();
+            assert_eq!(r.as_deref(), Some(pack.as_path()));
+            assert!(staged.is_dir());
+        }
+        // the certificate is there: the build again
+        let (splits, builds) = (
+            mock.splits.load(Ordering::SeqCst),
+            mock.builds.load(Ordering::SeqCst),
+        );
+        assert_eq!(shaders_will_build(&c.fx.ctx), shaders == 0);
+        c.fx.ctx.adapters.signer = Arc::new(MockSigner { rc: 0 });
+        write(c.fx.p("gameapp.running"), "marker");
+        let rep = run_chain(&mut c.fx.ctx);
+        assert_eq!(rep.rc, RC_OK, "{:?}", c.fx.log.lines());
+        assert!(c.fx.p("gameapp.framework").is_file());
+        assert!(!staged.exists() && !staged.parent().unwrap().exists());
+        assert_eq!(mock.builds.load(Ordering::SeqCst), builds);
+        if shaders == 0 {
+            assert!(marker.is_file() && !pack.exists());
+        } else {
+            assert_eq!(mock.splits.load(Ordering::SeqCst), splits, "not read again");
+            assert!(!marker.exists());
+            assert_eq!(
+                fs::read_to_string(pack.join(NEW)).unwrap(),
+                "MOCK-IMAGE",
+                "{old}"
+            );
+            assert!(old == NEW || old.is_empty() || !pack.join(old).exists());
+        }
+        assert!(!shaders_will_build(&c.fx.ctx));
+    }
+}
+
+/// C2-C-1.20: Super Mario Galaxy's files hold no SPIR-V, it makes its shaders while it runs. Its first build succeeds with an empty library, the boot captures (the folder is there, whatever
+/// the profile carries), and the next build translates what was captured.
+#[test]
+fn a_vulkan_game_that_makes_its_shaders_is_built_booted_and_built_again_from_its_captures() {
+    use ibuilder_pipeline::shaders::{build_shaders, ensure_shaders_for_boot, shaders_will_build};
+    let mut c = chain_fixture("keep_exefs=1\n");
+    let mut b = LayerBackend::new(0, Some(Ok(true)));
+    Arc::get_mut(&mut b).unwrap().runtime = true;
+    c.fx.ctx.adapters.shaders = Some(b.clone());
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_OK, "{:?}", c.fx.log.lines());
+    assert!(rep.all_ok() && c.fx.p("gameapp.framework").is_file());
+    let pack = c.fx.p(&format!("shaders/{TID}"));
+    assert_eq!(ibuilder_pipeline::layers::layer_of(&pack), Some("vk"));
+    assert!(!c.fx.p(&format!("shaders/{TID}.none")).exists());
+    assert_eq!(
+        ensure_shaders_for_boot(&mut c.fx.ctx).unwrap().as_deref(),
+        Some(pack.as_path())
+    );
+    ibuilder_pipeline::profile::set_game_env(&c.fx.ctx);
+    let captures = c.fx.p(&format!("games/{TID}/vk_capture"));
+    assert_eq!(
+        c.fx.env.get("DM_VK_CAPTURE").as_deref(),
+        Some(captures.to_string_lossy().as_ref())
+    );
+    let made = b.layers.load(Ordering::SeqCst);
+    assert!(!shaders_will_build(&c.fx.ctx), "nothing captured yet");
+    write(captures.join("0011223344556677.spv"), "spirv");
+    assert!(shaders_will_build(&c.fx.ctx));
+    build_shaders(&mut c.fx.ctx).unwrap().expect("a library");
+    assert_eq!(b.layers.load(Ordering::SeqCst), made + 1);
+    let table = fs::read_to_string(pack.join("vk/vk_shaders.tsv")).unwrap();
+    assert_eq!(table.lines().filter(|l| !l.starts_with('#')).count(), 1);
+    assert!(!shaders_will_build(&c.fx.ctx));
+}
+
+/// C-4.5 and C-5.10: `graphics vulkan` in the profile goes to the layer whatever NVN shaders the game carries, replaces the NVN library an earlier app made, and a collection's
+/// layer pack is not made again at the next build.
+#[test]
+fn a_profile_that_names_vulkan_gets_the_layer_library_once() {
+    use ibuilder_pipeline::shaders::{build_shaders, ensure_shaders_for_boot, shaders_will_build};
+    let mut c = chain_fixture("");
+    let docs = c.fx.docs().to_path_buf();
+    let table = docs.join(format!("profile-derived/{TID}/game.tsv"));
+    let rows = format!("title_id\t{TID}\nmodules\tmain subsdk0 sdk\n");
+    write(&table, &rows);
+    c.fx.profile(&format!("title_id\t{TID}\n"));
+    write(docs.join("extract/romfs_programs/1.img"), "sibling");
+    let b = LayerBackend::new(5, Some(Ok(true)));
+    c.fx.ctx.adapters.shaders = Some(b.clone());
+    // no `graphics` row: the NVN split, as ever
+    build_shaders(&mut c.fx.ctx).unwrap().expect("a library");
+    assert_eq!(b.mock.splits.load(Ordering::SeqCst), 1);
+    assert!(!shaders_will_build(&c.fx.ctx));
+
+    write(&table, format!("{rows}graphics\tvulkan\n"));
+    assert!(shaders_will_build(&c.fx.ctx));
+    let pack = build_shaders(&mut c.fx.ctx).unwrap().expect("a library");
+    assert_eq!(ibuilder_pipeline::layers::layer_of(&pack), Some("vk"));
+    assert!(!pack.join("b-cc0f2129e1de.img").exists());
+    assert_eq!(b.mock.splits.load(Ordering::SeqCst), 1, "not split again");
+
+    assert!(!shaders_will_build(&c.fx.ctx), "{:?}", c.fx.log.lines());
+    build_shaders(&mut c.fx.ctx).unwrap().expect("still there");
+    assert_eq!(b.layers.load(Ordering::SeqCst), 1, "made once");
+    assert_eq!(*b.named.lock().unwrap(), Some("vk"), "the layer to make");
+
+    // an app update with other layer sources: the installed game boots (its ExeFS is gone), and a build makes the library again
+    *b.version.lock().unwrap() = "lv2";
+    let exefs = docs.join("extract/ExeFS");
+    fs::rename(&exefs, docs.join("away")).unwrap();
+    assert_eq!(
+        ensure_shaders_for_boot(&mut c.fx.ctx).unwrap().as_deref(),
+        Some(pack.as_path())
+    );
+    assert_eq!(b.layers.load(Ordering::SeqCst), 1);
+    fs::rename(docs.join("away"), &exefs).unwrap();
+    assert!(shaders_will_build(&c.fx.ctx));
+    build_shaders(&mut c.fx.ctx).unwrap().expect("a library");
+    assert_eq!(b.layers.load(Ordering::SeqCst), 2);
+
+    // a corrected profile names the other layer: the library of the first is not the game's
+    write(&table, format!("{rows}graphics\tgl\n"));
+    assert!(shaders_will_build(&c.fx.ctx));
+    build_shaders(&mut c.fx.ctx).unwrap().expect("a library");
+    assert_eq!(*b.named.lock().unwrap(), Some("gl"));
+
+    // « no shader », said before the profile named a layer, does not hold any more
+    fs::remove_dir_all(&pack).unwrap();
+    write(&table, &rows);
+    c.fx.ctx.adapters.shaders = Some(LayerBackend::new(0, Some(Ok(false))));
+    assert!(build_shaders(&mut c.fx.ctx).unwrap().is_none());
+    assert!(!shaders_will_build(&c.fx.ctx));
+    write(&table, format!("{rows}graphics\tvulkan\n"));
+    c.fx.ctx.adapters.shaders = Some(b.clone());
+    assert!(shaders_will_build(&c.fx.ctx));
+    assert!(build_shaders(&mut c.fx.ctx).unwrap().is_some());
 }

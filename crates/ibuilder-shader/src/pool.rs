@@ -361,7 +361,7 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
                 .strip_prefix("texture2d<")
                 .and_then(|e| e.strip_suffix('>'))
                 .filter(|e| !e.is_empty() && e.bytes().all(|c| c.is_ascii_lowercase()));
-            let Some(el) = el else {
+            let Some(_el) = el else {
                 return Err(failed(
                     "pool_arrays",
                     format!("{}: unexpected wrapped 1D texture type {}", p.name, p.elem),
@@ -369,8 +369,10 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
             };
             structs.push_str(&format!(
                 "struct spvPoolRows_{n}\n{{\n    uint n;\n    ulong seen;\n    array<{e}, 1> e;\n}};\n\n\
-                 struct spvPoolBuffers_{n}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<{el}>, 1> e;\n}};\n\n\
-                 struct spvPool_{n}\n{{\n    uint n;\n    constant spvPoolRows_{n}* rows;\n    constant spvPoolBuffers_{n}* buffers;\n}};\n\n",
+                 struct spvPoolBuffers_{n}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<float>, 1> e;\n}};\n\n\
+                 struct spvPoolUBuffers_{n}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<uint>, 1> e;\n}};\n\n\
+                 struct spvPoolSBuffers_{n}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<int>, 1> e;\n}};\n\n\
+                 struct spvPool_{n}\n{{\n    uint n;\n    constant spvPoolRows_{n}* rows;\n    constant spvPoolBuffers_{n}* buffers;\n    constant spvPoolUBuffers_{n}* ubuffers;\n    constant spvPoolSBuffers_{n}* sbuffers;\n}};\n\n",
                 n = p.name,
                 e = p.elem,
             ));
@@ -1044,4 +1046,33 @@ pub fn pool_early_variant(src: &str) -> Option<&'static str> {
         return Some("read_only");
     }
     removed.then_some("standard")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_1d_pool_emits_float_uint_and_int_buffer_tables() {
+        let src = concat!(
+            "using namespace metal;\n",
+            "struct spvDescriptorSetBuffer0\n{\n",
+            "    array<texture2d<uint>, 4096> fp_t_cb0_40000001 [[id(0)]];\n",
+            "};\n",
+            "fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n",
+            "    uint4 v = spvDescriptorSet0.fp_t_cb0_40000001[1u].read(uint2(2u, 3u), 0u);\n",
+            "}\n",
+        );
+        let out = pool_arrays(src).unwrap();
+        assert!(out.contains("struct spvPoolBuffers_fp_t_cb0_40000001"));
+        assert!(out.contains("array<texture_buffer<float>, 1> e;"));
+        assert!(out.contains("struct spvPoolUBuffers_fp_t_cb0_40000001"));
+        assert!(out.contains("array<texture_buffer<uint>, 1> e;"));
+        assert!(out.contains("struct spvPoolSBuffers_fp_t_cb0_40000001"));
+        assert!(out.contains("array<texture_buffer<int>, 1> e;"));
+        assert!(out.contains("constant spvPoolUBuffers_fp_t_cb0_40000001* ubuffers;"));
+        assert!(out.contains("constant spvPoolSBuffers_fp_t_cb0_40000001* sbuffers;"));
+        assert!(out.contains("constant auto* ub = p->ubuffers;"));
+        assert!(out.contains("constant auto* sb = p->sbuffers;"));
+    }
 }

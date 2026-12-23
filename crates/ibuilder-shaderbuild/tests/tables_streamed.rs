@@ -7,6 +7,7 @@ use ibuilder_shader::tables::{c1_guard, cb_extent};
 use ibuilder_shaderbuild::tablerows::{c1_lines, cb_lines, rows_of};
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn per_shader_rows_assemble_to_the_whole_image_tables() {
     // `$TABLES_IMAGE`: another library image (a local real-data check), else the Grizzy sample
     let p = std::env::var("TABLES_IMAGE")

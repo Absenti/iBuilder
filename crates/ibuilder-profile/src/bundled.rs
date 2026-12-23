@@ -249,7 +249,11 @@ mod tests {
         );
         folder(&up, curated, &[("game.tsv", &table(curated))]);
         folder(&up, bad, &[("game.tsv", &table(bad).replace(bad, reg))]);
-        folder(&up, newer, &[("game.tsv", &(table(newer) + "arch\tx86\n"))]);
+        folder(
+            &up,
+            newer,
+            &[("game.tsv", &(table(newer) + "future_unknown_key\t1\n"))],
+        );
         folder(&up, lists, &[("pso_manifest.tsv", "")]);
         folder(&dest, curated, &[("game.tsv", "mine\n")]);
         let r = import(&up, &engine, &dest, "seedds/nxnative@abc").unwrap();
@@ -259,7 +263,7 @@ mod tests {
         assert_eq!(r.imported, [new]);
         let why: Vec<&str> = r.rejected.iter().map(|(_, w)| w.as_str()).collect();
         assert!(
-            why[0].contains("says title_id") && why[1].contains("arch"),
+            why[0].contains("says title_id") && why[1].contains("future_unknown_key"),
             "{why:?}"
         );
         let mut files: Vec<String> = fs::read_dir(dest.join(new))

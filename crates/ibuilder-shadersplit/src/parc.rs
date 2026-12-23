@@ -9,7 +9,10 @@ use crate::source::Source;
 use std::collections::BTreeMap;
 
 const SHADER_EXTENSIONS: [&[u8]; 4] = [b".cso", b".fxo", b".pso", b".vso"];
-const SHADER_MAGICS: [&[u8]; 4] = [b"GSCS4", b"GSFX4", b"GSPS4", b"GSVS4"];
+const EFFECT_MAGICS: [&[u8]; 2] = [b"GSFX4", b"GSFX5"];
+const SHADER_MAGICS: [&[u8]; 8] = [
+    b"GSFX4", b"GSFX5", b"GSCS4", b"GSPS4", b"GSVS4", b"GSCS5", b"GSPS5", b"GSVS5",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endian {
@@ -227,15 +230,16 @@ pub fn embedded_shaders(image: &[u8]) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
-/// `parc_shaders(data, label)`: GSFX4 effects index GLSLC outputs for the stages of one program.
+/// `parc_shaders(data, label)`: GSFX4 and GSFX5 share the same four offset/size pairs for one program.
 pub fn parc_shaders(data: &[u8], label: &str) -> Res<Vec<Shader>> {
-    if !data.starts_with(b"GSFX4") {
+    if !EFFECT_MAGICS.iter().any(|m| data.starts_with(m)) {
         return glslc_shaders(data, label, true, &[]);
     }
+    let magic = std::str::from_utf8(&data[..5]).unwrap_or("GSFX");
     if data.len() < 0x50
         || u32::from_le_bytes(data[0x0c..0x10].try_into().unwrap()) as usize != data.len()
     {
-        red!("{label}: invalid GSFX4 size");
+        red!("{label}: invalid {magic} size");
     }
     let mut stages: Vec<(St, Shader)> = Vec::new();
     let mut seen: BTreeMap<St, ()> = BTreeMap::new();
@@ -249,12 +253,12 @@ pub fn parc_shaders(data: &[u8], label: &str) -> Res<Vec<Shader>> {
             continue;
         }
         if start < end || start > data.len() || size > data.len() - start {
-            red!("{label}: invalid GSFX4 stage bounds");
+            red!("{label}: invalid {magic} stage bounds");
         }
         end = start + size;
         let entries = glslc_shaders(&data[start..end], &format!("{label}@{start:#x}"), true, &[])?;
         if entries.len() != 1 || seen.contains_key(&entries[0].st) {
-            red!("{label}: invalid GSFX4 program stages");
+            red!("{label}: invalid {magic} program stages");
         }
         let mut s = entries.into_iter().next().unwrap();
         seen.insert(s.st, ());
@@ -262,7 +266,7 @@ pub fn parc_shaders(data: &[u8], label: &str) -> Res<Vec<Shader>> {
         stages.push((s.st, s));
     }
     if stages.is_empty() {
-        red!("{label}: empty GSFX4 program");
+        red!("{label}: empty {magic} program");
     }
     Ok(stages.into_iter().map(|(_, s)| s).collect())
 }

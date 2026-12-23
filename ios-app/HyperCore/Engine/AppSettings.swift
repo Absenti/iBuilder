@@ -7,19 +7,89 @@ import Foundation
 enum AppSettings {
     static var url: URL { Engine.documents.appendingPathComponent("gameapp.settings.tsv") }
 
-    private static func rows() -> [(String, String)] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
-            let s = String(line)
-            if s.hasPrefix("#") { return ("#", s) }
-            guard let tab = s.firstIndex(of: "\t") else { return nil }
-            return (String(s[..<tab]).trimmingCharacters(in: .whitespaces),
-                    String(s[s.index(after: tab)...]).trimmingCharacters(in: .whitespaces))
+    private struct FileStamp: Equatable {
+        var path: String
+        var exists: Bool
+        var ino: UInt64
+        var size: Int64
+        var mtimeSec: Int
+        var mtimeNsec: Int
+    }
+
+    private struct Cache {
+        var stamp: FileStamp
+        var rows: [(String, String)]
+        var map: [String: String]
+    }
+
+    private static let cacheLock = NSLock()
+    private static let writeLock = NSLock()
+    private static var cache: Cache?
+
+    private static func fileStamp(for fileURL: URL) -> FileStamp {
+        let path = fileURL.path
+        var st = stat()
+        if stat(path, &st) == 0 {
+            return FileStamp(
+                path: path,
+                exists: true,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
         }
+        return FileStamp(path: path, exists: false, ino: 0, size: 0, mtimeSec: 0, mtimeNsec: 0)
+    }
+
+    private static func parse(_ text: String) -> ([(String, String)], [String: String]) {
+        var parsed: [(String, String)] = []
+        var map: [String: String] = [:]
+        for line in text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            let s = String(line)
+            if s.hasPrefix("#") {
+                parsed.append(("#", s))
+                continue
+            }
+            guard let tab = s.firstIndex(of: "\t") else { continue }
+            let k = String(s[..<tab]).trimmingCharacters(in: .whitespaces)
+            let v = String(s[s.index(after: tab)...]).trimmingCharacters(in: .whitespaces)
+            parsed.append((k, v))
+            if map[k] == nil { map[k] = v }
+        }
+        return (parsed, map)
+    }
+
+    private static func loaded() -> ([(String, String)], [String: String]) {
+        let fileURL = url
+        let stamp = fileStamp(for: fileURL)
+        cacheLock.lock()
+        if let c = cache, c.stamp == stamp {
+            let res = (c.rows, c.map)
+            cacheLock.unlock()
+            return res
+        }
+        cacheLock.unlock()
+
+        var parsed: ([(String, String)], [String: String]) = ([], [:])
+        if stamp.exists {
+            // a failed read is not an empty file: not kept, the next call reads again
+            guard let text = readText(fileURL) else { return parsed }
+            parsed = parse(text)
+        }
+        cacheLock.lock()
+        cache = Cache(stamp: stamp, rows: parsed.0, map: parsed.1)
+        cacheLock.unlock()
+        return parsed
+    }
+
+    /// As the Rust chain reads it: a stray non-UTF-8 byte does not hide the other rows.
+    private static func readText(_ fileURL: URL) -> String? {
+        (try? Data(contentsOf: fileURL)).map { String(decoding: $0, as: UTF8.self) }
     }
 
     static func string(_ key: String) -> String? {
-        rows().first(where: { $0.0 == key })?.1
+        loaded().1[key]
     }
 
     static func bool(_ key: String, default def: Bool) -> Bool {
@@ -29,11 +99,17 @@ enum AppSettings {
 
     static func set(_ key: String, bool value: Bool) { set(key, string: value ? "1" : "0") }
 
-    /// « Jouer vite » (`fast_boot_shaders=seen`, the essential shaders first) is the default for a build that has no explicit choice.
+    /// « Tous » (`fast_boot_shaders=off`, every shader of the game) is the default for a build that has no explicit choice.
     /// A stored row (`off`, `seen`, `no_effects`) is the user's choice and always wins.  The default is WRITTEN at the first build that
-    /// needs it so the Rust side (`shaderpack::fast_boot_wanted`, which keeps the cache the completing build needs) reads the same value.
-    /// The partial library is completed by the game's NEXT build (`shaders.rs`, `complete_partial`), not in the background.
-    static let fastBootDefault = "seen"
+    /// needs it so the Rust side (`shaderpack::fast_boot_wanted`) reads the same value, and not the game profile's own (`ios_seen_shaders`).
+    /// A partial library (« Essentiels ») is completed by the game's NEXT build (`shaders.rs`, `complete_partial`), not in the background.
+    static let fastBootDefault = "off"
+    /// « Essentiels » was the default until December 23, 2026, and written like a choice: such a row becomes « Tous », once.  « Essentiels » picked again after that stays.
+    static func moveToAllShaders() {
+        guard string("fast_boot_all_default") == nil else { return }
+        if string("fast_boot_shaders") == "seen" { set("fast_boot_shaders", string: fastBootDefault) }
+        set("fast_boot_all_default", bool: true)
+    }
     static var fastBootShaders: String { string("fast_boot_shaders") ?? fastBootDefault }
     @discardableResult
     static func resolveFastBootShaders() -> String {
@@ -45,12 +121,15 @@ enum AppSettings {
     static func set(_ key: String, string value: String) {
         let cleanKey = key.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
         let cleanVal = value.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        writeLock.lock()
+        defer { writeLock.unlock() }
         // a file there but unreadable (a read error, not a missing file): rewriting it with this one key would lose every other setting
-        if FileManager.default.fileExists(atPath: url.path), (try? String(contentsOf: url, encoding: .utf8)) == nil {
+        let current = readText(url)
+        if current == nil, FileManager.default.fileExists(atPath: url.path) {
             RunJournal.app("réglage « \(cleanKey) » non enregistré : gameapp.settings.tsv illisible")
             return
         }
-        var out = rows()
+        var out = parse(current ?? "").0
         if let i = out.firstIndex(where: { $0.0 == cleanKey }) { out[i].1 = cleanVal } else { out.append((cleanKey, cleanVal)) }
         let text = out.map { $0.0 == "#" ? $0.1 : "\($0.0)\t\($0.1)" }.joined(separator: "\n") + "\n"
         let tmp = url.appendingPathExtension("part")
@@ -69,6 +148,9 @@ enum AppSettings {
                 RunJournal.app("réglage « \(cleanKey) » non enregistré : \(error.localizedDescription)")
             }
         }
+        cacheLock.lock()
+        cache = nil
+        cacheLock.unlock()
     }
 }
 
@@ -115,10 +197,12 @@ enum UIPrefs {
         d.set(map, forKey: "library_last_played")
         d.set(tid, forKey: "library_last_played_id")
     }
+    static func lastPlayedSnapshot() -> [String: Double] {
+        (d.dictionary(forKey: "library_last_played") as? [String: Double]) ?? [:]
+    }
     static func lastPlayedTimestamp(for titleID: String?) -> Double {
         guard let tid = titleID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !tid.isEmpty else { return 0 }
-        let map = (d.dictionary(forKey: "library_last_played") as? [String: Double]) ?? [:]
-        return map[tid] ?? 0
+        return lastPlayedSnapshot()[tid] ?? 0
     }
     /// Games hidden from the library (their cloud copy stays on the Sources page).
     static var hidden: Set<String> {

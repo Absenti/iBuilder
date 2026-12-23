@@ -1,0 +1,2073 @@
+# iBuilderNX (Claude) 2026-12-23: upstream NX2Apple commits ffb899c0 67f11afa 7ccffa75 08d4fc70 0d5129fb 26f4b039 8bd608fa 655b3eb8, on this series
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -557,21 +557,48 @@ static void buf_bind_set(buf_bind_t *slot, GLuint name, buf_t *obj) {
+     samp_p sp; GLint maxlv, swz[4]; int smp_dirty, gen_mip;
+     GLint ifmt;   // GL base image format, including RGB images expanded to RGBA in Metal
+     buf_t *buffer;   // for GL_TEXTURE_BUFFER, the object survives until the texture is detached
+-    unsigned refs;   // 1 for g_texs slot plus one per framebuffer attachment (OpenGL §5.1.3)
++    unsigned refs;   // 1 for g_texs slot plus one per live context texture-unit binding or framebuffer attachment (OpenGL §5.1.3)
+ } tex_t;
++typedef struct { GLuint name; tex_t *obj; } tex_bind_t;
+ NAMES(tex_t, g_texs, g_ntexs, g_captexs)
+ static tex_t *tex_of(GLuint n) { return n && n < g_ntexs ? g_texs[n] : NULL; }
++static void tex_release(tex_t *t);
++static void tex_bind_set(tex_bind_t *slot, GLuint name, tex_t *obj) {
++    if (obj) obj->refs++;
++    tex_release(slot->obj);
++    slot->name = name;
++    slot->obj = obj;
++}
+ static GLuint tex_new(void) { GLuint n = name_new((void ***)&g_texs, &g_ntexs, &g_captexs, sizeof(tex_t)); g_texs[n]->refs = 1; return n; }
+ static tex_t *tex_at(GLuint n) { tex_t *t = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, n, sizeof(tex_t)); if (!t->refs) t->refs = 1; return t; }
+ // A sampler object (glGenSamplers): its parameters only; glBindSampler puts it on a unit (Mega Man Legacy Collection sets its filters and wraps on one per unit, none on its textures)
+-typedef struct { samp_p sp; } so_t;
++// refs: 1 for g_sos slot plus one per live context sampler-unit binding (OpenGL §5.1.3)
++typedef struct { samp_p sp; unsigned refs; } so_t;
++typedef struct { GLuint name; so_t *obj; } so_bind_t;
+ NAMES(so_t, g_sos, g_nsos, g_capsos)
+ static so_t *so_of(GLuint n) { return n && n < g_nsos ? g_sos[n] : NULL; }
++static void so_release(so_t *s) { if (s && --s->refs == 0) free(s); }
++static void so_bind_set(so_bind_t *slot, GLuint name, so_t *obj) {
++    if (obj) obj->refs++;
++    so_release(slot->obj);
++    slot->name = name;
++    slot->obj = obj;
++}
++static GLuint so_new(void) { GLuint n = name_new((void ***)&g_sos, &g_nsos, &g_capsos, sizeof(so_t)); g_sos[n]->sp = SAMP_P0; g_sos[n]->refs = 1; return n; }
+ 
+ // ifmt: the internal format glRenderbufferStorage was given, which GL_RENDERBUFFER_INTERNAL_FORMAT reports (0 before any storage: GL's initial value, GL_RGBA, or GL_RGBA4 in OpenGL ES)
++// refs: 1 for g_rbs slot plus one per live context GL_RENDERBUFFER binding or framebuffer attachment (OpenGL §5.1.3)
+ typedef struct { int fmt; GLint ifmt; uint32_t w, h; __strong id<MTLTexture> tex, linear_rt; uint64_t gen; uint8_t bound; unsigned refs; } rb_t;
++typedef struct { GLuint name; rb_t *obj; } rb_bind_t;
+ NAMES(rb_t, g_rbs, g_nrbs, g_caprbs)
+ static rb_t *rb_of(GLuint n) { return n && n < g_nrbs ? g_rbs[n] : NULL; }
++static void rb_release(rb_t *r);
++static void rb_bind_set(rb_bind_t *slot, GLuint name, rb_t *obj) {
++    if (obj) obj->refs++;
++    rb_release(slot->obj);
++    slot->name = name;
++    slot->obj = obj;
++}
+ static GLuint rb_new(void) { GLuint n = name_new((void ***)&g_rbs, &g_nrbs, &g_caprbs, sizeof(rb_t)); g_rbs[n]->refs = 1; return n; }
+ static rb_t *rb_at(GLuint n) { rb_t *r = name_at((void ***)&g_rbs, &g_nrbs, &g_caprbs, n, sizeof(rb_t)); if (!r->refs) r->refs = 1; return r; }
+ 
+@@ -662,9 +689,10 @@ static int sp_check(GLuint n, int prog, const char *fn) {
+ #define NCLIP 8
+ typedef struct {
+     buf_bind_t array_buf, uniform_buf, texture_buf, pack_buf, unpack_buf;
+-    GLuint rb, fb, read_fb, prog, vao; int unit;
++    rb_bind_t rb;
++    GLuint fb, read_fb, prog, vao; int unit;
+     struct { buf_bind_t buf; GLintptr off; GLsizeiptr size; } ubo[NUBO];   // glBindBufferRange / Base (size 0: the whole buffer)
+-    struct { GLuint t2d, tcube, t3d, t2da, tbuf, samp; } units[NUNITS];   // samp: the sampler object bound to the unit (glBindSampler), 0 for the texture's own parameters
++    struct { tex_bind_t t2d, tcube, t3d, t2da, tbuf; so_bind_t samp; } units[NUNITS];   // samp: the sampler object bound to the unit (glBindSampler), 0 for the texture's own parameters
+     float clear_c[4], blend_c[4]; double clear_d; int clear_s;
+     uint8_t cmask[NGL_COLORS], default_read;
+     GLenum default_draw;
+@@ -686,7 +714,7 @@ static int sp_check(GLuint n, int prog, const char *fn) {
+        .swap_interval = 1, .psize = 1, .dfar = 1, .sample_mask = UINT32_MAX, \
+        .va = {{0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, \
+               {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}}}
+-static void state_release_buffers(gl_state *s) {
++static void state_release_objects(gl_state *s) {
+     buf_bind_set(&s->array_buf, 0, NULL);
+     buf_bind_set(&s->uniform_buf, 0, NULL);
+     buf_bind_set(&s->texture_buf, 0, NULL);
+@@ -696,10 +724,19 @@ static void state_release_buffers(gl_state *s) {
+         buf_bind_set(&s->ubo[i].buf, 0, NULL);
+         s->ubo[i].off = 0; s->ubo[i].size = 0;
+     }
++    rb_bind_set(&s->rb, 0, NULL);
++    for (int u = 0; u < NUNITS; u++) {
++        tex_bind_set(&s->units[u].t2d, 0, NULL);
++        tex_bind_set(&s->units[u].tcube, 0, NULL);
++        tex_bind_set(&s->units[u].t3d, 0, NULL);
++        tex_bind_set(&s->units[u].t2da, 0, NULL);
++        tex_bind_set(&s->units[u].tbuf, 0, NULL);
++        so_bind_set(&s->units[u].samp, 0, NULL);
++    }
+ }
+ static gl_state S = GL_STATE_DEFAULT;
+ static vao_t *cur_vao(void) { return S.vao && S.vao < g_nvaos && g_vaos[S.vao] ? g_vaos[S.vao] : &g_vao0; }
+-static GLuint *unit_slot(int unit, GLenum target) {   // a unit's binding of a texture target (a cube face names the cube); NULL for a target this layer does not have
++static tex_bind_t *unit_slot(int unit, GLenum target) {   // a unit's binding of a texture target (a cube face names the cube); NULL for a target this layer does not have
+     if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) target = GL_TEXTURE_CUBE_MAP;
+     if (unit < 0 || unit >= NUNITS) return NULL;
+     switch (target) {
+@@ -709,7 +746,7 @@ static void state_release_buffers(gl_state *s) {
+     }
+     return NULL;
+ }
+-static tex_t *bound_tex(GLenum target) { GLuint *s = unit_slot(S.unit, target); return s ? tex_of(*s) : NULL; }
++static tex_t *bound_tex(GLenum target) { tex_bind_t *s = unit_slot(S.unit, target); return s ? s->obj : NULL; }
+ 
+ // ---------- The window surface ----------
+ #define NWIN 3
+@@ -1032,8 +1069,7 @@ static MTLTextureSwizzleChannels tex_swz(const tex_t *t) {
+     return s;
+ }
+ // The Metal sampler a draw uses for texture t on a unit: the bound sampler object's parameters when there is one, else the texture's own (kept on the texture until they change)
+-static id<MTLSamplerState> tex_sampler(tex_t *t, GLuint samp) {
+-    so_t *so = so_of(samp);
++static id<MTLSamplerState> tex_sampler(tex_t *t, so_t *so) {
+     if (so) return samp_state(&so->sp, t);
+     if (t->smp_dirty || !t->smp) { t->smp = samp_state(&t->sp, t); t->smp_dirty = 0; }
+     return t->smp;
+@@ -1580,15 +1616,15 @@ static void ff_bind(void) {
+     ff_fu f = {0};
+     id<MTLTexture> texture = g_tex0;
+     id<MTLSamplerState> sampler = g_samp0;
+-    tex_t *t = tex_of(S.units[0].t2d);
+-    so_t *so = so_of(S.units[0].samp);
++    tex_t *t = S.units[0].t2d.obj;
++    so_t *so = S.units[0].samp.obj;
+     if ((F.tex2d & 1) && t && ff_texture_complete(t, so ? so->sp.minf : t->sp.minf) && t->tex) {
+         GLenum mode = F.env[0];
+         f.tex = 1; f.env = mode == GL_REPLACE ? 1 : mode == GL_DECAL ? 2 : mode == GL_BLEND ? 3 : mode == GL_ADD ? 4 : 0;
+         f.has_c = t->fmt != F_A8;
+         f.has_a = t->fmt != F_L8 && t->fmt != F_BC1_RGB && t->ifmt != GL_RGB && t->ifmt != GL_RGB8 && t->ifmt != GL_RGB565 && t->ifmt != 3;
+         memcpy(f.envc, F.envc[0], sizeof f.envc);
+-        texture = t->tex; sampler = tex_sampler(t, S.units[0].samp); t->use = g_serial;
++        texture = t->tex; sampler = tex_sampler(t, so); t->use = g_serial;
+     }
+     if (F.tex2d & ~1u) RED1("GL_TEXTURE_2D enabled on texture unit %d: the fixed pipeline textures from unit 0 only", __builtin_ctz(F.tex2d & ~1u));
+     if (F.atest) { f.atest = 1; f.afunc = (int32_t)(F.afunc - GL_NEVER); f.aref = F.aref; }
+@@ -1613,8 +1649,8 @@ static void ff_bind(void) {
+         g_ffp.linked = 1;
+         GLOG("fixed pipeline: the first draw with no program current");
+     }
+-    tex_t *t = tex_of(S.units[0].t2d);
+-    so_t *so = so_of(S.units[0].samp);
++    tex_t *t = S.units[0].t2d.obj;
++    so_t *so = S.units[0].samp.obj;
+     if ((F.tex2d & 1) && t && ff_texture_complete(t, so ? so->sp.minf : t->sp.minf) && !t->made) tex_make(t, 0);
+     return &g_ffp;
+ }
+@@ -1707,10 +1743,11 @@ static void bind_uniforms_textures(prog_t *p) {
+             if (unit < 0 || unit >= NUNITS) unit = 0;
+             GLenum target = u->type == T_SAMPCUBE ? GL_TEXTURE_CUBE_MAP : u->type == T_SAMP3D ? GL_TEXTURE_3D :
+                             u->type == T_SAMP2DARR ? GL_TEXTURE_2D_ARRAY : u->type == T_SAMPBUF ? GL_TEXTURE_BUFFER : GL_TEXTURE_2D;
+-            tex_t *t = tex_of(*unit_slot(unit, target));
++            tex_bind_t *slot = unit_slot(unit, target);
++            tex_t *t = slot ? slot->obj : NULL;
+             id<MTLTexture> tx = nil; id<MTLSamplerState> sm = g_samp0;
+             if (target == GL_TEXTURE_BUFFER) tx = texture_buffer(t);
+-            else if (t && (t->made || tex_make(t, 0)) && t->tex) { tx = t->tex; sm = tex_sampler(t, S.units[unit].samp); t->use = g_serial; }
++            else if (t && (t->made || tex_make(t, 0)) && t->tex) { tx = t->tex; sm = tex_sampler(t, S.units[unit].samp.obj); t->use = g_serial; }
+             if (!tx) tx = u->type == T_SAMPCUBE ? g_cube0 : u->type == T_SAMP3D ? g_tex3d0 :
+                           u->type == T_SAMP2DARR ? g_arr0 : u->type == T_USAMP2D ? g_uint0 : g_tex0;
+             static int dl = -1; if (dl < 0) dl = getenv("DM_GL_DRAWLOG") != NULL;
+@@ -1827,7 +1864,7 @@ static int draw_setup(void) {
+                 for (int k = 0; k < p->nu; k++) GLOG("   uniform %s type %u count %u unit %d (offset vertex %d fragment %d)", p->u[k].name, p->u[k].type, p->u[k].count, p->u[k].unit, p->u[k].off[0], p->u[k].off[1]); } }
+           // The textures the samplers point at: a full-screen composite of a 1280x720 surface must show that size in unit 0
+           { char line[512]; size_t o = 0;
+-            for (int i = 0; i < 16; i++) { GLuint tn = S.units[i].t2d; tex_t *t = tex_of(tn); if (!t || !t->tex) continue;
++            for (int i = 0; i < 16; i++) { GLuint tn = S.units[i].t2d.name; tex_t *t = S.units[i].t2d.obj; if (!t || !t->tex) continue;
+               o += snprintf(line + o, sizeof line - o, "%s%d: tex %u %ux%u fmt %lu", o ? ", " : "", i, tn, (unsigned)t->tex.width, (unsigned)t->tex.height, (unsigned long)t->tex.pixelFormat); }
+             GLOG("   samplers %s", line); }
+           // The first three vertices of every active attribute: where a black frame's quads actually are and which part of a texture they read
+@@ -2356,7 +2393,7 @@ static GLint framebuffer_component_bits(unsigned component) {
+         case GL_MAX_TEXTURE_SIZE: case GL_MAX_RENDERBUFFER_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: *v = 16384; return;
+         case GL_MAX_3D_TEXTURE_SIZE: case GL_MAX_ARRAY_TEXTURE_LAYERS: *v = 2048; return;
+         case GL_MAX_TEXTURE_BUFFER_SIZE: *v = (GLint)texture_buffer_limit(); return;
+-        case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf; return;
++        case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf.name; return;
+         case GL_MAX_VIEWPORT_DIMS: v[0] = v[1] = 16384; return;
+         case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: *v = NGL_COLORS; return;
+         case 0x0c01: case 0x8825: {   // GL_DRAW_BUFFER and GL_DRAW_BUFFER0
+@@ -2405,7 +2442,7 @@ static GLint framebuffer_component_bits(unsigned component) {
+         case 0x0b98: case 0x8ca5: *v = (GLint)S.st[p != 0x0b98].wmask; return;   // STENCIL_WRITEMASK, STENCIL_BACK_WRITEMASK
+         case GL_FRAMEBUFFER_BINDING: *v = S.fb; return;   // and DRAW_FRAMEBUFFER_BINDING
+         case GL_READ_FRAMEBUFFER_BINDING: *v = S.read_fb; return;
+-        case GL_RENDERBUFFER_BINDING: *v = S.rb; return;
++        case GL_RENDERBUFFER_BINDING: *v = S.rb.name; return;
+         case GL_CURRENT_PROGRAM: *v = S.prog; return;
+         case 0x8894: *v = S.array_buf.name; return;   // ARRAY_BUFFER_BINDING
+         case 0x8895: *v = cur_vao()->ebo.name; return;   // ELEMENT_ARRAY_BUFFER_BINDING
+@@ -2413,10 +2450,10 @@ static GLint framebuffer_component_bits(unsigned component) {
+         case GL_PIXEL_PACK_BUFFER_BINDING: *v = S.pack_buf.name; return;
+         case GL_PIXEL_UNPACK_BUFFER_BINDING: *v = S.unpack_buf.name; return;
+         case 0x85b5: *v = S.vao; return;   // VERTEX_ARRAY_BINDING
+-        case 0x8069: *v = S.units[S.unit].t2d; return;   // TEXTURE_BINDING_2D
+-        case GL_TEXTURE_BINDING_CUBE_MAP: *v = S.units[S.unit].tcube; return;
+-        case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d; return;
+-        case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da; return;
++        case 0x8069: *v = S.units[S.unit].t2d.name; return;   // TEXTURE_BINDING_2D
++        case GL_TEXTURE_BINDING_CUBE_MAP: *v = S.units[S.unit].tcube.name; return;
++        case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d.name; return;
++        case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da.name; return;
+         case 0x84e0: *v = GL_TEXTURE0 + S.unit; return;   // ACTIVE_TEXTURE
+         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
+         case GL_UNPACK_ALIGNMENT: *v = S.unpack_align; return;
+@@ -2485,7 +2522,7 @@ static void buf_gen(GLsizei n, GLuint *out, int created) {
+         buf_t *x = buf_of(b[i]); if (!x) continue;
+         g_bufs[b[i]] = NULL;
+         for (int j = 0; j < NUNITS; j++) {
+-            tex_t *t = tex_of(S.units[j].tbuf);
++            tex_t *t = S.units[j].tbuf.obj;
+             if (t && t->buffer == x) texture_buffer_attach(t, NULL);
+         }
+         vao_t *v = cur_vao();
+@@ -2998,14 +3035,16 @@ static void tex_env_mode(double mode) {
+ }
+ GLB(glDeleteTextures, void, GLsizei n, const GLuint *t) {
+     // OpenGL §5.1.2–3 / §9.2.3: unbind from current context's texture units and detach from currently bound draw/read FBOs;
+-    // unbound FBOs (and other contexts' FBOs) retain the texture until replaced or destroyed.
++    // other shared contexts and unbound FBOs retain the texture until replaced or destroyed.
+     for (GLsizei i = 0; i < n; i++) {
+         tex_t *x = tex_of(t[i]); if (!x) continue;
+         g_texs[t[i]] = NULL;
+         for (int u = 0; u < NUNITS; u++) {
+-            if (S.units[u].t2d == t[i]) S.units[u].t2d = 0; if (S.units[u].tcube == t[i]) S.units[u].tcube = 0;
+-            if (S.units[u].t3d == t[i]) S.units[u].t3d = 0; if (S.units[u].t2da == t[i]) S.units[u].t2da = 0;
+-            if (S.units[u].tbuf == t[i]) S.units[u].tbuf = 0;
++            if (S.units[u].t2d.obj == x) tex_bind_set(&S.units[u].t2d, 0, NULL);
++            if (S.units[u].tcube.obj == x) tex_bind_set(&S.units[u].tcube, 0, NULL);
++            if (S.units[u].t3d.obj == x) tex_bind_set(&S.units[u].t3d, 0, NULL);
++            if (S.units[u].t2da.obj == x) tex_bind_set(&S.units[u].t2da, 0, NULL);
++            if (S.units[u].tbuf.obj == x) tex_bind_set(&S.units[u].tbuf, 0, NULL);
+         }
+         if (S.fb) fb_detach_obj(S.fb, 1, x);
+         if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 1, x);
+@@ -3014,7 +3053,7 @@ static void tex_env_mode(double mode) {
+ }
+ GL(glActiveTexture, void, GLenum u) { if (u >= GL_TEXTURE0 && u < GL_TEXTURE0 + NUNITS) S.unit = u - GL_TEXTURE0; }
+ GL(glBindTexture, void, GLenum target, GLuint t) {
+-    GLuint *slot = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER ? unit_slot(S.unit, target) : NULL;
++    tex_bind_t *slot = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER ? unit_slot(S.unit, target) : NULL;
+     if (!slot) { RED1("texture target %#x not implemented", target); return; }
+     tex_t *x = tex_of(t);
+     if (t && !x) {   // a name glGenTextures never gave: GL makes the texture on its first bind
+@@ -3022,7 +3061,7 @@ static void tex_env_mode(double mode) {
+         x = tex_at(t);
+     }
+     if (x && !x->target) tex_init_params(x, target);
+-    *slot = t;
++    tex_bind_set(slot, t, x);
+ }
+ // OpenGL 4.4 multi-bind: bind textures[0..count-1] to units first..first+count-1 by each texture's own target; NULL or 0 unbinds every target on that unit
+ GL(glBindTextures, void, GLuint first, GLsizei count, const GLuint *textures) {
+@@ -3031,14 +3070,16 @@ static void tex_env_mode(double mode) {
+     for (GLsizei i = 0; i < count; i++) {
+         GLuint u = first + (GLuint)i, name = textures ? textures[i] : 0;
+         if (!name) {
+-            S.units[u].t2d = S.units[u].tcube = S.units[u].t3d = S.units[u].t2da = S.units[u].tbuf = 0;
++            tex_bind_set(&S.units[u].t2d, 0, NULL); tex_bind_set(&S.units[u].tcube, 0, NULL);
++            tex_bind_set(&S.units[u].t3d, 0, NULL); tex_bind_set(&S.units[u].t2da, 0, NULL);
++            tex_bind_set(&S.units[u].tbuf, 0, NULL);
+             continue;
+         }
+         tex_t *x = tex_of(name);
+         if (!x || !x->target) { gl_error(GL_INVALID_OPERATION); continue; }
+-        GLuint *slot = unit_slot((int)u, x->target);
++        tex_bind_t *slot = unit_slot((int)u, x->target);
+         if (!slot) { RED1("glBindTextures: texture target %#x not implemented", x->target); continue; }
+-        *slot = name;
++        tex_bind_set(slot, name, x);
+     }
+ }
+ static void tex_buffer_set(tex_t *t, GLenum internal_format, GLuint name) {
+@@ -3127,20 +3168,23 @@ static void tex_param_fv_obj(tex_t *t, GLenum p, const GLfloat *v) {
+ 
+ // ---------- Sampler objects ----------
+ GL(glGenSamplers, void, GLsizei n, GLuint *out) {
+-    for (GLsizei i = 0; i < n; i++) { out[i] = name_new((void ***)&g_sos, &g_nsos, &g_capsos, sizeof(so_t)); g_sos[out[i]]->sp = SAMP_P0; }
++    for (GLsizei i = 0; i < n; i++) out[i] = so_new();
+ }
+-GL(glDeleteSamplers, void, GLsizei n, const GLuint *s) {   // a deleted sampler is unbound from every unit it was on
++GL(glDeleteSamplers, void, GLsizei n, const GLuint *s) {   // OpenGL §5.1.2–3: unbind from current context; other shared contexts retain the sampler until unbound
+     for (GLsizei i = 0; i < n; i++) {
+-        if (!so_of(s[i])) continue;
+-        free(g_sos[s[i]]); g_sos[s[i]] = NULL;
+-        for (int u = 0; u < NUNITS; u++) if (S.units[u].samp == s[i]) S.units[u].samp = 0;
++        so_t *x = so_of(s[i]); if (!x) continue;
++        g_sos[s[i]] = NULL;
++        for (int u = 0; u < NUNITS; u++)
++            if (S.units[u].samp.obj == x) so_bind_set(&S.units[u].samp, 0, NULL);
++        so_release(x);
+     }
+ }
+ GL(glIsSampler, uint32_t, GLuint s) { return so_of(s) != NULL; }
+ GL(glBindSampler, void, GLuint unit, GLuint s) {
+     if (unit >= NUNITS) { RED1("glBindSampler on unit %u: the layer has %d", unit, NUNITS); return; }
+-    if (s && !so_of(s)) { RED1("glBindSampler of sampler %u, which glGenSamplers did not give", s); return; }
+-    S.units[unit].samp = s;
++    so_t *o = so_of(s);
++    if (s && !o) { RED1("glBindSampler of sampler %u, which glGenSamplers did not give", s); return; }
++    so_bind_set(&S.units[unit].samp, s, o);
+ }
+ static void so_param(GLuint s, GLenum p, const float *v) {
+     so_t *o = so_of(s);
+@@ -3738,11 +3782,11 @@ static int color_index(GLuint fb, GLenum buffer) {
+ GL(glGenRenderbuffers, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = rb_new(); }
+ GLB(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) {
+     // OpenGL §5.1.2–3 / §9.2.3–4: unbind from GL_RENDERBUFFER and detach from currently bound draw/read FBOs;
+-    // unbound FBOs (and other contexts' FBOs) retain the renderbuffer until replaced or destroyed.
++    // other shared contexts and unbound FBOs retain the renderbuffer until replaced or destroyed.
+     for (GLsizei i = 0; i < n; i++) {
+         rb_t *x = rb_of(r[i]); if (!x) continue;
+         g_rbs[r[i]] = NULL;
+-        if (S.rb == r[i]) S.rb = 0;
++        if (S.rb.obj == x) rb_bind_set(&S.rb, 0, NULL);
+         if (S.fb) fb_detach_obj(S.fb, 2, x);
+         if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 2, x);
+         rb_release(x);
+@@ -3750,9 +3794,10 @@ static int color_index(GLuint fb, GLenum buffer) {
+ }
+ GL(glBindRenderbuffer, void, GLenum target, GLuint r) {   // a name glGenRenderbuffers never gave is made at its first bind, as glBindFramebuffer's
+     (void)target;
+-    if (r && !rb_of(r)) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } rb_at(r); }
+-    if (r && rb_of(r)) rb_of(r)->bound = 1;
+-    S.rb = r;
++    rb_t *x = rb_of(r);
++    if (r && !x) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } x = rb_at(r); }
++    if (x) x->bound = 1;
++    rb_bind_set(&S.rb, r, x);
+ }
+ GL(glIsRenderbuffer, uint32_t, GLuint r) { rb_t *rb = rb_of(r); return rb && rb->bound; }
+ static void h_glRenderbufferStorage(GLenum target, GLenum ifmt, GLsizei w, GLsizei h);
+@@ -3761,7 +3806,7 @@ static int color_index(GLuint fb, GLenum buffer) {
+     h_glRenderbufferStorage(target, ifmt, w, h);
+ }
+ GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum p, GLint *v) {
+-    (void)target; rb_t *r = rb_of(S.rb);
++    (void)target; rb_t *r = S.rb.obj;
+     switch (p) {
+         case GL_RENDERBUFFER_SAMPLES: *v = 0; return;
+         case GL_RENDERBUFFER_WIDTH: *v = r ? (GLint)r->w : 0; return;
+@@ -3773,7 +3818,7 @@ static int color_index(GLuint fb, GLenum buffer) {
+     RED1("glGetRenderbufferParameteriv(%#x) not implemented", p); *v = 0;
+ }
+ GLB(glRenderbufferStorage, void, GLenum target, GLenum ifmt, GLsizei w, GLsizei h) {
+-    (void)target; rb_t *r = rb_of(S.rb);
++    (void)target; rb_t *r = S.rb.obj;
+     int cv, f = fmt_pick((GLint)ifmt, GL_RGBA, GL_UNSIGNED_BYTE, &cv);
+     if (!r || f < 0 || w <= 0 || h <= 0) { RED1("glRenderbufferStorage(%#x, %dx%d) not implemented", ifmt, w, h); return; }
+     @autoreleasepool {
+@@ -3781,7 +3826,7 @@ static int color_index(GLuint fb, GLenum buffer) {
+         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
+         r->linear_rt = nil; r->tex = [g_dev newTextureWithDescriptor:td]; r->fmt = f; r->ifmt = (GLint)ifmt; r->w = w; r->h = h; r->gen++;
+     }
+-    OLOG("renderbuffer %u: %dx%d %s", S.rb, w, h, g_fmt[f].name);
++    OLOG("renderbuffer %u: %dx%d %s", S.rb.name, w, h, g_fmt[f].name);
+ }
+ static int att_same(att_t a, att_t b) { return a.kind == b.kind && a.name == b.name && a.level == b.level && a.face == b.face && a.tex == b.tex && a.rb == b.rb; }
+ static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, int level, int face, int dsa) {
+@@ -5170,7 +5215,7 @@ static void context_free(gl_context *c) {
+     gl_context *keep = g_loaded_context == c ? &g_default_context : g_loaded_context;
+     context_activate(c);
+     h_glUseProgram(0);
+-    state_release_buffers(&S);
++    state_release_objects(&S);
+     vao_release_buffers(&g_vao0);
+     for (uint32_t i = 1; i < g_nfbs; i++) if (g_fbs[i]) { fb_release_attachments(g_fbs[i]); free(g_fbs[i]); }
+     for (uint32_t i = 1; i < g_nvaos; i++) if (g_vaos[i]) { vao_release_buffers(g_vaos[i]); free(g_vaos[i]); }
+@@ -5186,7 +5231,7 @@ static void context_free(gl_context *c) {
+         for (GLuint i = 1; i < g_ntexs; i++) h_glDeleteTextures(1, &i);
+         for (GLuint i = 1; i < g_nrbs; i++) h_glDeleteRenderbuffers(1, &i);
+         for (GLuint i = 1; i < g_nbufs; i++) h_glDeleteBuffers(1, &i);
+-        for (GLuint i = 1; i < g_nsos; i++) free(g_sos[i]);
++        for (GLuint i = 1; i < g_nsos; i++) h_glDeleteSamplers(1, &i);
+         free(g_sps); free(g_texs); free(g_rbs); free(g_bufs); free(g_sos);
+         if (g_syncs) {
+             CFSetApplyFunction(g_syncs, sync_free, NULL);
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -786,9 +786,7 @@ static void ft_add(const tex_t *t) {
+         t->d.samples > 1 || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
+         (t->d.format >= 0x31 && t->d.format <= 0x36) ||
+         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return;
+-    int bw = 0, bh = 0;
+-    int bc = nvn_fmt_bpb(t->d.format, &bw, &bh) && (bw > 1 || bh > 1);
+-    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !bc) return;   // uncompressed shader images keep GPU ownership
++    // An uncompressed IMAGE texture is registered too: the CPU may fill one that is only sampled. Whether the GPU owns it is asked when its pages were written (mtl_tex_cpu_rewritten).
+     flush_tex *f = calloc(1, sizeof *f);
+     if (!f) die("flush_tex allocation failed");
+     f->mem = t->mem; f->size = t->L.size; f->t = *t; f->stamp = nvn_dirty_now();
+@@ -2763,9 +2761,22 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
+ // The swap chain's textures AcquireTexture hands out: the first nactive (SetNumActiveTextures; the rest stay the game's, unused), or all of them. Super Mario Bros. Wonder sets 2 of its 3
+ // (reported by the S2Arm project), which keeps one frame fewer queued than rotating through all three
+ static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
++// Pick the least recently acquired active texture in [0, n) and move it to the back of lru.
++// Unlike a modular counter (next++ % n), changing n never collides with the just-presented image
++// and always yields the oldest active slot (minimum ticket / next_ticket / avail).
++static int window_image(win_t *o, int n) {
++    if (n <= 0) return 0;
++    int pos = 0;
++    while (pos < 3 && o->lru[pos] >= n) pos++;
++    int idx = o->lru[pos];
++    for (int i = pos; i < 3; i++) o->lru[i] = o->lru[i + 1];
++    o->lru[3] = (uint8_t)idx;
++    return idx;
++}
+ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
+     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
+     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
++    for (int i = 0; i < 4; i++) o->lru[i] = (uint8_t)i;
+     // The SDK passes the device's current flip to NvWsiWindowCreate. Later changes to the device leave that window's transform alone.
+     const dev_t_ *dev = (const dev_t_ *)s->dev;
+     o->origin_ll = dev ? dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT : -1;
+@@ -3084,8 +3095,7 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
+ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
+     win_t *o = (win_t *)w;
+     if (o->offscreen) {   // nothing shows its frames, so nothing holds a texture: free once the commands before this point are done
+-        int n = window_active(o);
+-        *idx = n ? o->next++ % n : 0;
++        *idx = window_image(o, window_active(o));
+         if (s) nvn_sync_set_acq_fence((sync_t *)s, mtl_last_fence());
+         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+     }
+@@ -3096,17 +3106,16 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
+     pthread_mutex_unlock(&acq_mu);
+     if (prev) { int dummy = 0; acq_wait_run(prev, UINT64_MAX, &dummy); acq_wait_unref(prev); }
+ 
+-    int n = window_active(o);
+-    *idx = n ? o->next++ % n : 0;
+     if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
+         uint64_t period = present_period(o);
+         rt_acquire(rt_period_ns(o, period));
+     }
+-    // Snapshot this slot's earliest display-release time and take ownership of its previous present receipt and successor-present receipt atomically,
++    // Select the least recently acquired active texture and snapshot its earliest display-release time and previous/successor present receipts atomically,
+     // before a concurrent present thread can enqueue a new present for *idx. Horizon hands an image back once the compositor has taken the next present
+     // in its place, so the GPU has finished that later frame: games pace their CPU-written per-frame data by the acquire's sync alone (Xenoblade DE/3/2).
+     uint64_t at = 0, tk = 0, nx = 0;
+     pthread_mutex_lock(&acq_mu);
++    *idx = window_image(o, window_active(o));
+     if (*idx >= 0 && *idx < 4) {
+         at = o->avail[*idx];
+         tk = o->ticket[*idx]; o->ticket[*idx] = 0;
+diff --git a/dm/gfx/nvn/nvn_gpuarchiver.h b/dm/gfx/nvn/nvn_gpuarchiver.h
+--- a/dm/gfx/nvn/nvn_gpuarchiver.h
++++ b/dm/gfx/nvn/nvn_gpuarchiver.h
+@@ -6,8 +6,10 @@
+ // Only bundled hosts own a compiler cache directory. A bare host shares Metal's directory with other processes.
+ NSString *nvn_gpuarchiver_app_dir(void);
+ 
+-// Snapshot earlier runs before the first serializer. A second copy gets nil and a shared lock.
+-// Keep *lock_fd open for the process lifetime. A negative descriptor means the claim failed.
++// Snapshot earlier runs before the first serializer. On macOS, a second copy gets nil and a shared lock;
++// keep *lock_fd open for the process lifetime. On iOS, only one process runs per container and RunningBoard
++// terminates a suspended app holding a file lock (0xdead10cc), so *lock_fd stays -1 and earlier runs are
++// snapshotted directly. Returning nil with *lock_fd < 0 means the claim failed.
+ NSArray<NVNGPUArchiverFolder *> *nvn_gpuarchiver_claim(NSString *dir, int *lock_fd);
+ 
+ // Remove only snapshotted directories whose filesystem identities still match. Safe to run in the background.
+diff --git a/dm/gfx/nvn/nvn_gpuarchiver.m b/dm/gfx/nvn/nvn_gpuarchiver.m
+--- a/dm/gfx/nvn/nvn_gpuarchiver.m
++++ b/dm/gfx/nvn/nvn_gpuarchiver.m
+@@ -1,5 +1,6 @@
+ #import "nvn_gpuarchiver.h"
+ 
++#include <TargetConditionals.h>
+ #include <dirent.h>
+ #include <dlfcn.h>
+ #include <errno.h>
+@@ -124,6 +125,11 @@ int nvn_gpuarchiver_remove(NSString *dir, NSArray<NVNGPUArchiverFolder *> *old)
+ NSArray<NVNGPUArchiverFolder *> *nvn_gpuarchiver_claim(NSString *dir, int *fd) {
+     *fd = -1;
+     if (!dir || ![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
++#if TARGET_OS_IPHONE
++    // iOS runs one process per app container and terminates a suspended app holding a file lock (RunningBoard 0xdead10cc):
++    // snapshot earlier runs' folders before the first serializer without opening or holding gpuarchiver.lock.
++    return ga_list(dir);
++#else
+     int f = open([dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gpuarchiver.lock"].fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+     if (f < 0) return nil;
+     NSArray<NVNGPUArchiverFolder *> *old = flock(f, LOCK_EX | LOCK_NB) ? nil : ga_list(dir);
+@@ -131,4 +137,5 @@ int nvn_gpuarchiver_remove(NSString *dir, NSArray<NVNGPUArchiverFolder *> *old)
+     if (r) { close(f); return nil; }
+     *fd = f;
+     return old;
++#endif
+ }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -3356,7 +3356,10 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
+             int has_buf = vrange_find_max(&g_vbuf, (uintptr_t)addr, &blo, &bhi);
+             uintptr_t want_lo = has_buf ? MAX(blo, clo) : (uintptr_t)addr;
+             uintptr_t want_hi = (has_buf && bhi < chi) ? bhi : chi;
+-            if (want_hi <= g_pools[bi].hi) {
++            // An indirect index buffer may be at the tail of a mesh spanning several
++            // segments. Never cache the earlier vertex range against the tail's Metal
++            // buffer. A subsequent vertex fetch would precede the buffer's base.
++            if (want_lo >= g_pools[bi].lo && want_hi <= g_pools[bi].hi) {
+                 if (!g_pools[bi].res) {
+                     int si = vspan_find_res_locked(want_lo, want_hi);
+                     if (si >= 0) {
+@@ -4862,42 +4865,80 @@ static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
+ // 10-50 µs of idle GPU before and after it: GPU time 9.3 → 8.0 ms a frame, frame 11.9 → 10.7 ms at the 120 fps cap (M2 Max), for about 0.8 ms more translation (more shadows).
+ // The list can then hold hundreds of updates: a page filter answers most lookups without the scan
+ static int ubd_lazy(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_LAZY"); v = e ? atoi(e) : 160; if (v < 0) v = 0; } return v; }   // the most updates kept across a pass end (0 = off)
+-enum { UBD_PF = 1024 };
+-static uint64_t g_ubd_pf[UBD_PF];   // pages (address >> 12, +1) the deferred updates touch, open addressing; cleared when the list is landed
++enum { UBD_PF = 1024, UBD_PF_MAX = UBD_PF / 2 };   // keep load factor <= 50% so open-addressing probes stay short and always terminate
++static uint64_t g_ubd_pf[UBD_PF];   // out-of-window pages (address >> 12, +1) the deferred updates touch, open addressing; cleared when the list is landed
++static int g_ubd_pf_n;              // occupied slots in g_ubd_pf
++static int g_ubd_pf_full;           // g_ubd_pf reached UBD_PF_MAX: out-of-window lookups fall back to exact scan while the bitmap stays active
+ static int g_ubd_wide;              // an update spans more than 16 pages: the filter is skipped
+ static uint64_t g_ubd_env_lo = UINT64_MAX, g_ubd_env_hi;   // the span of every update listed since the list was last emptied: a range outside it hits none (vertex, index and
+                                                           // storage buffers in other pools, most of each draw's lookups), answered before the page filter
+ static inline unsigned ubd_pf_slot(uint64_t pg) { return (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> 54) & (UBD_PF - 1); }
+-// Pages inside the guest address space (0x70_0000_0000, 8 GB here on the Mac and on iOS) are kept in a bitmap as well: one load per page instead of probing the table, which was
+-// most of the filter's cost (each draw asks for every buffer it binds). Pages outside it use the table only
+-enum { UBD_BM_SHIFT = 21 };   // pages in the window
++// Pages inside the guest address space (0x70_0000_0000, 8 GB here on the Mac and on iOS) live in the bitmap alone: one load per page instead of probing the table, which was
++// most of the filter's cost (each draw asks for every buffer it binds). Pages outside it use g_ubd_pf only, so in-window updates cannot saturate the hash table.
++enum { UBD_BM_SHIFT = 21, UBD_BM_DIRTY_MAX = 2048 };   // pages in the window; dirty-word log so subsumed updates never leak set bits across ubd_flush
+ static const uint64_t UBD_BM_BASE = 0x7000000000ull;
+ static uint64_t g_ubd_bm[(1u << UBD_BM_SHIFT) / 64];
++static uint32_t g_ubd_bm_dirty[UBD_BM_DIRTY_MAX];
++static int g_ubd_bm_n, g_ubd_bm_over;
+ static void ubd_pf_add(uint64_t lo, uint64_t hi) {
++    if (hi <= lo) return;
+     if (lo < g_ubd_env_lo) g_ubd_env_lo = lo; if (hi > g_ubd_env_hi) g_ubd_env_hi = hi;
++    if (g_ubd_wide) return;
+     if (((hi - 1) >> 12) - (lo >> 12) > 16) { g_ubd_wide = 1; return; }
+-    for (uint64_t a = lo >> 12; a <= (hi - 1) >> 12; a++) if (a >= UBD_BM_BASE >> 12 && a - (UBD_BM_BASE >> 12) < (1u << UBD_BM_SHIFT)) { uint64_t pg = a - (UBD_BM_BASE >> 12); g_ubd_bm[pg >> 6] |= 1ull << (pg & 63); }   // a range across the window's edge too: a lookup inside the window asks only the bitmap
+-    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) { unsigned k = ubd_pf_slot(pg);
+-        while (g_ubd_pf[k] && g_ubd_pf[k] != pg + 1) k = (k + 1) & (UBD_PF - 1);
+-        g_ubd_pf[k] = pg + 1; }
++    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
++        uint64_t b = pg - (UBD_BM_BASE >> 12);
++        if (b < (1u << UBD_BM_SHIFT)) {
++            uint32_t w = (uint32_t)(b >> 6);
++            uint64_t bit = 1ull << (b & 63);
++            if (!(g_ubd_bm[w] & bit)) {
++                if (!g_ubd_bm[w]) {
++                    if (g_ubd_bm_n < UBD_BM_DIRTY_MAX) g_ubd_bm_dirty[g_ubd_bm_n++] = w;
++                    else g_ubd_bm_over = 1;
++                }
++                g_ubd_bm[w] |= bit;
++            }
++        } else if (!g_ubd_pf_full) {
++            unsigned k = ubd_pf_slot(pg);
++            while (g_ubd_pf[k] && g_ubd_pf[k] != pg + 1) k = (k + 1) & (UBD_PF - 1);
++            if (!g_ubd_pf[k]) {
++                if (g_ubd_pf_n >= UBD_PF_MAX) g_ubd_pf_full = 1;
++                else { g_ubd_pf[k] = pg + 1; g_ubd_pf_n++; }
++            }
++        }
++    }
+ }
+ static inline int ubd_pf_hit(uint64_t lo, uint64_t hi) {
+-    if (hi <= g_ubd_env_lo || lo >= g_ubd_env_hi) return 0;
++    if (hi <= lo || hi <= g_ubd_env_lo || lo >= g_ubd_env_hi) return 0;
+     if (g_ubd_wide || ((hi - 1) >> 12) - (lo >> 12) > 16) return 1;
+-    if (lo >= UBD_BM_BASE && hi > lo) {
++    if (lo >= UBD_BM_BASE) {
+         uint64_t p0 = (lo - UBD_BM_BASE) >> 12, p1 = (hi - 1 - UBD_BM_BASE) >> 12;
+         if (p1 < (1u << UBD_BM_SHIFT)) {
+-            for (uint64_t pg = p0; pg <= p1; pg++) if (g_ubd_bm[pg >> 6] >> (pg & 63) & 1) return 1;
++            for (uint64_t pg = p0; pg <= p1; pg++) if ((g_ubd_bm[pg >> 6] >> (pg & 63)) & 1) return 1;
+             return 0;
+         }
+     }
+-    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) { unsigned k = ubd_pf_slot(pg);
+-        while (g_ubd_pf[k]) { if (g_ubd_pf[k] == pg + 1) return 1; k = (k + 1) & (UBD_PF - 1); } }
++    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
++        uint64_t b = pg - (UBD_BM_BASE >> 12);
++        if (b < (1u << UBD_BM_SHIFT)) {
++            if ((g_ubd_bm[b >> 6] >> (b & 63)) & 1) return 1;
++        } else {
++            if (g_ubd_pf_full) return 1;
++            unsigned k = ubd_pf_slot(pg);
++            for (unsigned step = 0; step < UBD_PF && g_ubd_pf[k]; step++, k = (k + 1) & (UBD_PF - 1))
++                if (g_ubd_pf[k] == pg + 1) return 1;
++        }
++    }
+     return 0;
+ }
+-static void ubd_bm_clear(void) {   // the pages of the listed updates (an update a later one replaced lies inside it): before the list is emptied
+-    for (int i = 0; i < g_nubd; i++) { uint64_t lo = g_ubd[i].lo, hi = g_ubd[i].hi;
+-        if (hi > lo && ((hi - 1) >> 12) - (lo >> 12) <= 16) for (uint64_t a = lo >> 12; a <= (hi - 1) >> 12; a++) if (a >= UBD_BM_BASE >> 12 && a - (UBD_BM_BASE >> 12) < (1u << UBD_BM_SHIFT)) { uint64_t pg = a - (UBD_BM_BASE >> 12); g_ubd_bm[pg >> 6] &= ~(1ull << (pg & 63)); } }
++static void ubd_bm_clear(void) {
++    if (g_ubd_bm_over) { memset(g_ubd_bm, 0, sizeof g_ubd_bm); g_ubd_bm_over = 0; g_ubd_bm_n = 0; return; }
++    for (int i = 0; i < g_ubd_bm_n; i++) g_ubd_bm[g_ubd_bm_dirty[i]] = 0;
++    g_ubd_bm_n = 0;
++}
++static void ubd_pf_reset(void) {
++    ubd_bm_clear();
++    if (g_ubd_pf_n) { memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_pf_n = 0; }
++    g_ubd_pf_full = 0; g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
+ }
+ static int ubd_hits_scan(uint64_t lo, uint64_t hi) {
+     if (hi <= lo || !ubd_pf_hit(lo, hi)) return 0;
+@@ -4951,7 +4992,7 @@ static uint64_t ubd_shadow_(uint64_t lo, uint64_t hi) {
+ }
+ // Encode the deferred copies in order (rp_end, once the pass has ended)
+ static void ubd_flush(void) {
+-    ubd_bm_clear(); int n = g_nubd; g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
++    ubd_pf_reset(); int n = g_nubd; g_nubd = 0; g_ubd_ver++;
+     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
+         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
+         enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }
+@@ -10196,13 +10237,17 @@ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
+         }
+         return MTL_REWRITE_UPLOADED;
+     }
+-    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
++    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))))
+         return MTL_REWRITE_GPU;
+     int gpu_owned = mtl_tex_gpu_owned(t->serial);
+     if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
+         return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
+     if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
+     mtl_tex_cpu_written(t);
++    // IMAGE says only that shaders may store into the texture: Tears of the Kingdom fills its rain streak texture (32x64 R8, IMAGE) from the CPU and only samples it. Any
++    // uncompressed texture taken here (including 3D IMAGE and COMPRESSIBLE) becomes a GPU texture again at the GPU's next write there (cpu_unc_drop); one that already has a
++    // shader-writable or render-target Metal texture was left to the GPU above (mtl_tex_gpu_owned)
++    if (!fmt_compressed(t->d.format)) cpu_unc_take(t);
+     return MTL_REWRITE_UPLOADED;
+ }
+ int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
+@@ -21046,7 +21091,7 @@ static void pso4_init_once(void) {
+             NSString *gd = nvn_gpuarchiver_app_dir();
+             if (gd) {   // before the first serializer (ep_new below): this run's folder is never among them
+                 NSArray<NVNGPUArchiverFolder *> *old = nvn_gpuarchiver_claim(gd, &g_arch_lock_fd);
+-                if (g_arch_lock_fd < 0) MLOG("[RED] pipeline archive: no lock beside %s: Metal's build folders there are left alone this run, and this run's may go with another copy's start", gd.UTF8String);
++                if (!old && g_arch_lock_fd < 0) MLOG("[RED] pipeline archive: no lock beside %s: Metal's build folders there are left alone this run, and this run's may go with another copy's start", gd.UTF8String);
+                 else if (!old) MLOG("pipeline archive: another copy of this app is running: Metal's build folders in %s are left alone", gd.UTF8String);
+                 if (old.count) bg_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                     uint64_t t0 = bp_now(); int n = nvn_gpuarchiver_remove(gd, old);
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -76,7 +76,7 @@ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int
+ typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; int32_t nactive; } win_builder_t;
+ FITS(win_builder_t, NVNwindowBuilder);
+ // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
+-typedef struct { uint32_t magic; int32_t origin_ll, ntex, interval, next, crop[4], offscreen; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // origin_ll: flip at window creation, or -1 without a builder device; ticket[i]: receipt of the most recent present of image i; next_ticket[i]: receipt of the first present after image i's most recent present (Horizon returns image i once that successor present has run); last_pres: idx + 1 of the most recent present (0 = none); nactive as in win_builder_t; follow: see nvn_pace_follow; pending_acq: deferred acquire wait not yet consumed
++typedef struct { uint32_t magic; int32_t origin_ll, ntex, interval; uint8_t lru[4]; int32_t crop[4], offscreen; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // origin_ll: flip at window creation, or -1 without a builder device; lru: texture indices from least to most recently acquired; ticket[i]: receipt of the most recent present of image i; next_ticket[i]: receipt of the first present after image i's most recent present (Horizon returns image i once that successor present has run); last_pres: idx + 1 of the most recent present (0 = none); nactive as in win_builder_t; follow: see nvn_pace_follow; pending_acq: deferred acquire wait not yet consumed
+ FITS(win_t, NVNwindow);
+ 
+ // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), and the list that strings a recording's pieces together into its control memory
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -760,6 +760,11 @@ t_ubp_running: $(OBJ_DIR)/t/t_ubp_running.m.o $(MTL_T_OBJ)
+ .PHONY: check_t_ubp_running
+ check_t_ubp_running: t_ubp_running
+ 	./t_ubp_running
++t_ubd_pf: $(OBJ_DIR)/t/t_ubd_pf.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_ubd_pf
++check_t_ubd_pf: t_ubd_pf
++	./t_ubd_pf
+ # CPU only (no Metal device), with AddressSanitizer and UBSan: lookups fill g_ubp_idx up to the bound pend_room keeps (CI runs it). Globals are not instrumented: hle_nvn.c walks its entry table across neighbouring globals
+ t_pend_index: $(OBJ_DIR)/asan-ng/t/t_pend_index.m.o $(MTL_T_ASAN_NG_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_cpu_tex.m b/dm/gfx/tests/t_cpu_tex.m
+--- a/dm/gfx/tests/t_cpu_tex.m
++++ b/dm/gfx/tests/t_cpu_tex.m
+@@ -414,7 +414,7 @@ static void gpu_owned_interior_only(void) {
+     h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+     defer_drain(); munmap(mem, len);
+ }
+-// Depth/stencil formats and uncompressed IMAGE textures stay out of g_ft; block-compressed IMAGE textures stay tracked.
++// Depth/stencil formats stay out of g_ft; IMAGE textures, block-compressed or not, are tracked.
+ // Large (>16 MB, g_ft_large) textures are picked up by nvn_ft_poll via the dirty-page log ring.
+ static void excluded_and_large_dlog(void) {
+     const size_t len = 24u << 20;
+@@ -431,7 +431,7 @@ static void excluded_and_large_dlog(void) {
+     h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+     h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_IMAGE);
+     h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x10000);
+-    CHECK(h_nvnTextureInitialize(&t_img, &tb) && !nvn_ft_tracked(((tex_t *)&t_img)->serial), "excluded_and_large: uncompressed IMAGE not tracked");
++    CHECK(h_nvnTextureInitialize(&t_img, &tb) && nvn_ft_tracked(((tex_t *)&t_img)->serial), "excluded_and_large: uncompressed IMAGE is tracked until its first use");
+     h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA_DXT1);
+     h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x20000);
+     CHECK(h_nvnTextureInitialize(&t_bc_img, &tb) && nvn_ft_tracked(((tex_t *)&t_bc_img)->serial), "excluded_and_large: compressed IMAGE is tracked");
+@@ -978,6 +978,46 @@ static void sibling_write_texels_clears_gws(void) {
+     free(px);
+     h_nvnTextureFinalize(&stage); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
+ }
++// An uncompressed IMAGE texture (2D or 3D) the CPU fills after Initialize, with no flush, is uploaded at its first use (Tears of the Kingdom's rain streaks: 32x64 R8, flags IMAGE, only ever sampled).
++// A later GPU write makes it a GPU texture again (cpu_unc_drop); once a zero-initialized IMAGE texture resolves as a GPU texture, a later CPU write leaves it to the GPU and drops it from g_ft.
++static void image_first_use(void) {
++    const size_t len = 524288;
++    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (mem == MAP_FAILED) abort();
++    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "image_first_use: pool initialized");
++    NVNtextureBuilder tb; NVNtexture filled = {0}, zero = {0}, img3d = {0};
++    h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetSize2D(&tb, 4, 4);
++    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_IMAGE);
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x20000); CHECK(h_nvnTextureInitialize(&zero, &tb), "image_first_use: zero texture initialized");
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x10000); CHECK(h_nvnTextureInitialize(&filled, &tb), "image_first_use: filled texture initialized");
++    const tex_t *tf = (const tex_t *)&filled, *tz = (const tex_t *)&zero;
++    uint8_t px[64]; for (int i = 0; i < 64; i++) px[i] = (uint8_t)(i + 10);
++    CHECK(nvn_swizzle(&((const tex_builder_t *)&tb)->d, 0, 0, px, 16, mem + 0x10000) == 0, "image_first_use: pixels written into the storage, no flush");
++    NVNtextureBuilder tb3; h_nvnTextureBuilderSetDefaults(&tb3);
++    h_nvnTextureBuilderSetTarget(&tb3, NVN_TEXTURE_TARGET_3D); h_nvnTextureBuilderSetSize3D(&tb3, 4, 4, 2);
++    h_nvnTextureBuilderSetFormat(&tb3, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb3, NVN_TEXTURE_FLAGS_IMAGE);
++    h_nvnTextureBuilderSetStorage(&tb3, (NVNmemoryPool *)&pool, 0x30000); CHECK(h_nvnTextureInitialize(&img3d, &tb3), "image_first_use: 3D IMAGE texture initialized");
++    const tex_t *t3 = (const tex_t *)&img3d;
++    memset(mem + 0x30000, 0x3c, t3->L.size < 64 ? t3->L.size : 64);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
++    id<MTLTexture> im = tex_mtl(tf), iz = tex_mtl(tz), i3 = tex_mtl(t3);
++    CHECK(im && iz && i3 && mtl_wait(mtl_sub_commit(), 5000000000ull), "image_first_use: textures resolve");
++    CHECK(tex_cpu_written(tf), "image_first_use: the filled IMAGE texture is taken from its storage");
++    CHECK(tex_cpu_written(t3), "image_first_use: the filled 3D IMAGE texture is taken from its storage");
++    CHECK(!tex_cpu_written(tz), "image_first_use: an IMAGE texture over zeros stays a GPU texture");
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
++    { id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++      [e copyFromTexture:im sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
++      [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
++    CHECK(!memcmp(rb.contents, px, 64), "image_first_use: the GPU reads the pixels the CPU wrote");
++    mtl_tex_gpu_written(tf); mtl_tex_gpu_written(t3); mtl_sub_begin(); id<MTLTexture> ig = tex_mtl(tf), ig3 = tex_mtl(t3);
++    CHECK(ig && ig3 && mtl_wait(mtl_sub_commit(), 5000000000ull) && !tex_cpu_written(tf) && !tex_cpu_written(t3), "image_first_use: a GPU store makes filled 2D and 3D IMAGE textures GPU textures again");
++    memset(mem + 0x20000, 0x55, tz->L.size); nvn_ft_poll();
++    CHECK(!tex_cpu_written(tz) && !nvn_ft_tracked(tz->serial), "image_first_use: a resolved IMAGE texture keeps its GPU content and leaves g_ft when the CPU writes its storage");
++    h_nvnTextureFinalize(&img3d); h_nvnTextureFinalize(&filled); h_nvnTextureFinalize(&zero); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
++    defer_drain(); munmap(mem, len);
++}
+ // Host flush upload (DM_NVN_FLUSH_UPLOAD=1 default):
+ // 1. A non-IMAGE texture resolved as zeros first uploads later when written and flushed (any profile, no tex_flush_upload key needed).
+ // 2. A GPU-written uncompressed texture does not get overwritten when its pool offset is flushed.
+@@ -1100,7 +1140,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
+         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
+         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
+         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
+-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
++        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
+     }
+     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_gl_imports.m b/dm/gfx/tests/t_gl_imports.m
+--- a/dm/gfx/tests/t_gl_imports.m
++++ b/dm/gfx/tests/t_gl_imports.m
+@@ -505,7 +505,7 @@ static void test_lod_bias(void) {
+         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+         rp.colorAttachments[0].texture = rt; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+         id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+-        [e setRenderPipelineState:bpso]; [e setFragmentTexture:ta->tex atIndex:0]; [e setFragmentSamplerState:tex_sampler(ta, 0) atIndex:0];
++        [e setRenderPipelineState:bpso]; [e setFragmentTexture:ta->tex atIndex:0]; [e setFragmentSamplerState:tex_sampler(ta, NULL) atIndex:0];
+         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+         uint32_t px[16]; [rt getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+         assert(px[5] == (bias ? green[0] : red[0]));
+@@ -554,15 +554,15 @@ static void test_sampler_objects(int gpu) {
+     h_glSamplerParameteri(s[0], GL_TEXTURE_COMPARE_FUNC, 0x206); assert(o->sp.cfunc == 0x206 && !o->sp.cmode);   // a function set before the mode is kept
+     h_glSamplerParameteri(s[0], GL_TEXTURE_COMPARE_MODE, 0); assert(o->sp.ws == GL_CLAMP_TO_EDGE && o->sp.border[3] == 1 && o->sp.lodbias == 1);
+     // the texture's own parameters read level 0; the sampler bound to its unit (a mipmap filter, a bias of 1) level 1; unbound, level 0 again
+-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
+-    h_glBindSampler(2, s[0]); assert(S.units[2].samp == s[0] && !S.units[0].samp);
+-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == green);
+-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[0].samp)) == red);   // another unit keeps the texture's own
+-    h_glBindSampler(2, 0); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
++    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == red);
++    h_glBindSampler(2, s[0]); assert(S.units[2].samp.name == s[0] && S.units[2].samp.obj == o && !S.units[0].samp.obj);
++    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == green);
++    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[0].samp.obj)) == red);   // another unit keeps the texture's own
++    h_glBindSampler(2, 0); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == red);
+     // a sampler's MAX_LOD below 1 keeps level 0 whatever the bias
+-    h_glSamplerParameterf(s[0], GL_TEXTURE_MAX_LOD, 0); h_glBindSampler(2, s[0]); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
++    h_glSamplerParameterf(s[0], GL_TEXTURE_MAX_LOD, 0); h_glBindSampler(2, s[0]); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == red);
+     // deleting a bound sampler unbinds it
+-    h_glDeleteSamplers(1, &s[0]); assert(!so_of(s[0]) && !S.units[2].samp && !h_glIsSampler(s[0]));
++    h_glDeleteSamplers(1, &s[0]); assert(!so_of(s[0]) && !S.units[2].samp.name && !S.units[2].samp.obj && !h_glIsSampler(s[0]));
+     h_glDeleteSamplers(1, &s[1]); h_glDeleteTextures(1, &t); h_glActiveTexture(GL_TEXTURE0);
+ 
+     // Uniform locations: consecutive 1-based integers (OpenGL §7.6; never 0, since Mega Man Legacy Collection skips u_flip at 0, and compact enough for Core Engine's int8_t)
+@@ -607,7 +607,7 @@ static void test_extension_names_and_egl(void) {
+     GLint v = 0; h_glGetProgramivARB(0x8804, 0x88b6, &v); assert(v == 1);   // FRAGMENT_PROGRAM_ARB: within the native limits
+     // a bind of a name never generated makes it (GL ES, the compatibility profile, EXT_framebuffer_object)
+     assert(!rb_of(77) && !fb_of(78));
+-    h_glBindRenderbuffer(GL_RENDERBUFFER, 77); assert(rb_of(77) && S.rb == 77);
++    h_glBindRenderbuffer(GL_RENDERBUFFER, 77); assert(rb_of(77) && S.rb.name == 77 && S.rb.obj == rb_of(77));
+     h_glBindFramebuffer(GL_FRAMEBUFFER, 78); assert(fb_of(78) && S.fb == 78 && S.read_fb == 78);
+     h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glBindRenderbuffer(GL_RENDERBUFFER, 0);
+     GLuint n = 78; h_glDeleteFramebuffers(1, &n); n = 77; h_glDeleteRenderbuffers(1, &n); assert(!rb_of(77) && !fb_of(78));
+@@ -1176,6 +1176,122 @@ static void test_shared_buffer_lifetime(void) {
+     puts("GL shared buffer lifetime: delete in A, read/write in B across name reuse, free on last unbind: OK");
+ }
+ 
++static void test_shared_texture_sampler_renderbuffer_lifetime(void) {
++    dev_init();
++    EGLContext ctx_a = h_eglCreateContext(&g_egl, NULL, NULL, NULL);
++    EGLContext ctx_b = h_eglCreateContext(&g_egl, NULL, ctx_a, NULL);
++    assert(ctx_a && ctx_b);
++
++    // 1. Textures: delete in A keeps B's bound tex_t alive both before and after name reuse.
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    GLuint tex_id = 0; h_glGenTextures(1, &tex_id); assert(tex_id == 1);
++    h_glBindTexture(GL_TEXTURE_2D, tex_id);
++    h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 3);
++    tex_t *orig_tex = tex_of(tex_id);
++    assert(orig_tex && orig_tex->refs == 2 && orig_tex->maxlv == 3);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    h_glBindTexture(GL_TEXTURE_2D, tex_id);
++    assert(bound_tex(GL_TEXTURE_2D) == orig_tex && orig_tex->refs == 3);
++
++    // Delete in A: unbinds A, drops table slot, but B still holds orig_tex (even before reuse).
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    h_glDeleteTextures(1, &tex_id);
++    assert(!tex_of(tex_id) && !bound_tex(GL_TEXTURE_2D) && orig_tex->refs == 1);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    assert(bound_tex(GL_TEXTURE_2D) == orig_tex && bound_tex(GL_TEXTURE_2D)->maxlv == 3);
++    GLint bound_name = -1; h_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &bound_name);
++    assert(bound_name == (GLint)tex_id);
++
++    // Reuse name 1 in A with maxlv = 7: B still observes and mutates orig_tex without touching A's replacement.
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    GLuint reused_tex = 0; h_glGenTextures(1, &reused_tex); assert(reused_tex == tex_id);
++    h_glBindTexture(GL_TEXTURE_2D, reused_tex);
++    h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 7);
++    tex_t *new_tex = tex_of(reused_tex);
++    assert(new_tex && new_tex != orig_tex && new_tex->maxlv == 7);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    assert(bound_tex(GL_TEXTURE_2D) == orig_tex && bound_tex(GL_TEXTURE_2D)->maxlv == 3);
++    h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 5);
++    assert(orig_tex->maxlv == 5 && new_tex->maxlv == 7);
++    // Deleting A's replacement from B must not unbind B's older retained orig_tex sharing numeric name 1.
++    h_glDeleteTextures(1, &reused_tex);
++    assert(!tex_of(reused_tex) && bound_tex(GL_TEXTURE_2D) == orig_tex && orig_tex->refs == 1);
++    h_glBindTexture(GL_TEXTURE_2D, 0);   // releases last ref on orig_tex
++    assert(!bound_tex(GL_TEXTURE_2D));
++
++    // 2. Samplers: delete in A keeps B's bound so_t alive across name reuse.
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    GLuint so_id = 0; h_glGenSamplers(1, &so_id); assert(so_id == 1);
++    h_glSamplerParameteri(so_id, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    h_glBindSampler(0, so_id);
++    so_t *orig_so = so_of(so_id);
++    assert(orig_so && orig_so->refs == 2 && orig_so->sp.magf == GL_NEAREST);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    h_glBindSampler(0, so_id);
++    assert(S.units[0].samp.obj == orig_so && orig_so->refs == 3);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    h_glDeleteSamplers(1, &so_id);
++    assert(!so_of(so_id) && !S.units[0].samp.obj && orig_so->refs == 1);
++    GLuint reused_so = 0; h_glGenSamplers(1, &reused_so); assert(reused_so == so_id);
++    h_glSamplerParameteri(reused_so, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    so_t *new_so = so_of(reused_so);
++    assert(new_so && new_so != orig_so && new_so->sp.magf == GL_LINEAR);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    assert(S.units[0].samp.obj == orig_so && S.units[0].samp.obj->sp.magf == GL_NEAREST);
++    h_glDeleteSamplers(1, &reused_so);
++    assert(!so_of(reused_so) && S.units[0].samp.obj == orig_so && orig_so->refs == 1);
++    h_glBindSampler(0, 0);
++    assert(!S.units[0].samp.obj);
++
++    // 3. Renderbuffers: delete in A keeps B's bound rb_t alive across name reuse, and context teardown releases it.
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    GLuint rb_id = 0; h_glGenRenderbuffers(1, &rb_id); assert(rb_id == 1);
++    h_glBindRenderbuffer(GL_RENDERBUFFER, rb_id);
++    rb_t *orig_rb = rb_of(rb_id);
++    orig_rb->w = 16; orig_rb->h = 16; orig_rb->ifmt = GL_RGBA8;
++    assert(orig_rb && orig_rb->refs == 2);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    h_glBindRenderbuffer(GL_RENDERBUFFER, rb_id);
++    assert(S.rb.obj == orig_rb && orig_rb->refs == 3);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    h_glDeleteRenderbuffers(1, &rb_id);
++    assert(!rb_of(rb_id) && !S.rb.obj && orig_rb->refs == 1);
++    GLuint reused_rb = 0; h_glGenRenderbuffers(1, &reused_rb); assert(reused_rb == rb_id);
++    h_glBindRenderbuffer(GL_RENDERBUFFER, reused_rb);
++    rb_t *new_rb = rb_of(reused_rb);
++    new_rb->w = 32; new_rb->h = 32; new_rb->ifmt = GL_DEPTH_COMPONENT24;
++    assert(new_rb && new_rb != orig_rb);
++
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    GLint rb_w = 0, rb_bind = -1;
++    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rb_w);
++    h_glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb_bind);
++    assert(S.rb.obj == orig_rb && rb_w == 16 && rb_bind == (GLint)rb_id);
++    h_glDeleteRenderbuffers(1, &reused_rb);
++    assert(!rb_of(reused_rb) && S.rb.obj == orig_rb && orig_rb->refs == 1);
++
++    // Destroying ctx_b while it holds the last binding to orig_rb, a deleted texture, and a deleted sampler releases all cleanly.
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    GLuint dt = 0, ds = 0; h_glGenTextures(1, &dt); h_glBindTexture(GL_TEXTURE_2D, dt);
++    h_glGenSamplers(1, &ds); h_glBindSampler(1, ds);
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
++    h_glBindTexture(GL_TEXTURE_2D, dt); h_glBindSampler(1, ds);
++    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
++    h_glDeleteTextures(1, &dt); h_glDeleteSamplers(1, &ds);
++    assert(h_eglDestroyContext(&g_egl, ctx_b));
++    assert(h_eglReleaseThread());
++    assert(h_eglDestroyContext(&g_egl, ctx_a));
++    puts("GL shared texture/sampler/renderbuffer lifetime: delete in A, retain in B across name reuse, free on unbind/destroy: OK");
++}
++
+ static PFNNVNDEVICEGETPROCADDRESSPROC nvn_loader(void) {
+     unsigned long bytes;
+     const hle_force_ent *hooks = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &bytes);
+@@ -1418,7 +1534,7 @@ static void test_state_queries(void) {
+     dev_init();
+     const GLenum bsrc = S.bsrc, bdst = S.bdst, bsa = S.bsa, bda = S.bda, eqc = S.eqc, eqa = S.eqa, dfunc = S.dfunc;
+     const stface_t st[2] = {S.st[0], S.st[1]};
+-    const GLuint bound_rb = S.rb;
++    const GLuint bound_rb = S.rb.name;
+     GLint v[4];
+     static const struct { GLenum p; GLint initial; } initial[] = {
+         {0x80c9, 1}, {0x80c8, 0}, {0x80cb, 1}, {0x80ca, 0}, {0x0be1, 1}, {0x0be0, 0},   // BLEND_SRC_RGB / DST_RGB / SRC_ALPHA / DST_ALPHA, BLEND_SRC / DST
+@@ -2789,7 +2905,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         h_glBindTexture(GL_TEXTURE_2D, tex);
+         h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
+         tex_t *orig_tex = tex_of(tex);
+-        assert(orig_tex && orig_tex->refs == 1);
++        assert(orig_tex && orig_tex->refs == 2);
+ 
+         h_glGenFramebuffers(1, &fb_draw);
+         h_glGenFramebuffers(1, &fb_read);
+@@ -2801,7 +2917,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+         h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
+         h_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+-        assert(orig_tex->refs == 4);
++        assert(orig_tex->refs == 5);
+ 
+         // Queue a deferred clear on bound draw FBO before deleting the texture.
+         h_glViewport(0, 0, 1, 1);
+@@ -2837,16 +2953,17 @@ static void test_framebuffer_attachment_ownership(void) {
+         // Attaching the recycled name replaces the old retained object (att_same compares pointers).
+         h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_unbound);
+         h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, reused, 0);
+-        assert(fb_of(fb_unbound)->col[0].tex == tex_of(reused) && tex_of(reused)->refs == 2);
++        assert(fb_of(fb_unbound)->col[0].tex == tex_of(reused) && tex_of(reused)->refs == 3);
+         h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+         assert(!memcmp(got, magenta, sizeof magenta));
+ 
+         h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         h_glDeleteFramebuffers(1, &fb_unbound);
+-        assert(tex_of(reused)->refs == 1);
++        assert(tex_of(reused)->refs == 2);
+         h_glDeleteFramebuffers(1, &fb_draw);
+         h_glDeleteFramebuffers(1, &fb_read);
+         h_glBindTexture(GL_TEXTURE_2D, 0);
++        assert(tex_of(reused)->refs == 1);
+         h_glDeleteTextures(1, &reused);
+     }
+ 
+@@ -2858,7 +2975,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+         h_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1, 1);
+         rb_t *orig_rb = rb_of(rb);
+-        assert(orig_rb && orig_rb->refs == 1);
++        assert(orig_rb && orig_rb->refs == 2);
+ 
+         h_glGenFramebuffers(1, &fb_draw);
+         h_glGenFramebuffers(1, &fb_read);
+@@ -2871,7 +2988,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+         h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
+         h_glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+-        assert(orig_rb->refs == 4);
++        assert(orig_rb->refs == 5);
+ 
+         // Clear bound draw FBO to cyan (deferred), then delete the renderbuffer while bound.
+         h_glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
+@@ -2879,7 +2996,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         assert((g_pend_clear.bits & GL_COLOR_BUFFER_BIT) != 0 && g_pend_clear.fb == fb_draw);
+ 
+         h_glDeleteRenderbuffers(1, &rb);
+-        assert(!rb_of(rb) && S.rb == 0 && !g_pend_clear.bits);
++        assert(!rb_of(rb) && S.rb.name == 0 && !S.rb.obj && !g_pend_clear.bits);
+         assert(fb_of(fb_draw)->col[0].kind == 0 && !fb_of(fb_draw)->col[0].rb);
+         assert(fb_of(fb_read)->col[0].kind == 0 && !fb_of(fb_read)->col[0].rb);
+         assert(fb_of(fb_unbound)->col[0].kind == 2 && fb_of(fb_unbound)->col[0].rb == orig_rb && orig_rb->refs == 1);
+@@ -2904,7 +3021,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         // Attaching reused_rb onto fb_unbound replaces orig_rb and now reads purple.
+         h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_unbound);
+         h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, reused_rb);
+-        assert(fb_of(fb_unbound)->col[0].rb == rb_of(reused_rb) && rb_of(reused_rb)->refs == 3);
++        assert(fb_of(fb_unbound)->col[0].rb == rb_of(reused_rb) && rb_of(reused_rb)->refs == 4);
+         h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+         assert(!memcmp(got, purple, sizeof purple));
+ 
+@@ -2915,7 +3032,7 @@ static void test_framebuffer_attachment_ownership(void) {
+         h_glRenderbufferStorage(GL_RENDERBUFFER, 0x88f0 /* GL_DEPTH24_STENCIL8 */, 1, 1);
+         rb_t *ds_ptr = rb_of(ds_rb);
+         h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds_rb);
+-        assert(ds_ptr->refs == 3);
++        assert(ds_ptr->refs == 4);
+         h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         h_glDeleteRenderbuffers(1, &ds_rb);
+         assert(!rb_of(ds_rb) && ds_ptr->refs == 2);
+@@ -3347,9 +3464,9 @@ static void test_core_gl_completeness(void) {
+     h_glTexStorage2D(GL_TEXTURE_2D, 1, 0x8815, 4, 4);   // GL_RGB32F
+     assert(tex_of(t[1])->fmt == F_RGBA32F && h_glGetError() == GL_NO_ERROR);
+     h_glBindTextures(1, 2, t);
+-    assert(S.units[1].t2d == t[0] && S.units[2].t2d == t[1]);
++    assert(S.units[1].t2d.name == t[0] && S.units[1].t2d.obj == tex_of(t[0]) && S.units[2].t2d.name == t[1] && S.units[2].t2d.obj == tex_of(t[1]));
+     h_glBindTextures(1, 2, NULL);
+-    assert(S.units[1].t2d == 0 && S.units[2].t2d == 0);
++    assert(S.units[1].t2d.name == 0 && !S.units[1].t2d.obj && S.units[2].t2d.name == 0 && !S.units[2].t2d.obj);
+     h_glGenerateTextureMipmap(t[0]);
+     h_glInvalidateTexImage(t[0], 0);
+     h_glInvalidateTexSubImage(t[0], 0, 0, 0, 0, 4, 4, 1);
+@@ -3534,6 +3651,7 @@ int main(int argc, char **argv) {
+     test_egl_configs_dsa_pbo_and_state();
+     test_egl_client_api();
+     test_shared_buffer_lifetime();
++    test_shared_texture_sampler_renderbuffer_lifetime();
+     if (!cpu) { test_shared_contexts(); test_nvn_interop(); }
+     test_program_validation();
+     test_active_attributes();
+diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
+--- a/dm/gfx/tests/t_nvn.c
++++ b/dm/gfx/tests/t_nvn.c
+@@ -1767,7 +1767,7 @@ int main(void) {
+             P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+             P(nvnWindowFinalize)(&w3);
+ 
+-            // (d1) Image-count change 3 -> 2: image 1 still waits on held present 2, and image 0 keeps its successor present (present 1) after image 1 is re-presented
++            // (d1) Image-count change 3 -> 2: oldest active image 0 is free immediately while inactive image 2's present is held, image 1 still waits on held present 2, and image 0 keeps its successor receipt after image 1 is re-presented
+             EXPECT("3->2 window initializes", 1, P(nvnWindowInitialize)(&w3, &wb3));
+             ev_mem[0] = 0;
+             P(nvnWindowAcquireTexture)(&w3, &s_acq, &i0); P(nvnSyncWait)(&s_acq, UINT64_MAX);
+@@ -1782,8 +1782,15 @@ int main(void) {
+             P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+             P(nvnQueuePresentTexture)(&q, &w3, i2);
+             ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w3, 2);
+-            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);   // 3 % 2 == 1
+-            EXPECT("3->2: next acquire returns image 1", 1, r1);
++            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);   // oldest active image is 0 (successor present 1 is already done)
++            EXPECT("3->2: next acquire returns oldest image 0", 0, r0);
++            P(nvnQueueWaitSync)(&q2, &s_acq);
++            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
++            r_q2 = P(nvnSyncWait)(&s_q2, 2000000000ull);
++            r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
++            EXPECT("3->2: image 0 passes while inactive image 2's present is held", 1, (r_q2 == 0 || r_q2 == 1) && (r_next == 0 || r_next == 1));
++            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);   // next oldest active image is 1 (still waiting on held present 2)
++            EXPECT("3->2: following acquire returns image 1", 1, r1);
+             P(nvnQueueWaitSync)(&q2, &s_acq);
+             P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+             EXPECT("3->2: q2 parks on image 1 acquire sync while inactive image 2's present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_q2, 200000000ull));
+@@ -1793,7 +1800,10 @@ int main(void) {
+             r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
+             EXPECT("3->2: image 1 proceeds once image 2's present runs", 1, (r_q2 == 0 || r_q2 == 1) && (r_next == 0 || r_next == 1));
+             P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
+-            // Re-present image 1 behind an unsignaled event; image 0's successor must still be present 1 (non-zero, already done), not lost or replaced by the new present of image 1
++            // Present 0 then 1 (done), then re-present 1 behind an unsignaled event; image 0's successor must stay the finished present of 1, not be lost or replaced by the held re-present
++            P(nvnQueuePresentTexture)(&q, &w3, r0);
++            P(nvnQueuePresentTexture)(&q, &w3, r1);
++            P(nvnQueueFinish)(&q);
+             ev_mem[0] = 0;
+             P(nvnCommandBufferBeginRecording)(&cb);
+             P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+@@ -1801,8 +1811,8 @@ int main(void) {
+             P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
+             P(nvnQueuePresentTexture)(&q, &w3, r1);
+             EXPECT("3->2: image 0 retains its own successor receipt after image 1 is re-presented", 1, ((win_t *)&w3)->next_ticket[0] != 0);
+-            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);   // 4 % 2 == 0
+-            EXPECT("3->2: following acquire returns image 0", 0, r0);
++            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);
++            EXPECT("3->2: re-acquire returns image 0", 0, r0);
+             r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
+             EXPECT("3->2: image 0 waits on original successor (present 1), not new held present of image 1", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+             P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+@@ -2470,10 +2480,75 @@ int main(void) {
+         EXPECT("2 of 3 active: textures 0 1 0 1", 101, seq);
+         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
+         int seen = 0;
+-        for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
++        for (int k = 0; k < 3; k++) {
++            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++            if (!k) EXPECT("2->3 after 0 1 0 1: pick unused texture 2", 2, ix);
++            seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix);
++        }
+         EXPECT("3 active again: every texture handed out", 7, seen);
+         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 4);
+         EXPECT("4 of 3 (out of range): all stay active", 3, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
++        P(nvnWindowFinalize)(&w4);
++        ((set_b)proc("nvnWindowBuilderSetNumActiveTextures"))(&wb4, 3);
++        // 3->2 after 0 1 2: oldest active image is 0 (3 frames old), not 1 (2 frames old)
++        P(nvnWindowInitialize)(&w4, &wb4);
++        for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); P(nvnQueuePresentTexture)(&q, &w4, ix); }
++        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
++        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++        EXPECT("3->2 after 0 1 2: pick oldest active image 0", 0, ix);
++        P(nvnQueuePresentTexture)(&q, &w4, ix);
++        P(nvnWindowFinalize)(&w4);
++        // 3->2 after 0 1 2 0 1, then 1 active, then 1->2
++        P(nvnWindowInitialize)(&w4, &wb4);
++        for (int k = 0; k < 5; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); P(nvnQueuePresentTexture)(&q, &w4, ix); }
++        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
++        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++        EXPECT("3->2 after 0 1 2 0 1: continue with 0", 0, ix);
++        P(nvnQueuePresentTexture)(&q, &w4, ix);
++        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 1);
++        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++        EXPECT("one active image", 0, ix);
++        P(nvnQueuePresentTexture)(&q, &w4, ix);
++        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
++        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++        EXPECT("1->2: use the other image", 1, ix);
++        P(nvnQueuePresentTexture)(&q, &w4, ix);
++        P(nvnWindowFinalize)(&w4);
++        // Recurring count changes never reuse an image earlier than the active count allows.
++        P(nvnWindowInitialize)(&w4, &wb4);
++        int early = 0, last = -1, prior = -1;
++        for (int k = 0; k < 30; k++) {
++            int count = k == 5 || (k >= 12 && k % 6 < 2) ? 2 : 3;
++            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, count);
++            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++            if (k >= 12 && (ix == last || (count == 3 && ix == prior))) early++;
++            prior = last; last = ix;
++            P(nvnQueuePresentTexture)(&q, &w4, ix);
++        }
++        EXPECT("reactivation: no early reuse after a prior skip", 0, early);
++        P(nvnWindowFinalize)(&w4);
++        // Brief and sustained 2->3 expansions immediately use the oldest (unused) third image.
++        P(nvnWindowInitialize)(&w4, &wb4);
++        int brief_early = 0, used_at[3] = {-100, -100, -100};
++        for (int k = 0; k < 24; k++) {
++            int count = k >= 6 && k % 6 == 1 ? 3 : 2;
++            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, count);
++            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++            if (k == 7) EXPECT("brief 2->3 after odd alternation: pick unused texture 2", 2, ix);
++            if (k - used_at[ix] < count) brief_early++;
++            used_at[ix] = k;
++            P(nvnQueuePresentTexture)(&q, &w4, ix);
++        }
++        EXPECT("brief 2->3 expansions maintain full age >= active count", 0, brief_early);
++        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
++        seen = 0;
++        for (int k = 0; k < 3; k++) {
++            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
++            seen |= 1 << ix;
++            P(nvnQueuePresentTexture)(&q, &w4, ix);
++        }
++        EXPECT("sustained expansion after alternation uses all three images", 7, seen);
++        P(nvnWindowFinalize)(&w4);
+         mtl_present_flush();
+     }
+ 
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -291,7 +291,7 @@ int main(void) { @autoreleasepool {
+                       ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[2]) && !g_big[big_of(at)].full);
+                 CHECK("ubd_conflict_b ignores size=0 UBOP without promoting",
+                       !ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[1]) && !g_big[big_of(at)].full);
+-                ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
++                ubd_pf_reset(); g_nubd = 0; g_ubd_ver++;
+                 g_rtmd[0] = (rtmd_ent){.lo = ub + 400 * MB, .hi = ub + 400 * MB + 64}; g_nrtmd = 1;
+                 g_rtmd_env_lo = g_rtmd[0].lo; g_rtmd_env_hi = g_rtmd[0].hi;
+                 CHECK("rtmd_conflict_sh detects write past size=0 SBUFP without promoting",
+diff --git a/dm/gfx/tests/t_sparse_seg.m b/dm/gfx/tests/t_sparse_seg.m
+--- a/dm/gfx/tests/t_sparse_seg.m
++++ b/dm/gfx/tests/t_sparse_seg.m
+@@ -122,6 +122,15 @@ int main(void) { @autoreleasepool {
+         const pc_ent *pc = pc_get(va + 0x2000, MTL_LEN_UNKNOWN);
+         CHECK("small NVNbuffer MTL_LEN_UNKNOWN caches REACH_END in t_pc", pc && pc->buf == (__bridge id<MTLBuffer>)b0_before && pc->reach == REACH_END);
+ 
++        // RE4 binds the indirect indices in the last segment before the vertex data at the start.
++        CHECK("indirect indices in the last segment", mtl_gpu_addr_len_why(va + 9 * MB, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "test-indices"));
++        const pc_ent *vb = pc_get(va + 2 * MB, 8 * MB);
++        CHECK("index lookup never advertises vertices outside the cached Metal buffer",
++              !vb || (vb->base <= va + 2 * MB && va + 10 * MB - vb->base <= vb->blen));
++        CHECK("vertex stream after tail indices fits the backing buffer",
++              mtl_gpu_addr_len_why(va + 2 * MB, 8 * MB, &ub, &uo, &ug, &ulen, "test-vertices")
++              && uo <= ulen && 8 * MB <= ulen - uo);
++
+         // MTL_LEN_UNKNOWN inside 8 MiB NVNbuffer creates an 8 MiB REACH_SPAN (not 12 MiB!)
+         CHECK("MTL_LEN_UNKNOWN inside 8 MiB NVNbuffer creates bounded REACH_SPAN", mtl_gpu_addr_len_why(va + 2 * MB + 0x1000, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "test-8m") && ulen == 8 * MB && uo == 0x1000 && count_span_entries() == 1);
+         void *span_b = ub;
+diff --git a/dm/gfx/tests/t_ubd_pf.m b/dm/gfx/tests/t_ubd_pf.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_ubd_pf.m
+@@ -0,0 +1,339 @@
++// Deferred uniform-update page filter (ubd_pf_add / ubd_pf_hit / ubd_bm_clear / ubd_pf_reset):
++// verifies bounded termination at capacity, decoupled in-window bitmap vs out-of-window hash table,
++// window-edge straddling, g_ubd_wide early-exit, subsumed-update bitmap cleanup, randomized union
++// equivalence (no false negatives), and Metal-backed flush + last-write-wins + reuse.
++#include <stdint.h>
++#include <unistd.h>
++#include "../nvn/nvn_mtl.m"
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
++
++static const uint64_t UBD_BM_END = UBD_BM_BASE + ((uint64_t)1 << (12 + UBD_BM_SHIFT));
++
++static int bm_all_zero(void) {
++    for (size_t i = 0; i < sizeof(g_ubd_bm) / sizeof(g_ubd_bm[0]); i++) if (g_ubd_bm[i]) return 0;
++    return 1;
++}
++static int pf_all_zero(void) {
++    for (int i = 0; i < UBD_PF; i++) if (g_ubd_pf[i]) return 0;
++    return 1;
++}
++static void cpu_reset(void) {
++    ubd_pf_reset(); g_nubd = 0; g_ubd_ver++;
++}
++static void cpu_add(uint64_t lo, uint64_t hi) {
++    int k = 0;
++    for (int i = 0; i < g_nubd; i++) if (!(lo <= g_ubd[i].lo && g_ubd[i].hi <= hi)) g_ubd[k++] = g_ubd[i];
++    g_nubd = k;
++    g_ubd[g_nubd++] = (ubd_ent){.lo = lo, .hi = hi};
++    ubd_pf_add(lo, hi);
++    g_ubd_ver++;
++}
++
++static void test_out_of_window_saturation(void) {
++    cpu_reset();
++    const uint64_t base = 0x180000000ull;
++    // Fill g_ubd_pf to exact UBD_PF_MAX (512 distinct pages): 64 updates * 8 pages (32 KiB) spaced 64 KiB apart
++    for (int i = 0; i < 64; i++) {
++        uint64_t lo = base + (uint64_t)i * 65536ull;
++        cpu_add(lo, lo + 32768ull);
++    }
++    CHECK(g_ubd_pf_n == UBD_PF_MAX && !g_ubd_pf_full && !g_ubd_wide, "exact UBD_PF_MAX fill stays active");
++    CHECK(bm_all_zero(), "out-of-window updates do not touch bitmap");
++    // Re-adding an already-present page must not trip g_ubd_pf_full
++    cpu_add(base, base + 4096ull);
++    CHECK(g_ubd_pf_n == UBD_PF_MAX && !g_ubd_pf_full, "duplicate page at UBD_PF_MAX does not trip overflow");
++    CHECK(ubd_pf_hit(base, base + 4) && ubd_hits(base, base + 4), "out-of-window start hits at UBD_PF_MAX");
++    CHECK(!ubd_pf_hit(base + 32768ull, base + 32772ull) && !ubd_hits(base + 32768ull, base + 32772ull),
++          "out-of-window gap misses in filter at UBD_PF_MAX");
++
++    // Continue to 128 * 32 KiB (1024 distinct pages — old infinite-loop trigger) plus a new-page insert
++    for (int i = 64; i < 128; i++) {
++        uint64_t lo = base + (uint64_t)i * 65536ull;
++        cpu_add(lo, lo + 32768ull);
++    }
++    CHECK(g_ubd_pf_full && g_ubd_pf_n == UBD_PF_MAX && !g_ubd_wide, "past UBD_PF_MAX trips g_ubd_pf_full without growing table");
++    CHECK(ubd_hits(base, base + 4), "saturated out-of-window first word hits");
++    CHECK(ubd_hits(base + 127ull * 65536ull, base + 127ull * 65536ull + 4), "saturated out-of-window last word hits");
++    CHECK(ubd_pf_hit(base + 32768ull, base + 32772ull), "saturated out-of-window filter is conservative on gaps");
++    CHECK(!ubd_hits(base + 32768ull, base + 32772ull), "saturated out-of-window exact gap still misses");
++    cpu_add(base + 32768ull, base + 32772ull);
++    CHECK(ubd_hits(base + 32768ull, base + 32772ull), "saturated out-of-window new page insert hits");
++
++    cpu_reset();
++    CHECK(g_ubd_pf_n == 0 && !g_ubd_pf_full && !g_ubd_wide && pf_all_zero() && bm_all_zero(),
++          "ubd_pf_reset clears saturated out-of-window state");
++}
++
++static void test_in_window_decoupled_bitmap(void) {
++    cpu_reset();
++    // 128 * 32 KiB (1024 distinct pages) inside the 8 GiB bitmap window must never touch g_ubd_pf
++    const uint64_t bm_base = UBD_BM_BASE;
++    for (int i = 0; i < 128; i++) {
++        uint64_t lo = bm_base + (uint64_t)i * 65536ull;
++        cpu_add(lo, lo + 32768ull);
++    }
++    CHECK(g_ubd_pf_n == 0 && !g_ubd_pf_full && !g_ubd_wide && pf_all_zero(),
++          "1024 in-window pages bypass g_ubd_pf completely");
++    CHECK(ubd_pf_hit(bm_base, bm_base + 4) && ubd_hits(bm_base, bm_base + 4), "in-window first word hits");
++    CHECK(!ubd_pf_hit(bm_base + 32768ull, bm_base + 32772ull) && !ubd_hits(bm_base + 32768ull, bm_base + 32772ull),
++          "in-window gap misses in bitmap at 1024 pages");
++
++    // Also saturate g_ubd_pf with out-of-window pages in the same list: bitmap must stay exact for in-window queries
++    const uint64_t ext_base = 0x180000000ull;
++    for (int i = 0; i < 70; i++) {
++        uint64_t lo = ext_base + (uint64_t)i * 65536ull;
++        cpu_add(lo, lo + 32768ull);
++    }
++    CHECK(g_ubd_pf_full && !g_ubd_wide, "out-of-window overflow sets g_ubd_pf_full without g_ubd_wide");
++    CHECK(!ubd_pf_hit(bm_base + 32768ull, bm_base + 32772ull),
++          "in-window bitmap still rejects gaps after out-of-window overflow");
++    CHECK(ubd_pf_hit(bm_base + 127ull * 65536ull, bm_base + 127ull * 65536ull + 4),
++          "in-window bitmap still hits after out-of-window overflow");
++    cpu_add(bm_base + 32768ull, bm_base + 32772ull);
++    CHECK(ubd_hits(bm_base + 32768ull, bm_base + 32772ull), "in-window gap hits after insertion");
++
++    cpu_reset();
++    CHECK(bm_all_zero() && pf_all_zero() && g_ubd_bm_n == 0 && !g_ubd_bm_over,
++          "ubd_pf_reset clears mixed in-window and out-of-window state");
++}
++
++static void test_window_boundaries(void) {
++    cpu_reset();
++    // Lower edge: straddles UBD_BM_BASE
++    cpu_add(UBD_BM_BASE - 4096ull, UBD_BM_BASE + 4096ull);
++    CHECK(ubd_pf_hit(UBD_BM_BASE - 4096ull, UBD_BM_BASE) && ubd_hits(UBD_BM_BASE - 4096ull, UBD_BM_BASE),
++          "lower-edge update hits below window");
++    CHECK(ubd_pf_hit(UBD_BM_BASE, UBD_BM_BASE + 4096ull) && ubd_hits(UBD_BM_BASE, UBD_BM_BASE + 4096ull),
++          "lower-edge update hits inside window");
++    CHECK(ubd_pf_hit(UBD_BM_BASE - 8192ull, UBD_BM_BASE + 4) && ubd_hits(UBD_BM_BASE - 8192ull, UBD_BM_BASE + 4),
++          "lower-edge straddling query hits");
++    CHECK(!ubd_pf_hit(UBD_BM_BASE + 4096ull, UBD_BM_BASE + 8192ull), "adjacent in-window page misses");
++    CHECK(!ubd_pf_hit(UBD_BM_BASE - 8192ull, UBD_BM_BASE - 4096ull), "adjacent below-window page misses");
++
++    // Upper edge: straddles UBD_BM_END
++    cpu_add(UBD_BM_END - 4096ull, UBD_BM_END + 4096ull);
++    CHECK(ubd_pf_hit(UBD_BM_END - 4096ull, UBD_BM_END) && ubd_hits(UBD_BM_END - 4096ull, UBD_BM_END),
++          "upper-edge update hits inside window");
++    CHECK(ubd_pf_hit(UBD_BM_END, UBD_BM_END + 4096ull) && ubd_hits(UBD_BM_END, UBD_BM_END + 4096ull),
++          "upper-edge update hits above window");
++    CHECK(ubd_pf_hit(UBD_BM_END - 8192ull, UBD_BM_END + 8192ull) && ubd_hits(UBD_BM_END - 8192ull, UBD_BM_END + 8192ull),
++          "upper-edge straddling query hits");
++    CHECK(!ubd_pf_hit(UBD_BM_END - 8192ull, UBD_BM_END - 4096ull), "adjacent below upper edge misses");
++    CHECK(!ubd_pf_hit(UBD_BM_END + 4096ull, UBD_BM_END + 8192ull), "adjacent above upper edge misses");
++
++    cpu_reset();
++    CHECK(bm_all_zero() && pf_all_zero(), "boundary updates cleared completely");
++}
++
++static void test_wide_and_bm_clear_leak(void) {
++    cpu_reset();
++    // 1. Subsumed small in-window update covered by a >16-page update must NOT leak bitmap bits across flush
++    cpu_add(UBD_BM_BASE + 0x10000ull, UBD_BM_BASE + 0x11000ull);
++    CHECK(!bm_all_zero(), "small in-window update set bitmap bit");
++    cpu_add(UBD_BM_BASE, UBD_BM_BASE + 20ull * 4096ull);   // covers and removes the first entry from g_ubd[], sets g_ubd_wide = 1
++    CHECK(g_ubd_wide && g_nubd == 1, "wide covering update subsumed small entry and set g_ubd_wide");
++
++    // 2. Subsequent small out-of-window updates while g_ubd_wide == 1 must skip g_ubd_pf yet keep extending envelope
++    const uint64_t ext_base = 0x180000000ull;
++    for (int i = 0; i < 128; i++) {
++        uint64_t lo = ext_base + (uint64_t)i * 65536ull;
++        cpu_add(lo, lo + 32768ull);
++    }
++    CHECK(g_ubd_pf_n == 0 && pf_all_zero(), "g_ubd_wide skips hash insertions for later small updates");
++    CHECK(g_ubd_env_lo == ext_base && g_ubd_env_hi == UBD_BM_BASE + 20ull * 4096ull,
++          "envelope still tracks updates added while g_ubd_wide is set");
++    CHECK(ubd_hits(ext_base + 127ull * 65536ull, ext_base + 127ull * 65536ull + 4),
++          "late small update while wide hits");
++    CHECK(!ubd_hits(ext_base + 32768ull, ext_base + 32772ull), "gap while wide misses in exact scan");
++
++    cpu_reset();
++    CHECK(bm_all_zero() && pf_all_zero(), "subsumed small update left zero leaked bitmap bits after reset");
++
++    // 3. Dirty-word log overflow (> UBD_BM_DIRTY_MAX distinct 256 KiB-spaced words) clears cleanly via memset fallback
++    for (int i = 0; i < UBD_BM_DIRTY_MAX + 64; i++) {
++        uint64_t lo = UBD_BM_BASE + (uint64_t)i * (64ull * 4096ull);
++        ubd_pf_add(lo, lo + 4096ull);
++    }
++    CHECK(g_ubd_bm_over == 1, "dirty-word log overflow sets fallback flag");
++    CHECK(ubd_pf_hit(UBD_BM_BASE + (uint64_t)(UBD_BM_DIRTY_MAX + 63) * (64ull * 4096ull),
++                     UBD_BM_BASE + (uint64_t)(UBD_BM_DIRTY_MAX + 63) * (64ull * 4096ull) + 4),
++          "page past dirty-word log cap still hits in bitmap");
++    cpu_reset();
++    CHECK(bm_all_zero() && !g_ubd_bm_over && g_ubd_bm_n == 0, "dirty-word overflow resets entire bitmap to zero");
++}
++
++static uint64_t rng_next(uint64_t *s) {
++    uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return *s = x;
++}
++
++static void test_randomized_equivalence(void) {
++    uint64_t seed = 0x9e3779b97f4a7c15ull;
++    struct { uint64_t lo, hi; } ref[512];
++    int ok_hits = 1, ok_no_fn = 1;
++    for (int round = 0; round < 40; round++) {
++        cpu_reset();
++        int nref = 0;
++        int mode = round % 4;   // 0: out-of-window, 1: in-window, 2: mixed + straddling, 3: includes wide updates
++        int nupd = 60 + (int)(rng_next(&seed) % 140);
++        for (int i = 0; i < nupd && g_nubd < UBD_MAX - 1; i++) {
++            uint64_t r = rng_next(&seed);
++            uint64_t lo;
++            if (mode == 0) lo = 0x180000000ull + (r % 2048) * 4096ull + ((r >> 16) & 0xfe0);
++            else if (mode == 1) lo = UBD_BM_BASE + (r % 2048) * 4096ull + ((r >> 16) & 0xfe0);
++            else {
++                int sel = (int)(r % 4);
++                if (sel == 0) lo = 0x180000000ull + ((r >> 4) % 1024) * 4096ull;
++                else if (sel == 1) lo = UBD_BM_BASE + ((r >> 4) % 1024) * 4096ull;
++                else if (sel == 2) lo = UBD_BM_BASE - 8192ull + ((r >> 4) % 8) * 4096ull;
++                else lo = UBD_BM_END - 8192ull + ((r >> 4) % 8) * 4096ull;
++            }
++            uint64_t sz = (mode == 3 && (r % 29 == 0)) ? (17 + (r % 12)) * 4096ull : 16ull + (r % 36864ull);
++            uint64_t hi = lo + sz;
++            cpu_add(lo, hi);
++            ref[nref++] = (typeof(ref[0])){lo, hi};
++        }
++        for (int q = 0; q < 200; q++) {
++            uint64_t r = rng_next(&seed);
++            uint64_t lo;
++            if (q < 100 && nref) {
++                int idx = (int)(r % (uint64_t)nref);
++                lo = ref[idx].lo + ((r >> 16) % 3) * 4096ull - 4096ull;
++            } else if (mode == 0) {
++                lo = 0x180000000ull + (r % 2200) * 4096ull;
++            } else if (mode == 1) {
++                lo = UBD_BM_BASE + (r % 2200) * 4096ull;
++            } else {
++                int sel = (int)(r % 4);
++                if (sel == 0) lo = 0x180000000ull + ((r >> 4) % 1100) * 4096ull;
++                else if (sel == 1) lo = UBD_BM_BASE + ((r >> 4) % 1100) * 4096ull;
++                else if (sel == 2) lo = UBD_BM_BASE - 12288ull + ((r >> 4) % 10) * 4096ull;
++                else lo = UBD_BM_END - 12288ull + ((r >> 4) % 10) * 4096ull;
++            }
++            uint64_t hi = lo + 4ull + (r % 20480ull);
++            int want = 0;
++            for (int i = 0; i < nref; i++) if (lo < ref[i].hi && ref[i].lo < hi) { want = 1; break; }
++            int pf = ubd_pf_hit(lo, hi);
++            int got = ubd_hits(lo, hi);
++            if (want && !pf) ok_no_fn = 0;
++            if (got != want) ok_hits = 0;
++        }
++    }
++    cpu_reset();
++    CHECK(ok_no_fn, "randomized union: zero false negatives in ubd_pf_hit");
++    CHECK(ok_hits, "randomized union: ubd_hits matches reference 100%");
++    CHECK(bm_all_zero() && pf_all_zero(), "randomized union: clean after reset");
++}
++
++static void test_metal_saturation_flush_and_reuse(void) {
++    setenv("DM_NVN_UB_DEFER", "1", 1);
++    setenv("DM_NVN_UB_LAZY", "160", 1);
++    mtl_init();
++
++    enum { LEN = 8 << 20, STRIDE = 65536, SIZE = 32768 };
++    uint8_t *mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    CHECK(mem != MAP_FAILED, "Metal test pool allocated");
++    if (mem == MAP_FAILED) return;
++    memset(mem, 0xA5, LEN);
++    mtl_pool_add(mem, LEN);
++    state_reset(); memset(&R, 0, sizeof R);
++
++    uint8_t *buf = malloc(SIZE);
++    CHECK(buf != NULL, "staging buffer allocated");
++    if (!buf) { mtl_pool_del(mem); munmap(mem, LEN); return; }
++
++    // Pass 1: 128 * 32 KiB updates (1024 distinct pages), plus overlapping last-write-wins patch, plus gap insert
++    mtl_sub_begin();
++    const uint64_t base = (uintptr_t)mem;
++    for (int i = 0; i < 128; i++) {
++        memset(buf, (uint8_t)(0x10 + (i & 0x7f)), SIZE);
++        mtl_sub_update(buf, base + (uint64_t)i * STRIDE, SIZE);
++    }
++    CHECK(g_nubd == 128, "Metal pass 1 deferred 128 updates");
++    CHECK(ubd_hits(base, base + 4), "Metal pass 1 first word hits");
++    CHECK(ubd_hits(base + 127ull * STRIDE, base + 127ull * STRIDE + 4), "Metal pass 1 last word hits");
++    CHECK(!ubd_hits(base + SIZE, base + SIZE + 4), "Metal pass 1 gap misses before insert");
++
++    // Insert into the gap and overwrite 64 bytes inside update 0 (last-write-wins check)
++    uint8_t gap_val[4] = {0xDE, 0xAD, 0xBE, 0xEF};
++    mtl_sub_update(gap_val, base + SIZE, 4);
++    CHECK(ubd_hits(base + SIZE, base + SIZE + 4), "Metal pass 1 gap hits after insert");
++
++    uint8_t patch_val[64];
++    memset(patch_val, 0x5C, sizeof patch_val);
++    mtl_sub_update(patch_val, base + 128, sizeof patch_val);
++
++    // Check ubd_read sees the layered last-write-wins bytes before GPU flush
++    uint8_t readback[256];
++    CHECK(ubd_covers(base, base + sizeof readback), "Metal pass 1 ubd_covers holds across overlap");
++    ubd_read(base, sizeof readback, readback);
++    int read_ok = 1;
++    for (int i = 0; i < 256; i++) {
++        uint8_t expect = (i >= 128 && i < 192) ? 0x5C : 0x10;
++        if (readback[i] != expect) { read_ok = 0; break; }
++    }
++    CHECK(read_ok, "Metal pass 1 ubd_read preserves last-write-wins ordering");
++
++    uint64_t f1 = mtl_sub_commit();
++    CHECK(mtl_wait(f1, 5000000000ull), "Metal pass 1 submission completed");
++    mtl_drain();
++
++    // Verify landed bytes in pool memory
++    int bytes_ok = 1;
++    for (int i = 0; i < 128 && bytes_ok; i++) {
++        uint8_t expect = (uint8_t)(0x10 + (i & 0x7f));
++        const uint8_t *p = mem + (size_t)i * STRIDE;
++        if (i == 0) {
++            for (int j = 0; j < 256; j++) {
++                uint8_t e = (j >= 128 && j < 192) ? 0x5C : expect;
++                if (p[j] != e) { bytes_ok = 0; break; }
++            }
++            if (memcmp(p + SIZE, gap_val, 4) != 0) bytes_ok = 0;
++            if (p[SIZE + 4] != 0xA5) bytes_ok = 0;
++        } else {
++            if (p[0] != expect || p[SIZE - 1] != expect || p[SIZE] != 0xA5) bytes_ok = 0;
++        }
++    }
++    CHECK(bytes_ok, "Metal pass 1 landed exact bytes including overlap and untouched gaps");
++    CHECK(g_nubd == 0 && g_ubd_pf_n == 0 && !g_ubd_pf_full && !g_ubd_wide && pf_all_zero() && bm_all_zero(),
++          "Metal pass 1 flush cleanly reset filter state");
++
++    // Pass 2: immediate reuse of the same pool with fresh values
++    mtl_sub_begin();
++    uint8_t reuse_val[16];
++    memset(reuse_val, 0x77, sizeof reuse_val);
++    mtl_sub_update(reuse_val, base + STRIDE + SIZE, sizeof reuse_val);
++    CHECK(!ubd_hits(base, base + 4), "Metal pass 2 stale address from pass 1 misses");
++    CHECK(ubd_hits(base + STRIDE + SIZE, base + STRIDE + SIZE + 16), "Metal pass 2 new update hits");
++    uint64_t f2 = mtl_sub_commit();
++    CHECK(mtl_wait(f2, 5000000000ull), "Metal pass 2 reuse submission completed");
++    mtl_drain();
++
++    int reuse_ok = 1;
++    for (int j = 0; j < 16; j++) if (mem[STRIDE + SIZE + j] != 0x77) reuse_ok = 0;
++    if (mem[STRIDE + SIZE + 16] != 0xA5) reuse_ok = 0;
++    CHECK(reuse_ok, "Metal pass 2 landed exact bytes on reused pool");
++
++    free(buf);
++    mtl_pool_del(mem);
++    munmap(mem, LEN);
++}
++
++int main(void) { @autoreleasepool {
++    alarm(10);   // fail fast if any probe regresses into an infinite loop
++    test_out_of_window_saturation();
++    test_in_window_decoupled_bitmap();
++    test_window_boundaries();
++    test_wide_and_bm_clear_leak();
++    test_randomized_equivalence();
++    test_metal_saturation_flush_and_reuse();
++    printf("t_ubd_pf: %d checks, %d failed\n", checks, failed); fflush(stdout);
++    _exit(failed != 0);
++}}
+diff --git a/dm/gfx/tests/t_ubp_running.m b/dm/gfx/tests/t_ubp_running.m
+--- a/dm/gfx/tests/t_ubp_running.m
++++ b/dm/gfx/tests/t_ubp_running.m
+@@ -17,7 +17,7 @@ void svc_thread_dump(void) {}
+ static uint64_t running;   // the fence of the submission that stays unfinished
+ 
+ // What the open submission has queued goes into the running one
+-static void commit_as_running(void) { gw_commit(running); g_nubd = 0; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc); }
++static void commit_as_running(void) { gw_commit(running); ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc); }
+ static void update(uint64_t off, uint32_t value, uint64_t n) { uint32_t v[16]; for (int i = 0; i < 16; i++) v[i] = value; mtl_sub_update(v, (uint64_t)mem + off, n); }
+ static const uint32_t *made_shadow(uint64_t off, uint64_t n) {
+     uint64_t g; const uint8_t *c; if (!ubp_get((uint64_t)mem + off, (uint64_t)mem + off + n, &g, &c)) return NULL;
+@@ -134,7 +134,7 @@ int main(void) { @autoreleasepool {
+ 
+     // ub_padded on a >= 512-byte short binding with a partial deferred update must wait for dm-ub-copy before reading ubp_get's shadow
+     if (ubc_on()) {
+-        ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
++        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+         memset(mem + 0x10000, 0x33, 512);
+         update(0x10008, 0x77777777u, 4);
+         if (!g_cur_arena || g_cur_arena->used + 4096 > g_cur_arena->len) { id<MTLBuffer> tmp; arena_alloc(4096, &tmp); }
+@@ -160,7 +160,7 @@ int main(void) { @autoreleasepool {
+             ubc_wait(ubc_head());
+         }
+         free(ss); free(sd);
+-        ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
++        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+     }
+ 
+     // A counter report of a running submission: the host writes its 16 bytes when the submission completes, so they refuse a shadow over them and nothing else on their page
+diff --git a/dm/host/hle_misc.c b/dm/host/hle_misc.c
+--- a/dm/host/hle_misc.c
++++ b/dm/host/hle_misc.c
+@@ -92,24 +92,78 @@ HLE_FORCE("_ZN2nn2ec26ShowShopConsumableItemListERKNS_7account10UserHandleE", "s
+ HLE_FORCE("_ZN2nn2ec28ShowShopConsumableItemDetailERKNS0_12ConsumableIdENS0_5NsUidE", "shop applet, out of scope; cut: no-op", void, h_ec_ConsDet3, void) { DM_APPLET("shop"); LOG("ec::ShowShopConsumableItemDetail (cut): the host has no shop"); }
+ HLE_FORCE("_ZN2nn2ec28ShowShopConsumableItemDetailERKNS0_12ConsumableIdENS0_5NsUidERKNS_7account10UserHandleE", "shop applet, out of scope; cut: no-op", void, h_ec_ConsDet4, void) { DM_APPLET("shop"); LOG("ec::ShowShopConsumableItemDetail (cut): the host has no shop"); }
+ HLE_FORCE("_ZN2nn2ec27ShowShopSubscriptionDetailsERKNS0_8CourseIdENS0_5NsUidERKNS_7account10UserHandleE", "shop applet, out of scope; cut: no-op", void, h_ec_SubDet, void) { DM_APPLET("shop"); LOG("ec::ShowShopSubscriptionDetails (cut): the host has no shop"); }
+-// The shop service accessor (Unreal's online subsystem, DRAGON QUEST XI S: FOnlineSubsystemSwitch::Init calls InitializeForShopServiceAccessors, whose SDK version connects to the ec service:
+-// an abort in sm::Initialize at the start of nnMain). The library init succeeds with nothing to set up; an accessor never initializes, so no request is ever sent. The accessor and its async
+-// response are stubbed whole: the SDK's destructor calls Finalize and aborts unless it succeeds. A response is complete at once and holds nothing
+-HLE_FORCE("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm", "shop service accessors' library init (ec service); offline, nothing to set up", Result, h_ec_InitSsa, void *mem, size_t n) { (void)mem; (void)n; return RES_OK; }
+-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorC1Ev", "shop service accessor: no session (cut)", void, h_ec_SsaCtor, void *self) { (void)self; }
+-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorD1Ev", "shop service accessor: no session to close (cut)", void, h_ec_SsaDtor, void *self) { (void)self; }
+-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE", "shop service accessor: the shop is unavailable offline (cut)", Result, h_ec_SsaInit, void *self, const void *svc) { (void)self; (void)svc; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE", "shop request: never sent (cut)",
++// The shop service accessor (Unreal's online subsystem, DRAGON QUEST XI S: FOnlineSubsystemSwitch::Init calls InitializeForShopServiceAccessors, whose SDK version connects to nim:eca:
++// an abort in sm::Initialize at the start of nnMain). On Horizon OS, both library init and ShopServiceAccessor::Initialize only open local IPC handles on nim:eca and succeed offline
++// (Minecraft Dungeons II 1.2.2.0 SpicewoodNintendoStore.cpp aborts fatally if Initialize fails). Network access is checked only in Request, where the SDK returns ResultInternetRequestNotAccepted
++// (0x70a4: module 164, description 56) when no internet request is accepted. The accessor and async response are stubbed whole (off-struct availability tracking; SDK destructors and Finalize
++// expect initialized internal mutexes and handles), and an unattached async response is complete at once and returns module 164 description 200 (0x190a4) on GetSize / Get.
++enum {
++    EC_RES_INTERNET_REQUEST_NOT_ACCEPTED = 0x70a4u,   // nn::ec::ResultInternetRequestNotAccepted (module 164, desc 56)
++    EC_RES_ASYNC_INVALID_STATE = 0x190a4u,            // nn::ec unattached AsyncResponse result (module 164, desc 200)
++};
++static pthread_mutex_t g_ssa_mu = PTHREAD_MUTEX_INITIALIZER;
++static const void **g_ssa_live;
++static size_t g_ssa_n, g_ssa_cap;
++static void ssa_set(const void *self, int on) {
++    if (!self) return;
++    pthread_mutex_lock(&g_ssa_mu);
++    for (size_t i = 0; i < g_ssa_n; i++) if (g_ssa_live[i] == self) {
++        if (!on) g_ssa_live[i] = g_ssa_live[--g_ssa_n];
++        pthread_mutex_unlock(&g_ssa_mu); return;
++    }
++    if (on) {
++        if (g_ssa_n == g_ssa_cap) {
++            size_t nc = g_ssa_cap ? g_ssa_cap * 2 : 16;
++            const void **p = realloc(g_ssa_live, nc * sizeof *p);
++            if (p) { g_ssa_live = p; g_ssa_cap = nc; }
++        }
++        if (g_ssa_n < g_ssa_cap) g_ssa_live[g_ssa_n++] = self;
++    }
++    pthread_mutex_unlock(&g_ssa_mu);
++}
++static unsigned ssa_has(const void *self) {
++    if (!self) return 0;
++    pthread_mutex_lock(&g_ssa_mu);
++    unsigned ok = 0;
++    for (size_t i = 0; i < g_ssa_n; i++) if (g_ssa_live[i] == self) { ok = 1; break; }
++    pthread_mutex_unlock(&g_ssa_mu);
++    return ok;
++}
++static void ssa_clear_all(void) {
++    pthread_mutex_lock(&g_ssa_mu);
++    g_ssa_n = 0;
++    pthread_mutex_unlock(&g_ssa_mu);
++}
++static _Alignas(16) uint8_t g_ec_ar_event[0x80];
++HLE_FORCE("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm", "shop service accessors' library init (nim:eca); succeeds offline", Result, h_ec_InitSsa, void *mem, size_t n) { (void)mem; (void)n; return RES_OK; }
++HLE_FORCE("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv", "shop service accessors' library finalize: clears live accessors", void, h_ec_FinSsa, void) { ssa_clear_all(); }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorC1Ev", "shop service accessor constructor: tracks availability off-struct", void, h_ec_SsaCtor, void *self) { ssa_set(self, 0); }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorD1Ev", "shop service accessor destructor: clears availability", void, h_ec_SsaDtor, void *self) { ssa_set(self, 0); }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE", "shop service accessor init: local nim:eca handle creation succeeds offline", Result, h_ec_SsaInit, void *self, const void *svc) {
++    (void)svc;
++    if (!self) return RES_FAIL;
++    ssa_set(self, 1);
++    return RES_OK;
++}
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor8FinalizeEv", "shop service accessor finalize: clears availability", Result, h_ec_SsaFini, void *self) { ssa_set(self, 0); return RES_OK; }
++HLE_FORCE("_ZNK2nn2ec19ShopServiceAccessor11IsAvailableEv", "shop service accessor availability: true between Initialize and Finalize", unsigned, h_ec_SsaIsAvail, const void *self) { return ssa_has(self); }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE", "shop request: offline (ResultInternetRequestNotAccepted)",
+           Result, h_ec_SsaRequest, void *self, void *resp, const void *uid, int method, const char *path, const void *post, int64_t timeout) {
+-    (void)self; (void)resp; (void)uid; (void)method; (void)path; (void)post; (void)timeout; return RES_FAIL;
++    (void)self; (void)resp; (void)uid; (void)method; (void)path; (void)post; (void)timeout;
++    return EC_RES_INTERNET_REQUEST_NOT_ACCEPTED;
+ }
+ HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseC1Ev", "shop async response: no request (cut)", void, h_ec_ArCtor, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseD1Ev", "shop async response: nothing to detach (cut)", void, h_ec_ArDtor, void *self) { (void)self; }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8FinalizeEv", "shop async response: nothing to finalize (cut)", void, h_ec_ArFini, void *self) { (void)self; }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse4WaitEv", "shop async response: already complete (cut)", void, h_ec_ArWait, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7TryWaitEv", "shop async response: complete at once (cut)", unsigned, h_ec_ArTryWait, void *self) { (void)self; return 1; }
+-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm", "shop async response: no data (cut)", Result, h_ec_ArGetSize, void *self, size_t *n) { (void)self; if (n) *n = 0; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", "shop async response: no data (cut)", Result, h_ec_ArGet, void *self, void *buf, size_t n) { (void)self; (void)buf; (void)n; return RES_FAIL; }
+-// DRAGON QUEST VII Reimagined (Unreal Engine 4.27) also imports these three: the library's finalize (its SDK version closes the ec session the init never opened) and two response calls
+-HLE_FORCE("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv", "shop service accessors' library finalize: nothing was set up", void, h_ec_FinSsa, void) {}
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8GetEventEv", "shop async response: completion event already signalled (cut)", void *, h_ec_ArGetEvent, void *self) {
++    (void)self;
++    hle_signal_system_event(g_ec_ar_event);
++    return g_ec_ar_event;
++}
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm", "shop async response: no attached request (cut)", Result, h_ec_ArGetSize, void *self, size_t *n) { (void)self; if (n) *n = 0; return EC_RES_ASYNC_INVALID_STATE; }
++HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", "shop async response: no attached request (cut)", Result, h_ec_ArGet, void *self, void *buf, size_t n) { (void)self; (void)buf; (void)n; return EC_RES_ASYNC_INVALID_STATE; }
+ HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse6CancelEv", "shop async response: nothing to cancel (cut)", void, h_ec_ArCancel, void *self) { (void)self; }
+ HLE_FORCE("_ZNK2nn2ec19ShopServiceAccessor13AsyncResponse12GetErrorCodeEv", "shop async response: no error code (cut)", uint64_t, h_ec_ArErr, const void *self) { (void)self; return 0; }
+ // The "add-on content lost" error screen is an applet too: logged only
+diff --git a/dm/host/hle_movie.c b/dm/host/hle_movie.c
+--- a/dm/host/hle_movie.c
++++ b/dm/host/hle_movie.c
+@@ -101,6 +101,7 @@ typedef struct mdec {
+     int16_t *hold; size_t hold_n, hold_cap; int vb_prev;   // decoded samples (interleaved values) not handed out yet, and the last packet's blocksize, 0 at a stream's start (md_vorbis)
+     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
+     AudioConverterRef aac; const uint8_t *aac_pkt; UInt32 aac_pkt_n; AudioStreamPacketDescription aac_desc;
++    int aac_out_rate;                            // the decoded rate: the SBR output rate for HE-AAC, else the core rate (aac_asc_sbr)
+     uint64_t dec_n, dec_ns, dec_max;            // decode timing (on the host thread, per packet)
+     _Atomic uint64_t dec_last;                  // last packet's decode time, for dm_movie_picture when no picture waits in outq
+     unsigned long ncall[24];
+@@ -689,8 +690,43 @@ static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, A
+     d->aac_desc = (AudioStreamPacketDescription){0, 0, d->aac_pkt_n}; if (pd) *pd = &d->aac_desc;
+     *np = 1; d->aac_pkt = NULL; return 0;
+ }
++static const int aac_rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
++// What an AudioSpecificConfig says about SBR, as FDK-AAC (the SDK's decoder) reads it: HE-AAC stated as object type 5 or 29 (explicit, hierarchical), or as AAC-LC with the
++// backward-compatible extension after its GASpecificConfig (sync 0x2b7, extension object type 5, sbrPresentFlag; Pikmin 3 Deluxe's openingMovie.mp4: 13 10 56 e5 98 =
++// LC 24 kHz stereo + SBR to 48 kHz). Returns 1 with SBR, its output rate in *out_rate; 0 without (core rate in *out_rate when the config names one, else 0)
++static int aac_asc_sbr(const uint8_t *a, int n, int *out_rate) {
++    uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | (i < n ? a[i] : 0);
++#define ASC_BITS(at, w) ((int)(v >> (64 - (at) - (w)) & ((1u << (w)) - 1)))
++    *out_rate = 0;
++    if (n < 1) return 0;
++    int aot = ASC_BITS(0, 5), fi = ASC_BITS(5, 4);
++    if ((aot == 5 || aot == 29) && n < 3) return 1;   // SBR, its rate not given (the extension index ends in the third byte)
++    if (n < 2 || aot == 31 || fi == 15) return 0;   // escaped object types and explicit frequencies: not in a movie so far
++    if (fi < 13) *out_rate = aac_rates[fi];
++    if (aot == 5 || aot == 29) { int xi = ASC_BITS(13, 4); if (xi < 13) *out_rate = aac_rates[xi]; return 1; }
++    if (aot == 2 && n >= 5 && ASC_BITS(9, 4) != 0 && !ASC_BITS(14, 1) && ASC_BITS(16, 11) == 0x2b7 && ASC_BITS(27, 5) == 5 && ASC_BITS(32, 1)) { int xi = ASC_BITS(33, 4); if (xi < 13) *out_rate = aac_rates[xi]; return 1; }
++#undef ASC_BITS
++    return 0;
++}
++// The AudioSpecificConfig inside an MPEG-4 ES descriptor (an MP4's esds box: optional version and flags, ES_Descriptor 0x03 › DecoderConfigDescriptor 0x04 ›
++// DecoderSpecificInfo 0x05). This SDK's demuxer hands AAC's configuration to the decoder as "esds" (as it hands H.264's as "avcc"), not as csd-0
++static int esds_asc(const uint8_t *e, size_t n, const uint8_t **asc) {
++    for (size_t start = 0; start <= 4 && start < n; start += 4) {
++        size_t i = start, end = n; int want = 3;
++        while (i < end) {
++            int tag = e[i++]; size_t len = 0; int got = 0;
++            for (int k = 0; k < 4 && i < end; k++) { uint8_t b = e[i++]; len = len << 7 | (b & 0x7f); got = 1; if (!(b & 0x80)) break; }
++            if (!got || tag != want || len > end - i) break;
++            end = i + len;
++            if (tag == 5) { *asc = e + i; return (int)len; }
++            if (tag == 3) { if (end - i < 3) break; int fl = e[i + 2]; i += 3; if (fl & 0x80) i += 2; if (fl & 0x40) { if (i >= end) break; i += 1 + e[i]; } if (fl & 0x20) i += 2; want = 4; }
++            else { if (end - i < 13) break; i += 13; want = 5; }   // DecoderConfigDescriptor: object type, stream type, buffer size, bit rates
++        }
++    }
++    return 0;
++}
+ static int md_aac_open(mdec_t *d) {
+-    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
++    const int *rates = aac_rates;
+     uint8_t asc[64]; int an = d->vhdr_n[0] > 0 && d->vhdr_n[0] <= (int)sizeof asc ? d->vhdr_n[0] : 0;
+     if (an) memcpy(asc, d->vhdr[0], (size_t)an);
+     if (an >= 2) {   // sampling frequency index and channel configuration from the configuration itself
+@@ -699,8 +735,12 @@ static int md_aac_open(mdec_t *d) {
+     }
+     if (d->rate <= 0) d->rate = 48000; if (d->ch <= 0) d->ch = 2;
+     if (!an) { int fi = 3; for (int i = 0; i < 13; i++) if (rates[i] == d->rate) fi = i; asc[0] = (uint8_t)(2 << 3 | fi >> 1); asc[1] = (uint8_t)((fi & 1) << 7 | (d->ch & 15) << 3); an = 2; }
+-    AudioStreamBasicDescription in = {.mSampleRate = d->rate, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = (UInt32)d->ch};
+-    AudioStreamBasicDescription out = {.mSampleRate = d->rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
++    // HE-AAC goes through AudioToolbox's HE decoder, which applies SBR: 2048 samples per packet at the SBR rate, as FDK-AAC gives them; its plain AAC decoder ignores SBR
++    // (1024 samples at the core rate, the top octave missing). No resampling: the output is the decoded native rate, as the SDK's movie::Decoder gives it
++    int xr = 0, sbr = aac_asc_sbr(asc, an, &xr);
++    d->aac_out_rate = sbr && xr > 0 ? xr : d->rate;
++    AudioStreamBasicDescription in = {.mSampleRate = d->aac_out_rate, .mFormatID = sbr ? kAudioFormatMPEG4AAC_HE : kAudioFormatMPEG4AAC, .mFramesPerPacket = sbr ? 2048 : 1024, .mChannelsPerFrame = (UInt32)d->ch};
++    AudioStreamBasicDescription out = {.mSampleRate = d->aac_out_rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+                                        .mBytesPerPacket = 2u * d->ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2u * d->ch, .mChannelsPerFrame = (UInt32)d->ch, .mBitsPerChannel = 16};
+     OSStatus st = AudioConverterNew(&in, &out, &d->aac);
+     if (st) { if (!d->red_vb++) LOG("[RED] movie: AudioToolbox cannot create an AAC decoder (%d; %d channels %d Hz), outputting silence", (int)st, d->ch, d->rate); d->aac = NULL; return 0; }
+@@ -710,7 +750,9 @@ static int md_aac_open(mdec_t *d) {
+     p = esds_descr(p, 5, (unsigned)an); memcpy(p, asc, (size_t)an); p += an;
+     st = AudioConverterSetProperty(d->aac, kAudioConverterDecompressionMagicCookie, (UInt32)(p - ck), ck);
+     if (st && !d->red_vb++) LOG("[RED] movie: AAC configuration not accepted by AudioToolbox (%d)", (int)st);
+-    LOG("[movie] AAC: %d channels %d Hz, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, an, asc[0] >> 3);
++    char sbr_log[32] = "";
++    if (sbr) snprintf(sbr_log, sizeof sbr_log, d->aac_out_rate > 0 && d->aac_out_rate != d->rate ? ", SBR to %d Hz" : ", SBR", d->aac_out_rate);
++    LOG("[movie] AAC: %d channels %d Hz%s, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, sbr_log, an, asc[0] >> 3);
+     return 1;
+ }
+ // one packet → PCM16 interleaved in the slot; 1 when there are samples (the decoder's start-up delay may give none for the first packet)
+@@ -739,7 +781,7 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
+     if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
+     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
+ }
+-static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
++static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
+ void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
+ static void *md_worker(void *arg) {
+     mdec_t *d = arg;
+@@ -969,11 +1011,15 @@ HLE_FORCE("_ZN5movie7DecoderD0Ev", "movie decoder deleting destructor: frees the
+ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configure", int, h_movie_Configure, void *self, void *md) {
+     mdec_t *d = md_of(self); if (!d) return 0x1000;
+     if (MD_AUDIO(d)) {   // codec-specific data as Android's MediaCodec takes it: Vorbis csd-0 = identification header, csd-1 = setup header; AAC csd-0 = AudioSpecificConfig
++        if (md) { for (int k = 0; k < 2; k++) { free(d->vhdr[k]); d->vhdr[k] = NULL; d->vhdr_n[k] = 0; } d->aac_out_rate = 0; }
+         for (int k = 0; k < 2 && md; k++) { void *b = NULL; char key[8]; snprintf(key, sizeof key, "csd-%d", k);
+-            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); free(d->vhdr[k]); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
++            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
++        void *eb = NULL; const uint8_t *asc = NULL; int an = 0;   // AAC without csd-0: the configuration from "esds" (Pikmin 3 Deluxe passes its demuxer's format, which has only that)
++        if (d->type == MD_TYPE_AAC && md && !d->vhdr_n[0] && md_g_find_buf(md, "esds", &eb) && eb && md_g_data(eb) && md_g_size(eb)
++            && (an = esds_asc(md_g_data(eb), md_g_size(eb), &asc)) > 0) { d->vhdr[0] = malloc((size_t)an); memcpy(d->vhdr[0], asc, (size_t)an); d->vhdr_n[0] = an; }
+         int ch = 0, rate = 0; if (md) { md_g_find_i32(md, "channel-count", &ch); md_g_find_i32(md, "sample-rate", &rate); }
+         if (ch > 0) d->ch = ch; if (rate > 0) d->rate = rate;
+-        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1]);
++        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes%s", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1], an > 0 ? " (from esds)" : "");
+         return 0;
+     }
+     if (d->type == MD_TYPE_AVC && md) {   // SPS / PPS: csd-0 / csd-1 (Annex B, as Android's MediaCodec takes them) or, from this SDK's MP4 demuxer (Super Mario Odyssey), "avcc" = the avcC box
+@@ -1158,11 +1204,19 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
+     if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
+     return r;
+ }
++// The rate of the PCM handed out: AAC's decoded rate (the SBR rate for HE-AAC, which may be known from the configuration before the decoder opens), else the stream's
++static int md_out_rate(const mdec_t *d) {
++    if (d->type == MD_TYPE_AAC) {
++        if (d->aac_out_rate > 0) return d->aac_out_rate;
++        int xr = 0; if (d->vhdr_n[0] && aac_asc_sbr(d->vhdr[0], d->vhdr_n[0], &xr) && xr > 0) return xr;
++    }
++    return d->rate > 0 ? d->rate : 48000;
++}
+ static void md_format(mdec_t *d, void *md) {
+     // MediaCodec's decoded output identifies its media type. Halley uses
+     // this key to select the fields that give the dimensions of its texture.
+     if (G.set_str) md_g_set_str(md, "mime", MD_AUDIO(d) ? "audio/raw" : "video/raw");
+-    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", d->rate > 0 ? d->rate : 48000); return; }
++    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", md_out_rate(d)); return; }
+     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
+     md_g_set_i32(md, "width", w); md_g_set_i32(md, "height", h);
+     md_g_set_rect(md, "crop", 0, 0, w - 1, h - 1);
+@@ -1200,12 +1254,12 @@ HLE_FORCE("_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE", "movie de
+ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output buffer size (one NV12 frame)", int, h_movie_OutSize, void *self, int *size, int *mode) {
+     mdec_t *d = md_of(self); if (!d) return 0x1000;
+     if (!size || !mode) return 0x100b;
+-    // AAC: one frame, 1024 samples per channel (2048 with SBR, object type 5 or 29 in the AudioSpecificConfig), which is what each output holds. Mario vs. Donkey Kong's player
++    // AAC: one frame, 1024 samples per channel (2048 with SBR: object type 5 or 29, or the backward-compatible extension, in the AudioSpecificConfig), which is what each output holds. Mario vs. Donkey Kong's player
+     // (1.0.1) makes its AudioOut buffers this size, decodes into them and appends each whole, advancing its audio clock by size / 4 samples (main+0xe92a74): with the 128 KB
+     // of a Vorbis bound every 4 KB AAC frame was played as 0.68 s, the clock crawled, the player stopped taking audio and the opening movie froze on its first second.
+     // Vorbis packets vary in length (a long block gives far more than a short one), so its outputs stay at the bound
+     if (MD_AUDIO(d)) {
+-        int sbr = d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29);
++        int xr = 0, sbr = d->vhdr_n[0] > 0 && aac_asc_sbr(d->vhdr[0], d->vhdr_n[0], &xr);   // explicit or backward-compatible signalling
+         // The SDK's PCM16 capacity is 4096 bytes per channel (DecoderImpl::GetOutputBufferSize).
+         // Halley's movie player allocates half that capacity for one LC frame. Keep the
+         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
+diff --git a/dm/host/save_sync.c b/dm/host/save_sync.c
+--- a/dm/host/save_sync.c
++++ b/dm/host/save_sync.c
+@@ -1102,10 +1102,27 @@ done:
+ static int send_save(const char *save, const char *title, const char *cloud) { return send_save_user(save, title, cloud, 0); }
+ 
+ // ---------- process-level save store ownership (nonblocking OS-released flock) ----------
+-// Each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
++// On macOS, each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
+ // concurrent openers always synchronize on the same inode. Because BSD flock is per open file description,
+ // same-process aliases reuse the held descriptor by (st_dev, st_ino); fork() drops inherited descriptors in the
+ // child so parent exit releases ownership for the child immediately.
++// On iOS, one process runs per app container (the launcher is in-process) and RunningBoard terminates an app
++// suspended while holding an OS file lock (0xdead10cc). Within the single iOS process, g_lock, PATH_LOCK,
++// sl->mount_mu and g_mu already serialize save access, so no <base>.lock flock is taken on iOS.
++#if TARGET_OS_IPHONE
++int save_store_acquire(const char *base) {
++    if (!base || !*base) { errno = EINVAL; return SS_LOCK_ERR; }
++    return SS_LOCK_OK;
++}
++
++int save_store_acquire_temp(const char *base, uint64_t *token_out) {
++    if (token_out) *token_out = 0;
++    if (!base || !*base || !token_out) { errno = EINVAL; return SS_LOCK_ERR; }
++    return SS_LOCK_OK;
++}
++
++void save_store_release(uint64_t token) { (void)token; }
++#else
+ typedef struct {
+     dev_t dev;
+     ino_t ino;
+@@ -1215,6 +1232,7 @@ void save_store_release(uint64_t token) {
+     pthread_mutex_unlock(&g_store_lock_mu);
+     if (close_fd >= 0) close(close_fd);
+ }
++#endif
+ 
+ // ---------- the host: per-user mounts, the shared sender, flushes ----------
+ typedef struct {
+@@ -1627,12 +1645,14 @@ int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id
+     close(in);
+     if (close(out) && !r) { r = -1; err = errno; }
+     if (r) { unlink(part); errno = err; return SS_STORE_ERR; }
++#if !TARGET_OS_IPHONE
+     int dirfd = open(dir, O_RDONLY | O_DIRECTORY);
+     if (dirfd < 0) { err = errno; unlink(part); errno = err; return SS_STORE_ERR; }
+     while (flock(dirfd, LOCK_EX) < 0) {
+         if (errno == EINTR) continue;
+         err = errno; close(dirfd); unlink(part); errno = err; return SS_STORE_ERR;
+     }
++#endif
+     int res = SS_STORE_ERR;
+     struct stat cur;
+     if (!expected->present) {
+@@ -1651,7 +1671,9 @@ int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id
+         } else if (!rename(part, cloud)) res = SS_STORE_OK;
+         else err = errno;
+     }
++#if !TARGET_OS_IPHONE
+     close(dirfd);
++#endif
+     if (res != SS_STORE_OK) unlink(part);
+     if (res == SS_STORE_ERR) errno = err;
+     return res;
+diff --git a/dm/host/save_sync.h b/dm/host/save_sync.h
+--- a/dm/host/save_sync.h
++++ b/dm/host/save_sync.h
+@@ -58,7 +58,8 @@ int save_sync_report(const char *save, const char *title, const char *folder, in
+ int save_sync_report_user(const char *save, const char *title, const char *folder, int user, int wait_ms, char *out, size_t n);
+ 
+ // ---- the host ----
+-// Process-level save store ownership (nonblocking OS-released flock on <base>.lock):
++// Process-level save store ownership (nonblocking OS-released flock on <base>.lock on macOS; no-op validator on iOS,
++// where one process runs per container and RunningBoard terminates an app suspended while holding a file lock, 0xdead10cc):
+ // Prevents competing processes (two host runs, or a host and the Mac launcher's post-exit upload) from racing
+ // on recovery, backup staging cleanup, transactional .work/.new trees, or capacity records.
+ // SS_LOCK_OK (0): store owned by this process; SS_LOCK_BUSY (1): another process holds it; SS_LOCK_ERR (-1): I/O or path error (errno set).
+diff --git a/dm/host/tests/t_movie_vpx.c b/dm/host/tests/t_movie_vpx.c
+--- a/dm/host/tests/t_movie_vpx.c
++++ b/dm/host/tests/t_movie_vpx.c
+@@ -5,6 +5,7 @@
+ #define HLE_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
+ #include "../hle_movie.c"
+ #include <assert.h>
++#include <math.h>
+ 
+ static const uint8_t vp8[] = {
+     0xf0,0x02,0x00,0x9d,0x01,0x2a,0x10,0x00,0x10,0x00,0x00,0x47,0x08,0x85,0x85,0x88,
+@@ -39,6 +40,11 @@ __thread _Atomic int dm_host_work;   // hle_thread.c
+ void dm_host_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); }
+ void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) { (void)fn; (void)arg; (void)prio; (void)stack_size; return NULL; }
+ void mavc_drop(mavc *a) { (void)a; }   // hle_movie_avc.c: no H.264 here
++mavc *mavc_new(struct movie_vt_control *c) { (void)c; return NULL; }
++void mavc_free(mavc *a) { (void)a; }
++void mavc_set_rgba(mavc *a) { (void)a; }
++void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
++void mavc_avcc(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
+ static void playing(void) {
+     static mdec_t video = { .type = MD_TYPE_VP9, .nout = MD_NOUT_VIDEO, .started = 1 }, audio = { .type = MD_TYPE_VORBIS, .nout = MD_NOUT, .started = 1 }, other = { .type = MD_TYPE_VP9, .nout = MD_NOUT_VIDEO, .started = 1 };
+     pthread_mutex_init(&video.mu, NULL); pthread_mutex_init(&audio.mu, NULL); pthread_mutex_init(&other.mu, NULL);
+@@ -250,6 +256,87 @@ static void aac_flush(unsigned ch) {
+     pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
+     printf("AAC %u channels: seek / repeated Flush restarts with the original PCM and frame count\n", ch);
+ }
++typedef struct { const void *data; size_t size; } test_esds_buf;
++typedef struct { test_esds_buf esds; int ch, rate; } test_audio_md;
++static void *esds_buf_data(const void *buf) { return (void *)((const test_esds_buf *)buf)->data; }
++static size_t esds_buf_size(const void *buf) { return ((const test_esds_buf *)buf)->size; }
++static int audio_md_find_buf(const void *md, const char *k, void **buf) {
++    const test_audio_md *m = md;
++    if (!strcmp(k, "esds") && m->esds.data) { *buf = (void *)&m->esds; return 1; }
++    return 0;
++}
++static int audio_md_find_i32(const void *md, const char *k, int *v) {
++    const test_audio_md *m = md;
++    if (!strcmp(k, "channel-count") && m->ch > 0) { *v = m->ch; return 1; }
++    if (!strcmp(k, "sample-rate") && m->rate > 0) { *v = m->rate; return 1; }
++    return 0;
++}
++// HE-AAC as an MP4 carries it (Pikmin 3 Deluxe's openingMovie.mp4): the game passes the demuxer's "esds" instead of csd-0, the AudioSpecificConfig signals SBR
++// (explicitly, object type 5, or backward-compatibly after an AAC-LC config: 13 10 56 e5 98), and the SDK's decoder hands out 2048 samples at the SBR rate. Before the fix the
++// host never read "esds", opened a plain AAC-LC decoder at the 24 kHz core rate and gave 1024 samples a packet: half the samples, the top octave missing. No game media.
++static void aac_he_esds(void) {
++    int r = 0;
++    static const uint8_t lc24[] = {0x13, 0x10}, bc[] = {0x13, 0x10, 0x56, 0xe5, 0x98}, explicit5[] = {0x2b, 0x11, 0x88, 0x00};
++    static const uint8_t pce_bc[] = {0x13, 0x00, 0x56, 0xe5, 0x98}, core_dep[] = {0x13, 0x12, 0x56, 0xe5, 0x98};
++    assert(!aac_asc_sbr(lc24, sizeof lc24, &r) && r == 24000);
++    assert(aac_asc_sbr(bc, sizeof bc, &r) && r == 48000);
++    assert(aac_asc_sbr(explicit5, sizeof explicit5, &r) && r == 48000);
++    assert(!aac_asc_sbr(bc, 2, &r));   // a truncated configuration is the plain one
++    assert(!aac_asc_sbr(pce_bc, sizeof pce_bc, &r));     // channelConfiguration 0 (PCE) shifts the extension
++    assert(!aac_asc_sbr(core_dep, sizeof core_dep, &r)); // dependsOnCoreCoder 1 shifts the extension
++    // esds box payload: version and flags, ES_Descriptor › DecoderConfigDescriptor › DecoderSpecificInfo (the backward-compatible config)
++    static const uint8_t esds[] = {0, 0, 0, 0, 0x03, 0x1c, 0x00, 0x01, 0x00, 0x04, 0x14, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x05, 0x13, 0x10, 0x56, 0xe5, 0x98, 0x06, 0x01, 0x02};
++    static const uint8_t esds_lc24[] = {0x03, 0x16, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x02, 0x13, 0x10};
++    static const uint8_t esds_short_parent[] = {0x03, 0x05, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x02, 0x13, 0x10};
++    const uint8_t *asc = NULL;
++    assert(esds_asc(esds, sizeof esds, &asc) == 5 && !memcmp(asc, bc, 5));
++    assert(esds_asc(esds + 4, sizeof esds - 4, &asc) == 5 && !memcmp(asc, bc, 5));   // without version and flags
++    assert(!esds_asc(esds, 12, &asc));   // cut short
++    assert(!esds_asc(esds + 4, 1, &asc));   // tag only, no length
++    assert(!esds_asc(esds_short_parent, sizeof esds_short_parent, &asc));   // child extends past parent descriptor
++    // real HE-AAC packets from AudioToolbox's encoder, decoded through the configuration taken from its own esds
++    const unsigned ch = 2;
++    aac_input *input = calloc(1, sizeof *input); assert(input); input->ch = ch;
++    for (unsigned i = 0; i < 48000; i++) for (unsigned c = 0; c < ch; c++) input->samples[i * ch + c] = (int16_t)(8000 * sin(i * 2 * M_PI * 1000 / 48000) + 4000 * sin(i * 2 * M_PI * 15000 / 48000));
++    AudioStreamBasicDescription pcm = {.mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
++        .mBytesPerPacket = 2 * ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * ch, .mChannelsPerFrame = ch, .mBitsPerChannel = 16};
++    AudioStreamBasicDescription he = {.mSampleRate = 48000, .mFormatID = kAudioFormatMPEG4AAC_HE, .mFramesPerPacket = 2048, .mChannelsPerFrame = ch};
++    AudioConverterRef encoder = NULL; assert(!AudioConverterNew(&pcm, &he, &encoder));
++    uint8_t ck[256]; UInt32 ckn = sizeof ck; assert(!AudioConverterGetProperty(encoder, kAudioConverterCompressionMagicCookie, &ckn, ck));
++    int an = esds_asc(ck, ckn, &asc); assert(an >= 2 && aac_asc_sbr(asc, an, &r) && r == 48000);
++    uint8_t packets[16][4096]; unsigned lengths[16];
++    for (int i = 0; i < 16; i++) {
++        UInt32 n = 1; AudioStreamPacketDescription desc; AudioBufferList b = {1, {{ch, sizeof packets[i], packets[i]}}};
++        assert(!AudioConverterFillComplexBuffer(encoder, aac_pcm, input, &n, &b, &desc) && n == 1);
++        lengths[i] = b.mBuffers[0].mDataByteSize;
++    }
++    AudioConverterDispose(encoder); free(input);
++    // the game's Configure: 24 kHz (the core rate, as Pikmin 3 Deluxe reports it) and the configuration from esds
++    memset(&G, 0, sizeof G);
++    G.data = esds_buf_data; G.size = esds_buf_size; G.find_buf = audio_md_find_buf; G.find_i32 = audio_md_find_i32;
++    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .nout = MD_NOUT_AAC, .started = 1};
++    pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.mu, NULL);
++    void *self[2] = {NULL, &d}; int size, mode;
++    test_audio_md he_md = {.esds = {ck, ckn}, .ch = (int)ch, .rate = 24000};
++    assert(!h_movie_Configure(self, &he_md) && d.vhdr_n[0] == an);
++    assert(md_out_rate(&d) == 48000);   // known before the decoder opens (GetOutputFormat may come first)
++    assert(!h_movie_OutSize(self, &size, &mode) && size == 2048 * 2 * (int)ch);
++    long frames = 0; int full = 0;   // the first packet may give fewer (the decoder's start-up delay), never more than one SBR frame
++    for (int i = 0; i < 16; i++) if (md_aac(&d, packets[i], (int)lengths[i], 0)) { assert(d.out[0].bytes <= 2048 * ch * 2); full += d.out[0].bytes == 2048 * ch * 2; frames += (long)d.out[0].bytes / (2 * ch); }
++    assert(full >= 14 && d.aac_out_rate == 48000 && md_out_rate(&d) == 48000);
++    assert(!h_movie_Flush(self));
++    assert(md_aac(&d, packets[0], (int)lengths[0], 0) && d.out[0].bytes <= 2048 * ch * 2);
++    // Reusing the same decoder for an AAC-LC stream via esds must clear the prior HE-AAC header and rate.
++    md_close(&d);
++    test_audio_md lc_md = {.esds = {esds_lc24, sizeof esds_lc24}, .ch = (int)ch, .rate = 24000};
++    assert(!h_movie_Configure(self, &lc_md) && d.vhdr_n[0] == 2 && !memcmp(d.vhdr[0], lc24, 2));
++    assert(md_out_rate(&d) == 24000);
++    assert(!h_movie_OutSize(self, &size, &mode) && size == 1024 * 2 * (int)ch);
++    memset(&G, 0, sizeof G);
++    free(d.out[0].frm); free(d.vhdr[0]);
++    pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
++    printf("AAC HE: configuration from esds (explicit and backward-compatible SBR), 2048 samples a packet at 48000 Hz, %ld frames\n", frames);
++}
+ // At a window change each packet leaves with (previous blocksize + its blocksize) / 4 samples. With blocksizes 64 / 256, stb_vorbis gives 176 and 32 for a long window before a short one and the short one,
+ // where the specification has 128 and 80. Samples kept across a change do not survive a Flush
+ static void vorbis_window_change(void) {
+@@ -320,6 +407,7 @@ int main(void) {
+     vorbis_flush();
+     aac_output_capacity();
+     aac_flush(2); aac_flush(6);
++    aac_he_esds();
+     vorbis_window_change();
+     vorbis_split();
+     int w = 0, h = 0;
+diff --git a/dm/host/tests/t_pctl.c b/dm/host/tests/t_pctl.c
+--- a/dm/host/tests/t_pctl.c
++++ b/dm/host/tests/t_pctl.c
+@@ -12,11 +12,15 @@ static int unexpected, checks, fails, g_net_on;
+ int dm_net_enabled(void) { return g_net_on; }
+ void *guest_sym(const char *name) { (void)name; unexpected++; return NULL; }
+ module_t *module_of(const void *p) { (void)p; unexpected++; return NULL; }
+-static void *expect_ev, *bound_ev; static int bound_ac = -1, bound_n;
++static void *expect_ev, *bound_ev, *sig_ev; static int bound_ac = -1, bound_n, sig_n;
+ void hle_bind_system_event(void *g, int autoclear) {
+     if (expect_ev && g == expect_ev) { bound_ev = g; bound_ac = autoclear; bound_n++; return; }
+     (void)g; (void)autoclear; unexpected++;
+ }
++void hle_signal_system_event(void *g) {
++    if (expect_ev && g == expect_ev) { sig_ev = g; sig_n++; return; }
++    (void)g; unexpected++;
++}
+ // hle_codec_video.c: GameChat's camera images, recorded
+ static int blanks_live, blank_w, blank_h; static uint32_t blank_next = 0x80000000u;
+ uint32_t dm_native_image_blank(uint32_t w, uint32_t h) { blanks_live++; blank_w = (int)w; blank_h = (int)h; return ++blank_next; }
+@@ -197,6 +201,61 @@ int main(void) {
+     if (stop_audio) stop_audio(member);
+     if (audio_buf_end) audio_buf_end();
+     aoc_checks();
++    // ShopServiceAccessor: local nim:eca handle initialization succeeds offline, Request fails with nn::ec::ResultInternetRequestNotAccepted (0x70a4),
++    // and the full accessor / AsyncResponse surface stays host-handled so no caller reaches uninitialized SDK mutexes or handles.
++    Result (*ssa_lib_init)(void *, size_t) = hook("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm");
++    void (*ssa_lib_fini)(void) = hook("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv");
++    void (*ssa_ctor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessorC1Ev");
++    void (*ssa_dtor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessorD1Ev");
++    Result (*ssa_init)(void *, const void *) = hook("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE");
++    Result (*ssa_fini)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor8FinalizeEv");
++    unsigned (*ssa_avail)(const void *) = hook("_ZNK2nn2ec19ShopServiceAccessor11IsAvailableEv");
++    Result (*ssa_req)(void *, void *, const void *, int, const char *, const void *, int64_t) =
++        hook("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE");
++    void (*ar_ctor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseC1Ev");
++    void (*ar_dtor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseD1Ev");
++    void (*ar_fini)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8FinalizeEv");
++    void (*ar_wait)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse4WaitEv");
++    unsigned (*ar_trywait)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7TryWaitEv");
++    void *(*ar_getev)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8GetEventEv");
++    Result (*ar_getsize)(void *, size_t *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm");
++    Result (*ar_get)(void *, void *, size_t) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm");
++    void (*ar_cancel)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse6CancelEv");
++    uint64_t (*ar_err)(const void *) = hook("_ZNK2nn2ec19ShopServiceAccessor13AsyncResponse12GetErrorCodeEv");
++    if (ssa_lib_init && ssa_lib_fini && ssa_ctor && ssa_dtor && ssa_init && ssa_fini && ssa_avail && ssa_req &&
++        ar_ctor && ar_dtor && ar_fini && ar_wait && ar_trywait && ar_getev && ar_getsize && ar_get && ar_cancel && ar_err) {
++        uint8_t ssa_a[0x48], ssa_b[0x48], ar[0x50];
++        memset(ssa_a, 0xaa, sizeof ssa_a); memset(ssa_b, 0xbb, sizeof ssa_b); memset(ar, 0xcc, sizeof ar);
++        int svc = 1; uint64_t uid[2] = {1, 2}; uint8_t post[16] = {0}; uint8_t buf[16] = {0};
++        CHECK(ssa_lib_init(NULL, 0) == RES_OK, "shop accessor library init succeeds offline");
++        ssa_ctor(ssa_a); ssa_ctor(ssa_b);
++        CHECK(ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 0 && ssa_avail(NULL) == 0, "uninitialized accessors report unavailable");
++        CHECK(ssa_init(NULL, &svc) == RES_FAIL, "null accessor init fails");
++        CHECK(ssa_init(ssa_a, &svc) == RES_OK && ssa_avail(ssa_a) == 1 && ssa_avail(ssa_b) == 0, "Initialize succeeds offline and marks only that accessor available");
++        CHECK(ssa_init(ssa_a, &svc) == RES_OK && ssa_init(ssa_b, &svc) == RES_OK && ssa_avail(ssa_a) == 1 && ssa_avail(ssa_b) == 1, "re-init is idempotent and multiple accessors track independently");
++        CHECK(ssa_req(ssa_a, ar, uid, 0, "/v1/catalog", post, 0) == 0x70a4u, "Request fails offline with nn::ec::ResultInternetRequestNotAccepted (0x70a4)");
++        CHECK(ssa_fini(ssa_a) == RES_OK && ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 1, "Finalize clears only that accessor");
++        ssa_dtor(ssa_b);
++        CHECK(ssa_avail(ssa_b) == 0, "destructor clears availability");
++        CHECK(ssa_init(ssa_a, &svc) == RES_OK && ssa_init(ssa_b, &svc) == RES_OK, "accessors can re-initialize");
++        ssa_ctor(ssa_a);
++        CHECK(ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 1, "constructor clears stale availability on reused storage");
++        CHECK(ssa_init(ssa_a, &svc) == RES_OK, "re-initialize before library finalize");
++        ssa_lib_fini();
++        CHECK(ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 0, "FinalizeForShopServiceAccessors clears all live accessors");
++        ar_ctor(ar); ar_wait(ar);
++        CHECK(ar_trywait(ar) == 1, "AsyncResponse::TryWait completes at once");
++        expect_ev = g_ec_ar_event; sig_ev = NULL; sig_n = 0;
++        CHECK(ar_getev(ar) == g_ec_ar_event && sig_n == 1 && sig_ev == g_ec_ar_event, "AsyncResponse::GetEvent returns signalled host event");
++        expect_ev = NULL;
++        size_t sz = 99;
++        CHECK(ar_getsize(ar, &sz) == 0x190a4u && sz == 0, "AsyncResponse::GetSize zeroes size and returns unattached result 0x190a4");
++        CHECK(ar_getsize(ar, NULL) == 0x190a4u && ar_get(ar, buf, sizeof buf) == 0x190a4u, "AsyncResponse::GetSize(NULL) and Get return 0x190a4");
++        ar_cancel(ar);
++        CHECK(ar_err(ar) == 0, "AsyncResponse::GetErrorCode returns 0");
++        ar_fini(ar); ar_dtor(ar);
++        CHECK(ssa_a[0] == 0xaa && ssa_b[0] == 0xbb && ar[0] == 0xcc, "guest accessor and response storage bytes stay untouched");
++    }
+     CHECK(unexpected == 0, "no guest symbol lookup or event binding");
+     printf("pctl: %d checks, %d failed\n", checks, fails);
+     return fails != 0;

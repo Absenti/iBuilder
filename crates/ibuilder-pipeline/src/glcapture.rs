@@ -7,6 +7,9 @@
 //! The GLSL is also text in the game's main module (Naruto Storm 4: all 387 captured sources among the 664 of `main`): stage 3 keeps `main` beside the captures
 //! (`main.nso`, [`from_game`]; the phone removes the ExeFS after the build) and makes `gl/` from it at once, so the first session already has its UI shaders. The
 //! capture stays as a safety net: a source `main` does not hold makes `gl/` again at the next boot, from `main.nso` and the captures together.
+//! An OpenGL game whose RomFS holds no GLSL file (Balatro's LÖVE puts it all together at run time, GameMaker most of it) gets a layer library that says so, empty if need be
+//! (`ibuilder_glvk::gl::build_for_game`): every boot captures ([`runtime_glsl`]) and the next one adds what was captured to that library.
+//! `gl/captured.txt` also names the layer version that translated its sources: a later translator makes them again.
 
 use crate::adapters::LayerRequest;
 use crate::ctx::Ctx;
@@ -18,6 +21,13 @@ use std::path::{Path, PathBuf};
 
 /// The list of captures the pack's `gl/` was made from
 pub const CAPTURED: &str = "gl/captured.txt";
+
+/// The first field of [`CAPTURED`]'s line that names the layer version (`ibuilder_glvk::layer_version`) its sources were translated with
+const VERSION: &str = "layer\t";
+
+/// The table line of an OpenGL library whose game may put its shaders together at run time (`ibuilder_glvk::gl::RUNTIME_GLSL`, the same text)
+pub const RUNTIME_GLSL: &str =
+    "# no GLSL file in the RomFS: the game may put its shaders together at run time";
 
 /// The game's main module, kept in the capture folder: its GLSL strings are a source of `gl/` once the ExeFS is gone
 pub const MAIN: &str = "main.nso";
@@ -35,17 +45,31 @@ pub fn wanted(ctx: &Ctx, tid: &str) -> bool {
             .any(|d| is_file(&d.join("gl_capture.tsv")))
 }
 
-/// Whether this boot captures: the profile asks for it ([`wanted`]), or the app's « Shaders OpenGL gardés d'une session à l'autre (expérimental) »
-/// (`shader_gl_capture`) is on and the game's pack is an NVN library or a GL layer library (an OpenGL game: what it compiles at run time and the split did
+/// Whether the pack is the GL layer library of a game whose RomFS holds no GLSL file: its captures may be the only source of its shaders. The line stays in the table
+/// once captures were added ([`merge_into`] keeps the header).
+pub fn runtime_glsl(pack: &Path) -> bool {
+    crate::layers::layer_of(pack) == Some("gl")
+        && read_text(&pack.join("gl/gl_shaders.tsv"))
+            .unwrap_or_default()
+            .lines()
+            .take_while(|l| l.starts_with('#'))
+            .any(|l| l == RUNTIME_GLSL)
+}
+
+/// Whether this boot captures: the profile asks for it ([`wanted`]), the game may have no other source of shaders ([`runtime_glsl`]), or the app's
+/// « Shaders OpenGL gardés d'une session à l'autre (expérimental) » (`shader_gl_capture`) is on and the game's pack is an NVN library or a GL layer library (an OpenGL game: what it compiles at run time and the split did
 /// not find is translated at the next boot and added to its `gl/`). A Vulkan layer pack never: its game does not compile GLSL.
 pub fn enabled(ctx: &Ctx, tid: &str) -> bool {
     if wanted(ctx, tid) {
         return true;
     }
+    let pack = ctx.shader_packs.join(tid);
+    if runtime_glsl(&pack) {
+        return true;
+    }
     if !crate::shaderpack::gl_capture_wanted(ctx) {
         return false;
     }
-    let pack = ctx.shader_packs.join(tid);
     crate::tsv::map_has_rows(&pack.join("shader_map.tsv"))
         || crate::layers::layer_of(&pack) == Some("gl")
 }
@@ -81,14 +105,27 @@ pub fn sources_of(dir: &Path) -> BTreeSet<String> {
     have
 }
 
+/// What [`CAPTURED`] says: the layer version (`None`: written before it was recorded) and the sources. `None`: no such file, `gl/` was not made from captures.
+fn captured(pack: &Path) -> Option<(Option<String>, BTreeSet<String>)> {
+    let t = read_text(&pack.join(CAPTURED)).ok()?;
+    let version = t.lines().find_map(|l| l.strip_prefix(VERSION));
+    Some((
+        version.map(str::to_string),
+        t.lines()
+            .filter(|l| !l.starts_with(VERSION))
+            .map(str::to_string)
+            .collect(),
+    ))
+}
+
 /// The captures that `<pack>/gl/` was not made from and does not already hold: a capture whose key and stage are a row of `gl/gl_shaders.tsv` (a source
-/// `main` gave too) makes nothing again
-pub fn missing(pack: &Path, have: &BTreeSet<String>) -> Vec<String> {
-    let mut done: BTreeSet<String> = read_text(&pack.join(CAPTURED))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect();
+/// `main` gave too) makes nothing again. All of them when another layer version translated the last ones.
+pub fn missing(pack: &Path, have: &BTreeSet<String>, version: &str) -> Vec<String> {
+    let mut done = match captured(pack) {
+        Some((v, _)) if v.as_deref() != Some(version) => return have.iter().cloned().collect(),
+        Some((_, done)) => done,
+        None => BTreeSet::new(),
+    };
     for row in read_text(&pack.join("gl/gl_shaders.tsv"))
         .unwrap_or_default()
         .lines()
@@ -162,9 +199,17 @@ pub fn from_game(ctx: &Ctx, tid: &str, main_nso: &Path) -> Option<usize> {
 }
 
 fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
+    // the framework's own, older engine boots: its host may refuse the table this app's translator writes (ABI 2 only until 2026-12), so gl/ stays as that engine's build left it
+    if ctx
+        .cfg
+        .get_or(crate::previous_engine::PREVIOUS_ENGINE_CFG, "0")
+        == "1"
+    {
+        return None;
+    }
     let pack = ctx.shader_packs.join(tid);
     // the NVN library's pack: gl/ is made from the captures alone. A GL layer pack (crate::layers, the split's, from the game's files): the captures' shaders are
-    // added to its gl/ ([`merge_into`]), never in place of it. A Vulkan layer pack: nothing.
+    // added to its gl/ ([`merge_into`]), never in place of it (an empty one included: [`runtime_glsl`]). A Vulkan layer pack: nothing.
     let layer = if crate::tsv::map_has_rows(&pack.join("shader_map.tsv")) {
         false
     } else if crate::layers::layer_of(&pack) == Some("gl") {
@@ -177,14 +222,23 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
     } else {
         sources_of(dir)
     };
-    let new = missing(&pack, &have);
-    if new.is_empty() {
-        return None;
-    }
     let (Some(backend), Some(tools)) = (ctx.adapters.shaders.clone(), ctx.adapters.tools.clone())
     else {
         return None;
     };
+    let version = backend.layer_version();
+    let new = missing(&pack, &have, &version);
+    if new.is_empty() {
+        return None;
+    }
+    let (made_with, made_from) = captured(&pack).unwrap_or_default();
+    let again = !made_from.is_empty() && made_with.as_deref() != Some(&*version);
+    // captures gl/ was made from that are no longer in the folder (removed to free space): their shaders are only in gl/, so it is added to, not replaced
+    let lost: Vec<&String> = made_from
+        .iter()
+        .filter(|n| !n.starts_with(MAIN) && !have.contains(*n))
+        .collect();
+    let merge = layer || !lost.is_empty();
     let work = ctx.shader_packs.join(format!("{tid}.glwork"));
     rmtree(&work);
     let out = work.join("out");
@@ -198,9 +252,11 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
     }
     let empty: [PathBuf; 0] = [];
     let req = LayerRequest {
+        named: Some("gl"),
         romfs: dir,
         main_nso: dir,
         dlc: &empty,
+        vk_capture: None,
         out_dir: &out,
         work: &work.join("tmp"),
         jobs,
@@ -209,8 +265,13 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
         air: false,
     };
     ctx.log(&format!(
-        "gl capture: {} new OpenGL shader source(s) for {tid}: translating them into Documents/shaders/{tid}/gl",
-        new.len()
+        "gl capture: {} {} for {tid}: translating them into Documents/shaders/{tid}/gl",
+        new.len(),
+        if again {
+            "OpenGL shader source(s) an earlier version of this app translated"
+        } else {
+            "new OpenGL shader source(s)"
+        }
     ));
     let r = backend.build_gl(&req, &roots, &*ctx.log);
     let made = match r {
@@ -230,10 +291,18 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
     for l in &made.lines {
         ctx.log(&format!("gl capture: {l}"));
     }
-    let list: String = have.iter().map(|n| format!("{n}\n")).collect();
-    if layer {
-        let added = merge_into(&pack.join("gl"), &out.join("gl"))
-            .and_then(|n| fs::write(pack.join(CAPTURED), &list).map(|_| n));
+    let mut list = format!("{VERSION}{version}\n");
+    for n in have
+        .iter()
+        .chain(lost.iter().copied())
+        .collect::<BTreeSet<_>>()
+    {
+        list.push_str(&format!("{n}\n"));
+    }
+    if merge {
+        let added = merge_into(&pack.join("gl"), &out.join("gl"), again).and_then(|n| {
+            crate::util::write_atomic(&pack.join(CAPTURED), list.as_bytes()).map(|_| n)
+        });
         rmtree(&work);
         return match added {
             Ok(n) => {
@@ -271,10 +340,14 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
     Some(made.shaders)
 }
 
+/// The first line of a `gl_shaders.tsv`, before its number (`ibuilder_glvk::gl::TABLE_ABI`)
+const ABI_LINE: &str = "# GL shader ABI ";
+
 /// Adds the rows of `new`'s `gl_shaders.tsv` whose key and stage `gl`'s table lacks, and their `msl/<key>_<v|f>.metal`, to the GL layer library `gl`: the table
 /// keeps its header (the ABI line first) and its rows, sorted by key and stage as `ibuilder_glvk::gl::build` writes them; it is replaced whole (a temporary file
-/// renamed), after the MSL files it names. Returns how many rows were added.
-pub fn merge_into(gl: &Path, new: &Path) -> std::io::Result<usize> {
+/// renamed), after the MSL files it names. `again`: another translator made `new`, whose rows and MSL replace those of the same key and stage. Returns how many
+/// rows were added or replaced.
+pub fn merge_into(gl: &Path, new: &Path, again: bool) -> std::io::Result<usize> {
     let old = read_text(&gl.join("gl_shaders.tsv"))?;
     let add = read_text(&new.join("gl_shaders.tsv"))?;
     let key_of = |row: &str| -> Option<(String, String)> {
@@ -283,8 +356,20 @@ pub fn merge_into(gl: &Path, new: &Path) -> std::io::Result<usize> {
     };
     let mut header = Vec::new();
     let mut rows: std::collections::BTreeMap<(String, String), String> = Default::default();
-    for l in old.lines() {
-        if l.starts_with('#') {
+    // the newer of the two tables' ABI lines (C-5.11): a host reads the rows of every ABI up to the one named, not those of a later one
+    let abi = |t: &str| {
+        t.lines()
+            .next()
+            .and_then(|l| l.strip_prefix(ABI_LINE)?.trim().parse::<u32>().ok())
+    };
+    let newer = abi(&add).filter(|n| abi(&old).is_none_or(|o| *n > o));
+    if let (Some(n), None) = (newer, abi(&old)) {
+        header.push(format!("{ABI_LINE}{n}")); // a table without the line: its first line is kept
+    }
+    for (i, l) in old.lines().enumerate() {
+        if let (0, Some(n), true) = (i, newer, l.starts_with(ABI_LINE)) {
+            header.push(format!("{ABI_LINE}{n}"));
+        } else if l.starts_with('#') {
             header.push(l.to_string());
         } else if let Some(k) = key_of(l) {
             rows.insert(k, l.to_string());
@@ -294,14 +379,23 @@ pub fn merge_into(gl: &Path, new: &Path) -> std::io::Result<usize> {
     let msl = gl.join("msl");
     for l in add.lines().filter(|l| !l.starts_with('#')) {
         let Some(k) = key_of(l) else { continue };
-        if rows.contains_key(&k) {
+        if !again && rows.contains_key(&k) {
             continue;
         }
-        let name = format!("{}_{}.metal", k.0, &k.1[..1.min(k.1.len())]);
+        let stem = format!("{}_{}", k.0, &k.1[..1.min(k.1.len())]);
+        let name = format!("{stem}.metal");
         let from = new.join("msl").join(&name);
         if is_file(&from) {
             fs::create_dir_all(&msl)?;
-            fs::copy(&from, msl.join(&name))?;
+            let dst = msl.join(&name);
+            let tmp = msl.join(format!("{name}.part"));
+            fs::copy(&from, &tmp)?;
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            // the host would load the old shader's AIR library before the new source
+            let _ = fs::remove_file(gl.join("air").join(format!("{stem}.metallib")));
         }
         rows.insert(k, l.to_string());
         added += 1;
@@ -338,15 +432,15 @@ mod tests {
         fs::write(gl.join("msl/bb_f.metal"), "old").unwrap();
         fs::write(
             new.join("gl_shaders.tsv"),
-            "# GL shader ABI 2\n# c\naa\tfrag\to:0\tcap/aa.frag\nbb\tfrag\to:1\tcap/bb.frag\n",
+            "# GL shader ABI 5\n# c\naa\tfrag\to:0\tcap/aa.frag\nbb\tfrag\to:1\tcap/bb.frag\n",
         )
         .unwrap();
         fs::write(new.join("msl/aa_f.metal"), "aa").unwrap();
         fs::write(new.join("msl/bb_f.metal"), "new").unwrap();
-        assert_eq!(merge_into(&gl, &new).unwrap(), 1);
+        assert_eq!(merge_into(&gl, &new, false).unwrap(), 1);
         assert_eq!(
             read_text(&gl.join("gl_shaders.tsv")).unwrap(),
-            "# GL shader ABI 2\n# c\naa\tfrag\to:0\tcap/aa.frag\nbb\tfrag\to:0\tromfs/a.frag\nbb\tvert\ta:0\tromfs/a.vert\n"
+            "# GL shader ABI 5\n# c\naa\tfrag\to:0\tcap/aa.frag\nbb\tfrag\to:0\tromfs/a.frag\nbb\tvert\ta:0\tromfs/a.vert\n"
         );
         assert_eq!(read_text(&gl.join("msl/aa_f.metal")).unwrap(), "aa");
         assert_eq!(
@@ -354,7 +448,20 @@ mod tests {
             "old",
             "the split's shader stays"
         );
-        assert_eq!(merge_into(&gl, &new).unwrap(), 0, "nothing new");
+        assert_eq!(merge_into(&gl, &new, false).unwrap(), 0, "nothing new");
+        // another translator's shaders take the place of the old ones, and of their AIR
+        fs::create_dir_all(gl.join("air")).unwrap();
+        fs::write(gl.join("air/bb_f.metallib"), "old").unwrap();
+        fs::write(gl.join("air/bb_v.metallib"), "kept").unwrap();
+        assert_eq!(merge_into(&gl, &new, true).unwrap(), 2);
+        assert_eq!(read_text(&gl.join("msl/bb_f.metal")).unwrap(), "new");
+        assert!(!gl.join("air/bb_f.metallib").exists());
+        assert!(gl.join("air/bb_v.metallib").exists());
+        assert!(
+            read_text(&gl.join("gl_shaders.tsv"))
+                .unwrap()
+                .contains("bb\tfrag\to:1\tcap/bb.frag\nbb\tvert\ta:0\tromfs/a.vert\n")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -423,15 +530,29 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(missing(&pack, &have).len(), 2, "no gl/ yet: every capture");
+        assert_eq!(
+            missing(&pack, &have, "v1").len(),
+            2,
+            "no gl/ yet: every capture"
+        );
         fs::create_dir_all(pack.join("gl")).unwrap();
-        fs::write(pack.join(CAPTURED), "aa.frag\naa.vert\n").unwrap();
-        assert!(missing(&pack, &have).is_empty(), "made from all of them");
+        fs::write(pack.join(CAPTURED), "layer\tv1\naa.frag\naa.vert\n").unwrap();
+        assert!(
+            missing(&pack, &have, "v1").is_empty(),
+            "made from all of them"
+        );
+        assert_eq!(missing(&pack, &have, "v2").len(), 2, "another translator");
         let more: BTreeSet<String> = ["aa.vert", "aa.frag", "bb.frag"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(missing(&pack, &more), ["bb.frag"]);
+        assert_eq!(missing(&pack, &more, "v1"), ["bb.frag"]);
+        fs::write(pack.join(CAPTURED), "aa.frag\naa.vert\n").unwrap();
+        assert_eq!(
+            missing(&pack, &have, "v1").len(),
+            2,
+            "made before the version was recorded"
+        );
         let _ = fs::remove_dir_all(&pack);
     }
 
@@ -502,7 +623,11 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(missing(&pack, &have), ["aa.frag"], "the key with its stage");
+        assert_eq!(
+            missing(&pack, &have, "v1"),
+            ["aa.frag"],
+            "the key with its stage; no captured.txt (a library made on a Mac): no version to compare"
+        );
         let _ = fs::remove_dir_all(&pack);
     }
 
@@ -526,7 +651,7 @@ mod tests {
         assert!(
             read_text(&pack.join(CAPTURED))
                 .unwrap()
-                .starts_with("main.nso ")
+                .starts_with("layer\t-\nmain.nso ")
         );
         assert_eq!(
             from_game(&ctx, tid, &exe.join("main")),
@@ -547,6 +672,130 @@ mod tests {
         assert_eq!(from_game(&ctx, tid, &exe.join("main")), Some(2));
         // no main given (an exported game): nothing
         assert_eq!(from_game(&ctx, tid, &root.join("absent/main")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A translator that writes one row and one MSL file per capture, its version in both
+    struct Translator(&'static str);
+    impl crate::adapters::ShaderBackend for Translator {
+        fn split_version(&self) -> String {
+            "1".into()
+        }
+        fn split(
+            &self,
+            _: &crate::adapters::SplitRequest<'_>,
+            _: &dyn crate::log::Log,
+        ) -> crate::error::Result<crate::adapters::SplitResult> {
+            unreachable!()
+        }
+        fn build(
+            &self,
+            _: &crate::adapters::BuildRequest<'_>,
+            _: &mut dyn FnMut(&str),
+        ) -> crate::error::Result<PathBuf> {
+            unreachable!()
+        }
+        fn live_translate(
+            &self,
+            _: &crate::adapters::LiveRequest<'_>,
+            _: &dyn crate::log::Log,
+        ) -> crate::error::Result<crate::adapters::LiveResult> {
+            unreachable!()
+        }
+        fn layer_version(&self) -> String {
+            self.0.into()
+        }
+        fn build_gl(
+            &self,
+            req: &LayerRequest<'_>,
+            roots: &[PathBuf],
+            _: &dyn crate::log::Log,
+        ) -> crate::error::Result<Option<crate::adapters::LayerResult>> {
+            let gl = req.out_dir.join("gl");
+            fs::create_dir_all(gl.join("msl"))?;
+            let mut table = "# GL shader ABI 5\n".to_string();
+            let names = captures(&roots[0]);
+            for n in &names {
+                let (key, stage) = n.split_once('.').unwrap();
+                table.push_str(&format!("{key}\t{stage}\tr:-1:0 {}\t/{n}\n", self.0));
+                fs::write(
+                    gl.join("msl").join(format!("{key}_{}.metal", &stage[..1])),
+                    self.0,
+                )?;
+            }
+            fs::write(gl.join("gl_shaders.tsv"), table)?;
+            Ok(Some(crate::adapters::LayerResult {
+                api: "gl".into(),
+                shaders: names.len(),
+                lines: vec![],
+                air: 0,
+            }))
+        }
+    }
+
+    #[test]
+    fn a_game_with_no_glsl_file_gets_its_library_from_its_captures() {
+        let (root, mut ctx) = ctx_for("runtime", false);
+        ctx.adapters.shaders = Some(std::sync::Arc::new(Translator("v1")));
+        let tid = "01006CF00CF60000";
+        let pack = ctx.shader_packs.join(tid);
+        // what stage 3 installs for it (ibuilder_glvk::gl::build_for_game)
+        fs::create_dir_all(pack.join("gl/msl")).unwrap();
+        fs::write(
+            pack.join("gl/gl_shaders.tsv"),
+            format!("# GL shader ABI 5\n# c\n{RUNTIME_GLSL}\n"),
+        )
+        .unwrap();
+        // no gl_capture.tsv, the setting off: it captures all the same
+        assert_eq!(prepare(&ctx), None);
+        let dir = capture_dir(&ctx, tid);
+        assert_eq!(
+            ctx.env.get("DM_GL_CAPTURE").as_deref(),
+            Some(&*dir.to_string_lossy())
+        );
+        fs::write(dir.join("00112233aabbccdd.vert"), "v").unwrap();
+        fs::write(dir.join("00112233aabbccdd.frag"), "f").unwrap();
+        assert_eq!(prepare(&ctx), Some(2));
+        let table = read_text(&pack.join("gl/gl_shaders.tsv")).unwrap();
+        assert_eq!(table.lines().filter(|l| !l.starts_with('#')).count(), 2);
+        assert!(is_file(&pack.join("gl/msl/00112233aabbccdd_f.metal")));
+        assert_eq!(prepare(&ctx), None, "nothing new");
+        // the later sessions go on capturing: the game may compile others
+        assert!(enabled(&ctx, tid));
+        fs::write(dir.join("44556677aabbccdd.frag"), "f").unwrap();
+        assert_eq!(prepare(&ctx), Some(1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_later_translator_makes_the_captured_shaders_again() {
+        let (root, mut ctx) = ctx_for("version", true);
+        let tid = "01006CF00CF60000";
+        let pack = ctx.shader_packs.join(tid);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("shader_map.tsv"), "package\tindex\nmain\t0\n").unwrap();
+        let dir = capture_dir(&ctx, tid);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("00112233aabbccdd.vert"), "v").unwrap();
+        fs::write(dir.join("44556677aabbccdd.frag"), "f").unwrap();
+        let msl = |n: &str| read_text(&pack.join("gl/msl").join(n)).unwrap();
+        for (v, n) in [("v1", Some(2)), ("v1", None), ("v2", Some(2)), ("v2", None)] {
+            ctx.adapters.shaders = Some(std::sync::Arc::new(Translator(v)));
+            assert_eq!(prepare(&ctx), n, "{v}");
+            assert_eq!(msl("00112233aabbccdd_v.metal"), v);
+        }
+        // the player freed the capture folder but for one source: the shaders of the others stay
+        fs::remove_file(dir.join("44556677aabbccdd.frag")).unwrap();
+        ctx.adapters.shaders = Some(std::sync::Arc::new(Translator("v3")));
+        assert_eq!(prepare(&ctx), Some(1));
+        assert_eq!(msl("00112233aabbccdd_v.metal"), "v3");
+        assert_eq!(msl("44556677aabbccdd_f.metal"), "v2");
+        assert_eq!(prepare(&ctx), None);
+        assert!(
+            read_text(&pack.join("gl/gl_shaders.tsv"))
+                .unwrap()
+                .contains("44556677aabbccdd\tfrag")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

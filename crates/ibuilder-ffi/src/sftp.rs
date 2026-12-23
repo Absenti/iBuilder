@@ -7,6 +7,7 @@
 //!
 //! * [`ibuilder_sftp_hostkey`]  `SHA256:<base64> TAB <algorithm>`; returns the length the whole text needs.
 //! * [`ibuilder_sftp_list`]     `root TAB <folder as the server names it>`, `note TAB <text>`, then `file TAB <path under the folder> TAB <size> TAB <full remote path>`.
+//!   [`ibuilder_sftp_list_cancellable`] is the same with a cancel flag, as the download's.
 //! * [`ibuilder_sftp_download`] `remote` into `part` (a `.part` file: continued if it is there); `cancel` points to an int the caller sets to 1 to stop it (the part stays).
 //!
 //! * [`ibuilder_sftp_upload`]   `local` to the remote path `remote` (folders created; sent to `<remote>.part`, renamed when whole; a part left by a cut connection is continued);
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 
 use ibuilder_sftp::{Auth, Error, Login};
 
-use super::{E_BAD_ARG, E_IO, E_PANIC, cstr, fill, guard, set_error};
+use super::{E_BAD_ARG, E_IO, E_PANIC, cstr, cstr_secret, fill, guard, set_error};
 
 pub const E_SFTP_HOSTKEY: c_int = -5;
 /// The SFTP name of [`crate::E_CANCELLED`] (`IBUILDER_E_SFTP_CANCELLED`, kept for the callers that test it): the same value
@@ -138,19 +139,53 @@ pub unsafe extern "C" fn ibuilder_sftp_list(
     buf: *mut c_char,
     cap: c_int,
 ) -> c_int {
+    // SAFETY: same contract as ibuilder_sftp_list_cancellable with NULL cancel.
+    unsafe {
+        ibuilder_sftp_list_cancellable(
+            host,
+            port,
+            user,
+            auth_kind,
+            secret,
+            passphrase,
+            pinned,
+            folder,
+            std::ptr::null_mut(),
+            buf,
+            cap,
+        )
+    }
+}
+
+/// # Safety
+/// As [`ibuilder_sftp_list`]; `cancel` is NULL or points to an `int` that stays valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_sftp_list_cancellable(
+    host: *const c_char,
+    port: c_int,
+    user: *const c_char,
+    auth_kind: *const c_char,
+    secret: *const c_char,
+    passphrase: *const c_char,
+    pinned: *const c_char,
+    folder: *const c_char,
+    cancel: *mut c_int,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
     guard(E_PANIC, || {
         // SAFETY: NUL-terminated by contract.
         let (Some(host), Some(user), Some(kind), Some(secret), Some(pinned)) = (
             unsafe { cstr(host) },
             unsafe { cstr(user) },
             unsafe { cstr(auth_kind) },
-            unsafe { cstr(secret) },
+            unsafe { cstr_secret(secret) },
             unsafe { cstr(pinned) },
         ) else {
             return E_BAD_ARG;
         };
         // SAFETY: NULL or NUL-terminated by contract.
-        let (passphrase, folder) = unsafe { (cstr(passphrase), cstr(folder)) };
+        let (passphrase, folder) = unsafe { (cstr_secret(passphrase), cstr(folder)) };
         let (Some(port), Some(auth)) = (
             port_of(port),
             auth_of(&kind, &secret, passphrase.as_deref()),
@@ -167,7 +202,11 @@ pub unsafe extern "C" fn ibuilder_sftp_list(
             auth: &auth,
             pinned: &pinned,
         };
-        match ibuilder_sftp::list(&login, folder.as_deref().unwrap_or("")) {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let relay = RelayGuard::spawn(cancel, &stop);
+        let listed = ibuilder_sftp::list_until(&login, folder.as_deref().unwrap_or(""), &stop);
+        drop(relay);
+        match listed {
             Ok((entries, root, note)) => {
                 let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
                 let mut out = format!("root\t{}\n", clean(&root));
@@ -211,13 +250,13 @@ pub unsafe extern "C" fn ibuilder_sftp_list_dirs(
             unsafe { cstr(host) },
             unsafe { cstr(user) },
             unsafe { cstr(auth_kind) },
-            unsafe { cstr(secret) },
+            unsafe { cstr_secret(secret) },
             unsafe { cstr(pinned) },
         ) else {
             return E_BAD_ARG;
         };
         // SAFETY: NULL or NUL-terminated by contract.
-        let (passphrase, folder) = unsafe { (cstr(passphrase), cstr(folder)) };
+        let (passphrase, folder) = unsafe { (cstr_secret(passphrase), cstr(folder)) };
         let (Some(port), Some(auth)) = (
             port_of(port),
             auth_of(&kind, &secret, passphrase.as_deref()),
@@ -278,7 +317,7 @@ pub unsafe extern "C" fn ibuilder_sftp_download(
             unsafe { cstr(host) },
             unsafe { cstr(user) },
             unsafe { cstr(auth_kind) },
-            unsafe { cstr(secret) },
+            unsafe { cstr_secret(secret) },
             unsafe { cstr(pinned) },
             unsafe { cstr(remote) },
             unsafe { cstr(part) },
@@ -287,7 +326,7 @@ pub unsafe extern "C" fn ibuilder_sftp_download(
             return E_BAD_ARG;
         };
         // SAFETY: NULL or NUL-terminated by contract.
-        let passphrase = unsafe { cstr(passphrase) };
+        let passphrase = unsafe { cstr_secret(passphrase) };
         let (Some(port), Some(auth)) = (
             port_of(port),
             auth_of(&kind, &secret, passphrase.as_deref()),
@@ -304,12 +343,39 @@ pub unsafe extern "C" fn ibuilder_sftp_download(
         // The caller's flag is an int it sets from another thread; the library polls a bool, so a small relay thread copies it.
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let _relay = RelayGuard::spawn(cancel, &stop);
-        let r = ibuilder_sftp::download(&login, &remote, Path::new(&part), &stop, &mut |_, _| {});
+        let mut stats = ibuilder_sftp::DownloadStats::default();
+        let r = ibuilder_sftp::download_with_stats(
+            &login,
+            &remote,
+            Path::new(&part),
+            &stop,
+            &mut |_, _| {},
+            &mut stats,
+        );
+        LAST_STATS.with(|s| *s.borrow_mut() = stats.to_string());
         drop(_relay);
         match r {
             Ok(_) => 0,
             Err(e) => fail(&host, &e),
         }
+    })
+}
+
+thread_local! {
+    static LAST_STATS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// What the last `ibuilder_sftp_download` of this thread did, whether it ended or was stopped: `from=<offset> bytes=<n> connect_ms= wait_ms= write_ms= replies= first= min= max= reprobes=`
+/// (the sizes are the server's replies, in bytes). Returns the length the text needs.
+///
+/// # Safety
+/// `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_sftp_download_stats(buf: *mut c_char, cap: c_int) -> c_int {
+    guard(0, || {
+        let s = LAST_STATS.with(|s| s.borrow().clone());
+        // SAFETY: the caller's contract.
+        unsafe { fill(buf, cap, &s) }
     })
 }
 
@@ -349,7 +415,7 @@ pub unsafe extern "C" fn ibuilder_sftp_upload(
             unsafe { cstr(host) },
             unsafe { cstr(user) },
             unsafe { cstr(auth_kind) },
-            unsafe { cstr(secret) },
+            unsafe { cstr_secret(secret) },
             unsafe { cstr(pinned) },
             unsafe { cstr(local) },
             unsafe { cstr(remote) },
@@ -358,7 +424,7 @@ pub unsafe extern "C" fn ibuilder_sftp_upload(
             return E_BAD_ARG;
         };
         // SAFETY: NULL or NUL-terminated by contract.
-        let passphrase = unsafe { cstr(passphrase) };
+        let passphrase = unsafe { cstr_secret(passphrase) };
         let (Some(port), Some(auth)) = (
             port_of(port),
             auth_of(&kind, &secret, passphrase.as_deref()),
@@ -395,4 +461,52 @@ pub unsafe extern "C" fn ibuilder_sftp_upload(
             Err(e) => fail(&host, &e),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// A refresh cancelled while the NAS has accepted the connection and says nothing: the caller's int is heard and answered with the cancel's code.
+    #[test]
+    fn a_listing_is_cancelled_while_it_connects() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let c = |s: &str| CString::new(s).unwrap();
+        let (h, u, k, s, p) = (
+            c("127.0.0.1"),
+            c("nas"),
+            c("password"),
+            c("x"),
+            c("SHA256:x"),
+        );
+        let cancel = AtomicI32::new(0);
+        let mut buf = [0 as c_char; 64];
+        let t = std::time::Instant::now();
+        let rc = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                cancel.store(1, Ordering::Relaxed);
+            });
+            // SAFETY: every pointer outlives the call; `cancel` is only written atomically.
+            unsafe {
+                ibuilder_sftp_list_cancellable(
+                    h.as_ptr(),
+                    port as c_int,
+                    u.as_ptr(),
+                    k.as_ptr(),
+                    s.as_ptr(),
+                    std::ptr::null(),
+                    p.as_ptr(),
+                    std::ptr::null(),
+                    cancel.as_ptr(),
+                    buf.as_mut_ptr(),
+                    64,
+                )
+            }
+        });
+        assert_eq!(rc, E_SFTP_CANCELLED);
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    }
 }

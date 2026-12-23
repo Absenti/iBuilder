@@ -1,0 +1,95 @@
+# iBuilderNX (Claude) 2026-12-22: review of 0680, 0681 and 0695: a touch iOS takes back makes no click; two controllers of different kinds that trade players leave no Switch 2 state behind, the mouse sensor included; Tap refused while docked stays the pick, and a pad made again keeps a pick of the same run without setenv.
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -287,7 +287,7 @@
+     return -1;
+ }
+ // iBuilderNX: DmPadLayout is one preference for the whole app, which holds every game. A front end that keeps the pick with the game (load/front_pad.m: its settings, read back as
+-// DM_PROF_PAD_LAYOUT) answers 1, and DmPadLayout is neither read nor written. -1 only asks; 0 (the pad) or 2 (Tap) is the player's pick, to keep
++// DM_PROF_PAD_LAYOUT) answers 1 (2: the pad, 3: Tap, picked since the start), and DmPadLayout is neither read nor written. -1 only asks; 0 (the pad) or 2 (Tap) is the player's pick, to keep
+ __attribute__((weak)) int dm_pad_layout_keep(int layout) { (void)layout; return 0; }
+ int dm_opmode(void);   // hle_oe.c: 0 = handheld
+ void front_ios_quit_poll(void);          // front_ios.m: a controller's buttons changed (the Home hold, A and B in the quit prompt)
+@@ -487,7 +487,8 @@
+         int ovDefault = parse_pad_layout_mode(getenv("DM_PROF_PAD_LAYOUT"));
+         int defaultLayout = ovDefault >= 0 ? ovDefault : profLayout;
+         NSNumber *saved = _ignoreSaved || dm_pad_layout_keep(-1) ? nil : [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+-        int l = saved ? (int)saved.integerValue : defaultLayout;
++        int l = saved ? (int)saved.integerValue : defaultLayout, kept = dm_pad_layout_keep(-1);
++        if (kept > 1) l = kept == 3 ? 2 : 0;   // a pick made in this run
+         _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
+         [self applyOpacity];
+         [self applyLayout];
+@@ -646,7 +647,7 @@
+     BOOL want = on && dm_opmode() == 0;
+     [self reset];
+     _tap = want;
+-    if (!dm_pad_layout_keep(want ? 2 : 0)) [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
++    if (on == want && !dm_pad_layout_keep(want ? 2 : 0)) [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];   // Tap refused while docked (the editor puts it back after a TV came) stays the pick
+     [self applyLayout]; [self setNeedsLayout];
+ }
+ - (void)opmodeChanged {   // docked: Tap goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
+@@ -1009,7 +1010,7 @@
+     }
+     dm_touch_set(t, n);
+     if (dm_joy_mouse_wanted()) {
+-        CGPoint at = n > 0 ? CGPointMake(t[0].x * b.size.width, t[0].y * b.size.height) : CGPointZero; int again;
++        CGPoint at = n > 0 ? CGPointMake(t[0].x * b.size.width, t[0].y * b.size.height) : CGPointZero; int again; BOOL fresh = _click.mode == DM_CLICK_IDLE || _click.mode == DM_CLICK_TAP;
+         uint32_t click = dm_touch_click(&_click, n, (float)at.x, (float)at.y, (uint64_t)(CACurrentMediaTime() * 1000), &again);
+         uint32_t btn = (click & 1 ? DM_HOST_MOUSE_LEFT : 0u) | (click & 2 ? DM_HOST_MOUSE_RIGHT : 0u);
+         if (again) {
+@@ -1017,6 +1018,7 @@
+             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(again + 1) * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ DmGamepad *s = weak; if (s && s == g_view && s.window) [s pushGame]; });
+         }
+         if (n > 0) {
++            if (fresh) _nmActive = NO;   // a new touch: no move to it from where the pointer hovered or the last tap was
+             CGPoint p = CGPointMake(t[0].x, t[0].y);
+             float dx = _nmActive ? (float)((p.x - _nmLast.x) * b.size.width) : 0.f;
+             float dy = _nmActive ? (float)((p.y - _nmLast.y) * b.size.height) : 0.f;
+@@ -1124,6 +1126,7 @@
+         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
+         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
+     }
++    if (game && !ended) dm_touch_click_cancel(&_click);
+     if (game) [self pushGame];
+     [self recompute];
+ }
+@@ -1770,16 +1773,20 @@
+     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (i-- == 0) { snprintf(name, cap, "%s", d->name); *player = s2pad_player(d); return 1; }
+     return 0;
+ }
+-// Exchanges the players of two slots that hold Switch 2 controllers only, one of them possibly free; 0 when there is none or a GameController one is in it (dm_pad_player_swap does those).
++// Exchanges the players of two slots that hold Switch 2 controllers only, one of them possibly free; 0 when there is none, or a GameController one is in it: dm_pad_player_swap does
++// those, and the Switch 2 pad of a mixed pair has let go of its slot here (its Joy-Cons, sensors and mouse are this transport's own).
+ // The lights, the Joy-Con sides and the motion follow at the pads' next report (pad_switch2_apple.m playerSync); the caller reads the button maps again
+ int dm_pad_s2_swap(int a, int b) {
+-    if (g_merge || a == b || a < 0 || b < 0 || a >= DM_PLAYERS || b >= DM_PLAYERS || g_held[a] || g_held[b] || !(g_slots.owner[a] || g_slots.owner[b])) return 0;
+-    const int p[2] = {a, b};
++    if (g_merge || a == b || a < 0 || b < 0 || a >= DM_PLAYERS || b >= DM_PLAYERS ) return 0;
++    const int p[2] = {a, b}; int pads = 0;
++    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int q = s2pad_player(d); if (q == a || q == b) pads++; }
++    if (!pads) return 0;
+     for (int k = 0; k < 2; k++) {   // nothing stays pressed, and no Joy-Con stays on a slot its pad has left
+         dm_pad_set_player(p[k], 0, 0, 0, 0, 0); dm_motion_clear_hid(p[k]);
+-        for (int side = 0; side < 2; side++) { dm_joy_set(p[k], side, 0, 0, 0); dm_motion_clear_joy(p[k], side); }
++        for (int side = 0; side < 2; side++) { dm_joy_set(p[k], side, 0, 0, 0); dm_motion_clear_joy(p[k], side); dm_joy_mouse(p[k], side, 0, 0, 0); }
+         dm_joy_attach(p[k], 0);
+     }
++    if (g_held[a] || g_held[b]) return 0;
+     const void *o = g_slots.owner[a]; g_slots.owner[a] = g_slots.owner[b]; g_slots.owner[b] = o;
+     char tmp[sizeof g_slots.last[0]]; memcpy(tmp, g_slots.last[a], sizeof tmp); memcpy(g_slots.last[a], g_slots.last[b], sizeof tmp); memcpy(g_slots.last[b], tmp, sizeof tmp);
+     for (int k = 0; k < 2; k++) dm_haptics_apple_set_sink(p[k], g_slots.owner[p[k]] ? dm_switch2_rumble : NULL);
+diff --git a/dm/ios/Sources/DmTouchClick.h b/dm/ios/Sources/DmTouchClick.h
+--- a/dm/ios/Sources/DmTouchClick.h
++++ b/dm/ios/Sources/DmTouchClick.h
+@@ -8,6 +8,9 @@
+ enum { DM_CLICK_WAIT_MS = 80, DM_CLICK_TAP_MS = 50 };   // how long the first finger waits, how long a tap that ended within the wait holds the button
+ typedef struct { enum { DM_CLICK_IDLE, DM_CLICK_WAIT, DM_CLICK_LEFT, DM_CLICK_RIGHT, DM_CLICK_SPENT, DM_CLICK_TAP } mode; uint64_t at; float x, y; } DmTouchClick;
+ 
++// The system took the touches (touchesCancelled) while the first one was still waiting: no tap comes of it
++static inline void dm_touch_click_cancel(DmTouchClick *c) { if (c->mode == DM_CLICK_WAIT) c->mode = DM_CLICK_SPENT; }
++
+ // One step: n fingers down, the first at x, y (points), the time in ms. Returns the buttons (bit 0 left, bit 1 right); *again = call again after that many ms even without a touch event (0 no)
+ static inline uint32_t dm_touch_click(DmTouchClick *c, int n, float x, float y, uint64_t ms, int *again) {
+     uint64_t age = ms - c->at;

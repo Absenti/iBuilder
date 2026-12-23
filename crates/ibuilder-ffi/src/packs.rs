@@ -20,6 +20,7 @@ use crate::{E_BAD_ARG, E_IO, E_PANIC, cstr, fill, guard, set_error};
 use hc_ota::TrustedError;
 use hc_ota::host::{TrustList, fingerprint_short};
 use ibuilder_export::zip::{Content, ZipWriter};
+use ibuilder_pipeline::packtar::WriteOpts;
 use std::ffi::{c_char, c_int};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -94,11 +95,12 @@ pub unsafe extern "C" fn ibuilder_profiles_assess(
             // SAFETY: `buf` is valid for `cap` bytes by contract.
             Err((code, why)) => return unsafe { refuse(buf, cap, code, why) },
         };
-        let report = match hc_ota::install(&ok.manifest, &Path::new(&docs).join("games"), true) {
-            Ok(r) => r,
-            // SAFETY: as above.
-            Err(e) => return unsafe { refuse(buf, cap, E_PACK, e.to_string()) },
-        };
+        let report =
+            match hc_ota::install(&ok.manifest, &hc_ota::profiles_dir(Path::new(&docs)), true) {
+                Ok(r) => r,
+                // SAFETY: as above.
+                Err(e) => return unsafe { refuse(buf, cap, E_PACK, e.to_string()) },
+            };
         let mut profiles = Vec::new();
         let mut refused = 0;
         for (entry, p) in report.entries.iter().zip(&ok.manifest.profiles) {
@@ -139,7 +141,7 @@ pub unsafe extern "C" fn ibuilder_profiles_assess(
     })
 }
 
-/// Verifies `pack_path` against `trusted` again, installs it under `<docs>/games` (atomic, all or nothing: a profile already installed and newer refuses the whole pack) and records
+/// Verifies `pack_path` against `trusted` again, installs it under `<docs>/profile-packs` (atomic, all or nothing: a profile already installed and newer refuses the whole pack) and records
 /// it in `Documents/profile-packs.json`. 0 and the JSON of the record in `buf`, or `IBUILDER_E_PACK_UNTRUSTED` / `IBUILDER_E_PACK` with the reason. Refused by the app while a build or a game runs.
 ///
 /// # Safety
@@ -330,6 +332,14 @@ fn safe_target(dest: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+/// Sums ZIP member uncompressed sizes without wrapping `u64` (a ZIP64 archive whose entries overflow `u64` must never bypass the 4 GiB cap).
+fn jksv_checked_total<I: IntoIterator<Item = u64>>(sizes: I) -> u64 {
+    sizes
+        .into_iter()
+        .try_fold(0u64, |acc, s| acc.checked_add(s))
+        .unwrap_or(u64::MAX)
+}
+
 /// Reads a JKSV backup (a `.zip`, or a folder of the save's files) into the new folder `dest` (it must not exist or be empty). Returns (files, bytes).
 pub fn jksv_import(source: &Path, dest: &Path) -> io::Result<(u64, u64)> {
     if dest.exists() && fs::read_dir(dest)?.next().is_some() {
@@ -352,7 +362,7 @@ pub fn jksv_import(source: &Path, dest: &Path) -> io::Result<(u64, u64)> {
             }
         } else {
             let mut zip = ibuilder_mods::zip::Zip::open(source)?;
-            let total: u64 = zip.members.iter().map(|m| m.size).sum();
+            let total = jksv_checked_total(zip.members.iter().map(|m| m.size));
             if total > 4 << 30 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -450,12 +460,19 @@ pub unsafe extern "C" fn ibuilder_jksv_import(
     })
 }
 
+/// A pack every version of the app reads, written without telling anyone: what the NAS sync sends.
+const PLAIN: WriteOpts<'static> = WriteOpts {
+    compress: false,
+    cancelled: &|| false,
+    progress: &|_, _| {},
+};
+
 fn shader_pack_export(
     docs: &Path,
     title_id: &str,
     profile: &str,
     out_tar: &Path,
-    cancelled: &dyn Fn() -> bool,
+    opts: &WriteOpts<'_>,
 ) -> io::Result<()> {
     let tid = title_id.trim().to_uppercase();
     if tid.len() != 16 || !tid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -497,58 +514,7 @@ fn shader_pack_export(
         ));
     }
 
-    if let Some(parent) = out_tar.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut part_name = out_tar.as_os_str().to_owned();
-    part_name.push(".part");
-    let part = PathBuf::from(part_name);
-    let _ = fs::remove_file(&part);
-
-    let write_res = (|| -> io::Result<()> {
-        let f = File::create(&part)?;
-        let mut ar = tar::Builder::new(BufWriter::new(f));
-        fn append_dir(
-            ar: &mut tar::Builder<BufWriter<File>>,
-            base: &Path,
-            cur: &Path,
-            tid: &str,
-            cancelled: &dyn Fn() -> bool,
-        ) -> io::Result<()> {
-            let mut entries: Vec<_> = fs::read_dir(cur)?.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            for e in entries {
-                // « Annuler l'export »: a pack of several GB stops at its next file, its `.part` removed below
-                if cancelled() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "export annulé"));
-                }
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let rel = p.strip_prefix(base).map_err(io::Error::other)?;
-                let archive_path = Path::new(tid).join(rel);
-                // a symbolic link is never followed: the archive holds the pack's own files, not what a link points at
-                let ft = e.file_type()?;
-                if ft.is_dir() {
-                    append_dir(ar, base, &p, tid, cancelled)?;
-                } else if ft.is_file() {
-                    ar.append_path_with_name(&p, &archive_path)?;
-                }
-            }
-            Ok(())
-        }
-        append_dir(&mut ar, &src_dir, &src_dir, &tid, cancelled)?;
-        let bw = ar.into_inner()?;
-        bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(&part, out_tar)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    write_res
+    ibuilder_pipeline::packtar::write_pack(&src_dir, &tid, out_tar, opts)
 }
 
 /// Export a built game's shader pack (`<TID>/...`) to `out_tar_path` atomically.
@@ -573,25 +539,41 @@ pub unsafe extern "C" fn ibuilder_shader_pack_export(
             out_tar_path,
             err,
             err_cap,
-            &|| false,
+            &PLAIN,
         )
     }
 }
 
-/// `ibuilder_shader_pack_export` for the pack an export « sans les shaders » writes beside its IPA: it stops (`IBUILDER_E_IO`, « export annulé », no file left) when
-/// `ibuilder_export_cancel` ends the export session.
+/// `ibuilder_shader_pack_export` for a person who waits (« Partager le pack de shaders », an export « sans les shaders »): the pack's big files are compressed (`packtar`: a tenth of the
+/// size, for this version of the app and later ones), `progress` (NULL, or two `int64`: bytes read, bytes in all) is kept up to date, and setting `*cancel` (NULL, or an `int` that stays
+/// valid for the call) to 1 stops it inside a file: `IBUILDER_E_CANCELLED`, no file left. A second export of the same archive while the first runs is refused.
 ///
 /// # Safety
-/// As `ibuilder_shader_pack_export`.
+/// As `ibuilder_shader_pack_export`; `cancel` and `progress` as above.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_export_shader_pack(
+pub unsafe extern "C" fn ibuilder_shader_pack_share(
     documents_dir: *const c_char,
     title_id: *const c_char,
     cache_profile: *const c_char,
     out_tar_path: *const c_char,
+    cancel: *mut c_int,
+    progress: *mut i64,
     err: *mut c_char,
     err_cap: c_int,
 ) -> c_int {
+    use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+    // SAFETY: NULL, or valid and aligned for the call by contract; only read and written atomically here.
+    let cancelled =
+        || !cancel.is_null() && unsafe { AtomicI32::from_ptr(cancel) }.load(Ordering::Relaxed) != 0;
+    let tell = |done: u64, total: u64| {
+        if !progress.is_null() {
+            // SAFETY: as above, two `int64`.
+            unsafe {
+                AtomicI64::from_ptr(progress.add(1)).store(total as i64, Ordering::Relaxed);
+                AtomicI64::from_ptr(progress).store(done as i64, Ordering::Relaxed);
+            }
+        }
+    };
     // SAFETY: the caller's contract, passed on.
     unsafe {
         pack_export_c(
@@ -601,9 +583,34 @@ pub unsafe extern "C" fn ibuilder_export_shader_pack(
             out_tar_path,
             err,
             err_cap,
-            &crate::export::export_cancelled,
+            &WriteOpts {
+                compress: true,
+                cancelled: &cancelled,
+                progress: &tell,
+            },
         )
     }
+}
+
+/// The room the shader pack at `tar_path` takes once unpacked (a packed one is far smaller than that), read from its headers; `IBUILDER_E_IO` when it is not a whole pack.
+///
+/// # Safety
+/// `tar_path` is a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_shader_pack_unpacked_size(tar_path: *const c_char) -> i64 {
+    guard(E_PANIC as i64, || {
+        // SAFETY: NUL-terminated by contract.
+        let Some(p) = (unsafe { cstr(tar_path) }) else {
+            return E_BAD_ARG as i64;
+        };
+        match ibuilder_pipeline::packtar::unpacked_size(Path::new(&p)) {
+            Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            Err(e) => {
+                set_error(format!("shader pack : {e}"));
+                E_IO as i64
+            }
+        }
+    })
 }
 
 /// # Safety
@@ -615,7 +622,7 @@ unsafe fn pack_export_c(
     out_tar_path: *const c_char,
     err: *mut c_char,
     err_cap: c_int,
-    cancelled: &dyn Fn() -> bool,
+    opts: &WriteOpts<'_>,
 ) -> c_int {
     guard(E_PANIC, || {
         // SAFETY: NUL-terminated by contract.
@@ -631,13 +638,17 @@ unsafe fn pack_export_c(
         if err_cap < 0 || (err.is_null() && err_cap > 0) {
             return E_BAD_ARG;
         }
-        match shader_pack_export(Path::new(&docs), &tid, &prof, Path::new(&out), cancelled) {
+        match shader_pack_export(Path::new(&docs), &tid, &prof, Path::new(&out), opts) {
             Ok(()) => {
                 // SAFETY: `err` is valid for `err_cap` bytes.
                 unsafe { fill(err, err_cap, "") };
                 0
             }
             // SAFETY: `err` is valid for `err_cap` bytes.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => unsafe {
+                refuse(err, err_cap, crate::E_CANCELLED, e.to_string())
+            },
+            // SAFETY: as above.
             Err(e) => unsafe { refuse(err, err_cap, E_IO, format!("export shader pack : {e}")) },
         }
     })
@@ -866,6 +877,52 @@ pub unsafe extern "C" fn ibuilder_shader_pack_sync_key(
     })
 }
 
+/// `ibuilder_dump_inspect`: inspects an unpacked console dump or Switch 2 KaiDump folder
+/// (`base/`, `updates/<ver>/`, `dlc/`, flat `exefs/`+`romfs/`, or `game_switch1/`+`game_switch2/`)
+/// and writes `key=value\n` lines (`title_id`, `updates`, `dlc_count`, `kaidump`) into `buf`.
+/// Returns the length needed (>= 0) on success, or `E_BAD_ARG` / `E_IO` if not a valid dump.
+///
+/// # Safety
+/// `dump_dir` is a NUL-terminated UTF-8 path; `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_dump_inspect(
+    dump_dir: *const c_char,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let Some(dir) = (unsafe { cstr(dump_dir) }) else {
+            return E_BAD_ARG;
+        };
+        if cap < 0 || (buf.is_null() && cap > 0) {
+            return E_BAD_ARG;
+        }
+        #[cfg(feature = "real-stages")]
+        {
+            match ibuilder_cli::adapters::inspect_dump(Path::new(&dir)) {
+                // SAFETY: `buf` is valid for `cap` bytes.
+                Ok(text) => unsafe { fill(buf, cap, &text) },
+                // SAFETY: `buf` is valid for `cap` bytes.
+                Err(e) => unsafe { refuse(buf, cap, E_IO, e) },
+            }
+        }
+        #[cfg(not(feature = "real-stages"))]
+        {
+            let _ = dir;
+            // SAFETY: `buf` is valid for `cap` bytes.
+            unsafe {
+                refuse(
+                    buf,
+                    cap,
+                    E_IO,
+                    "unpacked dump reader is not enabled in this build".into(),
+                )
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod shader_pack_sync_key_tests {
     use super::*;
@@ -935,11 +992,20 @@ mod shader_pack_export_tests {
         fs::write(pack.join("vk/vk_shaders.tsv"), "x\n").unwrap();
         let out = root.join("out.tar");
         // a GL / Vulkan layer pack (no shader_map.tsv, no b-*.img) is a library too
-        shader_pack_export(&root.join("docs"), tid, "", &out, &|| false).unwrap();
+        shader_pack_export(&root.join("docs"), tid, "", &out, &PLAIN).unwrap();
         assert!(out.is_file());
         fs::remove_file(&out).unwrap();
         // « Annuler l'export »: no tar, no .part
-        let r = shader_pack_export(&root.join("docs"), tid, "", &out, &|| true);
+        let r = shader_pack_export(
+            &root.join("docs"),
+            tid,
+            "",
+            &out,
+            &WriteOpts {
+                cancelled: &|| true,
+                ..PLAIN
+            },
+        );
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(!out.exists());
         assert!(!root.join("out.tar.part").exists());
@@ -959,11 +1025,11 @@ mod shader_pack_export_tests {
         std::os::unix::fs::symlink(&secret, pack.join("link.txt")).unwrap();
         let out = root.join("out.tar");
         for bad in ["..", "../x", "/etc", "a/b", "."] {
-            let r = shader_pack_export(&root.join("docs"), tid, bad, &out, &|| false);
+            let r = shader_pack_export(&root.join("docs"), tid, bad, &out, &PLAIN);
             assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
             assert!(!out.exists());
         }
-        shader_pack_export(&root.join("docs"), tid, "", &out, &|| false).unwrap();
+        shader_pack_export(&root.join("docs"), tid, "", &out, &PLAIN).unwrap();
         let mut names = Vec::new();
         let mut ar = tar::Archive::new(File::open(&out).unwrap());
         for e in ar.entries().unwrap() {
@@ -1054,7 +1120,10 @@ mod shader_pack_export_tests {
             tid,
             "classic_v1",
             &docs2.join(format!("{tid}.shaders.tar")),
-            &|| false,
+            &WriteOpts {
+                compress: true,
+                ..PLAIN
+            },
         )
         .unwrap();
 
@@ -1194,5 +1263,12 @@ mod shader_pack_export_tests {
         assert!(!dest.join("__MACOSX").exists());
         assert!(!dest.join("subdir/.DS_Store").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jksv_checked_total_saturates_on_u64_overflow() {
+        assert_eq!(jksv_checked_total([10, 20, 30]), 60);
+        assert_eq!(jksv_checked_total([u64::MAX - 5, 10]), u64::MAX);
+        assert!(jksv_checked_total([1u64 << 63, 1u64 << 63]) > (4 << 30));
     }
 }

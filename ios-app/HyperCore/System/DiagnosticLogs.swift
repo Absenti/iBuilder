@@ -78,7 +78,7 @@ enum DiagnosticLogs {
         return (try? Data(LogRedactor.redact(String(decoding: data, as: UTF8.self)).utf8).write(to: dest)) != nil ? dest : nil
     }
 
-    /// The whole log when it fits `tailBytes`, else its head (the boot) and its tail, a marker between (`LogExcerptLogic`).
+    /// The whole log when it fits `tailBytes`, else its head (the boot), any critical lines from the skipped middle, and its tail (`LogExcerptLogic`).
     private static func tail(of url: URL) -> Data? {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
@@ -90,7 +90,38 @@ enum DiagnosticLogs {
         try? h.seek(toOffset: plan.tailFrom)
         let tailCount = Int(min(size - plan.tailFrom, UInt64(tailBytes)))
         let tail = (try? h.read(upToCount: tailCount)) ?? Data()
-        return LogExcerptLogic.join(head: head, tail: tail, size: size)
+        let middle = LogExcerptLogic.skippedRange(head: head, tail: tail, tailFrom: plan.tailFrom, size: size)
+        var scanner = LogExcerptLogic.CriticalLineScanner()
+        if !middle.isEmpty {
+            let chunkSize = 64 * 1024
+            let maxScan: UInt64 = 16 * 1024 * 1024
+            let headCap: UInt64 = 2 * 1024 * 1024
+            let span = middle.upperBound - middle.lowerBound
+            let ranges: [Range<UInt64>] = span <= maxScan
+                ? [middle]
+                : [
+                    middle.lowerBound..<(middle.lowerBound + headCap),
+                    (middle.upperBound - (maxScan - headCap))..<middle.upperBound,
+                ]
+            for (idx, r) in ranges.enumerated() {
+                if idx > 0 { scanner.feed(Data([0x0a])) }
+                try? h.seek(toOffset: r.lowerBound)
+                var remaining = r.upperBound - r.lowerBound
+                while remaining > 0 {
+                    let toRead = Int(min(UInt64(chunkSize), remaining))
+                    let readBytes: Int = autoreleasepool {
+                        guard let chunk = try? h.read(upToCount: toRead), !chunk.isEmpty else { return 0 }
+                        scanner.feed(chunk)
+                        return chunk.count
+                    }
+                    if readBytes == 0 { break }
+                    remaining -= UInt64(readBytes)
+                }
+            }
+            scanner.finish()
+        }
+        return LogExcerptLogic.join(head: head, tail: tail, size: size,
+                                    criticalLines: scanner.lines, omittedCritical: scanner.omittedCount)
     }
 }
 

@@ -8,8 +8,43 @@ use std::sync::Mutex;
 
 static SAVED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
-/// Redirect fd 1 and 2 onto `path` (append, with a banner). False when the file cannot be opened.
+/// The guest log's size over which its oldest boots go before the next one, and what stays. It grew without end (9 MB an hour of Resident Evil 4, 100 to 195 for a game that misses its frames)
+/// and every launch reads it.
+const LOG_MAX: u64 = 16 << 20;
+const LOG_KEEP: u64 = 8 << 20;
+
+/// Cuts `path` to its last `keep` bytes when it holds more than `max`, from the first boot's banner in them (from their first whole line when they are all one boot's). True when it did.
+fn trim_log(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len <= max {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::Start(len.saturating_sub(keep)))?;
+    let mut tail = Vec::new();
+    f.take(keep).read_to_end(&mut tail)?;
+    let banner = crate::markers::GUEST_RUN_BANNER.as_bytes();
+    let mut first_line = None;
+    let mut at = 0;
+    let from = loop {
+        // the window opens inside a line
+        let Some(n) = tail[at..].iter().position(|b| *b == b'\n') else {
+            break first_line.filter(|n| *n < tail.len()).unwrap_or(0);
+        };
+        at += n + 1;
+        first_line = first_line.or(Some(at));
+        if tail[at..].starts_with(banner) {
+            break at;
+        }
+    };
+    crate::util::write_atomic(path, &tail[from..])?;
+    Ok(true)
+}
+
+/// Redirect fd 1 and 2 onto `path` (append, with a banner), cut short first when it is too long. False when the file cannot be opened.
 pub fn redirect_guest_output(path: &Path) -> bool {
+    let _ = trim_log(path, LOG_MAX, LOG_KEEP); // no log yet, or no room to write a shorter one: it goes on as it is
     let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
         return false;
     };
@@ -103,6 +138,36 @@ mod tests {
             before,
             "fd 1/2 are back on the console, not on a.log"
         );
+    }
+
+    #[test]
+    fn a_long_guest_log_keeps_its_last_boots() {
+        let d = TempDir::new("redirect-trim");
+        let p = d.join("gameapp.guest.log");
+        let boot = |n: u32, lines: usize| {
+            format!(
+                "\n==== guest output, pid {n} (what the host wrote) ====\n{}",
+                "[slowframe] 33 ms\n".repeat(lines)
+            )
+        };
+        let read = || std::fs::read_to_string(&p).unwrap();
+        assert!(trim_log(&p, 2000, 1000).is_err(), "no log yet");
+        let all = boot(1, 40) + &boot(2, 40) + &boot(3, 20);
+        std::fs::write(&p, &all).unwrap();
+        assert!(!trim_log(&p, all.len() as u64, 1000).unwrap());
+        assert_eq!(read(), all);
+        // whole boots only: the second one began before the window
+        assert!(trim_log(&p, 1000, 1000).unwrap());
+        assert_eq!(read(), boot(3, 20)[1..]);
+        // one boot longer than the window: its last lines
+        std::fs::write(&p, boot(4, 200)).unwrap();
+        assert!(trim_log(&p, 1000, 90).unwrap());
+        assert_eq!(read(), "[slowframe] 33 ms\n".repeat(4));
+        // and the boot that starts appends to what is left
+        let _g = STDIO.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(redirect_guest_output(&p));
+        restore_output();
+        assert!(read().starts_with("[slowframe]") && read().contains("==== guest output, pid "));
     }
 
     #[test]

@@ -1,0 +1,41 @@
+iBuilderNX: the controllers in use for the in-game menu, GameController and Switch 2 ones, merged or not (dm_pad_seat_info, dm_pad_merged), and the exchange
+of two slots that hold only Switch 2 controllers (dm_pad_s2_swap). load/0219 uses them.
+
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1741,6 +1741,35 @@
+     cp_poll();   // one player fewer
+ }
+ static const dm_switch2_front g_s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked, &g_padmap};
++// iBuilderNX: the controllers in use, for the in-game menu (load/front_pads.m). g_held has GameController's only, and is empty under DM_PAD_MERGE: a Switch 2 controller, or any
++// controller of a merged player 1, was not listed. Main thread
++bool dm_pad_merged(void) { return g_merge != 0; }
++// The i-th controller connected: its name and its player (0-based; -1 for one that has none yet, DM_PAD_PRESS_TO_JOIN). 0 past the last one
++int dm_pad_seat_info(int i, char *name, size_t cap, int *player) {
++    for (GCController *c in GCController.controllers) if (pad_usable(c) && i-- == 0) {
++        snprintf(name, cap, "%s", pad_name(c)); *player = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c);
++        return 1;
++    }
++    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (i-- == 0) { snprintf(name, cap, "%s", d->name); *player = s2pad_player(d); return 1; }
++    return 0;
++}
++// Exchanges the players of two slots that hold Switch 2 controllers only, one of them possibly free; 0 when there is none or a GameController one is in it (dm_pad_player_swap does those).
++// The lights, the Joy-Con sides and the motion follow at the pads' next report (pad_switch2_apple.m playerSync); the caller reads the button maps again
++int dm_pad_s2_swap(int a, int b) {
++    if (g_merge || a == b || a < 0 || b < 0 || a >= DM_PLAYERS || b >= DM_PLAYERS || g_held[a] || g_held[b] || !(g_slots.owner[a] || g_slots.owner[b])) return 0;
++    const int p[2] = {a, b};
++    for (int k = 0; k < 2; k++) {   // nothing stays pressed, and no Joy-Con stays on a slot its pad has left
++        dm_pad_set_player(p[k], 0, 0, 0, 0, 0); dm_motion_clear_hid(p[k]);
++        for (int side = 0; side < 2; side++) { dm_joy_set(p[k], side, 0, 0, 0); dm_motion_clear_joy(p[k], side); }
++        dm_joy_attach(p[k], 0);
++    }
++    const void *o = g_slots.owner[a]; g_slots.owner[a] = g_slots.owner[b]; g_slots.owner[b] = o;
++    char tmp[sizeof g_slots.last[0]]; memcpy(tmp, g_slots.last[a], sizeof tmp); memcpy(g_slots.last[a], g_slots.last[b], sizeof tmp); memcpy(g_slots.last[b], tmp, sizeof tmp);
++    for (int k = 0; k < 2; k++) dm_haptics_apple_set_sink(p[k], g_slots.owner[p[k]] ? dm_switch2_rumble : NULL);
++    dm_pad_players(pad_slot_mask(&g_slots));
++    LOG("front end: players %d and %d exchanged (Switch 2 controllers)", a + 1, b + 1);
++    return 1;
++}
+ 
+ UIView *dm_gamepad_view(CGRect frame) {
+     atomic_fetch_add(&g_gamepad_gen, 1);

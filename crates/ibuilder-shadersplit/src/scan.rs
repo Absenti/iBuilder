@@ -187,18 +187,34 @@ fn unity_code_blobs(o: &Val<'_>) -> Option<HashSet<i64>> {
     Some(set)
 }
 
+/// Bitmask version of [`ps_inputs`]: bit `n` (`0..32`) is set when byte `SPH + 0x18 + n` is non-zero
+/// (Ryujinx ShaderHeader ImapTypes; the SPH starts at +0 for NVN2 shaders and +0x30 otherwise).
+/// Returns `None` when `code` is too short (`code.len() < base + 32`), matching the exact condition
+/// under which [`ps_inputs`] returns `Err("IndexError: index out of range")`.
+pub fn ps_inputs_mask(nvn2: bool, code: &[u8]) -> Option<u32> {
+    let base = if nvn2 { 0x18 } else { 0x30 + 0x18 };
+    let slice = code.get(base..base + 32)?;
+    let mut mask = 0u32;
+    for (n, &b) in slice.iter().enumerate() {
+        if b != 0 {
+            mask |= 1u32 << n;
+        }
+    }
+    Some(mask)
+}
+
 /// The generic attributes a pixel shader reads (2b67b381: `set(dmsh_meshstage.pixel_reads(code if nvn2_ctl(ctl) else code[0x30:]))`): attribute n is read when its byte of the SPH's
 /// input map, SPH + 0x18 + n, is not zero (Ryujinx ShaderHeader ImapTypes); the SPH is at the code area's start in an NVN2 shader, after the 0x30-byte header otherwise
 fn ps_inputs(nvn2: bool, code: &[u8]) -> Res<BTreeSet<u32>> {
-    let base = if nvn2 { 0x18 } else { 0x30 + 0x18 };
+    let Some(mask) = ps_inputs_mask(nvn2, code) else {
+        return Err(Failure::Red("IndexError: index out of range".into()));
+    };
     let mut s = BTreeSet::new();
-    for n in 0..32u32 {
-        let Some(&b) = code.get(base + n as usize) else {
-            return Err(Failure::Red("IndexError: index out of range".into()));
-        };
-        if b != 0 {
-            s.insert(n);
-        }
+    let mut m = mask;
+    while m != 0 {
+        let n = m.trailing_zeros();
+        s.insert(n);
+        m &= m - 1;
     }
     Ok(s)
 }
@@ -209,8 +225,7 @@ pub fn pixel_input_cover_pub(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> 
 }
 
 /// The bytes of a pixel shader's code area that [`ps_inputs`] reads: the input map is SPH + 0x18 + n (n < 32), the SPH at +0x30 unless the shader is NVN2 (+0), so the first
-/// `PS_INPUTS_PREFIX` bytes are all that matter (a code area shorter than that is read whole and fails in `ps_inputs` as the Python does). The split keeps its shaders in a spill
-/// file and reads only this much of each pixel shader (and the control section's first 8 bytes, for `nvn2_ctl`).
+/// `PS_INPUTS_PREFIX` bytes are all that matter (a code area shorter than that is read whole and fails in `ps_inputs` as the Python does).
 pub const PS_INPUTS_PREFIX: usize = 0x30 + 0x18 + 32;
 
 /// `ps_inputs` for the split's pixel cover (`code` may be the first [`PS_INPUTS_PREFIX`] bytes of the code area; `nvn2` = `nvn2_ctl(ctl)`)
@@ -228,16 +243,42 @@ pub fn pixel_cover_of_inputs(ins: &BTreeMap<String, BTreeSet<u32>>) -> Vec<Strin
     cover_greedy(&ins, left)
 }
 
-fn pixel_input_cover(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
-    let mut owned: BTreeMap<&String, BTreeSet<u32>> = BTreeMap::new();
-    let mut left: BTreeSet<u32> = BTreeSet::new();
-    for (k, (ctl, code)) in shaders {
-        let i = ps_inputs(nvn2_ctl(ctl), code)?;
-        left.extend(i.iter().copied());
-        owned.insert(k, i);
+/// Bitmask equivalent of [`pixel_cover_of_inputs`]: greedy cover of 32-bit generic input masks,
+/// choosing the shader that covers the most remaining inputs at each step, ties to the smaller key.
+pub fn pixel_cover_of_masks(ins: &BTreeMap<&str, u32>) -> Vec<String> {
+    let mut left: u32 = 0;
+    for &m in ins.values() {
+        left |= m;
     }
-    let ins: BTreeMap<&String, &BTreeSet<u32>> = owned.iter().map(|(k, v)| (*k, v)).collect();
-    Ok(cover_greedy(&ins, left))
+    let mut cover = Vec::new();
+    while left != 0 {
+        let mut best_k = "";
+        let mut best_m = 0u32;
+        let mut best_c = 0u32;
+        // `ins` iterates in ascending key order, so strict `>` breaks ties to the smaller key.
+        for (&k, &m) in ins {
+            let c = (m & left).count_ones();
+            if c > best_c {
+                best_c = c;
+                best_k = k;
+                best_m = m;
+            }
+        }
+        debug_assert!(best_c > 0);
+        left &= !best_m;
+        cover.push(best_k.to_string());
+    }
+    cover
+}
+
+fn pixel_input_cover(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
+    let mut ins: BTreeMap<&str, u32> = BTreeMap::new();
+    for (k, (ctl, code)) in shaders {
+        let mask = ps_inputs_mask(nvn2_ctl(ctl), code)
+            .ok_or_else(|| Failure::Red("IndexError: index out of range".into()))?;
+        ins.insert(k.as_str(), mask);
+    }
+    Ok(pixel_cover_of_masks(&ins))
 }
 
 /// The greedy loop: the shader that covers the most of what is left, ties to the smaller key
@@ -425,21 +466,15 @@ pub fn unity_shaders(
         red!("{label}: a Unity asset, but main has no Unity common string table");
     }
     let mut pairs = BTreeSet::new();
-    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
-    if bundle {
-        let all = src
-            .read_all()
-            .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
-        owned = unity::bundle_files(&all)?;
-    }
-    let mems: Vec<(String, MemSource<'_>)> = owned
-        .iter()
-        .map(|(n, b)| (n.clone(), MemSource(b)))
-        .collect();
+    let opened = match bundle {
+        true => Some(crate::unity_bundle::Bundle::open(src)?),
+        false => None,
+    };
+    let nodes: Vec<_> = opened.iter().flat_map(|b| b.files()).collect();
     let mut sers: Vec<(&str, &dyn Source)> = Vec::new();
     if bundle {
-        for (n, m) in &mems {
-            sers.push((n.as_str(), m));
+        for (n, m) in &nodes {
+            sers.push((n, m));
         }
     } else {
         sers.push(("", src));
@@ -576,7 +611,7 @@ pub fn scan_blob(
         return Ok(());
     }
     // MGS4 stores NVN code immediately before its control section, the same layout Phyre uses.
-    if starts(d, b"VPAK\x03\x00\x01\x00") {
+    if starts(d, b"VPAK\x03\x00\x01\x00") || starts(d, b"RFX \x09\x00\x00\x00") {
         out.extend(phyre_shaders(d, label)?);
         return Ok(());
     }
@@ -771,6 +806,10 @@ pub fn scan_blob(
     }
     if starts(d, b"NDVE") {
         out.extend(ndve_shaders(cx, d, label)?);
+        return Ok(());
+    }
+    if starts(d, b"ROUL") {
+        out.extend(crate::nvn::roul_shaders(cx, d, label)?);
         return Ok(());
     }
     if roulibr_table(d) {
@@ -1148,6 +1187,21 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         let src = f.loc.open().map_err(ioerr)?;
         let head = src.read(0, 16).map_err(ioerr)?;
         let label = format!("/{rel}");
+        if sl(&head, 0, 5) == crate::rpkg::MAGIC && ext.eq_ignore_ascii_case(".rpkg") {
+            let found = crate::rpkg::shaders(&src, &label)?;
+            let mut r = finish(cx, rel, found, [], Trees::new())?;
+            r.pairs.clear();
+            return Ok(r);
+        }
+        // nxnative 4a226034: a YCD v8 pack (Mina the Hollower) by its head and its name
+        if sl(&head, 0, 8) == crate::ycd::MAGIC && rel.to_ascii_lowercase().ends_with(".pak.yc") {
+            let d = src.read_all().map_err(ioerr)?;
+            let found = crate::ycd::ycd_shaders(&d, &label)?;
+            // `rel, uniq_keys(found), set(), {}`: the pack does not say which stages go together
+            let mut r = finish(cx, rel, found, [], Trees::new())?;
+            r.pairs.clear();
+            return Ok(r);
+        }
         if sl(&head, 0, 8) == crate::iga::MAGIC {
             let mut found = Vec::new();
             for (name, data) in crate::iga::shader_members(&src, &label)? {
@@ -1270,6 +1324,10 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         found = crate::ktgl::ktgl_databin_shaders(&src, &label)?;
         return finish(cx, rel, found, [], trees);
     }
+    if crate::ktgl::is_ktgl_lnk(&head, rel) {
+        found = crate::ktgl::ktgl_lnk_shaders(&src, &label)?;
+        return finish(cx, rel, found, [], trees);
+    }
     if sl(&head, 0, 8) == IDRK || sl(&head, 0, 8) == PDRK {
         idrk_shaders(&src, &label, &mut found)?;
         return finish(cx, rel, found, [], trees);
@@ -1372,6 +1430,12 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         found.extend(snowdrop_shaders(cx, &d, &label, true)?);
         return finish(cx, rel, found, [], trees);
     }
+    if h4 == crate::snowdrop::SNOWDROP_NVN2 {
+        // Loose Snowdrop v43 NVN2 .mcache record
+        let d = src.read_all().map_err(ioerr)?;
+        found.extend(crate::snowdrop::mcache_shaders(&d, &label)?);
+        return finish(cx, rel, found, [], trees);
+    }
     if h4 == MTARC {
         let d = src.read_all().map_err(ioerr)?;
         mtarc_shaders(&d, &label, &mut found)?;
@@ -1450,7 +1514,11 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         }
         crate::redengine::CacheKind::No => {}
     }
-    if crate::nxcx::is_nxcx(&head)
+    let is_rmdp_pair = ext == ".rmdp"
+        && rel
+            .strip_suffix(ext)
+            .is_some_and(|stem| cx.files.get(f.root, &format!("{stem}.bin")).is_some());
+    if (is_rmdp_pair || crate::nxcx::is_nxcx(&head))
         && let Some(archive) = crate::nxcx::nxcx_shaders(&src, &label)?
     {
         return finish(cx, rel, archive, [], trees);
@@ -1471,6 +1539,11 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
             crate::falcom::falcom_pkg_shaders(cx, &src, &es, &label, &mut found)?;
             return finish(cx, rel, found, [], trees);
         }
+    }
+    if sl(&head, 0, 8) == b"UnityFS\0" && !crate::codecs::named(rel) && !is_shadercache_nx_src(&src)
+    {
+        // read block by block, never whole; nothing on the generic path before its own Unity branch takes a file that starts so
+        return scan_unity(cx, rel, &src, true, trees);
     }
     // ---- the generic path: the bytes, decoded when they are zstd
     let big = src.len() > STREAM_MIN;
@@ -1517,6 +1590,7 @@ fn plain_start(head: &[u8], rel: &str) -> bool {
         || h(0, 8) == b"cmp\0zlib"
         || h(0, 4) == b"RYHP"
         || h(0, 8) == b"VPAK\x03\x00\x01\x00"
+        || h(0, 8) == b"RFX \x09\x00\x00\x00"
         || h(8, 12) == GFX_MAGIC
         || h(4, 8) == ZSTD_MAGIC
         || h(4, 8) == LZ4_FRAME_MAGIC
@@ -1654,41 +1728,43 @@ fn nvn_loose_head(h48: &[u8], src: &dyn Source) -> bool {
     cm == CTL_MAGIC && (km == GFX_MAGIC || km == crate::ctl::CS_MAGIC)
 }
 
+/// A Unity bundle or serialized file: its shaders, or put off to the second pass when no type tree is there to read them with
+fn scan_unity(
+    cx: &Ctx<'_>,
+    rel: &str,
+    src: &dyn Source,
+    bundle: bool,
+    mut trees: Trees,
+) -> Res<FileResult> {
+    let mut found = Vec::new();
+    let mut borrowed = cx.borrowed.clone();
+    let first = borrowed.is_empty(); // the file's own trees are collected, for the files that have none
+    let t = if first { &mut trees } else { &mut borrowed };
+    match unity_shaders(cx, src, bundle, &format!("/{rel}"), &mut found, t) {
+        Ok(pairs) => finish(cx, rel, found, pairs, trees),
+        Err(Failure::NoTree(_)) if first => Ok(FileResult {
+            rel: rel.to_string(),
+            uniq: vec![],
+            pairs: vec![],
+            extra: Extra::Defer(trees, None),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
 /// The tail of `scan_file_in` for a big file whose start is plain: a Unity serialized file is read through its tables, anything else is searched for the container magics first
 fn scan_plain_big(
     cx: &Ctx<'_>,
     f: &FileRef,
     src: &dyn Source,
     head: &[u8],
-    mut trees: Trees,
+    trees: Trees,
 ) -> Res<FileResult> {
     let rel = &f.rel;
-    let label = format!("/{rel}");
     let mut found = Vec::new();
     let h48 = src.read(0, 48).map_err(ioerr)?;
     if sl(head, 8, 11) == [0, 0, 0] && unity::is_serialized(&h48, src.len()) {
-        let r = {
-            let mut t = if cx.borrowed.is_empty() {
-                std::mem::take(&mut trees)
-            } else {
-                cx.borrowed.clone()
-            };
-            let r = unity_shaders(cx, src, false, &label, &mut found, &mut t);
-            if cx.borrowed.is_empty() {
-                trees = t;
-            }
-            r
-        };
-        return match r {
-            Ok(pairs) => finish(cx, rel, found, pairs, trees),
-            Err(Failure::NoTree(_)) if cx.borrowed.is_empty() => Ok(FileResult {
-                rel: rel.clone(),
-                uniq: vec![],
-                pairs: vec![],
-                extra: Extra::Defer(trees, None),
-            }),
-            Err(e) => Err(e),
-        };
+        return scan_unity(cx, rel, src, false, trees);
     }
     // BNSH, BAHS, a GLSLC output, MGFX, Needle, Ninty_NX, NVNsh, and 'Yaz0' / zstd / CTL_MAGIC for a SARC
     let sumo = sumo_nx();
@@ -1716,6 +1792,7 @@ fn scan_plain_big(
         || pre(4) == b"NDSR"
         || (pre(4) == b"NARC" && sl(head, 4, 6) == b"\xfe\xff")
         || pre(4) == b"NDVE"
+        || pre(4) == b"ROUL"
         || is_roulibr
         || is_nvn_loose
         || is_pacx4(head)
@@ -1749,7 +1826,7 @@ fn scan_after_read(
     f: &FileRef,
     mut d: Vec<u8>,
     head: &[u8],
-    mut trees: Trees,
+    trees: Trees,
 ) -> Res<FileResult> {
     let rel = &f.rel;
     let label = format!("/{rel}");
@@ -1814,6 +1891,7 @@ fn scan_after_read(
         || starts(&d, b"cmp\0zlib")
         || starts(&d, crate::dbx::MAGIC)
         || starts(&d, b"VPAK\x03\x00\x01\x00")
+        || starts(&d, b"RFX \x09\x00\x00\x00")
         || eq_at(&d, 8, &GFX_MAGIC)
     {
         scan_blob(cx, &d, &label, &mut found, 0, None)?;
@@ -1851,25 +1929,7 @@ fn scan_after_read(
     let is_ufs = ufs_payload.is_some();
     if is_ufs || (eq_at(&d, 8, b"\0\0\0") && unity::is_serialized(sl(&d, 0, 48), d.len() as u64)) {
         let m = MemSource(ufs_payload.unwrap_or(&d));
-        let mut t = if cx.borrowed.is_empty() {
-            std::mem::take(&mut trees)
-        } else {
-            cx.borrowed.clone()
-        };
-        let r = unity_shaders(cx, &m, is_ufs, &label, &mut found, &mut t);
-        if cx.borrowed.is_empty() {
-            trees = t;
-        }
-        return match r {
-            Ok(pairs) => finish(cx, rel, found, pairs, trees),
-            Err(Failure::NoTree(_)) if cx.borrowed.is_empty() => Ok(FileResult {
-                rel: rel.clone(),
-                uniq: vec![],
-                pairs: vec![],
-                extra: Extra::Defer(trees, None),
-            }),
-            Err(e) => Err(e),
-        };
+        return scan_unity(cx, rel, &m, is_ufs, trees);
     }
     let sumo = sumo_nx();
     let pre = |a: usize| sl(&d, 0, a);
@@ -1879,6 +1939,7 @@ fn scan_after_read(
         && pre(4) != b"NDSR"
         && !(pre(4) == b"NARC" && sl(&d, 4, 6) == b"\xfe\xff")
         && pre(4) != b"NDVE"
+        && pre(4) != b"ROUL"
         && !roulibr_table(&d)
         && nvn_loose_spans(&d).is_none()
         && !(pre(4) == b"SARC"
@@ -1966,6 +2027,9 @@ pub fn scan_main_image(
         found.extend(crate::jobs::cgsb_scan(img, label)?);
     }
     found.extend(crate::kha::kha_shaders(img, label)?);
+    if contains(img, b".rpkg\0") {
+        found.extend(crate::glslc::glacier_embedded(img, label)?);
+    }
     let known: HashSet<Vec<u8>> = found
         .iter()
         .map(|s| -> Res<Vec<u8>> {
@@ -2105,5 +2169,110 @@ mod tests {
         let wrong = b"NARC\xff\xfe\x00\x01";
         assert!(starts(valid, b"NARC") && sl(valid, 4, 6) == b"\xfe\xff");
         assert!(!(starts(wrong, b"NARC") && sl(wrong, 4, 6) == b"\xfe\xff"));
+    }
+
+    #[test]
+    fn ps_inputs_mask_and_pixel_cover_match_btreeset_reference() {
+        // Check exact boundary lengths for NVN1 (base 0x48, needs 0x68) and NVN2 (base 0x18, needs 0x38).
+        assert_eq!(ps_inputs_mask(false, &[1u8; 0x67]), None);
+        assert!(ps_inputs_pub(false, &[1u8; 0x67]).is_err());
+        assert_eq!(ps_inputs_mask(false, &[0u8; 0x68]), Some(0));
+        assert_eq!(ps_inputs_mask(true, &[1u8; 0x37]), None);
+        assert!(ps_inputs_pub(true, &[1u8; 0x37]).is_err());
+        assert_eq!(ps_inputs_mask(true, &[0u8; 0x38]), Some(0));
+
+        let mut code_nvn1 = vec![0u8; 0x68];
+        code_nvn1[0x48] = 1;
+        code_nvn1[0x48 + 5] = 0xff;
+        code_nvn1[0x48 + 31] = 2;
+        assert_eq!(
+            ps_inputs_mask(false, &code_nvn1),
+            Some((1u32 << 0) | (1u32 << 5) | (1u32 << 31))
+        );
+        assert_eq!(
+            ps_inputs_pub(false, &code_nvn1).unwrap(),
+            BTreeSet::from([0, 5, 31])
+        );
+
+        let mut code_nvn2 = vec![0u8; 0x38];
+        code_nvn2[0x18 + 3] = 7;
+        code_nvn2[0x18 + 16] = 1;
+        assert_eq!(
+            ps_inputs_mask(true, &code_nvn2),
+            Some((1u32 << 3) | (1u32 << 16))
+        );
+        assert_eq!(
+            ps_inputs_pub(true, &code_nvn2).unwrap(),
+            BTreeSet::from([3, 16])
+        );
+
+        // Empty and all-zero covers.
+        assert_eq!(pixel_cover_of_masks(&BTreeMap::new()), Vec::<String>::new());
+        let zeros = BTreeMap::from([("a", 0u32), ("b", 0u32)]);
+        assert_eq!(pixel_cover_of_masks(&zeros), Vec::<String>::new());
+
+        // Tie-breaking: identical coverage counts must pick the lexicographically smaller key.
+        let tied_masks = BTreeMap::from([
+            ("k_c", 0b0011u32),
+            ("k_a", 0b0011u32),
+            ("k_b", 0b1100u32),
+            ("k_0", 0b1100u32),
+        ]);
+        let tied_sets: BTreeMap<String, BTreeSet<u32>> = tied_masks
+            .iter()
+            .map(|(&k, &m)| {
+                let s = (0..32u32).filter(|&b| (m & (1u32 << b)) != 0).collect();
+                (k.to_string(), s)
+            })
+            .collect();
+        assert_eq!(
+            pixel_cover_of_masks(&tied_masks),
+            pixel_cover_of_inputs(&tied_sets)
+        );
+        assert_eq!(pixel_cover_of_masks(&tied_masks), vec!["k_0", "k_a"]);
+
+        // Randomized stress cases comparing bitmask cover against BTreeSet reference cover.
+        let mut rng = 0x517cc1b727220a95u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for case in 0..200u32 {
+            let n = 1 + (next() as usize % 24);
+            let mut owned_keys = Vec::with_capacity(n);
+            let mut masks_owned = Vec::with_capacity(n);
+            for i in 0..n {
+                owned_keys.push(format!("{:04x}_{:02}", next() & 0xffff, i));
+                // Mix dense, sparse, and zero masks so ties happen frequently.
+                let raw = next() as u32;
+                let mask = match case % 4 {
+                    0 => raw & 0x00ff,
+                    1 => raw & (raw >> 8),
+                    2 => raw & (1u32 << (raw & 31) | 1u32 << ((raw >> 5) & 31)),
+                    _ => raw,
+                };
+                masks_owned.push(mask);
+            }
+            let mask_map: BTreeMap<&str, u32> = owned_keys
+                .iter()
+                .zip(&masks_owned)
+                .map(|(k, &m)| (k.as_str(), m))
+                .collect();
+            let set_map: BTreeMap<String, BTreeSet<u32>> = owned_keys
+                .iter()
+                .zip(&masks_owned)
+                .map(|(k, &m)| {
+                    let s = (0..32u32).filter(|&b| (m & (1u32 << b)) != 0).collect();
+                    (k.clone(), s)
+                })
+                .collect();
+            assert_eq!(
+                pixel_cover_of_masks(&mask_map),
+                pixel_cover_of_inputs(&set_map),
+                "case {case}"
+            );
+        }
     }
 }

@@ -401,6 +401,7 @@ impl<'a, 'c> Carver<'a, 'c> {
             files: self.cx.files,
             oodle: self.cx.oodle,
             bahs_var: Default::default(),
+            target_nvn2: self.cx.target_nvn2,
         };
         match raw_shaders(&quiet, d, base, &known) {
             Ok(v) => {

@@ -20,6 +20,7 @@ pub mod container;
 pub mod ctr;
 pub mod ctr_ex;
 pub mod direct;
+pub mod dump;
 pub mod extract;
 pub mod hfs0;
 pub mod hierarchical_sha256;
