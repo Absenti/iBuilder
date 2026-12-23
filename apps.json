@@ -19,6 +19,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.2.7",
+          "buildVersion": "202612231818",
+          "date": "2026-12-23T18:20:36Z",
+          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**Rebuild every game once.** The engine and its shaders changed. Your saves are kept. Install over the current app, **without deleting it**: deleting it would also erase your games and saves.\n\n**New**\n- **Newer engine**, with more shader formats and game rules.\n- **Collections**: choose which game to start. Super Mario 64 runs without JIT.\n- **Every shader is built before the first launch** by default. For a huge game, \"Essentials\" in Settings is faster and takes far less space. A shader still missing is translated while you play, then kept.\n- **Exported apps**: controls editor, captures, your settings profiles, and missing shaders translated in play.\n- **Unpacked dump folders**, several accounts, 120 fps mode, 2x Eco frame generation.\n\n**Fixed**\n- Touch controls work up to the edges of the screen, and games vibrate.\n- A build that is cancelled or fails leaves the playable game as it was.\n- NAS: choose the updates and DLC, pause and resume the downloads.\n- More than 300 other fixes, and better texts in the nine languages.\n\n**Games exported as their own app**: rebuild, export and install them again over the old one. Saves and settings stay.\n\n**Known limits**\n- A control placed under the Dynamic Island does not respond: iOS keeps those touches.\n- Building every shader of a very large game can take hours and tens of GB.\n- This IPA was built on the maintainer's Mac (Xcode 27).\n\nAll the changes: #67.\n\n**Install**: SideStore source `https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`, or the `.ipa` below. Bundle id `dev.ibuilder.app`, iOS 26+, A14 chip or newer (iPhone 12 or later). Assets: the `.ipa` and its `.sha256`.",
+          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.2.7/iBuilder-0.2.7.ipa",
+          "size": 113509728,
+          "sha256": "4dd725b27e9344a95a64fc6ca1393da8e86c95606bd31105849dce08769d7f90",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.2.6",
           "buildVersion": "202612181150",
           "date": "2026-12-18T12:34:56Z",
@@ -107,16 +117,6 @@
           "size": 40921895,
           "sha256": "342354c3b34ae15c3a26b04c661e555e7f725cf58d34d37e6f33482a49d5ac41",
           "minOSVersion": "26.0"
-        },
-        {
-          "version": "0.1.2",
-          "buildVersion": "3",
-          "date": "2026-11-22T14:45:59Z",
-          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**New**\n- **Export without a `.p12`**: with no signing certificate in iBuilder, a build is signed ad hoc for export only; export the IPA and install it with your signing tool (SideStore, AltStore, Sideloadly, Xcode or a certificate provider re-signs it). The `.p12` is now needed only to play inside iBuilder; importing one later offers \"Sign again to play\".\n- **GPUs without BC textures** (A14–A16 devices, e.g. iPhone 12–15 non-Pro): detected automatically; BC textures are decoded on the CPU. Untested on such devices: expect slow loading and high memory use; reports welcome.\n\n**Install**: SideStore source `https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`, or the `.ipa` below. Bundle id `dev.ibuilder.app`, iOS 26+. Assets: the `.ipa`, its `.sha256`, and `.ipa.verify.tar.gz` (the verifier that checked it: 240 checks passed).",
-          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.2/GameApp-rust-20261122-144325-rust7d81008a.ipa",
-          "size": 40854278,
-          "sha256": "812162fa910190a3dfd52c90d27fbfd5c72e2b4a7a34abb5fc554bc49bbcc9f3",
-          "minOSVersion": "26.0"
         }
       ],
       "appPermissions": {
@@ -124,6 +124,7 @@
           "com.apple.developer.kernel.increased-memory-limit"
         ],
         "privacy": {
+          "NSBluetoothAlwaysUsageDescription": "iBuilderNX utilise le Bluetooth pour connecter les manettes Nintendo Switch 2 (Joy-Con 2 et Pro Controller 2).",
           "NSLocalNetworkUsageDescription": "iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.",
           "NSPhotoLibraryAddUsageDescription": "iBuilderNX enregistre dans Photos les captures et vidéos que tu prends depuis le menu du jeu. Il ne lit pas ta photothèque."
         }
