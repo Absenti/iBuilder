@@ -21,6 +21,10 @@ The app speaks English (development language), French, Spanish, German, Italian,
 Not covered by these files: messages written by the Rust core (build, import, export, NAS errors and progress lines) stay in French whatever
 the app language.
 
+Game display titles in the library are localized from each game's own `control.nacp` (`hc_core::nacp`, exposed via `ibuilder_nacp_title` and
+`gameapp.config`'s `app_lang` key). `Documents/games/<id>/name.auto` records the last auto-generated title so language changes refresh it while
+leaving manual renames and pre-existing valid `name.txt` files untouched.
+
 ## Words kept in English
 
 The player's own words win over a dictionary's. In French (the source) and Spanish, the technical terms players and the scene use in English stay in

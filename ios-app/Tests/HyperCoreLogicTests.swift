@@ -1964,6 +1964,20 @@ func testGameTitleFormatter() {
         "Fast Fusion",
         "strips .xcz extension"
     )
+    check(GameTitleFormatter.isCorruptTitle("MS@\u{FFFD}garbled"), "U+FFFD marks cached title corrupt")
+    check(GameTitleFormatter.isCorruptTitle("bad\u{0007}title"), "control character marks cached title corrupt")
+    check(!GameTitleFormatter.isCorruptTitle("范例冒险：山谷回响"), "Chinese title is valid")
+    check(!GameTitleFormatter.isCorruptTitle("My Custom Name™"), "manual title is valid")
+    checkEqual(GameTitleFormatter.validCachedTitle("  范例冒险  \n"), "范例冒险", "valid cached title is trimmed")
+    checkEqual(GameTitleFormatter.validCachedTitle("MS@\u{FFFD}garbled"), nil, "corrupt cached title is rejected")
+    checkEqual(GameTitleFormatter.validCachedTitle("   \n"), nil, "empty cached title is rejected")
+    check(GameTitleFormatter.shouldRefreshAutoTitle(current: nil, autoMarker: nil, localizedCandidate: "范例冒险"), "missing name.txt accepts localized NACP title")
+    check(GameTitleFormatter.shouldRefreshAutoTitle(current: "MS@\u{FFFD}garbled", autoMarker: nil, localizedCandidate: "范例冒险"), "corrupt name.txt is replaced by localized NACP title")
+    check(GameTitleFormatter.shouldRefreshAutoTitle(current: "Sample Adventure", autoMarker: "Sample Adventure", localizedCandidate: "范例冒险"), "untouched auto-generated title refreshes on language change")
+    check(!GameTitleFormatter.shouldRefreshAutoTitle(current: "Sample Adventure", autoMarker: "Sample Adventure", localizedCandidate: "Sample Adventure"), "unchanged auto-generated title skips rewrite")
+    check(!GameTitleFormatter.shouldRefreshAutoTitle(current: "My Manual Name", autoMarker: "Sample Adventure", localizedCandidate: "范例冒险"), "manual rename is preserved when language changes")
+    check(!GameTitleFormatter.shouldRefreshAutoTitle(current: "Sample Adventure", autoMarker: nil, localizedCandidate: "范例冒险"), "legacy valid name.txt without name.auto is preserved")
+    check(!GameTitleFormatter.shouldRefreshAutoTitle(current: "Sample Adventure", autoMarker: "Sample Adventure", localizedCandidate: nil), "missing localized candidate keeps current auto title")
 }
 
 func testDownloadSpeedTrackerAndMetrics() {

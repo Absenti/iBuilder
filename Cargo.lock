@@ -862,6 +862,7 @@ version = "0.1.0"
 name = "hc-vfs"
 version = "0.1.0"
 dependencies = [
+ "hc-core",
  "hc-keys",
  "ibuilder-shadersplit",
  "libc",
@@ -977,6 +978,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
+ "hc-core",
  "hc-flags",
  "hc-forge-lan",
  "hc-keys",

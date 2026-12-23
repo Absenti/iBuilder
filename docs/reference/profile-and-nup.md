@@ -20,7 +20,7 @@
 
 `derive.rs` (profile_derive.py), `facts.rs` + `search.rs` (profile_guess facts and byte/regex scans), `guess.rs` (guess,
 load order, report), `nso.rs` (NSO load with LZ4 and SHA-256 check, positional reads), `syms.rs` (hook sets),
-`nacp.rs` (own small inflate), `romfs.rs` (image, manifest or folder), `game.rs` (`Game`, `render_profile`,
+`nacp.rs` (delegates to shared `hc_core::nacp`, which also provides BCP-47 localized display title selection for `ibuilder-pipeline` and `ibuilder_nacp_title`), `romfs.rs` (image, manifest or folder), `game.rs` (`Game`, `render_profile`,
 `write_profile`), `compare.rs`. Entry points: `ibuilder_profile::derive::{derive, DeriveConfig}`, `facts_of`, `guess`,
 `game::render_profile`; the pipeline uses it through the `ProfileDeriver` adapter.
 

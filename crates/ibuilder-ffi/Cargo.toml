@@ -22,6 +22,7 @@ real-shader-finish = ["real-shaders", "ibuilder-cli/shader-finish"]
 real-shadersplit = ["real-shaders", "ibuilder-cli/shadersplit"]
 
 [dependencies]
+hc-core = { path = "../hc-core" }
 ibuilder-pipeline = { path = "../ibuilder-pipeline" }
 ibuilder-cli = { path = "../ibuilder-cli", optional = true }
 # the LauncherBase adapter (src/launcher.rs) reads the game table and the header macros through ibuilder-profile

@@ -2297,6 +2297,43 @@ pub unsafe extern "C" fn ibuilder_flags_statuses(buf: *mut c_char, cap: c_int) -
     })
 }
 
+/// Localized display title from a `control.nacp` file (Format0 uncompressed or Format1 compressed).
+///
+/// `preferred_langs` is an optional comma-separated list of BCP-47 tags (e.g. `"zh-Hans-CN,en-US"`).
+/// Returns the UTF-8 byte length needed (0 when no valid title exists), or `E_BAD_ARG` on NULL
+/// `nacp_path` or negative `cap`.
+///
+/// # Safety
+/// `nacp_path` and non-null `preferred_langs` are NUL-terminated; `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_nacp_title(
+    nacp_path: *const c_char,
+    preferred_langs: *const c_char,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let Some(path) = (unsafe { cstr(nacp_path) }) else {
+            return E_BAD_ARG;
+        };
+        if cap < 0 || (buf.is_null() && cap > 0) {
+            return E_BAD_ARG;
+        }
+        // SAFETY: NULL or NUL-terminated by contract.
+        let langs_raw = unsafe { cstr(preferred_langs) }.unwrap_or_default();
+        let langs: Vec<&str> = langs_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let title = hc_core::nacp::display_title_from_path_for_languages(Path::new(&path), &langs)
+            .unwrap_or_default();
+        // SAFETY: `buf` is valid for `cap` bytes.
+        unsafe { fill(buf, cap, &title) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2963,6 +3000,48 @@ mod tests {
                 !row[3].is_empty(),
                 "{name} is closed without a reason for the UI"
             );
+        }
+    }
+
+    #[test]
+    fn nacp_title_ffi_localizes_compressed_titles_and_handles_bad_args() {
+        let d = ibuilder_pipeline::testutil::TempDir::new("ffi-nacp-title");
+        let p = d.join("control.nacp");
+        let mut table = vec![0u8; 0x6000];
+        let en = "Sample Adventure";
+        let zh_hant = "範例冒險";
+        let zh_hans = "范例冒险";
+        table[0..en.len()].copy_from_slice(en.as_bytes());
+        table[13 * 0x300..13 * 0x300 + zh_hant.len()].copy_from_slice(zh_hant.as_bytes());
+        table[14 * 0x300..14 * 0x300 + zh_hans.len()].copy_from_slice(zh_hans.as_bytes());
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut enc, &table).unwrap();
+        let z = enc.finish().unwrap();
+        let mut nacp = vec![0u8; 0x4000];
+        nacp[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
+        nacp[2..2 + z.len()].copy_from_slice(&z);
+        nacp[0x3215] = 1;
+        std::fs::write(&p, &nacp).unwrap();
+
+        let path_c = CString::new(p.to_string_lossy().as_bytes()).unwrap();
+        let zh_c = CString::new("zh-Hans-CN,en-US").unwrap();
+        let mut buf = vec![0 as c_char; 256];
+        unsafe {
+            assert_eq!(
+                ibuilder_nacp_title(std::ptr::null(), std::ptr::null(), buf.as_mut_ptr(), 256),
+                E_BAD_ARG
+            );
+            assert_eq!(
+                ibuilder_nacp_title(path_c.as_ptr(), std::ptr::null(), buf.as_mut_ptr(), -1),
+                E_BAD_ARG
+            );
+            let n = ibuilder_nacp_title(path_c.as_ptr(), zh_c.as_ptr(), buf.as_mut_ptr(), 256);
+            assert_eq!(n as usize, zh_hans.len());
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), zh_hans);
+            let n_en =
+                ibuilder_nacp_title(path_c.as_ptr(), std::ptr::null(), buf.as_mut_ptr(), 256);
+            assert_eq!(n_en as usize, en.len());
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), en);
         }
     }
 }
