@@ -705,6 +705,11 @@ int ibuilder_shader_pack_install(const char *documents_dir, const char *title_id
  * Writes nothing.  Returns the length the text needs; IBUILDER_E_BAD_ARG for a title id that is not 16 hex digits. */
 int ibuilder_shader_pack_sync_key(const char *documents_dir, const char *title_id, char *buf, int cap);
 
+/* Display title from a control.nacp file (Format0 uncompressed or Format1 raw-deflate), localized for the comma-separated BCP-47 languages in
+ * `preferred_langs` (may be NULL or empty for default order), falling back to en-US, en-GB, then any other valid entry.
+ * Returns the UTF-8 byte length the full title needs (0 when missing, unreadable, malformed, or no valid title), or IBUILDER_E_BAD_ARG for NULL `nacp_path` or negative `cap`. */
+int ibuilder_nacp_title(const char *nacp_path, const char *preferred_langs, char *buf, int cap);
+
 #ifdef __cplusplus
 }
 #endif

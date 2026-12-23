@@ -121,15 +121,39 @@ final class LibraryStore: ObservableObject {
             guard id.count >= 8 || hasIdentity else { return nil }
             let iconURL = dir.appendingPathComponent("icon.jpg")
             let nameURL = dir.appendingPathComponent("name.txt")
+            let autoURL = dir.appendingPathComponent("name.auto")
             let rawSaved = try? String(contentsOf: nameURL, encoding: .utf8)
+            let rawAuto = try? String(contentsOf: autoURL, encoding: .utf8)
             let trimmedSaved = rawSaved?.trimmingCharacters(in: .whitespacesAndNewlines)
             let validSaved = GameTitleFormatter.validCachedTitle(rawSaved)
             let savedWasCorrupt = trimmedSaved.map { !$0.isEmpty && GameTitleFormatter.isCorruptTitle($0) } ?? false
-            let recovered = validSaved == nil ? fallbackName(id: id, dir: dir) : nil
-            if savedWasCorrupt, let recovered, GameTitleFormatter.validCachedTitle(recovered) != nil {
-                try? recovered.write(to: nameURL, atomically: true, encoding: .utf8)
+            let autoCandidate: String?
+            if validSaved == nil || (rawAuto != nil && GameTitleFormatter.validCachedTitle(rawAuto) == validSaved) {
+                if let nacp = controlNacpURL(id: id) {
+                    let prefs = Bundle.main.preferredLocalizations + Locale.preferredLanguages
+                    autoCandidate = Engine.nacpTitle(at: nacp.path, preferredLanguages: prefs)
+                } else {
+                    autoCandidate = nil
+                }
+            } else {
+                autoCandidate = nil
             }
-            let name = validSaved ?? recovered ?? id.uppercased()
+            let name: String
+            if GameTitleFormatter.shouldRefreshAutoTitle(current: rawSaved, autoMarker: rawAuto, localizedCandidate: autoCandidate),
+               let fresh = GameTitleFormatter.validCachedTitle(autoCandidate) {
+                try? fresh.write(to: nameURL, atomically: true, encoding: .utf8)
+                try? fresh.write(to: autoURL, atomically: true, encoding: .utf8)
+                name = fresh
+            } else if let validSaved {
+                name = validSaved
+            } else if let recovered = fallbackName(id: id, dir: dir) {
+                if savedWasCorrupt, GameTitleFormatter.validCachedTitle(recovered) != nil {
+                    try? recovered.write(to: nameURL, atomically: true, encoding: .utf8)
+                }
+                name = recovered
+            } else {
+                name = id.uppercased()
+            }
             let matchesBuiltId = builtId.map { id.caseInsensitiveCompare($0) == .orderedSame } ?? true
             let hasGameTsv = fm.fileExists(atPath: dir.appendingPathComponent("game.tsv").path)
             // Built = the game whose finished build is in Documents (`BuildSlots.isActive`: profile.tsv names it, the end-of-build
@@ -187,6 +211,18 @@ final class LibraryStore: ObservableObject {
                 slotPreviousEngineOtherChain: slotOtherChain)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// This game's own `control.nacp`, if kept in its build slot or currently active in Documents.
+    nonisolated static func controlNacpURL(id: String) -> URL? {
+        let fm = FileManager.default
+        let slotNacp = BuildSlots.slotDir(id).appendingPathComponent("extract/control.nacp")
+        if fm.fileExists(atPath: slotNacp.path) { return slotNacp }
+        if BuildSlots.owner()?.caseInsensitiveCompare(id) == .orderedSame {
+            let activeNacp = Engine.documents.appendingPathComponent("extract/control.nacp")
+            if fm.fileExists(atPath: activeNacp.path) { return activeNacp }
+        }
+        return nil
     }
 
     /// A game folder with no name.txt (lost, or a folder older than it) is still called by its name, not its id: the `name` row of the profile.tsv that built it

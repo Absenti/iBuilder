@@ -53,6 +53,17 @@ enum GameTitleFormatter {
         return t
     }
 
+    /// True when `name.txt` should be updated from a localized NACP candidate:
+    /// - empty or corrupt `name.txt`, OR
+    /// - `name.txt` matches `name.auto` (untouched auto-generated title) and the candidate changed.
+    /// Valid manual renames and pre-existing valid names without `name.auto` are never overwritten.
+    static func shouldRefreshAutoTitle(current: String?, autoMarker: String?, localizedCandidate: String?) -> Bool {
+        guard let candidate = validCachedTitle(localizedCandidate) else { return false }
+        guard let cur = validCachedTitle(current) else { return true }
+        guard let marker = validCachedTitle(autoMarker), cur == marker else { return false }
+        return cur != candidate
+    }
+
     /// Extracts a dotted version tag such as `"v4.0.0"` or `"v1.2"` from a raw filename/title.
     /// Raw integer build numbers like `[v0]` or `[v65536]` are ignored.
     static func extractVersion(_ raw: String) -> String? {

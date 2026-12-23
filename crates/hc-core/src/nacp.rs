@@ -407,6 +407,134 @@ pub fn display_title_from_path(path: &Path) -> Option<String> {
     display_title_from_bytes(&bytes)
 }
 
+/// Latin American Spanish BCP-47 region subtags mapped to NACP slot 5 (`es-419`) before slot 6 (`es`).
+const ES_LATAM_REGIONS: &[&str] = &[
+    "419", "ar", "bo", "cl", "co", "cr", "cu", "do", "ec", "gt", "hn", "mx", "ni", "pa", "pe",
+    "pr", "py", "sv", "us", "uy", "ve",
+];
+
+fn push_unique(out: &mut Vec<usize>, idx: usize) {
+    if !out.contains(&idx) {
+        out.push(idx);
+    }
+}
+
+/// Ordered, deduplicated NACP title slot indices matching a list of BCP-47 preferred languages.
+///
+/// Always finishes with American English (`0`) and British English (`1`) so missing translations
+/// fall back predictably to English before any remaining slot.
+pub fn language_priority(preferred: &[&str]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(LANGUAGES.len());
+    for raw in preferred {
+        let norm = raw.trim().replace('_', "-").to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = norm.split('-').filter(|p| !p.is_empty()).collect();
+        let Some(&base) = parts.first() else {
+            continue;
+        };
+        let second = parts.get(1).copied();
+        match base {
+            "zh" => {
+                let want_hant = matches!(second, Some("hant" | "tw" | "hk" | "mo"));
+                if want_hant {
+                    push_unique(&mut out, 13); // TraditionalChinese
+                    push_unique(&mut out, 14); // SimplifiedChinese
+                } else {
+                    push_unique(&mut out, 14); // SimplifiedChinese
+                    push_unique(&mut out, 13); // TraditionalChinese
+                }
+            }
+            "en" => {
+                if matches!(second, Some("gb" | "au" | "nz" | "ie")) {
+                    push_unique(&mut out, 1); // BritishEnglish
+                    push_unique(&mut out, 0); // AmericanEnglish
+                } else {
+                    push_unique(&mut out, 0); // AmericanEnglish
+                    push_unique(&mut out, 1); // BritishEnglish
+                }
+            }
+            "es" => {
+                if second.is_some_and(|r| ES_LATAM_REGIONS.contains(&r)) {
+                    push_unique(&mut out, 5); // LatinAmericanSpanish
+                    push_unique(&mut out, 6); // Spanish
+                } else {
+                    push_unique(&mut out, 6); // Spanish
+                    push_unique(&mut out, 5); // LatinAmericanSpanish
+                }
+            }
+            "fr" => {
+                if second == Some("ca") {
+                    push_unique(&mut out, 9); // CanadianFrench
+                    push_unique(&mut out, 3); // French
+                } else {
+                    push_unique(&mut out, 3); // French
+                    push_unique(&mut out, 9); // CanadianFrench
+                }
+            }
+            "pt" => {
+                if second == Some("br") {
+                    push_unique(&mut out, 15); // BrazilianPortuguese
+                    push_unique(&mut out, 10); // Portuguese
+                } else {
+                    push_unique(&mut out, 10); // Portuguese
+                    push_unique(&mut out, 15); // BrazilianPortuguese
+                }
+            }
+            _ => {
+                if let Some(i) = LANGUAGES
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&norm))
+                    .or_else(|| LANGUAGES.iter().position(|c| c.eq_ignore_ascii_case(base)))
+                {
+                    push_unique(&mut out, i);
+                }
+            }
+        }
+    }
+    push_unique(&mut out, 0); // AmericanEnglish fallback
+    push_unique(&mut out, 1); // BritishEnglish fallback
+    out
+}
+
+/// Best display title from `control.nacp` bytes for the caller's preferred BCP-47 languages.
+///
+/// Tries [`language_priority`] first, then scans remaining decoded slots in order so a game with
+/// only a non-English title still displays a clean name instead of failing.
+pub fn display_title_for_languages(nacp: &[u8], preferred: &[&str]) -> Option<String> {
+    let t = decode_title_table(nacp)?;
+    let count = t.len() / TITLE_ENTRY_SIZE;
+    let try_slot = |i: usize| -> Option<String> {
+        if i >= count {
+            return None;
+        }
+        let start = i * TITLE_ENTRY_SIZE;
+        clean_display_entry(&t[start..start + TITLE_NAME_SIZE])
+    };
+    let mut seen = vec![false; count];
+    for idx in language_priority(preferred) {
+        if idx < count {
+            seen[idx] = true;
+            if let Some(title) = try_slot(idx) {
+                return Some(title);
+            }
+        }
+    }
+    for (idx, visited) in seen.into_iter().enumerate() {
+        if !visited && let Some(title) = try_slot(idx) {
+            return Some(title);
+        }
+    }
+    None
+}
+
+/// Best localized display title from a `control.nacp` file on disk.
+pub fn display_title_from_path_for_languages(path: &Path, preferred: &[&str]) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    display_title_for_languages(&bytes, preferred)
+}
+
 /// Returns `true` when a cached display title (`name.txt`) clearly contains decoding corruption:
 /// Unicode replacement characters (`U+FFFD`) or embedded control characters. Conservative by
 /// design so valid manual user names in any script are never misclassified as corrupt.
@@ -744,6 +872,121 @@ mod tests {
         assert_eq!(
             display_title_from_bytes(&f1).as_deref(),
             Some("Sample Adventure: Echoes of the Valley")
+        );
+    }
+
+    #[test]
+    fn localizes_titles_from_format0_and_format1_with_fallbacks() {
+        let entries: &[(usize, &[u8])] = &[
+            (0, b"Sample Adventure"),
+            (1, b"Sample Adventure UK"),
+            (2, "サンプルアドベンチャー".as_bytes()),
+            (3, "Aventure Exemple".as_bytes()),
+            (5, "Aventura Ejemplo LATAM".as_bytes()),
+            (6, "Aventura Ejemplo ES".as_bytes()),
+            (9, "Aventure Exemple CA".as_bytes()),
+            (10, "Aventura Exemplo PT".as_bytes()),
+            (13, "範例冒險".as_bytes()),
+            (14, "范例冒险".as_bytes()),
+            (15, "Aventura Exemplo BR".as_bytes()),
+            (16, "Przykładowa Przygoda".as_bytes()),
+            (17, "การผจญภัยตัวอย่าง".as_bytes()),
+        ];
+
+        for nacp in [format0_nacp(&entries[..11]), format1_nacp(entries, true)] {
+            assert_eq!(
+                display_title_for_languages(&nacp, &["zh-Hans-CN", "en-US"]).as_deref(),
+                Some("范例冒险")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["zh-SG"]).as_deref(),
+                Some("范例冒险")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["zh-Hant-TW"]).as_deref(),
+                Some("範例冒險")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["zh-HK"]).as_deref(),
+                Some("範例冒險")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["ja-JP"]).as_deref(),
+                Some("サンプルアドベンチャー")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["en-GB"]).as_deref(),
+                Some("Sample Adventure UK")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["es-MX"]).as_deref(),
+                Some("Aventura Ejemplo LATAM")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["es-ES"]).as_deref(),
+                Some("Aventura Ejemplo ES")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["fr-CA"]).as_deref(),
+                Some("Aventure Exemple CA")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["fr-FR"]).as_deref(),
+                Some("Aventure Exemple")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["pt-BR"]).as_deref(),
+                Some("Aventura Exemplo BR")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &["pt-PT"]).as_deref(),
+                Some("Aventura Exemplo PT")
+            );
+            assert_eq!(
+                display_title_for_languages(&nacp, &[]).as_deref(),
+                Some("Sample Adventure")
+            );
+        }
+
+        // Format1-only languages (Polish slot 16, Thai slot 17)
+        let f1 = format1_nacp(entries, true);
+        assert_eq!(
+            display_title_for_languages(&f1, &["pl-PL"]).as_deref(),
+            Some("Przykładowa Przygoda")
+        );
+        assert_eq!(
+            display_title_for_languages(&f1, &["th-TH"]).as_deref(),
+            Some("การผจญภัยตัวอย่าง")
+        );
+
+        // Fallback chains when Simplified Chinese is absent:
+        // 1) zh-Hans -> zh-Hant -> en-US
+        let hant_only = format1_nacp(&[(0, b"English"), (13, "範例冒險".as_bytes())], true);
+        assert_eq!(
+            display_title_for_languages(&hant_only, &["zh-Hans"]).as_deref(),
+            Some("範例冒險")
+        );
+        // 2) zh-Hans with corrupt zh-Hans slot -> falls back to zh-Hant
+        let bad_hans = format0_nacp(&[
+            (0, b"English"),
+            (13, "範例冒險".as_bytes()),
+            (14, b"\xff\xfeinvalid"),
+        ]);
+        assert_eq!(
+            display_title_for_languages(&bad_hans, &["zh-Hans"]).as_deref(),
+            Some("範例冒險")
+        );
+        // 3) zh-Hans with neither Chinese -> en-US
+        let en_only = format1_nacp(&[(0, b"English")], true);
+        assert_eq!(
+            display_title_for_languages(&en_only, &["zh-Hans"]).as_deref(),
+            Some("English")
+        );
+        // 4) zh-Hans with only Japanese -> Japanese
+        let ja_only = format1_nacp(&[(2, "日本語タイトル".as_bytes())], true);
+        assert_eq!(
+            display_title_for_languages(&ja_only, &["zh-Hans"]).as_deref(),
+            Some("日本語タイトル")
         );
     }
 }

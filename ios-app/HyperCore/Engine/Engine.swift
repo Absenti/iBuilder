@@ -550,6 +550,18 @@ enum Engine {
         text { ibuilder_last_error($0, $1) }
     }
 
+    /// Localized display title from `control.nacp` (Format0 uncompressed or Format1 compressed) via
+    /// the shared Rust parser (`hc_core::nacp`). Nil when missing, damaged, or empty.
+    static func nacpTitle(at path: String, preferredLanguages: [String]) -> String? {
+        let langs = preferredLanguages.joined(separator: ",")
+        let out = path.withCString { p in
+            langs.withCString { l in
+                text { ibuilder_nacp_title(p, l, $0, $1) }
+            }
+        }
+        return GameTitleFormatter.validCachedTitle(out)
+    }
+
     /// The player's Quit.  By default the host tears itself down in this process (`ibuilder_quit_game_in_process`: audio, graphics, the guest's threads and its
     /// address space) and the player is back in the app: `onBackInApp` runs on the main actor once that is done.  The old way, the process ends
     /// (`quitGameGracefully`), when the player asked for it (Réglages › « Fermer l'app en quittant un jeu »), when this host has no teardown or no game is running

@@ -1756,6 +1756,68 @@ fn save_game_identity_repairs_corrupt_name_txt_without_overwriting_valid_names()
 }
 
 #[test]
+fn save_game_identity_localizes_auto_titles_and_preserves_manual_and_legacy_names() {
+    let mut fx = Fx::new();
+    fx.profile(&format!("title_id\t{TID}\nname\tProfile Fallback\n"));
+    fx.set_cfg("extract_out", &fx.p("extract").to_string_lossy());
+    fx.set_cfg("game", "Sample.nsp");
+    write(
+        fx.p("extract/control.nacp"),
+        nacp_compressed(
+            &[
+                (0, "Sample Adventure"),
+                (2, "サンプルアドベンチャー"),
+                (13, "範例冒險"),
+                (14, "范例冒险"),
+            ],
+            true,
+        ),
+    );
+    let name = fx.p(&format!("games/{TID}/name.txt"));
+    let auto = fx.p(&format!("games/{TID}/name.auto"));
+
+    // Initial build in English writes English and records name.auto.
+    fx.set_cfg("app_lang", "en-US");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_some());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "Sample Adventure");
+    assert_eq!(fs::read_to_string(&auto).unwrap(), "Sample Adventure");
+
+    // Switching app_lang to zh-Hans refreshes the untouched auto-generated title.
+    fx.set_cfg("app_lang", "zh-Hans-CN,en-US");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_some());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "范例冒险");
+    assert_eq!(fs::read_to_string(&auto).unwrap(), "范例冒险");
+
+    // Switching app_lang to zh-Hant refreshes to Traditional Chinese.
+    fx.set_cfg("app_lang", "zh-Hant-TW,en-US");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_some());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "範例冒險");
+    assert_eq!(fs::read_to_string(&auto).unwrap(), "範例冒險");
+
+    // Re-running with the same language leaves files unchanged (returns None).
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_none());
+
+    // Manual edit to name.txt breaks match with name.auto -> protected forever.
+    write(&name, "My Manual Name");
+    fx.set_cfg("app_lang", "ja-JP");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_none());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "My Manual Name");
+
+    // Legacy valid name.txt without name.auto is also treated as protected.
+    let _ = fs::remove_file(&auto);
+    write(&name, "Sample Adventure");
+    fx.set_cfg("app_lang", "zh-Hans");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_none());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "Sample Adventure");
+}
+
+#[test]
 fn a_built_game_gets_its_name_and_its_source_file_name_and_never_loses_a_name_it_had() {
     let mut fx = Fx::new();
     fx.profile(&format!("title_id\t{TID}\nname\tProfile Name\t# note\n"));
