@@ -91,14 +91,14 @@ note_input glslang-include "$GLSLANG_OUT/include" "glslang's and SPIRV's headers
 say "1. zsign + libz/minizip + app/gameapp_shim_rust.c + spvc_cli.c + glslang_cli.cpp + nsz/zstd -> libgameappshim-rust-$KIND.a"
 OBJ="$WD/obj"; rm -rf "$OBJ" "$WD/include"; mkdir -p "$OBJ" "$WD/include"
 ln -s "$OSSL_FW/Headers" "$WD/include/openssl"
-CXXFLAGS=(-target "$TRIPLE" -isysroot "$SDK" -std=c++11 -Oz -fPIC -I"$ZSIGN/src" -I"$ZSIGN/src/common" -I"$ZSIGN/src/third-party/zlib" -I"$ZSIGN/src/third-party/minizip" -I"$WD/include")
+CXXFLAGS=(-target "$TRIPLE" -isysroot "$SDK" -std=c++11 -Oz -DNDEBUG -fPIC -I"$ZSIGN/src" -I"$ZSIGN/src/common" -I"$ZSIGN/src/third-party/zlib" -I"$ZSIGN/src/third-party/minizip" -I"$WD/include")
 failed=0
 while IFS= read -r src; do
   [ -n "$src" ] || continue
   xcrun --sdk "$SDKNAME" clang++ "${CXXFLAGS[@]}" -c "$src" -o "$OBJ/z_$(basename "${src%.cpp}").o" || { echo "  FAILED compiling $(basename "$src")" >&2; failed=1; }
 done < <(find "$ZSIGN/src" -name '*.cpp' ! -name 'zsign.cpp' | sort)
 [ "$failed" = 0 ] || die "zsign did not compile for $KIND"
-CFLAGS3=(-target "$TRIPLE" -isysroot "$SDK" -Oz -fPIC -I"$ZSIGN/src/third-party/zlib" -I"$ZSIGN/src/third-party/minizip")
+CFLAGS3=(-target "$TRIPLE" -isysroot "$SDK" -Oz -DNDEBUG -fPIC -I"$ZSIGN/src/third-party/zlib" -I"$ZSIGN/src/third-party/minizip")
 while IFS= read -r src; do
   [ -n "$src" ] || continue
   xcrun --sdk "$SDKNAME" clang "${CFLAGS3[@]}" -c "$src" -o "$OBJ/c_$(basename "${src%.c}").o" || { echo "  FAILED compiling C $(basename "$src")" >&2; failed=1; }
@@ -106,11 +106,11 @@ done < <(find "$ZSIGN/src/third-party/zlib" "$ZSIGN/src/third-party/minizip" -na
 [ "$failed" = 0 ] || die "zsign's C libraries did not compile for $KIND"
 xcrun --sdk "$SDKNAME" clang++ "${CXXFLAGS[@]}" -DNXPOCKET_WITH_ZSIGN -I"$ROOT/app/c" -c "$ROOT/app/c/inapp_shim.cpp" -o "$OBJ/z_nxpocket_inapp_shim.o" || die "inapp_shim.cpp does not compile against zsign's API ($KIND)"
 # the drop-in shim: plain C against ibuilder.h, no Python.h
-xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O1 -g0 -Wall -I"$ROOT/app/c" -I"$ROOT/crates/ibuilder-ffi/include" \
+xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O1 -g0 -DNDEBUG -Wall -I"$ROOT/app/c" -I"$ROOT/crates/ibuilder-ffi/include" \
   -c "$ROOT/app/gameapp_shim_rust.c" -o "$OBJ/c_gameapp_shim_rust.o" || die "app/gameapp_shim_rust.c did not compile"
-xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O2 -g0 -I"$SPVC/include" -c "$ROOT/app/c/spvc_cli.c" -o "$OBJ/c_spvc_cli.o" || die "spvc_cli.c did not compile"
+xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O2 -g0 -DNDEBUG -I"$SPVC/include" -c "$ROOT/app/c/spvc_cli.c" -o "$OBJ/c_spvc_cli.o" || die "spvc_cli.c did not compile"
 # glslang's command line (OpenGL games): C++17 against the headers of the pinned build; libglslang-<kind>.a goes to the app next to the shim (libglslang.a)
-xcrun --sdk "$SDKNAME" clang++ -target "$TRIPLE" -isysroot "$SDK" -std=c++17 -O2 -g0 -fPIC -I"$GLSLANG_OUT/include" -I"$GLSLANG_OUT/include/glslang" \
+xcrun --sdk "$SDKNAME" clang++ -target "$TRIPLE" -isysroot "$SDK" -std=c++17 -O2 -g0 -DNDEBUG -fPIC -I"$GLSLANG_OUT/include" -I"$GLSLANG_OUT/include/glslang" \
   -c "$ROOT/app/c/glslang_cli.cpp" -o "$OBJ/z_glslang_cli.o" || die "glslang_cli.cpp did not compile"
 # NSZ converter + a STANDARD zstd stream decoder as ONE relocatable object whose only external symbols are gameapp_nsz_to_nsp and gameapp_stdzstd_*: zstd's own symbols become local
 # (`ld -r` with an export list), so the standard decoder is the one the NSZ converter uses and nothing clashes. (The worktree's app linked the ZBIC-variant zstd of libpyext_static.a for NSZ.)
@@ -118,7 +118,7 @@ ZOBJ="$WD/zstd-obj"; rm -rf "$ZOBJ"; mkdir -p "$ZOBJ"
 zo=()
 for f in "$ZSTD_SRC"/common/{debug,entropy_common,error_private,fse_decompress,xxhash,zstd_common}.c "$ZSTD_SRC"/decompress/*.c "$ROOT/app/c/stdzstd.c" "$ROOT/app/c/nsz_decompress.c"; do
   o="$ZOBJ/$(basename "$f" .c).o"
-  xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O2 -g0 -DZSTD_DISABLE_ASM=1 -DZSTD_MULTITHREAD=0 -DZSTD_LEGACY_SUPPORT=0 -I"$ZSTD_SRC" -I"$ZSTD_SRC/common" -c "$f" -o "$o" || die "$(basename "$f") did not compile"
+  xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O2 -g0 -DNDEBUG -DZSTD_DISABLE_ASM=1 -DZSTD_MULTITHREAD=0 -DZSTD_LEGACY_SUPPORT=0 -I"$ZSTD_SRC" -I"$ZSTD_SRC/common" -c "$f" -o "$o" || die "$(basename "$f") did not compile"
   zo+=("$o")
 done
 printf '_gameapp_stdzstd_new\n_gameapp_stdzstd_feed\n_gameapp_stdzstd_free\n_gameapp_nsz_to_nsp\n' > "$ZOBJ/exports"

@@ -74,6 +74,13 @@ impl Finished {
     }
 }
 
+/// The answer of [`Finisher::own_facts`]
+pub struct OwnFacts<'a> {
+    /// the shaders it is paired with (`None`: no pair, which is not an empty list)
+    pub pairs: Option<&'a BTreeSet<String>>,
+    pub bf_want: bool,
+}
+
 pub trait Finisher: Send + Sync {
     /// Identifies the finish code in the cache digest: it must change whenever any output of `finish` can. (The chain id covers the engine's tools; this covers the Rust code.)
     fn fingerprint(&self) -> String;
@@ -125,6 +132,17 @@ pub trait Finisher: Send + Sync {
         let _ = std::fs::write(work.join(format!("{key}.res.json")), mem.res_json);
         let _ = std::fs::write(work.join(format!("{key}.bin")), mem.code);
         self.finish_with(key, work, job, c1, tools, partners)
+    }
+
+    /// What this finisher reads of a shader's own tables besides its job and the locations of its paired shaders: two shaders with the same answer and the same inputs have the same files but for
+    /// their names (`share.rs`). `None` (the default): what it makes of a shader is never given to another.
+    fn own_facts(&self, _key: &str) -> Option<OwnFacts<'_>> {
+        None
+    }
+
+    /// The reflection file of `from` as this finisher would write it for `to`, whose inputs are the same (`None`: it cannot tell)
+    fn relabel_reflection(&self, _json: &[u8], _from: &str, _to: &str) -> Option<Vec<u8>> {
+        None
     }
 
     /// Direct SPIR-V -> AIR plan bypassing `spirv-cross` and MSL rewrites when eligible.

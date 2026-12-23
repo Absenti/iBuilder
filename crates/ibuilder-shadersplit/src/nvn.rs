@@ -480,6 +480,26 @@ pub fn ndve_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
     Ok(out)
 }
 
+/// `roul_shaders(d, label)` (nxnative 4a226034): a Rouleau movie enhancement file without the NDVE wrapper (Metroid Prime 4: Beyond Switch 2 Edition's RouleauForCinematics-Nvn2-*.dat):
+/// 'ROUL', u32 version (0x0ff00001), u32 NDSR pack length sz, the NDSR pack at +0x0c..+0x0c+sz, then roulibr compute networks
+pub fn roul_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    if d.len() < 0x10 || &d[..4] != b"ROUL" {
+        return Ok(vec![]);
+    }
+    let sz = u32le(d, 8)? as usize;
+    let nets = 0xc + sz;
+    if nets > d.len() {
+        return Ok(vec![]);
+    }
+    let mut out = if sz >= 0x20 {
+        ndsr_shaders(cx, &d[0xc..nets], label)?
+    } else {
+        vec![]
+    };
+    out.extend(roulibr_networks(d, nets, label, "ROUL")?);
+    Ok(out)
+}
+
 /// `roulibr_networks(d, start, label, tag)`: roulibr's compute networks from `start` on
 pub fn roulibr_networks(d: &[u8], start: usize, label: &str, tag: &str) -> Res<Vec<Shader>> {
     let mut out = Vec::new();
@@ -2085,6 +2105,50 @@ mod tests {
         assert_eq!(s.st, St::Ps);
         assert_eq!(s.code, code);
         assert_eq!(s.ctl, ctl);
+    }
+
+    /// nxnative 4a226034 (`test_roul_pack_and_networks`, networks part): 'ROUL', u32 version, u32 NDSR length (0 here: no pack), then roulibr networks tagged `#ROUL@`
+    #[test]
+    fn roul_networks() {
+        let (ctl0, code0) = nvn2(511, St::Cs, 0x100, 0x80);
+        let (ctl1, code1) = nvn2(512, St::Cs, 0x100, 0x80);
+        let mut d = b"ROUL".to_vec();
+        d.extend_from_slice(&0x0ff0_0001u32.to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        for b in [&ctl0, &code0, &ctl1, &code1] {
+            d.extend_from_slice(b);
+        }
+        let rules = crate::ctl::KeyRules::default();
+        let zstd = crate::zstd::Ruzstd;
+        let trees = crate::unity::Trees::new();
+        let dicts = std::collections::HashMap::new();
+        let files = crate::split::FileIndex::empty();
+        let log = |_: &str| {};
+        let cx = Ctx {
+            rules: &rules,
+            zstd: &zstd,
+            common: None,
+            borrowed: &trees,
+            zdicts: &dicts,
+            log: &log,
+            files: &files,
+            oodle: None,
+            bahs_var: Default::default(),
+            target_nvn2: None,
+        };
+        let out = roul_shaders(&cx, &d, "/x").unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|s| s.st == St::Cs));
+        assert_eq!(out[0].label, "/x#ROUL@0xc");
+        assert_eq!(out[1].code, code1);
+        let mut found = Vec::new();
+        crate::scan::scan_blob(&cx, &d, "/x", &mut found, 0, None).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(
+            roul_shaders(&cx, b"ROUL\0\0\0\0\xff\0\0\0rest", "/x")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

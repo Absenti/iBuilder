@@ -1,0 +1,98 @@
+C-3.9: front_screen_max_fps follows the screen the picture is on (a TV) and Low Power Mode, instead of the phone's rate read once at load.
+C-3.11: front_message, the dialog of a game's own error (nn::err), instead of the weak default that only logs.
+
+--- a/load/front_logic.h
++++ b/load/front_logic.h
+@@ -0,0 +1,6 @@
++// load/front_logic.h — what the host's front end decides without UIKit, as pure functions (tested on the Mac:
++// load/tests/test_front_logic.m).
++#pragma once
++
++// The rate a game can be shown at on a screen: Low Power Mode holds a ProMotion screen at 60 Hz.
++static inline int front_screen_rate(int max_fps, int low_power) { return low_power && max_fps > 60 ? 60 : max_fps; }
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -31,6 +31,7 @@
+ //   front_save_failed     a save the phone refused (storage full): the player is told, as front_ios.m does, instead of a
+ //                         log line only (hle_fs.c's weak default).
+ //
++//   front_message         a game's error dialog (nn::err, hle_err.c): it was the weak default, a log line and nothing on screen.
+ //   front_web_attach      a game's offline HTML page (web_apple.m): put over the picture, on the phone or on the TV.
+ //
+ //   front_ios_quit_*      the quit prompt on − and + held: there is none here, so nothing ever holds the controllers.
+@@ -44,6 +45,7 @@
+ #include <stdlib.h>
+ #import "DmLayout.h"
+ #import "front_host.h"
++#import "front_logic.h"
+ #include "cheats_menu.m"   // with_cheats_menu(): the gear's Cheats submenu over the engine's dm_cheat* calls, one translation unit with this file
+ 
+ UIView *dm_gamepad_view(CGRect frame);                  // DmGamepad.m
+@@ -507,21 +509,36 @@
+ // 120 on a ProMotion iPhone (with CADisableMinimumFrameDurationOnPhone in Info.plist, which lets a display link above 60 Hz),
+ // 60 elsewhere. The engine runs a game with fps_max 120 at 120 only when this says so (hle_nvn.c: the 120 cap needs a
+ // screen of 120 Hz or more), sets its display link's range from it (nvn_mtl.m link_range) and keeps 60 fps games at 60.
++// It follows the screen the picture is on (a TV has its own rate, usually 60) and Low Power Mode, which holds a ProMotion screen at 60
++// whatever maximumFramesPerSecond says: read again at each layout (the picture goes to a TV and comes back through one), when Low
++// Power Mode or the screen's mode changes, and when a scene comes back. The engine asks at every present, so it follows at once.
+ static _Atomic int g_screen_hz;
+-static void screen_hz_read(void) { int hz = (int) UIScreen.mainScreen.maximumFramesPerSecond; atomic_store(&g_screen_hz, hz > 0 ? hz : 60); }
++static UIView *hdr_layer_view(void);
++static void screen_hz_read(void)   // main thread
++{
++    UIScreen *screen = hdr_layer_view().window.windowScene.screen ?: UIScreen.mainScreen;
++    BOOL low = NSProcessInfo.processInfo.lowPowerModeEnabled;
++    int hz = front_screen_rate((int) screen.maximumFramesPerSecond, low);
++    if (hz <= 0) return;   // no answer: what was read stays
++    int was = atomic_exchange(&g_screen_hz, hz);
++    if (was && was != hz) fprintf(stderr, "[front_pad] the game's screen: %d Hz -> %d Hz%s\n", was, hz, low ? " (Low Power Mode)" : "");
++}
+ DM_EXPORT int front_screen_max_fps(void)
+ {
+     int hz = atomic_load(&g_screen_hz);
+     if (hz > 0) return hz;
+-    if (NSThread.isMainThread) { screen_hz_read(); return atomic_load(&g_screen_hz); }
+-    dispatch_async(dispatch_get_main_queue(), ^{ screen_hz_read(); });   // the next call has it; 60 until then
+-    return 60;
++    if (NSThread.isMainThread) screen_hz_read();
++    else dispatch_async(dispatch_get_main_queue(), ^{ screen_hz_read(); });   // the next call has it; 60 until then
++    hz = atomic_load(&g_screen_hz);
++    return hz > 0 ? hz : 60;
+ }
+ // Read as the app loads the host (the main thread dlopens it), so the engine's first question already has the answer.
+ __attribute__((constructor)) static void screen_hz_at_load(void)
+ {
+     if (NSThread.isMainThread) screen_hz_read();
+     else dispatch_async(dispatch_get_main_queue(), ^{ screen_hz_read(); });
++    for (NSNotificationName n in @[NSProcessInfoPowerStateDidChangeNotification, UIScreenModeDidChangeNotification, UISceneDidActivateNotification])
++        [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) { (void) x; screen_hz_read(); }];
+ }
+ 
+ // ---- HDR output (front.h front_layer_hdr / front_edr_poll, DM_HDR) ------------------------------------------------------
+@@ -649,4 +666,26 @@
+ void front_layout_changed(void)
+ {
+     web_follow_picture();
++    screen_hz_read();
+ }
++
++// ---- a game's error dialog (front.h front_message, front_ios.m's alert) ----------------------------------------------------
++// 1 once the player has closed it, -1 when there is nowhere to show it. The calling (guest) thread waits.
++DM_EXPORT int front_message(const char *title, const char *text)
++{
++    if (!front_metal_layer() || NSThread.isMainThread) return -1;
++    NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
++    __block int shown = -1;
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        UIViewController *vc = top_view_controller();
++        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }   // a refused presentation would never answer
++        UIAlertController *a = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
++        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void) x; dispatch_semaphore_signal(done); }]];
++        shown = 1;
++        dm_gamepad_reset();
++        [vc presentViewController:a animated:YES completion:nil];
++    });
++    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
++    return shown;
++}

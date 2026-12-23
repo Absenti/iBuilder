@@ -12,15 +12,19 @@
 use crate::boot::{boot_after_build, boot_only};
 use crate::ctx::Ctx;
 use crate::error::{PipelineError, Result};
-use crate::markers::{note_killed_run, restart_for_shaders, take_continue, write_pipeline_boot};
+use crate::markers::{
+    RESTART_WHY, container_unchanged, drop_container_stamp, note_container, note_killed_run,
+    restart_for_shaders, take_continue, write_pipeline_boot,
+};
 use crate::memory::mem_line;
 use crate::profile::{
-    drop_exefs, invalidate_previous_build, profile_modules_in, save_game_icon, save_game_identity,
+    drop_exefs, invalidate_previous_build, invalidate_previous_build_keeping_stage1,
+    profile_modules_in, save_game_icon, save_game_identity,
 };
 use crate::rewrite::{do_rewrite, patched_dir};
 use crate::settings::write_launcher_settings;
 use crate::shaderpack::use_config_paths;
-use crate::shaders::do_shaders;
+use crate::shaders::stage_shaders;
 use crate::stage::{Stage, StageId, StageOutcome, write_stage};
 use crate::stop;
 use crate::util::{is_file, utc_now_iso};
@@ -185,6 +189,54 @@ impl Stage for NspStage {
     }
 }
 
+/// Stage 1 for an unpacked dump folder (`base/`/`updates/`/`dlc/` or KaiDump): reads the folder
+/// through `extract_dump` (`hc_vfs::dump`) into the same `extract/` layout as `NspStage` / `NupStage`.
+pub struct DumpStage;
+impl Stage for DumpStage {
+    fn id(&self) -> StageId {
+        StageId::Nup
+    }
+    fn run(&self, ctx: &mut Ctx) -> Result<StageOutcome> {
+        let reader = ctx.adapters.dump.clone().ok_or_else(|| {
+            PipelineError::failed(
+                "reading an unpacked dump folder: no dump reader in this build (hc-vfs)",
+            )
+        })?;
+        let extract = ctx
+            .cfg
+            .get("extract_out")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ctx.docs.extract());
+        let name = Path::new(ctx.cfg.get_or("dump", ""))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        write_stage(
+            &ctx.docs,
+            1,
+            5,
+            &format!("reading the dump folder ({name})"),
+            Some(&*ctx.log),
+        );
+        let t0 = Instant::now();
+        let tid = reader.extract_dump(&ctx.view())?;
+        let f = apply_extract_fields(ctx, &extract);
+        let romfs = f
+            .romfs
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        ctx.log(&format!(
+            "stage 1/5 dump: {name} packed in {:.1}s -> {} (title {tid}, {} modules, RomFS.img {romfs} bytes)",
+            t0.elapsed().as_secs_f64(),
+            extract.display(),
+            f.modules.len()
+        ));
+        Ok(StageOutcome::Done)
+    }
+}
+
 /// What an extraction left in `extract/`, as the config rows the rest of the chain reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtractFields {
@@ -280,14 +332,31 @@ impl Stage for ProfileStage {
             Some(&*ctx.log),
         );
         let t0 = Instant::now();
+        let extract = ctx
+            .cfg
+            .get("extract_out")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ctx.docs.extract());
+        crate::profilepack::forget(ctx, &extract);
         let p = ctx.adapters.profile.clone();
-        let out = p.derive(&ctx.view())?;
+        let out = match p.derive(&ctx.view()) {
+            Ok(out) => out,
+            // a game this app cannot derive a table for may still have one in an installed pack
+            Err(e) if ctx.cfg.contains("profile") && crate::profilepack::apply(ctx, &extract) => {
+                ctx.log(&format!(
+                    "stage 1/5 profile: could not be derived ({e}): the installed pack's is used"
+                ));
+                return Ok(StageOutcome::Done);
+            }
+            Err(e) => return Err(e),
+        };
         ctx.log(&format!(
             "stage 1/5 profile: derived in {:.1}s -> {}",
             t0.elapsed().as_secs_f64(),
             out.display()
         ));
         ctx.cfg.set("profile", out.to_string_lossy().into_owned());
+        let _ = crate::profilepack::apply(ctx, &extract); // a profile pack the player installed: its table in place of the app's
         Ok(StageOutcome::Done)
     }
 }
@@ -310,9 +379,11 @@ impl Stage for ShadersStage {
         StageId::Shaders
     }
     fn run(&self, ctx: &mut Ctx) -> Result<StageOutcome> {
-        let built = do_shaders(ctx)?;
-        // the settings sheet was written after stage 2, before this pack existed: its draw-wait default is made what the boot will choose with it
+        let built = stage_shaders(ctx)?;
+        // the settings sheet was written after stage 2, before this pack existed: its draw-wait default is made what the boot will choose with it (`commit_library` does it for a new
+        // library that waits for stage 4)
         if built.is_some()
+            && !ctx.staged_library
             && let Some(tid) = ctx.title_id()
         {
             crate::settings::sync_launcher_pso_nowait(ctx, &tid);
@@ -321,7 +392,7 @@ impl Stage for ShadersStage {
             Some(_) => StageOutcome::Done,
             // a stop that ended the stage early is not "no library": the run ends paused or cancelled
             None if ctx.cancelled() => return Err(PipelineError::Cancelled),
-            // nothing to build (a failure to build is an `Err` of `do_shaders`: `failed (no library: ...)`)
+            // nothing to build (a failure to build is an `Err` of `stage_shaders`: `failed (no library: ...)`)
             None => StageOutcome::Status(
                 "none (the game will draw nothing until it has a library)".into(),
             ),
@@ -594,15 +665,8 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         return report(ctx, rc);
     }
 
+    crate::sys::boot::note_build_in_process();
     ctx.status.clear();
-    invalidate_previous_build(ctx);
-    ctx.timing.result = "failed".into();
-    if ctx.cancelled() {
-        return stopped(ctx, "the start");
-    }
-    let game = ctx.cfg.get_nonempty("game").unwrap_or("-").to_string();
-    ctx.timing.dump = ctx.cfg.get_or("game", "").to_string();
-    ctx.timing.merge_partial(&game, !continued.is_empty());
     let cont_stage: i64 = continued
         .get("stage")
         .and_then(|s| s.parse().ok())
@@ -610,14 +674,46 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     let cont_ok = !continued.is_empty()
         && cont_stage >= 2
         && nup_extracted(ctx)
-        && continue_matches_extract(ctx, Path::new(&extract_out));
-    if ctx.cfg.get_nonempty("nsp").is_some() && cont_ok {
+        && continue_matches_extract(ctx, Path::new(&extract_out))
+        && container_unchanged(ctx, Path::new(&extract_out));
+    if cont_ok {
+        invalidate_previous_build_keeping_stage1(ctx);
+    } else {
+        invalidate_previous_build(ctx);
+        drop_container_stamp(Path::new(&extract_out));
+    }
+    ctx.timing.result = "failed".into();
+    if ctx.cancelled() {
+        return stopped(ctx, "the start");
+    }
+    let game = ctx.cfg.get_nonempty("game").unwrap_or("-").to_string();
+    ctx.timing.dump = ctx.cfg.get_or("game", "").to_string();
+    ctx.timing.merge_partial(&game, !continued.is_empty());
+    if ctx.cfg.get_nonempty("dump").is_some() && cont_ok {
+        ctx.log("stage 1 dump: the dump folder was packed by the build this one continues (extract/ExeFS and RomFS.img are there): not packed again");
+        apply_extract_fields(ctx, Path::new(&extract_out));
+    } else if ctx.cfg.get_nonempty("dump").is_some() {
+        match timed_stage(ctx, &DumpStage) {
+            Ok(_) => {
+                ctx.status.insert("nup".into(), "ok".into());
+            }
+            Err(PipelineError::Cancelled) => {
+                return stopped(ctx, "stage 1 (the unpacked dump folder)");
+            }
+            Err(e) => {
+                ctx.log(&format!("stage 1 dump FAILED: {e}"));
+                ctx.log("the chain stops: the unpacked dump folder could not be read");
+                return report(ctx, RC_FAILED);
+            }
+        }
+    } else if ctx.cfg.get_nonempty("nsp").is_some() && cont_ok {
         // a continued build: the previous run read the container into extract/, nothing to read again
         ctx.log("stage 1 nsp: the container was read by the build this one continues (extract/ExeFS and RomFS.img are there): not read again");
         apply_extract_fields(ctx, Path::new(&extract_out));
     } else if ctx.cfg.get_nonempty("nsp").is_some() {
         match timed_stage(ctx, &NspStage) {
             Ok(_) => {
+                note_container(ctx, Path::new(&extract_out));
                 ctx.status.insert("nup".into(), "ok".into());
             }
             Err(PipelineError::Cancelled) => {
@@ -654,6 +750,7 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     } else if ctx.cfg.get_nonempty("nup").is_some() {
         match timed_stage(ctx, &NupStage) {
             Ok(_) => {
+                note_container(ctx, Path::new(&extract_out));
                 ctx.status.insert("nup".into(), "ok".into());
             }
             Err(PipelineError::Cancelled) => return stopped(ctx, "stage 1 (the Switch 2 package)"),
@@ -710,7 +807,9 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     if ctx.cancelled() {
         return stopped(ctx, "the end of stage 2 (the rewrite)"); // before the restart decision: a stop is not a reason to write gameapp.continue
     }
-    let rewrote_here = !ctx.rewrite_ran.is_empty();
+    // one restart for the memory, never two in a row: a run that continues such a stop goes on, whatever it had to rewrite again
+    let restarted = continued.get("why").is_some_and(|w| w == RESTART_WHY);
+    let rewrote_here = !ctx.rewrite_ran.is_empty() && !restarted;
     let launch_available = ctx.timing.launch_available;
     if restart_for_shaders(ctx, rewrote_here, launch_available) {
         ctx.timing.result =
@@ -742,10 +841,9 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         ctx.log(
             "stage 4: framework already assembled and signed for Oodle shader extraction — reusing",
         );
-        crate::assemble::stamp_framework(ctx);
         Ok((fw, fl))
     } else {
-        do_assemble(ctx)
+        crate::assemble::do_assemble_unstamped(ctx)
     };
     ctx.timing.add("assemble", t.elapsed().as_secs_f64());
     match r {
@@ -761,8 +859,24 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
             assemble_error = Some(e.to_string());
         }
     }
-    if ctx.cancelled() {
-        return stopped(ctx, "the end of stage 4 (assembly)"); // the game is not started: a stop asked for during the build is not followed by the boot
+    // The game is not started: a stop asked for during the build is not followed by the boot. A pause that came while a build that worked was being signed finds nothing left to stop:
+    // the run ends as the finished build it is (its Resume did the whole assembly again, C-5.23). A cancel is still one, and it leaves no stamp: with one the app kept the
+    // cancelled build as a game to play, with no name (`save_game_identity` had not run) and its mods recorded as applied.
+    let stop_asked = ctx.stop_kind(); // read once: a stop that comes after the stamp finds a finished build
+    let paused_when_done = stop_asked == stop::PAUSE
+        && assemble_error.is_none()
+        && shader_library_failure(&ctx.status).is_none();
+    if stop_asked != stop::NONE && !paused_when_done {
+        return stopped(ctx, "the end of stage 4 (assembly)");
+    }
+    if assemble_error.is_none() {
+        // the framework is there: the library made for it takes the old one's place now, not before (a build that ends above leaves the kept game what it is played with)
+        if let Err(e) = crate::shaders::commit_library(ctx) {
+            ctx.log(&format!("stage 3 shaders: [RED] {e}"));
+            ctx.status
+                .insert("shaders".into(), format!("failed (no library: {e})"));
+        }
+        crate::assemble::stamp_framework(ctx);
     }
     ctx.log(&format!("stage status: {:?}", ctx.status));
     let all_ok = ctx
@@ -814,6 +928,11 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         } else if ctx.export_only {
             // signed ad hoc (no identity on this install): iOS would refuse the dlopen from Documents; the build is for Export as its own app (the installer re-signs it)
             ctx.log("stage 5 NOT STARTED: the framework is signed ad hoc for export only (no .p12 here): Export it as its own app, or import your .p12 and sign it again to play inside iBuilder");
+            if ctx.boot_enabled && fs::remove_file(ctx.docs.running()).is_ok() {
+                ctx.log("the chain finished (marker cleared): the run ends here, with no boot");
+            }
+        } else if paused_when_done {
+            ctx.log("[stop] a pause was asked for while the framework was being signed: the build is finished, there is nothing to continue; stage 5 is not started");
             if ctx.boot_enabled && fs::remove_file(ctx.docs.running()).is_ok() {
                 ctx.log("the chain finished (marker cleared): the run ends here, with no boot");
             }
@@ -925,7 +1044,7 @@ mod tests {
     impl T {
         fn new(tag: &str) -> T {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let p = std::env::temp_dir().join(format!(
+            let p = ibuilder_testkit::temp_dir().join(format!(
                 "ibuilder-chain-{tag}-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)

@@ -22,7 +22,8 @@ struct SettingsHome: View {
     @State private var keepCache = AppSettings.bool("shader_cache_keep", default: false)
     @State private var adaptiveThermal = AppSettings.bool("adaptive_thermal", default: false)
     @State private var fastBootMode = AppSettings.fastBootShaders
-    @State private var minifyAndDedup = AppSettings.bool("shader_minify", default: false)
+    @State private var sharingLogs = false
+    @State private var minify = AppSettings.bool("shader_minify", default: false)
     @State private var shaderCarve = AppSettings.bool("shader_carve", default: false)
     @State private var fp16Relax = AppSettings.bool("shader_fp16_relax", default: false)
     @State private var structDedup = AppSettings.bool("shader_struct_dedup", default: false)
@@ -33,7 +34,6 @@ struct SettingsHome: View {
     @State private var singleFileCas = AppSettings.bool("shader_single_file_cas", default: true)
     @State private var airEmit = AppSettings.bool("shader_air_emit", default: true)
     @State private var autoShaderPrep = AppSettings.bool("auto_shader_prep", default: true)
-    @State private var shaderPull = AppSettings.bool("shader_pull", default: false)
     @State private var appleTurbo = AppSettings.bool("apple_silicon_turbo", default: false)
     @State private var mirrorEnabled = AppSettings.bool("shader_pack_mirror_enabled", default: false)
     @State private var mirrorURL = AppSettings.string("shader_pack_mirror_url") ?? ""
@@ -45,6 +45,7 @@ struct SettingsHome: View {
     @State private var impactBadges = AppSettings.bool("perf_impact_badges", default: true)
     @State private var quitClosesApp = UIPrefs.quitClosesApp
     @State private var storage = StorageBar()
+    @State private var reloadGen: UInt64 = 0
     /// the app language chosen in the « Langue » row (nil: « Système »), and whether the running app still shows another one
     @State private var identity = -1
     @State private var identityGeneration = 0
@@ -118,16 +119,16 @@ struct SettingsHome: View {
                 .accessibilityHidden(!isActive) // a pushed page too (same reason as above)
             }
         }
-        .onAppear { reload() }
+        .onAppear { if isActive { reload() } }
         .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in
             identityGeneration &+= 1
-            reload()
+            if isActive { reload() }
         }
         .onChange(of: isActive) { _, active in if active { reload() } }
-        .onChange(of: showAdvanced) { _, shown in if !shown { advancedSection = nil; reload() } }
+        .onChange(of: showAdvanced) { _, shown in if !shown { advancedSection = nil; if isActive { reload() } } }
         .onChange(of: optimizeRequest.pending, initial: true) { _, asked in if asked { showAdvanced = true } }
-        .onChange(of: chain.runEndCount) { _, _ in reload() }
-        .onChange(of: library.freeBytes) { _, _ in reload() }
+        .onChange(of: chain.runEndCount) { _, _ in if isActive { reload() } }
+        .onChange(of: library.freeBytes) { _, _ in if isActive { reload() } }
         .onChange(of: sources.sources) { _, _ in validateAutoSaveTarget() }
         .onChange(of: shelf.settingsPage) { _, p in if let p { page = p; shelf.settingsPage = nil } }
         .task { if let p = shelf.settingsPage { page = p; shelf.settingsPage = nil } }
@@ -291,13 +292,13 @@ struct SettingsHome: View {
             }.buttonStyle(.plain)
         }
         separator
-        found("Cadence de build", "Doux : 1–2 tâches sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud).") {
+        found("Cadence de build", "Doux : une tâche sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud).") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("Cadence de build").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
                     InfoHintButton(
                         title: "Cadence de build",
-                        message: "Doux : 1–2 tâches sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud)."
+                        message: "Doux : une tâche sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud)."
                     )
                 }
                 HStack(spacing: 8) {
@@ -345,12 +346,12 @@ struct SettingsHome: View {
         separator
         switchRow("Préparer les shaders .metal après le build", "Si le compilateur AIR n'a pas pu tout couvrir, prépare automatiquement le reliquat .metal en arrière-plan dès la fin du build.", $autoShaderPrep) { AppSettings.set("auto_shader_prep", bool: $0) }
         separator
-        switchRow("Garder le cache de traduction", "Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord.", $keepCache) { AppSettings.set("shader_cache_keep", bool: $0) }
+        switchRow("Garder le cache de traduction", "Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord. Désactivé, il est quand même gardé si « Shaders construits avant le premier lancement » n'est pas sur « Tous ».", $keepCache) { AppSettings.set("shader_cache_keep", bool: $0) }
         separator
-        found("Shaders construits avant le premier lancement", "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.") {
+        found("Shaders construits avant le premier lancement", "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build.") {
             VStack(alignment: .leading, spacing: 6) {
                 Segmented(label: "Shaders construits avant le premier lancement",
-                          caption: "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.",
+                          caption: "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build.",
                           options: [("off", "Tous"), ("seen", "Essentiels"), ("no_effects", "Sans effets")],
                           selection: Binding(get: { fastBootMode }, set: { fastBootMode = $0; AppSettings.set("fast_boot_shaders", string: $0) }))
             }
@@ -404,18 +405,14 @@ struct SettingsHome: View {
             separator
             switchRow("Gouverneur thermique", "Ralentit le build dès que l'\(DeviceCompat.deviceWord) chauffe (moins de tâches, petites pauses) au lieu de rester à pleine vitesse. Activé ou non, le build attend si l'\(DeviceCompat.deviceWord) devient critique. S'applique au prochain build.", $adaptiveThermal) { AppSettings.set("adaptive_thermal", bool: $0) }
             separator
-            switchRow("Barre de diagnostic en jeu", "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut ; le compteur d'images par seconde a son propre réglage. Un toucher en jeu affiche aussi un bouton pour la masquer ou la montrer.", $gameHUD) { AppSettings.set("game_hud", bool: $0) }
+            switchRow("Barre de diagnostic en jeu", "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut. En jeu : le petit bouton en haut de l'écran, « Image », puis « Compteur à l'écran » choisit entre rien, FPS et cette barre.", $gameHUD) { AppSettings.set("game_hud", bool: $0) }
             separator
-            switchRow("Réduire la taille des shaders", "Allège le code des shaders et partage les variantes identiques : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build.", $minifyAndDedup) { on in
-                AppSettings.set("shader_minify", bool: on)
-                AppSettings.set("shader_dedup", bool: on)
-            }
+            // the shared ranges of identical files are not part of this: every build makes them (`shaderpack::lib_dedup_wanted`), and unlike this they translate nothing again
+            switchRow("Réduire la taille des shaders", "Allège le code des shaders : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build, qui traduit de nouveau tous les shaders.", $minify) { AppSettings.set("shader_minify", bool: $0) }
             separator
-            switchRow("Pré-chauffe nocturne sur chargeur", "Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'\(DeviceCompat.deviceWord) est froid.", $autoOvernightPrep) { AppSettings.set("auto_overnight_prep", bool: $0) }
+            switchRow("Pré-chauffe nocturne sur chargeur", "Après un build, prépare les shaders restants quand l'\(DeviceCompat.deviceWord) est branché et n'est pas chaud, le plus souvent la nuit.", $autoOvernightPrep) { AppSettings.set("auto_overnight_prep", bool: $0) }
             separator
             switchRow("Cache de traduction en deux fichiers", "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build.", $singleFileCas) { AppSettings.set("shader_single_file_cas", bool: $0) }
-            separator
-            switchRow("Shaders hybrides Metal 4 (_bp)", "Génère les variantes de secours (_bp, +27 % de taille et de temps de build) nécessaires au mode « Complet » des Pipelines Metal 4. Laisse désactivé pour le mode « Bases ». S'applique au prochain build.", $shaderPull) { AppSettings.set("shader_pull", bool: $0) }
             separator
             found("Dépôt de packs de shaders (.shaders.tar)") { mirrorRow }
         }
@@ -447,10 +444,9 @@ struct SettingsHome: View {
             switchRow("Turbo Apple Silicon (expérimental)", "Réécrit les boucles atomiques et active aussi la réduction des shaders et la pré-compilation Metal en parallèle. Gain non mesuré. S'applique au prochain build.", $appleTurbo) { on in
                 AppSettings.set("apple_silicon_turbo", bool: on)
                 if on {
-                    minifyAndDedup = true
+                    minify = true
                     pipelinedPrep = true
                     AppSettings.set("shader_minify", bool: true)
-                    AppSettings.set("shader_dedup", bool: true)
                     AppSettings.set("pipelined_metal_prep", bool: true)
                 }
             }
@@ -530,12 +526,14 @@ struct SettingsHome: View {
         found(title, caption) {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    Text(title).font(Theme.body(15, .medium)).foregroundStyle(Theme.text)
+                    Text(title).font(Theme.body(15, .medium)).foregroundStyle(Theme.text).accessibilityHidden(true)
                     InfoHintButton(title: title, message: caption)
                 }
                 Spacer(minLength: 4)
-                Toggle("", isOn: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0; onChange($0) }))
+                Toggle(title, isOn: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0; onChange($0) }))
                     .labelsHidden()
+                    .accessibilityLabel(title)
+                    .accessibilityHint(caption)
                     .toggleStyle(SwitchToggleStyle(tint: Theme.accent))
             }
             .padding(.horizontal, 16).padding(.vertical, 11)
@@ -748,7 +746,7 @@ struct SettingsHome: View {
                 ListRow(title: "Envoyer les logs",
                         value: buildingAirReport ? "…" : nil,
                         symbol: "envelope",
-                        caption: "Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées).")
+                        caption: "Un problème ? Envoie tes logs pour aider à améliorer l'app (sans données privées).")
             }.buttonStyle(.plain).disabled(buildingAirReport).accessibilityIdentifier("settings-air-report")
         }
         separator
@@ -782,13 +780,12 @@ struct SettingsHome: View {
         fast = false
         gentleBg = false
         keepCache = true
-        fastBootMode = "off"
+        fastBootMode = AppSettings.fastBootDefault
         adaptiveThermal = true
         airEmit = true
         autoShaderPrep = true
-        shaderPull = false
         singleFileCas = true
-        minifyAndDedup = false
+        minify = false
         pipelinedPrep = false
         appleTurbo = false
         optimized = false
@@ -804,14 +801,12 @@ struct SettingsHome: View {
         AppSettings.set("build_gentle_bg", bool: false)
         ibuilder_set_gentle_build(0)
         AppSettings.set("shader_cache_keep", bool: true)
-        AppSettings.set("fast_boot_shaders", string: "off")
+        AppSettings.set("fast_boot_shaders", string: AppSettings.fastBootDefault)
         AppSettings.set("adaptive_thermal", bool: true)
         AppSettings.set("shader_air_emit", bool: true)
         AppSettings.set("auto_shader_prep", bool: true)
-        AppSettings.set("shader_pull", bool: false)
         AppSettings.set("shader_single_file_cas", bool: true)
         AppSettings.set("shader_minify", bool: false)
-        AppSettings.set("shader_dedup", bool: false)
         AppSettings.set("pipelined_metal_prep", bool: false)
         AppSettings.set("apple_silicon_turbo", bool: false)
         AppSettings.set("xlate_optimized", bool: false)
@@ -849,7 +844,7 @@ struct SettingsHome: View {
         keepCache = AppSettings.bool("shader_cache_keep", default: false)
         adaptiveThermal = AppSettings.bool("adaptive_thermal", default: false)
         fastBootMode = AppSettings.fastBootShaders
-        minifyAndDedup = AppSettings.bool("shader_minify", default: false)
+        minify = AppSettings.bool("shader_minify", default: false)
         shaderCarve = AppSettings.bool("shader_carve", default: false)
         fp16Relax = AppSettings.bool("shader_fp16_relax", default: false)
         structDedup = AppSettings.bool("shader_struct_dedup", default: false)
@@ -860,7 +855,6 @@ struct SettingsHome: View {
         singleFileCas = AppSettings.bool("shader_single_file_cas", default: true)
         airEmit = AppSettings.bool("shader_air_emit", default: true)
         autoShaderPrep = AppSettings.bool("auto_shader_prep", default: true)
-        shaderPull = AppSettings.bool("shader_pull", default: false)
         appleTurbo = AppSettings.bool("apple_silicon_turbo", default: false)
         mirrorEnabled = AppSettings.bool("shader_pack_mirror_enabled", default: false)
         mirrorURL = AppSettings.string("shader_pack_mirror_url") ?? ""
@@ -871,17 +865,19 @@ struct SettingsHome: View {
         identity = Int(st)
         haveInfo = ibuilder_address_space_info(&info) == 0
         let games = library.imports.reduce(Int64(0)) { $0 + $1.size }
+        reloadGen &+= 1
+        let gen = reloadGen
         Task.detached {
             let docs = Engine.documents
-            let builds = Storage.sizeOffMain(docs.appendingPathComponent("extract")) + Storage.sizeOffMain(docs.appendingPathComponent("DmGameProbe.framework"))
-                + Storage.sizeOffMain(BuildSlots.rootDir)
+            let builds = Storage.totalBuildsBytes(docs: docs)
             let cache = Storage.sizeOffMain(docs.appendingPathComponent("shadercache"))
             let sh = Storage.sizeOffMain(docs.appendingPathComponent("shaders")) + cache
-            let apps = Storage.sizeOffMain(docs.appendingPathComponent("Exports"))
+            let apps = Storage.exclusiveExportsBytes(docs: docs)
             let attrs = try? FileManager.default.attributesOfFileSystem(forPath: docs.path)
             let total = (attrs?[.systemSize] as? Int64) ?? 0
             let free = Engine.freeBytes
             await MainActor.run {
+                guard reloadGen == gen else { return }
                 storage = StorageBar(games: games, builds: builds, shaders: sh, apps: apps, free: max(0, free), total: total)
                 shaderCache = cache
             }
@@ -889,8 +885,14 @@ struct SettingsHome: View {
     }
 
     private func shareLogs() {
-        // scrubbed (LogRedactor); nil when there is no log yet (same message as PlayerHome)
-        if let url = DiagnosticLogs.zip(name: "iBuilderNX") { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Il n'y a pas encore de log.") }
+        guard !sharingLogs else { return }
+        sharingLogs = true
+        Task {
+            // every log is read, scrubbed (LogRedactor) and zipped: seconds, off the main thread.  nil when there is no log yet (same message as PlayerHome)
+            let url = await Task.detached(priority: .userInitiated) { DiagnosticLogs.zip(name: "iBuilderNX") }.value
+            sharingLogs = false
+            if let url { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Il n'y a pas encore de log.") }
+        }
     }
 
     private func sendAirReport() {
@@ -997,7 +999,7 @@ struct KeysPage: View {
                     let certDot: Mark = certEval.health.isHealthy ? .good : (certEval.health.isProblem ? .bad : .none)
                     check(certDot, Text("Certificat de signature"), certEval.label)
                     let play = CertTeamCheck.playInApp(health: identity < 0 ? .presentUnknown : certEval.health, relaxedEnv: String(cString: gameapp_relaxed_signing_env()))
-                    check(play.can == true ? .good : (play.can == false ? .bad : .warn), Text(verbatim: "Play in iBuilder"), play.label)
+                    check(play.can == true ? .good : (play.can == false ? .bad : .warn), Text("Jouer dans iBuilderNX"), play.label)
                     if let exp = SigningInspector.current.expirationSummary {
                         check((SigningInspector.current.isExpired || SigningInspector.current.isExpiringSoon) ? .bad : .good,
                               Text("Expiration du profil"), exp)
@@ -1048,10 +1050,13 @@ struct KeysPage: View {
         .safeFileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText]) { result in
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
+            }
             do {
-                let data = try Data(contentsOf: url)
-                guard String(decoding: data.prefix(200_000), as: UTF8.self).contains("master_key") else {
+                guard let data = Engine.readCappedData(at: url, maxBytes: 262_144),
+                      String(decoding: data, as: UTF8.self).contains("master_key") else {
                     message = String(localized: "Ce fichier ne ressemble pas à un prod.keys (aucune ligne master_key).")
                     return
                 }
@@ -1220,6 +1225,9 @@ struct SourcesPage: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: s.kind == .folder ? "\(s.location) · \(s.name)" : "\(s.name) · \(s.location)").font(Theme.body(15, .medium)).foregroundStyle(Theme.text).lineLimit(2)
                     Text(verbatim: state(s)).font(Theme.body(12)).foregroundStyle(s.error == nil ? Theme.muted : Theme.error)
+                    if let n = s.notice, !n.isEmpty {
+                        Text(verbatim: n).font(Theme.body(11)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer()
             }

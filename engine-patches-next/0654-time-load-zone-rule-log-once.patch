@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 Subject: [PATCH] 0654: log time::LoadTimeZoneRule once instead of on every call
 
 Pokemon Scarlet calls nn::time::LoadTimeZoneRule("GMT") hundreds of times
@@ -8,10 +9,10 @@ Gate the log with static int once (matching h_time_ToCalendarTime directly
 above it) so the first call is still recorded without spamming the log.
 ---
 diff --git a/dm/host/hle_time.c b/dm/host/hle_time.c
-index a109209..c2ff8f5 100644
+index 0b94a73f..1947aaec 100644
 --- a/dm/host/hle_time.c
 +++ b/dm/host/hle_time.c
-@@ -232,7 +232,7 @@ HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditi
+@@ -234,7 +234,7 @@ HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditi
  }
  // Explicit time zone rules (Monster Hunter Rise, SDK 11): LoadTimeZoneRule reads the rule from the time service; the host keeps the game's rule buffer untouched and converts with localtime_r as above
  HLE_FORCE("_ZN2nn4time16LoadTimeZoneRuleEPNS0_12TimeZoneRuleERKNS0_12LocationNameE", "time zone rule from the time service; the host converts with its own zone, the rule stays unused", Result, h_time_LoadRule,

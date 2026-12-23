@@ -33,7 +33,7 @@ struct SessionHistoryChartCard: View {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 18))
                         .foregroundStyle(accent)
-                    Text("Lancez une partie pour enregistrer la courbe FPS et thermique.")
+                    Text("Lance une partie pour enregistrer la courbe FPS et thermique.")
                         .font(Theme.body(13))
                         .foregroundStyle(Theme.muted)
                         .fixedSize(horizontal: false, vertical: true)

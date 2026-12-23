@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 771de98..d1a55fa 100644
+index c723458b..6e8172d4 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11767,7 +11767,14 @@ static int tex_once_target(id<MTLTexture> t) {
+@@ -12174,7 +12174,14 @@ static int tex_once_target(id<MTLTexture> t) {
      if (!t) return 0;
      id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
      MTLTextureType tt = root.textureType;
@@ -16,9 +17,9 @@ index 771de98..d1a55fa 100644
 +    return target == NVN_TEXTURE_TARGET_3D || target == NVN_TEXTURE_TARGET_1D_ARRAY || target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY
 +        || target == NVN_TEXTURE_TARGET_CUBEMAP || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
  }
- static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color, once_target;
+ static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t bare, has_color, once_target; NSUInteger tw, th; uint64_t serial; int layered;
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
-@@ -12500,6 +12507,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
+@@ -12901,6 +12908,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
  static bcrt_t g_bcrt[8];
  static __strong id<MTLTexture> g_bcrt_sh[8]; static __strong id<MTLBuffer> g_bcrt_buf[8];
  static int bcrt_is(id<MTLTexture> t) { for (int i = 0; i < g_nbcrt; i++) if (t && g_bcrt[i].shadow == t) return 1; return 0; }
@@ -33,7 +34,7 @@ index 771de98..d1a55fa 100644
  static void bcrt_flush(void) {
      int n = g_nbcrt; g_nbcrt = 0;
      for (int i = 0; i < n; i++) { bcrt_t e = g_bcrt[i]; g_bcrt[i] = (bcrt_t){0};
-@@ -12986,7 +13001,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -13407,7 +13422,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          g_pass.bare = (uint8_t)bare;
          for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
              if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;
@@ -43,10 +44,10 @@ index 771de98..d1a55fa 100644
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index ea0ad57..7ee4e23 100644
+index db8a9fdf..b624a21e 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -203,8 +203,10 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
+@@ -208,8 +208,10 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
  check_t_oom_relief: t_oom_relief
  	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
  # engine-patches-next/0554: DM_PSO_SKIP_SAFE guard and lock-free GPU watchdog (DM_GPU_WD_MS)
@@ -59,7 +60,7 @@ index ea0ad57..7ee4e23 100644
  check_t_pso_skip_safe: t_pso_skip_safe
  	MTL_DEBUG_LAYER=1 ./t_pso_skip_safe && DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pso_skip_safe off
 diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
-index 1031f2c..2392527 100644
+index 1031f2cb..23925279 100644
 --- a/dm/gfx/tests/t_pso_skip_safe.m
 +++ b/dm/gfx/tests/t_pso_skip_safe.m
 @@ -22,10 +22,81 @@ void svc_thread_dump(void) {}

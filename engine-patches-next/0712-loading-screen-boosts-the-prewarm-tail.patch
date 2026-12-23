@@ -1,0 +1,400 @@
+# iBuilderNX (Claude) 2026-12-22: nn::oe::SetCpuBoostMode FastLoad: the pipeline prewarm tail gets more workers while the game shows a loading screen (DM_LOAD_BOOST seconds at most, fewer beside a load that uses the CPU), and each load is logged with its length
+diff --git a/dm/gfx/nvn/nvn_load_boost.h b/dm/gfx/nvn/nvn_load_boost.h
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_load_boost.h
+@@ -0,0 +1,22 @@
++// How many workers the pipeline prewarm tail may add while the game shows a loading screen (nvn_mtl.m mtl_load_boost; pure functions, unit test tests/t_load_boost.c).
++// The load comes first. Measured on an M1 Pro (8 cores), a load of 1, 2 or 4 threads that reads, inflates and hashes blocks, beside never-seen pipelines compiled at utility QoS:
++//   workers              1            2             4             8 (Metal's count there)
++//   1 load thread       +1%  3.3/s   +2.5%  6.4/s   +6%  12.1/s   +10%  14.9/s
++//   2 load threads       0%  3.1/s    0%    6.0/s   +2%  11.2/s    +5%  12.5/s
++//   4 load threads      +1%  2.7/s   +7%    4.6/s  +12%   6.8/s   +19%   9.1/s      (the quiet tail alone: 0.8 to 1.3/s)
++// So: a third of the cores the process leaves idle, one at least, and half of what Metal compiles side by side at most. Measured again as it runs, beside the tail's two workers at
++// background QoS: 2 workers +1.6% and 7.3/s with 1 load thread, 2 workers +2.2% and 7.0/s with 2, 1 worker +3.1% and 4.0/s with 4 (the tail alone: 1.2 to 1.4/s, no cost)
++#pragma once
++#include <stdint.h>
++static inline int load_boost_most(int metal) { int n = metal / 2; return n < 2 ? 2 : n > 4 ? 4 : n; }
++typedef struct { uint64_t t, cpu; double busy; } load_boost_cpu;   // the last look: when, the process's CPU time then, and how many cores it kept busy before it (-1 not known)
++#define LOAD_BOOST_LOOK_NS 200000000ull
++#define LOAD_BOOST_OLD_NS 2000000000ull   // a look older than this says nothing about now (the time between two loads)
++static inline int load_boost_allowed(load_boost_cpu *c, uint64_t now, uint64_t cpu, int cores) {
++    uint64_t dt = now - c->t;
++    if (!c->t || dt > LOAD_BOOST_OLD_NS || cpu < c->cpu) { *c = (load_boost_cpu){now, cpu, -1}; return 1; }
++    if (dt >= LOAD_BOOST_LOOK_NS) { double b = (double)(cpu - c->cpu) / (double)dt; *c = (load_boost_cpu){now, cpu, b}; }
++    if (c->busy < 0) return 1;
++    int busy = (int)(c->busy + 0.5), n = (cores - busy + 1) / 3;
++    return n < 1 ? 1 : n;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -58,6 +58,7 @@
+ #include "nvn_present_history.h"
+ #include "nvn_timestamp.h"
+ #include "nvn_gpu_stretch.h"
++#include "nvn_load_boost.h"
+ #include "nvn_pso_ds.h"
+ #include "nvn_rt_recycle.h"
+ #include "nvn_mip_skip.h"
+@@ -24989,7 +24990,7 @@ static qos_class_t warm_tail_qos(int *bad) {
+ }
+ // The tail's walk, shared by its workers: the next task, the counts, the tasks done (a task left out by the position counts as done), the low-water mark of the done ones,
+ // and the time per kind of task (S, R, C, M) for the progress lines
+-@interface WarmTailRun : NSObject { @public _Atomic long next, ran, left_out; _Atomic uint64_t last, ns[4], cnt[4]; _Atomic int hot_said; _Atomic uint8_t *done; long n, low; os_unfair_lock low_lock; } @end
++@interface WarmTailRun : NSObject { @public void (^walk)(int boost); dispatch_group_t helpers; _Atomic int boosters; _Atomic long boosted; _Atomic long next, ran, left_out; _Atomic uint64_t last, ns[4], cnt[4]; _Atomic int hot_said; _Atomic uint8_t *done; long n, low; os_unfair_lock low_lock; } @end
+ @implementation WarmTailRun
+ - (void)dealloc { free(done); }
+ @end
+@@ -25017,6 +25018,57 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+     NSString *tmp = [p stringByAppendingString:@".tmp"];
+     if ([t writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) rename(tmp.fileSystemRepresentation, p.fileSystemRepresentation);
+ }
++// The load boost: the game says that it shows a loading screen (nn::oe::SetCpuBoostMode FastLoad, hle_sdk16.c) and the tail gets more workers until it says that it is over. On the
++// console that mode raises the CPU clock and drops the GPU's to a tenth, so no game stays in it while it draws a scene. What the tail builds then, the first frames after the load do
++// not wait for: Plants vs. Zombies: Battle for Neighborville compiled for 24.6 s on its submit thread in its first 300 frames while two background workers did 123 of 1,845 tasks in 55 s.
++//  - workers at utility QoS beside the tail's own: above the tail's background QoS, which iOS keeps on the efficiency cores at a low clock, and below every thread of the game. The load
++//    comes first, so there are few of them: at most half of what Metal compiles side by side (maximumConcurrentCompilationTaskCount, 4 on an iPhone 15 Pro), and no more than a third
++//    of the cores the process itself leaves idle (nvn_load_boost.h). Metal's whole count was measured to slow a load by 5 to 19% on an M1 Pro, this rule by 1.6 to 3%, for three to six
++//    times the tail's pipelines a second (docs/reference/rendering.md "The load boost")
++//  - the tail's order stays: what this device drew before (pso_user.tsv), then what the playtests asked for, then the rest
++//  - bounds: DM_LOAD_BOOST seconds from the signal (default 60; 0 turns the boost off), so a game that says it once at its start and never again gets one boost; the tail's memory floor
++//    and the OS's memory pressure as before; none at thermal state serious or above, and an end to it when the device gets there; none while the app is in the background
++#define LOAD_BOOST_S 60
++static _Atomic uint64_t g_boost_until;   // bp_now time, 0: no boost
++static WarmTailRun *g_tail_run; static os_unfair_lock g_tail_run_lock = OS_UNFAIR_LOCK_INIT;   // the tail in progress, nil before and after
++static int boost_on(void) { uint64_t u = atomic_load(&g_boost_until); return u && bp_now() < u; }
++static int boost_stands(void) { return boost_on() && !atomic_load(&g_warm_pause) && warm_thermal() < 2; }
++static int boost_workers(void) {
++    return load_boost_most([(id)g_dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)] ? (int)g_dev.maximumConcurrentCompilationTaskCount : 0);
++}
++static int boost_allowed(void) {   // how many of them may take a task now, from the CPU time the process used since the last look (at most five a second)
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT; static load_boost_cpu c;
++    os_unfair_lock_lock(&lock); int n = load_boost_allowed(&c, bp_now(), clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), (int)NSProcessInfo.processInfo.activeProcessorCount); os_unfair_lock_unlock(&lock);
++    return n;
++}
++static void tail_boost_kick(void) {
++    static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.pso-warm-boost", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0)); });
++    if (!boost_stands()) return;
++    os_unfair_lock_lock(&g_tail_run_lock);
++    WarmTailRun *r = g_tail_run;
++    if (r && atomic_load(&r->next) < r->n)
++        for (int w = atomic_load(&r->boosters), want = boost_workers(); w < want; w++) {   // counted under the lock, so the tail's end sees every one of them (warm_tail_start)
++            atomic_fetch_add(&r->boosters, 1);
++            int me = w + 1; dispatch_group_async(r->helpers, q, ^{ @autoreleasepool { r->walk(me); } atomic_fetch_sub(&r->boosters, 1); });
++        }
++    os_unfair_lock_unlock(&g_tail_run_lock);
++}
++void mtl_load_boost(int on) {   // hle_sdk16.c h_oe_CpuBoost; any thread
++    static long secs = -1; static uint64_t t0; static long b0;
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    os_unfair_lock_lock(&lock);
++    if (secs < 0) { const char *e = getenv("DM_LOAD_BOOST"); char *end = NULL; long v = e && *e ? strtol(e, &end, 10) : LOAD_BOOST_S; secs = e && *e && (end == e || *end || v < 0 || v > 600) ? LOAD_BOOST_S : v; }
++    if (secs) {
++        os_unfair_lock_lock(&g_tail_run_lock); WarmTailRun *r = g_tail_run; os_unfair_lock_unlock(&g_tail_run_lock);
++        uint64_t now = bp_now();
++        if (on) { t0 = now; b0 = r ? atomic_load(&r->boosted) : 0; atomic_store(&g_boost_until, now + (uint64_t)secs * NSEC_PER_SEC); }
++        else if (atomic_exchange(&g_boost_until, 0) && r && atomic_load(&r->boosted) > b0)
++            MLOG("pipeline prewarm tail: load boost over: %ld tasks in %.1f s, %ld of %ld left%s", atomic_load(&r->boosted) - b0, (now - t0) / 1e9, MAX(r->n - atomic_load(&r->next), 0), r->n,
++                 now - t0 > (uint64_t)secs * NSEC_PER_SEC ? " (stopped at DM_LOAD_BOOST's limit)" : "");
++    }
++    os_unfair_lock_unlock(&lock);
++    if (on && secs) tail_boost_kick();
++}
+ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
+     long n = (long)tasks.count, tail_lines = total_lines - head_lines;
+     if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
+@@ -25050,9 +25102,11 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     atomic_store(&r->next, from); r->n = n; r->low = from; r->low_lock = OS_UNFAIR_LOCK_INIT; atomic_store(&r->last, t0);
+     r->done = calloc((size_t)(n > 0 ? n : 1), sizeof *r->done);
+     static const char *const kname[4] = {"S", "R", "C", "M"};
+-    // one worker's walk: the tail's loop of 0412 / 0415, for any number of them
+-    void (^walk)(void) = ^{
++    // one worker's walk: the tail's loop of 0412 / 0415, for any number of them. boost: the number, from 1, of a load boost's worker (tail_boost_kick), which leaves when the boost is over; 0: the tail's own
++    void (^walk)(int) = ^(int boost) {
+         for (;;) {
++            if (boost > 1) while (boost_stands() && boost > boost_allowed() && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // the load needs the CPU
++            if (boost && !boost_stands()) break;
+             // engine-patches-next/0584: the memory stop (warm_budget_exceeded: the OS's pressure, the tail's floor of 0583) ends the walk too, as it ends the head's
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             while (atomic_load(&g_warm_pause) && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // graphics suspended
+@@ -25072,7 +25126,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             uint64_t a = bp_now();
+             @autoreleasepool { warm_task(t); }
+             int k = t->kind & 3; atomic_fetch_add(&r->ns[k], bp_now() - a); atomic_fetch_add(&r->cnt[k], 1);
+-            atomic_fetch_add(&r->ran, 1);
++            atomic_fetch_add(&r->ran, 1); if (boost) atomic_fetch_add(&r->boosted, 1);
+             // a stop met inside a render task leaves its other pipelines out: that task is not walked (engine-patches-next/0584: a memory stop too, which warm_task_c meets between rows)
+             if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !atomic_load(&g_warm_budget_stop)) atomic_store(&r->done[i], 1);
+             uint64_t now = bp_now(), last = atomic_load(&r->last);
+@@ -25087,10 +25141,16 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     };
+     bg_async(q, ^{ @autoreleasepool {
+         // worker 0 is this block; the others run beside it on their own queue and are joined here, so the end below runs once, after every worker's last task
+-        dispatch_group_t helpers = dispatch_group_create();
+-        for (int w = 1; w < workers; w++) dispatch_group_async(helpers, hq, ^{ @autoreleasepool { walk(); } });
+-        walk();
+-        dispatch_group_wait(helpers, DISPATCH_TIME_FOREVER);
++        r->helpers = dispatch_group_create(); r->walk = walk;
++        os_unfair_lock_lock(&g_tail_run_lock); g_tail_run = r; os_unfair_lock_unlock(&g_tail_run_lock);
++        tail_boost_kick();   // the game was already loading when the tail began
++        for (int w = 1; w < workers; w++) dispatch_group_async(r->helpers, hq, ^{ @autoreleasepool { walk(0); } });
++        walk(0);
++        for (int left = 1; left; ) {   // a boost can start workers until the tail is taken away under the lock
++            dispatch_group_wait(r->helpers, DISPATCH_TIME_FOREVER);
++            os_unfair_lock_lock(&g_tail_run_lock); left = atomic_load(&r->boosters); if (!left) g_tail_run = nil; os_unfair_lock_unlock(&g_tail_run_lock);
++        }
++        r->walk = nil;
+         long ran = atomic_load(&r->ran), left_out = atomic_load(&r->left_out), at = warm_tail_position(r, tasks, seed, seed_end);
+         char per[160] = ""; size_t o = 0;
+         for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -346,6 +346,8 @@ t_heat_gear: t_heat_gear.c ../../host/heat_gear.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ t_gpu_stretch: t_gpu_stretch.c ../nvn/nvn_gpu_stretch.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
++t_load_boost: t_load_boost.c ../nvn/nvn_load_boost.h
++	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ $(OBJ_DIR)/t/t_counter_clock.m.o: ../../host/dm.h
+diff --git a/dm/gfx/tests/t_load_boost.c b/dm/gfx/tests/t_load_boost.c
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_load_boost.c
+@@ -0,0 +1,24 @@
++// The load boost's workers (nvn_load_boost.h) with a fake clock and a fake CPU time
++#include "../nvn/nvn_load_boost.h"
++#include <stdio.h>
++static int checks, fails;
++#define CHECK(name, ok) do { int ok_ = !!(ok); checks++; fails += !ok_; if (!ok_) printf("FAIL %s (line %d)\n", name, __LINE__); } while (0)
++#define MS 1000000ull
++static int after(double busy, int cores) {   // a second of a load that keeps `busy` cores at work, looked at every 50 ms
++    load_boost_cpu c = {0}; int n = 0; double cpu = 5e9; uint64_t t = 1000 * MS;
++    for (int i = 0; i < 20; i++, t += 50 * MS, cpu += busy * 50e6) n = load_boost_allowed(&c, t, (uint64_t)cpu, cores);
++    return n;
++}
++int main(void) {
++    CHECK("an iPhone 15 Pro (Metal: 4): two at most", load_boost_most(4) == 2); CHECK("an M1 Pro (8): four", load_boost_most(8) == 4);
++    CHECK("not known: two", load_boost_most(0) == 2); CHECK("a large Mac: still four", load_boost_most(24) == 4);
++    CHECK("8 cores, 1 busy: 2", after(1, 8) == 2); CHECK("8 cores, 2 busy: 2", after(2, 8) == 2); CHECK("8 cores, 4 busy: 1", after(4, 8) == 1); CHECK("8 cores, a load that only waits: 3", after(0.1, 8) == 3);
++    CHECK("6 cores, 1 busy: 2", after(1, 6) == 2); CHECK("6 cores, 2 busy: 1", after(2, 6) == 1); CHECK("every core busy: one still", after(6, 6) == 1 && after(9, 6) == 1);
++    load_boost_cpu c = {0};
++    CHECK("the first look knows nothing: one", load_boost_allowed(&c, 1000 * MS, 0, 8) == 1); CHECK("nor does one 100 ms later", load_boost_allowed(&c, 1100 * MS, 0, 8) == 1);
++    CHECK("200 ms of an idle process: three", load_boost_allowed(&c, 1200 * MS, 0, 8) == 3); CHECK("kept between two looks", load_boost_allowed(&c, 1250 * MS, 400 * MS, 8) == 3);
++    CHECK("the load starts working: down with the next look", load_boost_allowed(&c, 1400 * MS, 800 * MS, 8) == 1);
++    CHECK("the next load, a minute later: the old look does not count", load_boost_allowed(&c, 61400 * MS, 800 * MS, 8) == 1);
++    printf("== %d checks, %d failed ==\n", checks, fails);
++    return fails != 0;
++}
+diff --git a/dm/gfx/tests/t_pso_tail_workers.m b/dm/gfx/tests/t_pso_tail_workers.m
+--- a/dm/gfx/tests/t_pso_tail_workers.m
++++ b/dm/gfx/tests/t_pso_tail_workers.m
+@@ -52,6 +52,7 @@ @interface TwGate : NSObject {
+ @end
+ @implementation TwGate
+ - (id)forwardingTargetForSelector:(SEL)selector { return device; }
++- (NSUInteger)maximumConcurrentCompilationTaskCount { return 4; }   // as an iPhone 15 Pro answers: the load boost's workers
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+     int tail = qos_class_self() != QOS_CLASS_USER_INITIATED;
+     unsigned n = atomic_fetch_add(&calls, 1) + 1, in = tail ? atomic_fetch_add(&inflight, 1) + 1 : 0;
+@@ -323,6 +324,48 @@ int main(void) { @autoreleasepool {
+         EXPECT_TRUE("memory stop: nothing lost over the two starts", [u isEqualToSet:all]);
+         EXPECT("memory stop: then the position is the seed's end", first_line(NT - 1) + 1, state_next());
+     }
++    // ---- 7. engine-patches-next/0712: the load boost. 40 ms a load, two workers at background QoS: the boost adds two at utility QoS (half of the four the gate answers for Metal's count;
++    //      this process is nearly idle, so nvn_load_boost.h allows both); when it ends no boosted load starts any more and the tail goes on at background QoS; every task is still built once
++    {
++        int want = boost_workers();
++        [fm removeItemAtPath:g_state error:nil];
++        NSString *log = start("2", "background", libs_upto(12) + 1, 40000);   // held in task 12, so the boost starts while the tail runs
++        EXPECT("boost: the tail runs", 0, dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
++        mtl_load_boost(1); unsigned c0 = atomic_load(&g_gate->calls); uint64_t t0 = bp_now();
++        while (atomic_load(&g_gate->calls) < c0 + 16 && bp_now() - t0 < 20000000000ull) usleep(1000);
++        unsigned mx = atomic_load(&g_gate->max_inflight);
++        mtl_load_boost(0); dispatch_semaphore_signal(g_gate->release);
++        while (g_tail_run && atomic_load(&g_tail_run->boosters) && bp_now() - t0 < 20000000000ull) usleep(500);
++        unsigned c1 = atomic_load(&g_gate->calls); int tail_left = g_tail_run != nil;
++        EXPECT("boost: the tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()]; show("load boost", log);
++        int up = 0, back = 1; for (unsigned i = c0 + 1; i <= c1; i++) up += atomic_load(&g_gate->qos_of[i]) == QOS_CLASS_UTILITY;
++        for (unsigned i = c1 + 1; i <= atomic_load(&g_gate->calls); i++) back &= atomic_load(&g_gate->qos_of[i]) == QOS_CLASS_BACKGROUND;
++        EXPECT_TRUE("boost: more loads at once than the tail's two", want == 2 && mx > 2); EXPECT_TRUE("boost: its workers and the tail's two, no more", mx <= (unsigned)want + 2);
++        EXPECT_TRUE("boost: its loads at utility QoS", up >= 5); EXPECT_TRUE("boost: the test left tasks for after it", tail_left);
++        EXPECT_TRUE("boost over: background QoS again", back);
++        EXPECT_LOG("boost: said", log, "pipeline prewarm tail: load boost over: ");
++        EXPECT_TRUE("boost: every task once", each_once(items_now(), all)); EXPECT("boost: the position is the seed's end", first_line(NT - 1) + 1, state_next());
++        EXPECT_TRUE("boost: the run is let go", g_tail_run == nil);
++        // hot: the boost does nothing, and one that runs ends
++        [fm removeItemAtPath:g_state error:nil]; atomic_store(&th_value, 2);
++        log = start("2", "background", 0, 0); mtl_load_boost(1); usleep(300000);
++        EXPECT("boost at thermal state serious: no worker", 0, g_tail_run ? (long)atomic_load(&g_tail_run->boosted) : 0); EXPECT("boost at serious: no seed library loaded", libs_upto(10), atomic_load(&g_gate->calls));
++        mtl_load_boost(0); atomic_store(&th_value, 0); EXPECT("boost hot: finishes once cool", 1, wait_idle(60)); (void)log_since();
++        EXPECT_TRUE("boost hot: every task once", each_once(items_now(), all));
++        // a boost the game never ends: over at its limit; and one that began before the tail did
++        [fm removeItemAtPath:g_state error:nil];
++        mtl_load_boost(1); EXPECT_TRUE("boost before the tail: it stands", boost_on());
++        log = start("2", "background", libs_upto(20) + 1, 30000); (void)dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
++        EXPECT_TRUE("boost before the tail: its workers start with it", g_tail_run && atomic_load(&g_tail_run->boosters) == want);
++        atomic_store(&g_boost_until, bp_now()); dispatch_semaphore_signal(g_gate->release);   // the limit, without waiting for it
++        t0 = bp_now(); while (g_tail_run && atomic_load(&g_tail_run->boosters) && bp_now() - t0 < 20000000000ull) usleep(500);
++        c1 = atomic_load(&g_gate->calls); EXPECT("boost at its limit: the tail finishes without it", 1, wait_idle(60)); (void)log_since();
++        back = 1; for (unsigned i = c1 + 1; i <= atomic_load(&g_gate->calls); i++) back &= atomic_load(&g_gate->qos_of[i]) == QOS_CLASS_BACKGROUND;
++        EXPECT_TRUE("boost at its limit: background QoS again", back); EXPECT_TRUE("boost at its limit: every task once", each_once(items_now(), all));
++        mtl_load_boost(0);
++        // the app in the background: none
++        mtl_load_boost(1); mtl_warm_pause(1); EXPECT_TRUE("boost with the graphics suspended: none", !boost_stands()); mtl_warm_pause(0); mtl_load_boost(0);
++    }
+     g_dev = g_gate->device; g_warm_thermal = NULL;
+     [fm removeItemAtPath:g_dir error:nil];
+     printf("t_pso_tail_workers: %d checks, %d failed; %s\n", checks, failed, mode);
+diff --git a/dm/host/hle.h b/dm/host/hle.h
+--- a/dm/host/hle.h
++++ b/dm/host/hle.h
+@@ -133,6 +133,7 @@ void dm_heat_undock(int on);        // tell it (1) or take it back (0),
+ int dm_heat_undocked(void);         // whether that stands,
+ int dm_heat_took(uint64_t now, uint64_t *ns);   // and whether the game took it
+ void dm_heat_tv(int on);            // a TV shows the picture (front end, before its own dm_set_opmode): no handheld picture there
++void dm_load_screen(int on);        // hle_sdk16.c: the game shows a loading screen (nn::oe::SetCpuBoostMode FastLoad), or no longer does
+ int dm_thermal_script(void);        // DM_OE_SCRIPT thermal=<state>; -1: the device's own state counts
+ int dm_heat_gears_on(void); void dm_heat_gears_set(int on); int dm_heat_gear(void);   // hle_nvn.c: the setting, live, and the gear now (0 none, 1 handheld picture, 2 frame rate held)
+ void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -579,7 +579,7 @@ HLE_FORCE("_ZN2nn2oe27SetPerformanceConfigurationEi", "set the CPU/GPU clock con
+ }
+ 
+ // Scripted state changes (verify lifecycle / overheat downgrade without a window): DM_OE_SCRIPT="focus=3@10,focus=1@20,opmode=0@30" (second N); bg=1 / bg=0 run the whole background round trip (see script_bg);
+-// thermal=2 / thermal=0 set the thermal state the heat gearbox reads, tv=1 / tv=0 what a front end does when a TV takes the picture
++// thermal=2 / thermal=0 set the thermal state the heat gearbox reads, load=1 / load=0 a loading screen of the game's (hle_sdk16.c), tv=1 / tv=0 what a front end does when a TV takes the picture
+ // Time counts from the game's first notification fetch. Coexists with front end calls.
+ #include <unistd.h>
+ // bg=1 / bg=0: the whole "to background / back to foreground" sequence, in the same order as the scene lifecycle in front_ios.m (resign active -> enter background; enter foreground -> become active), minus the audio session reset iOS does on returning.
+@@ -601,8 +601,9 @@ static void *oe_script(void *arg) {
+         else if (!strcmp(key, "opmode")) dm_set_opmode(v);
+         else if (!strcmp(key, "bg")) script_bg(v);
+         else if (!strcmp(key, "thermal")) { LOG("DM_OE_SCRIPT: thermal state %d", v); atomic_store(&g_script_thermal, v); }
++        else if (!strcmp(key, "load")) dm_load_screen(v);
+         else if (!strcmp(key, "tv")) { dm_heat_tv(v); if (v) dm_set_opmode(1); }
+-        else die("DM_OE_SCRIPT unknown key '%s' (focus / opmode / bg / thermal / tv)", key);
++        else die("DM_OE_SCRIPT unknown key '%s' (focus / opmode / bg / thermal / load / tv)", key);
+     }
+     return NULL;
+ }
+diff --git a/dm/host/hle_sdk16.c b/dm/host/hle_sdk16.c
+--- a/dm/host/hle_sdk16.c
++++ b/dm/host/hle_sdk16.c
+@@ -13,7 +13,26 @@
+ #include <unistd.h>
+ 
+ // ---------- oe ----------
+-HLE_FORCE("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE", "CPU boost mode; the host does not scale clocks", void, h_oe_CpuBoost, int m) { (void)m; }
++// CpuBoostMode 1 (FastLoad): the game shows a loading screen. The console then raises its CPU clock and drops the GPU's to a tenth, so a game says it at the start of a load and takes it back
++// (Normal, 0) before it draws again. The host scales no clocks; it uses the time to build the pipelines the game will draw with after the load (nvn_mtl.m mtl_load_boost), and logs how
++// long each load took. Repeated calls with the mode in force are no new load
++__attribute__((weak)) void mtl_load_boost(int on) { (void)on; }   // nvn_mtl.m; host unit tests have no graphics
++void dm_load_screen(int on) {   // also DM_OE_SCRIPT load=1 / load=0 (hle_oe.c)
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t t0, total; static unsigned n;
++    pthread_mutex_lock(&mu);
++    uint64_t now = now_ns();
++    if (on && !t0) {
++        t0 = now | 1; n++;
++        LOG("oe: loading screen %u: the game asks for a faster CPU (SetCpuBoostMode FastLoad), %.1f s after launch", n, (now - g_t0_ns) / 1e9);
++        mtl_load_boost(1);
++    } else if (!on && t0) {
++        total += now - t0;
++        LOG("oe: loading screen %u over after %.1f s (%.1f s in all)", n, (now - t0) / 1e9, total / 1e9);
++        t0 = 0; mtl_load_boost(0);
++    }
++    pthread_mutex_unlock(&mu);
++}
++HLE_FORCE("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE", "CPU boost mode; the host does not scale clocks, FastLoad speeds the pipeline prewarm up while it lasts", void, h_oe_CpuBoost, int m) { dm_load_screen(m == 1); }
+ // DisplayVersion = char[16] (the application's display version): the 16-byte string from control.nacp (+0x3060), as Horizon serves it (Fate/hollow ataraxia REMASTERED 1.0.2 ships
+ // "1.0.2 b723" and parses the trailing build number 723 for its savedata version check); without control data (dumps / NUPs), falls back to the profile's build rows by main's build ID, else 1.0.0
+ HLE_FORCE("_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", "display version (from control.nacp, else the main build ID)", void, h_oe_DispVer, char *v) {
+diff --git a/dm/host/tests/t_notify_sched.c b/dm/host/tests/t_notify_sched.c
+--- a/dm/host/tests/t_notify_sched.c
++++ b/dm/host/tests/t_notify_sched.c
+@@ -16,6 +16,7 @@ static void *test_guest_sym(const char *name);
+ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) { (void)why; (void)then; (void)arg; }   // oe::ExecuteProgram: not exercised here
+ void dm_host_shutdown(const char *why) { (void)why; }
+ void dm_hid_opmode_changed(void) {}   // hle_hid.c: the npads follow the mode; not exercised here
++void dm_load_screen(int on) { (void)on; }   // hle_sdk16.c
+ unsigned dm_account_pushed_users(void) { return 0; }
+ int dm_sdk_ounce(void) { return 0; }   // loader.c and hle_vi.c (oe::GetDefaultDisplayResolution); not exercised here
+ int dm_vi_docked_res(int *w, int *h) { (void)w; (void)h; return 0; }
+diff --git a/dm/host/tests/t_oe.c b/dm/host/tests/t_oe.c
+--- a/dm/host/tests/t_oe.c
++++ b/dm/host/tests/t_oe.c
+@@ -25,6 +25,7 @@ void hle_signal_system_event(void *g) { (void)g; ev_sig = 1; }
+ void hle_clear_system_event(void *g) { (void)g; ev_sig = 0; }
+ static int hid_moves;   // hle_hid.c signals the npads' style events there; here only that a mode change reports to it
+ void dm_hid_opmode_changed(void) { hid_moves++; }
++void dm_load_screen(int on) { (void)on; }   // hle_sdk16.c
+ static int ounce, tv_w, tv_h;   // a Switch 2 SDK (loader.c) and the docked TV tier (hle_vi.c): 0 when the tier is not known
+ int dm_sdk_ounce(void) { return ounce; }
+ int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode_told() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
+diff --git a/dm/ios/Sources/player_env.h b/dm/ios/Sources/player_env.h
+--- a/dm/ios/Sources/player_env.h
++++ b/dm/ios/Sources/player_env.h
+@@ -26,7 +26,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
+         "DM_HOME_QUIT", "DM_HOME_QUIT_TEXT", "DM_HTML", "DM_HUD_PER_LAYER",
+         "DM_IMU_DELAY", "DM_JC1", "DM_JC1_SIDE", "DM_KBD_PLAYER",
+         "DM_KEYMAP", "DM_LANG", "DM_LAN_PEERS", "DM_LAUNCHER",
+-        "DM_LAUNCHER_BUNDLE_ID", "DM_LINK_VTICK", "DM_MAC_COMPOSITED", "DM_MAC_MENU_L10N",
++        "DM_LAUNCHER_BUNDLE_ID", "DM_LINK_VTICK", "DM_LOAD_BOOST", "DM_MAC_COMPOSITED", "DM_MAC_MENU_L10N",
+         "DM_MAC_MENU_LANG", "DM_MAC_MENU_TEXT", "DM_MEM_CAP_GB", "DM_MENU_BUTTON",
+         "DM_METAL_HUD", "DM_MIC", "DM_MIC_DEVICE", "DM_MIC_GAIN",
+         "DM_MOTION", "DM_MOTION_HID", "DM_MTL_MAX_CONCURRENT_COMPILE", "DM_NDVE_ENGINE",
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1541,6 +1541,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - a run without a window (headless, or `DM_PSO_PREPARE=0`) compiles the same few dozen to few hundred bases again at every start, and area loads stall on them (a draw waits in `pso_get` → `arch_capture` → `MTLCompiler`), although each run compiled them before. The run's last lines say `pipeline archive at exit: 425 pipelines not written yet, not all written in time: those left are built again at the next start (968 ms)`, or `[RED] graceful exit not done in 1.5 seconds, exiting at once` with no archive line at all. → [A run that ends in its prewarm loses what it compiled](../reference/rendering.md#a-run-that-ends-in-its-prewarm-loses-what-it-compiled)
+ - a start after some play spends minutes in the prepare step and the log says `pipeline archive compacted: N files of bases with a vertex layout gave M bases to the files just written and were removed`: Ocarina of Time on an M4, 9 files of play beside a compaction's 5 made the next start capture 8,543 bases again, 713 s before the first frame (PR #1880); after a cold start's 80 files, 762 s (A cold start leaves a file per timer flush, issue #1747). → [Archive lookups asked every file, so a few files made a start compile every base again](../reference/rendering.md#archive-lookups-asked-every-file-so-a-few-files-made-a-start-compile-every-base-again)
+ - the first start of an app with a big prewarm list sits in the prepare step ("Preparing shaders") for minutes with MTLCompilerService at full CPU: Ocarina of Time (40,154 lines) took 450-475 s on an M5 Max with an empty device archive, and the log says `pipeline prepare: … bases N compiled`. The start after it takes the bases from `pso_archive` in seconds. → [A first start builds every base of the prewarm list before the first frame](../reference/rendering.md#a-first-start-builds-every-base-of-the-prewarm-list-before-the-first-frame)
++- the first frames after a load compile what they draw with on the submit thread while the prewarm tail, which has those pipelines in its list, has barely begun: Plants vs. Zombies: Battle for Neighborville spent 24.6 s of its first 300 frames compiling on an iPhone 15 Pro, and the tail had done 123 of its 1,845 tasks in 55 s (2 workers at background QoS, which iOS keeps on the efficiency cores). → [The load boost](../reference/rendering.md#the-load-boost)
+ - after an iOS update, every start of the app logs one `[RED] pipeline archive file …/pso_archive/<file>.mtl4a not usable (deployment target for architecture applegpu_g18p found in archive … is not compatible with current OS)` per file of the device's archive (Ocarina of Time on an iPhone 17 after iOS 27.2.1: 121 files, at every start until PR #2539 removed them), and the device builds the prewarm lists' bases and mesh pipelines again: at the prepare step for the listed ones, at their first draw in play for the others (`pipelines up to frame N: … bases compiled 17 / 12872 ms`, and `4 / 45122 ms` in Castle Town, in windows that ran at 12-22 fps). The archive bundled with the app still opens. → [An iPhone builds its prewarm lists' pipelines again after an iOS update](../reference/rendering.md#an-iphone-builds-its-prewarm-lists-pipelines-again-after-an-ios-update)
+ - the NSP script's `[RED] prewarm pipelines: the host's prebuild tool failed (see …/logs/pso_prewarm_mac.log); the app is packed without them and builds them on its first start`, though the tool's log ends at `pipeline prebuild: N files (… MB) for the app to bundle in …` with 0 failed; the tool's crash report (`EXC_BREAKPOINT`) has the main thread in `mtl_arch_save` under `exit` → `__cxa_finalize_ranges`, and the crashing thread on `dm.nvn.pso-archive` in `localeconv_l` ← `strtod_l` ← `libllvm-flatbuffers` ← `-[_MTL4PipelineDataSetSerializer serializeAsPipelinesScriptWithError:]` ← `prewarm_script` ← `arch_write_file`. Not every build: one of two of the same inputs. → [Captures still queued on the harvest queue left out of a waiting flush](../reference/rendering.md#captures-still-queued-on-the-harvest-queue-left-out-of-a-waiting-flush)
+ - on steady frames (`DM_NVN_POOL_MARK_SKIP=1`), dispatches of bindless texture-pool compute kernels compile synchronously on the submit thread (hundreds of pipelines, 20–40 s total with 0.1–2.4 s frame hitches), `pso_user.tsv` stays empty, and `arch_sweep` deletes the device archive file holding those pipelines at the next start so the compile-and-sweep cycle repeats every other session. → [Steady-frame bindless compute pipelines missed prewarm and were swept from the archive](../reference/rendering.md#steady-frame-bindless-compute-pipelines-missed-prewarm-and-were-swept-from-the-archive)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -155,6 +155,7 @@ DM_LAUNCHER	switch	`0` skips the iOS settings screen or the Mac settings window
+ DM_LAUNCHER_BUNDLE_ID	switch	`=<bundle id>`: the launcher the Mac's Home menu shows on Back to console mode (`DM_HOME_MENU_LAUNCHER`): the game hands it the activation before it hides, and opens it when it is not running. Unset, macOS shows the app behind the game
+ DM_LAUNCH_PARAM	path	File whose bytes `oe::TryPopLaunchParameter` returns once; `oe::ExecuteProgram` sets it for the program it starts; a relaunch removes it
+ DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
++DM_LOAD_BOOST	switch	`=<seconds>` (0 to 600, default 60; `0`: off): the longest time the pipeline prewarm tail runs with more workers at utility QoS (`nvn_load_boost.h`: half of what Metal compiles side by side at most, fewer beside a load that uses the CPU) while the game shows a loading screen, which it says with `nn::oe::SetCpuBoostMode` FastLoad; none at thermal state serious or above (engine-patches-next/0712)
+ DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
+ DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO` only in native fullscreen on a mirrored display to work around macOS Direct-to-Display purple-band flicker (`front_mac.m`, issue #1821); `1` forces non-opaque (WindowServer composited) on every display; `0` forces opaque
+ DM_MAC_MENU_L10N	path	`=<file>` overrides the bundled `mac_menu_l10n.json` catalog used by the Mac host for its 10-language menu bar, Cheats panel, Amiibo picker and Controller Mapping panel
+@@ -350,7 +351,7 @@ DM_NVN_WAITS	diagnostic	`=1` turns on the wait ledger: every place a host or gam
+ DM_NVN_WT_SUBREGION	switch	`1` (default) stages block-linear `nvnTextureWriteTexels` sub-region updates on already-uploaded packaged textures directly into reusable shared staging slabs and blits only the updated rectangles to Metal on submission start; `0` falls back to patching guest pool storage and full texture re-upload
+ DM_NVN_ZBLOCK	diagnostic	`=1` logs (`[zb]`) the all-zero blocks per level of each ASTC texture uploaded on the CPU (magenta when drawn); `=<folder>` also writes the raw storage of the first one per format and size
+ DM_OBSOLETE	path	Folder the pipeline archive moves the files no pipeline was taken from into, under `<date time> <archive folder>/` (`arch_sweep`); the Mac run command sets `<id>_build/obsolete`, which the NSP script's next successful build empties. Unset (the app), they are removed
+-DM_OE_SCRIPT	diagnostic	Scripted applet state changes at given seconds, `key=value@seconds,…` with keys `focus`, `opmode`, `bg` (`bg=1` / `bg=0` run the whole background round trip), `thermal` (the thermal state the heat gearbox reads: 0 nominal to 3 critical) and `tv` (a TV takes the picture, 1 / 0), e.g. `bg=1@20,bg=0@25`
++DM_OE_SCRIPT	diagnostic	Scripted applet state changes at given seconds, `key=value@seconds,…` with keys `focus`, `opmode`, `bg` (`bg=1` / `bg=0` run the whole background round trip), `thermal` (the thermal state the heat gearbox reads: 0 nominal to 3 critical), `load` (a loading screen of the game's, 1 / 0) and `tv` (a TV takes the picture, 1 / 0), e.g. `bg=1@20,bg=0@25`
+ DM_OODLE_HOST	path	The Mac host binary that `shader_split.py` runs in its Oodle tool mode to decode Trinity packs (`ONEPACK` files); set by the NSP script
+ DM_OODLE_JOB	path	`=<job file>`: the host runs the game's own Oodle decoder on every record of the job file right before `nnMain`, writes `<job file>.out` and exits (Unreal shader archives)
+ DM_OODLE_MODULES	path	The rewritten modules the Mac host's Oodle tool mode loads when `shader_split.py` decodes Trinity packs; set by the NSP script
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -2179,6 +2179,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+ - **See also:** [Archive lookups asked every file](#archive-lookups-asked-every-file-so-a-few-files-made-a-start-compile-every-base-again), [Metal's archiver store filled by one flush period](#metals-archiver-store-filled-by-one-flush-period).
+ - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [Cuphead](../../dm/games/0100A5C00D162000/README.md).
+ 
++### The load boost
++
++- **Symptom:** the first frames after a load compile what they draw with on the submit thread while the prewarm tail, which has those pipelines in its list, has barely begun: Plants vs. Zombies: Battle for Neighborville spent 24.6 s of its first 300 frames compiling on an iPhone 15 Pro, and the tail had done 123 of its 1,845 tasks in 55 s (2 workers at background QoS, which iOS keeps on the efficiency cores).
++- **Cause:** the tail is quiet for the frames' sake, and nothing told it that no frame was being made. The game says so: `nn::oe::SetCpuBoostMode` FastLoad (1) at the start of a load and Normal (0) at its end, which the host took and ignored. On the console FastLoad raises the CPU clock and drops the GPU's to a tenth, so a game does not stay in it while it draws.
++- **Fix:** `dm_load_screen` (`hle_sdk16.c`) logs each loading screen and its length, and `mtl_load_boost` (`nvn_mtl.m`) adds workers at utility QoS to the tail's own while it lasts: at most half of what Metal compiles side by side (2 of 4 on an iPhone 15 Pro), and no more than a third of the cores the process itself leaves idle (`nvn_load_boost.h`, from the process's CPU time, five looks a second). The order stays: this device's list (`pso_user.tsv`), the playtests' shaders, the rest. It ends with the signal; after `DM_LOAD_BOOST` seconds (60), for a game that never takes it back; at thermal state serious; on the tail's memory floor or the OS's memory pressure.
++- **Who says it:** every program of Super Mario 3D All-Stars (0.4-0.5 s at start), and the four games with a recorded usage manifest: 2, 7, 2 and 18 calls in their first minute (Hades, Breath of the Wild, `0100A3D008C5C000`, Tears of the Kingdom). DEAD OR ALIVE Xtreme 3 Scarlet does not import it.
++- **Why not Metal's whole count:** on an M1 Pro, a load of 1, 2 or 4 threads at user-initiated QoS (read 4 MB, inflate, hash) beside never-seen pipelines at utility QoS. The quiet tail builds 0.8 to 1.3 pipelines a second and costs the load nothing measurable. Eight workers build 9 to 15 a second and slow the load by 5 to 19%; four, 7 to 12 and 2 to 12%; two, 5 to 6.4 and 0 to 7%; one, 3 and 0 to 1%. At user-initiated QoS eight workers made a load of CPU work take five to eight times as long. The rule gives two workers beside a load of one or two threads and one beside four: measured with the tail's own two beside them, 7.3, 7.0 and 4.0 pipelines a second where the tail alone built 1.2 to 1.4, for a load 1.6, 2.2 and 3.1% longer. Not measured on a device.
++- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pso_tail_workers` (section 7: more loads side by side and at utility QoS while it lasts, background QoS after it, every task once, none when hot or suspended, the limit, a boost begun before the tail) and `t_load_boost` (the rule). On the Mac, `DM_OE_SCRIPT=load=1@10,load=0@20`.
++
+ ### An iPhone builds its prewarm lists' pipelines again after an iOS update
+ 
+ - **Symptom:** after an iOS update, every start of the app logs one `[RED] pipeline archive file …/pso_archive/<file>.mtl4a not usable (deployment target for architecture applegpu_g18p found in archive … is not compatible with current OS)` per file of the device's archive (Ocarina of Time on an iPhone 17 after iOS 27.2.1: 121 files, at every start until [PR #2539](https://github.com/seedds/nxnative/pull/2539) removed them), and the device builds the prewarm lists' bases and mesh pipelines again: at the prepare step for the listed ones, at their first draw in play for the others (`pipelines up to frame N: … bases compiled 17 / 12872 ms`, and `4 / 45122 ms` in Castle Town, in windows that ran at 12-22 fps). The archive bundled with the app still opens.

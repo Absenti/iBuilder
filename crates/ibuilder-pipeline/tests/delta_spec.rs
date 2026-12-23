@@ -259,9 +259,23 @@ impl ModsHost for FakeMods {
         self.calls.lock().unwrap().push("remove".into());
         let _ = fs::remove_dir_all(docs.join("games").join(tid).join("mods-exefs"));
     }
-    fn mark_applied(&self, docs: &Path, tid: &str, _log: &dyn Log) -> Result<(), ModsFailure> {
+    fn signature(&self, _docs: &Path, _tid: &str) -> Result<String, ModsFailure> {
+        // what the mods hold now: the patched copy a build made counts as a later change
+        let calls = self.calls.lock().unwrap();
+        Ok(format!("sig after {} call(s)", calls.len()))
+    }
+    fn mark_applied(
+        &self,
+        docs: &Path,
+        tid: &str,
+        seen: Option<&str>,
+        _log: &dyn Log,
+    ) -> Result<(), ModsFailure> {
         self.calls.lock().unwrap().push("mark".into());
-        write(docs.join("games").join(tid).join("mods.applied"), "sig");
+        write(
+            docs.join("games").join(tid).join("mods.applied"),
+            seen.expect("the signature taken before the plan"),
+        );
         Ok(())
     }
     fn apply_boot(
@@ -341,12 +355,26 @@ fn stage_2_asks_the_mods_plan_keys_the_cache_by_it_and_rewrites_the_patched_copy
     assert_eq!(
         mods.calls(),
         vec![
+            format!("plan {STID} quiet=false"), // records the build ids, which the signature needs (C2-C-1.17)
             format!("plan {STID} quiet=false"),
+            format!("boot {STID}"),
             "apply main".into(),
             "remove".into(),
-            "mark".into()
-        ]
+        ],
+        "the cheats are joined after the plan and before the rewrite reads them (C-5.7)"
     );
+    assert!(
+        fx.env.get("DM_CHEATS").is_none(),
+        "the boot's switches stay the boot's"
+    );
+    // C-5.9: a build stopped after stage 2 keeps the previous framework: nothing is applied until the new one is stamped
+    let applied = fx.p(&format!("games/{STID}/mods.applied"));
+    assert!(!applied.exists());
+    ibuilder_pipeline::mods::mark_applied(&mut fx.ctx);
+    let marks = |m: &FakeMods| m.calls().iter().filter(|c| *c == "mark").count();
+    assert_eq!(marks(&mods), 1);
+    ibuilder_pipeline::mods::mark_applied(&mut fx.ctx);
+    assert_eq!(marks(&mods), 1, "once per rewrite");
     assert_eq!(
         fs::read(out.join("main/main.patched.bin")).unwrap(),
         b"PATCHED COPY.patched.bin"
@@ -355,6 +383,11 @@ fn stage_2_asks_the_mods_plan_keys_the_cache_by_it_and_rewrites_the_patched_copy
     assert!(
         !fx.p(&format!("games/{STID}/mods-exefs")).exists()
             && fx.p(&format!("games/{STID}/mods.applied")).is_file()
+    );
+    // the signature is the one of before the plan this build uses: a mod changed while the build runs still shows "Rebuild to apply"
+    assert_eq!(
+        fs::read_to_string(fx.p(&format!("games/{STID}/mods.applied"))).unwrap(),
+        "sig after 1 call(s)"
     );
     // py: "do_rewrite: the same set again is taken from the cache (no second rewrite)"
     std::fs::remove_dir_all(&out).unwrap();
@@ -366,9 +399,10 @@ fn stage_2_asks_the_mods_plan_keys_the_cache_by_it_and_rewrites_the_patched_copy
     assert_eq!(
         mods.calls(),
         vec![
+            format!("plan {STID} quiet=false"), // records the build ids, which the signature needs (C2-C-1.17)
             format!("plan {STID} quiet=false"),
+            format!("boot {STID}"),
             "remove".into(),
-            "mark".into()
         ],
         "no patched copy is made for a cache hit"
     );
@@ -675,6 +709,29 @@ impl Rewriter for Refusing {
     fn rewrite(&self, _req: &RewriteRequest<'_>, _v: &View<'_>) -> ibuilder_pipeline::Result<()> {
         Err(ibuilder_pipeline::PipelineError::failed(self.0))
     }
+}
+
+struct Versioned(&'static str);
+impl Rewriter for Versioned {
+    fn rewrite(&self, _req: &RewriteRequest<'_>, _v: &View<'_>) -> ibuilder_pipeline::Result<()> {
+        Ok(())
+    }
+    fn code_version(&self) -> &str {
+        self.0
+    }
+}
+
+#[test]
+fn a_corrected_rewriter_makes_a_new_rewrite_key() {
+    let (mut fx, _rw) = rewrite_fixture(None);
+    let src = fx.p("exe/main");
+    let mut key = |v| {
+        fx.ctx.adapters.rewriter = Arc::new(Versioned(v));
+        rewrite_key(&fx.ctx, &src, "").unwrap().unwrap()
+    };
+    let (none, a, b) = (key(""), key("a"), key("b"));
+    assert!(none != a && a != b, "{none} {a} {b}");
+    assert_eq!(key("a"), a);
 }
 
 #[test]

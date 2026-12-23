@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index b3630f1..d509c16 100644
+index 2c290fa6..eb49dab0 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -540,7 +540,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
+@@ -684,7 +684,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
              atomic_store(&g_warm_compile_only, 1);
              atomic_store(&g_warm_running, 1);
              long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[manifest], &lines);
@@ -11,7 +12,7 @@ index b3630f1..d509c16 100644
              warm_finish();
              EXPECT("compact compile-only: recaptured compacted entries", 1, atomic_load(&g_compacted) >= 1);
              EXPECT("compact compile-only: no compaction failure", 0, atomic_load(&g_compact_bad));
-@@ -753,7 +753,7 @@ static void ndve_lazy_case(NSString *dir) {
+@@ -1152,7 +1152,7 @@ static void ndve_lazy_case(NSString *dir) {
          EXPECT("NDVE convolution handed back to the game: its pipeline", 1, ps != nil);
          EXPECT("NDVE convolution handed back: function and argument encoder as a full load's", 1,
                 lazy->fn != nil && !lazy->fn_lazy && lazy->arg_len == eager->arg_len && (lazy->ae != nil) == (eager->ae != nil) && [lazy->fn.name isEqualToString:eager->fn.name]);
@@ -20,7 +21,7 @@ index b3630f1..d509c16 100644
          EXPECT("NDVE convolution: its pipeline kept", 1, hm_get_id(&g_cps, &k) == ps);
          EXPECT("NDVE convolution: the next dispatch finds it", 1, dispatch_pso(lazy) == ps);
      }
-@@ -794,9 +794,9 @@ static void ab_case(NSString *dir) {
+@@ -1193,9 +1193,9 @@ static void ab_case(NSString *dir) {
      EXPECT("NDVE convolution prewarmed in full", 1, conv && conv->fn && !conv->fn_lazy);
      for (NvShader *sh in @[pool ?: (id)NSNull.null, conv ?: (id)NSNull.null]) {
          if ((id)sh == NSNull.null) continue;
@@ -33,7 +34,7 @@ index b3630f1..d509c16 100644
      [g_shmap removeObjectForKey:@"ba079f68ae288dba"];
      g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
 diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
-index 589de7c..3ef5d95 100644
+index 589de7c0..3ef5d95c 100644
 --- a/dm/gfx/tests/t_vk_msl_src.m
 +++ b/dm/gfx/tests/t_vk_msl_src.m
 @@ -87,7 +87,7 @@ int main(int argc, char **argv) { @autoreleasepool {
@@ -46,7 +47,7 @@ index 589de7c..3ef5d95 100644
      NSError *ce = nil;
      CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
 diff --git a/dm/host/tests/t_oodle.c b/dm/host/tests/t_oodle.c
-index 5964d68..8224888 100644
+index 5964d689..82248881 100644
 --- a/dm/host/tests/t_oodle.c
 +++ b/dm/host/tests/t_oodle.c
 @@ -8,6 +8,10 @@ static module_t test_modules[1];

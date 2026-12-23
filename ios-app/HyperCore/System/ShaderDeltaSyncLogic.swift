@@ -10,6 +10,8 @@ enum ShaderDeltaSyncLogic {
     static let maxPsoRows = 200_000
     static let maxRecordPayloadBytes: UInt64 = 65 * 1024 * 1024
     static let streamChunkSize = 256 * 1024
+    /// The largest delta file a device fetches: what is larger is sent in several (`exportCasDelta`'s `maxBytes`).
+    static let maxDeltaBytes: Int64 = 512 * 1024 * 1024
     static let packMagic = Data("DMSBCASP".utf8)
     static let idxMagic = Data("DMSBIDX2".utf8)
     static let packVersion: UInt32 = 1
@@ -197,14 +199,16 @@ enum ShaderDeltaSyncLogic {
 
     /// Streams only `DMSBCASP` records whose digest is NOT in `excludeDigests` from `packURL` / `idxURL`
     /// into `deltaOutURL` using constant memory (never loads the pack or delta into RAM).
-    /// Returns `(exportedCount, skippedCount, bytes, digests)`: `digests` are the records really written into the delta (an index entry whose
+    /// The delta stops before `maxBytes` (`more`: records are left for another one, made with this one's digests excluded too).
+    /// Returns `(exportedCount, skippedCount, bytes, digests, more)`: `digests` are the records really written into the delta (an index entry whose
     /// record is out of bounds or unreadable is left out, so it is not announced as sent).
     static func exportCasDelta(
         packURL: URL,
         idxURL: URL,
         excludeDigests: Set<String>,
-        deltaOutURL: URL
-    ) throws -> (exported: Int, skipped: Int, bytes: Int64, digests: Set<String>) {
+        deltaOutURL: URL,
+        maxBytes: Int64 = maxDeltaBytes
+    ) throws -> (exported: Int, skipped: Int, bytes: Int64, digests: Set<String>, more: Bool) {
         let idxData = try Data(contentsOf: idxURL)
         guard let entries = parseIndexLog(idxData) else {
             throw NSError(domain: "ShaderDeltaSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "index CAS illisible"])
@@ -233,6 +237,7 @@ enum ShaderDeltaSyncLogic {
         var skipped = 0
         var totalBytes: Int64 = 0
         var written: Set<String> = []
+        var more = false
         for e in sorted {
             if excludeDigests.contains(e.digest) {
                 skipped += 1
@@ -244,6 +249,11 @@ enum ShaderDeltaSyncLogic {
                   e.totalLen <= fileSize - e.offset else { continue }
             try fh.seek(toOffset: e.offset)
             guard let magic = try fh.read(upToCount: 8), magic == packMagic else { continue }
+            guard Int64(e.totalLen) <= maxBytes else { continue }
+            if totalBytes + Int64(e.totalLen) > maxBytes || exported >= maxDigestCount {
+                more = true
+                break
+            }
             try copyStreamBytes(from: fh, offset: e.offset, length: e.totalLen, to: outFH)
             exported += 1
             totalBytes += Int64(e.totalLen)
@@ -260,7 +270,7 @@ enum ShaderDeltaSyncLogic {
             }
             keepTmp = true
         }
-        return (exported, skipped, totalBytes, exported > 0 ? written : [])
+        return (exported, skipped, totalBytes, exported > 0 ? written : [], more)
     }
 
     /// Streams and validates every `DMSBCASP` record in `deltaURL` (constant memory, overflow-safe)

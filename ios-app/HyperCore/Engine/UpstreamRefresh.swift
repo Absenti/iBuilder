@@ -37,6 +37,7 @@ final class UpstreamRefresh: ObservableObject {
     struct PassResult {
         var updated = 0
         var failed = 0
+        var deferred = 0
         var rateLimited = false
         var error: String?
         var commit = ""
@@ -141,10 +142,11 @@ final class UpstreamRefresh: ObservableObject {
     }
 
     private func start(ids: [String], force: Bool, indexOnly: Bool, titles: Int, busy: Bool, automatic: Bool, completion: (() -> Void)? = nil) {
-        guard UpstreamProfiles.enabled else { return }
-        guard !running else { return }
+        guard UpstreamProfiles.enabled else { completion?(); return }
+        guard !running else { completion?(); return }
         if busy {
-            if !automatic { say(String(localized: "Un build ou un jeu tourne : la mise à jour attend qu'il soit fini."), error: false) }
+            if !automatic { say(String(localized: "Un build ou un jeu tourne : réessaie quand il sera fini."), error: false) }
+            completion?()
             return
         }
         running = true
@@ -194,30 +196,69 @@ final class UpstreamRefresh: ObservableObject {
             switch g["status"] as? String {
             case "updated": r.updated += 1
             case "failed": r.failed += 1
+            case "deferred": r.deferred += 1
             default: break
             }
+        }
+        if r.deferred > 0 {
+            r.log.append("refresh: \(r.deferred) game(s) deferred to the next pass")
         }
         if let e = r.error { r.log.append("refresh: \(e)") }
         return r
     }
 
-    private func report(_ r: PassResult, indexOnly: Bool) {
+    nonisolated static func summaryMessage(for r: PassResult, indexOnly: Bool) -> (text: String, isError: Bool) {
         let short = String(r.commit.prefix(12))
         if r.rateLimited {
-            say(String(localized: "GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard."), error: true)
+            return (String(localized: "GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard."), true)
         } else if let e = r.error {
-            say(String(localized: "Mise à jour impossible : \(e)"), error: true)
+            return (String(localized: "Mise à jour impossible : \(e)"), true)
         } else if indexOnly {
-            say(String(localized: "Liste mise à jour (commit \(short))."), error: false)
+            return (String(localized: "Liste mise à jour (commit \(short))."), false)
+        } else if r.updated > 0 && r.deferred > 0 {
+            let text: String
+            if r.updated == 1 {
+                text = r.deferred == 1
+                    ? String(localized: "1 jeu a des tables plus récentes (commit \(short)), et 1 autre reste à vérifier : touche de nouveau pour continuer.")
+                    : String(localized: "1 jeu a des tables plus récentes (commit \(short)), et \(r.deferred) autres restent à vérifier : touche de nouveau pour continuer.")
+            } else {
+                text = r.deferred == 1
+                    ? String(localized: "\(r.updated) jeux ont des tables plus récentes (commit \(short)), et 1 autre reste à vérifier : touche de nouveau pour continuer.")
+                    : String(localized: "\(r.updated) jeux ont des tables plus récentes (commit \(short)), et \(r.deferred) autres restent à vérifier : touche de nouveau pour continuer.")
+            }
+            return (text, false)
         } else if r.updated == 1 {
-            say(String(localized: "1 jeu a des tables plus récentes (commit \(short)) : elles servent au prochain lancement."), error: false)
+            return (String(localized: "1 jeu a des tables plus récentes (commit \(short)) : elles servent au prochain lancement."), false)
         } else if r.updated > 1 {
-            say(String(localized: "\(r.updated) jeux ont des tables plus récentes (commit \(short)) : elles servent au prochain lancement."), error: false)
+            return (String(localized: "\(r.updated) jeux ont des tables plus récentes (commit \(short)) : elles servent au prochain lancement."), false)
+        } else if r.failed > 0 && r.deferred > 0 {
+            let text: String
+            if r.failed == 1 {
+                text = r.deferred == 1
+                    ? String(localized: "1 jeu n'a pas pu être vérifié et 1 autre reste à vérifier ; le log dit pourquoi.")
+                    : String(localized: "1 jeu n'a pas pu être vérifié et \(r.deferred) autres restent à vérifier ; le log dit pourquoi.")
+            } else {
+                text = r.deferred == 1
+                    ? String(localized: "\(r.failed) jeux n'ont pas pu être vérifiés et 1 autre reste à vérifier ; le log dit pourquoi.")
+                    : String(localized: "\(r.failed) jeux n'ont pas pu être vérifiés et \(r.deferred) autres restent à vérifier ; le log dit pourquoi.")
+            }
+            return (text, true)
         } else if r.failed > 0 {
-            say(String(localized: "\(r.failed) jeux n'ont pas pu être vérifiés ; le log dit pourquoi."), error: true)
+            return (r.failed == 1 ? String(localized: "1 jeu n'a pas pu être vérifié ; le log dit pourquoi.")
+                                  : String(localized: "\(r.failed) jeux n'ont pas pu être vérifiés ; le log dit pourquoi."), true)
+        } else if r.deferred > 0 {
+            let text = r.deferred == 1
+                ? String(localized: "Premiers jeux à jour (commit \(short)), mais 1 jeu reste à vérifier : touche de nouveau pour continuer.")
+                : String(localized: "Premiers jeux à jour (commit \(short)), mais \(r.deferred) jeux restent à vérifier : touche de nouveau pour continuer.")
+            return (text, false)
         } else {
-            say(String(localized: "Tout est à jour (commit \(short))."), error: false)
+            return (String(localized: "Tout est à jour (commit \(short))."), false)
         }
+    }
+
+    private func report(_ r: PassResult, indexOnly: Bool) {
+        let summary = Self.summaryMessage(for: r, indexOnly: indexOnly)
+        say(summary.text, error: summary.isError)
     }
 
     private func say(_ text: String, error: Bool) {

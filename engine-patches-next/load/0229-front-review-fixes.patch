@@ -1,0 +1,583 @@
+The review of 0217, 0218, 0220, 0222, 0223 and 0224: a game's alert that UIKit drops, or that goes with its screen, no longer blocks the game's thread, and a quit ends that
+thread (front_answer.h); a failed HTML page is closed; a clip Photos refuses is kept in Documents/clips and a failed one is removed, front_capture_writing says when the app may
+end; a cheat is never written on another one's row, and the on half of a pair keeps its own state; nothing calls setenv any more while the game runs.
+
+--- a/load/cheats_keep.h
++++ b/load/cheats_keep.h
+@@ -12,16 +12,13 @@
+     return [[NSString alloc] initWithBytes:b length:n encoding:NSUTF8StringEncoding] ?: s;
+ }
+ // @[mod, name in the mod's file] for the nth cheat the engine calls `name` (0 for the first), from <build>.origin.tsv, whose rows are
+-// "joined name, mod, name" in the file's order. nil: not a cheat of a mod.
++// "joined name, mod, name" in the file's order. nil: not a cheat of a mod, or fewer rows of that name than expected (never another one's).
+ static inline NSArray<NSString *> *ck_origin(NSString *origin, NSString *name, int nth) {
+-    NSArray<NSString *> *last = nil;
+     for (NSString *line in [origin componentsSeparatedByString:@"\n"]) {
+         NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+-        if (c.count < 3 || ![ck_engine_name(c[0]) isEqualToString:name]) continue;
+-        last = @[c[1], c[2]];
+-        if (nth-- == 0) break;
++        if (c.count >= 3 && [ck_engine_name(c[0]) isEqualToString:name] && nth-- == 0) return @[c[1], c[2]];
+     }
+-    return last;
++    return nil;
+ }
+ // mods.tsv with the row `cheat<TAB>mod<TAB>name<TAB>0|1` replaced or added.
+ static inline NSString *ck_set(NSString *text, NSArray<NSString *> *cheat, BOOL on) {
+--- a/load/cheats_menu.m
++++ b/load/cheats_menu.m
+@@ -18,6 +18,8 @@
+ extern const char *dm_cheat_why_at(int i) __attribute__((weak_import));
+ extern int dm_cheat_kind_at(int i) __attribute__((weak_import));   // 0 a plain row, 1 master, 2 disabled, 3 a label
+ extern int dm_cheat_on_at(int i) __attribute__((weak_import));
++extern int dm_cheat_nth_at(int i) __attribute__((weak_import));    // how many earlier rows have its name, {masters} apart
++extern int dm_cheat_flags_at(int i) __attribute__((weak_import));
+ extern int dm_cheat_pair_at(int i) __attribute__((weak_import));   // the other half of an "on" / "off" pair, -1 none
+ extern void dm_cheat_toggle(int i) __attribute__((weak_import));
+ extern const char *dm_cheats_dir_path(void) __attribute__((weak_import));
+@@ -26,10 +28,7 @@
+ // Which cheat of which mod the engine's row i is (ck_origin), nil for a file somebody put in DM_CHEATS by hand.
+ static NSArray<NSString *> *cheats_menu_origin(NSString *origin, int i)
+ {
+-    const char *name = dm_cheat_name_at(i);
+-    int nth = 0;
+-    for (int k = 0; k < i; k++) if (dm_cheat_kind_at(k) != 1 && !strcmp(dm_cheat_name_at(k), name)) nth++;   // {masters} have no row there
+-    return ck_origin(origin, @(name) ?: @"", nth);
++    return ck_origin(origin, @(dm_cheat_name_at(i)) ?: @"", dm_cheat_nth_at ? dm_cheat_nth_at(i) : 0);
+ }
+ // Keep row i's new state in mods.tsv (the folder's parent holds it). An "on" / "off" pair is one switch for the engine, which turns
+ // the other half off by itself: its row is written too, or both halves would be on at the next start and the last of the file would win.
+@@ -46,7 +45,8 @@
+     text = ck_set(text, cheat, on);
+     int half = dm_cheat_pair_at ? dm_cheat_pair_at(i) : -1;
+     NSArray<NSString *> *other = half >= 0 ? cheats_menu_origin(origin, half) : nil;
+-    if (other && ![other isEqual:cheat]) text = ck_set(text, other, NO);   // off, or on for the one pass that puts the game's code back
++    // the off half may be on for the one pass that puts the game's code back: never kept as on here
++    if (other && ![other isEqual:cheat]) text = ck_set(text, other, dm_cheat_on_at(half) && dm_cheat_flags_at && !(dm_cheat_flags_at(half) & 16 /* DM_CHEAT_PAIR_OFF */));
+     [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+     fprintf(stderr, "[cheats] menu: %s -> %s (kept in mods.tsv)\n", dm_cheat_name_at(i), on ? "on" : "off");
+ }
+--- a/load/front_answer.h
++++ b/load/front_answer.h
+@@ -0,0 +1,30 @@
++// load/front_answer.h — a game's thread waiting for an alert, so that it can never wait for ever (tested on the Mac:
++// load/tests/test_front_answer.m).
++//
++// UIKit drops a presentation without a word when the screen under it is coming or going, and an alert goes with the screen that holds it:
++// in both cases no button is ever pressed. Every action of the alert holds the FrontAnswer and nobody else does, so an alert that is gone
++// without a choice lets go of it, and that answers too. When the player quits, the thread ends here instead of coming back to a game
++// whose memory is gone (hle_thread_teardown.inc).
++#pragma once
++#import <Foundation/Foundation.h>
++#include <stdatomic.h>
++
++int dm_teardown_is_parking(void);
++void dm_teardown_check_current_thread(void);
++
++@interface FrontAnswer : NSObject
++- (instancetype)initWith:(dispatch_semaphore_t)s;
++- (void)give;
++@end
++@implementation FrontAnswer { dispatch_semaphore_t _s; }
++- (instancetype)initWith:(dispatch_semaphore_t)s { if ((self = [super init])) _s = s; return self; }
++- (void)give { if (_s) dispatch_semaphore_signal(_s); _s = nil; }   // main thread, once
++- (void)dealloc { [self give]; }
++@end
++
++static _Atomic int g_front_quit;   // a game's thread was ended while it waited: no alert is to come up any more
++static void front_answer_wait(dispatch_semaphore_t s)
++{
++    while (dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)))
++        if (dm_teardown_is_parking()) { atomic_store(&g_front_quit, 1); dm_teardown_check_current_thread(); return; }
++}
+--- a/load/front_capture.m
++++ b/load/front_capture.m
+@@ -10,6 +10,7 @@
+ #import <Photos/Photos.h>
+ #import <ReplayKit/ReplayKit.h>
+ #import "front_host.h"
++#include <stdatomic.h>
+ 
+ // ReplayKit is deprecated from iOS 27 (ScreenCaptureKit replaces it) but is what the device's iOS 26 floor has; the calls stay until the floor moves.
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@@ -30,11 +31,11 @@
+     return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) { (void) ctx; [v drawViewHierarchyInRect:v.bounds afterScreenUpdates:NO]; }];
+ }
+ 
+-static void with_photos_access(void (^go)(void)) {
++static void with_photos_access(void (^go)(void), void (^refused)(void)) {
+     void (^answer)(PHAuthorizationStatus) = ^(PHAuthorizationStatus st) {
+         dispatch_async(dispatch_get_main_queue(), ^{
+             if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited) go();
+-            else front_toast(front_l10n(@"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos", @"Photos access is off: allow adding photos in Settings > Privacy > Photos"));
++            else { if (refused) refused(); front_toast(front_l10n(@"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos", @"Photos access is off: allow adding photos in Settings > Privacy > Photos")); }
+         });
+     };
+     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:answer];
+@@ -58,7 +59,7 @@
+                 front_toast(ok ? front_l10n(@"Capture enregistrée dans Photos", @"Screenshot saved to Photos") : front_l10n(@"Impossible d'enregistrer la capture", @"The screenshot could not be saved"));
+             });
+         }];
+-    });
++    }, nil);
+ }
+ // A controller's Share / Capture button.
+ void dm_pad_share_pressed(void) { dispatch_async(dispatch_get_main_queue(), ^{ take_screenshot(); }); }
+@@ -135,30 +136,37 @@
+         }];
+     }
+ }
+-// A clip's file goes to Photos and is removed once it is there; one Photos refused stays where it is.
+-static void clip_to_photos(NSURL *url, NSString *saved) {
++// A clip is written to Documents/clips, goes to Photos and is removed once it is there: one Photos refuses stays where the player finds it.
++static NSURL *clip_url(void) {
++    NSString *dir = [front_documents_dir() stringByAppendingPathComponent:@"clips"];
++    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"clip-%lld-%u.mp4", (long long) NSDate.date.timeIntervalSince1970, arc4random() % 1000]]];
++}
++static void clip_to_photos(NSURL *url, NSString *saved, void (^settled)(void)) {
+     with_photos_access(^{
+         [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{ [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url]; }
+                                         completionHandler:^(BOOL ok, NSError *e) {
+             (void) e; if (ok) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
++            if (settled) settled();
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 fprintf(stderr, "[front_pad] clip %s\n", ok ? "saved to Photos" : "not saved");
+                 front_toast(ok ? saved : front_l10n(@"Impossible d'enregistrer le clip", @"The clip could not be saved"));
+             });
+         }];
+-    });
++    }, settled);
+ }
+ static void export_clip(NSTimeInterval seconds) API_AVAILABLE(ios(15.0)) {
+-    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"clip-%u.mp4", arc4random()]]];
++    NSURL *url = clip_url();
+     [RPScreenRecorder.sharedRecorder exportClipToURL:url duration:seconds completionHandler:^(NSError *e) {
+         dispatch_async(dispatch_get_main_queue(), ^{
+             if (e) {
++                [NSFileManager.defaultManager removeItemAtURL:url error:nil];   // what was begun of it
+                 // ReplayKit's buffer can be shorter than asked for: take what it allows once
+                 if (seconds > 15) { fprintf(stderr, "[front_pad] a %.0f s clip was refused (%s): trying 15 s\n", seconds, e.localizedDescription.UTF8String); export_clip(15); return; }
+                 fprintf(stderr, "[front_pad] the clip could not be exported: %s\n", e.localizedDescription.UTF8String);
+                 front_toast(front_l10n(@"Aucun clip enregistré : le buffer était désactivé ou vide", @"No clip could be saved: the buffer was off or empty")); return;
+             }
+-            clip_to_photos(url, [NSString stringWithFormat:front_l10n(@"Les %lld dernières secondes sont dans Photos", @"The last %lld seconds are in Photos"), (long long)llround(seconds)]);
++            clip_to_photos(url, [NSString stringWithFormat:front_l10n(@"Les %lld dernières secondes sont dans Photos", @"The last %lld seconds are in Photos"), (long long)llround(seconds)], nil);
+         });
+     }];
+ }
+@@ -182,6 +190,10 @@
+ // front_capture_stop when the app stays open, the preview sheet offers it once the game's screen is gone; front_capture_stop_closing
+ // when the app closes with the game, there is no time for a sheet and the clip goes straight to Photos (or stays in Documents/clips
+ // when Photos refuses it). A second call does nothing.
++static _Atomic int g_writing;
++// 1 while front_capture_stop_closing's clip is written, then given to Photos: the app ends the process once it is 0, and does not wait for
++// ever (Photos may be asking the player): from the end of the writing on, the clip is in Documents/clips whatever happens. Any thread.
++__attribute__((visibility("default"))) int front_capture_writing(void) { return atomic_load(&g_writing); }
+ static void capture_end(BOOL app_closes) {
+     g_ended = YES;
+     RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
+@@ -192,12 +204,11 @@
+     if (!g_recording) return;
+     g_recording = NO;
+     if (app_closes) {
+-        NSString *dir = [front_documents_dir() stringByAppendingPathComponent:@"clips"];
+-        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+-        NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"clip-%lld.mp4", (long long) NSDate.date.timeIntervalSince1970]]];
++        NSURL *url = clip_url();
++        atomic_store(&g_writing, 1);
+         [r stopRecordingWithOutputURL:url completionHandler:^(NSError *e) {
+-            if (e) { fprintf(stderr, "[front_pad] the clip was not kept: %s\n", e.localizedDescription.UTF8String); return; }
+-            clip_to_photos(url, front_l10n(@"Clip enregistré dans Photos", @"Clip saved to Photos"));
++            if (e) { [NSFileManager.defaultManager removeItemAtURL:url error:nil]; atomic_store(&g_writing, 0); fprintf(stderr, "[front_pad] the clip was not kept: %s\n", e.localizedDescription.UTF8String); return; }
++            clip_to_photos(url, front_l10n(@"Clip enregistré dans Photos", @"Clip saved to Photos"), ^{ atomic_store(&g_writing, 0); });
+         }];
+         return;
+     }
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -46,6 +46,7 @@
+ #import "DmLayout.h"
+ #import "front_host.h"
+ #import "front_logic.h"
++#import "front_answer.h"
+ #include "cheats_menu.m"   // with_cheats_menu(): the gear's Cheats submenu over the engine's dm_cheat* calls, one translation unit with this file
+ 
+ UIView *dm_gamepad_view(CGRect frame);                  // DmGamepad.m
+@@ -204,14 +205,10 @@
+     });
+ }
+ 
+-// A retained UIView (the caller takes the reference), or NULL off the main thread.
+-DM_EXPORT void *dm_front_pad_create(double width, double height)
++// The words of DmGamepad.m, which reads them from the environment: set as the app loads the host, before any thread of the game exists to
++// read the environment meanwhile. What the app or the game's settings have set stays.
++__attribute__((constructor)) static void pad_words_at_load(void)
+ {
+-    if (!NSThread.isMainThread) {
+-        fprintf(stderr, "[front_pad] dm_front_pad_create called off the main thread: no gamepad\n");
+-        return NULL;
+-    }
+-    live_note_watch();
+     // The official front end's quit prompt (hold − and + for two seconds) is not linked: its hint would promise a way out
+     // that does not exist here. Empty turns it off (DmGamepad.m DM_PAD_QUIT_HINT); the gear's menu has "Quit game".
+     setenv("DM_PAD_QUIT_HINT", "", 0);
+@@ -222,6 +219,16 @@
+                                      front_l10n(@"Appuie sur un bouton de chaque manette pour rejoindre la partie.", @"Press a button on each controller to join."),
+                                      front_l10n(@"Joueurs : {joined} sur {min}", @"Players: {joined} of {min}"),
+                                      front_l10n(@"Terminé", @"Done"), front_l10n(@"Annuler", @"Cancel")] componentsJoinedByString:@"\n"].UTF8String, 0);
++}
++
++// A retained UIView (the caller takes the reference), or NULL off the main thread.
++DM_EXPORT void *dm_front_pad_create(double width, double height)
++{
++    if (!NSThread.isMainThread) {
++        fprintf(stderr, "[front_pad] dm_front_pad_create called off the main thread: no gamepad\n");
++        return NULL;
++    }
++    live_note_watch();
+     UIView *pad = dm_gamepad_view(CGRectMake(0, 0, width, height));
+     g_fps_pad = pad;
+     fprintf(stderr, "[front_pad] the touch gamepad is up (layout %d: 0 = 2D, 1 = 3D, 2 = Tap)\n", dm_pad_layout());
+@@ -279,9 +286,9 @@
+ 
+ // The choice is kept for the next start too: the game's settings file (Documents/games/<id>/settings.tsv, what the
+ // settings sheet writes and the boot reads), found beside DM_SAVE (Documents/games/<id>/save).
++// Only the file: the game's threads read the environment meanwhile, which setenv is not safe with. What must change now has its own setter.
+ static void setting_keep(const char *env, const char *value)
+ {
+-    setenv(env, value, 1);
+     const char *save = getenv("DM_SAVE");
+     if (!save || !*save) return;
+     NSString *path = [[NSString stringWithUTF8String:save].stringByDeletingLastPathComponent stringByAppendingPathComponent:@"settings.tsv"];
+@@ -319,15 +326,16 @@
+ 
+ // The pad layout is the game's: Tap picked in one handheld game must not start every other one without buttons, which is what the
+ // engine's own preference (DmPadLayout, one for the whole app) did. DmGamepad.m asks with -1 and tells a pick (0 the pad, 2 Tap);
+-// at the start it reads DM_PROF_PAD_LAYOUT, which the game's settings give from this same row.
++// at the start it reads DM_PROF_PAD_LAYOUT, which the game's settings give from this same row. The answer: 1 kept here, 2 the pad or
++// 3 Tap picked since the start, for a pad made again.
+ int dm_pad_layout_keep(int layout)
+ {
++    static int picked = 1;
+     if (layout >= 0) {
+-        const char *v = layout == 2 ? "tap" : "2d";
+-        setting_keep("pad_layout_preset", v);
+-        setenv("DM_PROF_PAD_LAYOUT", v, 1);   // a pad made again before the next start
++        picked = layout == 2 ? 3 : 2;
++        setting_keep("pad_layout_preset", layout == 2 ? "tap" : "2d");
+     }
+-    return 1;
++    return picked;
+ }
+ 
+ static UIAction *toggle(NSString *title, NSString *symbol, BOOL on, void (^set)(BOOL))
+@@ -505,6 +513,21 @@
+     return vc;
+ }
+ 
++void dm_gamepad_reset(void);   // DmGamepad.m: release what the pad holds while an alert has the screen
++// Presents an alert once the screen on top can take one: UIKit drops it while that screen, or the one just closed over it, is still moving.
++// After 5 s it is given up, and the alert goes, which answers for it (front_answer.h).
++static void alert_present(UIAlertController *a, int tries)
++{
++    if (atomic_load(&g_front_quit)) return;   // the player quit meanwhile: not over the app
++    UIViewController *vc = top_view_controller();
++    if (vc && !vc.presentedViewController && !vc.isBeingPresented && !vc.isBeingDismissed && vc.viewIfLoaded.window) {
++        dm_gamepad_reset();
++        [vc presentViewController:a animated:YES completion:nil];
++    } else if (tries > 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ alert_present(a, tries - 1); });
++    else fprintf(stderr, "[front_pad] an alert of the game found no screen to be shown on\n");
++}
++
+ // ---- software keyboard (front.h front_text_input; front_ios.m's alert) --------------------------------------------------
+ // Confirm: 1 and the UTF-8 text in out; cancel: 0; no game window (front_metal_layer() NULL): -1, nothing shown. The calling
+ // (guest) thread waits; the guest clock keeps running, as on the Switch (hle_swkbd.c freezes it itself for the inline keyboard).
+@@ -520,17 +543,17 @@
+     NSString *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
+     dispatch_async(dispatch_get_main_queue(), ^{
++        FrontAnswer *answer = [[FrontAnswer alloc] initWith:done];
+         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
++        __weak UIAlertController *weak = ac;   // its own actions must not hold it
+         [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
+         [ac addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+-            (void) x; r = 1; text = ac.textFields.firstObject.text; dispatch_semaphore_signal(done); }]];
++            (void) x; r = 1; text = weak.textFields.firstObject.text; [answer give]; }]];
+         [ac addAction:[UIAlertAction actionWithTitle:front_l10n(@"Annuler", @"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+-            (void) x; dispatch_semaphore_signal(done); }]];
+-        UIViewController *vc = top_view_controller();
+-        if (!vc) { dispatch_semaphore_signal(done); return; }
+-        [vc presentViewController:ac animated:YES completion:nil];
++            (void) x; [answer give]; }]];
++        alert_present(ac, 20);
+     });
+-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
++    front_answer_wait(done);
+     if (!r) return 0;
+     snprintf(out, (size_t) out_cap, "%s", text.UTF8String ? text.UTF8String : "");
+     return 1;
+@@ -541,13 +564,11 @@
+ {
+     fprintf(stderr, "front end: save data write failed errno=%d, telling the player\n", err);
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        UIViewController *vc = top_view_controller();
+-        if (!vc) return;
+         NSString *m = err == 28 /* ENOSPC */ ? front_l10n(@"Le stockage est plein : ta progression n'a pas été enregistrée. Libère de la place (Réglages › Général › Stockage), puis sauvegarde à nouveau.", @"Storage is full, so progress was not saved. Free up space (Settings > General > Storage) and save again.")
+                                              : [NSString stringWithFormat:front_l10n(@"La sauvegarde a échoué (erreur %lld) : ta progression n'a pas été enregistrée.", @"Saving failed (error %lld); progress was not saved."), (long long) err];
+         UIAlertController *a = [UIAlertController alertControllerWithTitle:front_l10n(@"Échec de la sauvegarde", @"Save failed") message:m preferredStyle:UIAlertControllerStyleAlert];
+         [a addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+-        [vc presentViewController:a animated:YES completion:nil];
++        alert_present(a, 20);
+     });
+ }
+ 
+@@ -645,7 +666,6 @@
+ // Each was a generated stand-in answering 0: for front_user_select that is "user slot 0" even with no user yet.
+ #import <AVFoundation/AVFoundation.h>
+ #include "front.h"
+-void dm_gamepad_reset(void);   // DmGamepad.m: release what the pad holds while an alert has the screen
+ 
+ // front_ios.m: the audio session's output channel count (hle_audio.c opens 6 channels when it is 6 or more, else 2).
+ DM_EXPORT int dm_ios_output_channels(void) { return (int) AVAudioSession.sharedInstance.outputNumberOfChannels; }
+@@ -656,30 +676,30 @@
+ {
+     if (!front_metal_layer() || NSThread.isMainThread) return FRONT_USER_CANCEL;
+     __block int result = FRONT_USER_CANCEL;
++    NSData *held = [NSData dataWithBytes:users length:sizeof *users * (size_t) MAX(count, 0)];   // the caller's, gone if its thread ends at the quit
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        UIViewController *vc = top_view_controller();
+-        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
++        const front_user *list = held.bytes;
++        FrontAnswer *answer = [[FrontAnswer alloc] initWith:done];
+         UIAlertController *alert = [UIAlertController alertControllerWithTitle:front_l10n(@"Choisis un utilisateur", @"Choose a user")
+                                                                        message:front_l10n(@"Choisis qui va jouer. Chaque utilisateur garde sa propre progression.", @"Choose who will play. Each user keeps separate progress.")
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+         for (int i = 0; i < count; i++) {
+-            int slot = users[i].slot;
+-            NSString *title = [NSString stringWithFormat:users[i].open ? front_l10n(@"%@ (utilisateur %lld), en cours", @"%@ (user %lld), in use") : front_l10n(@"%@ (utilisateur %lld)", @"%@ (user %lld)"),
+-                               [NSString stringWithUTF8String:users[i].nickname] ?: @"", (long long) (slot + 1)];
++            int slot = list[i].slot;
++            NSString *title = [NSString stringWithFormat:list[i].open ? front_l10n(@"%@ (utilisateur %lld), en cours", @"%@ (user %lld), in use") : front_l10n(@"%@ (utilisateur %lld)", @"%@ (user %lld)"),
++                               [NSString stringWithUTF8String:list[i].nickname] ?: @"", (long long) (slot + 1)];
+             [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+-                (void) a; result = slot; dispatch_semaphore_signal(done); }]];
++                (void) a; result = slot; [answer give]; }]];
+         }
+         if (allow_create) [alert addAction:[UIAlertAction actionWithTitle:front_l10n(@"Ajouter un utilisateur", @"Add user") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+-            (void) a; result = FRONT_USER_CREATE; dispatch_semaphore_signal(done); }]];
++            (void) a; result = FRONT_USER_CREATE; [answer give]; }]];
+         if (allow_skip) [alert addAction:[UIAlertAction actionWithTitle:front_l10n(@"Passer", @"Skip") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+-            (void) a; result = FRONT_USER_SKIP; dispatch_semaphore_signal(done); }]];
++            (void) a; result = FRONT_USER_SKIP; [answer give]; }]];
+         [alert addAction:[UIAlertAction actionWithTitle:front_l10n(@"Annuler", @"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+-            (void) a; dispatch_semaphore_signal(done); }]];
+-        dm_gamepad_reset();
+-        [vc presentViewController:alert animated:YES completion:nil];
++            (void) a; [answer give]; }]];
++        alert_present(alert, 20);
+     });
+-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
++    front_answer_wait(done);
+     return result;
+ }
+ 
+@@ -705,7 +725,9 @@
+ {
+     g_web_box = box;
+     // The page holds the game's input while it is up: with nowhere to show it, the game gets the "no page" answer instead of waiting for it.
+-    if (!web_place(box)) dm_web_failed("no game view to put it over");
++    // web_apple.m starts the page's input right after this: it is closed as soon as that is done, the game no longer does it for a failed page.
++    // Asked for before the game is told: told first, it could open its next page in between, and that one would be closed.
++    if (!web_place(box)) { front_web_close(); dm_web_failed("no game view to put it over"); }
+ }
+ DM_EXPORT void front_web_detach(UIView *box) { (void) box; g_web_box = nil; }
+ // The picture went to a TV or came back while a page is up: the page follows it (called from the layout).
+@@ -725,14 +747,11 @@
+     __block int shown = -1;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        UIViewController *vc = top_view_controller();
+-        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }   // a refused presentation would never answer
++        FrontAnswer *answer = [[FrontAnswer alloc] initWith:done];
+         UIAlertController *a = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+-        [a addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void) x; dispatch_semaphore_signal(done); }]];
+-        shown = 1;
+-        dm_gamepad_reset();
+-        [vc presentViewController:a animated:YES completion:nil];
++        [a addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void) x; shown = 1; [answer give]; }]];
++        alert_present(a, 20);
+     });
+-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
++    front_answer_wait(done);
+     return shown;
+ }
+--- a/load/front_tv.m
++++ b/load/front_tv.m
+@@ -8,7 +8,8 @@
+ //   dm_front_pad_layout_tv   the pad over the whole phone screen, the layout the engine calls onTV: bigger controls, no
+ //                            picture rectangle, no touch to the game's touch screen (the game is docked there).
+ //   dm_front_tv_attached     the console mode follows the display: docked while a TV shows the picture (the game renders
+-//                            its docked 1080p), the player's own mode again when it is gone; the phone's haptics on a press.
++//                            its docked 1080p), the player's own mode again when it is gone. A press is felt on the phone
++//                            as everywhere: on, unless the player turned it off.
+ //
+ // Main thread only, like any UIKit view.
+ #import <UIKit/UIKit.h>
+@@ -19,7 +20,6 @@
+ 
+ void dm_gamepad_arrange(UIView *view, DmLayout layout);   // DmGamepad.m
+ void dm_gamepad_opmode_changed(void);                     // DmGamepad.m
+-void dm_gamepad_touch_feedback(bool on);                  // DmGamepad.m
+ int dm_opmode(void);                                      // hle_hid.c / hle.h
+ void dm_set_opmode(int m);
+ 
+@@ -55,8 +55,6 @@
+ {
+     if (on) {
+         tv_mode(front_tv_on(&g_mode_was, dm_opmode()));   // docked, as a Switch is on a TV
+-        const char *haptics = getenv("DM_TOUCH_HAPTICS");   // a press is felt on the phone: the only feedback with the picture elsewhere, unless the player turned it off
+-        if (!(haptics && !atoi(haptics))) dm_gamepad_touch_feedback(true);
+         fprintf(stderr, "[front_tv] the picture is on an external display: docked, the phone is the controller\n");
+     } else if (g_mode_was >= 0) {
+         tv_mode(front_tv_off(&g_mode_was));
+--- a/load/tests/pad_harness/stubs.c
++++ b/load/tests/pad_harness/stubs.c
+@@ -44,3 +44,24 @@
+ void *g_harness_layer;
+ void *front_metal_layer(void) { return g_harness_layer; }
+ uint64_t mtl_present_count(void) { static uint64_t n; n += 60; return n; }   // the frame counter reads 60 fps
++int dm_teardown_is_parking(void) { return 0; }
++void dm_teardown_check_current_thread(void) {}
++void front_web_close(void) {}
++void dm_haptics_apple_set_sink(int p, void *sink) { (void) p; (void) sink; }
++void dm_host_mouse(float nx, float ny, float dx, float dy, int wx, int wy, uint32_t b, uint32_t f) { (void) nx; (void) ny; (void) dx; (void) dy; (void) wx; (void) wy; (void) b; (void) f; }
++int dm_joy_mouse_wanted(void) { return 0; }
++void dm_joy_attach(int p, uint32_t sides) { (void) p; (void) sides; }
++void dm_joy_set(int p, int side, uint64_t b, int32_t x, int32_t y) { (void) p; (void) side; (void) b; (void) x; (void) y; }
++void dm_joy_mouse(int p, int side, int32_t dx, int32_t dy, uint32_t s) { (void) p; (void) side; (void) dx; (void) dy; (void) s; }
++void dm_motion_clear_hid(int p) { (void) p; }
++void dm_motion_clear_joy(int p, int side) { (void) p; (void) side; }
++int dm_switch2_start(const void *front) { (void) front; return 0; }
++void dm_switch2_active(int on) { (void) on; }
++void *dm_switch2_pads(void) { return NULL; }
++void dm_switch2_rumble(const void *state) { (void) state; }
++void mtl_present_edr(float potential, float live) { (void) potential; (void) live; }
++void mtl_present_sharp_milli_set(int milli) { (void) milli; }
++int mtl_present_sharp_milli_get(void) { return 0; }
++int dm_cheat_nth_at(int i) { (void) i; return 0; }
++int dm_cheat_flags_at(int i) { (void) i; return 0; }
++int dm_cheat_pair_at(int i) { (void) i; return -1; }
+--- a/load/tests/run_tests.sh
++++ b/load/tests/run_tests.sh
+@@ -9,7 +9,7 @@
+ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+ rc=0
+ INC=(-I"$ENGINE/dm/ios/tests/pad_geometry" -I"$ENGINE/dm/ios/Sources" -I"$ENGINE/dm/host" -I"$HERE/..")
+-for t in touch_layout pad_remap front_logic cheats_keep touch_click; do
++for t in touch_layout pad_remap front_logic cheats_keep touch_click front_answer; do
+     [ -f "$HERE/test_$t.m" ] || continue
+     clang -x objective-c -fobjc-arc -Wall -Werror -Wno-unused-function "${INC[@]}" "$HERE/test_$t.m" -framework Foundation -framework CoreGraphics -o "$T/$t" || { echo "FAIL: $t did not build"; rc=1; continue; }
+     "$T/$t" || rc=1
+--- a/load/tests/test_cheats_keep.m
++++ b/load/tests/test_cheats_keep.m
+@@ -18,6 +18,7 @@
+         NSString *origin = [NSString stringWithFormat:@"Short\tM\tShort\n%@\tM\t%@\n%@\tN\t%@\n", a, a, b, b];
+         SAME(ck_engine_name(a), same);
+         if (![ck_origin(origin, same, 0) isEqual:@[@"M", a]] || ![ck_origin(origin, same, 1) isEqual:@[@"N", b]]) FAIL("a cut name did not find its own row");
++        if (ck_origin(origin, @"Short", 1) || ck_origin(origin, same, 2)) FAIL("a row past the last one of that name is another cheat's");
+         if (![ck_origin(origin, @"Short", 0) isEqual:@[@"M", @"Short"]]) FAIL("a whole name did not find its row");
+         if (ck_origin(origin, @"Other", 0) || ck_origin(nil, @"Short", 0)) FAIL("a row for a cheat of no mod");
+         if (g_fail == 0) printf("ok: cheats kept\n");
+--- a/load/tests/test_front_answer.m
++++ b/load/tests/test_front_answer.m
+@@ -0,0 +1,49 @@
++// load/front_answer.h on the Mac. Built and run by load/tests/run_tests.sh; every line starting with FAIL is a broken rule.
++#import "front_answer.h"
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++
++static _Atomic int g_parking, g_checked;
++int dm_teardown_is_parking(void) { return g_parking; }
++void dm_teardown_check_current_thread(void) { g_checked++; pthread_exit(NULL); }
++static int g_fail;
++#define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
++
++static _Atomic int g_back;
++static void *waiter(void *p) { @autoreleasepool { front_answer_wait((__bridge dispatch_semaphore_t) p); } g_back++; return NULL; }
++static BOOL comes(_Atomic int *v, int want) { for (int k = 0; k < 100 && *v < want; k++) usleep(10000); return *v == want; }
++
++int main(void) {
++    pthread_t t; void (^choice)(void) = nil;
++    dispatch_semaphore_t s = dispatch_semaphore_create(0);
++    @autoreleasepool {   // an alert's action holds the answer
++        FrontAnswer *a = [[FrontAnswer alloc] initWith:s];
++        choice = ^{ [a give]; };
++    }
++    pthread_create(&t, NULL, waiter, (__bridge void *) s); usleep(250000);
++    if (g_back) FAIL("the wait ended without an answer");
++    @autoreleasepool { choice(); }
++    if (!comes(&g_back, 1)) FAIL("a choice does not answer");
++    pthread_join(t, NULL);
++    choice = nil;
++    if (!dispatch_semaphore_wait(s, DISPATCH_TIME_NOW)) FAIL("one alert answered twice");
++
++    // UIKit dropped the alert, or it went with its screen: its actions go, nobody pressed one
++    dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
++    @autoreleasepool { FrontAnswer *a = [[FrontAnswer alloc] initWith:s2]; choice = ^{ [a give]; }; }
++    pthread_create(&t, NULL, waiter, (__bridge void *) s2); usleep(50000);
++    @autoreleasepool { choice = nil; }
++    if (!comes(&g_back, 2)) { FAIL("a dropped alert leaves the game waiting"); return 1; }
++    pthread_join(t, NULL);
++
++    if (g_front_quit) FAIL("quit seen without one");
++    // the player quits while the alert is up: the thread ends here
++    dispatch_semaphore_t s3 = dispatch_semaphore_create(0);
++    pthread_create(&t, NULL, waiter, (__bridge void *) s3); usleep(50000);
++    g_parking = 1;
++    if (!comes(&g_checked, 1) || g_back != 2 || !g_front_quit) { FAIL("the thread outlives the quit"); return 1; }
++    pthread_join(t, NULL);
++    if (g_fail == 0) printf("ok: answers\n");
++    return g_fail > 100 ? 100 : g_fail;
++}
+--- a/load/tests/test_touch_click.m
++++ b/load/tests/test_touch_click.m
+@@ -8,12 +8,13 @@
+ #define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
+ typedef struct { int ms, n; float x; } ev;
+ 
+-// Plays the touch events, and the calls the code asks for between them, one ms at a time: the buttons as they change, "L" "R" "-"
+-static NSString *play(const ev *e, int count) {
++// Plays the touch events, and the calls the code asks for between them (or, `busy`, a call at every ms: late timers of earlier touches),
++// one ms at a time: the buttons as they change, "L" "R" "-". n -1: the touch is cancelled
++static NSString *play(const ev *e, int count, BOOL busy) {
+     DmTouchClick c = {0}; NSMutableString *s = [NSMutableString string]; uint32_t was = 0; int due = -1, n = 0; float x = 0;
+     for (int ms = 0, k = 0; ms < 1000; ms++) {
+-        BOOL step = ms == due;
+-        while (k < count && e[k].ms == ms) { n = e[k].n; x = e[k].x; k++; step = YES; }
++        BOOL step = ms == due || busy;
++        while (k < count && e[k].ms == ms) { n = MAX(e[k].n, 0); x = e[k].x; if (e[k].n < 0) dm_touch_click_cancel(&c); k++; step = YES; }
+         if (!step) continue;
+         int again; uint32_t b = dm_touch_click(&c, n, x, 0, 5000 + (uint64_t) ms, &again);
+         due = again ? ms + again : -1;
+@@ -21,7 +22,7 @@
+     }
+     return s;
+ }
+-#define PLAY(want, ...) do { const ev e[] = {__VA_ARGS__}; NSString *got = play(e, sizeof e / sizeof e[0]); if (![got isEqualToString:@want]) FAIL("line %d: %s, not %s", __LINE__, got.UTF8String, want); } while (0)
++#define PLAY(want, ...) do { const ev e[] = {__VA_ARGS__}; for (int busy = 0; busy < 2; busy++) { NSString *got = play(e, sizeof e / sizeof e[0], busy); if (![got isEqualToString:@want]) FAIL("line %d: %s, not %s", __LINE__, got.UTF8String, want); } } while (0)
+ 
+ int main(void) {
+     @autoreleasepool {
+@@ -29,6 +30,8 @@
+         PLAY("R-", {0, 2, 100}, {60, 0, 0});
+         PLAY("L-", {0, 1, 100}, {40, 0, 0});                                         // a quick tap is still seen
+         PLAY("L-", {0, 1, 100}, {300, 0, 0});                                        // a finger held
++        PLAY("", {0, 1, 100}, {30, -1, 0});                                          // iOS took the touch for a gesture of its own: no click
++        PLAY("L-", {0, 1, 100}, {200, -1, 0});
+         PLAY("L-L-", {0, 1, 100}, {40, 0, 0}, {120, 1, 100}, {160, 0, 0});           // two taps are two clicks
+         PLAY("R-R-", {0, 1, 100}, {20, 2, 100}, {80, 1, 100}, {200, 2, 100}, {260, 1, 100}, {270, 0, 0});   // one finger stays, the other taps twice
+         DmTouchClick c = {0}; int again;                                             // a drag presses as soon as it moves, before the wait ends

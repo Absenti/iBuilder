@@ -52,6 +52,7 @@ final class ExternalDisplay {
     /// Re-notifies the loaded host when an external display was already attached before `dlopen`.
     func syncHostAttachment() {
         guard onDisplay else { return }
+        InGameLiveBridge.heatOnTV(true)
         _ = gameapp_tv_attached(1)
     }
 
@@ -126,6 +127,7 @@ final class ExternalDisplay {
         w.isHidden = false   // without a window iOS goes on mirroring; not key, so the phone's window keeps the keyboard
         window = w
         owner.movePictureTo(tvVC.view, maxPixels: Self.maxPixels)
+        InGameLiveBridge.heatOnTV(true)
         _ = gameapp_tv_attached(1)
         log("l'image du jeu est sur l'écran, le téléphone est la manette")
     }
@@ -135,6 +137,7 @@ final class ExternalDisplay {
         window = nil
         if !gameEnding { owner?.movePictureBack() }
         _ = gameapp_tv_attached(0)
+        InGameLiveBridge.heatOnTV(false)
         w.isHidden = true
         w.rootViewController = nil
     }
@@ -232,5 +235,42 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             config.delegateClass = ExternalSceneDelegate.self
         }
         return config
+    }
+
+    /// The system keeps what this answer and the front view controller's both allow.  The game's screen sits in SwiftUI's hosting controller, which never
+    /// asks the controllers inside it, so the game's choice is applied here; with no game, the Info.plist's own list.
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        // the TV's window has its display's shape: a game locked upright is locked on the phone only
+        if window?.windowScene?.session.role == .windowExternalDisplayNonInteractive { return .all }
+        return GameOrientation.lock ?? (UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown)
+    }
+}
+
+/// « Orientation de l'écran » (`rotation` of the game's settings) while a game is on screen.  The host the app loads has no front end that reads `DM_ROTATION`.
+@MainActor
+enum GameOrientation {
+    /// What the game on screen allows; nil: no game, or « Auto ».
+    private(set) static var lock: UIInterfaceOrientationMask?
+
+    static func mask(row: String?) -> UIInterfaceOrientationMask? {
+        switch row {
+        case "landscape": return .landscape
+        case "portrait": return UIDevice.current.userInterfaceIdiom == .pad ? [.portrait, .portraitUpsideDown] : .portrait
+        default: return nil
+        }
+    }
+
+    /// Set when the game's screen appears, nil when it goes: the app then follows the device again.
+    static func apply(_ mask: UIInterfaceOrientationMask?) {
+        guard mask != lock else { return }
+        lock = mask
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes where scene.session.role == .windowApplication {
+            for window in scene.windows {
+                var vc = window.rootViewController
+                while let v = vc { v.setNeedsUpdateOfSupportedInterfaceOrientations(); vc = v.presentedViewController }
+            }
+            // turns the screen now, without waiting for the player to turn the device
+            if let mask { scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { RunJournal.app("orientation du jeu refusée par iOS : \($0.localizedDescription)") } }
+        }
     }
 }

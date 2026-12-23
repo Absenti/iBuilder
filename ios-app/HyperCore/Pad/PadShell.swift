@@ -33,6 +33,7 @@ struct PadShell: View {
     @ViewBuilder private var page: some View {
         ZStack {
             LibraryView()
+                .environment(\.padLibraryActive, tab == .library)
                 .opacity(tab == .library ? 1 : 0)
                 .allowsHitTesting(tab == .library)
                 .accessibilityHidden(tab != .library)
@@ -92,7 +93,10 @@ struct PadSidebar: View {
 
     private func navRow(_ item: RootView.Tab) -> some View {
         let on = tab == item
-        let count = PadLayout.navCount(item, games: library.games.count + library.imports.count, queued: queue.queuedCount,
+        let gameCount = item == .library
+            ? shelf.items(library: library, sources: sources, chain: chain, queue: queue).filter { !$0.isCompanion }.count
+            : 0
+        let count = PadLayout.navCount(item, games: gameCount, queued: queue.queuedCount,
                                        building: chain.buildRunning && chain.currentContainer != nil)
         let showRing = item == .build && (chain.running || prep.current != nil)
         let ringFrac = chain.running ? chain.stageFraction : prep.live.fraction
@@ -145,7 +149,7 @@ struct PadSidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(s.name), \(s.count) fichiers de jeu")
+        .accessibilityLabel(s.count == 1 ? Text("\(s.name), 1 fichier de jeu") : Text("\(s.name), \(s.count) fichiers de jeu"))
     }
 
     /// A bar of the space used on the device and what is free.

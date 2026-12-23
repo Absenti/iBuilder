@@ -1,0 +1,76 @@
+# Names of the controls (touch editor, controllers) in the app's language, and the editor's four buttons on one line each.
+
+--- a/load/front_edit.m	2026-12-21 12:58:08
++++ b/load/front_edit.m	2026-12-21 12:58:20
+@@ -80,7 +80,7 @@
+             }
+             CATextLayer *t = [CATextLayer layer];
+             t.fontSize = 11; t.alignmentMode = kCAAlignmentCenter; t.foregroundColor = UIColor.whiteColor.CGColor; t.contentsScale = UIScreen.mainScreen.scale;
+-            t.string = @(tl_titles[i]); t.shadowOpacity = 1; t.shadowRadius = 2; t.shadowOffset = CGSizeZero;
++            t.string = front_l10n(@(tl_titles_fr[i]), @(tl_titles[i])); t.shadowOpacity = 1; t.shadowRadius = 2; t.shadowOffset = CGSizeZero;
+             [self.layer addSublayer:t]; _name[i] = t;
+         }
+         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)];
+@@ -98,8 +98,9 @@
+ 
+ static UIButton *panel_button(NSString *title, NSString *aid, UIColor *tint, id target, SEL action) {
+     UIButtonConfiguration *c = UIButtonConfiguration.filledButtonConfiguration;
+-    c.title = title; c.baseBackgroundColor = tint; c.baseForegroundColor = UIColor.whiteColor; c.contentInsets = NSDirectionalEdgeInsetsMake(5, 10, 5, 10);
+-    c.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) { NSMutableDictionary *d = [a mutableCopy]; d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]; return d; };
++    c.title = title; c.baseBackgroundColor = tint; c.baseForegroundColor = UIColor.whiteColor; c.contentInsets = NSDirectionalEdgeInsetsMake(5, 6, 5, 6);
++    c.titleLineBreakMode = NSLineBreakByTruncatingTail;   // four words share the row in nine languages: smaller, and never on two lines
++    c.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) { NSMutableDictionary *d = [a mutableCopy]; d[NSFontAttributeName] = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; return d; };
+     UIButton *b = [UIButton buttonWithConfiguration:c primaryAction:nil];
+     [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside]; b.accessibilityIdentifier = aid;
+     return b;
+@@ -152,7 +153,7 @@
+ }
+ - (void)updatePanel {
+     BOOL has = _sel >= 0;
+-    _title.text = has ? [NSString stringWithFormat:@"%s", tl_titles[_sel]] : (g_set ? front_l10n(@"Portrait : glisse ou pince un contrôle", @"Portrait layout: drag or pinch a control") : front_l10n(@"Paysage : glisse ou pince un contrôle", @"Landscape layout: drag or pinch a control"));
++    _title.text = has ? front_l10n(@(tl_titles_fr[_sel]), @(tl_titles[_sel])) : (g_set ? front_l10n(@"Portrait : glisse ou pince un contrôle", @"Portrait layout: drag or pinch a control") : front_l10n(@"Paysage : glisse ou pince un contrôle", @"Landscape layout: drag or pinch a control"));
+     _size.enabled = has; _size.value = has ? g_tl.g[g_set][_sel].scale : 1;
+     _sizeValue.text = has ? [NSString stringWithFormat:@"%.0f%%", g_tl.g[g_set][_sel].scale * 100] : @"";
+     _opacityValue.text = [NSString stringWithFormat:@"%.0f%%", g_tl.opacity * 100];
+@@ -172,7 +173,7 @@
+                 _box[i][k].lineWidth = i == _sel ? 2.5 : 1.5;
+             } else _box[i][k].hidden = YES;
+         }
+-        if (g_boxes.n[i]) { CGRect r = g_boxes.box[i][0]; _name[i].frame = CGRectMake(CGRectGetMidX(r) - 40, CGRectGetMinY(r) - 18, 80, 14); _name[i].hidden = NO; }
++        if (g_boxes.n[i]) { CGRect r = g_boxes.box[i][0]; _name[i].frame = CGRectMake(CGRectGetMidX(r) - 70, CGRectGetMinY(r) - 18, 140, 14); _name[i].hidden = NO; }
+         else _name[i].hidden = YES;
+     }
+     [CATransaction commit];
+--- a/load/front_pads.m	2026-12-21 12:58:08
++++ b/load/front_pads.m	2026-12-21 12:58:08
+@@ -105,7 +105,7 @@
+     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+     int a = (int) ip.row, src = pr_source_of(&_map, a);
+     UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
+-    cfg.text = @(pr_titles[a]);
++    cfg.text = front_l10n(@(pr_titles_fr[a]), @(pr_titles[a]));
+     cfg.secondaryText = _waiting == a ? front_l10n(@"Appuie sur un bouton de la manette…", @"Press a button on the controller...") : src < 0 ? front_l10n(@"aucun", @"nothing") : @(k_where[src]);
+     if (_waiting == a) cfg.secondaryTextProperties.color = UIColor.systemOrangeColor;
+     else if (src != a) cfg.secondaryTextProperties.color = UIColor.systemBlueColor;   // changed
+--- a/load/pad_remap.h	2026-12-21 12:58:08
++++ b/load/pad_remap.h	2026-12-21 12:58:08
+@@ -16,6 +16,9 @@
+ // The buttons a player can assign, in the order the screen lists them, with the words it shows.
+ static const char *const pr_titles[IM_BUTTONS] = {"A", "B", "X", "Y", "Left stick click (L3)", "Right stick click (R3)", "L", "R", "ZL", "ZR",
+                                                     "+", "\xe2\x88\x92", "D-pad left", "D-pad up", "D-pad right", "D-pad down"};
++// The app's keys for the same words (front_l10n)
++static const char *const pr_titles_fr[IM_BUTTONS] = {"A", "B", "X", "Y", "Clic stick gauche (L3)", "Clic stick droit (R3)", "L", "R", "ZL", "ZR",
++                                                       "+", "\xe2\x88\x92", "Croix gauche", "Croix haut", "Croix droite", "Croix bas"};
+ 
+ // "A" .. "Down", "None", "Shake" -> the button index, -1 none, 63 shake, -2 unknown
+ static inline int pr_target(NSString *name) {
+--- a/load/touch_layout.h	2026-12-21 12:58:08
++++ b/load/touch_layout.h	2026-12-21 12:58:08
+@@ -18,6 +18,7 @@
+ enum { TL_LSTICK = 0, TL_DPAD, TL_FACE, TL_LSHOULDERS, TL_RSHOULDERS, TL_MINUS, TL_PLUS, TL_CLICKS, TL_N };
+ static const char *const tl_keys[TL_N] = {"lstick", "dpad", "abxy", "lshoulders", "rshoulders", "minus", "plus", "sticks_click"};
+ static const char *const tl_titles[TL_N] = {"Left stick", "D-pad", "A B X Y", "ZL / L", "ZR / R", "\xe2\x88\x92", "+", "L3 / R3"};
++static const char *const tl_titles_fr[TL_N] = {"Stick gauche", "Croix directionnelle", "A B X Y", "ZL / L", "ZR / R", "\xe2\x88\x92", "+", "L3 / R3"};   // the app's keys (front_l10n)
+ static const double TL_SCALE_MIN = 0.5, TL_SCALE_MAX = 2.0, TL_OPACITY_MIN = 0.2, TL_MOVE_MAX = 1.0;
+ 
+ typedef struct { double dx, dy, scale; } TlGroup;

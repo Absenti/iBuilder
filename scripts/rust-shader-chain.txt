@@ -1,4 +1,6 @@
 # The shader chain the Rust stage 3 (crates/ibuilder-shader, -shaderbuild, -shadersplit) builds libraries for. First non-comment line only.
+# bfe61e92d46e = nxnative 9f59267e: Ampere TTU RayQuery (as_slot), dm_sb_fits (FC 223), shadow vin uint/int & 0..30 slots, depth bias before clamp (_bd / FC 222), NVN2 img_push, wrapped-1D integer buffer pools, uniform_tests bitrev, deferred discard_unify (#4115), RGB10A2UI pull decode, GMEM_MAP_LOG2=14.
+# 52ce8b6964cb = nxnative 4a226034 (LNPANDY/NX2Apple v1.5.5 c2a619b3 on its own pin, no bump): same Python finisher/ABI and MSL rewrites as 802d58183c87; dmsh_xlate (built from engine: FMNMX same/opposite operands, Ampere BRX chaining + IsUnconditionalBranch, RT hit context) + dmsh_build.py (one RT library per RTCore fingerprint) + shader_split.py / forge.py / ttdat.py updated.
 # 802d58183c87 = nxnative c0c465fa (LNPANDY/NX2Apple main 65e00769 bumped to c0c465fa): same Python finisher/ABI as 297be8ad2fb8; dmsh_xlate (built from engine) + shader_split.py updated.
 # It is ibuilder_shader::CHAIN (crates/ibuilder-shader/tests/chain_id.rs checks the two agree): the stage stamps its libraries with it and refuses, by name, a build for any other host chain.
-802d58183c87
+bfe61e92d46e

@@ -271,6 +271,15 @@ pub fn parse(data: &[u8]) -> Result<(Header, Vec<LoadCmd>, Vec<Segment>)> {
         let initprot = rd_u32(data, o + 60)?;
         let nsects = rd_u32(data, o + 64)?;
         let flags = rd_u32(data, o + 68)?;
+        let need_cmd = u64::from(nsects)
+            .checked_mul(80)
+            .and_then(|s| s.checked_add(72));
+        if need_cmd.is_none_or(|need| need > u64::from(lc.cmdsize)) {
+            return Err(Error::invalid(format!(
+                "segment {name}: {nsects} sections do not fit in cmdsize {}",
+                lc.cmdsize
+            )));
+        }
         let mut secs = Vec::new();
         let mut so = o + 72;
         for _ in 0..nsects {

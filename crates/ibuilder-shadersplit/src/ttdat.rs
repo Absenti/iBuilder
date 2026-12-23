@@ -205,6 +205,8 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         return Err(format!("{path}: CC4 file counts disagree"));
     }
     let mut hashes: HashMap<u64, usize> = HashMap::new();
+    // nxnative 4a226034: entries that are not shaders may share a hash (layout -11's 32-bit hashes collide); only a shader looked up by a shared hash is an error
+    let mut ambiguous: HashSet<u64> = HashSet::new();
     for i in 0..count as usize {
         let key = if kind == -11 {
             be(&data, ha + 4 * i) as u64
@@ -212,7 +214,7 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
             u64::from_be_bytes(data[ha + 8 * i..ha + 8 * i + 8].try_into().unwrap())
         };
         if hashes.insert(key, i).is_some() {
-            return Err(format!("{path}: duplicate CC4 file hash"));
+            ambiguous.insert(key);
         }
     }
     let mut folders: HashMap<u64, String> = HashMap::new();
@@ -249,9 +251,15 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         if !full.to_lowercase().ends_with(".nnx_shaders") {
             continue;
         }
-        let Some(&k) = hashes.get(&name_hash_kind(&full, kind)) else {
+        let key = name_hash_kind(&full, kind);
+        let Some(&k) = hashes.get(&key) else {
             return Err(format!("{path}/{full}: no matching CC4 file hash"));
         };
+        if ambiguous.contains(&key) {
+            return Err(format!(
+                "{path}/{full}: its CC4 file hash is shared by several files"
+            ));
+        }
         let f = fa + 16 * k;
         let encoded = u64::from_be_bytes(data[f..f + 8].try_into().unwrap());
         let stored = be(&data, f + 8) as u64;

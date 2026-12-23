@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 7f8065f..93c2069 100644
+index a10873b5..91737efa 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
 @@ -571,17 +571,23 @@ static __attribute__((unused)) void vk_rt_teardown(void) {
@@ -46,7 +47,7 @@ index 7f8065f..93c2069 100644
      return m->fn;
  }
  struct VkPipelineCache_T { int unused; };
-@@ -1798,7 +1807,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1803,7 +1812,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                  id<MTLFunction> fn = shader_function(m, si);
                  if (geom_vp) {
                      fn = fn && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && max_viewports() > 1
@@ -55,7 +56,7 @@ index 7f8065f..93c2069 100644
                      if (!fn) LOG("[vk] [RED] geometry viewport lowering unavailable for vertex shader %s at location %d (topology %d)", m->key, geom_vp - 1, topology);
                  }
                  pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
-@@ -1812,7 +1821,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1817,7 +1826,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                      variant = rt_dual_function(m->rt, si, &dlib);
                      if (variant && dlib) flib = dlib;
                  } else if (dual && si && si->entry[0])

@@ -65,7 +65,9 @@ struct GameGuideEditorSheet: View {
             Task {
                 var failed = 0
                 for it in items.prefix(GameGuideLogic.room(count: GameGuide.images(titleId).count)) {
-                    if let data = try? await it.loadTransferable(type: Data.self), GameGuide.addImage(data: data, titleId: titleId) { continue }
+                    let id = titleId
+                    if let data = try? await it.loadTransferable(type: Data.self),
+                       await Task.detached(priority: .userInitiated, operation: { GameGuide.addImage(data: data, titleId: id) }).value { continue }
                     failed += 1
                 }
                 picked = []
@@ -205,9 +207,9 @@ struct GameGuideViewer: View {
     var body: some View {
         ZStack {
             Color.black.opacity(0.94)
-                .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {}
+                .ignoresSafeArea()   // last: the taps beside the notch are the guide's too
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     Image(systemName: "map").foregroundStyle(Theme.accent)

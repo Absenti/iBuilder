@@ -38,7 +38,7 @@ enum ModsReportLogic {
             var c = out[f[0], default: Cheats()]
             switch f[3] {
             case "relocated":
-                c.relocatedFiles += 1
+                if (Int(f[4]) ?? 0) > 0 { c.relocatedFiles += 1 }
                 c.setAside += Int(f[5]) ?? 0
             case "other-build": c.otherBuild += 1
             case "no-reference", "unknown-build": c.noReference += 1

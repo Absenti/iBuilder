@@ -100,6 +100,54 @@ fn sign_extend(val: u32, bits: u32) -> i32 {
     ((val << shift) as i32) >> shift
 }
 
+/// ARM `UDF #imm16` (always unconditional).
+fn arm_udf(imm16: u32) -> u32 {
+    0xE7F0_00F0 | ((imm16 & 0xFFF0) << 4) | (imm16 & 0xF)
+}
+
+/// A Thumb NEON / VFP word as the ARM word the translator reads. NEON data processing is `111U 1111 ...` in Thumb and `1111 001U ...`
+/// in ARM, NEON element and structure loads and stores `1111 1001 ...0` and `1111 0100 ...0`; the low 24 bits are the same. VFP and
+/// the coprocessor forms (`EC..EE`) take the condition, the ARMv8 unconditional VFP forms (`FC..FE`) are the same word.
+fn thumb_simd_to_arm(full: u32, cond: u32) -> u32 {
+    match full >> 24 {
+        0xEF => 0xF200_0000 | (full & 0x00FF_FFFF),
+        0xFF => 0xF300_0000 | (full & 0x00FF_FFFF),
+        0xF9 => 0xF400_0000 | (full & 0x00FF_FFFF),
+        0xFC..=0xFE => full,
+        _ => (cond << 28) | (full & 0x0FFF_FFFF),
+    }
+}
+
+/// `ldrh/ldrsh/ldrsb rt, [rn, #+-imm12]` with an offset ARM's 8-bit extra load immediate cannot hold: `add/sub rt, rn, #(imm12 & 0xf00)`,
+/// then the load from `[rt, #+-(imm12 & 0xff)]` (rt is overwritten by the load, so it is free to hold the address). `rn_is_pc` marks the
+/// first record PC-relative (Thumb literal: `Align(PC, 4)`).
+#[allow(clippy::too_many_arguments)]
+fn split_extra_load(
+    pc: usize,
+    cond: u32,
+    u: u32,
+    rn: u32,
+    rt: u32,
+    imm12: u32,
+    s_bit: u32,
+    h_bit: u32,
+) -> Result<Decoded, String> {
+    let pc_rel = u32::from(rn == 15);
+    if imm12 <= 0xFF {
+        let w = arm_extra_ls_imm(cond, 1, u, 0, 1, rn, rt, imm12, s_bit, h_bit);
+        return Ok(Decoded::single(4, [pc as u32, 0, pc_rel, w]));
+    }
+    if rt == 15 {
+        return Err(format!("unsupported Thumb32 load to pc at {pc:#x}"));
+    }
+    let hi = encode_arm_imm(imm12 & 0xF00).expect("0x100..0xf00 is an ARM immediate");
+    let add = arm_dp_imm(cond, if u == 1 { 0b0100 } else { 0b0010 }, 0, rn, rt, hi);
+    let load = arm_extra_ls_imm(cond, 1, u, 0, 1, rt, rt, imm12 & 0xFF, s_bit, h_bit);
+    let mut d = Decoded::single(4, [pc as u32, 0, pc_rel, add]);
+    d.records.push([pc as u32, 0, 0, load]);
+    Ok(d)
+}
+
 fn arm_dp_imm(cond: u32, op: u32, s: u32, rn: u32, rd: u32, imm12: u32) -> u32 {
     (cond << 28) | (1 << 25) | (op << 21) | (s << 20) | (rn << 16) | (rd << 12) | (imm12 & 0xFFF)
 }
@@ -608,7 +656,10 @@ fn decode_thumb16(pc: usize, hw: u16, cond: u32, in_it: bool) -> Result<Decoded,
             let w = (cond << 28) | 0x0F00_0000 | (u & 0xFF);
             return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
         }
-        return Err(format!("unsupported Thumb16 UDF {u:#06x} at {pc:#x}"));
+        // UDF #imm8 (`__builtin_trap`): the ARM UDF, which the translator leaves to its fallback, so the guest still traps there
+        let mut d = Decoded::single(2, [pc as u32, 0, 0, arm_udf(u & 0xFF)]);
+        d.is_uncond_term = !in_it;
+        return Ok(d);
     }
 
     // 11100: Unconditional branch B
@@ -640,16 +691,29 @@ fn decode_thumb32(
     let op = (h2 >> 15) & 1;
 
     // VFP / NEON / Coprocessor (op1 == 0b11 or op1 == 0b01 with op2 >= 0x40, i.e. hw1 in 0xEC00..0xEFFF or 0xFC00..0xFFFF)
-    if (h1 & 0xEC00) == 0xEC00 {
+    // and NEON element / structure loads and stores (hw1 = 1111 1001 xxx0), which would otherwise reach the load/store decoder
+    if (h1 & 0xEC00) == 0xEC00 || (h1 & 0xFF10) == 0xF900 {
         let full = (h1 << 16) | h2;
-        // Unconditional NEON keeps top nibble 0xF; conditional VFP stamps `cond`.
-        let w = if (full >> 28) == 0xF {
-            full
-        } else {
-            (cond << 28) | (full & 0x0FFF_FFFF)
-        };
+        let w = thumb_simd_to_arm(full, cond);
         let pc_rel = u32::from(((full >> 16) & 0xF) == 15 && (full & 0x0E00_0000) == 0x0C00_0000);
-        return Ok(Decoded::single(4, [pc as u32, 0, pc_rel, w]));
+        let rec = [pc as u32, 0, pc_rel, w];
+        // ARM NEON has no condition: inside an IT block it is skipped by a branch on the opposite condition, as a call is
+        let neon = (w >> 25) == 0b111_1001 || (w >> 24) == 0xF4;
+        return Ok(if neon {
+            Decoded::call(4, cond, rec)
+        } else {
+            Decoded::single(4, rec)
+        });
+    }
+
+    // UDF.W #imm16: 1111 0111 1111 imm4 | 1010 imm12
+    if (h1 & 0xFFF0) == 0xF7F0 && (h2 & 0xF000) == 0xA000 {
+        let mut d = Decoded::single(
+            4,
+            [pc as u32, 0, 0, arm_udf(((h1 & 0xF) << 12) | (h2 & 0xFFF))],
+        );
+        d.is_uncond_term = !in_it;
+        return Ok(d);
     }
 
     // op1 == 0b01: Load/store multiple, load/store dual/exclusive/table branch, data-processing (shifted reg)
@@ -933,7 +997,7 @@ fn decode_thumb32(
                 // Modified immediate
                 let dp_op = (h1 >> 5) & 0xF;
                 let s = (h1 >> 4) & 1;
-                let val = thumb_expand_imm(i_bit, imm3, imm8);
+                let mut val = thumb_expand_imm(i_bit, imm3, imm8);
                 let (arm_op, eff_rn, eff_rd, eff_s) = match dp_op {
                     0b0000 => {
                         if rd == 15 && s == 1 {
@@ -954,7 +1018,12 @@ fn decode_thumb32(
                         if rn == 15 {
                             (0b1111, 0, rd, s) // MVN
                         } else {
-                            return Err(format!("unsupported Thumb32 ORN imm at {pc:#x}"));
+                            if s == 1 {
+                                return Err(format!("unsupported Thumb32 ORNS imm at {pc:#x}"));
+                            }
+                            // ARM has no ORN: ORR with the inverted immediate
+                            val = !val;
+                            (0b1100, rn, rd, 0)
                         }
                     }
                     0b0100 => {
@@ -987,11 +1056,29 @@ fn decode_thumb32(
                         ));
                     }
                 };
-                let (arm_op, arm_imm) = encode_dp_imm(arm_op, val).ok_or_else(|| {
-                    format!(
-                        "unencodable ARM imm {val:#x} from Thumb32 {h1:#06x} {h2:#06x} at {pc:#x}"
-                    )
-                })?;
+                let Some((arm_op, arm_imm)) = encode_dp_imm(arm_op, val) else {
+                    // A replicated Thumb immediate (`0x00ff00ff`) that ARM cannot hold: build it in rd with MOVW / MOVT, then the
+                    // register form. Only without flags, and only when rd is not also the source.
+                    let is_mov = arm_op == 0b1101 || arm_op == 0b1111;
+                    if eff_s == 1 || eff_rd >= 13 || (!is_mov && (eff_rn == eff_rd || eff_rn == 15))
+                    {
+                        return Err(format!(
+                            "unencodable ARM imm {val:#x} from Thumb32 {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                    let v = if arm_op == 0b1111 { !val } else { val };
+                    let mut d =
+                        Decoded::single(4, [pc as u32, 0, 0, arm_movw(cond, eff_rd, v & 0xFFFF)]);
+                    if v >> 16 != 0 {
+                        d.records
+                            .push([pc as u32, 0, 0, arm_movt(cond, eff_rd, v >> 16)]);
+                    }
+                    if !is_mov {
+                        let w = arm_dp_reg(cond, arm_op, 0, eff_rn, eff_rd, eff_rd, 0, 0);
+                        d.records.push([pc as u32, 0, 0, w]);
+                    }
+                    return Ok(d);
+                };
                 let mut d = Decoded::single(
                     4,
                     [
@@ -1013,20 +1100,41 @@ fn decode_thumb32(
                         // ADDW (0b00000) / SUBW (0b01010)
                         let imm12 = (i_bit << 11) | (imm3 << 8) | imm8;
                         let is_sub = subop == 0b01010;
-                        let arm_imm = encode_arm_imm(imm12).ok_or_else(|| {
-                            format!("unencodable ADDW/SUBW imm {imm12:#x} at {pc:#x}")
-                        })?;
                         let arm_op = if is_sub { 0b0010 } else { 0b0100 };
                         let pc_rel = u32::from(rn == 15);
-                        let mut d = Decoded::single(
-                            4,
-                            [
+                        let mut d = if let Some(arm_imm) = encode_arm_imm(imm12) {
+                            Decoded::single(
+                                4,
+                                [
+                                    pc as u32,
+                                    0,
+                                    pc_rel,
+                                    arm_dp_imm(cond, arm_op, 0, rn, rd, arm_imm),
+                                ],
+                            )
+                        } else if rd != 15 {
+                            // `addw r3, r4, #0x801`: no ARM immediate holds it, two do (rd = rn +- 0x800, then rd +- 0x1)
+                            let hi = encode_arm_imm(imm12 & 0xF00).expect("0x100..0xf00");
+                            let lo = imm12 & 0xFF;
+                            let mut d = Decoded::single(
+                                4,
+                                [
+                                    pc as u32,
+                                    0,
+                                    pc_rel,
+                                    arm_dp_imm(cond, arm_op, 0, rn, rd, hi),
+                                ],
+                            );
+                            d.records.push([
                                 pc as u32,
                                 0,
-                                pc_rel,
-                                arm_dp_imm(cond, arm_op, 0, rn, rd, arm_imm),
-                            ],
-                        );
+                                0,
+                                arm_dp_imm(cond, arm_op, 0, rd, rd, lo),
+                            ]);
+                            d
+                        } else {
+                            return Err(format!("unencodable ADDW/SUBW imm {imm12:#x} at {pc:#x}"));
+                        };
                         if !is_sub && rn == 15 {
                             d.addw_pc = Some((rd as u8, imm12));
                         }
@@ -1087,15 +1195,20 @@ fn decode_thumb32(
             let rt = (h2 >> 12) & 0xF;
 
             // Literal load (rn == 15, l == 1)
+            // PLD / PLI / the byte and halfword memory hints (a load to pc that is not a word load): no effect to translate
+            if l == 1 && rt == 15 && size != 2 {
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, ARM_NOP]));
+            }
+
             if rn == 15 && l == 1 {
                 let u = (h1 >> 7) & 1;
                 let imm12 = h2 & 0xFFF;
                 let w = match (size, sign_ext) {
                     (2, 0) => arm_ldr_str_imm(cond, 1, u, 0, 0, 1, 15, rt, imm12),
                     (0, 0) => arm_ldr_str_imm(cond, 1, u, 1, 0, 1, 15, rt, imm12),
-                    (0, 1) => arm_extra_ls_imm(cond, 1, u, 0, 1, 15, rt, imm12 & 0xFF, 1, 0),
-                    (1, 0) => arm_extra_ls_imm(cond, 1, u, 0, 1, 15, rt, imm12 & 0xFF, 0, 1),
-                    (1, 1) => arm_extra_ls_imm(cond, 1, u, 0, 1, 15, rt, imm12 & 0xFF, 1, 1),
+                    (0, 1) => return split_extra_load(pc, cond, u, 15, rt, imm12, 1, 0),
+                    (1, 0) => return split_extra_load(pc, cond, u, 15, rt, imm12, 0, 1),
+                    (1, 1) => return split_extra_load(pc, cond, u, 15, rt, imm12, 1, 1),
                     _ => return Err(format!("unsupported Thumb32 literal load at {pc:#x}")),
                 };
                 return Ok(Decoded::single(4, [pc as u32, 0, 1, w]));
@@ -1107,14 +1220,11 @@ fn decode_thumb32(
                 let w = match (size, sign_ext) {
                     (2, 0) => arm_ldr_str_imm(cond, 1, 1, 0, 0, l, rn, rt, imm12),
                     (0, 0) => arm_ldr_str_imm(cond, 1, 1, 1, 0, l, rn, rt, imm12),
-                    (0, 1) if imm12 <= 0xFF => {
-                        arm_extra_ls_imm(cond, 1, 1, 0, 1, rn, rt, imm12, 1, 0)
-                    }
+                    (0, 1) if l == 1 => return split_extra_load(pc, cond, 1, rn, rt, imm12, 1, 0),
+                    (1, 0) if l == 1 => return split_extra_load(pc, cond, 1, rn, rt, imm12, 0, 1),
+                    (1, 1) if l == 1 => return split_extra_load(pc, cond, 1, rn, rt, imm12, 1, 1),
                     (1, 0) if imm12 <= 0xFF => {
                         arm_extra_ls_imm(cond, 1, 1, 0, l, rn, rt, imm12, 0, 1)
-                    }
-                    (1, 1) if imm12 <= 0xFF => {
-                        arm_extra_ls_imm(cond, 1, 1, 0, 1, rn, rt, imm12, 1, 1)
                     }
                     _ => {
                         return Err(format!(
@@ -1497,5 +1607,65 @@ mod tests {
         let out = lower_thumb_records(&text2).unwrap();
         // Expect 1 for PUSH + 3 records for LDRD (LDR r2,[r0,#0]; LDR r3,[r0,#4]; ADD r0,r0,#8) + 1 for POP = 5 * 16 bytes
         assert_eq!(out.len(), 5 * 16);
+    }
+
+    /// Thumb forms that were mistranslated or rejected (review 2026-12-18, P1 / P2 / P10); the ARM words are clang's for the same
+    /// instruction (`--target=armv7a`), the Thumb ones clang's for `--target=thumbv7a`.
+    #[test]
+    fn neon_long_offsets_and_wide_immediates_translate() {
+        let recs = records_of(&[
+            0xB500, // 0x10 push {lr}
+            0xEF21, 0x0802, // 0x12 vadd.i32 d0, d1, d2
+            0xF921, 0x078F, // 0x16 vld1.32 {d0}, [r1]
+            0xFFB2, 0x0803, // 0x1a vtbl.8 d0, {d2}, d3
+            0xFE00, 0x0A81, // 0x1e vseleq.f32 s0, s1, s2
+            0xF9BF, 0x0120, // 0x22 ldrsh.w r0, [pc, #0x120]
+            0xF91F, 0x0120, // 0x26 ldrsb.w r0, [pc, #-0x120]
+            0xF8B4, 0x0120, // 0x2a ldrh.w r0, [r4, #0x120]
+            0xF604, 0x0301, // 0x2e addw r3, r4, #0x801
+            0xF061, 0x00FF, // 0x32 orn r0, r1, #0xff
+            0xF001, 0x10FF, // 0x36 and r0, r1, #0xff00ff
+            0xF04F, 0x12FF, // 0x3a mov.w r2, #0xff00ff
+            0xF891, 0xF010, // 0x3e pld [r1, #0x10]
+            0xBD00, // 0x42 pop {pc}
+        ]);
+        let want: Vec<ThumbRecord> = vec![
+            [0x10, 0, 0, 0xE92D_4000],
+            [0x12, 0, 0, 0xF221_0802],
+            [0x16, 0, 0, 0xF421_078F],
+            [0x1A, 0, 0, 0xF3B2_0803],
+            [0x1E, 0, 0, 0xFE00_0A81],
+            [0x22, 0, 1, 0xE28F_0C01], // add r0, pc, #0x100
+            [0x22, 0, 0, 0xE1D0_02F0], // ldrsh r0, [r0, #0x20]
+            [0x26, 0, 1, 0xE24F_0C01], // sub r0, pc, #0x100
+            [0x26, 0, 0, 0xE150_02D0], // ldrsb r0, [r0, #-0x20]
+            [0x2A, 0, 0, 0xE284_0C01], // add r0, r4, #0x100
+            [0x2A, 0, 0, 0xE1D0_02B0], // ldrh r0, [r0, #0x20]
+            [0x2E, 0, 0, 0xE284_3B02], // add r3, r4, #0x800
+            [0x2E, 0, 0, 0xE283_3001], // add r3, r3, #1
+            [0x32, 0, 0, 0xE30F_0F00], // movw r0, #0xff00
+            [0x32, 0, 0, 0xE34F_0FFF], // movt r0, #0xffff
+            [0x32, 0, 0, 0xE181_0000], // orr r0, r1, r0
+            [0x36, 0, 0, 0xE300_00FF], // movw r0, #0xff
+            [0x36, 0, 0, 0xE340_00FF], // movt r0, #0xff
+            [0x36, 0, 0, 0xE001_0000], // and r0, r1, r0
+            [0x3A, 0, 0, 0xE300_20FF], // movw r2, #0xff
+            [0x3A, 0, 0, 0xE340_20FF], // movt r2, #0xff
+            [0x3E, 0, 0, ARM_NOP],
+            [0x42, 0, 0, 0xE8BD_8000],
+        ];
+        assert_eq!(recs, want);
+
+        // it eq; vaddeq.i32 d0, d1, d2: ARM NEON has no condition, so a bne skips it
+        let recs = records_of(&[0xB500, 0xBF08, 0xEF21, 0x0802, 0xBD00]);
+        assert_eq!(recs[2], [0x14, 1, 1, 0x18 | 1]);
+        assert_eq!(recs[3], [0x14, 0, 0, 0xF221_0802]);
+
+        // udf #0xfe (`__builtin_trap`) and udf.w #0x1234: ARM UDF, and the block ends there
+        assert_eq!(records_of(&[0xB500, 0xDEFE])[1], [0x12, 0, 0, 0xE7F0_0FFE]);
+        assert_eq!(
+            records_of(&[0xB500, 0xF7F1, 0xA234])[1],
+            [0x12, 0, 0, 0xE7F1_23F4]
+        );
     }
 }

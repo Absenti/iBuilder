@@ -26,6 +26,7 @@ fn request(f: &Fixture, include_shaders: bool) -> Request<'_> {
         host_label: None,
         include_shaders,
         include_romfs: true,
+        include_system: false,
         entitlement_mask: None,
         aoc_full: Vec::new(),
     }
@@ -382,4 +383,66 @@ fn an_export_without_shaders_does_not_need_a_library_on_disk() {
         "{man}"
     );
     assert!(!man.contains("shader_map_rows"));
+}
+
+#[test]
+fn other_programs_romfs_travel_full_or_sparse() {
+    let f = fixture("romfs-programs", "full");
+    let progs = f.docs.join("extract").join("romfs_programs");
+    fs::create_dir_all(&progs).unwrap();
+    // program 1 (a Switch 2 Edition's upgrade): a full image travels whole into Documents
+    let mut full = b"DMROMFS1".to_vec();
+    full.extend(vec![3u8; 1024]);
+    write(progs.join("1.img"), &full);
+    // program 2: a DirectArchive image travels as its index plus its descriptor
+    let sparse = progs.join("2.img");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let total_len: u64 = 32 * 1024 * 1024;
+        let idx = vec![0x5Au8; 64];
+        let idx_off = total_len - idx.len() as u64;
+        let mut head = [0u8; 32];
+        head[..8].copy_from_slice(b"DMROMFS2");
+        head[8..16].copy_from_slice(&idx_off.to_le_bytes());
+        head[16..24].copy_from_slice(&(idx.len() as u64).to_le_bytes());
+        let mut file = fs::File::create(&sparse).unwrap();
+        file.set_len(total_len).unwrap();
+        file.write_all(&head).unwrap();
+        file.seek(SeekFrom::Start(idx_off)).unwrap();
+        file.write_all(&idx).unwrap();
+    }
+    write(progs.join("2.img.src"), b"DMSRC002");
+
+    let mut r = request(&f, true);
+    r.romfs = Romfs::Full(f.docs.join("extract/RomFS.img"));
+    let rep = run(&r).unwrap();
+    let z = Zip::open(&rep.ipa);
+    let man = manifest_of(&z);
+    assert_eq!(
+        z.read(&format!(
+            "{APP}ExportedGame/documents/extract/romfs_programs/1.img"
+        )),
+        full
+    );
+    assert_eq!(
+        z.read(&format!(
+            "{APP}ExportedGame/documents/extract/romfs_programs/2.img.src"
+        )),
+        b"DMSRC002"
+    );
+    assert!(z.entries.contains_key(&format!(
+        "{APP}ExportedGame/aoc-sparse/extract/romfs_programs/2.img.sparse"
+    )));
+    assert!(!z.entries.contains_key(&format!(
+        "{APP}ExportedGame/documents/extract/romfs_programs/2.img"
+    )));
+    assert!(
+        man.lines()
+            .any(|l| l == "aoc_sparse\textract/romfs_programs/2.img:33554432:33554368"),
+        "{man}"
+    );
+    assert!(
+        man.lines().any(|l| l == "containers\tgames/Grizzy.nsp"),
+        "{man}"
+    );
 }

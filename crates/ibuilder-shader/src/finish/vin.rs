@@ -37,6 +37,80 @@ fn members(body: &str) -> Result<Vec<(String, String, i64)>, String> {
 const SLOT0: i64 = 16;
 const SLOT_END: i64 = 31;
 
+/// the lines [`FMNMX_RE`]'s longest form spans
+const FMNMX_LINES: usize = 6;
+static FMNMX_RE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+    crate::pyre::compile(concat!(
+        r"^[ \t]+int (_\w+) = as_type<int>\([^\n]+\) << 1;\n",
+        r"[ \t]+bool _\w+ = \1 == 0;\n",
+        r"|^[ \t]+int (_\w+) = as_type<int>\([^\n]+\) \| as_type<int>\([^\n]+\);\n",
+        r"[ \t]+int (_\w+) = \2 << 1;\n",
+        r"[ \t]+bool (_\w+) = \3 == 0;\n",
+        r"(?:[ \t]+float _\w+ = precise::(?:min|max)\([^\n]+\n)?",
+        r"(?:[ \t]+int _\w+ = as_type<int>\([^\n]+\) & as_type<int>\([^\n]+\);\n)?",
+        r"(?:[ \t]+(?:int|float) _\w+ = \4 \? [^\n]+\n)?",
+    ))
+});
+
+/// `body` without the idioms of [`FMNMX_RE`]. The backtracking engine is tried at the line starts where the idiom can begin only: searched over the whole source (~330 KB) of every vertex
+/// shader it was most of the time of this file
+fn without_fmnmx(body: &str) -> std::borrow::Cow<'_, str> {
+    crate::pyre::sub_lines(
+        &FMNMX_RE,
+        body,
+        FMNMX_LINES,
+        |l| {
+            let t = l.trim_start_matches([' ', '\t']);
+            t.len() < l.len() && t.starts_with("int _")
+        },
+        |_| String::new(),
+    )
+    .map_or(std::borrow::Cow::Borrowed(body), std::borrow::Cow::Owned)
+}
+
+fn float_int_uses<'a>(
+    members: &'a [(String, String, i64)],
+    body: &str,
+) -> Result<Vec<&'a (String, String, i64)>, String> {
+    let scan = without_fmnmx(body);
+    let mut out = Vec::new();
+    for m in members {
+        if m.0 != "float4" {
+            continue;
+        }
+        let n = &m.1;
+        let direct = super::rx::cached(&format!(r"\bas_type<u?int\d?>\(\s*in\.{n}\b"))
+            .map_err(|e| e.to_string())?;
+        if direct.is_match(&scan) {
+            out.push(m);
+            continue;
+        }
+        let loc_re = super::rx::cached(&format!(
+            r"\b(?:float\d?|uint\d?|int\d?)\s+([A-Za-z_]\w*)\s*=\s*in\.{n}\b"
+        ))
+        .map_err(|e| e.to_string())?;
+        let mut locs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for c in loc_re.captures_iter(&scan) {
+            if let Some(lv) = c.get(1) {
+                locs.insert(lv.as_str());
+            }
+        }
+        let mut matched = false;
+        for lv in locs {
+            let use_re = super::rx::cached(&format!(r"\bas_type<u?int\d?>\(\s*{lv}\b"))
+                .map_err(|e| e.to_string())?;
+            if use_re.is_match(&scan) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
 /// `dmsh_vin.variant(msl)` -> (new MSL, shadows) or the reason (the Python's `(None, reason)`)
 pub fn vin_variant(msl: &str) -> Result<(String, Vec<J>), String> {
     let Some(m) = RE_MAIN0_IN.captures(msl) else {
@@ -48,31 +122,51 @@ pub fn vin_variant(msl: &str) -> Result<(String, Vec<J>), String> {
     };
     let (whole, g1) = (m.get(0).unwrap(), m.get(1).unwrap().as_str());
     let members = members(g1)?;
+    let mut body = msl[whole.end()..].to_string();
+    if let Some(cut) = body.find("\nvertex void main0_tf(") {
+        body.truncate(cut);
+        body.push('\n');
+    }
     let ints: Vec<&(String, String, i64)> = members.iter().filter(|x| x.0 != "float4").collect();
-    if ints.is_empty() {
+    let float_ints = float_int_uses(&members, &body)?;
+    if ints.is_empty() && float_ints.is_empty() {
         return Err("no integer input".into());
     }
-    if members.iter().any(|x| x.2 >= SLOT0) {
-        return Err("an input at attribute 16 or above".into());
+    if members.iter().any(|x| x.2 >= SLOT_END) {
+        return Err("an input at attribute 31 or above".into());
     }
-    let (mut slot, mut shadows, mut extra): (i64, Vec<J>, Vec<String>) =
-        (SLOT0, Vec::new(), Vec::new());
+    let used: std::collections::HashSet<i64> = members.iter().map(|x| x.2).collect();
+    let mut free = (SLOT0..SLOT_END)
+        .filter(|s| !used.contains(s))
+        .chain((0..SLOT0).filter(|s| !used.contains(s)));
+    let (mut shadows, mut extra): (Vec<J>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut int_sh: Vec<usize> = Vec::new();
     for (_, n, l) in &ints {
-        if slot >= SLOT_END {
-            break;
-        }
+        let Some(slot) = free.next() else { break };
         extra.push(format!("    float4 {n}_vf [[attribute({slot})]];"));
+        int_sh.push(shadows.len());
         shadows.push(J::obj().with("location", *l).with("float", slot));
-        slot += 1;
     }
-    for (e, (t, n, _)) in shadows.iter_mut().zip(ints.iter()) {
-        if slot >= SLOT_END {
-            break;
-        }
+    for (idx, (t, n, _)) in int_sh.iter().zip(ints.iter()) {
+        let Some(slot) = free.next() else { break };
         let o = if t == "uint4" { "int4" } else { "uint4" };
         extra.push(format!("    {o} {n}_vo [[attribute({slot})]];"));
-        e.set(if o == "int4" { "sint" } else { "uint" }, slot);
-        slot += 1;
+        shadows[*idx].set(if o == "int4" { "sint" } else { "uint" }, slot);
+    }
+    let mut flt_sh: Vec<usize> = Vec::new();
+    for (_, n, l) in &float_ints {
+        let Some(slot) = free.next() else { break };
+        extra.push(format!("    uint4 {n}_vu [[attribute({slot})]];"));
+        flt_sh.push(shadows.len());
+        shadows.push(J::obj().with("location", *l).with("uint", slot));
+    }
+    for (idx, (_, n, _)) in flt_sh.iter().zip(float_ints.iter()) {
+        let Some(slot) = free.next() else { break };
+        extra.push(format!("    int4 {n}_vs [[attribute({slot})]];"));
+        shadows[*idx].set("sint", slot);
+    }
+    if shadows.is_empty() {
+        return Err("no free attribute slots for shadow inputs".into());
     }
     let mut covered: Vec<(i64, J)> = Vec::new();
     for e in &shadows {
@@ -89,25 +183,38 @@ pub fn vin_variant(msl: &str) -> Result<(String, Vec<J>), String> {
         g1,
         extra.join("\n")
     );
-    let mut body = msl[whole.end()..].to_string();
-    if let Some(cut) = body.find("\nvertex void main0_tf(") {
-        body.truncate(cut);
-        body.push('\n');
-    }
     let mut pro = String::from("    main0_in in = {};\n");
     for (t, n, l) in &members {
-        let ors = match covered.iter().find(|(k, _)| k == l) {
-            None => String::new(),
+        match covered.iter().find(|(k, _)| k == l) {
+            None => pro.push_str(&format!("    in.{n} = dm_in.{n};\n")),
+            Some((_, e)) if t == "float4" => {
+                let ors = format!(
+                    "{}{}",
+                    if e.has("uint") {
+                        format!(" | dm_in.{n}_vu")
+                    } else {
+                        String::new()
+                    },
+                    if e.has("sint") {
+                        format!(" | as_type<uint4>(dm_in.{n}_vs)")
+                    } else {
+                        String::new()
+                    }
+                );
+                pro.push_str(&format!(
+                    "    in.{n} = as_type<float4>(as_type<uint4>(dm_in.{n}){ors});\n"
+                ));
+            }
             Some((_, e)) => {
-                format!(" | as_type<{t}>(dm_in.{n}_vf)")
+                let ors = format!(" | as_type<{t}>(dm_in.{n}_vf)")
                     + &if e.has("sint") || e.has("uint") {
                         format!(" | as_type<{t}>(dm_in.{n}_vo)")
                     } else {
                         String::new()
-                    }
+                    };
+                pro.push_str(&format!("    in.{n} = dm_in.{n}{ors};\n"));
             }
-        };
-        pro.push_str(&format!("    in.{n} = dm_in.{n}{ors};\n"));
+        }
     }
     for entry in ["main0", "main0_z"] {
         let h = super::rx::cached(&format!(
@@ -442,4 +549,111 @@ pub fn pull_variant(msl: &str) -> Result<(String, J), String> {
         );
     }
     Ok((format!("{head}{body}{}", wl.concat()), info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vin_variant_shadows_bitcast_float4_and_uses_free_slots_0_to_30() {
+        let msl = concat!(
+            "#include <metal_stdlib>\nusing namespace metal;\n\n",
+            "struct main0_in\n{\n",
+            "    float4 m_0 [[attribute(0)]];\n",
+            "    float4 m_1 [[attribute(16)]];\n",
+            "};\n\n",
+            "struct main0_out\n{\n    float4 gl_Position [[position]];\n};\n\n",
+            "vertex main0_out main0(main0_in in [[stage_in]])\n{\n",
+            "    main0_out out = {};\n",
+            "    uint _1 = as_type<uint>(in.m_1.x);\n",
+            "    out.gl_Position = in.m_0 + float4(float(_1));\n",
+            "    return out;\n}\n",
+        );
+        let (out, shadows) = vin_variant(msl).expect("vin_variant");
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(
+            shadows[0].get("location").and_then(|v| v.as_i64()),
+            Some(16)
+        );
+        assert_eq!(shadows[0].get("uint").and_then(|v| v.as_i64()), Some(17));
+        assert_eq!(shadows[0].get("sint").and_then(|v| v.as_i64()), Some(18));
+        assert!(out.contains("uint4 m_1_vu [[attribute(17)]];"));
+        assert!(out.contains("int4 m_1_vs [[attribute(18)]];"));
+        assert!(out.contains(
+            "in.m_1 = as_type<float4>(as_type<uint4>(dm_in.m_1) | dm_in.m_1_vu | as_type<uint4>(dm_in.m_1_vs));"
+        ));
+    }
+
+    #[test]
+    fn vin_variant_ignores_fmnmx_bitcasts_on_pure_float4() {
+        let msl = concat!(
+            "#include <metal_stdlib>\nusing namespace metal;\n\n",
+            "struct main0_in\n{\n",
+            "    float4 m_0 [[attribute(0)]];\n",
+            "};\n\n",
+            "struct main0_out\n{\n    float4 gl_Position [[position]];\n};\n\n",
+            "vertex main0_out main0(main0_in in [[stage_in]])\n{\n",
+            "    main0_out out = {};\n",
+            "    int _1 = as_type<int>(in.m_0.x) << 1;\n",
+            "    bool _2 = _1 == 0;\n",
+            "    out.gl_Position = in.m_0;\n",
+            "    return out;\n}\n",
+        );
+        assert_eq!(vin_variant(msl).unwrap_err(), "no integer input");
+    }
+
+    /// The line-by-line removal is the whole-text one, for each form of the idiom, their near misses and what follows them directly
+    #[test]
+    fn the_fmnmx_idioms_go_as_with_a_search_of_the_whole_text() {
+        let whole = crate::pyre::compile(&format!("(?m){}", FMNMX_RE.as_str()));
+        let one = "    int _1 = as_type<int>(in.m_0.x) << 1;\n    bool _2 = _1 == 0;\n";
+        let two = "\tint _3 = as_type<int>(a) | as_type<int>(b);\n    int _4 = _3 << 1;\n    bool _5 = _4 == 0;\n";
+        let tail = "    float _6 = precise::min(a, b);\n    int _7 = as_type<int>(a) & as_type<int>(b);\n    int _8 = _5 ? _7 : as_type<int>(_6);\n";
+        let other = "    int _9 = _5 ? 1 : 2;\n    float4 v = in.m_0;\n";
+        let mut parts = vec![
+            one,
+            two,
+            tail,
+            other,
+            "",
+            "{\n",
+            "\n",
+            "int _1 = as_type<int>(x) << 1;\n",
+        ];
+        let miss = one.replace("bool _2 = _1", "bool _2 = _9");
+        parts.push(&miss);
+        let mut changed = 0;
+        for a in &parts {
+            for b in &parts {
+                for c in &parts {
+                    for end in [
+                        "",
+                        "    return out;\n}",
+                        "    int _1 = as_type<int>(x) << 1;",
+                    ] {
+                        let t = format!("{a}{b}{c}{end}");
+                        let want = whole.replace_all(&t, "");
+                        assert_eq!(without_fmnmx(&t), want, "{t}");
+                        changed += usize::from(want != t);
+                    }
+                }
+            }
+        }
+        assert!(changed > 1000, "{changed}");
+        // the longest form is as long as the window
+        let long = format!("{two}{tail}");
+        assert_eq!(long.lines().count(), FMNMX_LINES);
+        assert_eq!(without_fmnmx(&long), "");
+    }
+
+    #[test]
+    fn pull_fetch_decodes_rgb10a2ui() {
+        assert!(texts::PULL_FETCH.contains("if (fmt == 0x3eu)"));
+        assert!(
+            texts::PULL_FETCH.contains(
+                "return uint4(v & 1023u, (v >> 10) & 1023u, (v >> 20) & 1023u, v >> 30);"
+            )
+        );
+    }
 }

@@ -181,7 +181,7 @@ pub fn last_guest_run(guest_log: &Path, tid: &str) -> String {
 /// `game_table_dir`: the folder holding this game's profile table (`game.tsv`): the one this app derived for a game the engine does not
 /// know (`Documents/profile-derived/<id>/`), else the engine's own table shipped in the bundle (`dm/games/<id>/`), else the engine
 /// repository's folder the profile stage cached for it (`Documents/profiles-cache/<id>/`, docs/UPSTREAM-PROFILES.md: the cache is the
-/// sibling of `derived_root`). `None` if none exists.
+/// sibling of `derived_root`). `None` if none exists. An installed profile pack's table is in the derived folder (`profilepack`).
 pub fn game_table_dir(derived_root: &Path, bundle: &Path, tid: &str) -> Option<PathBuf> {
     if tid.is_empty() {
         return None;

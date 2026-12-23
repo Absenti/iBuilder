@@ -4,7 +4,7 @@
 //!
 //!   IBUILDER_EXPORT_REAL_DOCS=<Documents>  IBUILDER_EXPORT_REAL_KEYS=<prod.keys>  IBUILDER_EXPORT_REAL_APP=<HyperCore.app>
 //!   IBUILDER_EXPORT_REAL_PACK=<shader pack dir>   IBUILDER_EXPORT_REAL_OUT=<scratch dir>
-//!   cargo test --release -p ibuilder-ffi --test export_real -- --nocapture
+//!   cargo test --release -p ibuilder-ffi --test export_real -- --ignored --nocapture
 //!
 //! The keys are only ever read by the library; nothing here prints them.
 use ibuilder_ffi::export::{
@@ -28,6 +28,7 @@ unsafe extern "C" {
 }
 
 #[test]
+#[ignore = "needs a real build: see the header of this file"]
 fn full_image_of_a_real_game_and_the_export_that_embeds_it() {
     let (Some(docs), Some(keys), Some(app), Some(pack), Some(out)) = (
         env("IBUILDER_EXPORT_REAL_DOCS"),

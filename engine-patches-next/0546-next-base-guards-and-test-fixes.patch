@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7441a58..f6f08f1 100644
+index fee38355..1162fb48 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -574,6 +574,7 @@ static void dva_save(int wait_ms, int ending) {
+@@ -575,6 +575,7 @@ static void dva_save(int wait_ms, int ending) {
  }
  // The MTLDevice's pipeline builds, through the archive (paches/0009's dev_* above are not reached from here on)
  static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
@@ -10,7 +11,7 @@ index 7441a58..f6f08f1 100644
      plain_compile_begin(); NSError *e = nil;
      MTLComputePipelineDescriptor *cd = nil; id ps = nil;
      if (f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
-@@ -581,11 +582,14 @@ static void dva_save(int wait_ms, int ending) {
+@@ -582,11 +583,14 @@ static void dva_save(int wait_ms, int ending) {
      return compile_done(ps, e, out);
  }
  static id<MTLRenderPipelineState> dva_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
@@ -25,7 +26,7 @@ index 7441a58..f6f08f1 100644
      plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
      if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
      if (arch) ps = dva_lookup(2, d);
-@@ -1807,7 +1811,7 @@ static void rop_f16_probe(void) {
+@@ -1816,7 +1820,7 @@ static void rop_f16_probe(void) {
          d.vertexFunction = [lib newFunctionWithName:@"clr_vs"];
          d.fragmentFunction = [lib newFunctionWithName:@"clr_fs_0_float"];
          d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
@@ -34,7 +35,7 @@ index 7441a58..f6f08f1 100644
          if (!ps) return;
          MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
          td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
-@@ -20188,24 +20192,26 @@ static uint64_t nw_left_ns(void) {
+@@ -21869,24 +21873,26 @@ static uint64_t nw_left_ns(void) {
      uint64_t b = (uint64_t)(nw_budget_ms() * 1e6); return g_nw_spent < b ? b - g_nw_spent : 0;
  }
  static void nw_spend_ns(uint64_t ns) { g_nw_spent += ns; }
@@ -70,7 +71,7 @@ index 7441a58..f6f08f1 100644
              pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
          });
          v = NSNull.null;
-@@ -23056,7 +23062,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
+@@ -25407,7 +25413,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
  enum { TU_IDLE = 30, TU_MAX_DEF = 256, TU_EVERY_DEF = 10 };
  #endif
  // DM_NVN_RT_DEAD_MAX / DM_NVN_RT_DEAD_EVERY override the two (for A/B runs: 256 and 10 are the pacing before L6.3, 32 and 2 iOS's now)
@@ -87,10 +88,10 @@ index 7441a58..f6f08f1 100644
  #define TU_EVERY (tu_env("DM_NVN_RT_DEAD_EVERY", TU_EVERY_DEF))
  // DM_LOW_MEMORY: unused for 1 s (tu_idle) and looked for every 100 ms (tu_period, tu_tick) instead of 3 s and every TU_EVERY, so a target another drew over goes about 2.9 s
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index a589f2c..a64b89d 100644
+index a80f8784..00fe91a7 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1571,6 +1571,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
+@@ -1588,6 +1588,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
  	MTL_DEBUG_LAYER=1 ./t_mtl_opt_size && MTL_DEBUG_LAYER=1 ./t_mtl_opt_size off
  
  
@@ -105,7 +106,7 @@ index a589f2c..a64b89d 100644
  	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
 diff --git a/dm/gfx/tests/t_chain_refuse.m b/dm/gfx/tests/t_chain_refuse.m
 new file mode 100644
-index 0000000..503ab24
+index 00000000..503ab248
 --- /dev/null
 +++ b/dm/gfx/tests/t_chain_refuse.m
 @@ -0,0 +1,62 @@
@@ -172,7 +173,7 @@ index 0000000..503ab24
 +    return failed ? 1 : 0;
 +} }
 diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
-index 87f4fd7..e550af9 100644
+index 87f4fd74..e550af96 100644
 --- a/dm/gfx/tests/t_memless.m
 +++ b/dm/gfx/tests/t_memless.m
 @@ -185,7 +185,7 @@ int main(int argc, char **argv) { @autoreleasepool {
@@ -198,7 +199,7 @@ index 87f4fd7..e550af9 100644
          printf("1b. device allocated right after the release %.1f MB, 0.5 s later %.1f MB\n", f1 / 1048576.0, a1 / 1048576.0);
          CHECK(wp == nil, "1b. the private depth texture is deallocated (no engine table holds it)");
 diff --git a/dm/gfx/tests/t_memless_ab.m b/dm/gfx/tests/t_memless_ab.m
-index 6dc13c7..2038224 100644
+index 6dc13c77..20382245 100644
 --- a/dm/gfx/tests/t_memless_ab.m
 +++ b/dm/gfx/tests/t_memless_ab.m
 @@ -95,7 +95,7 @@ int main(void) { @autoreleasepool {
@@ -211,7 +212,7 @@ index 6dc13c7..2038224 100644
      }
      for (int k = 0; k < 200 && !atomic_load(&g_mab_written); k++) usleep(50000);
 diff --git a/dm/gfx/tests/t_pkg_evict.m b/dm/gfx/tests/t_pkg_evict.m
-index cb297ff..8285ac1 100644
+index cb297ff4..8285ac18 100644
 --- a/dm/gfx/tests/t_pkg_evict.m
 +++ b/dm/gfx/tests/t_pkg_evict.m
 @@ -57,7 +57,7 @@ int main(void) { @autoreleasepool {
@@ -224,7 +225,7 @@ index cb297ff..8285ac1 100644
      @autoreleasepool { id<MTLTexture> c = copy[1]; CHECK("the used one is still resident", c && resident(c)); }
      // The walk leaves it the dummy (it would make a texture this small up front), the others keep theirs
 diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
-index 2bd56e2..4b7469a 100644
+index 2bd56e20..4b7469aa 100644
 --- a/dm/gfx/tests/t_pso_binary_archive.m
 +++ b/dm/gfx/tests/t_pso_binary_archive.m
 @@ -121,6 +121,7 @@ static int s_write(const char *dir, const char *end) {   // a first session: bui
@@ -236,7 +237,7 @@ index 2bd56e2..4b7469a 100644
          show(log_since());
          EXPECT("suspend: written", 1, atomic_load(&g_dva_wr));
 diff --git a/dm/gfx/tests/t_pso_pending.m b/dm/gfx/tests/t_pso_pending.m
-index dd0f36a..fa83b47 100644
+index d9f76448..a6946428 100644
 --- a/dm/gfx/tests/t_pso_pending.m
 +++ b/dm/gfx/tests/t_pso_pending.m
 @@ -78,6 +78,7 @@ - (TestPipelineState *)resultForCall:(int)call;
@@ -248,10 +249,10 @@ index dd0f36a..fa83b47 100644
      if ((self = [super init])) {
          pthread_mutex_init(&_mu, NULL); pthread_cond_init(&_cv, NULL);
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index b37b12f..f7ebf0f 100644
+index 5c9fca15..22460e71 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -406,7 +406,7 @@ static void budget_stop_case(NSString *dir) {
+@@ -445,7 +445,7 @@ static void budget_stop_case(NSString *dir) {
      NSArray<WarmTask *> *tasks = warm_parse_cap(@[manifest], 1, &lines, &skipped);
      EXPECT("budget parse keeps 1 row and skips 1", 1, lines == 1 && skipped == 1 && atomic_load(&g_warm_capped) == 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -260,7 +261,7 @@ index b37b12f..f7ebf0f 100644
      warm_finish();
      EXPECT("capped prepare builds only 1 pipeline", 1, g_warm_rps);
      EXPECT("capped prepare does not trigger archive sweep", 0, atomic_load(&g_sweep_warm));
-@@ -420,7 +420,7 @@ static void budget_stop_case(NSString *dir) {
+@@ -459,7 +459,7 @@ static void budget_stop_case(NSString *dir) {
      warm_budget_begin(1);
      atomic_fetch_add(&g_mp_n[2], 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -270,7 +271,7 @@ index b37b12f..f7ebf0f 100644
      EXPECT("memory pressure stops prepare before compiling", 0, g_warm_rps);
      EXPECT("pressure-stopped prepare sets budget stop reason 1", 1, atomic_load(&g_warm_budget_stop));
 diff --git a/dm/gfx/tests/t_shmap_warm.m b/dm/gfx/tests/t_shmap_warm.m
-index 564a41b..db5d75d 100644
+index c66158b7..3dcc70c6 100644
 --- a/dm/gfx/tests/t_shmap_warm.m
 +++ b/dm/gfx/tests/t_shmap_warm.m
 @@ -148,14 +148,16 @@ int main(void) { @autoreleasepool {
@@ -323,7 +324,7 @@ index 564a41b..db5d75d 100644
      user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
      EXPECT_EQ("pso_user_record promotes skipped seed row when capped", 1,
                [user_out isEqualToString:@"C\t4444444444444444_b\nC\t6666666666666666_b\nC\t8888888888888888_b\n"]);
-@@ -553,7 +557,7 @@ int main(void) { @autoreleasepool {
+@@ -554,7 +558,7 @@ int main(void) { @autoreleasepool {
      warm_budget_begin(1);
      atomic_fetch_add(&g_mp_n[1], 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -333,7 +334,7 @@ index 564a41b..db5d75d 100644
      EXPECT_EQ("warm_prepare stops before running tasks under OS memory pressure", 0, atomic_load(&g_warm_done));
      EXPECT_EQ("warm_finish clears g_warm_running after budget stop", 0, atomic_load(&g_warm_running));
 diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
-index 5662353..589de7c 100644
+index 5662353a..589de7c0 100644
 --- a/dm/gfx/tests/t_vk_msl_src.m
 +++ b/dm/gfx/tests/t_vk_msl_src.m
 @@ -87,7 +87,7 @@ int main(int argc, char **argv) { @autoreleasepool {
@@ -346,10 +347,10 @@ index 5662353..589de7c 100644
      NSError *ce = nil;
      CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index d690bd7..394585b 100644
+index 43dc4db9..86b31124 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
-@@ -395,7 +395,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
+@@ -393,7 +393,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
          if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return 0; } continue; }
          if (cas32(addr, &v, v | WAITERS_BIT)) break;
      }

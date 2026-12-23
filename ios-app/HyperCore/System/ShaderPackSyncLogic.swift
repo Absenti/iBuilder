@@ -18,6 +18,14 @@ enum ShaderPackNames {
         guard name.lowercased().hasSuffix(".shaders.tar") else { return false }
         return isTitleID(String(name.dropLast(".shaders.tar".count)))
     }
+
+    /// `<16 hex digits>.shaders.tar.part`: the pack of an export that was cut short. It is not whole, whatever it is renamed to.
+    static func isUnfinishedPackName(_ name: String) -> Bool {
+        name.lowercased().hasSuffix(".shaders.tar.part") && isPackFileName(String(name.dropLast(".part".count)))
+    }
+
+    /// The room asked for before a pack of `bytes` is written compressed. Its size is only known once written: a tenth to a fifth on the libraries measured, a third is asked for.
+    static func roomToExport(_ bytes: Int64) -> Int64 { bytes / 3 + (512 << 20) }
 }
 
 /// Shader packs shared through the user's NAS (SFTP), the pure half: where a pack lives on the NAS, what its sidecar says, and whether to fetch or send it.
@@ -122,6 +130,8 @@ enum ShaderPackSyncLogic {
         var airFP: String?
         /// the content identity: `pack.txt` and the name and size of every top-level entry
         var stamp: String
+        /// what stage 3 compares before it keeps the pack (`stageRows`)
+        var rows: [String: String] = [:]
     }
 
     /// `pack.txt`'s `key TAB value` rows, the first of each key (as `pack_rows` reads them).
@@ -133,6 +143,48 @@ enum ShaderPackSyncLogic {
             rows[f[0]] = f[1]
         }
         return rows
+    }
+
+    /// The option rows of `pack.txt` stage 3 compares with the settings, and the setting of each.  Not `lib_dedup`: it only changes how the library is stored, so a pack that
+    /// differs there is as good, and its default is not the same in every version of the app.
+    static let optionSettings = ["msl_minify": "shader_minify", "fp16_relax": "shader_fp16_relax", "struct_dedup": "shader_struct_dedup"]
+
+    /// The rows that follow the game's own files.
+    static let gameRows: Set<String> = ["romfs_fp", "main_fp", "siblings_fp", "dlc"]
+
+    /// The rows of `pack.txt` stage 3 compares before it keeps a pack (`stale_split`, `stale_dlc`, `stale_build_options`, `stale_inputs` of crates/ibuilder-pipeline), a missing
+    /// one written as those functions read it.  Only what they judge: a pack that was not made on a device has its game files alone compared, a missing file fingerprint is not.
+    static func stageRows(_ rows: [String: String]) -> [String: String] {
+        var out: [String: String] = ["captures_fp": rows["captures_fp"] ?? "-"]
+        for k in ["romfs_fp", "main_fp"] where rows[k] != nil && rows[k] != "-" { out[k] = rows[k] }
+        if out["romfs_fp"] != nil { out["siblings_fp"] = rows["siblings_fp"] ?? "-" }
+        if rows["made"]?.hasPrefix("on this device") == true {
+            out["split"] = rows["split"] ?? "none"
+            out["dlc"] = rows["dlc"].flatMap { $0.isEmpty ? nil : $0 } ?? "-"
+            // OpenGL / Vulkan layer packs built by `layers.rs` do not record NVN build options (`shaders.rs: layer_of(pack).is_some()`).
+            if rows["layer"] == nil {
+                for k in optionSettings.keys { out[k] = rows[k] == "1" ? "1" : "0" }
+            }
+        }
+        // the DLC row names every image of the game: kept short, a sidecar has a size limit
+        return out.mapValues { v in
+            guard v.utf8.count > 128 else { return v }
+            var h = FNV64()
+            h.add(v)
+            return "fnv:" + h.hex
+        }
+    }
+
+    /// The first row both packs have that is not the same in both (nil: none, or a sidecar from before the rows).
+    /// `except`: rows left out of it.
+    static func differingRow(_ local: PackSummary, _ remote: Meta, except: Set<String> = []) -> String? {
+        guard let theirs = remote.rows else { return nil }
+        return local.rows.keys.sorted().first { k in !except.contains(k) && theirs[k].map { $0 != local.rows[k] } ?? false }
+    }
+
+    /// Whether stage 3 keeps this local pack as far as the settings go (`wanted`: `optionSettings`' rows): one it is about to build again must not hold a fetch back.
+    static func hasWantedOptions(_ s: PackSummary, wanted: [String: Bool]) -> Bool {
+        wanted.allSatisfy { k, on in s.rows[k].map { ($0 == "1") == on } ?? true }
     }
 
     /// The summary of a pack folder: its `pack.txt` text and its top-level entries (a folder counted with the bytes it holds).  Nil without a `pack.txt` that names a count.
@@ -147,7 +199,7 @@ enum ShaderPackSyncLogic {
         h.add(packTxt)
         for e in sorted { h.add("\n\(e.name)\t\(e.size)") }
         return PackSummary(chain: rows["chain"], made: madeDate, shaders: shaders, files: sorted.count, bytes: sorted.reduce(0) { $0 + max(0, $1.size) },
-                           partial: rows["partial"] == "1", airEmit: air, airFP: rows["air_emit_fp"]?.lowercased(), stamp: h.hex)
+                           partial: rows["partial"] == "1", airEmit: air, airFP: rows["air_emit_fp"]?.lowercased(), stamp: h.hex, rows: stageRows(rows))
     }
 
     /// Whether a local pack is one this key would build: the same chain (when `pack.txt` names one), the same mode, and for an AIR pack the same compiler.  A pack stage 3
@@ -176,11 +228,13 @@ enum ShaderPackSyncLogic {
         /// the `.shaders.tar`'s size and SHA-256 (lower-case hex)
         var size: Int64
         var sha256: String
+        /// `PackSummary.rows`; nil in a sidecar from before them
+        var rows: [String: String]?
     }
 
     static func meta(for key: Key, summary s: PackSummary, tarSize: Int64, sha256: String) -> Meta {
         Meta(format: metaFormat, titleID: key.titleID, chain: key.chain, profile: key.profile, compilerFP: key.compilerFP, airEmit: key.airEmit,
-             made: s.made, shaders: s.shaders, files: s.files, bytes: s.bytes, stamp: s.stamp, size: tarSize, sha256: sha256.lowercased())
+             made: s.made, shaders: s.shaders, files: s.files, bytes: s.bytes, stamp: s.stamp, size: tarSize, sha256: sha256.lowercased(), rows: s.rows)
     }
 
     static func encode(_ m: Meta) -> Data {
@@ -243,17 +297,34 @@ enum ShaderPackSyncLogic {
         case upToDate
         /// the local pack is as new or newer
         case keepLocal
+        /// newer, but not made from what the local pack was (the row that differs): stage 3 may refuse it, and installing it removes the local pack
+        case madeOtherwise(String)
+    }
+
+    /// First row in `wanted` where `rows` records a different value (missing row = not constrained, e.g. Mac packs or GL/Vulkan layer packs).
+    private static func mismatchedWantedRow(_ rows: [String: String]?, wanted: [String: String]) -> String? {
+        guard let rows, !wanted.isEmpty else { return nil }
+        return wanted.keys.sorted().first { k in rows[k].map { $0 != wanted[k] } ?? false }
     }
 
     /// Before stage 3: fetch the NAS pack when it is this key's and the device has none of its own that is usable and as new.
-    /// `local`: the installed pack (nil: none); `remoteTarSize`: the size the listing shows for the pack (nil: not listed).
-    static func pullDecision(key: Key, local: PackSummary?, remote: Meta?, remoteTarSize: Int64?) -> PullDecision {
+    /// `local`: the installed pack (nil: none, or one stage 3 would not take); `remoteTarSize`: the size the listing shows for the pack (nil: not listed).
+    /// `gameChanged`: this build takes another update than the local pack's: stage 3 builds that pack again whatever the NAS holds, so its game files (`gameRows`) are not compared.
+    /// `wanted`: option rows (`optionSettings` keys -> `"1"`/`"0"`) that stage 3 requires of on-device NVN packs.
+    static func pullDecision(key: Key, local: PackSummary?, remote: Meta?, remoteTarSize: Int64?, gameChanged: Bool = false, wanted: [String: String] = [:]) -> PullDecision {
         guard let remote else { return .noRemote }
         guard metaMatches(remote, key: key) else { return .incompatible }
         guard let remoteTarSize, remoteTarSize == remote.size else { return .badRemote }
-        guard let local, localMatches(local, key: key), !local.partial else { return .pull }
-        if local.stamp == remote.stamp { return .upToDate }
-        return isNewer(remote, than: local) ? .pull : .keepLocal
+        let usableLocal = local.flatMap { localMatches($0, key: key) && !$0.partial ? $0 : nil }
+        if let usableLocal, usableLocal.stamp == remote.stamp { return .upToDate }
+        if let bad = mismatchedWantedRow(remote.rows, wanted: wanted) { return .madeOtherwise(bad) }
+        guard let usableLocal else { return .pull }
+        if mismatchedWantedRow(usableLocal.rows, wanted: wanted) != nil {
+            let ignored = Set(wanted.keys).union(gameChanged ? gameRows : [])
+            return differingRow(usableLocal, remote, except: ignored).map { .madeOtherwise($0) } ?? .pull
+        }
+        guard isNewer(remote, than: usableLocal) else { return .keepLocal }
+        return differingRow(usableLocal, remote, except: gameChanged ? gameRows : []).map { .madeOtherwise($0) } ?? .pull
     }
 
     enum PushDecision: Equatable {

@@ -81,9 +81,18 @@ pub struct CliArgs {
     pub set: Vec<(String, String)>,
     /// a Switch 2 `.nup` container (read only) instead of `exefs`: the chain's stage 1 reads it (`ibuilder-nup`) into `<out>/extract` (ExeFS, RomFS.img, control data), then the rest runs
     pub nup: Option<PathBuf>,
+    /// `--program <N>`: program index inside `--nup` (e.g. `0` for the Switch 1 program of a Switch 2 Edition; default: highest)
+    pub nup_program: Option<u32>,
+    /// `--package <vN|N|base>`: version to extract from `--nup` (`base`/0 or update version `vN`; default: newest)
+    pub nup_version: Option<u32>,
     /// a `.nsp` / `.xci` game (read only) instead of `exefs`: the chain's stage 1 reads it (`hc-vfs`: container detected, program ExeFS and RomFS by extents) into
     /// `<out>/extract` -- the same layout a `.nup` read leaves -- then the rest of the chain runs
     pub nsp: Option<PathBuf>,
+    /// an unpacked dump or Switch 2 KaiDump folder (`base/`, `updates/<ver>/`, `dlc/`, flat `exefs/`+`romfs/`,
+    /// or `game_switch1/`+`game_switch2/`) instead of `exefs`: stage 1 packs it (`hc_vfs::dump`) into `<out>/extract`
+    pub dump: Option<PathBuf>,
+    /// optional decimal update version to select inside `--dump` (`0` = base; omitted = newest update)
+    pub dump_version: Option<u32>,
     /// the `prod.keys` a `.nsp` / `.xci` read needs (default: `IBUILDER_PROD_KEYS`, else `~/.switch/prod.keys`)
     pub keys: Option<PathBuf>,
     /// the update to superpose on `nsp` (another `.nsp`, or the same `.xci` for a SuperXCI): the config key `nsp_update`; the RomFS is the merged one, the ExeFS the update's
@@ -95,6 +104,10 @@ pub struct CliArgs {
     /// the DLC to take (`--dlc`, repeatable): a `.nsp` of one DLC, or the SuperXCI that holds them all (the same file as `nsp` and `update`); the config key `nsp_dlc` (`|`-separated).
     /// Each is paired with the game by title id and becomes `Documents/games/<title id>/aoc/<index>.img` (docs/DLC.md)
     pub dlc: Vec<PathBuf>,
+    /// `--aoc-dir <dir>`: pre-extracted DLC `<index>.img` folder to stage into `games/<title id>/aoc/` (R9-M25)
+    pub aoc_dir: Option<PathBuf>,
+    /// `--allow-damaged`: tolerate ExeFS/IVFC integrity hash mismatches when extracting `.nsp`/`.xci` (config key `allow_damaged=1`)
+    pub allow_damaged: bool,
     /// `--upstream-profiles [REF]`: a game no table knows is asked of the engine's repository at this ref (config `profile_upstream=1`,
     /// `profile_upstream_ref`); the fetcher is the binary's (`run_with`). docs/UPSTREAM-PROFILES.md
     pub upstream_ref: Option<String>,
@@ -222,7 +235,7 @@ const EXTRACT_ENTRIES: [&str; 5] = [
 pub fn prepare_extract(a: &CliArgs) -> std::io::Result<PathBuf> {
     let extract = a.out.join("extract");
     fs::create_dir_all(&extract)?;
-    if a.nup.is_some() || a.nsp.is_some() {
+    if a.nup.is_some() || a.nsp.is_some() || a.dump.is_some() {
         // the chain's stage 1 reads the container into it: nothing to link. A link an earlier `--exefs` run left would make the extraction write THROUGH it into that run's input: removed
         // (only links: what is really there is overwritten by the extraction itself)
         for n in EXTRACT_ENTRIES {
@@ -325,6 +338,28 @@ fn make_config_with_env(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
     );
+    let resolve_keys = || {
+        a.keys
+            .clone()
+            .or_else(|| {
+                env_get("IBUILDER_PROD_KEYS")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                let home = env_get("HOME").filter(|v| !v.is_empty())?;
+                let p = PathBuf::from(home).join(".switch").join("prod.keys");
+                p.is_file().then_some(p)
+            })
+    };
+    if let Some(aoc_dir) = &a.aoc_dir {
+        c.set(
+            "aoc_dir",
+            fs::canonicalize(aoc_dir)
+                .unwrap_or_else(|_| aoc_dir.clone())
+                .to_string_lossy(),
+        );
+    }
     if let Some(nup) = &a.nup {
         // stage 1 reads the container (the config key `nup`, as the app's ConfigText writes it for a .nup in Documents)
         c.set(
@@ -333,9 +368,82 @@ fn make_config_with_env(
                 .unwrap_or_else(|_| nup.clone())
                 .to_string_lossy(),
         );
+        if let Some(p) = a.nup_program {
+            c.set("nup_program", p.to_string());
+        }
+        if let Some(v) = a.nup_version {
+            c.set("nup_version", v.to_string());
+        }
+        if !a.dlc.is_empty() {
+            c.set(
+                "nsp_dlc",
+                a.dlc
+                    .iter()
+                    .map(|d| {
+                        fs::canonicalize(d)
+                            .unwrap_or_else(|_| d.clone())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
+            );
+            if let Some(k) = resolve_keys() {
+                c.set(
+                    "keys",
+                    fs::canonicalize(&k)
+                        .unwrap_or_else(|_| k.clone())
+                        .to_string_lossy(),
+                );
+            }
+        }
         c.set(
             "game",
             nup.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+    }
+    if let Some(dump) = &a.dump {
+        c.set(
+            "dump",
+            fs::canonicalize(dump)
+                .unwrap_or_else(|_| dump.clone())
+                .to_string_lossy(),
+        );
+        if let Some(p) = a.nup_program {
+            c.set("nup_program", p.to_string());
+        }
+        if let Some(ver) = a.dump_version {
+            c.set("dump_version", ver.to_string());
+        }
+        // DLC attached to a dump (as for a .nup: the app's ChainRunner writes the same keys)
+        if !a.dlc.is_empty() {
+            c.set(
+                "nsp_dlc",
+                a.dlc
+                    .iter()
+                    .map(|d| {
+                        fs::canonicalize(d)
+                            .unwrap_or_else(|_| d.clone())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
+            );
+            if let Some(k) = resolve_keys() {
+                c.set(
+                    "keys",
+                    fs::canonicalize(&k)
+                        .unwrap_or_else(|_| k.clone())
+                        .to_string_lossy(),
+                );
+            }
+        }
+        c.set(
+            "game",
+            dump.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
@@ -348,19 +456,7 @@ fn make_config_with_env(
                 .unwrap_or_else(|_| nsp.clone())
                 .to_string_lossy(),
         );
-        let keys = a
-            .keys
-            .clone()
-            .or_else(|| {
-                env_get("IBUILDER_PROD_KEYS")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .or_else(|| {
-                let home = env_get("HOME").filter(|v| !v.is_empty())?;
-                let p = PathBuf::from(home).join(".switch").join("prod.keys");
-                p.is_file().then_some(p)
-            });
+        let keys = resolve_keys();
         if let Some(t) = a.title {
             c.set("nsp_title", format!("{t:016X}"));
         }
@@ -386,6 +482,9 @@ fn make_config_with_env(
                     .collect::<Vec<_>>()
                     .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
             );
+        }
+        if a.allow_damaged {
+            c.set("allow_damaged", "1");
         }
         if let Some(k) = keys {
             c.set(
@@ -438,7 +537,39 @@ pub fn run_with(
 ) -> Result<CliReport, String> {
     check_shader_args(a)?;
     fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
-    if let Some(nsp) = &a.nsp {
+    if let Some(dump) = &a.dump {
+        if !a.exefs.as_os_str().is_empty() || a.nup.is_some() || a.nsp.is_some() {
+            return Err(
+                "--dump, --nsp, --nup and --exefs are four ways to give the game: use one".into(),
+            );
+        }
+        if !cfg!(feature = "nsp") && !a.mock {
+            return Err("--dump needs a build with the nsp feature (on by default)".into());
+        }
+        if !dump.is_dir() {
+            return Err(format!("--dump {} is not a directory", dump.display()));
+        }
+        if let Some(k) = &a.keys
+            && !k.is_file()
+        {
+            return Err(format!("--keys {} is not a file", k.display()));
+        }
+        for d in &a.dlc {
+            if !d.is_file() {
+                return Err(format!("--dlc {} is not a file", d.display()));
+            }
+            if d.to_string_lossy()
+                .contains(ibuilder_pipeline::config::NSP_DLC_SEP)
+            {
+                return Err(format!(
+                    "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
+                    d.display()
+                ));
+            }
+        }
+    } else if a.dump_version.is_some() {
+        return Err("--dump-version needs --dump".into());
+    } else if let Some(nsp) = &a.nsp {
         if !a.exefs.as_os_str().is_empty() || a.nup.is_some() {
             return Err("--nsp, --nup and --exefs are three ways to give the game: use one".into());
         }
@@ -475,8 +606,6 @@ pub fn run_with(
         return Err("--update needs --nsp (the base it superposes on)".into());
     } else if a.title.is_some() {
         return Err("--title needs --nsp (the container that holds the title)".into());
-    } else if !a.dlc.is_empty() {
-        return Err("--dlc needs --nsp (the game the DLC belongs to)".into());
     } else if let Some(nup) = &a.nup {
         if !a.exefs.as_os_str().is_empty() {
             return Err("--nup and --exefs are two ways to give the game: use one".into());
@@ -487,6 +616,26 @@ pub fn run_with(
         if !nup.is_file() {
             return Err(format!("--nup {} is not a file", nup.display()));
         }
+        if let Some(k) = &a.keys
+            && !k.is_file()
+        {
+            return Err(format!("--keys {} is not a file", k.display()));
+        }
+        for d in &a.dlc {
+            if !d.is_file() {
+                return Err(format!("--dlc {} is not a file", d.display()));
+            }
+            if d.to_string_lossy()
+                .contains(ibuilder_pipeline::config::NSP_DLC_SEP)
+            {
+                return Err(format!(
+                    "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
+                    d.display()
+                ));
+            }
+        }
+    } else if !a.dlc.is_empty() {
+        return Err("--dlc needs --nsp, --nup or --dump (the game the DLC belongs to)".into());
     } else if !a.exefs.is_dir() {
         return Err(format!("--exefs {} is not a folder", a.exefs.display()));
     }
@@ -799,6 +948,27 @@ mod tests {
             Some(explicit_keys_canon.to_string_lossy().as_ref())
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn make_config_dump_keeps_attached_dlc() {
+        // G-9.2.1: --dlc with --dump reaches the config (it was dropped silently).
+        let root =
+            std::env::temp_dir().join(format!("ibuilder_cli_dump_dlc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("dump")).unwrap();
+        let dlc = root.join("dlc.nsp");
+        fs::write(&dlc, b"PFS0").unwrap();
+        let args = CliArgs {
+            dump: Some(root.join("dump")),
+            dlc: vec![dlc.clone()],
+            out: root.join("out"),
+            ..Default::default()
+        };
+        let c = make_config_with_env(&args, |_| None);
+        let want = fs::canonicalize(&dlc).unwrap();
+        assert_eq!(c.get("nsp_dlc"), Some(want.to_string_lossy().as_ref()));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -210,6 +210,39 @@ impl Ctx {
     pub fn source_of(&self, key: &str) -> Option<String> {
         self.loc.get(key).map(|(n, k)| format!("{n}#{k}"))
     }
+    /// the shader is in `bf_want.tsv`
+    pub fn wants_bf(&self, key: &str) -> bool {
+        self.bf_want.contains(key)
+    }
+
+    /// The first members of a reflection: which shader it is of. Nothing after them names the shader ([`Ctx::relabel_reflection`])
+    fn refl_names(&self, key: &str, source: &str) -> J {
+        J::obj()
+            .with("key", format!("{key}_b"))
+            .with("route", "B")
+            .with("chain", self.chain.as_str())
+            .with("dm_ctl", key)
+            .with("source", source)
+            .with("pc_paired", self.pc_of.get(key).map(|s| s.as_str()))
+    }
+
+    /// `<from>_b.json` as `finish` writes it for `to`, a shader whose inputs are otherwise the same (the caller's to know). `None` when the file does not start with `from`'s own names
+    /// or names it again further on: nothing is guessed at.
+    pub fn relabel_reflection(&self, json: &[u8], from: &str, to: &str) -> Option<Vec<u8>> {
+        let head = |key: &str| -> Option<String> {
+            let mut t = self.refl_names(key, &self.source_of(key)?).dump();
+            t.truncate(t.strip_suffix("\n}")?.len());
+            t.push_str(",\n");
+            Some(t)
+        };
+        let rest = json.strip_prefix(head(from)?.as_bytes())?;
+        if memchr::memmem::find(rest, from.as_bytes()).is_some() {
+            return None;
+        }
+        let mut out = head(to)?.into_bytes();
+        out.extend_from_slice(rest);
+        Some(out)
+    }
 }
 
 /// What `finish` made of one shader
@@ -625,10 +658,11 @@ fn finish_inner(
         res: Some(&res),
         mesh: mesh_json.is_some(),
     };
-    let post = post_rewrites(&src, &jb).map_err(chain_err)?;
-    // the source the reflection reads: the one with only main0 (`src` after vs_depth / before the shared body of a pixel shader); the chain says when it is not `out` itself
-    let mut analysis: String = post.analysis.clone().unwrap_or_else(|| post.out.clone());
-    let mut msl_text = post.out.clone();
+    let mut post = post_rewrites(&src, &jb).map_err(chain_err)?;
+    // the source the reflection reads: the one with only main0 (`src` after vs_depth / before the shared body of a pixel shader); the chain says when it is not `out` itself.
+    // `None`: the same text as `msl_text` (most shaders): no copy of the ~100 KB source is made for it (Perf Rust #2)
+    let mut analysis: Option<String> = post.analysis.take();
+    let mut msl_text = std::mem::take(&mut post.out);
     if !in_mem {
         write(&msl_path, msl_text.as_bytes())?;
     }
@@ -646,7 +680,7 @@ fn finish_inner(
         match r {
             Ok((s, facts)) => {
                 msl_text = s;
-                analysis = msl_text.clone();
+                analysis = None;
                 if !in_mem {
                     write(&msl_path, msl_text.as_bytes())?;
                 }
@@ -666,7 +700,7 @@ fn finish_inner(
         match crate::metalwa::apply(&msl_text) {
             Ok((Some(t), _)) => {
                 msl_text = t;
-                analysis = msl_text.clone();
+                analysis = None;
                 if !in_mem {
                     write(&msl_path, msl_text.as_bytes())?;
                 }
@@ -686,7 +720,7 @@ fn finish_inner(
         match meshstage::to_stage(&msl_text, &mut mi, reads.as_ref()) {
             Ok(t) => {
                 msl_text = t;
-                analysis = msl_text.clone();
+                analysis = None;
                 if !in_mem {
                     write(&msl_path, msl_text.as_bytes())?;
                 }
@@ -715,7 +749,7 @@ fn finish_inner(
             changed = true;
         }
         if changed {
-            analysis = msl_text.clone();
+            analysis = None;
             if !in_mem {
                 write(&msl_path, msl_text.as_bytes())?;
             }
@@ -726,7 +760,7 @@ fn finish_inner(
         let capture = crate::vs::capture(&msl_text).map_err(chain_err)?;
         let (single, full) = crate::vs::vs_depth(&msl_text).map_err(chain_err)?;
         msl_text = format!("{full}{capture}");
-        analysis = single;
+        analysis = Some(single);
         if !in_mem {
             write(&msl_path, msl_text.as_bytes())?;
         }
@@ -735,14 +769,15 @@ fn finish_inner(
         .as_ref()
         .map(|m| m.kind.clone())
         .unwrap_or_else(|| stage.clone());
-    let binds = reflect::reflect(key, &rstage, &analysis, &res)
+    let analysis: &str = analysis.as_deref().unwrap_or(&msl_text);
+    let binds = reflect::reflect(key, &rstage, analysis, &res)
         .map_err(|e| Finished::fail("reflection failed", t160(&e)))?;
     if vs {
         // the chain decides `main0_discard` from an approximation of the reflection's `rw`; with the real bindings in hand, check it
         let exact = binds
             .iter()
             .any(|b| b.get("rw").map(|r| r.is_truthy()).unwrap_or(false))
-            || crate::vs::vs_writes(&analysis, false);
+            || crate::vs::vs_writes(analysis, false);
         if exact != post.entry_discard {
             return Err(Finished::unported(
                 "the chain's vs_writes approximation disagrees with the reflection",
@@ -759,8 +794,8 @@ fn finish_inner(
     if !vs {
         outputs.push((format!("{key}_b.metal"), msl_text.clone().into_bytes()));
     }
-    let entry = RE_ENTRY_KIND.captures(&analysis);
-    let dr = reflect::drv_reads(&analysis);
+    let entry = RE_ENTRY_KIND.captures(analysis);
+    let dr = reflect::drv_reads(analysis);
     let omap = if stage == "ps" {
         if let Some(ref m) = mem {
             Some(if m.code.len() >= 0x50 {
@@ -785,14 +820,7 @@ fn finish_inner(
     } else {
         None
     };
-    let mut refl = J::obj()
-        .with("key", format!("{key}_b"))
-        .with("route", "B")
-        .with("chain", ctx.chain.as_str())
-        .with("dm_ctl", key)
-        .with("source", source.as_str())
-        .with("pc_paired", ctx.pc_of.get(key).map(|s| s.as_str()))
-        .with("stage", rstage.as_str());
+    let mut refl = ctx.refl_names(key, &source).with("stage", rstage.as_str());
     if let Some(m) = &mesh {
         refl.set(
             "mesh_stage",
@@ -832,7 +860,7 @@ fn finish_inner(
     if post.viewport_mask {
         refl.set("viewport_mask", true);
     }
-    if vs && crate::vs::layer_out(&analysis) {
+    if vs && crate::vs::layer_out(analysis) {
         refl.set("layer_out", true);
     }
     if post.entry_discard {
@@ -945,13 +973,13 @@ fn finish_inner(
     refl.set(
         "vertex_inputs",
         J::Arr(
-            reflect::attributes(&analysis)
+            reflect::attributes(analysis)
                 .into_iter()
                 .map(|(t, _, l)| J::obj().with("location", l).with("msl_type", t))
                 .collect(),
         ),
     );
-    let mut raster = reflect::raster_facts(&stage, &analysis);
+    let mut raster = reflect::raster_facts(&stage, analysis);
     if let Some(o) = omap {
         raster.set("omap", o);
     }
@@ -974,6 +1002,9 @@ fn finish_inner(
         }
         if let Some(v) = libs.vin {
             side.set("vin", v);
+        }
+        if let Some(bd) = libs.bias_depth {
+            side.set("bias_depth", bd);
         }
         cut = libs.cut;
     }
@@ -1136,6 +1167,31 @@ mod mem_tests {
         assert_eq!(first, "FIRST-MODULE");
         assert_eq!(second, "SECOND-MODULE");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reflection_takes_another_shaders_names_and_nothing_else() {
+        let (a, b) = ("00000000000000aa", "00000000000000bb");
+        let map =
+            format!("ps_main.bin\t3\tps\t{a}\tan \"é\" source\nps_data.bin\t12\tps\t{b}\tother\n");
+        let ctx = Ctx::from_tables("c", Options::ios_source_mode(false), &map, "", &[], "");
+        let made = |key: &str, stage: &str| {
+            ctx.refl_names(key, &ctx.source_of(key).unwrap())
+                .with("stage", stage)
+                .with("c1", "")
+                .dump()
+                .into_bytes()
+        };
+        let of_a = made(a, "ps");
+        assert_eq!(ctx.relabel_reflection(&of_a, a, b).unwrap(), made(b, "ps"));
+        assert_eq!(ctx.relabel_reflection(&of_a, a, a).unwrap(), of_a);
+        // another shader's file, a name further on, a shader the map lacks: refused
+        assert!(ctx.relabel_reflection(&of_a, b, a).is_none());
+        assert!(ctx.relabel_reflection(&made(a, a), a, b).is_none());
+        assert!(
+            ctx.relabel_reflection(&of_a, a, "00000000000000cc")
+                .is_none()
+        );
     }
 
     #[test]

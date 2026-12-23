@@ -1,10 +1,11 @@
 //! The built-in Oodle / LZ5 decoder: no game binary, no signing certificate.
 //!
-//! Stage 3 tries this decoder first. Oodle streams (Kraken, Mermaid, Selkie, Leviathan) go to the
+//! Stage 3 tries this decoder first. Oodle streams (Kraken, Mermaid, Selkie, Leviathan, LZNA, BitKnit, LZB16) go to the
 //! pure-Rust `oozextract` crate (vendored and made panic-free as `crates/ibuilder-ooz`); LZ5 2.0 streams (Unreal paks with compression method 3, DRAGON QUEST XI S) go to
 //! `ibuilder-lz5` (the BSD-2 reference decoder). When a block fails here, the pipeline falls back to the game's own
 //! decoder (`OodleProvider`: in-process on iOS, `dmhost` on macOS), so a stream this decoder cannot read is never worse
-//! off than before. Visual Concepts' legacy LZNA framing (`legacy_lzna = true`) is not handled here and always falls back.
+//! off than before. Visual Concepts' legacy LZNA entries (`legacy_lzna = true`) with standard Oodle framing (`0x?C 0x05`)
+//! are decoded here; non-standard pre-2.5 framing falls back to the game's decoder.
 //!
 //! Third-party code: `oozextract` is published under MIT but is a port of `powzix/ooz` (GPL-3.0-or-later); LZ5 is
 //! BSD-2-Clause (`crates/ibuilder-lz5/vendor/LICENSE`).
@@ -80,9 +81,6 @@ fn oodle(comp: &[u8], raw_len: usize) -> Result<Vec<u8>, String> {
 /// Decodes one block with the built-in decoders, the sniffed one first. Errors mention "Oodle" so the readers' existing
 /// classification ([`crate::is_oodle_error`]) still applies.
 pub fn decode(comp: &[u8], raw_len: usize, legacy_lzna: bool) -> Result<Vec<u8>, String> {
-    if legacy_lzna {
-        return Err("built-in Oodle decoder: legacy LZNA framing is not supported".into());
-    }
     if raw_len == 0 {
         return Err("built-in Oodle decoder: zero raw_len".into());
     }
@@ -94,6 +92,12 @@ pub fn decode(comp: &[u8], raw_len: usize, legacy_lzna: bool) -> Result<Vec<u8>,
     let Some(&first) = comp.first() else {
         return Err("built-in Oodle decoder: empty block".into());
     };
+    if legacy_lzna {
+        return match sniff(first) {
+            Kind::Oodle => oodle(comp, raw_len),
+            _ => Err("built-in Oodle decoder: legacy LZNA framing is not supported".into()),
+        };
+    }
     match sniff(first) {
         Kind::Oodle => oodle(comp, raw_len).or_else(|e| {
             if ibuilder_lz5::LEVELS.contains(&first) {
@@ -218,5 +222,38 @@ mod tests {
         let dec = BuiltinOodle::new();
         assert_eq!(dec.decode(&comp, raw.len(), false).unwrap(), raw);
         assert_eq!((dec.hits(), dec.misses()), (1, 0));
+    }
+
+    #[test]
+    fn decodes_lzna_and_bitknit_streams() {
+        let raw: Vec<u8> = (0..160u32).map(|i| (i * 11 + 3) as u8).collect();
+        let dec = BuiltinOodle::new();
+
+        // LZNA (0x05) stored block works with both legacy_lzna = false and legacy_lzna = true
+        let mut lzna_stored = vec![0xCC, 0x05];
+        lzna_stored.extend_from_slice(&raw);
+        assert_eq!(dec.decode(&lzna_stored, raw.len(), false).unwrap(), raw);
+        assert_eq!(dec.decode(&lzna_stored, raw.len(), true).unwrap(), raw);
+
+        // LZNA (0x05) small-block memset quantum
+        let lzna_memset = [0x8C, 0x05, 0x7F, 0xFF, 0x42];
+        assert_eq!(dec.decode(&lzna_memset, 64, true).unwrap(), vec![0x42; 64]);
+
+        // BitKnit (0x0B) stored block and small-block memset quantum
+        let mut bitknit_stored = vec![0xCC, 0x0B];
+        bitknit_stored.extend_from_slice(&raw);
+        assert_eq!(dec.decode(&bitknit_stored, raw.len(), false).unwrap(), raw);
+        let bitknit_memset = [0x8C, 0x0B, 0x7F, 0xFF, 0x99];
+        assert_eq!(
+            dec.decode(&bitknit_memset, 64, false).unwrap(),
+            vec![0x99; 64]
+        );
+
+        assert_eq!((dec.hits(), dec.misses()), (5, 0));
+
+        // Non-Oodle legacy_lzna framing (e.g. raw pre-2.5 stream) is not misrouted to LZ5 and falls back cleanly
+        let err = dec.decode(&[0x2d, 1, 2, 3], 64, true).unwrap_err();
+        assert!(err.contains("Oodle"), "{err}");
+        assert_eq!(dec.misses(), 1);
     }
 }

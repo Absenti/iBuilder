@@ -44,11 +44,11 @@ pub mod zsnap;
 
 pub use post::{Job, PostOut, Stage, post_rewrites};
 
-/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative c0c465fa (NX2Apple main 65e00769 bumped to c0c465fa), whose Python finisher, rewrites, library ABI
+/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative 9f59267e, whose Python finisher, rewrites, library ABI
 /// (`finish::abi`) and split these crates port. A library is stamped with it (its name `b-<chain>.img` and every json's `chain`), and a build asked for another chain (the host's,
 /// `shader_chain` from the host dylib) is refused by name: a library of these contents stamped with another chain's id would be accepted by that host and read wrong.
 /// `scripts/rust-shader-chain.txt` says the same (package-ipa.sh pairs a host with this stage only when they agree; `tests/chain_id.rs` checks the two).
-pub const CHAIN: &str = "802d58183c87";
+pub const CHAIN: &str = "bfe61e92d46e";
 
 /// Descriptor of a supported upstream shader ABI chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,12 +58,22 @@ pub struct ChainSpec {
     pub active: bool,
 }
 
-/// Known upstream shader chains (`802d58183c87` is active; `6c53446391cc` is legacy pre-pin).
+/// Known upstream shader chains (`bfe61e92d46e` is active; `6c53446391cc` is legacy pre-pin).
 pub const KNOWN_CHAINS: &[ChainSpec] = &[
+    ChainSpec {
+        id: "bfe61e92d46e",
+        upstream: "nxnative 9f59267e",
+        active: true,
+    },
+    ChainSpec {
+        id: "52ce8b6964cb",
+        upstream: "nxnative 4a226034 (NX2Apple v1.5.5 c2a619b3)",
+        active: false,
+    },
     ChainSpec {
         id: "802d58183c87",
         upstream: "nxnative c0c465fa (NX2Apple main 65e00769)",
-        active: true,
+        active: false,
     },
     ChainSpec {
         id: "297be8ad2fb8",
@@ -101,7 +111,7 @@ pub const KNOWN_CHAINS: &[ChainSpec] = &[
 pub fn chain_mismatch(asked: &str) -> Option<String> {
     (asked != CHAIN).then(|| {
         format!(
-            "[RED] shader chain {asked} asked (the host's), but this stage 3 builds libraries of chain {CHAIN} only (nxnative 12809b7d): a library it built would carry the id {asked} \
+            "[RED] shader chain {asked} asked (the host's), but this stage 3 builds libraries of chain {CHAIN} only (nxnative 9f59267e): a library it built would carry the id {asked} \
              with another chain's contents. Pair this app with a host of chain {CHAIN}, or an app whose stage 3 implements {asked}"
         )
     })

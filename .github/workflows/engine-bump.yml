@@ -142,7 +142,9 @@ jobs:
           set -euo pipefail
           base="$(scripts/make-next-base.sh | tail -n 1)"
           chain="$(grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$base/dm/gfx/nvn/dmsh_chain.h" | cut -d'"' -f2)"
-          nxnative="$(cat target/engine-sync/nx2apple/.upstream-ref)"
+          nxnative="$(tr -d '\r\n' < target/engine-sync/nx2apple/.upstream-ref)"
+          [[ "$nxnative" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid nxnative commit hash in .upstream-ref"; exit 1; }
+          [[ "$chain" =~ ^[0-9a-f]{8,64}$ ]] || { echo "::error::invalid shader chain id"; exit 1; }
           { echo "base=$base"; echo "chain=$chain"; echo "nxnative=$nxnative"; } >> "$GITHUB_OUTPUT"
           echo "NXPOCKET_ENGINE_BASE=$base" >> "$GITHUB_ENV"
           if [ "$chain" = "$SHIPPED_CHAIN" ]; then echo "moved=false" >> "$GITHUB_OUTPUT"; else echo "moved=true" >> "$GITHUB_OUTPUT"; fi
@@ -150,11 +152,14 @@ jobs:
 
       - name: Chain id moved - open an issue, publish nothing
         if: steps.base.outputs.moved == 'true'
+        env:
+          NEW_CHAIN: ${{ steps.base.outputs.chain }}
+          NXNATIVE_REF: ${{ steps.base.outputs.nxnative }}
         run: |
           set -euo pipefail
-          title="Engine bump: the shader chain id moved ($SHIPPED_CHAIN -> ${{ steps.base.outputs.chain }}) at NX2Apple $NX2APPLE_TAG"
+          title="Engine bump: the shader chain id moved ($SHIPPED_CHAIN -> $NEW_CHAIN) at NX2Apple $NX2APPLE_TAG"
           body="$(cat <<EOF
-          NX2Apple \`$NX2APPLE_TAG\` (\`$NX2APPLE_REF\`) pins nxnative \`${{ steps.base.outputs.nxnative }}\`. The engine base builds, but its shader chain id is \`${{ steps.base.outputs.chain }}\`, the shipped host has \`$SHIPPED_CHAIN\`.
+          NX2Apple \`$NX2APPLE_TAG\` (\`$NX2APPLE_REF\`) pins nxnative \`$NXNATIVE_REF\`. The engine base builds, but its shader chain id is \`$NEW_CHAIN\`, the shipped host has \`$SHIPPED_CHAIN\`.
 
           Every game's shader library would have to be rebuilt and the Rust stage-3 port (crates/) brought to the new chain. **Nothing was built or published.** An app update with a new Rust shader port is needed first (docs/ENGINE-UPSTREAM-SYNC.md); then set SHIPPED_CHAIN in sidestore/engine-pin.env.
 
@@ -199,19 +204,22 @@ jobs:
       - name: Release, apps.json, pull request
         id: publish
         if: steps.base.outputs.moved == 'false' && steps.ipa.outcome == 'success'
+        env:
+          IPA_PATH: ${{ steps.ipa.outputs.ipa }}
+          NXNATIVE_REF: ${{ steps.base.outputs.nxnative }}
         run: |
           set -euo pipefail
-          ipa="${{ steps.ipa.outputs.ipa }}"
+          ipa="$IPA_PATH"
           version="$(unzip -p "$ipa" 'Payload/*.app/Info.plist' | plutil -extract CFBundleShortVersionString raw -)"
           build="$(unzip -p "$ipa" 'Payload/*.app/Info.plist' | plutil -extract CFBundleVersion raw -)"
           tag="v$version-$build"
           branch="release/engine-bump-$tag"
-          notes="Moteur mis à jour : NX2Apple $NX2APPLE_TAG, nxnative ${{ steps.base.outputs.nxnative }}, chaîne de shaders inchangée ($SHIPPED_CHAIN). Tests, portes et vérification de l'IPA passés."
+          notes="Moteur mis à jour : NX2Apple $NX2APPLE_TAG, nxnative $NXNATIVE_REF, chaîne de shaders inchangée ($SHIPPED_CHAIN). Tests, portes et vérification de l'IPA passés."
           gh release create "$tag" "$ipa" "$ipa.sha256" --repo "$REPO" --target "$BASE" --title "iBuilderNX $version ($build)" --notes "$notes"
           git switch --create "$branch"
           scripts/make-source.sh "$ipa" --repo "$REPO" --tag "$tag" --notes "$notes"
           scripts/make-source.sh --validate
-          sed -i '' -e "s/^NX2APPLE_REF=.*/NX2APPLE_REF=$NX2APPLE_REF/" -e "s/^NXNATIVE_REF=.*/NXNATIVE_REF=${{ steps.base.outputs.nxnative }}/" sidestore/engine-pin.env
+          sed -i '' -e "s/^NX2APPLE_REF=.*/NX2APPLE_REF=$NX2APPLE_REF/" -e "s/^NXNATIVE_REF=.*/NXNATIVE_REF=$NXNATIVE_REF/" sidestore/engine-pin.env
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add apps.json sidestore/engine-pin.env

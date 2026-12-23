@@ -389,8 +389,11 @@ pub fn zip_member_viper(
         u16::from_le_bytes([h[26], h[27]]) as u64,
         u16::from_le_bytes([h[28], h[29]]) as u64,
     );
+    let Some(name_off) = e.header_offset.checked_add(30) else {
+        red!("BadZipFile: local header offset overflow");
+    };
     let lname = src
-        .read(e.header_offset + 30, nl as usize)
+        .read(name_off, nl as usize)
         .map_err(|x| Failure::Red(format!("OSError: {x}")))?;
     let lname: String = if e.flags & 0x800 != 0 {
         String::from_utf8_lossy(&lname).into_owned()
@@ -404,8 +407,14 @@ pub fn zip_member_viper(
         );
     }
     let read_len = if e.method == 0 { e.size } else { e.csize } as usize;
+    if read_len > crate::inflate::MAX_DECODED {
+        red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+    }
+    let Some(data_off) = name_off.checked_add(nl).and_then(|o| o.checked_add(xl)) else {
+        red!("BadZipFile: data offset overflow");
+    };
     let raw = src
-        .read(e.header_offset + 30 + nl + xl, read_len)
+        .read(data_off, read_len)
         .map_err(|x| Failure::Red(format!("OSError: {x}")))?;
     let data = match e.method {
         0 => raw,
@@ -434,6 +443,12 @@ pub fn zip_member_viper(
             let psz = u16::from_le_bytes([raw[2], raw[3]]) as usize;
             if raw.len() < 4 + psz {
                 red!("LZMAError: truncated zip LZMA properties ({name})");
+            }
+            if e.size > crate::inflate::MAX_DECODED as u64 {
+                red!(
+                    "LZMAError: {name} declares {} bytes, past the decode cap",
+                    e.size
+                );
             }
             let dec =
                 crate::lzma1::decompress_props(&raw[4..4 + psz], &raw[4 + psz..], e.size as usize)
@@ -473,10 +488,22 @@ fn viper_zip_member(src: &dyn Source, e: &ZipEntry) -> Res<Vec<u8>> {
         u16::from_le_bytes([h[26], h[27]]) as u64,
         u16::from_le_bytes([h[28], h[29]]) as u64,
     );
-    let d = src
-        .read(e.header_offset + 30 + nl + xl, e.csize as usize)
-        .map_err(io)?;
+    let Some(data_off) = e
+        .header_offset
+        .checked_add(30)
+        .and_then(|o| o.checked_add(nl))
+        .and_then(|o| o.checked_add(xl))
+    else {
+        red!("{name}: local header offset overflow");
+    };
     let u = e.size as usize;
+    if u > crate::inflate::MAX_DECODED || (e.csize as usize) > crate::inflate::MAX_DECODED {
+        red!(
+            "{name}: {}",
+            crate::inflate::cap_error(crate::inflate::MAX_DECODED)
+        );
+    }
+    let d = src.read(data_off, e.csize as usize).map_err(io)?;
     let (mut out, mut off) = (Vec::<u8>::new(), 0usize);
     while off + 4 <= d.len() && out.len() < u {
         let n = u32::from_le_bytes(d[off..off + 4].try_into().unwrap()) as usize;
@@ -628,6 +655,12 @@ fn kpka_data(
             );
         }
         let want = head.unwrap_or(usz.max(0) as usize).min(usz.max(0) as usize);
+        if want > crate::inflate::MAX_DECODED {
+            red!(
+                "PAK entry {hash:016x}: {}",
+                crate::inflate::cap_error(crate::inflate::MAX_DECODED)
+            );
+        }
         let mut out: Vec<u8> = Vec::new();
         let mut i = off.max(0) as usize;
         while out.len() < want {
@@ -638,15 +671,27 @@ fn kpka_data(
                 );
             }
             let (o, n) = bs[i];
+            if (n as usize) > crate::inflate::MAX_DECODED {
+                red!(
+                    "PAK entry {hash:016x}: {}",
+                    crate::inflate::cap_error(crate::inflate::MAX_DECODED)
+                );
+            }
             let raw = src.read(o, n as usize).map_err(io)?;
             if n == *bl {
                 out.extend_from_slice(&raw);
             } else {
-                out.extend_from_slice(
-                    &cx.zstd
-                        .decompress(&raw, None, None)
-                        .map_err(|x| Failure::Red(format!("ZstdError: {x}")))?,
-                );
+                let dec = cx
+                    .zstd
+                    .decompress(&raw, None, None)
+                    .map_err(|x| Failure::Red(format!("ZstdError: {x}")))?;
+                if out.len().saturating_add(dec.len()) > crate::inflate::MAX_DECODED {
+                    red!(
+                        "PAK entry {hash:016x}: {}",
+                        crate::inflate::cap_error(crate::inflate::MAX_DECODED)
+                    );
+                }
+                out.extend_from_slice(&dec);
             }
             i += 1;
         }
@@ -1335,7 +1380,7 @@ pub fn plan_env(
 
     // trpfs_jobs (after kpka_jobs): Game Freak's Trinity packs, data.trpfs read through data.trpfd
     {
-        let (tr, tr_taken) = crate::trinity::plan(files)?;
+        let (tr, tr_taken) = crate::trinity::plan(files, log)?;
         jobs.extend(tr.into_iter().map(Special::Trinity));
         taken.extend(tr_taken);
     }
@@ -1595,9 +1640,14 @@ pub fn plan_env(
         if head.as_slice() != IDRK && head.as_slice() != PDRK {
             continue;
         }
-        let Ok(entries) = idrk_entries(&src) else {
+        let Ok(entries) = crate::archive::idrk_shader_entries(&src) else {
             continue;
         };
+        if entries.is_empty() {
+            // Every entry was a known non-shader KTGL asset: claim the archive so the fallback scanner skips it too.
+            taken.insert(key(f));
+            continue;
+        }
         if entries.len() <= 1 {
             continue;
         }
@@ -1713,7 +1763,8 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
                     .unwrap_or(nm)
                     .to_ascii_lowercase();
                 if base == "shadercachenx.sdc"
-                    || (base.starts_with("common_nx64_") && base.ends_with(".sdc"))
+                    || ((base.starts_with("common_nx64_") || base.starts_with("nx64_"))
+                        && base.ends_with(".sdc"))
                 {
                     out.extend(crate::saber::saber_sdc_shaders(
                         &d,
@@ -2126,5 +2177,199 @@ mod tests {
         assert_eq!(whole.len(), 156);
         assert_eq!(got, whole);
         assert_eq!(sizes, [64, 64, 22, 1, 2, 2, 1]);
+    }
+
+    #[test]
+    fn idrk_shader_entries_skips_known_non_shader_ktids_and_keeps_shaders() {
+        let mut d = Vec::new();
+        let mut push_entry = |t_ktid: u32, payload: &[u8]| {
+            let at = d.len();
+            let esz = (0x30 + payload.len()) as u64;
+            d.extend_from_slice(crate::archive::IDRK);
+            d.extend_from_slice(&esz.to_le_bytes());
+            d.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            d.resize(at + 0x28, 0);
+            d.extend_from_slice(&t_ktid.to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes()); // flags = uncompressed
+            d.extend_from_slice(payload);
+        };
+        push_entry(0xafbe_c60c, b"GT1G0600texture"); // G1T texture -> skipped
+        push_entry(0x6fa9_1671, b"_A1G2400anim"); // G1A animation -> skipped
+        push_entry(0x0d34_474d, b"TSRS0000audio"); // SRST audio -> skipped
+        push_entry(0x7bcd_279f, b"_S2G7000shader"); // G2S shader -> kept
+        push_entry(0x20a6_a0bb, b"_DOK0000obj"); // KOD -> kept
+        push_entry(0x0000_0002, b"_S2G0000synth"); // synthetic/unknown -> kept
+
+        let src = crate::source::MemSource(&d);
+        let all = idrk_entries(&src).unwrap();
+        let filtered = crate::archive::idrk_shader_entries(&src).unwrap();
+        assert_eq!(all.len(), 6);
+        assert_eq!(filtered.len(), 3);
+        for &(a, b, flags) in &filtered {
+            let got = crate::archive::idrk_data_if_shader(&src, a, b, flags)
+                .unwrap()
+                .expect("shader payload");
+            assert_eq!(
+                got,
+                crate::archive::idrk_data(&src, a, b, flags, None).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn idrk_data_if_shader_handles_zlib_and_lz4b_in_one_pass() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let make_zlib_chunk = |plain: &[u8]| {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(plain).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let s2g_payload = b"_S2G7000_payload_bytes_here_1234567890";
+        let tex_payload = b"GT1G0600_not_a_shader_payload_bytes";
+
+        // 1. New-style zlib (flags = 0x400000, 10-byte chunk header with u16 cs)
+        let mut z_s2g = Vec::new();
+        let c1 = make_zlib_chunk(&s2g_payload[..16]);
+        let c2 = make_zlib_chunk(&s2g_payload[16..]);
+        for c in [&c1, &c2] {
+            z_s2g.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            z_s2g.extend_from_slice(&[0u8; 8]);
+            z_s2g.extend_from_slice(c);
+        }
+        let src_z = crate::source::MemSource(&z_s2g);
+        let got_z = crate::archive::idrk_data_if_shader(&src_z, 0, z_s2g.len() as u64, 0x400000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_z, s2g_payload);
+
+        let mut z_tex = Vec::new();
+        let ct = make_zlib_chunk(tex_payload);
+        z_tex.extend_from_slice(&(ct.len() as u16).to_le_bytes());
+        z_tex.extend_from_slice(&[0u8; 8]);
+        z_tex.extend_from_slice(&ct);
+        let src_zt = crate::source::MemSource(&z_tex);
+        assert!(
+            crate::archive::idrk_data_if_shader(&src_zt, 0, z_tex.len() as u64, 0x400000)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. LZ4B (flags = 0x500000, 10-byte chunk header with u16 cs)
+        let mut lz_s2g = Vec::new();
+        let b1 = lz4_flex::block::compress(&s2g_payload[..16]);
+        let b2 = lz4_flex::block::compress(&s2g_payload[16..]);
+        for b in [&b1, &b2] {
+            lz_s2g.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            lz_s2g.extend_from_slice(&[0u8; 8]);
+            lz_s2g.extend_from_slice(b);
+        }
+        let src_lz = crate::source::MemSource(&lz_s2g);
+        let got_lz = crate::archive::idrk_data_if_shader(&src_lz, 0, lz_s2g.len() as u64, 0x500000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_lz, s2g_payload);
+
+        let mut lz_tex = Vec::new();
+        let bt = lz4_flex::block::compress(tex_payload);
+        lz_tex.extend_from_slice(&(bt.len() as u16).to_le_bytes());
+        lz_tex.extend_from_slice(&[0u8; 8]);
+        lz_tex.extend_from_slice(&bt);
+        let src_lzt = crate::source::MemSource(&lz_tex);
+        assert!(
+            crate::archive::idrk_data_if_shader(&src_lzt, 0, lz_tex.len() as u64, 0x500000)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_damaged_idrk_length_does_not_allocate_what_it_claims() {
+        // the header claims 2^60 bytes, the file holds 16: the read stops at the end of the file, like `idrk_data`
+        let esz = 1u64 << 60;
+        let mut d = Vec::new();
+        d.extend_from_slice(crate::archive::IDRK);
+        d.extend_from_slice(&esz.to_le_bytes());
+        d.extend_from_slice(&(esz - 0x30).to_le_bytes());
+        d.resize(0x30, 0);
+        d.extend_from_slice(b"_S2G7000abcdefgh");
+        let src = crate::source::MemSource(&d);
+        let (a, b, flags) = crate::archive::idrk_shader_entries(&src).unwrap()[0];
+        let got = crate::archive::idrk_data_if_shader(&src, a, b, flags).unwrap();
+        assert_eq!(got.as_deref(), Some(&b"_S2G7000abcdefgh"[..]));
+    }
+
+    #[test]
+    fn padded_idrk_entries_are_found_without_reading_a_whole_chunk() {
+        struct Counted<'a>(&'a [u8], std::sync::atomic::AtomicUsize);
+        impl Source for Counted<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1
+                    .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+                crate::source::MemSource(self.0).read_at(off, buf)
+            }
+        }
+        // gaps of 0 to 15 bytes (alignment), then one wider than the short look-ahead
+        let (mut d, mut want) = (Vec::new(), Vec::new());
+        for gap in (0..16usize).chain([500, 0]) {
+            let at = d.len();
+            d.extend_from_slice(crate::archive::IDRK);
+            d.extend_from_slice(&0x34u64.to_le_bytes());
+            d.extend_from_slice(&4u64.to_le_bytes());
+            d.resize(at + 0x30, 0);
+            d.extend_from_slice(b"_S2G");
+            want.push((at as u64 + 0x30, at as u64 + 0x34, 0u32));
+            d.resize(d.len() + gap, 0);
+        }
+        // a last entry of 2 MiB, so that every chunked search would read a full 1 MiB
+        let at = d.len() as u64;
+        d.extend_from_slice(crate::archive::IDRK);
+        d.extend_from_slice(&(0x30u64 + (2 << 20)).to_le_bytes());
+        d.extend_from_slice(&(2u64 << 20).to_le_bytes());
+        d.resize(d.len() + 0x18 + (2 << 20), 0);
+        want.push((at + 0x30, d.len() as u64, 0));
+        let src = Counted(&d, Default::default());
+        assert_eq!(idrk_entries(&src).unwrap(), want);
+        // only the 500-byte gap needs the chunked search
+        let read = src.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read < 2 << 20, "{read} bytes read");
+    }
+
+    #[test]
+    fn rdb_with_only_known_non_shader_ktids_is_taken_with_zero_jobs() {
+        // > 1 MiB PDRK archive holding only G1T textures (0xafbe_c60c): plan must claim it with 0 jobs
+        let mut d = Vec::new();
+        d.extend_from_slice(crate::archive::PDRK);
+        d.extend_from_slice(&0x10u64.to_le_bytes());
+        let payload_len = 512 << 10;
+        for _ in 0..3 {
+            let at = d.len();
+            d.extend_from_slice(crate::archive::IDRK);
+            d.extend_from_slice(&((0x30 + payload_len) as u64).to_le_bytes());
+            d.extend_from_slice(&(payload_len as u64).to_le_bytes());
+            d.resize(at + 0x28, 0);
+            d.extend_from_slice(&0xafbe_c60cu32.to_le_bytes()); // G1T texture
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.resize(at + 0x30 + payload_len, 0);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "ibuilder-rdb-nonshader-{}.fdata",
+            std::process::id()
+        ));
+        std::fs::write(&path, &d).unwrap();
+        let f = FileRef {
+            root: 0,
+            rel: "textures.fdata".into(),
+            loc: crate::image::Loc::Path(path.clone(), d.len() as u64),
+        };
+        let plan = plan(std::slice::from_ref(&f), &|_: &str| {}).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(plan.taken.contains(&(0, "textures.fdata".to_string())));
+        assert!(plan.jobs.is_empty());
     }
 }

@@ -1,4 +1,4 @@
-use crate::ooz::error::{ErrorContext, Res, WithContext};
+use crate::ooz::error::{ErrorBuilder, ErrorContext, Res, WithContext};
 use bytes::Buf;
 use std::array;
 use wide::{i16x16, i16x8};
@@ -217,12 +217,22 @@ impl<'a> Lzna<'a> {
         Ok(self.input.get_u32_le())
     }
 
-    fn write(&mut self, v: u8) {
-        self.output[self.dst] = v;
+    fn write(&mut self, v: u8) -> Res<()> {
+        let slot = self
+            .output
+            .get_mut(self.dst)
+            .ok_or_else(ErrorBuilder::default)?;
+        *slot = v;
         self.dst += 1;
+        Ok(())
     }
 
-    fn copy_offset(&mut self, dist: usize, length: usize) {
+    fn copy_offset(&mut self, dist: usize, length: usize) -> Res<()> {
+        ensure!(dist > 0 && dist <= self.dst);
+        ensure!(self
+            .dst
+            .checked_add(length)
+            .is_some_and(|e| e <= self.output.len()));
         let src = self.dst - dist;
         if dist == 1 {
             let v = self.output[src];
@@ -236,6 +246,7 @@ impl<'a> Lzna<'a> {
             }
         }
         self.dst += length;
+        Ok(())
     }
 
     /// Renormalize by filling up the RANS state and swapping the two streams
@@ -259,7 +270,8 @@ impl<'a> Lzna<'a> {
 
     /// Read a number of bits with a uniform distribution.
     fn read_n_bits(&mut self, bits: usize) -> Res<usize> {
-        let rv = self.bits_a & ((1 << bits) - 1);
+        ensure!(bits < 64);
+        let rv = self.bits_a & ((1u64 << bits) - 1);
         self.bits_a >>= bits;
         self.renormalize()?;
         Ok(rv as usize)
@@ -273,8 +285,10 @@ impl<'a> Lzna<'a> {
         let cmp = model.prob.simd_gt(i16x16::splat(x as i16 & 0x7FFF));
 
         let bitindex = cmp.to_bitmask().trailing_zeros().min(16) as usize;
+        ensure!(bitindex >= 1);
         let start = *arr.get(bitindex - 1).unwrap_or(&0) as u64;
         let end = arr.get(bitindex).map(|&v| v as u64).unwrap_or(0x8000);
+        ensure!(end >= start && (x & 0x7FFF) >= start);
 
         let mut update = cmp & i16x16::splat(0x7FD9);
         update += i16x16::from(array::from_fn(|i| i as i16 * 8));
@@ -282,7 +296,10 @@ impl<'a> Lzna<'a> {
         update = update >> 7;
         model.prob += update;
 
-        self.bits_a = (end - start) * (x >> 15) + (x & 0x7FFF) - start;
+        self.bits_a = (end - start)
+            .checked_mul(x >> 15)
+            .and_then(|v| v.checked_add((x & 0x7FFF) - start))
+            .ok_or_else(ErrorBuilder::default)?;
         self.renormalize().at(self)?;
         Ok(bitindex - 1)
     }
@@ -295,8 +312,10 @@ impl<'a> Lzna<'a> {
         let cmp = model.prob.simd_gt(i16x8::splat(x as i16 & 0x7FFF));
 
         let bitindex = cmp.to_bitmask().trailing_zeros().min(8) as usize;
+        ensure!(bitindex >= 1);
         let start = *arr.get(bitindex - 1).unwrap_or(&0) as u64;
         let end = arr.get(bitindex).map(|&v| v as u64).unwrap_or(0x8000);
+        ensure!(end >= start && (x & 0x7FFF) >= start);
 
         let mut update = cmp & i16x8::splat(0x7FE5);
         update += i16x8::from([0, 8, 16, 24, 32, 40, 48, 56]);
@@ -304,7 +323,10 @@ impl<'a> Lzna<'a> {
         update = update >> 7;
         model.prob += update;
 
-        self.bits_a = (end - start) * (x >> 15) + (x & 0x7FFF) - start;
+        self.bits_a = (end - start)
+            .checked_mul(x >> 15)
+            .and_then(|v| v.checked_add((x & 0x7FFF) - start))
+            .ok_or_else(ErrorBuilder::default)?;
         self.renormalize().at(self)?;
         Ok(bitindex - 1)
     }
@@ -313,14 +335,25 @@ impl<'a> Lzna<'a> {
     fn read_1_bit(&mut self, model: &mut LznaBitModel, nbits: i32, shift: i32) -> Res<usize> {
         ensure!(nbits < 32);
         let magn = 1u64 << nbits;
-        let q = *model as u64 * (self.bits_a >> nbits);
+        ensure!((*model as u64) <= magn);
+        let q = (*model as u64)
+            .checked_mul(self.bits_a >> nbits)
+            .ok_or_else(ErrorBuilder::default)?;
         if (self.bits_a & (magn - 1)) >= *model as u64 {
-            self.bits_a -= q + *model as u64;
+            let sub = q
+                .checked_add(*model as u64)
+                .ok_or_else(ErrorBuilder::default)?;
+            self.bits_a = self
+                .bits_a
+                .checked_sub(sub)
+                .ok_or_else(ErrorBuilder::default)?;
             *model = *model - (*model >> shift);
             self.renormalize().at(self)?;
             Ok(1)
         } else {
-            self.bits_a = (self.bits_a & (magn - 1)) + q;
+            self.bits_a = (self.bits_a & (magn - 1))
+                .checked_add(q)
+                .ok_or_else(ErrorBuilder::default)?;
             *model += ((magn - *model as u64) >> shift) as LznaBitModel;
             self.renormalize().at(self)?;
             Ok(0)
@@ -407,7 +440,11 @@ impl<'a> Lzna<'a> {
         let mut dist = lut.match_history[4] as usize;
 
         let mut state = 5;
-        let dst_end = self.output.len() - 8;
+        let dst_end = self
+            .output
+            .len()
+            .checked_sub(8)
+            .ok_or_else(ErrorBuilder::default)?;
         let mut x;
 
         if self.dst == 0 {
@@ -425,10 +462,14 @@ impl<'a> Lzna<'a> {
                         })
                         .at(self)?;
             }
-            self.write(x as u8);
+            self.write(x as u8).at(self)?;
         }
         while self.dst < dst_end {
-            let match_val = self.output[self.dst - dist];
+            let match_val = *self
+                .dst
+                .checked_sub(dist)
+                .and_then(|idx| self.output.get(idx))
+                .ok_or_else(ErrorBuilder::default)?;
 
             if self
                 .read_1_bit(&mut lut.is_literal[(self.dst & 7) + 8 * state], 13, 5)
@@ -440,7 +481,7 @@ impl<'a> Lzna<'a> {
                     .at(self)?;
                 if x == 0 {
                     // Copy 1 byte from most recent distance
-                    self.write(match_val);
+                    self.write(match_val).at(self)?;
                     state = if state >= 7 { 11 } else { 9 };
                 } else if x < 4 {
                     if x == 1 {
@@ -449,17 +490,17 @@ impl<'a> Lzna<'a> {
                             .read_1_bit(&mut lut.short_length[state][self.dst & 3], 14, 4)
                             .at(self)?;
                         dist = self.read_near_distance(lut, length - 3).at(self)?;
-                        self.copy_offset(dist, length);
+                        self.copy_offset(dist, length).at(self)?;
                     } else if x == 2 {
                         // Copy count 5-12
                         let length = 5 + self.read_3_bits(&mut lut.medium_length).at(self)?;
                         dist = self.read_far_distance(lut).at(self)?;
-                        self.copy_offset(dist, length);
+                        self.copy_offset(dist, length).at(self)?;
                     } else {
                         // Copy count 13-
                         let length = self.read_length(&mut lut.long_length).at(self)? + 13;
                         dist = self.read_far_distance(lut).at(self)?;
-                        self.copy_offset(dist, length);
+                        self.copy_offset(dist, length).at(self)?;
                     }
                     state = if state >= 7 { 10 } else { 7 };
                     lut.match_history[7] = lut.match_history[6];
@@ -474,7 +515,7 @@ impl<'a> Lzna<'a> {
                     lut.match_history[3 + idx] = lut.match_history[2 + idx];
                     lut.match_history[2 + idx] = lut.match_history[1 + idx];
                     lut.match_history[4] = dist as u32;
-                    self.copy_offset(dist, 2);
+                    self.copy_offset(dist, 2).at(self)?;
                     state = if state >= 7 { 11 } else { 8 };
                 } else {
                     let idx = (x - 4) >> 1;
@@ -486,13 +527,13 @@ impl<'a> Lzna<'a> {
                     if x & 1 == 1 {
                         // Copy 11- bytes from recent distance
                         let length = 11 + self.read_length(&mut lut.long_length_recent).at(self)?;
-                        self.copy_offset(dist, length);
+                        self.copy_offset(dist, length).at(self)?;
                     } else {
                         // Copy 3-10 bytes from recent distance
                         let length = 3 + self
                             .read_3_bits(&mut lut.short_length_recent[idx].a[self.dst & 3])
                             .at(self)?;
-                        self.copy_offset(dist, length);
+                        self.copy_offset(dist, length).at(self)?;
                     }
                     state = if state >= 7 { 11 } else { 8 };
                 }
@@ -510,7 +551,7 @@ impl<'a> Lzna<'a> {
                             &mut model.lower[match_val as usize & 0xF]
                         })
                         .at(self)?;
-                self.write(x as u8);
+                self.write(x as u8).at(self)?;
                 state = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5]
                     .get(state)
                     .copied()

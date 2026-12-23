@@ -22,12 +22,14 @@ ibuilder-pipeline = { path = "../ibuilder-pipeline" }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [lib]
+doctest = false
 name = "ibuilder_profile"
 path = "src/lib.rs"
 
 [[bin]]
 name = "ibuilder-profile"
 path = "src/bin/ibuilder-profile.rs"
+test = false

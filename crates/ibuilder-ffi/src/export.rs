@@ -25,14 +25,11 @@ pub const EXPORT_ENT_INCREASED_MEM: u32 = 0x10;
 pub const EXPORT_ENT_EXTENDED_VA: u32 = 0x20;
 pub const EXPORT_ENT_DEBUG_MEM: u32 = 0x40;
 pub const EXPORT_NO_ROMFS: u32 = 0x80;
+/// The Miis and system archives of `Documents/system` go into the IPA.
+pub const EXPORT_SYSTEM: u32 = 0x100;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static EXPORT_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Whether the running export session was cancelled (`ibuilder_export_cancel`): the shader pack written beside the IPA stops on it too.
-pub(crate) fn export_cancelled() -> bool {
-    CANCEL.load(Ordering::SeqCst)
-}
 
 struct ExportActiveGuard;
 impl ExportActiveGuard {
@@ -88,9 +85,9 @@ pub fn sign_failure(rc: c_int, err: &str) -> String {
     match rc {
         10 => "ce bundle n'a pas de embedded.mobileprovision (installation sans profil, ou simulateur)".into(),
         11 => "embedded.mobileprovision illisible".into(),
-        12 => "aucun certificat dans le Keychain de cette app : importez votre .p12 (Réglages › Certificat), ou exportez en ad hoc".into(),
+        12 => "aucun certificat dans le Keychain de cette app : importe ton .p12 (Réglages › Certificat), ou exporte en ad hoc".into(),
         13 => "l'élément du Keychain ne contient pas de .p12".into(),
-        14 => "la phrase du .p12 dépasse 511 octets : réimportez le certificat avec une phrase plus courte".into(),
+        14 => "la phrase du .p12 dépasse 511 octets : réimporte le certificat avec une phrase plus courte".into(),
         21 => "export annulé".into(),
         _ => format!("le signeur a refusé (code {rc}){}", if err.is_empty() { String::new() } else { format!(" : {err}") }),
     }
@@ -451,6 +448,7 @@ fn request<'a>(o: &'a Opts<'_>) -> Request<'a> {
         host_label: o.host_label.as_deref(),
         include_shaders: o.flags & EXPORT_NO_SHADERS == 0,
         include_romfs: o.flags & EXPORT_NO_ROMFS == 0,
+        include_system: o.flags & EXPORT_SYSTEM != 0,
         aoc_full: o.aoc_full.clone(),
         entitlement_mask: if o.flags & EXPORT_CUSTOM_ENTITLEMENTS != 0 {
             let mut m = 0u32;
@@ -477,8 +475,8 @@ fn say(o: &ExportOptions, line: &str) {
     }
 }
 
-/// `ibuilder_export_plan(o, buf, cap)`: `key=value` lines (ipa, bundle_id, app, game, shaders, romfs, total, needed, files, romfs_kind, romfs_image_len, containers, then one
-/// `warning: ...` per warning), or the reason in `buf` and `IBUILDER_E_IO`. Returns the length the whole text needs (the usual buf/cap protocol).
+/// `ibuilder_export_plan(o, buf, cap)`: `key=value` lines (ipa, bundle_id, app, game, shaders, romfs, total, needed, files, system_bytes, `shaders_partial=<built>/<total>` when the
+/// library is not finished, `translator=1` when the IPA carries the shader translator, romfs_kind, romfs_image_len, containers, then one `warning: ...` per warning), or the reason in `buf` and `IBUILDER_E_IO`. Returns the length the whole text needs (the usual buf/cap protocol).
 ///
 /// # Safety
 /// `o` is NULL or valid with NUL-terminated strings; `buf` is NULL or valid for `cap` bytes.
@@ -547,7 +545,7 @@ pub unsafe extern "C" fn ibuilder_export_plan(
         match ibuilder_export::plan(&request(&opts)) {
             Ok(p) => {
                 let mut t = format!(
-                    "ipa={}\nbundle_id={}\napp={}\ngame={}\nshaders={}\nromfs={}\nromfs_omitted={}\ntotal={}\nneeded={}\nfiles={}\nshaders_omitted={}\ntotal_with_shaders={}\ntotal_without_shaders={}\n",
+                    "ipa={}\nbundle_id={}\napp={}\ngame={}\nshaders={}\nromfs={}\nromfs_omitted={}\ntotal={}\nneeded={}\nfiles={}\nshaders_omitted={}\ntotal_with_shaders={}\ntotal_without_shaders={}\nsystem_bytes={}\n",
                     p.ipa.display(),
                     p.bundle_id,
                     p.sizes.app,
@@ -560,14 +558,21 @@ pub unsafe extern "C" fn ibuilder_export_plan(
                     p.sizes.files,
                     p.sizes.shaders_omitted,
                     p.total_with_shaders(),
-                    p.total_without_shaders()
+                    p.total_without_shaders(),
+                    p.system_bytes
                 );
+                if let Some((built, total)) = p.shaders_partial {
+                    t.push_str(&format!("shaders_partial={built}/{total}\n"));
+                }
+                if p.translates {
+                    t.push_str("translator=1\n");
+                }
                 if let Ok(i) = &info {
                     t.push_str(&format!(
                         "romfs_kind={}\nromfs_image_len={}\ncontainers={}\naoc_full_bytes={}\n",
                         i.kind,
                         i.image_len,
-                        i.containers.join(";"),
+                        ibuilder_export::container_list(&i.containers),
                         aoc_full_if_image
                     ));
                 }
@@ -811,7 +816,7 @@ pub unsafe extern "C" fn ibuilder_export_full_image(
             Err(_) => return fail("l'image du jeu n'est pas un descripteur DirectArchive .nsp/.xci (DMSRC002) : une image complète s'exporte telle quelle, un .nup se référence".into()),
         };
         let Some(keys) = crate::direct::keys() else {
-            return fail("prod.keys n'est pas chargé (ibuilder_direct_set_keys) : placez prod.keys dans Documents".into());
+            return fail("prod.keys n'est pas chargé (ibuilder_direct_set_keys) : place prod.keys dans Documents".into());
         };
         let container = docs.join(&sc.container);
         let update = sc.update_container.as_ref().map(|u| docs.join(u));

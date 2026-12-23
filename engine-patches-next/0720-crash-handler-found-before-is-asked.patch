@@ -1,0 +1,110 @@
+# iBuilderNX (Claude) 2026-12-22: a bad access of host code is offered to the handler crash_install replaced (the app's .NET shader translator opened before the engine) before it is called a crash
+diff --git a/dm/host/crash.c b/dm/host/crash.c
+--- a/dm/host/crash.c
++++ b/dm/host/crash.c
+@@ -301,6 +301,25 @@ void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
+     }
+     fputc('\n', f);
+ }
++static void on_crash(int sig, siginfo_t *si, void *uc_);
++// iBuilderNX 0720: a managed runtime the app opened before the engine (its shader translator is .NET: a game played right after its build has it) turns a bad access of its own code into an
++// exception, one refused shader; its handler is the one crash_install replaced, and without it the same access ended the game. Asked for host code only, after the page fault hooks, and only of
++// a handler that takes a siginfo (the app's own signal logger does not). It says « handled » by moving the pc; one that leaves it handled nothing, and may have put the default action back
++static int prev_handler_took(int sig, siginfo_t *si, ucontext_t *uc) {
++    if (sig != SIGSEGV) return 0;
++    for (size_t i = 0; i < sizeof k_crash_sigs / sizeof k_crash_sigs[0]; i++) {
++        if (k_crash_sigs[i] != sig || !g_prev_sigact_valid[i]) continue;
++        const struct sigaction *p = &g_prev_sigact[i];
++        uint64_t pc = uc->uc_mcontext->__ss.__pc;
++        if (!(p->sa_flags & SA_SIGINFO) || !p->sa_sigaction || p->sa_sigaction == on_crash || module_of((void *)pc)) return 0;
++        p->sa_sigaction(sig, si, uc);
++        if (uc->uc_mcontext->__ss.__pc != pc) return 1;
++        struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
++        sigemptyset(&sa.sa_mask); sigaction(sig, &sa, NULL);
++        return 0;
++    }
++    return 0;
++}
+ static void on_crash(int sig, siginfo_t *si, void *uc_) {
+     ucontext_t *uc = uc_;
+     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
+@@ -308,6 +327,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
+         int is_write = (int)((uc->uc_mcontext->__es.__esr >> 6) & 1);   // The WnR bit of ESR
+         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
+     }
++    if (prev_handler_took(sig, si, uc)) return;
+     crash_gate(sig);
+     dm_session_events_end_crash_sig(sig);
+     // The stderr lock may be held by another thread (stuck or suspended): the fprintf below would hang with it, the time limit's SIGALRM could not end the run, and the log would get nothing.
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -354,6 +354,12 @@ $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_H) | $
+ 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c
+ $(B)/t_crash_diag: t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m t_dyld_cache.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m -framework Foundation -framework Metal
++$(B)/t_crash_prev: t_crash_prev.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_prev.c t_altstack_stub.c ../crash.c
++.PHONY: crash-prev
++crash-prev: $(B)/t_crash_prev
++	$(B)/t_crash_prev
++run: crash-prev
+ run: session-events
+ .PHONY: session-events
+ session-events: $(B)/t_session_events
+diff --git a/dm/host/tests/t_crash_prev.c b/dm/host/tests/t_crash_prev.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_crash_prev.c
+@@ -0,0 +1,51 @@
++// iBuilderNX 0720: a bad access in host code is offered to the handler crash_install replaced (a managed runtime opened before the engine) before it is called a crash.
++#include "../dm.h"
++#include <assert.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++enum { TOOK = 7, ASKED = 1 };
++static int g_pipe[2];
++static void note(void) { char c = ASKED; if (write(g_pipe[1], &c, 1) != 1) _exit(99); }
++static __attribute__((noinline)) void in_exception(void) { _exit(TOOK); }   // where the runtime throws from
++static void managed(int sig, siginfo_t *si, void *uc_) {   // what .NET's does with an access of its own code: the thread goes on in its throw helper
++    (void)sig; ucontext_t *uc = uc_; note();
++    if ((uintptr_t)si->si_addr < 4096) uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)&in_exception;
++}
++static void not_mine(int sig, siginfo_t *si, void *uc) { (void)si; (void)uc; note(); signal(sig, SIG_DFL); }   // and with any other: the action it had found
++static void plain(int sig) { (void)sig; note(); }   // the app's own signal logger: no siginfo, never asked
++static __attribute__((noinline)) void bad_access(void) { *(volatile int *)0 = 1; }
++
++static module_t g_guest;
++extern module_t *g_mod; extern int g_nmod;
++
++static void one(const char *what, const struct sigaction *prev, int guest, int want_status, int want_asked) {
++    assert(!pipe(g_pipe));
++    pid_t p = fork(); assert(p >= 0);
++    if (!p) {
++        if (!freopen("/dev/null", "w", stderr)) _exit(98);
++        sigaction(SIGSEGV, prev, NULL);
++        crash_install();
++        if (guest) { g_guest.base = (void *)((uintptr_t)&bad_access & ~0xfffull); g_guest.size = 0x2000; g_guest.name[0] = 'g'; g_mod = &g_guest; g_nmod = 1; }
++        bad_access();
++        _exit(97);
++    }
++    close(g_pipe[1]); char c; int asked = 0; while (read(g_pipe[0], &c, 1) == 1) asked++; close(g_pipe[0]);
++    int st = 0; assert(waitpid(p, &st, 0) == p);
++    if (!WIFEXITED(st) || WEXITSTATUS(st) != want_status || asked != want_asked) { fprintf(stderr, "t_crash_prev: %s: status %#x (exit %d), asked %d times\n", what, st, WEXITSTATUS(st), asked); exit(1); }
++}
++
++int main(void) {
++    struct sigaction m = {.sa_sigaction = managed, .sa_flags = SA_SIGINFO}, n = {.sa_sigaction = not_mine, .sa_flags = SA_SIGINFO}, l = {.sa_handler = plain}, d = {.sa_handler = SIG_DFL};
++    one("the runtime's own access", &m, 0, TOOK, 1);
++    one("an access the runtime does not know", &n, 0, 128 + SIGSEGV, 1);
++    one("the app's signal logger", &l, 0, 128 + SIGSEGV, 0);
++    one("no handler before", &d, 0, 128 + SIGSEGV, 0);
++    one("the guest's own access", &m, 1, 128 + SIGSEGV, 0);
++    printf("t_crash_prev passed\n");
++    return 0;
++}

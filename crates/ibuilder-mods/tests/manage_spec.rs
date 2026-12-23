@@ -156,6 +156,29 @@ fn a_failed_import_leaves_no_staging_folder() {
 }
 
 #[test]
+fn the_same_mod_again_replaces_it_whole() {
+    let t = Tmp::new();
+    let zip = t.0.join("My Mods.zip");
+    sample_zip(&zip);
+    let first = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    let mods = t.docs().join("games").join(TID).join("mods");
+    let stale = mods.join(&first.mods[0]).join("stale.bin");
+    fs::write(&stale, b"old").unwrap();
+    let again = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert_eq!(first.mods, again.mods);
+    assert!(!stale.exists(), "a file of the old version stayed");
+    let left: Vec<String> = fs::read_dir(&mods)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !left.iter().any(|n| n.starts_with(".import-")),
+        "left: {left:?}"
+    );
+}
+
+#[test]
 fn import_zip_lists_switches_and_deletes() {
     let t = Tmp::new();
     let zip = t.0.join("My Mods.zip");

@@ -259,6 +259,24 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
+    #[cfg(test)]
+    pub(crate) fn from_functions(
+        image: &'a [u8],
+        text_end: i64,
+        fns: Vec<(i64, i64)>,
+    ) -> Image<'a> {
+        let functions: HashMap<i64, i64> = fns.iter().copied().collect();
+        Image {
+            image,
+            text_end,
+            function_list: fns,
+            functions,
+            bodies: HashMap::new(),
+            fingerprints: HashMap::new(),
+            imports: None,
+        }
+    }
+
     pub fn new(image: &'a [u8], text_end: i64) -> Res<Image<'a>> {
         let ranges = fde_ranges(image)
             .map_err(|e| MatchError(format!("cannot read function boundaries: {e}")))?;
@@ -412,7 +430,7 @@ impl<'a> Image<'a> {
 
     /// The imported symbol whose PLT entry is at `target`, else None. AArch64 PLT: adrp x16, page; ldr x17,[x16,#lo];
     /// add x16,x16,#lo; br x17
-    fn plt_import(&mut self, target: i64) -> Option<String> {
+    pub(crate) fn plt_import(&mut self, target: i64) -> Option<String> {
         let lim = self.text_end.min(self.image.len() as i64) - 16;
         if 0 <= target && target <= lim {
             let t = target as usize;
@@ -641,7 +659,7 @@ impl<'a> Image<'a> {
 
     /// `nso_match._locate_callers`: unique unwind function calling every imported symbol in `calls`; returns
     /// `(start, call offsets of calls[0])`.
-    fn locate_callers(&mut self, calls: &[&str]) -> Res<(i64, Vec<i64>)> {
+    pub(crate) fn locate_callers(&mut self, calls: &[&str]) -> Res<(i64, Vec<i64>)> {
         if calls.is_empty() || calls.iter().any(|s| s.is_empty()) {
             return Err(MatchError("invalid calls anchor".into()));
         }
@@ -809,8 +827,11 @@ pub type RawCut = (i64, String, String, String);
 /// `find(fn)` of an import-anchored `MATCH_CUTS` rule (`calls` + `find`).
 pub type CutFinderFn = fn(&Function) -> Res<Vec<RawCut>>;
 
+#[path = "matching_locators.rs"]
+mod locators;
+
 /// `locate(module)` of an image-anchored `MATCH_CUTS` rule (`locate`).
-pub type CutLocatorFn = fn(&Image) -> Res<Vec<(i64, Vec<RawCut>)>>;
+pub type CutLocatorFn = fn(&mut Image) -> Res<Vec<(i64, Vec<RawCut>)>>;
 
 /// The ported `MATCH_CUTS` finders: `(name, 16-hex-digit sha256 of Python source, port)`.
 pub static CUT_FINDERS: &[(&str, &str, CutFinderFn)] = &[
@@ -824,19 +845,175 @@ pub static CUT_FINDERS: &[(&str, &str, CutFinderFn)] = &[
         "f240f42ee18b8610",
         find_half_rate_check,
     ),
+    (
+        "_find_frame_step_floor",
+        "2f7985d7f5ab44aa",
+        locators::find_frame_step_floor,
+    ),
 ];
 
 /// The ported `MATCH_CUTS` locators: `(name, 16-hex-digit sha256 of Python source, port)`.
 pub static CUT_LOCATORS: &[(&str, &str, CutLocatorFn)] = &[
     (
         "locate_monolith_region_lock",
-        "cc79dca3470a2e93",
+        "f66e5ee29b08b691",
         locate_monolith_region_lock,
     ),
     (
         "locate_monolith_region_lock_s2",
-        "32a94e289ab3e941",
+        "ae23e9dab9ea79e3",
         locate_monolith_region_lock_s2,
+    ),
+    ("_locate_placement", "8e6d1b7528711dc1", _locate_placement),
+    (
+        "_locate_old_vamm",
+        "34d0882fd350a12c",
+        locators::locate_old_vamm,
+    ),
+    (
+        "_locate_node_area",
+        "87e1b001ad8adb74",
+        locators::locate_node_area,
+    ),
+    (
+        "_locate_allocate_alignment",
+        "e845d7462ea2c03e",
+        locators::locate_allocate_alignment,
+    ),
+    (
+        "locate_unity_2018_threaded_stream_buffer",
+        "0ae05e4b8f6b6e22",
+        locators::locate_unity_2018_threaded_stream_buffer,
+    ),
+    (
+        "_locate_redengine_va_reserve",
+        "47fe42db4c8d1172",
+        locators::locate_redengine_va_reserve,
+    ),
+    (
+        "_locate_snowdrop_unused_slot_pool",
+        "5398b79ddd09a987",
+        locators::locate_snowdrop_unused_slot_pool,
+    ),
+    (
+        "_locate_dxvk_feature_predicates",
+        "52b7dc497827c42e",
+        locators::locate_dxvk_feature_predicates,
+    ),
+    (
+        "_locate_boot_sysload_hold",
+        "08091cbbe22153cb",
+        locators::locate_boot_sysload_hold,
+    ),
+    (
+        "_locate_frame_limiter_spin",
+        "ef3cda228ddde3c4",
+        locators::locate_frame_limiter_spin,
+    ),
+    (
+        "locate_compact_region_and_arena",
+        "a5aa65c589eced15",
+        locators::locate_compact_region_and_arena,
+    ),
+    (
+        "_locate_frame_limiter_target",
+        "5fe6218cff8cb1b6",
+        locators::locate_frame_limiter_target,
+    ),
+    (
+        "_locate_frame_update_step",
+        "b8a2f0bf794d1808",
+        locators::locate_frame_update_step,
+    ),
+    (
+        "_locate_native_interval",
+        "5b1699333f751503",
+        locators::locate_native_interval,
+    ),
+    (
+        "_locate_table_readers",
+        "397e22d3d426faf4",
+        locators::locate_table_readers,
+    ),
+    (
+        "_locate_rate_startup",
+        "627443840eb676d8",
+        locators::locate_rate_startup,
+    ),
+    (
+        "_locate_pose_manager_locks",
+        "a18f442abfa0b284",
+        locators::locate_pose_manager_locks,
+    ),
+    (
+        "_locate_nu_allocator_region",
+        "70a998f3e89c83bc",
+        locators::locate_nu_allocator_region,
+    ),
+    (
+        "_locate_physx_completion_release",
+        "423922b733e77bf5",
+        locators::locate_physx_completion_release,
+    ),
+    (
+        "_locate_strikers_60hz",
+        "18be6b5557f1bf25",
+        locators::locate_strikers_60hz,
+    ),
+    (
+        "_locate_peace_walker_60_fps",
+        "0705f599ffb1e177",
+        locators::locate_peace_walker_60_fps,
+    ),
+    (
+        "_locate_gmalloc_setup",
+        "dd4516d2cd84e42f",
+        locators::locate_gmalloc_setup,
+    ),
+    (
+        "_locate_task_ring_barriers",
+        "88b3db36f2a5f84a",
+        locators::locate_task_ring_barriers,
+    ),
+    (
+        "_locate_default_frame_lock",
+        "88652c26bff76741",
+        locators::locate_default_frame_lock,
+    ),
+    (
+        "_locate_lunar_control_buffer",
+        "33eb2b2339ac371a",
+        locators::locate_lunar_control_buffer,
+    ),
+    (
+        "_locate_za_60fps",
+        "7f8d50750d37c6a6",
+        locators::locate_za_60fps,
+    ),
+    (
+        "_locate_movie_pictures",
+        "28bfabfaf8ef0953",
+        locators::locate_movie_pictures,
+    ),
+    (
+        "_locate_movie_cap",
+        "46b31fec197554e1",
+        locators::locate_movie_cap,
+    ),
+    (
+        "_locate_movie_frame",
+        "0600739bc3a8716e",
+        locators::locate_movie_frame,
+    ),
+    (
+        "_locate_physx_dispatchers",
+        "03bf7a44a7634f3f",
+        locators::locate_physx_dispatchers,
+    ),
+    (
+        "_locate_frostbite_2g_arenas",
+        "0100c56010fd8000",
+        locators::locate_frostbite_2g_arenas,
     ),
 ];
 
@@ -1819,9 +1996,125 @@ fn text_words_vec(image: &[u8], text_end: i64) -> Vec<u32> {
         .collect()
 }
 
+/// `sdk_patches._locate_placement`: SDK 7–11 `AllocateAddressRegion` hole-search loop (bottom-up hole packing
+/// without 4 KB guards, marked `alias_only` so 64 GB Mac hosts restore Nintendo's original bytes).
+pub(crate) fn _locate_placement(module: &mut Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
+    const PLACEMENT: &str =
+        "AllocateAddressRegion: the lowest hole that fits, with no guard between regions";
+    const PLACE_LOOP: [u8; 160] = [
+        0xeb, 0x03, 0x00, 0xaa, 0xe8, 0x03, 0x09, 0xaa, 0x69, 0x01, 0x40, 0xf9, 0x2b, 0x21, 0x00,
+        0x91, 0xa9, 0xff, 0xff, 0xb5, 0x49, 0x2d, 0x40, 0xb2, 0xea, 0x03, 0x0a, 0xcb, 0xeb, 0xcf,
+        0x74, 0xb2, 0x0d, 0x01, 0x40, 0xf9, 0x4d, 0x02, 0x00, 0xb4, 0xec, 0x03, 0x0d, 0xaa, 0xad,
+        0x05, 0x40, 0xf9, 0xcd, 0xff, 0xff, 0xb5, 0x8d, 0x39, 0x42, 0xa9, 0x08, 0x11, 0x40, 0xf9,
+        0xcd, 0x01, 0x0d, 0x8b, 0x08, 0x05, 0x40, 0xd1, 0x6e, 0x01, 0x0d, 0xcb, 0x2d, 0x01, 0x0d,
+        0x8b, 0xce, 0x01, 0x08, 0x8b, 0xad, 0x01, 0x0a, 0x8a, 0xdf, 0x01, 0x14, 0xeb, 0xae, 0x01,
+        0x14, 0x8b, 0xc2, 0x21, 0x48, 0xfa, 0xe8, 0x03, 0x0c, 0xaa, 0xe8, 0xfd, 0xff, 0x54, 0x13,
+        0x00, 0x00, 0x14, 0x0c, 0x09, 0x40, 0xf9, 0x8c, 0x01, 0x00, 0xb4, 0x8d, 0x05, 0x40, 0xf9,
+        0xbf, 0x01, 0x08, 0xeb, 0xc0, 0xfd, 0xff, 0x54, 0xed, 0x03, 0x08, 0xaa, 0x8e, 0x01, 0x40,
+        0xf9, 0xbf, 0x01, 0x0e, 0xeb, 0x41, 0xfd, 0xff, 0x54, 0x8e, 0x09, 0x40, 0xf9, 0xed, 0x03,
+        0x0c, 0xaa, 0xec, 0x03, 0x0e, 0xaa, 0x4e, 0xff, 0xff, 0xb5,
+    ];
+    const PLACE_EXIT: [u8; 8] = [0xe1, 0x03, 0x15, 0xaa, 0xad, 0x52, 0x02, 0xa9];
+    const PLACE_CUTS: &[(i64, &str, &str, &str)] = &[
+        (
+            0x0c,
+            "2b210091",
+            "eb0309aa",
+            "AllocateAddressRegion: start at the lowest region, add x11,x9,#8 → mov x11,x9",
+        ),
+        (
+            0x14,
+            "492d40b2",
+            "490500d1",
+            "AllocateAddressRegion: no 4 KB guard before a region, orr x9,x10,#0xfff → sub x9,x10,#1",
+        ),
+        (
+            0x1c,
+            "ebcf74b2",
+            "0b0080d2",
+            "AllocateAddressRegion: no guard in the size of a hole, mov x11,#-0x1000 → mov x11,#0",
+        ),
+        (
+            0x20,
+            "0d0140f9",
+            "0d0540f9",
+            "AllocateAddressRegion: the next region, not the one before, ldr x13,[x8] → ldr x13,[x8,#8]",
+        ),
+        (
+            0x2c,
+            "ad0540f9",
+            "ad0140f9",
+            "AllocateAddressRegion: its leftmost child, ldr x13,[x13,#8] → ldr x13,[x13]",
+        ),
+        (
+            0x34,
+            "8d3942a9",
+            "0d3942a9",
+            "AllocateAddressRegion: the hole starts after this region, ldp x13,x14,[x12,#0x20] → ldp x13,x14,[x8,#0x20]",
+        ),
+        (
+            0x38,
+            "081140f9",
+            "881140f9",
+            "AllocateAddressRegion: and ends at the next one, ldr x8,[x8,#0x20] → ldr x8,[x12,#0x20]",
+        ),
+        (
+            0x40,
+            "080540d1",
+            "1f2003d5",
+            "AllocateAddressRegion: no 4 KB guard after a region, sub x8,x8,#0x1000 → nop",
+        ),
+        (
+            0x74,
+            "8d0540f9",
+            "8d0140f9",
+            "AllocateAddressRegion: climb from a left child, ldr x13,[x12,#8] → ldr x13,[x12]",
+        ),
+        (
+            0x84,
+            "8e0140f9",
+            "8e0540f9",
+            "AllocateAddressRegion: climb past right children, ldr x14,[x12] → ldr x14,[x12,#8]",
+        ),
+    ];
+
+    let img = module.image;
+    let mut hits: Vec<(i64, i64)> = Vec::new();
+    for (&s, &e) in &module.functions {
+        let len = e - s;
+        if !(200..=600).contains(&len) || e > module.text_end {
+            continue;
+        }
+        let su = s as usize;
+        let eu = e as usize;
+        if let Some(rel) = memchr::memmem::find(&img[su..eu], &PLACE_LOOP) {
+            let at = s + rel as i64;
+            let atu = at as usize;
+            if at + 0xc0 <= e
+                && img[atu + 0xb4..atu + 0xbc] == PLACE_EXIT
+                && (rd32(img, atu + 0xbc) & 0xfc000000) == 0x94000000
+            {
+                hits.push((s, at - s));
+            }
+        }
+    }
+    if hits.len() != 1 {
+        return Err(MatchError(format!(
+            "{PLACEMENT}: expected 1 match, got {}",
+            hits.len()
+        )));
+    }
+    let (s, base) = hits[0];
+    let cuts = PLACE_CUTS
+        .iter()
+        .map(|&(off, old, new, why)| (base + off, old.into(), new.into(), why.into()))
+        .collect();
+    Ok(vec![(s, cuts)])
+}
+
 /// `engine_patches.locate_monolith_region_lock`: enable the recursive mutex on Monolith's Switch 1
 /// `ml::Memory::Region` heaps (`and w3, w3, #1` → `mov w3, #1`).
-fn locate_monolith_region_lock(module: &Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
+fn locate_monolith_region_lock(module: &mut Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
     let (img, text_end) = (module.image, module.text_end);
     let data_va = find_cstring(img, text_end, b"CloudData")?;
     let top_va = find_cstring(img, text_end, b"CloudTop")?;
@@ -2341,7 +2634,7 @@ fn find_monolith_region_flag_cut(
 /// `engine_patches.locate_monolith_region_lock_s2`: enable the recursive mutex on Monolith's Switch 2 /
 /// stripped-name `ml::Memory::Region` heaps (`mov w*, #0x38` → `mov w*, #0x3a` in both `Region::create_impl`
 /// and `Region::register` atomically).
-fn locate_monolith_region_lock_s2(module: &Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
+fn locate_monolith_region_lock_s2(module: &mut Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
     let (img, text_end) = (module.image, module.text_end);
     let shd_va = find_cstring(img, text_end, b"/monolib/shader/cloud/shd_cloud.wishp")?;
 
@@ -2954,5 +3247,55 @@ mod tests {
         for n in 0..honest.len() {
             let _ = slots(&honest[..n]);
         }
+    }
+
+    #[test]
+    fn locate_placement_matches_sdk_7_11_loop_and_verifies_exit() {
+        let loop_bytes = unhex(
+            "eb0300aae80309aa690140f92b210091a9ffffb5492d40b2ea030acbebcf74b2\
+             0d0140f94d0200b4ec030daaad0540f9cdffffb58d3942a9081140f9cd010d8b\
+             080540d16e010dcb2d010d8bce01088bad010a8adf0114ebae01148bc22148fa\
+             e8030caae8fdff54130000140c0940f98c0100b48d0540f9bf0108ebc0fdff54\
+             ed0308aa8e0140f9bf010eeb41fdff548e0940f9ed030caaec030eaa4effffb5",
+        );
+        let exit_bytes = unhex("e10315aaad5202a9");
+        let mut img = vec![0u8; 0x300];
+        let fn_start = 0x40i64;
+        let fn_end = 0x1c0i64; // 0x180 = 384 bytes (in 200..=600)
+        let loop_at = 0x80usize;
+        img[loop_at..loop_at + loop_bytes.len()].copy_from_slice(&loop_bytes);
+        img[loop_at + 0xb4..loop_at + 0xbc].copy_from_slice(&exit_bytes);
+        img[loop_at + 0xbc..loop_at + 0xc0].copy_from_slice(&0x9400_0010u32.to_le_bytes()); // bl rb_insert
+
+        let mut functions = HashMap::new();
+        functions.insert(fn_start, fn_end);
+        let mut m = Image {
+            image: &img,
+            text_end: 0x300,
+            function_list: vec![(fn_start, fn_end)],
+            functions,
+            bodies: HashMap::new(),
+            fingerprints: HashMap::new(),
+            imports: None,
+        };
+        let got = _locate_placement(&mut m).expect("_locate_placement should match");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, fn_start);
+        assert_eq!(got[0].1.len(), 10);
+        assert_eq!(got[0].1[0].0, (loop_at as i64 - fn_start) + 0x0c);
+
+        // Corrupt the bl at +0xbc -> must reject
+        let mut bad_img = img.clone();
+        bad_img[loop_at + 0xbc..loop_at + 0xc0].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+        let mut m_bad = Image {
+            image: &bad_img,
+            text_end: 0x300,
+            function_list: vec![(fn_start, fn_end)],
+            functions: [(fn_start, fn_end)].into_iter().collect(),
+            bodies: HashMap::new(),
+            fingerprints: HashMap::new(),
+            imports: None,
+        };
+        assert!(_locate_placement(&mut m_bad).is_err());
     }
 }

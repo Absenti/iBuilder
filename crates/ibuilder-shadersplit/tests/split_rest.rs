@@ -214,6 +214,7 @@ fn damaged_rest_readers_read_as_the_python_reads_them() {
         files: &files,
         oodle: None,
         bahs_var: Default::default(),
+        target_nvn2: None,
     };
     let base: std::collections::HashMap<&str, Vec<Vec<u8>>> = FILES
         .iter()

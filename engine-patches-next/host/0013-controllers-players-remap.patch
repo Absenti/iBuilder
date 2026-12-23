@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index b439b1c..42573b5 100644
+index cfcc9c6b..1e7c2fab 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -1321,6 +1321,18 @@ - (void)windowResignedKey:(NSNotification *)note {
+@@ -1341,6 +1341,18 @@ - (void)windowResignedKey:(NSNotification *)note {
  static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps and Switch 2 GL / GR back buttons
  static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
  static int g_merge, g_press_to_join;
@@ -21,7 +22,7 @@ index b439b1c..42573b5 100644
  static const char *pad_name(GCController *c);
  static void pad_lights(GCController *c, int p);
  static void npad_name(int p, char *out, size_t cap);
-@@ -1330,18 +1342,20 @@ - (void)windowResignedKey:(NSNotification *)note {
+@@ -1350,18 +1362,20 @@ - (void)windowResignedKey:(NSNotification *)note {
  static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2)
  static void merge_rumble_to_s2(int on);
  static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx, float ry) {
@@ -44,7 +45,7 @@ index b439b1c..42573b5 100644
      int left_side = !c.extendedGamepad && [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
      int32_t st[4];
      stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
-@@ -1406,6 +1420,8 @@ static BOOL pad_listen(GCController *c) {
+@@ -1426,6 +1440,8 @@ static BOOL pad_listen(GCController *c) {
              if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_screenshot_take(); });
          };
          g.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; front_ios_quit_poll(); };
@@ -53,7 +54,7 @@ index b439b1c..42573b5 100644
          if (g.valueChangedHandler) return NO;
          g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
              (void)el;
-@@ -1449,6 +1465,7 @@ static void pads_start(void) {
+@@ -1469,6 +1485,7 @@ static void pads_start(void) {
      pad_map_default(&g_padmap);
      const char *pm = getenv("DM_PAD_MAP");
      if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
@@ -61,7 +62,7 @@ index b439b1c..42573b5 100644
      const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
      e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
      LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : "each controller is a player of its own, the touch gamepad plays with player 1");
-@@ -1463,9 +1480,17 @@ static BOOL merge_pads_left(GCController *gone) {
+@@ -1483,9 +1500,17 @@ static BOOL merge_pads_left(GCController *gone) {
      for (GCController *c in GCController.controllers) if (c != gone && pad_usable(c)) return YES;
      return NO;
  }
@@ -79,7 +80,7 @@ index b439b1c..42573b5 100644
      BOOL any_gc = NO; int motion = 0;
      for (GCController *c in GCController.controllers) if (c != gone && pad_usable(c)) {
          if (c.motion.hasRotationRate) motion = 1;
-@@ -1504,7 +1529,7 @@ static BOOL pads_slotted(GCController *gone) {
+@@ -1524,7 +1549,7 @@ static BOOL pads_slotted(GCController *gone) {
              LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS);
              continue;
          }
@@ -88,7 +89,7 @@ index b439b1c..42573b5 100644
          dm_motion_attach(c, p);
          npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)%s", pad_name(c), p + 1, nb, c.motion.hasRotationRate ? ", with motion (gyro)" : "");
          read_pad(c);
-@@ -1684,16 +1709,18 @@ static void s2pad_read(s2_pad *d) {
+@@ -1707,16 +1732,18 @@ static void s2pad_read(s2_pad *d) {
      g_s2_cap_held = cap;
      int p = s2pad_player(d);
      uint64_t m; int32_t st[4]; if (!s2_pad_input(&d->st, &m, st)) return;
@@ -109,7 +110,7 @@ index b439b1c..42573b5 100644
      if (m) merge_rumble_to_s2(1);
      if (g_merge) dm_pad_set(m, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
  }
-@@ -1702,7 +1729,8 @@ static void s2pad_read(s2_pad *d) {
+@@ -1725,7 +1752,8 @@ static void s2pad_read(s2_pad *d) {
      int p = g_merge ? 0 : pad_slot_take(&g_slots, d, d->name); char nb[16];
      if (p < 0) { LOG("controller '%s' (Bluetooth) connected: all %d players are taken, not used", d->name, DM_PLAYERS); return 0; }
      npad_name(p, nb, sizeof nb); LOG("controller '%s' (Bluetooth) connected: player %d (npad %s)", d->name, p + 1, nb);
@@ -119,7 +120,7 @@ index b439b1c..42573b5 100644
      [g_view padsChanged:nil];   // the touch gamepad hides
      cp_poll();   // one controller fewer to wait for
      return 1;
-@@ -1712,6 +1740,7 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+@@ -1735,6 +1763,7 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
      if (g_merge) {
          LOG("controller '%s' (Bluetooth) disconnected", d->name);
          if (!dm_switch2_pads()) merge_rumble_to_s2(0);
@@ -127,7 +128,7 @@ index b439b1c..42573b5 100644
          if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
          [g_view padsChanged:nil];
          return;
-@@ -1747,6 +1776,43 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+@@ -1770,6 +1799,43 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
  void dm_pad_opacity_set(int pct) { [g_view setPadOpacity:pct]; }
  bool dm_pad_custom_changed(void) { return g_view && [g_view customChanged]; }
  void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }

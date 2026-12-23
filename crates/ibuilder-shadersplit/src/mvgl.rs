@@ -182,7 +182,7 @@ pub fn doboz(b: &[u8]) -> Result<Vec<u8>, DobozError> {
     let (size, csize) = (le(&b[1..1 + w]), le(&b[1 + w..1 + 2 * w]));
     let mut i = 1 + 2 * w;
     if a & 0x80 != 0 {
-        if (b.len() as u64) < i as u64 + size {
+        if size > (b.len() - i) as u64 {
             return Err(v("truncated stored doboz payload"));
         }
         return Ok(b[i..i + size as usize].to_vec());

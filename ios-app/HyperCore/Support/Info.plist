@@ -55,10 +55,10 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
-	<!-- A .nup/.nsp/.xci/.nsz handed to the app from Files ("Ouvrir avec") or dropped in Documents.
+	<!-- A .nup/.nsp/.xci/.nsz/.xcz/.ncz handed to the app from Files ("Ouvrir avec") or dropped in Documents.
 	     Declaring the types is what makes them selectable in the document picker on every install
 	     method (measured: a distribution-signed install could not pick a .nup until these existed). -->
-	<!-- One imported type for every dump: nsp, xci, nsz, ibz, nup.  Declared once so the picker and
+	<!-- One imported type for every dump: nsp, xci, nsz, xcz, ncz, ibz, nup.  Declared once so the picker and
 	     the Files app agree on it; a distribution-signed install could not pick a .nup until the
 	     type existed (measured). -->
 	<key>UTImportedTypeDeclarations</key>
@@ -75,6 +75,8 @@
 					<string>nsp</string>
 					<string>xci</string>
 					<string>nsz</string>
+					<string>xcz</string>
+					<string>ncz</string>
 					<string>ibz</string>
 					<string>nup</string>
 				</array>
@@ -89,6 +91,13 @@
 			<key>LSHandlerRank</key><string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array><string>dev.ibuildernx.switch-archive</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>Shader Pack Archive</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array><string>public.tar-archive</string></array>
 		</dict>
 	</array>
 	<key>UIBackgroundModes</key>
@@ -120,6 +129,7 @@
 		<string>sidestore</string>
 		<string>altstore-classic</string>
 		<string>feather</string>
+		<string>shareddocuments</string>
 	</array>
 	<!-- The engine's in-game menu (Capture: screenshot, recording, last seconds; load/front_capture.m in the host) saves into Photos with
 	     PHAccessLevelAddOnly. iOS terminates an app that asks for Photos access without this sentence. -->
@@ -128,6 +138,9 @@
 	<!-- iOS asks once before an app talks to a device of the local network (a HyperForge server): this is the sentence it shows. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.</string>
+	<!-- Switch 2 controllers (Joy-Con 2 / Pro Controller 2 over BLE, DM_SW2): iOS refuses CoreBluetooth without this usage description. -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>iBuilderNX utilise le Bluetooth pour connecter les manettes Nintendo Switch 2 (Joy-Con 2 et Pro Controller 2).</string>
 	<!-- Local multiplayer (the game sheet's « Multijoueur local », DM_NETWORK=lan, engine-patches-next/0566): the engine's lan_discovery.m advertises and browses
 	     _http._tcp and checks each peer over HTTP (no multicast entitlement needed); iOS refuses a Bonjour browse of a type not listed here. -->
 	<key>NSBonjourServices</key>

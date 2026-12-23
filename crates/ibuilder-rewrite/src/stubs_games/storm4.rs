@@ -15,16 +15,7 @@ const RULES: &[(&str, &[RulePort])] = &[(
     }],
 )];
 
-pub static PORT: GamePort = GamePort {
-    profile: "01003F800CF5C000",
-    digest: "fca64489cbc1d927",
-    frame_step: &[],
-    stubs: &[],
-    match_frame_step: &[],
-    match_stubs: RULES,
-};
-
-/// The European release (`01006CF00CF60000`, base 1.0.0): its `dm/games/01006CF00CF60000/patches.py` (engine-patches-next/0600) is the same file, matched by the same fingerprints.
+/// The European release (`01006CF00CF60000`, base 1.0.0): its `dm/games/01006CF00CF60000/patches.py` (engine-patches-next/0600) is matched by fingerprints.
 pub static PORT_EU: GamePort = GamePort {
     profile: "01006CF00CF60000",
     digest: "fca64489cbc1d927",

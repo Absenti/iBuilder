@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 735824d..c307bcb 100644
+index feafc8c8..8277b7d8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -1393,6 +1393,43 @@ static void mem_pressure_start(void) {
+@@ -1407,6 +1407,43 @@ static void mem_pressure_start(void) {
      } });
      dispatch_resume(src);
  }
@@ -46,7 +47,7 @@ index 735824d..c307bcb 100644
  // The R32 storage under a 32-bit colour texture that takes image atomics (tex_upgrade): resident as long as the colour view over it lives, which is what the game's names hold
  @interface NvAtomicRaw : NSObject { @public id<MTLTexture> raw; } @end
  @implementation NvAtomicRaw
-@@ -5889,7 +5926,7 @@ static void mla_frame(uint64_t f) {
+@@ -6097,7 +6134,7 @@ static void mla_frame(uint64_t f) {
               (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
               (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
  }
@@ -56,10 +57,10 @@ index 735824d..c307bcb 100644
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 047d7e5..c43276d 100644
+index 3fad56fb..3cc859c9 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -637,7 +637,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -658,7 +658,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store(&g_mp_cur, 0);
      for (int i = 0; i < 3; i++) atomic_store(&g_mp_n[i], 0);
      atomic_store(&g_mp_trims, 0); atomic_store(&g_mp_freed, 0);
@@ -69,10 +70,10 @@ index 047d7e5..c43276d 100644
      g_ks_seq_cur = 0; g_ks_frame = 0; g_ks_pass = 0;
      memset(g_ks_samp, 0, sizeof g_ks_samp);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 7c131b6..06d206b 100644
+index 0ecf4482..c63cf07c 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -971,6 +971,12 @@ check_t_ms_fuse: t_ms_fuse
+@@ -978,6 +978,12 @@ check_t_ms_fuse: t_ms_fuse
  	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
  	done; done; done
  # engine-patches/0543: DM_NVN_MEMLESS, both pipeline compilers and both encoding modes, under the validation layer with shader validation (it refuses a load or a store of a memoryless attachment)
@@ -87,7 +88,7 @@ index 7c131b6..06d206b 100644
  .PHONY: check_t_memless
 diff --git a/dm/gfx/tests/t_mem_headroom.m b/dm/gfx/tests/t_mem_headroom.m
 new file mode 100644
-index 0000000..c2facb9
+index 00000000..c2facb90
 --- /dev/null
 +++ b/dm/gfx/tests/t_mem_headroom.m
 @@ -0,0 +1,47 @@

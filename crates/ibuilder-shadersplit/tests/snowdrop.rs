@@ -149,6 +149,7 @@ fn run(d: &[u8], label: &str) -> Result<Vec<Shader>, Failure> {
         files: &files,
         oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2: None,
     };
     snowdrop_shaders(&cx, d, label, true)
 }
@@ -276,6 +277,7 @@ fn byte_packed_secondary_stages() {
         files: &files,
         oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2: None,
     };
     assert!(var_pairs_of(&cx, &found).unwrap().is_empty());
 }

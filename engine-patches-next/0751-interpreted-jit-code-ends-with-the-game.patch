@@ -1,0 +1,388 @@
+# iBuilderNX (Claude) 2026-12-22: nn::jit code after review: threads in the interpreter or on the image's pages end when the player quits, its memory goes back, a plain way into an image page keeps x16 and x30, an image is named before anything is written over it
+diff --git a/dm/host/a64_interp.h b/dm/host/a64_interp.h
+--- a/dm/host/a64_interp.h
++++ b/dm/host/a64_interp.h
+@@ -24,10 +24,11 @@ typedef struct {   // the assembly in hle_jit_run.c knows these offsets
+ } a64_state;
+ _Static_assert(__builtin_offsetof(a64_state, pc) == 272 && __builtin_offsetof(a64_state, v) == 288, "a64_state layout");
+ // The code that is interpreted: [base, base + size) less the 16 KB pages marked native, which the CPU runs itself. ops: per page, its decoded ops (made as they are met)
+-typedef struct { uint64_t base, size; _Atomic(uint64_t *) *ops; _Atomic uint8_t *native; } a64_code;
++// stop: every thread leaves at its next instruction (a64_stop_all: the game ends while its threads run)
++typedef struct { uint64_t base, size; _Atomic(uint64_t *) *ops; _Atomic uint8_t *native; _Atomic int stop; } a64_code;
+ static inline int a64_inside(const a64_code *c, uint64_t pc) { uint64_t o = pc - c->base; return o < c->size && !c->native[o / A64_PAGE]; }
+ 
+-enum { A64_UNKNOWN = -2, A64_DIRECT = -1 };   // a64_run's result: an unknown instruction, left by a direct branch or by running on, or (>= 0) the register whose branch left
++enum { A64_STOPPED = -3, A64_UNKNOWN = -2, A64_DIRECT = -1 };   // a64_run's result: a64_stop_all came, an unknown instruction, left by a direct branch or by running on, or (>= 0) the register whose branch left
+ 
+ // ---- the reference: one instruction ----
+ #define A64_BITS(w, hi, lo) (((w) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1))
+@@ -361,7 +362,7 @@ static int a64_step(a64_state *s, uint32_t w, uint64_t pc) {
+ // ---- the loop ----
+ // An op: bits 0-7 which, 8-15 / 16-23 / 24-31 registers a, b, c (A64_ZR / A64_SINK for xzr), 32-63 a signed immediate. A_CONST keeps 48 bits of constant from bit 16 on
+ #define A64_OPS(X) \
+-    X(UNDEC) X(STEP) X(UNKNOWN) X(END) X(NOP) \
++    X(UNDEC) X(STEP) X(UNKNOWN) X(END) X(STOP) X(NOP) \
+     X(CONST1) X(CONST2) X(CONST3) X(CONST4) X(MOVK) X(MOVKW) \
+     X(B) X(BL) X(BC) X(CBZ) X(CBNZ) X(CBZW) X(CBNZW) X(TBZ) X(TBNZ) X(BR) X(BLR) X(FAR) X(FARL) X(FARC) \
+     X(LDX) X(LDW) X(LDH) X(LDB) X(LDSW) X(LDSH) X(LDSB) X(STX) X(STW) X(STH) X(STB) X(LDS) X(LDD) X(STS) X(STD) \
+@@ -510,6 +511,16 @@ static void a64_forget(const a64_code *c, uint64_t off, uint64_t n) {
+     }
+ }
+ 
++// The game ends: every thread in a64_run leaves it at its next instruction with A64_STOPPED, and one that comes later at once. It may be in a loop that waits for a thread already gone, and
++// nothing in the loop asks: the ops themselves are replaced, those of the pages in use here and any made since where they are made (L_UNDEC, `enter`), so that a running game pays nothing for it
++static void a64_stop_all(a64_code *c) {
++    if (!c->size) return;
++    atomic_store(&c->stop, 1); atomic_thread_fence(memory_order_seq_cst);
++    for (uint64_t g = 0; g * A64_PAGE < c->size; g++) {
++        uint64_t *p = atomic_load(&c->ops[g]);
++        if (p) for (unsigned i = 0; i < A64_PAGE_OPS; i++) __atomic_store_n(&p[i], (uint64_t)A_STOP, __ATOMIC_SEQ_CST);
++    }
++}
+ // Runs from s->pc, which must be inside c, until pc leaves it (s->pc: where to). left: called with the state in s before a jump out, never here: the caller does what follows.
+ // n: instructions run are added to it when not NULL (the count of a folded constant is its instructions)
+ #ifdef A64_COUNT // -DA64_COUNT: a build that measures
+@@ -533,17 +544,28 @@ static __attribute__((noinline)) int a64_run(const a64_code *c, a64_state *s, ui
+ #define NEXT() do { ip++; A64_N(1); GO(); } while (0)
+ #define PC() (base + (uint64_t)(ip - ops) * 4)
+ enter: {
++        uint64_t o = pc - c->base;
++        if (o < c->size && atomic_load_explicit(&c->native[o / A64_PAGE], memory_order_acquire)) goto out;
++    }
++    // By a plain branch, or by running on over the end of a page, the code goes on here on a page the CPU could run too: leaving would take a register for the target (x16, which such code may be using)
++    // and would make a return address of the x30 it is holding, as if this were a call. It leaves by its next call or return, which name their register
++within: {
+         uint64_t o = pc - c->base, page = o / A64_PAGE;
+-        if (o >= c->size || atomic_load_explicit(&c->native[page], memory_order_acquire)) goto out;
++        if (o >= c->size) goto out;
++        if (atomic_load(&c->stop)) { why = A64_STOPPED; goto out; }
+         why = A64_DIRECT; ops = a64_page_ops(c, page); if (!ops) { why = A64_UNKNOWN; goto out; }
+         base = c->base + page * A64_PAGE; ip = ops + (o % A64_PAGE) / 4;
+         if (pc & 3) { why = A64_UNKNOWN; goto out; }
+         GO();
+     }
+-L_UNDEC: { uint64_t x = a64_decode((const uint32_t *)base, (unsigned)(ip - ops), A64_PAGE_OPS); __atomic_store_n((uint64_t *)ip, x, __ATOMIC_RELAXED); w = x; goto *L[w & 0xff]; }
++L_UNDEC: { uint64_t x = a64_decode((const uint32_t *)base, (unsigned)(ip - ops), A64_PAGE_OPS); __atomic_store_n((uint64_t *)ip, x, __ATOMIC_SEQ_CST); w = x;
++        if (!atomic_load(&c->stop)) goto *L[w & 0xff];
++        __atomic_store_n((uint64_t *)ip, (uint64_t)A_STOP, __ATOMIC_SEQ_CST);   // the store above may have gone over a64_stop_all's: another thread may be going round on this very op
++    }
++L_STOP: pc = PC(); why = A64_STOPPED; goto out;
+ L_STEP: s->nzcv = f; if (!a64_step(s, (uint32_t)(w >> 32), PC())) { pc = PC(); why = A64_UNKNOWN; goto out; } f = s->nzcv; NEXT();
+ L_UNKNOWN: pc = PC(); why = A64_UNKNOWN; goto out;
+-L_END: pc = base + A64_PAGE; goto enter;
++L_END: pc = base + A64_PAGE; why = A64_DIRECT; goto within;
+ L_NOP: NEXT();
+ L_CONST1: r[RA] = w >> 16; NEXT();
+ L_CONST2: r[RA] = w >> 16; ip += 2; A64_N(2); GO();
+@@ -562,7 +584,7 @@ L_TBZ: if (!(r[RA] >> RB & 1)) { A64_N(1); ip += IMM; GO(); } NEXT();
+ L_TBNZ: if (r[RA] >> RB & 1) { A64_N(1); ip += IMM; GO(); } NEXT();
+ L_BR: A64_N(1); pc = r[RB]; why = (int)RA; goto enter;
+ L_BLR: A64_N(1); pc = r[RB]; why = (int)RA; r[30] = PC() + 4; goto enter;   // blr x30 goes to the old x30: read first
+-L_FAR: A64_N(1); pc = PC() + (uint64_t)(IMM * 4); why = A64_DIRECT; goto enter;
++L_FAR: A64_N(1); pc = PC() + (uint64_t)(IMM * 4); why = A64_DIRECT; goto within;
+ L_FARL: A64_N(1); pc = PC() + (uint64_t)(IMM * 4); r[30] = PC() + 4; why = A64_DIRECT; goto enter;
+ L_FARC: {
+         uint32_t in = (uint32_t)(w >> 32); uint64_t t = (in & 31) == 31 ? 0 : r[in & 31]; int yes; int64_t to = a64_sx(A64_BITS(in, 23, 5), 19);
+@@ -570,7 +592,7 @@ L_FARC: {
+         else if ((in & 0x7e000000) == 0x34000000) yes = ((in >> 31 ? t : (uint32_t)t) == 0) != (in >> 24 & 1);
+         else { yes = (int)(t >> (in >> 31 << 5 | A64_BITS(in, 23, 19)) & 1) == (int)(in >> 24 & 1); to = a64_sx(A64_BITS(in, 18, 5), 14); }
+         if (!yes) NEXT();
+-        A64_N(1); pc = PC() + (uint64_t)(to * 4); why = A64_DIRECT; goto enter;
++        A64_N(1); pc = PC() + (uint64_t)(to * 4); why = A64_DIRECT; goto within;
+     }
+ #define AT(T) ((T *)(r[RB] + (uint64_t)IMM))
+ #define MEM(o, body) L_##o: { body; } NEXT();
+diff --git a/dm/host/hle_jit.c b/dm/host/hle_jit.c
+--- a/dm/host/hle_jit.c
++++ b/dm/host/hle_jit.c
+@@ -39,6 +39,7 @@ typedef struct {
+     uint64_t (*ctl)(int *ret, jit_config *cfg, uint64_t cmd, const void *in, size_t in_size, void *out, size_t out_size);
+     pthread_mutex_t mu;   // one request at a time, as the service's session serves them
+     uint64_t ncalls[8], nbytes[8], ns[8];   // GenerateCode per command (0-7)
++    int own;                 // the code memory is a mapping of its own (Destroy unmaps it), not a part of the layout
+     int here;                // the device's way: the plugin runs, the code memory is not executable but for the image's pages
+     uint64_t span, img;      // the part of the code memory that is mapped, and the image's part of that (0: no image)
+     uint64_t spare;          // with an image: where the next piece of code it lacks goes, after it
+@@ -269,7 +270,7 @@ static int jit_same(const jit_env *e, const uint32_t *c, uint64_t n, uint64_t at
+                 || img[i + 2] != 0xd503201f || img[i + 3] != 0xd503201f) return 0;
+             i += 3; continue;
+         }
+-        if (img[i] == w && (w & 0x1c000000) != 0x14000000) continue;   // no branch: most of the code
++        if (img[i] == w && (w & 0x1c000000) != 0x14000000 && (to == at || ((w & 0x1f000000) != 0x10000000 && (w & 0x3b000000) != 0x18000000))) continue;   // no branch: most of the code. The same adr, adrp or literal load elsewhere is another address (branch_of: -1)
+         int64_t d; int bits = branch_of(w, &d);
+         if (bits < 0) return 0;
+         if (bits && (uint64_t)((int64_t)i + d) >= n) { uint64_t t = jitrun_where(at + 4 * (uint64_t)((int64_t)i + d)); if (!branch_set(&w, bits, ((int64_t)t - (int64_t)(to + 4 * i)) / 4)) return 0; }
+@@ -305,10 +306,13 @@ static void jit_private(jit_env *e, uint64_t off, uint64_t size) {
+ // What a capture folder of the device holds beside its .jit files, written before the first of them: `base`, the image the run had (its size and name; 0 and - without one: offsets below
+ // that size are the image's) and the modules' sizes. A folder is used again by every run with the same image (boot.rs names it after the image), and only what it lacks is added; one whose
+ // `base` says something else, as the game was rewritten since, is emptied
++static void img_name(const uint8_t *img) {   // an image without a name (the script's): its bytes. Taken as it is mapped: a piece it lacks is later written over its pages
++    if (g_img_id[0] || !jit_capture_dir()) return;
++    uint8_t h[32]; CC_SHA256(img, (CC_LONG)g_img_size, h); for (int k = 0; k < 32; k++) snprintf(g_img_id + 2 * k, 3, "%02x", h[k]);
++}
+ static int capture_folder(jit_env *e, const char *dir) {
+     static int state, of; if (of == e->serial) return state;
+     of = e->serial; state = 0; if (!dir || !*dir) return 0;
+-    if (e->img && !g_img_id[0]) { uint8_t h[32]; CC_SHA256((const void *)e->rx, (CC_LONG)e->img, h); for (int k = 0; k < 32; k++) snprintf(g_img_id + 2 * k, 3, "%02x", h[k]); }   // an image without a name (the script's): its bytes
+     size_t cap = 256 + 96 * (size_t)g_nmod, n = 0, got = 0; char *want = malloc(cap), *have = calloc(1, cap + 1), p[1024]; if (!want || !have) die("jit: out of memory");
+     n += (size_t)snprintf(want + n, cap - n, "base\t%#llx\t%s\n", (unsigned long long)e->img, e->img ? g_img_id : "-");
+     for (int i = 0; i < g_nmod; i++) n += (size_t)snprintf(want + n, cap - n, "mod\t%s\t%#llx\t%#llx\n", g_mod[i].name, (unsigned long long)g_mod[i].size, g_mod[i].patch_off < 0 ? (unsigned long long)-g_mod[i].patch_off : 0);
+@@ -457,10 +461,11 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
+         static int serial; e->here = 1; e->serial = ++serial;
+         if (serve) {   // inside the layout: the image first, then plain memory
+             rx = base; e->span = dm_jit_layout_code() < rx_size ? dm_jit_layout_code() : rx_size;
+-            if (mprotect(rx, e->span, PROT_READ | PROT_WRITE)) die("jit: cannot open the layout's code memory at %p", rx);
++            if (mprotect(rx, e->span, PROT_READ | PROT_WRITE)   // the image of an environment before this one may lie there, whose pages never become writable
++                && mmap(rx, e->span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != rx) die("jit: cannot open the layout's code memory at %p", rx);
+             const char *why = jit_map_image(rx, serve);
+             if (why) { LOG("[RED] jit: the image in %s is not used: %s", serve, why); memset(g_outcode, 0, sizeof g_outcode); }
+-            else { e->img = g_img_size; e->spare = (g_img_size + 0x3fff) & ~0x3fffull; qsort(g_req, (size_t)g_nreq, sizeof *g_req, req_by_size); }
++            else { e->img = g_img_size; img_name(rx); e->spare = (g_img_size + 0x3fff) & ~0x3fffull; qsort(g_req, (size_t)g_nreq, sizeof *g_req, req_by_size); }
+         } else {
+             memset(g_outcode, 0, sizeof g_outcode);   // an image that is not used has no say
+             // Address space, not memory: Nintendo's N64 layer asks for 384 MB and Super Mario 64 fills 14 of them. In LiveContainer addresses are what a big game runs out of, so
+@@ -468,6 +473,7 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
+             const char *sp = getenv("DM_JIT_SPAN"); uint64_t want = (uint64_t)(sp && atoi(sp) > 0 ? atoi(sp) : 128) << 20; if (want < e->span) e->span = want;
+             while ((rx = mmap(NULL, e->span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)) == MAP_FAILED && e->span > 0x4000000) e->span /= 2;
+             if (rx == MAP_FAILED) die("jit: no room for %#llx bytes of code memory", (unsigned long long)e->span);
++            e->own = 1;
+         }
+         jitrun_begin(rx, e->span); if (e->img) jitrun_native(0, e->img, 1);
+     } else {
+@@ -480,6 +486,7 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
+         if (jit_capture_dir()) mmap((void *)0x7000000000ull, (1 + (size_t)arc4random_uniform(2048)) << 21, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+         rx = mmap(NULL, rx_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+         if (rx == MAP_FAILED) die("jit: MAP_JIT mapping of %#llx bytes failed", (unsigned long long)rx_size);
++        e->own = 1;
+ #endif
+     }
+     uint8_t *ro = mmap(NULL, ro_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+@@ -519,12 +526,22 @@ HLE_FORCE_DIRECT("_ZN2nn3jit21DestroyJitEnvironmentENS0_9JitHandleE", "unload th
+         if (e->plugin->fini) ((void (*)(void))(e->plugin->base + e->plugin->fini))();
+         nro_unload_alone(e->plugin);   // the loader's: under its locks, with its check of stacks borrowing the plugin's data
+         if (e->here) { LOG("jit: %u pieces of code found in the image, %u not", e->hits, e->misses); jitrun_end(); free(g_piece); g_piece = NULL; g_npiece = g_capturing = 0; }
+-        if (!e->img) munmap((void *)e->rx, e->here ? e->span : e->rx_size);
+-    }   // a served image stays mapped in the layout
++    }
++    if (e->own) munmap((void *)e->rx, e->here ? e->span : e->rx_size);   // the layout's part of the address space stays, with the image or without: the loader's (dm_modules_teardown)
+     munmap((void *)e->ro, e->ro_size); if (g_jit_env == e) g_jit_env = NULL;
+     pthread_mutex_destroy(&e->mu); free(e);
+ }
+ 
++// The player quits while the game holds its environment (hle_lifecycle.c, once its threads have ended): the code memory, up to 128 MB of addresses, goes back to the app. The plugin is one of
++// the modules, which the loader unmaps
++void dm_jit_teardown(void) {
++    jit_env *e = g_jit_env; if (!e) return;
++    g_jit_env = NULL;
++    if (e->here) { jitrun_end(); free(g_piece); g_piece = NULL; g_npiece = g_capturing = 0; }
++    if (e->own) munmap((void *)e->rx, e->here ? e->span : e->rx_size);
++    munmap((void *)e->ro, e->ro_size); free(e);
++}
++
+ typedef struct { uint64_t rx, rx_size, ro, ro_size; } jit_info;
+ HLE_FORCE("_ZN2nn3jit21GetJitEnvironmentInfoENS0_9JitHandleE", "where the code and data memory are mapped in the game", jit_info, h_jit_Info, jit_env *e) {
+     return (jit_info){e->rx, e->rx_size, e->ro, e->ro_size};
+diff --git a/dm/host/hle_jit_run.c b/dm/host/hle_jit_run.c
+--- a/dm/host/hle_jit_run.c
++++ b/dm/host/hle_jit_run.c
+@@ -69,6 +69,12 @@ __asm__(".globl _dm_jit_leave\n.p2align 7\n_dm_jit_leave:\n"
+         "  mov x0, x16\n  ldr x1, [x16, #800]\n  mov sp, x1\n  bl _dm_jit_back\n  b _dm_jit_out\n");
+ 
+ typedef struct { jit_ctx *c; const void *leave; } jit_out;   // x0, x1
++// The player quits the game (hle_thread_teardown.inc dm_threads_park_all): its threads end before its memory goes. One in the interpreter runs host code, where nothing stops it from
++// outside, so the interpreter stops (dm_jit_stop_all) and the thread ends here, as one found in the game's own code does
++__attribute__((weak, noreturn)) void dm_jit_end_thread(void) { pthread_exit(NULL); }   // the unit test links this file without hle_thread.c
++void dm_jit_stop_all(void) { a64_stop_all(&g_code); }
++// The pc of a thread is in the code memory: that is the game's code as much as its modules are, on a page of the image or about to fault into the interpreter. No host lock is held there
++int dm_jit_pc(const void *pc) { return g_code.size && (uint64_t)pc - g_code.base < g_code.size; }
+ static void die_unknown(jit_ctx *c) {
+     uint32_t w = 0; uint64_t off = c->s.pc - g_code.base; if (off < g_code.size && !(c->s.pc & 3)) memcpy(&w, (const void *)c->s.pc, 4);
+     LOG("[RED] jit: the interpreter does not know the instruction %08x at code memory +%#llx (lr %#llx, sp %#llx)", w, (unsigned long long)off, (unsigned long long)c->s.r[30], (unsigned long long)c->s.r[31]);
+@@ -84,8 +90,10 @@ static void timed(jit_ctx *c, uint64_t t0, uint64_t t1) {
+     c->ns += ticks_ns(t1 - t0) * TIMED + CROSS_NS * TIMED;
+     uint64_t last = atomic_exchange(&g_last, t1), gap = last && t1 > last ? ticks_ns(t1 - last) : 0, played = atomic_fetch_add(&g_played, gap < 1000000000ull ? gap : 0), noted = atomic_load(&g_noted);
+     if (played - noted < 30000000000ull || !atomic_compare_exchange_strong(&g_noted, &noted, played)) return;
++    uint64_t cr, sr; __asm__ volatile("mrs %0, fpcr\n mrs %1, fpsr\n msr fpcr, xzr" : "=r"(cr), "=r"(sr));   // the game's rounding is not for the host's sums, nor their flags for the game
+     uint64_t ns = g_ns0, f = g_faults; for (int i = 0; i < NCTX; i++) if (atomic_load(&g_ctx[i].used)) { ns += g_ctx[i].ns; f += g_ctx[i].faults; }
+     jit_load_note(played, ns + (f + atomic_load(&g_redirects)) * FAULT_NS);
++    __asm__ volatile("msr fpcr, %0\n msr fpsr, %1" :: "r"(cr), "r"(sr));
+ }
+ // Runs from s.pc to the first address outside, and says how to go there
+ __attribute__((used)) jit_out dm_jit_go(jit_ctx *c) {
+@@ -93,6 +101,7 @@ __attribute__((used)) jit_out dm_jit_go(jit_ctx *c) {
+     if (g_log && !(c->runs & 0xfffff)) jitrun_log("so far");
+     uint64_t t0 = c->runs % TIMED ? 0 : mach_absolute_time();
+     int why = a64_run(&g_code, s, &c->instrs);
++    if (why == A64_STOPPED) dm_jit_end_thread();
+     if (t0) timed(c, t0, mach_absolute_time());
+     if (why == A64_UNKNOWN) die_unknown(c);
+     if (a64_inside(&g_code, s->r[30])) {   // the callee is to come back here: through the pad
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -120,6 +120,7 @@ __attribute__((weak)) void dm_sdk16_teardown(void) {}
+ __attribute__((weak)) void dm_hid_touch_teardown(void) {}
+ __attribute__((weak)) void dm_fpslock_teardown(void) {}
+ __attribute__((weak)) void dm_exl_teardown(void) {}
++__attribute__((weak)) void dm_jit_teardown(void) {}
+ __attribute__((weak)) void dm_account_teardown(void) {}
+ __attribute__((weak)) void dm_stack_alloc_teardown(void) {}
+ __attribute__((weak)) void dm_thread_sig_teardown(void) {}
+@@ -169,6 +170,7 @@ void dm_host_teardown_for_shell(void) {
+     dm_ue_malloc_teardown();
+     dm_ue_cvar_teardown();
+     dm_exl_teardown();
++    dm_jit_teardown();   // before the loader, which unmaps the plugin and the layout the image lies in
+     dm_modules_teardown();
+     dm_thread_sig_teardown();
+     dm_crash_teardown();
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -512,12 +512,14 @@ void dm_thread_returned(void) { die("guest thread entry function returned (Horiz
+ //     A thread stopped inside an SVC leaves by the lock-free exit once resumed; with the flag left set, the next pause returned at once while the thread ran guest code, with an empty context
+ //     (Aokana: FMOD's stream thread decoded while IL2CPP's liveness pass had set bit 0 of the class words of the objects it used, and jumped through one).
+ module_t *module_of(const void *p);
++__attribute__((weak)) int dm_jit_pc(const void *pc) { (void)pc; return 0; }   // hle_jit_run.c: the code a game's nn::jit plugin made; the unit tests link this file without it
++static int guest_pc(const void *pc) { return module_of(pc) != NULL || dm_jit_pc(pc); }
+ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
+     (void)sig; (void)si;
+     thr_t *t = pthread_getspecific(g_keythr);
+     if (!t || !atomic_load(&t->pause_req) || atomic_load(&t->svc_regs)) return;
+     ucontext_t *uc = uc_; const struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+-    if (!module_of((void *)__darwin_arm_thread_state64_get_pc(*ss))) return;   // in host code: do not stop; the requester resends
++    if (!guest_pc((void *)__darwin_arm_thread_state64_get_pc(*ss))) return;   // in host code: do not stop; the requester resends
+     if (atomic_load(&g_teardown_park)) {
+         uint64_t gtop = guest_gate_top_self();
+         if (gtop) {
+diff --git a/dm/host/hle_thread_teardown.inc b/dm/host/hle_thread_teardown.inc
+--- a/dm/host/hle_thread_teardown.inc
++++ b/dm/host/hle_thread_teardown.inc
+@@ -49,9 +49,18 @@ __attribute__((weak)) void dm_gfx_wake_teardown(void) {}
+ __attribute__((weak)) void dm_net_wake_teardown(void) {}
+ __attribute__((weak)) void dm_web_wake_teardown(void) {}
+ 
++// A thread of the game that stands on a stack of the host's which is not its own (the interpreter's, hle_jit_run.c) ends where on_pause_sig sends one: on its gate stack, large enough for pthread_exit
++__attribute__((noreturn)) void dm_jit_end_thread(void) {
++    uint64_t top = guest_gate_top_self() & ~15ull;
++    if (top) __asm__ volatile("mov sp, %0\n br %1" :: "r"(top), "r"(teardown_from_sig));
++    teardown_from_sig();
++}
++__attribute__((weak)) void dm_jit_stop_all(void) {}
++
+ void dm_threads_park_all(void) {
+     thr_t *me = pthread_getspecific(g_keythr);
+     atomic_store(&g_teardown_park, 1);
++    dm_jit_stop_all();   // a thread in the interpreter of nn::jit code is in host code, and may be in a loop that waits for one that is gone: it leaves by itself (dm_jit_end_thread)
+     dm_guest_clock_wake_teardown();
+     dm_oe_wake_teardown();
+     dm_gfx_wake_teardown();
+@@ -77,7 +86,7 @@ void dm_threads_park_all(void) {
+             if (round >= 50 && t->started && t->mport && !atomic_load(&t->svc_regs) && thread_suspend(t->mport) == KERN_SUCCESS) {
+                 arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+                 if (thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS &&
+-                    !atomic_load(&t->svc_regs) && module_of((void *)__darwin_arm_thread_state64_get_pc(st))) {
++                    !atomic_load(&t->svc_regs) && guest_pc((void *)__darwin_arm_thread_state64_get_pc(st))) {
+                     t->paused = 1;
+                     continue;
+                 }
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -1109,7 +1109,11 @@ uint64_t dm_jit_layout_code(void) { return g_jit_code; }
+ static void jit_layout_init(void) {
+     const char *d = dm_jit_serve_dir(); if (!d) return;
+     char path[1100], line[512]; snprintf(path, sizeof path, "%s/jit.tsv", d);
+-    FILE *f = fopen(path, "r"); if (!f) die("DM_JIT_SERVE: no %s", path);
++    FILE *f = fopen(path, "r");
++#if TARGET_OS_IPHONE
++    if (!f) { LOG("[RED] jit: no %s: the game runs without the image, its code in the interpreter", path); g_jit_unfit = 1; return; }
++#endif
++    if (!f) die("DM_JIT_SERVE: no %s", path);
+     unsigned long long rx = 0, ro = 0, img = 0;
+     while (fgets(line, sizeof line, f)) {
+         char nm[32]; unsigned long long off, size, pre;
+diff --git a/dm/host/tests/t_jit_run.c b/dm/host/tests/t_jit_run.c
+--- a/dm/host/tests/t_jit_run.c
++++ b/dm/host/tests/t_jit_run.c
+@@ -2,13 +2,14 @@
+ // register, calls out and back (nested, skipped by longjmp), the graphics layer's page tracking under the interpreter's stores, blocks an image holds elsewhere, code written over, threads
+ #include "../hle.h"
+ #include <setjmp.h>
++#include <stdatomic.h>
+ #include <signal.h>
+ #include <sys/wait.h>
+ #include <sys/mman.h>
+ #include <sys/ucontext.h>
+ #include <libkern/OSCacheControl.h>
+ void jitrun_begin(uint8_t *base, uint64_t size); void jitrun_end(void); void jitrun_native(uint64_t off, uint64_t size, int on); void jitrun_wrote(uint64_t off, uint64_t size, uint64_t to);
+-uint64_t jitrun_where(uint64_t off); void crash_install(void); void crash_thread_init(void); void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc));
++uint64_t jitrun_where(uint64_t off); void dm_jit_stop_all(void); int dm_jit_pc(const void *pc); void crash_install(void); void crash_thread_init(void); void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc));
+ void jit_load_note(uint64_t played_ns, uint64_t interp_ns) { (void)played_ns; (void)interp_ns; }
+ module_t *module_of(const void *p) { (void)p; return NULL; }
+ module_t *g_mod; int g_nmod;
+@@ -48,6 +49,18 @@ static void *worker(void *a) {
+     return NULL;
+ }
+ 
++static _Atomic int g_in, g_late; static uint64_t g_never;
++// As hle_thread_teardown.inc does: off the interpreter's stack first, which another thread may be given as soon as this one's context is dropped
++static void gone(void) { pthread_exit(NULL); }
++__attribute__((noreturn)) void dm_jit_end_thread(void) {
++    __asm__ volatile("mov sp, %0\n br %1" :: "r"((uint64_t)pthread_get_stackaddr_np(pthread_self()) - 0x4000), "r"(gone)); __builtin_unreachable();
++}
++static uint64_t knock(uint64_t v) { atomic_fetch_add(&g_in, 1); return v; }
++static void *stuck(void *fn) { crash_thread_init(); call(fn, (uint64_t)&g_never, 0); atomic_fetch_add(&g_late, 1); return (void *)1; }   // must not come back
++// Threads that enter the interpreter while it is being stopped, all on the same op not decoded yet: a branch to itself
++static void *into_the_stop(void *fn) { crash_thread_init(); atomic_fetch_add(&g_in, 1); while (atomic_load(&g_in) < 8) ; for (volatile int i = 0; i < (int)(((uintptr_t)&fn >> 4) & 63); i++) ; ((void (*)(void))fn)(); atomic_fetch_add(&g_late, 1); return (void *)1; }
++static void *comes_late(void *fn) { while (atomic_load(&g_in) < 3) usleep(100); usleep(20000); return stuck(fn); }
++
+ int main(void) {
+     crash_install(); dm_fault_hook_register(on_page);
+     g_mem = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); W = (uint32_t *)g_mem; jitrun_begin(g_mem, SIZE);
+@@ -102,7 +115,34 @@ int main(void) {
+     if (!kid) { dup2(fd, 2); call(f, 0x40, 0); _exit(0); }
+     int st = 0; waitpid(kid, &st, 0); static char txt[1 << 16]; ssize_t got = pread(fd, txt, sizeof txt - 1, 0); close(fd); unlink(rep);
+     CHECK(got > 0 && WIFEXITED(st) && WEXITSTATUS(st) > 128 && strstr(txt, "generated code last from +0x5400"), "the crash report (status %#x, %zd bytes)", st, got);
++    // over the end of a page and by a plain branch into a page the CPU runs, with a value in x16 and a return address in x30 that no call has saved: neither is lost
++    f = begin(0x20000); e(0x8b100000); e(0x910043ff); e(RET); void *tail = begin(0x20040); e(0x8b100000); e(0x910043ff); e(RET); (void)tail;   // add x0, x0, x16; add sp, sp, #16; ret
++    CHECK(!mprotect(g_mem + 0x20000, 0x4000, PROT_READ | PROT_EXEC), "seal"); sys_icache_invalidate(g_mem + 0x20000, 0x4000); jitrun_native(0x20000, 0x4000, 1);
++    begin(0x1fff8); e(0xd10043ff); e(0xd28000b0); jitrun_wrote(0x1fff8, 8, ~0ull);   // sub sp, sp, #16; mov x16, #5; and on into the page
++    begin(0x1ff00); e(0xd10043ff); e(0xd28000f0); e(0x14000000 | (0x20040 - 0x1ff08) / 4); jitrun_wrote(0x1ff00, 12, ~0ull);   // the same with x16 = 7 and b
++    f = begin(0x1f000); e(PUSH); e(0x94000000 | (0x1fff8 - 0x1f004) / 4); e(0x94000000 | (0x1ff00 - 0x1f008) / 4); e(0x91000400); e(POP); e(RET); end(f);   // bl, bl, add x0, x0, #1
++    CHECK(call(f, 100, 0) == 113, "x16 and x30 over a plain way into the image: %llu", call(f, 100, 0));
++    // the game ends while threads are in the interpreter: one in a branch to itself, one that waits for a store that never comes, one that calls out all the time, one that comes later
++    CHECK(dm_jit_pc(g_mem) && dm_jit_pc(g_mem + SIZE - 4) && !dm_jit_pc(g_mem + SIZE) && !dm_jit_pc((void *)(uintptr_t)main), "whose pc");
++    void *fn[4]; fn[0] = begin(0x30000); e(PUSH); mov64(8, (uint64_t)knock); e(0xd63f0100); e(0x14000000); end(fn[0]);
++    fn[1] = begin(0x31000); e(PUSH); mov64(8, (uint64_t)knock); e(0xd63f0100); e(0xf9400001); e(0xb4ffffe1); end(fn[1]);   // ldr x1, [x0]; cbz x1, back
++    fn[2] = begin(0x32000); e(PUSH); mov64(8, (uint64_t)knock); e(0xd63f0100); e(0x17fffffb); end(fn[2]);   // around the call again
++    fn[3] = begin(0x33000); e(0x14000000); end(fn[3]);
++    pthread_t q[4]; for (int i = 0; i < 3; i++) pthread_create(&q[i], NULL, stuck, fn[i]);
++    pthread_create(&q[3], NULL, comes_late, fn[3]); while (atomic_load(&g_in) < 3) usleep(100);
++    usleep(10000); alarm(20); dm_jit_stop_all();
++    for (int i = 0; i < 4; i++) { void *r = (void *)2; pthread_join(q[i], &r); CHECK(!r, "thread %d", i); }
++    CHECK(!atomic_load(&g_late), "none came back"); alarm(0);
+     jitrun_end();
++    jitrun_begin(g_mem, SIZE); f = begin(0x100); e(0x8b010000); e(RET); end(f); CHECK(call(f, 40, 2) == 42, "a new environment runs again"); jitrun_end();
++    for (int round = 0; round < 1500; round++) {
++        jitrun_begin(g_mem, SIZE); f = begin(0x400); e(0x14000000); end(f); atomic_store(&g_in, 0); alarm(20);
++        for (int i = 0; i < 7; i++) CHECK(!pthread_create(&th[i], NULL, into_the_stop, f), "thread");
++        while (atomic_load(&g_in) < 7) ; atomic_fetch_add(&g_in, 1); for (volatile int i = 0; i < round % 400 * 40; i++) ; dm_jit_stop_all();
++        for (int i = 0; i < 7; i++) { void *r = (void *)2; pthread_join(th[i], &r); CHECK(!r && !atomic_load(&g_late), "round %d", round); }
++        jitrun_end();
++    }
++    alarm(0);
+     puts("ok: t_jit_run");
+     return 0;
+ }
+diff --git a/dm/host/tests/t_system_event.c b/dm/host/tests/t_system_event.c
+--- a/dm/host/tests/t_system_event.c
++++ b/dm/host/tests/t_system_event.c
+@@ -69,6 +69,7 @@ int dm_guest_as_contains(uintptr_t addr) { (void)addr; return 0; }
+ int dm_sdk_major(void) { return 20; }
+ int dm_game_imports(const char *prefix) { (void)prefix; return 1; }
+ module_t *module_of(const void *p) { (void)p; return NULL; }
++uint64_t guest_gate_top_self(void) { return 0; }   // thread.c
+ void dm_backtrace(uint64_t fp) { (void)fp; }
+ uint32_t hle_hid_connected_npad(void) { return 0; }
+ uint32_t dm_native_image_blank(uint32_t w, uint32_t h) { (void)w; (void)h; return 0; }   // hle_codec_video.c: GameChat's camera storage

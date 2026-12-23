@@ -1,5 +1,5 @@
 //! The real finisher: `ibuilder_shader::finish` (package F2, `docs/shaders/SHADER-FINISH-RUST.md` section 1) behind [`Finisher`]. Feature `f2-finish`.
-use crate::finish::{Finished, Finisher};
+use crate::finish::{Finished, Finisher, OwnFacts};
 use ibuilder_shader::finish::{
     Ctx, MemShaderInput, Options, Partners, finish_partners, finish_partners_mem, finish_with_locs,
 };
@@ -104,6 +104,17 @@ impl Finisher for RustFinisher {
             log: r.log,
             final_spv: r.final_spv,
         }
+    }
+
+    fn own_facts(&self, key: &str) -> Option<OwnFacts<'_>> {
+        Some(OwnFacts {
+            pairs: self.ctx.is_paired(key).then(|| self.ctx.pairs_of(key)),
+            bf_want: self.ctx.wants_bf(key),
+        })
+    }
+
+    fn relabel_reflection(&self, json: &[u8], from: &str, to: &str) -> Option<Vec<u8>> {
+        self.ctx.relabel_reflection(json, from, to)
     }
 
     fn try_direct_air(

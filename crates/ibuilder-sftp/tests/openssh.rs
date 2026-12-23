@@ -8,7 +8,7 @@
 //! printf 'Port 22222\nListenAddress 127.0.0.1\nHostKey %s/hostkey\nPidFile %s/sshd.pid\nAuthorizedKeysFile %s/authorized_keys\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nSubsystem sftp /usr/libexec/sftp-server\n' $S $S $S > sshd_config
 //! /usr/sbin/sshd -D -e -f sshd_config &
 //! IBUILDER_SFTP_TEST_ADDR=127.0.0.1:22222 IBUILDER_SFTP_TEST_USER=$USER IBUILDER_SFTP_TEST_KEY=$S/userkey IBUILDER_SFTP_TEST_DIR=$S/data \
-//!   IBUILDER_SFTP_TEST_FP=$(ssh-keygen -lf $S/hostkey.pub | awk '{print $2}') cargo test --release -p ibuilder-sftp --test openssh -- --nocapture
+//!   IBUILDER_SFTP_TEST_FP=$(ssh-keygen -lf $S/hostkey.pub | awk '{print $2}') cargo test --release -p ibuilder-sftp --test openssh -- --ignored --nocapture
 //! ```
 
 use ibuilder_sftp::{Auth, Connection, Error, Login, download, host_key, list, test, upload};
@@ -16,6 +16,7 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
+#[ignore = "needs a throwaway sshd: see the header of this file"]
 fn against_a_real_sshd() {
     let (Ok(addr), Ok(user), Ok(key), Ok(dir), Ok(fp)) = (
         std::env::var("IBUILDER_SFTP_TEST_ADDR"),
@@ -177,6 +178,7 @@ fn against_a_real_sshd() {
 /// Upload and positioned reads against the real `sftp-server`: nested folders created, the part renamed (OpenSSH's posix-rename replaces an existing file at once),
 /// a part continued, a folder the user may not write to named as such, and a cover-sized read inside its byte budget.
 #[test]
+#[ignore = "needs a throwaway sshd: see the header of this file"]
 fn uploads_and_reads_against_a_real_sshd() {
     let (Ok(addr), Ok(user), Ok(key), Ok(dir), Ok(fp)) = (
         std::env::var("IBUILDER_SFTP_TEST_ADDR"),

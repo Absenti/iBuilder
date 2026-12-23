@@ -31,6 +31,15 @@ enum BuildSlots {
         ("extract/RomFS.img.src", false),
         ("extract/icon.jpg", false),
         ("extract/control.nacp", false),   // the game's own control data (an older slot has none: missing beats another game's, the swap below removes it)
+        // a multi-program game (R9-H8/H10): its manifest read at boot (`DM_PROGRAMS`), the other programs' files and RomFS images;
+        // a single-program game has none, and the swap removes another game's
+        ("extract/programs.tsv", false),
+        ("extract/programs.txt", false),
+        ("extract/program", false),
+        ("extract/flat_multi", false),
+        ("extract/romfs_programs", false),
+        ("extract/html", false),
+        ("extract/romfs-defaults", false),   // the game's default settings files the build changed (romfs_defaults.rs), read over its RomFS: this build's own
         ("profile.tsv", true),
     ]
     /// Copying (when APFS refuses to clone) is only accepted for small items; a multi-GB image is never duplicated by accident.
@@ -103,6 +112,7 @@ enum BuildSlots {
     nonisolated static func blocker() -> String? {
         let fm = FileManager.default
         if RunJournal.running { return String(localized: "Un build est en cours : attends sa fin avant de changer de jeu.") }
+        if PartialBuild.isDiscarding { return String(localized: "Écartement d'un build partiel en cours : réessaie dans un instant.") }
         if fm.fileExists(atPath: ResumeBuild.killedURL.path) { return String(localized: "Un build interrompu attend d'être repris : reprends-le ou écarte-le avant de changer de jeu.") }
         // paused: the stamp is gone (the chain removes it when a build starts) and the work folder of the shader stage is still there
         if pausedOwner() != nil {
@@ -116,7 +126,11 @@ enum BuildSlots {
         let shaders = docs.appendingPathComponent("shaders")
         var places = [shaders]
         places += ((try? fm.contentsOfDirectory(at: shaders, includingPropertiesForKeys: nil)) ?? [])
-        return places.contains { fm.fileExists(atPath: $0.appendingPathComponent("\(tid).work").path) }
+        // a finished build's kept split (`kept.split`, shader_cache_keep / fast boot) is no pause: the chain's own check skips it too
+        return places.contains {
+            let w = $0.appendingPathComponent("\(tid).work")
+            return fm.fileExists(atPath: w.path) && !fm.fileExists(atPath: w.appendingPathComponent("kept.split").path)
+        }
     }
 
     /// What the slot occupies (allocated bytes), 0 when there is none.
@@ -129,6 +143,15 @@ enum BuildSlots {
     nonisolated static func captureActive() -> Bool {
         gate.lock(); defer { gate.unlock() }
         return captureLocked()
+    }
+
+    /// Before a build of `titleID` rewrites Documents.  False when that would destroy the only playable copy of ANOTHER game: its build is whole,
+    /// it could not be kept (a full disk) and no earlier slot of it is there.
+    nonisolated static func captureBeforeBuild(of titleID: String?) -> Bool {
+        gate.lock(); defer { gate.unlock() }
+        if captureLocked() { return true }
+        guard let tid = owner(), tid != titleID?.uppercased(), activeIsWhole() else { return true }
+        return ExportedGame.isPlayer || tid.count != 16 || hasSlot(tid)
     }
 
     /// Captures a freshly completed build in Documents as its slot, clearing any stale `.slot-activating` marker
@@ -196,6 +219,14 @@ enum BuildSlots {
         !isActive(titleID) && hasSlot(titleID)
     }
 
+    /// Clones an activation staged and could not swap in: the app was killed in between.  They share the slot's blocks until the slot goes or is rebuilt,
+    /// then hold a whole RomFS nothing lists.  At launch, and before an activation stages its own.
+    nonisolated static func sweepStaged() {
+        for item in items {
+            try? FileManager.default.removeItem(at: Engine.documents.appendingPathComponent(item.path + ".ibslot"))
+        }
+    }
+
     /// Makes `titleID` the game Documents boots.  Off the main thread; one at a time.
     nonisolated static func activate(titleID: String) -> Outcome {
         gate.lock(); defer { gate.unlock() }
@@ -212,6 +243,7 @@ enum BuildSlots {
                 return .failed(String(localized: "Impossible de garder le jeu actuel avant d'en changer (place ou droits) : rien n'a été modifié."))
             }
         }
+        sweepStaged()
         let slot = slotDir(tid)
         var staged: [(tmp: URL, dst: URL)] = []
         var swapping = false
@@ -229,6 +261,15 @@ enum BuildSlots {
                 try cloneOrCopy(src, to: tmp)
                 staged.append((tmp, dst))
             }
+            // a build that stopped on purpose after its rewrite left its continue note: `extract/ExeFS` stays, but the RomFS and the control data become the
+            // other game's here, so continuing would mix the two games.  Without the note that build starts again from the game file.
+            for name in ["gameapp.continue", "gameapp.continue.run"] {
+                let note = docs.appendingPathComponent(name)
+                if fm.fileExists(atPath: note.path) {
+                    try fm.removeItem(at: note)
+                    RunJournal.app("activation de \(tid) : la continuation d'un autre build (\(name)) est retirée, il repartira du début")
+                }
+            }
             // 2. then swapped, the profile last
             swapping = true
             for (tmp, dst) in staged {
@@ -242,6 +283,10 @@ enum BuildSlots {
             for item in items where !item.required && !fm.fileExists(atPath: slot.appendingPathComponent(item.path).path) {
                 try? fm.removeItem(at: docs.appendingPathComponent(item.path))
             }
+            // nor what the other game's build read and rewrote: a library made at « Jouer » is translated from `extract/ExeFS/main`
+            for path in BuildSlotsLogic.buildOnly { try? fm.removeItem(at: docs.appendingPathComponent(path)) }
+            // a pending program switch of the game that was active goes; this game's own (`program.owner`) is what its next boot must start
+            ProgramSwitch.clearIfNotOwned(by: tid, documentsDir: docs)
             try? fm.removeItem(at: markerURL)
             RunJournal.app("emplacement de jeu activé : \(tid)")
             notifyChanged()
@@ -262,10 +307,28 @@ enum BuildSlots {
 
     // MARK: - Removal
 
-    /// The game goes (library delete): so does its slot.  If it was the active one, Documents keeps its files until the next build or activation.
+    /// The build in Documents is this game's and finished (its stamp is there), even with its extraction freed, and no swap was cut short.
+    nonisolated static func ownsFinishedBuild(_ titleID: String) -> Bool {
+        let fm = FileManager.default
+        return owner() == titleID.uppercased() && fm.fileExists(atPath: stampURL.path) && !fm.fileExists(atPath: markerURL.path)
+    }
+
+    /// The game goes (library delete): so does its slot, and its build in Documents when it was the active one (`BuildSlotsLogic.takesBootFiles`).
+    /// Under the gate: a build, a swap or an export waits here before it touches Documents.  The renamed folders are deleted after it.
     nonisolated static func remove(_ titleID: String) {
-        gate.lock(); defer { gate.unlock() }
-        try? FileManager.default.removeItem(at: slotDir(titleID))
+        gate.lock()
+        let fm = FileManager.default
+        let tid = titleID.uppercased()
+        try? fm.removeItem(at: slotDir(tid))
+        var trash: [URL] = []
+        if !ExportedGame.isPlayer,
+           BuildSlotsLogic.takesBootFiles(owner: owner(), titleID: tid, finished: ownsFinishedBuild(tid), folderExists: gameFolderExists(tid),
+                                          running: RunJournal.running || PartialBuild.isDiscarding, activating: fm.fileExists(atPath: markerURL.path)) {
+            trash = BuildSlotsLogic.takeBootFiles(in: Engine.documents, trashPrefix: Storage.trashPrefix)
+            RunJournal.app("jeu supprimé (\(tid)) : son build dans Documents est retiré aussi")
+        }
+        gate.unlock()
+        for url in trash { try? fm.removeItem(at: url) }
         notifyChanged()
     }
 

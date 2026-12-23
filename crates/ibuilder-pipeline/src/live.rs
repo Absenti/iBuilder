@@ -22,6 +22,8 @@ pub const LIVE_MODE_ENV: u8 = 0xFF;
 enum State {
     Queued,
     Taken,
+    /// Not translated because the app's translator could not be opened just now: the live thread keeps the shader and tries again, the game goes on meanwhile.
+    Postponed,
     Translated,
     Refused,
 }
@@ -40,6 +42,7 @@ struct Inner {
     stop: bool,
     queued: usize,
     waiting: usize,
+    generation: u64,
 }
 
 /// A shader the host queued: key, control block, code.
@@ -114,7 +117,21 @@ impl LiveQueue {
     /// Forget everything and accept shaders again (a second boot in the same process).
     pub fn reset(&self) {
         self.mode_override.store(LIVE_MODE_ENV, Ordering::SeqCst);
-        *self.inner.lock().unwrap() = Inner::default();
+        let had_waiting = {
+            let mut g = self.inner.lock().unwrap();
+            let next_gen = g.generation.wrapping_add(1);
+            let had_waiting = g.waiting > 0;
+            *g = Inner {
+                generation: next_gen,
+                ..Inner::default()
+            };
+            had_waiting
+        };
+        self.work.notify_all();
+        self.answer.notify_all();
+        if had_waiting {
+            self.do_notify(false);
+        }
     }
 
     fn do_notify(&self, busy: bool) {
@@ -157,7 +174,7 @@ impl LiveQueue {
         let is_pending = g
             .items
             .get(key)
-            .map(|it| !matches!(it.state, State::Translated | State::Refused))
+            .map(|it| matches!(it.state, State::Queued | State::Taken))
             .unwrap_or(false);
         if first && mode == 2 && is_pending {
             let ms = self
@@ -167,6 +184,7 @@ impl LiveQueue {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(8000);
             let until = Instant::now() + Duration::from_millis(ms);
+            let my_gen = g.generation;
             let was_idle = g.waiting == 0;
             g.waiting += 1;
             if was_idle {
@@ -175,10 +193,13 @@ impl LiveQueue {
                 g = self.inner.lock().unwrap();
             }
             loop {
+                if g.generation != my_gen {
+                    break;
+                }
                 let done = g
                     .items
                     .get(key)
-                    .map(|it| matches!(it.state, State::Translated | State::Refused))
+                    .map(|it| !matches!(it.state, State::Queued | State::Taken))
                     .unwrap_or(true);
                 if done || g.stop {
                     break;
@@ -193,11 +214,13 @@ impl LiveQueue {
                     break;
                 }
             }
-            g.waiting -= 1;
-            if g.waiting == 0 {
-                drop(g);
-                self.do_notify(false);
-                g = self.inner.lock().unwrap();
+            if g.generation == my_gen {
+                g.waiting = g.waiting.saturating_sub(1);
+                if g.waiting == 0 {
+                    drop(g);
+                    self.do_notify(false);
+                    g = self.inner.lock().unwrap();
+                }
             }
         }
         match g.items.get(key) {
@@ -236,7 +259,7 @@ impl LiveQueue {
             {
                 it.state = State::Taken;
                 taken += 1;
-                got.push((k, it.ctl.clone(), it.code.clone()));
+                got.push((k, std::mem::take(&mut it.ctl), std::mem::take(&mut it.code)));
             }
         }
         g.queued = g.queued.saturating_sub(taken);
@@ -252,7 +275,7 @@ impl LiveQueue {
             let mut g = self.inner.lock().unwrap();
             let mut was_queued = false;
             if let Some(it) = g.items.get_mut(key)
-                && matches!(it.state, State::Queued | State::Taken)
+                && matches!(it.state, State::Queued | State::Taken | State::Postponed)
             {
                 if it.state == State::Queued {
                     was_queued = true;
@@ -276,6 +299,18 @@ impl LiveQueue {
         if let Some(f) = f {
             f();
         }
+    }
+
+    /// A taken shader the live thread keeps for later: a submit thread that waits for it goes on, and the host is told « not yet » (0), never « refused », which it takes as final for the
+    /// whole session. [`LiveQueue::done`] answers it in the end.
+    pub fn postpone(&self, key: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(it) = g.items.get_mut(key)
+            && it.state == State::Taken
+        {
+            it.state = State::Postponed;
+        }
+        self.answer.notify_all();
     }
 
     /// `live_stop()`: the game is over; the live thread's `next` returns `None`, a waiting submit thread is let go.
@@ -412,6 +447,47 @@ mod tests {
     }
 
     #[test]
+    fn a_postponed_shader_lets_the_game_go_on_and_is_answered_later() {
+        let env = Arc::new(MapEnv::with(&[
+            ("DM_LIVE_SHADERS", "pause"),
+            ("DM_LIVE_SHADERS_WAIT_MS", "60000"),
+        ]));
+        let q = LiveQueue::new(env);
+        let ready = Arc::new(AtomicUsize::new(0));
+        let r2 = ready.clone();
+        q.set_ready(Arc::new(move || {
+            r2.fetch_add(1, Ordering::SeqCst);
+        }));
+        let q2 = q.clone();
+        let t0 = Instant::now();
+        let t = std::thread::spawn(move || q2.handler(K, b"c", b"d"));
+        assert_eq!(q.next(2000).unwrap().len(), 1);
+        q.postpone(K);
+        assert_eq!(t.join().unwrap(), (0, None), "not yet, never refused");
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the wait ends at once"
+        );
+        assert_eq!(q.handler(K, b"c", b"d"), (0, None));
+        assert!(
+            q.next(10).unwrap().is_empty(),
+            "the live thread has it already: not queued twice"
+        );
+        assert_eq!(
+            ready.load(Ordering::SeqCst),
+            0,
+            "nothing new for the host to ask"
+        );
+        q.done(K, Some("ps"));
+        assert_eq!(q.handler(K, b"c", b"d"), (2, Some("ps".into())));
+        assert_eq!(
+            ready.load(Ordering::SeqCst),
+            1,
+            "now the host asks again and draws it"
+        );
+    }
+
+    #[test]
     fn pause_wait_times_out_without_an_answer() {
         let env = Arc::new(MapEnv::with(&[
             ("DM_LIVE_SHADERS", "pause"),
@@ -455,5 +531,35 @@ mod tests {
         assert_eq!(q.inner.lock().unwrap().queued, 0);
         assert!(q.next(10).unwrap().is_empty());
         assert_eq!(q.handler(K, b"ctl", b"code"), (2, Some("vs".into())));
+    }
+
+    #[test]
+    fn reset_while_pause_waiting_does_not_underflow_waiting() {
+        let env = Arc::new(MapEnv::with(&[
+            ("DM_LIVE_SHADERS", "pause"),
+            ("DM_LIVE_SHADERS_WAIT_MS", "2000"),
+        ]));
+        let q = LiveQueue::new(env);
+        let events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let ev = events.clone();
+        q.set_notify(Arc::new(move |busy| ev.lock().unwrap().push(busy)));
+
+        let q2 = q.clone();
+        let t = std::thread::spawn(move || q2.handler(K, b"ctl", b"code"));
+        // Wait until the handler thread is actively waiting in pause mode.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while q.inner.lock().unwrap().waiting == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(q.inner.lock().unwrap().waiting, 1);
+
+        // Resetting while a waiter is blocked must wake it cleanly without underflowing `waiting`.
+        q.reset();
+        let (rc, stage) = t.join().unwrap();
+        assert_eq!(rc, 0);
+        assert!(stage.is_none());
+        assert_eq!(q.inner.lock().unwrap().waiting, 0);
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.as_slice(), &[true, false]);
     }
 }

@@ -87,14 +87,21 @@ enum CompanionChoiceLogic {
         let local = Set(localNames.map { $0.lowercased() })
         var seen = Set<String>()
         var out: [Entry] = []
+        func tid(_ c: Candidate) -> String? { (c.titleId ?? GameTitleFormatter.titleId(in: c.name))?.uppercased() }
+        // the biggest copy of the game itself on those sources: an « update » without a version that weighs as much is a whole game
+        let baseSize = candidates.filter { (sourceId == nil || $0.sourceId == sourceId) && tid($0) == base }.map(\.size).max() ?? 0
         for c in candidates {
             if let sourceId, c.sourceId != sourceId { continue }
             let kind: Entry.Kind
-            switch ContentKind.of(titleId: (c.titleId ?? GameTitleFormatter.titleId(in: c.name))?.uppercased()) {
+            switch ContentKind.of(titleId: tid(c)) {
             case .update(let of) where of == base: kind = .update
             case .dlc(let of) where of == base: kind = .dlc
             default: continue
             }
+            // « Jeu [0100…C800].xci »: a cartridge image is a whole game (often with its update and DLCs inside), whatever id its name carries
+            if ["xci", "xcz"].contains((c.name as NSString).pathExtension.lowercased()) { continue }
+            if kind == .update, baseSize > 0, c.size * 2 >= baseSize,
+               version(in: c.name) == nil, c.display.isEmpty || version(in: c.display) == nil { continue }
             let lower = c.name.lowercased()
             if local.contains(lower) || busyIds.contains(c.id) || !seen.insert(lower).inserted { continue }
             out.append(Entry(id: c.id, name: c.name, display: c.display, kind: kind, size: c.size, sourceId: c.sourceId))
@@ -181,23 +188,39 @@ enum CompanionChoiceLogic {
 
     /// The title id each listed file goes by, in order: its own, except for an update named with its game's id, which gets the update's (`…800`), so that
     /// every screen treats it as one.  A file that only has a later version needs the game beside it (`files`, or `localNames` on this device):
-    /// alone, it may be the whole game at that version and stays downloadable as such.
-    static func resolvedTitleIds(_ files: [(name: String, titleId: String?)], localNames: Set<String> = []) -> [String?] {
+    /// alone, it may be the whole game at that version and stays downloadable as such.  `fileIds`: the id read in the file itself when it is known
+    /// (`RemoteCovers.fileTitleId`); that one is the answer, and the name is not looked at.
+    static func resolvedTitleIds(_ files: [(name: String, titleId: String?)], fileIds: [String?] = [], localNames: Set<String> = []) -> [String?] {
+        let read: [String?] = files.indices.map { i in
+            guard i < fileIds.count, let id = fileIds[i]?.uppercased(), !id.isEmpty else { return nil }
+            return id
+        }
         func baseId(_ tid: String?) -> String? {
             guard let tid = tid?.uppercased(), !tid.isEmpty, UInt64(tid, radix: 16) != nil, case .base = ContentKind.of(titleId: tid) else { return nil }
             return tid
         }
         var games = Set<String>()
-        let named = files.map { f in baseId(f.titleId).map { (id: $0, says: baseIdName(f.name)) } }
+        let named = zip(files, read).map { f, known in known == nil ? baseId(f.titleId).map { (id: $0, says: baseIdName(f.name)) } : nil }
         for case let n? in named where n.says == .game { games.insert(n.id) }
+        for case let id? in read.map(baseId) { games.insert(id) }
         for name in localNames {
             if let id = baseId(GameTitleFormatter.titleId(in: name)), baseIdName(name) == .game { games.insert(id) }
         }
-        return zip(files, named).map { f, n in
+        return files.indices.map { i in
+            if let id = read[i] { return id }
+            let (f, n) = (files[i], named[i])
             guard let n, n.says == .taggedUpdate || (n.says == .laterVersion && games.contains(n.id)),
                   let v = UInt64(n.id, radix: 16) else { return f.titleId }
             return PackageMetaLogic.hex(v | 0x800)
         }
+    }
+
+    /// Whether only the file can tell what it is: its name has no id, or has its game's id and the version or the words of an update.  Such a file,
+    /// listed before the app read ids in files, is read once more.
+    static func nameLeavesDoubt(_ name: String, titleId: String?) -> Bool {
+        guard let tid = titleId, !tid.isEmpty else { return true }
+        guard case .base = ContentKind.of(titleId: tid.uppercased()) else { return false }
+        return baseIdName(name) != .game
     }
 
     // MARK: 32-bit ARM pre-download decision

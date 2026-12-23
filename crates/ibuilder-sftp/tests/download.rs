@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ibuilder_sftp::{Auth, Error, Login, download};
+use ibuilder_sftp::{Auth, DownloadStats, Error, Login, download, download_with_stats};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use russh::server::{self, Auth as SAuth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
@@ -35,6 +35,8 @@ enum Cap {
     Full,
     /// every reply at most this long
     Fixed(u32),
+    /// the reply at offset 0 is this long, every other as asked (a NAS that has just woken its disks)
+    First(u32),
     /// a reply length that varies with the offset: short replies in the middle of a pipeline, not only at its first request
     Varying,
 }
@@ -44,6 +46,7 @@ impl Cap {
         match self {
             Cap::Full => asked,
             Cap::Fixed(n) => asked.min(n),
+            Cap::First(n) => asked.min(if offset == 0 { n } else { u32::MAX }),
             Cap::Varying => asked.min(4096 + (offset.wrapping_mul(7919) % 150_000) as u32),
         }
     }
@@ -539,4 +542,43 @@ fn reads_are_pipelined_not_one_round_trip_per_chunk() {
     );
     // the setup (key exchange, login, open) is a dozen round trips; a serial reader would add one per chunk on top
     assert!(took < serial, "{took:?} is not under {serial:?}");
+}
+
+/// A NAS that answers the first read short: the library then asks for that little for the rest of the transfer (measured: the same file, the same line, many times slower than a resume, which
+/// starts with another read). The download asks again for a full reply and gets back to the line's speed.
+#[test]
+fn a_short_first_reply_does_not_hold_the_whole_download_back() {
+    let fx = Fixture::new("first-short", Cap::First(8 * 1024), None);
+    let expected = data(40 << 20);
+    fx.put("f.bin", &expected);
+    let port = latency_proxy(fx.port, Duration::from_millis(5));
+    let auth = Auth::password(PASSWORD);
+    let login = Login {
+        host: "127.0.0.1",
+        port,
+        user: USER,
+        auth: &auth,
+        pinned: &fx.fp,
+    };
+    let part = fx.root.join("f.part");
+    let mut st = DownloadStats::default();
+    let t = Instant::now();
+    let r = download_with_stats(
+        &login,
+        "f.bin",
+        &part,
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+        &mut st,
+    );
+    eprintln!("{:?}: {st}", t.elapsed());
+    assert_eq!(r, Ok(expected.len() as u64));
+    assert!(fs::read(&part).unwrap() == expected);
+    assert_eq!(
+        (st.from, st.bytes, st.first),
+        (0, expected.len() as u64, 8192)
+    );
+    assert_eq!((st.reprobes, st.max), (1, CHUNK as u64));
+    // what is read after the second question comes in full replies
+    assert!(fx.reads.lock().unwrap().last().unwrap().1 as usize == CHUNK);
 }

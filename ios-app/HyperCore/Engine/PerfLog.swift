@@ -68,10 +68,13 @@ final class PerfMeter: ObservableObject {
     private var sessionPoints: [SessionPoint] = []
     /// what the session runs with, taken at its start for the « réglages mesurés » history (`SessionHistory`)
     private var sessionContext: SessionSummary?
-    private var lastFrameCount: UInt64 = 0
-    private var lastFrameTick = Date()
+    private var frameRate = FrameRateCounter(startedAt: Date().timeIntervalSinceReferenceDate)
     private var ticksSinceSave = 0
     private var lastPlaytimeAccountedSec = 0
+    /// The seconds in which the host put a picture on screen, whatever the game draws with (`mtl_present_count`): `dm_nvn_frame_count` stays at 0 for a
+    /// game that uses OpenGL or Vulkan, so its points measure nothing and its play time stayed at zero.
+    private var presentedSeconds = 0
+    private var lastPresentCount: UInt64 = 0
 
     // MARK: - The journal
 
@@ -93,10 +96,11 @@ final class PerfMeter: ObservableObject {
         appliedLink120 = false
         sessionStart = Date()
         sessionPoints.removeAll()
-        lastFrameCount = 0
-        lastFrameTick = sessionStart
+        frameRate = FrameRateCounter(startedAt: sessionStart.timeIntervalSinceReferenceDate)
         ticksSinceSave = 0
         lastPlaytimeAccountedSec = 0
+        presentedSeconds = 0
+        lastPresentCount = 0
         liveFps = nil
         liveFrameMs = []
         ingestedAhead.removeAll()
@@ -118,6 +122,12 @@ final class PerfMeter: ObservableObject {
             at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
         // A run appends to the file: the previous run's lines are evidence, not noise.
         append(event: "start")
+        timer?.invalidate()
+        timer = nil
+        if let obs = thermalObserver {
+            NotificationCenter.default.removeObserver(obs)
+            thermalObserver = nil
+        }
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             self?.tick()
         }
@@ -132,10 +142,11 @@ final class PerfMeter: ObservableObject {
 
     func flushSessionSnapshot(sync: Bool = false) {
         guard let gid = activeGameID else { return }
-        let elapsed = max(0, Int(Date().timeIntervalSince(sessionStart).rounded()))
-        let delta = elapsed - lastPlaytimeAccountedSec
+        // the seconds that drew frames, as the session history: the wall clock counted the hours the app spent suspended
+        let played = max(SessionHistory.playedSeconds(sessionPoints), presentedSeconds)
+        let delta = played - lastPlaytimeAccountedSec
         if delta > 0 {
-            lastPlaytimeAccountedSec = elapsed
+            lastPlaytimeAccountedSec = played
             UIPrefs.addPlaytime(delta, for: gid)
         }
         guard !sessionPoints.isEmpty else { return }
@@ -305,9 +316,17 @@ final class PerfMeter: ObservableObject {
         }
     }
 
+    private func countPresentedSecond() {
+        guard let presents = Self.engineSymbol("mtl_present_count", as: (@convention(c) () -> UInt64).self) else { return }
+        let now = presents()
+        if now > lastPresentCount { presentedSeconds += 1 }
+        lastPresentCount = now
+    }
+
     private func tick() {
         guard started else { return }
         pump()
+        countPresentedSecond()
         publish()
         // a second that drew nothing has no GPU time of its own: `p95` would be the last frames', repeated
         DynamicScaleGovernor.shared.step(p95Ms: liveFps == 0 ? nil : p95, thermal: thermal)
@@ -343,30 +362,25 @@ final class PerfMeter: ObservableObject {
         count = values.count
         source = names.isEmpty ? "none" : names.sorted().joined(separator: "+")
         thermal = ProcessInfo.processInfo.thermalState
-        guard !values.isEmpty else {
+        if values.isEmpty {
+            // no GPU time yet, or never (`mtl_gpu_ms` is the NVN layer's): an OpenGL or Vulkan game still has a frame rate and a history
             mean = nil
             p95 = nil
-            warning = warningLine()
-            warningLog = warningLine(log: true)
-            return
+        } else {
+            let sorted = values.sorted()
+            mean = values.reduce(0, +) / Double(values.count)
+            p95 = sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * 0.95).rounded()))]
+            liveFrameMs = recent
         }
-        let sorted = values.sorted()
-        mean = values.reduce(0, +) / Double(values.count)
-        p95 = sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * 0.95).rounded()))]
-        liveFrameMs = recent
         warning = warningLine()
         warningLog = warningLine(log: true)
         let now = Date()
-        let dt = now.timeIntervalSince(lastFrameTick)
         // A point is a measured frame rate.  The game's first reading only sets the base, and a reading too close to the last one (`stop`)
         // adds nothing: guessing from the GPU time there gave a frozen game its only « fps ».
-        if dt >= 0.4, let framesFn = Self.engineSymbol("dm_nvn_frame_count", as: (@convention(c) () -> UInt64).self) {
-            let cur = framesFn()
-            let last = lastFrameCount
-            lastFrameCount = cur
-            lastFrameTick = now
-            guard last > 0, cur >= last else { return }
-            liveFps = Double(cur - last) / dt
+        if let framesFn = Self.engineSymbol("dm_nvn_frame_count", as: (@convention(c) () -> UInt64).self) {
+            let presents = Self.engineSymbol("mtl_present_count", as: (@convention(c) () -> UInt64).self)?() ?? 0
+            guard let fps = frameRate.reading(nvnFrames: framesFn(), presents: presents, at: now.timeIntervalSinceReferenceDate) else { return }
+            liveFps = fps
         } else if !names.contains("engine"), let mean, mean > 0 {
             // the app's own command buffers: no frame counter, the GPU time is all there is
             liveFps = min(120, 1000.0 / mean)

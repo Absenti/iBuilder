@@ -1191,6 +1191,113 @@ fn jint(v: &Value) -> Option<i64> {
     v.as_i64()
 }
 
+/// A Vulkan (set, binding)
+type Pair = (i64, i64);
+
+/// The descriptor sets that go into an argument buffer, for the rest to fit Metal's slots: none until one class is over. `vars`: each resource of the shader (`Pair`: its set and
+/// binding, its kind, how many). `Err`: what the slots would be when no choice fits.
+fn argument_sets(
+    vars: &[(u32, Pair, char, i64, usize)],
+    push_constants: bool,
+) -> Result<Vec<i64>, Counts> {
+    // sets stay discrete until their combined per-stage bindings exceed Metal's limits
+    let mut set_counts: OMap<i64, Counts> = OMap::new();
+    let dynamic_sets: HashSet<i64> = vars
+        .iter()
+        .filter(|(_, _, k, _, _)| matches!(k, 'u' | 'b'))
+        .map(|(_, p, _, _, _)| p.0)
+        .collect();
+    let combined_sets: HashSet<i64> = vars
+        .iter()
+        .filter(|(_, _, k, _, _)| *k == 'c')
+        .map(|(_, p, _, _, _)| p.0)
+        .collect();
+    for (_, pair, kind, n, _) in vars {
+        let per = set_counts.entry(pair.0, Counts::default);
+        if matches!(kind, 'u' | 'b') {
+            per.add(Class::Buffer, *n);
+        }
+        if matches!(kind, 't' | 'c') {
+            per.add(Class::Texture, *n);
+        }
+        if matches!(kind, 's' | 'c') {
+            per.add(Class::Sampler, *n);
+        }
+    }
+    let mut argsets: Vec<i64> = Vec::new();
+    let binding_totals = |argsets: &[i64]| {
+        let mut t = Counts::default();
+        t.add(Class::Buffer, push_constants as i64);
+        for (_, pair, kind, n, _) in vars {
+            if argsets.contains(&pair.0) {
+                continue;
+            }
+            // as the slots are given below: a combined image sampler takes one free in both classes
+            if *kind == 'c' {
+                let end = t.get(Class::Texture).max(t.get(Class::Sampler)) + *n;
+                t.0[Class::Texture as usize] = end;
+                t.0[Class::Sampler as usize] = end;
+            } else {
+                t.add(slot_class(*kind).unwrap(), *n);
+            }
+        }
+        t.add(
+            Class::Buffer,
+            argsets.len() as i64 + argsets.iter().any(|s| dynamic_sets.contains(s)) as i64,
+        );
+        t
+    };
+    loop {
+        let totals = binding_totals(&argsets);
+        let over: Vec<Class> = LIMITS
+            .iter()
+            .filter(|(c, l)| totals.get(*c) > *l as i64)
+            .map(|(c, _)| *c)
+            .collect();
+        if over.is_empty() {
+            break;
+        }
+        // what a set really frees: textures alone can put the samplers over, by pushing the combined ones after them up
+        let freed = |s: i64| -> i64 {
+            let mut with = argsets.clone();
+            with.push(s);
+            let after = binding_totals(&with);
+            over.iter()
+                .map(|c| (totals.get(*c) - after.get(*c)).max(0))
+                .sum()
+        };
+        // A set with a combined image sampler is the last resort: one in an argument buffer is not implemented (`one` stops on it)
+        let choices = [false, true]
+            .into_iter()
+            .map(|combined| -> Vec<(i64, i64)> {
+                set_counts
+                    .0
+                    .iter()
+                    .map(|(s, _)| *s)
+                    .filter(|s| combined_sets.contains(s) == combined && !argsets.contains(s))
+                    .map(|s| (freed(s), s))
+                    .filter(|(score, _)| *score != 0)
+                    .collect()
+            })
+            .find(|c| !c.is_empty())
+            .unwrap_or_default();
+        if choices.is_empty() {
+            return Err(totals);
+        }
+        // max(choices, key=(score, -set)): the first of equal keys, and the keys are unique
+        let best = choices
+            .iter()
+            .copied()
+            .fold(None::<(i64, i64)>, |b, c| match b {
+                Some(b) if (b.0, -b.1) >= (c.0, -c.1) => Some(b),
+                _ => Some(c),
+            });
+        argsets.push(best.unwrap().1);
+    }
+    argsets.sort();
+    Ok(argsets)
+}
+
 /// `one(source, tmp)`
 fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal> {
     let (key, path, data) = source;
@@ -1273,7 +1380,6 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
         );
     }
     let dec = decorations(&words)?;
-    type Pair = (i64, i64);
     let mut by_pair: OMap<Pair, char> = OMap::new();
     let mut count: BTreeMap<Pair, i64> = BTreeMap::new();
     for (k, kind) in KINDS {
@@ -1311,148 +1417,60 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
     if pcs.len() > 1 {
         return red(format!("{path}: {} push constant blocks", pcs.len()));
     }
-    // sets stay discrete until their combined per-stage bindings exceed Metal's limits
-    let mut set_counts: OMap<i64, Counts> = OMap::new();
-    let dynamic_sets: HashSet<i64> = by_pair
-        .0
-        .iter()
-        .filter(|(_, k)| matches!(k, 'u' | 'b'))
-        .map(|(p, _)| p.0)
-        .collect();
-    for (pair, kind) in &by_pair.0 {
-        let n = count[pair];
-        let per = set_counts.entry(pair.0, Counts::default);
-        if matches!(kind, 'u' | 'b') {
-            per.add(Class::Buffer, n);
-        }
-        if matches!(kind, 't' | 'c') {
-            per.add(Class::Texture, n);
-        }
-        if matches!(kind, 's' | 'c') {
-            per.add(Class::Sampler, n);
-        }
-    }
-    let mut argsets: Vec<i64> = Vec::new();
-    let binding_totals = |argsets: &[i64]| {
-        let mut t = Counts::default();
-        t.add(Class::Buffer, !pcs.is_empty() as i64);
-        for (pair, kind) in &by_pair.0 {
-            if argsets.contains(&pair.0) {
-                continue;
-            }
-            let n = count[pair];
-            if matches!(kind, 'u' | 'b') {
-                t.add(Class::Buffer, n);
-            }
-            if matches!(kind, 't' | 'c') {
-                t.add(Class::Texture, n);
-            }
-            if matches!(kind, 's' | 'c') {
-                t.add(Class::Sampler, n);
-            }
-        }
-        t.add(
-            Class::Buffer,
-            argsets.len() as i64 + argsets.iter().any(|s| dynamic_sets.contains(s)) as i64,
-        );
-        t
-    };
-    loop {
-        let totals = binding_totals(&argsets);
-        let over: Vec<Class> = LIMITS
-            .iter()
-            .filter(|(c, l)| totals.get(*c) > *l as i64)
-            .map(|(c, _)| *c)
-            .collect();
-        if over.is_empty() {
-            break;
-        }
-        let mut choices: Vec<(i64, i64)> = Vec::new();
-        for (s, counts) in &set_counts.0 {
-            if argsets.contains(s) {
-                continue;
-            }
-            let mut gains: Vec<(Class, i64)> = over
-                .iter()
-                .map(|c| (*c, counts.get(*c) - if *c == Class::Buffer { 1 } else { 0 }))
-                .collect();
-            if over.contains(&Class::Buffer)
-                && dynamic_sets.contains(s)
-                && !argsets.iter().any(|t| dynamic_sets.contains(t))
-            {
-                for g in gains.iter_mut().filter(|g| g.0 == Class::Buffer) {
-                    g.1 -= 1;
-                }
-            }
-            let score: i64 = gains.iter().map(|(_, n)| (*n).max(0)).sum();
-            if score != 0 {
-                choices.push((score, *s));
-            }
-        }
-        if choices.is_empty() {
-            return red(format!("{path}: resource slots exceeded {}", totals.repr()));
-        }
-        // max(choices, key=(score, -set)): the first of equal keys, and the keys are unique
-        let best = choices
-            .iter()
-            .copied()
-            .fold(None::<(i64, i64)>, |b, c| match b {
-                Some(b) if (b.0, -b.1) >= (c.0, -c.1) => Some(b),
-                _ => Some(c),
-            });
-        argsets.push(best.unwrap().1);
-    }
-    argsets.sort();
-    // a Vulkan descriptor array takes one binding; each element of it its own argument-buffer ID
-    let mut arg_ids: Vec<(Pair, i64)> = Vec::new();
-    let mut next_id: BTreeMap<i64, i64> = argsets.iter().map(|s| (*s, 0)).collect();
-    for (pair, n) in &count {
-        if let Some(id) = next_id.get_mut(&pair.0) {
-            arg_ids.push((*pair, *id));
-            *id += n;
-        }
-    }
-    let arg_id = |p: &Pair| arg_ids.iter().find(|(x, _)| x == p).map(|(_, i)| *i);
-    let mut slots: HashMap<Pair, i64> = HashMap::new();
-    let mut nxt = Counts::default();
-    let mut res: Vec<String> = Vec::new();
-    let mut order: Vec<&(u32, Dec)> = dec.iter().collect();
-    order.sort_by_key(|(_, d)| (d.set.unwrap_or(0), d.binding.unwrap_or(0))); // stable, as `sorted`
-    for (_, d) in order {
+    // Each decorated SPIR-V variable needs its own Metal slot / argument-buffer ID even when multiple
+    // variables alias the same Vulkan (set, binding) (legal in SPIR-V; Metal rejects duplicate indices).
+    let mut vars: Vec<(u32, Pair, char, i64, usize)> = Vec::new();
+    let mut dec_order: Vec<&(u32, Dec)> = dec.iter().collect();
+    dec_order.sort_by_key(|(vid, d)| (d.set.unwrap_or(0), d.binding.unwrap_or(0), *vid));
+    for (vid, d) in dec_order {
         let Some(at) = d.binding_at else { continue };
         let pair = (d.set.unwrap_or(0) as i64, d.binding.unwrap() as i64);
         let Some(&kind) = by_pair.get(&pair) else {
             continue; // declared but unused: spirv-cross drops it
         };
-        if let Some(id) = arg_id(&pair) {
-            words[at] = id as u32;
+        vars.push((*vid, pair, kind, count[&pair], at));
+    }
+    let argsets = argument_sets(&vars, !pcs.is_empty())
+        .or_else(|totals| red(format!("{path}: resource slots exceeded {}", totals.repr())))?;
+    // a Vulkan descriptor array takes one binding; each element of it its own argument-buffer ID
+    let mut arg_ids: HashMap<u32, i64> = HashMap::new();
+    let mut next_id: BTreeMap<i64, i64> = argsets.iter().map(|s| (*s, 0)).collect();
+    for (vid, pair, _, n, _) in &vars {
+        if let Some(id) = next_id.get_mut(&pair.0) {
+            arg_ids.insert(*vid, *id);
+            *id += n;
+        }
+    }
+    let mut nxt = Counts::default();
+    let mut res: Vec<String> = Vec::new();
+    for (vid, pair, kind, k, at) in &vars {
+        if let Some(&id) = arg_ids.get(vid) {
+            words[*at] = id as u32;
             continue;
         }
-        let n = match slots.get(&pair) {
-            Some(n) => *n,
-            None => {
-                let (cls, k) = (slot_class(kind).unwrap(), count[&pair]);
-                let n = nxt.get(cls);
-                nxt.add(cls, k);
-                if kind == 'c' {
-                    let s = nxt.get(Class::Sampler).max(n + k);
-                    nxt.0[Class::Sampler as usize] = s;
-                }
-                slots.insert(pair, n);
-                res.push(format!(
-                    "{kind}:{}.{}={n}{}",
-                    pair.0,
-                    pair.1,
-                    if k > 1 {
-                        format!("*{k}")
-                    } else {
-                        String::new()
-                    }
-                ));
-                n
-            }
+        // a combined image sampler has one slot number for its texture and its sampler: free in both classes
+        let n = if *kind == 'c' {
+            let n = nxt.get(Class::Texture).max(nxt.get(Class::Sampler));
+            nxt.0[Class::Texture as usize] = n + *k;
+            nxt.0[Class::Sampler as usize] = n + *k;
+            n
+        } else {
+            let cls = slot_class(*kind).unwrap();
+            let n = nxt.get(cls);
+            nxt.add(cls, *k);
+            n
         };
-        words[at] = n as u32;
+        res.push(format!(
+            "{kind}:{}.{}={n}{}",
+            pair.0,
+            pair.1,
+            if *k > 1 {
+                format!("*{k}")
+            } else {
+                String::new()
+            }
+        ));
+        words[*at] = n as u32;
     }
     let pc_slot = if pcs.is_empty() {
         None
@@ -1467,10 +1485,10 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
         ab_slot.insert(*s, nxt.get(Class::Buffer) as usize);
         nxt.add(Class::Buffer, 1);
     }
-    let dynb: Vec<Pair> = count
-        .keys()
-        .filter(|p| argsets.contains(&p.0) && matches!(by_pair.get(p), Some('u' | 'b')))
-        .copied()
+    let dynb: Vec<(u32, Pair)> = vars
+        .iter()
+        .filter(|(_, p, kind, _, _)| argsets.contains(&p.0) && matches!(kind, 'u' | 'b'))
+        .map(|(vid, p, _, _, _)| (*vid, *p))
         .collect();
     let mut dyn_slot = None;
     if !dynb.is_empty() {
@@ -1518,11 +1536,11 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
                 cmd.extend(["--msl-discrete-descriptor-set".to_string(), s.to_string()]);
             }
         }
-        for p in &dynb {
+        for (vid, p) in &dynb {
             cmd.extend([
                 "--msl-dynamic-buffer".to_string(),
                 p.0.to_string(),
-                arg_id(p).unwrap().to_string(),
+                arg_ids[vid].to_string(),
             ]);
         }
     }
@@ -1608,19 +1626,19 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
                 .filter(|((t, _), _)| t == s)
                 .map(|(_, i)| *i)
                 .collect();
-            for (p, i) in &arg_ids {
-                if p.0 != *s || !ids.contains(i) {
+            for (vid, p, kind, k, _) in &vars {
+                let Some(&i) = arg_ids.get(vid) else { continue };
+                if p.0 != *s || !ids.contains(&i) {
                     continue;
                 }
-                let kind = *by_pair.get(p).unwrap();
-                if kind == 'c' {
+                if *kind == 'c' {
                     return red(format!(
                         "{path}: combined image sampler ({}, {}) in an argument buffer not implemented",
                         p.0, p.1
                     ));
                 }
-                let array = if count[p] > 1 {
-                    format!("*{}", count[p])
+                let array = if *k > 1 {
+                    format!("*{k}")
                 } else {
                     String::new()
                 };
@@ -1653,10 +1671,10 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
                 let id = *names
                     .get(&(si, name.as_str()))
                     .ok_or_else(|| fatal(format!("KeyError: ({si}, '{name}')")))?;
-                let b = arg_ids
+                let b = vars
                     .iter()
-                    .find(|((t, _), x)| *t == si && *x == id)
-                    .map(|((_, b), _)| *b)
+                    .find(|(vid, p, _, _, _)| p.0 == si && arg_ids.get(vid) == Some(&id))
+                    .map(|(_, p, _, _, _)| p.1)
                     .ok_or_else(|| fatal(format!("KeyError: ({si}, {id})")))?;
                 res.push(format!("o:{s}.{b}={i}"));
             }
@@ -1747,6 +1765,34 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// The table line of a game none of whose files (nor its captures so far) holds SPIR-V: it makes its shaders while it runs (Super Mario Galaxy's GX shaders)
+pub const RUNTIME_SPIRV: &str = "# no SPIR-V file: the game makes its shaders at run time";
+
+/// A Vulkan game's library from its files and its captures: [`build_sources`], or, when there is no SPIR-V at all, a library with no row, as [`crate::gl::build_for_game`] makes one: not
+/// an error, the game has to boot for its shaders to be captured (the host translates them as it meets them), and the next build finds them in the capture folder (C2-C-1.20).
+pub fn build_for_game(
+    roots: &[PathBuf],
+    tools: &dyn LayerTools,
+    work: &Path,
+    jobs: usize,
+) -> Result<Layer, Fatal> {
+    let files = spirv_sources(roots)?;
+    if !files.is_empty() {
+        return build_sources(files, tools, work, jobs);
+    }
+    Ok(Layer {
+        api: Api::Vk,
+        table: format!("{HEADER}\n{RUNTIME_SPIRV}\n"),
+        msl: Vec::new(),
+        air: Vec::new(),
+        log: vec![
+            "no SPIR-V file in the game: what it makes while it runs is captured, and the next build translates it"
+                .to_string(),
+        ],
+        shaders: 0,
+    })
+}
+
 /// `vk_shaders.py <roots>... <out>`: every SPIR-V module of the roots, translated. `work`: a scratch folder (the Python's `tempfile.TemporaryDirectory()`); `jobs`: threads.
 pub fn build(
     roots: &[PathBuf],
@@ -1759,6 +1805,16 @@ pub fn build(
         let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
         return red(format!("no SPIR-V files in {}", names.join(" ")));
     }
+    build_sources(files, tools, work, jobs)
+}
+
+/// [`build`] over the modules [`spirv_sources`] found
+fn build_sources(
+    files: Vec<Source>,
+    tools: &dyn LayerTools,
+    work: &Path,
+    jobs: usize,
+) -> Result<Layer, Fatal> {
     std::fs::create_dir_all(work).map_err(fatal)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs.max(1))
@@ -1832,6 +1888,23 @@ mod tests {
 
     fn header() -> Vec<u32> {
         vec![MAGIC, 0x0001_0000, 0, 100, 0]
+    }
+
+    /// C-5.25: a combined image sampler takes one slot free in both classes, so textures before it push its sampler up: 16 of them and one combined need 17 sampler slots.
+    #[test]
+    fn combined_image_samplers_count_the_slots_they_are_given() {
+        let vars = |t: i64, c: i64| -> Vec<(u32, Pair, char, i64, usize)> {
+            (0..t)
+                .map(|b| (b as u32, (0, b), 't', 1, 0))
+                .chain((0..c).map(|b| (100 + b as u32, (1, b), 'c', 1, 0)))
+                .collect()
+        };
+        assert_eq!(argument_sets(&vars(4, 8), true).unwrap(), [0i64; 0]);
+        assert_eq!(argument_sets(&vars(15, 1), false).unwrap(), [0i64; 0]);
+        // the combined one would get sampler slot 16: the set of the textures goes, although the class that is over is the samplers' (the combined one cannot go)
+        assert_eq!(argument_sets(&vars(16, 1), false).unwrap(), [0]);
+        // the set of the combined ones only when nothing else is left to move
+        assert!(argument_sets(&vars(0, 17), false).unwrap().contains(&1));
     }
 
     #[test]
@@ -1930,5 +2003,86 @@ mod tests {
             "{'buffer': 1, 'texture': 2, 'sampler': 3}"
         );
         assert_eq!(py_split(" a\t b\n"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn aliased_bindings_get_distinct_slots() {
+        let mut w = header();
+        for (vid, set, bind) in [(10u32, 2u32, 0u32), (11, 2, 0), (12, 2, 0), (20, 3, 0)] {
+            w.extend([(4 << 16) | OP_DECORATE, vid, DEC_SET, set]);
+            w.extend([(4 << 16) | OP_DECORATE, vid, DEC_BINDING, bind]);
+        }
+        let raw = crate::spv::bytes(&w);
+        let refl = serde_json::json!({
+            "entryPoints": [{"name": "main", "mode": "frag"}],
+            "textures": [
+                {"type": "sampler2D", "name": "_10", "set": 2, "binding": 0},
+                {"type": "sampler2D", "name": "_11", "set": 2, "binding": 0},
+                {"type": "sampler2D", "name": "_12", "set": 2, "binding": 0},
+            ],
+            "ubos": [{"type": "_U", "name": "_20", "set": 3, "binding": 0}],
+        })
+        .to_string();
+        let rewritten = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<u32, u32>::new()));
+        let rew_c = rewritten.clone();
+        let tools = crate::tools::FnLayerTools {
+            spirv_cross: std::sync::Arc::new(move |argv: &[String]| {
+                if argv.iter().any(|a| a == "--reflect") {
+                    return crate::tools::ToolRun {
+                        rc: 0,
+                        stdout: refl.clone(),
+                        stderr: String::new(),
+                    };
+                }
+                let in_spv = std::fs::read(&argv[0]).unwrap();
+                let words = crate::spv::words(&in_spv);
+                let dec = decorations(&words).unwrap();
+                let mut map = HashMap::new();
+                for (vid, d) in &dec {
+                    if let Some(b) = d.binding {
+                        map.insert(*vid, b);
+                    }
+                }
+                *rew_c.lock().unwrap() = map.clone();
+                let ren = argv
+                    .iter()
+                    .position(|a| a == "--rename-entry-point")
+                    .unwrap();
+                let name = &argv[ren + 2];
+                let out_i = argv.iter().position(|a| a == "--output").unwrap();
+                let out_p = &argv[out_i + 1];
+                std::fs::write(
+                    out_p,
+                    format!(
+                        "fragment void {name}(constant int& u [[buffer(0)]], \
+                         texture2d<float> a [[texture({})]], \
+                         texture2d<float> b [[texture({})]], \
+                         texture2d<float> c [[texture({})]], \
+                         sampler sa [[sampler({})]], \
+                         sampler sb [[sampler({})]], \
+                         sampler sc [[sampler({})]]) {{ }}\n",
+                        map[&10], map[&11], map[&12], map[&10], map[&11], map[&12]
+                    ),
+                )
+                .unwrap();
+                crate::tools::ToolRun {
+                    rc: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }),
+            glslang: None,
+        };
+        let td = std::env::temp_dir().join(format!("ibuilder-glvk-alias-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&td);
+        let src: Source = ("0123456789abcdef".into(), "aliased.spv".into(), raw);
+        let Row::Ok(_, stage, resources, _, _, _) = one(&src, &tools, &td).unwrap() else {
+            panic!("expected Row::Ok");
+        };
+        let _ = std::fs::remove_dir_all(&td);
+        assert_eq!(stage, "frag");
+        let got = rewritten.lock().unwrap();
+        assert_eq!((got[&10], got[&11], got[&12]), (0, 1, 2));
+        assert_eq!(resources, vec!["c:2.0=0", "c:2.0=1", "c:2.0=2", "u:3.0=0"]);
     }
 }

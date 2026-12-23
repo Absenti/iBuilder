@@ -14,6 +14,7 @@
 pub mod boot;
 pub mod entitlements;
 pub mod fwload;
+pub mod imagegap;
 pub mod mem;
 pub mod oodle;
 pub mod qos;

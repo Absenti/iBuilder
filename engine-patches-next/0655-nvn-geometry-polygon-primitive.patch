@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 Subject: [PATCH] 0655: geometry-shader draws assemble NVN_DRAW_PRIMITIVE_POLYGON (9) as a fan
 
 0653 expands polygons on the plain draw paths, but a draw that runs a geometry
@@ -7,9 +8,10 @@ A convex polygon assembles like a triangle fan, restart included.
 t_geometry checks that a polygon gives the fan's triangles.
 ---
 diff --git a/dm/gfx/nvn/nvn_geometry.h b/dm/gfx/nvn/nvn_geometry.h
+index 87005c90..1e997303 100644
 --- a/dm/gfx/nvn/nvn_geometry.h
 +++ b/dm/gfx/nvn/nvn_geometry.h
-@@ -10,7 +10,7 @@
+@@ -10,7 +10,7 @@ static int nvn_geo_topology(int prim) {
          case 0: return 0;
          case 1: case 2: case 3: return 1;
          case 10: case 11: return 2;
@@ -18,7 +20,7 @@ diff --git a/dm/gfx/nvn/nvn_geometry.h b/dm/gfx/nvn/nvn_geometry.h
          case 12: return 4;
          default: return -1;
      }
-@@ -43,7 +43,7 @@
+@@ -43,7 +43,7 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int
              case 2: np = n > 1 ? n : 0; break;
              case 3: np = n > 1 ? n - 1 : 0; break;
              case 4: np = n / 3; break;
@@ -27,7 +29,7 @@ diff --git a/dm/gfx/nvn/nvn_geometry.h b/dm/gfx/nvn/nvn_geometry.h
              case 7: np = n / 4 * 2; break;
              case 10: np = n / 4; break;
              case 11: np = n > 3 ? n - 3 : 0; break;
-@@ -60,7 +60,7 @@
+@@ -60,7 +60,7 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int
                  case 3: k[0] = i; k[1] = i+1; break;
                  case 4: for (int c=0;c<3;c++) k[c]=3*i+c; break;
                  case 5: k[0]=i+(i&1); k[1]=i+1-(i&1); k[2]=i+2; break;
@@ -36,11 +38,11 @@ diff --git a/dm/gfx/nvn/nvn_geometry.h b/dm/gfx/nvn/nvn_geometry.h
                  case 7: k[0]=4*(i/2); k[1]=k[0]+1+(i&1); k[2]=k[1]+1; break;
                  case 10: for (int c=0;c<4;c++) k[c]=4*i+c; break;
                  case 11: for (int c=0;c<4;c++) k[c]=i+c; break;
-
 diff --git a/dm/gfx/tests/t_geometry.m b/dm/gfx/tests/t_geometry.m
+index bb618fd9..90a23beb 100644
 --- a/dm/gfx/tests/t_geometry.m
 +++ b/dm/gfx/tests/t_geometry.m
-@@ -36,6 +36,8 @@
+@@ -36,6 +36,8 @@ static void assembly(void) {
      uint32_t fan[]={10,11,12,10,12,13};
      EXPECT("fan",6,nvn_geo_assemble(6,a,4,0,0,out,32));
      EXPECT("fan order",0,memcmp(out,fan,sizeof fan));
@@ -49,4 +51,3 @@ diff --git a/dm/gfx/tests/t_geometry.m b/dm/gfx/tests/t_geometry.m
      uint32_t loop[]={10,11,11,12,12,10};
      EXPECT("loop",6,nvn_geo_assemble(2,a,3,0,0,out,32));
      EXPECT("loop closure",0,memcmp(out,loop,sizeof loop));
-

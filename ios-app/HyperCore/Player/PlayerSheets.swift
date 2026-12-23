@@ -12,7 +12,12 @@ struct PlayerSavesSheet: View {
     @State private var snaps: [Saves.Snapshot] = []
     @State private var message = ""
     @State private var restoring: Saves.Snapshot?
+    @State private var deleteCandidate: Saves.Snapshot?
     @State private var shareURL: URL?
+    @State private var picking = false
+    /// a copy, a restore, an import, an export or a deletion runs off the main thread: one at a time
+    @State private var busy = false
+    @State private var reloadGen = 0
 
     private var id: String { game?.id ?? "" }
 
@@ -23,32 +28,27 @@ struct PlayerSavesSheet: View {
                 HStack {
                     Text("Sauvegardes").font(Theme.display(24, .bold)).foregroundStyle(Theme.text)
                     Spacer()
-                    Button("Fermer") { dismiss() }.foregroundStyle(palette.bright)
+                    Button("Fermer") { dismiss() }.foregroundStyle(palette.bright).disabled(busy)
                 }
-                Text("Ta progression reste sur cet \(DeviceCompat.deviceWord). Au lancement d'une partie, une copie se fait aussi toute seule si la sauvegarde a changé ; les 5 dernières copies auto sont gardées.")
+                // the sentence of the game page's timeline (Library/SaveTimeline.swift): the same retention
+                Text("Une copie inchangée ne coûte presque rien : les fichiers identiques ne sont gardés qu'une fois. Tout est gardé sur 24 h, puis une copie par jour pendant 2 semaines, puis une par semaine ; les copies manuelles et épinglées restent.")
                     .font(Theme.body(12)).foregroundStyle(Theme.muted)
                 HStack(spacing: 10) {
-                    CapsuleButton(title: "Faire une copie", symbol: "plus.square.on.square", kind: .secondary, height: 46, font: 14) {
-                        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
-                        case .made, .unchanged: message = String(localized: "Copie faite.")
-                        case .noSave: message = String(localized: "Aucune sauvegarde à copier pour l'instant.")
-                        case .failed(let reason): message = String(localized: "Copie impossible : \(reason)")
-                        }
-                        reload()
-                    }.accessibilityIdentifier("player-saves-copy")
-                    CapsuleButton(title: "Partager la sauvegarde", symbol: "square.and.arrow.up", kind: .secondary, height: 46, font: 14) {
-                        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
-                        case .made(let s):
-                            let r = Saves.exportArchive(s, gameName: game?.name)
-                            if let u = r.url { shareURL = u; message = "" } else { message = r.message }
-                        case .noSave, .unchanged:
-                            message = String(localized: "Aucune sauvegarde à partager pour l'instant.")
-                        case .failed(let reason):
-                            message = String(localized: "Copie impossible : \(reason)")
-                        }
-                        reload()
-                    }.accessibilityIdentifier("player-saves-share")
+                    CapsuleButton(title: "Faire une copie", symbol: "plus.square.on.square", kind: .secondary, height: 46, font: 14) { copySave() }
+                        .disabled(busy)
+                        .accessibilityIdentifier("player-saves-copy")
+                    CapsuleButton(title: "Partager la sauvegarde", symbol: "square.and.arrow.up", kind: .secondary, height: 46, font: 14) { shareSave() }
+                        .disabled(busy)
+                        .accessibilityIdentifier("player-saves-share")
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    CapsuleButton(title: "Importer une sauvegarde…", symbol: "square.and.arrow.down", kind: .secondary, height: 46, font: 14) { picking = true }
+                        .disabled(busy || id.isEmpty)
+                        .accessibilityIdentifier("player-saves-import")
+                    Text("Pour continuer ta partie d'iBuilderNX : partage sa sauvegarde depuis la fiche du jeu, puis choisis ici ce fichier .zip. La sauvegarde actuelle est d'abord gardée en copie.")
+                        .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+                }
+                if busy { ProgressView().controlSize(.small) }
                 if !message.isEmpty { Text(message).font(Theme.body(12)).foregroundStyle(Theme.muted) }
                 if snaps.isEmpty {
                     Text("Aucune copie.").font(Theme.body(13)).foregroundStyle(Theme.dim).padding(.top, 8)
@@ -63,15 +63,13 @@ struct PlayerSavesSheet: View {
                                 }
                                 Spacer()
                                 Button("Restaurer") { restoring = s }.font(Theme.body(13, .semibold)).foregroundStyle(palette.bright)
-                                Button {
-                                    let r = Saves.exportArchive(s, gameName: game?.name)
-                                    if let u = r.url { shareURL = u; message = "" } else { message = r.message }
-                                } label: {
+                                Button { export(s) } label: {
                                     Image(systemName: "square.and.arrow.up").foregroundStyle(Theme.muted)
                                 }
-                                Button { if Saves.delete(s) { reload() } } label: { Image(systemName: "trash").foregroundStyle(Theme.error.opacity(0.85)) }
+                                Button { deleteCandidate = s } label: { Image(systemName: "trash").foregroundStyle(Theme.error.opacity(0.85)) }
                             }
                             .buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 11)
+                            .disabled(busy).opacity(busy ? 0.4 : 1)
                         }
                     }
                 }
@@ -80,15 +78,93 @@ struct PlayerSavesSheet: View {
         }
         .background(Theme.sheet.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .onAppear(perform: reload)
+        .interactiveDismissDisabled(busy)
+        .task { await reload() }
         .sheet(item: $shareURL) { ShareSheet(url: $0) }
+        .safeFileImporter(isPresented: $picking, allowedContentTypes: JKSV.zipTypes) { result in
+            switch result {
+            case .success(let url): importSave(url)
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { message = error.localizedDescription }
+            }
+        }
         .alert("Restaurer cette sauvegarde ?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
-            Button("Restaurer") { message = Saves.restore(snap).message; reload() }
+            // `Saves.restore` holds the live save's gate: « Jouer » waits for it
+            Button("Restaurer") { run({ Saves.restoreChosen(snap) }) { message = $0.message } }
             Button("Annuler", role: .cancel) {}
         } message: { _ in Text("Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).") }
+        .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }), presenting: deleteCandidate) { snap in
+            Button("Supprimer", role: .destructive) {
+                run({ Saves.delete(snap) }) { message = $0 ? String(localized: "Copie supprimée.") : String(localized: "Suppression impossible : \(snap.folder)") }
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { snap in
+            Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.")
+        }
     }
 
-    private func reload() { snaps = id.isEmpty ? [] : Saves.snapshots(for: id) }
+    /// `work` off the main thread (it reads, hashes and copies the save), then `done` and the list again.
+    private func run<T>(_ work: @escaping @Sendable () -> T, _ done: @escaping @MainActor (T) -> Void) {
+        guard !id.isEmpty, !busy else { return }
+        busy = true
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { work() }.value
+            done(r)
+            await reload()
+            busy = false
+        }
+    }
+
+    private func copySave() {
+        let tid = id
+        run({ Saves.snapshotOutcome(titleID: tid, origin: .manuelle) }) { outcome in
+            switch outcome {
+            case .made, .unchanged: message = String(localized: "Copie faite.")
+            case .noSave: message = String(localized: "Aucune sauvegarde à copier pour l'instant.")
+            case .failed(let reason): message = String(localized: "Copie impossible : \(reason)")
+            }
+        }
+    }
+
+    private func shareSave() {
+        let tid = id, name = game?.name
+        run({ () -> (url: URL?, message: String) in
+            switch Saves.snapshotOutcome(titleID: tid, origin: .manuelle) {
+            case .made(let s):
+                let r = Saves.exportArchive(s, gameName: name)
+                return (r.url, r.message)
+            case .noSave, .unchanged: return (nil, String(localized: "Aucune sauvegarde à partager pour l'instant."))
+            case .failed(let reason): return (nil, String(localized: "Copie impossible : \(reason)"))
+            }
+        }) { shareURL = $0.url; message = $0.url == nil ? $0.message : "" }
+    }
+
+    /// A save shared by iBuilderNX (« Partager la sauvegarde » of the game page) or a JKSV one, in place of the selected account's: the current one is kept first (« avant-import »).
+    private func importSave(_ url: URL) {
+        let tid = id, name = game?.name ?? id
+        let scoped = url.startAccessingSecurityScopedResource()
+        guard !tid.isEmpty, !busy else {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return
+        }
+        run({ () -> JKSV.Outcome in
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            return JKSV.importBackup(from: url, titleID: tid, gameName: name)
+        }) { message = $0.message }
+    }
+
+    private func export(_ snap: Saves.Snapshot) {
+        let name = game?.name
+        run({ Saves.exportArchive(snap, gameName: name) }) { shareURL = $0.url; message = $0.url == nil ? $0.message : "" }
+    }
+
+    private func reload() async {
+        reloadGen &+= 1
+        let gen = reloadGen
+        let tid = id
+        let list = tid.isEmpty ? [] : await Task.detached(priority: .userInitiated) { Saves.snapshots(for: tid) }.value
+        if reloadGen == gen { snaps = list }
+    }
 }
 
 // MARK: - Réglages
@@ -139,6 +215,74 @@ struct PlayerSettingsSheet: View {
     }
 }
 
+// MARK: - Captures
+
+/// The pictures the in-game bar's « Capture » keeps: this app's folder is not in Fichiers, so this is where they are seen, shared and deleted.
+struct PlayerCapturesSheet: View {
+    let game: GameEntry?
+    @Environment(\.dismiss) private var dismiss
+    @State private var captures: [URL] = []
+    @State private var thumbs: [URL: UIImage] = [:]
+    @State private var viewing: URL?
+    @State private var toShare: URL?
+    @State private var shareURL: URL?
+
+    var body: some View {
+        let palette = game.map { CoverPalette.forItem(name: $0.name, iconData: $0.icon) } ?? .defaultFallback
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Captures").font(Theme.display(24, .bold)).foregroundStyle(Theme.text)
+                    Spacer()
+                    Button("Fermer") { dismiss() }.foregroundStyle(palette.bright)
+                }
+                Text(captures.isEmpty
+                     ? "Aucune capture pour l'instant. Pendant la partie, ouvre la barre en haut de l'écran, puis touche « Capture »."
+                     : "Les 8 dernières sont gardées. Touche une capture pour la partager ou la supprimer.")
+                    .font(Theme.body(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                    ForEach(captures) { url in
+                        Button { viewing = url } label: {
+                            Theme.raised
+                                .aspectRatio(16 / 9, contentMode: .fit)
+                                .overlay { if let img = thumbs[url] { Image(uiImage: img).resizable().scaledToFill() } }
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.line))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Capture d'écran"))
+                        .accessibilityIdentifier("player-capture")
+                    }
+                }
+            }
+            .padding(Theme.inset)
+        }
+        .background(Theme.sheet.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .task { await reload() }
+        // the share sheet comes once the picture is closed: two sheets at once, and iOS shows neither
+        .sheet(item: $viewing, onDismiss: { shareURL = toShare; toShare = nil }) { url in
+            CapturePreviewSheet(
+                url: url,
+                onShare: { toShare = url; viewing = nil },
+                onDelete: {
+                    GameCaptures.delete(url)
+                    viewing = nil
+                    Task { await reload() }
+                }
+            )
+        }
+        .sheet(item: $shareURL) { ShareSheet(url: $0) }
+    }
+
+    private func reload() async {
+        let list = game.map { GameCaptures.list(for: $0.id) } ?? []
+        captures = list
+        thumbs = await Task.detached(priority: .userInitiated) { GameCaptures.thumbnails(list) }.value
+    }
+}
+
 // MARK: - Langue
 
 /// The app's own language, reachable directly from the player home screen.
@@ -185,8 +329,7 @@ struct PlayerDiagnosticsSheet: View {
     var body: some View {
         let palette = game.map { CoverPalette.forItem(name: $0.name, iconData: $0.icon) } ?? .defaultFallback
         // the RomFS.img the player imported (in extract/, or dropped at the root of Documents and moved in place at launch)
-        let romfsImported = ExportedGame.isValidFullRomfs(Engine.documents.appendingPathComponent("extract/RomFS.img"))
-            || ["RomFS.img", "romfs.img"].contains { ExportedGame.isValidFullRomfs(Engine.documents.appendingPathComponent($0)) }
+        let romfsImported = ["extract/RomFS.img", "RomFS.img", "romfs.img"].contains { ExportedGame.isThisRomfs(Engine.documents.appendingPathComponent($0)) }
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -198,7 +341,7 @@ struct PlayerDiagnosticsSheet: View {
                     SectionHeader(title: "Cet export", caption: v("signing") == "identity" ? "certificat" : v("signing") == "adhoc" ? "ad hoc" : "")
                     InfoRow(label: "Jeu", value: game?.name ?? "—")
                     InfoRow(label: "Identifiant", value: v("title_id"), mono: true, tint: Theme.dim)
-                    InfoRow(label: "Exporté le", value: v("exported"), mono: true, tint: Theme.dim)
+                    InfoRow(label: "Exporté le", value: ISO8601DateFormatter().date(from: v("exported"))?.formatted(date: .abbreviated, time: .shortened) ?? v("exported"), tint: Theme.dim)
                     InfoRow(label: "Version de l'app", value: v("app_version"), mono: true, tint: Theme.dim)
                     InfoRow(label: "Moteur", value: String(v("framework_id").prefix(12)), mono: true, tint: Theme.dim)
                     InfoRow(label: "Chaîne de shaders", value: String(v("shader_chain").prefix(12)), mono: true, tint: Theme.dim)
@@ -206,7 +349,7 @@ struct PlayerDiagnosticsSheet: View {
                     InfoRow(label: "Fichiers du jeu", value: m["romfs"] == "full" ? String(localized: "dans l'IPA") : m["romfs"] == "reference" ? String(localized: "à placer dans Documents") : m["romfs"] == "absent" ? (romfsImported ? String(localized: "RomFS.img importé") : String(localized: "RomFS.img à importer")) : "—", tint: Theme.dim)
                     InfoRow(label: "Shaders", value: !ExportedGame.shadersAbsent ? String(localized: "dans l'IPA")
                             : { switch ExportedGame.shaderLibrary() {
-                                case .ready: return String(localized: "pack importé")
+                                case .ready: return ExportedGame.shaderPackOutdated() ? String(localized: "pack à importer") : String(localized: "pack importé")
                                 case .tarWaiting: return String(localized: "pack en attente d'installation")
                                 case .missing: return String(localized: "pack à importer")
                             } }(), tint: Theme.dim)
@@ -216,8 +359,8 @@ struct PlayerDiagnosticsSheet: View {
                 if let missing = PlayerHome.missingGameFiles() {
                     Text(missing).font(Theme.body(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
                 }
-                if let previous {
-                    Text("iOS a mis fin à la dernière partie (\(previous.kindText)) : \(previous.summary)")
+                if let previous, !previous.endedCleanly {
+                    Text(verbatim: previous.gameCrashed ? previous.summary : String(localized: "iOS a mis fin à la dernière partie (\(previous.kindText)) : \(previous.summary)"))
                         .font(Theme.body(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
                 }
                 if !chain.lines.isEmpty { LogPane(title: "Dernière partie", source: .text(chain.lines.joined(separator: "\n")), maxLines: 40) }
@@ -230,7 +373,7 @@ struct PlayerDiagnosticsSheet: View {
                 CapsuleButton(title: "Envoyer les logs", symbol: "envelope", kind: .secondary, height: 46, font: 14) { sendAirReport() }
                     .disabled(buildingAirReport)
                     .accessibilityIdentifier("player-air-report")
-                Text("Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées).")
+                Text("Un problème ? Envoie tes logs pour aider à améliorer l'app (sans données privées).")
                     .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
                 if let logsMessage { Text(logsMessage).font(Theme.body(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true) }
             }
@@ -403,7 +546,8 @@ struct PlayerNASSheet: View {
                                                     Text(verbatim: remote.name)
                                                         .font(Theme.body(13, .medium)).foregroundStyle(Theme.text)
                                                         .lineLimit(1)
-                                                    Text(verbatim: fileByteText(remote.size))
+                                                    // the account it was sent from, which it goes back to
+                                                    Text(verbatim: "\(String(localized: "Compte \(remote.user)")) · \(fileByteText(remote.size))")
                                                         .font(Theme.body(11)).foregroundStyle(Theme.muted)
                                                 }
                                                 Spacer()
@@ -462,8 +606,8 @@ struct PlayerNASSheet: View {
         ) { remote in
             Button("Restaurer") { restoreRemoteBackup(remote) }
             Button("Annuler", role: .cancel) {}
-        } message: { _ in
-            Text("Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-import »).")
+        } message: { remote in
+            Text(verbatim: String(localized: "Compte \(remote.user)") + "\n" + String(localized: "Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-import »)."))
         }
     }
 
@@ -497,6 +641,8 @@ struct PlayerNASSheet: View {
         message = nil
         let tid = game.id
         let gameName = game.name
+        // the account of the copy (its folder on the NAS), not the selected one: account 2's save never replaces account 1's
+        let user = remote.user
         Task {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("player-nas-save-\(UUID().uuidString).zip")
@@ -523,7 +669,7 @@ struct PlayerNASSheet: View {
                 defer { try? FileManager.default.removeItem(at: tmp) }
                 switch dl {
                 case .success(let zipURL):
-                    let res = JKSV.importBackup(from: zipURL, titleID: tid, gameName: gameName)
+                    let res = JKSV.importBackup(from: zipURL, titleID: tid, gameName: gameName, user: user)
                     return (res.message, res.ok)
                 case .failure(let err):
                     return (err.text, false)

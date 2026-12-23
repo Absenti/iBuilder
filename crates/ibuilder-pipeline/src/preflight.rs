@@ -354,6 +354,7 @@ mod tests {
 
     /// the real Mario Kart 8 Deluxe 1.0.0 files of the 2026-11-19 device log (kept out of the repository: used when present)
     #[test]
+    #[ignore = "needs PREFLIGHT_MK8D_EXEFS"]
     fn the_real_mario_kart_base_game_is_refused() {
         let Ok(base) = std::env::var("PREFLIGHT_MK8D_EXEFS") else {
             ibuilder_testkit::skip(

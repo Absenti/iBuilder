@@ -1,12 +1,13 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6112b1f..ddebd7b 100644
+index 8415a70b..704456c1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11762,7 +11762,14 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
+@@ -12169,7 +12169,14 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
  }
  static int enc_open(void) { return g_enc != nil; }
  // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
--static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color;
+-static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t bare, has_color; NSUInteger tw, th; uint64_t serial; int layered;
 +// iBuilderNX 0590: a colour target that is a face, layer or slice of a cube, array or 3D texture (its root texture, views followed): a target a game renders once and then samples
 +static int tex_once_target(id<MTLTexture> t) {
 +    if (!t) return 0;
@@ -14,11 +15,11 @@ index 6112b1f..ddebd7b 100644
 +    MTLTextureType tt = root.textureType;
 +    return tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DArray || tt == MTLTextureType3D;
 +}
-+static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color, once_target;
++static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t bare, has_color, once_target; NSUInteger tw, th; uint64_t serial; int layered;
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
  static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
  // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
-@@ -12976,7 +12983,8 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -13397,7 +13404,8 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
          g_pass.bare = (uint8_t)bare;
          for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
@@ -28,7 +29,7 @@ index 6112b1f..ddebd7b 100644
          id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
-@@ -20660,12 +20668,16 @@ static int pso_skip_safe_on(void) {
+@@ -22341,12 +22349,16 @@ static int pso_skip_safe_on(void) {
      return g_pso_skip_safe_m;
  }
  // 0554: never skip a draw that writes storage buffers/images, runs in a bare (attachment-less) pass, or runs in a depth/stencil-only pass
@@ -46,7 +47,7 @@ index 6112b1f..ddebd7b 100644
  }
  // A draw's DM_PSO_NOWAIT: the pipeline when its build ended within the budget; nil with *skip = 1 while it is built (the draw is skipped), nil with *skip = 0 when the build failed
 diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
-index 715f9cf..1031f2c 100644
+index 715f9cfb..1031f2cb 100644
 --- a/dm/gfx/tests/t_pso_skip_safe.m
 +++ b/dm/gfx/tests/t_pso_skip_safe.m
 @@ -48,6 +48,34 @@ int main(int argc, char **argv) { @autoreleasepool {

@@ -20,6 +20,13 @@ enum ExportCompanionLogic {
     static let recordName = ".ipa-export.tsv"
     static func packName(titleId: String) -> String { "\(titleId.uppercased()).shaders.tar" }
 
+    /// What a killed export left in `Exports/` (`folder` nil) or in one of its game folders: files it was still writing, never shown as an export. The core writes each file
+    /// under `<name>.part` first, in folders of its own (`.export-<pid>-<n>`, `.aoc-<pid>-<n>`).
+    static func isKilledExportLeftover(_ name: String, inGameFolder: Bool) -> Bool {
+        if inGameFolder { return name.hasPrefix(".RomFS.img.new") || name.hasSuffix(".shaders.tar.part") }
+        return name.hasPrefix(".export-") || name.hasPrefix(".aoc-") || name.hasSuffix(".ipa.part")
+    }
+
     /// A file as the export left it.
     struct Stamp: Equatable {
         let size: Int64

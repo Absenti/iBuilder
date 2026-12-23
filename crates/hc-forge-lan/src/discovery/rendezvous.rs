@@ -39,8 +39,12 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static RMW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Publishes / refreshes one entry. Other fresh entries are kept; our own old entry is replaced.
 pub fn publish(path: &Path, record: &PeerRecord) -> io::Result<()> {
+    let _guard = RMW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_secs();
     let name = clean(&record.name);
     let mut entries = read_entries(path)?;
@@ -52,6 +56,7 @@ pub fn publish(path: &Path, record: &PeerRecord) -> io::Result<()> {
 
 /// Removes our entry (called when an [`super::Advertiser`] is dropped).
 pub fn withdraw(path: &Path, record: &PeerRecord) -> io::Result<()> {
+    let _guard = RMW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !path.is_file() {
         return Ok(());
     }
@@ -179,9 +184,13 @@ fn write_entries(path: &Path, entries: &[Entry]) -> io::Result<()> {
         text.push_str(&e.line());
         text.push('\n');
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 

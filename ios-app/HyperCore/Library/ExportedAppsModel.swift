@@ -159,9 +159,14 @@ struct ExportedApp: Identifiable, Equatable {
 final class ExportedAppsModel: ObservableObject {
     @Published private(set) var apps: [ExportedApp] = []
     @Published private(set) var loaded = false
+    /// Why the last delete did not happen, for the section's alert.
+    @Published var failure: String?
     private var cache: [String: ExportedApp] = [:]
+    private var reloads = 0
 
     func reload() {
+        reloads += 1
+        let turn = reloads
         let dir = IPAExport.exportsDir
         let known = cache
         Task.detached(priority: .utility) {
@@ -179,6 +184,8 @@ final class ExportedAppsModel: ObservableObject {
             out.sort { $0.date > $1.date }
             let result = out
             await MainActor.run {
+                // an earlier reading that ends late would bring back an IPA just deleted
+                guard turn == self.reloads else { return }
                 self.apps = result
                 self.cache = Dictionary(uniqueKeysWithValues: result.map { ($0.id, $0) })
                 self.loaded = true
@@ -189,8 +196,19 @@ final class ExportedAppsModel: ObservableObject {
     /// Removes the IPA and the files its export left beside it in `Exports/<game>/` (`companions(of:)`); the build, the saves and the
     /// game's shader library are not its. A RomFS.img hard-linked from `extract/` only loses that link: the game keeps its image.
     func delete(_ app: ExportedApp) {
+        guard !UploadStore.shared.isRunning(file: app.url, kind: .export) else {
+            failure = String(localized: "Un envoi de ce fichier est en cours : il n'est pas supprimé.")
+            return
+        }
         let beside = companions(of: app)
-        try? FileManager.default.removeItem(at: app.url)
+        do { try FileManager.default.removeItem(at: app.url) } catch {
+            // the IPA is still there: so must be the files it needs
+            if FileManager.default.fileExists(atPath: app.url.path) {
+                failure = String(localized: "Suppression impossible : \(app.url.lastPathComponent)")
+                reload()
+                return
+            }
+        }
         for url in beside { IPAExport.discardCompanion(url) }
         reload()
     }

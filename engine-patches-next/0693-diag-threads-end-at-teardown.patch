@@ -1,0 +1,184 @@
+# iBuilderNX (Claude) 2026-12-22: the diagnostic threads (DM_HITCH_DUMP every 2 ms, DM_MEMSTAT and DM_THRCPU) end when the player quits the game instead of running as long as the app is open (C-5.29). The teardown waits for them (they read the game's threads and modules, which go next), and the next play starts them again.
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -125,9 +125,13 @@
+ __attribute__((weak)) void dm_thread_sig_teardown(void) {}
+ __attribute__((weak)) void dm_crash_teardown(void) {}
+ __attribute__((weak)) void dm_session_events_teardown(void) {}
++__attribute__((weak)) void dm_diag_samplers_teardown(void) {}
++__attribute__((weak)) void dm_hitch_teardown(void) {}
+ void dm_host_teardown_for_shell(void) {
+     if (g_term_src) { dispatch_source_cancel(g_term_src); g_term_src = NULL; }
+     if (g_prev_term_valid) { sigaction(SIGTERM, &g_prev_term_sa, NULL); g_prev_term_valid = 0; }
++    dm_hitch_teardown();   // before the threads stop: no frame comes any more, and a dump of the threads would run beside their end
++    dm_diag_samplers_teardown();
+     dm_cheats_exit();
+     dm_vsync_stop_all();
+     dm_sf_stop_all();
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -722,6 +722,14 @@
+ static void hitch_host_log(const hitch_host_t *h) {
+     char line[4096];
+     if (hitch_host_format(h, line, sizeof line)) LOG("%s", line);
++}
++static _Atomic int g_hitch_end; static pthread_t g_hitch_th; static int g_hitch_on;
++// iBuilderNX: the player quit: the thread looked for a missing frame every 2 ms for as long as the app stayed open. It is waited for (one look, or the dump it is writing): it walks the game's
++// threads and names code by module, which the teardown frees next; the next play starts another
++void dm_hitch_teardown(void) {
++    if (!g_hitch_on) return;
++    atomic_store(&g_hitch_end, 1); pthread_join(g_hitch_th, NULL);
++    g_hitch_on = 0; atomic_store(&g_hitch_end, 0);
+ }
+ static void *hitch_main(void *arg) {
+     pthread_setname_np("dm hitch dump");
+@@ -732,6 +740,7 @@
+     static hitch_host_t hh[64];
+     while (n < 24) {
+         { struct timespec ts = {0, 2000000}; nanosleep(&ts, 0); }
++        if (atomic_load(&g_hitch_end)) break;
+         uint64_t p = atomic_load(&dm_present_ns), now = now_ns();
+         if (!p || p == seen || now - p < lim || now - g_t0_ns < skip) continue;
+         seen = p; n++;
+@@ -745,7 +754,8 @@
+ }
+ static void hitch_init(void) {
+     const char *e = getenv("DM_HITCH_DUMP"); if (!e || atoi(e) <= 0) return;
+-    pthread_t th; pthread_create(&th, NULL, hitch_main, (void *)e); pthread_detach(th);
++    if (g_hitch_on || pthread_create(&g_hitch_th, NULL, hitch_main, (void *)e)) return;
++    g_hitch_on = 1;
+     LOG("DM_HITCH_DUMP=%s: host and guest threads are logged when no frame is presented for that many ms", e);
+ }
+ static void yield_spin_init(void);
+diff --git a/dm/host/memstat.m b/dm/host/memstat.m
+--- a/dm/host/memstat.m
++++ b/dm/host/memstat.m
+@@ -240,6 +240,24 @@
+     for (int c = 0; c < NC; c++) fprintf(f, "\t%llu/%llu/%llu", virt[c] >> 20, res[c] >> 20, bill[c] >> 20);
+     fprintf(f, "\t%llu\t%lld\n", sum >> 20, ((int64_t)fp - (int64_t)sum) >> 20);
+     fflush(f);
++}
++
++// iBuilderNX: the player quit: both threads below went on walking the app's memory and threads. They wait on a condition, so that the teardown can end and join them at once (one asks the
++// host for the names of the game's threads, which go next); the next play starts them again
++static pthread_mutex_t g_smp_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_smp_cv = PTHREAD_COND_INITIALIZER;
++static int g_smp_end; static pthread_t g_smp_th[2]; static int g_smp_n;   // g_smp_end: under g_smp_mu; the others: the thread that starts and ends the game
++static atomic_int g_smp_started;
++static int smp_wait(int secs) {   // secs seconds; 1: the teardown asks the caller to end
++    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += secs;
++    pthread_mutex_lock(&g_smp_mu);
++    while (!g_smp_end && pthread_cond_timedwait(&g_smp_cv, &g_smp_mu, &until) != ETIMEDOUT) {}
++    int end = g_smp_end; pthread_mutex_unlock(&g_smp_mu); return end;
++}
++void dm_diag_samplers_teardown(void) {
++    pthread_mutex_lock(&g_smp_mu); g_smp_end = 1; pthread_cond_broadcast(&g_smp_cv); pthread_mutex_unlock(&g_smp_mu);
++    for (int i = 0; i < g_smp_n; i++) pthread_join(g_smp_th[i], NULL);
++    g_smp_n = 0; pthread_mutex_lock(&g_smp_mu); g_smp_end = 0; pthread_mutex_unlock(&g_smp_mu);
++    atomic_store(&g_smp_started, 0);
+ }
+ 
+ typedef struct {
+@@ -271,8 +289,9 @@
+             if (dm_memstat_dump_regions(dp)) LOG("memstat: wrote regions to %s at %.1f s", dp, elapsed);
+             else LOG("memstat: cannot write regions to %s", dp);
+         }
+-        sleep(1);
++        if (smp_wait(1)) break;
+     }
++    fclose(f);
+     return NULL;
+ }
+ 
+@@ -289,9 +308,8 @@
+     if (!cfg || !path) { free(path); free(cfg); return; }
+     cfg->path = path;
+     cfg->walk_every = dm_memstat_walk_interval(getenv("DM_MEMSTAT_WALK"));
+-    pthread_t th;
+-    if (pthread_create(&th, NULL, memstat_thread, cfg) != 0) { free(cfg->path); free(cfg); return; }
+-    pthread_detach(th);
++    if (pthread_create(&g_smp_th[g_smp_n], NULL, memstat_thread, cfg) != 0) { free(cfg->path); free(cfg); return; }
++    g_smp_n++;
+ }
+ 
+ // ---------- Per-thread CPU: DM_THRCPU=<tsv path>[,interval in seconds (default 10)] (common to Mac / iOS; on iOS a relative name → the container's Documents) ----------
+@@ -305,7 +323,8 @@
+     fprintf(f, "seconds\tthread ID\tthread name\tCPU%%\n"); fflush(f);
+     static uint64_t ids[THR_MAX], last[THR_MAX]; int n = 0; uint64_t t0 = now_ns(), tl = t0;
+     for (;;) {
+-        sleep(iv); uint64_t t = now_ns(); double dt = (t - tl) / 1e9, tot = 0; tl = t;
++        if (smp_wait(iv)) { fclose(f); break; }
++        uint64_t t = now_ns(); double dt = (t - tl) / 1e9, tot = 0; tl = t;
+         thread_act_array_t th; mach_msg_type_number_t nt = 0;
+         if (task_threads(mach_task_self(), &th, &nt) != KERN_SUCCESS) continue;
+         for (mach_msg_type_number_t i = 0; i < nt; i++) {
+@@ -333,12 +352,11 @@
+ #if TARGET_OS_IPHONE
+     if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; spec = malloc(n); snprintf(spec, n, "%s/Documents/%s", getenv("HOME"), p); }
+ #endif
+-    pthread_t th; pthread_create(&th, NULL, thrcpu_thread, spec); pthread_detach(th);
++    if (!pthread_create(&g_smp_th[g_smp_n], NULL, thrcpu_thread, spec)) g_smp_n++;
+ }
+ // DM_MEMSTAT and DM_THRCPU, started once by the host's loading (main.c host_preload), not by a constructor: on iOS a constructor runs before the app's main() sets what Documents/env.txt
+ // holds, so either switch set there did nothing (GitHub issue #1184)
+ void dm_diag_samplers_start(void) {
+-    static atomic_int once;
+-    if (atomic_exchange(&once, 1)) return;
++    if (atomic_exchange(&g_smp_started, 1)) return;
+     memstat_start(); thrcpu_start();
+ }
+diff --git a/dm/host/tests/t_hitch_dump.c b/dm/host/tests/t_hitch_dump.c
+--- a/dm/host/tests/t_hitch_dump.c
++++ b/dm/host/tests/t_hitch_dump.c
+@@ -135,6 +135,17 @@
+     assert(strstr(line, "  host 0x5678 state ") == line);
+     assert(strstr(line, "t_hitch_blocked_helper") != NULL);
+ 
++    // iBuilderNX: quitting the game ends the thread and waits for it; the next play has one again
++    setenv("DM_HITCH_DUMP", "1000", 1);
++    for (int play = 0; play < 2; play++) {
++        hitch_init(); assert(g_hitch_on);
++        mach_port_t th = pthread_mach_thread_np(g_hitch_th); usleep(10000);
++        integer_t bi[THREAD_BASIC_INFO_COUNT]; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
++        assert(thread_info(th, THREAD_BASIC_INFO, (thread_info_t)bi, &c) == KERN_SUCCESS);   // still there: not ended by the last play's teardown
++        dm_hitch_teardown(); assert(!g_hitch_on && !atomic_load(&g_hitch_end));
++    }
++    unsetenv("DM_HITCH_DUMP"); hitch_init(); dm_hitch_teardown();   // switched off: nothing to wait for
++
+     puts("t_hitch_dump: ok");
+     return 0;
+ }
+diff --git a/dm/host/tests/t_memstat.m b/dm/host/tests/t_memstat.m
+--- a/dm/host/tests/t_memstat.m
++++ b/dm/host/tests/t_memstat.m
+@@ -16,7 +16,7 @@
+ int dm_memstat_should_dump(int dump_at, double elapsed_s);
+ int dm_memstat_dump_regions(const char *path);
+ void dm_memstat_sample(FILE *f, double t, id<MTLDevice> dev, int walk);
+-void dm_diag_samplers_start(void);
++void dm_diag_samplers_start(void); void dm_diag_samplers_teardown(void);
+ 
+ module_t *g_mod;
+ int g_nmod;
+@@ -248,6 +248,20 @@
+         expect_int("e2e row col count", 17, split_tabs(row0, rc, 20));
+     }
+ 
++    // iBuilderNX: quitting the game ends both threads at once (the per-thread one waits 10 s between two looks), and the next play starts them again
++    char cpu[700], spec[720]; snprintf(cpu, sizeof cpu, "/tmp/t_memstat_%d.cpu", (int)getpid());   // its path ends at the first comma
++    snprintf(spec, sizeof spec, "%s,10", cpu);
++    dm_diag_samplers_teardown(); setenv("DM_THRCPU", spec, 1);
++    for (int play = 0; play < 2; play++) {
++        unlink(path); unlink(cpu); dm_diag_samplers_start();
++        struct stat a, b; int both = 0;
++        for (int i = 0; i < 300 && !both; i++) { both = !stat(path, &a) && a.st_size > 0 && !stat(cpu, &b) && b.st_size > 0; usleep(10000); }
++        expect_true("a play has both samplers", both);
++        uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); dm_diag_samplers_teardown();
++        expect_true("and ends them without waiting for their next look", clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t < 900000000ull);
++    }
++    unlink(cpu);
++
+     unlink(reg_path);
+     unlink(path);
+     rmdir(dir);

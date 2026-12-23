@@ -27,6 +27,12 @@ struct HyperCoreApp: App {
         ExportedGame.installIfNeeded()
         // « Médecin automatique »: a search the app was killed in the middle of gets the player's settings back before anything reads them.
         FlagDoctor.shared.restoreAtLaunch()
+        // every shader by default: before Réglages or a build reads the row
+        if !ExportedGame.isPlayer { AppSettings.moveToAllShaders() }
+        // If a framework re-sign was killed mid-swap, put the original framework back before the library scans.
+        ChainRunner.recoverInterruptedResignIfNeeded()
+        BuildSlots.sweepStaged()
+        IPAExport.sweepKilledExport()
         // « Préparer les shaders »: the compile function for the Rust core, and the queue the last session left.
         ShaderPrep.shared.launch()
         // Before anything else: a crash or a Jetsam kill can leave tens of gigabytes in tmp/import

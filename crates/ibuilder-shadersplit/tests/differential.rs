@@ -224,6 +224,7 @@ fn run(file: &str, rules: KeyRules) {
                     files: &files,
                     oodle: None,
                     bahs_var: RefCell::new(HashMap::new()),
+                    target_nvn2: None,
                 };
                 let mut found: Vec<Shader> = Vec::new();
                 let r = if is_glslc {
@@ -404,6 +405,7 @@ fn run(file: &str, rules: KeyRules) {
                     files: &files,
                     oodle: None,
                     bahs_var: RefCell::new(HashMap::new()),
+                    target_nvn2: None,
                 };
                 let mut found: Vec<Shader> = Vec::new();
                 let mut trees = borrowed.clone();

@@ -101,10 +101,14 @@ fn without_the_split_crate_the_split_refuses_in_words() {
         profile_dir: p,
         game_id: "g",
         dlc: &[],
+        sibling_roms: &[],
         jobs: 1,
         memo_dir: p,
         gate: &gate,
         oodle: None,
+        glslc_capture: None,
+        glslc_play: None,
+        carve: false,
     };
     let e = RustShaders.split(&req, &NullLog).unwrap_err().to_string();
     assert!(e.contains("ibuilder-shadersplit"), "{e}");

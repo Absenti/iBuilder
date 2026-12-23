@@ -1,0 +1,339 @@
+# iBuilderNX (Claude) 2026-12-22: 0656's boot trace (memory calls and file opens of the first 60 s) ran in every boot: 2,586 of the 4,613 lines of an iPhone log, and in an Unreal game (Horizon Chase 2) 77 % of the log was "not found" lines that pushed the
+# crash out of the part the app shares. It is off unless DM_DIAG_BOOT=<seconds> asks for it; the window is a time each line looks at, set before the game's first thread, instead of a detached
+# thread that slept 60 s, called getenv and wrote the flags under the game's threads (and outlived a quit in the app); "not found" lines stop after 200 a run, DM_FS=1 included (G-1.3, C-1.9). 0656's other lines
+# (failed memory calls, short reads, both capped) stay.
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -272,7 +272,12 @@
+ void dm_thread_sig_teardown(void);
+ // Diagnostic switches: read once from environment variables when main starts (getenv takes the libc global environment lock, and on a hot path it would make all guest threads queue up)
+ extern uint64_t g_t0_ns;   // Host start time (now_ns), used for relative times in the log
+-extern struct dm_flags { int thr, svc, fs, dbg, imports, bootprof; } g_flag;
++extern struct dm_flags { int thr, svc, fs, dbg, imports, bootprof; uint64_t trace_until; } g_flag;
++// Whether the memory calls (DM_SVC) and the file opens (DM_FS) are logged: by their switch, or during the first DM_DIAG_BOOT seconds (trace_until, now_ns; 0: no such window). main sets
++// them once, before the game's first thread
++static inline int dm_trace_boot(void) { return __builtin_expect(g_flag.trace_until != 0, 0) && now_ns() < g_flag.trace_until; }
++static inline int dm_trace_svc(void) { return g_flag.svc || dm_trace_boot(); }
++static inline int dm_trace_fs(void) { return g_flag.fs || dm_trace_boot(); }
+ void *objmap_get(const void *guest); void objmap_put(const void *guest, void *host); void *objmap_del(const void *guest);
+ void hle_signal_system_event(void *g);   // hle_thread.c: signal a service-layer SystemEvent (any thread)
+ void hle_bind_system_event(void *g, int autoclear);   // On a guest thread, bind a guest SystemEvent to a kernel event
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -628,8 +628,14 @@
+     for (size_t i = 0; i < count; i++) free(names[i]);
+     free(names);
+ }
++enum { FS_MISSING_MAX = 200 };
++static _Atomic int g_missing_logs;
+ static Result err_res(const char *op, const char *path) {
+-    if (errno == ENOENT || errno == ENOTDIR) { if (g_flag.fs) LOG("fs %s not found: %s", op, path); return RES_PATH_NOT_FOUND; }   // Logged under DM_FS=1 (the game often probes with "not found", not logged by default)
++    if (errno == ENOENT || errno == ENOTDIR) {   // Logged under DM_FS=1 (the game often probes with "not found", not logged by default)
++        int k = dm_trace_fs() ? atomic_fetch_add(&g_missing_logs, 1) : FS_MISSING_MAX;   // 0672: the first ones only: an Unreal game's probes were 77 % of a log, and pushed the crash out of it
++        if (k < FS_MISSING_MAX) LOG("fs %s not found: %s%s", op, path, k == FS_MISSING_MAX - 1 ? " (the next ones are not logged)" : "");
++        return RES_PATH_NOT_FOUND;
++    }
+     if (errno == EEXIST) return RES_PATH_EXISTS;
+     LOG("fs %s %s failed errno=%d", op, path, errno); return RES_FAIL;
+ }
+@@ -851,7 +857,7 @@
+     }
+     char name[0x30];   // the SDK is asked with no host lock held
+     if (path_mount_name(path, name, sizeof name) && sdk_mounted(name)) return 1;
+-    if (g_flag.fs) LOG("fs path not mounted: %s", path ? path : "(null)");
++    if (dm_trace_fs()) LOG("fs path not mounted: %s", path ? path : "(null)");
+     return 0;
+ }
+ // The length limits nnmusl checks next (sdk+0x8f17c..0x8f254): Horizon's 0x300 bytes for paths and entry names, and no separate UTF-16 limit (false skips that check)
+@@ -1880,12 +1886,12 @@
+             if (!pcopy || !grown) { free(pcopy); oom = 1; break; }
+             mem = grown;
+             taken[eidx] = 1; mem[nmem++] = (vf_member){ (uint32_t)eidx, pcopy, (uint64_t)st.st_size };
+-            if (g_flag.fs) LOG("fs archive %s:%s: %s from %s (%lld bytes)", mnt_name, arh_rest, rel, e->fts_path, (long long)st.st_size);
++            if (dm_trace_fs()) LOG("fs archive %s:%s: %s from %s (%lld bytes)", mnt_name, arh_rest, rel, e->fts_path, (long long)st.st_size);
+         }
+         fts_close(f);
+     }
+     free(taken);
+-    if (nloose && g_flag.fs) LOG("fs archive %s:%s: %d file%s of the mod folders not in this archive (first: %s; another archive or the RomFS may have %s)",
++    if (nloose && dm_trace_fs()) LOG("fs archive %s:%s: %d file%s of the mod folders not in this archive (first: %s; another archive or the RomFS may have %s)",
+                                  mnt_name, arh_rest, nloose, nloose == 1 ? "" : "s", first_loose, nloose == 1 ? "it" : "them");
+     if (oom || !nmem) {
+         if (oom) LOG("[RED] fs archive %s:%s: out of memory building mod member list", mnt_name, arh_rest);
+@@ -1998,7 +2004,7 @@
+             vf_roots_free(&roots);
+             if (ok) {
+                 fslog_init();
+-                if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files (cached)", (now_ns() - g_t0_ns) / 1e9, path, mode);
++                if (dm_trace_fs()) LOG("fs open [%.2fs] %s mode=%d → archive with mod files (cached)", (now_ns() - g_t0_ns) / 1e9, path, mode);
+             }
+             return ok;
+         }
+@@ -2041,7 +2047,7 @@
+     vf_roots_free(&roots);
+     if (opened) {
+         fslog_init();
+-        if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files", (now_ns() - g_t0_ns) / 1e9, path, mode);
++        if (dm_trace_fs()) LOG("fs open [%.2fs] %s mode=%d → archive with mod files", (now_ns() - g_t0_ns) / 1e9, path, mode);
+     }
+     return opened;
+ }
+@@ -2061,7 +2067,7 @@
+             LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
+         *out = FH_OUT(IMG_HANDLE(mi, k));
+         fslog_open(IMG_HANDLE(mi, k), path);
+-        if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
++        if (dm_trace_fs()) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
+         return RES_OK;
+     }
+     HP_ACCESS(path, 0, mode & (MODE_WRITE | MODE_APPEND));
+@@ -2078,7 +2084,7 @@
+       }
+       atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token); }
+     fslog_open(FD_HANDLE(fd), path);
+-    if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
++    if (dm_trace_fs()) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
+     return RES_OK;
+ }
+ // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
+@@ -2175,7 +2181,7 @@
+         if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, lp, (long long)off, got, buf, (unsigned long long)fh);
+         else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, lp, (long long)off, got, buf);
+         pthread_mutex_unlock(&g_fslog_lock); }
+-    if (g_flag.fs) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
++    if (dm_trace_fs()) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
+         static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+         pthread_mutex_lock(&m); n++; bytes += got;
+         if (bytes >= next_b || n % 1000 == 0) { LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", n, bytes / 1048576.0, fd, off, got); if (bytes >= next_b) next_b += 64 << 20; }
+@@ -2297,7 +2303,7 @@
+     // A directory is not a file to Horizon (save data keeps them in separate tables): DeleteFile finds no file there, answers PathNotFound and changes nothing. Apple's unlink(2)
+     // gives EPERM for a directory (Linux EISDIR), which save_path_error would take for the host's error and so refuse the save's next commit
+     int e = errno; struct stat st;
+-    if ((e == EPERM || e == EISDIR) && !lstat(hp, &st) && S_ISDIR(st.st_mode)) { if (g_flag.fs) LOG("fs unlink of a directory, not found as a file: %s", path); return RES_PATH_NOT_FOUND; }
++    if ((e == EPERM || e == EISDIR) && !lstat(hp, &st) && S_ISDIR(st.st_mode)) { if (dm_trace_fs()) LOG("fs unlink of a directory, not found as a file: %s", path); return RES_PATH_NOT_FOUND; }
+     errno = e; return save_path_error("unlink", path); }
+ HLE_FORCE("_ZN2nn2fs15CreateDirectoryEPKc", "fsp-srv → mkdir(2)", Result, h_fs_CreateDirectory, const char *path) { dm_thread_service_request();
+     SDK_PATH(path, "_ZN2nn2fs15CreateDirectoryEPKc", Result (*)(const char *), path);
+@@ -2679,6 +2685,7 @@
+     }
+     atomic_store_explicit(&g_fslog_ready, 0, memory_order_relaxed);
+     atomic_store_explicit(&g_ro_write_logs, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_missing_logs, 0, memory_order_relaxed);
+     pthread_mutex_unlock(&g_fslog_lock);
+     for (int fd = 0; fd < 65536; fd++) {
+         if (g_fmode[fd]) {
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -971,7 +971,7 @@
+ // alias: the range lies in the alias region, where the game maps and unmaps the same ranges every frame (Zelda: about 0.5 GB a second): punching those at once would make every page fault
+ // in again from a hole; they are only marked (g_alias_rel), and guest_file_sweep punches those still given back after a whole sweep interval. The heap's are punched at once
+ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
+-    if (g_flag.svc && !alias) {   // 0656: the heap / mapped ranges given back (alias ranges come every frame in some games: left out)
++    if (dm_trace_svc() && !alias) {   // 0656: the heap / mapped ranges given back (alias ranges come every frame in some games: left out)
+         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 400)
+             LOG("[diag] guest_release %#lx+%#lx (guest +%#lx) files %d punch %d", (unsigned long)lo, (unsigned long)(hi - lo), (unsigned long)(lo - (uintptr_t)g_as), g_gf_n, g_gf_punch);
+     }
+@@ -1590,7 +1590,7 @@
+         // With the guest in files a heap given back kept its old bytes (guest_release): one that grows back over them reads 0 there, as the fresh mapping reads without the files
+         if (size > g_heap_cur && g_heap_seen > g_heap_cur && g_gf_n) guest_zero(g_heap + g_heap_cur, (size < g_heap_seen ? size : g_heap_seen) - g_heap_cur);
+         if (size > g_heap_seen) g_heap_seen = size;
+-        if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
++        if (dm_trace_svc()) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
+         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
+         g_heap_cur = size;
+         pthread_mutex_unlock(&g_map_lock);
+@@ -1620,7 +1620,7 @@
+         map_add(dst, size, src, 0x0B /*MappedMemory*/);
+         stack_pending_clear(pthread_self(), dst, size);
+         pthread_mutex_unlock(&g_map_lock);
+-        if (g_flag.svc) LOG("MapMemory %#llx <- %#llx +%#llx", dst, src, size);
++        if (dm_trace_svc()) LOG("MapMemory %#llx <- %#llx +%#llx", dst, src, size);
+         regs[0] = 0; return 0;
+     }
+     case 0x05: {  // UnmapMemory(dst, src, size): copy the contents back to the source and discard eligible stack pages
+@@ -1700,7 +1700,7 @@
+         }
+         map_add(dst, size, src, PROCESS_MEMORY_STATE);
+         pthread_mutex_unlock(&g_map_lock);
+-        if (g_flag.svc) LOG("MapProcessMemory %#llx <- %#llx +%#llx", dst, src, size);
++        if (dm_trace_svc()) LOG("MapProcessMemory %#llx <- %#llx +%#llx", dst, src, size);
+         regs[0] = 0; return 0;
+     }
+     case 0x06: {  // QueryMemory(MemoryInfo* out, PageInfo* pout, addr) → x1 = pageinfo
+@@ -1786,7 +1786,7 @@
+     case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data in free ASLR pages
+         const hle_readonly_shmem *memory = hle_get_readonly_shmem((uint32_t)regs[0]);
+         uintptr_t addr = regs[1]; size_t size = regs[2], pg = (size_t)getpagesize();
+-        if (g_flag.svc) LOG("%s handle %#x at %#lx +%#zx", num == 0x13 ? "MapSharedMemory" : "UnmapSharedMemory", (uint32_t)regs[0], (unsigned long)addr, size);
++        if (dm_trace_svc()) LOG("%s handle %#x at %#lx +%#zx", num == 0x13 ? "MapSharedMemory" : "UnmapSharedMemory", (uint32_t)regs[0], (unsigned long)addr, size);
+         if (!memory) { regs[0] = 0xe401u; return 0; }
+         if (addr & (pg - 1)) { regs[0] = 0xcc01u; return 0; }
+         if (size != memory->size || !size || (size & (pg - 1))) { regs[0] = 0xca01u; return 0; }
+@@ -1873,7 +1873,7 @@
+             }
+         }
+         if (commit && changed) alias_initialize(off, size);
+-        if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
++        if (dm_trace_svc()) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
+         // how deep the alias region is used (one line per 256 MB crossed): for sizing the reservation and alias region (iOS caps a single reservation at 6 GB)
+         if (num == 0x2C) { _Atomic uint64_t *hw = &g_alias_hw; uint64_t end = off + size, old = atomic_load(hw);
+             while (end > old && !atomic_compare_exchange_weak(hw, &old, end)) {}
+diff --git a/dm/host/main.c b/dm/host/main.c
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -71,26 +71,18 @@
+ 
+ struct dm_flags g_flag;
+ uint64_t g_t0_ns;
+-static void *diag_boot_off(void *arg) {   // 0656: ends the boot trace window
+-    sleep((unsigned)(intptr_t)arg);
+-    g_flag.svc = !!getenv("DM_SVC"); g_flag.fs = !!getenv("DM_FS");
+-    LOG("[diag] boot trace off after %ld s", (long)(intptr_t)arg);
+-    return NULL;
+-}
+ static void flags_init(void) {
+     g_flag.thr = !!getenv("DM_THR"); g_flag.svc = !!getenv("DM_SVC"); g_flag.fs = !!getenv("DM_FS");
+     g_flag.dbg = !!getenv("DM_DBG"); g_flag.imports = !!getenv("DM_IMPORTS");
+     g_flag.bootprof = !!getenv("DM_BOOTPROF");
+-    // Diagnostic build (0656): the memory (DM_SVC) and file (DM_FS) traces run for the first DM_DIAG_BOOT seconds of every boot (default 60, 0 = off), then go back to what
+-    // the environment says, so a crash before or just after the first frame (Super Mario Odyssey on an iPhone 15 Pro) comes with the game's memory calls and file opens
++    // 0656: DM_DIAG_BOOT=<seconds> logs the memory calls (DM_SVC) and the file opens (DM_FS) of the first seconds of a boot, for a crash before or just after the first frame (Super
++    // Mario Odyssey on an iPhone 15 Pro). 0672: off unless asked for (it was more than half of every log), and a time each line looks at (dm_trace_boot) instead of a thread that
++    // slept through the window, then changed the flags under the game's threads
+     const char *db = getenv("DM_DIAG_BOOT");
+-    long secs = db && *db ? strtol(db, NULL, 10) : 60;
+-    if (secs > 0 && !(g_flag.svc && g_flag.fs)) {
+-        g_flag.svc = 1; g_flag.fs = 1;
+-        LOG("[diag] boot trace on for %ld s: memory calls (DM_SVC) and file opens (DM_FS) are logged (DM_DIAG_BOOT=0 turns it off)", secs);
+-        pthread_t t;
+-        if (!pthread_create(&t, NULL, diag_boot_off, (void *)(intptr_t)secs)) pthread_detach(t);
+-    }
++    long secs = db && *db ? strtol(db, NULL, 10) : 0;
++    if (secs > 86400) secs = 86400;
++    g_flag.trace_until = secs > 0 ? now_ns() + (uint64_t)secs * 1000000000ull : 0;
++    if (secs > 0) LOG("[diag] boot trace on for %ld s: memory calls (DM_SVC) and file opens (DM_FS) are logged (DM_DIAG_BOOT)", secs);
+ }
+ 
+ // Zero point of the boot timeline = process creation time (p_starttime from sysctl KERN_PROC_PID, wall clock) converted to the now_ns monotonic time base; same definition on Mac / iOS
+diff --git a/dm/host/tests/t_exl.c b/dm/host/tests/t_exl.c
+--- a/dm/host/tests/t_exl.c
++++ b/dm/host/tests/t_exl.c
+@@ -21,6 +21,7 @@
+ module_t *g_mod = test_mods;
+ int g_nmod;
+ struct dm_flags g_flag;
++uint64_t now_ns(void) { return 0; }
+ static char g_test_dir[1024];
+ static uint8_t *g_test_rtld_slot;
+ static size_t g_test_rtld_pg;
+diff --git a/dm/host/tests/t_fs_case.c b/dm/host/tests/t_fs_case.c
+--- a/dm/host/tests/t_fs_case.c
++++ b/dm/host/tests/t_fs_case.c
+@@ -14,7 +14,7 @@
+ #include HLE_FS_SOURCE
+ #undef setxattr
+ struct dm_flags g_flag; uint64_t g_t0_ns;
+-uint64_t now_ns(void) { return 0; }
++static uint64_t g_now; uint64_t now_ns(void) { return g_now; }
+ void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }
+ static int checks, fails;
+ #define CHECK(c, text) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", text); } while (0)
+@@ -41,6 +41,16 @@
+ }
+ static void *create_race(void *p) { return (void *)(uintptr_t)h_fs_CreateFile(p, 0); }
+ module_t *g_mod; int g_nmod;   // Module table (MountSave picks save fixes by main build ID): this unit test loads no modules
++// How many "not found" lines probing a missing file 300 times writes
++static int missing_lines(const char *root) {
++    char p[1100], line[2048]; snprintf(p, sizeof p, "%s/log", root);
++    fflush(stderr); int saved = dup(2), fd = open(p, O_CREAT | O_TRUNC | O_RDWR, 0600); dup2(fd, 2); close(fd);
++    for (int i = 0; i < 300; i++) { int32_t t; h_fs_GetEntryType(&t, "save:/not-there"); }
++    fflush(stderr); dup2(saved, 2); close(saved);
++    FILE *f = fopen(p, "r"); int n = 0; while (f && fgets(line, sizeof line, f)) n += strstr(line, "not found") != NULL;
++    if (f) fclose(f);
++    unlink(p); return n;
++}
+ int main(void) {
+     char root[1024], save[1024], p[1100];
+     const char *tmp = getenv("TMPDIR");
+@@ -52,6 +62,15 @@
+     setenv("DM_SAVE", save, 1); CHECK(h_fs_MountSave("save", NULL) == RES_OK, "mount the existing save");
+     uint64_t h = 0; int32_t type = -1;
+     CHECK(content("save:/Legacy", "old"), "the existing name with its case is readable");
++    // 0672: the boot trace (DM_DIAG_BOOT) is a time each line looks at, and the names not found stop at FS_MISSING_MAX a run
++    CHECK(!missing_lines(root), "nothing is said of missing files by default");
++    g_flag.trace_until = 1000; g_now = 1000;
++    CHECK(!missing_lines(root) && !dm_trace_svc(), "nor once the boot trace's window is over");
++    g_now = 999;
++    CHECK(missing_lines(root) == FS_MISSING_MAX && dm_trace_svc(), "inside it the first ones are, not one a probe");
++    g_flag.trace_until = g_now = 0; g_flag.fs = 1;
++    CHECK(!missing_lines(root), "and no more after them, DM_FS=1 included");
++    g_flag.fs = 0;
+     Result r = h_fs_OpenFile(&h, "save:/legacy", 1); if (!r) h_fs_CloseFile(h);
+     CHECK(r == RES_PATH_NOT_FOUND, "wrong case OpenFile → PathNotFound");
+     CHECK(h_fs_GetEntryType(&type, "save:/legacy") == RES_PATH_NOT_FOUND, "wrong case GetEntryType → PathNotFound");
+@@ -154,6 +173,9 @@
+     pthread_create(&t[0], NULL, create_race, "save:/Race"); pthread_create(&t[1], NULL, create_race, "save:/race");
+     pthread_join(t[0], &r0); pthread_join(t[1], &r1);
+     CHECK(!r0 && !r1 && listed("save:/", "Race", ENT_FILE) && listed("save:/", "race", ENT_FILE), "concurrent creates of both case variants each publish separately");
++    dm_fs_teardown(); g_flag.fs = 1;   // the player quits and plays again: the count starts again
++    CHECK(h_fs_MountSave("save", NULL) == RES_OK && missing_lines(root) == FS_MISSING_MAX, "the next play logs its first missing files too");
++    g_flag.fs = 0;
+     rm_tree(root);
+     printf("== case: %d checks, %d failed ==\n", checks, fails); return fails != 0;
+ }
+diff --git a/dm/host/tests/t_heap_size.c b/dm/host/tests/t_heap_size.c
+--- a/dm/host/tests/t_heap_size.c
++++ b/dm/host/tests/t_heap_size.c
+@@ -25,6 +25,7 @@
+ module_t *g_mod;
+ int g_nmod;
+ struct dm_flags g_flag;
++uint64_t now_ns(void) { return 0; }
+ int dm_sdk_ounce(void) { return 0; }   // No SDK module is loaded in this fixture.
+ void hlecount_svc(int num) { (void)num; }
+ int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
+diff --git a/dm/host/tests/t_layout_runtime.c b/dm/host/tests/t_layout_runtime.c
+--- a/dm/host/tests/t_layout_runtime.c
++++ b/dm/host/tests/t_layout_runtime.c
+@@ -12,6 +12,7 @@
+ module_t *g_mod;
+ int g_nmod;
+ struct dm_flags g_flag;
++uint64_t now_ns(void) { return 0; }
+ void hlecount_svc(int num) { (void)num; }
+ int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
+ void dm_backtrace(uint64_t fp) { (void)fp; }
+diff --git a/dm/host/tests/t_svc_memory.c b/dm/host/tests/t_svc_memory.c
+--- a/dm/host/tests/t_svc_memory.c
++++ b/dm/host/tests/t_svc_memory.c
+@@ -49,6 +49,7 @@
+ module_t *g_mod = test_modules;
+ int g_nmod;
+ struct dm_flags g_flag;
++uint64_t now_ns(void) { return 0; }
+ void hlecount_svc(int num) { (void)num; }
+ int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
+ static const uint8_t readonly_bytes[0x8000] = { 0x53, [0x7fff] = 0x49 };
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -46,6 +46,7 @@
+ DM_DBG_AU_FRAMES	diagnostic	`=<frames>` asks the Mac's Core Audio output for that many frames per callback instead of about 5 ms (1024 reproduces the iOS default that caused crackling)
+ DM_DETCLOCK	diagnostic	`=<step ns>`: from the first present on, the guest clock advances a fixed step per present, and the random source uses a fixed seed (replay and test runs). Relative thread sleeps and synchronization timeouts use host time
+ DM_DETCLOCK_PACE	diagnostic	`=1` with `DM_DETCLOCK`: each frame takes at least one clock step of wall time, so background loading keeps up with the fixed clock (used by the screenshot gate)
++DM_DIAG_BOOT	diagnostic	`=<seconds>`: `DM_SVC` and `DM_FS` lines for the first seconds of a boot; unset or `0`: none
+ DM_DISCONNECT_PAUSE	player	`0` turns off auto-pausing the Mac game when all physical controllers disconnect for 3 seconds (on by default). Reconnecting a controller or choosing Resume continues play
+ DM_DISPLAY_NAME	switch	Overrides the iOS app's name in `build_ipa.sh` (default the game name in the base NSP's control data)
+ DM_DISPLAY_RES	player	The docked TV resolution tier reported to Switch 2 games (`vi::QueryDisplayBufferMaxResolution`, Switch 2 `vi::ListDisplays` in `hle_vi.c`, and Switch 2 `oe::GetDefaultDisplayResolution` in `hle_oe.c`): `720`, `1080`, `1440` or `2160` (all 16:9); `auto` (default) uses the largest tier the display holds. Handheld stays 1080p in `vi` (1280x720 in `oe`). The launcher's TV resolution
+@@ -72,7 +73,7 @@
+ DM_FRAMEWORK	switch	`=1` (route C M1) compiles the game's modules into `DmIOS.app/Frameworks/DmGame.framework` instead of the executable, which `dlopen`s it at launch (`dm/ios/project-framework.yml`; the NSP script's `--framework` sets it); the default 0 keeps the usual in-executable build
+ DM_FRAMEWORK_NAME	switch	`=<name>` overrides the game framework product name (`FW_NAME`) in `build_ipa.sh` (default `DmGame`, or `DmGame<title ID>` with `DM_FRAMEWORK_ONLY`)
+ DM_FRAMEWORK_ONLY	path	`=<folder>` (route C shell) makes build_ipa.sh build only the game's framework, `<folder>/DmGame<title ID>.framework` with its shader libraries, pipeline archive, settings list and icon, unsigned, for build_shell.sh (the NSP script's `--shell-framework` sets it)
+-DM_FS	diagnostic	When set, logs file opens, paths not found or not mounted, and a read summary every 64 MiB or 1000 reads
++DM_FS	diagnostic	When set, logs file opens, paths not mounted or not found (the first 200 of these), and a read summary every 64 MiB or 1000 reads
+ DM_FSLOG	diagnostic	`=<file>` writes one TSV line per ReadFile: seconds since boot, guest path, offset, length and guest buffer address
+ DM_FSLOG_HASH	diagnostic	With `DM_FSLOG`, adds a column with the FNV-1a 64 hash of the bytes read
+ DM_FULLSCREEN	player	`1` (any value but `0`) starts the Mac window in fullscreen; `0` or unset, a window. The Mac settings window's Display mode

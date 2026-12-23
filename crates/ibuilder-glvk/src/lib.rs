@@ -72,23 +72,75 @@ pub struct Layer {
     pub shaders: usize,
 }
 
+/// Removes the staging copies (`msl.tmp.<pid>`, `air.tmp[.<pid>]`, `<table>.part.<pid>`) a killed earlier process left in `dir`: nothing reads
+/// them and each holds a whole shader set. This process's own are left to [`Layer::write`] and [`Layer::write_air`].
+fn sweep_stale_staging(dir: &Path, table: &str) {
+    let pid = std::process::id().to_string();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let table_part = format!("{table}.part.");
+    for e in rd.flatten() {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        let rest = ["msl.tmp.", "air.tmp.", table_part.as_str()]
+            .iter()
+            .find_map(|p| n.strip_prefix(p));
+        let stale = match rest {
+            Some(r) => r != pid,
+            None => n == "air.tmp",
+        };
+        if stale {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+        }
+    }
+}
+
 impl Layer {
-    /// `<out>/<api>/<api>_shaders.tsv` and `<out>/<api>/msl/<name>.metal`. Files are written whole; an existing `msl/` folder is replaced, an existing `air/` removed.
+    /// `<out>/<api>/<api>_shaders.tsv` and `<out>/<api>/msl/<name>.metal`. Files are staged and swapped atomically; an existing `air/` is removed only once the new `msl/` and table are ready.
     pub fn write(&self, out: &Path) -> std::io::Result<()> {
         let dir = out.join(self.api.dir());
+        std::fs::create_dir_all(&dir)?;
+        sweep_stale_staging(&dir, self.api.table_name());
         let msl = dir.join("msl");
+        let msl_tmp = dir.join(format!("msl.tmp.{}", std::process::id()));
+        if msl_tmp.exists() {
+            let _ = std::fs::remove_dir_all(&msl_tmp);
+        }
+        let table_dst = dir.join(self.api.table_name());
+        let table_tmp = dir.join(format!(
+            "{}.part.{}",
+            self.api.table_name(),
+            std::process::id()
+        ));
+        let stage_res: std::io::Result<()> = (|| {
+            std::fs::create_dir_all(&msl_tmp)?;
+            for (name, text) in &self.msl {
+                std::fs::write(msl_tmp.join(name), text.as_bytes())?;
+            }
+            std::fs::write(&table_tmp, self.table.as_bytes())?;
+            Ok(())
+        })();
+        if let Err(e) = stage_res {
+            let _ = std::fs::remove_dir_all(&msl_tmp);
+            let _ = std::fs::remove_file(&table_tmp);
+            return Err(e);
+        }
         if msl.is_dir() {
             std::fs::remove_dir_all(&msl)?;
         }
+        std::fs::rename(&msl_tmp, &msl)?;
+        std::fs::rename(&table_tmp, &table_dst)?;
         // an `air/` of an earlier library would shadow the new Metal source ([`Layer::write_air`] makes the new one)
         if dir.join("air").is_dir() {
             std::fs::remove_dir_all(dir.join("air"))?;
         }
-        std::fs::create_dir_all(&msl)?;
-        for (name, text) in &self.msl {
-            std::fs::write(msl.join(name), text.as_bytes())?;
-        }
-        std::fs::write(dir.join(self.api.table_name()), self.table.as_bytes())
+        Ok(())
     }
 
     /// `<out>/<api>/air/<name>.metallib` for every function of [`Layer::air`] the AIR compiler `translate` makes (`(&AirJob, function name)` -> the `.metallib`, or why
@@ -100,9 +152,6 @@ impl Layer {
         translate: &air::TranslateFn,
     ) -> std::io::Result<(usize, Vec<(String, String)>)> {
         let dir = out.join(self.api.dir()).join("air");
-        if dir.is_dir() {
-            std::fs::remove_dir_all(&dir)?;
-        }
         let made: Vec<(String, Result<Vec<u8>, String>)> = {
             use rayon::prelude::*;
             self.air
@@ -113,7 +162,9 @@ impl Layer {
                 })
                 .collect()
         };
-        let tmp_dir = out.join(self.api.dir()).join("air.tmp");
+        let tmp_dir = out
+            .join(self.api.dir())
+            .join(format!("air.tmp.{}", std::process::id()));
         if tmp_dir.exists() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
@@ -132,6 +183,9 @@ impl Layer {
                     }
                     Err(e) => refused.push((name, e)),
                 }
+            }
+            if dir.is_dir() {
+                std::fs::remove_dir_all(&dir)?;
             }
             if n > 0 {
                 std::fs::rename(&tmp_dir, &dir)?;
@@ -257,5 +311,47 @@ mod tests {
         assert!(!out.join("vk/air").exists());
         assert!(out.join("vk/msl/b.metal").is_file());
         std::fs::remove_dir_all(&out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stale_staging_tests {
+    use super::sweep_stale_staging;
+
+    #[test]
+    fn sweep_keeps_live_files_and_own_staging() {
+        let dir = std::env::temp_dir().join(format!("glvk-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pid = std::process::id();
+        for d in [
+            "msl",
+            "air",
+            "msl.tmp.1",
+            "air.tmp",
+            &format!("msl.tmp.{pid}"),
+        ] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in [
+            "vk_shaders.tsv",
+            "vk_shaders.tsv.part.1",
+            &format!("vk_shaders.tsv.part.{pid}"),
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        sweep_stale_staging(&dir, "vk_shaders.tsv");
+        for gone in ["msl.tmp.1", "air.tmp", "vk_shaders.tsv.part.1"] {
+            assert!(!dir.join(gone).exists(), "{gone}");
+        }
+        for kept in [
+            "msl",
+            "air",
+            "vk_shaders.tsv",
+            &format!("msl.tmp.{pid}"),
+            &format!("vk_shaders.tsv.part.{pid}"),
+        ] {
+            assert!(dir.join(kept).exists(), "{kept}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

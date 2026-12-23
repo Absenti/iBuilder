@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 66c2cf0..38b468c 100644
+index 176a20e9..bcc1cd62 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -28037,7 +28037,36 @@ static void fbd_written(id t) {
+@@ -30316,7 +30316,36 @@ static void fbd_written(id t) {
          if (e->inc && (e->src == b || (e->heap && h && e->heap == h))) e->dfull = 1;
      }
  }
@@ -39,7 +40,7 @@ index 66c2cf0..38b468c 100644
      if ((!g_fbd_any && !g_fb_pool_root) || !d) return;
      id<MTLTexture> dt = d.depthAttachment.texture, st = d.stencilAttachment.texture;
      if (d.depthAttachment.resolveTexture) fbd_written(d.depthAttachment.resolveTexture);
-@@ -36814,6 +36840,12 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
+@@ -39334,6 +39363,12 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
  static id<MTL4Compiler> g_fx_comp;
  static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
  static int fg_on(void); static double fg_fixed_scale(void);
@@ -52,7 +53,7 @@ index 66c2cf0..38b468c 100644
  static int fx_mode(void) {
      if (g_fx_mode >= 0) return g_fx_mode;
      const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
-@@ -36823,6 +36855,7 @@ static int fx_mode(void) {
+@@ -39343,6 +39378,7 @@ static int fx_mode(void) {
      if (!v && fg_on() && fg_fixed_scale() > 0 && fg_fixed_scale() < 1.0) { v = 1; MLOG("present upscaling: metalfx, as frame generation scales its frames below shown size (DM_FRAMEGEN_SCALE)"); }
      if (v && !(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = 0; }
      MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
@@ -60,7 +61,7 @@ index 66c2cf0..38b468c 100644
      return g_fx_mode = v;
  }
  // DM_FX_DYNIN=1 (0547, off by default; blueprint 4.3): dynamic resolution moves the content rectangle of the window texture (the game's crop) every few frames, and a spatial scaler made for the
-@@ -36870,6 +36903,110 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+@@ -39390,6 +39426,110 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
      [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
      [ce endEncoding];
  }
@@ -171,7 +172,7 @@ index 66c2cf0..38b468c 100644
  // Encodes the upscale of the rectangle r of raw into cb (see above). Returns the scaled picture, which the present pass draws 1:1 into vp; or the canvas, when the scaler wrote it
  // (*wrote = 1: no pass); or nil (the bilinear pass). canvas: the present's target when the picture fills it unflipped (else nil), written by the scaler where it takes it.
  // remake_wait: fx is the present thread's, whose textures presents still on the GPU may read: a new scaler waits for them and for FX_REMAKE_PRESENTS presents since the last.
-@@ -36916,8 +37053,11 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+@@ -39436,8 +39576,11 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
      // The scaler after the queue's earlier work (the frame's rendering, the last present's scaler): behind the copy of the crop, or reading in place behind one word (mfx_order)
      mfx_order(cb, raw, MTLOriginMake(r[0], r[1], 0), MTLSizeMake(cw, ch, 1), in_place ? nil : in);
      if (!in_place && (cw != sw || ch != sh)) fx_edge(cb, raw, r, in);   // DM_FX_DYNIN only: a content smaller than the scaler's input (the legacy scaler is made for the content)
@@ -185,10 +186,10 @@ index 66c2cf0..38b468c 100644
      if (in_place && !fx->in_place_n++ && remake_wait) MLOG("present upscaling: MetalFX reads the presented texture itself (%lux%lu), no copy (DM_FX_INPLACE=0 copies it)", (unsigned long)cw, (unsigned long)ch);
      if (direct && !fx->direct_n++ && remake_wait) MLOG("present upscaling: MetalFX writes the drawable itself (%lux%lu), no present pass after it (DM_FX_DIRECT=0 keeps the pass)", (unsigned long)ow, (unsigned long)oh);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 1ef4acd..b3d7394 100644
+index e9240a9b..a083acb7 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1046,6 +1046,14 @@ check_t_fx_dynin: t_fx_dynin
+@@ -1053,6 +1053,14 @@ check_t_fx_dynin: t_fx_dynin
  	DM_FX_DYNIN=1 DM_NVN_ENC_THREAD=0 ./t_fx_dynin
  	DM_FX_DYNIN=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_fx_dynin
  	DM_NVN_ENC_THREAD=0 ./t_fx_dynin
@@ -205,7 +206,7 @@ index 1ef4acd..b3d7394 100644
  	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_copy_alias
 diff --git a/dm/gfx/tests/t_mfx_temporal.m b/dm/gfx/tests/t_mfx_temporal.m
 new file mode 100644
-index 0000000..3a34f6f
+index 00000000..3a34f6f8
 --- /dev/null
 +++ b/dm/gfx/tests/t_mfx_temporal.m
 @@ -0,0 +1,152 @@

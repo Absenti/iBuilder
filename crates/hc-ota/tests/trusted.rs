@@ -161,7 +161,10 @@ fn installing_writes_the_profile_and_the_registry_and_refuses_an_older_one() {
     let v3 = verify_trusted(&make_pack(tmp.p(), &seed(1), 3), &trust).unwrap();
     let done = install_trusted(&docs, &v3, 1_700_000_000).unwrap();
     assert_eq!(done.record.profiles[0].action, "create");
-    assert!(docs.join("games/0100AAAAAAAAAAAA/game.tsv").is_file());
+    assert!(
+        docs.join("profile-packs/0100AAAAAAAAAAAA/game.tsv")
+            .is_file()
+    );
     let reg = registry(&docs);
     assert_eq!(reg.len(), 1);
     assert_eq!(
@@ -187,11 +190,11 @@ fn installing_writes_the_profile_and_the_registry_and_refuses_an_older_one() {
             .action,
         "replace"
     );
-    let before = fs::read(docs.join("games/0100AAAAAAAAAAAA/game.tsv")).unwrap();
+    let before = fs::read(docs.join("profile-packs/0100AAAAAAAAAAAA/game.tsv")).unwrap();
     let older = verify_trusted(&make_pack(tmp.p(), &seed(1), 2), &trust).unwrap();
     assert!(install_trusted(&docs, &older, 1_700_000_300).is_err());
     assert_eq!(
-        fs::read(docs.join("games/0100AAAAAAAAAAAA/game.tsv")).unwrap(),
+        fs::read(docs.join("profile-packs/0100AAAAAAAAAAAA/game.tsv")).unwrap(),
         before
     );
     assert_eq!(registry(&docs)[0].version, 4);

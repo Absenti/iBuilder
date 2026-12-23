@@ -34,6 +34,8 @@ pub struct Ctx {
     pub stats: BuildStats,
     /// the modules this process rewrote (not taken from the cache)
     pub rewrite_ran: Vec<String>,
+    /// the enabled mods' signature stage 2 of this run read (`mods::finish_rewrite`; `Some(None)`: it could not be computed): recorded as applied when the framework is stamped
+    pub mods_seen: Option<Option<String>>,
     /// `SHADER_PACKS`: `Documents/shaders`, or the bundle's own folder for an exported game
     pub shader_packs: PathBuf,
     /// the run's own cancel token (`ibuilder_cancel(handle)`); the process-wide request (`stop`) is read beside it
@@ -55,6 +57,8 @@ pub struct Ctx {
     pub gpu_without_bc: bool,
     /// When stage 3 assembled and signed `DmGameProbe.framework` early for Oodle decoding, stage 4 reuses it instead of re-assembling.
     pub preassembled: Option<(PathBuf, PathBuf)>,
+    /// Stage 3 left what it made beside the game's library (`shaders::STAGED`): `shaders::commit_library` puts it in place once stage 4 is done.
+    pub staged_library: bool,
 }
 
 /// What an adapter sees of the context (a shared view, so the context stays free to be borrowed mutably around the call).
@@ -228,6 +232,7 @@ impl CtxBuilder {
             timing,
             stats: BuildStats::new(),
             rewrite_ran: Vec::new(),
+            mods_seen: None,
             shader_packs,
             cancel: Arc::new(AtomicBool::new(false)),
             adapters: self.adapters.unwrap_or_else(Adapters::unwired),
@@ -238,6 +243,7 @@ impl CtxBuilder {
             relaxed_jit: false,
             gpu_without_bc: self.gpu_without_bc,
             preassembled: None,
+            staged_library: false,
         }
     }
 }

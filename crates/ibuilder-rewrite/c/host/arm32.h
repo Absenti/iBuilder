@@ -122,6 +122,7 @@ extern int g_is_arm32;
 extern uint8_t *g_guest32_base;
 extern arm32_mod_desc_t *g_arm32_mod_dir[65536];
 void arm32_runtime_init(void);
+void arm32_teardown(void);
 void arm32_register_module(arm32_mod_desc_t *desc);
 arm32_ctx_t *arm32_thread_ctx(void);
 void arm32_thread_init(uint32_t stack_top32);
@@ -137,6 +138,7 @@ int arm32_hle_implements(const char *name);
 __attribute__((weak)) int g_is_arm32;
 __attribute__((weak)) uint8_t *g_guest32_base;
 __attribute__((weak)) void arm32_runtime_init(void) {}
+__attribute__((weak)) void arm32_teardown(void) {}
 __attribute__((weak)) void arm32_register_module(arm32_mod_desc_t *desc) { (void)desc; }
 __attribute__((weak)) arm32_ctx_t *arm32_thread_ctx(void) { return NULL; }
 __attribute__((weak)) void arm32_thread_init(uint32_t stack_top32) { (void)stack_top32; }

@@ -482,7 +482,13 @@ fn send_error(stream: &mut TcpStream, code: u16, msg: &str) -> Result<()> {
     Frame::error(code, msg)?.write_to(stream)
 }
 
-struct DeadlineReader<'a>(&'a mut TcpStream, std::time::Instant);
+pub(crate) struct DeadlineReader<'a>(pub(crate) &'a mut TcpStream, pub(crate) std::time::Instant);
+
+impl<'a> DeadlineReader<'a> {
+    pub(crate) fn new(stream: &'a mut TcpStream, timeout: Duration) -> Self {
+        Self(stream, std::time::Instant::now() + timeout)
+    }
+}
 
 impl std::io::Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -499,9 +505,18 @@ impl std::io::Read for DeadlineReader<'_> {
     }
 }
 
+impl std::io::Write for DeadlineReader<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 fn read_frame_with_deadline(stream: &mut TcpStream, timeout: Duration) -> Result<Frame> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut reader = DeadlineReader(stream, deadline);
+    let mut reader = DeadlineReader::new(stream, timeout);
     Frame::read_from(&mut reader)
 }
 

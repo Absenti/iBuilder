@@ -473,17 +473,20 @@ pub fn site_gate(rw: &mut Rw, ins: &Ins, kind: &'static str, arg: i64) -> Res<i6
     Ok(start)
 }
 
+/// What `site_obs` emits after returning from the host gate callback.
+#[derive(Clone, Copy, Debug)]
+pub enum ObsReplay {
+    /// Replay the original instruction `word`.
+    Original,
+    /// Do not replay the original instruction (the callback writes the target register(s) directly).
+    Skip,
+    /// `emit_ue_malloc_publication`: publish the host-initialized object `(allocator, got_slot)`.
+    UePublish(i64, i64),
+}
+
 /// Observation gate: original entry instruction -> enter the host gate (arg = observation number) -> restore x29/x30 ->
-/// execute the original instruction -> jump back to off+4.
-/// `site_obs(off, oid, word, replay)`: `publish` is `emit_ue_malloc_publication`'s (allocator, GOT slot), replayed in
-/// place of the original instruction (a cut constructor call)
-pub fn site_obs(
-    rw: &mut Rw,
-    off: i64,
-    oid: i64,
-    word: u32,
-    publish: Option<(i64, i64)>,
-) -> Res<i64> {
+/// execute `replay` -> jump back to off+4.
+pub fn site_obs(rw: &mut Rw, off: i64, oid: i64, word: u32, replay: ObsReplay) -> Res<i64> {
     let ins = dis(word, off)?;
     let m = ins.mn();
     if matches!(
@@ -504,9 +507,10 @@ pub fn site_obs(
     rw.emit(asm::blr(30));
     let ret = rw.here();
     rw.emit(asm::ldp_post(29, 30, 31, 16));
-    match publish {
-        None => rw.emit(word),
-        Some((allocator, got)) => {
+    match replay {
+        ObsReplay::Original => rw.emit(word),
+        ObsReplay::Skip => {}
+        ObsReplay::UePublish(allocator, got) => {
             // The skipped BL may clobber x16/x17. Publish the host-initialized object in x0, then the address of its slot through the guest's relocated GOT entry.
             let w = asm::adrp(16, rw.here(), allocator)?;
             rw.emit(w);
@@ -617,13 +621,13 @@ pub fn stdalloc_gates(rw: &mut Rw) -> Vec<ObsRow> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::detect::unity_fps::UnityFps;
     use crate::rewriter::{Img, Options, OrdMap};
     use std::collections::{HashMap, HashSet};
 
-    fn minimal_rw<'o>(opts: &'o Options) -> Rw<'o> {
+    pub(crate) fn minimal_rw<'o>(opts: &'o Options) -> Rw<'o> {
         Rw {
             opts,
             name: "test".into(),
@@ -659,10 +663,12 @@ mod tests {
             hops: Vec::new(),
             starts: Vec::new(),
             data_blocks: Vec::new(),
+            exefs_data_ranges: Vec::new(),
             code_ranges: Vec::new(),
             kinds: Vec::new(),
             done: HashSet::new(),
             windows: Vec::new(),
+            split_windows: Vec::new(),
             retries: Vec::new(),
             jumps: OrdMap::default(),
             tabjumps: OrdMap::default(),
@@ -672,12 +678,23 @@ mod tests {
             ue_cvars: Vec::new(),
             fps_target: None,
             fps_target_f32: false,
+            lanoire_render_skip: None,
+            fps_interval_u8: None,
+            fromsoft_flipper: None,
+            nlg_limit_ms: None,
+            criterion_timing: None,
+            liquid_sites: None,
+            level5_startup: None,
             monolith_interval: None,
             ue_fixed: None,
             unity: UnityFps::default(),
             ue_malloc: None,
+            ue3_malloc: None,
             ue_region: None,
             ue_region_call: None,
+            snowdrop_sites: None,
+            monolith_region: None,
+            re_engine_region: None,
             fs_state_off: 0,
             step_max: 0,
             no_step: false,
@@ -688,6 +705,9 @@ mod tests {
             shared_stub_matches: Vec::new(),
             native_fps_blocked: false,
             match_tsv: None,
+            cheat_state_off: 0,
+            cheat_trampolines: None,
+            cheat_path: None,
             alias_applied: Vec::new(),
             fps_cuts: Vec::new(),
             spin_sites: Vec::new(),

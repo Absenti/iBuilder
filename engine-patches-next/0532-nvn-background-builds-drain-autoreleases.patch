@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_teardown_decl.inc b/dm/gfx/nvn/nvn_teardown_decl.inc
-index 0ccf487..51b8a0e 100644
+index 0ccf4871..51b8a0ee 100644
 --- a/dm/gfx/nvn/nvn_teardown_decl.inc
 +++ b/dm/gfx/nvn/nvn_teardown_decl.inc
 @@ -25,9 +25,11 @@ static inline dispatch_group_t bg_group(void) {

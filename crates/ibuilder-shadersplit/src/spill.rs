@@ -16,6 +16,14 @@ use std::path::{Path, PathBuf};
 /// bytes collected before a write (the merge appends one shader at a time)
 const BUF: usize = 4 << 20;
 
+/// Maximum open `.job` file descriptors retained by [`ShaderStore`]'s LRU handle cache.
+/// Sized to avoid open/close thrashing on multi-archive games (e.g. Pokopia) while staying
+/// well below iOS's default per-process descriptor limit (and falling back on EMFILE/ENFILE).
+#[cfg(target_os = "ios")]
+const MEMO_HANDLE_CACHE_CAP: usize = 96;
+#[cfg(not(target_os = "ios"))]
+const MEMO_HANDLE_CACHE_CAP: usize = 128;
+
 pub struct Spill {
     file: File,
     path: PathBuf,
@@ -30,6 +38,158 @@ pub struct At {
     pub off: u64,
     pub nctl: u32,
     pub ncode: u32,
+}
+
+/// Where a merged shader's bytes live on disk: either appended to the temporary [`Spill`] file
+/// (for non-memoized sources or when `JobMemo::put` failed), or referenced directly inside a
+/// committed `SSMEMO02` `.job` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderLoc {
+    Spill(At),
+    Memo {
+        job_id: u32,
+        ctl_off: u64,
+        nctl: u32,
+        code_off: u64,
+        ncode: u32,
+    },
+}
+
+/// Unified reader/writer for merged shaders backed by either [`Spill`] or committed `.job` memo
+/// files, using a bounded LRU cache of open `.job` file handles to avoid repeated open/close syscalls.
+pub struct ShaderStore {
+    spill: Spill,
+    memo_files: Vec<PathBuf>,
+    /// `(job_id, File)` ordered from least-recently-used (`0`) to most-recently-used (`len - 1`).
+    handles: Vec<(u32, File)>,
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_file(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+impl ShaderStore {
+    pub fn create(dir: &Path) -> io::Result<ShaderStore> {
+        Ok(ShaderStore {
+            spill: Spill::create(dir)?,
+            memo_files: Vec::new(),
+            handles: Vec::with_capacity(MEMO_HANDLE_CACHE_CAP),
+        })
+    }
+
+    /// Registers a committed `.job` file path and returns its compact `job_id`.
+    pub fn register_memo_file(&mut self, path: PathBuf) -> u32 {
+        let id = self.memo_files.len();
+        assert!(id <= u32::MAX as usize, "too many memo job files");
+        self.memo_files.push(path);
+        id as u32
+    }
+
+    /// Appends a non-memoized shader to the fallback [`Spill`] file.
+    pub fn append_spill(&mut self, ctl: &[u8], code: &[u8]) -> io::Result<ShaderLoc> {
+        self.spill.append(ctl, code).map(ShaderLoc::Spill)
+    }
+
+    /// Total shader bytes written (flushed + buffered) into the fallback [`Spill`] file.
+    pub fn spill_bytes(&self) -> u64 {
+        self.spill.bytes_written()
+    }
+
+    /// Number of `.job` files currently registered in this store.
+    pub fn memo_file_count(&self) -> usize {
+        self.memo_files.len()
+    }
+
+    /// Number of currently open `.job` file handles in the LRU cache.
+    pub fn open_handle_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    fn memo_file(&mut self, job_id: u32) -> io::Result<&mut File> {
+        if let Some(pos) = self.handles.iter().rposition(|(id, _)| *id == job_id) {
+            let last = self.handles.len() - 1;
+            if pos < last {
+                self.handles[pos..].rotate_left(1);
+            }
+            return Ok(&mut self.handles[last].1);
+        }
+        let path = self
+            .memo_files
+            .get(job_id as usize)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown memo job_id {job_id}"),
+                )
+            })?
+            .clone();
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) && !self.handles.is_empty() => {
+                // EMFILE (24) / ENFILE (23): release the oldest half of cached handles and retry.
+                let drop_n = (self.handles.len() / 2).max(1);
+                self.handles.drain(..drop_n);
+                File::open(&path)?
+            }
+            Err(e) => return Err(e),
+        };
+        if self.handles.len() >= MEMO_HANDLE_CACHE_CAP {
+            self.handles.remove(0);
+        }
+        self.handles.push((job_id, file));
+        Ok(&mut self.handles.last_mut().unwrap().1)
+    }
+
+    /// Reads a shader's `(ctl, code)` bytes into `buf` and returns slices borrowing from `buf`.
+    pub fn read<'a>(
+        &mut self,
+        loc: ShaderLoc,
+        buf: &'a mut Vec<u8>,
+    ) -> io::Result<(&'a [u8], &'a [u8])> {
+        match loc {
+            ShaderLoc::Spill(at) => {
+                self.spill.read(at, buf)?;
+                let nctl = at.nctl as usize;
+                Ok((&buf[..nctl], &buf[nctl..]))
+            }
+            ShaderLoc::Memo {
+                job_id,
+                ctl_off,
+                nctl,
+                code_off,
+                ncode,
+            } => {
+                let nctl_u = nctl as usize;
+                let ncode_u = ncode as usize;
+                let file = self.memo_file(job_id)?;
+                // In SSMEMO02 `code` immediately follows `ctl` after its 4-byte length prefix, so
+                // a single `read_exact_at` covers both slices without a second syscall or memmove.
+                if let Some(ctl_end) = ctl_off.checked_add(nctl as u64)
+                    && let Some(gap) = code_off.checked_sub(ctl_end)
+                    && gap <= 64
+                {
+                    let gap_u = gap as usize;
+                    let total = nctl_u + gap_u + ncode_u;
+                    buf.resize(total, 0);
+                    read_exact_at_file(file, ctl_off, buf)?;
+                    return Ok((&buf[..nctl_u], &buf[nctl_u + gap_u..total]));
+                }
+                let total = nctl_u + ncode_u;
+                buf.resize(total, 0);
+                read_exact_at_file(file, ctl_off, &mut buf[..nctl_u])?;
+                read_exact_at_file(file, code_off, &mut buf[nctl_u..total])?;
+                Ok((&buf[..nctl_u], &buf[nctl_u..total]))
+            }
+        }
+    }
 }
 
 impl Spill {
@@ -57,15 +217,24 @@ impl Spill {
         Ok(Spill {
             file,
             path,
-            buf: Vec::with_capacity(BUF),
+            buf: Vec::new(),
             flushed: 0,
         })
     }
 
+    /// Total bytes appended to this spill file so far (flushed + buffered).
+    pub fn bytes_written(&self) -> u64 {
+        self.flushed + self.buf.len() as u64
+    }
+
     /// Appends a shader and returns where it is
     pub fn append(&mut self, ctl: &[u8], code: &[u8]) -> io::Result<At> {
+        let need = ctl.len() + code.len();
+        if self.buf.capacity() == 0 {
+            self.buf.reserve(BUF.max(need));
+        }
         let off = self.flushed + self.buf.len() as u64;
-        if self.buf.len() + ctl.len() + code.len() > BUF {
+        if self.buf.len() + need > BUF {
             self.flush()?;
         }
         self.buf.extend_from_slice(ctl);
@@ -197,6 +366,85 @@ mod tests {
         assert!(!d.join(".split-spill-1234").exists());
         assert!(d.join("ps_data.bin").exists());
         drop(s);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shader_store_reads_memo_files_with_bounded_lru_and_zero_spill() {
+        let d = temp("store-lru");
+        let memo_dir = d.join("memo");
+        let pkg_dir = d.join("pkg");
+        fs::create_dir_all(&memo_dir).unwrap();
+        let mut store = ShaderStore::create(&pkg_dir).unwrap();
+        let mut locs = Vec::new();
+        let mut want = Vec::new();
+
+        // Create more distinct `.job`-like files than MEMO_HANDLE_CACHE_CAP,
+        // with both 4-byte-gap adjacent layouts and >64-byte-gap non-adjacent layouts.
+        let total_files = MEMO_HANDLE_CACHE_CAP + 16;
+        for i in 0..total_files {
+            let p = memo_dir.join(format!("job_{i}.job"));
+            let ctl: Vec<u8> = (0..64 + (i % 37)).map(|j| (i * 3 + j) as u8).collect();
+            let code: Vec<u8> = (0..128 + (i % 41) * 2)
+                .map(|j| (i * 11 + j) as u8)
+                .collect();
+            let mut raw = vec![0x55u8; 16 + (i % 7)];
+            let ctl_off = raw.len() as u64;
+            raw.extend_from_slice(&ctl);
+            if i % 5 == 0 {
+                // Force the two-read fallback path (gap > 64 bytes).
+                raw.extend_from_slice(&[0xaa; 100]);
+            } else {
+                // Standard SSMEMO02 4-byte code length prefix.
+                raw.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            }
+            let code_off = raw.len() as u64;
+            raw.extend_from_slice(&code);
+            fs::write(&p, &raw).unwrap();
+            let job_id = store.register_memo_file(p);
+            locs.push(ShaderLoc::Memo {
+                job_id,
+                ctl_off,
+                nctl: ctl.len() as u32,
+                code_off,
+                ncode: code.len() as u32,
+            });
+            want.push((ctl, code));
+        }
+
+        // No shaders appended to spill: spill stays at 0 bytes.
+        assert_eq!(store.spill_bytes(), 0);
+        assert_eq!(store.memo_file_count(), total_files);
+
+        let mut buf = Vec::new();
+        // Interleaved reads across all files exercise eviction and MRU promotion.
+        for idx in (0..total_files)
+            .chain((0..total_files).rev())
+            .chain((0..total_files).step_by(3))
+        {
+            let (ctl, code) = store.read(locs[idx], &mut buf).unwrap();
+            assert_eq!(ctl, want[idx].0.as_slice());
+            assert_eq!(code, want[idx].1.as_slice());
+            assert!(
+                store.open_handle_count() <= MEMO_HANDLE_CACHE_CAP,
+                "open handles {} exceeded cap {}",
+                store.open_handle_count(),
+                MEMO_HANDLE_CACHE_CAP
+            );
+        }
+        assert_eq!(store.open_handle_count(), MEMO_HANDLE_CACHE_CAP);
+        assert_eq!(store.spill_bytes(), 0);
+
+        // Fallback spill writes and reads still work alongside memo files.
+        let sp_ctl = vec![1u8; 40];
+        let sp_code = vec![2u8; 80];
+        let sp_loc = store.append_spill(&sp_ctl, &sp_code).unwrap();
+        assert_eq!(store.spill_bytes(), 120);
+        let (ctl, code) = store.read(sp_loc, &mut buf).unwrap();
+        assert_eq!(ctl, sp_ctl.as_slice());
+        assert_eq!(code, sp_code.as_slice());
+
+        drop(store);
         let _ = fs::remove_dir_all(&d);
     }
 }

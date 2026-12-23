@@ -56,8 +56,8 @@ enum EnvFile {
         return out
     }
 
-    static func read() -> [Assignment] {
-        guard let text = Engine.readCappedString(at: url, maxBytes: 1_048_576) else { return [] }
+    static func read(at fileURL: URL = url) -> [Assignment] {
+        guard let text = Engine.readCappedString(at: fileURL, maxBytes: 1_048_576) else { return [] }
         return parse(text)
     }
 

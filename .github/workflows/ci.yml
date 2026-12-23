@@ -77,6 +77,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check optional features (host-tools, diff, mock-stages)
+        run: |
+          cargo check -p ibuilder-glvk --features host-tools --locked
+          cargo check -p ibuilder-shaderbuild --features host-tools --locked
+          cargo check -p ibuilder-mods --features diff --locked
+          cargo check -p ibuilder-ffi --features mock-stages --locked
 
   test:
     name: test
@@ -231,6 +237,11 @@ jobs:
         run: |
           python3 -I scripts/update-source.py --file apps.json --validate
           python3 -I scripts/update-source.py --self-test
+      - name: Repository quality gates (stubs, host-surface, l10n)
+        run: |
+          scripts/gate-stubs.sh
+          scripts/gate-host-surface.sh
+          scripts/check-l10n.sh
 
   forbidden-files:
     name: forbidden-files
@@ -289,6 +300,17 @@ jobs:
         env:
           TARGETS: aarch64-apple-ios
         run: scripts/build-ios-ffi.sh "$RUNNER_TEMP/ios-ffi"
+
+  swift-tests:
+    name: swift-tests
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: scripts/gate-swift-tests.sh
+        run: scripts/gate-swift-tests.sh
 
   workflows:
     name: workflows

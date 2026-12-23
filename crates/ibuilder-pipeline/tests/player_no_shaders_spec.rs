@@ -1,5 +1,5 @@
-//! An exported game « sans les shaders » (`crates/ibuilder-export`, manifest `shaders absent`): its player has NO library, cannot translate the game's shaders
-//! (no `extract/ExeFS/main`, no translator in the IPA), and gets the library from a `<id>.shaders.tar` the main app made. What the pipeline owes it:
+//! An exported game « sans les shaders » (`crates/ibuilder-export`, manifest `shaders absent`): its player has NO library, cannot make one
+//! (no `extract/ExeFS/main` in the IPA), and gets the library from a `<id>.shaders.tar` the main app made. What the pipeline owes it:
 //! * its libraries are in the player's own writable `Documents/shaders/<cache profile>` (never taken for the read-only bundle folder);
 //! * a boot with no library is REFUSED (`RC_NO_SHADER_LIBRARY`), with a line that says what to do: it never runs blind (a black screen);
 //! * a tar in Documents is unpacked there at the boot, topped up with the game's small tables, and the game boots on it.

@@ -1110,7 +1110,9 @@ mod upstream_profiles {
         );
         // keys newer than the engine that its host never reads are taken, and named
         let d = tmp("upstream-inert");
-        let text = format!("{GAME}ios_seen_shaders\t1\njit_boot_route\tx\nnro_optional\ta b\n");
+        let text = format!(
+            "{GAME}ios_seen_shaders\t1\nnro_optional\ta b\njit_boot_route\tx\ngl_capture_route\ty\n"
+        );
         let up = upstream(
             &d,
             Some(Arc::new(FakeGitHub::with(&[("game.tsv", text.as_bytes())]))),
@@ -1122,7 +1124,8 @@ mod upstream_profiles {
         ));
         assert!(
             log.iter()
-                .any(|l| l.contains("which its host does not read: jit_boot_route, nro_optional")),
+                .any(|l| l
+                    .contains("which its host does not read: jit_boot_route, gl_capture_route")),
             "{log:#?}"
         );
         // the keys the v1.5.3 game.py reads are schema keys now: taken without a note, and checked like the rest

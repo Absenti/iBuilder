@@ -82,7 +82,7 @@ pub const CATALOGUE: &[(u32, &str, bool)] = &[
 /// | flag | switch | value | read by |
 /// |---|---|---|---|
 /// | `HYPER_EXP_MEMORYLESS_2FRAME` | `DM_NVN_MEMLESS`, `DM_NVN_MS_FUSE` | `1`, `1` | `nvn_mtl.m` (engine-patches-next/0541-0547) |
-/// | `HYPER_EXP_METALFX_UPSCALER` | `DM_PRESENT_UPSCALE`, `DM_NVN_MFX_DIRECT` | `metalfx`, `1` | `nvn_mtl.m` `fx_mode` / `fx_encode` / `up_mfx_direct` |
+/// | `HYPER_EXP_METALFX_UPSCALER` | `DM_PRESENT_UPSCALE` | `metalfx` | `nvn_mtl.m` `fx_mode` / `fx_encode` (`DM_NVN_MFX_DIRECT` retired in nxnative `bcc66f48`) |
 /// | `HYPER_EXP_SMART_MIP_DROP_8GB` | `DM_NVN_TEX_MIP_SKIP` | `1` | `nvn_mip_skip.h` (mip 0 skipped) |
 ///
 /// `HYPER_EXP_BYPASS_NEURAL_UPSCALE` is **not** here: `DM_UPSCALER=metalfx` is read by `nvn_mtl.m` `up_mfx_on`, but that path is compiled behind `DM_GAME_UPSCALER_N`, which is 0 in the generic
@@ -93,7 +93,6 @@ pub const ENGINE_ENV: &[(u32, &str, &str)] = &[
     (MEMORYLESS_2FRAME, "DM_NVN_MEMLESS", "1"),
     (MEMORYLESS_2FRAME, "DM_NVN_MS_FUSE", "1"),
     (METALFX_UPSCALER, "DM_PRESENT_UPSCALE", "metalfx"),
-    (METALFX_UPSCALER, "DM_NVN_MFX_DIRECT", "1"),
     (SMART_MIP_DROP_8GB, "DM_NVN_TEX_MIP_SKIP", "1"),
 ];
 

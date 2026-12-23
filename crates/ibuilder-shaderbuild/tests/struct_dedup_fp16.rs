@@ -12,9 +12,11 @@ use std::sync::Mutex;
 use synth::{CHAIN, key_of, scratch, tools};
 
 /// shader `i`: the same fragment shader for every even `i`, its SPIRV-Cross temporaries numbered from `100 * i` (so the texts differ); an odd `i` computes something else.
-/// `comment_on`: the index whose source carries one more comment (structurally different, never merged).
+/// `comment_on`: the index whose source carries one more comment (structurally different, never merged). `bound_apart`: the index whose reflection binds something else (never merged).
+/// Every reflection starts with the names of its shader, as `ibuilder_shader::finish` writes them: no two are the same file.
 struct Shaped {
     comment_on: Option<usize>,
+    bound_apart: Option<usize>,
 }
 
 fn index_of(key: &str) -> usize {
@@ -47,13 +49,19 @@ impl Finisher for Shaped {
         let metal = format!(
             "#include <metal_stdlib>\nusing namespace metal;\n{extra}fragment float4 main0() {{\n    float4 albedo = float4(0.8, 0.4, 0.2, 1.0);\n    float4 _{t} = float4(albedo) * {scale};\n    return _{t};\n}}\n"
         );
+        let paired = i.is_multiple_of(3).then(|| key_of(i + 1));
+        let slot = if self.bound_apart == Some(i) { 4 } else { 3 };
+        let refl = serde_json::json!({
+            "key": format!("{key}_b"), "route": "B", "chain": CHAIN, "dm_ctl": key, "source": format!("pkg#{i}"), "pc_paired": paired,
+            "stage": "ps", "bindings": [slot],
+        });
         Finished {
             status: "ok".into(),
             detail: String::new(),
             refl: None,
             outputs: vec![
                 (format!("{key}_b.metal"), metal.into_bytes()),
-                (format!("{key}_b.json"), b"{\"n\": 1}\n".to_vec()),
+                (format!("{key}_b.json"), refl.to_string().into_bytes()),
             ],
             ps_locs: BTreeSet::new(),
             log: Vec::new(),
@@ -111,7 +119,10 @@ fn count(hay: &[u8], needle: &str) -> usize {
 fn both_passes_are_off_by_default_and_change_nothing() {
     let root = scratch("sdf-off");
     synth::write_game(&root, "G", 8);
-    let fin = Shaped { comment_on: None };
+    let fin = Shaped {
+        comment_on: None,
+        bound_apart: None,
+    };
     let (r, log) = run(&options(&root, "out"), &fin);
     let img = fs::read(&r.image).unwrap();
     assert_eq!(count(&img, "half4 albedo"), 0);
@@ -126,7 +137,10 @@ fn both_passes_are_off_by_default_and_change_nothing() {
 fn fp16_relax_rewrites_the_safe_pixel_shader_temporaries() {
     let root = scratch("sdf-fp16");
     synth::write_game(&root, "G", 8);
-    let fin = Shaped { comment_on: None };
+    let fin = Shaped {
+        comment_on: None,
+        bound_apart: None,
+    };
     let mut o = options(&root, "out");
     o.fp16_relax = true;
     let (r, log) = run(&o, &fin);
@@ -147,9 +161,10 @@ fn struct_dedup_merges_only_structurally_identical_sources() {
     let root = scratch("sdf-dedup");
     let n = 8;
     synth::write_game(&root, "G", n);
-    // shader 2 carries a comment: it stays itself. Even shaders 0, 4, 6 are one shape (2 merge into the first), odd 1, 3, 5, 7 another (3 merge).
+    // shader 2 carries a comment, shader 5 binds something else: they stay themselves. Even shaders 0, 4, 6 are one shape (2 merge into the first), odd 1, 3, 7 another (2 merge).
     let fin = Shaped {
         comment_on: Some(2),
+        bound_apart: Some(5),
     };
     let mut o = options(&root, "out");
     o.struct_dedup = true;
@@ -157,7 +172,7 @@ fn struct_dedup_merges_only_structurally_identical_sources() {
     assert!(
         log.iter()
             .any(|l| l
-                == "struct dedup: 5 .metal source(s) replaced by a structurally identical one"),
+                == "struct dedup: 4 .metal source(s) replaced by a structurally identical one"),
         "{log:?}"
     );
     let img = fs::read(&r.image).unwrap();
@@ -172,5 +187,5 @@ fn struct_dedup_merges_only_structurally_identical_sources() {
             .count()
     };
     assert_eq!(distinct(&plain), n);
-    assert_eq!(distinct(&img), n - 5);
+    assert_eq!(distinct(&img), n - 4);
 }

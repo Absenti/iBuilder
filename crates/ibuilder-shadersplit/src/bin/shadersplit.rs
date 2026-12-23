@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! shadersplit --romfs RomFS.img --main ExeFS/main --pkg out/pkg --tables out/tables --profile <folder with <title id>/game.tsv> --game <title id>
-//!             [--jobs 8] [--memo <folder>] [--dlc a.img,b.img] [--update-romfs RomFS2 --update-main main2] [--glslc-capture dir] [--nro-dir dir]
+//!             [--jobs 8] [--memo <folder>] [--dlc a.img,b.img] [--sibling-roms a.img,b.img] [--update-romfs RomFS2 --update-main main2] [--glslc-capture dir] [--nro-dir dir]
 //!             [--registered shader_map.tsv] [--record split.record] [--glslc-play captures.json] [--carve | --no-carve]
 //! ```
 
@@ -85,9 +85,10 @@ fn main() {
     let mut a = std::env::args().skip(1);
     let (mut romfs, mut main_nso, mut pkg, mut tables, mut profile, mut game) =
         (None, None, None, None, None, None);
-    let (mut jobs, mut memo, mut dlc, mut cap, mut nro) = (
+    let (mut jobs, mut memo, mut dlc, mut sibling_roms, mut cap, mut nro) = (
         8usize,
         None::<PathBuf>,
+        Vec::<PathBuf>::new(),
         Vec::<PathBuf>::new(),
         None::<PathBuf>,
         None::<PathBuf>,
@@ -121,6 +122,27 @@ fn main() {
                     .map(PathBuf::from)
                     .collect()
             }
+            "--sibling-roms" => {
+                let raw = v();
+                let trimmed = raw.trim();
+                if trimmed.starts_with('[') {
+                    let parsed: Vec<String> = serde_json::from_str(trimmed)
+                        .unwrap_or_else(|e| usage(&format!("--sibling-roms invalid JSON: {e}")));
+                    sibling_roms.extend(
+                        parsed
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from),
+                    );
+                } else {
+                    sibling_roms.extend(
+                        trimmed
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from),
+                    );
+                }
+            }
             "--update-romfs" => up_romfs.push(PathBuf::from(v())),
             "--update-main" => up_main.push(PathBuf::from(v())),
             "--glslc-capture" => cap = Some(PathBuf::from(v())),
@@ -153,6 +175,7 @@ fn main() {
         o.versions.push((r, m));
     }
     o.dlc = dlc.iter().map(|p| p.as_path()).collect();
+    o.sibling_roms = sibling_roms.iter().map(|p| p.as_path()).collect();
     o.jobs = jobs;
     o.memo_dir = memo.as_deref();
     o.glslc_capture = cap.as_deref();

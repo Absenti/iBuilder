@@ -56,7 +56,7 @@ pub fn wired() -> Vec<&'static str> {
         v.push("Switch 2 package reader (ibuilder-nup)");
     }
     if cfg!(feature = "nsp") {
-        v.push(".nsp/.xci package reader (hc-vfs)");
+        v.push(".nsp/.xci package reader + unpacked dump reader (hc-vfs)");
     }
     if cfg!(feature = "shaders") {
         v.push("shader build + live (ibuilder-shaderbuild)");
@@ -102,6 +102,7 @@ pub fn real_adapters(identifier: &str) -> Adapters {
     #[cfg(feature = "nsp")]
     {
         a.nsp = Some(Arc::new(RustNsp));
+        a.dump = Some(Arc::new(RustDump));
     }
     #[cfg(feature = "shaders")]
     {
@@ -263,6 +264,10 @@ pub struct RustRewriter;
 
 #[cfg(feature = "rewrite")]
 impl Rewriter for RustRewriter {
+    fn code_version(&self) -> &str {
+        ibuilder_rewrite::code_version()
+    }
+
     fn rewrite(&self, req: &RewriteRequest<'_>, v: &View<'_>) -> Result<()> {
         use std::io::Write;
         // paches/engine/0301: DM_REWRITE_JOBS below 1 is refused by `patch_nso.py` with `sys.exit`, which `pyrewrite_driver.run_once` turns into an ordinary error
@@ -305,6 +310,8 @@ impl Rewriter for RustRewriter {
             ],
             apple_silicon_turbo: turbo,
             target_aspect,
+            exefs_orig: req.exefs_orig.map(Path::to_path_buf),
+            cheat_dir: req.cheat_dir.map(Path::to_path_buf),
             ..Default::default()
         };
         let pool = rayon::ThreadPoolBuilder::new()
@@ -343,11 +350,88 @@ impl Rewriter for RustRewriter {
         if let Some(m) = &r.match_tsv {
             std::fs::write(p("match.tsv"), m).map_err(|e| io("match.tsv", e))?;
         }
+        if let Some(t) = &r.cheat_trampolines {
+            std::fs::write(req.out_dir.join("cheat_trampolines.tsv"), t)
+                .map_err(|e| io("cheat_trampolines.tsv", e))?;
+        }
         if let Some(b) = &r.build_src {
             std::fs::write(req.out_dir.join("build_src.sha256"), b)
                 .map_err(|e| io("build_src.sha256", e))?;
         }
         Ok(())
+    }
+
+    fn romfs_files(&self, romfs: &Path, v: &View<'_>) -> Result<Option<Vec<RomfsFile>>> {
+        #[cfg(feature = "shadersplit")]
+        {
+            use ibuilder_shadersplit::image::{ImageFile, Loc, is_image, walk_dir};
+            use ibuilder_shadersplit::source::{FileSource, Source};
+
+            struct LocRead(Loc);
+            impl RomfsRead for LocRead {
+                fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                    match &self.0 {
+                        Loc::Image {
+                            file,
+                            off: base,
+                            len,
+                        } => {
+                            if off >= *len || buf.is_empty() {
+                                return Ok(0);
+                            }
+                            let n = buf.len().min((*len - off) as usize);
+                            file.read_at(base + off, &mut buf[..n])
+                        }
+                        Loc::Path(p, _) => FileSource::open(p)?.read_at(off, buf),
+                    }
+                }
+            }
+
+            let entries = if romfs.is_file() {
+                prepare_romfs_main(romfs, v)?;
+                if !is_image(romfs) {
+                    return Ok(None);
+                }
+                let img = Arc::new(ImageFile::open(romfs).map_err(PipelineError::failed)?);
+                img.files()
+            } else if romfs.is_dir() {
+                walk_dir(romfs)
+                    .map_err(|e| PipelineError::io(format!("walk {}", romfs.display()), e))?
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(
+                entries
+                    .into_iter()
+                    .map(|e| RomfsFile {
+                        path: e.rel,
+                        len: e.loc.len(),
+                        data: Arc::new(LocRead(e.loc)),
+                    })
+                    .collect(),
+            ))
+        }
+        #[cfg(not(feature = "shadersplit"))]
+        {
+            let _ = (romfs, v);
+            Ok(None)
+        }
+    }
+
+    fn zstd_decompress(&self, data: &[u8], dict: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        #[cfg(feature = "shadersplit")]
+        {
+            use ibuilder_shadersplit::zstd::{Ruzstd, Zstd};
+            Ruzstd
+                .decompress(data, dict, None)
+                .map(Some)
+                .map_err(PipelineError::failed)
+        }
+        #[cfg(not(feature = "shadersplit"))]
+        {
+            let _ = (data, dict);
+            Ok(None)
+        }
     }
 }
 
@@ -360,14 +444,29 @@ pub struct RustAssembler;
 #[cfg(feature = "macho")]
 impl Assembler for RustAssembler {
     fn assemble(&self, req: &AssembleRequest<'_>, _v: &View<'_>) -> Result<AssembleInfo> {
-        use ibuilder_macho::assemble::{Game, assemble_files};
+        use ibuilder_macho::assemble::{Game, assemble_files, assemble_multi_files};
         build_pool();
         let game = Game::Dir {
             dir: req.flat.to_path_buf(),
             modules: req.modules.to_vec(),
         };
-        let r = assemble_files(req.host, req.out, &game, "")
-            .map_err(|e| PipelineError::failed(e.to_string()))?;
+        let r = if req.extra_programs.is_empty() {
+            assemble_files(req.host, req.out, &game, req.tag)
+        } else {
+            let mut programs: Vec<(&str, Game)> = Vec::with_capacity(1 + req.extra_programs.len());
+            programs.push((req.tag, game));
+            for p in req.extra_programs {
+                programs.push((
+                    p.tag.as_str(),
+                    Game::Dir {
+                        dir: p.flat.clone(),
+                        modules: p.modules.clone(),
+                    },
+                ));
+            }
+            assemble_multi_files(req.host, req.out, &programs)
+        }
+        .map_err(|e| PipelineError::failed(e.to_string()))?;
         Ok(AssembleInfo {
             ncmds: Some(r.info.n_load_commands as u32),
         })
@@ -437,6 +536,16 @@ impl NupReader for RustNup {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let nup_program = match v.cfg.get_nonempty("nup_program") {
+            Some(s) => Some(s.parse::<u32>().map_err(|_| {
+                PipelineError::failed(format!("invalid nup_program {s:?}: expected an integer"))
+            })?),
+            None => None,
+        };
+        let nup_version = match v.cfg.get_nonempty("nup_version") {
+            Some(s) => Some(parse_nup_version(s).map_err(PipelineError::failed)?),
+            None => None,
+        };
         let nup = Nup::open(&path).map_err(|e| PipelineError::failed(e.to_string()))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let mut opts = Options {
@@ -486,7 +595,15 @@ impl NupReader for RustNup {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             });
-            let r = extract_application(&path, &extract, Some(&aoc), None, None, Some(nup), &opts);
+            let r = extract_application(
+                &path,
+                &extract,
+                Some(&aoc),
+                nup_program,
+                nup_version,
+                Some(nup),
+                &opts,
+            );
             done.store(true, Ordering::Relaxed);
             r
         });
@@ -494,6 +611,37 @@ impl NupReader for RustNup {
         match result {
             Ok(x) => {
                 log.line(&format!("nup: image {} ({} DLC)", x.how.as_str(), x.dlc));
+                let say = |l: &str| log.line(l);
+                #[cfg(feature = "nsp")]
+                if !v.cfg.nsp_dlc().is_empty() {
+                    let (_, keys) = load_prod_keys(v)?;
+                    let direct = romfs_source_asked(v);
+                    stage_nup_attached_dlc(
+                        v,
+                        &keys,
+                        &extract,
+                        x.application,
+                        &x.title_id,
+                        x.dlc > 0,
+                        direct,
+                        &say,
+                    )?;
+                }
+                // no DLC inside the .nup and none attached: the images of DLC attached to an earlier build go, so a DLC taken off the game's page is not
+                // mounted by the next one (as stage_dlc does for a .nsp with an empty list)
+                if x.dlc == 0 && v.cfg.nsp_dlc().is_empty() {
+                    let gone =
+                        ibuilder_nup::dlc::prune(&v.docs.game_dir(&x.title_id).join("aoc"), &[]);
+                    if !gone.is_empty() {
+                        say(&format!(
+                            "dlc: images of DLC no longer attached removed (index {gone:?})"
+                        ));
+                    }
+                }
+                if let Some(aoc_src) = v.cfg.get_nonempty("aoc_dir") {
+                    let aoc_dst = v.docs.game_dir(&x.title_id).join("aoc");
+                    stage_aoc_dir(Path::new(aoc_src), &aoc_dst, &say)?;
+                }
                 Ok(x.title_id)
             }
             Err(ibuilder_nup::Error::Cancelled) => Err(PipelineError::failed(
@@ -502,6 +650,22 @@ impl NupReader for RustNup {
             Err(e) => Err(PipelineError::failed(e.to_string())),
         }
     }
+}
+
+/// Parse a `.nup` version selector (`base` -> 0, `v<N>` / `V<N>` -> N, or `<N>` -> N).
+#[cfg(feature = "nup")]
+pub fn parse_nup_version(s: &str) -> std::result::Result<u32, String> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("base") {
+        return Ok(0);
+    }
+    let digits = t
+        .strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t);
+    digits
+        .parse::<u32>()
+        .map_err(|_| format!("invalid nup_version {s:?}: expected 'base', 'v<N>', or an integer"))
 }
 
 /// The reader's lines so far, to the pipeline's log. The batch is taken under the lock and logged after it: the log is the app's callback, and the reader's threads push their lines under
@@ -996,10 +1160,20 @@ impl NspReader for RustNsp {
         // is written (blueprint §5.1.1): a corrupt or mis-decrypted ExeFS fails stage 1 by name.
         // hc-vfs writes the ExeFS and the control data only: its RomFS.img would be the raw Nintendo RomFS, which no reader of the chain nor the host reads. The image is
         // written below, as the DMROMFS1 every reader takes (romfs_nca::write_image), or it is the descriptor above.
-        let opts = Options::with_say(&say)
+        let allow_damaged = v
+            .cfg
+            .get_nonempty("allow_damaged")
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+        let mut opts = Options::with_say(&say)
             .with_exefs_verification()
             .without_romfs()
             .for_title(title);
+        opts.extract_html = true;
+        let opts = if allow_damaged {
+            opts.allowing_damaged()
+        } else {
+            opts
+        };
         let report = match &update {
             None => extract::extract_to_with(&path, &keys, &extract_out, &opts),
             Some(u) => extract::extract_with_update_with(&path, u, &keys, &extract_out, &opts),
@@ -1010,6 +1184,12 @@ impl NspReader for RustNsp {
             }
             PipelineError::failed(format!("{name}: {e}"))
         })?;
+        if !report.damaged.is_empty() {
+            v.log.line(&format!(
+                "nsp: allow_damaged: tolerated {} integrity mismatch(es)",
+                report.damaged.len()
+            ));
+        }
         // the RomFS and the ExeFS must name the same programme (they share the chooser; a mismatch would boot one game's code over another's data)
         let same_programme = |src: &hc_vfs::extract::LogicalSource| {
             src.title_id == report.title_id
@@ -1029,7 +1209,13 @@ impl NspReader for RustNsp {
             direct = None;
         }
         let mut full_image = None;
-        if direct.is_none() {
+        let mut empty_romfs_bytes: Option<u64> = None;
+        if direct.is_none() && report.no_romfs {
+            remove_descriptor(&image);
+            let bytes = ibuilder_nup::romfs_nca::write_empty_image(&image)
+                .map_err(|e| PipelineError::failed(format!("{name}: RomFS.img: {e}")))?;
+            empty_romfs_bytes = Some(bytes);
+        } else if direct.is_none() {
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
@@ -1094,6 +1280,12 @@ impl NspReader for RustNsp {
                 d.sidecar_len
             ));
         }
+        if let Some(bytes) = empty_romfs_bytes {
+            v.log.line(&format!(
+                "nsp: RomFS.img: DMROMFS1 vide ({bytes} bytes : {} n'a pas de section RomFS)",
+                report.program
+            ));
+        }
         if let Some((r, secs)) = &full_image {
             v.log.line(&format!(
                 "nsp: RomFS.img: DMROMFS1, {} files, {} directories, {} bytes ({} bytes of RomFS{}), written in {secs:.1}s by {} decoding threads",
@@ -1130,10 +1322,410 @@ impl NspReader for RustNsp {
             report.program,
             t0.elapsed().as_secs_f64()
         ));
+        // Multi-program applications (e.g. collections with index > 0 sibling programs): extract each sibling's ExeFS and RomFS into
+        // `<extract_out>/program/<idx>/` (so `shaders.rs`'s `discover_sibling_roms` picks up their RomFS automatically) and write
+        // `<extract_out>/programs.txt` listing program indices and title IDs.
+        stage_sibling_programs(
+            v,
+            &keys,
+            &extract_out,
+            &path,
+            update.as_deref(),
+            report.title_id,
+            asked,
+            &say,
+        )?;
         // the DLC the player attached (config `nsp_dlc`), paired with this game by title id: aoc/<index>.img, the folder the host's add-on content service reads
         stage_dlc(v, &keys, &extract_out, &path, report.title_id, asked, &say)?;
+        if let Some(aoc_src) = v.cfg.get_nonempty("aoc_dir") {
+            let aoc_dst = v
+                .docs
+                .game_dir(&format!("{:016X}", report.title_id))
+                .join("aoc");
+            stage_aoc_dir(Path::new(aoc_src), &aoc_dst, &say)?;
+        }
         Ok(format!("{:016X}", report.title_id))
     }
+}
+
+/// Detect and extract sibling programs (`index > 0`) of a multi-program application into
+/// `<extract_out>/program/<idx>/{ExeFS/,RomFS.img}` and write `<extract_out>/programs.txt`.
+/// Removes any stale `<extract_out>/program/` and `<extract_out>/programs.txt` when the game
+/// has no sibling programs so single-program builds stay unaffected.
+#[cfg(feature = "nsp")]
+#[allow(clippy::too_many_arguments)]
+fn stage_sibling_programs(
+    v: &View<'_>,
+    keys: &Arc<hc_keys::Keys>,
+    extract_out: &Path,
+    container: &Path,
+    update: Option<&Path>,
+    primary_title: u64,
+    direct: bool,
+    say: &dyn Fn(&str),
+) -> Result<usize> {
+    use hc_vfs::extract::{self, Opened, Options};
+
+    let program_root = extract_out.join("program");
+    let manifest_path = extract_out.join(ibuilder_pipeline::assemble::PROGRAMS_TXT);
+    let _ = std::fs::remove_dir_all(&program_root);
+    let _ = std::fs::remove_file(&manifest_path);
+    let _ = std::fs::remove_dir_all(extract_out.join("romfs_programs"));
+    let _ = std::fs::remove_dir_all(extract_out.join("programs"));
+
+    let quiet = Options::default();
+    let Ok(base_opened) = Opened::open(container, keys, &quiet) else {
+        return Ok(0);
+    };
+    let upd_opened = match update {
+        Some(u) if u != container => Opened::open(u, keys, &quiet).ok(),
+        _ => None,
+    };
+    let siblings = extract::discover_sibling_programs(
+        &base_opened,
+        upd_opened.as_ref(),
+        primary_title,
+        keys,
+        &quiet,
+    );
+    if siblings.is_empty() {
+        return Ok(0);
+    }
+
+    say(&format!(
+        "nsp: multi-program application {:016X}: {} sibling program(s) discovered",
+        primary_title,
+        siblings.len()
+    ));
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let upd_path = update.unwrap_or(container);
+    let mut manifest_lines = vec![
+        "# index\ttitle_id".to_string(),
+        format!("0\t{primary_title:016X}"),
+    ];
+
+    for sib in &siblings {
+        if v.cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        let sib_dir = program_root.join(sib.index.to_string());
+        std::fs::create_dir_all(&sib_dir)
+            .map_err(|e| PipelineError::io(format!("create {}", sib_dir.display()), e))?;
+
+        let allow_damaged = v
+            .cfg
+            .get_nonempty("allow_damaged")
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+        let sib_opts = Options::with_say(say)
+            .with_exefs_verification()
+            .without_romfs()
+            .for_title(Some(sib.title_id));
+        let sib_opts = if allow_damaged {
+            sib_opts.allowing_damaged()
+        } else {
+            sib_opts
+        };
+        let sib_report = if sib.in_base && sib.in_update {
+            extract::extract_with_update_with(container, upd_path, keys, &sib_dir, &sib_opts)
+        } else if sib.in_update {
+            extract::extract_to_with(upd_path, keys, &sib_dir, &sib_opts)
+        } else {
+            extract::extract_to_with(container, keys, &sib_dir, &sib_opts)
+        }
+        .map_err(|e| {
+            PipelineError::failed(format!(
+                "sibling program {} ({:016X}): {e}",
+                sib.index, sib.title_id
+            ))
+        })?;
+
+        let (rom_base, rom_upd) = if sib.in_base && sib.in_update {
+            (container, Some(upd_path))
+        } else if sib.in_update {
+            (upd_path, None)
+        } else {
+            (container, None)
+        };
+        let sib_image = sib_dir.join(extract::ROMFS_IMG);
+        let mut sib_direct = false;
+        if direct {
+            match write_direct_descriptor(
+                rom_base,
+                rom_upd,
+                Some(sib.title_id),
+                keys,
+                &sib_image,
+                say,
+            ) {
+                Ok((_, listed)) => {
+                    say(&format!(
+                        "nsp: program {} ({:016X}): DirectArchive descriptor ({listed} files)",
+                        sib.index, sib.title_id
+                    ));
+                    sib_direct = true;
+                }
+                Err(e) => {
+                    say(&format!(
+                        "nsp: program {} ({:016X}): DirectArchive refused, extracting RomFS.img ({e})",
+                        sib.index, sib.title_id
+                    ));
+                    remove_descriptor(&sib_image);
+                }
+            }
+        }
+        if !sib_direct {
+            let cancelled = || v.cancelled();
+            let o = ibuilder_nup::romfs_nca::ImageOptions {
+                threads,
+                say: Some(say),
+                cancelled: Some(&cancelled),
+                title: Some(sib.title_id),
+                ..Default::default()
+            };
+            match ibuilder_nup::romfs_nca::write_image(
+                rom_base,
+                rom_upd,
+                keys.clone(),
+                &sib_image,
+                &o,
+            ) {
+                Ok(r) => {
+                    say(&format!(
+                        "nsp: program {} ({:016X}): RomFS.img {} files ({} bytes)",
+                        sib.index, sib.title_id, r.files, r.image_len
+                    ));
+                }
+                Err(ibuilder_nup::Error::Cancelled) => return Err(PipelineError::Cancelled),
+                Err(e) => {
+                    say(&format!(
+                        "nsp: program {} ({:016X}): RomFS not extracted ({e})",
+                        sib.index, sib.title_id
+                    ));
+                }
+            }
+        }
+
+        manifest_lines.push(format!("{}\t{:016X}", sib.index, sib.title_id));
+        say(&format!(
+            "nsp: program {} ({:016X}): {} ExeFS file(s) -> {}",
+            sib.index,
+            sib.title_id,
+            sib_report.exefs.len(),
+            sib_dir.display()
+        ));
+    }
+
+    std::fs::write(&manifest_path, manifest_lines.join("\n") + "\n")
+        .map_err(|e| PipelineError::io(format!("write {}", manifest_path.display()), e))?;
+    say(&format!(
+        "nsp: wrote {} ({} program(s))",
+        manifest_path.display(),
+        1 + siblings.len()
+    ));
+    Ok(siblings.len())
+}
+
+/// Stage pre-extracted DLC images (`<index>.img`) from `--aoc-dir` into `games/<title>/aoc/`.
+/// Refuses `src == dst` (or nested paths), validates `<1..=2000>.img` names and `DMROMFS1`/`DMROMFS2`
+/// magic, and stages via a temporary file + rename so existing targets are never destroyed on error.
+#[cfg(any(feature = "nsp", feature = "nup"))]
+fn stage_aoc_dir(
+    src: &Path,
+    dst: &Path,
+    say: &dyn Fn(&str),
+) -> Result<std::collections::BTreeSet<String>> {
+    if !src.is_dir() {
+        return Err(PipelineError::failed(format!(
+            "aoc_dir {} is not a directory",
+            src.display()
+        )));
+    }
+    let canon_src = std::fs::canonicalize(src)
+        .map_err(|e| PipelineError::io(format!("canonicalize {}", src.display()), e))?;
+    if dst.exists() {
+        let canon_dst = std::fs::canonicalize(dst)
+            .map_err(|e| PipelineError::io(format!("canonicalize {}", dst.display()), e))?;
+        if canon_src == canon_dst
+            || canon_dst.starts_with(&canon_src)
+            || canon_src.starts_with(&canon_dst)
+        {
+            return Err(PipelineError::failed(format!(
+                "--aoc-dir {} must be outside the DLC staging area {}",
+                src.display(),
+                dst.display()
+            )));
+        }
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| PipelineError::io(format!("read {}", src.display()), e))?
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("img") {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = &name[..name.len() - 4];
+        let valid_idx = !stem.is_empty()
+            && !stem.starts_with('0')
+            && stem.len() <= 4
+            && stem.bytes().all(|b| b.is_ascii_digit())
+            && stem
+                .parse::<u16>()
+                .ok()
+                .is_some_and(|n| (1..=2000).contains(&n));
+        if !valid_idx {
+            return Err(PipelineError::failed(format!(
+                "aoc_dir {}: invalid DLC image name '{name}' (expected <1..2000>.img)",
+                src.display()
+            )));
+        }
+        let mut magic = [0u8; 8];
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&p)
+                .map_err(|e| PipelineError::io(format!("open {}", p.display()), e))?;
+            if f.read_exact(&mut magic).is_err() {
+                return Err(PipelineError::failed(format!(
+                    "aoc_dir {}: '{}' is not a valid DMROMFS1 image",
+                    src.display(),
+                    name
+                )));
+            }
+            if &magic == b"DMROMFS2" {
+                return Err(PipelineError::failed(format!(
+                    "aoc_dir {}: '{}' est un descripteur DMROMFS2 sans sa source : joins le fichier d'origine (.nsp / .xci / .nsz)",
+                    src.display(),
+                    name
+                )));
+            }
+            if &magic != b"DMROMFS1" {
+                return Err(PipelineError::failed(format!(
+                    "aoc_dir {}: '{}' is not a valid DMROMFS1 image",
+                    src.display(),
+                    name
+                )));
+            }
+        }
+        entries.push((name.to_string(), p));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    std::fs::create_dir_all(dst)
+        .map_err(|e| PipelineError::io(format!("create {}", dst.display()), e))?;
+    let canon_dst = std::fs::canonicalize(dst)
+        .map_err(|e| PipelineError::io(format!("canonicalize {}", dst.display()), e))?;
+    if canon_src == canon_dst
+        || canon_dst.starts_with(&canon_src)
+        || canon_src.starts_with(&canon_dst)
+    {
+        return Err(PipelineError::failed(format!(
+            "--aoc-dir {} must be outside the DLC staging area {}",
+            src.display(),
+            dst.display()
+        )));
+    }
+
+    let mut staged = std::collections::BTreeSet::new();
+    for (name, p) in &entries {
+        let target = dst.join(name);
+        let tmp = dst.join(format!(".{name}.stage.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        if std::fs::hard_link(p, &tmp).is_err() {
+            std::fs::copy(p, &tmp).map_err(|e| {
+                PipelineError::io(format!("copy {} -> {}", p.display(), tmp.display()), e)
+            })?;
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            PipelineError::io(
+                format!("rename {} -> {}", tmp.display(), target.display()),
+                e,
+            )
+        })?;
+        // Remove any stale DirectArchive sidecars left by an earlier DMROMFS2 image with the same index.
+        let _ = std::fs::remove_file(dst.join(format!("{name}.src")));
+        let _ = std::fs::remove_file(dst.join(format!("{name}.inputs.json")));
+        staged.insert(name.clone());
+    }
+    if !staged.is_empty() {
+        say(&format!(
+            "dlc: staged {} image(s) from aoc_dir {} into {}",
+            staged.len(),
+            src.display(),
+            dst.display()
+        ));
+    }
+    Ok(staged)
+}
+
+/// Stage separate `.nsp` / `.xci` DLC containers attached (`nsp_dlc=`) to a `.nup` game (R9-M25).
+#[cfg(all(feature = "nsp", feature = "nup"))]
+#[allow(clippy::too_many_arguments)]
+fn stage_nup_attached_dlc(
+    v: &View<'_>,
+    keys: &Arc<hc_keys::Keys>,
+    extract_out: &Path,
+    application: u64,
+    tid: &str,
+    had_embedded_dlc: bool,
+    direct: bool,
+    say: &dyn Fn(&str),
+) -> Result<()> {
+    use ibuilder_nup::dlc;
+    let list: Vec<PathBuf> = v.cfg.nsp_dlc().into_iter().map(PathBuf::from).collect();
+    if list.is_empty() {
+        return Ok(());
+    }
+    if v.cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
+    let aoc = v.docs.game_dir(tid).join("aoc");
+    let nacp = std::fs::read(extract_out.join("control.nacp")).ok();
+    let base = dlc::aoc_base(nacp.as_deref(), application);
+    say(&format!(
+        "dlc: {} separate file(s) attached to .nup {tid}; add-on content base id {base:016X}",
+        list.len()
+    ));
+    let chosen = dlc::plan(&list, keys, application, base, say).map_err(|e| match e {
+        ibuilder_nup::Error::Cancelled => PipelineError::Cancelled,
+        e => PipelineError::failed(e.to_string()),
+    })?;
+    let cancelled = || v.cancelled();
+    let root = if direct {
+        ibuilder_nup::romfs_src::documents_root().ok()
+    } else {
+        None
+    };
+    let written =
+        dlc::write(&chosen, &aoc, keys, root.as_deref(), say, &cancelled).map_err(|e| match e {
+            ibuilder_nup::Error::Cancelled => PipelineError::Cancelled,
+            e => PipelineError::failed(e.to_string()),
+        })?;
+    if !had_embedded_dlc {
+        let wanted: Vec<u32> = chosen.iter().map(|c| c.index).collect();
+        let gone = dlc::prune(&aoc, &wanted);
+        if !gone.is_empty() {
+            say(&format!(
+                "dlc: images of DLC no longer attached removed (index {gone:?})"
+            ));
+        }
+    }
+    let direct_n = written.iter().filter(|w| w.direct).count();
+    say(&format!(
+        "dlc: {} separate DLC in {} ({direct_n} DirectArchive, {} full)",
+        written.len(),
+        aoc.display(),
+        written.len() - direct_n
+    ));
+    Ok(())
 }
 
 /// DLC for a `.nsp` / `.xci` game (`docs/DLC.md`): the containers of the config's `nsp_dlc` (`|`-separated; a `.nsp` per DLC, or the SuperXCI that holds base, update and
@@ -1632,13 +2224,18 @@ impl ModsHost for RustMods {
         ibuilder_mods::remove_patched(docs, tid);
     }
 
+    fn signature(&self, docs: &Path, tid: &str) -> std::result::Result<String, ModsFailure> {
+        ibuilder_mods::exefs_signature(docs, tid).map_err(failure)
+    }
+
     fn mark_applied(
         &self,
         docs: &Path,
         tid: &str,
+        seen: Option<&str>,
         log: &dyn ibuilder_pipeline::log::Log,
     ) -> std::result::Result<(), ModsFailure> {
-        ibuilder_mods::mark_applied(docs, tid, &mut |l| log.line(l)).map_err(failure)
+        ibuilder_mods::mark_applied_as(docs, tid, seen, &mut |l| log.line(l)).map_err(failure)
     }
 
     fn apply_boot(
@@ -1844,6 +2441,55 @@ pub mod shaders {
         }
     }
 
+    /// The layer a game's profile names ([`LayerRequest::named`], a folder name of the pack) as ibuilder-glvk's
+    #[cfg(feature = "glvk")]
+    fn named_api(dir: Option<&str>) -> Option<ibuilder_glvk::Api> {
+        use ibuilder_glvk::Api;
+        [Api::Vk, Api::Gl]
+            .into_iter()
+            .find(|a| Some(a.dir()) == dir)
+    }
+
+    /// C-4.5: the profile's word reaches the layer builder: with one, `main`'s imports are not asked (this `main` has none and is no NSO at all).
+    #[cfg(all(test, feature = "glvk"))]
+    #[test]
+    fn the_layer_the_profile_names_is_the_one_made() {
+        let tmp = std::env::temp_dir().join(format!("ibuilder-named-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let romfs = tmp.join("romfs");
+        std::fs::create_dir_all(&romfs).unwrap();
+        std::fs::write(tmp.join("main"), b"not an NSO").unwrap();
+        let tools = ibuilder_pipeline::mock::mock_tools();
+        let make = |named| {
+            RustShaders.build_layer(
+                &LayerRequest {
+                    named,
+                    romfs: &romfs,
+                    main_nso: &tmp.join("main"),
+                    dlc: &[],
+                    vk_capture: None,
+                    out_dir: &tmp.join("out"),
+                    work: &tmp.join("work"),
+                    jobs: 1,
+                    tools: &tools,
+                    air: false,
+                },
+                &ibuilder_pipeline::log::NullLog,
+            )
+        };
+        let vk = make(Some("vk")).unwrap().unwrap();
+        assert_eq!(vk.api, "vk");
+        assert!(
+            vk.lines.iter().any(|l| l.contains("SPIR-V")),
+            "{:?}",
+            vk.lines
+        );
+        assert_eq!(make(Some("gl")).unwrap().unwrap().api, "gl");
+        let main = make(None).unwrap_err().to_string();
+        assert!(!main.contains("SPIR-V"), "main is read: {main}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// GL / Vulkan games (ibuilder-glvk): SPIRV-Cross and glslang from the pipeline's tools (program name first, as `fn_tools` passes it). glslang is the app's
     /// `gameapp_glslang` (`app/c/glslang_cli.cpp`, the `glslang` callback of `ibuilder_options`); a pipeline without one takes the Mac's `glslangValidator`
     /// (`$GLSLANG` or on PATH) with feature `shader-host-tools`, else none: an OpenGL game's shaders each fail with `ibuilder_glvk::tools::NO_GLSLANG`.
@@ -1963,6 +2609,8 @@ pub mod shaders {
                     }
                 }
                 let dlc: Vec<&Path> = req.dlc.iter().map(|p| p.as_path()).collect();
+                let sibling_roms: Vec<&Path> =
+                    req.sibling_roms.iter().map(|p| p.as_path()).collect();
                 let mut o = SplitOptions::single(
                     req.romfs,
                     req.main_nso,
@@ -1972,14 +2620,18 @@ pub mod shaders {
                     req.game_id,
                 );
                 o.dlc = dlc;
+                o.sibling_roms = sibling_roms;
                 o.jobs = req.jobs.max(1);
                 o.memo_dir = Some(req.memo_dir);
+                o.glslc_capture = req.glslc_capture;
+                o.glslc_play = req.glslc_play;
                 o.carve = match ibuilder_pipeline::env::rust_option("IBUILDER_SHADER_CARVE")
                     .as_deref()
                     .map(|s| s.trim().to_ascii_lowercase())
                     .as_deref()
                 {
-                    Some("1" | "on" | "yes" | "true") => {
+                    // the app's setting, else the variable (`shaderpack::shader_carve_wanted`)
+                    _ if req.carve => {
                         ibuilder_shadersplit::Carve::On(ibuilder_shadersplit::CarveLimits::default())
                     }
                     Some("0" | "off" | "no" | "false") => ibuilder_shadersplit::Carve::Off,
@@ -2202,10 +2854,12 @@ pub mod shaders {
             {
                 super::build_pool();
                 let tools = layer_tools(req.tools);
-                let r = ibuilder_glvk::game::build_for_game(
+                let r = ibuilder_glvk::game::build_for_game_as(
+                    named_api(req.named),
                     req.romfs,
                     req.main_nso,
                     req.dlc,
+                    req.vk_capture,
                     &tools,
                     req.work,
                     req.jobs.max(1),
@@ -2284,5 +2938,763 @@ pub mod shaders {
                 Ok(None)
             }
         }
+    }
+}
+
+/// Inspects an unpacked dump or KaiDump folder (`base/`, `updates/<ver>/`, `dlc/`, flat `exefs/`+`romfs/`,
+/// or `game_switch1/`+`game_switch2/`) without unpacking any files.
+/// Returns `key=value` lines: `title_id`, `updates` (comma-separated decimal versions), `dlc_count`, `kaidump` (`0`|`1`).
+#[cfg(feature = "nsp")]
+pub fn inspect_dump(folder: &Path) -> std::result::Result<String, String> {
+    let layout = hc_vfs::dump::scan(folder).map_err(|e| e.to_string())?;
+    let updates: Vec<String> = layout.updates.keys().map(|v| v.to_string()).collect();
+    Ok(format!(
+        "title_id={:016X}\nupdates={}\ndlc_count={}\nkaidump={}\n",
+        layout.title_id,
+        updates.join(","),
+        layout.dlc.len(),
+        if layout.kaidump_programs.len() > 1 {
+            1
+        } else {
+            0
+        }
+    ))
+}
+
+#[cfg(not(feature = "nsp"))]
+pub fn inspect_dump(_folder: &Path) -> std::result::Result<String, String> {
+    Err("unpacked dump reader is not in this build (nsp feature off)".into())
+}
+
+#[cfg(feature = "nsp")]
+pub struct RustDump;
+
+#[cfg(feature = "nsp")]
+impl DumpReader for RustDump {
+    fn extract_dump(&self, v: &View<'_>) -> Result<String> {
+        use std::fs;
+        use std::time::Instant;
+
+        let dump_path = PathBuf::from(
+            v.cfg
+                .get_nonempty("dump")
+                .ok_or_else(|| PipelineError::missing("dump is not in the config"))?,
+        );
+        if !dump_path.is_dir() {
+            return Err(PipelineError::missing(format!(
+                "dump {}: not a directory",
+                dump_path.display()
+            )));
+        }
+        let extract_out = v
+            .cfg
+            .get_nonempty("extract_out")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| v.docs.extract());
+        let version: Option<u32> = match v.cfg.get_nonempty("dump_version") {
+            None => None,
+            Some(s) => Some(s.trim().parse::<u32>().map_err(|_| {
+                PipelineError::failed(format!("dump_version {s}: expected a decimal version"))
+            })?),
+        };
+        if v.cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+
+        let t0 = Instant::now();
+        let layout = hc_vfs::dump::scan(&dump_path)
+            .map_err(|e| PipelineError::failed(format!("dump {}: {e}", dump_path.display())))?;
+        let (ver, mut version_dir, mut pid) = layout
+            .select_version(version)
+            .map_err(|e| PipelineError::failed(format!("dump {}: {e}", dump_path.display())))?;
+        // R10-6: for a Switch 2 Edition KaiDump, select the requested program (or the highest index
+        // by default, matching upstream build_ipa_from_nsp.py / ibuilder-nup) when building base.
+        let mut selected_kaidump_idx: u16 = 0;
+        if layout.kaidump_programs.len() > 1 && ver == 0 {
+            let req_prog: Option<u16> = match v.cfg.get_nonempty("nup_program") {
+                None => None,
+                Some(s) => Some(s.trim().parse::<u16>().map_err(|_| {
+                    PipelineError::failed(format!(
+                        "nup_program {s}: expected a non-negative integer program index"
+                    ))
+                })?),
+            };
+            let chosen = match req_prog {
+                Some(idx) => {
+                    if !layout.kaidump_programs.contains_key(&idx) {
+                        return Err(PipelineError::failed(format!(
+                            "dump {}: KaiDump has no program {idx}",
+                            dump_path.display()
+                        )));
+                    }
+                    idx
+                }
+                None => *layout.kaidump_programs.keys().next_back().unwrap_or(&0),
+            };
+            if let Some(dir) = layout.kaidump_programs.get(&chosen) {
+                selected_kaidump_idx = chosen;
+                version_dir = dir.as_path();
+                pid = hc_vfs::dump::read_npdm_program_id(&dir.join("exefs").join("main.npdm"))
+                    .map_err(|e| {
+                        PipelineError::failed(format!("dump KaiDump p{chosen} npdm: {e}"))
+                    })?;
+            }
+        }
+        // R10-7: use the selected version/program's pid (e.g. Ounce 0x04... or KaiDump p1) for identity and staging.
+        let tid = format!("{pid:016X}");
+        v.log.line(&format!(
+            "dump: {} (title {tid}, version {ver}, {} update(s), {} DLC)",
+            dump_path.display(),
+            layout.updates.len(),
+            layout.dlc.len()
+        ));
+
+        fs::create_dir_all(&extract_out)
+            .map_err(|e| PipelineError::io(format!("mkdir {}", extract_out.display()), e))?;
+
+        // 1. ExeFS
+        let exefs_out = extract_out.join("ExeFS");
+        if exefs_out.exists() {
+            let _ = fs::remove_dir_all(&exefs_out);
+        }
+        fs::create_dir_all(&exefs_out)
+            .map_err(|e| PipelineError::io(format!("mkdir {}", exefs_out.display()), e))?;
+        let exefs_files = hc_vfs::dump::DumpLayout::exefs_files(version_dir)
+            .map_err(|e| PipelineError::failed(format!("dump exefs: {e}")))?;
+        for src in &exefs_files {
+            if v.cancelled() {
+                return Err(PipelineError::Cancelled);
+            }
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let dst = exefs_out.join(name);
+            fs::copy(src, &dst)
+                .map_err(|e| PipelineError::io(format!("copy {}", src.display()), e))?;
+        }
+
+        // 2. Control metadata (control.nacp, icon.jpg) — version dir first, base fallback
+        let mut ctrl = hc_vfs::dump::control_sources(version_dir, Some(pid));
+        if (ctrl.nacp.is_none() || ctrl.icon.is_none())
+            && let Some(base) = layout.base.as_deref()
+            && base != version_dir
+        {
+            let base_ctrl = hc_vfs::dump::control_sources(base, Some(pid));
+            if ctrl.nacp.is_none() {
+                ctrl.nacp = base_ctrl.nacp;
+            }
+            if ctrl.icon.is_none() {
+                ctrl.icon = base_ctrl.icon;
+            }
+        }
+        // a missing one is removed, not left from the game built before (pack_dump.py copy_control: "clearing stale outputs")
+        for (src, name) in [(&ctrl.nacp, "control.nacp"), (&ctrl.icon, "icon.jpg")] {
+            let dst = extract_out.join(name);
+            match src {
+                Some(src) => {
+                    if let Err(e) = fs::copy(src, &dst) {
+                        let _ = fs::remove_file(&dst);
+                        v.log.line(&format!("dump: {name} not copied ({e})"));
+                    }
+                }
+                None => {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+        }
+
+        // 3. Layered RomFS -> DMROMFS1 image
+        let own_romfs = version_dir.join("romfs");
+        let under_romfs = if ver != 0 {
+            layout
+                .base
+                .as_deref()
+                .map(|b| b.join("romfs"))
+                .filter(|p| p.is_dir())
+        } else {
+            None
+        };
+        let empty = Path::new("");
+        let layered =
+            hc_vfs::dump::layered_romfs_files(under_romfs.as_deref().unwrap_or(empty), &own_romfs)
+                .map_err(|e| PipelineError::failed(format!("dump romfs: {e}")))?;
+        let romfs_out = extract_out.join("RomFS.img");
+        let mut stamps = DumpStamps::open(&dump_path, v.docs.game_dir(&tid));
+        let (bytes, packed) = stamps.pack("romfs", &layered, &romfs_out, &|| v.cancelled())?;
+        v.log.line(&format!(
+            "dump: {} {} RomFS files ({:.2} MB) into {} in {:.1}s",
+            if packed {
+                "packed"
+            } else {
+                "nothing changed since the last build, kept"
+            },
+            layered.len(),
+            bytes as f64 / 1_048_576.0,
+            romfs_out.display(),
+            t0.elapsed().as_secs_f64()
+        ));
+
+        // 4. Optional KaiDump sibling programs (`romfs_programs/<idx>.img`)
+        let progs_dir = extract_out.join("romfs_programs");
+        if layout.kaidump_programs.len() > 1 {
+            fs::create_dir_all(&progs_dir)
+                .map_err(|e| PipelineError::io(format!("mkdir {}", progs_dir.display()), e))?;
+            for (&idx, prog_dir) in &layout.kaidump_programs {
+                if idx == selected_kaidump_idx {
+                    continue;
+                }
+                let sib_files =
+                    hc_vfs::dump::layered_romfs_files(empty, &prog_dir.join("romfs"))
+                        .map_err(|e| PipelineError::failed(format!("dump sibling {idx}: {e}")))?;
+                let sib_img = progs_dir.join(format!("{idx}.img"));
+                stamps.pack(&format!("program {idx}"), &sib_files, &sib_img, &|| {
+                    v.cancelled()
+                })?;
+            }
+            // the images of programs this dump no longer has are removed (pack_dump.py pack_version keeps only the wanted ones)
+            let want: std::collections::BTreeSet<String> = layout
+                .kaidump_programs
+                .keys()
+                .filter(|&&i| i != selected_kaidump_idx)
+                .map(|i| format!("{i}.img"))
+                .collect();
+            prune_stale_images(&progs_dir, &want);
+        } else if progs_dir.is_dir() {
+            let _ = fs::remove_dir_all(&progs_dir);
+        }
+
+        // 5. Optional DLC (`Documents/games/<TID>/aoc/<tid - aoc_base_id>.img`)
+        let aoc_dir = v.docs.game_dir(&tid).join("aoc");
+        let mut want = std::collections::BTreeSet::new();
+        if !layout.dlc.is_empty() {
+            fs::create_dir_all(&aoc_dir)
+                .map_err(|e| PipelineError::io(format!("mkdir {}", aoc_dir.display()), e))?;
+            for (&dlc_tid, dlc_romfs) in &layout.dlc {
+                let idx = dlc_tid.wrapping_sub(layout.aoc_base_id);
+                let fname = format!("{idx}.img");
+                want.insert(fname.clone());
+                let dlc_files = hc_vfs::dump::layered_romfs_files(empty, dlc_romfs)
+                    .map_err(|e| PipelineError::failed(format!("dump dlc {dlc_tid:016X}: {e}")))?;
+                let dst = aoc_dir.join(&fname);
+                stamps.pack(&format!("dlc {idx}"), &dlc_files, &dst, &|| v.cancelled())?;
+                v.log.line(&format!(
+                    "dump: packed DLC {dlc_tid:016X} -> {} ({} files)",
+                    dst.display(),
+                    dlc_files.len()
+                ));
+            }
+        }
+
+        // 6. DLC attached on the game's page (`nsp_dlc`, .nsp/.xci containers) and a pre-extracted `aoc_dir`, as for a `.nup` (R9-M25).
+        // R10-8: pass layout.owner_id (NACP SaveDataOwnerId) so DLC ownership matches even when pid != owner_id.
+        // R10-9: stage external sources BEFORE pruning so a failed key load or aoc_dir error never wipes existing images.
+        let say = |l: &str| v.log.line(l);
+        let has_attached_dlc = !v.cfg.nsp_dlc().is_empty();
+        #[cfg(feature = "nup")]
+        if has_attached_dlc {
+            match load_prod_keys(v) {
+                Ok((_, keys)) => stage_nup_attached_dlc(
+                    v,
+                    &keys,
+                    &extract_out,
+                    layout.owner_id,
+                    &tid,
+                    !layout.dlc.is_empty(),
+                    romfs_source_asked(v),
+                    &say,
+                )?,
+                Err(e) => say(&format!(
+                    "dlc: {} attached DLC file(s) skipped: reading them needs prod.keys ({e})",
+                    v.cfg.nsp_dlc().len()
+                )),
+            }
+        }
+        if let Some(aoc_src) = v.cfg.get_nonempty("aoc_dir") {
+            let staged = stage_aoc_dir(Path::new(aoc_src), &aoc_dir, &say)?;
+            want.extend(staged);
+        }
+        if !has_attached_dlc {
+            let gone = prune_stale_images(&aoc_dir, &want);
+            if gone > 0 {
+                v.log.line(&format!(
+                    "dump: {gone} DLC image(s) no longer in the dump removed from {}",
+                    aoc_dir.display()
+                ));
+            }
+        }
+
+        Ok(tid)
+    }
+}
+
+/// Remove the `<n>.img` files of `dir` (and their `<n>.img.inputs.json` / `<n>.img.src` sidecars) whose image is not in `want`; returns how many images went.
+/// A missing `dir` is nothing to prune.
+#[cfg(feature = "nsp")]
+fn prune_stale_images(dir: &Path, want: &std::collections::BTreeSet<String>) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut gone = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(n) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let img = [".img.inputs.json", ".img.src"]
+            .iter()
+            .find_map(|sfx| n.strip_suffix(sfx).map(|b| format!("{b}.img")))
+            .unwrap_or_else(|| n.to_string());
+        if img.ends_with(".img")
+            && p.is_file()
+            && !want.contains(&img)
+            && std::fs::remove_file(&p).is_ok()
+            && n == img
+        {
+            gone += 1;
+        }
+    }
+    gone
+}
+
+/// Which files of a dump folder each image of the game was packed from (`games/<TID>/dump_images.tsv`: image name, digest of the files, the image's size and time), so a rebuild
+/// does not read and write a whole game again when neither the dump nor the image changed. Kept with the game: `extract/` holds one game at a time.
+#[cfg(feature = "nsp")]
+struct DumpStamps {
+    dump: PathBuf,
+    file: PathBuf,
+    rows: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(feature = "nsp")]
+impl DumpStamps {
+    /// Changed when `pack_layered_romfs_image` writes another image from the same files.
+    const PACKER: &'static str = "1";
+
+    fn open(dump: &Path, game_dir: PathBuf) -> DumpStamps {
+        let file = game_dir.join("dump_images.tsv");
+        let rows = std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        DumpStamps {
+            dump: dump.to_path_buf(),
+            file,
+            rows,
+        }
+    }
+
+    fn size_and_time(p: &Path) -> Option<String> {
+        let m = std::fs::metadata(p).ok()?;
+        let t = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(format!("{}\t{}", m.len(), t.as_nanos()))
+    }
+
+    /// Paths from the dump folder on: the app's container moves with every update of the app.
+    fn digest(&self, files: &[hc_vfs::dump::LayeredFile]) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(Self::PACKER);
+        for f in files {
+            let from = f.host_path.strip_prefix(&self.dump).unwrap_or(&f.host_path);
+            h.update(format!(
+                "\n{}\t{}\t{}",
+                f.rel_path,
+                from.display(),
+                Self::size_and_time(&f.host_path)?
+            ));
+        }
+        Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// `pack_layered_romfs_image`, unless `out` is the image it made from the same files: the image's size, and whether it was written.
+    fn pack(
+        &mut self,
+        name: &str,
+        files: &[hc_vfs::dump::LayeredFile],
+        out: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(u64, bool)> {
+        let digest = self.digest(files);
+        let row = |out: &Path| {
+            Some(format!(
+                "{}\t{}",
+                digest.as_ref()?,
+                Self::size_and_time(out)?
+            ))
+        };
+        if let Some(r) = row(out)
+            && self.rows.get(name) == Some(&r)
+        {
+            let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+            return Ok((size, false));
+        }
+        let size = pack_layered_romfs_image(files, out, cancelled)?;
+        match row(out) {
+            Some(r) => self.rows.insert(name.to_string(), r),
+            None => self.rows.remove(name),
+        };
+        let text: String = self
+            .rows
+            .iter()
+            .map(|(k, v)| format!("{k}\t{v}\n"))
+            .collect();
+        // only saves time: without it the next build packs again
+        if let Some(dir) = self.file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = ibuilder_pipeline::util::write_atomic(&self.file, text.as_bytes());
+        Ok((size, true))
+    }
+}
+
+/// Packs a sorted list of `hc_vfs::dump::LayeredFile` into a `DMROMFS1` image (`ibuilder_nup::romfs`),
+/// streaming file bytes in 64 KiB chunks and writing atomically via `<out>.part` + rename.
+#[cfg(feature = "nsp")]
+fn pack_layered_romfs_image(
+    files: &[hc_vfs::dump::LayeredFile],
+    out: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64> {
+    use ibuilder_nup::romfs::{Entry, HEAD_SIZE, layout};
+    use std::collections::BTreeMap;
+    use std::fs::{self, File};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    enum Node<'a> {
+        Dir(BTreeMap<Vec<u8>, Node<'a>>),
+        File(&'a Path, u64),
+    }
+
+    let mut root = BTreeMap::<Vec<u8>, Node<'_>>::new();
+    for f in files {
+        let meta = fs::metadata(&f.host_path)
+            .map_err(|e| PipelineError::io(format!("stat {}", f.host_path.display()), e))?;
+        let parts: Vec<&str> = f.rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let mut cur = &mut root;
+        for dir in &parts[..parts.len() - 1] {
+            let key = dir.as_bytes().to_vec();
+            if !matches!(cur.get(&key), Some(Node::Dir(_))) {
+                cur.insert(key.clone(), Node::Dir(BTreeMap::new()));
+            }
+            let Some(Node::Dir(map)) = cur.get_mut(&key) else {
+                unreachable!()
+            };
+            cur = map;
+        }
+        cur.insert(
+            parts[parts.len() - 1].as_bytes().to_vec(),
+            Node::File(&f.host_path, meta.len()),
+        );
+    }
+
+    // Breadth-first flattening matching `romfs_image.py` / `ibuilder_nup::romfs::entries`
+    enum QueueItem<'a> {
+        Dir(&'a BTreeMap<Vec<u8>, Node<'a>>),
+        File(&'a Path, u64),
+    }
+
+    let mut ents: Vec<Entry> = vec![Entry {
+        name: Vec::new(),
+        node: 0,
+        is_dir: true,
+        a: 0,
+        b: 0,
+    }];
+    let mut items: Vec<QueueItem<'_>> = vec![QueueItem::Dir(&root)];
+    let mut i = 0;
+    while i < ents.len() {
+        if let QueueItem::Dir(map) = items[i] {
+            ents[i].a = ents.len() as u64;
+            ents[i].b = map.len() as u64;
+            for (name, node) in map {
+                match node {
+                    Node::Dir(sub) => {
+                        ents.push(Entry {
+                            name: name.clone(),
+                            node: 0,
+                            is_dir: true,
+                            a: 0,
+                            b: 0,
+                        });
+                        items.push(QueueItem::Dir(sub));
+                    }
+                    Node::File(path, size) => {
+                        ents.push(Entry {
+                            name: name.clone(),
+                            node: 0,
+                            is_dir: false,
+                            a: 0,
+                            b: *size,
+                        });
+                        items.push(QueueItem::File(path, *size));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Assign file offsets
+    let mut off = HEAD_SIZE as u64;
+    for e in &mut ents {
+        if !e.is_dir {
+            e.a = off;
+            off = off
+                .checked_add(e.b)
+                .ok_or_else(|| PipelineError::failed("dump RomFS image exceeds u64 byte offset"))?;
+        }
+    }
+    let (head, idx) =
+        layout(&ents, off).map_err(|e| PipelineError::failed(format!("dump RomFS layout: {e}")))?;
+
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| PipelineError::io(format!("mkdir {}", parent.display()), e))?;
+    }
+    let part = PathBuf::from(format!("{}.part", out.display()));
+    let write_res: Result<u64> = (|| {
+        let mut dst = File::create(&part)
+            .map_err(|e| PipelineError::io(format!("create {}", part.display()), e))?;
+        dst.write_all(&[0u8; HEAD_SIZE])
+            .map_err(|e| PipelineError::io("write RomFS header placeholder", e))?;
+
+        let mut buf = vec![0u8; 64 * 1024];
+        for (e, item) in ents.iter().zip(items.iter()) {
+            if cancelled() {
+                return Err(PipelineError::Cancelled);
+            }
+            if let QueueItem::File(src_path, expected) = item {
+                let mut src = File::open(src_path)
+                    .map_err(|e| PipelineError::io(format!("open {}", src_path.display()), e))?;
+                let mut copied = 0u64;
+                loop {
+                    if cancelled() {
+                        return Err(PipelineError::Cancelled);
+                    }
+                    let n = src.read(&mut buf).map_err(|e| {
+                        PipelineError::io(format!("read {}", src_path.display()), e)
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])
+                        .map_err(|e| PipelineError::io("write RomFS payload", e))?;
+                    copied += n as u64;
+                }
+                if copied != *expected {
+                    return Err(PipelineError::failed(format!(
+                        "dump file {} changed size while packing ({copied} != {expected}, expected offset {})",
+                        src_path.display(),
+                        e.a
+                    )));
+                }
+            }
+        }
+        dst.write_all(&idx)
+            .map_err(|e| PipelineError::io("write RomFS index", e))?;
+        dst.seek(SeekFrom::Start(0))
+            .map_err(|e| PipelineError::io("seek RomFS header", e))?;
+        dst.write_all(&head)
+            .map_err(|e| PipelineError::io("write RomFS header", e))?;
+        dst.sync_all()
+            .map_err(|e| PipelineError::io("fsync RomFS image", e))?;
+        Ok(off + idx.len() as u64)
+    })();
+
+    match write_res {
+        Ok(total) => {
+            fs::rename(&part, out).map_err(|e| {
+                let _ = fs::remove_file(&part);
+                PipelineError::io(format!("rename {}", out.display()), e)
+            })?;
+            Ok(total)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "nsp"))]
+mod dump_adapter_tests {
+    use super::*;
+    use ibuilder_pipeline::config::Config;
+    use ibuilder_pipeline::ctx::Ctx;
+
+    fn make_npdm(title_id: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x80 + 0x18];
+        buf[0..4].copy_from_slice(b"META");
+        buf[0x70..0x74].copy_from_slice(&(0x80u32).to_le_bytes());
+        buf[0x74..0x78].copy_from_slice(&(0x18u32).to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"ACI0");
+        buf[0x90..0x98].copy_from_slice(&title_id.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn inspect_and_extract_dump_packs_layered_romfs_exefs_and_dlc() {
+        let tmp =
+            std::env::temp_dir().join(format!("ibuilder_dump_adapter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dump = tmp.join("game_dump");
+        let docs = tmp.join("docs");
+        let tid: u64 = 0x010015100B514000;
+        let dlc_tid: u64 = tid + 0x1001;
+
+        // base
+        std::fs::create_dir_all(dump.join("base/exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("base/romfs/sub")).unwrap();
+        std::fs::write(dump.join("base/exefs/main.npdm"), make_npdm(tid)).unwrap();
+        std::fs::write(dump.join("base/exefs/main"), b"NSO0base").unwrap();
+        std::fs::write(dump.join("base/romfs/a.txt"), b"base-a").unwrap();
+        std::fs::write(dump.join("base/romfs/sub/keep.txt"), b"keep").unwrap();
+
+        // update 65536 overrides a.txt and main
+        std::fs::create_dir_all(dump.join("updates/65536/exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("updates/65536/romfs")).unwrap();
+        std::fs::write(dump.join("updates/65536/exefs/main.npdm"), make_npdm(tid)).unwrap();
+        std::fs::write(dump.join("updates/65536/exefs/main"), b"NSO0upd").unwrap();
+        std::fs::write(dump.join("updates/65536/romfs/a.txt"), b"upd-a!").unwrap();
+
+        // dlc
+        std::fs::create_dir_all(dump.join(format!("dlc/{dlc_tid:016X}/0/romfs"))).unwrap();
+        std::fs::write(
+            dump.join(format!("dlc/{dlc_tid:016X}/0/romfs/pack.bin")),
+            b"dlc-bytes",
+        )
+        .unwrap();
+
+        let info = inspect_dump(&dump).unwrap();
+        assert!(info.contains("title_id=010015100B514000\n"));
+        assert!(info.contains("updates=65536\n"));
+        assert!(info.contains("dlc_count=1\n"));
+        assert!(info.contains("kaidump=0\n"));
+
+        let mut ctx = Ctx::builder(&docs).build();
+        ctx.cfg = Config::parse(&format!(
+            "dump={}\nextract_out={}\n",
+            dump.display(),
+            docs.join("extract").display()
+        ));
+        let got_tid = RustDump.extract_dump(&ctx.view()).unwrap();
+        assert_eq!(got_tid, "010015100B514000");
+
+        // ExeFS came from update
+        assert_eq!(
+            std::fs::read(docs.join("extract/ExeFS/main")).unwrap(),
+            b"NSO0upd"
+        );
+        // RomFS.img is a valid DMROMFS1 with layered files
+        let romfs_img = docs.join("extract/RomFS.img");
+        let idx = ibuilder_nup::romfs::read_index(&romfs_img).unwrap();
+        let (_, is_dir_a, off_a, len_a) = idx
+            .iter()
+            .find(|(p, _, _, _)| p == "a.txt")
+            .cloned()
+            .expect("a.txt in RomFS.img");
+        assert!(!is_dir_a);
+        assert_eq!(len_a, 6);
+        let raw = std::fs::read(&romfs_img).unwrap();
+        assert_eq!(&raw[off_a as usize..(off_a + len_a) as usize], b"upd-a!");
+        assert!(idx.iter().any(|(p, _, _, _)| p == "sub/keep.txt"));
+
+        // DLC packed into games/<TID>/aoc/1.img
+        let aoc_img = docs.join("games/010015100B514000/aoc/1.img");
+        let dlc_idx = ibuilder_nup::romfs::read_index(&aoc_img).unwrap();
+        assert!(dlc_idx.iter().any(|(p, _, _, _)| p == "pack.bin"));
+
+        // built again: an image whose files did not change is kept; one written by something else, or a dump file that changed, is packed again
+        let inode = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(p).unwrap().ino()
+        };
+        let (rom0, aoc0) = (inode(&romfs_img), inode(&aoc_img));
+        RustDump.extract_dump(&ctx.view()).unwrap();
+        assert_eq!((inode(&romfs_img), inode(&aoc_img)), (rom0, aoc0));
+        std::fs::write(&romfs_img, b"another game's").unwrap();
+        RustDump.extract_dump(&ctx.view()).unwrap();
+        assert_eq!(std::fs::read(&romfs_img).unwrap(), raw);
+        std::fs::write(dump.join("updates/65536/romfs/a.txt"), b"upd-b!").unwrap();
+        RustDump.extract_dump(&ctx.view()).unwrap();
+        let raw = std::fs::read(&romfs_img).unwrap();
+        assert_eq!(&raw[off_a as usize..(off_a + len_a) as usize], b"upd-b!");
+        assert_eq!(inode(&aoc_img), aoc0);
+
+        // stale outputs of a game built before: a dump without control data clears them, a DLC image the dump does not have goes (sidecars too), a wanted one's
+        // sidecar stays
+        let aoc = docs.join("games/010015100B514000/aoc");
+        std::fs::write(docs.join("extract/control.nacp"), b"other game").unwrap();
+        std::fs::write(docs.join("extract/icon.jpg"), b"other icon").unwrap();
+        std::fs::write(aoc.join("7.img"), b"stale").unwrap();
+        std::fs::write(aoc.join("7.img.inputs.json"), b"{}").unwrap();
+        std::fs::write(aoc.join("1.img.inputs.json"), b"{}").unwrap();
+        RustDump.extract_dump(&ctx.view()).unwrap();
+        assert!(!docs.join("extract/control.nacp").exists());
+        assert!(!docs.join("extract/icon.jpg").exists());
+        assert!(!aoc.join("7.img").exists());
+        assert!(!aoc.join("7.img.inputs.json").exists());
+        assert!(aoc.join("1.img").is_file());
+        assert!(aoc.join("1.img.inputs.json").is_file());
+
+        // the DLC taken out of the dump: its image goes even though the dump now has no DLC at all
+        std::fs::remove_dir_all(dump.join("dlc")).unwrap();
+        RustDump.extract_dump(&ctx.view()).unwrap();
+        assert!(!aoc.join("1.img").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r10_9_stage_aoc_dir_rejects_self_and_validates_images() {
+        let tmp = std::env::temp_dir().join(format!("ibuilder-r10-9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src_aoc");
+        let dst = tmp.join("dst_aoc");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("1.img"), b"DMROMFS1payload").unwrap();
+
+        // src == dst must be refused WITHOUT deleting 1.img
+        let err = super::stage_aoc_dir(&src, &src, &|_| {}).unwrap_err();
+        assert!(err.to_string().contains("must be outside"), "{err}");
+        assert!(src.join("1.img").is_file());
+
+        // valid DMROMFS1 image stages cleanly
+        let staged = super::stage_aoc_dir(&src, &dst, &|_| {}).unwrap();
+        assert!(staged.contains("1.img"));
+        assert_eq!(
+            std::fs::read(dst.join("1.img")).unwrap(),
+            b"DMROMFS1payload"
+        );
+
+        // DMROMFS2 (DirectArchive) image is rejected with guidance to attach the original container (C2-G-2.13)
+        std::fs::write(src.join("2.img"), b"DMROMFS2payload").unwrap();
+        let err = super::stage_aoc_dir(&src, &dst, &|_| {}).unwrap_err();
+        assert!(
+            err.to_string().contains("joins le fichier d'origine"),
+            "{err}"
+        );
+
+        // invalid magic is rejected
+        std::fs::write(src.join("2.img"), b"NOTVALID").unwrap();
+        let err = super::stage_aoc_dir(&src, &dst, &|_| {}).unwrap_err();
+        assert!(err.to_string().contains("DMROMFS1"), "{err}");
+        let _ = std::fs::remove_file(src.join("2.img"));
+
+        // invalid filename (leading zero) is rejected
+        std::fs::write(src.join("01.img"), b"DMROMFS1payload").unwrap();
+        let err = super::stage_aoc_dir(&src, &dst, &|_| {}).unwrap_err();
+        assert!(err.to_string().contains("invalid DLC image name"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
-index 3a153c5..63fb62b 100644
+index 3a153c5d..63fb62b1 100644
 --- a/dm/gfx/msl/present.metal
 +++ b/dm/gfx/msl/present.metal
 @@ -10,7 +10,7 @@ using namespace metal;
@@ -46,10 +47,10 @@ index 3a153c5..63fb62b 100644
  // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
  constant float P_SDR = 5.6969577f;   // 1 + 32 * (L_SDR / 10000)^(1/2.4)
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6d5b4ae..41dbbcf 100644
+index b17e9650..ac8b6a2d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -36263,14 +36263,20 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+@@ -38789,14 +38789,20 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
  static int present_aa_val(void) { static const char *const k[] = {"off", "on"}; return present_env_opt(&g_present_aa, "DM_PRESENT_AA", k, 2); }
  void mtl_present_aa_set(int on) { atomic_store_explicit(&g_present_aa, on ? 1 : 0, memory_order_release); }
  int mtl_present_aa_get(void) { return present_aa_val(); }
@@ -71,7 +72,7 @@ index 6d5b4ae..41dbbcf 100644
  static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
      NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
      memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
-@@ -36289,6 +36295,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+@@ -38815,6 +38821,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
      u[12] = MTL_HDR_PAPER_WHITE;
      u[13] = present_sharp_val();
      u[14] = (float)present_aa_val();
@@ -80,10 +81,10 @@ index 6d5b4ae..41dbbcf 100644
  // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
  static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 89457db..9d8e2b3 100644
+index 8e970c1c..6a90af2c 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -692,6 +692,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -713,6 +713,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
      atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
      atomic_store_explicit(&g_present_aa, -1, memory_order_release);
@@ -92,7 +93,7 @@ index 89457db..9d8e2b3 100644
      atomic_store(&g_fstep_fine, 0);
      g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
 diff --git a/dm/gfx/tests/t_present_filters.m b/dm/gfx/tests/t_present_filters.m
-index 68335f9..074dab9 100644
+index 68335f99..074dab97 100644
 --- a/dm/gfx/tests/t_present_filters.m
 +++ b/dm/gfx/tests/t_present_filters.m
 @@ -77,6 +77,44 @@ static void test_aa(void) {

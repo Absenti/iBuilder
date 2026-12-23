@@ -63,6 +63,17 @@ enum GameCaptures {
         return url
     }
 
+    /// Small pictures of `urls`, for a list. Reads the files: off the main thread.
+    static func thumbnails(_ urls: [URL]) -> [URL: UIImage] {
+        var out: [URL: UIImage] = [:]
+        for u in urls {
+            if let img = UIImage(contentsOfFile: u.path) {
+                out[u] = img.preparingThumbnail(of: CGSize(width: 256, height: 144)) ?? img
+            }
+        }
+        return out
+    }
+
     @discardableResult
     static func delete(_ url: URL) -> Bool {
         (try? FileManager.default.removeItem(at: url)) != nil

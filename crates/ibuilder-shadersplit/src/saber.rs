@@ -1,4 +1,4 @@
-//! Saber Interactive Switch shader caches (`shadercachenx.sdc`, `common_nx64_*.sdc`, nxnative 100a5f2).
+//! Saber Interactive Switch shader caches (`shadercachenx.sdc`, `common_nx64_*.sdc`, nxnative 100a5f2; `nx64_*.sdc` and index entries with hash suffixes, nxnative 4a226034).
 
 use crate::bytes::{field_ok, find_all, span, u32le, u64le};
 use crate::ctl::{CTL_MAGIC, check, glslc_stage};
@@ -26,10 +26,8 @@ fn saber_sdc_blocks(
         let Some(data) = d.len().checked_sub(third) else {
             red!("{label}: invalid indexed shader cache header");
         };
-        if !(16 <= data && data <= d.len()) || !(0 < first && first <= (data - 16) / 8) || {
-            field_ok(d, 12, 4, label)?;
-            u32le(d, 12)? != 1
-        } {
+        // nxnative 4a226034: the u32 at +12 is no longer checked (1 in the caches seen first, 28 in those whose index entries carry hash suffixes)
+        if !(16 <= data && data <= d.len()) || !(0 < first && first <= (data - 16) / 8) {
             red!("{label}: invalid indexed shader cache header");
         }
         let mut s = Vec::with_capacity(first);
@@ -40,15 +38,23 @@ fn saber_sdc_blocks(
             field_ok(d, at, 8, label)?;
             let size = u32le(d, at)? as usize;
             let entries = u32le(d, at + 4)? as usize;
-            let Some(next_at) = entries
+            at += 8;
+            if entries
                 .checked_mul(12)
-                .and_then(|n| at.checked_add(8).and_then(|a| a.checked_add(n)))
-            else {
+                .and_then(|n| at.checked_add(n))
+                .is_none_or(|e| e > data)
+                || size == 0
+                || size > d.len() - offset
+            {
                 red!("{label}: invalid shader cache block {i}");
-            };
-            at = next_at;
-            if at > data || size == 0 || size > d.len() - offset {
-                red!("{label}: invalid shader cache block {i}");
+            }
+            // equal hashes can carry different suffixes: each index entry is hash, decoded size, suffix length, then that many bytes (nxnative 4a226034)
+            for _ in 0..entries {
+                field_ok(d, at + 8, 4, label)?;
+                at += 12 + u32le(d, at + 8)? as usize;
+                if at > data {
+                    red!("{label}: invalid shader cache block {i}");
+                }
             }
             s.push((offset, size, None));
             index_count = index_count.saturating_add(entries);
@@ -208,6 +214,33 @@ mod tests {
         assert!(d.len() > 8 << 20);
         let got = saber_sdc_blocks(&d, "/c.sdc", false, crate::inflate::MAX_DECODED).unwrap();
         assert!(got.len() == 2 && got.iter().all(|(_, x)| *x == b));
+    }
+
+    /// nxnative 4a226034: an indexed cache's index entries are {hash, decoded size, suffix length} and that many suffix bytes (`test_indexed_cache_skips_variable_hash_suffixes`,
+    /// `test_indexed_cache_bounds_hash_suffix`)
+    #[test]
+    fn index_entries_with_hash_suffixes_are_skipped_and_bounded() {
+        let body = b"block body".to_vec();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(1));
+        z.write_all(&body).unwrap();
+        let z = z.finish().unwrap();
+        let suffix = [1u8, 2, 5];
+        let mut d = Vec::new();
+        for v in [1u32, 1, z.len() as u32, 28] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [z.len() as u32, 1, 0, body.len() as u32, suffix.len() as u32] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&suffix);
+        d.extend_from_slice(&z);
+        let got = saber_sdc_blocks(&d, "/c.sdc", false, 1 << 20).unwrap();
+        assert_eq!(got, vec![(d.len() - z.len(), body)]);
+        // a suffix length that runs past the index
+        let mut bad = d.clone();
+        bad[32..36].copy_from_slice(&100u32.to_le_bytes());
+        let e = red(saber_sdc_blocks(&bad, "/c.sdc", false, 1 << 20));
+        assert!(e.contains("invalid shader cache block 0"), "{e}");
     }
 
     /// A combined cache declares its size: over the cap, it is refused before it is decoded

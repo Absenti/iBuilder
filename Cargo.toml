@@ -14,6 +14,14 @@ sha2 = "0.11"
 lz4_flex = "0.14"
 libc = "0.2"
 
+# Tests and local tools. Line tables only: a panic still names its file and line, and target/debug stays several times smaller. The crates of others are optimised (they
+# are compiled once, and hash, compress and decompress in most tests); ours are not, and keep their overflow checks.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -37,3 +45,5 @@ incremental = false # smaller target dir: the incremental cache would double it
 [profile.test-fast]
 inherits = "dev"
 opt-level = 2
+debug = 0
+incremental = false

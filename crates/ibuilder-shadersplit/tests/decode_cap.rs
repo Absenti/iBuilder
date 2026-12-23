@@ -2,17 +2,20 @@
 //! (measured: 1.25 GiB out of a 1.3 MB zlib stream or a 41 KB zstd frame -> 2.1-2.2 GB RSS). The cap is `inflate::MAX_DECODED`, 1 GiB; the tests use `*_capped` with a small one, and assert that nothing
 //! under the cap changes.
 
-use ibuilder_shadersplit::Failure;
 use ibuilder_shadersplit::archive::{
     SNOWDROP_ZLIB_MAX_RAW, lz4_frame_capped, nested_zstd, nested_zstd_capped, snowdrop_shaders,
     snowdrop_zlib_capped, unsized_frame, xnb_decompress,
 };
+use ibuilder_shadersplit::ctl;
 use ibuilder_shadersplit::ctl::KeyRules;
 use ibuilder_shadersplit::inflate::{self, MAX_DECODED, Wrap, cap_error};
 use ibuilder_shadersplit::scan_types::Ctx;
+use ibuilder_shadersplit::source::{MemSource, Source, find_from};
 use ibuilder_shadersplit::split::FileIndex;
 use ibuilder_shadersplit::unity::Trees;
+use ibuilder_shadersplit::unity_bundle::Bundle;
 use ibuilder_shadersplit::zstd::{Ruzstd, Zstd};
+use ibuilder_shadersplit::{Failure, NoGate, SplitOptions, split};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
@@ -234,6 +237,7 @@ fn with_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
         files: &files,
         oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2: None,
     };
     f(&cx)
 }
@@ -350,4 +354,181 @@ fn nested_zstd_still_stops_at_the_cap_and_at_its_budget() {
     assert!(red(run(&declared, i64::MAX, 1 << 20).unwrap_err()).contains("1048576"));
     // the archive's own budget keeps its own text
     assert!(red(run(&f, 1 << 20, MAX_DECODED).unwrap_err()).contains("times the file"));
+}
+
+// ---- a UnityFS bundle over the cap: read block by block (C2-C-2.5: Ori and the Blind Forest's data.unity3d) ------------------------------------------------------------------------
+
+/// A whole GLSLC output of one pixel shader
+fn glslc_output() -> Vec<u8> {
+    let (mut ctl, mut code) = (vec![0u8; 0x850], vec![0u8; 0x100]);
+    ctl[..4].copy_from_slice(&ctl::CTL_MAGIC);
+    ctl[0x20..0x24].copy_from_slice(&0x850u32.to_le_bytes());
+    ctl[0x704..0x708].copy_from_slice(&0x100u32.to_le_bytes());
+    code[..4].copy_from_slice(&ctl::GFX_MAGIC);
+    code[0x30..0x34].copy_from_slice(&(1u32 | (5 << 10)).to_le_bytes());
+    let (hdr, body) = (0x120u32, 0x950u32);
+    let mut d = vec![0u8; hdr as usize];
+    d[..4].copy_from_slice(&ctl::GLSLC_MAGIC);
+    for (at, v) in [
+        (0x44, hdr + body),
+        (0x4c, 1),
+        (0x90, body),
+        (0x94, hdr),
+        (0x90 + 0x34, 0x850),
+        (0x90 + 0x38, 0x100),
+        (0x90 + 0x3c, 0x850),
+    ] {
+        d[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+    }
+    [d, ctl, code].concat()
+}
+
+/// A stripped serialized file with one TextAsset, "effect", that holds `script`
+fn serialized(script: &[u8]) -> Vec<u8> {
+    let mut object = 6u32.to_le_bytes().to_vec();
+    object.extend(b"effect\0\0");
+    object.extend((script.len() as u32).to_le_bytes());
+    object.extend(script);
+    let mut meta = b"2017.4.1f1\0".to_vec();
+    meta.extend(38u32.to_le_bytes());
+    meta.push(0); // no type trees
+    meta.extend(1u32.to_le_bytes());
+    meta.extend(49u32.to_le_bytes());
+    meta.extend([0, 0xff, 0xff]);
+    meta.extend([9; 16]);
+    meta.extend(1u32.to_le_bytes());
+    meta.resize((20 + meta.len()).next_multiple_of(4) - 20, 0);
+    meta.extend(1u64.to_le_bytes());
+    for v in [0, object.len() as u32, 0] {
+        meta.extend(v.to_le_bytes());
+    }
+    let mut d = Vec::new();
+    for v in [
+        meta.len() as u32,
+        0x200 + object.len() as u32,
+        17u32,
+        0x200u32,
+    ] {
+        d.extend(v.to_be_bytes());
+    }
+    d.extend([0; 4]);
+    d.extend(meta);
+    d.resize(0x200, 0);
+    [d, object].concat()
+}
+
+/// `data.unity3d`: `zeros` blocks of 128 KiB (the textures), then `file`
+fn unity3d(zeros: usize, file: &[u8]) -> Vec<u8> {
+    let zero = lz4_flex::block::compress(&vec![0u8; 131_072]);
+    let last = lz4_flex::block::compress(file);
+    let size = zeros as u64 * 131_072;
+    let mut info = vec![0u8; 16];
+    info.extend((zeros as u32 + 1).to_be_bytes());
+    let block = |info: &mut Vec<u8>, raw: usize, stored: usize| {
+        info.extend((raw as u32).to_be_bytes());
+        info.extend((stored as u32).to_be_bytes());
+        info.extend(3u16.to_be_bytes()); // LZ4HC, the same stream as LZ4
+    };
+    for _ in 0..zeros {
+        block(&mut info, 131_072, zero.len());
+    }
+    block(&mut info, file.len(), last.len());
+    info.extend(2u32.to_be_bytes());
+    for (off, n, name) in [
+        (0, size, "sharedassets0.assets.resS"),
+        (size, file.len() as u64, "sharedassets0.assets"),
+    ] {
+        info.extend(off.to_be_bytes());
+        info.extend(n.to_be_bytes());
+        info.extend(0u32.to_be_bytes());
+        info.extend(name.as_bytes());
+        info.push(0);
+    }
+    let list = lz4_flex::block::compress(&info);
+    let mut d = b"UnityFS\0\0\0\0\x065.x.x\x002017.4.1f1\0".to_vec();
+    let end = d.len() + 20 + list.len() + zeros * zero.len() + last.len();
+    d.extend((end as u64).to_be_bytes());
+    for v in [list.len() as u32, info.len() as u32, 0x43] {
+        d.extend(v.to_be_bytes());
+    }
+    d.extend(list);
+    for _ in 0..zeros {
+        d.extend(&zero);
+    }
+    d.extend(last);
+    d
+}
+
+/// an uncompressed NSO with `text` as its text segment
+fn nso(text: &[u8]) -> Vec<u8> {
+    let mut h = vec![0u8; 0x100];
+    h[..4].copy_from_slice(b"NSO0");
+    let (n, end) = (
+        text.len() as u32,
+        text.len().next_multiple_of(0x1000) as u32,
+    );
+    for (i, (file, mem, size)) in [(0x100, 0, n), (0x100 + n, end, 0), (0x100 + n, end, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        for (k, v) in [file, mem, size].into_iter().enumerate() {
+            h[0x10 + i * 0x10 + 4 * k..][..4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+    }
+    [h, text.to_vec()].concat()
+}
+
+/// A Unity game split from its files: the shader labels, the split's log
+fn split_unity(name: &str, data: &[u8]) -> (Vec<String>, String, String) {
+    let dir = ibuilder_testkit::temp_dir().join(name);
+    let (romfs, prof) = (dir.join("RomFS"), dir.join("profile"));
+    std::fs::create_dir_all(romfs.join("Data")).unwrap();
+    std::fs::create_dir_all(prof.join("0100TESTTEST0000")).unwrap();
+    std::fs::write(prof.join("0100TESTTEST0000/game.tsv"), "name\tBig bundle\n").unwrap();
+    std::fs::write(romfs.join("Data/data.unity3d"), data).unwrap();
+    let main = dir.join("main");
+    let mut text = vec![0x11u8; 0x2000];
+    text.extend(b"\0AABB\0AnimationClip\0AnimationCurve\0\0");
+    std::fs::write(&main, nso(&text)).unwrap();
+    let (pkg, tables, record) = (dir.join("pkg"), dir.join("tables"), dir.join("record"));
+    let mut o = SplitOptions::single(&romfs, &main, &pkg, &tables, &prof, "0100TESTTEST0000");
+    o.record = Some(&record);
+    let log = std::sync::Mutex::new(String::new());
+    split(&o, &Ruzstd, &NoGate, &|l| {
+        *log.lock().unwrap() += &format!("{l}\n");
+    })
+    .unwrap();
+    let map = std::fs::read_to_string(tables.join("shader_map.tsv")).unwrap_or_default();
+    let labels = map
+        .lines()
+        .filter(|l| l.contains("data.unity3d"))
+        .map(|l| l.split('\t').skip(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    let record = std::fs::read_to_string(&record).unwrap();
+    let uses = record.lines().find(|l| l.starts_with("uses\t")).unwrap();
+    (labels, uses.to_string(), log.into_inner().unwrap())
+}
+
+#[test]
+fn a_unity_bundle_over_the_cap_gives_its_shaders_and_holds_little_memory() {
+    let file = serialized(&glslc_output());
+    // 64 MiB, then 1.25 GiB unpacked: the same shader at the same place of the same file
+    let (small, uses, log) = split_unity("unity-small", &unity3d(512, &file));
+    assert_eq!(small.len(), 1, "{log}");
+    assert_eq!(uses, "uses\tgeneric unity");
+    let data = unity3d(10_240, &file);
+    let (big, uses, log) = split_unity("unity-big", &data);
+    assert_eq!(big, small, "{log}");
+    // the library of an older app has none of them: this family tells it from the other Unity games
+    assert_eq!(uses, "uses\tgeneric unity unity-late");
+    assert!(!log.contains("[RED]"), "{log}");
+    // 1.25 GiB unpacked, all of it held before; a file is read from end to end here, nothing else of it
+    let bundle_src = MemSource(&data);
+    let bundle = Bundle::open(&bundle_src).unwrap();
+    let (_, textures) = bundle.files().next().unwrap();
+    assert_eq!(textures.len(), 10_240 * 131_072);
+    let none = find_from(&textures, b"no such bytes", 0).unwrap();
+    assert_eq!(none, None);
+    let peak = ibuilder_testkit::peak_rss_bytes();
+    assert!(peak < 320 << 20, "peak RSS {} MiB", peak >> 20);
 }

@@ -206,19 +206,50 @@ fn strip_unused_dm_helpers(src: &str) -> String {
     let mut search_from = 0usize;
     while let Some(rel) = src[search_from..].find("static inline ") {
         let start = search_from + rel;
-        let after_kw = start + "static inline ".len();
-        let Some(delim_rel) = src[after_kw..].find(['(', ';', '=', '{']) else {
+        let mut sig_start = start + "static inline ".len();
+        // Skip leading `__attribute__((...))` / `[[...]]` qualifiers before the return type and function name.
+        loop {
+            let trimmed = src[sig_start..].trim_start();
+            sig_start = src.len() - trimmed.len();
+            if let Some(rest) = trimmed.strip_prefix("__attribute__") {
+                let after_attr = rest.trim_start();
+                if after_attr.starts_with('(') {
+                    let open_idx = src.len() - after_attr.len();
+                    let mut depth = 0usize;
+                    let mut j = open_idx;
+                    while j < b.len() {
+                        match b[j] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    sig_start = j;
+                    continue;
+                }
+            }
+            break;
+        }
+        let Some(delim_rel) = src[sig_start..].find(['(', ';', '=', '{']) else {
             break;
         };
-        let paren = after_kw + delim_rel;
+        let paren = sig_start + delim_rel;
         if b[paren] != b'(' {
             search_from = paren + 1;
             continue;
         }
-        let sig = src[after_kw..paren].trim_end();
+        let sig = src[sig_start..paren].trim_end();
         let name_start = sig
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |p| p + 1);
+            .char_indices()
+            .rfind(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map_or(0, |(p, c)| p + c.len_utf8());
         let name = &sig[name_start..];
         if !name.starts_with("dm_") {
             search_from = paren + 1;
@@ -293,22 +324,33 @@ fn strip_unused_dm_helpers(src: &str) -> String {
 
 fn compact_whitespace(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
+    let mut prev_continued = false;
     for raw_line in src.lines() {
+        let had_leading_ws = raw_line
+            .bytes()
+            .next()
+            .is_some_and(|c| c == b' ' || c == b'\t');
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
+            prev_continued = false;
             continue;
         }
-        if trimmed.starts_with('#') {
+        if trimmed.starts_with('#') && !prev_continued {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(trimmed);
             out.push('\n');
+            prev_continued = trimmed.ends_with('\\');
             continue;
+        }
+        if prev_continued && had_leading_ws {
+            out.push(' ');
         }
         let collapsed = collapse_horizontal(trimmed);
         out.push_str(&collapsed);
         out.push('\n');
+        prev_continued = collapsed.ends_with('\\');
     }
     out
 }
@@ -671,5 +713,12 @@ fragment float4 main0(float3 n) {
 
         let half_ps = "fragment half4 main0(half x) { return half4(sin(x)); }\n";
         assert_eq!(promote_ps_fast_math(half_ps), half_ps);
+    }
+
+    /// Found by random inputs: a non-ASCII character right before a name.
+    #[test]
+    fn a_name_after_a_multi_byte_character_is_no_panic() {
+        let src = "static inline float é(float x) { return x; }\nstatic inline float édm_a(float x) { return x; }\n";
+        let _ = minify_msl(src);
     }
 }

@@ -300,6 +300,9 @@ fn finish_vertex_section_and_libraries() {
             if let Some(v) = &got.vin {
                 side.set("vin", v.clone());
             }
+            if let Some(bd) = &got.bias_depth {
+                side.set("bias_depth", bd.clone());
+            }
             let log: Vec<String> = want["log"]
                 .as_array()
                 .unwrap()

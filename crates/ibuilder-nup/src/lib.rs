@@ -49,7 +49,10 @@ pub use io::{FileSource, MemSource, ReadAt};
 pub use nup::{
     ADDON, BASE, Child, KINDS, NO_DIR, Nup, Package, STANDALONE, SYSTEM, UPDATE, is_nup,
 };
-pub use scan::{NO_BASE, Scan, Sibling, nacp_ids, program_id, scan};
+pub use scan::{
+    NO_BASE, NupProgramInfo, Scan, Sibling, list_programs, list_programs_tsv, nacp_ids, program_id,
+    scan,
+};
 pub use sys::{file_identity, free_bytes};
 #[cfg(feature = "native-zstd")]
 pub use zstd::NativeZstd;

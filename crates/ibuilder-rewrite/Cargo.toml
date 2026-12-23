@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 description = "Switch NSO rewriter (port of dm/tools/patch_nso.py)"
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
+
+[lib]
+doctest = false
 
 [dependencies]
 ibuilder-nso = { path = "../ibuilder-nso" }
@@ -23,3 +27,12 @@ cc = "1"
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[bin]]
+name = "ibuilder-rewrite"
+path = "src/bin/ibuilder-rewrite.rs"
+test = false

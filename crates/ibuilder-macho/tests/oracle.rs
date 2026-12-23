@@ -358,6 +358,7 @@ fn run_case(c: &Case) -> bool {
 macro_rules! case_test {
     ($name:ident, $id:literal) => {
         #[test]
+        #[ignore = "needs the frozen hosts and game modules of IBUILDER_FIXTURES"]
         fn $name() {
             let c = CASES.iter().find(|c| c.id == $id).unwrap();
             run_case(c);
@@ -380,6 +381,7 @@ case_test!(assemble_synthetic_tag_matches_python, "syn-tag-wt-sim");
 /// The framework the original author's pipeline stored (unsigned, `out-load/device/...`) is byte-identical to the
 /// Rust output for the host it was built from -- an oracle that does not depend on this session's Python run.
 #[test]
+#[ignore = "needs the frozen hosts and game modules of IBUILDER_FIXTURES"]
 fn assemble_matches_the_stored_device_framework() {
     let stored = PathBuf::from(format!(
         "{FIXTURES}/out-load/device/DmGame0100DFA027504000.framework/DmGame0100DFA027504000"
@@ -417,6 +419,7 @@ fn peak_rss() -> u64 {
 
 /// Peak RSS of a full 190 MB assembly stays tiny (Python holds ~4x the image: ~790 MB RSS).
 #[test]
+#[ignore = "needs the frozen hosts and game modules of IBUILDER_FIXTURES"]
 fn assembly_memory_is_bounded() {
     let c = CASES.iter().find(|c| c.id == "asm-sim").unwrap();
     if !run_case(c) {
@@ -502,6 +505,7 @@ fn expect_text(name: &str) -> String {
 }
 
 #[test]
+#[ignore = "needs the frozen hosts and game modules of IBUILDER_FIXTURES"]
 fn gen_embed_matches_python() {
     if let Some(why) = game_inputs_problem() {
         return ibuilder_testkit::skip(&format!("gen_embed: game fixtures unavailable: {why}"));
@@ -598,6 +602,7 @@ fn gen_embed_matches_python() {
 
 /// Output == input is refused (streaming would truncate the host before reading it) and leaves the input intact.
 #[test]
+#[ignore = "needs the frozen hosts and game modules of IBUILDER_FIXTURES"]
 fn output_that_is_an_input_is_refused() {
     let c = CASES.iter().find(|c| c.id == "asm-sim").unwrap();
     let host = match find_host(c) {

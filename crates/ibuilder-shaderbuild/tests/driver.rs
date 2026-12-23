@@ -111,6 +111,7 @@ fn files_of(p: &Path) -> HashMap<String, Vec<u8>> {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn a_partial_build_is_the_pythons_image_and_the_second_run_is_all_hits() {
     let Some(f) = fixture("hits") else { return };
     let cas = f.work.join("cas");
@@ -208,6 +209,7 @@ impl Finisher for Phases<'_> {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn paired_vertex_shaders_go_last_and_see_their_pixel_shaders() {
     let Some(f) = fixture("phases") else { return };
     let game = Game::load(&profile().join(GAME)).unwrap();
@@ -291,6 +293,7 @@ impl Finisher for Failing<'_> {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn failed_shaders_have_no_files_and_the_build_goes_on() {
     let Some(f) = fixture("fail") else { return };
     let img = Image::open(&f.image_bytes).unwrap();
@@ -391,6 +394,7 @@ fn failed_shaders_have_no_files_and_the_build_goes_on() {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn a_cancelled_build_keeps_what_it_finished() {
     let Some(f) = fixture("cancel") else { return };
     let cas = f.work.join("cas");
@@ -461,6 +465,7 @@ fn a_cancelled_build_keeps_what_it_finished() {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn unknown_keys_and_a_missing_profile_are_reported() {
     let Some(f) = fixture("errors") else { return };
     let tools = fake_tools(vec![], Arc::new(AtomicUsize::new(0)));
@@ -486,6 +491,7 @@ fn unknown_keys_and_a_missing_profile_are_reported() {
 }
 
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn two_builds_at_once_may_share_one_cache_folder() {
     // a live translation during play and the stage 3 build use the same shared folder: nothing in an entry is updated in place, a reader sees whole entries or none
     let Some(f) = fixture("shared") else { return };

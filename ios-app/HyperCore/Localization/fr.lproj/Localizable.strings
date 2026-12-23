@@ -9,6 +9,9 @@
 /* Engine/PerfLog.swift */
 "%@ (%@, %@) · thermique %@" = "%@ (%@, %@) · thermique %@";
 
+/* Library/GameSheet.swift */
+"%@ (1 tap)" = "%@ (1 tap)";
+
 /* App/RootView.swift */
 "%@ (c'est un jeu de base, pas une mise à jour)" = "%@ (c'est un jeu de base, pas une mise à jour)";
 
@@ -30,14 +33,15 @@
 /* App/RootView.swift */
 "%@ (pas de [identifiant] dans le nom)" = "%@ (pas de [identifiant] dans le nom)";
 
-/* App/RootView.swift */
-"%@ (pas un .nsp, .xci ou .nsz)" = "%@ (pas un .nsp, .xci ou .nsz)";
 
 /* Library/DLCSheet.swift */
 "%@ (pas un .nsp, .xci, .nsz ou .xcz)" = "%@ (pas un .nsp, .xci, .nsz ou .xcz)";
 
 /* Library/GameSheet.swift */
 "%@ + manettes" = "%@ + manettes";
+
+/* Engine/DownloadMetrics.swift */
+"%@ / %@ Go" = "%@ / %@ Go";
 
 /* App/BootOverlay.swift */
 "%@ / %@ pipelines préparés" = "%@ / %@ pipelines préparés";
@@ -81,6 +85,9 @@
 /* Engine/MemoryFitLogic.swift */
 "%@ Go" = "%@ Go";
 
+/* Engine/DownloadMetrics.swift */
+"%@ Mo/s" = "%@ Mo/s";
+
 /* System/JKSV.swift */
 "%@ Rien n'a été remplacé." = "%@ Rien n'a été remplacé.";
 
@@ -89,6 +96,9 @@
 
 /* System/IncomingFileRouter.swift */
 "%@ ajouté sans copie (%@)" = "%@ ajouté sans copie (%@)";
+
+/* Engine/BuildQueue.swift */
+"%@ ajouté à la file (onglet Build pour démarrer)." = "%@ ajouté à la file (onglet Build pour démarrer).";
 
 /* Engine/BuildQueue.swift */
 "%@ attend dans la file : il démarre après le build en cours." = "%@ attend dans la file : il démarre après le build en cours.";
@@ -129,8 +139,6 @@
 /* Settings/SettingsHome.swift */
 "%@ n'apparaît plus dans la bibliothèque. Rien n'est supprimé, ni là-bas ni ici. Le mot de passe ou la clé est effacé du Trousseau." = "%@ n'apparaît plus dans la bibliothèque. Rien n'est supprimé, ni là-bas ni ici. Le mot de passe ou la clé est effacé du Trousseau.";
 
-/* Library/LibraryView.swift */
-"%@ ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoutez le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier." = "%@ ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoutez le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier.";
 
 /* Engine/SourceTransfers.swift */
 "%@ ne part jamais de l'%@ : envoi refusé." = "%@ ne part jamais de l'%@ : envoi refusé.";
@@ -158,9 +166,6 @@
 
 /* Library/ShaderPrepViews.swift */
 "%@ vues en test" = "%@ vues en test";
-
-/* Build/BuildToolsView.swift */
-"%@ · %@ (sur place)" = "%@ · %@ (sur place)";
 
 /* Library/SaveTimeline.swift */
 "%@ · %@ sur l'%@ (%@ sans partage)" = "%@ · %@ sur l'%@ (%@ sans partage)";
@@ -204,6 +209,9 @@
 /* Library/AirStatusCard.swift */
 "%lld .metallib" = "%lld .metallib";
 
+/* Engine/DownloadMetrics.swift */
+"%lld / %lld Mo" = "%lld / %lld Mo";
+
 /* Library/ShaderPrepViews.swift */
 "%lld / %lld bibliothèques" = "%lld / %lld bibliothèques";
 
@@ -216,8 +224,14 @@
 /* App/DeviceCompat.swift */
 "%lld Go de mémoire : les jeux lourds sont à la limite et iOS peut les fermer." = "%lld Go de mémoire : les jeux lourds sont à la limite et iOS peut les fermer.";
 
+/* Engine/DownloadMetrics.swift */
+"%lld Ko/s" = "%lld Ko/s";
+
 /* Library/GameSheet.swift */
 "%lld actifs" = "%lld actifs";
+
+/* Settings/SettingsView.swift */
+"%lld archive(s) sysdata importée(s) dans Documents/system/sysdata." = "%lld archive(s) sysdata importée(s) dans Documents/system/sysdata.";
 
 /* App/BootOverlay.swift */
 "%lld bibliothèques compilées pour l'instant." = "%lld bibliothèques compilées pour l'instant.";
@@ -273,6 +287,9 @@
 /* Library/ModsSheet.swift */
 "%lld fichier(s) pour une autre version ignoré(s) : celui de ta version est utilisé" = "%lld fichier(s) pour une autre version ignoré(s) : celui de ta version est utilisé";
 
+/* Library/GameSettingsCard.swift */
+"%lld fichier(s) pso_offline importés (DM_PSO_BUNDLE actif au prochain lancement)." = "%lld fichier(s) pso_offline importés (DM_PSO_BUNDLE actif au prochain lancement).";
+
 /* Library/SaveTimeline.swift */
 "%lld fichiers" = "%lld fichiers";
 
@@ -312,16 +329,24 @@
 /* Build/BuildScreen.swift */
 "%lld h %@ min" = "%lld h %@ min";
 
+/* Engine/DownloadMetrics.swift */
+"%lld h %@ rest." = "%lld h %@ rest.";
+
 /* System/SigningInspector.swift */
 "%lld h restantes" = "%lld h restantes";
+
+/* Library/DLCSheet.swift */
+"%lld image(s) DLC (.img) copiée(s) dans aoc/." = "%lld image(s) DLC (.img) copiée(s) dans aoc/.";
+"%lld image(s) DLC (.img) pas copiée(s) : %@" = "%lld image(s) DLC (.img) pas copiée(s) : %@";
+
+/* Library/DLCSheet.swift */
+"%lld image(s) DLC (.img) prête(s) dans aoc/" = "%lld image(s) DLC (.img) prête(s) dans aoc/";
 
 /* Library/GameSheet.swift */
 "%lld images" = "%lld images";
 
 /* Library/ModsSheet.swift */
 "%lld installés" = "%lld installés";
-
-/* Settings/CompatibleGamesView.swift */
 
 /* Settings/EngineHostCard.swift */
 "%lld jeu(x) réassemblé(s) avec succès." = "%lld jeu(x) réassemblé(s) avec succès.";
@@ -365,6 +390,12 @@
 /* Build/BuildScreen.swift */
 "%lld min %@ s" = "%lld min %@ s";
 
+/* Engine/DownloadMetrics.swift */
+"%lld min %lld rest." = "%lld min %lld rest.";
+
+/* Engine/DownloadMetrics.swift */
+"%lld min rest." = "%lld min rest.";
+
 /* Library/GameSheet.swift */
 "%lld mises à jour" = "%lld mises à jour";
 
@@ -377,6 +408,9 @@
 /* Settings/UpstreamProfilesCard.swift */
 "%lld profils" = "%lld profils";
 
+/* Settings/CompatibleGamesView.swift */
+"%lld profils intégrés · %lld jeux répertoriés" = "%lld profils intégrés · %lld jeux répertoriés";
+
 /* Settings/ProfilePacksCard.swift */
 "%lld profils · signé par %@" = "%lld profils · signé par %@";
 
@@ -388,6 +422,12 @@
 
 /* Build/BuildScreen.swift */
 "%lld s" = "%lld s";
+
+/* Engine/DownloadMetrics.swift */
+"%lld s rest." = "%lld s rest.";
+
+/* Library/GameSettingsCard.swift */
+"%lld shader(s) .spv importés. Reconstruis les shaders pour les compiler." = "%lld shader(s) .spv importés. Reconstruis les shaders pour les compiler.";
 
 /* Settings/CompatibleGamesView.swift */
 "%lld shaders vus" = "%lld shaders vus";
@@ -413,20 +453,18 @@
 /* Settings/SettingsHome.swift */
 "%lld · les remontrer" = "%lld · les remontrer";
 
+/* Engine/HostCapabilities.swift */
+"%lld/%lld fonctions du contrat exportées ; réglages en jeu : %lld/%lld" = "%lld/%lld fonctions du contrat exportées ; réglages en jeu : %lld/%lld";
+
 /* Library/SessionHistoryChart.swift */
 "%lldm" = "%lldm";
 
-/* Settings/SettingsView.swift */
-"+ %lld autres dans Fichiers › Saves" = "+ %lld autres dans Fichiers › Saves";
+/* Engine/HostCapabilities.swift */
+"(« exportée » ne prouve pas que la fonction agit : seulement qu'elle existe dans ce moteur)" = "(« exportée » ne prouve pas que la fonction agit : seulement qu'elle existe dans ce moteur)";
 
-/* Library/GameSheet.swift */
-"+ %lld autres dans Réglages › Avancé › Stockage" = "+ %lld autres dans Réglages › Avancé › Stockage";
 
-/* Settings/SettingsView.swift */
-"+ 1 autre dans Fichiers › Saves" = "+ 1 autre dans Fichiers › Saves";
 
-/* Library/GameSheet.swift */
-"+ 1 autre dans Réglages › Avancé › Stockage" = "+ 1 autre dans Réglages › Avancé › Stockage";
+
 
 /* Library/GameSettingsCard.swift */
 "+0,5" = "+0,5";
@@ -579,13 +617,17 @@
 "1 tâche en Mode doux" = "1 tâche en Mode doux";
 
 /* Library/GameSettingsCard.swift */
+"1,0 G" = "1,0 G";
+
+/* Library/GameSettingsCard.swift */
 "1,43:1" = "1,43:1";
+
+/* Library/GameSettingsCard.swift */
+"1,5 G" = "1,5 G";
 
 /* Library/ShaderPrepViews.swift */
 "1,8 Go" = "1,8 Go";
 
-/* Library/GameSheet.swift */
-"10 dernières minutes, un zip" = "10 dernières minutes, un zip";
 
 /* Library/GameSettingsCard.swift */
 "1080p" = "1080p";
@@ -602,11 +644,11 @@
 /* Library/GameSettingsCard.swift */
 "16:9" = "16:9";
 
-/* Build/PlayerView.swift */
-"Toute l'image du jeu, avec des bandes si besoin" = "Toute l'image du jeu, avec des bandes si besoin";
-
 /* Library/GameSettingsCard.swift */
 "19.5:9" = "19.5:9";
+
+/* Library/GameSettingsCard.swift */
+"192.168.1.10, 192.168.1.11" = "192.168.1.10, 192.168.1.11";
 
 /* Library/GameSettingsCard.swift */
 "2 Go" = "2 Go";
@@ -615,7 +657,13 @@
 "2 niveaux" = "2 niveaux";
 
 /* Library/GameSettingsCard.swift */
+"2,5 G" = "2,5 G";
+
+/* Library/GameSettingsCard.swift */
 "21:9" = "21:9";
+
+/* Library/GameSettingsCard.swift */
+"2D" = "2D";
 
 /* Library/GameSettingsCard.swift */
 "2× Perf." = "2× Perf.";
@@ -637,6 +685,9 @@
 
 /* Library/GameSettingsCard.swift */
 "33 ms" = "33 ms";
+
+/* Library/GameSettingsCard.swift */
+"3D" = "3D";
 
 /* Library/GameSettingsCard.swift */
 "3D rendue à %lld %% de la taille du jeu, pour les jeux qui acceptent une taille de rendu." = "3D rendue à %lld %% de la taille du jeu, pour les jeux qui acceptent une taille de rendu.";
@@ -661,6 +712,9 @@
 
 /* Library/GameSettingsCard.swift */
 "4K" = "4K";
+
+/* Library/GameSettingsCard.swift */
+"5.1 auto" = "5.1 auto";
 
 /* Library/GameSettingsCard.swift */
 "50 ms" = "50 ms";
@@ -698,6 +752,9 @@
 /* Settings/SettingsView.swift */
 "A2 demandé : %@ · %@" = "A2 demandé : %@ · %@";
 
+/* Build/MetalFXPlan.swift */
+"A2 exige que l'image remplisse le drawable (bandes %@) : A1 retenu" = "A2 exige que l'image remplisse le drawable (bandes %@) : A1 retenu";
+
 /* Library/ShaderPrepViews.swift */
 "AIR %@" = "AIR %@";
 
@@ -714,15 +771,16 @@
 "ARRÊTÉ" = "ARRÊTÉ";
 
 /* Library/GameSettingsCard.swift */
+"Absent" = "Absent";
+
+/* Library/GameSettingsCard.swift */
 "Accentue les détails de l'image finale (filtre RCAS 5 taps, compatible MetalFX) sans flou sur les zones plates." = "Accentue les détails de l'image finale (filtre RCAS 5 taps, compatible MetalFX) sans flou sur les zones plates.";
 
 /* Settings/AccessibilityCard.swift */
 "Accessibilité" = "Accessibilité";
 
-/* Build/PlayerView.swift */
-"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos" = "Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos";
 
-/* Settings/SettingsView.swift */
+/* Settings/SettingsHome.swift */
 "Accélérateurs" = "Accélérateurs";
 
 /* Settings/EngineHostCard.swift */
@@ -730,6 +788,15 @@
 
 /* Library/SaveTimeline.swift */
 "Actions" = "Actions";
+
+/* Library/GameSettingsCard.swift */
+"Active le gyroscope et l'accéléromètre de la manette et du téléphone (DM_MOTION)." = "Active le gyroscope et l'accéléromètre de la manette et du téléphone (DM_MOTION).";
+
+/* Library/GameSettingsCard.swift */
+"Active les Joy-Con 2 et la Pro Controller 2 en Bluetooth (DM_SW2). Maintiens Sync pendant le jeu pour jumeler." = "Active les Joy-Con 2 et la Pro Controller 2 en Bluetooth (DM_SW2). Maintiens Sync pendant le jeu pour jumeler.";
+
+/* Library/GameSettingsCard.swift */
+"Active une taille et position personnalisées de l'image en paysage (DM_VIEWPORT_CUSTOM)." = "Active une taille et position personnalisées de l'image en paysage (DM_VIEWPORT_CUSTOM).";
 
 /* Settings/UpstreamProfilesCard.swift */
 "Active « Profils en ligne » pour mettre à jour." = "Active « Profils en ligne » pour mettre à jour.";
@@ -791,17 +858,24 @@
 /* Engine/AmiiboBridge.swift */
 "Adresse : %@" = "Adresse : %@";
 
+/* Library/GameSettingsCard.swift */
+"Adresse IPv4 invalide (ex. 192.168.1.10, 192.168.1.11)." = "Adresse IPv4 invalide (ex. 192.168.1.10, 192.168.1.11).";
+
 /* Engine/Sources.swift */
 "Adresse invalide : écris hôte:port (par exemple 192.168.1.20:55971)." = "Adresse invalide : écris hôte:port (par exemple 192.168.1.20:55971).";
 
-/* Engine/AmiiboBridge.swift */
-"Affichage des %@ premiers résultats sur %@. Affinez la recherche." = "Affichage des %@ premiers résultats sur %@. Affinez la recherche.";
+/* Library/GameSettingsCard.swift */
+"Adresses IPv4 d'autres joueurs sur le même réseau (séparées par des virgules), si la découverte automatique ne suffit pas." = "Adresses IPv4 d'autres joueurs sur le même réseau (séparées par des virgules), si la découverte automatique ne suffit pas.";
+
 
 /* Library/GameSheet.swift */
 "Affiche cette section de la fiche du jeu." = "Affiche cette section de la fiche du jeu.";
 
 /* Build/BuildView.swift */
 "Affiche l'onglet sélectionné." = "Affiche l'onglet sélectionné.";
+
+/* Library/GameSettingsCard.swift */
+"Affiche l'overlay Metal d'Apple par-dessus le jeu : fps, temps GPU et mémoire (DM_METAL_HUD)." = "Affiche l'overlay Metal d'Apple par-dessus le jeu : fps, temps GPU et mémoire (DM_METAL_HUD).";
 
 /* Library/LibraryView.swift */
 "Affiche ou masque la recherche et les filtres de la bibliothèque." = "Affiche ou masque la recherche et les filtres de la bibliothèque.";
@@ -839,11 +913,6 @@
 /* Build/BuildView.swift */
 "Ajoute un .nsp, .xci, .nsz ou .nup avec le « + », ou télécharge un jeu depuis l'onglet Transferts." = "Ajoute un .nsp, .xci, .nsz ou .nup avec le « + », ou télécharge un jeu depuis l'onglet Transferts.";
 
-/* Library/GameSettingsCard.swift */
-"Ajoute un grain imperceptible pour supprimer les escaliers de dégradé dans les ciels et ombres." = "Ajoute un grain imperceptible pour supprimer les escaliers de dégradé dans les ciels et ombres.";
-
-/* Build/BuildToolsView.swift */
-"Ajoute un jeu dans la Bibliothèque pour régler ses accélérations." = "Ajoute un jeu dans la Bibliothèque pour régler ses accélérations.";
 
 /* Library/GameGuideViews.swift */
 "Ajoute une carte ou une page de guide : elle s'affiche en jeu, zoomable." = "Ajoute une carte ou une page de guide : elle s'affiche en jeu, zoomable.";
@@ -935,14 +1004,14 @@
 /* Build/PlayerView.swift */
 "Ajuster" = "Ajuster";
 
-/* Library/GameSettingsCard.swift */
+/* Build/PlayerView.swift */
 "Ajustée" = "Ajustée";
 
 /* Settings/SFTPSetup.swift */
 "Aller" = "Aller";
 
 /* Settings/SettingsHome.swift */
-"Allège le code des shaders et partage les variantes identiques : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build." = "Allège le code des shaders et partage les variantes identiques : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build.";
+"Allège le code des shaders : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build, qui traduit de nouveau tous les shaders." = "Allège le code des shaders : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build, qui traduit de nouveau tous les shaders.";
 
 /* Build/PlayerView.swift */
 "Amiibo" = "Amiibo";
@@ -1035,7 +1104,7 @@
 "Appliquer les réglages recommandés" = "Appliquer les réglages recommandés";
 
 /* Library/ControlsSheet.swift */
-"Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons." = "Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons.";
+"Appliqué au prochain lancement du jeu. Le menu en jeu « Reconfigurer les boutons » modifie les mêmes boutons." = "Appliqué au prochain lancement du jeu. Le menu en jeu « Reconfigurer les boutons » modifie les mêmes boutons.";
 
 /* Library/ModsSheet.swift */
 "Appliqués au prochain build" = "Appliqués au prochain build";
@@ -1078,6 +1147,18 @@
 
 /* Library/ShaderPrepViews.swift */
 "Archive temporaire : valable uniquement pour cet iPhone et cette version d'iOS (recréée automatiquement après une mise à jour iOS). Supprime les saccades de compilation sans augmenter les FPS." = "Archive temporaire : valable uniquement pour cet iPhone et cette version d'iOS (recréée automatiquement après une mise à jour iOS). Supprime les saccades de compilation sans augmenter les FPS.";
+
+/* Library/GameSettingsCard.swift */
+"Archives .mtl4a : %lld · prebuilt.tsv : %@" = "Archives .mtl4a : %lld · prebuilt.tsv : %@";
+
+/* Library/GameSettingsCard.swift */
+"Archives Metal 4 (pso_offline)" = "Archives Metal 4 (pso_offline)";
+
+/* Library/GameSettingsCard.swift */
+"Archives Metal 4 supprimées pour ce jeu." = "Archives Metal 4 supprimées pour ce jeu.";
+
+/* Settings/SettingsView.swift */
+"Archives sysdata" = "Archives sysdata";
 
 /* Engine/Engine.swift */
 "Argument buffers tier 2 et second cache de shaders (bindless_v1)." = "Argument buffers tier 2 et second cache de shaders (bindless_v1).";
@@ -1184,6 +1265,9 @@
 /* Build/PlayerView.swift */
 "Aucun clip n'a été conservé" = "Aucun clip n'a été conservé";
 
+/* Settings/SettingsView.swift */
+"Aucun dossier sysdata (16 caractères hexadécimaux) trouvé." = "Aucun dossier sysdata (16 caractères hexadécimaux) trouvé.";
+
 /* Build/PlayerView.swift */
 "Aucun fichier .bin dans Documents/amiibo." = "Aucun fichier .bin dans Documents/amiibo.";
 
@@ -1193,14 +1277,23 @@
 /* Settings/EngineHostCard.swift */
 "Aucun fichier .ibhost trouvé sur tes sources NAS ou dossier." = "Aucun fichier .ibhost trouvé sur tes sources NAS ou dossier.";
 
+/* Library/GameSettingsCard.swift */
+"Aucun fichier .mtl4a ou prebuilt.tsv trouvé dans ce dossier." = "Aucun fichier .mtl4a ou prebuilt.tsv trouvé dans ce dossier.";
+
+/* Library/GameSettingsCard.swift */
+"Aucun fichier .spv trouvé dans ce dossier." = "Aucun fichier .spv trouvé dans ce dossier.";
+
+/* Library/DLCSheet.swift */
+"Aucun fichier <index>.img valide trouvé dans ce dossier." = "Aucun fichier <index>.img valide trouvé dans ce dossier.";
+
 /* Settings/MemorylessCard.swift */
 "Aucun fichier ab_shot_*.png ni log.txt dans Documents." = "Aucun fichier ab_shot_*.png ni log.txt dans Documents.";
 
 /* Build/BuildView.swift */
 "Aucun fichier de jeu : ce dossier ne contient ni .nsp, .xci, .nsz ou .nup, ni à sa racine ni un dossier plus bas." = "Aucun fichier de jeu : ce dossier ne contient ni .nsp, .xci, .nsz ou .nup, ni à sa racine ni un dossier plus bas.";
 
-/* Build/BuildToolsView.swift */
-"Aucun fichier. Dépose un .nup, .nsp, .xci ou .nsz dans games/ : la chaîne le lit elle-même, et le RomFS d'un .nsp/.xci y reste (DirectArchive)." = "Aucun fichier. Dépose un .nup, .nsp, .xci ou .nsz dans games/ : la chaîne le lit elle-même, et le RomFS d'un .nsp/.xci y reste (DirectArchive).";
+/* Engine/PrewarmShare.swift */
+"Aucun fichier pso_user.tsv trouvé pour ce jeu." = "Aucun fichier pso_user.tsv trouvé pour ce jeu.";
 
 /* Library/GameGuideViews.swift */
 "Aucun guide pour ce jeu : ajoute des notes ou des images depuis sa page." = "Aucun guide pour ce jeu : ajoute des notes ou des images depuis sa page.";
@@ -1247,6 +1340,9 @@
 /* Settings/ProfilePacksCard.swift */
 "Aucun pack installé." = "Aucun pack installé.";
 
+/* Library/GameSettingsCard.swift */
+"Aucun réglage trouvé." = "Aucun réglage trouvé.";
+
 /* Engine/AmiiboBridge.swift */
 "Aucun résultat." = "Aucun résultat.";
 
@@ -1274,6 +1370,9 @@
 /* Library/ControlsSheet.swift */
 "Aucune action" = "Aucune action";
 
+/* Library/GameSettingsCard.swift */
+"Aucune archive .mtl4a ni prebuilt.tsv valide dans ce dossier : rien n'a été importé." = "Aucune archive .mtl4a ni prebuilt.tsv valide dans ce dossier : rien n'a été importé.";
+
 /* Library/FlagDoctorCard.swift */
 "Aucune combinaison essayée n'a tenu %lld s en %lld essais. Tes réglages d'origine sont remis." = "Aucune combinaison essayée n'a tenu %lld s en %lld essais. Tes réglages d'origine sont remis.";
 
@@ -1294,6 +1393,9 @@
 
 /* Build/PlayerView.swift */
 "Aucune image à enregistrer pour l'instant" = "Aucune image à enregistrer pour l'instant";
+
+/* Engine/PrewarmShare.swift */
+"Aucune ligne de pipeline valide à exporter." = "Aucune ligne de pipeline valide à exporter.";
 
 /* Library/ShaderPrepViews.swift */
 "Aucune liste de pipelines encore connue : lance le jeu une fois pour enregistrer ses pipelines." = "Aucune liste de pipelines encore connue : lance le jeu une fois pour enregistrer ses pipelines.";
@@ -1344,6 +1446,9 @@
 "Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu." = "Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu.";
 
 /* Library/GameSettingsCard.swift */
+"Audio surround 5.1" = "Audio surround 5.1";
+
+/* Library/GameSettingsCard.swift */
 "Audit" = "Audit";
 
 /* Engine/AmiiboBridge.swift */
@@ -1352,11 +1457,17 @@
 /* Library/ControlsSheet.swift */
 "Auto" = "Auto";
 
+/* Settings/SettingsView.swift */
+"Auto (plus récent)" = "Auto (plus récent)";
+
 /* Library/GameSettingsCard.swift */
 "Auto : l'app choisit pour ce jeu (elle attend les pipelines, sauf pour les très grosses listes de shaders). 16 / 33 / 50 ms : l'image continue sans figer pendant qu'un pipeline compile, avec ce budget par image ; un dessin peut manquer le temps de la compilation." = "Auto : l'app choisit pour ce jeu (elle attend les pipelines, sauf pour les très grosses listes de shaders). 16 / 33 / 50 ms : l'image continue sans figer pendant qu'un pipeline compile, avec ce budget par image ; un dessin peut manquer le temps de la compilation.";
 
 /* Library/GameSettingsCard.swift */
 "Auto : la résolution suit la charge, dans les bornes du jeu. Seuls Ocarina of Time et NieR:Automata savent le faire ; ailleurs, MetalFX agrandit sans changer la taille de la 3D." = "Auto : la résolution suit la charge, dans les bornes du jeu. Seuls Ocarina of Time et NieR:Automata savent le faire ; ailleurs, MetalFX agrandit sans changer la taille de la 3D.";
+
+/* Library/GameSettingsCard.swift */
+"Auto : utilise le gyroscope du téléphone quand aucune manette n'envoie de données de mouvement. Toujours : force le téléphone. Coupé : manette uniquement (DM_PHONE_MOTION)." = "Auto : utilise le gyroscope du téléphone quand aucune manette n'envoie de données de mouvement. Toujours : force le téléphone. Coupé : manette uniquement (DM_PHONE_MOTION).";
 
 /* Library/GameSheet.swift */
 "Auto compile en binaire AIR sur %@ avec repli .metal automatique. Bascule sur Forcé .metal uniquement si ce jeu présente un bug visuel ou graphique avec AIR." = "Auto compile en binaire AIR sur %@ avec repli .metal automatique. Bascule sur Forcé .metal uniquement si ce jeu présente un bug visuel ou graphique avec AIR.";
@@ -1394,8 +1505,14 @@
 /* Settings/SettingsHome.swift */
 "Barre de diagnostic en jeu" = "Barre de diagnostic en jeu";
 
+/* Library/GameSettingsCard.swift */
+"Bas" = "Bas";
+
 /* Library/LibraryView.swift */
 "Bascule entre l'affichage en grille et l'affichage en carrousel." = "Bascule entre l'affichage en grille et l'affichage en carrousel.";
+
+/* Settings/SettingsView.swift */
+"Base Miis (MiiDatabase.dat)" = "Base Miis (MiiDatabase.dat)";
 
 /* Library/GameSettingsCard.swift */
 "Bases" = "Bases";
@@ -1514,7 +1631,7 @@
 /* Library/GameSettingsCard.swift */
 "CRT" = "CRT";
 
-/* Build/BuildToolsView.swift */
+/* System/Storage.swift */
 "Cache de shaders" = "Cache de shaders";
 
 /* Settings/SettingsHome.swift */
@@ -1556,11 +1673,17 @@
 /* Library/GameSettingsCard.swift */
 "Cadrage de l'image" = "Cadrage de l'image";
 
+/* Library/GameSettingsCard.swift */
+"Cadrage paysage personnalisé" = "Cadrage paysage personnalisé";
+
 /* Library/ExportSheet.swift */
 "Calcul de la taille du paquet…" = "Calcul de la taille du paquet…";
 
 /* Build/BuildView.swift */
 "Calcul…" = "Calcul…";
+
+/* Library/GameSettingsCard.swift */
+"Capteurs de mouvement" = "Capteurs de mouvement";
 
 /* Build/PlayerView.swift */
 "Capture" = "Capture";
@@ -1574,8 +1697,20 @@
 /* Build/PlayerView.swift */
 "Capture enregistrée dans Photos" = "Capture enregistrée dans Photos";
 
+/* Library/GameSettingsCard.swift */
+"Capture shaders GLSLC" = "Capture shaders GLSLC";
+
+/* Library/GameSettingsCard.swift */
+"Captures : %lld · glslc_play.json : %@" = "Captures : %lld · glslc_play.json : %@";
+
+/* Settings/SettingsView.swift */
+"Captures Album (Documents/album)" = "Captures Album (Documents/album)";
+
 /* Library/GameSheet.swift */
 "Captures en jeu" = "Captures en jeu";
+
+/* Settings/SettingsView.swift */
+"Carte SD virtuelle (Documents/sdmc)" = "Carte SD virtuelle (Documents/sdmc)";
 
 /* Library/AirStatusCard.swift */
 "Causes de repli : %@" = "Causes de repli : %@";
@@ -1607,6 +1742,9 @@
 /* Engine/Sources.swift */
 "Ce dossier est déjà dans tes sources (« %@ »)." = "Ce dossier est déjà dans tes sources (« %@ »).";
 
+/* System/SideStoreCertImport.swift */
+"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé.";
+
 /* Library/DLCSheet.swift */
 "Ce fichier contient ses DLC" = "Ce fichier contient ses DLC";
 
@@ -1631,12 +1769,6 @@
 /* Library/EngineRebuildBannerLogic.swift */
 "Ce jeu a été construit avec un moteur plus ancien que celui de l'app. Reconstruis-le pour pouvoir y jouer." = "Ce jeu a été construit avec un moteur plus ancien que celui de l'app. Reconstruis-le pour pouvoir y jouer.";
 
-/* Engine/RemoteCovers.swift */
-"Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS." = "Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS.";
-
-/* Engine/RemoteCovers.swift */
-"Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter." = "Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter.";
-
 /* Engine/MemoryFitLogic.swift */
 "Ce jeu demande %@ (%@ avec le moteur), cet %@ en donne %@ à l'app : il risque d'être fermé par iOS." = "Ce jeu demande %@ (%@ avec le moteur), cet %@ en donne %@ à l'app : il risque d'être fermé par iOS.";
 
@@ -1645,6 +1777,12 @@
 
 /* Engine/ShaderPrep.swift */
 "Ce jeu est déjà dans la file de shaders." = "Ce jeu est déjà dans la file de shaders.";
+
+/* Engine/RemoteCovers.swift */
+"Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS." = "Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS.";
+
+/* Engine/RemoteCovers.swift */
+"Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter." = "Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter.";
 
 /* Engine/RemoteCovers.swift */
 "Ce jeu et la mise à jour choisie sont en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Préfère une mise à jour 64 bits si elle existe." = "Ce jeu et la mise à jour choisie sont en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Préfère une mise à jour 64 bits si elle existe.";
@@ -1718,8 +1856,20 @@
 /* Settings/SettingsView.swift */
 "Celle du %@ remplacera la sauvegarde actuelle. L'état actuel sera d'abord conservé en « avant-restauration »." = "Celle du %@ remplacera la sauvegarde actuelle. L'état actuel sera d'abord conservé en « avant-restauration ».";
 
-/* Settings/SettingsHome.swift */
+/* Library/GameSettingsCard.swift */
+"Centre" = "Centre";
+
+/* Player/PlayerSheets.swift */
 "Certificat" = "Certificat";
+
+/* System/SideStoreCertImport.swift */
+"Certificat %@ enregistré en stockage protégé (%lld octets)." = "Certificat %@ enregistré en stockage protégé (%lld octets).";
+
+/* System/SideStoreCertImport.swift */
+"Certificat %@ importé dans le Keychain (%lld octets)." = "Certificat %@ importé dans le Keychain (%lld octets).";
+
+/* System/SideStoreCertImport.swift */
+"Certificat %@ invalide ou mot de passe incorrect." = "Certificat %@ invalide ou mot de passe incorrect.";
 
 /* Library/ExportSheet.swift */
 "Certificat .p12" = "Certificat .p12";
@@ -1733,12 +1883,6 @@
 /* System/SideStoreCertImport.swift */
 "Certificat LiveContainer importé dans le Keychain (%lld octets)." = "Certificat LiveContainer importé dans le Keychain (%lld octets).";
 
-/* System/SideStoreCertImport.swift */
-
-/* System/SideStoreCertImport.swift */
-
-/* System/SideStoreCertImport.swift */
-
 /* Library/GameSheet.swift */
 "Certificat actuel inutilisable (%@) : importe le bon .p12 pour re-signer ce jeu." = "Certificat actuel inutilisable (%@) : importe le bon .p12 pour re-signer ce jeu.";
 
@@ -1749,9 +1893,13 @@
 "Certificat de signature" = "Certificat de signature";
 
 /* System/SideStoreCertImport.swift */
+"Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app." = "Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app.";
 
 /* Library/ExportSheet.swift */
 "Ces droits permettent à iOS d'allouer davantage de mémoire RAM au jeu (Increased Memory Limit, Extended Virtual Addressing, Debugging Memory Limit). En signature ad hoc, ils sont écrits dans l'exécutable ; LiveContainer ou un certificat développeur compatible peut ensuite les conserver." = "Ces droits permettent à iOS d'allouer davantage de mémoire RAM au jeu (Increased Memory Limit, Extended Virtual Addressing, Debugging Memory Limit). En signature ad hoc, ils sont écrits dans l'exécutable ; LiveContainer ou un certificat développeur compatible peut ensuite les conserver.";
+
+/* Player/PlayerSheets.swift */
+"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer.";
 
 /* Build/PreFlightCard.swift */
 "Cet %@" = "Cet %@";
@@ -1787,7 +1935,7 @@
 "Cette app est un lecteur exporté : il n'y a rien à exporter." = "Cette app est un lecteur exporté : il n'y a rien à exporter.";
 
 /* Player/PlayerShaderPack.swift */
-"Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app." = "Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.";
+"Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici." = "Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici.";
 
 /* Settings/EnginePublishers.swift */
 "Cette empreinte commence ou finit comme celle de « %@ » sans être la même. C'est typique d'une clé fabriquée pour ressembler à une autre quand on ne regarde que les extrémités : compare l'empreinte ENTIÈRE." = "Cette empreinte commence ou finit comme celle de « %@ » sans être la même. C'est typique d'une clé fabriquée pour ressembler à une autre quand on ne regarde que les extrémités : compare l'empreinte ENTIÈRE.";
@@ -1797,6 +1945,9 @@
 
 /* Library/GameSettingsCard.swift */
 "Chaleur max : %@ → %@" = "Chaleur max : %@ → %@";
+
+/* Engine/ChainRunner.swift */
+"Changement de programme dans la collection : ferme iBuilderNX puis rouvre-le pour lancer le jeu choisi." = "Changement de programme dans la collection : ferme iBuilderNX puis rouvre-le pour lancer le jeu choisi.";
 
 /* Library/FlagDoctorCard.swift */
 "Chaque essai lance le jeu avec une partie de ces réglages pendant %lld s, puis l'app se ferme d'elle-même : rouvre-la pour voir le résultat et lancer l'essai suivant (%lld essais au plus). Tes réglages d'origine sont remis après chaque essai, et tu peux arrêter à tout moment." = "Chaque essai lance le jeu avec une partie de ces réglages pendant %lld s, puis l'app se ferme d'elle-même : rouvre-la pour voir le résultat et lancer l'essai suivant (%lld essais au plus). Tes réglages d'origine sont remis après chaque essai, et tu peux arrêter à tout moment.";
@@ -1837,9 +1988,6 @@
 /* Settings/SettingsHome.swift */
 "Chauffe, taille des shaders, cache et miroir" = "Chauffe, taille des shaders, cache et miroir";
 
-/* Build/BuildToolsView.swift */
-"Chaîne" = "Chaîne";
-
 /* Player/PlayerSheets.swift */
 "Chaîne de shaders" = "Chaîne de shaders";
 
@@ -1866,6 +2014,9 @@
 
 /* Settings/SFTPSetup.swift */
 "Choisir ce dossier" = "Choisir ce dossier";
+
+/* Settings/SettingsView.swift */
+"Choisir dossier iCloud…" = "Choisir dossier iCloud…";
 
 /* Settings/SFTPSetup.swift */
 "Choisir la clé privée…" = "Choisir la clé privée…";
@@ -2038,8 +2189,6 @@
 /* Library/ShaderPrepViews.swift */
 "Compile à l'avance les bibliothèques Metal du jeu pour éviter les saccades dès la première partie. Les shaders déjà en AIR (.metallib) n'ont aucune compilation requise." = "Compile à l'avance les bibliothèques Metal du jeu pour éviter les saccades dès la première partie. Les shaders déjà en AIR (.metallib) n'ont aucune compilation requise.";
 
-/* Library/AirStatusCard.swift */
-"Compilé en source Metal (.metal) sur cet appareil (%lld shaders). Active l'émission AIR pour mesurer la part .metallib locale." = "Compilé en source Metal (.metal) sur cet appareil (%lld shaders). Active l'émission AIR pour mesurer la part .metallib locale.";
 
 /* Library/GameSettingsCard.swift */
 "Complet" = "Complet";
@@ -2065,6 +2214,9 @@
 /* Library/ModsSheet.swift */
 "Conflit avec « %@ » : ses patchs écrasent une partie de ce mod" = "Conflit avec « %@ » : ses patchs écrasent une partie de ce mod";
 
+/* Settings/SettingsView.swift */
+"Conflit sauvegarde" = "Conflit sauvegarde";
+
 /* Settings/SettingsHome.swift */
 "Connexion chiffrée (SSH/SFTP) avec clé serveur épinglée. Le mot de passe ou la clé privée reste dans le Trousseau de cet %@. « Envoyer… » permet aussi d'y déposer jeux, exports et sauvegardes." = "Connexion chiffrée (SSH/SFTP) avec clé serveur épinglée. Le mot de passe ou la clé privée reste dans le Trousseau de cet %@. « Envoyer… » permet aussi d'y déposer jeux, exports et sauvegardes.";
 
@@ -2077,11 +2229,17 @@
 /* Engine/QualityAdvisor.swift */
 "Conseil appliqué : %@." = "Conseil appliqué : %@.";
 
+/* Settings/SettingsView.swift */
+"Console, Miis & dossiers" = "Console, Miis & dossiers";
+
 /* Engine/FrameworkCheck.swift */
 "Construit par un moteur précédent (%@) : il se lance tel quel avec ce moteur, sans reconstruction. « Reconstruire » le passe au moteur de cette version (%@)." = "Construit par un moteur précédent (%@) : il se lance tel quel avec ce moteur, sans reconstruction. « Reconstruire » le passe au moteur de cette version (%@).";
 
 /* Build/BuildScreen.swift */
 "Construit, mais pas encore pris en charge : %@" = "Construit, mais pas encore pris en charge : %@";
+
+/* Settings/SettingsView.swift */
+"Continue l'extraction malgré une erreur de hash (--allow-damaged)." = "Continue l'extraction malgré une erreur de hash (--allow-damaged).";
 
 /* Build/BuildScreen.swift */
 "Continuer" = "Continuer";
@@ -2164,7 +2322,7 @@
 /* Settings/MemorylessCard.swift */
 "Copier le chemin" = "Copier le chemin";
 
-/* Settings/SettingsView.swift */
+/* Settings/SettingsHome.swift */
 "Copier le diagnostic" = "Copier le diagnostic";
 
 /* Settings/EngineLabView.swift */
@@ -2240,6 +2398,9 @@
 "Croix haut" = "Croix haut";
 
 /* Library/GameSettingsCard.swift */
+"Côté mouvement Joy-Con 2" = "Côté mouvement Joy-Con 2";
+
+/* Library/GameSettingsCard.swift */
 "Cœurs éco" = "Cœurs éco";
 
 /* Build/BuildScreen.swift */
@@ -2248,11 +2409,17 @@
 /* Library/CompanionChoiceSheet.swift */
 "DLC" = "DLC";
 
+/* Settings/SettingsView.swift */
+"DMSYNC1 · prewarm-filtered-v2" = "DMSYNC1 · prewarm-filtered-v2";
+
 /* Engine/MemoryFitLogic.swift */
 "DM_GUEST_FILE=0 (env.txt) garde la mémoire du jeu en RAM : %@ avec le moteur pour %@ libres, il risque d'être fermé par iOS." = "DM_GUEST_FILE=0 (env.txt) garde la mémoire du jeu en RAM : %@ avec le moteur pour %@ libres, il risque d'être fermé par iOS.";
 
 /* Engine/MemoryFitLogic.swift */
 "DM_GUEST_FILE=1 (env.txt) : la mémoire du jeu est dans des fichiers sur le stockage." = "DM_GUEST_FILE=1 (env.txt) : la mémoire du jeu est dans des fichiers sur le stockage.";
+
+/* Settings/SettingsView.swift */
+"DM_SYSTEM_DIR · Album · SD" = "DM_SYSTEM_DIR · Album · SD";
 
 /* Player/PlayerHome.swift */
 "Dans Fichiers › iBuilderNX › Exports › %@." = "Dans Fichiers › iBuilderNX › Exports › %@.";
@@ -2278,8 +2445,6 @@
 /* System/CrashDoctor.swift */
 "Dans les réglages de ce jeu, « Profil rapide » passera sur « Mémoire » : 30 images par seconde, 3D à moitié taille, moins de préparation de shaders. Tu pourras le changer ensuite." = "Dans les réglages de ce jeu, « Profil rapide » passera sur « Mémoire » : 30 images par seconde, 3D à moitié taille, moins de préparation de shaders. Tu pourras le changer ensuite.";
 
-/* System/CrashDoctor.swift */
-"Dans les réglages de ce jeu, « Shaders manquants » passera sur « Continuer » : le jeu ne se met plus en pause quand un shader manque, il l'ignore." = "Dans les réglages de ce jeu, « Shaders manquants » passera sur « Continuer » : le jeu ne se met plus en pause quand un shader manque, il l'ignore.";
 
 /* System/CompatCardLogic.swift */
 "Date de la partie : %@" = "Date de la partie : %@";
@@ -2307,6 +2472,9 @@
 
 /* Pad/PadLibrary.swift */
 "Dernier joué" = "Dernier joué";
+
+/* Settings/SettingsView.swift */
+"Dernier événement session" = "Dernier événement session";
 
 /* Settings/SettingsView.swift */
 "Derniers événements" = "Derniers événements";
@@ -2356,6 +2524,7 @@
 /* Build/PlayerView.swift */
 "Disposition tactile" = "Disposition tactile";
 
+
 /* Library/GameSettingsCard.swift */
 "Distance d'affichage (Unreal)" = "Distance d'affichage (Unreal)";
 
@@ -2383,8 +2552,17 @@
 /* Library/ExportSheet.swift */
 "Dossier" = "Dossier";
 
-/* Settings/SettingsView.swift */
+/* Library/DLCSheet.swift */
+"Dossier DLC (.img)…" = "Dossier DLC (.img)…";
+
+/* Settings/SettingsHome.swift */
 "Dossier Games" = "Dossier Games";
+
+/* Settings/SettingsView.swift */
+"Dossier iCloud (DMSYNC1)" = "Dossier iCloud (DMSYNC1)";
+
+/* Settings/SettingsView.swift */
+"Dossier iCloud Drive enregistré pour DMSYNC1." = "Dossier iCloud Drive enregistré pour DMSYNC1.";
 
 /* Build/BuildView.swift */
 "Dossier indisponible avec cette signature : dépose dans Fichiers" = "Dossier indisponible avec cette signature : dépose dans Fichiers";
@@ -2401,8 +2579,6 @@
 /* Settings/SettingsHome.swift */
 "Dossiers locaux & iCloud" = "Dossiers locaux & iCloud";
 
-/* Library/GameSettingsCard.swift */
-"Double la fluidité (30 → 60 ou 60 → 120 images/s sur écran 120 Hz) en interpolant une image intermédiaire." = "Double la fluidité (30 → 60 ou 60 → 120 images/s sur écran 120 Hz) en interpolant une image intermédiaire.";
 
 /* Library/GameSettingsCard.swift */
 "Douce" = "Douce";
@@ -2410,11 +2586,15 @@
 /* Settings/SettingsHome.swift */
 "Doux" = "Doux";
 
-/* Settings/SettingsHome.swift */
-"Doux : 1–2 tâches sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud)." = "Doux : 1–2 tâches sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud).";
 
 /* Settings/SettingsView.swift */
 "Drapeaux" = "Drapeaux";
+
+/* Library/GameSettingsCard.swift */
+"Droit" = "Droit";
+
+/* Library/GameSettingsCard.swift */
+"Droite" = "Droite";
 
 /* Library/SaveTimeline.swift */
 "Du %@" = "Du %@";
@@ -2444,6 +2624,12 @@
 "Début du jeu · 1 shader" = "Début du jeu · 1 shader";
 
 /* Library/GameSettingsCard.swift */
+"Décalage horizontal de l'image en paysage (DM_VIEWPORT_X)." = "Décalage horizontal de l'image en paysage (DM_VIEWPORT_X).";
+
+/* Library/GameSettingsCard.swift */
+"Décalage vertical de l'image en paysage (DM_VIEWPORT_Y)." = "Décalage vertical de l'image en paysage (DM_VIEWPORT_Y).";
+
+/* Library/GameSettingsCard.swift */
 "Décale les textures 3D vers des niveaux plus légers : moins de bande passante GPU et de chauffe." = "Décale les textures 3D vers des niveaux plus légers : moins de bande passante GPU et de chauffe.";
 
 /* Engine/Engine.swift */
@@ -2454,6 +2640,9 @@
 
 /* Library/ShaderPrepViews.swift */
 "Déjà dans le cache de Metal : %@ · compilées : %@ · partagées ou déjà faites : %@" = "Déjà dans le cache de Metal : %@ · compilées : %@ · partagées ou déjà faites : %@";
+
+/* Library/GameSettingsCard.swift */
+"Déjà envoyé (liste identique)." = "Déjà envoyé (liste identique).";
 
 /* Library/ShaderPrepViews.swift */
 "Déjà prêts en AIR (.metallib) : %@" = "Déjà prêts en AIR (.metallib) : %@";
@@ -2482,6 +2671,9 @@
 /* Settings/SettingsHome.swift */
 "Dépôt de packs de shaders (.shaders.tar)" = "Dépôt de packs de shaders (.shaders.tar)";
 
+/* Settings/SettingsView.swift */
+"Désactiver" = "Désactiver";
+
 /* Settings/AccessibilityCard.swift */
 "Désactivé" = "Désactivé";
 
@@ -2490,6 +2682,9 @@
 
 /* Settings/SettingsHome.swift */
 "Désactivé : Quitter arrête le jeu et te ramène dans iBuilderNX (rouvrir l'app pour lancer un autre jeu). Activé : Quitter ferme l'app, comme avant." = "Désactivé : Quitter arrête le jeu et te ramène dans iBuilderNX (rouvrir l'app pour lancer un autre jeu). Activé : Quitter ferme l'app, comme avant.";
+
+/* Settings/SettingsView.swift */
+"Désactivé par défaut. Envoie uniquement les clés de pipelines filtrées (prewarm-filtered-v2) si tu le déclenches." = "Désactivé par défaut. Envoie uniquement les clés de pipelines filtrées (prewarm-filtered-v2) si tu le déclenches.";
 
 /* Library/SaveTimeline.swift */
 "Désépingler" = "Désépingler";
@@ -2515,8 +2710,14 @@
 /* Settings/MemorylessCard.swift */
 "Effacer env.txt" = "Effacer env.txt";
 
+/* Library/GameSettingsCard.swift */
+"Effacer la liste des adresses" = "Effacer la liste des adresses";
+
 /* Settings/CompatibleGamesView.swift */
 "Effacer la recherche" = "Effacer la recherche";
+
+/* Library/GameSettingsCard.swift */
+"Effacer le nom du profil" = "Effacer le nom du profil";
 
 /* Library/ControlsSheet.swift */
 "Effacer les réglages par manette" = "Effacer les réglages par manette";
@@ -2535,6 +2736,9 @@
 
 /* Library/GameSheet.swift */
 "Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »)." = "Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).";
+
+/* Library/GameSettingsCard.swift */
+"Emplacement de compte local (1 à 8) présélectionné au lancement du jeu. Chaque profil garde ses propres sauvegardes." = "Emplacement de compte local (1 à 8) présélectionné au lancement du jeu. Chaque profil garde ses propres sauvegardes.";
 
 /* Settings/EnginePublishers.swift */
 "Empreinte de la clé de l'éditeur" = "Empreinte de la clé de l'éditeur";
@@ -2590,8 +2794,6 @@
 /* Library/GameSettingsCard.swift */
 "Enregistre les réglages actuels de ce jeu pour les réappliquer en un tap sur n'importe quel jeu." = "Enregistre les réglages actuels de ce jeu pour les réappliquer en un tap sur n'importe quel jeu.";
 
-/* Build/PlayerView.swift */
-"Enregistre les réglages et ferme l'app : le jeu repartira directement à la réouverture." = "Enregistre les réglages et ferme l'app : le jeu repartira directement à la réouverture.";
 
 /* Build/PlayerView.swift */
 "Enregistrement en cours : ouvre le menu et touche Arrêter l'enregistrement" = "Enregistrement en cours : ouvre le menu et touche Arrêter l'enregistrement";
@@ -2635,9 +2837,6 @@
 /* Engine/AmiiboBridge.swift */
 "Entrer une valeur" = "Entrer une valeur";
 
-/* Build/BuildToolsView.swift */
-"Entrée" = "Entrée";
-
 /* Engine/SourceTransfers.swift */
 "Envoi" = "Envoi";
 
@@ -2665,6 +2864,9 @@
 /* Build/BuildView.swift */
 "Envois en cours" = "Envois en cours";
 
+/* Library/GameSettingsCard.swift */
+"Envoi…" = "Envoi…";
+
 /* Library/ExportedAppsSection.swift */
 "Envoyer" = "Envoyer";
 
@@ -2682,6 +2884,9 @@
 
 /* Engine/SourceTransfers.swift */
 "Envoyé : %@ → %@ (%@)." = "Envoyé : %@ → %@ (%@).";
+
+/* Library/GameSettingsCard.swift */
+"Envoyé : %lld pipelines prewarm." = "Envoyé : %lld pipelines prewarm.";
 
 /* Build/BuildView.swift */
 "Erreurs et avertissements seulement" = "Erreurs et avertissements seulement";
@@ -2734,7 +2939,7 @@
 /* Library/ExportSheet.swift */
 "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « %@.shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › %@ : importe-le dans l'app exportée avant de jouer." = "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « %@.shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › %@ : importe-le dans l'app exportée avant de jouer.";
 
-/* Settings/SettingsHome.swift */
+/* Player/PlayerSheets.swift */
 "Expiration du profil" = "Expiration du profil";
 
 /* Settings/SettingsHome.swift */
@@ -2752,7 +2957,10 @@
 /* Library/GameSheet.swift */
 "Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre %@ (aucun fichier du jeu)." = "Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre %@ (aucun fichier du jeu).";
 
-/* Settings/SettingsView.swift */
+/* Library/GameSettingsCard.swift */
+"Exporte ou partage les clés de pipelines filtrées (prewarm-filtered-v2)." = "Exporte ou partage les clés de pipelines filtrées (prewarm-filtered-v2).";
+
+/* Library/GameSettingsCard.swift */
 "Exporter" = "Exporter";
 
 /* Library/ExportSheet.swift */
@@ -2787,6 +2995,9 @@
 
 /* Library/ExportSheet.swift */
 "Exports/%@/" = "Exports/%@/";
+
+/* Library/GameSettingsCard.swift */
+"Exporté : %lld pipelines valides (%lld ignorés) dans prewarm-filtered-v2.tsv." = "Exporté : %lld pipelines valides (%lld ignorés) dans prewarm-filtered-v2.tsv.";
 
 /* Player/PlayerSheets.swift */
 "Exporté le" = "Exporté le";
@@ -2896,6 +3107,9 @@
 /* Engine/AmiiboBridge.swift */
 "Fichier Amiibo invalide" = "Fichier Amiibo invalide";
 
+/* Settings/SettingsView.swift */
+"Fichier MiiDatabase.dat vide." = "Fichier MiiDatabase.dat vide.";
+
 /* App/RootView.swift */
 "Fichier copié, pas ouvert en place" = "Fichier copié, pas ouvert en place";
 
@@ -3001,7 +3215,7 @@
 /* Library/GameSettingsCard.swift */
 "FrameGen 2×, MetalFX 50 % (expérimental, gain non mesuré)" = "FrameGen 2×, MetalFX 50 % (expérimental, gain non mesuré)";
 
-/* Build/BuildToolsView.swift */
+/* Settings/SettingsView.swift */
 "Framework" = "Framework";
 
 /* System/Storage.swift */
@@ -3015,6 +3229,9 @@
 
 /* Settings/SettingsHome.swift */
 "Fusion des shaders identiques (expérimental)" = "Fusion des shaders identiques (expérimental)";
+
+/* Library/GameSettingsCard.swift */
+"Fusionner les manettes en J1" = "Fusionner les manettes en J1";
 
 /* Library/SessionHistoryChart.swift */
 "GPU" = "GPU";
@@ -3030,6 +3247,9 @@
 
 /* Engine/PerfLog.swift */
 "GPU p95 %@ ms > 33.3 ms" = "GPU p95 %@ ms > 33.3 ms";
+
+/* Engine/RunJournal.swift */
+"GPU perdu" = "GPU perdu";
 
 /* Library/GameSheet.swift */
 "GPU −25 %" = "GPU −25 %";
@@ -3049,6 +3269,9 @@
 /* Build/PlayerView.swift */
 "Garder les 30 dernières s prêtes" = "Garder les 30 dernières s prêtes";
 
+/* Library/GameSettingsCard.swift */
+"Gauche" = "Gauche";
+
 /* Engine/UpstreamRefresh.swift */
 "GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard." = "GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard.";
 
@@ -3067,8 +3290,9 @@
 /* Build/PlayerView.swift */
 "Guide et carte" = "Guide et carte";
 
-/* Settings/SettingsHome.swift */
-"Génère les variantes de secours (_bp, +27 % de taille et de temps de build) nécessaires au mode « Complet » des Pipelines Metal 4. Laisse désactivé pour le mode « Bases ». S'applique au prochain build." = "Génère les variantes de secours (_bp, +27 % de taille et de temps de build) nécessaires au mode « Complet » des Pipelines Metal 4. Laisse désactivé pour le mode « Bases ». S'applique au prochain build.";
+/* Library/GameSettingsCard.swift */
+"Gyroscope du téléphone" = "Gyroscope du téléphone";
+
 
 /* Library/LibraryView.swift */
 "Gérer les DLC…" = "Gérer les DLC…";
@@ -3076,14 +3300,23 @@
 /* Library/GameSettingsCard.swift */
 "HDR" = "HDR";
 
+/* Library/GameSettingsCard.swift */
+"HUD de performance Metal" = "HUD de performance Metal";
+
 /* Build/PlayerView.swift */
 "HUD perf" = "HUD perf";
+
+/* Library/GameSettingsCard.swift */
+"Haut" = "Haut";
 
 /* Library/SessionHistoryChart.swift */
 "Historique dernière session" = "Historique dernière session";
 
 /* Settings/EngineHostCard.swift */
 "Hors moteur intégré. La plus ancienne part après la confirmation d'une nouvelle ; une version épinglée ne part jamais seule." = "Hors moteur intégré. La plus ancienne part après la confirmation d'une nouvelle ; une version épinglée ne part jamais seule.";
+
+/* Settings/SettingsView.swift */
+"Hors-ligne" = "Hors-ligne";
 
 /* Player/PlayerSheets.swift */
 "Hôte" = "Hôte";
@@ -3179,9 +3412,13 @@
 "Images par seconde : %@ → %@ (%@)" = "Images par seconde : %@ → %@ (%@)";
 
 /* System/SideStoreCertImport.swift */
-"Import LiveContainer refusé (code %lld)." = "Import LiveContainer refusé (code %lld).";
+"Import %@ refusé (code %lld)." = "Import %@ refusé (code %lld).";
 
 /* System/SideStoreCertImport.swift */
+"Import LiveContainer refusé (code %lld)." = "Import LiveContainer refusé (code %lld).";
+
+/* Settings/SettingsView.swift */
+"Import MiiDatabase.dat impossible : %@" = "Import MiiDatabase.dat impossible : %@";
 
 /* System/IncomingFileRouter.swift */
 "Import du pack impossible : %@" = "Import du pack impossible : %@";
@@ -3192,8 +3429,20 @@
 /* Player/PlayerHome.swift */
 "Import en cours… %lld %%" = "Import en cours… %lld %%";
 
+/* Library/GameSettingsCard.swift */
+"Import glslc_play.json impossible : %@" = "Import glslc_play.json impossible : %@";
+
 /* Library/LibraryView.swift */
 "Import impossible : %@" = "Import impossible : %@";
+
+/* Library/GameSettingsCard.swift */
+"Import pso_offline impossible : %@" = "Import pso_offline impossible : %@";
+
+/* Settings/SettingsView.swift */
+"Import sysdata impossible : %@" = "Import sysdata impossible : %@";
+
+/* Library/GameSettingsCard.swift */
+"Import vk_capture impossible : %@" = "Import vk_capture impossible : %@";
 
 /* Player/PlayerShaderPack.swift */
 "Import à vérifier" = "Import à vérifier";
@@ -3204,8 +3453,20 @@
 /* Library/GameSheet.swift */
 "Importer" = "Importer";
 
+/* Library/GameSettingsCard.swift */
+"Importer JSON" = "Importer JSON";
+
+/* Settings/SettingsView.swift */
+"Importer MiiDatabase.dat" = "Importer MiiDatabase.dat";
+
 /* Player/PlayerHome.swift */
 "Importer RomFS.img…" = "Importer RomFS.img…";
+
+/* Library/GameSettingsCard.swift */
+"Importer dossier" = "Importer dossier";
+
+/* Settings/SettingsView.swift */
+"Importer dossier sysdata" = "Importer dossier sysdata";
 
 /* Player/PlayerHome.swift */
 "Importer le jeu…" = "Importer le jeu…";
@@ -3218,6 +3479,9 @@
 
 /* Player/PlayerHome.swift */
 "Importer prod.keys…" = "Importer prod.keys…";
+
+/* Library/GameSettingsCard.swift */
+"Importer pso/" = "Importer pso/";
 
 /* Library/GameSheet.swift */
 "Importer un .p12" = "Importer un .p12";
@@ -3249,7 +3513,11 @@
 /* Engine/AmiiboBridge.swift */
 "Impossible d'enregistrer le code." = "Impossible d'enregistrer le code.";
 
+/* Settings/SettingsView.swift */
+"Impossible d'enregistrer le signet de ce dossier." = "Impossible d'enregistrer le signet de ce dossier.";
+
 /* System/SideStoreCertImport.swift */
+"Impossible d'ouvrir %@ : vérifie qu'il est installé sur cet appareil." = "Impossible d'ouvrir %@ : vérifie qu'il est installé sur cet appareil.";
 
 /* Engine/AmiiboBridge.swift */
 "Impossible d'ouvrir le fichier" = "Impossible d'ouvrir le fichier";
@@ -3329,7 +3597,7 @@
 /* Settings/EngineHostCard.swift */
 "Installer un moteur…" = "Installer un moteur…";
 
-/* Settings/CompatibleGamesView.swift */
+/* Library/GameSettingsCard.swift */
 "Installé" = "Installé";
 
 /* Library/GameSettingsCard.swift */
@@ -3337,8 +3605,6 @@
 
 /* Settings/CompatibleGamesView.swift */
 "Intégré iBuilderNX" = "Intégré iBuilderNX";
-
-/* Settings/CompatibleGamesView.swift */
 
 /* Settings/CompatibleGamesView.swift */
 "Intégrés iBuilderNX" = "Intégrés iBuilderNX";
@@ -3351,10 +3617,13 @@
 
 /* App/RootView.swift */
 "Jeu 32 bits : expérimental" = "Jeu 32 bits : expérimental";
+
+/* Library/GameSheet.swift */
 "Jeu 32 bits : expérimental. Son profil est deviné par l'app ; il peut ne pas démarrer ou s'arrêter en cours de partie." = "Jeu 32 bits : expérimental. Son profil est deviné par l'app ; il peut ne pas démarrer ou s'arrêter en cours de partie.";
 
 /* System/JKSV.swift */
 "Jeu absent : %@" = "Jeu absent : %@";
+
 
 /* Engine/PackageMetaLogic.swift */
 "Jeu de base" = "Jeu de base";
@@ -3420,6 +3689,9 @@
 "Joueur %lld : boutons" = "Joueur %lld : boutons";
 
 /* Library/GameSettingsCard.swift */
+"Joy-Con 2 utilisé pour le capteur de mouvement d'une paire (DM_SW2_MOTION_SIDE)." = "Joy-Con 2 utilisé pour le capteur de mouvement d'une paire (DM_SW2_MOTION_SIDE).";
+
+/* Library/GameSettingsCard.swift */
 "L / R" = "L / R";
 
 /* Engine/QualityAdvisor.swift */
@@ -3470,8 +3742,6 @@
 /* Library/GameSettingsCard.swift */
 "LCD" = "LCD";
 
-/* Settings/SettingsHome.swift */
-"La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut ; le compteur d'images par seconde a son propre réglage. Un toucher en jeu affiche aussi un bouton pour la masquer ou la montrer." = "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut ; le compteur d'images par seconde a son propre réglage. Un toucher en jeu affiche aussi un bouton pour la masquer ou la montrer.";
 
 /* System/CrashDoctor.swift */
 "La capture OpenGL est active pour le prochain lancement." = "La capture OpenGL est active pour le prochain lancement.";
@@ -3505,6 +3775,7 @@
 
 /* Build/BuildView.swift */
 "La file attend que tu la démarres." = "La file attend que tu la démarres.";
+"La file continue quand tu reprends le build en pause." = "La file continue quand tu reprends le build en pause.";
 
 /* Build/BuildView.swift */
 "La file démarre." = "La file démarre.";
@@ -3551,8 +3822,14 @@
 /* Library/ControlsSheet.swift */
 "La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne »." = "La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne ».";
 
-/* Settings/EngineLabView.swift */
+/* Library/Shelf.swift */
+"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "La vérification des shaders du démarrage se termine encore : réessaie dans un instant.";
+
+/* Engine/HostCapabilities.swift */
 "Labo moteur" = "Labo moteur";
+
+/* Library/GameSettingsCard.swift */
+"Laisse jouer la musique ou les podcasts en fond avec le son du jeu (DM_AUDIO_MIX)." = "Laisse jouer la musique ou les podcasts en fond avec le son du jeu (DM_AUDIO_MIX).";
 
 /* Library/GameSettingsCard.swift */
 "Lance le jeu en mode muet (DM_AUDIO_MUTE)." = "Lance le jeu en mode muet (DM_AUDIO_MUTE).";
@@ -3566,17 +3843,10 @@
 /* Library/FlagDoctorCard.swift */
 "Lancer l'essai" = "Lancer l'essai";
 
-/* Build/BuildToolsView.swift */
-"Lancer la chaîne" = "Lancer la chaîne";
-
 /* Pad/PadLibrary.swift */
 "Lancer le jeu sélectionné (espace)" = "Lancer le jeu sélectionné (espace)";
 
-/* Library/GameSettingsCard.swift */
-"Lancez le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…)." = "Lancez le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…).";
 
-/* Library/SessionHistoryChart.swift */
-"Lancez une partie pour enregistrer la courbe FPS et thermique." = "Lancez une partie pour enregistrer la courbe FPS et thermique.";
 
 /* Player/PlayerHome.swift */
 "Langue" = "Langue";
@@ -3641,6 +3911,9 @@
 /* Build/BuildView.swift */
 "Le dernier build s'est arrêté" = "Le dernier build s'est arrêté";
 
+/* Library/DLCSheet.swift */
+"Le dossier DLC n'a pas pu être ouvert : %@" = "Le dossier DLC n'a pas pu être ouvert : %@";
+
 /* Settings/SettingsView.swift */
 "Le dossier Documents est visible dans Fichiers : c'est là que vont prod.keys, les imports et les caches." = "Le dossier Documents est visible dans Fichiers : c'est là que vont prod.keys, les imports et les caches.";
 
@@ -3662,6 +3935,9 @@
 /* Library/EngineRebuildBannerLogic.swift */
 "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées." = "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées.";
 
+/* Library/Shelf.swift */
+"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau.";
+
 /* Library/GameSheet.swift */
 "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu." = "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu.";
 
@@ -3677,8 +3953,6 @@
 /* App/RootView.swift */
 "Le jeu" = "Le jeu";
 
-/* System/CrashDoctor.swift */
-"Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie." = "Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie.";
 
 /* System/CompatCardLogic.swift */
 "Le jeu a démarré ; partie trop courte pour mesurer (%lld s)." = "Le jeu a démarré ; partie trop courte pour mesurer (%lld s).";
@@ -3722,8 +3996,14 @@
 /* Engine/ShaderPrep.swift */
 "Le jeu est préparé : il démarrera sans saccades de compilation." = "Le jeu est préparé : il démarrera sans saccades de compilation.";
 
+/* Library/GameSettingsCard.swift */
+"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).";
+
 /* App/BootOverlay.swift */
 "Le jeu n'a pas démarré" = "Le jeu n'a pas démarré";
+
+/* System/CrashDoctor.swift */
+"Le jeu n'a pas démarré : le certificat importé (.p12) n'est pas celui qui a servi à installer l'app, ou il a expiré. Importe le même .p12 que l'app (Réglages › Certificat), rouvre l'app, puis reconstruis le jeu." = "Le jeu n'a pas démarré : le certificat importé (.p12) n'est pas celui qui a servi à installer l'app, ou il a expiré. Importe le même .p12 que l'app (Réglages › Certificat), rouvre l'app, puis reconstruis le jeu.";
 
 /* Engine/ChainRunner.swift */
 "Le jeu n'a pas pu démarrer (code %d) : relance un build si cela se répète." = "Le jeu n'a pas pu démarrer (code %d) : relance un build si cela se répète.";
@@ -3833,9 +4113,6 @@
 /* Player/PlayerShaderPack.swift */
 "Le pack « %@.shaders.tar » est dans cette app : installe-le." = "Le pack « %@.shaders.tar » est dans cette app : installe-le.";
 
-/* Build/BuildToolsView.swift */
-"Le pont .NET est embarqué mais jamais lié : dyld ne le charge pas au lancement, et il n'est ouvert que pendant un build." = "Le pont .NET est embarqué mais jamais lié : dyld ne le charge pas au lancement, et il n'est ouvert que pendant un build.";
-
 /* App/RootView.swift */
 "Le premier lancement compilera les shaders pendant que tu joues : l'image peut se figer plusieurs minutes." = "Le premier lancement compilera les shaders pendant que tu joues : l'image peut se figer plusieurs minutes.";
 
@@ -3844,6 +4121,9 @@
 
 /* System/CrashDoctor.swift */
 "Le profil d'origine de ce jeu est revenu." = "Le profil d'origine de ce jeu est revenu.";
+
+/* Settings/CompatibleGamesView.swift */
+"Le profil de ce jeu est en ligne : avec « Profils en ligne » activé, l'app le récupère au build." = "Le profil de ce jeu est en ligne : avec « Profils en ligne » activé, l'app le récupère au build.";
 
 /* Engine/RunJournal.swift */
 "Le run précédent a planté dans le code du jeu (voir le log invité)." = "Le run précédent a planté dans le code du jeu (voir le log invité).";
@@ -3863,17 +4143,9 @@
 /* System/FlagDoctor.swift */
 "Le réglage n'a pas pu être écrit : rien n'a changé." = "Le réglage n'a pas pu être écrit : rien n'a changé.";
 
-/* Build/BuildToolsView.swift */
-"Le socle garanti d'abord ; chaque accélération est un choix, jeu par jeu." = "Le socle garanti d'abord ; chaque accélération est un choix, jeu par jeu.";
-
-/* System/CrashDoctor.swift */
-"Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie." = "Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie.";
 
 /* Build/BuildView.swift */
 "Le sélecteur copiera le jeu dans l'app (espace libre : %@), puis le déplacera dans games. Déposer directement dans games ne copie rien." = "Le sélecteur copiera le jeu dans l'app (espace libre : %@), puis le déplacera dans games. Déposer directement dans games ne copie rien.";
-
-/* Build/BuildToolsView.swift */
-"Le traducteur branché est le pont NativeAOT (chargé en session Build uniquement) ; SPIRV-Cross, glslang et zsign passent par le shim C." = "Le traducteur branché est le pont NativeAOT (chargé en session Build uniquement) ; SPIRV-Cross, glslang et zsign passent par le shim C.";
 
 /* Library/ExportSheet.swift */
 "Lecteur" = "Lecteur";
@@ -3924,7 +4196,7 @@
 "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent." = "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent.";
 
 /* Library/ControlsSheet.swift */
-"Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Edit controls » modifie la même disposition." = "Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Edit controls » modifie la même disposition.";
+"Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Modifier les contrôles » modifie la même disposition." = "Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Modifier les contrôles » modifie la même disposition.";
 
 /* Settings/WhyView.swift */
 "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente." = "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.";
@@ -3933,13 +4205,10 @@
 "Les fichiers choisis n'ont pas pu être ouverts : %@" = "Les fichiers choisis n'ont pas pu être ouverts : %@";
 
 /* Player/PlayerHome.swift */
-"Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app." = "Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.";
+"Les fichiers du jeu ne sont pas dans cet export : importe %@ avec le bouton d'import de cette app." = "Les fichiers du jeu ne sont pas dans cet export : importe %@ avec le bouton d'import de cette app.";
 
 /* Settings/SettingsHome.swift */
 "Les jeux (.nsp, .xci, .nsz, .nup) de ces sources s'affichent dans la bibliothèque, grisés tant que tu ne les as pas téléchargés. Rien n'est contacté tant que tu n'ajoutes rien." = "Les jeux (.nsp, .xci, .nsz, .nup) de ces sources s'affichent dans la bibliothèque, grisés tant que tu ne les as pas téléchargés. Rien n'est contacté tant que tu n'ajoutes rien.";
-
-/* Build/BuildToolsView.swift */
-"Les lignes du prochain run s'affichent ici ; les fichiers restent dans Documents." = "Les lignes du prochain run s'affichent ici ; les fichiers restent dans Documents.";
 
 /* System/CrashDoctor.swift */
 "Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste." = "Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste.";
@@ -3965,6 +4234,9 @@
 /* System/FlagDoctor.swift */
 "Les réglages d'origine n'ont pas pu être remis : ils le seront au prochain lancement." = "Les réglages d'origine n'ont pas pu être remis : ils le seront au prochain lancement.";
 
+/* Settings/SettingsHome.swift */
+"Les réglages d'un jeu (langue, image, commandes…) se cherchent sur sa fiche, dans l'onglet Réglages." = "Les réglages d'un jeu (langue, image, commandes…) se cherchent sur sa fiche, dans l'onglet Réglages.";
+
 /* Library/GameSettingsCard.swift */
 "Les réglages du jeu tels quels" = "Les réglages du jeu tels quels";
 
@@ -3983,8 +4255,6 @@
 /* Engine/ShaderPrep.swift */
 "Les shaders de ce jeu sont déjà tous préparés." = "Les shaders de ce jeu sont déjà tous préparés.";
 
-/* Settings/SettingsHome.swift */
-"Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build." = "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.";
 
 /* Library/GameSettingsCard.swift */
 "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone." = "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone.";
@@ -4010,8 +4280,11 @@
 /* Library/GameSettingsCard.swift */
 "Libère la RAM physique avant de charger un gros jeu (garde 1,2 Go de marge) pour réduire les arrêts iOS Jetsam." = "Libère la RAM physique avant de charger un gros jeu (garde 1,2 Go de marge) pour réduire les arrêts iOS Jetsam.";
 
-/* App/RootView.swift */
-"Libère le fichier du jeu, son build et ses réglages. Les sauvegardes sont gardées (une copie reste dans Exports et Saves) sauf si tu choisis de les supprimer. Cela ne peut pas être annulé." = "Libère le fichier du jeu, son build et ses réglages. Les sauvegardes sont gardées (une copie reste dans Exports et Saves) sauf si tu choisis de les supprimer. Cela ne peut pas être annulé.";
+"Le jeu a planté au dernier lancement — voir le log" = "Le jeu a planté au dernier lancement — voir le log";
+"Le fichier du jeu (%@) n'est plus dans iBuilderNX. Ajoute-le à nouveau, puis touche ce bandeau pour reprendre ; ou écarte ce build." = "Le fichier du jeu (%@) n'est plus dans iBuilderNX. Ajoute-le à nouveau, puis touche ce bandeau pour reprendre ; ou écarte ce build.";
+"fichiers de travail du build" = "fichiers de travail du build";
+"fichiers de travail (build à reprendre)" = "fichiers de travail (build à reprendre)";
+"shaders" = "shaders";
 
 /* Settings/ObsidianStorageView.swift */
 "Libéré : %@" = "Libéré : %@";
@@ -4025,17 +4298,16 @@
 /* Library/GameSettingsCard.swift */
 "Limite de préchauffage des pipelines" = "Limite de préchauffage des pipelines";
 
-/* Library/GameSettingsCard.swift */
-"Lissage de résolution" = "Lissage de résolution";
 
 /* Library/GameSettingsCard.swift */
 "Lissage des bords (FXAA)" = "Lissage des bords (FXAA)";
 
-/* Settings/UpstreamProfilesCard.swift */
-"Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu, jamais sur cellulaire ni en économie de données." = "Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu, jamais sur cellulaire ni en économie de données.";
 
 /* Engine/UpstreamRefresh.swift */
 "Liste mise à jour (commit %@)." = "Liste mise à jour (commit %@).";
+
+/* Library/GameSettingsCard.swift */
+"Liste prewarm (pso_user.tsv)" = "Liste prewarm (pso_user.tsv)";
 
 /* Library/GameSheet.swift */
 "LiveContainer" = "LiveContainer";
@@ -4064,7 +4336,7 @@
 /* Build/BuildScreen.swift */
 "Log en direct" = "Log en direct";
 
-/* Build/BuildToolsView.swift */
+/* Library/GameSheet.swift */
 "Logs" = "Logs";
 
 /* Library/GameSettingsCard.swift */
@@ -4093,6 +4365,9 @@
 
 /* Build/PlayerView.swift */
 "Manettes" = "Manettes";
+
+/* Library/GameSettingsCard.swift */
+"Manettes Switch 2" = "Manettes Switch 2";
 
 /* Library/GameSettingsCard.swift */
 "Manettes Switch 2 : ce que font les deux boutons à l'arrière." = "Manettes Switch 2 : ce que font les deux boutons à l'arrière.";
@@ -4132,6 +4407,9 @@
 
 /* Settings/SettingsHome.swift */
 "Me prévenir à la fin d'un build" = "Me prévenir à la fin d'un build";
+
+/* Library/GameSheet.swift */
+"Menu" = "Menu";
 
 /* External/GameScreen.swift */
 "Menu du jeu" = "Menu du jeu";
@@ -4178,6 +4456,9 @@
 /* Build/BuildView.swift */
 "Mettre en file" = "Mettre en file";
 
+/* Library/LibraryView.swift */
+"Mettre en pause" = "Mettre en pause";
+
 /* Build/PlayerView.swift */
 "Mettre le jeu en pause un instant" = "Mettre le jeu en pause un instant";
 
@@ -4187,11 +4468,17 @@
 /* Settings/UpstreamProfilesCard.swift */
 "Mettre à jour maintenant" = "Mettre à jour maintenant";
 
+/* Settings/SettingsView.swift */
+"MiiDatabase.dat importé dans Documents/system." = "MiiDatabase.dat importé dans Documents/system.";
+
 /* Library/GameSettingsCard.swift */
 "Min 1f" = "Min 1f";
 
 /* Library/SaveTimeline.swift */
 "Miniature du point de sauvegarde" = "Miniature du point de sauvegarde";
+
+/* Build/BuildView.swift */
+"Mise en pause…" = "Mise en pause…";
 
 /* Engine/PackageMetaLogic.swift */
 "Mise à jour" = "Mise à jour";
@@ -4219,6 +4506,9 @@
 
 /* Library/CompanionChoiceSheet.swift */
 "Mises à jour et DLC" = "Mises à jour et DLC";
+
+/* Library/GameSettingsCard.swift */
+"Mixer avec les autres apps" = "Mixer avec les autres apps";
 
 /* Library/GameSettingsCard.swift */
 "Mode Auto" = "Mode Auto";
@@ -4282,6 +4572,9 @@
 
 /* Library/SaveTimeline.swift */
 "Modifiés (%lld)" = "Modifiés (%lld)";
+
+/* Library/GameSheet.swift */
+"Mods & Fichiers" = "Mods & Fichiers";
 
 /* Library/GameSheet.swift */
 "Mods et cheats" = "Mods et cheats";
@@ -4367,6 +4660,12 @@
 /* Settings/EngineHostCard.swift */
 "Moteurs sur la NAS" = "Moteurs sur la NAS";
 
+/* Library/GameSettingsCard.swift */
+"Mouvement Switch 2" = "Mouvement Switch 2";
+
+/* Library/GameSettingsCard.swift */
+"Mouvement au stick droit" = "Mouvement au stick droit";
+
 /* Library/ControlsSheet.swift */
 "Moyenne" = "Moyenne";
 
@@ -4403,7 +4702,7 @@
 /* Library/GameSettingsCard.swift */
 "Mémoire GPU économisée (expérimental)" = "Mémoire GPU économisée (expérimental)";
 
-/* Settings/SettingsHome.swift */
+/* Player/PlayerSheets.swift */
 "Mémoire augmentée" = "Mémoire augmentée";
 
 /* System/CrashDoctor.swift */
@@ -4436,8 +4735,14 @@
 /* System/IPAExport.swift */
 "NAS des sauvegardes : écriture impossible, l'IPA part sans elle" = "NAS des sauvegardes : écriture impossible, l'IPA part sans elle";
 
+/* Library/GameSheet.swift */
+"NUP" = "NUP";
+
 /* App/AppShortcuts.swift */
 "Navigation" = "Navigation";
+
+/* Settings/SettingsView.swift */
+"Ne pas écraser" = "Ne pas écraser";
 
 /* Library/FlagDoctorCard.swift */
 "Ne rien changer" = "Ne rien changer";
@@ -4470,7 +4775,11 @@
 "Nom du profil (ex. Zelda 33 %)" = "Nom du profil (ex. Zelda 33 %)";
 
 /* Library/GameSettingsCard.swift */
-"Nombre d'images par seconde de montée/descente progressive pour la résolution dynamique (0 = immédiat)." = "Nombre d'images par seconde de montée/descente progressive pour la résolution dynamique (0 = immédiat).";
+"Nom enregistré dans save.users pour ce profil (32 octets UTF-8 max). Laisse vide pour le nom par défaut." = "Nom enregistré dans save.users pour ce profil (32 octets UTF-8 max). Laisse vide pour le nom par défaut.";
+
+/* Library/GameSettingsCard.swift */
+"Nom invalide (32 octets UTF-8 max, sans espace au début ou à la fin)." = "Nom invalide (32 octets UTF-8 max, sans espace au début ou à la fin).";
+
 
 /* Engine/Heat.swift */
 "Nominal" = "Nominal";
@@ -4535,8 +4844,6 @@
 /* Build/PlayerView.swift */
 "Off" = "Off";
 
-/* Settings/UpstreamProfilesCard.swift */
-"Off par défaut. Activé, l'app récupère sur GitHub le profil d'un jeu inconnu et les tables plus récentes de ta bibliothèque (hors ligne, le cache reste utilisé)." = "Off par défaut. Activé, l'app récupère sur GitHub le profil d'un jeu inconnu et les tables plus récentes de ta bibliothèque (hors ligne, le cache reste utilisé).";
 
 /* Library/GameSheet.swift */
 "Ombres" = "Ombres";
@@ -4580,6 +4887,9 @@
 /* Library/GameSettingsCard.swift */
 "Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe." = "Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.";
 
+/* Library/GameSettingsCard.swift */
+"Orientation de l'écran" = "Orientation de l'écran";
+
 /* Settings/SettingsHome.swift */
 "Oublier la clé" = "Oublier la clé";
 
@@ -4588,9 +4898,6 @@
 
 /* Library/GameSettingsCard.swift */
 "Oui" = "Oui";
-
-/* Build/BuildToolsView.swift */
-"Outils de build" = "Outils de build";
 
 /* Settings/AccessibilityCard.swift */
 "Ouvre et ferme le menu en jeu sans transition." = "Ouvre et ferme le menu en jeu sans transition.";
@@ -4649,8 +4956,6 @@
 /* System/ShaderPackSync.swift */
 "Pack de shaders %@" = "Pack de shaders %@";
 
-/* System/IncomingFileRouter.swift */
-"Pack de shaders importé : %@ (installé au prochain build)" = "Pack de shaders importé : %@ (installé au prochain build)";
 
 /* System/IPAExport.swift */
 "Pack de shaders non créé : %@ Partage-le depuis la fiche du jeu." = "Pack de shaders non créé : %@ Partage-le depuis la fiche du jeu.";
@@ -4673,20 +4978,27 @@
 /* Settings/ProfilePacksCard.swift */
 "Packs de profils" = "Packs de profils";
 
+/* Library/GameSettingsCard.swift */
+"Pairs LAN" = "Pairs LAN";
+
 /* Build/PlayerView.swift */
 "Par défaut" = "Par défaut";
 
 /* Library/GameSettingsCard.swift */
 "Par défaut (%@)" = "Par défaut (%@)";
 
-/* Library/GameSettingsCard.swift */
-"Par défaut, iOS/moteur verrouille à 30 FPS dès que l'%@ chauffe (état sérieux). « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe." = "Par défaut, iOS/moteur verrouille à 30 FPS dès que l'%@ chauffe (état sérieux). « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.";
 
 /* Library/AirStatusCard.swift */
 "Part de shaders AIR compilés nativement" = "Part de shaders AIR compilés nativement";
 
 /* Library/GameSettingsCard.swift */
 "Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time." = "Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time.";
+
+/* Settings/SettingsView.swift */
+"Partage communautaire prewarm" = "Partage communautaire prewarm";
+
+/* Library/GameSettingsCard.swift */
+"Partage prewarm désactivé dans Réglages." = "Partage prewarm désactivé dans Réglages.";
 
 /* Engine/LogPane.swift */
 "Partager" = "Partager";
@@ -4736,6 +5048,9 @@
 /* System/Storage.swift */
 "Pas de profil : ce jeu n'a pas encore de sauvegarde." = "Pas de profil : ce jeu n'a pas encore de sauvegarde.";
 
+/* Settings/CompatibleGamesView.swift */
+"Pas de réglages connus pour ce jeu : l'app devine un profil au build, sans garantie." = "Pas de réglages connus pour ce jeu : l'app devine un profil au build, sans garantie.";
+
 /* System/LiveSaveCopy.swift */
 "Pas encore de sauvegarde pour ce jeu." = "Pas encore de sauvegarde pour ce jeu.";
 
@@ -4750,6 +5065,9 @@
 
 /* Engine/MemoryFitLogic.swift */
 "Pas encore testé sur iPhone d'après les notes du moteur." = "Pas encore testé sur iPhone d'après les notes du moteur.";
+
+/* Settings/CompatibleGamesView.swift */
+"Pas encore vérifié : touche « Actualiser la liste »." = "Pas encore vérifié : touche « Actualiser la liste ».";
 
 /* Settings/SettingsHome.swift */
 "Passe en demi-précision (half) les variables de couleur sûres des pixel shaders en .metal : moins de travail GPU. Les shaders compilés en AIR ne changent pas. Peut causer du banding ; coupe-le et reconstruis si un jeu est abîmé. S'applique au prochain build." = "Passe en demi-précision (half) les variables de couleur sûres des pixel shaders en .metal : moins de travail GPU. Les shaders compilés en AIR ne changent pas. Peut causer du banding ; coupe-le et reconstruis si un jeu est abîmé. S'applique au prochain build.";
@@ -4793,7 +5111,7 @@
 /* Build/BuildScreen.swift */
 "Pause…" = "Pause…";
 
-/* Library/TouchLayoutEditor.swift */
+/* Library/GameSettingsCard.swift */
 "Paysage" = "Paysage";
 
 /* Build/PlayerView.swift */
@@ -4836,10 +5154,9 @@
 "Pixels nets" = "Pixels nets";
 
 /* Library/ExportSheet.swift */
-"Place %@ dans les Documents de l'app exportée." = "Place %@ dans les Documents de l'app exportée.";
+"Importe %@ dans l'app exportée, avec son bouton d'import." = "Importe %@ dans l'app exportée, avec son bouton d'import.";
 
 /* Player/PlayerShaderPack.swift */
-"Place insuffisante : le pack fait %@ et il en faut le double le temps de l'installer (Réglages › Stockage)." = "Place insuffisante : le pack fait %@ et il en faut le double le temps de l'installer (Réglages › Stockage).";
 
 /* Library/ShaderPrepViews.swift */
 "Plafond" = "Plafond";
@@ -4850,17 +5167,13 @@
 /* Library/GameSettingsCard.swift */
 "Plafond d'anisotropie (expérimental)" = "Plafond d'anisotropie (expérimental)";
 
-/* Settings/SettingsHome.swift */
+/* Player/PlayerSheets.swift */
 "Plafond mémoire" = "Plafond mémoire";
 
-/* Library/GameSettingsCard.swift */
-"Plafonne le nombre de pipelines préparés au lancement (DM_PSO_WARM_MAX). Une limite basse économise la RAM GPU et accélère le démarrage, au prix de quelques compilations pendant la partie. Sans effet avec les pipelines Metal 4." = "Plafonne le nombre de pipelines préparés au lancement (DM_PSO_WARM_MAX). Une limite basse économise la RAM GPU et accélère le démarrage, au prix de quelques compilations pendant la partie. Sans effet avec les pipelines Metal 4.";
 
 /* Library/GameSettingsCard.swift */
 "Plage complète (jeux délavés)" = "Plage complète (jeux délavés)";
 
-/* Settings/SettingsHome.swift */
-"Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid." = "Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid.";
 
 /* App/SiriShortcuts.swift */
 "Planifier la préparation des shaders" = "Planifier la préparation des shaders";
@@ -4868,14 +5181,13 @@
 /* App/SiriShortcuts.swift */
 "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page." = "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page.";
 
-/* Build/PlayerView.swift */
-"Étirée" = "Étirée";
-"Étirer à l'écran" = "Étirer à l'écran";
+/* Engine/RunJournal.swift */
+"Plantage" = "Plantage";
 
 /* Build/PlayerView.swift */
 "Plein écran : remplit l'%@ (bords rognés)" = "Plein écran : remplit l'%@ (bords rognés)";
 
-/* Settings/SettingsHome.swift */
+/* Player/PlayerSheets.swift */
 "Plus grand espace d'adresses" = "Plus grand espace d'adresses";
 
 /* Settings/SettingsHome.swift */
@@ -4905,6 +5217,9 @@
 /* System/LiveSaveCopy.swift */
 "Point de sauvegarde enregistré (%@)." = "Point de sauvegarde enregistré (%@).";
 
+/* Library/GameSettingsCard.swift */
+"Politique de canaux iOS : Stéréo (2.0) par défaut, ou 5.1 (6 canaux) sur sortie HDMI/AirPlay compatible (DM_AUDIO_CHANNELS)." = "Politique de canaux iOS : Stéréo (2.0) par défaut, ou 5.1 (6 canaux) sur sortie HDMI/AirPlay compatible (DM_AUDIO_CHANNELS).";
+
 /* Settings/SettingsView.swift */
 "Pont de shaders" = "Pont de shaders";
 
@@ -4920,7 +5235,7 @@
 /* Build/PlayerView.swift */
 "Portable : moins de chauffe et meilleure autonomie" = "Portable : moins de chauffe et meilleure autonomie";
 
-/* Library/TouchLayoutEditor.swift */
+/* Library/GameSettingsCard.swift */
 "Portrait" = "Portrait";
 
 /* Build/PlayerView.swift */
@@ -4936,6 +5251,12 @@
 "Position du stick gauche en mode portrait seulement. « Auto » reprend le réglage général." = "Position du stick gauche en mode portrait seulement. « Auto » reprend le réglage général.";
 
 /* Library/GameSettingsCard.swift */
+"Position horizontale" = "Position horizontale";
+
+/* Library/GameSettingsCard.swift */
+"Position verticale" = "Position verticale";
+
+/* Library/GameSettingsCard.swift */
 "Pour jeux 2D/rétro : pixels nets (agrandissement entier, souvent 1× pour un jeu 720p sur iPhone), grille LCD ou écran CRT. Coupe MetalFX, le lissage et la netteté tant qu'il est actif." = "Pour jeux 2D/rétro : pixels nets (agrandissement entier, souvent 1× pour un jeu 720p sur iPhone), grille LCD ou écran CRT. Coupe MetalFX, le lissage et la netteté tant qu'il est actif.";
 
 /* Settings/SettingsHome.swift */
@@ -4947,14 +5268,10 @@
 /* Settings/SettingsHome.swift */
 "Pourquoi ?" = "Pourquoi ?";
 
-/* App/BootOverlay.swift */
-"Premier lancement de ce jeu sur cet %@ : il compile ses shaders une seule fois. Les lancements suivants prennent quelques secondes." = "Premier lancement de ce jeu sur cet %@ : il compile ses shaders une seule fois. Les lancements suivants prennent quelques secondes.";
 
 /* Engine/AmiiboBridge.swift */
 "Premier scan" = "Premier scan";
 
-/* Library/ModsSheet.swift */
-"Prend en charge les dossiers Atmosphere (atmosphere/contents/<ID>/romfs, exefs, cheats), Ryujinx, yuzu, ainsi que les patchs .pchtxt / .ips en .zip ou dossier.\n\nLes patchs de code nécessitent une reconstruction ; les fichiers RomFS et cheats s'appliquent dès le prochain lancement." = "Prend en charge les dossiers Atmosphere (atmosphere/contents/<ID>/romfs, exefs, cheats), Ryujinx, yuzu, ainsi que les patchs .pchtxt / .ips en .zip ou dossier.\n\nLes patchs de code nécessitent une reconstruction ; les fichiers RomFS et cheats s'appliquent dès le prochain lancement.";
 
 /* Settings/MemorylessCard.swift */
 "Preuves memoryless" = "Preuves memoryless";
@@ -4986,8 +5303,6 @@
 /* Library/LibraryView.swift */
 "Profil Mémoire appliqué." = "Profil Mémoire appliqué.";
 
-/* Settings/CompatibleGamesView.swift */
-
 /* Library/LibraryView.swift */
 "Profil Standard appliqué." = "Profil Standard appliqué.";
 
@@ -5012,11 +5327,17 @@
 /* System/Storage.swift */
 "Profil introuvable : %@" = "Profil introuvable : %@";
 
+/* Settings/CompatibleGamesView.swift */
+"Profil intégré : les réglages propres à ce jeu sont déjà dans l'app.\n\nProfil en ligne : ils existent dans le dépôt nxnative ; avec « Profils en ligne » activé, l'app les récupère au build.\n\nSans profil : le dépôt n'a qu'une liste de démarrage, pas de réglages. L'app devine un profil au build, sans garantie que le jeu marche. Pour un jeu 32 bits, c'est expérimental." = "Profil intégré : les réglages propres à ce jeu sont déjà dans l'app.\n\nProfil en ligne : ils existent dans le dépôt nxnative ; avec « Profils en ligne » activé, l'app les récupère au build.\n\nSans profil : le dépôt n'a qu'une liste de démarrage, pas de réglages. L'app devine un profil au build, sans garantie que le jeu marche. Pour un jeu 32 bits, c'est expérimental.";
+
 /* Build/BuildView.swift */
 "Profil provisoire" = "Profil provisoire";
 
 /* Library/GameSettingsCard.swift */
 "Profil rapide" = "Profil rapide";
+
+/* Library/GameSettingsCard.swift */
+"Profil utilisateur" = "Profil utilisateur";
 
 /* Build/PlayerView.swift */
 "Profil « %@ » appliqué." = "Profil « %@ » appliqué.";
@@ -5042,11 +5363,20 @@
 /* Library/GameSettingsCard.swift */
 "Profils personnalisés" = "Profils personnalisés";
 
+/* Library/GameSheet.swift */
+"Programme %lld" = "Programme %lld";
+
 /* App/SiriShortcuts.swift */
 "Programme la préparation des shaders Metal des jeux de la file pendant la charge, quand iOS le permet." = "Programme la préparation des shaders Metal des jeux de la file pendant la charge, quand iOS le permet.";
 
+/* Library/GameSheet.swift */
+"Programmes de la collection" = "Programmes de la collection";
+
 /* Settings/MemorylessCard.swift */
 "Protocole écrit dans Documents/env.txt · %lld clé(s), appliquées au prochain lancement de l'app." = "Protocole écrit dans Documents/env.txt · %lld clé(s), appliquées au prochain lancement de l'app.";
+
+/* Library/GameSettingsCard.swift */
+"Pré-capture Vulkan (vk_capture)" = "Pré-capture Vulkan (vk_capture)";
 
 /* Library/GameSettingsCard.swift */
 "Pré-chargement des shaders" = "Pré-chargement des shaders";
@@ -5155,6 +5485,10 @@
 
 /* Library/ShaderPrepViews.swift */
 "Préparé : 1 bibliothèque" = "Préparé : 1 bibliothèque";
+
+
+/* Library/GameSettingsCard.swift */
+"Présent" = "Présent";
 
 /* Library/GameSettingsCard.swift */
 "Présentation & latence" = "Présentation & latence";
@@ -5273,6 +5607,9 @@
 /* Library/LibraryView.swift */
 "Rechercher un jeu…" = "Rechercher un jeu…";
 
+/* Settings/SettingsSearch.swift */
+"Rechercher un réglage…" = "Rechercher un réglage…";
+
 /* Pad/PadLibrary.swift */
 "Rechercher…" = "Rechercher…";
 
@@ -5327,6 +5664,12 @@
 /* Engine/Engine.swift */
 "Remplace l'upscaler neuronal du jeu (NDSR) par MetalFX spatial (DM_UPSCALER=metalfx)." = "Remplace l'upscaler neuronal du jeu (NDSR) par MetalFX spatial (DM_UPSCALER=metalfx).";
 
+/* Library/GameSettingsCard.swift */
+"Remplace la zone morte du stick droit sur manette physique (DM_STICK_DEADZONE_R)." = "Remplace la zone morte du stick droit sur manette physique (DM_STICK_DEADZONE_R).";
+
+/* Library/GameSettingsCard.swift */
+"Remplace la zone morte du stick gauche sur manette physique (DM_STICK_DEADZONE_L)." = "Remplace la zone morte du stick gauche sur manette physique (DM_STICK_DEADZONE_L).";
+
 /* System/JKSV.swift */
 "Remplacement de la sauvegarde impossible : l'ancienne est intacte." = "Remplacement de la sauvegarde impossible : l'ancienne est intacte.";
 
@@ -5348,7 +5691,7 @@
 /* Library/GameSheet.swift */
 "Remplacer la sauvegarde de cet appareil ?" = "Remplacer la sauvegarde de cet appareil ?";
 
-/* Library/GameSettingsCard.swift */
+/* Build/PlayerView.swift */
 "Remplie" = "Remplie";
 
 /* Build/PlayerView.swift */
@@ -5392,6 +5735,9 @@
 
 /* Library/ShaderPrepViews.swift */
 "Reprendre la file" = "Reprendre la file";
+
+/* Library/LibraryView.swift */
+"Reprendre le téléchargement" = "Reprendre le téléchargement";
 
 /* Build/BuildScreen.swift */
 "Reprise possible" = "Reprise possible";
@@ -5630,8 +5976,9 @@
 /* Build/BuildScreen.swift */
 "Réglages & shaders" = "Réglages & shaders";
 
-/* Library/GameSheet.swift */
-"Réglages anti-chauffe appliqués (CoolBoost, Ombres 1/2, Bilinéaire)." = "Réglages anti-chauffe appliqués (CoolBoost, Ombres 1/2, Bilinéaire).";
+/* Engine/HostCapabilities.swift */
+"Réglages :" = "Réglages :";
+
 
 /* Library/GameSettingsCard.swift */
 "Réglages d'avant remis : ils s'appliquent au prochain lancement." = "Réglages d'avant remis : ils s'appliquent au prochain lancement.";
@@ -5664,6 +6011,7 @@
 "Répartition" = "Répartition";
 
 /* System/SideStoreCertImport.swift */
+"Réponse %@ illisible ou certificat vide." = "Réponse %@ illisible ou certificat vide.";
 
 /* Engine/UpstreamRefresh.swift */
 "Réponse illisible du noyau." = "Réponse illisible du noyau.";
@@ -5673,9 +6021,6 @@
 
 /* Library/GameSettingsCard.swift */
 "Résolution TV" = "Résolution TV";
-
-/* Build/BuildToolsView.swift */
-"Résultat du test" = "Résultat du test";
 
 /* Settings/SettingsHome.swift */
 "Réécrit les boucles atomiques et active aussi la réduction des shaders et la pré-compilation Metal en parallèle. Gain non mesuré. S'applique au prochain build." = "Réécrit les boucles atomiques et active aussi la réduction des shaders et la pré-compilation Metal en parallèle. Gain non mesuré. S'applique au prochain build.";
@@ -5698,9 +6043,6 @@
 /* Build/PlayerView.swift */
 "Sans chauffe" = "Sans chauffe";
 
-/* Build/BuildToolsView.swift */
-"Sans drapeau, le jeu tourne sur le socle garanti. Ces bits sont écrits dans hyperflags.tsv, à côté du jeu." = "Sans drapeau, le jeu tourne sur le socle garanti. Ces bits sont écrits dans hyperflags.tsv, à côté du jeu.";
-
 /* Settings/SettingsHome.swift */
 "Sans effets" = "Sans effets";
 
@@ -5709,6 +6051,9 @@
 
 /* Engine/CustomProfiles.swift */
 "Sans ombres" = "Sans ombres";
+
+/* Settings/CompatibleGamesView.swift */
+"Sans profil" = "Sans profil";
 
 /* Player/PlayerShaderPack.swift */
 "Sans sa bibliothèque de shaders (environ %@), ce jeu ne dessinerait rien : il ne démarre donc pas." = "Sans sa bibliothèque de shaders (environ %@), ce jeu ne dessinerait rien : il ne démarre donc pas.";
@@ -5797,6 +6142,9 @@
 /* Settings/SFTPSetup.swift */
 "Se connecter" = "Se connecter";
 
+/* Library/GameSettingsCard.swift */
+"Sensibilité secousse" = "Sensibilité secousse";
+
 /* Player/PlayerSheets.swift */
 "Serveur" = "Serveur";
 
@@ -5808,6 +6156,12 @@
 
 /* Library/ModsSheet.swift */
 "Ses fichiers sont retirés de cet %@. L'archive ou le dossier d'où il vient n'est pas touché." = "Ses fichiers sont retirés de cet %@. L'archive ou le dossier d'où il vient n'est pas touché.";
+
+/* Engine/RunJournal.swift */
+"Session interrompue" = "Session interrompue";
+
+/* Library/GameSettingsCard.swift */
+"Seuil d'accélération pour secouer le capteur 6 axes en secouant le téléphone (DM_SHAKE_G)." = "Seuil d'accélération pour secouer le capteur 6 axes en secouant le téléphone (DM_SHAKE_G).";
 
 /* Library/GameSettingsCard.swift */
 "Seuil des vibrations" = "Seuil des vibrations";
@@ -5821,14 +6175,15 @@
 /* Library/GameSettingsCard.swift */
 "Shaders & Mémoire" = "Shaders & Mémoire";
 
+/* Library/GameSettingsCard.swift */
+"Shaders .spv capturés : %lld" = "Shaders .spv capturés : %lld";
+
 /* Player/PlayerSheets.swift */
 "Shaders OpenGL gardés d'une session à l'autre (expérimental)" = "Shaders OpenGL gardés d'une session à l'autre (expérimental)";
 
 /* Settings/SettingsHome.swift */
 "Shaders construits avant le premier lancement" = "Shaders construits avant le premier lancement";
 
-/* Settings/SettingsHome.swift */
-"Shaders hybrides Metal 4 (_bp)" = "Shaders hybrides Metal 4 (_bp)";
 
 /* Library/ExportSheet.swift */
 "Shaders inclus (%@) : le jeu se lance immédiatement." = "Shaders inclus (%@) : le jeu se lance immédiatement.";
@@ -5869,10 +6224,6 @@
 /* Library/ExportSheet.swift */
 "Si ton certificat ou compte Apple (compte gratuit, SideStore, AltStore) n'est pas compatible avec ces entitlements, l'installation ou le lancement de l'IPA échouera. Désactive-les en cas de refus." = "Si ton certificat ou compte Apple (compte gratuit, SideStore, AltStore) n'est pas compatible avec ces entitlements, l'installation ou le lancement de l'IPA échouera. Désactive-les en cas de refus.";
 
-/* Settings/SettingsHome.swift */
-
-/* Library/GameSheet.swift */
-
 /* Build/BuildScreen.swift */
 "Signature" = "Signature";
 
@@ -5887,6 +6238,9 @@
 
 /* Engine/SourceTransfers.swift */
 "Signet du dossier invalide." = "Signet du dossier invalide.";
+
+/* Settings/SettingsView.swift */
+"Signet expiré" = "Signet expiré";
 
 /* Library/ExportSheet.swift */
 "Signé avec ton .p12" = "Signé avec ton .p12";
@@ -5933,6 +6287,9 @@
 /* Settings/EngineHostCard.swift */
 "Son éditeur n'est plus de confiance : ce moteur sera abandonné au prochain build ou lancement (retour au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré)." = "Son éditeur n'est plus de confiance : ce moteur sera abandonné au prochain build ou lancement (retour au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré).";
 
+/* Engine/RunJournal.swift */
+"Sortie propre" = "Sortie propre";
+
 /* Engine/SourceTransfers.swift */
 "Source LAN en lecture seule." = "Source LAN en lecture seule.";
 
@@ -5944,9 +6301,6 @@
 
 /* Library/GameSettingsCard.swift */
 "Souris virtuelle Switch 2" = "Souris virtuelle Switch 2";
-
-/* Build/BuildToolsView.swift */
-"Sous-dossier" = "Sous-dossier";
 
 /* Library/ControlsSheet.swift */
 "Standard" = "Standard";
@@ -5971,6 +6325,9 @@
 
 /* Library/ShaderPrepViews.swift */
 "Stocke les pipelines déjà compilés pour la puce de cet iPhone et cette version d'iOS. Utile après une mise à jour iOS ou après synchronisation NAS : supprime les saccades au lancement sans augmenter les FPS." = "Stocke les pipelines déjà compilés pour la puce de cet iPhone et cette version d'iOS. Utile après une mise à jour iOS ou après synchronisation NAS : supprime les saccades au lancement sans augmenter les FPS.";
+
+/* Library/GameSettingsCard.swift */
+"Stéréo" = "Stéréo";
 
 /* Library/SaveTimeline.swift */
 "Suppression impossible : %@" = "Suppression impossible : %@";
@@ -6056,8 +6413,14 @@
 /* Engine/CustomProfiles.swift */
 "Sw2 Éco" = "Sw2 Éco";
 
-/* Settings/CompatibleGamesView.swift */
+/* Library/LibraryView.swift */
 "Switch 2" = "Switch 2";
+
+/* Settings/SettingsView.swift */
+"Sync iCloud Drive & Prewarm" = "Sync iCloud Drive & Prewarm";
+
+/* Settings/SettingsView.swift */
+"Sync iCloud Drive désactivée." = "Sync iCloud Drive désactivée.";
 
 /* Settings/SettingsHome.swift */
 "Synchroniser les packs de shaders sur le NAS" = "Synchroniser les packs de shaders sur le NAS";
@@ -6071,6 +6434,9 @@
 /* Settings/SettingsView.swift */
 "Sélecteur" = "Sélecteur";
 
+/* Settings/SettingsView.swift */
+"Sélection dossier iCloud impossible : %@" = "Sélection dossier iCloud impossible : %@";
+
 /* Engine/SessionTelemetry.swift */
 "Sérieux" = "Sérieux";
 
@@ -6080,8 +6446,6 @@
 /* External/GameScreen.swift */
 "Ta manette est branchée. L'engrenage ouvre le menu du jeu." = "Ta manette est branchée. L'engrenage ouvre le menu du jeu.";
 
-/* Player/PlayerSheets.swift */
-"Ta progression reste sur cet %@. Au lancement d'une partie, une copie se fait aussi toute seule si la sauvegarde a changé ; les 5 dernières copies auto sont gardées." = "Ta progression reste sur cet %@. Au lancement d'une partie, une copie se fait aussi toute seule si la sauvegarde a changé ; les 5 dernières copies auto sont gardées.";
 
 /* Settings/UpstreamProfilesCard.swift */
 "Tables plus récentes" = "Tables plus récentes";
@@ -6094,6 +6458,9 @@
 
 /* Library/ControlsSheet.swift */
 "Taille (portrait)" = "Taille (portrait)";
+
+/* Library/GameSettingsCard.swift */
+"Taille de l'image en paysage entre 60 % et 100 % (DM_VIEWPORT_SCALE)." = "Taille de l'image en paysage entre 60 % et 100 % (DM_VIEWPORT_SCALE).";
 
 /* Library/GameSettingsCard.swift */
 "Taille de la 3D" = "Taille de la 3D";
@@ -6125,12 +6492,6 @@
 /* Library/GameSettingsCard.swift */
 "Test seulement : vérifie si l'appareil saurait interpoler et l'écrit dans le log ; aucune image n'est ajoutée." = "Test seulement : vérifie si l'appareil saurait interpoler et l'écrit dans le log ; aucune image n'est ajoutée.";
 
-/* Build/BuildToolsView.swift */
-"Tester le pont (dlopen)" = "Tester le pont (dlopen)";
-
-/* Build/BuildToolsView.swift */
-"Test…" = "Test…";
-
 /* Settings/SettingsHome.swift */
 "Textures BC" = "Textures BC";
 
@@ -6156,6 +6517,9 @@
 "Tiens le téléphone droit pour modifier en plein écran." = "Tiens le téléphone droit pour modifier en plein écran.";
 
 /* Settings/CompatibleGamesView.swift */
+"Titre inconnu" = "Titre inconnu";
+
+/* Settings/CompatibleGamesView.swift */
 "Titre ou ID du titre" = "Titre ou ID du titre";
 
 /* Settings/CompatibleGamesView.swift */
@@ -6163,6 +6527,9 @@
 
 /* Engine/Heat.swift */
 "Tiède" = "Tiède";
+
+/* Settings/SettingsView.swift */
+"Tolérer les dumps endommagés" = "Tolérer les dumps endommagés";
 
 /* Engine/Heat.swift */
 "Ton %@ est chaud : attendre qu'il refroidisse avant de lancer « %@ » ? Il tournera plus lentement d'ici là. « Attendre » démarre tout seul quand l'%@ est tiède ou nominal." = "Ton %@ est chaud : attendre qu'il refroidisse avant de lancer « %@ » ? Il tournera plus lentement d'ici là. « Attendre » démarre tout seul quand l'%@ est tiède ou nominal.";
@@ -6186,7 +6553,10 @@
 "Touche une catégorie pour afficher le détail par jeu." = "Touche une catégorie pour afficher le détail par jeu.";
 
 /* Player/PlayerHome.swift */
-"Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers »." = "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».";
+"Touche « Importer » ci-dessous et choisis le fichier dans ce dossier. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers », et « Importer » ici." = "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers », et « Importer » ici.";
+
+/* Library/GameSettingsCard.swift */
+"Toujours" = "Toujours";
 
 /* Engine/AmiiboBridge.swift */
 "Toujours actif" = "Toujours actif";
@@ -6194,7 +6564,7 @@
 /* Library/TouchLayoutEditor.swift */
 "Tourne le téléphone pour modifier en plein écran, comme en jeu." = "Tourne le téléphone pour modifier en plein écran, comme en jeu.";
 
-/* Settings/CompatibleGamesView.swift */
+/* Library/LibraryView.swift */
 "Tous" = "Tous";
 
 /* Engine/BackgroundTransfer.swift */
@@ -6224,8 +6594,14 @@
 /* Library/ShaderPrepViews.swift */
 "Tout · 1 shader" = "Tout · 1 shader";
 
-/* Build/BuildToolsView.swift */
-"Traducteur de shaders" = "Traducteur de shaders";
+/* Build/PlayerView.swift */
+"Toute l'image du jeu, avec des bandes si besoin" = "Toute l'image du jeu, avec des bandes si besoin";
+
+/* Build/PlayerView.swift */
+"Toute l'image sur tout l'écran, un peu déformée" = "Toute l'image sur tout l'écran, un peu déformée";
+
+/* Library/GameSettingsCard.swift */
+"Toutes les manettes contrôlent le joueur 1 (DM_PAD_MERGE)." = "Toutes les manettes contrôlent le joueur 1 (DM_PAD_MERGE).";
 
 /* Settings/SettingsHome.swift */
 "Traducteur optimisé (expérimental)" = "Traducteur optimisé (expérimental)";
@@ -6251,6 +6627,9 @@
 /* Engine/BackgroundTransfer.swift */
 "Transferts terminés" = "Transferts terminés";
 
+/* Library/GameSettingsCard.swift */
+"Transmet le gyroscope des manettes Switch 2 (DM_SW2_MOTION)." = "Transmet le gyroscope des manettes Switch 2 (DM_SW2_MOTION).";
+
 /* Settings/SettingsView.swift */
 "Trois états, et rien d'autre : câblé (le drapeau pose des commutateurs DM_*), à câbler (aucun commutateur ne le lit encore), écarté (décision datée, avec sa raison)." = "Trois états, et rien d'autre : câblé (le drapeau pose des commutateurs DM_*), à câbler (aucun commutateur ne le lit encore), écarté (décision datée, avec sa raison).";
 
@@ -6273,7 +6652,6 @@
 "Tu peux ajouter des jeux, importer tes clés et régler l'app ; « Build » et « Jouer » sont désactivés." = "Tu peux ajouter des jeux, importer tes clés et régler l'app ; « Build » et « Jouer » sont désactivés.";
 
 /* Player/PlayerHome.swift */
-"Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon %@ › cette app." = "Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon %@ › cette app.";
 
 /* Settings/SettingsHome.swift */
 "Turbo Apple Silicon (expérimental)" = "Turbo Apple Silicon (expérimental)";
@@ -6284,14 +6662,12 @@
 /* Library/LibraryView.swift */
 "Turbo FPS" = "Turbo FPS";
 
-/* Library/GameSettingsCard.swift */
-"Turbo ×2–×3" = "Turbo ×2–×3";
 
 /* Library/ShaderPrepViews.swift */
 "Tâches" = "Tâches";
 
 /* Library/ShaderPrepViews.swift */
-"Tâches 1 à 4 : 3 et 4 tâches tournent réellement en parallèle (jusqu'à 4 sur A17 Pro / iPad puce M une fois le Mode doux coupé), mais sur iPhone 2 tâches reste le meilleur compromis car le compilateur Metal gagne peu au-delà tout en chauffant davantage. « Basse performance » (Réglages) n'en garde qu'une, avec ou sans la pause à la chaleur. La priorité « Basse » fait travailler les cœurs économes : l'interface et les builds restent fluides, la préparation est plus lente ; « Normale » va plus vite mais se sent davantage. Un changement de priorité vaut pour la prochaine préparation." = "Tâches 1 à 4 : 3 et 4 tâches tournent réellement en parallèle (jusqu'à 4 sur A17 Pro / iPad puce M une fois le Mode doux coupé), mais sur iPhone 2 tâches reste le meilleur compromis car le compilateur Metal gagne peu au-delà tout en chauffant davantage. « Basse performance » (Réglages) n'en garde qu'une, avec ou sans la pause à la chaleur. La priorité « Basse » fait travailler les cœurs économes : l'interface et les builds restent fluides, la préparation est plus lente ; « Normale » va plus vite mais se sent davantage. Un changement de priorité vaut pour la prochaine préparation.";
+"Tâches 1 à 4 : 3 et 4 tâches tournent réellement en parallèle (jusqu'à 4 sur A17 Pro / iPad puce M une fois le Mode doux coupé), mais sur iPhone 2 tâches reste le meilleur compromis car le compilateur Metal gagne peu au-delà tout en chauffant davantage. « Doux » (Réglages › Cadence de build) n'en garde qu'une, avec ou sans la pause à la chaleur. La priorité « Basse » fait travailler les cœurs économes : l'interface et les builds restent fluides, la préparation est plus lente ; « Normale » va plus vite mais se sent davantage. Un changement de priorité vaut pour la prochaine préparation." = "Tâches 1 à 4 : 3 et 4 tâches tournent réellement en parallèle (jusqu'à 4 sur A17 Pro / iPad puce M une fois le Mode doux coupé), mais sur iPhone 2 tâches reste le meilleur compromis car le compilateur Metal gagne peu au-delà tout en chauffant davantage. « Doux » (Réglages › Cadence de build) n'en garde qu'une, avec ou sans la pause à la chaleur. La priorité « Basse » fait travailler les cœurs économes : l'interface et les builds restent fluides, la préparation est plus lente ; « Normale » va plus vite mais se sent davantage. Un changement de priorité vaut pour la prochaine préparation.";
 
 /* Settings/SettingsHome.swift */
 "Télécharge un pack déjà traduit depuis ton serveur HTTPS (avec son fichier .sha256, obligatoire) avant de lancer la traduction sur l'%@." = "Télécharge un pack déjà traduit depuis ton serveur HTTPS (avec son fichier .sha256, obligatoire) avant de lancer la traduction sur l'%@.";
@@ -6317,6 +6693,9 @@
 /* Build/BuildView.swift */
 "Téléchargements en cours" = "Téléchargements en cours";
 
+/* Build/BuildView.swift */
+"Téléchargements en pause" = "Téléchargements en pause";
+
 /* Library/CompanionChoiceSheet.swift */
 "Télécharger" = "Télécharger";
 
@@ -6339,6 +6718,13 @@
 "UMA zéro-copie (64 Kio)" = "UMA zéro-copie (64 Kio)";
 
 /* System/SideStoreCertImport.swift */
+"URL %@ invalide." = "URL %@ invalide.";
+
+/* Settings/SettingsView.swift */
+"URL inbox prewarm (https://script.google.com/…)" = "URL inbox prewarm (https://script.google.com/…)";
+
+/* Library/GameSettingsCard.swift */
+"URL inbox prewarm invalide." = "URL inbox prewarm invalide.";
 
 /* Build/PlayerView.swift */
 "Un Amiibo est déjà sur le lecteur : retire-le d'abord ou remplace-le." = "Un Amiibo est déjà sur le lecteur : retire-le d'abord ou remplace-le.";
@@ -6349,8 +6735,6 @@
 /* System/BuildSlots.swift */
 "Un build est en cours : attends sa fin avant de changer de jeu." = "Un build est en cours : attends sa fin avant de changer de jeu.";
 
-/* Library/GameSheet.swift */
-"Un build est en cours : la restauration attendra qu'il soit fini." = "Un build est en cours : la restauration attendra qu'il soit fini.";
 
 /* Library/GameSheet.swift */
 "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant." = "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant.";
@@ -6364,8 +6748,6 @@
 /* Settings/ProfilePacksCard.swift */
 "Un build ou un jeu tourne : installe le pack quand il est fini." = "Un build ou un jeu tourne : installe le pack quand il est fini.";
 
-/* Engine/UpstreamRefresh.swift */
-"Un build ou un jeu tourne : la mise à jour attend qu'il soit fini." = "Un build ou un jeu tourne : la mise à jour attend qu'il soit fini.";
 
 /* Settings/SettingsView.swift */
 "Un build ou un jeu tourne : optimise le stockage quand il est fini." = "Un build ou un jeu tourne : optimise le stockage quand il est fini.";
@@ -6406,11 +6788,15 @@
 /* Engine/SourceTransfers.swift */
 "Un envoi de cette sauvegarde est déjà en cours." = "Un envoi de cette sauvegarde est déjà en cours.";
 
+/* Engine/ChainRunner.swift */
+"Un export IPA est en cours : attends sa fin avant de lancer un build." = "Un export IPA est en cours : attends sa fin avant de lancer un build.";
+
+/* Library/Shelf.swift */
+"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "Un export IPA est en cours : attends sa fin avant de lancer un jeu.";
+
 /* Settings/SettingsView.swift */
 "Un fichier déposé dans Sur mon %@ › iBuilderNX › Games apparaît dans la Bibliothèque, sans sélecteur ni copie." = "Un fichier déposé dans Sur mon %@ › iBuilderNX › Games apparaît dans la Bibliothèque, sans sélecteur ni copie.";
 
-/* Engine/ChainRunner.swift */
-"Un jeu a déjà tourné dans cette session : ferme iBuilderNX puis rouvre-le pour lancer un jeu." = "Un jeu a déjà tourné dans cette session : ferme iBuilderNX puis rouvre-le pour lancer un jeu.";
 
 /* System/PartialBuild.swift */
 "Un jeu tourne : écarte ce build quand il sera fermé." = "Un jeu tourne : écarte ce build quand il sera fermé.";
@@ -6436,8 +6822,6 @@
 /* Settings/ProfilePacksCard.swift */
 "Un pack .ibota apporte des profils de jeu (les tables que le build lit). Il n'est accepté que s'il est signé par un éditeur de confiance : la même liste que pour le moteur (Avancé › Moteur), le même principe que pour SSH. Rien n'est installé avant que tu aies vu ce qu'il fait." = "Un pack .ibota apporte des profils de jeu (les tables que le build lit). Il n'est accepté que s'il est signé par un éditeur de confiance : la même liste que pour le moteur (Avancé › Moteur), le même principe que pour SSH. Rien n'est installé avant que tu aies vu ce qu'il fait.";
 
-/* Settings/ProfilePacksCard.swift */
-"Un pack de profils ne porte pas la clé de son éditeur : il est reconnu par la clé d'un éditeur que tu as ajouté. Demande à l'éditeur sa clé publique entière (`hc-ota-pack --print-pubkey`), compare-la par un autre canal, ajoute-la, puis réessaie. Rien n'est installé et rien n'est fait confiance sans toi." = "Un pack de profils ne porte pas la clé de son éditeur : il est reconnu par la clé d'un éditeur que tu as ajouté. Demande à l'éditeur sa clé publique entière (`hc-ota-pack --print-pubkey`), compare-la par un autre canal, ajoute-la, puis réessaie. Rien n'est installé et rien n'est fait confiance sans toi.";
 
 /* Library/GameGuideViews.swift */
 "Un pense-bête affiché en jeu : objectifs, codes, astuces." = "Un pense-bête affiché en jeu : objectifs, codes, astuces.";
@@ -6445,8 +6829,6 @@
 /* Library/SaveTimeline.swift */
 "Un profil porte déjà ce nom." = "Un profil porte déjà ce nom.";
 
-/* Settings/SettingsHome.swift */
-"Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord." = "Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord.";
 
 /* Settings/SettingsHome.swift */
 "Un shader identique à un autre, au nommage près, reprend exactement le même texte : moins de compilations Metal en double. S'applique au prochain build." = "Un shader identique à un autre, au nommage près, reprend exactement le même texte : moins de compilations Metal en double. S'applique au prochain build.";
@@ -6502,6 +6884,9 @@
 /* Settings/SFTPSetup.swift */
 "Utilisateur" = "Utilisateur";
 
+/* Library/GameSettingsCard.swift */
+"Utilise le stick droit du joueur 1 pour piloter le gyroscope virtuel (DM_STICK_MOTION)." = "Utilise le stick droit du joueur 1 pour piloter le gyroscope virtuel (DM_STICK_MOTION).";
+
 /* Library/TouchLayoutEditor.swift */
 "Utiliser cette disposition pour tous les jeux ?" = "Utiliser cette disposition pour tous les jeux ?";
 
@@ -6517,10 +6902,13 @@
 /* System/CompatCardLogic.swift */
 "Verdict du joueur :" = "Verdict du joueur :";
 
+/* Library/GameSettingsCard.swift */
+"Verrouille l'orientation du jeu en paysage ou en portrait, ou suit l'appareil (DM_ROTATION)." = "Verrouille l'orientation du jeu en paysage ou en portrait, ou suit l'appareil (DM_ROTATION).";
+
 /* Library/ControlsSheet.swift */
 "Vers le centre" = "Vers le centre";
 
-/* Settings/SettingsHome.swift */
+/* Library/GameSheet.swift */
 "Version" = "Version";
 
 /* System/DecisionJournalLogic.swift */
@@ -6580,8 +6968,6 @@
 /* Library/FlagDoctorCard.swift */
 "Voir le résultat" = "Voir le résultat";
 
-/* Player/PlayerSheets.swift */
-"Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées)." = "Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées).";
 
 /* Library/GameSettingsCard.swift */
 "Vus" = "Vus";
@@ -6604,7 +6990,16 @@
 /* Library/GameSettingsCard.swift */
 "ZL / ZR" = "ZL / ZR";
 
-/* Build/BuildToolsView.swift */
+/* Library/GameSettingsCard.swift */
+"Zone morte stick droit" = "Zone morte stick droit";
+
+/* Library/GameSettingsCard.swift */
+"Zone morte stick gauche" = "Zone morte stick gauche";
+
+/* Engine/HostCapabilities.swift */
+"[en jeu]" = "[en jeu]";
+
+/* Settings/MemorylessCard.swift */
 "absent" = "absent";
 
 /* Engine/ShaderBridge.swift */
@@ -6615,6 +7010,9 @@
 
 /* Build/BuildView.swift */
 "actif" = "actif";
+
+/* Engine/HostCapabilities.swift */
+"active ou désactive la faible latence en jeu" = "active ou désactive la faible latence en jeu";
 
 /* Library/ExportedAppsModel.swift */
 "ad hoc" = "ad hoc";
@@ -6634,8 +7032,17 @@
 /* Library/ExportedAppsModel.swift */
 "app %@" = "app %@";
 
+/* Engine/HostCapabilities.swift */
+"app %@ · %@ · moteur %@" = "app %@ · %@ · moteur %@";
+
 /* Engine/SourceTransfers.swift */
 "archive impossible" = "archive impossible";
+
+/* Engine/HostCapabilities.swift */
+"arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)" = "arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)";
+
+/* Engine/HostCapabilities.swift */
+"arrête manettes, mouvement et écran tactile avant l'arrêt dans l'app" = "arrête manettes, mouvement et écran tactile avant l'arrêt dans l'app";
 
 /* Engine/ChainRunner.swift */
 "arrêté" = "arrêté";
@@ -6688,6 +7095,9 @@
 /* System/FlagDoctor.swift */
 "avec tous les réglages expérimentaux" = "avec tous les réglages expérimentaux";
 
+/* Build/MetalFXPlan.swift */
+"bandes %@" = "bandes %@";
+
 /* Settings/EngineHostCard.swift */
 "base : %@" = "base : %@";
 
@@ -6706,16 +7116,22 @@
 /* Engine/Engine.swift */
 "bytesNoCopy ≥ 64 Kio + quarantaine MTLSharedEvent." = "bytesNoCopy ≥ 64 Kio + quarantaine MTLSharedEvent.";
 
+/* Engine/HostCapabilities.swift */
+"cadrage ajuster/remplir/étirer, en jeu" = "cadrage ajuster/remplir/étirer, en jeu";
+
+/* Engine/HostCapabilities.swift */
+"cadrage remplir/ajuster, en jeu" = "cadrage remplir/ajuster, en jeu";
+
 /* Build/BuildScreen.swift */
 "calculé dès que l'allure est connue" = "calculé dès que l'allure est connue";
 
-/* Settings/SettingsView.swift */
+/* Settings/SettingsHome.swift */
 "ce que le moteur lit" = "ce que le moteur lit";
 
 /* Library/GameSheet.swift */
 "ce qui a été mesuré, en texte" = "ce qui a été mesuré, en texte";
 
-/* Build/BuildToolsView.swift */
+/* Build/BuildView.swift */
 "ce run" = "ce run";
 
 /* Settings/EngineHostCard.swift */
@@ -6745,9 +7161,6 @@
 /* Settings/MemorylessCard.swift */
 "chemin copié : %@" = "chemin copié : %@";
 
-/* Build/BuildToolsView.swift */
-"classic_v1 et bindless_v1 restent étanches (verrou #29), mais bindless tier 2 est écarté : aucun build ne choisit plus bindless_v1, le sous-dossier ne sert qu'aux fichiers écrits par une version antérieure." = "classic_v1 et bindless_v1 restent étanches (verrou #29), mais bindless tier 2 est écarté : aucun build ne choisit plus bindless_v1, le sous-dossier ne sert qu'aux fichiers écrits par une version antérieure.";
-
 /* Settings/SettingsView.swift */
 "clone APFS" = "clone APFS";
 
@@ -6771,6 +7184,12 @@
 
 /* Engine/Engine.swift */
 "commutateur inchangé" = "commutateur inchangé";
+
+/* Engine/HostCapabilities.swift */
+"compare la sauvegarde locale et iCloud (DMSYNC1)" = "compare la sauvegarde locale et iCloud (DMSYNC1)";
+
+/* Engine/HostCapabilities.swift */
+"compteur d'images du HUD" = "compteur d'images du HUD";
 
 /* Settings/EngineHostCard.swift */
 "confirmé" = "confirmé";
@@ -6805,8 +7224,14 @@
 /* Engine/PerfLog.swift */
 "correct" = "correct";
 
+/* Engine/HostCapabilities.swift */
+"couche NVN live, une fois" = "couche NVN live, une fois";
+
 /* Engine/PerfLog.swift */
 "critique" = "critique";
+
+/* Engine/HostCapabilities.swift */
+"crée l'écran tactile au démarrage" = "crée l'écran tactile au démarrage";
 
 /* Settings/ProfilePacksCard.swift */
 "créer" = "créer";
@@ -6819,9 +7244,6 @@
 
 /* Player/PlayerSheets.swift */
 "dans l'IPA" = "dans l'IPA";
-
-/* Build/BuildToolsView.swift */
-"dans le bundle" = "dans le bundle";
 
 /* Engine/Sources.swift */
 "dans le cloud" = "dans le cloud";
@@ -6838,6 +7260,9 @@
 /* Build/BuildView.swift */
 "dernier run" = "dernier run";
 
+/* Engine/HostCapabilities.swift */
+"disposition des boutons, en jeu" = "disposition des boutons, en jeu";
+
 /* Settings/SettingsHome.swift */
 "dossier .diag de l'app" = "dossier .diag de l'app";
 
@@ -6852,6 +7277,9 @@
 
 /* Settings/SettingsHome.swift */
 "décodées sur le CPU (plus de mémoire)" = "décodées sur le CPU (plus de mémoire)";
+
+/* Engine/HostCapabilities.swift */
+"décompression Oodle, par appel (moteur next)" = "décompression Oodle, par appel (moteur next)";
 
 /* Settings/SettingsView.swift */
 "dédupliquée (contenu partagé entre copies)" = "dédupliquée (contenu partagé entre copies)";
@@ -6871,7 +7299,7 @@
 /* Engine/ChainRunner.swift */
 "démarrage…" = "démarrage…";
 
-/* Settings/SettingsView.swift */
+/* Settings/SettingsHome.swift */
 "dépôt direct" = "dépôt direct";
 
 /* Build/BuildView.swift */
@@ -6964,6 +7392,12 @@
 /* Engine/ChainRunner.swift */
 "framework ou profil illisible" = "framework ou profil illisible";
 
+/* Library/GameSettingsCard.swift */
+"glslc_play.json importé. Reconstruis les shaders pour l'utiliser." = "glslc_play.json importé. Reconstruis les shaders pour l'utiliser.";
+
+/* Engine/HostCapabilities.swift */
+"gèle l'horloge du jeu en arrière-plan" = "gèle l'horloge du jeu en arrière-plan";
+
 /* Settings/ProfilePacksCard.swift */
 "hors ligne · signés" = "hors ligne · signés";
 
@@ -7006,17 +7440,16 @@
 /* Player/PlayerSheets.swift */
 "iOS a mis fin à la dernière partie (%@) : %@" = "iOS a mis fin à la dernière partie (%@) : %@";
 
+/* System/CrashDoctor.swift */
+"iOS a refusé la signature du jeu" = "iOS a refusé la signature du jeu";
+
 /* Build/BackgroundBuild.swift */
 "iOS a terminé la tâche : le build continue tant qu'iOS garde l'app" = "iOS a terminé la tâche : le build continue tant qu'iOS garde l'app";
 
 /* Build/BackgroundBuild.swift */
 "iOS a terminé la tâche : le build se met en pause après le shader en cours" = "iOS a terminé la tâche : le build se met en pause après le shader en cours";
 
-/* App/SiriShortcuts.swift */
-"iOS n'a pas accepté la planification (voir Réglages › Général › Actualisation en arrière-plan)." = "iOS n'a pas accepté la planification (voir Réglages › Général › Actualisation en arrière-plan).";
 
-/* Engine/ShaderPrep.swift */
-"iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualisation en arrière-plan)." = "iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualisation en arrière-plan).";
 
 /* Engine/ChainRunner.swift */
 "ibuilder_create a échoué (%d) : %@" = "ibuilder_create a échoué (%d) : %@";
@@ -7048,8 +7481,11 @@
 /* Build/BackgroundBuild.swift */
 "indisponible avant iOS 26 : le build continue tant qu'iOS garde l'app" = "indisponible avant iOS 26 : le build continue tant qu'iOS garde l'app";
 
-/* Settings/SettingsHome.swift */
+/* Settings/SettingsView.swift */
 "indisponible ici" = "indisponible ici";
+
+/* Engine/HostCapabilities.swift */
+"informe le jeu de la perte ou de la reprise du focus" = "informe le jeu de la perte ou de la reprise du focus";
 
 /* Engine/HostSurfaceProbe.swift */
 "intégré" = "intégré";
@@ -7077,6 +7513,9 @@
 
 /* System/ResumeBuild.swift */
 "l'étape %lld sur %lld · %@" = "l'étape %lld sur %lld · %@";
+
+/* Engine/HostCapabilities.swift */
+"la CAMetalLayer, une fois au démarrage" = "la CAMetalLayer, une fois au démarrage";
 
 /* Engine/Sources.swift */
 "la clé du serveur n'est pas enregistrée" = "la clé du serveur n'est pas enregistrée";
@@ -7141,6 +7580,9 @@
 /* Engine/ShaderPrep.swift */
 "le plan de la préparation est illisible" = "le plan de la préparation est illisible";
 
+/* Build/MetalFXPlan.swift */
+"le scaler écrit le drawable" = "le scaler écrit le drawable";
+
 /* Build/BackgroundBuild.swift */
 "le système a refusé l'enregistrement de la tâche (identifiant absent d'Info.plist ?)" = "le système a refusé l'enregistrement de la tâche (identifiant absent d'Info.plist ?)";
 
@@ -7171,6 +7613,36 @@
 /* Engine/SFTP.swift */
 "liste trop longue" = "liste trop longue";
 
+/* Engine/HostCapabilities.swift */
+"lit l'état de la faible latence" = "lit l'état de la faible latence";
+
+/* Engine/HostCapabilities.swift */
+"lit l'état des vibrations" = "lit l'état des vibrations";
+
+/* Engine/HostCapabilities.swift */
+"lit la disposition courante" = "lit la disposition courante";
+
+/* Engine/HostCapabilities.swift */
+"lit la disposition proposée par le jeu" = "lit la disposition proposée par le jeu";
+
+/* Engine/HostCapabilities.swift */
+"lit la forme de l'image du jeu" = "lit la forme de l'image du jeu";
+
+/* Engine/HostCapabilities.swift */
+"lit la netteté courante" = "lit la netteté courante";
+
+/* Engine/HostCapabilities.swift */
+"lit le cadrage courant" = "lit le cadrage courant";
+
+/* Engine/HostCapabilities.swift */
+"lit le mode courant (docké/portable)" = "lit le mode courant (docké/portable)";
+
+/* Engine/HostCapabilities.swift */
+"lit le nom d'un amiibo" = "lit le nom d'un amiibo";
+
+/* Engine/HostCapabilities.swift */
+"lit un amiibo (appel ponctuel)" = "lit un amiibo (appel ponctuel)";
+
 /* Settings/SettingsView.swift */
 "log" = "log";
 
@@ -7189,6 +7661,12 @@
 /* System/SigningInspector.swift */
 "mauvaise équipe (%@ ≠ %@)" = "mauvaise équipe (%@ ≠ %@)";
 
+/* Engine/HostCapabilities.swift */
+"mesure GPU du HUD" = "mesure GPU du HUD";
+
+/* Engine/HostCapabilities.swift */
+"met en pause ou reprend le préchauffage des pipelines" = "met en pause ou reprend le préchauffage des pipelines";
+
 /* Engine/BuildQueue.swift */
 "mis en pause par iOS : reprend tout seul quand tu rouvres iBuilderNX" = "mis en pause par iOS : reprend tout seul quand tu rouvres iBuilderNX";
 
@@ -7197,6 +7675,12 @@
 
 /* Settings/EngineHostCard.swift */
 "mise à jour sans IPA" = "mise à jour sans IPA";
+
+/* Engine/HostCapabilities.swift */
+"mode de liaison de l'écran, une fois" = "mode de liaison de l'écran, une fois";
+
+/* Engine/HostCapabilities.swift */
+"mode docké/portable, appliqué en jeu" = "mode docké/portable, appliqué en jeu";
 
 /* Build/BuildScreen.swift */
 "moins d'une minute" = "moins d'une minute";
@@ -7207,12 +7691,6 @@
 /* Library/ExportedAppsModel.swift */
 "moteur %@" = "moteur %@";
 
-/* Build/BuildToolsView.swift */
-"moteur : %@" = "moteur : %@";
-
-/* Build/BuildToolsView.swift */
-"moteur : aucune accélération active" = "moteur : aucune accélération active";
-
 /* Settings/SettingsHome.swift */
 "moteur choisi, lancements, fins de partie" = "moteur choisi, lancements, fins de partie";
 
@@ -7222,17 +7700,38 @@
 /* Engine/FrameworkCheck.swift */
 "moteur à jour (%@)" = "moteur à jour (%@)";
 
+/* Engine/HostCapabilities.swift */
+"multijoueur local : arrête la découverte quand le joueur quitte" = "multijoueur local : arrête la découverte quand le joueur quitte";
+
+/* Engine/HostCapabilities.swift */
+"multijoueur local, au démarrage" = "multijoueur local, au démarrage";
+
 /* System/FlagDoctor.swift */
 "même plantage" = "même plantage";
+
+/* Engine/HostCapabilities.swift */
+"netteté (RCAS) en jeu, en millièmes" = "netteté (RCAS) en jeu, en millièmes";
 
 /* Engine/Heat.swift */
 "nominal" = "nominal";
 
-/* Settings/SettingsHome.swift */
+/* Settings/SettingsView.swift */
 "non" = "non";
 
 /* System/SigningInspector.swift */
 "non (absent du profil)" = "non (absent du profil)";
+
+/* System/SigningInspector.swift */
+"non : aucun certificat importé" = "non : aucun certificat importé";
+
+/* System/SigningInspector.swift */
+"non : certificat Distribution" = "non : certificat Distribution";
+
+/* System/SigningInspector.swift */
+"non : certificat expiré" = "non : certificat expiré";
+
+/* System/SigningInspector.swift */
+"non : pas le certificat qui a signé l'app" = "non : pas le certificat qui a signé l'app";
 
 /* System/FlagDoctor.swift */
 "non concluant, à refaire" = "non concluant, à refaire";
@@ -7246,11 +7745,23 @@
 /* Settings/SettingsView.swift */
 "optimiser" = "optimiser";
 
-/* Settings/SettingsHome.swift */
+/* Settings/SettingsView.swift */
 "oui" = "oui";
+
+/* System/SigningInspector.swift */
+"oui, sans certificat (%@)" = "oui, sans certificat (%@)";
+
+/* System/SigningInspector.swift */
+"oui, tant que le JIT est actif" = "oui, tant que le JIT est actif";
 
 /* Settings/SettingsView.swift */
 "ouverture sur place" = "ouverture sur place";
+
+/* Engine/HostCapabilities.swift */
+"ouvre le menu du jeu" = "ouvre le menu du jeu";
+
+/* Library/GameSheet.swift */
+"p%lld · %@" = "p%lld · %@";
 
 /* System/IPAExport.swift */
 "pack de shaders" = "pack de shaders";
@@ -7279,16 +7790,25 @@
 /* Library/GameSheet.swift */
 "phrase" = "phrase";
 
+/* Engine/HostCapabilities.swift */
+"place l'écran tactile au démarrage" = "place l'écran tactile au démarrage";
+
+/* Engine/HostCapabilities.swift */
+"place l'écran tactile, variante TV" = "place l'écran tactile, variante TV";
+
 /* System/IPAExport.swift */
 "plan d'export impossible (%d)" = "plan d'export impossible (%d)";
 
 /* Engine/SourceTransfers.swift */
 "plus de place dans ce dossier (%@) : libère de l'espace, ou choisis une autre source" = "plus de place dans ce dossier (%@) : libère de l'espace, ou choisis une autre source";
 
+/* Engine/HostCapabilities.swift */
+"point d'entrée RomFS, une fois" = "point d'entrée RomFS, une fois";
+
 /* Settings/SettingsView.swift */
 "possède l'extraction" = "possède l'extraction";
 
-/* Settings/SettingsView.swift */
+/* Settings/SettingsHome.swift */
 "pour jouer dans l'app" = "pour jouer dans l'app";
 
 /* Library/SaveTimeline.swift */
@@ -7310,6 +7830,7 @@
 "prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans." = "prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans.";
 
 /* Settings/SettingsHome.swift */
+"prod.keys ouvre les fichiers de jeu ; il reste sur cet %@ (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore, AltStore ou Feather, ou en .p12 dans Réglages › Avancé)." = "prod.keys ouvre les fichiers de jeu ; il reste sur cet %@ (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore, AltStore ou Feather, ou en .p12 dans Réglages › Avancé).";
 
 /* Engine/Engine.swift */
 "prod.keys refusé par le moteur : vérifie le fichier et réessaie." = "prod.keys refusé par le moteur : vérifie le fichier et réessaie.";
@@ -7367,6 +7888,8 @@
 
 /* Engine/ChainRunner.swift */
 "re-signature annulée" = "re-signature annulée";
+"Impossible d'écrire sur l'appareil, sans doute plus de place : libère de l'espace, puis réessaie." = "Impossible d'écrire sur l'appareil, sans doute plus de place : libère de l'espace, puis réessaie.";
+"l'écran était verrouillé, le certificat est illisible : déverrouille et réessaie" = "l'écran était verrouillé, le certificat est illisible : déverrouille et réessaie";
 
 /* Engine/ChainRunner.swift */
 "re-signature du jeu…" = "re-signature du jeu…";
@@ -7380,11 +7903,32 @@
 /* Settings/ProfilePacksCard.swift */
 "refusé" = "refusé";
 
+/* Engine/HostCapabilities.swift */
+"relâche les entrées manette à la perte du focus" = "relâche les entrées manette à la perte du focus";
+
 /* Settings/ProfilePacksCard.swift */
 "remplacer" = "remplacer";
 
+/* Engine/HostCapabilities.swift */
+"rend la mémoire GPU (gouverneur d'échelle)" = "rend la mémoire GPU (gouverneur d'échelle)";
+
+/* Engine/HostCapabilities.swift */
+"replace l'écran tactile après un changement de mode" = "replace l'écran tactile après un changement de mode";
+
+/* Engine/HostCapabilities.swift */
+"retire un amiibo" = "retire un amiibo";
+
+/* Engine/HostCapabilities.swift */
+"retour tactile de l'écran, en jeu" = "retour tactile de l'écran, en jeu";
+
+/* System/GameDocumentPicker.swift */
+"rien encore" = "rien encore";
+
 /* Build/BuildScreen.swift */
 "rien n'est jeté" = "rien n'est jeté";
+
+/* Engine/HostCapabilities.swift */
+"réactive les manettes au retour au premier plan" = "réactive les manettes au retour au premier plan";
 
 /* Engine/ChainRunner.swift */
 "réassemblage à chaud de l'hôte…" = "réassemblage à chaud de l'hôte…";
@@ -7431,6 +7975,9 @@
 /* Settings/SettingsView.swift */
 "shaders %@" = "shaders %@";
 
+/* Engine/HostCapabilities.swift */
+"signale l'état actif au décodeur vidéo iOS" = "signale l'état actif au décodeur vidéo iOS";
+
 /* System/IPAExport.swift */
 "signature des exécutables" = "signature des exécutables";
 
@@ -7455,7 +8002,7 @@
 /* Settings/SettingsView.swift */
 "snapshots %@" = "snapshots %@";
 
-/* Settings/SettingsView.swift */
+/* Settings/SettingsHome.swift */
 "snapshots · Exports" = "snapshots · Exports";
 
 /* Engine/Sources.swift */
@@ -7463,6 +8010,9 @@
 
 /* Engine/Sources.swift */
 "son signet est perdu : retire ce dossier et ajoute-le à nouveau" = "son signet est perdu : retire ce dossier et ajoute-le à nouveau";
+
+/* Engine/HostCapabilities.swift */
+"sonde du moteur au démarrage" = "sonde du moteur au démarrage";
 
 /* Engine/RunJournal.swift */
 "sortie du jeu" = "sortie du jeu";
@@ -7475,6 +8025,12 @@
 
 /* Engine/ChainRunner.swift */
 "surface Metal absente : le jeu n'a pas démarré" = "surface Metal absente : le jeu n'a pas démarré";
+
+/* Engine/HostCapabilities.swift */
+"suspend ou reprend l'audio en arrière-plan" = "suspend ou reprend l'audio en arrière-plan";
+
+/* Engine/HostCapabilities.swift */
+"suspend ou reprend le rendu Metal en arrière-plan" = "suspend ou reprend le rendu Metal en arrière-plan";
 
 /* Engine/PerfLog.swift */
 "sérieux" = "sérieux";
@@ -7500,8 +8056,20 @@
 /* Library/Shelf.swift */
 "téléchargement" = "téléchargement";
 
+/* Engine/CloudSaves.swift */
+"un autre appareil" = "un autre appareil";
+
 /* Engine/SourceTransfers.swift */
 "un serveur du réseau local ne reçoit rien" = "un serveur du réseau local ne reçoit rien";
+
+/* Engine/HostCapabilities.swift */
+"un écran externe est branché" = "un écran externe est branché";
+
+/* Library/GameSheet.swift */
+"v%u" = "v%u";
+
+/* Library/GameSheet.swift */
+"v0" = "v0";
 
 /* System/SigningInspector.swift */
 "valide (équipe %@)" = "valide (équipe %@)";
@@ -7511,6 +8079,9 @@
 
 /* Library/GameSettingsCard.swift */
 "via 2×" = "via 2×";
+
+/* Engine/HostCapabilities.swift */
+"vibrations, en jeu" = "vibrations, en jeu";
 
 /* Engine/LogPane.swift */
 "vide" = "vide";
@@ -7570,13 +8141,14 @@
 "« %@ » n'est pas une clé privée lisible (OpenSSH, PEM ou PuTTY)." = "« %@ » n'est pas une clé privée lisible (OpenSSH, PEM ou PuTTY).";
 
 /* Library/Shelf.swift */
+"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "« %@ » n'est plus le jeu actif : relance-le pour le préparer.";
+
+/* Library/Shelf.swift */
 "« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "« %@ » ne démarre pas : un build ou un jeu est déjà en cours.";
 
 /* Library/SaveTimeline.swift */
 "« %@ » remplace la sauvegarde actuelle, qui est d'abord conservée dans la frise (« avant-restauration »)." = "« %@ » remplace la sauvegarde actuelle, qui est d'abord conservée dans la frise (« avant-restauration »).";
 
-/* Library/GameSheet.swift */
-"« %@ » remplacera la sauvegarde actuelle (une copie « avant-import » est d'abord conservée)." = "« %@ » remplacera la sauvegarde actuelle (une copie « avant-import » est d'abord conservée).";
 
 /* Library/Shelf.swift */
 "« %@ » retiré de l'%@ ; il reste dans sa source." = "« %@ » retiré de l'%@ ; il reste dans sa source.";
@@ -7585,28 +8157,28 @@
 "« %@ » supprimé (%@)." = "« %@ » supprimé (%@).";
 
 /* Library/GameSettingsCard.swift */
-"« Audit » note seulement dans le log les passes qui semblent sans effet ; « Oui » les saute : un effet peut disparaître." = "« Audit » note seulement dans le log les passes qui semblent sans effet ; « Oui » les saute : un effet peut disparaître.";
+"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.";
 
 /* Library/GameSettingsCard.swift */
-"« Bases » active les bases Metal 4 (~4 µs) et l'archive disque illimitée sans reconstruire le jeu. « Complet » ajoute les shaders hybrides anti-stutter (nécessite l'option build « Shaders hybrides Metal 4 »). Empreinte RAM plus élevée : risque d'arrêt Jetsam sur les gros jeux." = "« Bases » active les bases Metal 4 (~4 µs) et l'archive disque illimitée sans reconstruire le jeu. « Complet » ajoute les shaders hybrides anti-stutter (nécessite l'option build « Shaders hybrides Metal 4 »). Empreinte RAM plus élevée : risque d'arrêt Jetsam sur les gros jeux.";
+"« Audit » note seulement dans le log les passes qui semblent sans effet ; « Oui » les saute : un effet peut disparaître." = "« Audit » note seulement dans le log les passes qui semblent sans effet ; « Oui » les saute : un effet peut disparaître.";
+
 
 /* Library/GameSettingsCard.swift */
 "« Du jeu » remplace l'upscaler interne du jeu par MetalFX en une seule passe et coupe la seconde passe de présentation (~3 ms GPU gagnés)." = "« Du jeu » remplace l'upscaler interne du jeu par MetalFX en une seule passe et coupe la seconde passe de présentation (~3 ms GPU gagnés).";
 
-/* Library/GameSettingsCard.swift */
-"« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Image SDR seulement : sans effet en HDR." = "« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Image SDR seulement : sans effet en HDR.";
 
 /* System/CrashDoctor.swift */
 "« Profil rapide » est sur « Mémoire »." = "« Profil rapide » est sur « Mémoire ».";
 
-/* System/CrashDoctor.swift */
-"« Shaders manquants » est sur « Continuer »." = "« Shaders manquants » est sur « Continuer ».";
 
 /* Library/ShaderPrepViews.swift */
 "· %@ pipelines" = "· %@ pipelines";
 
+/* Library/LibraryView.swift */
+"À construire" = "À construire";
+
 /* Library/ExportSheet.swift */
-"À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import." = "À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import.";
+"À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : avec ses boutons d'import." = "À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : avec ses boutons d'import.";
 
 /* Library/ShaderPrepViews.swift */
 "À préparer : %@ bibliothèques" = "À préparer : %@ bibliothèques";
@@ -7626,6 +8198,9 @@
 /* Build/BuildScreen.swift */
 "ÉTAPE %lld SUR %lld" = "ÉTAPE %lld SUR %lld";
 
+/* Engine/ChainRunner.swift */
+"Écartement d'un build partiel en cours : réessaie dans un instant." = "Écartement d'un build partiel en cours : réessaie dans un instant.";
+
 /* System/ResumeBuild.swift */
 "Écarter" = "Écarter";
 
@@ -7641,8 +8216,17 @@
 /* Library/ExportSheet.swift */
 "Échec" = "Échec";
 
+/* Engine/RunJournal.swift */
+"Échec au démarrage" = "Échec au démarrage";
+
 /* System/ShaderPackTransfer.swift */
 "Échec de l'export du pack de shaders." = "Échec de l'export du pack de shaders.";
+
+/* Library/GameSettingsCard.swift */
+"Échec envoi prewarm : %@" = "Échec envoi prewarm : %@";
+
+/* Library/GameSettingsCard.swift */
+"Échelle du cadrage" = "Échelle du cadrage";
 
 /* Library/GameSettingsCard.swift */
 "Échelle graphique Switch 2" = "Échelle graphique Switch 2";
@@ -7716,11 +8300,11 @@
 /* Build/BuildScreen.swift */
 "Étape 2 terminée" = "Étape 2 terminée";
 
-/* Build/BuildToolsView.swift */
-"État" = "État";
+/* Build/PlayerView.swift */
+"Étirer à l'écran" = "Étirer à l'écran";
 
-/* Library/GameSettingsCard.swift */
-"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).";
+/* Build/PlayerView.swift */
+"Étirée" = "Étirée";
 
 /* Library/GameSettingsCard.swift */
 "×0,5" = "×0,5";
@@ -7731,14 +8315,14 @@
 /* Library/GameSettingsCard.swift */
 "×1,5" = "×1,5";
 
+/* System/SigningInspector.swift */
+"à confirmer en lançant un jeu" = "à confirmer en lançant un jeu";
+
 /* Build/BuildView.swift */
 "à continuer" = "à continuer";
 
 /* Engine/Engine.swift */
 "à câbler" = "à câbler";
-
-/* Build/BuildToolsView.swift */
-"à câbler : %@" = "à câbler : %@";
 
 /* Engine/Engine.swift */
 "à câbler · aucun commutateur moteur ne lit ce drapeau" = "à câbler · aucun commutateur moteur ne lit ce drapeau";
@@ -7767,7 +8351,7 @@
 /* Engine/Engine.swift */
 "écarté" = "écarté";
 
-/* Build/BuildToolsView.swift */
+/* Settings/EngineHostCard.swift */
 "écarté : %@" = "écarté : %@";
 
 /* Engine/Engine.swift */
@@ -7781,6 +8365,9 @@
 
 /* Build/BuildScreen.swift */
 "écoulé %@" = "écoulé %@";
+
+/* Engine/HostCapabilities.swift */
+"écrit la sauvegarde avant la suspension" = "écrit la sauvegarde avant la suspension";
 
 /* System/IPAExport.swift */
 "écriture de l'archive" = "écriture de l'archive";
@@ -7803,9 +8390,6 @@
 /* Library/SaveTimeline.swift */
 "épinglée" = "épinglée";
 
-/* Build/BuildToolsView.swift */
-"étape %lld/%lld · %@" = "étape %lld/%lld · %@";
-
 /* Engine/BuildQueue.swift */
 "étape 2 terminée : appuie sur Reprendre pour continuer les shaders" = "étape 2 terminée : appuie sur Reprendre pour continuer les shaders";
 
@@ -7814,232 +8398,206 @@
 
 /* Settings/SettingsHome.swift */
 "…" = "…";
-"Rechercher un réglage…" = "Rechercher un réglage…";
-"Aucun réglage trouvé." = "Aucun réglage trouvé.";
-"Les réglages d'un jeu (langue, image, commandes…) se cherchent sur sa fiche, dans l'onglet Réglages." = "Les réglages d'un jeu (langue, image, commandes…) se cherchent sur sa fiche, dans l'onglet Réglages.";
-"iOS a refusé la signature du jeu" = "iOS a refusé la signature du jeu";
-"Le jeu n'a pas démarré : le certificat importé (.p12) n'est pas celui qui a servi à installer l'app, ou il a expiré. Importe le même .p12 que l'app (Réglages › Certificat), rouvre l'app, puis reconstruis le jeu." = "Le jeu n'a pas démarré : le certificat importé (.p12) n'est pas celui qui a servi à installer l'app, ou il a expiré. Importe le même .p12 que l'app (Réglages › Certificat), rouvre l'app, puis reconstruis le jeu.";
-"Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app." = "Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app.";
-"%lld profils intégrés · %lld jeux répertoriés" = "%lld profils intégrés · %lld jeux répertoriés";
-"Sans profil" = "Sans profil";
-"Titre inconnu" = "Titre inconnu";
-"Pas de réglages connus pour ce jeu : l'app devine un profil au build, sans garantie." = "Pas de réglages connus pour ce jeu : l'app devine un profil au build, sans garantie.";
-"Pas encore vérifié : touche « Actualiser la liste »." = "Pas encore vérifié : touche « Actualiser la liste ».";
-"Le profil de ce jeu est en ligne : avec « Profils en ligne » activé, l'app le récupère au build." = "Le profil de ce jeu est en ligne : avec « Profils en ligne » activé, l'app le récupère au build.";
-"Profil intégré : les réglages propres à ce jeu sont déjà dans l'app.\n\nProfil en ligne : ils existent dans le dépôt nxnative ; avec « Profils en ligne » activé, l'app les récupère au build.\n\nSans profil : le dépôt n'a qu'une liste de démarrage, pas de réglages. L'app devine un profil au build, sans garantie que le jeu marche. Pour un jeu 32 bits, c'est expérimental." = "Profil intégré : les réglages propres à ce jeu sont déjà dans l'app.\n\nProfil en ligne : ils existent dans le dépôt nxnative ; avec « Profils en ligne » activé, l'app les récupère au build.\n\nSans profil : le dépôt n'a qu'une liste de démarrage, pas de réglages. L'app devine un profil au build, sans garantie que le jeu marche. Pour un jeu 32 bits, c'est expérimental.";
-"Certificat %@ enregistré en stockage protégé (%lld octets)." = "Certificat %@ enregistré en stockage protégé (%lld octets).";
-"Certificat %@ importé dans le Keychain (%lld octets)." = "Certificat %@ importé dans le Keychain (%lld octets).";
-"Certificat %@ invalide ou mot de passe incorrect." = "Certificat %@ invalide ou mot de passe incorrect.";
-"Import %@ refusé (code %lld)." = "Import %@ refusé (code %lld).";
-"Impossible d'ouvrir %@ : vérifie qu'il est installé sur cet appareil." = "Impossible d'ouvrir %@ : vérifie qu'il est installé sur cet appareil.";
-"Réponse %@ illisible ou certificat vide." = "Réponse %@ illisible ou certificat vide.";
-"URL %@ invalide." = "URL %@ invalide.";
-"%@ (1 tap)" = "%@ (1 tap)";
-"prod.keys ouvre les fichiers de jeu ; il reste sur cet %@ (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore, AltStore ou Feather, ou en .p12 dans Réglages › Avancé)." = "prod.keys ouvre les fichiers de jeu ; il reste sur cet %@ (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore, AltStore ou Feather, ou en .p12 dans Réglages › Avancé).";
-
-/* Library/LibraryView.swift */
-"À construire" = "À construire";
-
-/* Library/GameSheet.swift */
-"Mods & Fichiers" = "Mods & Fichiers";
-
-/* System/GameDocumentPicker.swift */
-"rien encore" = "rien encore";
-
-/* Build/MetalFXPlan.swift */
-"bandes %@" = "bandes %@";
-
-/* Build/MetalFXPlan.swift */
-"A2 exige que l'image remplisse le drawable (bandes %@) : A1 retenu" = "A2 exige que l'image remplisse le drawable (bandes %@) : A1 retenu";
-
-/* Build/MetalFXPlan.swift */
-"le scaler écrit le drawable" = "le scaler écrit le drawable";
-
-/* Engine/HostCapabilities.swift */
-"[en jeu]" = "[en jeu]";
-
-/* Engine/HostCapabilities.swift */
-"app %@ · %@ · moteur %@" = "app %@ · %@ · moteur %@";
-
-/* Engine/HostCapabilities.swift */
-"%lld/%lld fonctions du contrat exportées ; réglages en jeu : %lld/%lld" = "%lld/%lld fonctions du contrat exportées ; réglages en jeu : %lld/%lld";
-
-/* Engine/HostCapabilities.swift */
-"(« exportée » ne prouve pas que la fonction agit : seulement qu'elle existe dans ce moteur)" = "(« exportée » ne prouve pas que la fonction agit : seulement qu'elle existe dans ce moteur)";
-
-/* Engine/HostCapabilities.swift */
-"Réglages :" = "Réglages :";
-
-/* Engine/HostCapabilities.swift */
-"lit le nom d'un amiibo" = "lit le nom d'un amiibo";
-
-/* Engine/HostCapabilities.swift */
-"retire un amiibo" = "retire un amiibo";
-
-/* Engine/HostCapabilities.swift */
-"lit un amiibo (appel ponctuel)" = "lit un amiibo (appel ponctuel)";
-
-/* Engine/HostCapabilities.swift */
-"suspend ou reprend l'audio en arrière-plan" = "suspend ou reprend l'audio en arrière-plan";
-
-/* Engine/HostCapabilities.swift */
-"informe le jeu de la perte ou de la reprise du focus" = "informe le jeu de la perte ou de la reprise du focus";
-
-/* Engine/HostCapabilities.swift */
-"crée l'écran tactile au démarrage" = "crée l'écran tactile au démarrage";
-
-/* Engine/HostCapabilities.swift */
-"place l'écran tactile au démarrage" = "place l'écran tactile au démarrage";
-
-/* Engine/HostCapabilities.swift */
-"place l'écran tactile, variante TV" = "place l'écran tactile, variante TV";
-
-/* Engine/HostCapabilities.swift */
-"la CAMetalLayer, une fois au démarrage" = "la CAMetalLayer, une fois au démarrage";
-
-/* Engine/HostCapabilities.swift */
-"cadrage remplir/ajuster, en jeu" = "cadrage remplir/ajuster, en jeu";
-
-/* Engine/HostCapabilities.swift */
-"un écran externe est branché" = "un écran externe est branché";
-
-/* Engine/HostCapabilities.swift */
-"ouvre le menu du jeu" = "ouvre le menu du jeu";
-
-/* Engine/HostCapabilities.swift */
-"réactive les manettes au retour au premier plan" = "réactive les manettes au retour au premier plan";
-
-/* Engine/HostCapabilities.swift */
-"relâche les entrées manette à la perte du focus" = "relâche les entrées manette à la perte du focus";
-
-/* Engine/HostCapabilities.swift */
-"replace l'écran tactile après un changement de mode" = "replace l'écran tactile après un changement de mode";
-
-/* Engine/HostCapabilities.swift */
-"arrête manettes, mouvement et écran tactile avant l'arrêt dans l'app" = "arrête manettes, mouvement et écran tactile avant l'arrêt dans l'app";
-
-/* Engine/HostCapabilities.swift */
-"retour tactile de l'écran, en jeu" = "retour tactile de l'écran, en jeu";
-
-/* Engine/HostCapabilities.swift */
-"rend la mémoire GPU (gouverneur d'échelle)" = "rend la mémoire GPU (gouverneur d'échelle)";
-
-/* Engine/HostCapabilities.swift */
-"suspend ou reprend le rendu Metal en arrière-plan" = "suspend ou reprend le rendu Metal en arrière-plan";
-
-/* Engine/HostCapabilities.swift */
-"lit l'état des vibrations" = "lit l'état des vibrations";
-
-/* Engine/HostCapabilities.swift */
-"vibrations, en jeu" = "vibrations, en jeu";
-
-/* Engine/HostCapabilities.swift */
-"sonde du moteur au démarrage" = "sonde du moteur au démarrage";
-
-/* Engine/HostCapabilities.swift */
-"arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)" = "arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)";
-
-/* Engine/HostCapabilities.swift */
-"multijoueur local, au démarrage" = "multijoueur local, au démarrage";
-
-/* Engine/HostCapabilities.swift */
-"multijoueur local : arrête la découverte quand le joueur quitte" = "multijoueur local : arrête la découverte quand le joueur quitte";
-
-/* Engine/HostCapabilities.swift */
-"signale l'état actif au décodeur vidéo iOS" = "signale l'état actif au décodeur vidéo iOS";
-
-/* Engine/HostCapabilities.swift */
-"compteur d'images du HUD" = "compteur d'images du HUD";
-
-/* Engine/HostCapabilities.swift */
-"décompression Oodle, par appel (moteur next)" = "décompression Oodle, par appel (moteur next)";
-
-/* Engine/HostCapabilities.swift */
-"lit le mode courant (docké/portable)" = "lit le mode courant (docké/portable)";
-
-/* Engine/HostCapabilities.swift */
-"lit la disposition courante" = "lit la disposition courante";
-
-/* Engine/HostCapabilities.swift */
-"lit la disposition proposée par le jeu" = "lit la disposition proposée par le jeu";
-
-/* Engine/HostCapabilities.swift */
-"disposition des boutons, en jeu" = "disposition des boutons, en jeu";
-
-/* Engine/HostCapabilities.swift */
-"point d'entrée RomFS, une fois" = "point d'entrée RomFS, une fois";
-
-/* Engine/HostCapabilities.swift */
-"mode docké/portable, appliqué en jeu" = "mode docké/portable, appliqué en jeu";
-
-/* Engine/HostCapabilities.swift */
-"gèle l'horloge du jeu en arrière-plan" = "gèle l'horloge du jeu en arrière-plan";
-
-/* Engine/HostCapabilities.swift */
-"mesure GPU du HUD" = "mesure GPU du HUD";
-
-/* Engine/HostCapabilities.swift */
-"mode de liaison de l'écran, une fois" = "mode de liaison de l'écran, une fois";
-
-/* Engine/HostCapabilities.swift */
-"lit l'état de la faible latence" = "lit l'état de la faible latence";
-
-/* Engine/HostCapabilities.swift */
-"active ou désactive la faible latence en jeu" = "active ou désactive la faible latence en jeu";
-
-/* Engine/HostCapabilities.swift */
-"lit la netteté courante" = "lit la netteté courante";
-
-/* Engine/HostCapabilities.swift */
-"netteté (RCAS) en jeu, en millièmes" = "netteté (RCAS) en jeu, en millièmes";
-
-/* Engine/HostCapabilities.swift */
-"met en pause ou reprend le préchauffage des pipelines" = "met en pause ou reprend le préchauffage des pipelines";
-
-/* Engine/HostCapabilities.swift */
-"couche NVN live, une fois" = "couche NVN live, une fois";
-
-/* Engine/HostCapabilities.swift */
-"écrit la sauvegarde avant la suspension" = "écrit la sauvegarde avant la suspension";
-
-"oui, tant que le JIT est actif" = "oui, tant que le JIT est actif";
-
-"oui, sans certificat (%@)" = "oui, sans certificat (%@)";
-
-"non : aucun certificat importé" = "non : aucun certificat importé";
-
-"non : certificat expiré" = "non : certificat expiré";
-
-"non : pas le certificat qui a signé l'app" = "non : pas le certificat qui a signé l'app";
-
-"non : certificat Distribution" = "non : certificat Distribution";
-
-"à confirmer en lançant un jeu" = "à confirmer en lançant un jeu";
-
-"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer.";
-
-/* Library/Shelf.swift:829 */
-"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "« %@ » n'est plus le jeu actif : relance-le pour le préparer.";
-
-/* System/SideStoreCertImport.swift:377 */
-"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé.";
-
-/* Library/Shelf.swift:727 */
-"Écartement d'un build partiel en cours : réessaie dans un instant." = "Écartement d'un build partiel en cours : réessaie dans un instant.";
-
-/* Library/Shelf.swift:731 */
-"Un export IPA est en cours : attends sa fin avant de lancer un build." = "Un export IPA est en cours : attends sa fin avant de lancer un build.";
-
-/* Library/Shelf.swift:750 */
-"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau.";
-
-/* Library/Shelf.swift:774 */
-"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "La vérification des shaders du démarrage se termine encore : réessaie dans un instant.";
-
-/* Library/Shelf.swift:778 */
-"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "Un export IPA est en cours : attends sa fin avant de lancer un jeu.";
-"Toute l'image sur tout l'écran, un peu déformée" = "Toute l'image sur tout l'écran, un peu déformée";
-"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.";
-"lit la forme de l'image du jeu" = "lit la forme de l'image du jeu";
-"lit le cadrage courant" = "lit le cadrage courant";
-"cadrage ajuster/remplir/étirer, en jeu" = "cadrage ajuster/remplir/étirer, en jeu";
+"Sauvegarde NAS dans l'IPA" = "Sauvegarde NAS dans l'IPA";
+"Inclus dans l'IPA" = "Inclus dans l'IPA";
+"L'adresse et la clé de cette NAS seront incluses dans l'IPA exporté pour synchroniser tes sauvegardes." = "L'adresse et la clé de cette NAS seront incluses dans l'IPA exporté pour synchroniser tes sauvegardes.";
+"Optionnel : inclut ta NAS dans l'IPA exporté pour que l'app autonome envoie ses sauvegardes après chaque partie." = "Optionnel : inclut ta NAS dans l'IPA exporté pour que l'app autonome envoie ses sauvegardes après chaque partie.";
+"Inclure une NAS" = "Inclure une NAS";
+"Ne pas inclure" = "Ne pas inclure";
+"Inclure le mot de passe dans l'IPA" = "Inclure le mot de passe dans l'IPA";
+"Réassemblage du moteur" = "Réassemblage du moteur";
+"Build en cours" = "Build en cours";
+"Ce fichier est incomplet : son export a été interrompu. Refais l'export dans iBuilderNX et garde l'app ouverte jusqu'au bout." = "Ce fichier est incomplet : son export a été interrompu. Refais l'export dans iBuilderNX et garde l'app ouverte jusqu'au bout.";
+"Garde l'app ouverte jusqu'au bout : l'écran reste allumé." = "Garde l'app ouverte jusqu'au bout : l'écran reste allumé.";
+"Préparation du pack de shaders… %lld %%" = "Préparation du pack de shaders… %lld %%";
+"Un autre pack de shaders est en préparation." = "Un autre pack de shaders est en préparation.";
+"Place insuffisante : il faut environ %@ libres pour ce pack." = "Place insuffisante : il faut environ %@ libres pour ce pack.";
+"Un export a été interrompu : ses fichiers incomplets ont été supprimés. Refais-le et garde l'app ouverte jusqu'au bout." = "Un export a été interrompu : ses fichiers incomplets ont été supprimés. Refais-le et garde l'app ouverte jusqu'au bout.";
+"Sauvegarde envoyée, mais tes autres appareils ne sont pas prévenus : renvoie-la." = "Sauvegarde envoyée, mais tes autres appareils ne sont pas prévenus : renvoie-la.";
+"Garder local" = "Garder local";
+"Garder iCloud" = "Garder iCloud";
+"Conflit de sauvegarde iCloud : cet appareil (%@, %@) et %@ (%@, %@) ont tous deux modifié la sauvegarde." = "Conflit de sauvegarde iCloud : cet appareil (%@, %@) et %@ (%@, %@) ont tous deux modifié la sauvegarde.";
+"Conflit de sauvegarde iCloud : la sauvegarde iCloud a disparu, alors que cet appareil en a une (%@, %@)." = "Conflit de sauvegarde iCloud : la sauvegarde iCloud a disparu, alors que cet appareil en a une (%@, %@).";
+"Sauvegarde locale choisie : elle sera envoyée sur iCloud au prochain lancement." = "Sauvegarde locale choisie : elle sera envoyée sur iCloud au prochain lancement.";
+"Sauvegarde iCloud choisie : elle sera chargée au prochain lancement." = "Sauvegarde iCloud choisie : elle sera chargée au prochain lancement.";
+"1 jeu a des tables plus récentes (commit %@), et 1 autre reste à vérifier : touche de nouveau pour continuer." = "1 jeu a des tables plus récentes (commit %@), et 1 autre reste à vérifier : touche de nouveau pour continuer.";
+"1 jeu a des tables plus récentes (commit %@), et %lld autres restent à vérifier : touche de nouveau pour continuer." = "1 jeu a des tables plus récentes (commit %@), et %lld autres restent à vérifier : touche de nouveau pour continuer.";
+"%lld jeux ont des tables plus récentes (commit %@), et 1 autre reste à vérifier : touche de nouveau pour continuer." = "%lld jeux ont des tables plus récentes (commit %@), et 1 autre reste à vérifier : touche de nouveau pour continuer.";
+"%lld jeux ont des tables plus récentes (commit %@), et %lld autres restent à vérifier : touche de nouveau pour continuer." = "%lld jeux ont des tables plus récentes (commit %@), et %lld autres restent à vérifier : touche de nouveau pour continuer.";
+"1 jeu n'a pas pu être vérifié et 1 autre reste à vérifier ; le log dit pourquoi." = "1 jeu n'a pas pu être vérifié et 1 autre reste à vérifier ; le log dit pourquoi.";
+"1 jeu n'a pas pu être vérifié et %lld autres restent à vérifier ; le log dit pourquoi." = "1 jeu n'a pas pu être vérifié et %lld autres restent à vérifier ; le log dit pourquoi.";
+"%lld jeux n'ont pas pu être vérifiés et 1 autre reste à vérifier ; le log dit pourquoi." = "%lld jeux n'ont pas pu être vérifiés et 1 autre reste à vérifier ; le log dit pourquoi.";
+"%lld jeux n'ont pas pu être vérifiés et %lld autres restent à vérifier ; le log dit pourquoi." = "%lld jeux n'ont pas pu être vérifiés et %lld autres restent à vérifier ; le log dit pourquoi.";
+"Premiers jeux à jour (commit %@), mais 1 jeu reste à vérifier : touche de nouveau pour continuer." = "Premiers jeux à jour (commit %@), mais 1 jeu reste à vérifier : touche de nouveau pour continuer.";
+"Premiers jeux à jour (commit %@), mais %lld jeux restent à vérifier : touche de nouveau pour continuer." = "Premiers jeux à jour (commit %@), mais %lld jeux restent à vérifier : touche de nouveau pour continuer.";
+"Clip enregistré dans Photos" = "Clip enregistré dans Photos";
+"Préparation des graphismes…" = "Préparation des graphismes…";
+"Stick droit : glisse ici" = "Stick droit : glisse ici";
+"{min} joueurs demandés" = "{min} joueurs demandés";
+"Appuie sur un bouton de chaque manette pour rejoindre la partie." = "Appuie sur un bouton de chaque manette pour rejoindre la partie.";
+"Joueurs : {joined} sur {min}" = "Joueurs : {joined} sur {min}";
+"Échec de la sauvegarde" = "Échec de la sauvegarde";
+"Le stockage est plein : ta progression n'a pas été enregistrée. Libère de la place (Réglages › Général › Stockage), puis sauvegarde à nouveau." = "Le stockage est plein : ta progression n'a pas été enregistrée. Libère de la place (Réglages › Général › Stockage), puis sauvegarde à nouveau.";
+"La sauvegarde a échoué (erreur %lld) : ta progression n'a pas été enregistrée." = "La sauvegarde a échoué (erreur %lld) : ta progression n'a pas été enregistrée.";
+"Choisis un utilisateur" = "Choisis un utilisateur";
+"Choisis qui va jouer. Chaque utilisateur garde sa propre progression." = "Choisis qui va jouer. Chaque utilisateur garde sa propre progression.";
+"%@ (utilisateur %lld)" = "%@ (utilisateur %lld)";
+"%@ (utilisateur %lld), en cours" = "%@ (utilisateur %lld), en cours";
+"Ajouter un utilisateur" = "Ajouter un utilisateur";
+"Bouton de droite" = "Bouton de droite";
+"Bouton du bas" = "Bouton du bas";
+"Bouton du haut" = "Bouton du haut";
+"Bouton de gauche" = "Bouton de gauche";
+"Bouton L1 / LB" = "Bouton L1 / LB";
+"Bouton R1 / RB" = "Bouton R1 / RB";
+"Gâchette gauche" = "Gâchette gauche";
+"Gâchette droite" = "Gâchette droite";
+"Bouton Menu / Start" = "Bouton Menu / Start";
+"Bouton View / Select" = "Bouton View / Select";
+"Mémoire GPU par petits lots" = "Mémoire GPU par petits lots";
+"Confie les nouvelles textures au GPU par lots de cette taille au plus, au lieu de toutes en une fois. Peut éviter un à-coup quand le jeu charge beaucoup ; gain non mesuré (DM_NVN_RES_TRICKLE_MB)." = "Confie les nouvelles textures au GPU par lots de cette taille au plus, au lieu de toutes en une fois. Peut éviter un à-coup quand le jeu charge beaucoup ; gain non mesuré (DM_NVN_RES_TRICKLE_MB).";
+"Au lancement de ce jeu. « Manette » : les boutons à l'écran. « Tactile » : pas de boutons, tu touches l'image du jeu (mode portable seulement). « Auto » : ce qui est prévu pour ce jeu. Le menu en jeu la change aussi, pour ce jeu seulement." = "Au lancement de ce jeu. « Manette » : les boutons à l'écran. « Tactile » : pas de boutons, tu touches l'image du jeu (mode portable seulement). « Auto » : ce qui est prévu pour ce jeu. Le menu en jeu la change aussi, pour ce jeu seulement.";
+"prévient le moteur d'une nouvelle sortie audio" = "prévient le moteur d'une nouvelle sortie audio";
+"mode des shaders manquants, partagé avec le menu du jeu" = "mode des shaders manquants, partagé avec le menu du jeu";
+"lit l'état du retour tactile" = "lit l'état du retour tactile";
+"arrête l'enregistrement d'écran quand on quitte le jeu" = "arrête l'enregistrement d'écran quand on quitte le jeu";
+"compte les images affichées (temps de jeu)" = "compte les images affichées (temps de jeu)";
+"1 Mo" = "1 Mo";
+"2 Mo" = "2 Mo";
+"4 Mo" = "4 Mo";
+"met le compteur d'images du menu du jeu d'accord avec l'app" = "met le compteur d'images du menu du jeu d'accord avec l'app";
+"Ferme iBuilderNX puis rouvre-le pour lancer le jeu : après un build ou une partie, il a besoin d'une app qui vient d'être ouverte." = "Ferme iBuilderNX puis rouvre-le pour lancer le jeu : après un build ou une partie, il a besoin d'une app qui vient d'être ouverte.";
+"%@ ne peut pas démarrer : le moteur ne prend pas encore ce jeu en charge." = "%@ ne peut pas démarrer : le moteur ne prend pas encore ce jeu en charge.";
+"Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60. « Éco » cherche le mouvement avec le moteur vidéo ou le Neural Engine : beaucoup moins de travail pour le GPU, un peu plus de délai (expérimental)." = "Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60. « Éco » cherche le mouvement avec le moteur vidéo ou le Neural Engine : beaucoup moins de travail pour le GPU, un peu plus de délai (expérimental).";
+"Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60." = "Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60.";
+"2× Éco" = "2× Éco";
+"Image allégée quand ça chauffe" = "Image allégée quand ça chauffe";
+"Le jeu passe seul en image portable, puis revient quand c'est refroidi" = "Le jeu passe seul en image portable, puis revient quand c'est refroidi";
+"Ça chauffe : image allégée, le temps de refroidir" = "Ça chauffe : image allégée, le temps de refroidir";
+"Ça refroidit : images par seconde normales" = "Ça refroidit : images par seconde normales";
+"Refroidi : image normale" = "Refroidi : image normale";
+"Quand l'%@ chauffe (état sérieux), le jeu en mode Dock passe seul en image portable (souvent 720p au lieu de 1080p) avant toute limite d'images par seconde, puis revient quand c'est refroidi. Se change aussi en jeu. Sans effet sur une TV ou en mode Portable." = "Quand l'%@ chauffe (état sérieux), le jeu en mode Dock passe seul en image portable (souvent 720p au lieu de 1080p) avant toute limite d'images par seconde, puis revient quand c'est refroidi. Se change aussi en jeu. Sans effet sur une TV ou en mode Portable.";
+"image allégée quand l'appareil chauffe, en jeu" = "image allégée quand l'appareil chauffe, en jeu";
+"l'image du jeu est sur un écran externe : elle n'est pas allégée" = "l'image du jeu est sur un écran externe : elle n'est pas allégée";
+"Des textes ou des images manquent : quitte le jeu et relance-le, ils seront prêts." = "Des textes ou des images manquent : quitte le jeu et relance-le, ils seront prêts.";
+"laisse au système les adresses que le jeu n'utilise pas, au démarrage" = "laisse au système les adresses que le jeu n'utilise pas, au démarrage";
+"Ça chauffe : images par seconde limitées" = "Ça chauffe : images par seconde limitées";
+"Le jeu prépare ses shaders avant la première image. C'est plus long la première fois, quelques secondes ensuite." = "Le jeu prépare ses shaders avant la première image. C'est plus long la première fois, quelques secondes ensuite.";
+"Libère le fichier du jeu, son build, ses shaders, ses réglages et ses mods. Les sauvegardes sont gardées dans l'app sauf si tu choisis de les supprimer. Cela ne peut pas être annulé." = "Libère le fichier du jeu, son build, ses shaders, ses réglages et ses mods. Les sauvegardes sont gardées dans l'app sauf si tu choisis de les supprimer. Cela ne peut pas être annulé.";
+"+ 1 autre dans « Frise »" = "+ 1 autre dans « Frise »";
+"+ %lld autres dans « Frise »" = "+ %lld autres dans « Frise »";
+"+ 1 autre : ouvre la fiche du jeu, puis « Frise »" = "+ 1 autre : ouvre la fiche du jeu, puis « Frise »";
+"+ %lld autres : ouvre la fiche du jeu, puis « Frise »" = "+ %lld autres : ouvre la fiche du jeu, puis « Frise »";
+"Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et une préparation de shaders plus douce pendant la partie." = "Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et une préparation de shaders plus douce pendant la partie.";
+"Dans les réglages de ce jeu, « Shaders manquants en partie » passera sur « Continuer » : le jeu ne se met plus en pause, l'effet manquant apparaît un instant après." = "Dans les réglages de ce jeu, « Shaders manquants en partie » passera sur « Continuer » : le jeu ne se met plus en pause, l'effet manquant apparaît un instant après.";
+"« Shaders manquants en partie » est sur « Continuer »." = "« Shaders manquants en partie » est sur « Continuer ».";
+"Prend en charge les dossiers Atmosphere (atmosphere/contents/<ID>/romfs, exefs, cheats), Ryujinx, yuzu, ainsi que les patchs .pchtxt / .ips en .zip ou dossier.\n\nLes patchs et les cheats qui modifient le code demandent une reconstruction. Les fichiers RomFS et les autres cheats s'appliquent au prochain lancement." = "Prend en charge les dossiers Atmosphere (atmosphere/contents/<ID>/romfs, exefs, cheats), Ryujinx, yuzu, ainsi que les patchs .pchtxt / .ips en .zip ou dossier.\n\nLes patchs et les cheats qui modifient le code demandent une reconstruction. Les fichiers RomFS et les autres cheats s'appliquent au prochain lancement.";
+"Les plus récents, dans un zip" = "Les plus récents, dans un zip";
+"La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut. En jeu : le petit bouton en haut de l'écran, « Image », puis « Compteur à l'écran » choisit entre rien, FPS et cette barre." = "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut. En jeu : le petit bouton en haut de l'écran, « Image », puis « Compteur à l'écran » choisit entre rien, FPS et cette barre.";
+"Un build ou un jeu tourne : réessaie quand il sera fini." = "Un build ou un jeu tourne : réessaie quand il sera fini.";
+"Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu. La vérification automatique ne se fait jamais sur cellulaire ni en économie de données." = "Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu. La vérification automatique ne se fait jamais sur cellulaire ni en économie de données.";
+"Pack de shaders importé : %@ (installé au prochain lancement ou build)" = "Pack de shaders importé : %@ (installé au prochain lancement ou build)";
+"Compilé en source Metal (.metal) sur cet appareil (%lld shaders). Active « Compilateur AIR automatique » dans Réglages, puis reconstruis le jeu, pour mesurer la part .metallib locale." = "Compilé en source Metal (.metal) sur cet appareil (%lld shaders). Active « Compilateur AIR automatique » dans Réglages, puis reconstruis le jeu, pour mesurer la part .metallib locale.";
+"Turbo ×2" = "Turbo ×2";
+"Doux : une tâche sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud)." = "Doux : une tâche sur les cœurs éco, continue en arrière-plan. Équilibré : tous les cœurs (recommandé). Rapide : priorité haute (plus chaud).";
+"Plafonne le nombre de pipelines préparés au lancement (DM_PSO_WARM_MAX). Une limite basse économise la RAM GPU et accélère le démarrage, au prix de quelques compilations pendant la partie. N'agit que si « Pipelines Metal 4 » est sur « Non »." = "Plafonne le nombre de pipelines préparés au lancement (DM_PSO_WARM_MAX). Une limite basse économise la RAM GPU et accélère le démarrage, au prix de quelques compilations pendant la partie. N'agit que si « Pipelines Metal 4 » est sur « Non ».";
+"« Auto » et « Complet » : pipelines Metal 4 avec shaders hybrides anti-stutter. « Bases » : sans les hybrides. « Non » : l'ancien système. Empreinte RAM plus élevée avec Metal 4 : risque d'arrêt Jetsam sur les gros jeux." = "« Auto » et « Complet » : pipelines Metal 4 avec shaders hybrides anti-stutter. « Bases » : sans les hybrides. « Non » : l'ancien système. Empreinte RAM plus élevée avec Metal 4 : risque d'arrêt Jetsam sur les gros jeux.";
+"Quand l'%@ chauffe, le moteur allège d'abord l'image si le jeu le permet, puis limite à 30 FPS une minute après. « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe." = "Quand l'%@ chauffe, le moteur allège d'abord l'image si le jeu le permet, puis limite à 30 FPS une minute après. « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.";
+"Un build est en cours : tu pourras restaurer quand il sera fini." = "Un build est en cours : tu pourras restaurer quand il sera fini.";
+"Enregistre les réglages et ferme l'app : le jeu repart tout seul si tu la rouvres dans les 10 minutes." = "Enregistre les réglages et ferme l'app : le jeu repart tout seul si tu la rouvres dans les 10 minutes.";
+"Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord. Désactivé, il est quand même gardé si « Shaders construits avant le premier lancement » n'est pas sur « Tous »." = "Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord. Désactivé, il est quand même gardé si « Shaders construits avant le premier lancement » n'est pas sur « Tous ».";
+"Après un build, prépare les shaders restants quand l'%@ est branché et n'est pas chaud, le plus souvent la nuit." = "Après un build, prépare les shaders restants quand l'%@ est branché et n'est pas chaud, le plus souvent la nuit.";
+"« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Sans effet en HDR, qui est activé par défaut : mets d'abord « HDR » sur « Non »." = "« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Sans effet en HDR, qui est activé par défaut : mets d'abord « HDR » sur « Non ».";
+"Ajoute un grain imperceptible pour supprimer les escaliers de dégradé dans les ciels et ombres. Sans effet en HDR, qui est activé par défaut : mets d'abord « HDR » sur « Non »." = "Ajoute un grain imperceptible pour supprimer les escaliers de dégradé dans les ciels et ombres. Sans effet en HDR, qui est activé par défaut : mets d'abord « HDR » sur « Non ».";
+"%@ ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoute le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier." = "%@ ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoute le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier.";
+"Lance le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…)." = "Lance le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…).";
+"Lance une partie pour enregistrer la courbe FPS et thermique." = "Lance une partie pour enregistrer la courbe FPS et thermique.";
+"Un problème ? Envoie tes logs pour aider à améliorer l'app (sans données privées)." = "Un problème ? Envoie tes logs pour aider à améliorer l'app (sans données privées).";
+"Affichage des %@ premiers résultats sur %@. Affine la recherche." = "Affichage des %@ premiers résultats sur %@. Affine la recherche.";
+"iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualiser en arrière-plan)." = "iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualiser en arrière-plan).";
+"iOS n'a pas accepté la planification (voir Réglages › Général › Actualiser en arrière-plan)." = "iOS n'a pas accepté la planification (voir Réglages › Général › Actualiser en arrière-plan).";
+"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité et sécurité › Photos" = "Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité et sécurité › Photos";
+"Désactivé par défaut. Activé, l'app récupère sur GitHub le profil d'un jeu inconnu et les tables plus récentes de ta bibliothèque (hors ligne, le cache reste utilisé)." = "Désactivé par défaut. Activé, l'app récupère sur GitHub le profil d'un jeu inconnu et les tables plus récentes de ta bibliothèque (hors ligne, le cache reste utilisé).";
+"Jeu construit, mais son emplacement n'a pas été enregistré (voir le log) : le prochain build l'effacera." = "Jeu construit, mais son emplacement n'a pas été enregistré (voir le log) : le prochain build l'effacera.";
+"Un pack de profils ne porte pas la clé de son éditeur : il est reconnu par la clé d'un éditeur que tu as ajouté. Demande à l'éditeur sa clé publique entière (`hc-ota-pack --print-pubkey`), compare-la par un autre canal, ajoute-la, puis réessaie. Rien n'est installé et aucune clé n'est approuvée sans toi." = "Un pack de profils ne porte pas la clé de son éditeur : il est reconnu par la clé d'un éditeur que tu as ajouté. Demande à l'éditeur sa clé publique entière (`hc-ota-pack --print-pubkey`), compare-la par un autre canal, ajoute-la, puis réessaie. Rien n'est installé et aucune clé n'est approuvée sans toi.";
+"1 bibliothèque compilée pour l'instant." = "1 bibliothèque compilée pour l'instant.";
+"1 jeu n'a pas pu être vérifié ; le log dit pourquoi." = "1 jeu n'a pas pu être vérifié ; le log dit pourquoi.";
+"Exporté : 1 pipeline valide (%lld ignorés) dans prewarm-filtered-v2.tsv." = "Exporté : 1 pipeline valide (%lld ignorés) dans prewarm-filtered-v2.tsv.";
+"Envoyé : 1 pipeline prewarm." = "Envoyé : 1 pipeline prewarm.";
+"1 h restante" = "1 h restante";
+"%@, 1 fichier de jeu" = "%@, 1 fichier de jeu";
+"Réglages anti-chauffe appliqués : %@." = "Réglages anti-chauffe appliqués : %@.";
+"Fichier non pris en charge : %@" = "Fichier non pris en charge : %@";
+"%@ : image liée à son conteneur (DMROMFS2), joins le fichier d'origine (.nsp, .xci ou .nsz) à la place." = "%@ : image liée à son conteneur (DMROMFS2), joins le fichier d'origine (.nsp, .xci ou .nsz) à la place.";
+"Ce fichier est trop gros pour un pack de profils (%@, maximum 64 Mo)." = "Ce fichier est trop gros pour un pack de profils (%@, maximum 64 Mo).";
+"Compte %lld" = "Compte %lld";
+"Shaders à mettre à jour" = "Shaders à mettre à jour";
+"Les shaders importés ne sont pas ceux de cette version du jeu : des objets peuvent manquer à l'écran. Importe le pack écrit avec cet export." = "Les shaders importés ne sont pas ceux de cette version du jeu : des objets peuvent manquer à l'écran. Importe le pack écrit avec cet export.";
+"Ce pack n'a pas été installé : le fichier est abîmé ou incomplet. Refais l'export dans iBuilderNX, puis importe le nouveau pack." = "Ce pack n'a pas été installé : le fichier est abîmé ou incomplet. Refais l'export dans iBuilderNX, puis importe le nouveau pack.";
+"Ce pack est celui d'une autre version du jeu : importe celui qui a été écrit avec cet export." = "Ce pack est celui d'une autre version du jeu : importe celui qui a été écrit avec cet export.";
+"Ce RomFS.img n'est pas celui de cette version du jeu : importe celui qui a été écrit avec cet export." = "Ce RomFS.img n'est pas celui de cette version du jeu : importe celui qui a été écrit avec cet export.";
+"Importer une sauvegarde…" = "Importer une sauvegarde…";
+"Pour continuer ta partie d'iBuilderNX : partage sa sauvegarde depuis la fiche du jeu, puis choisis ici ce fichier .zip. La sauvegarde actuelle est d'abord gardée en copie." = "Pour continuer ta partie d'iBuilderNX : partage sa sauvegarde depuis la fiche du jeu, puis choisis ici ce fichier .zip. La sauvegarde actuelle est d'abord gardée en copie.";
+"Bibliothèque de shaders incomplète" = "Bibliothèque de shaders incomplète";
+"Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée ne sait pas traduire les shaders qui manquent, des objets resteront invisibles en jeu. Touche d'abord « Reconstruire » sur la fiche du jeu : ce build la termine." = "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée ne sait pas traduire les shaders qui manquent, des objets resteront invisibles en jeu. Touche d'abord « Reconstruire » sur la fiche du jeu : ce build la termine.";
+"Exporter quand même" = "Exporter quand même";
+"Mii et archives système" = "Mii et archives système";
+"Ceux que tu as importés dans iBuilderNX : utiles aux jeux qui montrent des Mii ou lisent les polices de la console." = "Ceux que tu as importés dans iBuilderNX : utiles aux jeux qui montrent des Mii ou lisent les polices de la console.";
+"La capture n'a pas pu être enregistrée." = "La capture n'a pas pu être enregistrée.";
+"Le jeu enregistre…" = "Le jeu enregistre…";
+"La file est terminée. Jeux non construits : %lld. Ouvre l'onglet Build." = "La file est terminée. Jeux non construits : %lld. Ouvre l'onglet Build.";
+"Ferme cette app puis rouvre-la pour lancer le jeu : après une partie, il a besoin d'une app qui vient d'être ouverte." = "Ferme cette app puis rouvre-la pour lancer le jeu : après une partie, il a besoin d'une app qui vient d'être ouverte.";
+"Changement de programme dans la collection : ferme cette app puis rouvre-la pour lancer le jeu choisi." = "Changement de programme dans la collection : ferme cette app puis rouvre-la pour lancer le jeu choisi.";
+"Ce jeu n'a pas ses shaders : réexporte-le depuis iBuilderNX." = "Ce jeu n'a pas ses shaders : réexporte-le depuis iBuilderNX.";
+"Le moteur n'a pas pu démarrer : relance le jeu, ou réexporte-le depuis iBuilderNX si cela continue." = "Le moteur n'a pas pu démarrer : relance le jeu, ou réexporte-le depuis iBuilderNX si cela continue.";
+"Le jeu n'a pas pu démarrer (code %d) : réexporte-le depuis iBuilderNX si cela se répète." = "Le jeu n'a pas pu démarrer (code %d) : réexporte-le depuis iBuilderNX si cela se répète.";
+"Le jeu de cette app est absent ou abîmé : réexporte-le depuis iBuilderNX." = "Le jeu de cette app est absent ou abîmé : réexporte-le depuis iBuilderNX.";
+"Le jeu s'arrête et tu reviens à l'accueil de l'app. Pour rejouer ensuite, il faudra la fermer puis la rouvrir." = "Le jeu s'arrête et tu reviens à l'accueil de l'app. Pour rejouer ensuite, il faudra la fermer puis la rouvrir.";
+"Archive GPU : %@ Mo" = "Archive GPU : %@ Mo";
+"refait les sorties audio quand iOS relance son service audio" = "refait les sorties audio quand iOS relance son service audio";
+"demande au jeu d'enregistrer avant de le quitter" = "demande au jeu d'enregistrer avant de le quitter";
+"ferme la page web du jeu quand on le quitte" = "ferme la page web du jeu quand on le quitte";
+"lecture du fichier du jeu" = "lecture du fichier du jeu";
+"lecture du dossier du jeu" = "lecture du dossier du jeu";
+"lecture du jeu Switch 2" = "lecture du jeu Switch 2";
+"lecture du jeu Switch 2 : %@ sur %@ Go" = "lecture du jeu Switch 2 : %@ sur %@ Go";
+"vérification du jeu Switch 2 : %@ sur %@ Go" = "vérification du jeu Switch 2 : %@ sur %@ Go";
+"préparation du profil du jeu" = "préparation du profil du jeu";
+"réécriture du module %lld sur %lld (%@)" = "réécriture du module %lld sur %lld (%@)";
+"réécriture du module .nro %lld sur %lld (%@)" = "réécriture du module .nro %lld sur %lld (%@)";
+"shaders déjà prêts" = "shaders déjà prêts";
+"lecture des shaders du jeu" = "lecture des shaders du jeu";
+"lecture des shaders du jeu et de %lld DLC" = "lecture des shaders du jeu et de %lld DLC";
+"lecture des shaders avec le décodeur du jeu" = "lecture des shaders avec le décodeur du jeu";
+"traduction des shaders : %@ sur %@" = "traduction des shaders : %@ sur %@";
+"retouche des shaders" = "retouche des shaders";
+"assemblage du jeu" = "assemblage du jeu";
+"signature du jeu" = "signature du jeu";
+"Pause en cours (fin du module en cours, parfois une ou deux minutes)…" = "Pause en cours (fin du module en cours, parfois une ou deux minutes)…";
+"fin du module en cours, parfois une ou deux minutes" = "fin du module en cours, parfois une ou deux minutes";
+"Le build s'arrête après le module en cours, parfois une ou deux minutes. Les shaders déjà faits restent dans le cache ; les réglages, sauvegardes et couvertures ne sont jamais touchés." = "Le build s'arrête après le module en cours, parfois une ou deux minutes. Les shaders déjà faits restent dans le cache ; les réglages, sauvegardes et couvertures ne sont jamais touchés.";
+"Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés." = "Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés.";
+"Le build a demandé plus de mémoire qu'iOS n'en laisse. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés." = "Le build a demandé plus de mémoire qu'iOS n'en laisse. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés.";
+"Un export IPA est en cours : rien n'est supprimé, réessaie quand il est fini." = "Un export IPA est en cours : rien n'est supprimé, réessaie quand il est fini.";
+"« %@ » remplacera la sauvegarde du compte %lld (une copie « avant-import » est d'abord conservée)." = "« %@ » remplacera la sauvegarde du compte %lld (une copie « avant-import » est d'abord conservée).";
+"%@ Mo utilisés · disque : %@ libres" = "%@ Mo utilisés · disque : %@ libres";
+"%@ Mo utilisés, encore %@ Mo permis · disque : %@ libres" = "%@ Mo utilisés, encore %@ Mo permis · disque : %@ libres";
+"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos" = "Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos";
+"Le jeu n'est pas dans l'IPA : importe son fichier (et prod.keys pour un .nsp ou un .xci) dans l'app exportée, avec ses boutons d'import." = "Le jeu n'est pas dans l'IPA : importe son fichier (et prod.keys pour un .nsp ou un .xci) dans l'app exportée, avec ses boutons d'import.";
+"Le jeu n'est pas dans l'IPA : importe %@ et prod.keys dans l'app exportée, avec ses boutons d'import." = "Le jeu n'est pas dans l'IPA : importe %@ et prod.keys dans l'app exportée, avec ses boutons d'import.";
+"Le jeu n'est pas dans l'IPA : importe %@ dans l'app exportée, avec ses boutons d'import." = "Le jeu n'est pas dans l'IPA : importe %@ dans l'app exportée, avec ses boutons d'import.";
+"Les autres programmes du jeu restent liés à son fichier : importe-le aussi dans l'app exportée (avec prod.keys pour un .nsp ou un .xci)." = "Les autres programmes du jeu restent liés à son fichier : importe-le aussi dans l'app exportée (avec prod.keys pour un .nsp ou un .xci).";
+"Ce jeu est une collection : l'app exportée n'emporte que son programme principal, les autres jeux du menu n'y démarrent pas." = "Ce jeu est une collection : l'app exportée n'emporte que son programme principal, les autres jeux du menu n'y démarrent pas.";
+"Bibliothèque de shaders incomplète : l'app exportée ne sait pas traduire les shaders qui manquent, des objets resteront invisibles en jeu. Touche d'abord « Reconstruire » sur la fiche du jeu : ce build la termine." = "Bibliothèque de shaders incomplète : l'app exportée ne sait pas traduire les shaders qui manquent, des objets resteront invisibles en jeu. Touche d'abord « Reconstruire » sur la fiche du jeu : ce build la termine.";
+"Jouer dans iBuilderNX" = "Jouer dans iBuilderNX";
+"Sa mise à jour ou ses DLC restent dans Fichiers › iBuilderNX › games (%@)." = "Sa mise à jour ou ses DLC restent dans Fichiers › iBuilderNX › games (%@).";
+"« %@ » : le build s'est arrêté, la raison est dans l'onglet Build." = "« %@ » : le build s'est arrêté, la raison est dans l'onglet Build.";
+"Captures" = "Captures";
+"Aucune capture pour l'instant. Pendant la partie, ouvre la barre en haut de l'écran, puis touche « Capture »." = "Aucune capture pour l'instant. Pendant la partie, ouvre la barre en haut de l'écran, puis touche « Capture ».";
+"Les 8 dernières sont gardées. Touche une capture pour la partager ou la supprimer." = "Les 8 dernières sont gardées. Touche une capture pour la partager ou la supprimer.";
+"Profils Turbo/CoolBoost, FrameGen, Metal 4" = "Profils Turbo/CoolBoost, FrameGen, Metal 4";
+"met en route les vibrations du jeu, sur le téléphone et les manettes" = "met en route les vibrations du jeu, sur le téléphone et les manettes";
+"rend les vibrations du jeu après une coupure du son" = "rend les vibrations du jeu après une coupure du son";
+"« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build.";
+"Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois.";
+"Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois.";

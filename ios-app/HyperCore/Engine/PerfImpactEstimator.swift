@@ -29,8 +29,9 @@ enum PerfImpactEstimator {
 
         // Frame rate cap: a lower cap is a cooler phone, a higher one a hotter phone (FPS gain is not claimed for a cap).
         switch r("fps") {
-        case "30": heatDelta += 15
-        case "60": heatDelta -= 10
+        case "30":  heatDelta += 15
+        case "60":  heatDelta -= 10
+        case "120": heatDelta -= 20
         default: break
         }
 
@@ -62,6 +63,7 @@ enum PerfImpactEstimator {
 
         switch r("framegen") {
         case "on", "1", "perf", "ultra": fpsPct += 40; heatDelta -= 10   // frames shown, not frames the game runs
+        case "eco": fpsPct += 40; heatDelta -= 3   // the GPU only moves the pictures, a fifth of the work (engine 0700)
         default: break
         }
 
@@ -87,19 +89,14 @@ enum PerfImpactEstimator {
         }
         if r("memless") == "1" { ramDelta += 5 }
         if r("low_memory") == "1" { ramDelta += 10 }
-        // the engine ignores the limit with the Metal 4 pipelines (they stay in the disk archive, not in memory)
-        if ["3000", "6000"].contains(r("pso_warm_max")), !["bases", "full"].contains(r("pso_mtl4")) { ramDelta += 5 }
+        // the engine ignores the limit with Metal 4 pipelines (active by default when `pso_mtl4` is auto/bases/full; C2-C-3.20)
+        if ["3000", "6000"].contains(r("pso_warm_max")), ["off", "0"].contains(r("pso_mtl4")) { ramDelta += 5 }
         if let bias = Double(r("lod_bias")), bias >= 1 { fpsPct += 5; ramDelta += 5 }
 
-        // Unreal Engine games
+        // Unreal Engine games (C2-C-4.5: `ue_tex_pool` only raises `r.Streaming.PoolSize`, never saves RAM)
         switch r("ue_lod_bias") {
         case "1": fpsPct += 10
         case "2": fpsPct += 15
-        default: break
-        }
-        switch r("ue_tex_pool") {
-        case "512": ramDelta += 15
-        case "768": ramDelta += 10
         default: break
         }
         if let d = Double(r("ue_view_distance")), d < 1 { fpsPct += d <= 0.4 ? 15 : d <= 0.6 ? 10 : 5 }

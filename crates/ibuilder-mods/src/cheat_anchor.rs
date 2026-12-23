@@ -69,7 +69,7 @@ fn parse_delimited_header(line: &str, open: char, close: char) -> Option<String>
 }
 
 pub fn parse_cheat_file(text: &str) -> CheatFile {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = crate::boot::normalize_cheat_text(text);
     let mut lines = Vec::new();
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -87,6 +87,15 @@ pub fn parse_cheat_file(text: &str) -> CheatFile {
         }
     }
     CheatFile { lines }
+}
+
+/// True when a section contains at least one real cheat opcode (not just a header, comment, or
+/// all-zero EdiZon separator line like `00000000 00000000 00000000`; C2-G-1.17 / C2-C-2.34).
+pub(crate) fn section_has_code(sec: &str) -> bool {
+    parse_cheat_file(sec).lines.into_iter().any(|l| match l {
+        CheatLine::Code { words, .. } => words.iter().any(|&w| w != 0),
+        _ => false,
+    })
 }
 
 fn parse_hex_words(trimmed: &str) -> Option<Vec<u32>> {
@@ -155,13 +164,19 @@ pub fn addresses_main(words: &[u32]) -> bool {
     };
     let op_type = (w0 >> 28) & 0xF;
     match op_type {
-        // Type 0 (`0TMR00AA ...`) and Type 1 (`1TMX00AA ...`): mem_type is bits 20..23.
-        0 | 1 => ((w0 >> 20) & 0xF) == 0,
+        // Type 0 (`0TMR00AA ...`) and Type 1 (`1TMX00AA ...`): mem_type is bits 20..23, and valid
+        // width `T` (bits 24..27) is 1, 2, 4 or 8 (C2-C-2.34: separator lines like
+        // `00000000 00000000 00000000` have width 0 and are not Main opcodes).
+        0 | 1 => {
+            let bit_width = (w0 >> 24) & 0xF;
+            matches!(bit_width, 1 | 2 | 4 | 8) && ((w0 >> 20) & 0xF) == 0
+        }
         // Type 5 (`5TMRO0AA ...`): O == 0 (`[MemType + A]`) or O == 2 (`[MemType + reg[R] + A]`).
         5 => {
+            let bit_width = (w0 >> 24) & 0xF;
             let mem_type = (w0 >> 20) & 0xF;
             let load_from_reg = (w0 >> 12) & 0xF;
-            mem_type == 0 && matches!(load_from_reg, 0 | 2)
+            matches!(bit_width, 1 | 2 | 4 | 8) && mem_type == 0 && matches!(load_from_reg, 0 | 2)
         }
         // Type A (`ATSRIOXa ...`): O in 3..=5 uses X (bits 4..7) as mem_type.
         0xA => {
@@ -805,5 +820,10 @@ mod tests {
         assert!(addresses_main(&[0xC041_0100]));
         assert!(!addresses_main(&[0xC041_0010, 0x0000_0030])); // Heap
         assert!(!addresses_main(&[0xC041_0400, 0x0000_0001])); // static value
+
+        // C2-C-2.34: zero-width separator lines must NOT be counted as Main-addressing opcodes.
+        assert!(!addresses_main(&[0x0000_0000, 0x0000_0000, 0x0000_0000]));
+        assert!(!addresses_main(&[0x1000_0000, 0x0000_0000]));
+        assert!(addresses_main(&[0x0400_0000, 0x0000_0030, 0x5280_0780]));
     }
 }

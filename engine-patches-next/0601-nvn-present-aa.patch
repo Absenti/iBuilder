@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
-index 27e7ff2..3a153c5 100644
+index 27e7ff20..3a153c5d 100644
 --- a/dm/gfx/msl/present.metal
 +++ b/dm/gfx/msl/present.metal
 @@ -10,7 +10,7 @@ using namespace metal;
@@ -61,10 +62,10 @@ index 27e7ff2..3a153c5 100644
      }
      float2 inv_size = 1.0 / size, p = uv * size;
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6cb2cad..6d5b4ae 100644
+index 9544180b..b17e9650 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -36246,8 +36246,31 @@ void mtl_present_sharp_milli_set(int milli) {
+@@ -38772,8 +38772,31 @@ void mtl_present_sharp_milli_set(int milli) {
  int mtl_present_sharp_milli_get(void) { return present_sharp_milli_val(); }
  void mtl_present_sharp_set(float v) { present_sharp_set_test(v); }
  float mtl_present_sharp_get(void) { return present_sharp_val(); }
@@ -97,7 +98,7 @@ index 6cb2cad..6d5b4ae 100644
  static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
      NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
      memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
-@@ -36265,6 +36288,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+@@ -38791,6 +38814,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
      }
      u[12] = MTL_HDR_PAPER_WHITE;
      u[13] = present_sharp_val();
@@ -105,7 +106,7 @@ index 6cb2cad..6d5b4ae 100644
  }
  // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
  static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
-@@ -36836,11 +36860,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+@@ -39357,11 +39381,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
      // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
      // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
      MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
@@ -120,10 +121,10 @@ index 6cb2cad..6d5b4ae 100644
      if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
      MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 28af6aa..89457db 100644
+index b3303523..8e970c1c 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -691,6 +691,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -712,6 +712,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      pthread_mutex_lock(&g_nw_mu); [g_nw removeAllObjects]; pthread_mutex_unlock(&g_nw_mu);   // DM_PSO_NOWAIT's unclaimed builds (keys hold this game's NvShader pointers); its builds ran on bg_group, waited for above
      atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
      atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
@@ -132,10 +133,10 @@ index 28af6aa..89457db 100644
      atomic_store(&g_fstep_fine, 0);
      g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 7ee4e23..2eedda3 100644
+index b624a21e..f696de79 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -216,6 +216,12 @@ t_present_rcas: t_present_rcas.m $(MTL_T_DEP)
+@@ -221,6 +221,12 @@ t_present_rcas: t_present_rcas.m $(MTL_T_DEP)
  .PHONY: check_t_present_rcas
  check_t_present_rcas: t_present_rcas
  	MTL_DEBUG_LAYER=1 ./t_present_rcas
@@ -150,7 +151,7 @@ index 7ee4e23..2eedda3 100644
  	./t_mtl_init
 diff --git a/dm/gfx/tests/t_present_filters.m b/dm/gfx/tests/t_present_filters.m
 new file mode 100644
-index 0000000..68335f9
+index 00000000..68335f99
 --- /dev/null
 +++ b/dm/gfx/tests/t_present_filters.m
 @@ -0,0 +1,89 @@

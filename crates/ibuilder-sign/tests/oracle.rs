@@ -138,6 +138,7 @@ fn clang_dylib(name: &str, extra: &[&str]) -> Option<PathBuf> {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn clang_unsigned_dylib_with_headerpad() {
     if let Some(p) = clang_dylib(
         "unsigned.dylib",
@@ -149,6 +150,7 @@ fn clang_unsigned_dylib_with_headerpad() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn clang_linker_signed_dylib_is_resigned() {
     // ld's own linker-signed signature (flags 0x20002) is dropped and replaced by the ad-hoc one
     if let Some(p) = clang_dylib("ldsigned.dylib", &[]) {
@@ -157,6 +159,7 @@ fn clang_linker_signed_dylib_is_resigned() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn reference_small_fixtures() {
     for (tag, rel) in [
         ("unsigned-probe.dylib", "out-sign/unsigned-probe.dylib"),
@@ -174,6 +177,7 @@ fn reference_small_fixtures() {
 }
 
 #[test]
+#[ignore = "needs the Python oracle of IBUILDER_FIXTURES"]
 fn reference_assembled_framework() {
     // The assembled game framework (190 MB): carries the host's CodeDirectory, which is dropped and replaced.
     check(

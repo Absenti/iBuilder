@@ -5,5 +5,8 @@ edition.workspace = true
 version.workspace = true
 license = "BSD-2-Clause"
 
+[lib]
+doctest = false
+
 [build-dependencies]
 cc = "1"

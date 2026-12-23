@@ -46,12 +46,33 @@ pub struct RelaxReport {
     pub skip_reason: Option<&'static str>,
 }
 
+fn line_has_fragment_kw(line: &str) -> bool {
+    let code = match line.find("//") {
+        Some(pos) => &line[..pos],
+        None => line,
+    };
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = code[from..].find("fragment") {
+        let start = from + rel;
+        let end = start + "fragment".len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok = end < bytes.len() && bytes[end].is_ascii_whitespace();
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 /// Returns `Err(reason)` when a shader is unsafe to relax to FP16.
 pub fn check_safe_fragment(msl: &str, opts: Fp16Options) -> Result<(), &'static str> {
     if !opts.enabled {
         return Err("disabled");
     }
-    if !msl.contains("fragment ") {
+    if !msl.lines().any(line_has_fragment_kw) {
         return Err("not_fragment");
     }
     if msl.contains("[[depth(") {
@@ -194,7 +215,7 @@ pub fn relax_fragment_msl(msl: &str, opts: Fp16Options) -> RelaxReport {
     let mut in_body = false;
 
     for (idx, line) in lines.iter().enumerate() {
-        if line.contains("fragment ") {
+        if line_has_fragment_kw(line) {
             in_body = true;
         }
         let trimmed = line.trim_start();
@@ -210,7 +231,10 @@ pub fn relax_fragment_msl(msl: &str, opts: Fp16Options) -> RelaxReport {
             // Cast RHS to the half vector type to avoid implicit float->half narrowing warnings.
             let final_line = if let Some(eq) = replaced.find(" = ") {
                 let lhs = &replaced[..eq + 3];
-                let rhs = replaced[eq + 3..].trim_end_matches(['\n', '\r', ';']);
+                let rhs = replaced[eq + 3..]
+                    .trim_end()
+                    .trim_end_matches(';')
+                    .trim_end();
                 let suffix = if replaced.ends_with("\r\n") {
                     ";\r\n"
                 } else if replaced.ends_with('\n') {

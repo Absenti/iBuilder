@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 58abd3293f05d6160cde3527fa1901b92b11a275 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 20:27:23 +0100
@@ -29,7 +30,7 @@ add render + verify hits and legacy iBuilderPSO2 migration cases.
  2 files changed, 275 insertions(+), 95 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7c53da6..8eab4ac 100644
+index 9170e781..d7848bcd 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -201,8 +201,31 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
@@ -419,7 +420,7 @@ index 7c53da6..8eab4ac 100644
      pthread_rwlock_unlock(&g_dva_rw);
      atomic_fetch_add(ps ? &g_dva_hits : &g_dva_miss, 1);
 diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
-index 4b7469a..8c069e3 100644
+index 4b7469aa..8c069e38 100644
 --- a/dm/gfx/tests/t_pso_binary_archive.m
 +++ b/dm/gfx/tests/t_pso_binary_archive.m
 @@ -106,8 +106,14 @@ static int s_write(const char *dir, const char *end) {   // a first session: bui
@@ -571,6 +572,3 @@ index 4b7469a..8c069e3 100644
      [fm removeItemAtPath:root error:nil];
      printf("t_pso_binary_archive: %d sessions, %d failed; orchestrator %d checks, %d failed\n", runs, bad, checks, failed);
      return bad || failed;
--- 
-2.54.0 (Apple Git-157)
-

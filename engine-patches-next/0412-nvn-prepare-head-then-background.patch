@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): nvn_mtl.m: kept upstream's warm_order plus our prepare_percent/warm_task_lines helpers; warm_prepare(tasks, head, lines) now cuts the head in list order, then applies upstream's compile-only warm_order to the head only, workers take ordered[] via warm_claim_index; t_pso_warm.m: the last 2-argument warm_prepare call takes the head count too
 From 81c8b2d95cc6b9dd7232d4cb68bc2d0fc42b22ca Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:21:07 +0100
@@ -15,7 +16,7 @@ Subject: [PATCH] 0412: nvn prepare head then background
  create mode 100644 dm/gfx/tests/t_warm_head.c
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3dcdf7b..24dff1a 100644
+index 42c8c1f8..7dc6bd48 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -57,6 +57,7 @@
@@ -26,7 +27,7 @@ index 3dcdf7b..24dff1a 100644
  #include "msl_image.h"
  #include "../msl_mount.h"
  static NSData *msl_trailer_data(NSString *path); static int msl_trailer_log_missing(void); static int msl_trailer_lib_map(NSString *path, msl_map *out_map, int *out_in_trailer); static int msl_trailer_has_path(NSString *path);
-@@ -20225,6 +20226,11 @@ static void warm_task(WarmTask *t) {
+@@ -21956,6 +21957,11 @@ static void warm_task(WarmTask *t) {
          uint32_t gen = atomic_load(&g_depth_dev_gen);
          int compile_only = g_comp4 && g_arch_cap && (g_pre_tool || atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed));
          int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
@@ -37,8 +38,8 @@ index 3dcdf7b..24dff1a 100644
 +        }
          if (t->kind == 2) {
              NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil;
-             if (compile_only) {
-@@ -20331,12 +20337,15 @@ static void warm_task(WarmTask *t) {
+             int offs[2];
+@@ -22093,12 +22099,15 @@ static void warm_task(WarmTask *t) {
          }
      }
  }
@@ -58,7 +59,7 @@ index 3dcdf7b..24dff1a 100644
           compile_only ? [NSString stringWithFormat:@"; archive compile-only: %llu indexed, %llu compiled", (unsigned long long)atomic_load(&g_warm_arch_hits), (unsigned long long)atomic_load(&g_warm_compiled)].UTF8String : "");
      if (g_warm_mps) MLOG("pipeline prewarm: %llu native task / mesh pipelines; so far %llu taken from the pipeline archive, %llu built and captured for it, %llu built without it",
                           (unsigned long long)g_warm_mps, (unsigned long long)g_mtk_arch, (unsigned long long)g_mtk_built, (unsigned long long)g_mtk_dev);
-@@ -20349,8 +20358,10 @@ static void warm_finish(void) {
+@@ -22111,8 +22120,10 @@ static void warm_finish(void) {
                                           (unsigned long long)g_cps_arch, (unsigned long long)g_cps_run, (unsigned long long)g_cps_built, g_cps_look_ns / 1e6, g_cps_build_ns / 1e6);
      // All warm tasks have joined. WarmItems retain published shaders until the submit thread claims them.
      // Drop negative results too: demand loading keeps its existing retry behavior, independent of the warm dictionary.
@@ -71,15 +72,15 @@ index 3dcdf7b..24dff1a 100644
      if (!g_pre_tool && !atomic_load(&g_warm_bg)) {
          uint64_t trimmed_bases = pbase_trim_archived();
          if (trimmed_bases) MLOG("pipeline prewarm: released %llu archived base pipelines after specialization (Metal's working set under 6 GB)", (unsigned long long)trimmed_bases);
-@@ -20365,6 +20376,7 @@ static void warm_finish(void) {
-     } else arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
+@@ -22129,6 +22140,7 @@ static void warm_finish(void) {
+     if (g_comp4 && !g_pre_tool && !atomic_load(&g_warm_stop)) arch_warm_bg_all(0);
      @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
  }
 +static void warm_finish(void) { warm_finish_ex(1, 0); }
  // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
  // capture joins a period after the exit handed it over; what they had not built is built at the next start. The compiles under way finish (the period's write waits for them)
  void mtl_warm_stop(void) {
-@@ -20388,6 +20400,11 @@ int mtl_warm_wait(int timeout_ms) {
+@@ -22152,6 +22164,11 @@ int mtl_warm_wait(int timeout_ms) {
  // Each start runs it: when everything is in the Metal shader cache and the pipeline archive it takes well under a second, and only past 0.5 s (with 0.3 s or more still to go) does the front end show its screen
  // ("Preparing shaders", a bar and a count: front_progress). A stamp that says the step ran would skip it exactly when the system dropped the Metal cache (an OS update, storage
  // pressure on iOS), which is when it is needed. DM_PSO_PREPARE=0: the prewarm runs in the background as before (as it does without a window); DM_PSO_PREPARE_THREADS=<n> sets the workers
@@ -89,14 +90,12 @@ index 3dcdf7b..24dff1a 100644
 +// one of its pipelines builds it on demand, as for any pipeline the lists do not hold. A start that compacts the pipeline archive (g_compact_enabled) builds everything before the first
 +// frame whatever the percentage: a compaction has to see the whole prewarm
  void front_progress(const char *title, long done, long total);
+ #ifndef FRONT_PROGRESS_DEFINED
  __attribute__((weak)) void front_progress(const char *title, long done, long total) { (void)title; (void)done; (void)total; }   // the front ends' (front.h); none in the unit tests
- static int prepare_on(void) {
-@@ -20402,8 +20419,20 @@ static int prepare_workers(void) {
-     if (n <= 0) { size_t sz = sizeof n; if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2; }
-     return n;
+@@ -22219,6 +22236,17 @@ static int prepare_workers(void) {
+     free(cnt); free(tag);
+     return out;
  }
--static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
--    int workers = prepare_workers(); long n = (long)tasks.count;
 +// DM_PSO_PREPARE_PERCENT: 100 (every line) when it is unset or is not a whole number from 1 to 100; DM_PSO_PREPARE_TAIL: on unless it is "0"
 +static int prepare_percent(void) {
 +    const char *e = getenv("DM_PSO_PREPARE_PERCENT");
@@ -108,13 +107,10 @@ index 3dcdf7b..24dff1a 100644
 +static int prepare_tail_on(void) { const char *e = getenv("DM_PSO_PREPARE_TAIL"); return !(e && !strcmp(e, "0")); }
 +// The lines a task stands for: a render task is one line per pipeline of its pair (every one is counted into g_warm_done), any other task one line
 +static long warm_task_lines(const WarmTask *t) { return t->kind == 1 ? (long)t->rs.count : 1; }
-+// head: how many of the tasks, from the first, this step builds (all of them unless DM_PSO_PREPARE_PERCENT split the list); lines: the lines those tasks stand for, the screen's total
-+static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
-+    int workers = prepare_workers(); long n = head;
-     uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
-     arch_batch_begin();
-     warm_later_reset();
-@@ -20415,8 +20444,8 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
+ typedef struct {
+     long done0, total;
+     uint64_t t0, built0, arch0, reused0, spec0;
+@@ -22253,8 +22281,8 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
              if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
              WarmLater *wl = warm_later_take(0);
              if (wl) { warm_run_later(wl); continue; }
@@ -122,13 +118,30 @@ index 3dcdf7b..24dff1a 100644
 -            if (i >= n) break;
 +            long i = warm_claim_index(&next, n);
 +            if (i < 0) break;
-             warm_task(tasks[(NSUInteger)i]);
+             warm_task(ordered[(NSUInteger)i]);
          }
          for (WarmLater *wl; !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
-@@ -21135,6 +21164,42 @@ int mtl_pso_prebuild_tool(void) {
-     if (!g_comp4 || !g_arch_cap) { MLOG("[RED] pipeline prebuild: no Metal 4 compiler or pipeline serializer: nothing for the app"); return 2; }
-     return pre_bundle_out(g_pre_out, lines);
+@@ -22304,11 +22332,14 @@ static void warm_prog_end(const warm_prog_t *prog, long cached_lines) {
+          log_lines, (unsigned long long)log_shaders, (unsigned long long)log_rps, (unsigned long long)log_cps, (bp_now() - prog->t0) / 1e9, prog->workers, prog->shown ? "shown" : "not shown", stopped,
+          (unsigned long long)(g_pb_built - prog->built0), (unsigned long long)(g_pb_archived - prog->arch0), again, (unsigned long long)(g_pb_reused - prog->reused0), (unsigned long long)(g_pb_spec - prog->spec0), co_info);
  }
+-static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
++// head: how many of the tasks, from the first, this step builds (all of them unless DM_PSO_PREPARE_PERCENT split the list); lines: the lines those tasks stand for, the screen's total
++static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
++    // the head (the first `head` tasks in list order, DM_PSO_PREPARE_PERCENT) is what this step builds; upstream's compile-only order (warm_order) then sorts within the head only
++    NSArray<WarmTask *> *htasks = head < (long)tasks.count ? [tasks subarrayWithRange:NSMakeRange(0, (NSUInteger)head)] : tasks;
+     warm_prog_t prog;
+     warm_prog_begin(&prog, lines);
+     arch_batch_begin();
+-    warm_prepare_run(tasks, &prog);
++    warm_prepare_run(htasks, &prog);
+     arch_batch_end();
+     warm_prog_end(&prog, 0);
+ }
+@@ -23020,6 +23051,42 @@ @interface WarmScanFile : NSObject {
+     uint32_t skip_stale;
+ } @end
+ @implementation WarmScanFile @end
 +// The tail of a split prewarm (DM_PSO_PREPARE_PERCENT): the tasks [from, n) of the list, built after the prepare step by ONE serial worker at utility QoS while the game runs. It is the prewarm
 +// of the app without a prepare step (the queue in warm_start below) at a lower priority, and every rule of that one holds:
 +//  - it runs on bg_group: dm_gfx_teardown sets g_gfx_teardown, then waits for the group, so the task under way finishes and no later one starts, and what teardown frees after that wait
@@ -168,34 +181,63 @@ index 3dcdf7b..24dff1a 100644
  static void warm_start(void) {
      if (g_warm_started++) return;
      const char *manifest_env = getenv("DM_PSO_MANIFEST");
-@@ -21167,11 +21232,22 @@ static void warm_start(void) {
-         if (skipped_community) atomic_store(&g_warm_capped, 1);
-         if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
-             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
--        if (lines) warm_prepare(tasks, lines);
-+        // DM_PSO_PREPARE_PERCENT: the head is the first warm_head_count(n, p) tasks, the tail the rest. 100 (the default) leaves head = n: nothing below differs from a start without the variable
-+        long n = (long)tasks.count, head = n, head_lines = lines; int pct = prepare_percent();
+@@ -23048,14 +23115,19 @@ static void warm_start(void) {
+     warm_budget_begin(!g_pre_tool && !compile_only);
+     atomic_store(&g_warm_running, 1);
+     if (prepare_on()) {
++        int pct = prepare_percent();
 +        if (pct < 100 && g_compact_enabled) { MLOG("DM_PSO_PREPARE_PERCENT=%d: this start compacts the pipeline archive, and a compaction has to see the whole prewarm: every line is built before the first frame", pct); pct = 100; }
-+        if (pct < 100) { head = warm_head_count(n, pct); head_lines = 0; for (long i = 0; i < head; i++) head_lines += warm_task_lines(tasks[(NSUInteger)i]); }
-+        int split = head < n, tail = split && prepare_tail_on();
-+        if (split) MLOG("pipeline prepare: DM_PSO_PREPARE_PERCENT=%d: head %ld lines (the first %ld of %ld tasks) before the first frame, tail %ld lines (%ld tasks) %s", pct, head_lines, head, n,
-+                        lines - head_lines, n - head, tail ? "afterwards in the background" : "SKIPPED (DM_PSO_PREPARE_TAIL=0): not built, a draw that needs one builds it on demand");
-+        uint64_t th0 = bp_now();
-+        if (lines) warm_prepare(tasks, head, head_lines);
-         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
+         uint64_t prep_t0 = bp_now();
+         uint8_t env_hash[32] = {0};
+-        int use_kcache = compile_only && !g_pre_tool && g_arch_dir && warm_keys_env_hash(env_hash);
++        int use_kcache = compile_only && !g_pre_tool && g_arch_dir && pct == 100 && warm_keys_env_hash(env_hash);
+         NSMutableArray<WarmKeyRec *> *kept_recs = use_kcache ? [NSMutableArray array] : nil;
+         NSMutableArray<WarmKeyRec *> *new_recs = use_kcache ? [NSMutableArray array] : nil;
+         NSMutableArray<WarmScanFile *> *scan_files = use_kcache ? [NSMutableArray array] : nil;
+         NSMutableArray<NSData *> *cached_na_datas = use_kcache ? [NSMutableArray array] : nil;
+         long cached_lines = 0, total_lines = 0;
++        NSArray<WarmTask *> *tail_tasks = nil;
++        long tail_head = 0, tail_head_lines = 0, tail_total_lines = 0;
++        int split = 0, tail = 0;
+         if (use_kcache) {
+             NSMutableArray<WarmKeyRec *> *loaded = warm_keys_load();
+             for (NSString *p in paths) {
+@@ -23147,11 +23219,22 @@ static void warm_start(void) {
+             if (skipped_community) atomic_store(&g_warm_capped, 1);
+             if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
+                 MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
+-            if (lines) warm_prepare(tasks, lines);
++            // DM_PSO_PREPARE_PERCENT: the head is the first warm_head_count(n, p) tasks, the tail the rest. 100 (the default) leaves head = n: nothing below differs from a start without the variable
++            long n = (long)tasks.count, head = n, head_lines = lines;
++            if (pct < 100) { head = warm_head_count(n, pct); head_lines = 0; for (long i = 0; i < head; i++) head_lines += warm_task_lines(tasks[(NSUInteger)i]); }
++            split = head < n; tail = split && prepare_tail_on();
++            if (split) MLOG("pipeline prepare: DM_PSO_PREPARE_PERCENT=%d: head %ld lines (the first %ld of %ld tasks) before the first frame, tail %ld lines (%ld tasks) %s", pct, head_lines, head, n,
++                            lines - head_lines, n - head, tail ? "afterwards in the background" : "SKIPPED (DM_PSO_PREPARE_TAIL=0): not built, a draw that needs one builds it on demand");
++            uint64_t th0 = bp_now();
++            if (lines) warm_prepare(tasks, head, head_lines);
+             else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
++            if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
++            if (split) MLOG("pipeline prepare: head %ld of %ld lines done in %.2f s (DM_PSO_PREPARE_PERCENT=%d); tail %ld lines: %s", (long)atomic_load(&g_warm_done), head_lines, (bp_now() - th0) / 1e9, pct,
++                            lines - head_lines, tail ? "starts after the prebuild" : "skipped");
++            tail_tasks = tasks; tail_head = head; tail_head_lines = head_lines; tail_total_lines = lines;
+         }
          if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
 -        warm_finish();
-+        if (split) MLOG("pipeline prepare: head %ld of %ld lines done in %.2f s (DM_PSO_PREPARE_PERCENT=%d); tail %ld lines: %s", (long)atomic_load(&g_warm_done), head_lines, (bp_now() - th0) / 1e9, pct,
-+                        lines - head_lines, tail ? "starts after the prebuild" : "skipped");
 +        warm_finish_ex(!split, tail);   // a split prewarm has not asked for every line: no archive sweep, and the tail keeps the shader dictionary
+         if (use_kcache && new_recs.count && !atomic_load(&g_warm_stop)) {
+             // Save newly recorded manifests only after warm_finish() flushed/adopted newly compiled archives and saved arch_compat.tsv.
+             NSMutableArray<WarmKeyRec *> *save_list = [NSMutableArray arrayWithArray:new_recs];
+@@ -23159,6 +23242,7 @@ static void warm_start(void) {
+             warm_keys_save(save_list);
+         }
          @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
-+        if (tail) warm_tail_start(tasks, head, pct, head_lines, lines);
++        if (tail) warm_tail_start(tail_tasks, tail_head, pct, tail_head_lines, tail_total_lines);
          return;
      }
      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);   // Not optional background work: it decides whether the pipelines are ready before the player enters a run
 diff --git a/dm/gfx/nvn/nvn_warm_head.h b/dm/gfx/nvn/nvn_warm_head.h
 new file mode 100644
-index 0000000..a5158fd
+index 00000000..a5158fdd
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_warm_head.h
 @@ -0,0 +1,39 @@
@@ -239,10 +281,10 @@ index 0000000..a5158fd
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 44100bd..72e3d2e 100644
+index ca8ea79f..e6733e6e 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -830,6 +830,16 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
+@@ -833,6 +833,16 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
  check_t_pso_warm: t_pso_warm
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm
@@ -261,7 +303,7 @@ index 44100bd..72e3d2e 100644
  t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pso_head.m b/dm/gfx/tests/t_pso_head.m
 new file mode 100644
-index 0000000..e728127
+index 00000000..e728127f
 --- /dev/null
 +++ b/dm/gfx/tests/t_pso_head.m
 @@ -0,0 +1,384 @@
@@ -649,9 +691,22 @@ index 0000000..e728127
 +    printf("t_pso_head: %d checks, %d failed; %s\n", checks, failed, mode);
 +    return failed != 0;
 +} }
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index 4ff1a170..5c9fca15 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -727,7 +727,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
+             atomic_store(&g_warm_compile_only, 1); atomic_store(&g_warm_running, 1);
+             long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[one_path], &lines);
+             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ fn_release(fkp, fn); });
+-            warm_prepare(tasks, lines);
++            warm_prepare(tasks, (long)tasks.count, lines);
+             warm_finish();
+             EXPECT("busy compile-only: deferred instead of plain fallback", plain0, atomic_load(&g_fn_plain));
+             EXPECT("busy compile-only: captured into archive once released", 1, atomic_load(&g_warm_compiled));
 diff --git a/dm/gfx/tests/t_warm_head.c b/dm/gfx/tests/t_warm_head.c
 new file mode 100644
-index 0000000..66067df
+index 00000000..66067dfc
 --- /dev/null
 +++ b/dm/gfx/tests/t_warm_head.c
 @@ -0,0 +1,159 @@
@@ -814,6 +869,3 @@ index 0000000..66067df
 +    printf("t_warm_head: %d checks, %d failed\n", checks, failed);
 +    return failed != 0;
 +}
--- 
-2.54.0 (Apple Git-157)
-

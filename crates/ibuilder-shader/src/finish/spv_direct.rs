@@ -872,8 +872,8 @@ pub fn try_direct_air_plan_with_partners(
     if has_atomic_global {
         return None;
     }
-    // Metal 4 discard_unify workaround (blend.rs): PS with 2+ discards and early returns must go through MSL
-    if stage == "ps" && discard_count >= 2 && return_count >= 2 {
+    // discard_unify (blend.rs): PS with discard and early returns must go through MSL (covers both #1723 multi-discard and #4115 deferred early return before implicit-LOD sample)
+    if stage == "ps" && discard_count >= 1 && return_count >= 2 {
         return None;
     }
     // VS conservative guards: must have control flow so raster_facts doesn't emit pos_attr/uv/affine,
@@ -1643,13 +1643,8 @@ pub fn try_direct_air_plan_with_partners(
             .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
     });
 
-    let mut refl = J::obj()
-        .with("key", format!("{key}_b"))
-        .with("route", "B")
-        .with("chain", ctx.chain.as_str())
-        .with("dm_ctl", key)
-        .with("source", source.as_str())
-        .with("pc_paired", ctx.pc_of.get(key).map(|s| s.as_str()))
+    let mut refl = ctx
+        .refl_names(key, &source)
         .with("stage", stage)
         .with("entry", "main0")
         .with("msl_entry_kind", msl_entry_kind);

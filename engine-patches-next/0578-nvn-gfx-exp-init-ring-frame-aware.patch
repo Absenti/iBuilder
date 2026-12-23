@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_gfx_exp.h b/dm/gfx/nvn/nvn_gfx_exp.h
-index a2fb636..c6b75cd 100644
+index a2fb6360..c6b75cd6 100644
 --- a/dm/gfx/nvn/nvn_gfx_exp.h
 +++ b/dm/gfx/nvn/nvn_gfx_exp.h
 @@ -134,6 +134,7 @@ static inline int nvn_should_skip_cubemap_draw(int is_cube_target, int has_color
@@ -36,10 +37,10 @@ index a2fb636..c6b75cd 100644
      r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
  }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 5dddb82..973c146 100644
+index d84e4404..e3a4f85e 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -31329,19 +31329,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -33762,19 +33762,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                  gfx_feat_note(NVN_FEAT_SHADOWS);
                  if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
                  if (shadow_rate() >= 2) {
@@ -65,7 +66,7 @@ index 5dddb82..973c146 100644
                  }
              }
              if (R.rt_exp_mask & RT_EXP_BLOOM) {
-@@ -35313,7 +35314,7 @@ void mtl_exec(const uint8_t *p) {
+@@ -37833,7 +37834,7 @@ void mtl_exec(const uint8_t *p) {
                  if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
                  if (__builtin_expect((R.rt_exp_mask & RT_EXP_SHADOW) && !skip_shadow_draw_enabled() && shadow_rate() >= 2, 0) &&
                      R.rt.depth && c->depth_mask && !c->stencil_mask && !g_vis_counting && !S.rast_discard &&
@@ -75,7 +76,7 @@ index 5dddb82..973c146 100644
                      R.clear_d = 0;
                      PD("c %llu shadow clear skipped (DM_NVN_SHADOW_RATE)", g_stat_pass); break;
 diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
-index 9b86450..d3599fd 100644
+index 9b86450e..d3599fd3 100644
 --- a/dm/gfx/tests/t_perf_tuning.m
 +++ b/dm/gfx/tests/t_perf_tuning.m
 @@ -137,6 +137,12 @@ int main(void) {

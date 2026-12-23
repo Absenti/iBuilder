@@ -26,7 +26,9 @@ pub fn ttcz_chunks(d: &[u8], p: usize) -> Option<Vec<u64>> {
         .collect();
     if offs[0] != 12 + 8 * (n + 1)
         || offs.windows(2).any(|w| w[0] >= w[1])
-        || p as u64 + offs[offs.len() - 1] > d.len() as u64
+        || (p as u64)
+            .checked_add(offs[offs.len() - 1])
+            .is_none_or(|e| e > d.len() as u64)
     {
         return None;
     }
@@ -146,7 +148,7 @@ fn ttcz_chunks_src(src: &dyn crate::source::Source, p: u64) -> std::io::Result<O
         .collect();
     if offs[0] != 12 + 8 * (n + 1)
         || offs.windows(2).any(|w| w[0] >= w[1])
-        || p + offs[offs.len() - 1] > len
+        || p.checked_add(offs[offs.len() - 1]).is_none_or(|e| e > len)
     {
         return Ok(None);
     }

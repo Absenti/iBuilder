@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 description = "Rust port of the engine's gfx/tools/shader_split.py (+ shader_device.split, JobMemo): the game's shaders to pkg/*.bin and tables/*.tsv, byte-identical"
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
+
+[lib]
+doctest = false
 
 [dependencies]
 ibuilder-nso = { path = "../ibuilder-nso" }
@@ -16,8 +20,8 @@ sha2 = { workspace = true }
 lz4_flex = { workspace = true }
 memchr = "2"
 serde_json = "1"
-# inflate / gzip, pure Rust backend (miniz_oxide): builds for aarch64-apple-ios
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# inflate / gzip, pure Rust backend (zlib-rs): builds for aarch64-apple-ios
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # C libzstd decoder (dictionaries included): shared across the workspace with ibuilder-shaderbuild and hc-vfs
 # legacy: the zstd 0.4 frames of Level-5's early VFS3 archives (src/vfs3_early.rs)
 zstd = { version = "0.14", default-features = false, features = ["legacy"] }
@@ -45,3 +49,12 @@ system-alloc = []
 [[bin]]
 name = "shadersplit"
 path = "src/bin/shadersplit.rs"
+test = false
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]] # measures the peak memory of the process
+name = "decode_cap"
+path = "tests/decode_cap.rs"

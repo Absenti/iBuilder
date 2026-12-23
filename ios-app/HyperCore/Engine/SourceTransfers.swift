@@ -71,6 +71,7 @@ final class UploadStore: ObservableObject {
     @Published private(set) var jobs: [String: UploadJob] = [:]
     @Published var last: UploadResult?
     private var cancels: [String: CancelFlag] = [:]
+    private var speedTrackers: [String: DownloadSpeedTracker] = [:]
 
     /// The sources a file can be sent to: a NAS whose key is pinned and whose secret is stored, and a Files folder with its bookmark.
     var targets: [GameSource] {
@@ -90,16 +91,19 @@ final class UploadStore: ObservableObject {
     func cancel(jobId: String) { cancels[jobId]?.set() }
     func cancelAll() { for flag in cancels.values { flag.set() } }
 
-    /// The path of a save backup under a source: `SaveBackups/<Game> [<title id>]/<date> <origin> (<device>).zip`.  The device is in the
-    /// file name (the NAS listing reads one level of subfolders), so two devices never overwrite each other (`SaveSyncLogic`).
+    /// The path of a save backup under a source: `SaveBackups/<Game> [<title id>]/<date> <origin> (<device>).zip`
+    /// for account 1, and `SaveBackups/<Game> [<title id>] (user<N>)/...` for accounts 2..8 so multi-account
+    /// uploads never collide with account 1 (R10-15).
     static func components(for snap: Saves.Snapshot) -> [String] {
         let name = (try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let game = name.isEmpty ? snap.titleID : name
+        let slot = Saves.owner(of: snap)
+        let folder = slot > 1 ? "\(game) [\(snap.titleID)] (user\(slot))" : "\(game) [\(snap.titleID)]"
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return ["SaveBackups", "\(game) [\(snap.titleID)]",
+        return ["SaveBackups", folder,
                 SaveSyncLogic.backupFileName(stamp: f.string(from: snap.date), origin: snap.origin.label, device: UIDevice.current.name)]
     }
 
@@ -116,6 +120,7 @@ final class UploadStore: ObservableObject {
 
     /// Sends `file` (a file, or for a save a folder that is zipped first) to the source.  `components` is where it goes under the source's folder (default: by kind, under
     /// its own name).  `scoped`: `file` came from a picker, whose security scope is held for the transfer.
+    /// `onComplete`: true once everything is on the source; false too for a save whose sidecar did not go (the save itself is there, `last` says it was sent).
     func upload(file: URL, kind: UploadKind, title: String? = nil, components: [String]? = nil, to sourceId: String, scoped: Bool = false, onComplete: (@MainActor (Bool) -> Void)? = nil) {
         let key = Self.key(file: file, kind: kind)
         let jobId = key + "|" + sourceId
@@ -136,14 +141,16 @@ final class UploadStore: ObservableObject {
                                 state: DownloadState(done: 0, total: 0, rate: 0, phase: String(localized: "Préparation"), cancellable: true))
         BackgroundTransfer.shared.sync(downloads: SourceStore.shared.downloads, uploads: jobs)
         RunJournal.app("envoi : \(kind.rawValue) \(name) → \(src.name)")
-        let started = Date()
         Task.detached(priority: .utility) {   // the transfer leaves the cores to the interface (as the downloads)
             let report: @Sendable (Int64, Int64) -> Void = { done, total in
                 Task { @MainActor in
                     guard var j = UploadStore.shared.jobs[jobId] else { return }
                     j.state.done = done
                     j.state.total = max(total, j.state.total)
-                    j.state.rate = Double(done) / max(0.001, Date().timeIntervalSince(started))
+                    // over the last seconds, as the downloads: what an earlier attempt sent is in `done` from the start
+                    var tracker = UploadStore.shared.speedTrackers[jobId] ?? DownloadSpeedTracker()
+                    j.state.rate = tracker.record(bytes: done, total: total, at: Date().timeIntervalSinceReferenceDate).speedBytesPerSec
+                    UploadStore.shared.speedTrackers[jobId] = tracker
                     j.state.phase = String(localized: "Envoi")
                     UploadStore.shared.jobs[jobId] = j
                 }
@@ -152,10 +159,13 @@ final class UploadStore: ObservableObject {
             var temp: URL?
             var outcome: UploadResult
             var wasCancelled = false
+            var announced = true
             do {
                 defer {
                     if scope { file.stopAccessingSecurityScopedResource() }
                     if let temp { try? FileManager.default.removeItem(at: temp) }
+                    // C2-G-2.2: delete asCopy picker temp copy only once the upload finishes (never earlier).
+                    if scoped, TempSweepLogic.isInTemp(file) { try? FileManager.default.removeItem(at: file) }
                 }
                 var local = file
                 // a deduplicated snapshot has no `save` folder: its files are materialized for the zip, then removed
@@ -176,7 +186,7 @@ final class UploadStore: ObservableObject {
                 case .folder: where_ = try Self.sendFolder(local, src: src, parts: parts, cancel: flag, progress: report)
                 case .lan: throw SourceError(text: String(localized: "un serveur du réseau local ne reçoit rien"))
                 }
-                if let sidecar { SaveSidecar.send(sidecar, tree: tree, src: src, cancel: flag) }
+                if let sidecar { announced = SaveSidecar.send(sidecar, tree: tree, src: src, cancel: flag) }
                 outcome = UploadResult(key: key, ok: true, text: String(localized: "Envoyé : \(name) → \(src.name) (\(where_))."))
             } catch {
                 let text = error.localizedDescription
@@ -184,15 +194,17 @@ final class UploadStore: ObservableObject {
                 outcome = UploadResult(key: key, ok: false, text: wasCancelled ? String(localized: "Envoi annulé : \(name).") : String(localized: "Envoi impossible : \(text)"))
             }
             let endedCancelled = wasCancelled
+            let complete = outcome.ok && announced
             await MainActor.run {
                 BackgroundTransfer.shared.noteOutcome(ok: outcome.ok, cancelled: endedCancelled)
                 UploadStore.shared.jobs[jobId] = nil
                 UploadStore.shared.cancels[jobId] = nil
+                UploadStore.shared.speedTrackers[jobId] = nil
                 UploadStore.shared.last = outcome
                 BackgroundTransfer.shared.sync(downloads: SourceStore.shared.downloads, uploads: UploadStore.shared.jobs)
                 RunJournal.app("envoi : " + outcome.text)
                 NotificationCenter.default.post(name: SourceStore.landed, object: nil)
-                onComplete?(outcome.ok)
+                onComplete?(complete)
             }
         }
     }
@@ -219,6 +231,7 @@ final class UploadStore: ObservableObject {
         var buf = [CChar](repeating: 0, count: 512)
         let rc = ibuilder_jksv_export(dir.path, dest.path, &buf, Int32(buf.count))
         guard rc == 0 else {
+            try? FileManager.default.removeItem(at: dest)
             let msg = String(cString: buf)
             throw SourceError(text: msg.isEmpty ? String(localized: "archive impossible") : msg)
         }
@@ -255,8 +268,10 @@ final class UploadStore: ObservableObject {
         let watcher = Thread {
             defer { watcherGroup.leave() }
             while !stop.isSet {
-                if cancel.isSet { flag.pointee = 1 }
-                progress(prog[0], prog[1])
+                if cancel.isSet { hc_atomic_store_i32(flag, 1) }
+                // the total first: the core writes it last, so a known total never comes with a count from before it
+                let total = hc_atomic_load_i64(prog.advanced(by: 1))
+                progress(hc_atomic_load_i64(prog), total)
                 for _ in 0..<5 {
                     if stop.isSet { break }
                     Thread.sleep(forTimeInterval: 0.05)
@@ -268,7 +283,7 @@ final class UploadStore: ObservableObject {
                                  local: local.path, remote: remote, cancel: flag, progress: prog)
         stop.set()
         watcherGroup.wait()
-        progress(prog[0], prog[1])
+        progress(hc_atomic_load_i64(prog), hc_atomic_load_i64(prog.advanced(by: 1)))
         if rc == SFTP.cancelled { throw SourceError(text: SourceError.cancelledText) }
         if rc != 0 {
             let core = Engine.lastError()
@@ -318,7 +333,7 @@ final class UploadStore: ObservableObject {
             if ns.domain == NSCocoaErrorDomain, ns.code == NSFileWriteOutOfSpaceError { throw named(ENOSPC, dest.deletingLastPathComponent().lastPathComponent) }
             throw error
         }
-        let part = dest.appendingPathExtension("part")
+        let part = dest.deletingLastPathComponent().appendingPathComponent("\(dest.lastPathComponent).\(UUID().uuidString.prefix(8)).part") // ends in .part: the leftover sweeps find a killed copy
         try? fm.removeItem(at: part)
         let rfd = open(src.path, O_RDONLY)
         guard rfd >= 0 else { throw SourceError(text: String(localized: "lecture impossible : \(src.lastPathComponent) (errno \(errno))")) }
@@ -505,6 +520,8 @@ struct RemoteSourceFile: Identifiable, Hashable {
     let rel: String
     let remotePath: String
     let size: Int64
+    /// Account slot (`1...8`) parsed from the backup folder name (`(user2)`..`(user8)`), default `1` (C2-G-4.1).
+    var user: Int = 1
 }
 
 enum SourceRemoteFiles {
@@ -582,7 +599,8 @@ enum SourceRemoteFiles {
                     case .success(let entries):
                         for entry in entries where AutoSaveSyncLogic.isSaveBackupFile(entry.rel, titleID: titleID) {
                             let fileName = (entry.rel as NSString).lastPathComponent
-                            collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileName, rel: entry.rel, remotePath: entry.path, size: entry.size))
+                            let user = AutoSaveSyncLogic.account(ofFolder: entry.rel)
+                            collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileName, rel: entry.rel, remotePath: entry.path, size: entry.size, user: user))
                         }
                     }
                 case .folder:
@@ -613,7 +631,8 @@ enum SourceRemoteFiles {
                         guard resolvedFile.hasPrefix(prefix) else { continue }
                         let rel = String(resolvedFile.dropFirst(prefix.count))
                         guard AutoSaveSyncLogic.isSaveBackupFile(rel, titleID: titleID) else { continue }
-                        collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileURL.lastPathComponent, rel: rel, remotePath: "SaveBackups/" + rel, size: Int64(vals?.fileSize ?? 0)))
+                        let user = AutoSaveSyncLogic.account(ofFolder: rel)
+                        collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileURL.lastPathComponent, rel: rel, remotePath: "SaveBackups/" + rel, size: Int64(vals?.fileSize ?? 0), user: user))
                     }
                 case .lan:
                     continue
@@ -689,7 +708,17 @@ enum SourceRemoteFiles {
         guard let src else { return .failure(SourceError(text: String(localized: "Source introuvable."))) }
         return await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            try? fm.removeItem(at: localURL)
+            let partURL = localURL.deletingLastPathComponent()
+                .appendingPathComponent("\(localURL.lastPathComponent).\(UUID().uuidString.prefix(8)).part")
+            try? fm.removeItem(at: partURL)
+            func promotePart() throws {
+                try fm.createDirectory(at: localURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: localURL.path) {
+                    _ = try fm.replaceItemAt(localURL, withItemAt: partURL)
+                } else {
+                    try fm.moveItem(at: partURL, to: localURL)
+                }
+            }
             switch src.kind {
             case .sftp:
                 guard let cfg = src.sftp, cfg.isComplete, !cfg.hostKey.isEmpty,
@@ -697,14 +726,20 @@ enum SourceRemoteFiles {
                     return .failure(SourceError(text: String(localized: "Identifiants SFTP manquants.")))
                 }
                 let passphrase = SFTPSecrets.get(source: src.id, field: "passphrase")
-                let rc = cancel.bridgingToCore(partPath: localURL.path, total: file.size, progress: progress) { flag in
-                    SFTP.download(cfg, secret: secret, passphrase: passphrase, remote: file.remotePath, part: localURL.path, cancel: flag)
+                let rc = cancel.bridgingToCore(partPath: partURL.path, total: file.size, progress: progress) { flag in
+                    SFTP.download(cfg, secret: secret, passphrase: passphrase, remote: file.remotePath, part: partURL.path, cancel: flag)
                 }
                 guard rc == 0 else {
-                    try? fm.removeItem(at: localURL)
+                    try? fm.removeItem(at: partURL)
                     if rc == SFTP.cancelled { return .failure(SourceError(text: SourceError.cancelledText)) }
                     let msg = Engine.lastError()
                     return .failure(SourceError(text: msg.isEmpty ? String(localized: "Téléchargement impossible.") : msg))
+                }
+                do {
+                    try promotePart()
+                } catch {
+                    try? fm.removeItem(at: partURL)
+                    return .failure(SourceError(text: error.localizedDescription))
                 }
                 progress?(file.size, file.size)
                 return .success(localURL)
@@ -726,14 +761,16 @@ enum SourceRemoteFiles {
                 var copyResult: Result<URL, SourceError> = .failure(SourceError(text: String(localized: "Copie impossible.")))
                 NSFileCoordinator().coordinate(readingItemAt: sourceURL, options: [], error: &coordError) { readable in
                     do {
-                        try Self.copyChunked(from: readable, to: localURL, total: file.size, cancel: cancel, progress: progress)
+                        try Self.copyChunked(from: readable, to: partURL, total: file.size, cancel: cancel, progress: progress)
+                        try promotePart()
                         copyResult = .success(localURL)
                     } catch {
-                        try? fm.removeItem(at: localURL)
+                        try? fm.removeItem(at: partURL)
                         copyResult = .failure((error as? SourceError) ?? SourceError(text: error.localizedDescription))
                     }
                 }
                 if let coordError {
+                    try? fm.removeItem(at: partURL)
                     return .failure(SourceError(text: coordError.localizedDescription))
                 }
                 return copyResult
@@ -755,10 +792,14 @@ enum SourceRemoteFiles {
         var done: Int64 = 0
         while true {
             if cancel.isSet { throw SourceError(text: SourceError.cancelledText) }
-            let chunk = try input.read(upToCount: 1 << 20) ?? Data()
-            if chunk.isEmpty { break }
-            try output.write(contentsOf: chunk)
-            done += Int64(chunk.count)
+            let count: Int = try autoreleasepool {
+                let chunk = try input.read(upToCount: 1 << 20) ?? Data()
+                if chunk.isEmpty { return 0 }
+                try output.write(contentsOf: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+            done += Int64(count)
             progress?(done, max(total, done))
         }
     }
@@ -776,9 +817,11 @@ enum AutoSaveSync {
     /// A pass is under way (its listing, or its uploads): a second trigger (back to the foreground) waits for the next one.
     private static var syncing = false
 
-    static func syncPendingSavesIfEnabled(library: LibraryStore, chain: ChainRunner) {
-        guard !chain.running, !ExportedGame.isPlayer else { return }
-        sync(games: library.games.map { (id: $0.id, name: $0.name) }, snapshotFirst: false)
+    /// The task is over once the uploads are under way (`BackgroundTransfer` then keeps the app alive); nil: nothing was started.
+    @discardableResult
+    static func syncPendingSavesIfEnabled(library: LibraryStore, chain: ChainRunner) -> Task<Void, Never>? {
+        guard !chain.running, !ExportedGame.isPlayer else { return nil }
+        return sync(games: library.games.map { (id: $0.id, name: $0.name) }, snapshotFirst: false)
     }
 
     /// The exported app's pass (`ExportedGame.isPlayer`): its one game, never while it runs.  A player has no launch maintenance, so the
@@ -795,18 +838,31 @@ enum AutoSaveSync {
         return UploadStore.shared.targets.first { $0.id == targetId }
     }
 
-    private static func sync(games: [(id: String, name: String)], snapshotFirst: Bool) {
-        guard !syncing, let targetId = target?.id else { return }
+    @discardableResult
+    private static func sync(games: [(id: String, name: String)], snapshotFirst: Bool) -> Task<Void, Never>? {
+        guard !syncing, let targetId = target?.id else { return nil }
         let stamps = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
         syncing = true
-        Task {
+        return Task {
             // every game's manifests are read off the main thread (this runs at each return to the foreground)
-            let latest = await Task.detached(priority: .utility) {
-                if snapshotFirst { for g in games { _ = Saves.snapshot(titleID: g.id, origin: .auto) } }
-                return games.compactMap { g in Saves.snapshots(for: g.id).first.map { (game: g, snap: $0) } }
+            let latest = await Task.detached(priority: .utility) { () -> [(game: (id: String, name: String), user: Int, snap: Saves.Snapshot)] in
+                // C2-C-3.17: sync every account slot 1..8 that has a save, not only account 1.
+                // C2-C-1.11: skip snapshots with 0 files (`jksv_export` refuses an empty directory).
+                var out: [(game: (id: String, name: String), user: Int, snap: Saves.Snapshot)] = []
+                for g in games {
+                    for slot in 1...AccountUsersLogic.maxUsers {
+                        if snapshotFirst, Saves.hasLiveSaveData(g.id, user: slot) {
+                            _ = Saves.snapshot(titleID: g.id, user: slot, origin: .auto)
+                        }
+                        if let snap = Saves.snapshots(for: g.id, user: slot).first, snap.fileCount > 0 {
+                            out.append((game: g, user: slot, snap: snap))
+                        }
+                    }
+                }
+                return out
             }.value
             var pending = latest.filter { item in
-                let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
+                let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id, user: item.user)
                 return AutoSaveSyncLogic.needsSync(titleID: item.game.id, latestSnapDate: item.snap.date, lastSyncedStamp: stamps[key])
                     && !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save)
             }
@@ -816,7 +872,7 @@ enum AutoSaveSync {
             @MainActor func next() {
                 while inFlight < maxConcurrent, !pending.isEmpty {
                     let item = pending.removeFirst()
-                    let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
+                    let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id, user: item.user)
                     let snapStamp = item.snap.date.timeIntervalSince1970
                     // `upload` refuses without calling back (the same upload already running, the source gone, a refused file): not waited for
                     guard !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save) else { continue }
@@ -846,11 +902,17 @@ enum AutoSaveSync {
             return
         }
         Task {
-            let snap = await Task.detached(priority: .userInitiated) { () -> Saves.Snapshot? in
-                _ = Saves.snapshot(titleID: titleID, origin: .auto)
-                return Saves.snapshots(for: titleID).first
+            let result = await Task.detached(priority: .userInitiated) { () -> (slot: Int, snap: Saves.Snapshot?, failure: String?) in
+                let slot = Saves.activeUser(for: titleID)
+                if case .failed(let reason) = Saves.snapshotOutcome(titleID: titleID, user: slot, origin: .auto) { return (slot, nil, reason) }
+                return (slot, Saves.snapshots(for: titleID, user: slot).first, nil)
             }.value
-            guard let snap else {
+            // an older copy must not go in its place and be announced as sent
+            if let reason = result.failure {
+                onDone(false, String(localized: "Copie impossible : \(reason)"))
+                return
+            }
+            guard let snap = result.snap else {
                 onDone(false, String(localized: "Aucune sauvegarde à envoyer : joue d'abord une partie."))
                 return
             }
@@ -858,7 +920,8 @@ enum AutoSaveSync {
                 onDone(false, String(localized: "Un envoi de cette sauvegarde est déjà en cours."))
                 return
             }
-            let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: titleID)
+            let baseKey = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: titleID)
+            let key = result.slot > 1 ? "\(baseKey)#u\(result.slot)" : baseKey
             let stamp = snap.date.timeIntervalSince1970
             UploadStore.shared.upload(file: snap.payload, kind: .save, title: name, components: UploadStore.components(for: snap), to: targetId) { ok in
                 if ok {
@@ -866,7 +929,10 @@ enum AutoSaveSync {
                     current[key] = stamp
                     UserDefaults.standard.set(current, forKey: stampsKey)
                 }
-                onDone(ok, ok ? String(localized: "Sauvegarde envoyée sur la NAS.") : (UploadStore.shared.last?.text ?? String(localized: "Envoi impossible.")))
+                let last = UploadStore.shared.last.flatMap { $0.key == UploadStore.key(file: snap.payload, kind: .save) ? $0 : nil }
+                onDone(ok, ok ? String(localized: "Sauvegarde envoyée sur la NAS.")
+                    : last?.ok == true ? String(localized: "Sauvegarde envoyée, mais tes autres appareils ne sont pas prévenus : renvoie-la.")
+                    : (last?.text ?? String(localized: "Envoi impossible.")))
             }
             // refused before starting (no callback): say why
             if !UploadStore.shared.isRunning(file: snap.payload, kind: .save) {
@@ -902,7 +968,13 @@ struct NASLink: Codable, Equatable {
     nonisolated func write(to url: URL) -> Bool {
         guard let data = try? JSONEncoder().encode(self) else { return false }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        return (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil
+        guard (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil else { return false }
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
     }
 
     /// Any link left in Documents (an export stopped by a crash, a copy an older exported app made): removed.

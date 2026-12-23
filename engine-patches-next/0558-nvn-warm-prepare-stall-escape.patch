@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): nvn_mtl.m: stall-escape state (stall_ms, WarmPrepareState) added after the head/warm_order setup of warm_prepare; workers call g_warm_task_hook(i) + warm_task_c(ordered[i], st) (cascade of 0412)
 From 685723fa130a5ff984d2705d239d0270cdee33b6 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:22:30 +0100
@@ -12,7 +13,7 @@ Subject: [PATCH] 0558: nvn warm prepare stall escape
  create mode 100644 dm/gfx/tests/t_pso_warm_stall.m
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index ce88a2a..3cefe81 100644
+index f50d8808..812de7f5 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -387,10 +387,15 @@ static uint64_t dva_interval_ns(void) {   // DM_PSO_ARCHIVE_SECS, or the file's
@@ -31,7 +32,7 @@ index ce88a2a..3cefe81 100644
      uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), iv = dva_interval_ns();
      if (!now && t - g_dva_last_ser_ns < iv) { os_unfair_lock_lock(&g_dva_lk); dva_schedule((iv - (t - g_dva_last_ser_ns)) / 1000000ull + 50); os_unfair_lock_unlock(&g_dva_lk); return; }
      // A TIMED write (now == 0; the ends the host controls pass now = 1) must not hold the serialization gate while the game needs a pipeline: the gate holds every new compile back until the
-@@ -18917,7 +18922,7 @@ static void ser_compile_enter(int plain) {
+@@ -19939,7 +19944,7 @@ static void ser_compile_enter(int plain) {
  }
  static void ser_compile_begin(void) { ser_compile_enter(0); }
  static void plain_compile_begin(void) { ser_compile_enter(1); }
@@ -40,7 +41,7 @@ index ce88a2a..3cefe81 100644
  static void ser_compile_end(void) { ser_compile_leave(0); }
  static void plain_compile_end(void) { ser_compile_leave(1); }
  // A stuck capture must not stop every later compile behind a waiting write: after g_ser_wait_ms the write can proceed beside captures of other periods. An unresolved plain compile
-@@ -18928,14 +18933,19 @@ static void ser_compile_enter(int plain) {
+@@ -19950,14 +19955,19 @@ static void ser_compile_enter(int plain) {
  enum { SER_WAIT_MS = 2000, SER_TOOL_WAIT_MS = 120000 };
  static int g_ser_wait_ms = SER_WAIT_MS, g_ser_tool_wait_ms = SER_TOOL_WAIT_MS;
  static int ser_begin(void) {
@@ -68,7 +69,7 @@ index ce88a2a..3cefe81 100644
      return plain;
  }
  // An optional windowed write must be ready to serialize now. Leave the current period in place if play has resumed or any compile is still under way.
-@@ -20923,6 +20933,26 @@ @implementation WarmTask @end
+@@ -22339,6 +22349,26 @@ @implementation WarmTask @end
  @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
  @implementation WarmLoad @end
  static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
@@ -95,8 +96,8 @@ index ce88a2a..3cefe81 100644
  static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
  static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0, g_warm_avail_next_ns;
  static _Atomic int g_warm_budget_active, g_warm_mp_level;
-@@ -21126,7 +21156,7 @@ static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compac
-     return 0;
+@@ -22834,7 +22864,7 @@ static int warm_keys_verify_hit(WarmKeyRec *r) {
+     return 1;
  }
  static void warm_load_begin(void) {
 -    g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
@@ -104,7 +105,7 @@ index ce88a2a..3cefe81 100644
      atomic_store(&g_warm_done, 0);
      atomic_store(&g_warm_capped, 0); atomic_store(&g_warm_budget_stop, 0);
      atomic_store(&g_warm_budget_active, 0); atomic_store(&g_warm_mp_level, 0); atomic_store(&g_warm_avail_floor, 0); atomic_store(&g_warm_mp0, 0);
-@@ -21161,6 +21191,7 @@ static int warm_stale_vs(NSString *key, uint8_t stage, NSMutableSet<NSString *>
+@@ -22869,6 +22899,7 @@ static int warm_stale_vs(NSString *key, uint8_t stage, NSMutableSet<NSString *>
  static NvShader *warm_shader_z(NSString *key, int stage, int zero, uint32_t dev_gen) {
      NSString *ck = shcache_key(key, stage, zero);
      os_unfair_lock_lock(&g_warm_dict_lock);
@@ -112,14 +113,16 @@ index ce88a2a..3cefe81 100644
      id sh = g_warm_dict[ck];
      if (sh) { os_unfair_lock_unlock(&g_warm_dict_lock); return sh == NSNull.null ? nil : sh; }
      WarmLoad *load = g_warm_loads[ck];
-@@ -21178,10 +21209,12 @@ static int warm_stale_vs(NSString *key, uint8_t stage, NSMutableSet<NSString *>
+@@ -22886,11 +22917,13 @@ static int warm_stale_vs(NSString *key, uint8_t stage, NSMutableSet<NSString *>
      if (!compile_only && n && n->stage == 0 && n->has_pull && !n->layer_out && hybrid_on()) pull_load(n);   // fully prepare before publishing
      if (n) g_warm_shaders++;
      os_unfair_lock_lock(&g_warm_dict_lock);
--    if (compile_only && g_warm_dict.count >= 2048) [g_warm_dict removeAllObjects];   // bound transient shader footprint during large compile-only scans
+-    NSUInteger dict_cap = (TARGET_OS_IPHONE || small_working_set(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0)) ? 2048 : 8192;
+-    if (compile_only && g_warm_dict.count >= dict_cap) [g_warm_dict removeAllObjects];   // bound transient shader footprint during large compile-only scans
 -    g_warm_dict[ck] = n ?: (id)NSNull.null;
 +    if (g_warm_dict) {
-+        if (compile_only && g_warm_dict.count >= 2048) [g_warm_dict removeAllObjects];   // bound transient shader footprint during large compile-only scans
++        NSUInteger dict_cap = (TARGET_OS_IPHONE || small_working_set(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0)) ? 2048 : 8192;
++        if (compile_only && g_warm_dict.count >= dict_cap) [g_warm_dict removeAllObjects];   // bound transient shader footprint during large compile-only scans
 +        g_warm_dict[ck] = n ?: (id)NSNull.null;
 +    }
      load->shader = n;
@@ -128,9 +131,9 @@ index ce88a2a..3cefe81 100644
      dispatch_group_leave(load->done);
      os_unfair_lock_unlock(&g_warm_dict_lock);
      return n;
-@@ -21374,19 +21407,22 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
- static void warm_run_later(WarmLater *wl) {
-     @autoreleasepool { warm_compile_capture(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1); }
+@@ -23106,19 +23139,22 @@ static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
+     }
+     return 1;
  }
 -static void warm_task(WarmTask *t) {
 +static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
@@ -151,19 +154,19 @@ index ce88a2a..3cefe81 100644
 +            NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
 +            if (warm_task_abort_mid(st)) return;
 +            NSError *e = nil;
+             int offs[2];
+             int noff = warm_compute_offs(cs, g_pre_tool || pool_mark_skip_mode() != 0, offs);
              if (compile_only) {
-                 MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
-                 if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
-@@ -21403,7 +21439,7 @@ static void warm_task(WarmTask *t) {
-             id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
-             if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-             if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
--            else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
-+            else if (ps && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+@@ -23153,7 +23189,7 @@ static void warm_task(WarmTask *t) {
+                 id ps = cs ? cps_new_b(cs->fn, offs[vi], &e) : nil;   // the common pipelines (g_cps): probe/startup and, for pool-marked kernels, steady-frame
+                 if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+                 if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
+-                else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->off = offs[vi]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
++                else if (ps && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 2; item->off = offs[vi]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+             }
              g_warm_done++; return;
          }
-         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
-@@ -21411,6 +21447,7 @@ static void warm_task(WarmTask *t) {
+@@ -23162,6 +23198,7 @@ static void warm_task(WarmTask *t) {
          NSString *vs_ck = shcache_key(t->vkey, sk.vs_stage, zero);
          if (t->kind == 3) {
              NvShader *ts = t->tkey ? warm_shader_z(t->tkey, 3, zero, gen) : nil;
@@ -171,7 +174,7 @@ index ce88a2a..3cefe81 100644
              if (vs && vs->stage == 4 && vs->mesh_kind == 2 && vs->fn &&
                  (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
                  (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
-@@ -21437,17 +21474,17 @@ static void warm_task(WarmTask *t) {
+@@ -23194,17 +23231,17 @@ static void warm_task(WarmTask *t) {
                  }
                  id<MTLRenderPipelineState> ps = mtk_build(&sk.k, ts, vs, fs, &error, NULL);
                  if (ps && g_pre_tool) g_warm_mps++;   // the prebuild tool: captured for the archive, nothing kept
@@ -192,7 +195,7 @@ index ce88a2a..3cefe81 100644
              @autoreleasepool {
                  [row getBytes:&sk length:sizeof sk];
                  if (!vs || (t->fkey.length && !fs)) { g_warm_done++; continue; }
-@@ -21485,18 +21522,20 @@ static void warm_task(WarmTask *t) {
+@@ -23248,18 +23285,20 @@ static void warm_task(WarmTask *t) {
                  g_warm_done++;
                  if (!ps) { g_pre_warm_failed++; MLOG("[RED] background render pipeline creation failed: %s", e.localizedDescription.UTF8String); continue; }
                  if (g_pre_tool) { g_warm_rps++; continue; }   // the prebuild tool: the base is in the serializer; keep nothing
@@ -214,7 +217,7 @@ index ce88a2a..3cefe81 100644
      int compile_only = atomic_load(&g_warm_compile_only);
      if (walked_all && !partial && (g_warm_rps + g_warm_cps + g_warm_mps)) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
      MLOG("pipeline prewarm %s: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu%s",
-@@ -21514,7 +21553,7 @@ static void warm_finish_ex(int walked_all, int keep_dict) {
+@@ -23277,7 +23316,7 @@ static void warm_finish_ex(int walked_all, int keep_dict) {
      // All warm tasks have joined. WarmItems retain published shaders until the submit thread claims them.
      // Drop negative results too: demand loading keeps its existing retry behavior, independent of the warm dictionary.
      if (!keep_dict) {
@@ -223,7 +226,7 @@ index ce88a2a..3cefe81 100644
          os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
      }
      if (!g_pre_tool && !atomic_load(&g_warm_bg)) {
-@@ -21590,9 +21629,28 @@ static int prepare_percent(void) {
+@@ -23408,11 +23447,26 @@ static int prepare_percent(void) {
  }
  // The lines a task stands for: a render task is one line per pipeline of its pair (every one is counted into g_warm_done), any other task one line
  static long warm_task_lines(const WarmTask *t) { return t->kind == 1 ? (long)t->rs.count : 1; }
@@ -242,19 +245,28 @@ index ce88a2a..3cefe81 100644
 +    if (v > 600000) v = 600000;
 +    return (uint64_t)v;
 +}
- // head: how many of the tasks, from the first, this step builds (all of them unless DM_PSO_PREPARE_PERCENT split the list); lines: the lines those tasks stand for, the screen's total
- static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
-     int workers = prepare_workers(); long n = head;
+ typedef struct {
+     long done0, total;
+     uint64_t t0, built0, arch0, reused0, spec0;
+     uint64_t shaders0, rps0, cps0, hits0, comp0;
+-    int workers, shown;
++    int workers, shown, detached;
+ } warm_prog_t;
+ static void warm_prog_begin(warm_prog_t *p, long total) {
+     memset(p, 0, sizeof *p);
+@@ -23433,31 +23487,71 @@ static long warm_prog_done(const warm_prog_t *p) {
+ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+     NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
+     long n = (long)ordered.count;
 +    uint64_t stall_ms = prepare_stall_ms();
 +    atomic_store(&g_warm_prepare_detached, 0);
 +    WarmPrepareState *st = [WarmPrepareState new];
-+    st->live_workers = workers; st->lock = OS_UNFAIR_LOCK_INIT;
-     uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
-     arch_batch_begin();
++    st->live_workers = prog->workers; st->lock = OS_UNFAIR_LOCK_INIT;
      warm_later_reset();
-@@ -21601,21 +21659,57 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+     atomic_store(&g_warm_defer_on, 1);
+     __block _Atomic long next = 0;
      dispatch_group_t g = dispatch_group_create();
-     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+     for (int w = 0; w < prog->workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
          for (;;) {
 -            if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
 +            if (warm_task_abort(st) || warm_budget_exceeded()) break;
@@ -262,11 +274,11 @@ index ce88a2a..3cefe81 100644
              if (wl) { warm_run_later(wl); continue; }
              long i = warm_claim_index(&next, n);
              if (i < 0) break;
--            warm_task(tasks[(NSUInteger)i]);
+-            warm_task(ordered[(NSUInteger)i]);
 -        }
 -        for (WarmLater *wl; !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
 +            if (g_warm_task_hook) g_warm_task_hook(i);
-+            warm_task_c(tasks[(NSUInteger)i], st);
++            warm_task_c(ordered[(NSUInteger)i], st);
 +        }
 +        for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
 +        os_unfair_lock_lock(&st->lock);
@@ -274,18 +286,20 @@ index ce88a2a..3cefe81 100644
 +        else st->live_workers--;
 +        os_unfair_lock_unlock(&st->lock);
      });
--    int shown = 0;
-+    int shown = 0, detached = 0;
-+    long last_done = atomic_load(&g_warm_done);
-+    uint64_t last_progress = t0, stop_t0 = 0;
++    long last_done = warm_prog_done(prog);
++    uint64_t last_progress = bp_now(), stop_t0 = 0;
      while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
          // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes)
--        uint64_t el = bp_now() - t0; long done = g_warm_done; double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
-+        uint64_t now = bp_now(), el = now - t0; long done = atomic_load(&g_warm_done); double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
+-        uint64_t el = bp_now() - prog->t0;
++        uint64_t now = bp_now(), el = now - prog->t0;
+         long done = warm_prog_done(prog);
+         double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
 +        if (done != last_done) { last_done = done; last_progress = now; }
-         if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
--        if (shown) front_progress("Preparing shaders", g_warm_done, lines);
-+        if (shown) front_progress("Preparing shaders", done, lines);
+         if (!prog->shown && el >= 500000000ull && rest >= 3e8) {
+             prog->shown = 1;
+             MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
+         }
+         if (prog->shown) front_progress("Preparing shaders", done, prog->total);
 +        int stopping = atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown);
 +        if (stopping && !stop_t0) stop_t0 = now;
 +        long cur_next = atomic_load(&next);
@@ -301,34 +315,34 @@ index ce88a2a..3cefe81 100644
 +            os_unfair_lock_unlock(&st->lock);
 +            pthread_mutex_lock(&g_ser_mu); pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu);
 +            atomic_store(&g_warm_prepare_detached, 1);
-+            detached = 1;
++            prog->detached = 1;
 +            if (stop_break && !stall_break) {
 +                MLOG("pipeline prepare: stopping (%ld of %ld lines done) with %d worker(s) still in Metal; detaching after %.0f ms",
-+                     done, lines, inflight, (now - stop_t0) / 1e6);
++                     done, prog->total, inflight, (now - stop_t0) / 1e6);
 +            } else if (cur_next >= n) {
 +                MLOG("pipeline prepare: all %ld tasks handed out (%ld of %ld lines done); %ld line(s) still stalled after %.1f s (DM_PSO_PREPARE_STALL_MS=%llu): continuing to first frame while stuck compiles finish in the background",
-+                     n, done, lines, lines > done ? lines - done : 0, (now - last_progress) / 1e9, (unsigned long long)stall_ms);
++                     n, done, prog->total, prog->total > done ? prog->total - done : 0, (now - last_progress) / 1e9, (unsigned long long)stall_ms);
 +            } else {
 +                MLOG("pipeline prepare: %ld of %ld tasks handed out (%ld of %ld lines done); %ld line(s) still stalled after %.1f s (2x DM_PSO_PREPARE_STALL_MS=%llu): continuing to first frame while stuck compiles finish in the background",
-+                     cur_next, n, done, lines, lines > done ? lines - done : 0, (now - last_progress) / 1e9, (unsigned long long)stall_ms);
++                     cur_next, n, done, prog->total, prog->total > done ? prog->total - done : 0, (now - last_progress) / 1e9, (unsigned long long)stall_ms);
 +            }
 +            break;
 +        }
      }
      atomic_store(&g_warm_defer_on, 0);
      warm_later_reset();
-@@ -21624,8 +21718,9 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+@@ -23471,8 +23565,9 @@ static void warm_prog_end(const warm_prog_t *prog, long cached_lines) {
      char again[64] = "";   // only a compacting start captures bases again
      if (g_compact_enabled) snprintf(again, sizeof again, " (%d of them captured again for the compaction)", (int)g_compact_bases);
-     long done = atomic_load(&g_warm_done);
+     long done = warm_prog_done(prog);
 -    char stopped[64] = "";
 +    char stopped[96] = "";
-     if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, lines);
-+    else if (detached) snprintf(stopped, sizeof stopped, " (detached with stalled compiles in background)");
-     char co_info[96] = "";
-     if (atomic_load(&g_warm_compile_only))
-         snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled",
-@@ -21811,7 +21906,7 @@ static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
+     if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, prog->total);
++    else if (prog->detached) snprintf(stopped, sizeof stopped, " (detached with stalled compiles in background)");
+     char co_info[144] = "";
+     if (atomic_load(&g_warm_compile_only)) {
+         uint64_t hits = cached_lines ? atomic_load(&g_warm_arch_hits) : atomic_load(&g_warm_arch_hits) - prog->hits0;
+@@ -23679,7 +23774,7 @@ static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
      atomic_store(&g_warm_defer_on, 0);
      warm_later_reset();
      arch_flush_wait();   // with the C and M rows' captures, which the harvest queue makes after g: nothing is left for mtl_arch_save at exit
@@ -337,7 +351,7 @@ index ce88a2a..3cefe81 100644
      os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
      if (g_warm_rps + g_warm_cps + g_warm_mps) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }
      MLOG("pipeline prebuild: the prewarm lists' %ld lines in %.1f s: %llu render pipelines (bases %llu compiled, %llu already archived), %llu compute, %llu mesh, %d failed",
-@@ -22551,7 +22646,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -24439,7 +24534,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
              if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
              MLOG("pipeline prewarm tail: stopped after %ld of %ld tasks, %.1f s (the process or the graphics are ending): the rest is built at the next start or on demand", ran, n - from - skipping, (bp_now() - t0) / 1e9);
              if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
@@ -346,21 +360,30 @@ index ce88a2a..3cefe81 100644
          }
      } });
  }
-@@ -22602,11 +22697,12 @@ static void warm_start(void) {
-         uint64_t th0 = bp_now();
-         if (lines) warm_prepare(tasks, head, head_lines);
-         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
+@@ -24589,12 +24684,12 @@ static void warm_start(void) {
+             uint64_t th0 = bp_now();
+             if (lines) warm_prepare(tasks, head, head_lines);
+             else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
+-            if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
++            if (atomic_load(&g_warm_stop)) { warm_dict_clear(); atomic_store(&g_warm_running, 0); return; }   // the process is ending: what is left is built at the next start
+             if (split) MLOG("pipeline prepare: head %ld of %ld lines done in %.2f s (DM_PSO_PREPARE_PERCENT=%d); tail %ld lines: %s", (long)atomic_load(&g_warm_done), head_lines, (bp_now() - th0) / 1e9, pct,
+                             lines - head_lines, tail ? "starts after the prebuild" : "skipped");
+             tail_tasks = tasks; tail_head = head; tail_head_lines = head_lines; tail_total_lines = lines;
+         }
 -        if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
 +        if (atomic_load(&g_warm_stop)) { warm_dict_clear(); atomic_store(&g_warm_running, 0); return; }   // the process is ending: what is left is built at the next start
-         if (split) MLOG("pipeline prepare: head %ld of %ld lines done in %.2f s (DM_PSO_PREPARE_PERCENT=%d); tail %ld lines: %s", (long)atomic_load(&g_warm_done), head_lines, (bp_now() - th0) / 1e9, pct,
-                         lines - head_lines, tail ? "starts after the prebuild" : "skipped");
          warm_finish_ex(!split, tail);   // a split prewarm has not asked for every line: no archive sweep, and the tail keeps the shader dictionary
+         if (use_kcache && new_recs.count && !atomic_load(&g_warm_stop)) {
+             // Save newly recorded manifests only after warm_finish() flushed/adopted newly compiled archives and saved arch_compat.tsv.
+@@ -24603,6 +24698,7 @@ static void warm_start(void) {
+             warm_keys_save(save_list);
+         }
          @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
 +        if (tail && atomic_load(&g_warm_prepare_detached)) warm_dict_reset();
-         if (tail) warm_tail_start(tasks, head, pct, head_lines, lines);
+         if (tail) warm_tail_start(tail_tasks, tail_head, pct, tail_head_lines, tail_total_lines);
          return;
      }
-@@ -22620,7 +22716,7 @@ static void warm_start(void) {
+@@ -24616,7 +24712,7 @@ static void warm_start(void) {
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
          for (WarmTask *t in tasks) { if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
          if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) warm_finish();
@@ -370,10 +393,10 @@ index ce88a2a..3cefe81 100644
  }
  static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index b937346..9a57919 100644
+index 2a3e4eaa..968b0d98 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -399,7 +399,12 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -408,7 +408,12 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_shcache = nil; g_builtin = nil; g_builtin_lib = nil;
      rtp_teardown();
      g_c1_banks = nil; g_c1_full = nil; g_c1_full_valid = 0; g_cb_ext = nil;
@@ -388,10 +411,10 @@ index b937346..9a57919 100644
      g_warm_later = nil;
      pthread_mutex_unlock(&g_fn_mu);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 8eb730b..31aa960 100644
+index 2d244880..f8a6555a 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1632,3 +1632,10 @@ t_prep_libs: t_prep_libs.m $(MTL_T_DEP)
+@@ -1643,3 +1643,10 @@ t_prep_libs: t_prep_libs.m $(MTL_T_DEP)
  .PHONY: check_t_prep_libs
  check_t_prep_libs: t_prep_libs
  	MTL_DEBUG_LAYER=1 ./t_prep_libs && MTL_DEBUG_LAYER=1 ./t_prep_libs off
@@ -404,7 +427,7 @@ index 8eb730b..31aa960 100644
 +	MTL_DEBUG_LAYER=1 ./t_pso_warm_stall
 diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
 new file mode 100644
-index 0000000..11ab57e
+index 00000000..11ab57e6
 --- /dev/null
 +++ b/dm/gfx/tests/t_pso_warm_stall.m
 @@ -0,0 +1,209 @@
@@ -617,6 +640,3 @@ index 0000000..11ab57e
 +        return failed ? 1 : 0;
 +    }
 +}
--- 
-2.54.0 (Apple Git-157)
-

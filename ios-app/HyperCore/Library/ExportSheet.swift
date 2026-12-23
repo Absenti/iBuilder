@@ -15,7 +15,10 @@ struct ExportSheet: View {
     @State private var withoutRomfs = false
     @State private var entitlements = ExportEntitlements()
     @State private var identity = ExportSettings.identityPresent
+    /// the Miis and system archives of this app go in the IPA
+    @State private var withSystem = false
     @State private var confirmBig = false
+    @State private var confirmUnfinished = false
     @State private var didDefault = false
     @State private var didDefaultShaders = false
     @State private var didDefaultRomfs = false
@@ -87,16 +90,31 @@ struct ExportSheet: View {
         .preferredColorScheme(.dark)
         .environment(\.gameAccent, palette.bright)
         .environment(\.gameOnAccent, palette.onAccent)
-        .task { await reload() }
+        .task {
+            entitlements = .ofThisApp
+            await reload()
+        }
         .onChange(of: signing) { _, _ in
             guard !export.running else { return }
             Task { await reload() }
+        }
+        .onChange(of: chain.running) { _, running in
+            if !running && export.plan == nil && export.planError != nil && !export.running && !export.preparing {
+                Task { await reload() }
+            }
         }
         .confirmationDialog("Cet export est volumineux", isPresented: $confirmBig, titleVisibility: .visible) {
             Button("Exporter (\(byteText(totals.total)))", role: .destructive) { go() }
             Button("Annuler", role: .cancel) { }
         } message: {
-            Text("L'IPA fera environ \(byteText(totals.total)) et l'export en écrit jusqu'à \(byteText(totals.needed)) en comptant les fichiers temporaires.")
+            Text(bigText)
+        }
+        .confirmationDialog("Bibliothèque de shaders incomplète", isPresented: $confirmUnfinished, titleVisibility: .visible) {
+            Button("Exporter quand même", role: .destructive) { go() }
+            Button("Annuler", role: .cancel) { }
+        } message: {
+            // the size question too, when it would be asked: one dialog, not two in a row
+            Text([export.plan?.unfinishedShadersText, totals.total > askAbove ? bigText : nil].compactMap { $0 }.joined(separator: "\n\n"))
         }
         .interactiveDismissDisabled(export.running)
     }
@@ -160,7 +178,7 @@ struct ExportSheet: View {
 
         let appBytes = max(0, plan.app)
         let romfsBytes = (withoutRomfs && plan.canOmitRomfs) ? 0 : (embed && plan.romfsKind == "descriptor2" ? plan.romfsImageLen : plan.romfs)
-        let gameBytes = max(0, plan.game + romfsBytes)
+        let gameBytes = max(0, plan.game + romfsBytes + (withSystem ? plan.systemBytes : 0))
         let shadersBytes = withoutShaders ? 0 : max(0, plan.shaders)
         let sum = max(1, appBytes + gameBytes + shadersBytes)
 
@@ -388,17 +406,27 @@ struct ExportSheet: View {
         let chosen = nasTargets.first { $0.id == nasSourceId }
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                SectionLabel(title: "Sauvegarde NAS")
+                SectionLabel(title: "Sauvegarde NAS dans l'IPA")
                 InfoHintButton(
                     title: "Sauvegarde NAS dans l'app exportée",
                     message: "L'app exportée envoie ses sauvegardes sur cette NAS (dossier SaveBackups) après chaque partie, sans la reconfigurer : son adresse et la clé du serveur déjà vérifiée vont dans l'IPA. Sans le mot de passe dans l'IPA, l'app exportée le demande une seule fois et le garde dans son Trousseau."
                 )
+                Spacer(minLength: 4)
+                if chosen != nil {
+                    badge(String(localized: "Inclus dans l'IPA"), tint: palette.bright)
+                }
             }
+            Text(chosen != nil
+                 ? "L'adresse et la clé de cette NAS seront incluses dans l'IPA exporté pour synchroniser tes sauvegardes."
+                 : "Optionnel : inclut ta NAS dans l'IPA exporté pour que l'app autonome envoie ses sauvegardes après chaque partie.")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Text("NAS").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+                Text("Inclure une NAS").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
                 Spacer()
-                Picker("NAS", selection: $nasSourceId) {
-                    Text("Aucune").tag("")
+                Picker("Inclure une NAS", selection: $nasSourceId) {
+                    Text("Ne pas inclure").tag("")
                     ForEach(nasTargets) { s in Text(verbatim: s.name).tag(s.id) }
                 }
                 .pickerStyle(.menu)
@@ -410,7 +438,7 @@ struct ExportSheet: View {
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.dim)
                 Toggle(isOn: $nasWithSecret) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Inclure le mot de passe").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+                        Text("Inclure le mot de passe dans l'IPA").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
                         Text(nasWithSecret
                              ? "Le mot de passe (ou la clé) de la NAS est écrit dans l'IPA : ne partage jamais cet IPA."
                              : "L'app exportée demandera le mot de passe une fois.")
@@ -427,7 +455,7 @@ struct ExportSheet: View {
         .background(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                 .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(chosen != nil ? palette.bright.opacity(0.45) : Theme.line))
         )
     }
 
@@ -435,8 +463,8 @@ struct ExportSheet: View {
 
     private func packageOptionsCard(_ plan: ExportPlanInfo) -> some View {
         let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
-        let with = plan.totals(embedding: embed, withoutShaders: false, withoutRomfs: withoutRomfs).total
-        let without = plan.totals(embedding: embed, withoutShaders: true, withoutRomfs: withoutRomfs).total
+        let with = plan.totals(embedding: embed, withoutShaders: false, withoutRomfs: withoutRomfs, withSystem: withSystem).total
+        let without = plan.totals(embedding: embed, withoutShaders: true, withoutRomfs: withoutRomfs, withSystem: withSystem).total
         // a DirectArchive game's IPA only loses its small index: « sans » spares the image only when it would have been embedded
         let romfsSaved = plan.romfsKind == "descriptor2" ? (embed ? plan.romfsImageLen : 0) : plan.romfs
 
@@ -481,7 +509,7 @@ struct ExportSheet: View {
                             Spacer()
                             badge("DirectArchive · .nup", tint: Theme.muted)
                         }
-                        Text("Place \(plan.containers.first ?? String(localized: "le .nup")) dans les Documents de l'app exportée.")
+                        Text("Importe \(plan.containers.first ?? String(localized: "le .nup")) dans l'app exportée, avec son bouton d'import.")
                             .font(Theme.body(11))
                             .foregroundStyle(Theme.dim)
                     }
@@ -521,6 +549,26 @@ struct ExportSheet: View {
                         .foregroundStyle(Theme.warn)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            if plan.systemBytes > 0 {
+                Divider().overlay(Theme.line)
+                Toggle(isOn: $withSystem) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Mii et archives système")
+                                .font(Theme.body(14, .medium))
+                                .foregroundStyle(Theme.text)
+                            badge("+\(byteText(plan.systemBytes))", tint: Theme.muted)
+                        }
+                        Text("Ceux que tu as importés dans iBuilderNX : utiles aux jeux qui montrent des Mii ou lisent les polices de la console.")
+                            .font(Theme.body(11))
+                            .foregroundStyle(Theme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(SwitchToggleStyle(tint: palette.bright))
+                .accessibilityIdentifier("export-system-toggle")
             }
 
             Divider().overlay(Theme.line)
@@ -565,11 +613,12 @@ struct ExportSheet: View {
         )
     }
 
-    /// The plan is asked as a reference export: with « Sans RomFS.img » on for a .nsp/.xci game, its « placez son conteneur
-    /// (et prod.keys) » warning no longer applies (the exported app then asks only for RomFS.img).
+    /// The plan is asked as a reference export: with the game's image in the IPA, or written beside it (« Sans RomFS.img » for a .nsp/.xci game: the exported app then asks
+    /// only for RomFS.img), its « importe le jeu » warning does not apply.
     private func shownWarnings(_ plan: ExportPlanInfo) -> [String] {
-        guard withoutRomfs, plan.romfsKind == "descriptor2" else { return plan.warnings }
-        return plan.warnings.filter { !$0.contains("prod.keys") }
+        let unfinished = plan.unfinishedShadersText.map { [$0] } ?? []
+        let gameGoes = plan.romfsKind == "descriptor2" && (withoutRomfs || embed)
+        return unfinished + plan.otherWarnings.filter { !(gameGoes && ExportPlanInfo.saysGameStaysOut($0)) }.map(ExportPlanInfo.shown)
     }
 
     private func romfsToggleText(_ plan: ExportPlanInfo) -> String {
@@ -632,7 +681,7 @@ struct ExportSheet: View {
                 }
                 if let folder = export.resultFolder {
                     InfoRow(label: "Dossier", value: "Exports/\(folder.lastPathComponent)/", mono: true)
-                    Text("À importer dans l'app exportée (Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder.lastPathComponent)) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import.")
+                    Text("À importer dans l'app exportée (Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder.lastPathComponent)) : avec ses boutons d'import.")
                         .font(.hyper(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 if export.resultOmittedRomfs, let romfsURL = export.resultRomfs, FileManager.default.fileExists(atPath: romfsURL.path) {
@@ -763,9 +812,7 @@ struct ExportSheet: View {
                         .disabled(isUploading)
                     }
 
-                    Button {
-                        if totals.total > (2 << 30) { confirmBig = true } else { go() }
-                    } label: {
+                    Button { ask() } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold))
                             Text("Ré-exporter").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
@@ -784,9 +831,7 @@ struct ExportSheet: View {
                 let label = export.plan == nil
                     ? String(localized: "Exporter l'IPA")
                     : String(localized: "Exporter l'IPA (\(byteText(totals.total)))")
-                Button {
-                    if totals.total > (2 << 30) { confirmBig = true } else { go() }
-                } label: {
+                Button { ask() } label: {
                     HStack(spacing: 7) {
                         Image(systemName: "square.and.arrow.down").font(.system(size: 14, weight: .semibold))
                         Text(label).font(Theme.body(15, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
@@ -811,7 +856,19 @@ struct ExportSheet: View {
     // MARK: - Logic
 
     private var totals: (total: Int64, needed: Int64) {
-        export.plan?.totals(embedding: embed, withoutShaders: withoutShaders, withoutRomfs: withoutRomfs) ?? (0, 0)
+        export.plan?.totals(embedding: embed, withoutShaders: withoutShaders, withoutRomfs: withoutRomfs, withSystem: withSystem) ?? (0, 0)
+    }
+
+    /// Above it, the export asks first.
+    private let askAbove: Int64 = 2 << 30
+
+    private var bigText: String {
+        String(localized: "L'IPA fera environ \(byteText(totals.total)) et l'export en écrit jusqu'à \(byteText(totals.needed)) en comptant les fichiers temporaires.")
+    }
+
+    /// The export, after what it has to ask: an unfinished shader library no translator completes, a big IPA.
+    private func ask() {
+        if let plan = export.plan, !plan.translates, plan.unfinishedShadersText != nil { confirmUnfinished = true } else if totals.total > askAbove { confirmBig = true } else { go() }
     }
 
     private var canExport: Bool {
@@ -829,6 +886,7 @@ struct ExportSheet: View {
             embed: embed,
             withoutShaders: withoutShaders,
             withoutRomfs: (export.plan?.canOmitRomfs ?? false) && withoutRomfs,
+            withSystem: withSystem && (export.plan?.systemBytes ?? 0) > 0,
             entitlements: entitlements,
             nasLink: nasSourceId.isEmpty ? nil : NASLink.make(sourceId: nasSourceId, withSecret: nasWithSecret)
         )
@@ -841,10 +899,12 @@ struct ExportSheet: View {
         if !(export.plan?.canOmitRomfs ?? false) {
             withoutRomfs = false
         }
-        if let p = export.plan, p.romfsKind == "descriptor2", !embed, p.romfsImageLen <= embedDefaultLimit, !didDefault {
-            embed = p.romfsImageLen <= embedDefaultLimit && Engine.keysPresent
+        if let p = export.plan, !didDefault {
+            didDefault = true
+            if p.romfsKind == "descriptor2", !embed, p.romfsImageLen <= embedDefaultLimit {
+                embed = p.romfsImageLen <= embedDefaultLimit && Engine.keysPresent
+            }
         }
-        didDefault = true
         // RomFS first: leaving the game's files out may be enough to fit, and the shaders then stay in the IPA
         if let p = export.plan, !didDefaultRomfs {
             didDefaultRomfs = true
@@ -865,15 +925,6 @@ struct ExportSheet: View {
 
     private func note(_ text: Text, _ tint: Color) -> some View {
         text.font(.hyper(12)).foregroundStyle(tint).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func pill(_ title: LocalizedStringKey, _ symbol: String) -> some View {
-        Label(title, systemImage: symbol)
-            .font(.hyper(12, .semibold))
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(Capsule().fill(Theme.panel))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
-            .foregroundStyle(Theme.text)
     }
 }
 
@@ -931,7 +982,7 @@ private final class ExportDocumentPresenter: NSObject, UIDocumentPickerDelegate,
             self.presented = nil
         }
         guard presented == nil else { return }
-        guard let host = Self.topViewController(), !host.isBeingDismissed else {   // the top of the stack: it presents nothing
+        guard let host = TopPresenter.topViewController(), !host.isBeingDismissed else {   // the top of the stack: it presents nothing
             completion(false, String(localized: "Impossible d'ouvrir le sélecteur Fichiers."))
             return
         }
@@ -958,15 +1009,6 @@ private final class ExportDocumentPresenter: NSObject, UIDocumentPickerDelegate,
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         completion = nil
         presented = nil
-    }
-
-    private static func topViewController() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController
-        while let p = vc?.presentedViewController { vc = p }
-        return vc
     }
 }
 

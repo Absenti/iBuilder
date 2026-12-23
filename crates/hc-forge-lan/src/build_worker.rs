@@ -136,7 +136,9 @@ impl BuildWorker {
             fs::create_dir_all(parent)?;
         }
         if force || !pack.exists() {
-            let tmp = pack.with_extension(format!("img.tmp-{}", std::process::id()));
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = pack.with_extension(format!("img.tmp-{}-{seq}", std::process::id()));
             let _ = fs::remove_file(&tmp);
             if let Err(e) = compiler(req, &tmp) {
                 let _ = fs::remove_file(&tmp);

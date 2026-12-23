@@ -6,8 +6,10 @@ license.workspace = true
 description = "Preuve A/B du rendu .memoryless (§8) : métriques exactes (MAE, MSE, PSNR, rate_8, outliers_32), fenêtres 16x16 avec contrôle local 3x3, quatre portes et un verdict structuré. Lib pure, sans dépendance."
 
 [lib]
+doctest = false
 name = "hc_validate"
 
 [[bin]]
 name = "ab-check"
 path = "src/bin/ab_check.rs"
+test = false

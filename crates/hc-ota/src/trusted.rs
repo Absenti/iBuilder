@@ -199,9 +199,18 @@ pub struct Installed {
     pub record: InstalledPack,
 }
 
-/// Installe un pack authentifié sous `<docs>/games/<TitleID>/game.tsv` (atomique, tout ou rien, comme [`install`]) et l'inscrit au registre.
+/// Où vivent les profils installés, sous `Documents`: un dossier à eux, que la chaîne lit avant la table du bundle (`ibuilder_pipeline::profilepack`, le même nom).
+/// `Documents/games/<TitleID>` est le dossier du joueur (réglages, sauvegardes): aucun build n'y a jamais lu de profil.
+pub const PROFILES_DIR: &str = "profile-packs";
+
+/// `<docs>/profile-packs`: le dossier que [`install_trusted`] remplit, et contre lequel l'aperçu se fait (`install(…, &profiles_dir(docs), true)`).
+pub fn profiles_dir(docs: &Path) -> std::path::PathBuf {
+    docs.join(PROFILES_DIR)
+}
+
+/// Installe un pack authentifié sous `<docs>/profile-packs/<TitleID>/game.tsv` (atomique, tout ou rien, comme [`install`]) et l'inscrit au registre.
 pub fn install_trusted(docs: &Path, pack: &TrustedPack, now: u64) -> Result<Installed> {
-    let report = install(&pack.manifest, &docs.join("games"), false)?;
+    let report = install(&pack.manifest, &profiles_dir(docs), false)?;
     let profiles = report
         .entries
         .iter()

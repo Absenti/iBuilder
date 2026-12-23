@@ -1,19 +1,27 @@
-//! The Legend of Zelda: Breath of the Wild 1.9.0 (v1114112) main (01007EF00011E000): `FRAME_STEP` of `dm/games/01007EF00011E000/patches.py` (its `CUTS`, the 60 fps floor of the
-//! framework's interval, are data in `tables.rs`). The stubs give the game's VFR the host's step (setWaitVsyncInterval, VFR::updateInterval, the held-button counts), the host's render
-//! scale (state +0x10) the 3D views, and the screen shape (DM_SCREEN_ASPECT, a screen taller than 16:9: the output and layout sizes, the sead projection's vertical angle, the HUD
-//! at the screen's edges by `duo_anchor.c`, captures and the map).
+//! The Legend of Zelda: Breath of the Wild (01007EF00011E000): `MATCH_FRAME_STEP` and `MATCH_STUBS` of `dm/games/01007EF00011E000/patches.py`.
+//! Both rules use structural locators (no whole-function fingerprints or fixed build offsets):
+//! - VFR frame step: anchored on the unique caller of nn::oe::TryPopNotificationMessage
 
+#![allow(clippy::needless_range_loop)]
+//!   (sead::GameFrameworkNx::procFrame_), locating the framework vtable, interval controller,
+//!   ksys::VFR::updateInterval, sead::ControllerBase::updateDerivativeParams_, and Havok
+//!   world/body deactivation pacing sites.
+//! - render scale: anchored on the uking_dynamic_resolution_ratio shader uniform string.
+
+use crate::fde::Rel;
 use crate::matching::{Function, Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, orig_word, word_hex};
-use crate::{Fail, Res};
-use ibuilder_a64::asm::{self, addi, b, beq, bl, cbnzw, ldrx};
+use crate::stubs_games::{GamePort, word_hex};
+use crate::{Fail, Res, hx};
+use ibuilder_a64::asm::{self, b, bl, cbnzw, ldrx};
+use ibuilder_a64::cs;
+use std::collections::{HashMap, HashSet};
 
 pub static PORT: GamePort = GamePort {
     profile: "01007EF00011E000",
-    digest: "e6bf17645364f646",
+    digest: "adacc347ecfbf05e",
     frame_step: &[],
-    stubs: &[("cd57b23fa4bbad65803d9788c01821ee", render_step)],
+    stubs: &[],
     match_frame_step: &[(
         "main",
         &[RulePort {
@@ -22,403 +30,1312 @@ pub static PORT: GamePort = GamePort {
             locate: None,
         }],
     )],
-    match_stubs: &[],
+    match_stubs: &[(
+        "main",
+        &[RulePort {
+            stub: render_step,
+            find: None,
+            locate: Some(locate_render_scale),
+        }],
+    )],
 };
 
-const B5: [u32; 8] = [
-    0xbd401100, // ldr s0,[x8,#0x10]      render scale
-    0x1e202008, // fcmp s0,#0.0
-    0x540000ad, // b.le orig (+5)         not set
-    0x1e2e1001, // fmov s1,#1.0
-    0x1e212000, // fcmp s0,s1
-    0x54000040, // b.eq orig (+2)         1.0: the game's own scale
-    0x1e204008, // fmov s8,s0             the host's scale
-    0xf940ae88, // orig: ldr x8,[x20,#0x158]
-];
-const B6: [u32; 4] = [
-    0xb9401108, // ldr w8,[x8,#0x10]      render scale (float bits)
-    0x34000088, // cbz w8,skip (+4)       not set
-    0x52091908, // eor w8,w8,#0x3f800000
-    0x34000048, // cbz w8,skip (+2)       1.0
-];
-const B7: [u32; 27] = [
-    0xbd405a10, 0x1e202208, 0x54000320, 0xbd407611, 0x1e313851, 0x1e20c231, 0xbd407a12, 0x1e322220,
-    0x5400026a, // ratio on; aspect 16:9
-    0x2d534811, 0x1e2e1013, 0x1e332220, 0x540001e1, 0xbd407e13, 0x1e332240,
-    0x54000181, // near 1, far 10000
-    0x1e204202, // aspect = ratio
-    0xb940a009, 0x9104020a, 0x5280080b, 0xb840454c, 0x6b09019f, 0x540000a0, 0x7100056b,
-    0x54ffff81, // fovy widened already: done
-    0xbd405e11, 0x1e310821, // tan x k
-];
-const B8: [u32; 4] = [
-    0x1e220821, 0x52a87689, 0x1e270126,
-    0x1e265821, // fmul s1,s1,s2 (the original); mov w9,#0x43b40000 (360.0); fmov s6,w9; fmin s1,s1,s6
-];
-const B9: [u32; 15] = [
-    0xbd405a10, 0x1e202208, 0x540001a0, 0xbd405210, 0x1e302020,
-    0x5400014a, // ratio on (+0x58); s16 = the layout height (+0x50); the file's shorter
-    0xbd400471, 0xbd4016d2, 0x1e320a31, 0x1e20c231, 0x1e201012,
-    0x1e322a31, // s17 = |size.h x global sy| + 2
-    0x1e302220, 0x5400004b, 0x1e204201, // as tall as the screen: s1 = the layout height
-];
-const B10: [u32; 18] = [
-    0xbd405a10, 0x1e202208,
-    0x54000200, // ldr s16,[x16,#0x58] (ratio); fcmp s16,#0; b.eq the call (off)
-    0x2d414851, 0x2d425053, 0x1e313a73, 0x1e323a94,
-    0x1e341a73, // s19 = the picture's width / height
-    0xbd407614, 0x1e343a73, 0x1e20c273, 0x1e281014, 0x1e342260,
-    0x540000aa, // not 16:9 (|s19 - 16/9 (+0x74)| >= 0.125; 854 / 480 is 0.0014 off): the call
-    0xbd400471, 0xbd405e12, 0x1e321a31, 0xbd000471, // scale y /= k (+0x5c)
+fn signed(n: u32, bits: u32) -> i64 {
+    let n = n as i64;
+    if n & (1 << (bits - 1)) != 0 {
+        n - (1 << bits)
+    } else {
+        n
+    }
+}
+
+fn fn_of(starts: &[i64], functions: &HashMap<i64, i64>, addr: i64) -> Option<i64> {
+    let pos = starts.partition_point(|&s| s <= addr);
+    if pos > 0 {
+        let s = starts[pos - 1];
+        if s <= addr && addr < functions[&s] {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn relative(w: u32) -> Option<(u32, i64)> {
+    if w & 0x7c00_0000 == 0x1400_0000 {
+        return Some((0x03ff_ffff, signed(w & 0x3ff_ffff, 26) * 4));
+    }
+    if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
+        return Some((0x00ff_ffe0, signed((w >> 5) & 0x7_ffff, 19) * 4));
+    }
+    if w & 0x7e00_0000 == 0x3600_0000 {
+        return Some((0x0007_ffe0, signed((w >> 5) & 0x3fff, 14) * 4));
+    }
+    None
+}
+
+fn pc_relative(w: u32) -> bool {
+    relative(w).is_some() || w & 0x1f00_0000 == 0x1000_0000 || w & 0x3b00_0000 == 0x1800_0000
+}
+
+fn adrp_decode(w: u32, pc: i64) -> Option<(u32, i64)> {
+    if (w & 0x9f00_0000) != 0x9000_0000 {
+        return None;
+    }
+    let imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
+    Some((w & 31, (pc & !0xfff) + (signed(imm, 21) << 12)))
+}
+
+fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
+    let o = usize::try_from(at).ok()?;
+    let b = img.get(o..o.checked_add(8)?)?;
+    let w0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
+    let w1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    if (w0 & 0x9f00_0000) != 0x9000_0000 || (w1 & 0xff80_0000) != 0x9100_0000 {
+        return None;
+    }
+    let rd = w0 & 0x1f;
+    if (w1 & 0x1f) != rd || ((w1 >> 5) & 0x1f) != rd {
+        return None;
+    }
+    let imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3);
+    let page = (at & !0xfff) + (signed(imm, 21) << 12);
+    let mut off = ((w1 >> 10) & 0xfff) as i64;
+    if ((w1 >> 22) & 1) != 0 {
+        off <<= 12;
+    }
+    Some(page + off)
+}
+
+fn read_u32(img: &[u8], at: i64) -> Result<u32, MatchError> {
+    let o = usize::try_from(at).map_err(|_| MatchError(format!("BotW: bad offset {}", hx(at))))?;
+    let b = img
+        .get(o..o + 4)
+        .ok_or_else(|| MatchError(format!("BotW: offset {} out of range", hx(at))))?;
+    Ok(u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn find_bytes(img: &[u8], pat: &[u8], pos: usize) -> Option<usize> {
+    if pos >= img.len() {
+        return None;
+    }
+    img[pos..]
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .map(|i| pos + i)
+}
+
+fn clock_branch(module: &Image, at: i64, opcode: u32) -> Result<i64, MatchError> {
+    let word = read_u32(module.image, at)?;
+    if word & 0xfc00_0000 != opcode {
+        return Err(MatchError(format!("BotW: unexpected branch at {}", hx(at))));
+    }
+    let target = at + 4 * signed(word & 0x3ff_ffff, 26);
+    if !(0 <= target && target < module.text_end) {
+        return Err(MatchError(format!(
+            "BotW: branch at {} leaves the text segment",
+            hx(at)
+        )));
+    }
+    Ok(target)
+}
+
+fn regs_of(op: &cs::Ins) -> Result<(Vec<&'static str>, Vec<&'static str>), MatchError> {
+    let Some((read, written)) = &op.regs else {
+        return Err(MatchError(format!(
+            "cannot read the registers of {} at {}",
+            op.mn(),
+            hx(op.address)
+        )));
+    };
+    Ok((
+        read.iter().map(|&r| cs::reg_name(r)).collect(),
+        written.iter().map(|&r| cs::reg_name(r)).collect(),
+    ))
+}
+
+fn overwrites_reg(module: &Image, addr: i64, names: &[&str]) -> Result<bool, MatchError> {
+    let lo = (addr.max(0) as usize).min(module.image.len());
+    let hi = ((addr + 4).max(0) as usize).min(module.image.len());
+    let ins = cs::disasm(&module.image[lo..hi], addr);
+    if ins.len() != 1 {
+        return Ok(false);
+    }
+    let (read, written) = regs_of(&ins[0])?;
+    let any = |v: &[&str]| v.iter().any(|r| names.contains(r));
+    Ok(any(&written) && !any(&read))
+}
+
+fn reg_dead_before_read(
+    module: &Image,
+    f: &Function,
+    start_idx: usize,
+    names: &[&str],
+) -> Result<bool, MatchError> {
+    let ins = f.decoded()?;
+    let n = ins.len();
+    let mut work = vec![start_idx];
+    let mut seen = HashSet::new();
+    let base_owned: Vec<String> = names
+        .iter()
+        .map(|&r| {
+            let b = r.as_bytes();
+            if b.len() >= 2
+                && matches!(b[0], b'b' | b'h' | b's' | b'd' | b'q' | b'v')
+                && b[1..].iter().all(|c| c.is_ascii_digit())
+            {
+                format!("v{}", &r[1..])
+            } else if b.len() >= 2 && b[0] == b'w' && b[1..].iter().all(|c| c.is_ascii_digit()) {
+                format!("x{}", &r[1..])
+            } else {
+                r.to_string()
+            }
+        })
+        .collect();
+    let base_refs: Vec<&str> = base_owned.iter().map(|s| s.as_str()).collect();
+
+    while let Some(mut i) = work.pop() {
+        let mut fell_off = true;
+        while i < n {
+            if !seen.insert(i) {
+                fell_off = false;
+                break;
+            }
+            let op = &ins[i];
+            let (read, written) = regs_of(op)?;
+            if read.iter().any(|r| names.contains(r)) {
+                return Ok(false);
+            }
+            if written.iter().any(|r| names.contains(r)) {
+                fell_off = false;
+                break;
+            }
+            let w = f.words[i];
+            if w & 0xfc00_0000 == 0x9400_0000 {
+                // direct bl: safe only if callee does not touch names
+                let tgt = f.start + 4 * i as i64 + 4 * signed(w & 0x3ff_ffff, 26);
+                if !module.functions.contains_key(&tgt) {
+                    return Ok(false);
+                }
+                if !module
+                    .function(tgt, Vec::new())
+                    .uses(&base_refs)?
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
+                i += 1;
+                continue;
+            }
+            if w & 0xfc00_0000 == 0x1400_0000 {
+                // unconditional b
+                let t = i as i64 + signed(w & 0x3ff_ffff, 26);
+                if !(0 <= t && t < n as i64) {
+                    return Ok(false);
+                }
+                i = t as usize;
+                continue;
+            }
+            if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
+                // b.cc / cbz / cbnz
+                let t = i as i64 + signed((w >> 5) & 0x7_ffff, 19);
+                if !(0 <= t && t < n as i64) {
+                    return Ok(false);
+                }
+                work.push(t as usize);
+                i += 1;
+                continue;
+            }
+            if w & 0x7e00_0000 == 0x3600_0000 {
+                // tbz / tbnz
+                let t = i as i64 + signed((w >> 5) & 0x3fff, 14);
+                if !(0 <= t && t < n as i64) {
+                    return Ok(false);
+                }
+                work.push(t as usize);
+                i += 1;
+                continue;
+            }
+            if matches!(op.mn(), "br" | "blr" | "ret") {
+                return Ok(false);
+            }
+            i += 1;
+        }
+        if fell_off {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn adrp_mem_target(
+    words: &[u32],
+    start: i64,
+    idx: usize,
+    low_opcode: u32,
+    scale: i64,
+) -> Option<(i64, usize, u32)> {
+    let (rd, base) = adrp_decode(words[idx], start + 4 * idx as i64)?;
+    for (j, &u) in words
+        .iter()
+        .enumerate()
+        .take(words.len().min(idx + 9))
+        .skip(idx + 1)
+    {
+        if u & 0xffc0_0000 == low_opcode && ((u >> 5) & 31) == rd {
+            return Some((base + (((u >> 10) & 0xfff) as i64) * scale, j, u));
+        }
+        if u & 0x7c00_0000 == 0x1400_0000 || u & 0xfe00_0000 == 0xd600_0000 {
+            break;
+        }
+    }
+    None
+}
+
+fn find_interval_gpu(module: &mut Image, f: &Function) -> Result<Vec<(i64, u32, u32)>, MatchError> {
+    let words = &f.words;
+    let mut imports: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, &w) in words.iter().enumerate() {
+        if w & 0xfc00_0000 == 0x9400_0000 {
+            let tgt = f.start + 4 * i as i64 + 4 * signed(w & 0x3ff_ffff, 26);
+            if let Some(sym) = module.plt_import(tgt) {
+                imports.entry(sym).or_default().push(i);
+            }
+        }
+    }
+    for req in [
+        "_ZN2nn2oe16GetOperationModeEv",
+        "_ZN2nn2oe18GetPerformanceModeEv",
+    ] {
+        if !imports.contains_key(req) {
+            return Err(MatchError(format!(
+                "BotW interval_gpu: missing expected import {req}"
+            )));
+        }
+    }
+    let tick_calls = imports
+        .get("_ZN2nn2os13GetSystemTickEv")
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if tick_calls.len() < 3 {
+        return Err(MatchError(
+            "BotW interval_gpu: expected at least three GetSystemTick calls".into(),
+        ));
+    }
+
+    let targets = f.branch_targets();
+    let mut hits = Vec::new();
+    for i in 1..words.len().saturating_sub(4) {
+        let (w0, w1, w2) = (words[i], words[i + 1], words[i + 2]);
+        if w0 & 0xff00_001f != 0xb400_0000 {
+            // cbz x0, +skip
+            continue;
+        }
+        let skip = signed((w0 >> 5) & 0x7_ffff, 19) * 4;
+        if skip <= 12 || w1 & 0xfc00_0000 != 0x9400_0000 {
+            // bl helper
+            continue;
+        }
+        if w2 & 0xfff8_001f != 0x3600_0000 {
+            // tbz w0, #0, +(skip - 8)
+            continue;
+        }
+        if signed((w2 >> 5) & 0x3fff, 14) * 4 != skip - 8 {
+            continue;
+        }
+        let mut flag_reg = None;
+        for p in [i.checked_sub(1), i.checked_sub(2)].into_iter().flatten() {
+            if words[p] & 0xffff_fc1f == 0xf940_0000 {
+                flag_reg = Some((words[p] >> 5) & 31);
+                break;
+            }
+        }
+        let Some(flag_reg) = flag_reg else { continue };
+        let site = f.start + 4 * i as i64;
+        if targets.contains(&(site + 4)) || targets.contains(&(site + 8)) {
+            continue;
+        }
+        let helper = site + 4 + 4 * signed(w1 & 0x3ff_ffff, 26);
+        hits.push((i, skip, flag_reg, helper, w0));
+    }
+    if hits.len() != 2 {
+        return Err(MatchError(format!(
+            "BotW interval_gpu: found {} GPU-time gates (need 2)",
+            hits.len()
+        )));
+    }
+    if hits[0].2 != hits[1].2 || hits[0].3 != hits[1].3 {
+        return Err(MatchError(
+            "BotW interval_gpu: the two GPU-time gates do not share flag and helper".into(),
+        ));
+    }
+    let (i2, skip2) = (hits[1].0, hits[1].1);
+    let pre2 = &words[i2.saturating_sub(4)..i2];
+    let post2_end = (i2 + (skip2 / 4) as usize).min(words.len());
+    let post2 = &words[i2 + 3..post2_end];
+    let str_self = pre2
+        .iter()
+        .find(|&&u| u & 0xffc0_0000 == 0xf900_0000 && ((u >> 10) & 0xfff) * 8 == 0x220)
+        .map(|&u| (u >> 5) & 31);
+    let Some(str_self) = str_self else {
+        return Err(MatchError(
+            "BotW interval_gpu: gate 2 does not follow GPU tick store at +0x220".into(),
+        ));
+    };
+    if !post2.contains(&(0x9108_8001 | (str_self << 5)))
+        || !tick_calls.contains(&(i2 + (skip2 / 4) as usize))
+    {
+        return Err(MatchError(
+            "BotW interval_gpu: gate 2 does not feed max(CPU, GPU) before GetSystemTick".into(),
+        ));
+    }
+    let repl = b(0, 0xc).map_err(|e| MatchError(e.to_string()))?;
+    Ok(hits
+        .into_iter()
+        .map(|(i, _, _, _, w0)| (4 * i as i64, w0, repl))
+        .collect())
+}
+
+fn find_vtable_and_setter(
+    module: &Image,
+    gpu_start: i64,
+    relocated: &Rel,
+) -> Result<(i64, i64, i64, u32), MatchError> {
+    let slots: Vec<i64> = relocated
+        .iter()
+        .filter(|&(_, t)| t == gpu_start)
+        .map(|(s, _)| s)
+        .collect();
+    if slots.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW: expected one framework vtable slot for interval_gpu, found {}",
+            slots.len()
+        )));
+    }
+    let vtable = slots[0] - 0xe8;
+    let floor = relocated.get(vtable + 0xe0);
+    let setter = relocated.get(vtable + 0x130);
+    let getter = relocated.get(vtable + 0x138);
+    let check_fn = |label: &str, addr: Option<i64>| -> Result<i64, MatchError> {
+        match addr {
+            Some(a) if module.functions.contains_key(&a) => Ok(a),
+            _ => Err(MatchError(format!(
+                "BotW: framework vtable {label} ({addr:?}) is not a verified function"
+            ))),
+        }
+    };
+    let floor = check_fn("interval_floor", floor)?;
+    let setter = check_fn("setter", setter)?;
+    let getter = check_fn("getter", getter)?;
+    let distinct: HashSet<i64> = [floor, gpu_start, setter, getter].into_iter().collect();
+    if distinct.len() != 4 {
+        return Err(MatchError(
+            "BotW: framework vtable entries are not distinct".into(),
+        ));
+    }
+
+    if module.functions[&getter] != getter + 8 {
+        return Err(MatchError(
+            "BotW: interval getter is not an 8-byte controller thunk".into(),
+        ));
+    }
+    let g_w0 = read_u32(module.image, getter)?;
+    if g_w0 & 0xffc0_03ff != 0x9100_0000 {
+        return Err(MatchError(
+            "BotW: interval getter does not add controller offset to x0".into(),
+        ));
+    }
+    let ctrl_off = (g_w0 >> 10) & 0xfff;
+    let read = clock_branch(module, getter + 4, 0x1400_0000)?;
+    if module.functions.get(&read) != Some(&(read + 8)) {
+        return Err(MatchError(
+            "BotW: interval getter target is not an 8-byte reader".into(),
+        ));
+    }
+    let r_w0 = read_u32(module.image, read)?;
+    let r_w1 = read_u32(module.image, read + 4)?;
+    if r_w0 & 0xffc0_03ff != 0xb940_0000 || r_w1 != 0xd65f_03c0 {
+        return Err(MatchError(
+            "BotW: interval getter target does not read the controller interval".into(),
+        ));
+    }
+    let iv_off = ((r_w0 >> 10) & 0xfff) * 4;
+
+    let sfn = module.function(setter, Vec::new());
+    let s_w0 = sfn.words[0];
+    if s_w0 & 0xffc0_7fff != 0xa980_7bfd || (s_w0 & (1 << 21)) == 0 {
+        return Err(MatchError(
+            "BotW: setter does not open with stp x29, x30, [sp, #-frame]!".into(),
+        ));
+    }
+    let add_ctrl = 0x9100_0000 | (ctrl_off << 10);
+    let bl_idxs: Vec<usize> = sfn
+        .words
+        .iter()
+        .enumerate()
+        .filter(|&(_, &w)| w & 0xfc00_0000 == 0x9400_0000)
+        .map(|(i, _)| i)
+        .collect();
+    if bl_idxs.len() != 1 || !sfn.words[..bl_idxs[0]].contains(&add_ctrl) {
+        return Err(MatchError(
+            "BotW: setter does not forward controller +0x228 to interval writer".into(),
+        ));
+    }
+    let write = clock_branch(module, setter + 4 * bl_idxs[0] as i64, 0x9400_0000)?;
+    if !module.functions.contains_key(&write) {
+        return Err(MatchError(
+            "BotW: setter interval writer is not a verified function".into(),
+        ));
+    }
+    let wfn = module.function(write, Vec::new());
+    if wfn.words.len() < 6
+        || *wfn.words.last().unwrap() != 0xd65f_03c0
+        || wfn.words[wfn.words.len() - 2] & 0xffff_ffe0 != (0xb900_0000 | ((iv_off / 4) << 10))
+    {
+        return Err(MatchError(
+            "BotW: interval setter and getter do not share the controller interval".into(),
+        ));
+    }
+    if !wfn.words.contains(&0x7100_043f) || !wfn.words.contains(&0x1e2e_1000) {
+        return Err(MatchError(
+            "BotW: interval writer does not accept interval 1 (e.g. 1.0.0 clamps at 2)".into(),
+        ));
+    }
+    Ok((vtable, floor, setter, s_w0))
+}
+
+fn find_interval_floor_cuts(
+    module: &mut Image,
+    floor_start: i64,
+    relocated: &Rel,
+) -> Result<Vec<(i64, u32, u32)>, MatchError> {
+    let freq_callers = module.callers("_ZN2nn2os22GetSystemTickFrequencyEv");
+    if freq_callers.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW: expected one GetSystemTickFrequency caller, found {}",
+            freq_callers.len()
+        )));
+    }
+    let (writer_start, ref writer_calls) = freq_callers[0];
+    let wfn = module.function(writer_start, writer_calls.clone());
+    let mut freq_addr = None;
+    for i in (writer_calls[0] / 4) as usize + 1..wfn.words.len() {
+        if let Some((target, _, lo_word)) =
+            adrp_mem_target(&wfn.words, writer_start, i, 0xf900_0000, 8)
+            && (lo_word & 31) == 0
+        {
+            freq_addr = Some(target);
+            break;
+        }
+    }
+    let Some(freq_addr) = freq_addr else {
+        return Err(MatchError(
+            "BotW: cannot locate system tick frequency global stored by initializer".into(),
+        ));
+    };
+
+    let f = module.function(floor_start, Vec::new());
+    let words = &f.words;
+    let mut has_freq = false;
+    let mut has_09 = false;
+    let f09 = 0.9f32.to_le_bytes();
+    for i in 0..words.len() {
+        if let Some((target, _, _)) = adrp_mem_target(words, floor_start, i, 0xf940_0000, 8)
+            && (target == freq_addr || relocated.get(target) == Some(freq_addr))
+        {
+            has_freq = true;
+        }
+        if let Some((target, _, _)) = adrp_mem_target(words, floor_start, i, 0xbd40_0000, 4)
+            && target >= module.text_end
+            && let Ok(o) = usize::try_from(target)
+            && module.image.get(o..o + 4) == Some(&f09[..])
+        {
+            has_09 = true;
+        }
+    }
+    if !has_freq {
+        return Err(MatchError(
+            "BotW: interval controller does not read the system tick frequency".into(),
+        ));
+    }
+    if !has_09 {
+        return Err(MatchError(
+            "BotW: interval controller does not read the 0.9f rounding threshold".into(),
+        ));
+    }
+    if !words.iter().any(|&w| w & 0xffff_fc00 == 0xf940_7400)
+        || !words.iter().any(|&w| w & 0xffff_fc00 == 0xf940_9800)
+    {
+        return Err(MatchError(
+            "BotW: interval controller missing virtual calls to procFrame_ (+0xe8) or setter (+0x130)"
+                .into(),
+        ));
+    }
+
+    let ones: Vec<u32> = words
+        .iter()
+        .filter(|&&w| w & 0xffff_ffe0 == 0x1e2e_1000 && (8..=15).contains(&(w & 31)))
+        .map(|&w| w & 31)
+        .collect();
+    let twos: Vec<u32> = words
+        .iter()
+        .filter(|&&w| w & 0xffff_ffe0 == 0x1e20_1000 && (8..=15).contains(&(w & 31)))
+        .map(|&w| w & 31)
+        .collect();
+    if ones.len() != 1 || twos.len() != 1 {
+        return Err(MatchError(
+            "BotW interval_floor: expected unique callee-saved 1.0f and 2.0f constants".into(),
+        ));
+    }
+    let (s_one, s_two) = (ones[0], twos[0]);
+
+    let fmov_two = 0x1e20_4000 | (s_two << 5);
+    let fmov_one = 0x1e20_4000 | (s_one << 5);
+    let mut cand_hits = Vec::new();
+    for i in 0..words.len().saturating_sub(5) {
+        if words[i] != fmov_two {
+            continue;
+        }
+        let w_cmp = words[i + 1];
+        if w_cmp & 0xffff_fc1f != 0x7100_081f {
+            continue;
+        }
+        let cand = (w_cmp >> 5) & 31;
+        if words[i + 2] & 0xff00_001f == 0x5400_000b
+            && words[i + 3] == 0x1e22_0001
+            && words[i + 4] == (0x1e22_0000 | (cand << 5))
+            && words[i + 5] == 0x1e21_2000
+        {
+            cand_hits.push((i, cand, w_cmp));
+        }
+    }
+    if cand_hits.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW interval_floor: found {} candidate floor clamps (need 1)",
+            cand_hits.len()
+        )));
+    }
+    let (i_cand, cand_reg, w_cand_cmp) = cand_hits[0];
+
+    let mut up_hits = Vec::new();
+    for i in 0..words.len().saturating_sub(6) {
+        let w_cmp = words[i];
+        if w_cmp & 0xffff_fc1f != 0x7100_0c1f {
+            continue;
+        }
+        let cur = (w_cmp >> 5) & 31;
+        let win = &words[i + 1..words.len().min(i + 9)];
+        let str_270: Vec<u32> = win
+            .iter()
+            .copied()
+            .filter(|&u| u & 0xffff_fc1f == (0xb902_7000 | cur))
+            .collect();
+        let csels: Vec<u32> = win
+            .iter()
+            .copied()
+            .filter(|&u| u & 0xffe0_ffe0 == (0x1a80_c000 | (cur << 5)))
+            .collect();
+        if str_270.len() != 1 || csels.len() != 1 {
+            continue;
+        }
+        let self_reg = (str_270[0] >> 5) & 31;
+        let csel = csels[0];
+        let (tmp_reg, r3_reg) = (csel & 31, (csel >> 16) & 31);
+        if !(19..=28).contains(&r3_reg) {
+            continue;
+        }
+        let sub1 = 0x5100_0400 | (tmp_reg << 5) | tmp_reg;
+        let str_274 = 0xb902_7400 | (self_reg << 5) | tmp_reg;
+        if win.contains(&sub1) && win.contains(&str_274) {
+            up_hits.push((i, cur, r3_reg, self_reg, w_cmp));
+        }
+    }
+    if up_hits.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW interval_floor: found {} step-up clamps (need 1)",
+            up_hits.len()
+        )));
+    }
+    let (i_up, cur_reg, r3_reg, self_reg, w_up_cmp) = up_hits[0];
+
+    let mov3 = 0x5280_0060 | r3_reg;
+    let mov2 = 0x5280_0040 | r3_reg;
+    let r3_inits: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter(|&(_, &w)| w == mov3)
+        .map(|(i, _)| i)
+        .collect();
+    if r3_inits.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW interval_floor: found {} mov w{r3_reg},#3 initializers (need 1)",
+            r3_inits.len()
+        )));
+    }
+    let i_r3 = r3_inits[0];
+    let (xr3, wr3) = (format!("x{r3_reg}"), format!("w{r3_reg}"));
+    for (idx, op) in f.decoded()?.iter().enumerate() {
+        if idx == i_r3 || matches!(op.mn(), "stp" | "ldp" | "str" | "ldr") {
+            continue;
+        }
+        let (_, written) = regs_of(op)?;
+        if written.iter().any(|&r| r == xr3 || r == wr3) {
+            return Err(MatchError(format!(
+                "BotW interval_floor: unexpected write to w{r3_reg} at {}",
+                hx(op.address)
+            )));
+        }
+    }
+
+    let mut dn_hits = Vec::new();
+    for i in 1..words.len().saturating_sub(2) {
+        let w_ld = words[i - 1];
+        if w_ld & 0xffff_ffe0 != (0xb942_7400 | (self_reg << 5)) {
+            continue;
+        }
+        let t = w_ld & 31;
+        let w_cmp = words[i];
+        if w_cmp == (0x7100_0c1f | (t << 5))
+            && words[i + 1] == (0xb902_7000 | (self_reg << 5) | t)
+            && words[i + 2] & 0xff00_001f == 0x5400_000b
+        {
+            dn_hits.push((i, t, w_cmp));
+        }
+    }
+    if dn_hits.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW interval_floor: found {} step-down stops (need 1)",
+            dn_hits.len()
+        )));
+    }
+    let (i_dn, dn_reg, w_dn_cmp) = dn_hits[0];
+
+    Ok(vec![
+        (4 * i_cand as i64, fmov_two, fmov_one),
+        (
+            4 * (i_cand + 1) as i64,
+            w_cand_cmp,
+            0x7100_041f | (cand_reg << 5),
+        ),
+        (4 * i_r3 as i64, mov3, mov2),
+        (4 * i_up as i64, w_up_cmp, 0x7100_081f | (cur_reg << 5)),
+        (4 * i_dn as i64, w_dn_cmp, 0x7100_081f | (dn_reg << 5)),
+    ])
+}
+
+fn resolve_vfr_in_caller(
+    cfn: &Function,
+    call_off: i64,
+    relocated: &Rel,
+) -> Result<i64, MatchError> {
+    let words = &cfn.words;
+    let call_i = (call_off / 4) as usize;
+    let mut obj_reg = None;
+    let mut mov_i = 0usize;
+    for i in (call_i.saturating_sub(5)..call_i).rev() {
+        let w = words[i];
+        if w & 0xffe0_ffff == 0xaa00_03e0 {
+            // mov x0, x<obj>
+            obj_reg = Some((w >> 16) & 31);
+            mov_i = i;
+            break;
+        }
+    }
+    let Some(obj_reg) = obj_reg else {
+        return Err(MatchError(format!(
+            "BotW: caller at {} does not pass VFR pointer in x0",
+            hx(cfn.start + call_off)
+        )));
+    };
+    let mut slot_reg = None;
+    let mut slot_i = 0usize;
+    for j in (mov_i.saturating_sub(15)..mov_i).rev() {
+        let w = words[j];
+        if w & 0xffff_fc1f == (0xf940_0000 | obj_reg) {
+            // ldr x<obj>, [x<slot>, #0]
+            slot_reg = Some((w >> 5) & 31);
+            slot_i = j;
+            break;
+        }
+    }
+    let Some(slot_reg) = slot_reg else {
+        return Err(MatchError(format!(
+            "BotW: cannot trace VFR pointer load in caller {}",
+            hx(cfn.start)
+        )));
+    };
+    for k in (slot_i.saturating_sub(39)..slot_i).rev() {
+        if words[k] & 0x9f00_001f != (0x9000_0000 | slot_reg) {
+            continue;
+        }
+        if let Some((target, _, lo_word)) = adrp_mem_target(words, cfn.start, k, 0x9100_0000, 1)
+            && (lo_word & 31) == slot_reg
+        {
+            return Ok(target);
+        }
+        if let Some((target, _, lo_word)) = adrp_mem_target(words, cfn.start, k, 0xf940_0000, 8)
+            && (lo_word & 31) == slot_reg
+            && let Some(val) = relocated.get(target)
+        {
+            return Ok(val);
+        }
+    }
+    Err(MatchError(format!(
+        "BotW: cannot resolve VFR global address in caller {}",
+        hx(cfn.start)
+    )))
+}
+
+fn find_vfr_update(
+    module: &Image,
+    text: &[u32],
+    starts: &[i64],
+    relocated: &Rel,
+) -> Result<(i64, i64, u32), MatchError> {
+    let mut v138_targets: HashMap<i64, Vec<i64>> = HashMap::new();
+    for i in 0..text.len().saturating_sub(6) {
+        let w = text[i];
+        if w & 0xffff_fc00 != 0xf940_9c00 {
+            // ldr xR, [xB, #0x138]
+            continue;
+        }
+        let r = w & 31;
+        for j in i + 1..(text.len() - 3).min(i + 4) {
+            if text[j] == (0xd63f_0000 | (r << 5)) {
+                // blr xR
+                for k in j + 1..text.len().min(j + 6) {
+                    if text[k] & 0xfc00_0000 == 0x9400_0000 {
+                        if text[j + 1..k].contains(&0x2a00_03e1) {
+                            // mov w1, w0
+                            let tgt = 4 * k as i64 + 4 * signed(text[k] & 0x3ff_ffff, 26);
+                            v138_targets.entry(tgt).or_default().push(4 * k as i64);
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if v138_targets.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW: found {} VFR update candidates via getter vtable +0x138 (need 1)",
+            v138_targets.len()
+        )));
+    }
+    let (update, call_sites) = v138_targets.into_iter().next().unwrap();
+    if !module.functions.contains_key(&update) || call_sites.len() != 2 {
+        return Err(MatchError(format!(
+            "BotW: expected VFR update with 2 getter-fed callers, got {}",
+            call_sites.len()
+        )));
+    }
+
+    let incoming: HashSet<i64> = text
+        .iter()
+        .enumerate()
+        .filter(|&(i, &w)| {
+            w & 0x7c00_0000 == 0x1400_0000 && (i as i64 + signed(w & 0x3ff_ffff, 26)) * 4 == update
+        })
+        .map(|(i, _)| 4 * i as i64)
+        .collect();
+    let call_set: HashSet<i64> = call_sites.iter().copied().collect();
+    let in_rel = relocated.iter().any(|(_, t)| t == update);
+    if incoming != call_set || in_rel {
+        return Err(MatchError(
+            "BotW: unexpected callers of the VFR update".into(),
+        ));
+    }
+
+    let ufn = module.function(update, Vec::new());
+    let u_w0 = ufn.words[0];
+    if u_w0 & 0xffc0_7fff != 0xa980_7bfd || (u_w0 & (1 << 21)) == 0 {
+        return Err(MatchError(
+            "BotW: VFR update does not open with stp x29, x30, [sp, #-frame]!".into(),
+        ));
+    }
+    let w16 = &ufn.words[..ufn.words.len().min(16)];
+    let w24 = &ufn.words[..ufn.words.len().min(24)];
+    let has_override = w16.iter().any(|&w| w & 0xffff_ffe0 == 0x3940_a400)
+        && w16.iter().any(|&w| w & 0xffff_ffe0 == 0xb940_2c00)
+        && w24.iter().any(|&w| w & 0xffe0_ffe0 == 0x1a80_0020);
+    let has_ratio = ufn.words.iter().any(|&w| w & 0xffff_fc00 == 0xbd41_5000)
+        && ufn.words.iter().any(|&w| w & 0xffff_fc00 == 0xbd00_3000)
+        && ufn.words.iter().any(|&w| w & 0xffff_fc00 == 0xbd00_3c00);
+    if !(has_override && has_ratio) {
+        return Err(MatchError(
+            "BotW: VFR update does not match expected override and ratio fields".into(),
+        ));
+    }
+
+    let mut vfrs = HashSet::new();
+    for c in call_sites {
+        let Some(cs) = fn_of(starts, &module.functions, c) else {
+            return Err(MatchError(format!(
+                "BotW: VFR caller at {} is not inside a verified function",
+                hx(c)
+            )));
+        };
+        let cfn = module.function(cs, Vec::new());
+        vfrs.insert(resolve_vfr_in_caller(&cfn, c - cs, relocated)?);
+    }
+    if vfrs.len() != 1 {
+        return Err(MatchError(
+            "BotW: the two VFR updates do not load the same global instance".into(),
+        ));
+    }
+    let vfr = *vfrs.iter().next().unwrap();
+    let mod0 = read_u32(module.image, 4)? as i64;
+    let bss_lo = read_u32(module.image, mod0 + 8)? as i32 as i64;
+    let bss_hi = read_u32(module.image, mod0 + 12)? as i32 as i64;
+    if vfr & 7 != 0 || !(mod0 + bss_lo <= vfr && vfr <= mod0 + bss_hi - 8) {
+        return Err(MatchError(format!(
+            "BotW: VFR global {} is outside BSS",
+            hx(vfr)
+        )));
+    }
+    Ok((update, vfr, u_w0))
+}
+
+fn find_menu_repeat(
+    module: &mut Image,
+    relocated: &Rel,
+) -> Result<(i64, i64, u32, u32, u32), MatchError> {
+    let f10 = 1.0f32.to_le_bytes();
+    let mut hits = Vec::new();
+    let callers = module.callers("fmodf");
+    for (start, call_offs) in callers {
+        let f = module.function(start, call_offs.clone());
+        let words = &f.words;
+        let targets = f.branch_targets();
+        for off in call_offs {
+            let ci = (off / 4) as usize;
+            if ci < 12 || ci + 2 >= words.len() {
+                continue;
+            }
+            let (w_cmp, w_br) = (words[ci + 1], words[ci + 2]);
+            if w_cmp & 0xffe0_ffff != 0x1e20_2000 || w_br & 0xff00_001f != 0x5400_0005 {
+                continue;
+            }
+            let step_reg = (w_cmp >> 16) & 31;
+            if !(8..=15).contains(&step_reg) {
+                continue;
+            }
+            let pre = &words[ci - 8..ci];
+            if !pre.contains(&0x1e20_2008) || !pre.iter().any(|&u| u & 0xffff_fc1f == 0x1e23_0001) {
+                continue;
+            }
+            for j in (ci.saturating_sub(31)..ci).rev() {
+                let w_ld = words[j];
+                if w_ld & 0xffff_fc1f != (0xbd40_0000 | step_reg) {
+                    continue;
+                }
+                let base_reg = (w_ld >> 5) & 31;
+                if base_reg >= 19 {
+                    continue;
+                }
+                let mut lit = None;
+                for k in (j.saturating_sub(7)..j).rev() {
+                    if let Some((target, _, lo_word)) =
+                        adrp_mem_target(words, start, k, 0xf940_0000, 8)
+                        && (lo_word & 31) == base_reg
+                        && let Some(val) = relocated.get(target)
+                    {
+                        lit = Some(val);
+                        break;
+                    }
+                }
+                let Some(lit) = lit else { continue };
+                let ok_lit = lit >= module.text_end
+                    && usize::try_from(lit)
+                        .ok()
+                        .and_then(|o| module.image.get(o..o + 4))
+                        == Some(&f10[..]);
+                if !ok_lit {
+                    continue;
+                }
+                let site_addr = start + 4 * j as i64;
+                if targets.contains(&site_addr) {
+                    continue;
+                }
+                let (xb, wb) = (format!("x{base_reg}"), format!("w{base_reg}"));
+                if !overwrites_reg(module, site_addr + 4, &[&xb, &wb])? {
+                    continue;
+                }
+                if !reg_dead_before_read(module, &f, j + 1, &["s0", "d0", "q0", "v0"])? {
+                    continue;
+                }
+                hits.push((start, 4 * j as i64, w_ld, base_reg, step_reg));
+                break;
+            }
+        }
+    }
+    if hits.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW menu: found {} held-button repeat sites (need 1)",
+            hits.len()
+        )));
+    }
+    Ok(hits[0])
+}
+
+type WorldHit = (i64, i64, u32, i64);
+
+fn find_havok_worlds(
+    module: &Image,
+    text: &[u32],
+    starts: &[i64],
+    relocated: &Rel,
+) -> Result<(WorldHit, WorldHit), MatchError> {
+    let mut hits = Vec::new();
+    for i in 0..text.len().saturating_sub(21) {
+        let w0 = text[i];
+        if w0 & 0xffff_fc00 != 0x394f_bc00 {
+            // ldrb wA, [xW, #0x3ef]
+            continue;
+        }
+        let (wa, xw) = (w0 & 31, (w0 >> 5) & 31);
+        if xw != 8 || matches!(wa, 8 | 9 | 31) {
+            continue;
+        }
+        if text[i + 1] != (0x1100_0409 | (wa << 5))
+            || text[i + 2] != (0x1100_1400 | (wa << 5) | wa)
+            || text[i + 3] != 0x390f_bd09
+        {
+            continue;
+        }
+        let win = &text[i + 4..i + 22];
+        if !win.contains(&(0x394f_b500 | wa))
+            || !win.contains(&(0x5200_0100 | (wa << 5) | wa))
+            || !win.contains(&(0x521f_0100 | (wa << 5) | wa))
+        {
+            continue;
+        }
+        let Some(andf) = win.iter().position(|&u| u == 0x1200_0d29) else {
+            continue;
+        };
+        if andf + 5 >= win.len() {
+            continue;
+        }
+        let cbnz = win[andf + 1];
+        if cbnz & 0xff00_001f != 0x3500_0009 {
+            continue;
+        }
+        let skip_target = 4 * (i + 4 + andf + 1) as i64 + 4 * signed((cbnz >> 5) & 0x7_ffff, 19);
+        let skip_i = (skip_target / 4) as usize;
+        if skip_target < 0 || skip_i <= i + 4 + andf + 2 || skip_i > i + 26 || skip_i > text.len() {
+            continue;
+        }
+        if text[skip_i - 1] != 0x390f_bd1f {
+            // strb wzr, [x8, #0x3ef]
+            continue;
+        }
+        let site = 4 * i as i64;
+        let Some(fn_start) = fn_of(starts, &module.functions, site) else {
+            continue;
+        };
+        if skip_target >= module.functions[&fn_start] {
+            continue;
+        }
+        let f = module.function(fn_start, Vec::new());
+        let lands_inside = f.words.iter().enumerate().any(|(j, &u)| {
+            let pc = f.start + 4 * j as i64;
+            if site <= pc && pc < skip_target {
+                return false;
+            }
+            relative(u).is_some_and(|(_, disp)| {
+                let t = pc + disp;
+                site < t && t < skip_target
+            })
+        });
+        if lands_inside {
+            continue;
+        }
+        hits.push((fn_start, site - fn_start, w0, skip_target - site));
+    }
+    if hits.len() != 2 || hits[0].0 == hits[1].0 {
+        return Err(MatchError(format!(
+            "BotW Havok world: found {} deactivation counter functions (need 2)",
+            hits.len()
+        )));
+    }
+    let rel_targets: HashSet<i64> = relocated.iter().map(|(_, t)| t).collect();
+    let (h0_in, h1_in) = (
+        rel_targets.contains(&hits[0].0),
+        rel_targets.contains(&hits[1].0),
+    );
+    let (st, mt) = if h0_in != h1_in {
+        if h0_in {
+            (hits[1], hits[0])
+        } else {
+            (hits[0], hits[1])
+        }
+    } else if hits[0] <= hits[1] {
+        (hits[0], hits[1])
+    } else {
+        (hits[1], hits[0])
+    };
+    Ok((st, mt))
+}
+
+type BodyHit = (i64, i64, u32, u32, i64);
+
+fn find_havok_bodies(
+    module: &Image,
+    text: &[u32],
+    starts: &[i64],
+) -> Result<(BodyHit, BodyHit), MatchError> {
+    let mut hits = Vec::new();
+    for i in 0..text.len().saturating_sub(8) {
+        let w0 = text[i];
+        if w0 & 0xffff_fc1f != 0x3940_3408 {
+            // ldrb w8, [xM, #0xd]
+            continue;
+        }
+        let xm = (w0 >> 5) & 31;
+        if matches!(xm, 8 | 9 | 10 | 11 | 31) {
+            continue;
+        }
+        if text[i + 1] != 0x1100_0508
+            || text[i + 2] != (0x3900_3408 | (xm << 5))
+            || text[i + 3] != 0x1200_0509
+            || text[i + 4] & 0xff00_001f != 0x3500_0009
+        {
+            continue;
+        }
+        let site = 4 * i as i64;
+        let skip_target = 4 * (i + 4) as i64 + 4 * signed((text[i + 4] >> 5) & 0x7_ffff, 19);
+        let skip_off = skip_target - site;
+        if !(0x100..=0x300).contains(&skip_off) {
+            continue;
+        }
+        let Some(fn_start) = fn_of(starts, &module.functions, site) else {
+            continue;
+        };
+        if skip_target + 8 > module.functions[&fn_start] {
+            continue;
+        }
+        let skip_i = (skip_target / 4) as usize;
+        let body = &text[i + 5..skip_i];
+        if !body.contains(&0x1200_0d09)
+            || !body.contains(&0x7104_011f)
+            || !body.contains(&(0x3900_341f | (xm << 5)))
+        {
+            continue;
+        }
+        if !(overwrites_reg(module, skip_target, &["w8", "x8"])?
+            && overwrites_reg(module, skip_target + 4, &["w9", "x9"])?)
+        {
+            continue;
+        }
+        let mut load_hits = Vec::new();
+        for k in i + 5..skip_i.saturating_sub(4) {
+            if text[k] & 0xffff_ffe0 != (0x3943_3000 | (xm << 5)) {
+                // ldrb wC, [xM, #0xcc]
+                continue;
+            }
+            let wc = text[k] & 31;
+            for m in k + 1..(skip_i - 2).min(k + 5) {
+                let wm = text[m];
+                let is_fp = wm & 0xffe0_0fe0 == 0xf840_03a0; // ldur xS, [x29, #simm9]
+                let is_sp = wm & 0xffc0_03e0 == 0xf940_03e0; // ldr  xS, [sp, #imm]
+                if !(is_fp || is_sp) {
+                    continue;
+                }
+                let xs = wm & 31;
+                let after = &text[m + 1..skip_i.min(m + 5)];
+                let has_class = after
+                    .iter()
+                    .any(|&u| u & 0xffff_ffe0 == (0x8b00_1400 | (wc << 16) | (xs << 5)));
+                let has_74 = after
+                    .iter()
+                    .any(|&u| u & 0xffc0_0000 == 0x9100_0000 && ((u >> 10) & 0xfff) == 0x74);
+                if has_class && has_74 {
+                    load_hits.push((m, wm, is_fp));
+                }
+            }
+        }
+        if load_hits.len() != 1 {
+            continue;
+        }
+        let (load_idx, load_word, is_fp) = load_hits[0];
+        let f = module.function(fn_start, Vec::new());
+        let base_names: &[&str] = if is_fp { &["x29", "fp"] } else { &["sp"] };
+        let rel_site = ((site - fn_start) / 4) as usize;
+        let rel_load = ((4 * load_idx as i64 - fn_start) / 4) as usize;
+        let dec = f.decoded()?;
+        let mut base_touched = false;
+        for op in &dec[rel_site..rel_load] {
+            let (_, written) = regs_of(op)?;
+            if written.iter().any(|r| base_names.contains(r)) {
+                base_touched = true;
+                break;
+            }
+        }
+        if base_touched {
+            continue;
+        }
+        let load_x8 = (load_word & !0x1f) | 8;
+        hits.push(((fn_start, site - fn_start, w0, load_x8, skip_off), is_fp));
+    }
+    if hits.len() != 2 || hits[0].0.0 == hits[1].0.0 {
+        return Err(MatchError(format!(
+            "BotW Havok body: found {} deactivation functions (need 2)",
+            hits.len()
+        )));
+    }
+    let (bf, bc) = if hits[0].1 != hits[1].1 {
+        if hits[0].1 {
+            (hits[0].0, hits[1].0)
+        } else {
+            (hits[1].0, hits[0].0)
+        }
+    } else if hits[0].0 <= hits[1].0 {
+        (hits[0].0, hits[1].0)
+    } else {
+        (hits[1].0, hits[0].0)
+    };
+    Ok((bf, bc))
+}
+
+fn find_clock(module: &mut Image, f: &Function) -> Result<Found, MatchError> {
+    let text: Vec<u32> = f.text_words().collect();
+    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
+    starts.sort();
+    let relocated = crate::fde::try_got_values(module.image)
+        .map_err(|e| MatchError(format!("BotW: cannot read relocations: {e}")))?;
+
+    let gpu_cuts = find_interval_gpu(module, f)?;
+    let (_, floor, setter, setter_w0) = find_vtable_and_setter(module, f.start, &relocated)?;
+    let floor_cuts = find_interval_floor_cuts(module, floor, &relocated)?;
+    let (update, vfr, update_w0) = find_vfr_update(module, &text, &starts, &relocated)?;
+    let (menu_start, menu_off, menu_orig, menu_base, menu_step) =
+        find_menu_repeat(module, &relocated)?;
+    let (world_st, world_mt) = find_havok_worlds(module, &text, &starts, &relocated)?;
+    let (body_free, body_constr) = find_havok_bodies(module, &text, &starts)?;
+
+    let powf = crate::detect::ue_region::plt_stubs(module.image, module.text_end, "powf");
+    if powf.len() != 1 {
+        return Err(MatchError(
+            "BotW: expected one powf import for Havok deactivation scaling".into(),
+        ));
+    }
+    let powf_plt = *powf.iter().next().unwrap();
+
+    let flatten_cuts = |cuts: &[(i64, u32, u32)]| -> Vec<i64> {
+        cuts.iter()
+            .flat_map(|&(off, orig, repl)| [off, orig as i64, repl as i64])
+            .collect()
+    };
+
+    Ok(Found {
+        values: vec![
+            ("vfr", vec![vfr - f.start]),
+            ("powf", vec![powf_plt - f.start]),
+            ("gpu_cuts", flatten_cuts(&gpu_cuts)),
+            ("floor_cuts", flatten_cuts(&floor_cuts)),
+            ("setter_w0", vec![setter_w0 as i64]),
+            ("update_w0", vec![update_w0 as i64]),
+            (
+                "menu",
+                vec![
+                    menu_off,
+                    menu_orig as i64,
+                    menu_base as i64,
+                    menu_step as i64,
+                ],
+            ),
+            ("world_st", vec![world_st.1, world_st.2 as i64, world_st.3]),
+            ("world_mt", vec![world_mt.1, world_mt.2 as i64, world_mt.3]),
+            (
+                "body_free",
+                vec![
+                    body_free.1,
+                    body_free.2 as i64,
+                    body_free.3 as i64,
+                    body_free.4,
+                ],
+            ),
+            (
+                "body_constr",
+                vec![
+                    body_constr.1,
+                    body_constr.2 as i64,
+                    body_constr.3 as i64,
+                    body_constr.4,
+                ],
+            ),
+        ],
+        others: vec![
+            ("update", update),
+            ("interval_floor", floor),
+            ("setter", setter),
+            ("menu", menu_start),
+            ("world_st", world_st.0),
+            ("world_mt", world_mt.0),
+            ("body_free", body_free.0),
+            ("body_constr", body_constr.0),
+        ],
+    })
+}
+
+const FLOOR_REASONS: [&str; 5] = [
+    "lower bound of the candidate interval (float): 2.0 \u{2192} 1.0",
+    "lower bound of the candidate interval (int): 2 \u{2192} 1",
+    "step-down target recorded when stepping up (init): 3 \u{2192} 2",
+    "step-down target recorded when stepping up (cmp): 3 \u{2192} 2",
+    "stepping down stops at < 3 \u{2192} at < 2",
 ];
 
-/// `ANCHOR_WORDS`: duo_anchor.c compiled by clang to position-independent code without data (the words of its `__text`; each 8 hex digits of the Python's string are one word)
-const ANCHOR_WORDS: [u32; 2469] = [
-    0xbd400020, 0x1e202008, 0x54000041, 0xd65f03c0, 0x3942e008, 0x34001368, 0x5280326a, 0x72a0200a,
-    0x5293b8a9, 0x72b02389, 0x4a090109, 0x1b0a7d29, 0x3942e40b, 0x34000b6b, 0x4a0b0129, 0x1b0a7d29,
-    0x3942e80b, 0x34000aeb, 0x4a0b0129, 0x1b0a7d29, 0x3942ec0b, 0x34000a6b, 0x4a0b0129, 0x1b0a7d29,
-    0x3942f00b, 0x340009eb, 0x4a0b0129, 0x1b0a7d29, 0x3942f40b, 0x3400096b, 0x4a0b0129, 0x1b0a7d29,
-    0x3942f80b, 0x340008eb, 0x4a0b0129, 0x1b0a7d29, 0x3942fc0b, 0x3400086b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943000b, 0x340007eb, 0x4a0b0129, 0x1b0a7d29, 0x3943040b, 0x3400076b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943080b, 0x340006eb, 0x4a0b0129, 0x1b0a7d29, 0x39430c0b, 0x3400066b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943100b, 0x340005eb, 0x4a0b0129, 0x1b0a7d29, 0x3943140b, 0x3400056b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943180b, 0x340004eb, 0x4a0b0129, 0x1b0a7d29, 0x39431c0b, 0x3400046b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943200b, 0x340003eb, 0x4a0b0129, 0x1b0a7d29, 0x3943240b, 0x3400036b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943280b, 0x340002eb, 0x4a0b0129, 0x1b0a7d29, 0x39432c0b, 0x3400026b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943300b, 0x340001eb, 0x4a0b0129, 0x1b0a7d29, 0x3943340b, 0x3400016b, 0x4a0b0129, 0x1b0a7d29,
-    0x3943380b, 0x340000eb, 0x4a0b0129, 0x1b0a7d29, 0x39433c0b, 0x3400006b, 0x4a0b0129, 0x1b0a7d29,
-    0x528d5aaa, 0x72a0c4ca, 0x6b0a013f, 0x540006a1, 0xbd405002, 0xbd407001, 0x1e210842, 0x1e20c042,
-    0xbd401023, 0x1e232040, 0x540005cb, 0xbd408c02, 0x1e20c043, 0x1e269004, 0x1e242060, 0x54000525,
-    0xbd408403, 0x1e202068, 0x540004c0, 0xbd405404, 0x52a882c8, 0x1e270105, 0x1e252080, 0x5400010b,
-    0x52a88348, 0x1e270105, 0x1e252080, 0x54000088, 0x1e201005, 0x1f051004, 0xbd005404, 0x52a882c8,
-    0x1e270105, 0x1e201006, 0x1f061405, 0x52a88348, 0x1e270107, 0x1f061c06, 0x1e252080, 0x1e26a482,
-    0x54ffee68, 0x1e301005, 0x1f051000, 0x1e201880, 0x9101d008, 0xfd403c04, 0x0d409101, 0x6e180481,
-    0x91022008, 0xbd408004, 0x6e0c0464, 0x4d408104, 0x4f809021, 0x6e1c0444, 0x4f809080, 0x140004a1,
-    0xf940000a, 0xeb02015f, 0x54000681, 0xbd405001, 0xbd407002, 0x1e220821, 0x1e20c023, 0xbd401021,
-    0x1e212060, 0x540005ab, 0xbd405402, 0xbd408401, 0x1e210842, 0x1e20c044, 0xbd401425, 0x52a895e9,
-    0x1e270126, 0x1e262060, 0x1e25a488, 0x5400046a, 0xbd407c03, 0x1e20c063, 0x52a84409, 0x1e270124,
-    0x1e242060, 0x540003a5, 0xbd408c03, 0x1e20c063, 0x1e270124, 0x1e242060, 0x54000305, 0x1e202028,
-    0x540002c0, 0x1e214040, 0x1e202048, 0x1e224c00, 0x52a885e8, 0x1e270102, 0x1e222000, 0x52900008,
-    0x72a886c8, 0x1e270102, 0x1e22a402, 0x54ffe708, 0xbd400420, 0x52a88688, 0x1e270102, 0x1e220800,
-    0x1e214022, 0x1e202028, 0x1e214c41, 0x1e211800, 0xbd005400, 0xd65f03c0, 0xf9400c09, 0xeb06015f,
-    0x54000c81, 0xbd405001, 0xbd407002, 0x1e220821, 0x1e20c022, 0xbd401021, 0x1e212040, 0x54000bab,
-    0xbd407c02, 0x1e20c042, 0x52a8440b, 0x1e270163, 0x1e232040, 0x54000ae5, 0xbd408c02, 0x1e20c042,
-    0x1e270163, 0x1e232040, 0x54000a45, 0x5280030b, 0x52a895ec, 0x1e270183, 0xaa0003ec, 0x14000003,
-    0x7100056b, 0x54000820, 0xf9400d8c, 0xb40007ec, 0xf940018d, 0xeb0201bf, 0x54ffff41, 0xbd405182,
-    0xbd407184, 0x1e240842, 0x1e20c044, 0x1e212080, 0x54fffe8b, 0xbd405582, 0xbd408585, 0x1e250842,
-    0x1e20c045, 0xbd401422, 0x1e232080, 0x1e22a4a8, 0x54fffd8b, 0xb40006e9, 0xf940012b, 0xeb02017f,
-    0x54000681, 0xbd405123, 0xbd407124, 0x1e240863, 0x1e20c063, 0x1e212060, 0x540005cb, 0xbd405524,
-    0xbd408525, 0x1e250884, 0x1e20c084, 0x52a895eb, 0x1e270165, 0x1e252060, 0x1e22a488, 0x540004ab,
-    0x5280030b, 0x52a895ec, 0x1e270183, 0xaa0903ec, 0x14000003, 0x7100056b, 0x54000280, 0xf9400d8c,
-    0xb400024c, 0xf940018d, 0xeb0201bf, 0x54ffff41, 0xbd405184, 0xbd407185, 0x1e250884, 0x1e20c084,
-    0x1e212080, 0x54fffe8b, 0xbd405585, 0xbd408586, 0x1e2608a5, 0x1e20c0a5, 0x1e232080, 0x1e22a4a8,
-    0x54fffdab, 0x1400000b, 0xbd405401, 0xbd408402, 0x1e220823, 0x1e228824, 0x1e202068, 0x1e234c83,
-    0x52a880eb, 0x1e270164, 0x1e242060, 0x5400152a, 0xbd405402, 0xbd408401, 0x1e210846, 0x1e218842,
-    0x1e2020c8, 0x1e264c42, 0xeb06015f, 0xf940140b, 0x9100800c, 0xfa431144, 0xfa4c1160, 0xfa440144,
-    0xfa421144, 0xfa451144, 0x1a9f17ed, 0x1e202028, 0x1a9f15ad, 0x3600064d, 0xbd405004, 0xbd407003,
-    0x1e230887, 0x1e238884, 0x1e2020e8, 0x1e274c90, 0xbd401025, 0x1e252200, 0x5400024b, 0xbd407c04,
-    0x1e20c084, 0x52a8440e, 0x1e2701d1, 0x1e312080, 0x54000185, 0xbd408c04, 0x1e20c091, 0x1e2701d2,
-    0x1e322220, 0x52a880ee, 0x1e2701d1, 0x1e314448, 0x5400008b, 0xbd401831, 0x1e312040, 0x54000b09,
-    0x37003a0d, 0x1e252200, 0x54003425, 0xbd408c04, 0x1e20c091, 0x1e269012, 0x1e322220, 0x52a882ca,
-    0x1e270151, 0x1e314448, 0x5290000a, 0x72a886ca, 0x1e270151, 0x1e31a442, 0x540032a8, 0x34001e48,
-    0x528d8a6a, 0x72ac8d2a, 0xb940b80b, 0x6b0a017f, 0x54001101, 0x52800a68, 0x1400018d, 0x2957200f,
-    0x12005d0e, 0x528d2a88, 0x72ad8e88, 0x6b0801ff, 0x540000a1, 0x52884ca8, 0x72a008e8, 0x6b0801df,
-    0x54000340, 0x528bea08, 0x72ada928, 0x6b0801ff, 0x540000a1, 0x528cec28, 0x72a00ca8, 0x6b0801df,
-    0x54000240, 0x528bea08, 0x72ac29a8, 0x6b0801ff, 0x540000a1, 0x528dcd28, 0x72a00ac8, 0x6b0801df,
-    0x54000140, 0x12001de8, 0x528bea10, 0x72ac2850, 0x6b1001ff, 0x54fff621, 0x528d6c6f, 0x72a008ef,
-    0x6b0f01df, 0x54fff5a1, 0xbd400420, 0x2d4e0c02, 0x1e220800, 0xbd007000, 0xbd400420, 0x1e230800,
-    0xbd007400, 0xbd400420, 0x2d4f0c02, 0x1e220800, 0xbd007800, 0xbd400420, 0x1e230800, 0xbd007c00,
-    0xbd400420, 0xbd408002, 0x1e220800, 0xbd008000, 0xbd400420, 0x1e210800, 0xbd008400, 0xbd400420,
-    0x2d510801, 0x1e210800, 0xbd008800, 0xbd400420, 0x1e220800, 0xbd008c00, 0xd65f03c0, 0xeb05015f,
-    0x54ffc860, 0xeb02015f, 0x54ffc820, 0xeb04015f, 0x54ffc7e0, 0xeb03015f, 0x54ffc7a0, 0xeb0c017f,
-    0x54ffc761, 0x52800308, 0x52a895e9, 0x1e270123, 0xaa0003e9, 0x14000003, 0x71000508, 0x54001920,
-    0xf9400d29, 0xb40018e9, 0xf940012a, 0xeb02015f, 0x54ffff41, 0xbd405126, 0xbd407127, 0x1e2708c6,
-    0x1e20c0c6, 0x1e2520c0, 0x54fffe8b, 0xbd405527, 0xbd408530, 0x1e3008e7, 0x1e20c0e7, 0xbd401430,
-    0x1e2320c0, 0x1e30a4e8, 0x54fffd8b, 0x17fffe20, 0xbd401424, 0x1e201005, 0x1f051004, 0x1e202048,
-    0x1e241460, 0x54ffc345, 0x5ea1b823, 0x5e21d863, 0x1e233823, 0x52824de8, 0x72a74068, 0x1e270104,
-    0x1e242060, 0x529374c8, 0x72a75888, 0x1e270104, 0x1e24c460, 0x54ffc1c4, 0x1e202800, 0x1e214043,
-    0x1e202048, 0x1e224c62, 0x1e221800, 0x1e202820, 0x1e2c1001, 0x1e212800, 0x1e25c000, 0x52a75008,
-    0x1e270101, 0x1e212800, 0xbd005400, 0xd65f03c0, 0x12001d68, 0x72181d7f, 0x54000c60, 0xb84b900b,
-    0x6b0a017f, 0x54002040, 0x72181d7f, 0x54000bc0, 0xb84ba00b, 0x6b0a017f, 0x54001fa0, 0x72181d7f,
-    0x54000b20, 0xb84bb00b, 0x6b0a017f, 0x54001f00, 0x72181d7f, 0x54000a80, 0xb940bc0b, 0x6b0a017f,
-    0x54001e60, 0x72181d7f, 0x540009e0, 0xb84bd00b, 0x6b0a017f, 0x54001dc0, 0x72181d7f, 0x54000940,
-    0xb84be00b, 0x6b0a017f, 0x54001d20, 0x72181d7f, 0x540008a0, 0xb84bf00b, 0x6b0a017f, 0x54001c80,
-    0x72181d7f, 0x54000800, 0xb940c00b, 0x6b0a017f, 0x54001be0, 0x72181d7f, 0x54000760, 0xb84c100b,
-    0x6b0a017f, 0x54001b40, 0x72181d7f, 0x540006c0, 0xb84c200b, 0x6b0a017f, 0x54001aa0, 0x72181d7f,
-    0x54000620, 0xb84c300b, 0x6b0a017f, 0x54001a00, 0x72181d7f, 0x54000580, 0xb940c40b, 0x6b0a017f,
-    0x54001960, 0x72181d7f, 0x540004e0, 0xb84c500b, 0x6b0a017f, 0x540018c0, 0x72181d7f, 0x54000440,
-    0xb84c600b, 0x6b0a017f, 0x54001820, 0x72181d7f, 0x540003a0, 0xb84c700b, 0x6b0a017f, 0x54001780,
-    0x72181d7f, 0x54000300, 0xb940c80b, 0x6b0a017f, 0x540016e0, 0x72181d7f, 0x54000260, 0xb84c900b,
-    0x6b0a017f, 0x54001640, 0x72181d7f, 0x540001c0, 0xb84ca00b, 0x6b0a017f, 0x540015a0, 0x72181d7f,
-    0x54000120, 0xb84cb00b, 0x6b0a017f, 0x54001500, 0x72181d7f, 0x54000080, 0xb940cc0b, 0x6b0a017f,
-    0x54001460, 0x5280030a, 0x52a895eb, 0x1e270171, 0xaa0003eb, 0x14000003, 0x7100054a, 0x540002a0,
-    0xf9400d6b, 0xb400026b, 0xf940016c, 0xeb02019f, 0x54ffff41, 0xbd405172, 0xbd407173, 0x1e330a52,
-    0x1e20c252, 0x1e252240, 0x54fffe8b, 0xbd405573, 0xbd408574, 0x1e340a73, 0x1e20c273, 0xbd401434,
-    0x1e312240, 0x1e34a668, 0x54fffd8b, 0x14000088, 0xbd407c11, 0x1e214232, 0x1e202228, 0x1e314e52,
-    0x1e2c1013, 0x1e330a13, 0x1e322a72, 0x5290000a, 0x72a883aa, 0x1e270153, 0x1e332240, 0x54000f0b,
-    0x34004608, 0x528848ca, 0x72ac298a, 0xb940b80b, 0x6b0a017f, 0x540001a1, 0x528008c8, 0x14000070,
-    0x52a88688, 0x1e270103, 0x1e232040, 0x540000a5, 0x1e201003, 0x1f030800, 0x1e221800, 0x140002a4,
-    0xbd400420, 0x140002a2, 0x12001d68, 0x72181d7f, 0x54004380, 0xb84b900b, 0x6b0a017f, 0x54000c00,
-    0x72181d7f, 0x540042e0, 0xb84ba00b, 0x6b0a017f, 0x54000b60, 0x72181d7f, 0x54004240, 0xb84bb00b,
-    0x6b0a017f, 0x54000ac0, 0x72181d7f, 0x540041a0, 0xb940bc0b, 0x6b0a017f, 0x54000a20, 0x72181d7f,
-    0x54004100, 0xb84bd00b, 0x6b0a017f, 0x54000980, 0x72181d7f, 0x54004060, 0xb84be00b, 0x6b0a017f,
-    0x540008e0, 0x72181d7f, 0x54003fc0, 0xb84bf00b, 0x6b0a017f, 0x54000840, 0x72181d7f, 0x54003f20,
-    0xb940c00b, 0x6b0a017f, 0x540007a0, 0x72181d7f, 0x54003e80, 0xb84c100b, 0x6b0a017f, 0x54000700,
-    0x72181d7f, 0x54003de0, 0xb84c200b, 0x6b0a017f, 0x54000660, 0x72181d7f, 0x54003d40, 0xb84c300b,
-    0x6b0a017f, 0x540005c0, 0x72181d7f, 0x54003ca0, 0xb940c40b, 0x6b0a017f, 0x54000520, 0x72181d7f,
-    0x54003c00, 0xb84c500b, 0x6b0a017f, 0x54000480, 0x72181d7f, 0x54003b60, 0xb84c600b, 0x6b0a017f,
-    0x540003e0, 0x72181d7f, 0x54003ac0, 0xb84c700b, 0x6b0a017f, 0x54000340, 0x72181d7f, 0x54003a20,
-    0xb940c80b, 0x6b0a017f, 0x540002a0, 0x72181d7f, 0x54003980, 0xb84c900b, 0x6b0a017f, 0x54000200,
-    0x72181d7f, 0x540038e0, 0xb84ca00b, 0x6b0a017f, 0x54000160, 0x72181d7f, 0x54003840, 0xb84cb00b,
-    0x6b0a017f, 0x540000c0, 0x72181d7f, 0x540037a0, 0xb940cc0b, 0x6b0a017f, 0x54003741, 0x52a885ea,
-    0x1e270152, 0x1e322040, 0x5400352a, 0x1e252200, 0x5400058b, 0xbd407c03, 0x1e20c063, 0x52a8440a,
-    0x1e270144, 0x1e242060, 0x1e270143, 0x1e234444, 0x52a880ea, 0x1e270143, 0x1e23c440, 0x54000425,
-    0x39416c0a, 0x53020d4a, 0xbd408c03, 0x6f00e410, 0x1e2c1004, 0x1e240844, 0x7100055f, 0x1e3c1011,
-    0x1e310851, 0x1e311e10, 0x7100095f, 0x1e300c90, 0x1e302870, 0x1e214211, 0x1e202208, 0x1e304e31,
-    0x1e312891, 0x52a872ca, 0x1e270152, 0x1e322220, 0x52a8774a, 0x1e270152, 0x1e32a622, 0x54000128,
-    0x1e20c071, 0xbd400832, 0x1e322220, 0x540028a4, 0x52a8590a, 0x1e270151, 0x1e312040, 0x5400282c,
-    0x2d460801, 0x1e220842, 0x1f010822, 0x1e2a1001, 0x1e212040, 0xfa40c924, 0x54ff98a0, 0x1e20c0e2,
-    0x1e20c0c3, 0x52a8590a, 0x1e270144, 0x1e242060, 0x1e259448, 0x1a9fb7ea, 0x5280030b, 0x52a895ec,
-    0x1e270182, 0x14000004, 0xaa0c03e9, 0x7100056b, 0x540003a0, 0xf9400d2c, 0xb400036c, 0x2d461123,
-    0x1e240884, 0x1f031063, 0x1e212060, 0x54ff960c, 0xf940012d, 0xeb0201bf, 0x54fffe81, 0xbd405123,
-    0xbd407124, 0x1e240863, 0x1e20c063, 0x1e252060, 0x54fffdcb, 0xbd405524, 0xbd408526, 0x1e260884,
-    0x1e20c084, 0xbd401426, 0x1e262080, 0x1a9fa7e9, 0x1e222060, 0x1a9fa529, 0x2a0a0129, 0x3707fc69,
-    0x17fffc9b, 0xbd408c01, 0x1e214022, 0x1e202028, 0x1e214c42, 0xbd400823, 0x1e232040, 0x5400a8ca,
-    0xbd400c23, 0x1e232040, 0x7a40a904, 0x54001021, 0x3942e008, 0x34ff91c8, 0xbd407c02, 0x52803269,
-    0x72a02009, 0x5293b8aa, 0x72b0238a, 0x4a0a0108, 0x1b097d08, 0x3942e40a, 0x34000b6a, 0x4a0a0108,
-    0x1b097d08, 0x3942e80a, 0x34000aea, 0x4a0a0108, 0x1b097d08, 0x3942ec0a, 0x34000a6a, 0x4a0a0108,
-    0x1b097d08, 0x3942f00a, 0x340009ea, 0x4a0a0108, 0x1b097d08, 0x3942f40a, 0x3400096a, 0x4a0a0108,
-    0x1b097d08, 0x3942f80a, 0x340008ea, 0x4a0a0108, 0x1b097d08, 0x3942fc0a, 0x3400086a, 0x4a0a0108,
-    0x1b097d08, 0x3943000a, 0x340007ea, 0x4a0a0108, 0x1b097d08, 0x3943040a, 0x3400076a, 0x4a0a0108,
-    0x1b097d08, 0x3943080a, 0x340006ea, 0x4a0a0108, 0x1b097d08, 0x39430c0a, 0x3400066a, 0x4a0a0108,
-    0x1b097d08, 0x3943100a, 0x340005ea, 0x4a0a0108, 0x1b097d08, 0x3943140a, 0x3400056a, 0x4a0a0108,
-    0x1b097d08, 0x3943180a, 0x340004ea, 0x4a0a0108, 0x1b097d08, 0x39431c0a, 0x3400046a, 0x4a0a0108,
-    0x1b097d08, 0x3943200a, 0x340003ea, 0x4a0a0108, 0x1b097d08, 0x3943240a, 0x3400036a, 0x4a0a0108,
-    0x1b097d08, 0x3943280a, 0x340002ea, 0x4a0a0108, 0x1b097d08, 0x39432c0a, 0x3400026a, 0x4a0a0108,
-    0x1b097d08, 0x3943300a, 0x340001ea, 0x4a0a0108, 0x1b097d08, 0x3943340a, 0x3400016a, 0x4a0a0108,
-    0x1b097d08, 0x3943380a, 0x340000ea, 0x4a0a0108, 0x1b097d08, 0x39433c0a, 0x3400006a, 0x4a0a0108,
-    0x1b097d08, 0x5280d889, 0x72a00ac9, 0x6b09011f, 0x5400160c, 0x5280dda9, 0x72b811a9, 0x6b09011f,
-    0x54002ecc, 0x5293fe49, 0x72b558c9, 0x6b09011f, 0x540037ac, 0x529781a9, 0x72b2b2c9, 0x6b09011f,
-    0x540042cc, 0x529948a9, 0x72b156e9, 0x6b09011f, 0x5400574c, 0x5298e409, 0x72b116e9, 0x6b09011f,
-    0x540084c0, 0x52897d29, 0x72b139c9, 0x14000215, 0x52803269, 0x72a02009, 0x5293b8aa, 0x72b0238a,
-    0x4a0a0108, 0x1b097d08, 0x3942e40a, 0x34000b6a, 0x4a0a0108, 0x1b097d08, 0x3942e80a, 0x34000aea,
-    0x4a0a0108, 0x1b097d08, 0x3942ec0a, 0x34000a6a, 0x4a0a0108, 0x1b097d08, 0x3942f00a, 0x340009ea,
-    0x4a0a0108, 0x1b097d08, 0x3942f40a, 0x3400096a, 0x4a0a0108, 0x1b097d08, 0x3942f80a, 0x340008ea,
-    0x4a0a0108, 0x1b097d08, 0x3942fc0a, 0x3400086a, 0x4a0a0108, 0x1b097d08, 0x3943000a, 0x340007ea,
-    0x4a0a0108, 0x1b097d08, 0x3943040a, 0x3400076a, 0x4a0a0108, 0x1b097d08, 0x3943080a, 0x340006ea,
-    0x4a0a0108, 0x1b097d08, 0x39430c0a, 0x3400066a, 0x4a0a0108, 0x1b097d08, 0x3943100a, 0x340005ea,
-    0x4a0a0108, 0x1b097d08, 0x3943140a, 0x3400056a, 0x4a0a0108, 0x1b097d08, 0x3943180a, 0x340004ea,
-    0x4a0a0108, 0x1b097d08, 0x39431c0a, 0x3400046a, 0x4a0a0108, 0x1b097d08, 0x3943200a, 0x340003ea,
-    0x4a0a0108, 0x1b097d08, 0x3943240a, 0x3400036a, 0x4a0a0108, 0x1b097d08, 0x3943280a, 0x340002ea,
-    0x4a0a0108, 0x1b097d08, 0x39432c0a, 0x3400026a, 0x4a0a0108, 0x1b097d08, 0x3943300a, 0x340001ea,
-    0x4a0a0108, 0x1b097d08, 0x3943340a, 0x3400016a, 0x4a0a0108, 0x1b097d08, 0x3943380a, 0x340000ea,
-    0x4a0a0108, 0x1b097d08, 0x39433c0a, 0x3400006a, 0x4a0a0108, 0x1b097d08, 0x529fab49, 0x72bd7689,
-    0x6b09011f, 0x5400020d, 0x528af549, 0x72aab1c9, 0x6b09011f, 0x54000b0c, 0x529f81e9, 0x72a674a9,
-    0x6b09011f, 0x5400260c, 0x529fab69, 0x72bd7689, 0x6b09011f, 0x54008a00, 0x5280d8a9, 0x72a00ac9,
-    0x14000136, 0x529802a9, 0x72b866c9, 0x6b09011f, 0x54001bed, 0x5294d269, 0x72bcef49, 0x6b09011f,
-    0x5400234c, 0x529802c9, 0x72b866c9, 0x6b09011f, 0x54008820, 0x52970349, 0x72bc2c69, 0x14000127,
-    0x1e222800, 0x1e221800, 0x1e214082, 0x1e202208, 0x1e24cc42, 0x1e222a02, 0xbd408004, 0x1e240804,
-    0xbd008004, 0x1e210801, 0xbd008401, 0xbd408801, 0x1e210801, 0xbd008801, 0x1e2e1001, 0x1e203820,
-    0x1e233841, 0x1f010c00, 0xbd008c00, 0xd65f03c0, 0x52866669, 0x72a76249, 0x6b09011f, 0x54001d0c,
-    0x52883209, 0x72a322a9, 0x6b09011f, 0x5400240c, 0x528fee69, 0x72a1daa9, 0x6b09011f, 0x5400324c,
-    0x52887e29, 0x72a10ae9, 0x6b09011f, 0x5400444c, 0x5280d8a9, 0x72a00ac9, 0x6b09011f, 0x54006f20,
-    0x5291e349, 0x72a08ea9, 0x6b09011f, 0x54008301, 0x52b87008, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x54ff6b25, 0x52980008, 0x72b88028, 0x1e270103, 0x1e232040, 0x54ff6a8d,
-    0x52880008, 0x72b88008, 0x1400030f, 0x52800009, 0x1400000d, 0x529d09c9, 0x72aefbe9, 0x6b09011f,
-    0x54001c0c, 0x528af569, 0x72aab1c9, 0x6b09011f, 0x54007f20, 0x529cd789, 0x72aedbe9, 0x140000df,
-    0x52800029, 0x52a8868a, 0x1e270145, 0x1e252040, 0x540000a5, 0x1e201005, 0x1f050800, 0x1e221800,
-    0x14000002, 0xbd400420, 0x37000d69, 0x34000f08, 0x528d8928, 0x72aead88, 0xb940b809, 0x6b08013f,
-    0x54000ca0, 0x72181d3f, 0x54000e20, 0xb84b9009, 0x6b08013f, 0x54000c00, 0x72181d3f, 0x54000d80,
-    0xb84ba009, 0x6b08013f, 0x54000b60, 0x72181d3f, 0x54000ce0, 0xb84bb009, 0x6b08013f, 0x54000ac0,
-    0x72181d3f, 0x54000c40, 0xb940bc09, 0x6b08013f, 0x54000a20, 0x72181d3f, 0x54000ba0, 0xb84bd009,
-    0x6b08013f, 0x54000980, 0x72181d3f, 0x54000b00, 0xb84be009, 0x6b08013f, 0x540008e0, 0x72181d3f,
-    0x54000a60, 0xb84bf009, 0x6b08013f, 0x54000840, 0x72181d3f, 0x540009c0, 0xb940c009, 0x6b08013f,
-    0x540007a0, 0x72181d3f, 0x54000920, 0xb84c1009, 0x6b08013f, 0x54000700, 0x72181d3f, 0x54000880,
-    0xb84c2009, 0x6b08013f, 0x54000660, 0x72181d3f, 0x540007e0, 0xb84c3009, 0x6b08013f, 0x540005c0,
-    0x72181d3f, 0x54000740, 0xb940c409, 0x6b08013f, 0x54000520, 0x72181d3f, 0x540006a0, 0xb84c5009,
-    0x6b08013f, 0x54000480, 0x72181d3f, 0x54000600, 0xb84c6009, 0x6b08013f, 0x540003e0, 0x72181d3f,
-    0x54000560, 0xb84c7009, 0x6b08013f, 0x54000340, 0x72181d3f, 0x540004c0, 0xb940c809, 0x6b08013f,
-    0x540002a0, 0x72181d3f, 0x54000420, 0xb84c9009, 0x6b08013f, 0x54000200, 0x72181d3f, 0x54000380,
-    0xb84ca009, 0x6b08013f, 0x54000160, 0x72181d3f, 0x540002e0, 0xb84cb009, 0x6b08013f, 0x540000c0,
-    0x72181d3f, 0x54000240, 0xb940cc09, 0x6b08013f, 0x540001e1, 0xfc474002, 0x6e026002, 0x6e040462,
-    0x6e1c0622, 0x91022008, 0xbd408003, 0x6e0c0423, 0x4d408103, 0x4f809041, 0x6e1c0483, 0x4f809060,
-    0x3d801c01, 0x3d802000, 0xd65f03c0, 0x91022008, 0xbd408002, 0x6e0c0422, 0x4d408102, 0x6e1c0482,
-    0x4f809040, 0x3d802000, 0xd65f03c0, 0x529716c9, 0x72b2df49, 0x6b09011f, 0x54006ce0, 0x5283e869,
-    0x72b38869, 0x6b09011f, 0x54006c60, 0x5280ddc9, 0x72b811a9, 0x14000049, 0x52829709, 0x72baeb09,
-    0x6b09011f, 0x54000f2c, 0x5281ffe9, 0x72ba8b09, 0x6b09011f, 0x54001cec, 0x528b5469, 0x72b898e9,
-    0x6b09011f, 0x54002ccc, 0x5280ddc9, 0x72b811a9, 0x6b09011f, 0x540056a0, 0x52811029, 0x72b831a9,
-    0x6b09011f, 0x54006a41, 0x52a87048, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060,
-    0x54ff5265, 0x52a878a8, 0x1e270103, 0x1e232040, 0x54ff51ed, 0x52a87908, 0x1400024b, 0x529d3449,
-    0x72aa4769, 0x6b09011f, 0x54000eac, 0x52916249, 0x72a82149, 0x6b09011f, 0x54001bec, 0x5286fd89,
-    0x72a7c249, 0x6b09011f, 0x54002b4c, 0x52866689, 0x72a76249, 0x6b09011f, 0x54005060, 0x528d1949,
-    0x72a7c229, 0x14000159, 0x5294d289, 0x72bcef49, 0x6b09011f, 0x54006500, 0x529504e9, 0x72bd0f49,
-    0x1400000e, 0x529f8209, 0x72a674a9, 0x6b09011f, 0x54006420, 0x52910ec9, 0x72a74289, 0x14000007,
-    0x529d09e9, 0x72aefbe9, 0x6b09011f, 0x54006340, 0x529d6ea9, 0x72af3be9, 0x6b09011f, 0x540062c0,
-    0x17fffdd4, 0x529e9149, 0x72b63e09, 0x6b09011f, 0x5400188c, 0x52941fe9, 0x72b5f309, 0x6b09011f,
-    0x5400296c, 0x5293fe69, 0x72b558c9, 0x6b09011f, 0x540051a0, 0x52854509, 0x72b596a9, 0x6b09011f,
-    0x54006161, 0x52a87048, 0x14000241, 0x529e9e49, 0x72a5bbc9, 0x6b09011f, 0x5400198c, 0x52891489,
-    0x72a4d0c9, 0x6b09011f, 0x5400280c, 0x52883229, 0x72a322a9, 0x6b09011f, 0x54005100, 0x529c4e49,
-    0x72a3cf69, 0x6b09011f, 0x54005f21, 0x52a86fc8, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004,
-    0x1e242060, 0x54ff4745, 0x52900008, 0x72a87348, 0x1e270103, 0x1e232040, 0x54ff46ad, 0x52900008,
-    0x72a873a8, 0x140001f0, 0x52866f49, 0x72bd9349, 0x6b09011f, 0x5400176c, 0x5283f3c9, 0x72bc1069,
-    0x6b09011f, 0x540026ec, 0x52829729, 0x72baeb09, 0x6b09011f, 0x54004e80, 0x5282fbe9, 0x72bb2b09,
-    0x6b09011f, 0x54005b41, 0x52a86fe8, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060,
-    0x54ff4365, 0x52a84c88, 0x1e270103, 0x1e232040, 0x54ff42ed, 0x52a84f88, 0x140001d3, 0x52934e09,
-    0x72ab87e9, 0x6b09011f, 0x5400152c, 0x5284c329, 0x72aa68c9, 0x6b09011f, 0x5400262c, 0x529d3469,
-    0x72aa4769, 0x6b09011f, 0x54003920, 0x528490e9, 0x72aa48c9, 0x140001f3, 0x5294dae9, 0x72b51669,
-    0x6b09011f, 0x5400278c, 0x529781c9, 0x72b2b2c9, 0x6b09011f, 0x54003b60, 0x5282a989, 0x72b4cb69,
-    0x6b09011f, 0x54005641, 0x52b86e08, 0x1e270103, 0x1e232823, 0x1e20c064, 0x1e211003, 0x1e232080,
-    0x54000165, 0x52900008, 0x72a87b08, 0x1e270104, 0x1e242040, 0x540000cd, 0x52900008, 0x72a87b68,
-    0x1e270104, 0x1e242040, 0x54005364, 0x52b86f48, 0x1e270104, 0x1e242824, 0x1e20c084, 0x1e232080,
-    0x54ff3c65, 0x52900008, 0x72a879e8, 0x1e270103, 0x1e232040, 0x54ff3bcd, 0x52900008, 0x72a87a48,
-    0x14000199, 0x52905329, 0x72a21aa9, 0x6b09011f, 0x5400250c, 0x528fee89, 0x72a1daa9, 0x6b09011f,
-    0x54004460, 0x529020e9, 0x72a1faa9, 0x6b09011f, 0x540050e1, 0x52a86d68, 0x1e270103, 0x1e232823,
-    0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff3905, 0x52900008, 0x72a87188, 0x1e270103, 0x1e232040,
-    0x54ff386d, 0x52900008, 0x72a871e8, 0x1400017e, 0x528264a9, 0x72bacb09, 0x6b09011f, 0x5400248c,
-    0x52820009, 0x72ba8b09, 0x6b09011f, 0x540042a0, 0x52823269, 0x72baab09, 0x6b09011f, 0x54004d81,
-    0x52a86fe8, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff35a5, 0x52b84f88,
-    0x1e270103, 0x1e232040, 0x54ff352d, 0x52b84c88, 0x14000165, 0x5298f529, 0x72a92869, 0x6b09011f,
-    0x5400244c, 0x52916269, 0x72a82149, 0x6b09011f, 0x54003320, 0x529a6449, 0x72a852a9, 0x140000af,
-    0x5282c6e9, 0x72b737c9, 0x6b09011f, 0x5400282c, 0x529e9169, 0x72b63e09, 0x6b09011f, 0x54003f80,
-    0x52933429, 0x72b721a9, 0x6b09011f, 0x54004901, 0x52a86f68, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x54ff3125, 0x52a88088, 0x1e270103, 0x1e232040, 0x54ff30ad, 0x52900008,
-    0x72a880a8, 0x14000140, 0x52883b29, 0x72a699c9, 0x6b09011f, 0x5400280c, 0x529e9e69, 0x72a5bbc9,
-    0x6b09011f, 0x54002e80, 0x529f8209, 0x72a674a9, 0x6b09011f, 0x540045c1, 0x1e361003, 0x14000165,
-    0x529eb749, 0x72bdd269, 0x6b09011f, 0x540028cc, 0x52866f69, 0x72bd9349, 0x6b09011f, 0x540026c0,
-    0x529e8509, 0x72bdb269, 0x14000156, 0x529bbf29, 0x72ad3b49, 0x6b09011f, 0x5400298c, 0x52934e29,
-    0x72ab87e9, 0x6b09011f, 0x54002420, 0x528680e9, 0x72ac2209, 0x1400010d, 0x529948c9, 0x72b156e9,
-    0x6b09011f, 0x540039c0, 0x52997b29, 0x72b176e9, 0x6b09011f, 0x540041c1, 0x52b86e28, 0x1e270103,
-    0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff29e5, 0x52880008, 0x72a88208, 0x1e270103,
-    0x1e232040, 0x54ff294d, 0x52980008, 0x72a88228, 0x14000105, 0x52887e49, 0x72a10ae9, 0x6b09011f,
-    0x54002400, 0x528f8aa9, 0x72a14429, 0x6b09011f, 0x54003ee1, 0x52a86f68, 0x1400006a, 0x528b5489,
-    0x72b898e9, 0x6b09011f, 0x540022c0, 0x52956d49, 0x72b92229, 0x6b09011f, 0x54003da1, 0x52a86f68,
-    0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff25c5, 0x52b84988, 0x1e270103,
-    0x1e232040, 0x54ff254d, 0x52b84688, 0x140000e6, 0x5286fda9, 0x72a7c249, 0x6b09011f, 0x54002540,
-    0x528d4ba9, 0x72a7e229, 0x6b09011f, 0x54003b01, 0x52a86d68, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x54ff2325, 0x52900008, 0x72b87188, 0x1e270103, 0x1e232040, 0x54ff228d,
-    0x52900008, 0x72b87128, 0x140000cf, 0x52942009, 0x72b5f309, 0x6b09011f, 0x540020e0, 0x52945269,
-    0x72b61309, 0x140000b9, 0x528914a9, 0x72a4d0c9, 0x6b09011f, 0x54001c60, 0x5282a869, 0x72a50649,
-    0x6b09011f, 0x54003741, 0x6f00e403, 0x1e232823, 0x1e214064, 0x1e202028, 0x1e234c83, 0x1e211004,
-    0x1e242060, 0x52900008, 0x72a87b48, 0x1e270103, 0x1e234444, 0x52900008, 0x72a87ba8, 0x140001a3,
-    0x5283f3e9, 0x72bc1069, 0x6b09011f, 0x54002e20, 0x529d6449, 0x72bcbca9, 0x6b09011f, 0x54003481,
-    0x52a86f48, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff1ca5, 0x52900008,
-    0x72a87dc8, 0x1e270103, 0x1e232040, 0x54ff1c0d, 0x52900008, 0x72a87e28, 0x1400009b, 0x5284c349,
-    0x72aa68c9, 0x6b09011f, 0x540016c0, 0x528ac309, 0x72aa91c9, 0x6b09011f, 0x540031a1, 0x52a86b08,
-    0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff19c5, 0x52b88328, 0x1e270103,
-    0x1e232040, 0x54ff194d, 0x52900008, 0x72b882e8, 0x14000085, 0x5294db09, 0x72b51669, 0x6b09011f,
-    0x54001400, 0x5293cc09, 0x72b538c9, 0x6b09011f, 0x54002ee1, 0x52a86d68, 0x1e270103, 0x1e232823,
-    0x1e20c063, 0x1e211004, 0x1e242060, 0x54ff1705, 0x52900008, 0x72a87128, 0x1e270103, 0x1e232040,
-    0x54ff166d, 0x52900008, 0x72a87188, 0x1400006e, 0x52905349, 0x72a21aa9, 0x6b09011f, 0x54002700,
-    0x529085a9, 0x72a23aa9, 0x6b09011f, 0x54002c01, 0x52a86d68, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x54ff1425, 0x52900008, 0x72b871e8, 0x1e270103, 0x1e232040, 0x54ff138d,
-    0x52900008, 0x72b87188, 0x14000057, 0x528264c9, 0x72bacb09, 0x6b09011f, 0x540025c0, 0x528bfa09,
-    0x72bade29, 0x6b09011f, 0x54002921, 0x52a86a88, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004,
-    0x1e242060, 0x54ff1145, 0x52900008, 0x72a87aa8, 0x1e270103, 0x1e232040, 0x54ff10ad, 0x52900008,
-    0x72a87b08, 0x14000040, 0x5298f549, 0x72a92869, 0x6b09011f, 0x54002420, 0x52845e89, 0x72aa28c9,
-    0x6b09011f, 0x54002641, 0x52a87048, 0x1e270103, 0x1e232823, 0x1e20c065, 0x1e20c043, 0x1e211004,
-    0x1e2420a0, 0x54000065, 0x1e242060, 0x54002444, 0x52a865c8, 0x1e270105, 0x1e252825, 0x1e20c0a5,
-    0x1e2420a0, 0x54000125, 0x52b86408, 0x1e270104, 0x1e242040, 0x540000ad, 0x52b86348, 0x1e270104,
-    0x1e242040, 0x54002284, 0x52b86f28, 0x1e270102, 0x1e222822, 0x1e20c044, 0x1e211002, 0x1e222080,
-    0x54ff0b65, 0x1e222060, 0x54002164, 0x17fff858, 0x5282c709, 0x72b737c9, 0x6b09011f, 0x54000280,
-    0x5282c049, 0x72b757a9, 0x6b09011f, 0x54002101, 0x52b86f68, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x54ff0925, 0x52900008, 0x72b880a8, 0x1e270103, 0x1e232040, 0x54ff088d,
-    0x52b88088, 0x1e270103, 0x14000038, 0x1e361003, 0x1400001e, 0x52883b49, 0x72a699c9, 0x6b09011f,
-    0x54000300, 0x5284cd09, 0x72a6c7e9, 0x6b09011f, 0x54001de1, 0x6f00e403, 0x1e232823, 0x1e214064,
-    0x1e202028, 0x1e234c83, 0x1e211004, 0x1e242060, 0x52b850c8, 0x1e270103, 0x1e234444, 0x52b84e88,
-    0x140000da, 0x529eb769, 0x72bdd269, 0x6b09011f, 0x54000080, 0x529ee9c9, 0x72bdf269, 0x14000011,
-    0x52a86d68, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e20c042, 0x1e211004, 0x1e242060, 0x1e244440,
-    0x54ff0365, 0x140000cc, 0x529bbf49, 0x72ad3b49, 0x6b09011f, 0x54000200, 0x529abc89, 0x72ae76e9,
-    0x6b09011f, 0x54001941, 0x52a86d68, 0x1e270103, 0x1e232823, 0x1e20c064, 0x1e211003, 0x1e232080,
-    0x54ff0165, 0x1e20c042, 0x1e232040, 0x54001744, 0x17fff807, 0x52b86f68, 0x1e270103, 0x1e232823,
-    0x1e20c063, 0x1e211004, 0x1e242060, 0x52900008, 0x72b880a8, 0x1e270103, 0x1e234444, 0x52b88088,
-    0x140000aa, 0x52b86cc8, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52900008,
-    0x72a87ce8, 0x1e270103, 0x1e234444, 0x52900008, 0x72a87d48, 0x1400009d, 0x52b86ac8, 0x14000061,
-    0x52b86b88, 0x17ffffc8, 0x52a87108, 0x1e270103, 0x1e232823, 0x1e20c064, 0x1e211003, 0x1e232080,
-    0x52b870a8, 0x1e270104, 0x1e244444, 0x52b87048, 0x1e270104, 0x1e24c440, 0x540011e4, 0x52a86d88,
-    0x1e270104, 0x1e242824, 0x1e20c084, 0x1e232080, 0x54000165, 0x52900008, 0x72b87068, 0x1e270103,
-    0x1e232040, 0x540000cd, 0x52900008, 0x72b87008, 0x1e270103, 0x1e232040, 0x54000fe4, 0x52a86b88,
-    0x17ffffbb, 0x52a86d68, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52900008,
-    0x72a87128, 0x1e270103, 0x1e234444, 0x52900008, 0x72a87188, 0x1400006d, 0x52a86f68, 0x1e270103,
-    0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52a867c8, 0x1e270103, 0x1e234444, 0x52a86888,
-    0x14000062, 0x52a86fe8, 0x17ffff8f, 0x52a86d68, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004,
-    0x1e242060, 0x52900008, 0x72b871e8, 0x1e270103, 0x1e234444, 0x52900008, 0x72b87188, 0x14000053,
-    0x52a86fe8, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52b84088, 0x1e270103,
-    0x1e234444, 0x1e377003, 0x14000049, 0x52a86f68, 0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004,
-    0x1e242060, 0x52a88088, 0x1e270103, 0x1e234444, 0x52900008, 0x72a880a8, 0x1400003c, 0x52b870c8,
-    0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52880008, 0x72a88208, 0x1e270103,
-    0x1e234444, 0x52980008, 0x72a88228, 0x1400002f, 0x52a86f68, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x52b86888, 0x1e270103, 0x1e234444, 0x52b867c8, 0x14000024, 0x52a86d68,
-    0x1e270103, 0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52900008, 0x72a87188, 0x1e270103,
-    0x1e234444, 0x52900008, 0x72a871e8, 0x14000017, 0x52a86fe8, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x1e277003, 0x1e234444, 0x52a84088, 0x1400000d, 0x52b86ba8, 0x1e270103,
-    0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x52900008, 0x72a87908, 0x1e270103, 0x1e234444,
-    0x52900008, 0x72a87968, 0x1e270103, 0x1e23c440, 0x54fee9e5, 0x1e214002, 0x1e202028, 0x1e22cc00,
-    0x1e202820, 0xbd008c00, 0xd65f03c0, 0x528c2269, 0x72bef449, 0x6b09011f, 0x5400028d, 0x528b8d09,
-    0x72a83009, 0x6b09011f, 0x540006ad, 0x529aeec9, 0x72ae96e9, 0x6b09011f, 0x54000e6d, 0x529b8129,
-    0x72afc249, 0x6b09011f, 0x5400116c, 0x529aeee9, 0x72ae96e9, 0x6b09011f, 0x54ff9c60, 0x5290dfa9,
-    0x72af54a9, 0x14000072, 0x529336c9, 0x72b71489, 0x6b09011f, 0x5400020c, 0x529022a9, 0x72b54429,
-    0x6b09011f, 0x540005ec, 0x52930429, 0x72b00d49, 0x6b09011f, 0x54ffe2a0, 0x528fbe09, 0x72b50429,
-    0x6b09011f, 0x54ffe220, 0x528ff069, 0x72b52429, 0x14000077, 0x529237a9, 0x72b7eb89, 0x6b09011f,
-    0x5400076c, 0x529336e9, 0x72b71489, 0x6b09011f, 0x54000fe0, 0x52894609, 0x72b714e9, 0x6b09011f,
-    0x54000dc0, 0x528299a9, 0x72b74969, 0x6b09011f, 0x54fee1e1, 0x52a86ca8, 0x17fffefd, 0x52948669,
-    0x72a1acc9, 0x6b09011f, 0x5400068c, 0x528c2289, 0x72bef449, 0x6b09011f, 0x54000900, 0x529fc509,
-    0x72a03c29, 0x6b09011f, 0x54ffde00, 0x529776e9, 0x72a069e9, 0x6b09011f, 0x54ffd5c0, 0x17fff6fc,
-    0x529022c9, 0x72b54429, 0x6b09011f, 0x54000120, 0x52908789, 0x72b58429, 0x6b09011f, 0x540000a0,
-    0x5290b9e9, 0x72b5a429, 0x6b09011f, 0x54fede01, 0x52a86b88, 0x1e270103, 0x1e232823, 0x1e20c063,
-    0x1e211004, 0x1e242060, 0x54fedd25, 0x52900008, 0x72b87ba8, 0x1e270103, 0x1e232040, 0x54fedc8d,
-    0x52900008, 0x72b87b48, 0x17fffe9f, 0x529237c9, 0x72b7eb89, 0x6b09011f, 0x54000400, 0x52916569,
-    0x72ba9e29, 0x6b09011f, 0x54ff90e0, 0x529c6ca9, 0x72be1c29, 0x1400002e, 0x52948689, 0x72a1acc9,
-    0x6b09011f, 0x540002a0, 0x5291c609, 0x72a42fa9, 0x6b09011f, 0x54000520, 0x528a2c89, 0x72a75009,
-    0x1400000b, 0x528b8d29, 0x72a83009, 0x6b09011f, 0x54ff8ea0, 0x5284f989, 0x72a8b549, 0x6b09011f,
-    0x54ffce80, 0x52974029, 0x72a9d229, 0x6b09011f, 0x54ff8da0, 0x17fff6be, 0x52a86b88, 0x1e270103,
-    0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54fed6e5, 0x52880008, 0x72b882a8, 0x1e270103,
-    0x1e232040, 0x54fed64d, 0x52980008, 0x72b88268, 0x17fffe6d, 0x529b8149, 0x72afc249, 0x6b09011f,
-    0x540000c0, 0x5292d1c9, 0x72afed49, 0x6b09011f, 0x54ffd2c0, 0x17fff6a6, 0x52a865c8, 0x1e270103,
-    0x1e232823, 0x1e20c063, 0x1e211004, 0x1e242060, 0x54fed3e5, 0x52b86f68, 0x1e270103, 0x1e232040,
-    0x54fed36d, 0x52b86ea8, 0x17fffe57, 0x52b86ea8, 0x17fffe87, 0xbd400020, 0x1e202008, 0x54000041,
-    0xd65f03c0, 0xbd405001, 0xbd401020, 0x1e202020, 0x54ffff84, 0xbd400421, 0xbd405402, 0xbd401423,
-    0x1e3e1004, 0x1f011064, 0x1e232040, 0x1e245440, 0x54fffe8a, 0xbd403004, 0x1e20c084, 0x52a84408,
-    0x1e270105, 0x1e252080, 0x54fffdca, 0xbd403404, 0x1e20c084, 0x1e270105, 0x1e252080, 0x54fffd2a,
-    0x52800308, 0x52a895e9, 0x1e270124, 0xaa0003e9, 0x14000003, 0x71000508, 0x54000280, 0xf9400d29,
-    0xb4000249, 0xf940012a, 0xeb02015f, 0x54ffff41, 0xbd405125, 0xbd407126, 0x1e2608a5, 0x1e20c0a5,
-    0x1e2020a0, 0x54fffe8b, 0xbd405526, 0xbd408527, 0x1e2708c6, 0x1e20c0c6, 0x1e2420a0, 0x1e23a4c8,
-    0x54fffdab, 0x17ffffcf, 0x1e220820, 0xbd005400, 0xd65f03c0,
+const GPU_REASONS: [&str; 2] = [
+    "interval controller always takes the GPU time path (CPU span timing): cbz x0 \u{2192} b +0xc",
+    "interval controller always takes the GPU time path (takes max(CPU span, GPU time)): cbz x0 \u{2192} b +0xc",
 ];
 
-/// a word of the field-of-view body: as is, `adrp x16, state`, `bl tanf`, `bl atanf`, or one of the three the caller supplies
 #[derive(Clone, Copy)]
-enum F {
+enum H {
     W(u32),
-    Adrp,
-    Tanf,
-    Atanf,
-    Ratio,
-    HalfToS0,
-    S0ToHalf,
+    AdrpState,
+    AdrpVfr,
+    LdrVfr,
+    BlPowf,
 }
 
-// the instruction words are kept in the rows of the original (rustfmt would put one per line)
 #[rustfmt::skip]
-const FOV_BODY: [F; 35] = [
-    F::Adrp, F::W(0xbd405a01), F::W(0x1e202028), F::W(0x540003e0), F::Ratio, F::W(0x1e213842), F::W(0x1e20c042), F::W(0xbd406203), F::W(0x1e232040), F::W(0x5400032a),
-    F::W(0xb940a269), F::W(0x9104020a), F::W(0x5280080b), F::W(0xb840454c), F::W(0x6b09019f), F::W(0x54000260), F::W(0x7100056b), F::W(0x54ffff81),
-    F::HalfToS0, F::Tanf, F::Adrp, F::W(0xbd405e01), F::W(0x1e210800), F::Atanf, F::S0ToHalf, F::W(0x1e202800), F::W(0xbd00a260),
-    F::Adrp, F::W(0xb940fe0b), F::W(0x1200156c), F::W(0x1100056b), F::W(0xb900fe0b), F::W(0x9104020a), F::W(0xbc2c5940), F::HalfToS0,
+const HAVOK_TICK: [H; 151] = [
+    H::W(0xd10b43ff), H::W(0xa9007bfd), H::W(0x910003fd), H::W(0xa90107e0), H::W(0xa9020fe2), H::W(0xa90317e4), H::W(0xa9041fe6), H::W(0xa9052be8),
+    H::W(0xa90633eb), H::W(0xa9073bed), H::W(0xa90843ef), H::W(0xa9094ff1), H::W(0xa90a57f4), H::W(0xa90b5ff6), H::W(0xd53b420a), H::W(0xa90c2bf8),
+    H::W(0xad0687e0), H::W(0xad078fe2), H::W(0xad0897e4), H::W(0xad099fe6), H::W(0xad0aa7e8), H::W(0xad0bafea), H::W(0xad0cb7ec), H::W(0xad0dbfee),
+    H::W(0xad0ec7f0), H::W(0xad0fcff2), H::W(0xad10d7f4), H::W(0xad11dff6), H::W(0xad12e7f8), H::W(0xad13effa), H::W(0xad14f7fc), H::W(0xad15fffe),
+    H::W(0xaa0803f4), H::W(0xb4000ab4),
+    H::AdrpState,
+    H::W(0x910d0273), H::W(0x52800115), H::W(0xc8dffe6a), H::W(0xeb14015f), H::W(0x540001c0), H::W(0xb500012a), H::W(0xc85ffe6a), H::W(0xb500008a),
+    H::W(0xc80bfe74), H::W(0x35ffffab), H::W(0x14000008), H::W(0xd5033f5f), H::W(0xeb14015f), H::W(0x540000a0), H::W(0x91020273), H::W(0x710006b5),
+    H::W(0x54fffe41), H::W(0x14000042), H::W(0x1e2e1008), H::W(0x1e2e1009),
+    H::AdrpVfr, H::LdrVfr,
+    H::W(0xb40000ea), H::W(0xbd403d40), H::W(0x1e202008), H::W(0x5400008d), H::W(0x1e292000), H::W(0x5400004c), H::W(0x1e204008), H::W(0xbd401660),
+    H::W(0x1e282800), H::W(0x5297ceea), H::W(0x72a7efea), H::W(0x1e270141), H::W(0x1e212000), H::W(0x1a9fb7f6), H::W(0x34000096), H::W(0x1e293800),
+    H::W(0x2f00e402), H::W(0x1e224800), H::W(0xbd001660), H::W(0x9100426a), H::W(0x889ffd56), H::W(0x910ac28b), H::W(0xf940066c), H::W(0xeb0b019f),
+    H::W(0x54000060), H::W(0x9100226a), H::W(0xc89ffd4b), H::W(0xbd401a6a), H::W(0x52800015), H::W(0x910c7297), H::W(0x91008278), H::W(0xf94002ea),
+    H::W(0x1e202148), H::W(0x54000080), H::W(0xf9401b0b), H::W(0xeb0b015f), H::W(0x54000060), H::W(0xf900030a), H::W(0x14000003), H::W(0x1e2a2100),
+    H::W(0x540001a0), H::W(0x2d402f00), H::W(0x1e292100), H::W(0x54000100), H::W(0x1e28096b), H::W(0x1e292000), H::W(0x540000a0), H::W(0x1e202008),
+    H::W(0x5400006d), H::W(0x1e204101),
+    H::BlPowf,
+    H::W(0x2d002ee0), H::W(0x2d062f00), H::W(0x910082f7), H::W(0x91002318), H::W(0x110006b5), H::W(0x71001abf), H::W(0x54fffccb), H::W(0xbd001a68),
+    H::W(0x2a1603e9), H::W(0x14000002), H::W(0x52800029), H::W(0xad55fffe), H::W(0xad54f7fc), H::W(0xad53effa), H::W(0xad52e7f8), H::W(0xad51dff6),
+    H::W(0xad50d7f4), H::W(0xad4fcff2), H::W(0xad4ec7f0), H::W(0xad4dbfee), H::W(0xad4cb7ec), H::W(0xad4bafea), H::W(0xad4aa7e8), H::W(0xad499fe6),
+    H::W(0xad4897e4), H::W(0xad478fe2), H::W(0xad4687e0), H::W(0xa94c2bf8), H::W(0xd51b420a), H::W(0xa94b5ff6), H::W(0xa94a57f4), H::W(0xa9494ff1),
+    H::W(0xa94843ef), H::W(0xa9473bed), H::W(0xa94633eb), H::W(0xa9452be8), H::W(0xa9441fe6), H::W(0xa94317e4), H::W(0xa9420fe2), H::W(0xa94107e0),
+    H::W(0xa9407bfd), H::W(0x910b43ff), H::W(0xd65f03c0),
 ];
 
-const TANF: i64 = 0x159ff60;
-const ATANF: i64 = 0x15a0070;
-const DUO_SIZE: i64 = 0x25b4;
-
-/// `bl` as the Python writes it: `B(here, to) | 0x80000000`
-fn bl_to(ctx: &StubCtx, to: i64) -> Res<u32> {
-    Ok(b(ctx.here(), to)? | 0x80000000)
+fn botw_other(ctx: &StubCtx, label: &str) -> Res<i64> {
+    ctx.other(label)
+        .ok_or_else(|| Fail::new(format!("KeyError: '{}'", label)))
 }
 
-fn adrp_state(ctx: &mut StubCtx, reg: u32) -> Res<()> {
-    let w = asm::adrp(reg, ctx.here(), ctx.state)?;
-    ctx.emit(w);
-    Ok(())
+fn found_arr<const N: usize>(ctx: &StubCtx, key: &str) -> Res<[i64; N]> {
+    let v = ctx.found_get(key)?;
+    <[i64; N]>::try_from(v).map_err(|_| Fail::new("ValueError: wrong number of values to unpack"))
 }
 
 fn emit_b(ctx: &mut StubCtx, to: i64) -> Res<()> {
@@ -433,1442 +1350,109 @@ fn put_b(ctx: &mut StubCtx, site: i64, start: i64, why: &str) -> Res<()> {
     Ok(())
 }
 
-/// `vt(r, off)`: `adrp xR, off; add xR, xR, #off & 0xfff`
-fn vt(ctx: &mut StubCtx, r: u32, off: i64) -> Res<()> {
-    let w = asm::adrp(r, ctx.here(), off)?;
-    ctx.emit(w);
-    ctx.emit(addi(r, r, (off & 0xfff) as u32, 0));
-    Ok(())
-}
-
-/// `taller(site, orig, load, apply, why)`
-fn taller(ctx: &mut StubCtx, site: i64, orig: &str, load: u32, apply: u32, why: &str) -> Res<()> {
-    ctx.site(site, orig)?;
-    let start = ctx.here();
-    ctx.emit(orig_word(orig));
-    adrp_state(ctx, 16)?;
-    for w in [load, 0x34000050, apply] {
-        ctx.emit(w);
-    }
-    emit_b(ctx, site + 4)?;
-    put_b(ctx, site, start, why)
-}
-
-/// `aspect_stub(site, orig, body, why, orig_first)`: the site's original instruction first (or not), then `adrp x16, state` and the body
-fn aspect_stub(
-    ctx: &mut StubCtx,
-    site: i64,
-    orig: &str,
-    body: &[u32],
-    why: &str,
-    orig_first: bool,
-) -> Res<()> {
-    ctx.site(site, orig)?;
-    let start = ctx.here();
-    if orig_first {
-        ctx.emit(orig_word(orig));
-    }
-    adrp_state(ctx, 16)?;
-    for &w in body {
-        ctx.emit(w);
-    }
-    emit_b(ctx, site + 4)?;
-    put_b(ctx, site, start, why)
-}
-
-/// `taller_bit(site, orig, bit, load, apply, why)`: the same behind the test of one bit of the sites mask (+0x54)
-fn taller_bit(
-    ctx: &mut StubCtx,
-    site: i64,
-    orig: &str,
-    bit: u32,
-    load: u32,
-    apply: u32,
-    why: &str,
-) -> Res<()> {
-    ctx.site(site, orig)?;
-    let start = ctx.here();
-    ctx.emit(orig_word(orig));
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xb9405610);
-    ctx.emit(0x36000000 | bit << 19 | 5 << 5 | 16);
-    adrp_state(ctx, 16)?;
-    for w in [load, 0x34000050, apply] {
-        ctx.emit(w);
-    }
-    emit_b(ctx, site + 4)?;
-    put_b(ctx, site, start, why)
-}
-
-/// `fov_stub(site, orig, aspect_word, half_to_s0, s0_to_half)`
-fn fov_stub(
-    ctx: &mut StubCtx,
-    site: i64,
-    orig: &str,
-    aspect_word: u32,
-    half_to_s0: u32,
-    s0_to_half: u32,
-) -> Res<()> {
-    ctx.site(site, orig)?;
-    let start = ctx.here();
-    for f in FOV_BODY {
-        match f {
-            F::Adrp => adrp_state(ctx, 16)?,
-            F::Tanf => {
-                let w = bl_to(ctx, TANF)?;
-                ctx.emit(w);
-            }
-            F::Atanf => {
-                let w = bl_to(ctx, ATANF)?;
-                ctx.emit(w);
-            }
-            F::W(w) => ctx.emit(w),
-            F::Ratio => ctx.emit(aspect_word),
-            F::HalfToS0 => ctx.emit(half_to_s0),
-            F::S0ToHalf => ctx.emit(s0_to_half),
-        }
-    }
-    emit_b(ctx, site + 4)?;
-    put_b(
-        ctx,
-        site,
-        start,
-        "sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened",
-    )
-}
-
-/// `cam_fovy(site, orig, x8_page, why)`
-fn cam_fovy(ctx: &mut StubCtx, site: i64, orig: &str, x8_page: i64, why: &str) -> Res<()> {
-    ctx.site(site, orig)?;
-    let back: u32 = if x8_page != 0 { 17 } else { 16 };
-    let start = ctx.here();
-    ctx.emit(orig_word(orig));
-    adrp_state(ctx, 16)?;
-    for w in [
-        0xbd405a01u32,
-        0x1e202028,
-        0x54000000 | (back - 4) << 5,
-        0xbd406201,
-        0x1e202028,
-        0x54000004 | (back - 7) << 5,
-        0x1e2c1001,
-        0x1e210800,
-    ] {
-        ctx.emit(w);
-    }
-    let w = bl_to(ctx, TANF)?;
-    ctx.emit(w);
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xbd405e01);
-    ctx.emit(0x1e210800);
-    let w = bl_to(ctx, ATANF)?;
-    ctx.emit(w);
-    ctx.emit(0x1e202800);
-    if x8_page != 0 {
-        let w = asm::adrp(8, ctx.here(), x8_page)?;
-        ctx.emit(w);
-    }
-    emit_b(ctx, site + 4)?;
-    put_b(ctx, site, start, why)
-}
-
-fn render_step(ctx: &mut StubCtx) -> Res<()> {
-    if ctx.state == 0 {
-        return Ok(());
-    }
-    ctx.site(0x1266880, "88ae40f9")?;
-    ctx.site(0x126686c, &word_hex(b(0x126686c, 0x1266950)?))?;
-    let apply = ctx.here();
-    adrp_state(ctx, 8)?;
-    for w in B5 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0x1266884)?;
-    put_b(
-        ctx,
-        0x1266880,
-        apply,
-        "3D view scale = the host render scale (1.0 = the game's dynamic resolution)",
-    )?;
-    ctx.render_scale = 1;
-    let start = ctx.here();
-    adrp_state(ctx, 8)?;
-    for w in B6 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0x1266880)?;
-    emit_b(ctx, 0x1266950)?;
-    put_b(
-        ctx,
-        0x126686c,
-        start,
-        "scale apply block taken every frame when the host render scale is not 1.0",
-    )?;
-    // OUT (ldr w16, [x16, #0x48]) of the Python is no longer used: the narrow-aware stubs above load the output height themselves
-    const LAY: u32 = 0xb9404e10;
-    const LAYF: u32 = 0xb9405210;
-    const HI9: u32 = 0xb3607e09;
-    const HI8: u32 = 0xb3607e08;
-    const W4: u32 = 0x2a1003e4;
-    const W9: u32 = 0x2a1003e9;
-    // Narrow-aware 1920x1080 -> (1280, lh) when ow == 1280 (state +0x44) else (1920, oh). On wide taller screens the widths stay 1920/1600 (docked) and 1280/1280 (handheld)
-    // while the heights become oh (+0x48) / lh (+0x4c); on narrow portrait phone windows the output width drops to 1280 x lh, docked 3D renders at 1280 wide (1280.0 / 1280.0)
-    // and handheld 3D scales to 1024 wide (1024.0 / 1280.0 = 0.80, the stock 1280/1600 handheld-to-docked ratio). x16 / x17 are free at every site
-    const NARROW_PAIR_X9: &[u32] = &[
-        0xb9404a11, 0x34000131, 0xb9404611, 0x7114023f, 0x54000081, 0x2a1103e9, 0xb9404e11,
-        0x14000002, 0xb9404a11, 0xb3607e29,
-    ];
-    const NARROW_PAIR_X8: &[u32] = &[
-        0xb9404a11, 0x34000131, 0xb9404611, 0x7114023f, 0x54000081, 0x2a1103e8, 0xb9404e11,
-        0x14000002, 0xb9404a11, 0xb3607e28,
-    ];
-    const NARROW_H_W4: &[u32] = &[
-        0xb9404a11, 0x34000111, 0xb9404611, 0x7114023f, 0x54000061, 0xb9404e11, 0x14000002,
-        0xb9404a11, 0x2a1103e4,
-    ];
-    const NARROW_W_W3: &[u32] = &[
-        0xb9404a11, 0x340000b1, 0xb9404611, 0x7114023f, 0x54000041, 0x2a1103e3,
-    ];
-    const DOCKED_FLOATS_1280: &[u32] = &[
-        0xb9404a11, 0x340000d1, 0xb9404611, 0x7114023f, 0x54000061, 0xd2a89408, 0xf2e89408,
-        0xf9090a68,
-    ];
-    const HANDHELD_FLOATS_1024: &[u32] = &[
-        0xb9404a11, 0x340000b1, 0xb9404611, 0x7114023f, 0x54000041, 0xf2e89008, 0xf9090a68,
-    ];
-    const HANDHELD_SCALED_BASE_1024: &[u32] = &[
-        0xb9404a11, 0x340000b1, 0xb9404611, 0x7114023f, 0x54000041, 0x52a89008, 0xb9121668,
-    ];
-    for (site, orig, body, orig_first, why) in [
-        (
-            0xc61ef4i64,
-            "0987c0f2",
-            NARROW_PAIR_X9,
-            true,
-            "output size static, nnMain: 1920x1080 \u{2192} (ow, lh) in narrow portrait else (1920, oh)",
-        ),
-        (
-            0xc61f28,
-            "0987c0f2",
-            NARROW_PAIR_X9,
-            true,
-            "output size static, nnMain (second path)",
-        ),
-        (
-            0x12618c4,
-            "0987c0f2",
-            NARROW_PAIR_X9,
-            true,
-            "output size static, its getter",
-        ),
-        (
-            0x12660cc,
-            "680a09f9",
-            DOCKED_FLOATS_1280,
-            false,
-            "docked 3D output/base widths (1920.0, 1600.0) \u{2192} (1280.0, 1280.0) in narrow portrait",
-        ),
-        (
-            0x12660d4,
-            "0887c0f2",
-            NARROW_PAIR_X8,
-            true,
-            "docked display size 1920x1080 \u{2192} (ow, lh) in narrow portrait else (1920, oh)",
-        ),
-        (
-            0x12660f0,
-            "04878052",
-            NARROW_H_W4,
-            true,
-            "docked viewport height 1080 \u{2192} lh in narrow portrait else oh",
-        ),
-        (
-            0x1266104,
-            "03f08052",
-            NARROW_W_W3,
-            true,
-            "docked viewport width 1920 \u{2192} ow in narrow portrait",
-        ),
-        (
-            0x126611c,
-            "680a09f9",
-            HANDHELD_FLOATS_1024,
-            false,
-            "handheld 3D base width 1280.0 \u{2192} 1024.0 in narrow portrait (preserving 0.80 docked ratio)",
-        ),
-        (
-            0x1266148,
-            "681612b9",
-            HANDHELD_SCALED_BASE_1024,
-            false,
-            "handheld scaled 3D base width 1280.0 \u{2192} 1024.0 in narrow portrait",
-        ),
-    ] {
-        aspect_stub(ctx, site, orig, body, why, orig_first)?;
-    }
-    for (site, orig, load, apply, why) in [
-        (
-            0xc61f5c,
-            "085ac0f2",
-            LAY,
-            HI8,
-            "layout size static, nnMain: 1280x720 \u{2192} the host's layout height",
-        ),
-        (
-            0x1261920,
-            "095ac0f2",
-            LAY,
-            HI9,
-            "layout size static, its getter",
-        ),
-        (
-            0x1266124,
-            "085ac0f2",
-            LAY,
-            HI8,
-            "handheld display size 1280x720",
-        ),
-        (
-            0x1266188,
-            "045a8052",
-            LAY,
-            W4,
-            "handheld viewport height 720",
-        ),
-        (
-            0x1266134,
-            "8986a852",
-            LAYF,
-            W9,
-            "scaled display height 720.0",
-        ),
-    ] {
-        taller(ctx, site, orig, load, apply, why)?;
-    }
-    const W8: u32 = 0x2a1003e8;
-    const W23: u32 = 0x2a1003f7;
-    const HI10: u32 = 0xb3607e0a;
-    for (bit, (site, orig, load, apply, why)) in [
-        (
-            0xdf19aci64,
-            "8886a852",
-            LAYF,
-            W8,
-            "720.0: output size / layout size (the layout scale)",
-        ),
-        (
-            0xde85dc,
-            "8986a852",
-            LAYF,
-            W9,
-            "720.0 with 1280.0 (screen position in layout space)",
-        ),
-        (
-            0xdea070,
-            "8886a852",
-            LAYF,
-            W8,
-            "720.0 with 1280.0 (screen position / layout size)",
-        ),
-        (0xdea678, "8886a852", LAYF, W8, "720.0 with 1280.0"),
-        (0xe27b44, "9786a852", LAYF, W23, "720.0 stored with 1280.0"),
-        (
-            0xf6e798,
-            "8986a852",
-            LAYF,
-            W9,
-            "720.0 with 1280.0 (screen position)",
-        ),
-        (
-            0x100817c,
-            "8886a852",
-            LAYF,
-            W8,
-            "720.0 with 1280.0 passed as a layout size",
-        ),
-        (0x1544644, "8886a852", LAYF, W8, "720.0 with 1280.0"),
-        (
-            0x1059730,
-            "085ac0f2",
-            LAY,
-            HI8,
-            "1280x720 layout size of an object",
-        ),
-        (
-            0x106bb6c,
-            "085ac0f2",
-            LAY,
-            HI8,
-            "1280x720 default sizes of a layer",
-        ),
-        (0x13f9704, "085ac0f2", LAY, HI8, "1280x720 passed as a size"),
-        (0xef1388, "0a5ac0f2", LAY, HI10, "1280x720 in a descriptor"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        taller_bit(ctx, site, orig, bit as u32, load, apply, why)?;
-    }
-    fov_stub(
-        ctx, 0xeb48b8, "0041201e", 0xbd40b262, 0x1e204100, 0x1e204008,
-    )?;
-    fov_stub(
-        ctx, 0xeb4968, "0041201e", 0xbd40b262, 0x1e204100, 0x1e204008,
-    )?;
-    fov_stub(
-        ctx, 0xeb49d0, "2041201e", 0x1e204102, 0x1e204120, 0x1e204009,
-    )?;
-    cam_fovy(
-        ctx,
-        0x10ee094,
-        "007440bd",
-        0,
-        "main camera fovy getter: widened like the projection (culling tests)",
-    )?;
-    cam_fovy(
-        ctx,
-        0x10ee0cc,
-        "007440bd",
-        0x16a0000,
-        "main camera fovy getter in degrees: widened like the projection",
-    )?;
-    ctx.site(0xeb4a50, "0188552d")?;
-    let start = ctx.here();
-    ctx.emit(0x2d558801);
-    adrp_state(ctx, 16)?;
-    for w in B7 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0xeb4a54)?;
-    put_b(
-        ctx,
-        0xeb4a50,
-        start,
-        "PerspectiveProjection matrix: the HUD camera (16:9, near 1, far 10000) takes the screen's ratio and a widened vertical angle",
-    )?;
-    let anchor_code = ctx.here();
-    for w in ANCHOR_WORDS {
-        ctx.emit(w);
-    }
-    ctx.site(0x27ae0, "68624139")?;
-    let start = ctx.here();
-    ctx.emit(0xaa1303e0);
-    adrp_state(ctx, 1)?;
-    ctx.emit(0x91020021);
-    vt(ctx, 2, 0x1d0e788)?;
-    vt(ctx, 3, 0x1d0d7a8)?;
-    vt(ctx, 4, 0x1d0cec8)?;
-    vt(ctx, 5, 0x1d0de38)?;
-    vt(ctx, 6, 0x1d0ea58)?;
-    let w = bl_to(ctx, anchor_code)?;
-    ctx.emit(w);
-    ctx.emit(0x39416268);
-    emit_b(ctx, 0x27ae4)?;
-    put_b(
-        ctx,
-        0x27ae0,
-        start,
-        "Pane::Calculate: a HUD widget at the edge moved to the taller screen's edge with its children, full-screen backgrounds stretched (duo_anchor.c)",
-    )?;
-    const CAPTURE_A: [u32; 7] = [
-        0xbd405a10, 0x1e202208, 0x540000a0, 0xbd405211, 0x1e312080, 0x5400004a, 0x1e204224,
-    ];
-    const CAPTURE_B: [u32; 7] = [
-        0xbd405a14, 0x1e202288, 0x540000a0, 0xbd405215, 0x1e352020, 0x5400004a, 0x1e2042a1,
-    ];
-    for (site, orig, words) in [
-        (0xf5a0dci64, "2211452d", CAPTURE_A),
-        (0xf5a4b8, "6006452d", CAPTURE_B),
-        (0xf66118, "812f40bd", CAPTURE_B),
-        (0xf66334, "8007452d", CAPTURE_B),
-    ] {
-        ctx.site(site, orig)?;
-        let start = ctx.here();
-        ctx.emit(orig_word(orig));
-        adrp_state(ctx, 16)?;
-        for w in words {
-            ctx.emit(w);
-        }
-        emit_b(ctx, site + 4)?;
-        put_b(
-            ctx,
-            site,
-            start,
-            "capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)",
-        )?;
-    }
-    for (site, orig, cls) in [(0xf60cc0i64, "08604139", 0u32), (0xf59b2c, "086c4339", 1)] {
-        ctx.site(site, orig)?;
-        let start = ctx.here();
-        for w in [0xa9bd7bfdu32, 0xa90107e0, 0xa9020fe2, 0x52800003 | cls << 5] {
-            ctx.emit(w);
-        }
-        adrp_state(ctx, 1)?;
-        ctx.emit(0x91020021);
-        vt(ctx, 2, 0x1d0e788)?;
-        let w = bl_to(ctx, anchor_code + DUO_SIZE)?;
-        ctx.emit(w);
-        for w in [0xa9420fe2u32, 0xa94107e0, 0xa8c37bfd, orig_word(orig)] {
-            ctx.emit(w);
-        }
-        emit_b(ctx, site + 4)?;
-        put_b(
-            ctx,
-            site,
-            start,
-            "capture pane Calculate: a full-screen capture made as tall as the screen (duo_anchor.c)",
-        )?;
-    }
-    ctx.site(0x127a2f8, "2108221e")?;
-    let start = ctx.here();
-    for w in B8 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0x127a2fc)?;
-    put_b(
-        ctx,
-        0x127a2f8,
-        start,
-        "map footprint trail: its viewport and projection at the 720 pane's half-height, not the taller frame's",
-    )?;
-    ctx.site(0x2df28, "0305452d")?;
-    let start = ctx.here();
-    ctx.emit(0x2d450503);
-    adrp_state(ctx, 16)?;
-    for w in B9 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0x2df2c)?;
-    put_b(
-        ctx,
-        0x2df28,
-        start,
-        "projected texture fitted to the layout: a pane as tall as the taller screen maps its whole height",
-    )?;
-    ctx.site(0xf75ba4, "9489fd97")?;
-    let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    for w in B10 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0xed81f4)?;
-    let w = b(0xf75ba4, start)? | 0x80000000;
-    ctx.put(0xf75ba4, &[w], "screen copy into a 16:9 picture (camera photo): the screen's middle 16:9 band, not the whole taller screen squashed into it");
-    ctx.add_capability("SCREEN_ASPECT");
-    Ok(())
-}
-
-// ---- VFR frame step (MATCH_FRAME_STEP: find_clock / clock_step) ----
-
-const INTERVAL_FLOOR_CUTS: [(i64, &str, u32, &str); 5] = [
-    (
-        0x100,
-        "6041201e",
-        0x1e204140,
-        "lower bound of the candidate interval: fmov s0,s11 (2.0) \u{2192} fmov s0,s10 (1.0)",
-    ),
-    (
-        0x104,
-        "7f0b0071",
-        0x7100077f,
-        "lower bound of the candidate interval: cmp w27,#2 \u{2192} cmp w27,#1",
-    ),
-    (
-        0x050,
-        "78008052",
-        0x52800058,
-        "step-down target recorded when stepping up, max(candidate, w24) \u{2212} 1: mov w24,#3 \u{2192} mov w24,#2",
-    ),
-    (
-        0x13c,
-        "1f0d0071",
-        0x7100091f,
-        "step-down target recorded when stepping up: cmp w8,#3 \u{2192} cmp w8,#2",
-    ),
-    (
-        0x188,
-        "3f0d0071",
-        0x7100093f,
-        "stepping down stops at < 3 \u{2192} at < 2: cmp w9,#3 \u{2192} cmp w9,#2",
-    ),
-];
-
-const INTERVAL_GPU_CUTS: [(i64, &str, u32, &str); 2] = [
-    (
-        0x144,
-        "c00000b4",
-        0x14000003,
-        "interval controller always takes the GPU time path (CPU span timing)",
-    ),
-    (
-        0x19c,
-        "c00000b4",
-        0x14000003,
-        "interval controller always takes the GPU time path (takes max(CPU span, GPU time))",
-    ),
-];
-
-const CLOCK_FUNCTIONS: [(&str, usize, &str); 20] = [
-    (
-        "update",
-        0x148,
-        "60882703e44d6e5b6e876f3f617571e0277a94fb3e37b40febd9656752b867df",
-    ),
-    (
-        "setter",
-        0x30,
-        "ce295d1ba2a0a63c0e62197a464cb97fd87cd70c4f1d50b5324365c18c139b8a",
-    ),
-    (
-        "scene",
-        0x240,
-        "5d2f0cf2a7146d862f7c2c3c79e029c57da408cadc4f8b6beff6043d92e264fe",
-    ),
-    (
-        "delegate",
-        0x178,
-        "6e496f94aeacc2cdb9e6960554505fe2ba94a0facfd5ccab93a1d2f3f929a888",
-    ),
-    (
-        "initialize",
-        0xdc,
-        "7f4e08fbbb946da81229af4cfb4737228120ef44ab3011796c553a0aafbb58a6",
-    ),
-    (
-        "ramp",
-        0x110,
-        "2cec7e40f1ec1444cdb50926af386341afe6fa9e9c2e702245a078d4167bee3a",
-    ),
-    (
-        "allocate",
-        0x84,
-        "4a0ee04c1fa34b2625ac1b276d78c2dfe44219baed807144b5b6836d8246b45e",
-    ),
-    (
-        "reset",
-        0x94,
-        "3ee6839d03ad187f5b0f3015d1a6b6031287f67d77b546edf2885b51c5aaa5e1",
-    ),
-    (
-        "target",
-        0x88,
-        "22591f1b2066873aa1eef2fbe2acb56ce66f808e98f7d90e2b58d847e10b4539",
-    ),
-    (
-        "integer",
-        0x64,
-        "644e073820a5a53fbc2bc325206f32d2a4e00f00fad3641979e12533af86c9d9",
-    ),
-    (
-        "scaled",
-        0x5c,
-        "4477e50d5d29ddbc0a6279075466211e52ee6e58e5a6089f52ea5e840ba95f96",
-    ),
-    (
-        "actor_delta",
-        0x5c,
-        "09e2b9342b5169a4f1d27127e4cbdfcc1488ee96442ca6a0b47750dcc11ae45f",
-    ),
-    (
-        "fade",
-        0x135c,
-        "6cedf2bbf4804469f15d6b00c8f893318994c6b6adca10a14235bef81769e7e9",
-    ),
-    (
-        "layout",
-        0xcc,
-        "62a6c49974cdee5c04baa31e14e9dd125624337c53e5af463d11eb012c768afe",
-    ),
-    (
-        "sound",
-        0x7c,
-        "4f87f420968fe6becd5f43bf2a09cecaed46bed550bf850c827a90d8349c4550",
-    ),
-    (
-        "solver",
-        0x110,
-        "219f03483492db8577d437e2fda72d1f8d02249cf962b660b32e21b29352f0a9",
-    ),
-    (
-        "arrow",
-        0x160,
-        "884d28f28c86a94ef9bc3bfeb2efa0f1a789aa25c9f0a7bdea304cf074290669",
-    ),
-    (
-        "platform",
-        0x354,
-        "41a3fc2e00e7f7ec9da3108f614a6eb97ea4a2b21697c7f85bfe52b9696bfc5a",
-    ),
-    (
-        "angle",
-        0x50,
-        "1b057fb92a7806118294ce62cb1ff66964066c76e4be1c650f9fd97514edb152",
-    ),
-    (
-        "menu",
-        0x1a0,
-        "0e7c1bc32036d76e6deaac5abc292746e1129cb5bee79aab94a796a9a6c525d4",
-    ),
-];
-
-fn clock_signed(n: u32, bits: u32) -> i64 {
-    let n = n as i64;
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn rd_u32(img: &[u8], off: i64) -> Result<u32, MatchError> {
-    usize::try_from(off)
-        .ok()
-        .and_then(|o| img.get(o..o.checked_add(4)?))
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        .ok_or_else(|| MatchError(format!("BotW: cannot read word at {off:#x}")))
-}
-
-fn rd_i32(img: &[u8], off: i64) -> Result<i32, MatchError> {
-    rd_u32(img, off).map(|w| w as i32)
-}
-
-fn adrp_decode(w: u32, pc: i64) -> Option<(u32, i64)> {
-    if w & 0x9f000000 != 0x90000000 {
-        return None;
-    }
-    let disp = clock_signed((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21);
-    Some((w & 31, (pc & !0xfff) + (disp << 12)))
-}
-
-fn clock_owner(module: &mut Image, label: &str, target: Option<i64>) -> Result<i64, MatchError> {
-    let (_, size, digest) = CLOCK_FUNCTIONS
-        .iter()
-        .find(|(l, _, _)| *l == label)
-        .copied()
-        .unwrap();
-    let Some(t) = target else {
-        return module
-            .locate(size, &[digest])
-            .map_err(|e| MatchError(format!("BotW {label}: {}", e.0)));
-    };
-    if module.functions.get(&t).copied() != Some(t + size as i64)
-        || module.fingerprint(t)?.as_str() != digest
-    {
-        return Err(MatchError(format!(
-            "BotW {label}: unexpected callee at {t:#x}"
-        )));
-    }
-    Ok(t)
-}
-
-fn clock_branch(module: &Image, at: i64, opcode: u32) -> Result<i64, MatchError> {
-    let word = rd_u32(module.image, at)?;
-    if word & 0xfc000000 != opcode {
-        return Err(MatchError(format!("BotW: unexpected branch at {at:#x}")));
-    }
-    let target = at + 4 * clock_signed(word & 0x3ffffff, 26);
-    if !(0 <= target && target < module.text_end) {
-        return Err(MatchError(format!(
-            "BotW: branch at {at:#x} leaves the text segment"
-        )));
-    }
-    Ok(target)
-}
-
-fn clock_address(
-    module: &Image,
-    at: i64,
-    low: i64,
-    low_opcode: u32,
-    scale: i64,
-) -> Result<i64, MatchError> {
-    let high = rd_u32(module.image, at)?;
-    let word = rd_u32(module.image, low)?;
-    let Some((rd, page)) = adrp_decode(high, at) else {
-        return Err(MatchError(format!(
-            "BotW: invalid global access at {at:#x}/{low:#x}"
-        )));
-    };
-    if word & 0xffc00000 != low_opcode || ((word >> 5) & 31) != rd {
-        return Err(MatchError(format!(
-            "BotW: invalid global access at {at:#x}/{low:#x}"
-        )));
-    }
-    Ok(page + (((word >> 10) & 0xfff) as i64) * scale)
-}
-
-fn find_clock(module: &mut Image, f: &Function) -> Result<Found, MatchError> {
-    let update = f.start;
-    let setter = clock_owner(module, "setter", None)?;
-    let scene = clock_owner(module, "scene", None)?;
-    let delegate = clock_owner(module, "delegate", None)?;
-    let initialize = clock_owner(module, "initialize", None)?;
-    let relocated = crate::fde::try_got_values(module.image)
-        .map_err(|e| MatchError(format!("BotW: cannot read the VFR relocations: {e}")))?;
-    let slots: Vec<i64> = relocated
-        .iter()
-        .filter(|&(s, target)| target == setter && relocated.get(s + 8).is_some())
-        .map(|(s, _)| s)
-        .collect();
-    if slots.len() != 1 {
-        return Err(MatchError(
-            "BotW: expected one framework setter/getter vtable pair".into(),
-        ));
-    }
-    let slot = slots[0];
-    let getter = relocated.get(slot + 8).unwrap();
-    if module.functions.get(&getter).copied() != Some(getter + 8)
-        || rd_u32(module.image, getter)? != 0x9108a000
-    {
-        return Err(MatchError(
-            "BotW: interval getter uses a different controller".into(),
-        ));
-    }
-    let read = clock_branch(module, getter + 4, 0x14000000)?;
-    let write = clock_branch(module, setter + 0x18, 0x94000000)?;
-    let mut read_want = [0u8; 8];
-    read_want[..4].copy_from_slice(&0xb9401c00u32.to_le_bytes());
-    read_want[4..].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
-    let mut write_want = [0u8; 8];
-    write_want[..4].copy_from_slice(&0xb9001c08u32.to_le_bytes());
-    write_want[4..].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
-    if module.image.get(read as usize..read as usize + 8) != Some(&read_want[..])
-        || module
-            .image
-            .get((write + 0x38) as usize..(write + 0x40) as usize)
-            != Some(&write_want[..])
-    {
-        return Err(MatchError(
-            "BotW: interval setter and getter do not share the controller interval".into(),
-        ));
-    }
-    let mut inc_update = Vec::new();
-    let mut inc_init = Vec::new();
-    let n_words = (module.text_end / 4).max(0) as usize;
-    for i in 0..n_words {
-        let word = u32::from_le_bytes(module.image[i * 4..i * 4 + 4].try_into().unwrap());
-        if word & 0x7c000000 == 0x14000000 {
-            let target = (i as i64 + clock_signed(word & 0x3ffffff, 26)) * 4;
-            if target == update {
-                inc_update.push((i * 4) as i64);
-            } else if target == initialize {
-                inc_init.push((i * 4) as i64);
-            }
-        }
-    }
-    let mut inc_update_set = inc_update;
-    inc_update_set.sort();
-    inc_update_set.dedup();
-    let mut want_callers = vec![scene + 0x50, delegate + 0xc4];
-    want_callers.sort();
-    let update_in_rel = relocated.iter().any(|(_, v)| v == update);
-    if inc_update_set != want_callers || update_in_rel {
-        return Err(MatchError(
-            "BotW: unexpected callers of the VFR update".into(),
-        ));
-    }
-    let vfr = clock_address(module, scene + 0x2c, scene + 0x30, 0x91000000, 1)?;
-    let slot_vfr = clock_address(module, delegate + 0x40, delegate + 0x48, 0xf9400000, 8)?;
-    let mod0 = rd_u32(module.image, 4)? as i64;
-    let bss_lo = rd_i32(module.image, mod0 + 8)? as i64;
-    let bss_hi = rd_i32(module.image, mod0 + 12)? as i64;
-    if vfr & 7 != 0
-        || !(mod0 + bss_lo <= vfr && vfr <= mod0 + bss_hi - 8)
-        || relocated.get(slot_vfr) != Some(vfr)
-    {
-        return Err(MatchError(
-            "BotW: the two VFR updates do not load the same global instance".into(),
-        ));
-    }
-    let init_in_rel = relocated.iter().any(|(_, v)| v == initialize);
-    if inc_init.len() != 1 || init_in_rel {
-        return Err(MatchError("BotW: expected one VFR initializer call".into()));
-    }
-    let init_call = inc_init[0];
-    let start = init_call - 16;
-    if start < 12 {
-        return Err(MatchError("BotW: VFR arguments precede the module".into()));
-    }
-    let base = rd_u32(module.image, start)?;
-    let ramps = rd_u32(module.image, start + 4)?;
-    let instance = rd_u32(module.image, start + 8)?;
-    let heap = rd_u32(module.image, start + 12)?;
-    if base != 0x52800041
-        || ramps != 0x528000e2
-        || instance != 0xf9400100
-        || heap != 0xaa1703e3
-        || clock_branch(module, init_call, 0x94000000)? != initialize
-    {
-        return Err(MatchError(
-            "BotW: VFR initializer does not receive base interval 2 and seven multipliers".into(),
-        ));
-    }
-    let init_slot = clock_address(module, start - 12, start - 4, 0xf9400000, 8)?;
-    if relocated.get(init_slot) != Some(vfr) {
-        return Err(MatchError(
-            "BotW: initializer belongs to a different VFR instance".into(),
-        ));
-    }
-    let vtable = slot - 0x130;
-
-    // match_interval_controller
-    let interval_floor = module
-        .locate(
-            0x1cc,
-            &["0695ffc1af68746dc367a22e4bd6f29843f1a253348bb2f35e27eaf87be30de2"],
-        )
-        .map_err(|e| MatchError(format!("BotW interval_floor: {}", e.0)))?;
-    let interval_gpu = module
-        .locate(
-            0x1e0,
-            &["ee1fe889adad1c8d3daa35bd74a3ee5c3e3a4c87069e450b892aeeb69f5e917c"],
-        )
-        .map_err(|e| MatchError(format!("BotW interval_gpu: {}", e.0)))?;
-    if (relocated.get(vtable + 0xe0), relocated.get(vtable + 0xe8))
-        != (Some(interval_floor), Some(interval_gpu))
-    {
-        return Err(MatchError(
-            "BotW: the VFR framework does not run these interval and GPU timing functions".into(),
-        ));
-    }
-    let threshold = clock_address(
-        module,
-        interval_floor + 0x64,
-        interval_floor + 0x68,
-        0xbd400000,
-        4,
-    )?;
-    if threshold < module.text_end
-        || module.image.get(threshold as usize..threshold as usize + 4)
-            != Some(&0.9f32.to_le_bytes()[..])
-    {
-        return Err(MatchError(
-            "BotW: the interval rounding threshold changed".into(),
-        ));
-    }
-    let frequency = clock_address(
-        module,
-        interval_floor + 0x34,
-        interval_floor + 0x3c,
-        0xf9400000,
-        8,
-    )?;
-    let writer = module.locate(
-        0x1c,
-        &["2cd5acaddd312e126cd5a7f1052c25c724449d7e4f54398f5219b65debab8c49"],
-    )?;
-    if relocated.get(frequency)
-        != Some(clock_address(
-            module,
-            writer + 0xc,
-            writer + 0x10,
-            0xf9000000,
-            8,
-        )?)
-    {
-        return Err(MatchError(
-            "BotW: the interval controller does not read the system tick frequency".into(),
-        ));
-    }
-
-    let ramp_t = clock_branch(module, update + 0xe8, 0x94000000)?;
-    let ramp = clock_owner(module, "ramp", Some(ramp_t))?;
-    let alloc_t = clock_branch(module, initialize + 0x48, 0x94000000)?;
-    clock_owner(module, "allocate", Some(alloc_t))?;
-    let reset = clock_owner(module, "reset", None)?;
-    clock_owner(module, "target", None)?;
-    if clock_branch(module, reset + 0x54, 0x94000000)?
-        != clock_branch(module, update + 0x108, 0x94000000)?
-    {
-        return Err(MatchError(
-            "BotW: ramp reset does not update the same VFR state".into(),
-        ));
-    }
-    let fade = clock_owner(module, "fade", None)?;
-    let layout = clock_owner(module, "layout", None)?;
-    let sound = clock_owner(module, "sound", None)?;
-    let solver = clock_owner(module, "solver", None)?;
-    let arrow = clock_owner(module, "arrow", None)?;
-    let platform = clock_owner(module, "platform", None)?;
-    let menu = clock_owner(module, "menu", None)?;
-
-    let int_t = clock_branch(module, ramp + 0x58, 0x94000000)?;
-    let integer = clock_owner(module, "integer", Some(int_t))?;
-    if clock_branch(module, fade + 0x22c, 0x94000000)? != integer
-        || clock_branch(module, layout + 0x88, 0x94000000)? != integer
-    {
-        return Err(MatchError(
-            "BotW: fade and layout do not read the same interval as the ramps".into(),
-        ));
-    }
-    let scaled_t = clock_branch(module, sound + 0x34, 0x94000000)?;
-    let scaled = clock_owner(module, "scaled", Some(scaled_t))?;
-    if clock_branch(module, delegate + 0xe4, 0x94000000)? != scaled
-        || clock_branch(module, delegate + 0x104, 0x94000000)? != solver
-    {
-        return Err(MatchError(
-            "BotW: sound and the solver do not receive the same scaled VFR time".into(),
-        ));
-    }
-    let physics_slot = clock_address(module, delegate + 0xc8, delegate + 0xcc, 0xf9400000, 8)?;
-    if relocated.get(physics_slot)
-        != Some(clock_address(
-            module,
-            platform + 0x4c,
-            platform + 0x50,
-            0x91000000,
-            1,
-        )?)
-    {
-        return Err(MatchError(
-            "BotW: the platform time scale belongs to a different physics system".into(),
-        ));
-    }
-    let advance = clock_branch(module, arrow + 0x38, 0x94000000)?;
-    let average = clock_branch(module, arrow + 0x58, 0x94000000)?;
-    let ad_t = clock_branch(module, advance + 0x24, 0x94000000)?;
-    let actor_delta = clock_owner(module, "actor_delta", Some(ad_t))?;
-    if clock_branch(module, average + 0x30, 0x94000000)? != actor_delta {
-        return Err(MatchError(
-            "BotW: arrow velocity uses different time sources".into(),
-        ));
-    }
-    let tk_int = relocated.get(clock_address(
-        module,
-        integer + 0xc,
-        integer + 0x14,
-        0xf9400000,
-        8,
-    )?);
-    let tk_scaled = relocated.get(clock_address(
-        module,
-        scaled + 0xc,
-        scaled + 0x14,
-        0xf9400000,
-        8,
-    )?);
-    let tk_ad = relocated.get(clock_address(
-        module,
-        actor_delta + 0xc,
-        actor_delta + 0x14,
-        0xf9400000,
-        8,
-    )?);
-    if tk_int.is_none() || tk_int != tk_scaled || tk_int != tk_ad {
-        return Err(MatchError(
-            "BotW: VFR getters select different thread clocks".into(),
-        ));
-    }
-    if clock_address(module, ramp + 0x50, ramp + 0x54, 0xf9400000, 8)? != vfr
-        || clock_address(module, layout + 0x7c, layout + 0x80, 0x91000000, 1)? != vfr
-        || clock_address(module, sound + 0x10, sound + 0x14, 0x91000000, 1)? != vfr
-        || relocated.get(clock_address(
-            module,
-            fade + 0x220,
-            fade + 0x224,
-            0xf9400000,
-            8,
-        )?) != Some(vfr)
-        || relocated.get(clock_address(
-            module,
-            advance + 0x10,
-            advance + 0x1c,
-            0xf9400000,
-            8,
-        )?) != Some(vfr)
-        || clock_address(module, average + 0x14, average + 0x18, 0x91000000, 1)? != vfr
-    {
-        return Err(MatchError(
-            "BotW: a ramp, UI, sound or arrow reader uses a different VFR instance".into(),
-        ));
-    }
-    let c0 = clock_address(module, ramp + 0x6c, ramp + 0x74, 0xbd400000, 4)?;
-    let c1 = clock_address(module, ramp + 0xac, ramp + 0xb0, 0xbd400000, 4)?;
-    let c2 = clock_address(module, fade + 0x238, fade + 0x244, 0xbd400000, 4)?;
-    let c3 = relocated
-        .get(clock_address(
-            module,
-            menu + 0x88,
-            menu + 0x90,
-            0xf9400000,
-            8,
-        )?)
-        .unwrap_or(0);
-    for (at, value) in [(c0, 0.01f32), (c1, 0.01f32), (c2, 0.2f32), (c3, 1.0f32)] {
-        let ok = at >= module.text_end
-            && usize::try_from(at)
-                .ok()
-                .and_then(|o| module.image.get(o..o.checked_add(4)?))
-                == Some(&value.to_le_bytes()[..]);
-        if !ok {
-            return Err(MatchError(format!(
-                "BotW: relocated clock literal at {at:#x} is not {value}"
-            )));
-        }
-    }
-    let angle_t = clock_branch(module, platform + 0x264, 0x94000000)?;
-    let angle = clock_owner(module, "angle", Some(angle_t))?;
-    let atan2 = crate::detect::ue_region::plt_stubs(module.image, module.text_end, "atan2f");
-    if atan2.len() != 1 {
-        return Err(MatchError(
-            "BotW: expected one atan2f import for the moving-platform angle".into(),
-        ));
-    }
-    let atan2_off = *atan2.iter().next().unwrap();
-    Ok(Found {
-        values: vec![
-            ("vfr", vec![vfr - update]),
-            ("atan2", vec![atan2_off - update]),
-        ],
-        others: vec![
-            ("interval_floor", interval_floor),
-            ("interval_gpu", interval_gpu),
-            ("setter", setter),
-            ("ramp", ramp),
-            ("fade", fade),
-            ("layout", layout),
-            ("sound", sound),
-            ("solver", solver),
-            ("arrow", arrow),
-            ("platform", platform),
-            ("angle", angle),
-            ("menu", menu),
-        ],
-    })
-}
-
-fn words_hex(vals: &[u32]) -> String {
-    vals.iter().map(|&w| word_hex(w)).collect()
-}
-
-fn botw_other(ctx: &StubCtx, label: &str) -> Res<i64> {
-    ctx.other(label)
-        .ok_or_else(|| Fail::new(format!("KeyError: '{}'", label)))
-}
-
 fn emit_if_zero(ctx: &mut StubCtx, reg: u32, to: i64, wide: bool) -> Res<()> {
     let w = (cbnzw(reg, ctx.here(), to)? ^ (1 << 24)) | (u32::from(wide) << 31);
     ctx.emit(w);
     Ok(())
 }
 
-fn emit_vfr_entry(ctx: &mut StubCtx, site: i64) -> Res<(i64, i64)> {
-    ctx.site(site, &word_hex(0xa9be7bfd))?;
+fn emit_entry(ctx: &mut StubCtx, site: i64, w0: u32) -> Res<i64> {
+    ctx.site(site, &word_hex(w0))?;
     let original = ctx.here();
-    ctx.emit(0xa9be7bfd);
+    ctx.emit(w0);
     emit_b(ctx, site + 4)?;
-    let clear = ctx.here();
-    ctx.emit(0xb9030e1f);
-    ctx.emit(0xb9030a1f);
-    emit_b(ctx, original)?;
-    Ok((original, clear))
-}
-
-fn emit_with_ratio(
-    ctx: &mut StubCtx,
-    site: i64,
-    original_word: u32,
-    instructions: &[u32],
-    why: &str,
-) -> Res<()> {
-    ctx.site(site, &word_hex(original_word))?;
-    let start = ctx.here();
-    ctx.emit(original_word);
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xb9430e10);
-    let target = ctx.here() + (instructions.len() as i64 + 1) * 4;
-    emit_if_zero(ctx, 16, target, false)?;
-    for &w in instructions {
-        ctx.emit(w);
-    }
-    emit_b(ctx, site + 4)?;
-    put_b(ctx, site, start, why)
+    Ok(original)
 }
 
 fn clock_step(ctx: &mut StubCtx) -> Res<()> {
-    // apply_interval_controller
+    let state = ctx.state;
+    let vfr = ctx.base + ctx.found_get("vfr")?[0];
+    let powf = ctx.base + ctx.found_get("powf")?[0];
+
     let floor_base = botw_other(ctx, "interval_floor")?;
-    for (off, orig, repl, why) in INTERVAL_FLOOR_CUTS {
+    let floor_cuts = ctx.found_get("floor_cuts")?.to_vec();
+    for (chunk, why) in floor_cuts.as_chunks::<3>().0.iter().zip(FLOOR_REASONS) {
+        let (off, orig, repl) = (chunk[0], chunk[1] as u32, chunk[2] as u32);
         let site = floor_base + off;
-        ctx.site(site, orig)?;
+        ctx.site(site, &word_hex(orig))?;
         ctx.put(site, &[repl], why);
     }
-    let gpu_base = botw_other(ctx, "interval_gpu")?;
-    for (off, orig, repl, why) in INTERVAL_GPU_CUTS {
-        let site = gpu_base + off;
-        ctx.site(site, orig)?;
-        let msg = format!(
-            "{why}: cbz x0,#{:#x} \u{2192} b #{:#x}",
-            site + 0x18,
-            site + 0xc
-        );
-        ctx.put(site, &[repl], &msg);
-    }
 
-    let vfr = ctx.base + ctx.found_get("vfr")?[0];
-    let atan2 = ctx.base + ctx.found_get("atan2")?[0];
+    let gpu_cuts = ctx.found_get("gpu_cuts")?.to_vec();
+    for (chunk, why) in gpu_cuts.as_chunks::<3>().0.iter().zip(GPU_REASONS) {
+        let (off, orig, repl) = (chunk[0], chunk[1] as u32, chunk[2] as u32);
+        let site = ctx.base + off;
+        ctx.site(site, &word_hex(orig))?;
+        ctx.put(site, &[repl], why);
+    }
 
     let setter_site = botw_other(ctx, "setter")?;
-    let (original, clear) = emit_vfr_entry(ctx, setter_site)?;
-    let deliver = ctx.here();
-    emit_if_zero(ctx, 17, clear, false)?;
-    for w in [0x2a1103e1u32, 0xf9401a11, 0x8b214231, 0xf9001a11] {
-        ctx.emit(w);
-    }
-    ctx.emit(0xb9030e09);
-    ctx.emit(0xb9030a09);
-    emit_b(ctx, original)?;
-    let legacy = ctx.here();
-    ctx.emit(0x2a1f03e9);
-    ctx.emit(0xb9402211);
-    emit_b(ctx, deliver)?;
+    let setter_w0 = ctx.found_get("setter_w0")?[0] as u32;
+    let original = emit_entry(ctx, setter_site, setter_w0)?;
     let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xb9400211);
-    emit_if_zero(ctx, 17, clear, false)?;
+    let w = asm::adrp(16, ctx.here(), state)?;
+    ctx.emit(w);
+    ctx.emit(0xb940_0211); // target
+    emit_if_zero(ctx, 17, original, false)?;
     let w = asm::adrp(17, ctx.here(), vfr)?;
     ctx.emit(w);
     ctx.emit(ldrx(17, 17, ((vfr & 0xfff) / 8) as u32));
-    emit_if_zero(ctx, 17, clear, true)?;
-    ctx.emit(0x3940a631);
-    let w = cbnzw(17, ctx.here(), clear)?;
+    emit_if_zero(ctx, 17, original, true)?;
+    ctx.emit(0x3940_a631);
+    let w = cbnzw(17, ctx.here(), original)?; // the game fixes its interval
     ctx.emit(w);
-    ctx.emit(0xb9400611);
-    let w = cbnzw(17, ctx.here(), legacy)?;
-    ctx.emit(w);
-    ctx.emit(0xf9418209);
-    emit_if_zero(ctx, 9, legacy, true)?;
-    ctx.emit(0xd360fd31);
-    emit_b(ctx, deliver)?;
+    ctx.emit(0xb940_2211);
+    emit_if_zero(ctx, 17, original, false)?; // host step at +0x20
+    for w in [0x2a11_03e1u32, 0xf940_1a11, 0x8b21_4231, 0xf900_1a11] {
+        ctx.emit(w);
+    }
+    emit_b(ctx, original)?;
     put_b(
         ctx,
         setter_site,
         start,
-        "setWaitVsyncInterval: latch one clock sample per frame and deliver the whole-vsync interval",
+        "setWaitVsyncInterval: deliver the host whole-vsync interval",
     )?;
 
-    let upd_site = ctx.base;
-    let (original, clear) = emit_vfr_entry(ctx, upd_site)?;
+    let upd_site = botw_other(ctx, "update")?;
+    let update_w0 = ctx.found_get("update_w0")?[0] as u32;
+    let original = emit_entry(ctx, upd_site, update_w0)?;
     let fixed = ctx.here();
-    ctx.emit(0xb9402c11);
-    ctx.emit(0xb9002611);
-    emit_b(ctx, clear)?;
+    ctx.emit(0xb940_2c11);
+    ctx.emit(0xb900_2611);
+    emit_b(ctx, original)?; // publish VFR +0x2c for the host
     let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xb9400211);
-    emit_if_zero(ctx, 17, clear, false)?;
-    ctx.emit(0x3940a411);
-    let w = cbnzw(17, ctx.here(), fixed)?;
+    let w = asm::adrp(16, ctx.here(), state)?;
     ctx.emit(w);
-    ctx.emit(0xb900261f);
-    ctx.emit(0xb9400611);
-    let w = cbnzw(17, ctx.here(), clear)?;
+    ctx.emit(0xb940_0211);
+    emit_if_zero(ctx, 17, original, false)?;
+    ctx.emit(0x3940_a411);
+    let w = cbnzw(17, ctx.here(), fixed)?; // override can start before the next setter call
     ctx.emit(w);
-    ctx.emit(0xb9430211);
-    emit_if_zero(ctx, 17, clear, false)?;
+    ctx.emit(0xb900_261f); // no game-fixed interval
     emit_b(ctx, original)?;
     put_b(
         ctx,
         upd_site,
         start,
-        "VFR::updateInterval: publish its own fixed step and retire the latched ratio on override or movie entry",
+        "VFR::updateInterval: publish its own fixed step for the host",
     )?;
 
-    let ratio_site = ctx.base + 0xb4;
-    ctx.site(
-        ratio_site,
-        &words_hex(&[0x1e202020, 0x3900a268, 0x54000040, 0xbd003e61]),
-    )?;
-    let compare = ctx.here();
-    ctx.emit(0x1e202020);
-    emit_b(ctx, ratio_site + 4)?;
+    let [menu_off, menu_orig, menu_base, menu_step] = found_arr::<4>(ctx, "menu")?;
+    let (menu_orig, menu_base, menu_step) = (menu_orig as u32, menu_base as u32, menu_step as u32);
+    let menu_site = botw_other(ctx, "menu")? + menu_off;
+    ctx.site(menu_site, &word_hex(menu_orig))?;
     let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xb9430e09);
-    emit_if_zero(ctx, 9, compare, false)?;
-    ctx.emit(0x1e270121);
-    ctx.emit(addi(17, 16, 0x308, 0));
-    for w in [0x885f7e29u32, 0x880a7e3f, 0x35ffffca] {
-        ctx.emit(w);
-    }
-    emit_if_zero(ctx, 9, compare, false)?;
+    ctx.emit(menu_orig);
+    let w = asm::adrp(menu_base, ctx.here(), vfr)?;
+    ctx.emit(w);
+    ctx.emit(ldrx(menu_base, menu_base, ((vfr & 0xfff) / 8) as u32));
     for w in [
-        0x1e22c030u32,
-        0x1e67d011,
-        0x1e711a10,
-        0xfd400e11,
-        0x1e712a10,
-        0xfd000e10,
-    ] {
-        ctx.emit(w);
-    }
-    emit_b(ctx, compare)?;
-    put_b(
-        ctx,
-        ratio_site,
-        start,
-        "VFR::calc: the latched frame duration in 1/30 s ticks",
-    )?;
-
-    let ramp = botw_other(ctx, "ramp")? + 0x5c;
-    ctx.site(
-        ramp,
-        &words_hex(&[0x7100041f, 0x54000241, 0xb9400e68, 0x370001a8]),
-    )?;
-    ctx.site(ramp + 0x40, &words_hex(&[0x11000508, 0xb9000e68]))?;
-    let original = ctx.here();
-    ctx.emit(0x7100041f);
-    emit_b(ctx, ramp + 4)?;
-    let clear = ctx.here();
-    ctx.emit(0xb900015f);
-    emit_b(ctx, original)?;
-    let slow = ctx.here();
-    emit_b(ctx, ramp + 0x4c)?;
-    let start = ctx.here();
-    let w = asm::adrp(9, ctx.here(), vfr)?;
-    ctx.emit(w);
-    ctx.emit(ldrx(9, 9, ((vfr & 0xfff) / 8) as u32));
-    emit_if_zero(ctx, 9, original, true)?;
-    ctx.emit(ldrx(9, 9, 0x80 / 8));
-    ctx.emit(0xcb090269);
-    ctx.emit(0xf101c13f);
-    let w = beq(ctx.here(), original)? | 2;
-    ctx.emit(w);
-    ctx.emit(0xf2400d3f);
-    let w = beq(ctx.here(), original)? | 1;
-    ctx.emit(w);
-    adrp_state(ctx, 16)?;
-    ctx.emit(addi(10, 16, 0x320, 0));
-    ctx.emit(0x8b49094a);
-    ctx.emit(0xb9430e10);
-    emit_if_zero(ctx, 16, clear, false)?;
-    for w in [0x1e270210u32, 0x1e2e1011, 0x1e312200] {
-        ctx.emit(w);
-    }
-    let w = beq(ctx.here(), slow)? | 2;
-    ctx.emit(w);
-    for w in [
-        0xb9400e68u32,
-        0x1e19a211,
-        0xb9400149,
-        0x34000088,
-        0x34000069,
-        0x51000529,
-        0x14000004,
-        0x7200011f,
-        0x52a01009,
-        0x1a9f0129,
-        0x0b090231,
-        0x12005e29,
-        0x11000529,
-        0xb9000149,
-        0x37c00051,
-    ] {
-        ctx.emit(w);
-    }
-    emit_b(ctx, ramp + 0x40)?;
-    emit_b(ctx, ramp + 0x10)?;
-    put_b(
-        ctx,
-        ramp,
-        start,
-        "VFR time multipliers: advance each active ramp at its native 30 Hz",
-    )?;
-
-    let fade_site = botw_other(ctx, "fade")? + 0x240;
-    emit_with_ratio(
-        ctx,
-        fade_site,
-        0x1e210800,
-        &[0x1e270200],
-        "screen fade: take the VFR frame duration",
-    )?;
-    let layout_site = botw_other(ctx, "layout")? + 0xa4;
-    emit_with_ratio(
-        ctx,
-        layout_site,
-        0x1e210800,
-        &[0x1e270200],
-        "layout animation: take the VFR frame duration",
-    )?;
-
-    let sound = botw_other(ctx, "sound")? + 0x38;
-    ctx.site(sound, &words_hex(&[0x1e2c1001, 0x1e212000, 0x1e204c28]))?;
-    emit_with_ratio(
-        ctx,
-        sound,
-        0x1e2c1001,
-        &[0x1e270202, 0x1e220821],
-        "sound frame: floor the scaled delta at half of this frame in console ticks",
-    )?;
-
-    let solver_site = botw_other(ctx, "solver")? + 0x48;
-    emit_with_ratio(
-        ctx,
-        solver_site,
-        0x1e220822,
-        &[0x1e211010, 0x1e304842],
-        "Havok solver: keep three substeps at high frame rates and preserve the true frame duration",
-    )?;
-
-    let arrow_site = botw_other(ctx, "arrow")? + 0xcc;
-    emit_with_ratio(
-        ctx,
-        arrow_site,
-        0xbd410a81,
-        &[0x1e270203, 0x1e230821],
-        "falling arrows: scale the vertical acceleration by the console frames elapsed",
-    )?;
-
-    let plat_site = botw_other(ctx, "platform")? + 0x264;
-    let angle = botw_other(ctx, "angle")?;
-    let orig_bl = bl(plat_site, angle)?;
-    ctx.site(plat_site, &word_hex(orig_bl))?;
-    let fallback = ctx.here();
-    emit_b(ctx, angle)?;
-    let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    ctx.emit(0xb9430e10);
-    emit_if_zero(ctx, 16, fallback, false)?;
-    for w in [
-        0x3dc00000u32,
-        0x6e20dc01,
-        0x7e30d822,
-        0x5e140423,
-        0x1e232842,
-        0x5e1c0401,
-        0x1e20c021,
-        0x1e21c040,
-        0xa9bf7bfd,
-        0x910003fd,
-    ] {
-        ctx.emit(w);
-    }
-    let w = bl(ctx.here(), atan2)?;
-    ctx.emit(w);
-    for w in [0xa8c17bfdu32, 0x1e202800, 0xd65f03c0] {
-        ctx.emit(w);
-    }
-    let w = bl(plat_site, start)?;
-    ctx.put(
-        plat_site,
-        &[w],
-        "keyframed-body rotation: use the vector part to retain small angles between frames",
-    );
-
-    let menu_site = botw_other(ctx, "menu")? + 0x98;
-    ctx.site(menu_site, &word_hex(0xbd400108))?;
-    let start = ctx.here();
-    ctx.emit(0xbd400108);
-    let w = asm::adrp(8, ctx.here(), vfr)?;
-    ctx.emit(w);
-    ctx.emit(ldrx(8, 8, ((vfr & 0xfff) / 8) as u32));
-    for w in [
-        0xb40000a8u32,
-        0xbd403d00,
-        0x1e202008,
-        0x5400004d,
-        0x1e204008,
+        0xb400_00a0 | menu_base,        // cbz x<base>,back (+5)
+        0xbd40_3c00 | (menu_base << 5), // ldr s0,[x<base>,#0x3c]  its ratio
+        0x1e20_2008,                    // fcmp s0,#0.0
+        0x5400_004d,                    // b.le back (+2)
+        0x1e20_4000 | menu_step,        // fmov s<step>,s0
     ] {
         ctx.emit(w);
     }
@@ -1879,6 +1463,296 @@ fn clock_step(ctx: &mut StubCtx) -> Res<()> {
         start,
         "held-button counts step by the VFR ratio (menu repeat in game time at any frame step)",
     )?;
-    ctx.add_capability("FRAME_STEP_VARIABLE");
+
+    let havok_tick = ctx.here();
+    for h in HAVOK_TICK {
+        match h {
+            H::AdrpState => {
+                let w = asm::adrp(19, ctx.here(), state)?;
+                ctx.emit(w);
+            }
+            H::AdrpVfr => {
+                let w = asm::adrp(10, ctx.here(), vfr)?;
+                ctx.emit(w);
+            }
+            H::LdrVfr => ctx.emit(ldrx(10, 10, ((vfr & 0xfff) / 8) as u32)),
+            H::BlPowf => {
+                let w = bl(ctx.here(), powf)?;
+                ctx.emit(w);
+            }
+            H::W(w) => ctx.emit(w),
+        }
+    }
+
+    for (owner, why) in [
+        (
+            "world_st",
+            "Havok ST world step: pace deactivation counter at 30 Hz and scale slow-body classes",
+        ),
+        (
+            "world_mt",
+            "Havok MT world step: pace deactivation counter at 30 Hz and scale slow-body classes",
+        ),
+    ] {
+        let [off, orig_ldrb, skip_off] = found_arr::<3>(ctx, owner)?;
+        let orig_ldrb = orig_ldrb as u32;
+        let site = botw_other(ctx, owner)? + off;
+        ctx.site(site, &word_hex(orig_ldrb))?;
+        let start = ctx.here();
+        ctx.emit(0xa9bf_7bf0); // stp x16, x30, [sp, #-16]!
+        let w = bl(ctx.here(), havok_tick)?; // w9 = tick (0 or 1)
+        ctx.emit(w);
+        ctx.emit(0xa8c1_7bf0); // ldp x16, x30, [sp], #16
+        ctx.emit(0x3500_0049); // cbnz w9, .+8
+        emit_b(ctx, site + skip_off)?; // tick == 0 -> skip world deactivation counter
+        ctx.emit(orig_ldrb); // original ldrb wA, [x8, #0x3ef]
+        emit_b(ctx, site + 4)?;
+        put_b(ctx, site, start, why)?;
+    }
+
+    for (owner, why) in [
+        (
+            "body_free",
+            "Havok unconstrained body step: pace deactivation check to world 30 Hz tick",
+        ),
+        (
+            "body_constr",
+            "Havok constrained body step: pace deactivation check to world 30 Hz tick",
+        ),
+    ] {
+        let [off, orig_ldrb, load_x8, skip_off] = found_arr::<4>(ctx, owner)?;
+        let (orig_ldrb, load_x8) = (orig_ldrb as u32, load_x8 as u32);
+        let site = botw_other(ctx, owner)? + off;
+        ctx.site(site, &word_hex(orig_ldrb))?;
+        let start = ctx.here();
+        ctx.emit(load_x8); // ldur/ldr x8, [x29/sp, #...] (hkpSolverInfo *) before sp changes
+        ctx.emit(0xa9bf_2fea); // stp x10, x11, [sp, #-16]!
+        ctx.emit(0xb400_01e8); // cbz x8, run_check (+15 insns)
+        let w = asm::adrp(9, ctx.here(), state)?;
+        ctx.emit(w);
+        for w in [
+            0x910d_0129u32,
+            0x5280_010b, // add x9, x9, #0x340; mov w11, #8
+            0xf940_052a,
+            0xcb08_014a,
+            0xb400_00aa,
+            0x9102_0129,
+            0x5100_056b,
+            0x35ff_ff6b,
+            0x1400_0005,
+            0xb940_112a,
+            0x3500_006a,
+            0xa8c1_2fea,
+        ] {
+            ctx.emit(w);
+        }
+        emit_b(ctx, site + skip_off)?;
+        ctx.emit(0xa8c1_2fea);
+        ctx.emit(orig_ldrb);
+        emit_b(ctx, site + 4)?;
+        put_b(ctx, site, start, why)?;
+    }
+    Ok(())
+}
+
+fn locate_render_scale(module: &mut Image) -> Result<(i64, Found), MatchError> {
+    let (img, te) = (module.image, module.text_end);
+    let needle = b"uking_dynamic_resolution_ratio\0";
+    let Some(pos) = find_bytes(img, needle, te.max(0) as usize) else {
+        return Err(MatchError(
+            "BotW render scale: expected unique uking_dynamic_resolution_ratio string".into(),
+        ));
+    };
+    if find_bytes(img, needle, pos + 1).is_some() {
+        return Err(MatchError(
+            "BotW render scale: expected unique uking_dynamic_resolution_ratio string".into(),
+        ));
+    }
+    let pos = pos as i64;
+    let text_bytes = &img[..te.max(0).min(img.len() as i64) as usize];
+    let text: Vec<u32> = text_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
+    starts.sort();
+    let mut hits = Vec::new();
+    for i in 0..text.len().saturating_sub(1) {
+        if text[i] & 0x9f00_0000 != 0x9000_0000 || adrp_add_target(img, 4 * i as i64) != Some(pos) {
+            continue;
+        }
+        let Some(fn_start) = fn_of(&starts, &module.functions, 4 * i as i64) else {
+            continue;
+        };
+        let f = module.function(fn_start, Vec::new());
+        let words = &f.words;
+        let ref_i = ((4 * i as i64 - fn_start) / 4) as usize;
+        let lo_k = ref_i.saturating_sub(63).max(1);
+        for k in (lo_k..ref_i).rev() {
+            let w_tbnz = words[k];
+            if w_tbnz & 0xfff8_0000 != 0x3720_0000 {
+                // tbnz wF, #4, apply
+                continue;
+            }
+            let wf = w_tbnz & 31;
+            let w_ldrb = words[k - 1];
+            if w_ldrb & 0xffff_fc1f != (0x394a_0000 | wf) {
+                // ldrb wF, [xSelf, #0x280]
+                continue;
+            }
+            let self_reg = (w_ldrb >> 5) & 31;
+            let w_b = words[k + 1];
+            if w_b & 0xfc00_0000 != 0x1400_0000 {
+                // b skip_target
+                continue;
+            }
+            let apply_i = k as i64 + signed((w_tbnz >> 5) & 0x3fff, 14);
+            let skip_i = (k as i64 + 1) + signed(w_b & 0x3ff_ffff, 26);
+            if !(k as i64 + 4 <= apply_i
+                && apply_i < ref_i as i64
+                && (ref_i as i64) < skip_i
+                && skip_i < words.len() as i64)
+            {
+                continue;
+            }
+            let (apply_u, skip_u) = (apply_i as usize, skip_i as usize);
+            let forced = &words[k + 2..apply_u];
+            let f05 = forced
+                .iter()
+                .find(|&&u| u & 0xffff_ffe0 == 0x1e2c_1000)
+                .map(|&u| u & 31);
+            let f75 = forced
+                .iter()
+                .find(|&&u| u & 0xffff_ffe0 == 0x1e2d_1000)
+                .map(|&u| u & 31);
+            let (Some(f05), Some(f75)) = (f05, f75) else {
+                continue;
+            };
+            let fcsels: Vec<u32> = forced
+                .iter()
+                .copied()
+                .filter(|&u| u & 0xffff_ffe0 == (0x1e20_0c00 | (f05 << 16) | (f75 << 5)))
+                .collect();
+            if fcsels.len() != 1 {
+                continue;
+            }
+            let scale_reg = fcsels[0] & 31;
+            if !(8..=15).contains(&scale_reg) {
+                continue;
+            }
+            let tail = &words[ref_i.max(skip_u.saturating_sub(4))..skip_u];
+            if !tail
+                .iter()
+                .any(|&u| u & 0xffff_ffe0 == (0xb902_8000 | (self_reg << 5)))
+            {
+                continue;
+            }
+            let orig = words[apply_u];
+            if pc_relative(orig) {
+                continue;
+            }
+            if !words[apply_u + 1..words.len().min(apply_u + 5)]
+                .iter()
+                .any(|&u| {
+                    u & 0xffe0_fc00 == 0x1e20_0800
+                        && (((u >> 5) & 31) == scale_reg || ((u >> 16) & 31) == scale_reg)
+                })
+            {
+                continue;
+            }
+            let (apply_addr, skip_addr) = (fn_start + 4 * apply_i, fn_start + 4 * skip_i);
+            if !(overwrites_reg(module, apply_addr, &["x8", "w8"])?
+                && overwrites_reg(module, skip_addr, &["x8", "w8"])?)
+            {
+                continue;
+            }
+            if !(reg_dead_before_read(module, &f, apply_u + 1, &["s0", "d0", "q0", "v0"])?
+                && reg_dead_before_read(module, &f, apply_u + 1, &["s1", "d1", "q1", "v1"])?)
+            {
+                continue;
+            }
+            hits.push((
+                fn_start,
+                Found {
+                    values: vec![
+                        ("apply", vec![4 * apply_i]),
+                        ("skip", vec![4 * (k as i64 + 1)]),
+                        ("skip_target", vec![4 * skip_i]),
+                        ("orig", vec![orig as i64]),
+                        ("scale_reg", vec![scale_reg as i64]),
+                    ],
+                    others: Vec::new(),
+                },
+            ));
+            break;
+        }
+    }
+    if hits.len() != 1 {
+        return Err(MatchError(format!(
+            "BotW render scale: found {} dynamic-resolution apply blocks (need 1)",
+            hits.len()
+        )));
+    }
+    Ok(hits.pop().unwrap())
+}
+
+fn render_step(ctx: &mut StubCtx) -> Res<()> {
+    if ctx.state == 0 {
+        return Ok(());
+    }
+    let state = ctx.state;
+    let apply_site = ctx.base + ctx.found_get("apply")?[0];
+    let skip_site = ctx.base + ctx.found_get("skip")?[0];
+    let skip_target = ctx.base + ctx.found_get("skip_target")?[0];
+    let orig = ctx.found_get("orig")?[0] as u32;
+    let scale_reg = ctx.found_get("scale_reg")?[0] as u32;
+
+    ctx.site(apply_site, &word_hex(orig))?;
+    ctx.site(skip_site, &word_hex(b(skip_site, skip_target)?))?;
+    let apply = ctx.here();
+    let w = asm::adrp(8, ctx.here(), state)?;
+    ctx.emit(w);
+    for w in [
+        0xbd40_1100u32,          // ldr s0,[x8,#0x10]      render scale
+        0x1e20_2008,             // fcmp s0,#0.0
+        0x5400_00ad,             // b.le orig (+5)         not set
+        0x1e2e_1001,             // fmov s1,#1.0
+        0x1e21_2000,             // fcmp s0,s1
+        0x5400_0040,             // b.eq orig (+2)         1.0: the game's own scale
+        0x1e20_4000 | scale_reg, // fmov s<scale_reg>,s0   the host's scale
+        orig,                    // original apply_site instruction
+    ] {
+        ctx.emit(w);
+    }
+    emit_b(ctx, apply_site + 4)?;
+    put_b(
+        ctx,
+        apply_site,
+        apply,
+        "3D view scale = the host render scale (1.0 = the game's dynamic resolution)",
+    )?;
+    ctx.render_scale = 1;
+
+    let start = ctx.here();
+    let w = asm::adrp(8, ctx.here(), state)?;
+    ctx.emit(w);
+    for w in [
+        0xb940_1108u32, // ldr w8,[x8,#0x10]      render scale (float bits)
+        0x3400_0088,    // cbz w8,skip (+4)       not set
+        0x5209_1908,    // eor w8,w8,#0x3f800000
+        0x3400_0048,    // cbz w8,skip (+2)       1.0
+    ] {
+        ctx.emit(w);
+    }
+    emit_b(ctx, apply_site)?;
+    emit_b(ctx, skip_target)?;
+    put_b(
+        ctx,
+        skip_site,
+        start,
+        "scale apply block taken every frame when the host render scale is not 1.0",
+    )?;
     Ok(())
 }

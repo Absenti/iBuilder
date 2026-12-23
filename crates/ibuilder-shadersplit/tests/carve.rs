@@ -206,6 +206,7 @@ fn with_cx<R>(f: impl FnOnce(&Ctx<'_>) -> R) -> R {
         files: &files,
         oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2: None,
     };
     f(&cx)
 }
@@ -564,7 +565,7 @@ fn media_heads_are_skipped() {
 // ---- the split end to end -------------------------------------------------------------------------------------------------------------------
 
 fn temp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
+    let d = ibuilder_testkit::temp_dir().join(format!(
         "ibuilder-shadersplit-carve-{name}-{}",
         std::process::id()
     ));

@@ -27,7 +27,7 @@ exists.
 
 ## The host's switches turned on for a game (`diag::host_env`)
 
-Only where nothing set them already (a test harness, `Documents/env.txt`); `diag_host=0` in `gameapp.config` leaves all of them off: `DM_BOOTPROF=1` (boot timing: mapping, relocation, Metal library, pipelines, uploads, first present), `DM_MEMSTAT=<.diag/memstat-...>`, `DM_PSO_WAITLOG=1` (draws that waited more than 20 ms for a pipeline), `DM_SLOWFRAME=1` (timing of dropped frames), `DM_HITCH_DUMP=2000:20` (no frame for 2 s: every guest thread, once per stall), `DM_FD_LOG=120`, `DM_NVN_CMDSTAT=1`. The guest log (`gameapp.guest.log`) carries their lines.
+Only where nothing set them already (a test harness, `Documents/env.txt`); `diag_host=0` in `gameapp.config` leaves all of them off: `DM_BOOTPROF=1` (boot timing: mapping, relocation, Metal library, pipelines, uploads, first present), `DM_MEMSTAT=<.diag/memstat-...>` with `DM_MEMSTAT_WALK=60` (the walk of the whole map once a minute, the totals each second), `DM_PSO_WAITLOG=1` (draws that waited more than 20 ms for a pipeline), `DM_SLOWFRAME=1` (timing of dropped frames), `DM_HITCH_DUMP=2000:20` (no frame for 2 s: every guest thread, once per stall), `DM_FD_LOG=120`. The guest log (`gameapp.guest.log`) carries their lines.
 
 ## Putting a build on a phone that is on the cable
 

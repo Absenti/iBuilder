@@ -70,7 +70,7 @@ if [ -n "$MISSING" ]; then
 fi
 
 NBITS=$(grep -cE '^[[:space:]]*HYPER_EXP_[A-Z0-9_]+[[:space:]]*=' "$HEADER")
-NFLAGS=$(grep -cE '^[[:space:]]*\([A-Z0-9_]+, "HYPER_EXP_' "$RUST")
+NFLAGS=$(sed -n '/^pub const CATALOGUE:/,/^];/p' "$RUST" | grep -cE '"HYPER_EXP_[A-Z0-9_]+"')
 if [ "$NBITS" -lt 2 ] || [ "$NFLAGS" -lt 1 ]; then
   echo "FAIL abi: could not read the flag tables ($NBITS header entries, $NFLAGS catalogue entries)"
   exit 1

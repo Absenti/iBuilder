@@ -126,6 +126,65 @@ fn unsafe_intervening_code_is_left_untouched() {
 }
 
 #[test]
+fn single_discard_early_return_deferred_past_implicit_lod_sample() {
+    let src = concat!(
+        "struct main0_out\n{\n    float4 c [[color(0)]];\n};\n",
+        "fragment main0_out main0(texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]], float4 gl_FragCoord [[position]])\n{\n",
+        "    main0_out out = {};\n",
+        "    bool _1 = gl_FragCoord.x < 0.5;\n",
+        "    if (_1)\n    {\n        discard_fragment();\n    }\n",
+        "    if (_1)\n    {\n        return out;\n    }\n",
+        "    float4 _2 = t0.sample(s0, gl_FragCoord.xy);\n",
+        "    out.c = _2;\n",
+        "    return out;\n}\n",
+    );
+    let (out, k) = blend::discard_unify(src);
+    assert_eq!(k, 1);
+    assert!(out.contains("    bool dm_disc = false;\n"));
+    assert!(out.contains("    dm_disc |= (_1);\n"));
+    assert!(
+        out.find("t0.sample(s0, gl_FragCoord.xy)").unwrap()
+            < out.find("discard_fragment();").unwrap()
+    );
+    assert!(out.find("discard_fragment();").unwrap() < out.find("out.c = _2;").unwrap());
+    untouched(&out);
+}
+
+#[test]
+fn single_discard_void_main0_and_explicit_lod_not_deferred() {
+    let void_src = concat!(
+        "fragment void main0(texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]], float4 gl_FragCoord [[position]])\n{\n",
+        "    bool _1 = gl_FragCoord.x < 0.5;\n",
+        "    if (_1)\n    {\n        discard_fragment();\n    }\n",
+        "    if (_1)\n    {\n        return;\n    }\n",
+        "    float4 _2 = t0.sample(s0, gl_FragCoord.xy);\n",
+        "    float _3 = _2.x + 1.0;\n",
+        "    return;\n}\n",
+    );
+    let (out, k) = blend::discard_unify(void_src);
+    assert_eq!(k, 1);
+    assert!(out.contains("        discard_fragment();\n        return;\n"));
+    assert!(
+        out.find("t0.sample(s0, gl_FragCoord.xy)").unwrap()
+            < out.find("discard_fragment();").unwrap()
+    );
+
+    // Explicit level(0.0) does not need deferring for a single discard
+    let explicit_lod = void_src.replace(
+        "t0.sample(s0, gl_FragCoord.xy)",
+        "t0.sample(s0, gl_FragCoord.xy, level(0.0))",
+    );
+    untouched(&explicit_lod);
+
+    // simd_is_helper_thread acts as a barrier
+    let helper_barrier = void_src.replace(
+        "    float4 _2 =",
+        "    bool _h = simd_is_helper_thread();\n    float4 _2 =",
+    );
+    untouched(&helper_barrier);
+}
+
+#[test]
 fn sparse_storage_helpers_plain_static_but_inline_in_a_mesh_stage() {
     let src = "using namespace metal;\n\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(bool c, uint a, uint b)\n{\n    return c ? a : b;\n}\n";
     let plain = steps::sparse_storage_inline(src, "cs");

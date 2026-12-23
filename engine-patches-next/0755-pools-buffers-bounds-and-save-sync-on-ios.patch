@@ -1,0 +1,722 @@
+# iBuilderNX (Claude, reviewed by Gemini) 2026-12-23: upstream NX2Apple commits d78add2f and 50f80dc4 (its first part), and the iOS build of 655b3eb8 (save_sync.c)
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -315,7 +315,7 @@ static uint8_t *reback_take(const uint8_t *mem, size_t *alen_out) {
+ }
+ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
+     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
+-    o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0;
++    o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0; o->addr_whole = 0; o->has_buf = 0;
+     uint8_t *share_mem = o->mem;
+     // Physical pool the CPU cannot access, starting inside a host page (4 KB Switch alignment under a 16 KB host page): back with host-page-aligned storage so vm_remap into sparse virtual pools is zero-copy
+     if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) && (o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) {
+@@ -342,7 +342,9 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
+     ft_drop_pool(p);
+     o->magic = 0;
+     mtl_alias_drop_pool(p);
+-    mtl_vbuf_drop_pool(p); mtl_vtex_drop_pool(p);
++    if (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) mtl_vbuf_drop_pool(p);   // only a virtual pool's buffers are in g_vbuf, a large ordinary pool's in g_bbuf (nvnBufferInitialize)
++    else if (o->size >= MTL_BIG_POOL_MIN) mtl_bbuf_drop_pool(p);
++    mtl_vtex_drop_pool(p);
+     if (o->flags & 0x200 && o->vp) vpool_release(o);
+     if (o->mem && !(o->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
+         vshadow_drop_phys(o->mem, o->size);
+@@ -362,6 +364,16 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off,
+ // A GPU address exists only once the driver has given one: here, by a buffer (nvnBufferInitialize) or by a texture (nvnTextureGetTextureAddress). Raw global memory can reach only what these name (mtl_pool_addressed)
+ static _Atomic uint64_t g_unaddr_gen __attribute__((section("__DATA,__dm_keep")));   // bumped when a virtual reservation is munmapped and removed from g_addr, so reused VA space is never skipped by the per-thread cache below
+ static void pool_mark_addressed(const pool_t *o) {
++    // An ordinary pool keeps its storage until Finalize, so its range is given once for the pool's life. The per-thread cache below remembers one pool: threads that take turns
++    // between pools took g_mu at each buffer. The flag is stored after the range is in the table (release / acquire): who reads it set has nothing left to do, and two first
++    // callers at once both add the range, which changes nothing the second time
++    if (!(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
++        if (__atomic_load_n(&o->addr_whole, __ATOMIC_ACQUIRE)) return;
++        __atomic_store_n(&((pool_t *)o)->asked, 1, __ATOMIC_RELAXED);
++        if (o->mem) mtl_pool_addressed(o->mem, o->size);
++        __atomic_store_n(&((pool_t *)o)->addr_whole, 1, __ATOMIC_RELEASE);
++        return;
++    }
+     vpool_taken(o); ((pool_t *)o)->asked = 1;
+     uint64_t gen = atomic_load_explicit(&g_unaddr_gen, memory_order_relaxed);
+     static __thread const uint8_t *last; static __thread uint64_t last_gen;
+@@ -4490,7 +4502,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+ typedef struct { NVNdevice *dev; const pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;   FITS(buf_builder_t, NVNbufferBuilder);
+ // Guest ring allocators write offset/size directly at +0x18/+0x20 (issue #723).
+ // The intervening driver bytes have no host meaning; keep them reserved.
+-typedef struct { uint32_t magic; const pool_t *pool; uint8_t reserved[8]; int64_t off; uint64_t size; } buf_t; FITS(buf_t, NVNbuffer);
++// in_vbuf: the table the buffer is in (nvn_mtl.m), out of which Finalize takes it: 1 g_vbuf (a virtual pool), 2 g_bbuf (an ordinary pool of MTL_BIG_POOL_MIN or more), 0 none;
++// it lies in what was padding, and no guest field moves.
++typedef struct { uint32_t magic; uint8_t in_vbuf; const pool_t *pool; uint8_t reserved[8]; int64_t off; uint64_t size; } buf_t; FITS(buf_t, NVNbuffer);
++_Static_assert(offsetof(buf_t, pool) == 0x08, "NVNbuffer host pool");
+ _Static_assert(offsetof(buf_t, off) == 0x18, "NVNbuffer guest offset");
+ _Static_assert(offsetof(buf_t, size) == 0x20, "NVNbuffer guest size");
+ #define BB(b) ((buf_builder_t *)(b))
+@@ -4499,8 +4514,17 @@ NVN(nvnBufferBuilderSetDefaults, void, NVNbufferBuilder *b) { NVNdevice *d = BB(
+ NVN(nvnBufferBuilderSetDevice, void, NVNbufferBuilder *b, NVNdevice *d) { BB(b)->dev = d; }
+ NVN(nvnBufferBuilderGetDevice, NVNdevice *, const NVNbufferBuilder *b) { return ((const buf_builder_t *)b)->dev; }
+ NVN(nvnBufferBuilderSetStorage, void, NVNbufferBuilder *b, NVNmemoryPool *p, ptrdiff_t off, size_t n) { BB(b)->pool = (const pool_t *)p; BB(b)->off = off; BB(b)->size = n; }
++static uint8_t buf_table(const buf_builder_t *bb) {   // buf_t.in_vbuf of the buffer bb makes
++    if (!bb->pool || !bb->pool->mem || !bb->size || (bb->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return 0;
++    return bb->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL ? 1 : bb->pool->size >= MTL_BIG_POOL_MIN ? 2 : 0;
++}
++static void buf_untable(const NVNbuffer *buf, uint8_t t) { if (t == 1) mtl_vbuf_del(buf); else if (t == 2) mtl_bbuf_del(buf); }
+ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) {
+     const buf_builder_t *bb = (const buf_builder_t *)b;
++    // A game may initialize an NVNbuffer again without Finalize. In the same table the new range replaces the old one (same key); else the old one is taken out here, since the new
++    // object no longer says it is there. Memory that was no NVNbuffer has not the magic, and a key that is not in the table changes nothing
++    uint8_t in_vbuf = buf_table(bb), was = ((const buf_t *)buf)->magic == MAGIC('B', 'U', 'F', 0) ? ((const buf_t *)buf)->in_vbuf : 0;
++    if (was != in_vbuf) buf_untable(buf, was);
+     memset(buf, 0, sizeof(buf_t));
+     // Physical pools supply pages to virtual pools; buffers must refer to ordinary or virtual pools.
+     if (bb->pool && (bb->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return 0;
+@@ -4509,17 +4533,25 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b)
+     // in the pool's memory and reports a range that leaves the pool as its own red line). Breath of the Wild creates a 256 KB buffer over a 144 KB pool for a screen readback that feeds a
+     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
+     if ((uint64_t)bb->off + bb->size > bb->pool->size) ONCE_LOG("BufferInitialize: a buffer reaches past the end of its pool (offset %#llx size %#llx pool %#llx); only an access that leaves the pool is an error, and it is reported where it happens", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
+-    *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .pool = bb->pool, .off = bb->off, .size = bb->size};
+-    if (bb->size)
+-        mtl_vbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
++    *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .in_vbuf = in_vbuf, .pool = bb->pool, .off = bb->off, .size = bb->size};
++    if (in_vbuf == 1) mtl_vbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
++    else if (in_vbuf == 2) mtl_bbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);   // bounds the lookups of unknown length in a pool in chunks (big_lookup), under a lock of its own
++    if (in_vbuf != 1 && bb->size && !__atomic_load_n(&bb->pool->has_buf, __ATOMIC_ACQUIRE)) {
++        // An ordinary pool's buffers are not in g_vbuf (pool_find_ex_pc reads it for virtual pools alone): the table needs to know only that the pool has one, so that gmem_map stops
++        // skipping it. The first buffer says so for the whole pool, once, until the pool is finalized (pool_take_out drops the touch); the others take no lock. Before, each Initialize
++        // and Finalize took g_mu, which the replay's lookups and Metal's completion handlers take too: Ocarina of Time, whose threads make and end buffers all the time, fell to 30 fps
++        mtl_vtouch_add(bb->pool->mem, bb->pool->size);
++        __atomic_store_n(&((pool_t *)bb->pool)->has_buf, 1, __ATOMIC_RELEASE);
++    }
+     pool_mark_addressed(bb->pool);
+     OLOG("BufferInitialize %p pool=%p off=%#llx size=%#llx", (void *)buf, (const void *)bb->pool, (unsigned long long)bb->off, (unsigned long long)bb->size);
+     return 1;
+ }
+ NVN(nvnBufferFinalize, void, NVNbuffer *buf) {
+     buf_t *o = (buf_t *)buf;
+-    if (o->magic == MAGIC('B', 'U', 'F', 0)) mtl_vbuf_del(buf);   // do not dereference o->pool: a game may finalize a buffer after its pool was freed
++    if (o->magic == MAGIC('B', 'U', 'F', 0)) buf_untable(buf, o->in_vbuf);   // do not dereference o->pool: a game may finalize a buffer after its pool was freed
+     o->magic = 0;
++    o->in_vbuf = 0;
+ }
+ NVN(nvnBufferSetDebugLabel, void, NVNbuffer *buf, const char *s) { (void)buf; (void)s; }
+ NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) { vpool_taken(BF(buf)->pool); return (NVNbufferAddress)(BF(buf)->pool->mem + BF(buf)->off); }
+diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
+--- a/dm/gfx/nvn/nvn_mtl.h
++++ b/dm/gfx/nvn/nvn_mtl.h
+@@ -28,8 +28,12 @@ void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64
+ void mtl_vbuf_del(const void *buf_obj);
+ void mtl_vbuf_drop_pool(const void *pool);
+ void mtl_vbuf_drop_range(const void *mem, uint64_t size);
++#define MTL_BIG_POOL_MIN (256u << 20)   // an ordinary pool of this size or more is wrapped in chunks (nvn_mtl.m BIG_MIN)
++void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in an ordinary pool of MTL_BIG_POOL_MIN or more (bounds MTL_LEN_UNKNOWN there; takes no g_mu)
++void mtl_bbuf_del(const void *buf_obj);
++void mtl_bbuf_drop_pool(const void *pool);
+ void mtl_vtex_drop_pool(const void *pool);
+-void mtl_vtouch_add(const void *mem, uint64_t size);   // non-NVNbuffer GPU-buffer address on a virtual pool (gmem_discover, TextureGetTextureAddress on linear/CPU-visible)
++void mtl_vtouch_add(const void *mem, uint64_t size);   // GPU-buffer touch (gmem_discover, TextureGetTextureAddress on linear/CPU-visible, or an ordinary pool's first NVNbuffer)
+ void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with mapped runs (resource_vis MTL4VisibilityOptionResourceAlias)
+ void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)
+ // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2321,7 +2321,8 @@ void mtl_init(void) {
+ // took the lock), and its uniform rings move to a new page every few draws (the table alone missed as often)
+ enum { PC_BITS = 10, PC_RECENT = 8 };
+ static _Atomic uint64_t g_pool_gen __attribute__((section("__DATA,__dm_keep"))) = 1;
+-static _Atomic uint64_t g_vbuf_gen __attribute__((section("__DATA,__dm_keep"))) = 1;   // bumped on g_vbuf mutations; invalidates only virtual-pool MTL_LEN_UNKNOWN lookups in pc_holds without forcing gmem_map rebuilds
++static _Atomic uint64_t g_vbuf_gen __attribute__((section("__DATA,__dm_keep"))) = 1;   // bumped on g_vbuf and g_bbuf mutations; invalidates only the MTL_LEN_UNKNOWN lookups in pc_holds that an NVNbuffer may bound, without forcing gmem_map rebuilds
++static uint64_t g_big_bound_gen;   // g_vbuf_gen as it was before big_bbuf_bound's last look at g_bbuf. Under g_mu
+ typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu, blen, vbuf_gen; uintptr_t end; int reach; } pc_ent;
+ // A second table direct-mapped by 64 KB region (w), looked at after the last hit: a pool of megabytes is found from any page of a region already seen, where the page table needs each of its
+ // pages seen once and, with 1,024 slots, kept, so a game binding from thousands of pools kept falling through to g_mu and the pool index (pool_held;
+@@ -2354,7 +2355,7 @@ static inline __attribute__((always_inline)) uint64_t pool_gen_cur(void) {
+ static inline unsigned pc_slot(uint64_t addr) { return (unsigned)(((addr >> 12) * 0x9E3779B97F4A7C15ull) >> (64 - PC_BITS)); }
+ static inline unsigned pc_slot_w(uint64_t addr) { return (unsigned)(((addr >> 16) * 0x9E3779B97F4A7C15ull) >> (64 - PC_BITS)); }
+ // A lookup of unknown length (MTL_LEN_UNKNOWN) may read on to its pool's end, so a chunk short of it does not answer one: big_lookup promotes the pool to a whole-pool buffer.
+-// For virtual pools, MTL_LEN_UNKNOWN also depends on live NVNbuffer bounds (g_vbuf_gen); explicit-size lookups depend only on g_pool_gen.
++// For virtual pools, and for a chunk that answers one as far as an NVNbuffer reaches, MTL_LEN_UNKNOWN also depends on live NVNbuffer bounds (g_vbuf_gen); explicit-size lookups depend only on g_pool_gen.
+ static inline int pc_holds(const pc_ent *c, uint64_t addr, uint64_t len) {
+     if (len == MTL_LEN_UNKNOWN) {
+         if (c->reach == REACH_SHORT) return 0;
+@@ -2376,7 +2377,9 @@ static inline int pc_holds(const pc_ent *c, uint64_t addr, uint64_t len) {
+ static void pc_put_ex(int i, uint64_t addr, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {   // caller holds g_mu, pool i is resident and holds addr
+     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed); pc_tab *T = &t_pc;
+     if (T->gen != gen) { T->last = (pc_ent){0}; memset(T->r, 0, sizeof T->r); memset(T->e, 0, sizeof T->e); memset(T->w, 0, sizeof T->w); T->gen = gen; }
+-    uint64_t vgen = (g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed) : 0;
++    // a chunk short of its pool's end kept as REACH_END: big_lookup bounded it by an NVNbuffer. g_bbuf changes without g_mu, so the entry carries the generation read before that look:
++    // a buffer that went in between leaves an entry that is already stale
++    uint64_t vgen = (g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed) : g_pools[i].reach == REACH_SHORT && reach == REACH_END ? g_big_bound_gen : 0;
+     pc_ent c = {lo, hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu, g_pools[i].blen, vgen, end, reach};
+     T->last = c; T->e[pc_slot(addr)] = c; T->w[pc_slot_w(addr)] = c; T->r[T->next++ % PC_RECENT] = c;
+ }
+@@ -2465,9 +2468,9 @@ void mtl_pool_unaddress(const void *mem, uint64_t size) {
+     pthread_mutex_unlock(&g_mu);
+ }
+ // Live virtual-pool ranges under g_mu, indexed by 4 MiB cell (matching VSEG_SIZE) so inserts, deletes, overlaps and point lookups stay O(cells) with no full-table qsort:
+-//   g_vbuf  - live NVNbuffer ranges (nvnBufferInitialize..Finalize), used to bound MTL_LEN_UNKNOWN lookups and keep buffer segments in gmem_map.
++//   g_vbuf  - live NVNbuffer ranges in virtual pools (nvnBufferInitialize..Finalize), used to bound MTL_LEN_UNKNOWN lookups and keep buffer segments in gmem_map.
+ //   g_vtex  - live block-linear texture ranges in virtual pools (mtl_tex_init..mtl_tex_release), used to keep pure block-linear texture sparse segments out of gmem_map.
+-//   g_vtouch - non-NVNbuffer GPU-buffer touches on virtual pools (gmem_discover, linear/buffer textures, TextureGetTextureAddress on non-tex_bytes_elsewhere), dropped on unmap.
++//   g_vtouch - other GPU-buffer touches (gmem_discover, linear/buffer textures, TextureGetTextureAddress on non-tex_bytes_elsewhere; the whole of an ordinary pool at its first NVNbuffer), dropped on unmap or pool Finalize.
+ enum { VRANGE_SHIFT = 22, VRANGE_LARGE_CELLS = 64 };   // 4 MiB cells; spans > 256 MiB stay in large
+ typedef struct { uint64_t key; uintptr_t lo, hi; } vrange_item;
+ typedef struct { vrange_item *e; uint32_t n, cap; } vrange_cell;
+@@ -2480,6 +2483,11 @@ void mtl_pool_unaddress(const void *mem, uint64_t size) {
+ } vrange_tab;
+ static vrange_tab g_vbuf = {.map = {.klen = 8}, .cells = {.klen = 8}}, g_vtex = {.map = {.klen = 8}, .cells = {.klen = 8}};
+ static _Atomic size_t g_vbuf_n, g_vtex_n;   // relaxed mirrors of g_vbuf.n / g_vtex.n so Finalize skips g_mu when no virtual buffers/textures are tracked
++// The live NVNbuffers of the large ordinary pools (BIG_MIN), under a lock of their own: their Initialize and Finalize never wait for g_mu. A leaf lock: big_bbuf_bound takes it under g_mu, and
++// nothing takes g_mu under it
++static os_unfair_lock g_bbuf_lk = OS_UNFAIR_LOCK_INIT;
++static vrange_tab g_bbuf = {.map = {.klen = 8}, .cells = {.klen = 8}};
++static _Atomic size_t g_bbuf_n;   // relaxed mirror of g_bbuf.n: with no such buffer the calls take no lock
+ static struct { uintptr_t lo, hi; } *g_vtouch; static size_t g_nvtouch, g_vtouch_cap;
+ static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_t hi) {
+     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
+@@ -2808,6 +2816,50 @@ void mtl_vbuf_drop_range(const void *mem, uint64_t size) {
+     if (ch) atomic_fetch_add(&g_vbuf_gen, 1);
+     pthread_mutex_unlock(&g_mu);
+ }
++static void bbuf_changed(void) { atomic_store_explicit(&g_bbuf_n, g_bbuf.n, memory_order_relaxed); atomic_fetch_add(&g_vbuf_gen, 1); }   // caller holds g_bbuf_lk
++void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size) {
++    uintptr_t lo = (uintptr_t)mem, hi = lo + size;
++    if (!buf_obj || !mem || hi <= lo) return;
++    os_unfair_lock_lock(&g_bbuf_lk);
++    if (vrange_put(&g_bbuf, (uint64_t)(uintptr_t)buf_obj, pool, lo, hi)) bbuf_changed();
++    os_unfair_lock_unlock(&g_bbuf_lk);
++}
++void mtl_bbuf_del(const void *buf_obj) {
++    if (!buf_obj || !atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return;
++    os_unfair_lock_lock(&g_bbuf_lk);
++    if (vrange_del(&g_bbuf, (uint64_t)(uintptr_t)buf_obj, NULL, NULL)) bbuf_changed();
++    os_unfair_lock_unlock(&g_bbuf_lk);
++}
++void mtl_bbuf_drop_pool(const void *pool) {
++    if (!pool || !atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return;
++    os_unfair_lock_lock(&g_bbuf_lk);
++    if (vrange_drop_pool(&g_bbuf, pool)) bbuf_changed();
++    os_unfair_lock_unlock(&g_bbuf_lk);
++}
++static void bbuf_drop_range(uintptr_t lo, uintptr_t hi) {
++    if (hi <= lo || !atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return;
++    os_unfair_lock_lock(&g_bbuf_lk);
++    if (vrange_drop_range(&g_bbuf, lo, hi)) bbuf_changed();
++    os_unfair_lock_unlock(&g_bbuf_lk);
++}
++// How far a lookup of unknown length at addr can read in the large pool [pool_lo, pool_hi): the live NVNbuffer that holds addr (the one that reaches furthest), if it is a compact one.
++// 0: no such buffer, or it is larger than BIG_BBUF_MAX. A larger one saves little (it may be the whole pool), and its buffer would stand beside the chunks made before it, each
++// counted whole by Metal, where a promotion gives those back. Caller holds g_mu
++enum { BIG_BBUF_MAX = 64u << 20 };
++static int big_bbuf_bound(uint64_t addr, uintptr_t pool_lo, uintptr_t pool_hi, uintptr_t *out_lo, uintptr_t *out_hi) {
++    g_big_bound_gen = atomic_load_explicit(&g_vbuf_gen, memory_order_acquire);
++    if (!atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return 0;
++    uintptr_t blo = 0, bhi = 0;
++    os_unfair_lock_lock(&g_bbuf_lk);
++    int found = vrange_find_max(&g_bbuf, (uintptr_t)addr, &blo, &bhi);
++    os_unfair_lock_unlock(&g_bbuf_lk);
++    if (!found) return 0;
++    blo = MAX(blo, pool_lo); bhi = MIN(bhi, pool_hi);   // a buffer may reach past its pool (nvnBufferInitialize)
++    if (bhi <= (uintptr_t)addr || bhi - blo > BIG_BBUF_MAX) return 0;
++    if (out_lo) *out_lo = blo;
++    if (out_hi) *out_hi = bhi;
++    return 1;
++}
+ void mtl_vtex_drop_pool(const void *pool) {
+     if (!pool || !atomic_load_explicit(&g_vtex_n, memory_order_relaxed)) return;
+     pthread_mutex_lock(&g_mu);
+@@ -2883,13 +2935,14 @@ static void vtex_del(uint64_t serial) {
+ // graphics pool: the GPU has touched 1,111 MB by the first race, 326 MB of it in the last 1,500 frames; on a 16 GB Mac the driver then spent half its time wiring and unwiring (3.2 s of a 6 s Metal System
+ // Trace) with 140 MB free, and frames took 100 ms and more every few frames. A pool of BIG_MIN or more therefore has no buffer of its own: a lookup gets a chunk, a zero-copy buffer over the BIG_S
+ // stride holding its address and on up to the end of what it asked (rounded up to the stride, plus a stride), made when first asked for. Only what lookups reach is wired. The chunks overlap, as adjacent
+-// pools' buffers do at shared pages; GPU addresses are not contiguous across them, so a lookup must say how far it reads. One that does not know (length 1: an indirect draw's index buffer, a storage
+-// buffer whose address the game keeps or pushes) may read on to the pool's end, and takes one buffer of the whole pool, as raw global memory does, whose pool table the shader walks by itself (big_full).
++// pools' buffers do at shared pages; GPU addresses are not contiguous across them, so a lookup must say how far it reads. One that does not know (MTL_LEN_UNKNOWN: an indirect draw's index buffer, a
++// storage buffer whose address the game keeps or pushes) reads on to the end of the live NVNbuffer that holds the address (g_bbuf), and takes the chunk that holds that buffer whole; with no such buffer,
++// or a large one, it may read on to the pool's end, and takes one buffer of the whole pool, as raw global memory does, whose pool table the shader walks by itself (big_full).
+ // A guess of 64 MB past the address made a chunk of 80 to 96 MB at each stride such a lookup started in, overlapping each other and each counted whole by Metal: Trails in the Sky 1st Chapter
+ // had 4,243 MB of shared buffers over its 1,507 MB pool and its command buffers failed out of memory on an M1 (issue #877). From 256 MB: Ocarina of Time's render
+ // targets live in virtual pools over one 305 MB physical pool, which the raw pool table no longer names (hle_nvn.c tex_bytes_elsewhere); one compute shader still binds a 200 KB
+ // storage buffer at an address in it every frame, and that lookup wired all 305 MB on the iPhone 17 (docs/reference/memory.md)
+-enum { BIG_MIN = 256u << 20, BIG_S = 16u << 20, BIG_MAX = 32 };
++enum { BIG_MIN = MTL_BIG_POOL_MIN, BIG_S = 16u << 20, BIG_MAX = 32 };
+ typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full, has_chunks; uint32_t flags; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; has_chunks: 1 while any stride chunk exists; flags: NVN memory pool flags (diagnostic)
+ static big_pool g_big[BIG_MAX]; static int g_nbig;
+ static _Atomic unsigned g_big_chunked_n;   // number of entries in g_big with !full && has_chunks (guards pre-pass promotion checks)
+@@ -3083,6 +3136,7 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone,
+         removed_ord = 1;
+         if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
+         if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
++        bbuf_drop_range(g_big[bg].lo, g_big[bg].hi);
+         free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
+     }
+     if (removed_ord && ohi > olo) {
+@@ -3184,12 +3238,20 @@ static int big_full_locked(big_pool *b, const char *why) {   // caller holds g_m
+              why ? why : "unknown length", gone.count ? "defer-retiring" : "no", (unsigned long)gone.count, (unsigned long long)(mb >> 20));
+     return b->full - 1;
+ }
+-// The entry of a large pool for [addr, addr + len): the chunk of its stride, made or lengthened to reach as far as asked, or the whole pool for MTL_LEN_UNKNOWN; -1 past the pool's end.
++// The entry of a large pool for [addr, addr + len): the chunk of its stride, made or lengthened to reach as far as asked; -1 past the pool's end. For MTL_LEN_UNKNOWN:
++// the chunk that holds the whole of the live NVNbuffer around addr (every such lookup in one buffer shares it, wherever it starts; pc_*: the range the lookup cache may answer from it), or
++// the whole pool when no compact one bounds it.
+ // When promote_mem is non-NULL and draining is safe right now, signals -2 with *promote_mem = b->mem so the caller can drain and free prior chunks before allocating the whole-pool buffer.
+-static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why, const void **promote_mem) {
++static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why, const void **promote_mem, uintptr_t *pc_lo, uintptr_t *pc_hi, int *pc_reach) {
+     if (len == MTL_LEN_UNKNOWN) {
+         if (addr >= b->hi) return -1;
+         if (b->full) return b->full - 1;
++        uintptr_t blo = 0, bhi = 0;
++        if (big_bbuf_bound(addr, b->lo, b->hi, &blo, &bhi)) {
++            int n = big_lookup(b, blo, bhi - blo, why, NULL, NULL, NULL, NULL);
++            if (n >= 0 && pc_lo && pc_hi && pc_reach) { *pc_lo = blo; *pc_hi = bhi; *pc_reach = REACH_END; }
++            return n;
++        }
+         if (promote_mem && b->has_chunks && big_can_drain_now()) { *promote_mem = b->mem; return -2; }
+         return big_full_locked(b, why);
+     }
+@@ -3342,7 +3404,7 @@ static void vspan_reclaim_covered_locked(uintptr_t slo, uintptr_t shi) {
+ // The entry for a GPU use of [addr, addr + len): a large pool's chunk is made or lengthened to reach as far as asked (big_lookup);
+ // segmented sparse virtual runs resolve cross-segment spans via REACH_SPAN and bound MTL_LEN_UNKNOWN to live NVNbuffer ranges when present.
+ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const void **promote_mem, uintptr_t *pc_lo, uintptr_t *pc_hi, int *pc_reach) {
+-    if (g_nbig) { int b = big_of(addr); if (b >= 0) return big_lookup(&g_big[b], addr, len, why, promote_mem); }
++    if (g_nbig) { int b = big_of(addr); if (b >= 0) return big_lookup(&g_big[b], addr, len, why, promote_mem, pc_lo, pc_hi, pc_reach); }
+     int bi = pool_held_base(addr, 1);
+     if (bi >= 0 && !(g_pools[bi].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+         uint64_t span = (len == MTL_LEN_UNKNOWN || !len) ? 1 : len;
+@@ -16044,7 +16106,7 @@ static void big_prepare_addr(uint64_t addr, const char *why) {
+     const void *mem = NULL;
+     pthread_mutex_lock(&g_mu);
+     int k = big_of(addr);
+-    if (k >= 0 && !g_big[k].full && g_big[k].has_chunks) mem = g_big[k].mem;
++    if (k >= 0 && !g_big[k].full && g_big[k].has_chunks && !big_bbuf_bound(addr, g_big[k].lo, g_big[k].hi, NULL, NULL)) mem = g_big[k].mem;
+     pthread_mutex_unlock(&g_mu);
+     if (mem) big_promote(mem, why);
+ }
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -23,8 +23,10 @@ FITS(queue_builder_t, NVNqueueBuilder);
+ typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; int origin_ll; uint64_t serial; } queue_t;  FITS(queue_t, NVNqueue);
+ 
+ typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } pool_builder_t;  FITS(pool_builder_t, NVNmemoryPoolBuilder);
+-// A virtual pool (flags 0x200) keeps its sparse state in vp (hle_nvn.c struct vpool, NULL for an aliased one); vmode: 0 not mapped yet, 1 aliased onto one physical pool, 2 sparse; asked: an address that puts the pool in the raw pool table was handed out (hle_nvn.c)
+-typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; struct vpool *vp; int vmode; uint8_t asked; } pool_t;   FITS(pool_t, NVNmemoryPool);
++// A virtual pool (flags 0x200) keeps its sparse state in vp (hle_nvn.c struct vpool, NULL for an aliased one); vmode: 0 not mapped yet, 1 aliased onto one physical pool, 2 sparse; asked: an address that puts the pool in the raw pool table was handed out (hle_nvn.c);
++// addr_whole / has_buf: set once for an ordinary pool, when its range is in the raw pool table (pool_mark_addressed) and when it has had a buffer (nvnBufferInitialize)
++typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; struct vpool *vp; int vmode; uint8_t asked, addr_whole, has_buf; } pool_t;   FITS(pool_t, NVNmemoryPool);
++_Static_assert(sizeof(pool_t) == 40, "pool_t size changed (see nvn_capture.c)");
+ 
+ typedef struct { const pool_t *pool; int64_t off; int32_t n, base; } dpool_t;                 // Sampler pools store the complement of their host base
+ FITS(dpool_t, NVNtexturePool); FITS(dpool_t, NVNsamplerPool);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -501,8 +501,9 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+         atomic_store(&g_warm_compile_only, 0); atomic_store(&g_warm_arch_hits, 0); atomic_store(&g_warm_compiled, 0);
+     }
+     {
+-        vrange_tab *vt[2] = { &g_vbuf, &g_vtex };
+-        for (int i = 0; i < 2; i++) {
++        vrange_tab *vt[3] = { &g_vbuf, &g_vtex, &g_bbuf };
++        os_unfair_lock_lock(&g_bbuf_lk);
++        for (int i = 0; i < 3; i++) {
+             free(vt[i]->ent);
+             nvn_hm_clear(&vt[i]->map, NULL);
+             nvn_hm_clear(&vt[i]->cells, vrange_cell_free);
+@@ -510,7 +511,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+             vt[i]->ent = NULL; vt[i]->n = vt[i]->cap = 0;
+             vt[i]->large = NULL; vt[i]->large_n = vt[i]->large_cap = 0;
+         }
+-        atomic_store(&g_vbuf_n, 0); atomic_store(&g_vtex_n, 0);
++        os_unfair_lock_unlock(&g_bbuf_lk);
++        atomic_store(&g_vbuf_n, 0); atomic_store(&g_vtex_n, 0); atomic_store(&g_bbuf_n, 0);
+         atomic_fetch_add(&g_vbuf_gen, 1);
+         free(g_vtouch); g_vtouch = NULL; g_nvtouch = g_vtouch_cap = 0;
+         g_gmem_active = 0;
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -31,6 +31,23 @@ static int gpu_fill_ok(uint64_t a, uint64_t n, uint8_t v) {
+     const uint8_t *p = (const uint8_t *)(uintptr_t)a; for (uint64_t i = 0; i < n; i++) if (p[i] != v) return 0;
+     return 1;
+ }
++// The 1x1 RGBA32Uint target's texel, once the GPU is done
++static void read_px(const tex_t *rt, uint32_t px[4]) {
++    id<MTLTexture> rtex = tex_mtl(rt);
++    id<MTLBuffer> rbuf = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> rcb = q_cb(); id<MTLBlitCommandEncoder> rce = [rcb blitCommandEncoder];
++    [rce copyFromTexture:rtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rbuf destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:16];
++    [rce endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
++    memcpy(px, rbuf.contents, 16);
++}
++// A buffer freed and made again while a lookup is under way (the race of g_bbuf with the lookup cache): a thread that does it until told to stop
++static _Atomic int g_churn_stop; static struct { void *pool; uint8_t *mem; } g_churn;
++static void *churn_thread(void *u) {
++    static int objs[64]; (void)u;
++    for (unsigned k = 0; !atomic_load(&g_churn_stop); k++) { int *o = &objs[k % 64]; mtl_bbuf_del(o); mtl_bbuf_add(o, g_churn.pool, g_churn.mem + (k % 64) * 65536, 65536); }
++    for (int k = 0; k < 64; k++) mtl_bbuf_del(&objs[k]);
++    return NULL;
++}
+ int main(void) { @autoreleasepool {
+     mtl_init();
+     const uint64_t GB = 1ull << 30, MB = 1ull << 20;
+@@ -382,6 +399,119 @@ int main(void) { @autoreleasepool {
+         CHECK("its removal takes every entry", g_nbig == 0 && g_npool == base_pools);
+         munmap(um, GB);
+     }
++    // Upstream issue #4250: DrawElementsIndirect on a pool in chunks keeps it in chunks. A live NVNbuffer (g_bbuf) bounds MTL_LEN_UNKNOWN, on every device, with no wait for the GPU
++    {
++        uint8_t *im = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (im == MAP_FAILED) abort();
++        uint64_t ib = (uint64_t)(uintptr_t)im;
++        mtl_pool_add(im, GB);
++        int bpool_token = 0, bobj_small = 0, bobj_mega = 0, bobj_whole = 0, bobj_wide = 0;
++
++        // A 1x1 RGBA32Uint target and a shader that writes vertex_id and the base instance into it, so what an indirect record drew can be read back
++        tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99920};
++        rt.d = (nvn_texdesc){.target = 1, .format = NVN_FORMAT_RGBA32UI, .width = 1, .height = 1, .depth = 1, .levels = 1, .samples = 1};
++        nvn_tex_layout(&rt.d, &rt.L);
++        NSError *ierr = nil;
++        id<MTLLibrary> ilib = [g_dev newLibraryWithSource:
++            @"#include <metal_stdlib>\nusing namespace metal;\n"
++            "struct VOut { float4 pos [[position]]; uint4 val [[flat]]; float ps [[point_size]]; };\n"
++            "vertex VOut v(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
++            "    VOut o; o.pos = float4(0.0, 0.0, 0.0, 1.0); o.ps = 1.0; o.val = uint4(vid, iid, 0x4250u, 1u); return o;\n"
++            "}\n"
++            "fragment uint4 f(VOut in [[stage_in]]) { return in.val; }\n"
++            options:nil error:&ierr];
++        prog_t ipg = {.serial = 99921};
++        NvProg *ipr = [NvProg new]; ipr->sh[0] = [NvShader new]; ipr->sh[1] = [NvShader new];
++        ipr->sh[0]->fn = [ilib newFunctionWithName:@"v"]; ipr->sh[0]->stage = 0;
++        ipr->sh[1]->fn = [ilib newFunctionWithName:@"f"]; ipr->sh[1]->stage = 1;
++        ipr->sh[1]->rf.color_known = 1; ipr->sh[1]->rf.color_mask = 1;
++        serial_put(ipg.serial, ipr);
++        CHECK("indirect test shaders compile", ipr->sh[0]->fn != nil && ipr->sh[1]->fn != nil);
++
++        (void)look(ib + 32 * MB, 4096);   // an earlier chunk, as in the middle of a game (has_chunks)
++        uint64_t idx_addr = ib + 100 * MB, ind_addr = ib + 120 * MB;
++        uint16_t *ix = (uint16_t *)(uintptr_t)idx_addr;
++        for (int k = 0; k < 16; k++) ix[k] = (uint16_t)(10 + k);   // ix[4] == 14
++
++        mtl_bbuf_add(&bobj_small, &bpool_token, im + 100 * MB, 64 * 1024);
++        big_prepare_addr(idx_addr, "indirect index buffer");
++        CHECK("Tier 1: big_prepare_addr does not promote where an NVNbuffer bounds the address", !g_big[big_of(idx_addr)].full);
++        void *mb1 = NULL; uint64_t mo1 = 0, g1 = 0;
++        CHECK("Tier 1: MTL_LEN_UNKNOWN takes a chunk instead of the whole pool",
++              mtl_gpu_addr(idx_addr, MTL_LEN_UNKNOWN, &mb1, &mo1, &g1) && ((__bridge id<MTLBuffer>)mb1).length < GB && !g_big[big_of(idx_addr)].full);
++        CHECK("Tier 1: the lookup cache answers MTL_LEN_UNKNOWN inside the NVNbuffer and not outside it",
++              pc_get(idx_addr + 16, MTL_LEN_UNKNOWN) != NULL && pc_get(idx_addr + 128 * 1024, MTL_LEN_UNKNOWN) == NULL);
++
++        // DrawElementsIndirect from it: drawn, with no promotion and no mdi_wait
++        uint32_t rec1[5] = {1, 1, 4, 3, 2};   // 1 point at ix[4] = 14, base vertex 3: vertex 17, instance 2
++        memcpy((void *)(uintptr_t)ind_addr, rec1, sizeof rec1);
++        state_reset(); memset(&R, 0, sizeof R);
++        S.prog = &ipg; R.rt.n = 1; R.rt.color[0] = &rt; R.has_rt = 1; R.clear_c[0] = 1;
++        mtl_sub_begin();
++        uint64_t waits0 = g_mdi_waits, mdraws0 = g_cm_mdraws;
++        p_draw_idx di1 = {.prim = NVN_DRAW_PRIMITIVE_POINTS, .itype = 1, .ibuf = idx_addr, .ind = ind_addr};
++        draw(NULL, &di1);
++        CHECK("Tier 1: DrawElementsIndirect stays in chunks with no GPU wait", g_cm_mdraws == mdraws0 + 1 && g_mdi_waits == waits0 && !g_big[big_of(idx_addr)].full);
++        finish();
++        uint32_t px[4]; read_px(&rt, px);
++        CHECK("Tier 1: it drew the vertex and the instance of its record", px[0] == 17 && px[1] == 2 && px[2] == 0x4250u);
++        mtl_bbuf_del(&bobj_small);
++        CHECK("Tier 1: mtl_bbuf_del makes the cached MTL_LEN_UNKNOWN entry stale", pc_get(idx_addr + 16, MTL_LEN_UNKNOWN) == NULL);
++
++        // One chunk holds the whole NVNbuffer, before the address too, and serves every start in it: a chunk for each stride a lookup starts in would be counted many times over by Metal (#877)
++        mtl_bbuf_add(&bobj_wide, &bpool_token, im + 200 * MB + 4096, 60 * MB);
++        int np0 = g_npool; id<MTLBuffer> wide = nil; int same = 1;
++        for (unsigned k = 0; k < 60; k += 5) {
++            void *b2 = NULL; uint64_t o2 = 0, a2 = ib + 200 * MB + 4096 + k * MB;
++            if (!mtl_gpu_addr(a2, MTL_LEN_UNKNOWN, &b2, &o2, &g1)) { same = 0; break; }
++            id<MTLBuffer> x = (__bridge id<MTLBuffer>)b2; if (!wide) wide = x;
++            same &= x == wide && (uint64_t)(uintptr_t)x.contents + o2 == a2 && g1 == x.gpuAddress + o2;
++        }
++        CHECK("Tier 1: lookups all over an NVNbuffer share one chunk", same && g_npool == np0 + 1);
++        CHECK("Tier 1: which holds it whole", wide && (uint64_t)(uintptr_t)wide.contents <= ib + 200 * MB + 4096 && (uint64_t)(uintptr_t)wide.contents + wide.length >= ib + 260 * MB + 4096 && wide.length < 128 * MB);
++        CHECK("Tier 1: a known length past the NVNbuffer is not answered from it", pc_get(ib + 259 * MB, 4 * MB) == NULL);
++        wide = nil;
++
++        // The generation an entry carries is the one read before g_bbuf: a buffer that goes between the look and the cache leaves no entry that looks fresh
++        pthread_mutex_lock(&g_mu);
++        uintptr_t wlo = 0, whi = 0; int whit = big_bbuf_bound(ib + 210 * MB, ib, ib + GB, &wlo, &whi); int wi = big_lookup(&g_big[big_of(ib + 210 * MB)], ib + 210 * MB, MTL_LEN_UNKNOWN, NULL, NULL, NULL, NULL, NULL);
++        mtl_bbuf_del(&bobj_wide);   // takes no g_mu: this thread holds it
++        pc_put_ex(wi, ib + 210 * MB, wlo, whi, whi, REACH_END);
++        pthread_mutex_unlock(&g_mu);
++        CHECK("Tier 1: an NVNbuffer that went during the lookup leaves no fresh entry", whit && wi >= 0 && pc_get(ib + 210 * MB, MTL_LEN_UNKNOWN) == NULL);
++
++        // An NVNbuffer over the whole pool, or a large one, bounds nothing: as before, one buffer of the whole pool
++        uintptr_t tlo = 0, thi = 0;
++        mtl_bbuf_add(&bobj_whole, &bpool_token, im, GB);
++        CHECK("Tier 1: a whole-pool NVNbuffer does not bound a lookup", !big_bbuf_bound(idx_addr, ib, ib + GB, &tlo, &thi));
++        mtl_bbuf_del(&bobj_whole);
++        mtl_bbuf_add(&bobj_mega, &bpool_token, im + 100 * MB, 600 * MB);
++        CHECK("Tier 1: nor does a large one", !big_bbuf_bound(idx_addr, ib, ib + GB, &tlo, &thi));
++        mtl_bbuf_add(&bobj_small, &bpool_token, im + 100 * MB, 64 * 1024);
++        CHECK("Tier 1: nor a compact one inside a large one (the furthest end counts)", !big_bbuf_bound(idx_addr, ib, ib + GB, &tlo, &thi));
++        mtl_bbuf_drop_pool(&bpool_token);
++        CHECK("Tier 1: mtl_bbuf_drop_pool removes the pool's entries", atomic_load(&g_bbuf_n) == 0);
++        mtl_bbuf_add(&bobj_small, &bpool_token, im + GB - 65536, 1 * MB);
++        CHECK("Tier 1: an NVNbuffer that reaches past its pool bounds to the pool's end", big_bbuf_bound(ib + GB - 4096, ib, ib + GB, &tlo, &thi) && tlo == ib + GB - 65536 && thi == ib + GB);
++        CHECK("and its lookup stays inside", mtl_gpu_addr(ib + GB - 4096, MTL_LEN_UNKNOWN, &mb1, &mo1, &g1) && !g_big[big_of(idx_addr)].full && mo1 + 4096 == ((__bridge id<MTLBuffer>)mb1).length);
++        mtl_bbuf_del(&bobj_small);
++
++        // Buffers made and ended on another thread while lookups run: every answer lies in one buffer of the pool's memory
++        g_churn.pool = &bpool_token; g_churn.mem = im + 300 * MB; atomic_store(&g_churn_stop, 0);
++        mtl_bbuf_add(&bobj_wide, &bpool_token, im + 300 * MB, 32 * MB);   // so that each address is always bounded, by this one or by one of the thread's
++        pthread_t ct; pthread_create(&ct, NULL, churn_thread, NULL);
++        int churn_bad = 0;
++        for (unsigned k = 0; k < 20000; k++) { void *b2 = NULL; uint64_t o2 = 0, a2 = ib + 300 * MB + (k * 40961u) % (64 * 65536);
++            if (!mtl_gpu_addr(a2, MTL_LEN_UNKNOWN, &b2, &o2, &g1) || (uint64_t)(uintptr_t)((__bridge id<MTLBuffer>)b2).contents + o2 != a2) churn_bad++; }
++        atomic_store(&g_churn_stop, 1); pthread_join(ct, NULL); mtl_bbuf_del(&bobj_wide);
++        CHECK("Tier 1: lookups while NVNbuffers come and go", !churn_bad && atomic_load(&g_bbuf_n) == 0 && !g_big[big_of(idx_addr)].full);
++
++        // The pool's removal takes the entries still in it
++        mtl_bbuf_add(&bobj_small, &bpool_token, im + 100 * MB, 64 * 1024);
++        state_reset(); memset(&R, 0, sizeof R); mtl_tex_release(&rt);
++        mtl_pool_del(im); mtl_drain();
++        CHECK("pool removal drops its g_bbuf entries", atomic_load(&g_bbuf_n) == 0 && g_nbig == 0);
++        munmap(im, GB);
++    }
+     // NVN size=0 storage buffers (NVN_RB_SBUFP) bind as live unbounded storage buffers across both encode_args_slow and encode_args_full,
+     // while size=0 uniform buffers (NVN_RB_UBOP) bind dummy_buf() without promoting chunked pools (issue #4003).
+     {
+diff --git a/dm/gfx/tests/t_sparse_seg.m b/dm/gfx/tests/t_sparse_seg.m
+--- a/dm/gfx/tests/t_sparse_seg.m
++++ b/dm/gfx/tests/t_sparse_seg.m
+@@ -57,6 +57,35 @@ static int gpu_fill_ok(uint64_t addr, uint64_t len, uint8_t val) {
+     return 1;
+ }
+ enum { SEG = 4u << 20, PHYS = 0x18c, VIRT_GPU = 0x2a1 };
++// The calls a game makes all the time on an ordinary pool, on a thread of their own while the caller holds g_mu: 1 when they finish within 5 s
++static struct { pool_t *p; NVNbuffer *b; const buf_builder_t *bb; _Atomic int done; int ok; pthread_t th; } g_nl;
++static int g_nl_in;   // the table the buffer must be in (buf_t.in_vbuf)
++static void *no_lock_thread(void *u) {
++    (void)u;
++    int ok = h_nvnBufferInitialize(g_nl.b, (const NVNbufferBuilder *)g_nl.bb) && ((const buf_t *)g_nl.b)->in_vbuf == g_nl_in;
++    ok &= (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)g_nl.p) == (uint64_t)(uintptr_t)g_nl.p->mem;
++    h_nvnBufferFinalize(g_nl.b);
++    g_nl.ok = ok; atomic_store(&g_nl.done, 1); return NULL;
++}
++static int no_lock_calls(pool_t *p, NVNbuffer *b, const buf_builder_t *bb) {
++    g_nl.p = p; g_nl.b = b; g_nl.bb = bb; g_nl.ok = 0; atomic_store(&g_nl.done, 0);
++    if (pthread_create(&g_nl.th, NULL, no_lock_thread, NULL)) abort();
++    for (int i = 0; i < 5000 && !atomic_load(&g_nl.done); i++) usleep(1000);
++    return atomic_load(&g_nl.done);
++}
++static void no_lock_join(void) { pthread_join(g_nl.th, NULL); }
++typedef struct { pool_t *p; int i; } race_arg;
++static _Atomic int g_race_go, g_race_bad;
++static void *race_first_buffer(void *u) {
++    race_arg *a = u; uintptr_t lo = (uintptr_t)a->p->mem, hi = lo + a->p->size;
++    NVNbuffer b; memset(&b, 0, sizeof b); buf_builder_t bb = {.pool = a->p, .off = a->i * 4096, .size = 4096};
++    while (!atomic_load(&g_race_go)) {}
++    if (!h_nvnBufferInitialize(&b, (const NVNbufferBuilder *)&bb)) atomic_fetch_add(&g_race_bad, 1);
++    pthread_mutex_lock(&g_mu);
++    if (!vtouch_overlaps(lo, hi) || !addr_meets(lo, hi)) atomic_fetch_add(&g_race_bad, 1);
++    pthread_mutex_unlock(&g_mu);
++    h_nvnBufferFinalize(&b); return NULL;
++}
+ 
+ int main(void) { @autoreleasepool {
+     mtl_init();
+@@ -649,20 +678,131 @@ int main(void) { @autoreleasepool {
+         h_nvnTextureFinalize(&t_full);
+         CHECK("finalizing texture re-admits ordinary pool to gmem_map", in_table(va_full + 4096));
+ 
+-        // Adding an NVNbuffer in p_late immediately re-admits p_late
+-        NVNbuffer b_late; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
++        // Adding an NVNbuffer in p_late immediately re-admits p_late, by one touch of the pool, without entering g_vbuf (upstream issue #4217)
++        uint64_t vbuf_gen0 = atomic_load(&g_vbuf_gen);
++        size_t vbuf_n0 = atomic_load(&g_vbuf_n);
++        NVNbuffer b_late, b_late2; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
++        memset(&b_late, 0, sizeof b_late); memset(&b_late2, 0, sizeof b_late2);
+         CHECK("init NVNbuffer in skipped ordinary pool", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb));
+         CHECK("NVNbuffer re-admits ordinary pool to gmem_map", in_table(va_late + 4096));
++        CHECK("ordinary NVNbuffer marks the pool once without entering g_vbuf",
++              p_late.has_buf == 1 && p_late.addr_whole == 1 && ((const buf_t *)&b_late)->in_vbuf == 0 &&
++              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
++        // Later buffers of the marked pool touch no table and take no lock: with g_mu held here, another thread makes and ends one, and asks for the pool's address
++        bb.off = 4096;
++        pthread_mutex_lock(&g_mu);
++        CHECK("a marked pool's buffer calls finish while another thread holds g_mu", no_lock_calls(&p_late, &b_late2, &bb));
++        pthread_mutex_unlock(&g_mu);
++        no_lock_join();
++        CHECK("the second ordinary NVNbuffer did not touch g_vbuf", g_nl.ok && atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
++        CHECK("the pool stays in gmem_map", in_table(va_late + 4096));
+ 
+         h_nvnBufferFinalize(&b_late);
+         h_nvnTextureFinalize(&t_part);
+         h_nvnTextureFinalize(&t_late);
+         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_full);
+         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_part);
++        // The pool goes while a buffer of it lives; the buffer is finalized after it, as games do
++        bb.off = 0;
++        CHECK("buffer live at the pool's end", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb));
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_late);
++        pthread_mutex_lock(&g_mu);
++        CHECK("pool Finalize drops the touch", !vtouch_overlaps((uintptr_t)m_late, (uintptr_t)m_late + MB));
++        pthread_mutex_unlock(&g_mu);
++
++        // A pool initialized again over the same memory, in the same object: its marks are cleared, and a texture-only pool is skipped again although the one before it had buffers
++        pool_builder_t pbr = {.mem = m_late, .size = MB, .flags = UE_FLAGS};
++        CHECK("pool initialized again at the same address", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_late, (const NVNmemoryPoolBuilder *)&pbr) && !p_late.has_buf && !p_late.addr_whole && !p_late.asked);
++        h_nvnBufferFinalize(&b_late);
++        CHECK("a buffer finalized after its pool changes nothing", !p_late.has_buf && atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
++        (void)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_late);
++        CHECK("the pool's address puts it into gmem_map again", p_late.addr_whole == 1 && in_table(va_late + 4096));
++        NVNtexture t_reuse;
++        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_late, 0);
++        CHECK("texture over the whole of the reused pool", h_nvnTextureInitialize(&t_reuse, &tb));
++        CHECK("reused ordinary pool is excluded from gmem_map after the prior pool's Finalize", !in_table(va_late + 4096));
++        CHECK("and its first buffer brings it back", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb) && p_late.has_buf == 1 && in_table(va_late + 4096));
++        h_nvnBufferFinalize(&b_late);
++        h_nvnTextureFinalize(&t_reuse);
+         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_late);
+         mtl_drain(); munmap(m_full, MB); munmap(m_part, 2 * MB); munmap(m_late, MB);
+     }
+ 
++    // 11. Virtual pools keep their buffers in g_vbuf (they bound MTL_LEN_UNKNOWN there), and an NVNbuffer initialized again elsewhere without Finalize leaves no range behind
++    {
++        uint8_t *pm = pages(SEG), *om = pages(MB);
++        pool_t phys, virt, ord;
++        pool_init_sz(&phys, pm, SEG, PHYS); pool_init_sz(&virt, NULL, 2 * SEG, VIRT_GPU); pool_init_sz(&ord, om, MB, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
++        CHECK("map a virtual pool", map_req1(&virt, &phys, 0, 0, SEG));
++        size_t n0 = atomic_load(&g_vbuf_n); uint64_t gen0 = atomic_load(&g_vbuf_gen);
++        NVNbuffer b; memset(&b, 0, sizeof b); buf_builder_t vb = {.pool = &virt, .off = 65536, .size = 4096}, ob = {.pool = &ord, .off = 0, .size = 4096};
++        CHECK("a virtual pool's buffer is in g_vbuf", h_nvnBufferInitialize(&b, (const NVNbufferBuilder *)&vb) && ((const buf_t *)&b)->in_vbuf == 1 && atomic_load(&g_vbuf_n) == n0 + 1 && atomic_load(&g_vbuf_gen) != gen0);
++        CHECK("and marks no ordinary pool's flags", !virt.has_buf && !virt.addr_whole && virt.asked);
++        gen0 = atomic_load(&g_vbuf_gen);
++        CHECK("initialized again with the same range: nothing changes", h_nvnBufferInitialize(&b, (const NVNbufferBuilder *)&vb) && atomic_load(&g_vbuf_n) == n0 + 1 && atomic_load(&g_vbuf_gen) == gen0);
++        CHECK("initialized again in an ordinary pool: its virtual range goes", h_nvnBufferInitialize(&b, (const NVNbufferBuilder *)&ob) && ((const buf_t *)&b)->in_vbuf == 0 && atomic_load(&g_vbuf_n) == n0 && atomic_load(&g_vbuf_gen) != gen0);
++        CHECK("back in the virtual pool", h_nvnBufferInitialize(&b, (const NVNbufferBuilder *)&vb) && atomic_load(&g_vbuf_n) == n0 + 1);
++        h_nvnBufferFinalize(&b);
++        CHECK("Finalize takes it out", atomic_load(&g_vbuf_n) == n0 && ((const buf_t *)&b)->in_vbuf == 0);
++        CHECK("live at the virtual pool's end", h_nvnBufferInitialize(&b, (const NVNbufferBuilder *)&vb) && atomic_load(&g_vbuf_n) == n0 + 1);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
++        CHECK("the virtual pool's Finalize takes it out", atomic_load(&g_vbuf_n) == n0);
++        h_nvnBufferFinalize(&b);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ord); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
++        mtl_drain(); munmap(pm, SEG); munmap(om, MB);
++    }
++
++    // 11b. An ordinary pool of BIG_MIN or more keeps its NVNbuffers in g_bbuf (in_vbuf 2), not in g_vbuf, and takes no g_mu for them
++    {
++        uint8_t *m_big = pages(MTL_BIG_POOL_MIN), *om = pages(MB);
++        const uint32_t FL = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
++        pool_t p_big, p_ord; pool_init_sz(&p_big, m_big, MTL_BIG_POOL_MIN, FL); pool_init_sz(&p_ord, om, MB, FL);
++        NVNbuffer b_big, b_two; memset(&b_big, 0, sizeof b_big); memset(&b_two, 0, sizeof b_two);
++        buf_builder_t bbb = {.pool = &p_big, .off = 4096, .size = 65536}, ob = {.pool = &p_ord, .off = 0, .size = 4096};
++        size_t bbuf_n0 = atomic_load(&g_bbuf_n), vbuf_n1 = atomic_load(&g_vbuf_n);
++        CHECK("a large pool's NVNbuffer is in g_bbuf, not in g_vbuf", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb) && ((const buf_t *)&b_big)->in_vbuf == 2 &&
++              atomic_load(&g_bbuf_n) == bbuf_n0 + 1 && atomic_load(&g_vbuf_n) == vbuf_n1 && p_big.has_buf == 1);
++        pthread_mutex_lock(&g_mu);
++        bbb.off = 1 * MB; g_nl_in = 2;
++        CHECK("its calls finish while another thread holds g_mu", no_lock_calls(&p_big, &b_two, &bbb));
++        pthread_mutex_unlock(&g_mu);
++        no_lock_join(); g_nl_in = 0; bbb.off = 4096;
++        CHECK("and leave the table as it was", g_nl.ok && atomic_load(&g_bbuf_n) == bbuf_n0 + 1);
++        h_nvnBufferFinalize(&b_big);
++        CHECK("Finalize takes it out", atomic_load(&g_bbuf_n) == bbuf_n0 && ((const buf_t *)&b_big)->in_vbuf == 0);
++        CHECK("initialized again", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb) && atomic_load(&g_bbuf_n) == bbuf_n0 + 1);
++        CHECK("initialized again in a small pool without Finalize: its range goes", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&ob) && ((const buf_t *)&b_big)->in_vbuf == 0 && atomic_load(&g_bbuf_n) == bbuf_n0);
++        bbb.size = 0;
++        CHECK("an empty one is in no table", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb) && ((const buf_t *)&b_big)->in_vbuf == 0 && atomic_load(&g_bbuf_n) == bbuf_n0);
++        bbb.size = 65536;
++        CHECK("live at the pool's end", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb) && atomic_load(&g_bbuf_n) == bbuf_n0 + 1);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_big);
++        CHECK("the pool's Finalize drops what is left in it", atomic_load(&g_bbuf_n) == bbuf_n0);
++        h_nvnBufferFinalize(&b_big);   // after its pool
++        CHECK("a buffer finalized after its pool changes nothing", atomic_load(&g_bbuf_n) == bbuf_n0);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_ord);
++        mtl_drain(); munmap(m_big, MTL_BIG_POOL_MIN); munmap(om, MB);
++    }
++
++    // 12. Threads that make the first buffers of one pool at the same time: when a call has returned, the pool's touch and its address range are in the tables, whichever thread put them there
++    {
++        uint8_t *m = pages(MB); int bad = 0;
++        for (int round = 0; round < 300; round++) {
++            pool_t p; pool_init_sz(&p, m, MB, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
++            pthread_mutex_lock(&g_mu); bad += vtouch_overlaps((uintptr_t)m, (uintptr_t)m + MB); pthread_mutex_unlock(&g_mu);
++            mtl_pool_unaddress(m, MB);   // as if the range had never been given
++            atomic_store(&g_race_go, 0); atomic_store(&g_race_bad, 0);
++            pthread_t th[6]; race_arg a[6];
++            for (int i = 0; i < 6; i++) { a[i] = (race_arg){&p, i}; pthread_create(&th[i], NULL, race_first_buffer, &a[i]); }
++            atomic_store(&g_race_go, 1);
++            for (int i = 0; i < 6; i++) pthread_join(th[i], NULL);
++            bad += atomic_load(&g_race_bad);
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p);
++        }
++        CHECK("first buffers from six threads: every one returns with the pool touched and addressed", bad == 0);
++        mtl_drain(); munmap(m, MB);
++    }
++
+     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }
+diff --git a/dm/host/save_sync.c b/dm/host/save_sync.c
+--- a/dm/host/save_sync.c
++++ b/dm/host/save_sync.c
+@@ -1552,6 +1552,7 @@ void dm_save_sync_stop(void) {
+         pthread_mutex_unlock(&g_mu);
+         pthread_mutex_unlock(&sl->mount_mu);
+     }
++#if !TARGET_OS_IPHONE   // an app of its own container keeps no store lock (save_store_acquire)
+     pthread_mutex_lock(&g_store_lock_mu);
+     for (size_t i = 0; i < g_store_lock_n; i++) close(g_store_locks[i].fd);
+     free(g_store_locks);
+@@ -1560,6 +1561,7 @@ void dm_save_sync_stop(void) {
+     g_store_lock_cap = 0;
+     g_store_lock_next_id = 0;
+     pthread_mutex_unlock(&g_store_lock_mu);
++#endif
+ }
+ 
+ int save_sync_after_exit_user(const char *save, const char *title, int user) {   // save: committed save dir for `user`, trailing slashes stripped (the same <save>.sync and <save>-backups)
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -324,6 +324,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - in an area load GPU allocated jumps by 6-10 GB between two stats windows (Ocarina of Time: 3.3 GB at frame 900, 15.8 GB at frame 1200 on a 16 GB M5, issue #2068; 3.5 to 13.7 GB inside the load on an M5 Pro) while the residency set grows by about 4 GB, and stays there. The memory census's "not counted" line is 8 GB, and the pool buffers made sum to twice the pools' size. → [The pool walk's statistics made chunks of a large pool](../reference/memory.md#the-pool-walks-statistics-made-chunks-of-a-large-pool)
+ - command buffers fail with `Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)` once a game has played a while, though the game's own memory is far from the Mac's. The residency census (`DM_CTL` `restop`, or the one printed at the first out-of-memory error) is mostly shared buffers of 80 to 96 MB each, several times the size of the one large pool they lie in. → [Unknown-length lookups made a chunk at every stride](../reference/memory.md#unknown-length-lookups-made-a-chunk-at-every-stride)
+ - after playing normally for minutes with zero `[RED]` lines, a chunked large pool logs `memory pool …: one buffer of the whole pool (a lookup of unknown length); the chunks made before it stay: N, M MB`, `GPU allocated` jumps by the pool's entire size past the device working set (e.g. 3.8–4.2 GB to 7.3–7.7 GB on an 8 GB iPhone with a 5,461 MB recommended working set), `mlock` fails with `errno 35` (`EAGAIN`), and command buffers abort with `Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)`. → [Whole-pool promotion kept prior chunks resident and doubled GPU memory](../reference/memory.md#whole-pool-promotion-kept-prior-chunks-resident-and-doubled-gpu-memory)
++- after minutes of steady play on an 8 GB iPhone with zero memory pressure (`wired ~3.8–3.9 GB`, `file-backed ~1.5 GB`), a chunked large pool logs `memory pool …: one buffer of the whole pool (indirect index buffer); retired N prior chunks`, pauses for 1–2 s while wiring the whole pool, jumps device `wired` RAM by ~1.8 GB as `file-backed` collapses, triggers `memory pressure warn` then `critical`, and stops shortly afterward (iOS jetsam / freeze). → [Indirect indexed draw promoted a multi-GB chunked pool and exhausted wired RAM](../reference/memory.md#indirect-indexed-draw-promoted-a-multi-gb-chunked-pool-and-exhausted-wired-ram)
+ - travelling produces a brief multi-GB footprint spike, then memory returns to its earlier level; periodic memory lines can miss the peak. Upload diagnostics show many swapped-out blocks still alive in one batch. → [Upload staging grows within one rendering submission](../reference/memory.md#upload-staging-grows-within-one-rendering-submission)
+ - up to 192 MiB of private GPU memory stays in upload slots after a scene load, even when steady play needs little staging. → [Upload staging keeps its largest blocks after a load](../reference/memory.md#upload-staging-keeps-its-largest-blocks-after-a-load)
+ - the first frame of a scene that draws hundreds of new packaged textures takes a quarter to half a second, nearly all of it in `submit+present` (`[longframe] … texture uploads 855 first …, 908.5 MB`), and the `residency set up to frame` line of that window counts about twice as many shared buffers from `up_big_src` as packaged textures (2,866 and 1,433). → [Two source buffers for each staged upload from a large pool](../reference/memory.md#two-source-buffers-for-each-staged-upload-from-a-large-pool)
+diff --git a/docs/reference/memory.md b/docs/reference/memory.md
+--- a/docs/reference/memory.md
++++ b/docs/reference/memory.md
+@@ -697,6 +697,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pool_chunks` (run with `MTL_DEBUG_LAYER=1`): verifies `ubd_sbuf_addr_hit`, bounded `len = 1`, and `size = 0` UBOs do not promote; `size = 0` SSBOs (`NVN_RB_SBUFP`) with non-zero addresses resolve as unbounded storage buffers and pre-promote chunked pools cleanly via `big_prepare_shader`; chunk lengthening frees the shorter chunk; and mid-submission `MTL_LEN_UNKNOWN` promotion drains in-flight `mtl_sub_fill` GPU work, drops and frees old chunks and buffer-backed textures before wiring the whole-pool buffer (keeping `currentAllocatedSize` below pre-promotion + pool size), and rebuilds the buffer texture onto the whole-pool buffer.
+ - **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) v2.0.1 on an 8 GB Apple A19 iPhone ([issue #3693](https://github.com/seedds/nxnative/issues/3693)): destroying glowing ground promoted its 3,500 MB pool while keeping 75–80 prior chunks (2,408–2,642 MB), jumping GPU allocation from 3,788–4,156 MB to 7,288–7,656 MB against a 5,461 MB recommended working set. Device retest on iPhone is pending.
+ 
++### Indirect indexed draw promoted a multi-GB chunked pool and exhausted wired RAM
++
++- **Symptom:** after minutes of steady play on an 8 GB iPhone with zero memory pressure (`wired ~3.8–3.9 GB`, `file-backed ~1.5 GB`), a chunked large pool logs `memory pool …: one buffer of the whole pool (indirect index buffer); retired N prior chunks`, pauses for 1–2 s while wiring the whole pool, jumps device `wired` RAM by ~1.8 GB as `file-backed` collapses, triggers `memory pressure warn` then `critical`, and stops shortly afterward (iOS jetsam / freeze).
++- **Cause:** `DrawElementsIndirect` (and `MultiDrawElementsIndirectCount`) gives an index `NVNbufferAddress` with no length, so `big_prepare_draw` and `draw_issue` (`nvn_mtl.m`) asked the [large pool](nvn-objects.md#large-pools-wrapped-in-chunks) with `MTL_LEN_UNKNOWN`, which promoted it to one buffer of the whole pool. Even after [retiring prior chunks](#whole-pool-promotion-kept-prior-chunks-resident-and-doubled-gpu-memory), that wires every page of a 3,500 MB pool.
++- **Fix (a live `NVNbuffer` bounds the lookup, on every device, with no GPU wait):** `nvnBufferInitialize`, `nvnBufferFinalize` and `nvnMemoryPoolFinalize` (`hle_nvn.c`) keep the live `NVNbuffer` ranges of ordinary pools of `BIG_MIN` (256 MB) or more in `g_bbuf`, a table under a lock of its own (`g_bbuf_lk`, never held around `g_mu`), so [their calls still never wait for the pool lock](#every-nvnbuffer-in-an-ordinary-pool-took-the-pool-lock). `big_lookup` and `big_prepare_addr` answer `MTL_LEN_UNKNOWN` with the chunk that holds the whole `NVNbuffer` around the address, one chunk for every start in that buffer, and the lookup cache keeps the answer for the buffer's range until an `NVNbuffer` changes (`g_vbuf_gen`, read before the table is). A buffer over 64 MB (`BIG_BBUF_MAX`), or no buffer, bounds nothing: the pool is promoted as before.
++- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pool_chunks check_t_sparse_seg` (with `MTL_DEBUG_LAYER=1`): an indirect indexed draw from a bounded address draws its record's vertex and instance with no promotion and no wait, lookups all over one `NVNbuffer` share one chunk, an entry cached while the buffer went is stale, whole-pool and large buffers bound nothing, and the `in_vbuf == 2` life of a buffer in `hle_nvn.c`.
++- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) v2.0.1 on an 8 GB Apple A19 iPhone (upstream issue #4250, commit `50f80dc4`): terrain destruction issued `DrawElementsIndirect` against the 3,500 MB pool, retiring 84 chunks (2,603 MB) and wiring all 3,500 MB (`wired 3,859 → 5,717 MB`, `1,901 ms` hitch, jetsam 33 s later). Not tried on an iPhone since.
++
+ ### Upload staging grows within one rendering submission
+ 
+ - **Symptom:** travelling produces a brief multi-GB footprint spike, then memory returns to its earlier level; periodic memory lines can miss the peak. Upload diagnostics show many swapped-out blocks still alive in one batch.
+@@ -1059,10 +1067,18 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Check:** `t_mem_census` (async pressure census drained via `mp_census_drain`), `t_sparse_seg` (104/104 under `MTL_DEBUG_LAYER=1`), `make -C dm/host GAME=0400A58024718000`, and `test_docs.py` (9/9).
+ - **Found on:** [Resident Evil Requiem](../../dm/games/0400A58024718000/README.md#found-on-this-game) ([GitHub issue #4062](https://github.com/seedds/nxnative/issues/4062), Apple M5 16 GB, macOS 27.2.1, 19 synchronous 181–223 ms census trims over a 33-minute session). Reporter retest pending (including AC/battery, Low Power Mode, and windowed vs fullscreen for the reported ~1.5 GHz / 2% P-core CPU clock).
+ 
++### Every `NVNbuffer` in an ordinary pool took the pool lock
++
++- **Symptom:** a game that makes and ends buffers all the time on several threads loses half its frame rate (Ocarina of Time: 30 fps) with no slow draw or pass to show for it: the queue replay's pool lookups and Metal's completion handlers wait for a mutex.
++- **Cause:** [the texture-only pool exclusion](#texture-only-ordinary-pools-in-gmem_map-and-unbounded-hoisted-geometry-scratch) put the buffers of ordinary pools into `g_vbuf` too, so each `nvnBufferInitialize` and `nvnBufferFinalize` took `g_mu` and walked the table's 4 MiB cells. Besides, `pool_mark_addressed` remembered one pool a thread, and a thread that takes turns between pools took `g_mu` again at each buffer. No lookup in an ordinary pool reads `g_vbuf` (`pool_find_ex_pc`): what `gmem_map` needs to know is only whether the pool has a buffer.
++- **Fix:** general (`dm/gfx/nvn/hle_nvn.c`, `dm/gfx/nvn/nvn_obj.h`): `mtl_vbuf_add`, `mtl_vbuf_del` and `mtl_vbuf_drop_pool` are for virtual pools (`buf_t.in_vbuf`, in padding, so no guest field moves and `Finalize` does not read the pool, which may be gone). An ordinary pool's first `NVNbuffer` marks the whole pool in `g_vtouch` (`pool_t.has_buf`) and its first address puts its range into the raw pool table (`pool_t.addr_whole`), each once until the pool is finalized; both flags are stored with release after the table holds the range and read with acquire, and later calls take no lock. An `NVNbuffer` initialized again without `Finalize` leaves no range in `g_vbuf`. A pool that has had a buffer stays in `gmem_map` until its `Finalize`, also once the buffer is gone.
++- **Check:** `t_sparse_seg`: the calls finish on a second thread while the first holds `g_mu`, six threads that make a pool's first buffers together each return with the pool in both tables, pools finalized before their buffers and initialized again at the same address, virtual pools as before.
++- **Found on:** Ocarina of Time (upstream issue #4217, commit `d78add2f`).
++
+ ### Texture-only ordinary pools in `gmem_map` and unbounded hoisted geometry scratch
+ 
+ - **Symptom:** transient `>100 ms` `[RED] slow residency commit` stalls during scene loads, resolution switches, or slight GPU frame overruns (`adds 3, 338.7 MB` from `geo_big_take`, and `adds 59, 439.3 MB` from `gmem_map`), alongside hundreds of megabytes of `gmem_map-only` duplicate zero-copy `MTLBuffer`s over dedicated render-target pools and multi-hundred-MB geometry scratch bursts (up to 7 blocks / 753 MB).
+ - **Cause:** two independent omissions in `dm/gfx/nvn/nvn_mtl.m`, `dm/gfx/nvn/nvn_geometry.inc`, and `dm/gfx/nvn/hle_nvn.c`: (1) `gmem_map`'s block-linear texture exclusion (`gmem_skip`) checked only `NVN_MEMORY_POOL_FLAGS_VIRTUAL` pools; ordinary (non-virtual) pools such as UE 4.27's `0xe4` dedicated render-target pools were marked addressed by `nvnMemoryPoolGetBufferAddress` and wired whole as duplicate zero-copy `MTLBuffer`s even when live block-linear textures covered 100% of the pool (whose texels Metal keeps in private `MTLTexture`s); and (2) `geo_run_walk` had no scratch-block bound when hoisting consecutive geometry draws, so back-to-back large draws (e.g. 6-face cubemap shadow draws needing 137 MB each) allocated multiple simultaneous private buffers inside one submission instead of ending the hoisted run and reusing the submission's existing block after `geo_big_reset`.
+-- **Fix:** general (`dm/gfx/nvn/nvn_mtl.m`, `dm/gfx/nvn/nvn_geometry.inc`, `dm/gfx/nvn/hle_nvn.c`): (1) track live block-linear textures (`g_vtex`), `NVNbuffer`s (`g_vbuf`), and non-block-linear/raw-pointer touches (`g_vtouch`) for ordinary non-`PHYSICAL` pools as well as virtual pools, and let `gmem_map` skip (and late `vtex_add` defer-reclaim) ordinary non-big pools only when `vrange_covers(&g_vtex, p->lo, p->hi)` proves live block-linear textures cover every byte of `[p->lo, p->hi)` with `!p->n_other` and no `g_vbuf`/`g_vtouch` overlap (immediately re-admitting on texture finalize, `NVNbuffer` init, `gmem_discover`, `TextureGetTextureAddress`, or direct lookup, so partially-covered unified pools that sub-allocate raw GPUScene buffers stay admitted); and (2) add `geo_big_fits(b0)` and stop hoisting in `geo_prep` (`!may_wait`) when a draw would not fit in the submission's existing `g_gb_sub` blocks, so small draws still hoist into one 64 MiB block while large draws reuse one block across sequential runs.
++- **Fix:** general (`dm/gfx/nvn/nvn_mtl.m`, `dm/gfx/nvn/nvn_geometry.inc`, `dm/gfx/nvn/hle_nvn.c`, `dm/gfx/nvn/nvn_obj.h`): (1) track live block-linear textures (`g_vtex`) and non-block-linear/raw-pointer touches (`g_vtouch`) for ordinary non-`PHYSICAL` pools as well as virtual pools, keep the table of single `NVNbuffer`s (`g_vbuf`) for virtual pools only and mark an ordinary pool once in `g_vtouch` at its first `NVNbuffer` ([below](#every-nvnbuffer-in-an-ordinary-pool-took-the-pool-lock)), and let `gmem_map` skip (and late `vtex_add` defer-reclaim) ordinary non-big pools only when `vrange_covers(&g_vtex, p->lo, p->hi)` proves live block-linear textures cover every byte of `[p->lo, p->hi)` with `!p->n_other` and no `g_vbuf`/`g_vtouch` overlap (immediately re-admitting on texture finalize, `NVNbuffer` init, `gmem_discover`, `TextureGetTextureAddress`, or direct lookup, so partially-covered unified pools that sub-allocate raw GPUScene buffers stay admitted); and (2) add `geo_big_fits(b0)` and stop hoisting in `geo_prep` (`!may_wait`) when a draw would not fit in the submission's existing `g_gb_sub` blocks, so small draws still hoist into one 64 MiB block while large draws reuse one block across sequential runs.
+ - **Check:** `t_sparse_seg` (151/151: full vs partial ordinary-pool coverage, late reclaim, texture finalize and `NVNbuffer` re-admission) and `t_geometry_hazards` (116/116: `geo_big_fits_contract`).
+ - **Found on:** [Lies of P: Complete Edition](../../dm/games/0400F0E024D46000/README.md#found-on-this-game) (Apple M6 16 GB, macOS 27.3, `2560×1440` title screen: residency set `2,861 → 2,084 MB` (`−777 MB`), `gmem_map-only` resident pools `927 → 126 MB` (`−86.4%`), GPU-only texture wired guest duplicate `752.4 → 72.3 MB` (`−90.4%`), steady geometry scratch `338.7 → 201.4 MB` (`−40.5%`), peak boot geometry scratch `753 → 478 MB`, `0` slow residency commits).

@@ -5,5 +5,8 @@ edition.workspace = true
 version.workspace = true
 license = "Unlicense"
 
+[lib]
+doctest = false
+
 [build-dependencies]
 cc = "1"

@@ -77,6 +77,31 @@ enum BuildClock {
 /// the time left and the memory, the last lines of the log (a tap opens it), and Pause / Annuler fixed at the bottom.  Reached from the « En cours » card.
 /// `GameBuildViewController` of the reference app (design C); the wording is this app's French.
 struct BuildScreen: View {
+    /// the game it was opened on
+    let item: ShelfItem
+    @EnvironmentObject private var chain: ChainRunner
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var queue: BuildQueue
+    @EnvironmentObject private var shelf: Shelf
+
+    var body: some View { BuildScreenContent(item: subject) }
+
+    /// The game the chain's state is about: the one the screen was opened on, then the next of the queue once its build runs (`BuildScreenLogic.subject`).
+    private var subject: ShelfItem {
+        func container(_ i: ShelfItem) -> String? { i.fileName ?? i.external.map(\.containerName) }
+        // a hot re-assembly has no container (`currentContainer` is still the last build's), and a play is no build
+        let file = chain.lastRunWasReassembly ? nil : chain.currentContainer
+        let tid = chain.lastRunWasPlay ? nil : chain.lastRunGameID
+        let games = shelf.items(library: library, sources: SourceStore.shared, chain: chain, queue: queue) + [item]   // `item`: gone from the shelf since (hidden, deleted)
+        if let i = BuildScreenLogic.subject(container: file, runGameID: tid, among: games.map { .init(titleID: $0.titleId, container: container($0)) }) { return games[i] }
+        guard let file, !file.isEmpty, container(item) != nil else { return item }
+        // a build of a game the shelf does not list: its file's name, never the previous game's
+        return ShelfItem(id: "active-run", name: Shelf.clean((file as NSString).deletingPathExtension), titleId: tid, kind: "", size: 0, icon: nil,
+                         state: chain.buildRunning ? .building : .notBuilt)
+    }
+}
+
+private struct BuildScreenContent: View {
     let item: ShelfItem
     @EnvironmentObject private var chain: ChainRunner
     @EnvironmentObject private var library: LibraryStore
@@ -104,8 +129,8 @@ struct BuildScreen: View {
             : [String(localized: "Lecture"), String(localized: "Réécriture"), String(localized: "Shaders"), String(localized: "Signature"), String(localized: "Jeu")]
     }
     private var paused: Bool { !chain.running && chain.pausedContainer != nil && ChainRunner.sameContainer(chain.pausedContainer, chain.currentContainer) }
-    /// The outcome of the last BUILD: a hot re-assembly's `lastRC` says nothing about it.
-    private var lastBuildRC: Int32? { chain.lastRunWasReassembly ? nil : chain.lastRC }
+    /// The outcome of the last BUILD: a hot re-assembly's or a game play's `lastRC` says nothing about it.
+    private var lastBuildRC: Int32? { (chain.lastRunWasReassembly || chain.lastRunWasPlay) ? nil : chain.lastRC }
     private var continuing: Bool { !chain.running && lastBuildRC == 75 }
     private var cancelled: Bool { !chain.running && lastBuildRC == 130 }
     private var failed: Bool { !chain.running && !paused && !continuing && (lastBuildRC ?? 0) != 0 && lastBuildRC != 130 }
@@ -147,8 +172,10 @@ struct BuildScreen: View {
             Button("Annuler le build", role: .destructive) { chain.stop(cancel: true) }
             Button("Continuer", role: .cancel) {}
         } message: {
-            Text("Le build s'arrête après le shader en cours. Les shaders déjà faits restent dans le cache ; les réglages, sauvegardes et couvertures ne sont jamais touchés.")
+            Text(verbatim: BuildScreenLogic.cancelText(stage: chain.stageIndex))
         }
+        // the question was about the build that just ended: answered now, it would stop the next one
+        .onChange(of: chain.runEndCount) { _, _ in confirmCancel = false }
         .alert(String(localized: "Notifications désactivées"), isPresented: $notifyDenied) {
             Button(String(localized: "Ouvrir les Réglages")) { BuildQueue.openSystemSettings() }
             Button(String(localized: "Fermer"), role: .cancel) {}
@@ -261,8 +288,9 @@ struct BuildScreen: View {
 
     private var stepDetail: String {
         guard chain.running else { return "" }
+        if chain.stopRequest != 0, let wait = BuildScreenLogic.stopDetail(stage: chain.stageIndex) { return wait }
         if let c = BuildClock.shaderCounter(chain.stageText) { return String(localized: "\(c.done.formatted()) / \(c.total.formatted()) shaders") }
-        return chain.stageText
+        return StageTextLogic.shown(chain.stageText)
     }
 
     private var thermalBadge: some View {
@@ -303,7 +331,7 @@ struct BuildScreen: View {
     private func stepTime(_ n: Int, now: Date, done: Bool) -> String? {
         guard let t0 = chain.stageStarts[n] else { return nil }
         guard done else { return nil }
-        let end = chain.stageStarts[n + 1] ?? now
+        let end = BuildScreenLogic.stageEnd(n, starts: chain.stageStarts, runEnded: chain.running ? nil : chain.endedAt, now: now)
         return BuildClock.clock(end.timeIntervalSince(t0))
     }
 
@@ -331,7 +359,7 @@ struct BuildScreen: View {
             card("Mémoire") {
                 check(SigningInspector.current.increasedMemory(file: haveInfo ? info.increased_memory : -1) == true, "RAM débloquée", "RAM non débloquée")
                 check(SigningInspector.current.extendedAddressing(file: haveInfo ? info.extended : -1) == true, "Adressage étendu", "Adressage non étendu")
-                Text(chain.running ? Engine.memoryLine : "").font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(3)
+                Text(chain.running ? Engine.memoryText : "").font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(3)
                     .accessibilityIdentifier("build-memory-line")
             }
         }

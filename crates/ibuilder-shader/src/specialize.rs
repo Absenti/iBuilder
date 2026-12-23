@@ -54,6 +54,47 @@ fn canonicalize(stripped: &str) -> String {
 
     while i < bytes.len() {
         let b = bytes[i];
+        // Preserve string and char literals verbatim without renaming `_<digits>` inside them.
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            out.push(b as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            last_was_space = false;
+            continue;
+        }
+        // Preserve kept comments verbatim without normalizing `_<digits>` inside them.
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&stripped[start..i]);
+            last_was_space = false;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&stripped[start..i]);
+            last_was_space = false;
+            continue;
+        }
         if b.is_ascii_whitespace() {
             if !last_was_space {
                 out.push(' ');
@@ -62,7 +103,8 @@ fn canonicalize(stripped: &str) -> String {
             i += 1;
             continue;
         }
-        if b == b'_' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_word && b == b'_' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             let start = i;
             i += 1;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -110,7 +152,7 @@ pub fn inject_function_constants(msl: &str, consts: &[SpecializationConst]) -> S
     let mut block = String::new();
     for c in consts {
         let marker = format!("[[function_constant({})]]", c.id);
-        if msl.contains(&marker) || msl.contains(&format!(" {} ", c.name)) {
+        if msl.contains(&marker) || contains_word(msl, &c.name) {
             continue;
         }
         block.push_str(&c.declaration());
@@ -134,11 +176,49 @@ pub fn inject_function_constants(msl: &str, consts: &[SpecializationConst]) -> S
     }
 }
 
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 fn strip_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let b = src.as_bytes();
     let mut i = 0;
     while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let quote = b[i];
+            out.push(b[i] as char);
+            i += 1;
+            while i < b.len() {
+                let c = b[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < b.len() {
+                    out.push(b[i] as char);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
         if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
             i += 2;
             while i < b.len() && b[i] != b'\n' {

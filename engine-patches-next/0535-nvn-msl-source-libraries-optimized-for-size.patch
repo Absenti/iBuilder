@@ -1,9 +1,10 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 307541e..d76ee60 100644
+index f29cc357..0212f241 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -13253,6 +13253,32 @@ static void pso_user_record(const char *fmt, ...) {
-     if (lib && path.lastPathComponent.length) objc_setAssociatedObject(lib, &g_lib_file, path.lastPathComponent, OBJC_ASSOCIATION_COPY_NONATOMIC);
+@@ -13692,6 +13692,32 @@ static void pso_user_record(const char *fmt, ...) {
+         lib.label = [f hasSuffix:@".metallib"] && f.length > 9 ? [f substringToIndex:f.length - 9] : f;
      return lib;
  }
 +// ---- engine-patches/0535: the libraries compiled from Metal SOURCE are optimized for size (MTLCompileOptions.optimizationLevel = MTLLibraryOptimizationLevelSize; DM_MTL_OPT_SIZE) ----
@@ -35,7 +36,7 @@ index 307541e..d76ee60 100644
  // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
  // map. For packed shader images (b-<chain>.img), msl_image_whole_init maps the image once when the task map fits it plus a 2 GiB reserve and hands Metal dispatch_data subranges:
  // one VM mapping and clean reclaimable file pages on both macOS and iOS. Loose files (--shader-files, partial rebuilds) and images that do not fit whole follow lib_borrow: on iOS,
-@@ -13356,6 +13382,7 @@ static int lib_copy_mode(void) {
+@@ -13795,6 +13821,7 @@ static int lib_copy_mode(void) {
      if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
      return lib_mark_file(lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err), path);
  }
@@ -44,10 +45,10 @@ index 307541e..d76ee60 100644
  // main0_z leaves z as is (near = 0, which Link's Awakening, 13 Sentinels and Engage set). Loading picks by the mode the game set, so no game needs a setting for it.
  // Cache vertex, domain and mesh entries by depth convention. Geometry stages also own a depth-dependent raster reader.
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index ee581c2..af31c0f 100644
+index 5c0f9823..d6331942 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1525,6 +1525,14 @@ check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
+@@ -1542,6 +1542,14 @@ check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
  clean:
  	rm -rf build
  check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -64,7 +65,7 @@ index ee581c2..af31c0f 100644
  	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
 diff --git a/dm/gfx/tests/t_mtl_opt_size.m b/dm/gfx/tests/t_mtl_opt_size.m
 new file mode 100644
-index 0000000..b2eb13f
+index 00000000..b2eb13fe
 --- /dev/null
 +++ b/dm/gfx/tests/t_mtl_opt_size.m
 @@ -0,0 +1,41 @@

@@ -32,30 +32,42 @@ enum SaveSidecar {
         let titleDir = snapshotDir.deletingLastPathComponent()
         guard titleDir.deletingLastPathComponent().resolvingSymlinksInPath().path == Saves.snapshotsDir.resolvingSymlinksInPath().path else { return nil }
         let titleID = titleDir.lastPathComponent
-        guard !titleID.isEmpty else { return nil }
+        // `<TID>_userN` (accounts 2..8): no sidecar, the NAS check follows account 1 only
+        guard !titleID.isEmpty, AccountUsersLogic.slot(ofSnapshotsFolder: titleID) == 1 else { return nil }
+        // C2-C-1.1: date the sidecar from the newest file mtime in the manifest (`entries` + `deviceEntries`),
+        // not the snapshot creation date, so a delayed auto-snapshot of an old save never looks newer on another device.
+        let stored = SaveVault.readStored(snapshotDir)
+        let manifestEntries = (stored?.manifest?.entries ?? []) + (stored?.manifest?.deviceEntries ?? [])
+        let latestFileMtime = manifestEntries.compactMap { $0.mtime }.filter { $0 > 0 }.max()
+        let savedAt = latestFileMtime.map { Date(timeIntervalSince1970: $0) } ?? stored?.date ?? Date()
         return SaveSidecarPlan(titleID: titleID,
-                               savedAt: SaveVault.readStored(snapshotDir)?.date ?? Date(),
+                               savedAt: savedAt,
                                deviceName: SaveSyncLogic.sanitizeComponent(UIDevice.current.name),
                                deviceID: installID,
                                parts: Array(parts.dropLast()) + [sidecarName])
     }
 
     /// Hashes the files of `tree` (the save as it was zipped) and sends the sidecar.  The save is already on the NAS: a failure here is
-    /// journaled, never reported as a failed upload.
-    nonisolated static func send(_ plan: SaveSidecarPlan, tree: URL, src: GameSource, cancel: CancelFlag) {
-        guard let scan = try? SaveVault.scan(tree) else { return }
+    /// journaled, never reported as a failed upload.  False: the other devices were not told, the save is to be sent again.
+    nonisolated static func send(_ plan: SaveSidecarPlan, tree: URL, src: GameSource, cancel: CancelFlag) -> Bool {
+        func failed(_ why: String) -> Bool {
+            RunJournal.app("sauvegarde \(plan.titleID) : fichier de suivi non envoyé (\(why))")
+            return false
+        }
+        guard let scan = try? SaveVault.scan(tree) else { return failed("copie illisible") }
         let m = SaveSyncLogic.Manifest(
             format: SaveSyncLogic.formatVersion, titleID: plan.titleID, deviceName: plan.deviceName, deviceID: plan.deviceID,
             uploadedAt: Date().timeIntervalSince1970, savedAt: plan.savedAt.timeIntervalSince1970,
             files: Dictionary(scan.entries.map { ($0.path, $0.hash) }, uniquingKeysWith: { a, _ in a }))
-        guard let data = SaveSyncLogic.encode(m) else { return }
+        guard let data = SaveSyncLogic.encode(m) else { return failed("contenu illisible") }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("savesync-\(UUID().uuidString).json")
         do {
             try data.write(to: tmp, options: .atomic)
             defer { try? FileManager.default.removeItem(at: tmp) }
             _ = try UploadStore.sendSFTP(tmp, src: src, parts: plan.parts, cancel: cancel, progress: { _, _ in })
+            return true
         } catch {
-            RunJournal.app("sauvegarde \(plan.titleID) : fichier de suivi non envoyé (\(error.localizedDescription))")
+            return failed(error.localizedDescription)
         }
     }
 }
@@ -88,6 +100,9 @@ final class SaveSyncCheck: ObservableObject {
     /// The newer NAS save to tell about, unless the person already waved this one away.
     func newer(for titleID: String) -> Found? {
         guard let f = found[Self.key(titleID)] else { return nil }
+        // the NAS copies are compared to account 1's save (`save`): offered to another account, « Restaurer » would put account 1's
+        // progress into that account's save
+        guard Saves.activeUser(for: titleID) == 1 else { return nil }
         let dismissed = UserDefaults.standard.stringArray(forKey: Self.dismissedKey) ?? []
         return dismissed.contains(SaveSyncLogic.dismissKey(titleID: titleID, manifest: f.manifest)) ? nil : f
     }
@@ -99,10 +114,14 @@ final class SaveSyncCheck: ObservableObject {
         objectWillChange.send()
     }
 
+    private var clearedDuringRun: Set<String> = []
+
     /// After a restore: this device now holds that save.
     func clear(titleID: String) {
-        found[Self.key(titleID)] = nil
-        lastCheck[Self.key(titleID)] = nil
+        let k = Self.key(titleID)
+        found[k] = nil
+        lastCheck[k] = nil
+        if running { clearedDuringRun.insert(k) }
     }
 
     /// `interval`: a title looked at less than this long ago is skipped (10 minutes in the foreground, shorter when its page opens).
@@ -117,23 +136,39 @@ final class SaveSyncCheck: ObservableObject {
         }
         guard !due.isEmpty else { return }
         running = true
+        clearedDuringRun.removeAll()
         let ownID = SaveSidecar.installID
+        let queriedSourceIDs = Set(sources.map(\.id))
         Task {
-            let (results, reached) = await Task.detached(priority: .utility) { Self.look(titleIDs: due, sources: sources, ownDeviceID: ownID) }.value
-            // no source answered (network down, NAS asleep): what was found before stays said and the titles stay due on reconnect
-            SaveSyncLogic.applyCheckResult(due: due, now: now, reached: reached, results: results, found: &found, lastCheck: &lastCheck)
+            let (results, reachedSourceIDs) = await Task.detached(priority: .utility) { Self.look(titleIDs: due, sources: sources, ownDeviceID: ownID) }.value
+            let due = due.filter { !clearedDuringRun.contains(Self.key($0)) }
+            clearedDuringRun.removeAll()
+            // per-source reachability: an unreachable NAS neither clears its own banner nor advances the throttle for all sources
+            if !due.isEmpty {
+                SaveSyncLogic.applyCheckResult(
+                    due: due,
+                    now: now,
+                    queriedSourceIDs: queriedSourceIDs,
+                    reachedSourceIDs: reachedSourceIDs,
+                    results: results,
+                    sourceIDOf: { $0.zip.sourceId },
+                    isNewer: { $0.manifest.savedAt > $1.manifest.savedAt },
+                    found: &found,
+                    lastCheck: &lastCheck
+                )
+            }
             running = false
         }
     }
 
     /// Off the main thread.  Failures (network, sources) leave a title without a result: nothing is said.
-    /// `reached`: at least one source answered its `SaveBackups` listing (including an empty folder).
-    nonisolated private static func look(titleIDs: [String], sources: [GameSource], ownDeviceID: String) -> (found: [String: Found], reached: Bool) {
+    /// `reachedSourceIDs`: every source that answered its `SaveBackups` listing (including an empty folder).
+    nonisolated private static func look(titleIDs: [String], sources: [GameSource], ownDeviceID: String) -> (found: [String: Found], reachedSourceIDs: Set<String>) {
         var best: [String: Found] = [:]
-        var reached = false
+        var reachedSourceIDs = Set<String>()
         for src in sources {
             guard let listing = SourceRemoteFiles.sftpSaveBackupListingResult(src) else { continue }
-            reached = true
+            reachedSourceIDs.insert(src.id)
             guard !listing.isEmpty else { continue }
             for id in titleIDs {
                 let sidecars = SaveSyncLogic.newestManifests(listing, titleID: id, relOf: { $0.rel })
@@ -156,7 +191,7 @@ final class SaveSyncCheck: ObservableObject {
                 best[key(id)] = f
             }
         }
-        return (best, reached)
+        return (best, reachedSourceIDs)
     }
 
     nonisolated private static func fetch(_ entry: SFTP.Entry, src: GameSource) -> SaveSyncLogic.Manifest? {
@@ -173,18 +208,46 @@ final class SaveSyncCheck: ObservableObject {
         return SaveSyncLogic.decode(data)
     }
 
-    /// The live save's files (path -> hash, the files of the newest snapshot not read again when their size and date match) and when it last changed.
+    /// The live save's files (path -> hash, matching `SaveVault.materializedPayload`: account save + optional `.ibuilder_save_device/`
+    /// and `.ibuilder_save_meta/` for user slot 1) and when it last changed.
     nonisolated private static func localState(titleID: String) -> ([String: String], Date?) {
-        let live = Engine.gamesDir.appendingPathComponent(titleID, isDirectory: true).appendingPathComponent("save", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: live.path) else { return ([:], nil) }
-        var reuse: [String: SaveVault.FileEntry] = [:]
-        let store = SaveVault.Store(root: Engine.documents.appendingPathComponent("Saves", isDirectory: true).appendingPathComponent(titleID, isDirectory: true))
-        if let entries = SaveVault.list(store).first?.manifest?.entries {
-            for e in entries { reuse[e.path] = e }
+        let fm = FileManager.default
+        let live = Saves.liveSave(titleID, user: 1)
+        let device = Saves.deviceSave(titleID)
+        let gameDir = Engine.gamesDir.appendingPathComponent(titleID, isDirectory: true)
+        let hasLive = fm.fileExists(atPath: live.path)
+        let hasDevice = fm.fileExists(atPath: device.path)
+        guard hasLive || hasDevice else { return ([:], nil) }
+        let latestManifest = SaveVault.list(Saves.store(for: titleID, user: 1)).first?.manifest
+        var hashes: [String: String] = [:]
+        var mtimes: [Double] = []
+        if hasLive {
+            var reuse: [String: SaveVault.FileEntry] = [:]
+            for e in latestManifest?.entries ?? [] { reuse[e.path] = e }
+            guard let tree = try? SaveVault.scan(live, reuse: reuse) else { return ([:], nil) }
+            for e in tree.entries {
+                hashes[e.path] = e.hash
+                if let m = e.mtime { mtimes.append(m) }
+            }
         }
-        guard let tree = try? SaveVault.scan(live, reuse: reuse) else { return ([:], nil) }
-        let hashes = Dictionary(tree.entries.map { ($0.path, $0.hash) }, uniquingKeysWith: { a, _ in a })
-        let changed = tree.entries.compactMap { $0.mtime }.max().map { Date(timeIntervalSince1970: $0) }
+        if hasDevice {
+            var devReuse: [String: SaveVault.FileEntry] = [:]
+            for e in latestManifest?.deviceEntries ?? [] { devReuse[e.path] = e }
+            guard let devTree = try? SaveVault.scan(device, reuse: devReuse) else { return ([:], nil) }
+            for e in devTree.entries {
+                hashes["\(SaveVault.archiveDeviceSubdir)/\(e.path)"] = e.hash
+                if let m = e.mtime { mtimes.append(m) }
+            }
+        }
+        var sizeReuse: [String: SaveVault.FileEntry] = [:]
+        for e in latestManifest?.sizeFiles ?? [] { sizeReuse[e.path] = e }
+        if let sizeEntries = try? SaveVault.scanSizeFiles(in: gameDir, reuse: sizeReuse) {
+            for e in sizeEntries {
+                hashes["\(SaveVault.archiveMetaSubdir)/\(e.path)"] = e.hash
+                if let m = e.mtime { mtimes.append(m) }
+            }
+        }
+        let changed = mtimes.max().map { Date(timeIntervalSince1970: $0) }
         return (hashes, changed)
     }
 }

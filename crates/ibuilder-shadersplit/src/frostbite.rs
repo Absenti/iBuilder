@@ -1,28 +1,32 @@
-//! Frostbite's game data on the Switch (EA SPORTS FC 27, Frostbite 2025.1.2): `frostbite.py` and `frostbite_jobs` / `frostbite_shaders` of `shader_split.py` (nxnative 682fdd26).
+//! Frostbite's game data on the Switch (EA SPORTS FC 27, Frostbite 2025.1.2; EA SPORTS FC 26 under `Sprout/`; Plants vs. Zombies: Battle for Neighborville, Frostbite 2018, with
+//! external `.sb` superbundles): `frostbite.py` and `frostbite_jobs` / `frostbite_shaders` of `shader_split.py` (nxnative 682fdd26, platforms and `.sb` from a54b63a0 + b6191ae3).
 //!
-//! The RomFS holds `Data/` (the base data) and `Patch/` (the update's), each with `NX/<superbundle>.toc` files and `NX/superbundlelayout/<install chunk>/cas_NN.cas` files, and
-//! `Data/layout.toc`, whose `installManifest` names the install chunks. Every `.toc` starts with the magic `00 D1 CE 01`; its body is at +0x22c.
-//! * `layout.toc`'s body is a DbObject ([`dbobject`]): `installManifest.installChunks` lists {`name` (the folder under `NX/`), `persistentIndex`}, which the cas ids name.
+//! The RomFS holds `Data/` (the base data) and `Patch/` (the update's), each with `<platform>/<superbundle>.toc` files (the platform folder is `NX` or `Sprout`) and
+//! `<platform>/superbundlelayout/<install chunk>/cas_NN.cas` files, and `Data/layout.toc`, whose `installManifest` names the install chunks. Every `.toc` starts with the magic
+//! `00 D1 CE 01`; its body is at +0x22c.
+//! * `layout.toc`'s body is a DbObject ([`dbobject`]): `installManifest.installChunks` lists {`name` (the folder under the platform), `persistentIndex`}, which the cas ids name.
 //! * A superbundle `.toc`'s body (big-endian, offsets from the body): +4 bundle table, +8 bundle count. A bundle is {u32 name, u32 0x40000000 | data size, u64 data offset}; its data is
-//!   {u32 0, 0, flag offset, entry count, entry offset, ...}, the entries, one flag byte per entry: an entry is {u32 offset, u32 stored size} in a cas file, after an 8-byte cas id when its
-//!   flag has bit 7 set (the first one always). A cas id is {u8 0, u8 1 = Patch / 0 = Data, u32 the install chunk's persistentIndex, u16 the cas file's number}. Entry 0 is the bundle's
-//!   manifest, the others its items in the manifest's order (ebx, res, chunks).
-//! * A manifest ([`manifest`]): u32 big-endian length, then (little-endian) 0x9D798ED6, total count, ebx count, res count, chunk count, string offset, meta offset, meta size, a SHA-1 per
-//!   item, the ebx {name, size}, the res {name, size}, the res types ([`name_hash`] of the type's name), 16 bytes of meta and a u64 id per res, the chunks, the names.
+//!   {u32 manifest offset, manifest length, flag offset, entry count, entry offset, ...}, the entries, one flag byte per entry: an entry is {u32 offset, u32 stored size} in a cas file,
+//!   after an 8-byte cas id when its flag has bit 7 set (the first one always). A cas id is {u8 0, u8 1 = Patch / 0 = Data, u32 the install chunk's persistentIndex, u16 the cas file's
+//!   number}. Entry 0 is the bundle's manifest, the others its items in the manifest's order (ebx, res, chunks).
+//! * Frostbite 2018: a `.toc` with a sibling `.sb` keeps its bundles' data in the `.sb` (the data offset is from the `.sb`'s start): the manifest is inside the bundle data (at its manifest
+//!   offset, big-endian), every entry is an item, and a cas id is 4 bytes {reserved, u8 1 = Patch, u8 install chunk ordinal, u8 cas file number}, given when the flag's bit 0 is set.
+//! * A manifest ([`manifest`]): u32 big-endian length, then (little-endian, big-endian in a `.sb`) 0x9D798ED6, total count, ebx count, res count, chunk count, string offset, meta offset,
+//!   meta size, a SHA-1 per item, the ebx {name, size}, the res {name, size}, the res types ([`name_hash`] of the type's name), 16 bytes of meta and a u64 id per res, the chunks, the names.
 //! * An item is a run of blocks {u32 big-endian size (low 24 bits), u8 codec, u8 0x70 | bits 16..19 of the stored size, u16 big-endian stored size bits 0..15} and the stored bytes. Codec 0
 //!   is stored as it is; 0x19 is Oodle (Leviathan), which only the game's own decoder reads (the Mac host for the Python). There is none on the phone: such an item ends the split
 //!   ([`Failure::Unsupported`]) rather than give the game fewer shaders than it has. Every item of FC 27's cas files is Oodle, so its split still ends there.
 //! * A CompiledBytecode resource is a 0x20-byte header and a VNVN record ([`nvn_shader`]): one code area and control section, NVN's own.
 //!
-//! Memory: the tables (`.toc` files, `layout.toc`) are read whole, as the Python does; a cas file never is (31.8 GB in FC 27): a manifest's tables, its names and each item's blocks are
-//! read where they are. The jobs are about equal stored sizes of one cas file's CompiledBytecode resources; the plan reads every manifest (a damaged table ends the whole split, as the
-//! Python's planner raises).
+//! Memory: the tables (`.toc` and `.sb` files, `layout.toc`) are read whole, as the Python does; a cas file never is (31.8 GB in FC 27): a manifest's tables, its names and each item's
+//! blocks are read where they are. The jobs are about equal stored sizes of one cas file's CompiledBytecode resources; the plan reads every manifest (a damaged table ends the whole split,
+//! as the Python's planner raises).
 
 use crate::ctl::{check, glslc_stage};
 use crate::error::{Failure, Res, SplitError};
 use crate::scan::{FileRef, finish};
 use crate::scan_types::{Ctx, FileResult, Shader};
-use crate::source::Source;
+use crate::source::{MemSource, Source};
 use crate::unity::Trees;
 use crate::unsupported;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -244,7 +248,7 @@ pub fn install_chunks(d: &[u8]) -> Result<HashMap<u32, Option<String>>, String> 
         _ => return Err("TypeError: installChunks is not a list of dicts".into()),
     };
     let mut out = HashMap::new();
-    for c in items {
+    for (i, c) in items.iter().enumerate() {
         if !matches!(c, Dbo::Obj(_)) {
             return Err("TypeError: an install chunk is not a dict".into());
         }
@@ -252,7 +256,7 @@ pub fn install_chunks(d: &[u8]) -> Result<HashMap<u32, Option<String>>, String> 
             Some(Dbo::Int(v)) => (*v as u64 & 0xffff_ffff) as u32,
             Some(Dbo::Bool(b)) => *b as u32,
             Some(_) => return Err("TypeError: persistentIndex is not an integer".into()),
-            None => return Err("KeyError: 'persistentIndex'".into()),
+            None => i as u32,
         };
         let name = match c.get("name") {
             Some(Dbo::Str(s)) => Some(s.clone()),
@@ -266,11 +270,31 @@ pub fn install_chunks(d: &[u8]) -> Result<HashMap<u32, Option<String>>, String> 
 
 // ---- superbundle tables, manifests ----------------------------------------------------------------------------------------------------
 
-/// One toc entry: (cas id, offset, stored size)
-pub type TocEntry = ([u8; 8], u64, u64);
+/// A cas id as the table spells it: 8 bytes in a `.toc` ({0, patch, u32 persistentIndex, u16 file}), 4 in a `.sb` ({reserved, patch, chunk ordinal, file})
+pub type CasId = Vec<u8>;
 
-/// `toc_bundles(d, what)`: the entries of each bundle of a superbundle `.toc` (entry 0 the manifest); [] for a toc without a body
-pub fn toc_bundles(d: &[u8], what: &str) -> Result<Vec<Vec<TocEntry>>, String> {
+/// One toc entry: (cas id, offset, stored size)
+pub type TocEntry = (CasId, u64, u64);
+
+/// Where a bundle's manifest is
+#[derive(Clone, Debug, PartialEq)]
+pub enum ManifestAt {
+    /// in a cas file: the bundle's entry 0
+    Cas(TocEntry),
+    /// in the `.sb`: (offset from the `.sb`'s start, length), big-endian
+    Sb(u64, u64),
+}
+
+/// One bundle of `toc_bundles`: its manifest and its items' entries (ebx, res, chunks in the manifest's order)
+#[derive(Clone, Debug, PartialEq)]
+pub struct TocBundle {
+    pub manifest: ManifestAt,
+    pub items: Vec<TocEntry>,
+}
+
+/// `toc_bundles(d, what, sb)`: the bundles of a superbundle `.toc`; with `sb` (the sibling `.sb`'s bytes, Frostbite 2018) the bundle data is in it, with 4-byte cas ids and the manifest
+/// inside. [] for a toc without a body
+pub fn toc_bundles(d: &[u8], what: &str, sb: Option<&[u8]>) -> Result<Vec<TocBundle>, String> {
     if d.len() < 4 || d[..4] != TOC_MAGIC {
         return Err(format!(
             "ValueError: {what}: not a Frostbite toc (magic {})",
@@ -280,64 +304,93 @@ pub fn toc_bundles(d: &[u8], what: &str) -> Result<Vec<Vec<TocEntry>>, String> {
     if d.len() < TOC_BODY + 0x20 {
         return Ok(vec![]);
     }
-    let n = d.len() as u64;
-    let be32 = |o: u64| -> Result<u64, String> {
+    let be32 = |x: &[u8], o: u64| -> Result<u64, String> {
+        let n = x.len() as u64;
         if o + 4 > n {
             return Err(format!("struct.{}", st_err(o, 4, n)));
         }
         let o = o as usize;
-        Ok(u32::from_be_bytes(d[o..o + 4].try_into().unwrap()) as u64)
+        Ok(u32::from_be_bytes(x[o..o + 4].try_into().unwrap()) as u64)
     };
+    let n = d.len() as u64;
     let b = TOC_BODY as u64;
-    let (bo, nb) = (be32(b + 4)?, be32(b + 8)?);
+    let (bo, nb) = (be32(d, b + 4)?, be32(d, b + 8)?);
+    let (width, mask) = if sb.is_some() { (4u64, 1u8) } else { (8, 0x80) };
     let mut out = Vec::new();
     for i in 0..nb {
         let r = b + bo + 16 * i;
         if r + 16 > n {
             return Err(format!("struct.{}", st_err(r, 16, n)));
         }
-        let sz = be32(r + 4)?;
+        let sz = be32(d, r + 4)?;
         let off = u64::from_be_bytes(d[r as usize + 8..r as usize + 16].try_into().unwrap());
-        let s = b as u128 + off as u128;
+        let (data, s): (&[u8], u128) = match sb {
+            Some(x) => (x, off as u128),
+            None => (d, b as u128 + off as u128),
+        };
         let end = s + (sz & 0xff_ffff) as u128;
-        if end > n as u128 {
+        if end > data.len() as u128 || end < s + 20 {
+            return Err(format!("ValueError: {what}: bundle {i} outside the file"));
+        }
+        let (s, end) = (s as u64, end as u64);
+        let (mo, ml, fo, cnt, entries) = (
+            be32(data, s)?,
+            be32(data, s + 4)?,
+            be32(data, s + 8)?,
+            be32(data, s + 12)?,
+            be32(data, s + 16)?,
+        );
+        let (mut p, fo) = (s + entries, fo + s);
+        // `s + 20 <= p <= fo <= end - n`
+        if !(s + 20 <= p && p <= fo && fo + cnt <= end) {
             return Err(format!(
-                "ValueError: {what}: bundle {i}'s data runs past the end"
+                "ValueError: {what}: bundle {i} entries or flags outside its data"
             ));
         }
-        let s = s as u64;
-        let (fo, cnt, p) = (be32(s + 8)?, be32(s + 12)?, be32(s + 16)?);
-        let (mut p, fo) = (p + s, fo + s);
-        if fo + cnt > end as u64 {
-            return Err(format!(
-                "ValueError: {what}: bundle {i}'s flags run past its data"
-            ));
-        }
-        let mut cas: Option<[u8; 8]> = None;
+        let mut cas: Option<CasId> = None;
         let mut ents = Vec::new();
         for k in 0..cnt {
-            if d[(fo + k) as usize] & 0x80 != 0 || cas.is_none() {
-                if p + 8 > n {
-                    // `bytes(d[p:p + 8])` is shorter, and the entry after it does not unpack
-                    return Err(format!("struct.{}", st_err(p + 8, 8, n)));
-                }
-                cas = Some(d[p as usize..p as usize + 8].try_into().unwrap());
-                p += 8;
+            if data[(fo + k) as usize] & mask != 0 || cas.is_none() {
+                cas = Some(data[p as usize..(p + width).min(fo) as usize].to_vec());
+                p += width;
             }
-            if p + 8 > n {
-                return Err(format!("struct.{}", st_err(p, 8, n)));
+            if p + 8 > fo {
+                return Err(format!(
+                    "ValueError: {what}: bundle {i} entries overlap its flags"
+                ));
             }
-            ents.push((cas.unwrap(), be32(p)?, be32(p + 4)?));
+            ents.push((cas.clone().unwrap(), be32(data, p)?, be32(data, p + 4)?));
             p += 8;
         }
         if p != fo {
             return Err(format!(
-                "ValueError: {what}: bundle {i}'s entries end at {:#x}, its flags start at {:#x}",
+                "ValueError: {what}: bundle {i} entries end at {:#x}, flags start at {:#x}",
                 p - s,
                 fo - s
             ));
         }
-        out.push(ents);
+        if sb.is_some() {
+            if mo < 20 || ml < 36 || mo + ml > entries {
+                return Err(format!(
+                    "ValueError: {what}: bundle {i} manifest outside its header"
+                ));
+            }
+            out.push(TocBundle {
+                manifest: ManifestAt::Sb(s + mo, ml),
+                items: ents,
+            });
+        } else {
+            if ents.is_empty() {
+                return Err(format!(
+                    "ValueError: {what}: bundle {i} has no manifest entry"
+                ));
+            }
+            let first = ents.remove(0);
+            out.push(TocBundle {
+                manifest: ManifestAt::Cas(first),
+                items: ents,
+            });
+        }
     }
     Ok(out)
 }
@@ -350,8 +403,8 @@ pub struct Manifest {
     pub chunks: Vec<([u8; 16], u32, u32)>,
 }
 
-/// `manifest(d, off)`: the bundle manifest at `off` in a cas file, read where it is (the cas file is not read whole)
-pub fn manifest(src: &dyn Source, off: u64) -> Result<Manifest, String> {
+/// `manifest(d, off, order)`: the bundle manifest at `off` in a cas file (little-endian, `big` false) or a `.sb` (big-endian), read where it is (the cas file is not read whole)
+pub fn manifest(src: &dyn Source, off: u64, big: bool) -> Result<Manifest, String> {
     let n = src.len();
     let io = |e: std::io::Error| format!("OSError: {e}");
     let need = |o: u64, k: u64| -> Result<(), String> {
@@ -365,7 +418,15 @@ pub fn manifest(src: &dyn Source, off: u64) -> Result<Manifest, String> {
     let hl = u32::from_be_bytes(src.read(off, 4).map_err(io)?[..4].try_into().unwrap()) as u64;
     need(off + 4, 24)?;
     let w = src.read(off + 4, 24).map_err(io)?;
-    let le = |i: usize| u32::from_le_bytes(w[4 * i..4 * i + 4].try_into().unwrap()) as u64;
+    let u = |b: &[u8], o: usize| {
+        let x: [u8; 4] = b[o..o + 4].try_into().unwrap();
+        if big {
+            u32::from_be_bytes(x)
+        } else {
+            u32::from_le_bytes(x)
+        }
+    };
+    let le = |i: usize| u(&w, 4 * i) as u64;
     let (magic, tot, ne, nr, nc, so) = (le(0), le(1), le(2), le(3), le(4), le(5));
     if magic != BUNDLE_MAGIC as u64 {
         return Err(format!(
@@ -390,7 +451,6 @@ pub fn manifest(src: &dyn Source, off: u64) -> Result<Manifest, String> {
     let types_raw = read(pt, 4 * nr)?; // one unpack of nr words: at its offset even when nr is 0
     let pc = pt + 28 * nr;
     let ch_raw = if nc > 0 { read(pc, 24 * nc)? } else { vec![] };
-    let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     // the names: from h + so, up to the manifest's end (h + hl), read once when that is not much
     let (lo, hi) = (h + so, (h + hl).min(n));
     let names: Option<Vec<u8>> = if lo < hi && hi - lo <= 64 << 20 {
@@ -470,14 +530,22 @@ pub fn manifest(src: &dyn Source, off: u64) -> Result<Manifest, String> {
 
 // ---- the RomFS: install chunks, tables, resources ---------------------------------------------------------------------------------------
 
-/// `os.path.join(romfs, top, 'NX', name, 'cas_NN.cas')` below the RomFS: the path as the Python spells it (not normalised)
+/// `cas_path(romfs, platform, cid, chunks)` below the RomFS: `<top>/<platform>/<the install chunk's name, empty parts dropped>/cas_NN.cas`, the path as the Python spells it (not
+/// normalised). A 4-byte cas id (`.sb`) is {reserved, patch, chunk ordinal, file}, an 8-byte one {0, patch, u32 persistentIndex, u16 file}
 fn cas_rel(
     prefix: &str,
-    cid: &[u8; 8],
+    platform: &str,
+    cid: &[u8],
     chunks: &HashMap<u32, Option<String>>,
 ) -> Result<String, String> {
-    let pi = u32::from_be_bytes(cid[2..6].try_into().unwrap());
-    let n = u16::from_be_bytes([cid[6], cid[7]]);
+    let (pi, n) = if cid.len() == 4 {
+        (cid[2] as u32, cid[3] as u32)
+    } else {
+        (
+            u32::from_be_bytes(cid[2..6].try_into().unwrap()),
+            u16::from_be_bytes([cid[6], cid[7]]) as u32,
+        )
+    };
     let Some(name) = chunks.get(&pi) else {
         return Err(format!(
             "ValueError: cas id {}: no install chunk has persistentIndex {pi:#x}",
@@ -487,18 +555,11 @@ fn cas_rel(
     let Some(name) = name else {
         return Err("TypeError: an install chunk's name is not a string".into());
     };
-    if name.starts_with('/') {
-        return Err(format!(
-            "FileNotFoundError: an install chunk's folder is outside the RomFS ({name})"
-        ));
-    }
     let top = if cid[1] != 0 { "Patch" } else { "Data" };
-    let mut p = format!("{prefix}{top}/NX/");
-    if !name.is_empty() {
-        p.push_str(name);
-        if !name.ends_with('/') {
-            p.push('/');
-        }
+    let mut p = format!("{prefix}{top}/{platform}/");
+    for part in name.split('/').filter(|x| !x.is_empty()) {
+        p.push_str(part);
+        p.push('/');
     }
     p.push_str(&format!("cas_{n:02}.cas"));
     Ok(p)
@@ -566,25 +627,32 @@ impl<'a> FbRoot<'a> {
         self.index.get(rel).copied()
     }
 
-    /// `tocs(romfs)`: the superbundle tables of `Data/NX` and `Patch/NX`, in `os.walk`'s order
-    pub fn tocs(&self) -> Vec<&FileRef> {
+    /// `tocs(romfs)`: (platform, table) for the superbundle tables below `Data/<platform>` and `Patch/<platform>` (`NX`, `Sprout`), in `os.walk`'s order; the files right under
+    /// `Data/` (`layout.toc`, a DbObject) are not tables
+    pub fn tocs(&self) -> Vec<(&'a str, &'a FileRef)> {
         let mut out = Vec::new();
-        for top in ["Data/NX/", "Patch/NX/"] {
+        for top in ["Data/", "Patch/"] {
             let base = format!("{}{top}", self.prefix);
-            let mut v: Vec<&FileRef> = self
+            let mut v: Vec<&'a FileRef> = self
                 .files
                 .iter()
                 .filter(|f| {
-                    f.root == self.root && f.rel.starts_with(&base) && f.rel.ends_with(".toc")
+                    f.root == self.root
+                        && f.rel.starts_with(&base)
+                        && f.rel.ends_with(".toc")
+                        && f.rel[base.len()..].contains('/')
                 })
                 .collect();
             v.sort_by(|a, b| walk_order(&a.rel[base.len()..], &b.rel[base.len()..]));
-            out.extend(v);
+            for f in v {
+                let platform = f.rel[base.len()..].split('/').next().unwrap_or("");
+                out.push((platform, f));
+            }
         }
         out
     }
 
-    /// `resources(romfs, rtype)`; `path_of(f)` names a table in the messages
+    /// `resources(romfs, rtype)`; `path_of(f)` names a table in the messages. A table with a sibling `.sb` reads its bundles (and their big-endian manifests) from it
     pub fn resources(
         &self,
         rtype: u32,
@@ -598,25 +666,36 @@ impl<'a> FbRoot<'a> {
         let chunks = install_chunks(&d)?;
         let mut out = Resources::new();
         let mut opened: HashMap<String, crate::source::FileSource> = HashMap::new();
-        for t in self.tocs() {
+        for (platform, t) in self.tocs() {
             let what = path_of(t);
             let d = t.loc.open().and_then(|s| s.read_all()).map_err(io)?;
-            for ents in toc_bundles(&d, &what)? {
-                let Some(&(cid, off, size)) = ents.first() else {
-                    return Err("IndexError: list index out of range".into());
-                };
-                let cas = cas_rel(&self.prefix, &cid, &chunks)?;
-                let norm = normal(&cas).ok_or_else(|| format!("FileNotFoundError: {cas}"))?;
-                if !opened.contains_key(&norm) {
-                    let f = self
-                        .find(&norm)
-                        .ok_or_else(|| format!("FileNotFoundError: {cas}"))?;
-                    if f.loc.is_empty() {
-                        return Err("ValueError: cannot mmap an empty file".into());
+            let sibling = format!("{}.sb", &t.rel[..t.rel.len() - 4]);
+            let sb = match self.find(&sibling) {
+                Some(f) => Some(f.loc.open().and_then(|s| s.read_all()).map_err(io)?),
+                None => None,
+            };
+            for bundle in toc_bundles(&d, &what, sb.as_deref())? {
+                let (m, size) = match &bundle.manifest {
+                    ManifestAt::Sb(off, len) => {
+                        let sb = sb.as_deref().unwrap_or_default();
+                        (manifest(&MemSource(sb), *off, true)?, *len)
                     }
-                    opened.insert(norm.clone(), f.loc.open().map_err(io)?);
-                }
-                let m = manifest(&opened[&norm], off)?;
+                    ManifestAt::Cas((cid, off, size)) => {
+                        let cas = cas_rel(&self.prefix, platform, cid, &chunks)?;
+                        let norm =
+                            normal(&cas).ok_or_else(|| format!("FileNotFoundError: {cas}"))?;
+                        if !opened.contains_key(&norm) {
+                            let f = self
+                                .find(&norm)
+                                .ok_or_else(|| format!("FileNotFoundError: {cas}"))?;
+                            if f.loc.is_empty() {
+                                return Err("ValueError: cannot mmap an empty file".into());
+                            }
+                            opened.insert(norm.clone(), f.loc.open().map_err(io)?);
+                        }
+                        (manifest(&opened[&norm], *off, false)?, *size)
+                    }
+                };
                 if m.len != size {
                     return Err(format!(
                         "ValueError: {what}: a bundle manifest of {:#x} bytes, the toc says {size:#x}",
@@ -624,16 +703,16 @@ impl<'a> FbRoot<'a> {
                     ));
                 }
                 let items = m.ebx.len() + m.res.len() + m.chunks.len();
-                if items != ents.len() - 1 {
+                if items != bundle.items.len() {
                     return Err(format!(
                         "ValueError: {what}: a bundle of {items} items with {} entries",
-                        ents.len() - 1
+                        bundle.items.len()
                     ));
                 }
-                for ((nm, sz, ty), (c, o, s)) in m.res.iter().zip(&ents[1 + m.ebx.len()..]) {
+                for ((nm, sz, ty), (c, o, s)) in m.res.iter().zip(&bundle.items[m.ebx.len()..]) {
                     if *ty == rtype {
                         out.insert(
-                            (cas_rel(&self.prefix, c, &chunks)?, *o, *s),
+                            (cas_rel(&self.prefix, platform, c, &chunks)?, *o, *s),
                             (*sz as u64, nm.clone()),
                         );
                     }
@@ -678,7 +757,7 @@ pub fn read(
         }
         match codec {
             0 => out.extend_from_slice(&src.read(o + 8, c as usize).map_err(io)?),
-            0x19 => match oodle {
+            0x15 | 0x19 => match oodle {
                 Some(dec) => {
                     let uncomp_n =
                         (u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x00ff_ffff) as usize;
@@ -712,9 +791,10 @@ pub fn read(
 /// `nvn_shader(b)`: a CompiledBytecode resource → (code area, control section), or None when it holds no VNVN record. The record ('VNVN', u32 size, u16 version, ..., a byte from version 3
 /// on, four lists of register mappings {u16 count, 4 bytes each}, one list {u16 count, 8 bytes each}, then {u32 code offset, u32 code length, u32 control offset, u32 control length}) is at +0x20
 pub fn nvn_shader(b: &[u8]) -> Res<Option<(&[u8], &[u8])>> {
-    if b.len() < 0x24 || b[0x20..0x24] != *b"VNVN" {
+    if b.len() < 0x24 || (&b[0x20..0x24] != b"VNVN" && &b[0x20..0x24] != b"2NVN") {
         return Ok(None);
     }
+    let magic = std::str::from_utf8(&b[0x20..0x24]).unwrap_or("VNVN");
     let n = b.len() as u64;
     let u16at = |p: usize| -> Res<usize> {
         if p + 2 > b.len() {
@@ -736,7 +816,7 @@ pub fn nvn_shader(b: &[u8]) -> Res<Option<(&[u8], &[u8])>> {
     let (co, cl, ko, kl) = (w(0), w(1), w(2), w(3));
     if r + co + cl > b.len() || r + ko + kl > b.len() {
         return Err(value(format!(
-            "VNVN record: code {co:#x}+{cl:#x} or control {ko:#x}+{kl:#x} outside its {:#x} bytes",
+            "{magic} record: code {co:#x}+{cl:#x} or control {ko:#x}+{kl:#x} outside its {:#x} bytes",
             b.len() - r
         )));
     }
@@ -898,7 +978,229 @@ pub fn scan(cx: &Ctx<'_>, job: &FbJob) -> Result<FileResult, String> {
 
 #[cfg(test)]
 mod tests {
+    //! `test_frostbite.py` (nxnative 9f59267e) on a synthetic Frostbite RomFS: layout.toc's install chunks, a superbundle toc whose one bundle has a CompiledBytecode resource and a
+    //! texture, the bundle manifest in a cas file, an external `.sb` superbundle (big-endian manifest, 4-byte cas ids), the `Sprout` platform, the item's blocks and the VNVN record.
     use super::*;
+    use crate::image::walk_dir;
+    use std::path::{Path, PathBuf};
+
+    /// installpackage_00's persistentIndex in EA SPORTS FC 27
+    const CHUNK: u32 = 0xA3A0_0DE1;
+
+    fn leb(mut n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            out.push(b | if n != 0 { 0x80 } else { 0 });
+            if n == 0 {
+                return out;
+            }
+        }
+    }
+
+    /// one DbObject value: a type byte with bit 7 for an unnamed one, its name, its body
+    fn dbo(kind: u8, name: Option<&str>, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![kind | if name.is_none() { 0x80 } else { 0 }];
+        if let Some(n) = name {
+            v.extend_from_slice(n.as_bytes());
+            v.push(0);
+        }
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn dbo_obj(name: Option<&str>, items: &[Vec<u8>], kind: u8) -> Vec<u8> {
+        let mut body = items.concat();
+        body.push(0);
+        dbo(kind, name, &[leb(body.len()), body].concat())
+    }
+
+    fn dbo_str(name: &str, s: &str) -> Vec<u8> {
+        let b = [s.as_bytes(), &[0]].concat();
+        dbo(7, Some(name), &[leb(b.len()), b].concat())
+    }
+
+    fn dbo_i32(name: &str, v: i32) -> Vec<u8> {
+        dbo(8, Some(name), &v.to_le_bytes())
+    }
+
+    fn toc_file(body: &[u8]) -> Vec<u8> {
+        [&TOC_MAGIC[..], &vec![0; TOC_BODY - 4], body].concat()
+    }
+
+    fn be(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    fn le(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// an item block: stored bytes as they are, or what a decoder is given
+    fn block(data: &[u8], codec: u8, stored: Option<&[u8]>) -> Vec<u8> {
+        let s = stored.unwrap_or(data);
+        let mut v = (data.len() as u32).to_be_bytes().to_vec();
+        v.push(codec);
+        v.push(0x70 | (s.len() >> 16) as u8);
+        v.extend_from_slice(&((s.len() & 0xffff) as u16).to_be_bytes());
+        v.extend_from_slice(s);
+        v
+    }
+
+    /// one register mapping in the first list
+    fn vnvn(code: &[u8], ctl: &[u8], magic: &[u8; 4], version: u16) -> Vec<u8> {
+        let mut head = magic.to_vec();
+        head.extend_from_slice(&0u32.to_le_bytes());
+        head.extend_from_slice(&version.to_le_bytes());
+        head.extend_from_slice(&[0; 6]);
+        head.push(0);
+        head.extend_from_slice(&1u16.to_le_bytes());
+        head.extend_from_slice(&[0; 4 + 8]);
+        let co = head.len() as u32 + 24;
+        let ko = co + code.len() as u32;
+        let mut rec = head;
+        rec.extend_from_slice(&le(&[co, code.len() as u32, ko, ctl.len() as u32]));
+        rec.extend_from_slice(&[0; 8]);
+        rec.extend_from_slice(code);
+        rec.extend_from_slice(ctl);
+        [&[5u8, 0, 8, 0][..], &[0; 0x1c], &rec].concat()
+    }
+
+    /// res: [(name, size, type)] → the manifest as the cas file stores it
+    fn manifest_bytes(res: &[(&str, usize, u32)]) -> Vec<u8> {
+        let (mut names, mut offs) = (Vec::new(), Vec::new());
+        for (n, _, _) in res {
+            offs.push(names.len() as u32);
+            names.extend_from_slice(n.as_bytes());
+            names.push(0);
+        }
+        let tot = res.len() as u32;
+        let body_head = 0x20 + 20 * tot + 8 * tot + 4 * tot + 24 * tot;
+        let mut hdr = le(&[BUNDLE_MAGIC, tot, 0, tot, 0, body_head, 0, 0]);
+        hdr.extend(vec![0; 20 * res.len()]);
+        for (o, (_, s, _)) in offs.iter().zip(res) {
+            hdr.extend(le(&[*o, *s as u32]));
+        }
+        for (_, _, t) in res {
+            hdr.extend(le(&[*t]));
+        }
+        hdr.extend(vec![0; 24 * res.len()]);
+        hdr.extend(names);
+        [be(&[hdr.len() as u32]), hdr].concat()
+    }
+
+    struct Fx {
+        dir: PathBuf,
+        code: Vec<u8>,
+        ctl: Vec<u8>,
+        shader: Vec<u8>,
+        items: Vec<Vec<u8>>,
+        man: Vec<u8>,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn put(p: &Path, b: &[u8]) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+    }
+
+    fn layout(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let list = dbo_obj(Some("installChunks"), chunks, 1);
+        toc_file(&dbo_obj(
+            None,
+            &[dbo_obj(Some("installManifest"), &[list], 2)],
+            2,
+        ))
+    }
+
+    /// `setUp`
+    fn fixture(tag: &str) -> Fx {
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-frostbite-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let code = [&0x1234_5678u32.to_le_bytes()[..], &[0; 0x60]].concat();
+        let mut ctl = [&[0x34u8, 0x12, 0x76, 0x98][..], &[0; 0x87c]].concat();
+        ctl[0x704..0x708].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let shader = vnvn(&code, &ctl, b"VNVN", 9);
+        let tex = b"texture data";
+        let res = [
+            ("shaders/bytecode/0001", shader.len(), COMPILED_BYTECODE),
+            ("textures/a", tex.len(), name_hash("Texture")),
+        ];
+        let man = manifest_bytes(&res);
+        let items = vec![block(&shader, 0, None), block(tex, 0, None)];
+        put(
+            &dir.join("Data/NX/superbundlelayout/installpackage_00/cas_01.cas"),
+            &[man.clone(), items.concat()].concat(),
+        );
+        let chunk = dbo_obj(
+            None,
+            &[
+                dbo_str("name", "superbundlelayout/installpackage_00"),
+                dbo_str("installBundle", ""),
+                dbo_i32("persistentIndex", CHUNK as i32),
+            ],
+            2,
+        );
+        put(&dir.join("Data/layout.toc"), &layout(&[chunk]));
+        let mut cid = vec![0u8, 0];
+        cid.extend_from_slice(&CHUNK.to_be_bytes());
+        cid.extend_from_slice(&1u16.to_be_bytes());
+        let mut ents = vec![(man.len() as u32, 0u32)];
+        let mut at = man.len();
+        for i in &items {
+            ents.push((i.len() as u32, at as u32));
+            at += i.len();
+        }
+        let n = ents.len() as u32;
+        let mut data = be(&[0, 0, 0x24 + 8 + 8 * n, n, 0x24, 0x24, 0x24, 0, n]);
+        data.extend_from_slice(&cid);
+        for (size, off) in &ents {
+            data.extend(be(&[*off, *size]));
+        }
+        data.push(0x84);
+        data.extend(vec![0; ents.len() - 1]);
+        let mut words = vec![0u32, 0x60, 1];
+        words.extend([0; 21]);
+        let mut body = be(&words);
+        body.extend(be(&[0, 0x4000_0000 | data.len() as u32]));
+        body.extend_from_slice(&0x70u64.to_be_bytes());
+        body.extend(data);
+        put(&dir.join("Data/NX/test.toc"), &toc_file(&body));
+        Fx {
+            dir,
+            code,
+            ctl,
+            shader,
+            items,
+            man,
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<FileRef> {
+        walk_dir(dir)
+            .unwrap()
+            .into_iter()
+            .map(|e| FileRef {
+                root: 0,
+                rel: e.rel,
+                loc: e.loc,
+            })
+            .collect()
+    }
+
+    fn resources(dir: &Path) -> Resources {
+        let fs = files(dir);
+        FbRoot::new(&fs, 0, String::new())
+            .resources(COMPILED_BYTECODE, &|f| f.rel.clone())
+            .unwrap()
+    }
 
     #[test]
     fn hashes_and_walk_order() {
@@ -909,5 +1211,218 @@ mod tests {
         let mut v = vec!["b/x.toc", "a.toc", "a/z.toc", "c.toc", "a/b/y.toc"];
         v.sort_by(|a, b| walk_order(a, b));
         assert_eq!(v, ["a.toc", "c.toc", "a/z.toc", "a/b/y.toc", "b/x.toc"]);
+    }
+
+    #[test]
+    fn resources_of_a_type() {
+        let fx = fixture("types");
+        let res = resources(&fx.dir);
+        let want: Resources = [(
+            (
+                "Data/NX/superbundlelayout/installpackage_00/cas_01.cas".to_string(),
+                fx.man.len() as u64,
+                fx.items[0].len() as u64,
+            ),
+            (fx.shader.len() as u64, "shaders/bytecode/0001".to_string()),
+        )]
+        .into();
+        assert_eq!(res, want);
+    }
+
+    #[test]
+    fn external_superbundle() {
+        let fx = fixture("sb");
+        let root = &fx.dir;
+        let chunks = [
+            dbo_obj(None, &[dbo_str("name", "first")], 2),
+            dbo_obj(None, &[dbo_str("name", "second")], 2),
+        ];
+        put(&root.join("Data/layout.toc"), &layout(&chunks));
+        // One big-endian resource in a Patch file of chunk 1. The manifest itself lives in test.sb.
+        let mut body = be(&[BUNDLE_MAGIC, 1, 0, 1, 0, 88, 0, 0]);
+        body.extend([0; 20]);
+        body.extend(be(&[0, 42, COMPILED_BYTECODE]));
+        body.extend([0; 24]);
+        body.extend_from_slice(b"example\0");
+        let man = [be(&[body.len() as u32]), body].concat();
+        let p = 32 + man.len() as u32;
+        let mut sb = be(&[32, man.len() as u32, p + 12, 1, p, p, p, 0]);
+        sb.extend(&man);
+        sb.extend([0u8, 1, 1, 2]);
+        sb.extend(be(&[123, 30]));
+        sb.push(1);
+        put(
+            &root.join("Data/NX/test.sb"),
+            &[&[0u8; 4][..], &sb].concat(),
+        );
+        let mut words = vec![0u32, 0x60, 1];
+        words.extend([0; 21]);
+        let mut toc = be(&words);
+        toc.extend(be(&[0, sb.len() as u32]));
+        toc.extend_from_slice(&4u64.to_be_bytes());
+        put(&root.join("Data/NX/test.toc"), &toc_file(&toc));
+        let want: Resources = [(
+            ("Patch/NX/second/cas_02.cas".to_string(), 123, 30),
+            (42, "example".to_string()),
+        )]
+        .into();
+        assert_eq!(resources(root), want);
+        // the bundle as the table gives it: the manifest in the .sb, every entry an item, 4-byte cas ids
+        let d = std::fs::read(root.join("Data/NX/test.toc")).unwrap();
+        let sbf = std::fs::read(root.join("Data/NX/test.sb")).unwrap();
+        let b = toc_bundles(&d, "t", Some(&sbf)).unwrap();
+        assert_eq!(
+            b,
+            [TocBundle {
+                manifest: ManifestAt::Sb(4 + 32, man.len() as u64),
+                items: vec![(vec![0, 1, 1, 2], 123, 30)],
+            }]
+        );
+        // a manifest offset inside the bundle header is refused
+        let mut bad = sbf.clone();
+        bad[4..8].copy_from_slice(&be(&[8]));
+        let e = toc_bundles(&d, "t", Some(&bad)).unwrap_err();
+        assert!(e.contains("manifest outside its header"), "{e}");
+    }
+
+    #[test]
+    fn patch_table_references_base_cas_on_same_platform() {
+        let fx = fixture("sprout");
+        let root = &fx.dir;
+        std::fs::rename(root.join("Data/NX"), root.join("Data/Sprout")).unwrap();
+        std::fs::create_dir_all(root.join("Patch/Sprout")).unwrap();
+        std::fs::rename(
+            root.join("Data/Sprout/test.toc"),
+            root.join("Patch/Sprout/test.toc"),
+        )
+        .unwrap();
+        let res = resources(root);
+        let keys: Vec<&str> = res.keys().map(|k| k.0.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["Data/Sprout/superbundlelayout/installpackage_00/cas_01.cas"]
+        );
+        // the plan: one job on the Sprout cas file, every .toc and .cas file taken
+        let fs = files(root);
+        let (jobs, taken) = plan(&fs, &|f| format!("/r/{}", f.rel)).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].file.rel,
+            "Data/Sprout/superbundlelayout/installpackage_00/cas_01.cas"
+        );
+        assert_eq!(
+            jobs[0].entries,
+            [(
+                fx.man.len() as u64,
+                fx.items[0].len() as u64,
+                fx.shader.len() as u64,
+                "shaders/bytecode/0001".to_string()
+            )]
+        );
+        let mut taken: Vec<String> = taken.into_iter().map(|t| t.1).collect();
+        taken.sort();
+        assert_eq!(
+            taken,
+            [
+                "Data/Sprout/superbundlelayout/installpackage_00/cas_01.cas",
+                "Data/layout.toc",
+                "Patch/Sprout/test.toc"
+            ]
+        );
+    }
+
+    #[test]
+    fn cas_paths() {
+        let chunks: HashMap<u32, Option<String>> = [
+            (
+                CHUNK,
+                Some("superbundlelayout/installpackage_00".to_string()),
+            ),
+            (1, Some("/second//".to_string())),
+        ]
+        .into();
+        let mut cid = vec![0u8, 0];
+        cid.extend_from_slice(&CHUNK.to_be_bytes());
+        cid.extend_from_slice(&1u16.to_be_bytes());
+        assert_eq!(
+            cas_rel("p/", "NX", &cid, &chunks).unwrap(),
+            "p/Data/NX/superbundlelayout/installpackage_00/cas_01.cas"
+        );
+        assert_eq!(
+            cas_rel("", "Sprout", &[0, 1, 1, 12], &chunks).unwrap(),
+            "Patch/Sprout/second/cas_12.cas"
+        );
+        let e = cas_rel("", "NX", &[0, 0, 7, 1], &chunks).unwrap_err();
+        assert!(e.contains("cas id 00000701") && e.contains("0x7"), "{e}");
+    }
+
+    #[test]
+    fn read_and_nvn_shader() {
+        let fx = fixture("read");
+        let res = resources(&fx.dir);
+        let ((cas, off, stored), (size, _)) = res.iter().next().unwrap();
+        let d = std::fs::read(fx.dir.join(cas)).unwrap();
+        let b = read(&MemSource(&d), *off, *stored, *size, None).unwrap();
+        assert_eq!(b, fx.shader);
+        assert_eq!(nvn_shader(&b).unwrap(), Some((&fx.code[..], &fx.ctl[..])));
+    }
+
+    #[test]
+    fn nvn2_record() {
+        let code = vec![0u8; 0x200];
+        let mut ctl = vec![0u8; 0xe0];
+        ctl[..8].copy_from_slice(&le(&[0x9876_1234, 0xc9]));
+        ctl[0x44..0x48].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let shader = vnvn(&code, &ctl, b"2NVN", 28);
+        assert_eq!(nvn_shader(&shader).unwrap(), Some((&code[..], &ctl[..])));
+        let e = nvn_shader(&shader[..shader.len() - 1]).unwrap_err();
+        assert!(e.to_string().contains("2NVN record"), "{e}");
+    }
+
+    struct Dec(Vec<u8>, std::sync::Mutex<Vec<(Vec<u8>, usize)>>);
+
+    impl crate::oodle::OodleDecoder for Dec {
+        fn decode(&self, comp: &[u8], raw_len: usize, _: bool) -> Result<Vec<u8>, String> {
+            self.1.lock().unwrap().push((comp.to_vec(), raw_len));
+            Ok(self.0[..raw_len].to_vec())
+        }
+    }
+
+    #[test]
+    fn decoded_blocks() {
+        let data = b"0123456789".repeat(10);
+        for codec in [0x15, 0x19] {
+            let d = [
+                block(&data[..60], codec, Some(b"AAAAAAA")),
+                block(&data[60..], 0, None),
+            ]
+            .concat();
+            let dec = Dec(data.clone(), Default::default());
+            let got = read(
+                &MemSource(&d),
+                0,
+                d.len() as u64,
+                data.len() as u64,
+                Some(&dec),
+            )
+            .unwrap();
+            assert_eq!(got, data);
+            assert_eq!(*dec.1.lock().unwrap(), [(b"AAAAAAA".to_vec(), 60)]);
+        }
+    }
+
+    #[test]
+    fn damaged_items() {
+        let d = block(b"abc", 0, None);
+        // decodes to 3, not 4
+        assert!(read(&MemSource(&d), 0, d.len() as u64, 4, None).is_err());
+        // the 0x70 marker broken
+        let mut bad = d.clone();
+        bad[5] = 0x60;
+        assert!(read(&MemSource(&bad), 0, bad.len() as u64, 3, None).is_err());
+        // an unknown codec
+        let u = block(b"abc", 0x22, None);
+        assert!(read(&MemSource(&u), 0, 11, 3, None).is_err());
+        assert_eq!(nvn_shader(&b"not a shader".repeat(4)).unwrap(), None);
     }
 }

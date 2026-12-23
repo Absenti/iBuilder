@@ -40,23 +40,31 @@ enum CrashDoctor {
     }
 
     /// Reads the logs (off the main thread) and names the likely cause.  nil when the run did not fail.
-    static func diagnose(rc: Int32?, container: String?) async -> Diagnosis? {
+    /// `wasPlay`: the run was a « Jouer », not a build.
+    static func diagnose(rc: Int32?, container: String?, wasPlay: Bool) async -> Diagnosis? {
         guard isFailure(rc), let rc else { return nil }
-        return await Task.detached(priority: .utility) { classify(rc: rc, container: container) }.value
+        return await Task.detached(priority: .utility) { classify(rc: rc, container: container, wasPlay: wasPlay) }.value
     }
 
-    nonisolated private static func classify(rc: Int32, container: String?) -> Diagnosis {
-        let docs = Engine.documents
-        let chainText = RunJournal.tailText(RunJournal.chainLog)
-        let guestText = RunJournal.tailText(RunJournal.guestLog)
-        let prevText = RunJournal.tailText(docs.appendingPathComponent(".diag/previous-run.txt"), bytes: 16 * 1024)
+    /// This run's output of the game (its run ended in this process), "" for a build.  A long session's header is further back than the usual tail.
+    nonisolated private static func guestLog(wasPlay: Bool) -> String {
+        guard wasPlay else { return "" }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let near = CrashDoctorLogic.guestLog(RunJournal.tailText(RunJournal.guestLog), wasPlay: wasPlay, pid: pid)
+        return near.isEmpty ? CrashDoctorLogic.guestLog(RunJournal.tailText(RunJournal.guestLog, bytes: 4 << 20), wasPlay: wasPlay, pid: pid) : near
+    }
+
+    nonisolated private static func classify(rc: Int32, container: String?, wasPlay: Bool) -> Diagnosis {
+        // this run's lines only: another run's cause (another game's, or one solved since) is not this one's
+        let chainText = CrashDoctorLogic.lastRun(chainLog: RunJournal.tailText(RunJournal.chainLog))
+        let guestText = guestLog(wasPlay: wasPlay)
 
         // killed by iOS (no return code existed): the launch's verdict for this very build
         if let v = RunJournal.lastVerdict, v.code == 4, !v.game.isEmpty, v.game == container {
             return Diagnosis(
                 headline: String(localized: "iOS a arrêté le build (mémoire probable)"),
-                explanation: String(localized: "Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie."),
-                fix: memoryFix)
+                explanation: String(localized: "Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés."),
+                fix: nil)
         }
 
         // before any word of older lines: the game never started
@@ -68,7 +76,7 @@ enum CrashDoctor {
         }
 
         // the profile-fix rules (FlagDoctorLogic.swift): whole log lines, not only the error ones (« draw with no usable program » has no error word)
-        switch ProfileFixRules.match(logText: prevText + "\n" + chainText + "\n" + guestText) {
+        switch CrashDoctorLogic.cause(wasPlay: wasPlay, logText: chainText + "\n" + guestText) {
         case .rebuild?:
             return Diagnosis(
                 headline: String(localized: "Un module du jeu manque au build"),
@@ -84,10 +92,7 @@ enum CrashDoctor {
                          done: String(localized: "La capture OpenGL est active pour le prochain lancement."),
                          action: .glCapture))
         case .memoryPreset?:
-            return Diagnosis(
-                headline: String(localized: "Mémoire insuffisante"),
-                explanation: String(localized: "Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie."),
-                fix: memoryFix)
+            return outOfMemory(wasPlay: wasPlay)
         case nil:
             break
         }
@@ -97,23 +102,20 @@ enum CrashDoctor {
             let words = ["error", "erreur", "failed", "échec", "echec", "fatal", "panic", "refus", "cannot", "impossible", "abort"]
             return text.split(separator: "\n").suffix(400).map { $0.lowercased() }.filter { l in words.contains { l.contains($0) } }.suffix(200).map { $0 }
         }
-        let errors = errorLines(chainText) + errorLines(guestText) + errorLines(prevText)
+        let errors = errorLines(chainText) + errorLines(guestText)
         func has(_ needles: [String], and also: [String] = []) -> Bool {
             errors.contains { l in needles.contains { l.contains($0) } && (also.isEmpty || also.contains { l.contains($0) }) }
         }
 
         // the guest's own fault (the core's classifier reads the last lines the logs left)
         let stage = RunJournal.tail(RunJournal.stageFile)
-        let chainLast = RunJournal.tail(RunJournal.chainLog)
-        let guestLast = RunJournal.tail(RunJournal.guestLog)
-        let cause = RunJournal.lastExitCause()
+        let chainLast = RunJournal.lastRunLine()
+        let guestLast = guestText.split(separator: "\n").last.map(String.init) ?? ""
+        let cause = guestText.isEmpty ? "" : RunJournal.lastExitCause()
         let verdict = ibuilder_classify_previous_run_exit(stage.isEmpty ? nil : stage, chainLast.isEmpty ? nil : chainLast, guestLast.isEmpty ? nil : guestLast, cause.isEmpty ? nil : cause)
 
         if has(["out of memory", "jetsam", "memory pressure", "mémoire insuffisante", "mmap", "alloc"], and: ["fail", "échec", "cannot", "error", "impossible", "out of memory", "jetsam"]) {
-            return Diagnosis(
-                headline: String(localized: "Mémoire insuffisante"),
-                explanation: String(localized: "Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie."),
-                fix: memoryFix)
+            return outOfMemory(wasPlay: wasPlay)
         }
         if has(["prod.keys", "header_key", "titlekek", "master_key"]) {
             return Diagnosis(
@@ -138,9 +140,9 @@ enum CrashDoctor {
                 headline: String(localized: "Un shader n'a pas pu être traduit"),
                 explanation: String(localized: "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu."),
                 fix: Fix(title: String(localized: "Continuer sans les shaders manquants"),
-                         question: String(localized: "Dans les réglages de ce jeu, « Shaders manquants » passera sur « Continuer » : le jeu ne se met plus en pause quand un shader manque, il l'ignore."),
+                         question: String(localized: "Dans les réglages de ce jeu, « Shaders manquants en partie » passera sur « Continuer » : le jeu ne se met plus en pause, l'effet manquant apparaît un instant après."),
                          rows: [("DM_LIVE_SHADERS", "skip")],
-                         done: String(localized: "« Shaders manquants » est sur « Continuer ».")))
+                         done: String(localized: "« Shaders manquants en partie » est sur « Continuer ».")))
         }
         if verdict == 3 {
             return Diagnosis(
@@ -152,6 +154,19 @@ enum CrashDoctor {
             headline: String(localized: "L'échec n'a pas de cause connue (code \(rc))"),
             explanation: String(localized: "Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste."),
             fix: nil)
+    }
+
+    /// The game's « Mémoire » profile helps a game that runs; it changes nothing in a build, which takes less with fewer tasks at once.
+    nonisolated private static func outOfMemory(wasPlay: Bool) -> Diagnosis {
+        guard wasPlay else {
+            return Diagnosis(headline: String(localized: "Mémoire insuffisante"),
+                             explanation: String(localized: "Le build a demandé plus de mémoire qu'iOS n'en laisse. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés."),
+                             fix: nil)
+        }
+        return Diagnosis(
+            headline: String(localized: "Mémoire insuffisante"),
+            explanation: String(localized: "Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et une préparation de shaders plus douce pendant la partie."),
+            fix: memoryFix)
     }
 
     nonisolated private static var memoryFix: Fix {
@@ -168,9 +183,16 @@ enum CrashDoctor {
         guard !titleID.isEmpty else { return String(localized: "Ce jeu n'a pas d'identifiant : rien n'a été écrit.") }
         let usable = fix.rows.filter { GameSettingsFile.accepts(key: $0.key, value: $0.value) }
         guard usable.count == fix.rows.count else { return String(localized: "Ce correctif n'est plus pris en charge par cette version : rien n'a été écrit.") }
-        if let action = fix.action { saveUndo(action, titleID: titleID, rows: Dictionary(usable.map { ($0.key, $0.value) }) { _, new in new }) }
-        for r in usable { GameSettingsFile.set(titleID, r.key, r.value) }
+        let hadUndo = undoAvailable(titleID)
+        if let action = fix.action, !saveUndo(action, titleID: titleID, rows: Dictionary(usable.map { ($0.key, $0.value) }) { _, new in new }) {
+            return String(localized: "Le réglage n'a pas pu être écrit : rien n'a changé.")
+        }
+        guard usable.allSatisfy({ GameSettingsFile.set(titleID, $0.key, $0.value) }) else {
+            if fix.action != nil, !hadUndo { _ = undo(titleID) }  // the rows written before the failure, and the record
+            return String(localized: "Le réglage n'a pas pu être écrit : rien n'a changé.")
+        }
         if fix.action == .glCapture, !createGLCaptureMarker(titleID) {
+            if !hadUndo { _ = undo(titleID) }
             return String(localized: "La capture OpenGL n'a pas pu être activée.")
         }
         RunJournal.app("diagnostic (\(titleID)) : \(fix.title)")
@@ -190,16 +212,17 @@ enum CrashDoctor {
     }
 
     /// Saves settings.tsv as it is before the fix (once: a second fix keeps the first original), and whether a capture marker is a fix's own
-    /// (also when the capture fix comes after another fix).
-    private static func saveUndo(_ action: ProfileFixRules.Action, titleID: String, rows: [String: String]) {
+    /// (also when the capture fix comes after another fix).  False: nothing could be noted, the fix must not be applied.
+    private static func saveUndo(_ action: ProfileFixRules.Action, titleID: String, rows: [String: String]) -> Bool {
         let url = undoURL(titleID)
         let existing = (try? String(contentsOf: url, encoding: .utf8)).flatMap(ProfileFixRules.Undo.decode)
-        let current = existing == nil ? (try? String(contentsOf: GameSettingsFile.url(titleID), encoding: .utf8)) : nil
+        // read as `GameSettingsFile` reads it: a stray non-UTF-8 byte must not note "no setting before the fix"
+        let current = existing == nil ? (try? Data(contentsOf: GameSettingsFile.url(titleID))).map { String(decoding: $0, as: UTF8.self) } : nil
         let markerExisted = FileManager.default.fileExists(atPath: glCaptureMarker(titleID).path)
         let undo = ProfileFixRules.Undo.record(existing: existing, action: action, settingsText: current, markerExisted: markerExisted, rows: rows)
-        if undo == existing { return }
+        if undo == existing { return true }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? undo.encode().write(to: url, atomically: true, encoding: .utf8)
+        return (try? undo.encode().write(to: url, atomically: true, encoding: .utf8)) != nil
     }
 
     /// The chain's `glcapture::wanted`: a `gl_capture.tsv` in the game's table folder (profile-derived is one of them).
@@ -215,31 +238,45 @@ enum CrashDoctor {
         }
     }
 
-    /// Puts settings.tsv back as it was before the fix and removes the capture marker the fix created; returns the sentence to show.
+    /// Puts settings.tsv back as it was before the fix and removes the capture marker the fix created; returns the sentence to show and whether it
+    /// worked.  A write that failed keeps the record: the button stays, and undoing again finishes the work.
     @MainActor
-    static func undo(_ titleID: String) -> String {
+    static func undo(_ titleID: String) -> (line: String, ok: Bool) {
         let url = undoURL(titleID)
-        guard let text = try? String(contentsOf: url, encoding: .utf8), let undo = ProfileFixRules.Undo.decode(text) else {
+        let failed = String(localized: "Les réglages d'avant n'ont pas pu être écrits.")
+        let data = try? Data(contentsOf: url)
+        if data == nil, FileManager.default.fileExists(atPath: url.path) { return (failed, false) }
+        guard let data, let undo = ProfileFixRules.Undo.decode(String(decoding: data, as: UTF8.self)) else {
             try? FileManager.default.removeItem(at: url)
-            return String(localized: "Rien à annuler : le profil d'origine n'a pas été trouvé.")
+            return (String(localized: "Rien à annuler : le profil d'origine n'a pas été trouvé."), true)
         }
+        func removed(_ u: URL) -> Bool {
+            try? FileManager.default.removeItem(at: u)
+            return !FileManager.default.fileExists(atPath: u.path)
+        }
+        var ok = true
         let settings = GameSettingsFile.url(titleID)
         if !undo.fixRows.isEmpty {
             // only the fix's own rows, and only while they still hold the fix's value: what the player changed since then stays
             for r in undo.restoreRows(current: { GameSettingsFile.value(titleID, $0) }) {
-                if let v = r.value { _ = GameSettingsFile.set(titleID, r.key, v) } else { _ = GameSettingsFile.remove(titleID, keys: [r.key]) }
+                let done = if let v = r.value { GameSettingsFile.set(titleID, r.key, v) } else { GameSettingsFile.remove(titleID, keys: [r.key]) }
+                ok = ok && done
             }
         } else if undo.action != .glCapture {
             // a record of an earlier version (no rows noted): the whole file, as before (glCapture writes no settings.tsv rows)
             if let s = undo.settingsText {
-                try? s.write(to: settings, atomically: true, encoding: .utf8)
+                ok = (try? s.write(to: settings, atomically: true, encoding: .utf8)) != nil
             } else {
-                try? FileManager.default.removeItem(at: settings)
+                ok = removed(settings)
             }
         }
-        if undo.glCaptureCreated { try? FileManager.default.removeItem(at: glCaptureMarker(titleID)) }
+        if undo.glCaptureCreated, !removed(glCaptureMarker(titleID)) { ok = false }
+        guard ok else {
+            RunJournal.app("diagnostic (\(titleID)) : retour au profil d'origine non écrit, à refaire")
+            return (failed, false)
+        }
         try? FileManager.default.removeItem(at: url)
         RunJournal.app("diagnostic (\(titleID)) : retour au profil d'origine (\(undo.action.rawValue))")
-        return String(localized: "Le profil d'origine de ce jeu est revenu.")
+        return (String(localized: "Le profil d'origine de ce jeu est revenu."), true)
     }
 }

@@ -1,7 +1,8 @@
 import Foundation
+import zlib
 
 /// Per-game GPU capabilities detected either at runtime by `nvn_mtl.m` (`gfx_features.txt`)
-/// or statically from shader stage manifests (`shader_map.tsv`, `pso_user.tsv`, `pso_manifest.tsv`).
+/// or statically from shader stage manifests (`shader_map.tsv`, `pso_user.tsv`, `pso_manifest.tsv[.gz]`).
 /// Used to show experimental GPU/thermal toggles only for titles that actually use each feature.
 struct GameGfxFeatures: Equatable {
     var hasRuntimeFile: Bool
@@ -85,12 +86,22 @@ enum GameGfxFeatureDetector {
         if !(staticTess && staticGeo) {
             var psoCandidates: [URL] = [
                 documentsDir.appendingPathComponent("games/\(tid)/pso_user.tsv"),
-                documentsDir.appendingPathComponent("games/\(tid)/pso_manifest.tsv"),
-                documentsDir.appendingPathComponent("profile-derived/\(tid)/pso_manifest.tsv"),
-                documentsDir.appendingPathComponent("profiles-cache/\(tid)/pso_manifest.tsv"),
+            ]
+            var manifestDirs: [URL] = [
+                documentsDir.appendingPathComponent("games/\(tid)"),
+                documentsDir.appendingPathComponent("profile-derived/\(tid)"),
+                documentsDir.appendingPathComponent("profiles-cache/\(tid)"),
             ]
             if let bundleDir {
-                psoCandidates.append(bundleDir.appendingPathComponent("dm/games/\(tid)/pso_manifest.tsv"))
+                manifestDirs.append(bundleDir.appendingPathComponent("dm/games/\(tid)"))
+            }
+            for dir in manifestDirs {
+                let gz = dir.appendingPathComponent("pso_manifest.tsv.gz")
+                if fm.fileExists(atPath: gz.path) {
+                    psoCandidates.append(gz)
+                } else {
+                    psoCandidates.append(dir.appendingPathComponent("pso_manifest.tsv"))
+                }
             }
             for url in psoCandidates where fm.fileExists(atPath: url.path) {
                 streamLines(url: url) { line in
@@ -181,20 +192,42 @@ enum GameGfxFeatureDetector {
     }
 
     private static func streamLines(url: URL, body: (Substring) -> Bool) {
+        if url.pathExtension.lowercased() == "gz" {
+            guard let gz = url.path.withCString({ gzopen($0, "rb") }) else { return }
+            defer { gzclose(gz) }
+            var buf = [UInt8](repeating: 0, count: 65_536)
+            streamChunks(body: body) {
+                let n = buf.withUnsafeMutableBytes { raw -> Int32 in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return gzread(gz, base, UInt32(raw.count))
+                }
+                return n > 0 ? Data(buf[0..<Int(n)]) : nil
+            }
+            return
+        }
         guard let fh = try? FileHandle(forReadingFrom: url) else { return }
         defer { try? fh.close() }
+        streamChunks(body: body) {
+            guard let chunk = try? fh.read(upToCount: 65_536), !chunk.isEmpty else { return nil }
+            return chunk
+        }
+    }
+
+    private static func streamChunks(body: (Substring) -> Bool, nextChunk: () -> Data?) {
         var carry = Data()
-        let chunkBytes = 65_536
         let nl = UInt8(ascii: "\n")
-        while true {
-            guard let chunk = try? fh.read(upToCount: chunkBytes), !chunk.isEmpty else { break }
+        while let chunk = nextChunk() {
             carry.append(chunk)
-            while let idx = carry.firstIndex(of: nl) {
-                let lineData = carry.subdata(in: carry.startIndex..<idx)
-                carry.removeSubrange(carry.startIndex...idx)
+            var cursor = carry.startIndex
+            while let idx = carry[cursor...].firstIndex(of: nl) {
+                let lineData = carry[cursor..<idx]
+                cursor = carry.index(after: idx)
                 if let str = String(data: lineData, encoding: .utf8), !body(str[...]) {
                     return
                 }
+            }
+            if cursor > carry.startIndex {
+                carry.removeSubrange(carry.startIndex..<cursor)
             }
         }
         if !carry.isEmpty, let str = String(data: carry, encoding: .utf8) {

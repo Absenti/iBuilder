@@ -211,6 +211,51 @@ pub fn abspath(p: &Path) -> PathBuf {
     out
 }
 
+/// Validate that an NRO name from `nro.tsv` is a single safe filename component (no path traversal,
+/// separators, absolute path, NUL, or empty name).
+fn validate_nro_name(n: &str, tab: &Path) -> Result<()> {
+    if n.is_empty()
+        || n == "."
+        || n == ".."
+        || n.contains('/')
+        || n.contains('\\')
+        || n.contains('\0')
+    {
+        return Err(Error::invalid(format!(
+            "invalid NRO name {n:?} in {} (must be a single filename without path separators)",
+            tab.display()
+        )));
+    }
+    let mut comps = Path::new(n).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(Error::invalid(format!(
+            "invalid NRO name {n:?} in {} (must be a single filename without path separators)",
+            tab.display()
+        ))),
+    }
+}
+
+/// The NRO modules `dir/nro.tsv` lists (its first column), in its order: none when there is no `nro.tsv`. Comment (`#`), blank, and legacy `refused` rows are skipped,
+/// as the engine's loader.c does.
+pub fn nro_names(dir: &Path) -> Result<Vec<String>> {
+    let tab = dir.join("nro.tsv");
+    if !tab.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&tab).map_err(|e| Error::io(tab.display().to_string(), e))?;
+    let mut out = Vec::new();
+    for ln in text.lines() {
+        if ln.trim().is_empty() || ln.starts_with('#') || ln.starts_with("refused\t") {
+            continue;
+        }
+        let name = ln.split('\t').next().unwrap_or("");
+        validate_nro_name(name, &tab)?;
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
 /// Text that goes into the generated assembly inside a quoted string (`.ascii`, `.incbin`): no `"`, no `\`, no control character (a newline would start a new directive). A name or path
 /// from `nro.tsv` or the output folder is the file system's, not ours; the `.S` goes to clang (review finding 4.8).
 fn asm_string_ok(what: &str, s: &str) -> Result<()> {
@@ -305,18 +350,7 @@ pub fn gen_embed(dir: &Path, names: &[String], opts: &GenEmbedOptions) -> Result
         }
         flags.push(format!("-Wl,-segprot,__DM{tag}{n}W,rw,rw"));
     }
-    let tab = dir.join("nro.tsv");
-    let nros: Vec<String> = if tab.exists() {
-        let text = fs::read_to_string(&tab).map_err(|e| Error::io(tab.display().to_string(), e))?;
-        text.lines()
-            .filter(|ln| {
-                !ln.trim().is_empty() && !ln.starts_with('#') && !ln.starts_with("refused\t")
-            })
-            .map(|ln| ln.split('\t').next().unwrap_or("").to_string())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let nros = nro_names(dir)?;
     if !nros.is_empty() {
         let mut at = [0u64; 3];
         let mut rows: Vec<(String, Vec<u64>)> = Vec::new();
@@ -631,6 +665,46 @@ mod tests {
         let err = gen_embed(&d, &[], &GenEmbedOptions::default())
             .expect_err("32-byte UTF-8 NRO name must be rejected");
         assert!(err.to_string().contains("32 bytes or longer"), "{err}");
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nro_names_rejects_traversal_and_separators() {
+        let base = std::env::var("IBUILDER_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let d = base.join(format!("ibuilder-macho-nro-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+
+        for bad in [
+            "../evil",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "sub/mod",
+            "sub\\mod",
+            ".",
+            "..",
+            "",
+        ] {
+            fs::write(d.join("nro.tsv"), format!("{bad}\t1\n")).unwrap();
+            let err = nro_names(&d).expect_err(&format!("expected error for {bad:?}"));
+            assert!(
+                err.to_string().contains("invalid NRO name"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        fs::write(
+            d.join("nro.tsv"),
+            "# comment\n\nEOSSDK-Switch-Shipping\t1\ncafé\t2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            nro_names(&d).unwrap(),
+            vec!["EOSSDK-Switch-Shipping".to_string(), "café".to_string()]
+        );
 
         let _ = fs::remove_dir_all(&d);
     }

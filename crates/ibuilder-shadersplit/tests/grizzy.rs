@@ -113,6 +113,7 @@ fn compare(out: &Path) {
 }
 
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn grizzy_is_byte_identical_for_1_2_and_8_threads() {
     for j in [1usize, 2, 8] {
         if let Some((out, stats)) = run_once(&format!("j{j}"), j, None) {
@@ -125,6 +126,7 @@ fn grizzy_is_byte_identical_for_1_2_and_8_threads() {
 }
 
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn grizzy_resumed_from_its_memo_is_byte_identical() {
     let memo = temp("memo");
     let Some((out1, s1)) = run_once("m1", 4, Some(&memo)) else {

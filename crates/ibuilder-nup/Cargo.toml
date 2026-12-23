@@ -5,6 +5,9 @@ version.workspace = true
 license.workspace = true
 description = "Reader of the NUP container (Switch 2 games, one .nup file): Rust port of the engine's scripts/pack_nup.py, streaming zstd, SHA-256 of every file, the RomFS image written straight from the container"
 
+[lib]
+doctest = false
+
 [features]
 default = ["native-zstd"]
 # the C libzstd (crate `zstd`, built by `cc`, builds for aarch64-apple-ios): the default decoder, several times faster than the pure-Rust one
@@ -32,7 +35,9 @@ zstd = { version = "0.14", default-features = false }
 [[bin]]
 name = "ibuilder-nup"
 path = "src/bin/ibuilder-nup.rs"
+test = false
 
 [[bin]]
 name = "romfs-direct"
 path = "src/bin/romfs-direct.rs"
+test = false

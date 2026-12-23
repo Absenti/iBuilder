@@ -26,7 +26,7 @@ enum InGameLiveBridge {
     private static var sharpnessMillis: [String: Int] = [:]
     private static var liveShaderModes: [String: String] = [:]
     private static var gameRumbles: [String: Bool] = [:]
-    private static var touchFeedbackOverride: Bool?
+    private static var touchFeedbacks: [String: Bool] = [:]
 
     private static func key(for gameID: String?) -> String { gameID ?? "" }
 
@@ -69,7 +69,13 @@ enum InGameLiveBridge {
         if let gid = gameID, !gid.isEmpty {
             _ = GameSettingsFile.set(gid, "show_fps", fpsOn ? "1" : "0")
         }
+        tellHostCounter(gameID: gameID)
         NotificationCenter.default.post(name: .hyperCoreCounterModeChanged, object: nil)
+    }
+
+    /// The gear's « Afficher les fps » shows the state of this counter, and the host draws none of its own.  Main thread.
+    static func tellHostCounter(gameID: String?) {
+        hostSym("dm_front_show_fps_set", as: (@convention(c) (Int32) -> Void).self)?(currentCounterMode(gameID: gameID) == .fps ? 1 : 0)
     }
 
     // MARK: - Console mode (0 = Handheld, 1 = Docked)
@@ -101,6 +107,35 @@ enum InGameLiveBridge {
         if let gid = gameID, !gid.isEmpty {
             _ = GameSettingsFile.set(gid, "mode", m != 0 ? "docked" : "handheld")
         }
+    }
+
+    // MARK: - Heat gearbox (engine-patches-next/0711)
+
+    static var isHeatGearsSupported: Bool {
+        hostSym("dm_heat_gears_set", as: (@convention(c) (Int32) -> Void).self) != nil && hostSym("dm_heat_gears_on", as: (@convention(c) () -> Int32).self) != nil
+    }
+
+    static func heatGears(gameID: String?) -> Bool {
+        if let on = hostSym("dm_heat_gears_on", as: (@convention(c) () -> Int32).self) { return on() != 0 }
+        if let gid = gameID, !gid.isEmpty, let v = GameSettingsFile.effective(gid, "heat_gears")?.value { return v != "0" }
+        return true
+    }
+
+    /// Turned off while the device is hot, the game gets its docked picture back at once (and the frame rate cap answers the heat, as before).
+    static func setHeatGears(_ on: Bool, gameID: String?) {
+        hostSym("dm_heat_gears_set", as: (@convention(c) (Int32) -> Void).self)?(on ? 1 : 0)
+        if let gid = gameID, !gid.isEmpty { _ = GameSettingsFile.set(gid, "heat_gears", on ? "1" : "0") }
+    }
+
+    /// Where the gearbox stands (`HeatGearLogic`); nil with an engine that has none.
+    static func heatGear() -> Int? {
+        hostSym("dm_heat_gear", as: (@convention(c) () -> Int32).self).map { Int($0()) }
+    }
+
+    /// The game's picture goes to a TV, or comes back from it.  Told before the host's own docked mode for the TV (`dm_front_tv_attached`), and after it is gone: that mode is not one the
+    /// player picked, and the picture on a TV stays the docked one however hot the phone is.
+    static func heatOnTV(_ on: Bool) {
+        hostSym("dm_heat_tv", as: (@convention(c) (Int32) -> Void).self)?(on ? 1 : 0)
     }
 
     // MARK: - Picture fit / fill / stretch
@@ -183,9 +218,10 @@ enum InGameLiveBridge {
         stateLock.lock()
         lowLatencies[key(for: gameID)] = on
         stateLock.unlock()
-        if let gid = gameID, !gid.isEmpty {
-            _ = GameSettingsFile.set(gid, "low_latency", on ? "on" : "off")
-        }
+        guard let gid = gameID, !gid.isEmpty else { return }
+        if on { _ = GameSettingsFile.set(gid, "low_latency", "on"); return }
+        // back to what the game had before: no row at all.  A « 0 » would also take away the draining an iPhone starts with, for every later launch (« Non » on the sheet asks for that)
+        _ = GameSettingsFile.remove(gid, keys: ["low_latency", "DM_PRESENT_DRAIN", "DM_PRESENT_LATCH"])
     }
 
     // MARK: - RCAS Sharpness
@@ -230,7 +266,15 @@ enum InGameLiveBridge {
 
     // MARK: - Live shaders ("pause" | "skip" | "off")
 
+    /// The gear's menu (front_pad.m) changes it too: the host holds the one state both menus show.
     static func liveShaders(gameID: String?) -> String {
+        if let get = hostSym("dm_front_live_shaders_get", as: (@convention(c) () -> Int32).self) {
+            switch get() {
+            case IBUILDER_LIVE_SHADERS_OFF: return "off"
+            case IBUILDER_LIVE_SHADERS_SKIP: return "skip"
+            default: return "pause"
+            }
+        }
         stateLock.lock()
         let override = liveShaderModes[key(for: gameID)]
         stateLock.unlock()
@@ -257,8 +301,23 @@ enum InGameLiveBridge {
         default: code = IBUILDER_LIVE_SHADERS_PAUSE
         }
         ibuilder_set_live_shaders_mode(code)
+        hostSym("dm_front_live_shaders_set", as: (@convention(c) (Int32) -> Void).self)?(code)
         if let gid = gameID, !gid.isEmpty {
             _ = GameSettingsFile.set(gid, "DM_LIVE_SHADERS", normalized)
+        }
+    }
+
+    /// `DmFrontSettingChanged`: a choice made in the gear's menu.  The core's translation queue follows `ibuilder_set_live_shaders_mode`, not the environment.
+    static func frontSettingChanged(_ info: [AnyHashable: Any]?, gameID: String?) {
+        guard let name = info?["key"] as? String, let value = info?["value"] as? String else { return }
+        switch name {
+        case "DM_LIVE_SHADERS": setLiveShaders(value, gameID: gameID)
+        case "DM_SHOW_FPS": setCounterMode(value != "0" ? .fps : .off, gameID: gameID)
+        case "DM_TOUCH_HAPTICS":
+            stateLock.lock()
+            touchFeedbacks[key(for: gameID)] = value != "0"
+            stateLock.unlock()
+        default: break
         }
     }
 
@@ -272,25 +331,27 @@ enum InGameLiveBridge {
         let override = gameRumbles[key(for: gameID)]
         stateLock.unlock()
         if let override { return override }
-        if let gid = gameID, !gid.isEmpty, let v = GameSettingsFile.effective(gid, "phone_haptics")?.value {
+        if let gid = gameID, !gid.isEmpty, let v = GameSettingsFile.effective(gid, "DM_RUMBLE")?.value {
             return v != "0"
         }
         return true
     }
 
+    /// The game's vibrations (`DM_RUMBLE`, as the gear's menu writes it): `phone_haptics` is another setting, the phone's own.
     static func setGameRumble(_ on: Bool, gameID: String?) {
         hostSym("dm_haptics_set_enabled", as: (@convention(c) (Int32) -> Void).self)?(on ? 1 : 0)
         stateLock.lock()
         gameRumbles[key(for: gameID)] = on
         stateLock.unlock()
         if let gid = gameID, !gid.isEmpty {
-            _ = GameSettingsFile.set(gid, "phone_haptics", on ? "1" : "0")
+            _ = GameSettingsFile.set(gid, "DM_RUMBLE", on ? "1" : "0")
         }
     }
 
-    static func touchFeedback() -> Bool {
+    static func touchFeedback(gameID: String?) -> Bool {
+        if let on = hostSym("dm_gamepad_touch_feedback_on", as: (@convention(c) () -> Bool).self) { return on() }
         stateLock.lock()
-        let override = touchFeedbackOverride
+        let override = touchFeedbacks[key(for: gameID)]
         stateLock.unlock()
         if let override { return override }
         if let env = getenv("DM_TOUCH_HAPTICS") {
@@ -299,11 +360,14 @@ enum InGameLiveBridge {
         return true
     }
 
-    static func setTouchFeedback(_ on: Bool) {
+    static func setTouchFeedback(_ on: Bool, gameID: String?) {
         hostSym("dm_gamepad_touch_feedback", as: (@convention(c) (Bool) -> Void).self)?(on)
         stateLock.lock()
-        touchFeedbackOverride = on
+        touchFeedbacks[key(for: gameID)] = on
         stateLock.unlock()
+        if let gid = gameID, !gid.isEmpty {
+            _ = GameSettingsFile.set(gid, "DM_TOUCH_HAPTICS", on ? "1" : "0")
+        }
     }
 
     static func offeredPadLayouts() -> [Int] {
@@ -320,6 +384,7 @@ enum InGameLiveBridge {
         return Int(fn())
     }
 
+    /// The host keeps the pick in the game's own settings (`pad_layout_preset`).
     static func setPadLayout(_ layout: Int) {
         hostSym("dm_pad_layout_set", as: (@convention(c) (Int32) -> Void).self)?(Int32(layout))
     }

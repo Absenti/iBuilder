@@ -10,7 +10,7 @@ SwiftUI views            Bibliothèque / Build / Réglages   ios-app/HyperCore/{
 Shelf / SourceStore      what a game is on screen, where games come from (Library/Shelf.swift, Engine/Sources.swift)
 BuildQueue               the queue, the heat file, the end-of-build notice (Engine/BuildQueue.swift)
 Engine.swift             the only door to the Rust core    (bridging header -> ibuilder.h)
-ShaderBridge.swift       dlopen of the NativeAOT dylib      (only during a build)
+ShaderBridge.swift       dlopen of the NativeAOT dylib      (a build, or a shader the library lacks)
 libibuilder_ffi.a        the chain, through ibuilder.h      crates/ibuilder-ffi
 RyujinxShaderBridge      dmsh_xlate as an iOS dylib         shader-bridge/ (NativeAOT, net9.0)
 ```
@@ -18,8 +18,18 @@ RyujinxShaderBridge      dmsh_xlate as an iOS dylib         shader-bridge/ (Nati
 The app never links the .NET runtime: `RyujinxShaderBridge.framework` is embedded
 (`embed: true`, `codeSign: true`) but declared `link: false` in `ios-app/project.yml`, so it is not
 in the executable's `LC_LOAD_DYLIB` list (checked by `scripts/verify-ipa.sh`). `ShaderBridge.load()`
-runs `dlopen(..., RTLD_NOW | RTLD_LOCAL)` in a build session; NativeAOT has no `dlclose`, which is
-why the bridge must not be opened in a player session.
+runs `dlopen(..., RTLD_NOW | RTLD_GLOBAL)` in a build session, and in a game at the first shader its
+library lacks (`sessionTool`): some games compile shaders themselves (DEAD OR ALIVE Xtreme 3 Scarlet: 7,
+its menu texts), and no build can have those. NativeAOT has no `dlclose`, so a game that lacks nothing
+never opens it. An exported game carries the bridge too (10 MB, 4 in the IPA) and uses it the same way.
+
+What it takes of a game (.NET 9.0.23, measured 2026-12-22): 512 MB of addresses in one piece with the
+runtime's own settings, 69 MB with `DOTNET_GCSegmentSize` at 32 MB, which `prepareForGame` sets before the
+engine starts; 6 MB of memory, 1 to 10 more for a few shaders. The runtime ends the process when it does
+not get its addresses, so `ShaderBridgeLogic` asks for a free block of 256 MB first. With no such block the
+shader waits (`LiveQueue::postpone`), is tried again for three minutes, and is translated before the next
+start of the game. Where addresses are short (LiveContainer: one hole of 6 GB) the translator is never
+opened before the engine, whose block needs that hole whole.
 
 ## The interface
 

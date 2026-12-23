@@ -1,0 +1,1372 @@
+# iBuilderNX (Claude) 2026-12-22: DM_FRAMEGEN_ENGINE=media|ane|auto finds the motion between two presents with the video encoder's motion search or the Neural Engine's frame interpolator (VideoToolbox, iOS 26) instead of the GPU
+diff --git a/dm/gfx/msl/fga.metal b/dm/gfx/msl/fga.metal
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/msl/fga.metal
+@@ -0,0 +1,133 @@
++// Frame generation off the GPU's cores as far as it goes (DM_FRAMEGEN_ENGINE, nvn_fga.inc). VideoToolbox's motion search and its low latency interpolator take 420v pictures only (BT.709,
++// video range, one chroma sample for 2x2 pixels), of their session's size.
++//   fga_to420     the present's snapshot as such a picture
++//   fga_pick      media engine: its motion search gives one vector for 16x16 pixels (this present's block, to where it was in the one before); this chooses, for each 2x2 pixels, between
++//                 that vector, the ones around it, their median, the picture's median and none
++//   fga_warp      media engine: moves the two presents' own pictures, at their own size, by half of it (fgwarp.metal's warp and fine detail)
++//   fga_from420   Neural Engine: the interpolator's 420v picture in the snapshot's format and size
++// All work on the raw stored bytes (sRGB codes), like fgwarp.metal: the way to 420v and back is a matrix and its inverse, nothing is decoded. A pixel that has stayed the
++// same for a while (fga_age: the HUD, a still background) is the present's own, exactly: neither the motion, nor the chroma's half size, nor any scaling touch it.
++#include <metal_stdlib>
++using namespace metal;
++
++constexpr sampler fga_lin(filter::linear, address::clamp_to_edge, coord::normalized);
++
++static inline float3 fga_yuv(float3 c) {   // Y, Cb, Cr as the bytes store them (0..1)
++    float y = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
++    return float3((16.0f + 219.0f * y) / 255.0f, (128.0f + 224.0f * (c.b - y) / 1.8556f) / 255.0f, (128.0f + 224.0f * (c.r - y) / 1.5748f) / 255.0f);
++}
++static inline float3 fga_rgb(float y, float2 c) {
++    float l = (y * 255.0f - 16.0f) / 219.0f, b = (c.x * 255.0f - 128.0f) / 224.0f, r = (c.y * 255.0f - 128.0f) / 224.0f;
++    return saturate(float3(l + 1.5748f * r, l - 0.18732427f * b - 0.46812427f * r, l + 1.8556f * b));
++}
++// For how many jobs in a row a pixel of the presents' own pictures has not changed (b: this present, a: the one before)
++kernel void fga_age(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float, access::read_write> age [[texture(2)]], uint2 g [[thread_position_in_grid]]) {
++    if (g.x >= age.get_width() || g.y >= age.get_height()) return;
++    float3 d = fabs(b.read(g).rgb - a.read(g).rgb);
++    bool same = a.get_width() == b.get_width() && a.get_height() == b.get_height() && max(d.x, max(d.y, d.z)) <= 2.5f / 255.0f;
++    age.write(float4(same ? min(age.read(g).r + 1.0f / 255.0f, 1.0f) : 0.0f), g);
++}
++// A pixel that has not changed for this long is the HUD's or a still background's. After two pictures it can also be sky a leaf flies past, in neither of them but between them
++constant float FGA_STILL = 5.5f / 255.0f;
++
++// One thread for each chroma sample (2x2 pixels). A snapshot of the session's size is read pixel for pixel, a larger or smaller one through the linear sampler (four taps a pixel)
++kernel void fga_to420(texture2d<float> src [[texture(0)]], texture2d<float, access::write> luma [[texture(1)]], texture2d<float, access::write> chroma [[texture(2)]],
++                      uint2 g [[thread_position_in_grid]]) {
++    if (g.x >= chroma.get_width() || g.y >= chroma.get_height()) return;
++    uint2 ls = uint2(luma.get_width(), luma.get_height());
++    bool same = src.get_width() == ls.x && src.get_height() == ls.y;
++    float2 px = 1.0f / float2(ls); float3 sum = 0;
++    for (uint i = 0; i < 4; i++) {
++        uint2 p = 2 * g + uint2(i & 1, i >> 1); float3 c;
++        if (same) c = src.read(min(p, ls - 1)).rgb;
++        else {
++            float2 uv = (float2(p) + 0.5f) * px, o = 0.25f * px;
++            c = 0.25f * (src.sample(fga_lin, uv + o).rgb + src.sample(fga_lin, uv - o).rgb + src.sample(fga_lin, uv + float2(o.x, -o.y)).rgb + src.sample(fga_lin, uv + float2(-o.x, o.y)).rgb);
++        }
++        c = saturate(c); sum += c;
++        if (p.x < ls.x && p.y < ls.y) luma.write(float4(fga_yuv(c).x), p);
++    }
++    chroma.write(float4(fga_yuv(0.25f * sum).yz, 0, 0), g);
++}
++
++kernel void fga_from420(texture2d<float> gy [[texture(0)]], texture2d<float> gc [[texture(1)]], texture2d<float> cur [[texture(2)]],
++                        texture2d<float> age [[texture(3)]], texture2d<float, access::write> dst [[texture(4)]], uint2 g [[thread_position_in_grid]]) {
++    uint2 ds = uint2(dst.get_width(), dst.get_height());
++    if (g.x >= ds.x || g.y >= ds.y) return;
++    uint2 ls = uint2(gy.get_width(), gy.get_height());
++    float4 own = cur.read(g); float2 uv = (float2(g) + 0.5f) / float2(ds);
++    if (age.read(g).r > FGA_STILL) { dst.write(own, g); return; }
++    float y = ds.x == ls.x && ds.y == ls.y ? gy.read(g).r : gy.sample(fga_lin, uv).r;
++    dst.write(float4(fga_rgb(y, gc.sample(fga_lin, uv).rg), own.a), g);
++}
++
++// mv: the block's vector (xy) and the median of the 3x3 blocks around it (zw), in luma pixels; all: the median of the whole picture. A vector like one already tried is not tried again: in
++// a camera's pan nearly all are the same
++// Where two motions fit about as well, the smooth one is right more often: the others must fit clearly better (weights by PSNR over pans, turns and zooms of game pictures, t_framegen stab)
++kernel void fga_pick(texture2d<float> prev [[texture(0)]], texture2d<float> cur [[texture(1)]], texture2d<float> mv [[texture(2)]], texture2d<float, access::write> dst [[texture(3)]],
++                     constant float2 &all [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
++    if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
++    float2 px = 1.0f / float2(cur.get_width(), cur.get_height()), uv = (float2(g) + 0.5f) / float2(dst.get_width(), dst.get_height());
++    int2 lim = int2(mv.get_width(), mv.get_height()) - 1, b = min(int2(uv / px) / 16, lim);
++    float4 own = mv.read(uint2(b));
++    float2 between = mv.sample(fga_lin, uv / px / (16.0f * float2(lim + 1))).zw;   // a turn or a zoom moves each pixel a little differently from its neighbours
++    float2 v[13] = {between, own.xy, 0, own.zw, all}; int n = 5;
++    for (int i = 0; i < 9; i++) if (i != 4) v[n++] = mv.read(uint2(clamp(b + int2(i % 3 - 1, i / 3 - 1), int2(0), lim))).xy;
++    float2 best_v = v[0]; float best = 1e9f;
++    for (int i = 0; i < 13; i++) {
++        bool tried = false;
++        for (int j = 0; j < i; j++) { float2 d = fabs(v[i] - v[j]); tried = tried || max(d.x, d.y) < 0.2f; }
++        if (tried) continue;
++        float2 h = 0.5f * v[i] * px; float e = 0;
++        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
++            float2 o = float2(x, y) * px * 1.5f;
++            e += fabs(prev.sample(fga_lin, uv + h + o).r - cur.sample(fga_lin, uv - h + o).r);
++        }
++        e = i == 0 ? e * 0.6f : i == 1 ? e * 0.75f + 0.12f : e + 0.25f;   // 0.25: 7 levels of 255 a tap
++        if (e < best) { best = e; best_v = v[i]; }
++        if (best < 9 * 0.4f / 255.0f) break;   // nothing left to gain
++    }
++    dst.write(float4(best_v * px, 0, 0), g);   // in parts of the picture
++}
++
++static float4 fga_cr(texture2d<float> t, float2 uv) {   // Catmull-Rom, as fgwarp.metal's fgw_cr
++    float2 sz = float2(t.get_width(), t.get_height()), p = uv * sz - 0.5f, tc = floor(p) + 0.5f, f = p - floor(p);
++    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f)), w1 = 1.0f + f * f * (-2.5f + 1.5f * f), w2 = f * (0.5f + f * (2.0f - 1.5f * f)), w3 = f * f * (-0.5f + 0.5f * f);
++    float2 w12 = w1 + w2, o12 = w2 / w12, t0 = (tc - 1.0f) / sz, t3 = (tc + 2.0f) / sz, t12 = (tc + o12) / sz;
++    float4 r = 0;
++    r += t.sample(fga_lin, float2(t0.x,  t0.y))  * w0.x  * w0.y  + t.sample(fga_lin, float2(t12.x, t0.y))  * w12.x * w0.y  + t.sample(fga_lin, float2(t3.x,  t0.y))  * w3.x * w0.y;
++    r += t.sample(fga_lin, float2(t0.x,  t12.y)) * w0.x  * w12.y + t.sample(fga_lin, float2(t12.x, t12.y)) * w12.x * w12.y + t.sample(fga_lin, float2(t3.x,  t12.y)) * w3.x * w12.y;
++    r += t.sample(fga_lin, float2(t0.x,  t3.y))  * w0.x  * w3.y  + t.sample(fga_lin, float2(t12.x, t3.y))  * w12.x * w3.y  + t.sample(fga_lin, float2(t3.x,  t3.y))  * w3.x * w3.y;
++    return max(r, 0.0f);
++}
++
++// a: the present before, b: this one; ms: fga_pick's choice. The four nearest choices are tried on the luma only where they differ
++kernel void fga_warp(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> ms [[texture(2)]],
++                     texture2d<float> age [[texture(3)]], texture2d<float, access::write> dst [[texture(4)]], texture2d<float> y0 [[texture(5)]], texture2d<float> y1 [[texture(6)]],
++                     uint2 g [[thread_position_in_grid]]) {
++    uint2 ds = uint2(dst.get_width(), dst.get_height());
++    if (g.x >= ds.x || g.y >= ds.y) return;
++    uint2 ls = uint2(y0.get_width(), y0.get_height());
++    float2 px1 = 1.0f / float2(ds), uv = (float2(g) + 0.5f) * px1;
++    if (age.read(g).r > FGA_STILL) { dst.write(b.read(g), g); return; }
++    int2 mz = int2(ms.get_width(), ms.get_height()), m0 = int2(floor(uv * float2(mz) - 0.5f));
++    float2 lpx = 1.0f / float2(ls), v[4]; bool one = true;
++    for (int i = 0; i < 4; i++) { v[i] = ms.read(uint2(clamp(m0 + int2(i & 1, i >> 1), int2(0), mz - 1))).xy; float2 d = fabs(v[i] - v[0]) / lpx; one = one && max(d.x, d.y) < 0.3f; }
++    float2 h = 0.5f * v[0];
++    if (!one) {
++        float best = 1e9f;
++        for (int i = 0; i < 4; i++) {
++            float2 hh = 0.5f * v[i]; float e = 0;
++            for (int k = 0; k < 5; k++) {
++                float2 o = float2(k == 1 ? -1 : k == 2 ? 1 : 0, k == 3 ? -1 : k == 4 ? 1 : 0) * lpx;
++                e += fabs(y1.sample(fga_lin, uv + hh + o).r - y0.sample(fga_lin, uv - hh + o).r);
++            }
++            if (e < best) { best = e; h = hh; }
++        }
++    }
++    float4 cb = fga_cr(b, uv - h);
++    float2 d1 = px1 * 0.75f, d2 = float2(d1.x, -d1.y);
++    float4 la = 0.25f * (a.sample(fga_lin, uv + h + d1) + a.sample(fga_lin, uv + h - d1) + a.sample(fga_lin, uv + h + d2) + a.sample(fga_lin, uv + h - d2));
++    float4 lb = 0.25f * (b.sample(fga_lin, uv - h + d1) + b.sample(fga_lin, uv - h - d1) + b.sample(fga_lin, uv - h + d2) + b.sample(fga_lin, uv - h - d2));
++    dst.write(max(0.5f * (la + lb) + (cb - lb), 0.0f), g);
++}
+diff --git a/dm/gfx/nvn/nvn_fg.inc b/dm/gfx/nvn/nvn_fg.inc
+--- a/dm/gfx/nvn/nvn_fg.inc
++++ b/dm/gfx/nvn/nvn_fg.inc
+@@ -218,15 +218,8 @@ static void fgw_retire_drain(void) {
+     if (rm.count) snap_res_remove_many(rm);
+ }
+ 
+-static void fgw_retire_cur(void) {
+-    NSMutableArray<id<MTLAllocation>> *old = nil;
+-    for (int l = 0; l < FGW_LEVELS; l++) {
+-        if (g_fgw_mv[l]) { if (!old) old = [NSMutableArray arrayWithCapacity:FGW_LEVELS + 5]; [old addObject:g_fgw_mv[l]]; g_fgw_mv[l] = nil; }
+-    }
+-    __strong id<MTLTexture> *rest[5] = {&g_fgw_mvt, &g_fgw_mvf, &g_fgw_mvp, &g_fgw_conf, &g_fgw_msel};
+-    for (int i = 0; i < 5; i++) {
+-        if (*rest[i]) { if (!old) old = [NSMutableArray arrayWithCapacity:5]; [old addObject:*rest[i]]; *rest[i] = nil; }
+-    }
++// Takes textures out of g_snap_res once the last snapshot command buffer that may use them has run
++static void fgw_retire(NSMutableArray<id<MTLAllocation>> *old) {
+     if (!old.count) return;
+     uint64_t ev = g_snap_v;
+     if (!ev || (g_snap_ev && g_snap_ev.signaledValue >= ev)) {
+@@ -242,6 +235,18 @@ static void fgw_retire_cur(void) {
+     os_unfair_lock_unlock(&g_fgw_retire_lk);
+ }
+ 
++static void fgw_retire_cur(void) {
++    NSMutableArray<id<MTLAllocation>> *old = nil;
++    for (int l = 0; l < FGW_LEVELS; l++) {
++        if (g_fgw_mv[l]) { if (!old) old = [NSMutableArray arrayWithCapacity:FGW_LEVELS + 5]; [old addObject:g_fgw_mv[l]]; g_fgw_mv[l] = nil; }
++    }
++    __strong id<MTLTexture> *rest[5] = {&g_fgw_mvt, &g_fgw_mvf, &g_fgw_mvp, &g_fgw_conf, &g_fgw_msel};
++    for (int i = 0; i < 5; i++) {
++        if (*rest[i]) { if (!old) old = [NSMutableArray arrayWithCapacity:5]; [old addObject:*rest[i]]; *rest[i] = nil; }
++    }
++    fgw_retire(old);
++}
++
+ static int fgw_init(void) {
+     if (g_fgw_ok >= 0) return g_fgw_ok;
+     NSError *err = nil; id<MTLLibrary> lib = host_lib("fgwarp", &err);
+@@ -348,23 +353,30 @@ static int fgw_pyramid(id<MTL4CommandBuffer> cb, int k, int write_start_ts) {
+     return 1;
+ }
+ 
+-static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
+-    id<MTLTexture> col = g_snap[k].tex, prev = pk >= 0 ? g_snap[pk].tex : nil;
+-    if (!fgw_for(col)) return;
+-    int follows = prev && g_snap[pk].seq + 1 == g_snap[k].seq && prev.width == col.width && prev.height == col.height && prev.pixelFormat == col.pixelFormat &&
+-                  g_snap[k].pyr[0] && g_snap[pk].pyr[0] && g_snap[k].pyr[0].width == g_snap[pk].pyr[0].width && g_snap[k].pyr[0].height == g_snap[pk].pyr[0].height;
+-    if (!follows) { if (g_fg_warm) g_fg_resets++; g_fg_warm = 0; return; }
++// Ring slot k's texture for the generated picture, of its snapshot's size and format (made or remade when they changed)
++static id<MTLTexture> fg_gen_tex(int k) {
++    id<MTLTexture> col = g_snap[k].tex;
+     id<MTLTexture> gen = g_snap[k].gen;
+     MTLTextureUsage want_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+     if (!gen || gen.width != col.width || gen.height != col.height || gen.pixelFormat != col.pixelFormat || (gen.usage & want_u) != want_u) {
+         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:col.pixelFormat width:col.width height:col.height mipmapped:NO];
+         d.storageMode = MTLStorageModePrivate; d.usage = want_u;
+         g_snap[k].gen_old = gen;
+-        gen = [g_dev newTextureWithDescriptor:d]; if (!gen) { RED_ONCE(183, "frame generation: no output texture"); return; }
++        gen = [g_dev newTextureWithDescriptor:d]; if (!gen) { RED_ONCE(183, "frame generation: no output texture"); return nil; }
+         snap_res_add(gen);
+         if (!g_snap[k].gen_serial) { static _Atomic uint64_t n; g_snap[k].gen_serial = (1ull << 61) + (1ull << 40) + atomic_fetch_add(&n, 1) + 1; }
+         serial_put(g_snap[k].gen_serial, gen); g_snap[k].gen = gen;
+     }
++    return gen;
++}
++
++static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
++    id<MTLTexture> col = g_snap[k].tex, prev = pk >= 0 ? g_snap[pk].tex : nil;
++    if (!fgw_for(col)) return;
++    int follows = prev && g_snap[pk].seq + 1 == g_snap[k].seq && prev.width == col.width && prev.height == col.height && prev.pixelFormat == col.pixelFormat &&
++                  g_snap[k].pyr[0] && g_snap[pk].pyr[0] && g_snap[k].pyr[0].width == g_snap[pk].pyr[0].width && g_snap[k].pyr[0].height == g_snap[pk].pyr[0].height;
++    if (!follows) { if (g_fg_warm) g_fg_resets++; g_fg_warm = 0; return; }
++    id<MTLTexture> gen = fg_gen_tex(k); if (!gen) return;
+     int top = 0;
+     while (top + 1 < FGW_LEVELS && g_fgw_lw[top + 1] >= 12 && g_fgw_lh[top + 1] >= 8) top++;
+     int r_top = (int)MIN(4, MAX((int)g_fgw_lw[top] / 4, 2));
+@@ -400,9 +412,12 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
+         MLOG("frame generation: %llu frames generated, history reset %llu times", (unsigned long long)g_fg_made, (unsigned long long)g_fg_resets);
+ }
+ 
++#include "nvn_fga.inc"
++
+ // Synthesis entry point called by snap_take right after copying slot k.
+ static void fg_snap_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
+-    g_snap[k].gen_ok = 0;
++    g_snap[k].gen_ok = 0; g_snap[k].job = 0;
++    if (fg_engine() != FG_ENGINE_GPU && fga_encode(cb, k, pk, period)) return;
+     int gen_period = period > 0.025;
+     int timed = gen_period && g_fg_heap != nil;
+     if (!fgw_pyramid(cb, k, timed)) { g_fg_warm = 0; return; }
+diff --git a/dm/gfx/nvn/nvn_fga.inc b/dm/gfx/nvn/nvn_fga.inc
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_fga.inc
+@@ -0,0 +1,526 @@
++// ---------- Frame generation off the GPU (DM_FRAMEGEN_ENGINE) ----------
++// fgwarp.metal finds the motion between two presents on the GPU, about three quarters of what a generated picture costs there. Two other blocks of the chip can do that part, through
++// VideoToolbox (iOS / macOS 26), while the GPU draws the game's next frame:
++//   media  the video encoder's motion search (VTMotionEstimationSession): one vector for 16x16 pixels of a picture of at most 1280x720. The GPU then only moves the two presents' own
++//          pictures by it, at their own size (fga_pick, fga_warp), so the generated picture is as sharp as the ones the game draws, at any size.
++//   ane    the low latency interpolator (VTLowLatencyFrameInterpolationConfiguration), a model on the Neural Engine that gives the whole picture. The GPU only converts, but the picture
++//          is a 420v one of at most 1280x720 (larger does not start, or leaves the Neural Engine) and softer than the game's own, so the screen alternates between the two.
++//   auto   media where it starts, else ane for pictures it takes at their size, else fgwarp.metal
++// docs/reference/frame-rate.md has the measurements. The snapshot ring, the presents' order and the display link's rules stay DM_FRAMEGEN's:
++//   - snap_take's command buffer also writes the snapshot as a 420v picture (fga_to420) into an IOSurface of this file's own ring. Nothing else is added on the game's threads.
++//   - when that command buffer has run (g_snap_ev), fga_job on the queue "dm.nvn.fg-off-gpu" compares the picture with the one before (the same: nothing to make; a cut: nothing between
++//     them), runs the maker, and draws its result into the slot's gen texture on a command queue of its own.
++//   - the display link shows gen on the present's first tick only when the job has ended by then (fga_gate). The first presents wait for theirs, for up to three ticks, which gives every
++//     later one that much more time. One that is late after that shows its own picture, as a present without a generated one.
++//   - FGA_LATE_MAX late pictures of the last 30, three failures in a row or memory pressure stop it for a time that doubles. The GPU does not take over then: a chip that is late has no
++//     room for more work. Where no maker starts at all, auto leaves the pictures to the GPU, and ane and media to nobody.
++// A session is made on a queue of its own (the interpolator takes 0.05 to 3 s to start: a model to load, sometimes to compile). Until it is there presents show their own pictures.
++//
++// Included by nvn_fg.inc, before fg_snap_encode.
++#import <CoreVideo/CoreVideo.h>
++#if !TARGET_OS_SIMULATOR
++#import <VideoToolbox/VideoToolbox.h>
++#import <VideoToolbox/VTFrameProcessor_LowLatencyFrameInterpolation.h>
++#endif
++
++enum { FG_ENGINE_GPU, FG_ENGINE_MEDIA, FG_ENGINE_ANE, FG_ENGINE_AUTO };
++static int g_fg_engine = -1;
++// DM_FRAMEGEN_ENGINE: gpu (unset), media, ane or auto; *bad (when given) set for a value that is none of them
++static int fg_engine_parse(const char *e, int *bad) {
++    static const char *const name[] = {"gpu", "media", "ane", "auto"};
++    int v = !e || !*e ? FG_ENGINE_GPU : -1;
++    for (int i = 0; i < 4 && v < 0; i++) if (!strcmp(e, name[i])) v = i;
++    if (bad) *bad = v < 0;
++    return v < 0 ? FG_ENGINE_GPU : v;
++}
++static int fg_engine(void) {
++    if (g_fg_engine >= 0) return g_fg_engine;
++    const char *e = getenv("DM_FRAMEGEN_ENGINE"); int bad = 0, v = fg_engine_parse(e, &bad);
++    if (bad) MLOG("[RED] DM_FRAMEGEN_ENGINE=%s: gpu, media, ane or auto; keeping gpu", e);
++    return g_fg_engine = v;
++}
++
++enum { FGA_IN = 4, FGA_END = 64, FGA_TRIAL = 6, FGA_SIG_W = 64, FGA_SIG_H = 36, FGA_BINS = 32, FGA_MAX_PIXELS = 1280 * 720, FGA_FAIL_MAX = 3, FGA_SETTLE = 30, FGA_LATE_MAX = 5, FGA_WARM = 8, FGA_EASE = 60 };
++#define FGA_SLOW_MS 20.0              // the quickest of the start's trial pictures: slower than this is never in time at 30 frames a second
++#define FGA_WAIT_S 0.050               // the most the presents are shown later to give the pictures time (three ticks of 60 Hz)
++#define FGA_SPARE_S 0.005              // the time to spare a wait should leave
++#define FGA_PAUSE_NS 10000000000ull   // the first stop; each next one twice as long, up to 32 times
++struct fga_maker;
++typedef struct fga_ses {
++    _Atomic int ref;                       // one for g_fga / g_fga_new, one for each job
++    const struct fga_maker *mk;
++    NSUInteger w, h;                       // the 420v pictures' size
++    CVPixelBufferRef in[FGA_IN];           // 420v, IOSurface-backed
++    __strong id<MTLTexture> iy[FGA_IN], ic[FGA_IN], age;   // age: for how many pictures a pixel has not changed (fga_age)
++    __strong id vt;                        // the maker's VideoToolbox session (nil with a test's stand-in)
++    CVPixelBufferRef out; __strong id<MTLTexture> oy, oc;            // ane: the interpolator's picture
++    __strong id<MTLTexture> mv, pick; float all[2];                  // media: its vectors (fga_pick's mv and all), and fga_pick's choice
++    _Atomic int busy[FGA_IN];              // jobs that read the picture: its next writer passes instead of waiting
++    uint64_t seq[FGA_IN]; int last;        // the present each picture is of, and the newest (the thread that takes the snapshots)
++    uint64_t sig_seq[FGA_IN]; uint8_t sig[FGA_IN][FGA_SIG_W * FGA_SIG_H]; uint16_t bins[FGA_IN][FGA_BINS];   // samples and histogram of its luma (fga_job's queue)
++} fga_ses;
++// What finds the motion. run: between pictures prev and cur (fga_job's queue, blocking); 0 with why written when it fails. A test puts its own functions here
++typedef struct fga_maker {
++    const char *name; int whole;   // whole: run writes the picture (s->out), else the vectors (s->mv, s->all)
++    int (*open)(fga_ses *s, char *why, size_t n); int (*run)(fga_ses *s, int cur, int prev, uint64_t seq, char *why, size_t n); void (*close)(fga_ses *s);
++} fga_maker;
++
++static id<MTLTexture> fga_plane(CVPixelBufferRef b, size_t plane, MTLPixelFormat f) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:CVPixelBufferGetWidthOfPlane(b, plane) height:CVPixelBufferGetHeightOfPlane(b, plane) mipmapped:NO];
++    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    return [g_dev newTextureWithDescriptor:d iosurface:CVPixelBufferGetIOSurface(b) plane:plane];
++}
++static int fga_buffer(const fga_ses *s, CVPixelBufferRef *b, __strong id<MTLTexture> *y, __strong id<MTLTexture> *c) {
++    NSDictionary *at = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
++    if (CVPixelBufferCreate(NULL, s->w, s->h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, (__bridge CFDictionaryRef)at, b) || !*b) { *b = NULL; return 0; }
++    *y = fga_plane(*b, 0, MTLPixelFormatR8Unorm); *c = fga_plane(*b, 1, MTLPixelFormatRG8Unorm); return *y && *c;
++}
++
++#if !TARGET_OS_SIMULATOR
++// ---------- The Neural Engine's interpolator ----------
++static int fga_ane_open(fga_ses *s, char *why, size_t n) {
++    if (!VTLowLatencyFrameInterpolationConfiguration.isSupported) { snprintf(why, n, "not supported by this device"); return 0; }
++    if (!fga_buffer(s, &s->out, &s->oy, &s->oc)) { snprintf(why, n, "no 420v buffer"); return 0; }
++    @try {
++        VTLowLatencyFrameInterpolationConfiguration *c = [[VTLowLatencyFrameInterpolationConfiguration alloc] initWithFrameWidth:(NSInteger)s->w frameHeight:(NSInteger)s->h numberOfInterpolatedFrames:1];
++        VTFrameProcessor *p = c ? [VTFrameProcessor new] : nil; NSError *e = nil;
++        if (p && [p startSessionWithConfiguration:c error:&e]) { s->vt = p; return 1; }
++        snprintf(why, n, "no session: %s", e ? e.localizedDescription.UTF8String : "the size is refused");
++    } @catch (NSException *x) { snprintf(why, n, "no session: %s", x.reason.UTF8String); }
++    return 0;
++}
++static int fga_ane_run(fga_ses *s, int cur, int prev, uint64_t seq, char *why, size_t n) {
++    @try {
++        VTFrameProcessorFrame *a = [[VTFrameProcessorFrame alloc] initWithBuffer:s->in[prev] presentationTimeStamp:CMTimeMake((int64_t)seq * 2 - 2, 60)];
++        VTFrameProcessorFrame *b = [[VTFrameProcessorFrame alloc] initWithBuffer:s->in[cur] presentationTimeStamp:CMTimeMake((int64_t)seq * 2, 60)];
++        VTFrameProcessorFrame *o = [[VTFrameProcessorFrame alloc] initWithBuffer:s->out presentationTimeStamp:CMTimeMake((int64_t)seq * 2 - 1, 60)];
++        VTLowLatencyFrameInterpolationParameters *p = a && b && o ? [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:b previousFrame:a interpolationPhase:@[@0.5f] destinationFrames:@[o]] : nil;
++        NSError *e = nil;
++        if (p && [(VTFrameProcessor *)s->vt processWithParameters:p error:&e]) return 1;
++        snprintf(why, n, "%s", e ? e.localizedDescription.UTF8String : "no parameters");
++    } @catch (NSException *x) { snprintf(why, n, "%s", x.reason.UTF8String); }
++    return 0;
++}
++static void fga_ane_close(fga_ses *s) { [(VTFrameProcessor *)s->vt endSession]; }
++
++// ---------- The media engine's motion search ----------
++static int fga_media_open(fga_ses *s, char *why, size_t n) {
++    VTMotionEstimationSessionRef me = NULL;
++    OSStatus e = VTMotionEstimationSessionCreate(NULL, (__bridge CFDictionaryRef)@{(id)kVTMotionEstimationSessionCreationOption_MotionVectorSize: @16, (id)kVTMotionEstimationSessionCreationOption_UseMultiPassSearch: @YES},
++                                                 (uint32_t)s->w, (uint32_t)s->h, &me);
++    if (e || !me) { snprintf(why, n, "no session (%d)", (int)e); return 0; }
++    s->vt = CFBridgingRelease(me);
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:(s->w + 15) / 16 height:(s->h + 15) / 16 mipmapped:NO];
++    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
++    s->mv = [g_dev newTextureWithDescriptor:d]; s->pick = fgw_tex(MTLPixelFormatRG16Float, MAX(s->w / 2, 1), MAX(s->h / 2, 1));
++    if (!s->mv || !s->pick) snprintf(why, n, "no textures");
++    return s->mv && s->pick;
++}
++static int fga_f16(const void *a, const void *b) { __fp16 x = *(const __fp16 *)a, y = *(const __fp16 *)b; return x < y ? -1 : x > y; }
++static uint32_t fga_sad16(const uint8_t *a, const uint8_t *b, size_t row, int h) {   // |a - b| over 16 x h pixels
++    uint32x4_t t = vdupq_n_u32(0);
++    for (int y = 0; y < h; y++) t = vpadalq_u16(t, vpaddlq_u8(vabdq_u8(vld1q_u8(a + (size_t)y * row), vld1q_u8(b + (size_t)y * row))));
++    return vaddvq_u32(t);
++}
++// The search's vectors (two half floats for each 16x16 pixels) into s->mv, each with the median of the 3x3 around it, and the picture's own median into s->all. The encoder takes whatever
++// block looks most alike: under a light that moves over a still, glittering floor that is another piece of the floor. A block that fits nearly as well where it is has not moved
++static int fga_media_vectors(fga_ses *s, CVPixelBufferRef mv, CVPixelBufferRef cur, CVPixelBufferRef prev) {
++    if (CVPixelBufferGetPixelFormatType(mv) != kCVPixelFormatType_TwoComponent16Half || CVPixelBufferGetWidth(mv) < s->mv.width || CVPixelBufferGetHeight(mv) < s->mv.height) return 0;
++    int w = (int)s->mv.width, h = (int)s->mv.height; size_t m = (size_t)w * h; __fp16 *o = malloc(m * 12), *vx = o + 4 * m, *vy = vx + m;
++    CVPixelBufferRef lk[3] = {mv, cur, prev}; int n = 0; while (o && n < 3 && !CVPixelBufferLockBaseAddress(lk[n], kCVPixelBufferLock_ReadOnly)) n++;
++    if (n == 3) {
++        size_t row = CVPixelBufferGetBytesPerRow(mv), lr = CVPixelBufferGetBytesPerRowOfPlane(cur, 0), pr = CVPixelBufferGetBytesPerRowOfPlane(prev, 0); int pw = (int)s->w, ph = (int)s->h;
++        const uint8_t *p = CVPixelBufferGetBaseAddress(mv), *a = CVPixelBufferGetBaseAddressOfPlane(cur, 0), *b = CVPixelBufferGetBaseAddressOfPlane(prev, 0);
++        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++            const __fp16 *v = (const __fp16 *)(p + (size_t)y * row) + 2 * x; size_t at = (size_t)y * w + x; vx[at] = v[0]; vy[at] = v[1];
++            int ix = (int)lroundf(v[0]), iy = (int)lroundf(v[1]), bx = 16 * x, by = 16 * y; if ((!ix && !iy) || lr != pr || bx + 16 > pw || by + 16 > ph) continue;
++            int qx = MIN(MAX(bx + ix, 0), pw - 16), qy = MIN(MAX(by + iy, 0), ph - 16); const uint8_t *c = a + (size_t)by * lr + bx;
++            uint32_t still = fga_sad16(c, b + (size_t)by * lr + bx, lr, 16), moved = fga_sad16(c, b + (size_t)qy * lr + qx, lr, 16);
++            if (still <= moved + moved * 3 / 10 + 128) vx[at] = vy[at] = 0;   // 128: half a level a pixel
++        }
++        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++            __fp16 ax[9], ay[9]; int k = 0; size_t at = (size_t)y * w + x; __fp16 *q = o + 4 * at; q[0] = vx[at]; q[1] = vy[at];
++            for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { size_t e = (size_t)MIN(MAX(y + j, 0), h - 1) * w + MIN(MAX(x + i, 0), w - 1); ax[k] = vx[e]; ay[k++] = vy[e]; }
++            qsort(ax, 9, 2, fga_f16); qsort(ay, 9, 2, fga_f16); q[2] = ax[4]; q[3] = ay[4];
++        }
++        [s->mv replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h) mipmapLevel:0 withBytes:o bytesPerRow:(NSUInteger)w * 8];
++        qsort(vx, m, 2, fga_f16); qsort(vy, m, 2, fga_f16); s->all[0] = vx[m / 2]; s->all[1] = vy[m / 2];
++    }
++    for (int i = 0; i < n; i++) CVPixelBufferUnlockBaseAddress(lk[i], kCVPixelBufferLock_ReadOnly);
++    free(o); return n == 3;
++}
++static int fga_media_run(fga_ses *s, int cur, int prev, uint64_t seq, char *why, size_t n) {
++    (void)seq; __block int ok = 0; __block OSStatus se = 0; VTMotionEstimationSessionRef me = (__bridge VTMotionEstimationSessionRef)s->vt; dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++    OSStatus e = VTMotionEstimationSessionEstimateMotionVectors(me, s->in[prev], s->in[cur], 0, NULL, ^(OSStatus st, VTMotionEstimationInfoFlags f, CFDictionaryRef d, CVPixelBufferRef mv) {
++        (void)f; (void)d; se = st; if (!st && mv) ok = fga_media_vectors(s, mv, s->in[cur], s->in[prev]);
++        dispatch_semaphore_signal(sem);
++    });
++    if (!e) { VTMotionEstimationSessionCompleteFrames(me); dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER); }
++    if (e || !ok) snprintf(why, n, "motion search: %d", (int)(e ? e : se));
++    return !e && ok;
++}
++static void fga_media_close(fga_ses *s) { VTMotionEstimationSessionInvalidate((__bridge VTMotionEstimationSessionRef)s->vt); }
++#else
++static int fga_no_open(fga_ses *s, char *why, size_t n) { (void)s; snprintf(why, n, "not in the simulator"); return 0; }
++static int fga_no_run(fga_ses *s, int cur, int prev, uint64_t seq, char *why, size_t n) { (void)s; (void)cur; (void)prev; (void)seq; (void)why; (void)n; return 0; }
++static void fga_no_close(fga_ses *s) { (void)s; }
++#define fga_ane_open fga_no_open
++#define fga_ane_run fga_no_run
++#define fga_ane_close fga_no_close
++#define fga_media_open fga_no_open
++#define fga_media_run fga_no_run
++#define fga_media_close fga_no_close
++#endif
++static fga_maker g_fga_media = {"media engine", 0, fga_media_open, fga_media_run, fga_media_close}, g_fga_ane = {"Neural Engine", 1, fga_ane_open, fga_ane_run, fga_ane_close};
++
++// g_fga_state: a maker does the work (while not paused), the GPU does for the rest of the run (auto), or nobody
++enum { FGA_ON, FGA_TO_GPU, FGA_TO_NONE };
++static _Atomic int g_fga_state, g_fga_inflight, g_fga_setting, g_fga_only_whole;   // only_whole: the media engine does not start here (auto)
++static _Atomic uint64_t g_fga_pause_until, g_fga_gone, g_fga_end[FGA_END];   // gone: the newest job whose present has gone to the screen without its picture; end: job << 1 | the picture is there
++static _Atomic uint64_t g_fga_first;   // the first job the display link counts and waits for: a new session's first ones build pipelines and take longer
++static uint64_t g_fga_pause_ns = FGA_PAUSE_NS, g_fga_job, g_fga_pauses;
++static fga_ses *g_fga, *g_fga_new;            // the session in use (the thread that takes the snapshots) and one just made (g_fga_lk)
++static os_unfair_lock g_fga_lk = OS_UNFAIR_LOCK_INIT;
++static int g_fga_said; static NSUInteger g_fga_want[2]; static int g_fga_want_n;   // the size the last presents asked for, and how many in a row
++static id<MTLComputePipelineState> g_fga_ps[5]; static id<MTL4ArgumentTable> g_fga_args; static id<MTLCommandQueue> g_fga_cq; static MTLSharedEventListener *g_fga_listener;
++static struct { fga_ses *s; int cur, prev; uint64_t job, seq; __strong id<MTLTexture> tex, before, gen; } g_fga_pend;   // from fga_encode to fga_kick (one thread)
++// Counted for the log and the tests. ms, gpu and lead are the last 600 pictures' (lead: how long before the tick that showed it the picture was ready)
++static struct { uint64_t made, same, cuts, failed, late, waits, back; float ms[600], gpu[600], lead[600]; int n, nlead; double in_gpu; } g_fga_st;
++static _Atomic uint64_t g_fga_ready_ns[FGA_END]; static int g_fga_fails;   // fails: in a row (fga_job's queue)
++
++static dispatch_queue_t fga_queue(int setup) {
++    static dispatch_queue_t q[2] __attribute__((section("__DATA,__dm_keep")));
++    static dispatch_once_t once __attribute__((section("__DATA,__dm_keep")));
++    dispatch_once(&once, ^{
++        q[0] = dispatch_queue_create("dm.nvn.fg-off-gpu", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        q[1] = dispatch_queue_create("dm.nvn.fg-off-gpu-setup", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++    });
++    return q[setup != 0];
++}
++
++static void fga_ses_drop(fga_ses *s) {
++    if (!s || atomic_fetch_sub(&s->ref, 1) != 1) return;
++    if (s->vt) s->mk->close(s);
++    for (int i = 0; i < FGA_IN; i++) { s->iy[i] = nil; s->ic[i] = nil; if (s->in[i]) CVPixelBufferRelease(s->in[i]); }
++    s->vt = nil; s->oy = nil; s->oc = nil; s->mv = nil; s->pick = nil; s->age = nil; if (s->out) CVPixelBufferRelease(s->out);
++    free(s);
++}
++
++static int fga_paused(void) { return now_ns() < atomic_load(&g_fga_pause_until); }
++// No maker starts here: the GPU's engine for the rest of the run (auto), or nobody
++static void fga_give_up(const char *why) {
++    int gpu = fg_engine() == FG_ENGINE_AUTO, on = FGA_ON;
++    if (atomic_compare_exchange_strong(&g_fga_state, &on, gpu ? FGA_TO_GPU : FGA_TO_NONE))
++        MLOG("frame generation (DM_FRAMEGEN_ENGINE): %s; %s", why, gpu ? "the GPU makes the pictures" : "frames are shown as the game draws them");
++}
++// Presents show their own pictures for a time. One line, for the first stop: the later ones are only counted (fga_log)
++static void fga_pause(const char *why) {
++    os_unfair_lock_lock(&g_fga_lk);
++    uint64_t p = g_fga_pause_ns; int new = !fga_paused(), first = new && !g_fga_pauses++;
++    if (new) { atomic_store(&g_fga_pause_until, now_ns() + p); if (p < 32 * FGA_PAUSE_NS) g_fga_pause_ns = 2 * p; }
++    os_unfair_lock_unlock(&g_fga_lk);
++    if (first) MLOG("frame generation (DM_FRAMEGEN_ENGINE): %s; frames are shown as the game draws them, and it is tried again in %.0f s (each later stop is twice as long and only counted)", why, p / 1e9);
++}
++
++static int fga_cmp_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
++static float fga_pct(const float *v, int n, int pct) {
++    float s[600]; if (n <= 0) return 0;
++    memcpy(s, v, sizeof *s * (size_t)n); qsort(s, (size_t)n, sizeof *s, fga_cmp_float); return s[(n - 1) * pct / 100];
++}
++static void fga_log(const fga_ses *s) {   // fga_job's queue, every 600 pictures
++    int nl = MIN(__atomic_load_n(&g_fga_st.nlead, __ATOMIC_RELAXED), 600);
++    MLOG("frame generation (%s): %llu pictures at %lux%lu; the last 600: p50 %.1f ms, p95 %.1f ms each, GPU %.2f ms, ready %.1f ms before their tick (p5 %.1f); late %llu, cuts %llu, unchanged %llu, "
++         "failed %llu, ticks waited %llu and given back %llu, stops %llu", s->mk->name, (unsigned long long)g_fga_st.made, (unsigned long)s->w, (unsigned long)s->h, fga_pct(g_fga_st.ms, 600, 50), fga_pct(g_fga_st.ms, 600, 95),
++         fga_pct(g_fga_st.gpu, 600, 50) + g_fga_st.in_gpu * 1e3, fga_pct(g_fga_st.lead, nl, 50), fga_pct(g_fga_st.lead, nl, 5), (unsigned long long)g_fga_st.late, (unsigned long long)g_fga_st.cuts,
++         (unsigned long long)g_fga_st.same, (unsigned long long)g_fga_st.failed, (unsigned long long)g_fga_st.waits, (unsigned long long)g_fga_st.back, (unsigned long long)g_fga_pauses);
++}
++
++static uint32_t g_fga_bits;                               // the last 30 presents in step: 1 = its picture was late
++static void fga_note_late(int late) {
++    g_fga_bits = (g_fga_bits << 1 | (uint32_t)late) & 0x3fffffffu;
++    if (!late || __builtin_popcount(g_fga_bits) < FGA_LATE_MAX) return;
++    char why[200]; int n = MIN((int)g_fga_st.made, 600);
++    snprintf(why, sizeof why, "%d of the last 30 generated pictures were not ready for their tick (half of the last %d took %.1f ms or more)", FGA_LATE_MAX, n, fga_pct(g_fga_st.ms, n, 50));
++    g_fga_bits = 0; fga_pause(why);
++}
++
++// ---------- The session ----------
++// The session's size for a picture of w x h: its own when it has at most FGA_MAX_PIXELS, else the largest of its shape (even sides, 420v has one chroma sample for 2x2 pixels)
++static void fga_size(NSUInteger w, NSUInteger h, NSUInteger *sw, NSUInteger *sh) {
++    double f = w * h > FGA_MAX_PIXELS ? sqrt((double)FGA_MAX_PIXELS / ((double)w * h)) : 1;
++    *sw = MAX((NSUInteger)(w * f) & ~1ul, 16); *sh = MAX((NSUInteger)(h * f) & ~1ul, 16);
++    if (f < 1 && w * 9 == h * 16) { *sw = 1280; *sh = 720; }
++}
++
++static void fga_trial_picture(CVPixelBufferRef b, int shift) {   // something that moves, for the trial pictures
++    if (CVPixelBufferLockBaseAddress(b, 0)) return;
++    for (size_t p = 0; p < 2; p++) {
++        uint8_t *o = CVPixelBufferGetBaseAddressOfPlane(b, p); size_t n = CVPixelBufferGetBytesPerRowOfPlane(b, p), h = CVPixelBufferGetHeightOfPlane(b, p);
++        for (size_t y = 0; y < h; y++) for (size_t x = 0; x < n; x++) o[y * n + x] = p ? 128 : (uint8_t)(40 + 120 * ((((x + (size_t)shift) >> 4) ^ (y >> 4)) & 1));
++    }
++    CVPixelBufferUnlockBaseAddress(b, 0);
++}
++static fga_ses *fga_ses_make(const fga_maker *mk, NSUInteger w, NSUInteger h, char *why, size_t n) {
++    fga_ses *s = calloc(1, sizeof *s); if (!s) { snprintf(why, n, "no memory"); return NULL; }
++    atomic_init(&s->ref, 1); s->mk = mk; s->w = w; s->h = h; s->last = -1;
++    int ok = 1;
++    for (int i = 0; i < FGA_IN && ok; i++) if ((ok = fga_buffer(s, &s->in[i], &s->iy[i], &s->ic[i]))) fga_trial_picture(s->in[i], 8 * i);
++    if (!ok) snprintf(why, n, "no %lux%lu 420v buffer", (unsigned long)w, (unsigned long)h);
++    if (ok && mk->open(s, why, n)) return s;
++    fga_ses_drop(s); return NULL;
++}
++// A session of mk for w x h that has made its trial pictures quickly enough for this device, or NULL and why
++static fga_ses *fga_try(const fga_maker *mk, NSUInteger w, NSUInteger h, char *why, size_t n) {
++    double t0 = now_ns() / 1e6, best = 1e9, first = 0;
++    fga_ses *s = fga_ses_make(mk, w, h, why, n); if (!s) return NULL;
++    double t1 = now_ns() / 1e6;
++    for (int i = 1; i <= FGA_TRIAL && !atomic_load(&g_gfx_teardown); i++) @autoreleasepool {
++        double a = now_ns() / 1e6;
++        if (!mk->run(s, i % FGA_IN, (i - 1) % FGA_IN, (uint64_t)i, why, n)) { fga_ses_drop(s); return NULL; }
++        a = now_ns() / 1e6 - a; if (i == 1) first = a; else if (a < best) best = a;
++    }
++    if (best > FGA_SLOW_MS) { snprintf(why, n, "%.0f ms a picture, too long", best); fga_ses_drop(s); return NULL; }
++    MLOG("frame generation: the %s %s %lux%lu pictures (session %.0f ms, first picture %.0f ms, then %.1f ms)", mk->name, mk->whole ? "makes" : "finds the motion in", (unsigned long)w, (unsigned long)h, t1 - t0, first, best);
++    return s;
++}
++// What every maker needs of Metal, made once a run on the setup queue, before the first session is published
++static int fga_pipelines(char *why, size_t n) {
++    if (g_fga_cq) return 1;
++    NSError *e = nil; id<MTLLibrary> lib = host_lib("fga", &e); static const char *const fn[5] = {"fga_to420", "fga_from420", "fga_pick", "fga_warp", "fga_age"}; int ok = 1;
++    for (int i = 0; i < 5 && ok; i++) { id<MTLFunction> f = lib ? [lib newFunctionWithName:@(fn[i])] : nil; g_fga_ps[i] = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil; ok = g_fga_ps[i] != nil; }
++    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 3;
++    g_fga_args = ok ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
++    g_fga_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:fga_queue(0)];
++    id<MTLCommandQueue> q = g_fga_args && g_fga_listener ? [g_dev newCommandQueueWithMaxCommandBufferCount:4] : nil; q.label = @"frame generation";
++    if (!q) snprintf(why, n, "no pipeline for the pictures: %s", e ? e.localizedDescription.UTF8String : "no queue");
++    g_fga_cq = q; return q != nil;
++}
++static int g_fga_any_size;   // a test lets ane make pictures for larger presents, to measure what that looks like
++// A whole picture is made at the 420v picture's size: under a larger snapshot it would be softer still, every other picture. Those presents are not for such a maker
++static int fga_too_big(NSUInteger w, NSUInteger h) { return w * h > FGA_MAX_PIXELS && !g_fga_any_size && (fg_engine() == FG_ENGINE_ANE || atomic_load(&g_fga_only_whole)); }
++// The setup queue: a session of the first maker that starts, for the 420v picture of a w0 x h0 snapshot; publishes g_fga_new. more: there is a session already, which goes on when this
++// one does not start
++static void fga_setup(NSUInteger w0, NSUInteger h0, int more) {
++    int e = fg_engine(); char all[600] = "", why[200]; fga_ses *s = NULL;
++    const fga_maker *mk[2] = {e == FG_ENGINE_ANE ? &g_fga_ane : &g_fga_media, e == FG_ENGINE_AUTO ? &g_fga_ane : NULL};
++    NSUInteger w, h; fga_size(w0, h0, &w, &h); int ready = fga_pipelines(all, sizeof all);
++    for (int i = 0; i < 2 && ready && mk[i] && !s; i++) {
++        snprintf(why, sizeof why, "refused");
++        if (i) { atomic_store(&g_fga_only_whole, 1); if (fga_too_big(w0, h0)) return; }   // a smaller snapshot may come
++        if (!(s = fga_try(mk[i], w, h, why, sizeof why))) snprintf(all + strlen(all), sizeof all - strlen(all), "%sthe %s cannot do it here (%s)", *all ? ", " : "", mk[i]->name, why);
++    }
++    if (!s) { if (!more && !atomic_load(&g_gfx_teardown)) fga_give_up(all); return; }
++    __unsafe_unretained id<MTLAllocation> add[2 * FGA_IN];
++    for (int i = 0; i < FGA_IN; i++) { add[2 * i] = s->iy[i]; add[2 * i + 1] = s->ic[i]; }
++    snap_res_add_many(add, 2 * FGA_IN);
++    os_unfair_lock_lock(&g_fga_lk); fga_ses *old = g_fga_new; g_fga_new = s; os_unfair_lock_unlock(&g_fga_lk);
++    fga_ses_drop(old);
++}
++// Lets the session go: its pictures leave the residency set once the last snapshot that may write one has run (fgw_retire)
++static void fga_ses_retire(fga_ses *s) {
++    if (!s) return;
++    NSMutableArray<id<MTLAllocation>> *old = [NSMutableArray arrayWithCapacity:2 * FGA_IN];
++    for (int i = 0; i < FGA_IN; i++) { [old addObject:s->iy[i]]; [old addObject:s->ic[i]]; }
++    fgw_retire(old);
++    dispatch_async(fga_queue(0), ^{ fga_ses_drop(s); });   // a session ends behind its jobs, and never on the game's threads
++}
++// The session for a picture of w x h, or NULL while there is none (it is being made). A session of another size goes on, the pictures scaled to it, until the new size has held for
++// FGA_SETTLE presents: a game that changes its resolution all the time would otherwise only ever wait for sessions
++static fga_ses *fga_session(NSUInteger w, NSUInteger h) {
++    NSUInteger sw, sh; fga_size(w, h, &sw, &sh);
++    os_unfair_lock_lock(&g_fga_lk); fga_ses *made = g_fga_new; g_fga_new = NULL; os_unfair_lock_unlock(&g_fga_lk);
++    if (made) { fga_ses_retire(g_fga); g_fga = made; g_fga_want_n = 0; atomic_store(&g_fga_first, g_fga_job + 1 + FGA_WARM); }
++    if (sw != g_fga_want[0] || sh != g_fga_want[1]) { g_fga_want[0] = sw; g_fga_want[1] = sh; g_fga_want_n = 0; }
++    static NSUInteger asked[2];   // the size of the last session asked for: one that does not start is asked for once
++    if ((!g_fga || ++g_fga_want_n == FGA_SETTLE) && (!g_fga || asked[0] != sw || asked[1] != sh) && !atomic_exchange(&g_fga_setting, 1)) {
++        os_unfair_lock_lock(&g_fga_lk); int there = g_fga_new != NULL; os_unfair_lock_unlock(&g_fga_lk);
++        if (there) { atomic_store(&g_fga_setting, 0); return g_fga; }   // made between the two looks: the next present takes it
++        asked[0] = sw; asked[1] = sh;
++        int more = g_fga != NULL; bg_async(fga_queue(1), ^{ fga_setup(w, h, more); atomic_store(&g_fga_setting, 0); });
++    }
++    return g_fga;
++}
++
++// ---------- The snapshot's side (the thread that takes the snapshots) ----------
++static int fga_fmt(MTLPixelFormat f) {   // 8 and 10 bit formats: 420v holds 0 to 1, a float swapchain can hold more
++    return f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm;
++}
++// After the copy into ring slot k (pk: the slot before): its 420v picture, and the job fga_kick starts. Returns 0 when the GPU is to make the picture (fgwarp.metal), 1 otherwise, with or
++// without a job
++static int fga_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
++    int state = atomic_load(&g_fga_state), is_auto = fg_engine() == FG_ENGINE_AUTO; if (state != FGA_ON) return state == FGA_TO_NONE;
++    if (!(period > 0.025)) return 1;   // one tick: nothing to show between two presents
++    id<MTLTexture> col = g_snap[k].tex; int fmt = fga_fmt(col.pixelFormat), big = fga_too_big(col.width, col.height);
++    if (!fmt || big) {
++        if (!g_fga_said++) MLOG("frame generation (DM_FRAMEGEN_ENGINE): not for %lux%lu presents of format %lu (%s); %s", (unsigned long)col.width, (unsigned long)col.height, (unsigned long)col.pixelFormat,
++                                fmt ? "the Neural Engine's picture would be smaller" : "420v cannot hold them", is_auto ? "the GPU makes their pictures" : "they are shown as the game draws them");
++        return !is_auto;
++    }
++    int lv = mp_act_level(), press = lv && atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= lv;
++    if (press) {
++        fga_pause("the system is short of memory");
++        if (g_fga) { fga_ses_retire(g_fga); g_fga = NULL; }   // its memory goes back; a later present asks for a new session
++    }
++    if (fga_paused()) return 1;
++    fga_ses *s = fga_session(col.width, col.height); if (!s) return 1;
++    fg_ensure_heap();
++    uint64_t seq = g_snap[k].seq; int i = (s->last + 1) % FGA_IN, p = s->last;
++    if (atomic_load(&s->busy[i])) {   // the maker is more than two presents behind: this one goes without, and counts as late
++        pthread_mutex_lock(&g_pq_mu); if (g_fg_steady >= FG_STEADY) { g_fga_st.late++; fga_note_late(1); } pthread_mutex_unlock(&g_pq_mu);
++        return 1;
++    }
++    if (p >= 0 && (s->seq[p] != seq - 1 || g_snap[pk].seq != seq - 1 || seq < 2)) p = -1;
++    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
++    if (g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
++    [ce setComputePipelineState:g_fga_ps[0]];
++    [g_fga_args setTexture:col.gpuResourceID atIndex:0]; [g_fga_args setTexture:s->iy[i].gpuResourceID atIndex:1]; [g_fga_args setTexture:s->ic[i].gpuResourceID atIndex:2];
++    [ce setArgumentTable:g_fga_args];
++    [ce dispatchThreads:MTLSizeMake(s->ic[i].width, s->ic[i].height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    if (g_fg_heap) {
++        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionNone];
++        [ce copyFromBuffer:g_fg_tsbuf sourceOffset:4 toBuffer:g_fg_tsbuf destinationOffset:0 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k + 1];
++    }
++    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
++    [ce endEncoding];
++    s->seq[i] = seq; s->last = i;
++    id<MTLTexture> gen = p >= 0 ? fg_gen_tex(k) : nil; if (!gen) return 1;
++    atomic_fetch_add(&s->busy[i], 1); atomic_fetch_add(&s->busy[p], 1); atomic_fetch_add(&s->ref, 1);
++    g_fga_pend.s = s; g_fga_pend.cur = i; g_fga_pend.prev = p; g_fga_pend.job = ++g_fga_job; g_fga_pend.seq = seq; g_fga_pend.tex = col; g_fga_pend.before = g_snap[pk].tex; g_fga_pend.gen = gen;
++    g_snap[k].gen_ok = 1; g_snap[k].job = g_fga_job;
++    return 1;
++}
++
++// ---------- The job ----------
++static void fga_sample(fga_ses *s, int i, uint64_t seq) {   // FGA_SIG_W x FGA_SIG_H samples of the picture's luma and their histogram
++    if (s->sig_seq[i] == seq || CVPixelBufferLockBaseAddress(s->in[i], kCVPixelBufferLock_ReadOnly)) return;
++    const uint8_t *b = CVPixelBufferGetBaseAddressOfPlane(s->in[i], 0); size_t n = CVPixelBufferGetBytesPerRowOfPlane(s->in[i], 0);
++    memset(s->bins[i], 0, sizeof s->bins[i]);
++    for (size_t y = 0; y < FGA_SIG_H; y++) for (size_t x = 0; x < FGA_SIG_W; x++) {
++        uint8_t v = b[(2 * y + 1) * s->h / (2 * FGA_SIG_H) * n + (2 * x + 1) * s->w / (2 * FGA_SIG_W)];
++        s->sig[i][y * FGA_SIG_W + x] = v; s->bins[i][v * FGA_BINS / 256]++;
++    }
++    CVPixelBufferUnlockBaseAddress(s->in[i], kCVPixelBufferLock_ReadOnly); s->sig_seq[i] = seq;
++}
++static int fga_same_bytes(CVPixelBufferRef a, CVPixelBufferRef b) {
++    if (CVPixelBufferLockBaseAddress(a, kCVPixelBufferLock_ReadOnly)) return 0;
++    int same = !CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
++    if (same) {
++        for (size_t p = 0; p < 2 && same; p++) {
++            const uint8_t *x = CVPixelBufferGetBaseAddressOfPlane(a, p), *y = CVPixelBufferGetBaseAddressOfPlane(b, p); size_t n = CVPixelBufferGetBytesPerRowOfPlane(a, p), w = CVPixelBufferGetWidthOfPlane(a, p) * (p + 1);
++            for (size_t j = 0, h = CVPixelBufferGetHeightOfPlane(a, p); j < h && same; j++) same = !memcmp(x + j * n, y + j * n, w);
++        }
++        CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
++    }
++    CVPixelBufferUnlockBaseAddress(a, kCVPixelBufferLock_ReadOnly); return same;
++}
++// Two pictures in a row: something between them (0), the same picture (1), or a cut (2): most samples changed and the brightness is spread differently. A fast pan changes the
++// samples, not the histogram; a fade changes the histogram by a little at a time, not the samples
++enum { FGA_MOVES, FGA_SAME, FGA_CUT };
++static int fga_compare(fga_ses *s, int c, int p, uint64_t seq) {
++    fga_sample(s, p, seq - 1); fga_sample(s, c, seq);
++    long sad = 0, hist = 0, n = FGA_SIG_W * FGA_SIG_H;
++    for (long i = 0; i < n; i++) sad += abs(s->sig[c][i] - s->sig[p][i]);
++    if (!sad) return fga_same_bytes(s->in[c], s->in[p]) ? FGA_SAME : FGA_MOVES;
++    for (int i = 0; i < FGA_BINS; i++) hist += abs(s->bins[c][i] - s->bins[p][i]);
++    return sad > n * 26 && hist > n * 7 / 10 ? FGA_CUT : FGA_MOVES;   // 26 of 219 levels on average, and 35 % of the samples in other bins (each counts twice in hist)
++}
++// The maker's result into gen: cur and prev are the presents' own pictures (prev's slot is not written again before this present has been taken, snap_slot_free)
++static int fga_draw(fga_ses *s, int c, int p, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> gen, double *gpu) {
++    int fresh = !s->age || s->age.width != gen.width || s->age.height != gen.height;
++    if (fresh && !(s->age = fgw_tex(MTLPixelFormatR8Unorm, gen.width, gen.height))) return 0;   // whatever it holds: a pixel that moves sets its own back to 0
++    id<MTLCommandBuffer> cb = [g_fga_cq commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; if (!ce) return 0;
++    __unsafe_unretained id<MTLTexture> t[7] = {s->oy, s->oc, cur, s->age, gen, s->iy[c], s->iy[p]}, a[3] = {prev, cur, s->age};
++    [ce setComputePipelineState:g_fga_ps[4]]; [ce setTextures:a withRange:NSMakeRange(0, 3)];
++    [ce dispatchThreads:MTLSizeMake(gen.width, gen.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    if (!s->mk->whole) {
++        __unsafe_unretained id<MTLTexture> u[4] = {s->iy[p], s->iy[c], s->mv, s->pick};
++        [ce setComputePipelineState:g_fga_ps[2]]; [ce setTextures:u withRange:NSMakeRange(0, 4)]; [ce setBytes:s->all length:sizeof s->all atIndex:0];
++        [ce dispatchThreads:MTLSizeMake(s->pick.width, s->pick.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        t[0] = prev; t[1] = cur; t[2] = s->pick;
++    }
++    [ce setComputePipelineState:g_fga_ps[s->mk->whole ? 1 : 3]]; [ce setTextures:t withRange:NSMakeRange(0, 7)];
++    [ce dispatchThreads:MTLSizeMake(gen.width, gen.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    *gpu = cb.GPUEndTime - cb.GPUStartTime; return cb.status == MTLCommandBufferStatusCompleted;
++}
++static void fga_job(fga_ses *s, int c, int p, uint64_t job, uint64_t seq, id<MTLTexture> cur, id<MTLTexture> before, id<MTLTexture> gen) {
++    int ok = 0;
++    if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_present_suspended) && atomic_load(&g_fga_gone) < job) {
++        int what = fga_compare(s, c, p, seq);
++        if (what == FGA_SAME) g_fga_st.same++;
++        else if (what == FGA_CUT) g_fga_st.cuts++;
++        else {
++            char why[200] = "the GPU's part failed"; uint64_t t0 = now_ns(); double gpu = 0;
++            ok = s->mk->run(s, c, p, seq, why, sizeof why); uint64_t t1 = now_ns();
++            if (ok) ok = fga_draw(s, c, p, cur, before, gen, &gpu);
++            if (ok) {
++                g_fga_fails = 0; int n = g_fga_st.n; g_fga_st.ms[n] = (float)((t1 - t0) / 1e6); g_fga_st.gpu[n] = (float)(gpu * 1e3); g_fga_st.n = (n + 1) % 600;
++                if (!(++g_fga_st.made % 600)) fga_log(s);
++            } else if (!atomic_load(&g_present_suspended)) {
++                g_fga_st.failed++;
++                if (++g_fga_fails >= FGA_FAIL_MAX) { g_fga_fails = 0; char msg[300]; snprintf(msg, sizeof msg, "the %s failed %d pictures in a row (%s)", s->mk->name, FGA_FAIL_MAX, why); fga_pause(msg); }
++            }
++        }
++    }
++    atomic_store(&g_fga_ready_ns[job % FGA_END], now_ns()); atomic_store(&g_fga_end[job % FGA_END], job << 1 | (uint64_t)ok);
++    atomic_fetch_sub(&s->busy[c], 1); atomic_fetch_sub(&s->busy[p], 1); fga_ses_drop(s);
++    atomic_fetch_sub(&g_fga_inflight, 1);
++}
++// The snapshot's command buffer is committed, or will be by the encode thread; g_snap_ev reaches v when it has run
++static void fga_kick(uint64_t v) {
++    fga_ses *s = g_fga_pend.s; if (!s) return;
++    int c = g_fga_pend.cur, p = g_fga_pend.prev; uint64_t job = g_fga_pend.job, seq = g_fga_pend.seq; id<MTLTexture> cur = g_fga_pend.tex, before = g_fga_pend.before, gen = g_fga_pend.gen;
++    g_fga_pend.s = NULL; g_fga_pend.tex = g_fga_pend.before = nil; g_fga_pend.gen = nil;
++    atomic_fetch_add(&g_fga_inflight, 1);
++    [g_snap_ev notifyListener:g_fga_listener atValue:v block:^(id<MTLSharedEvent> ev, uint64_t val) { (void)ev; (void)val; @autoreleasepool { fga_job(s, c, p, job, seq, cur, before, gen); } }];
++}
++
++// ---------- The display link's side (its thread, under g_pq_mu) ----------
++static double g_fga_lead_min; static int g_fga_lead_n;   // the shortest time a picture was ready before its tick, over the last FGA_EASE presents
++static uint64_t g_fga_wait_job; static int g_fga_waited;   // the last present left queued for its picture, and the ticks presents were left queued since the frames were last out of step
++// The present about to be taken, whose picture a maker works on. Returns 1 when it stays queued for this tick, 0 when it is taken: with its picture if that is ready, else as a
++// present without one (its own picture, for the whole hold). The work can only start when the GPU has drawn the frame, so for most games the first tick after a present is queued comes
++// too early for it. The first present that is not ready therefore waits, and with it every one after it is shown that many ticks later and has that much more time. Later ones wait only
++// when several of the last 30 were late, and all waits together make FGA_WAIT_S at most until frames drop again (that starts the count anew). Where every picture of FGA_EASE presents
++// was ready more than a tick too early, a tick is given back: one present shows only its own picture, for a tick less. in_order: no older present is dropped for this one and at most one
++// waits behind it
++static int fga_gate(pq_item *it, int in_order, double tick_period) {
++    uint64_t job = it->job, end = atomic_load(&g_fga_end[job % FGA_END]); if (!it->gen) return 0;
++    if (!g_fg_steady) { g_fga_wait_job = 0; g_fga_waited = 0; g_fga_lead_n = 0; }
++    int over = end >> 1 == job, ok = over && end & 1, step = g_fg_steady + 1 >= FG_STEADY && !g_fg_starved && job >= atomic_load(&g_fga_first);   // step: FG_STEADY lets it show a generated picture
++    int waits = g_fga_wait_job == job; double lead = over ? (now_ns() - atomic_load(&g_fga_ready_ns[job % FGA_END])) / 1e9 : 0;
++    // One that waited and is only just ready waits a tick more: the next pictures take a little longer now and then
++    if (step && in_order && g_fga_waited < (int)lround(FGA_WAIT_S / tick_period) && (over ? ok && waits && lead < FGA_SPARE_S : waits || !g_fga_waited || __builtin_popcount(g_fga_bits) >= 2)) {
++        g_fga_waited++; g_fga_st.waits++; g_fga_wait_job = job; return 1;
++    }
++    if (ok) {
++        if (!step) return 0;
++        g_fga_st.lead[g_fga_st.nlead++ % 600] = (float)(lead * 1e3); if (g_fga_st.nlead >= 1200) g_fga_st.nlead -= 600;
++        fga_note_late(0);
++        g_fga_lead_min = g_fga_lead_n ? fmin(g_fga_lead_min, lead) : lead;
++        if (++g_fga_lead_n >= FGA_EASE) {
++            if (g_fga_waited && g_fga_lead_min > tick_period + FGA_SPARE_S) { g_fga_waited--; g_fga_st.back++; it->period -= tick_period; }   // a hold of two ticks becomes one: too short for a generated picture
++            g_fga_lead_n = 0;
++        }
++        return 0;
++    }
++    it->gen = 0; if (it->gen_src) { CFRelease(it->gen_src); it->gen_src = NULL; }
++    if (over) return 0;   // nothing to make (unchanged, a cut) or failed: not late
++    atomic_store(&g_fga_gone, job); if (step) { g_fga_st.late++; fga_note_late(1); }
++    return 0;
++}
++
++// Waits for the jobs under way (suspension and teardown, behind snap_drain's wait for the snapshots), for half a second at most
++static void fga_drain(void) {
++    for (int i = 0; i < 500 && atomic_load(&g_fga_inflight) > 0; i++) usleep(1000);
++    int n = atomic_load(&g_fga_inflight); if (n > 0) RED_ONCE(193, "frame generation: %d jobs did not end within 0.5 s", n);
++}
++static void fga_teardown(void) {   // behind bg_group's wait, snap_drain and the display link's end
++    fga_ses *a = g_fga, *b = g_fga_new; g_fga = NULL; g_fga_new = NULL;
++    dispatch_async(fga_queue(0), ^{ fga_ses_drop(a); fga_ses_drop(b); });
++    for (int i = 0; i < 5; i++) g_fga_ps[i] = nil;
++    g_fga_args = nil; g_fga_cq = nil; g_fga_listener = nil; g_fg_engine = -1;
++    atomic_store(&g_fga_state, FGA_ON); atomic_store(&g_fga_setting, 0); atomic_store(&g_fga_pause_until, 0); atomic_store(&g_fga_only_whole, 0); g_fga_said = 0; g_fga_fails = 0; g_fga_pause_ns = FGA_PAUSE_NS; g_fga_pauses = 0; g_fga_want_n = 0;
++    memset(&g_fga_st, 0, sizeof g_fga_st); g_fga_bits = 0; g_fga_wait_job = 0; g_fga_waited = 0; g_fga_lead_n = 0;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -6961,7 +6961,7 @@ static BOOL obj_is_tex(id object) {
+     return is_texture;
+ }
+ 
+-static int g_red_once[193];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
++static int g_red_once[194];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+ #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+ // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
+ // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
+@@ -40568,7 +40568,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+ // Swapchain texture return: before AcquireTexture gets a texture it waits for the ticket of that texture's previous present to be processed (mtl_present_wait), after which the commands the game draws into it
+ // are necessarily ordered after that blit on the GPU queue.
+ #define PQ 8
+-typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, gen; void *gen_src; unsigned flags; } pq_item;   // src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
++typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, gen; void *gen_src; unsigned flags; uint64_t job; } pq_item;   // job: the work on gen off the GPU's queue (nvn_fga.inc), 0 when the snapshot's command buffer makes it; src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
+ static void pq_drop_item(pq_item *it) {
+     uint64_t ser = it->t.serial; void *src = it->src, *gsrc = it->gen_src; it->src = NULL; it->gen_src = NULL;
+     if (ser && ser < EXT_SERIAL) mtl_tex_unpin(ser);
+@@ -40587,6 +40587,7 @@ static void pq_drop_item(pq_item *it) {
+ static uint64_t g_fg_late;
+ #define FG_STEADY 3
+ static int g_fg_steady, g_fg_starved; static uint64_t g_fg_paused_late, g_fg_paused_behind;
++static int fga_gate(pq_item *it, int in_order, double tick_period);   // nvn_fga.inc: a present whose generated picture is made apart from its snapshot
+ static void fg_owe_clear_locked(void) {
+     void *s = g_fg_owe.src; g_fg_owe.src = NULL; g_fg_owed = 0;
+     if (s) CFRelease(s);
+@@ -40818,6 +40819,7 @@ - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayL
+     static int fifo = -1; if (fifo < 0) { const char *e = getenv("DM_PRESENT_FIFO"); fifo = !(e && !strcmp(e, "0")); MLOG("display link: %s", fifo ? "frames in order, at most one behind" : "the newest frame each tick (DM_PRESENT_FIFO=0)"); }
+     const int slow_screen = period_screen_slow(g_pq[(ticket - 1) % PQ].period);
+     if (fifo && !slow_screen && ticket > first) ticket = ticket - first >= 2 ? g_pq_in - 1 : first;
++    if (g_pq[(ticket - 1) % PQ].job && fga_gate(&g_pq[(ticket - 1) % PQ], ticket == first && g_pq_in - ticket < 2, tick_period)) { g_link_latch_health.prev = 0; g_link_held++; pthread_mutex_unlock(&g_pq_mu); return; }
+     pq_item *slot = &g_pq[(ticket - 1) % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL; g_link_it_tin = it.t_in;
+     const double pres_gpu = g_present_gpu_s;
+     {   // Frame generation pauses while frames drop (FG_STEADY): a late present or one taken over dropped older presents shows its own picture until FG_STEADY consecutive presents arrive on time.
+@@ -41503,7 +41505,7 @@ uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_v
+ static struct {
+     id<MTLTexture> tex, old, gen, gen_old;
+     id<MTLTexture> pyr[FGW_LEVELS], pyr_old[FGW_LEVELS];
+-    uint64_t serial, gen_serial, seq;
++    uint64_t serial, gen_serial, seq, job;   // job: gen is made by that job (nvn_fga.inc) and there once it has ended well, 0: by the snapshot's command buffer
+     int gen_ok;
+     _Atomic uint64_t ticket, ev, pq;
+ } g_snap[SNAP_MAX];
+@@ -41533,6 +41535,7 @@ static void snap_drain(int strict) {
+     while (![g_snap_ev waitUntilSignaledValue:v timeoutMS:10000]) {
+         if (strict) MDIE("present snapshots: GPU did not drain within 10 s");
+     }
++    fga_drain();
+     fgw_retire_drain();
+ }
+ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken);
+@@ -41674,11 +41677,11 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+     cb_end(cb, nil);
+     MTL4CommitOptions *o = nil;
+     if (g_snap[k].gen_ok && g_fg_heap) {
+-        o = [MTL4CommitOptions new]; id<MTL4CounterHeap> heap = g_fg_heap; int slot = k; NSUInteger gw = dst.width, gh = dst.height;
++        o = [MTL4CommitOptions new]; id<MTL4CounterHeap> heap = g_fg_heap; int slot = k, job = g_snap[k].job != 0; NSUInteger gw = dst.width, gh = dst.height;
+         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+             if (f.error) { MLOG("[RED] frame generation: %s", f.error.description.UTF8String); return; }
+             NSData *r = [heap resolveCounterRange:NSMakeRange(2 * slot, 2)]; const uint64_t *ts = r.bytes;
+-            if (ts && ts[1] > ts[0]) fg_gpu_note((ts[1] - ts[0]) * (1.0 / (double)[g_dev queryTimestampFrequency]), gw, gh);
++            if (ts && ts[1] > ts[0]) { double sec = (ts[1] - ts[0]) * (1.0 / (double)[g_dev queryTimestampFrequency]); if (job) g_fga_st.in_gpu = sec; else fg_gpu_note(sec, gw, gh); }
+         }];
+     }
+     uint64_t v = ++g_snap_v;
+@@ -41701,6 +41704,7 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+         q4_commit_slow(elapsed, "snap_take (snapshot copy)");
+     }
+     g_snap[k].ev = v;
++    fga_kick(v);   // DM_FRAMEGEN_ENGINE: the generated picture's job starts when this copy has run
+     if (out_tex) *out_tex = dst;
+     return g_snap[k].serial;
+ }
+@@ -41766,7 +41770,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+     }
+     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, (void *)CFBridgingRetain(src), period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0, !ss && !ev_val && on_sub_thread() ? g_fence : 0, 0, NULL, flags};
+     if (crop && !(ss && whole)) memcpy(it->crop, crop, sizeof it->crop);   // (a snapshot that holds the crop alone is shown whole) The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
+-    if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); }
++    if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); it->job = g_snap[slot].job; }
+     uint64_t tk = ++g_pq_in;
+     g_pres_tin[tk % PRING] = it->t_in;
+     g_pres_frm[tk % PRING] = it->frame;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -650,10 +650,10 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     for (int i = 0; i < SNAP_MAX; i++) {
+         g_snap[i].tex = nil; g_snap[i].old = nil; g_snap[i].gen = nil; g_snap[i].gen_old = nil;
+         for (int l = 0; l < FGW_LEVELS; l++) { g_snap[i].pyr[l] = nil; g_snap[i].pyr_old[l] = nil; }
+-        g_snap[i].serial = 0; g_snap[i].gen_serial = 0; g_snap[i].seq = 0; g_snap[i].gen_ok = 0;
++        g_snap[i].serial = 0; g_snap[i].gen_serial = 0; g_snap[i].seq = 0; g_snap[i].gen_ok = 0; g_snap[i].job = 0;
+         g_snap_alloc[i] = nil; g_snap_cb[i] = nil;
+     }
+-    g_fg_mode = -1;
++    g_fg_mode = -1; fga_teardown();
+     g_fg_heap = nil; g_fg_tsbuf = nil; g_fg_gpu_last = 0; g_fg_seq = 0; g_fg_warm = 0; g_fg_made = 0; g_fg_resets = 0;
+     g_fg_scale_pso = nil; g_fg_scale_fmt = 0; g_fg_scale_args = nil; g_fg_scale_samp = nil;
+     for (int i = 0; i < SNAP_MAX; i++) { g_fg_uv[i] = nil; g_fgw_params[i] = nil; }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -25,7 +25,7 @@ $(MSL_H): $(wildcard ../msl/*.metal) ../tools/host_msl.py host_msl_force
+ 	$(MAKE) -C ../../host host_msl GAME=$(GAME)
+ .PHONY: host_msl_force
+ host_msl_force:
+-FW=-framework Metal -framework MetalFX -framework Foundation -framework IOKit -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
++FW=-framework Metal -framework MetalFX -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOKit -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
+ # Host crash.c is linked in as well: the write-protect unit tests go through the same page-fault hook as production
+ # Tests that #include nvn_mtl.m link the rest of the NVN layer beside it (hle_nvn.c: memory pools, sparse pools, serials) and the host's large stack, with weak stubs of what they need of the host (t_host_stubs.c)
+ MTL_T_DEP=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+@@ -614,6 +614,8 @@ t_framegen: $(OBJ_DIR)/t/t_framegen.m.o $(MTL_T_NOHLE_OBJ)
+ check_t_framegen: t_framegen
+ 	MTL_DEBUG_LAYER=1 ./t_framegen
+ 	MTL_DEBUG_LAYER=1 ./t_framegen size
++	MTL_DEBUG_LAYER=1 ./t_framegen jobs
++	MTL_DEBUG_LAYER=1 ./t_framegen real
+ .PHONY: check_t_present_snap
+ check_t_present_snap: t_present_snap
+ 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap suspend
+diff --git a/dm/gfx/tests/t_framegen.m b/dm/gfx/tests/t_framegen.m
+--- a/dm/gfx/tests/t_framegen.m
++++ b/dm/gfx/tests/t_framegen.m
+@@ -94,7 +94,8 @@ static void bright_d(id<MTLTexture> t, int d, int *lo, int *hi, int *still) {
+     }
+ }
+ static void bright(id<MTLTexture> t, int *lo, int *hi, int *still) { bright_d(t, 1, lo, hi, still); }
+-static void copied(void) { snap_commit_wait(g_snap_v); [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]; }
++static void copied(void) { snap_commit_wait(g_snap_v); [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]; fga_drain(); }
++static void snap_drain_gpu(void) { snap_commit_wait(g_snap_v); [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]; }   // the copies, not the jobs behind them
+ static int last_slot(void) { return (int)((g_snap_next + (uint64_t)g_snap_n - 1) % (uint64_t)g_snap_n); }
+ @interface TUpdate : NSObject
+ @property (nonatomic, strong) id<CAMetalDrawable> drawable;
+@@ -103,14 +104,15 @@ @interface TUpdate : NSObject
+ @implementation TUpdate
+ @end
+ static double g_t = 100, g_tick_ms;
+-static uint64_t tick(void) {
+-    TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1 / 60.0;
++static id<CAMetalDrawable> g_tick_dr;   // the next tick's drawable, taken ahead (pace_case)
++static uint64_t tick(void) { @autoreleasepool {   // (a drawable goes back to its layer with its pool: without one the next waits a second for it)
++    TUpdate *u = [TUpdate new]; u.drawable = g_tick_dr ?: [g_test_layer nextDrawable]; g_tick_dr = nil; u.targetPresentationTimestamp = g_t; g_t += 1 / 60.0;
+     uint64_t n = g_present_n; g_present_ser = 0;
+     uint64_t t0 = now_ns();
+     [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_test_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
+     g_tick_ms = (now_ns() - t0) / 1e6;
+     return g_present_n != n ? g_present_ser : 0;
+-}
++} }
+ static void steady(int i0, int n) { for (int i = 0; i < n; i++) { tex_t t = frame(i0 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); } }
+ 
+ static int size_case(void) {
+@@ -143,7 +145,30 @@ static float sb_noise(float x, float y, float sc) {
+     return (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
+ }
+ static int sb_shear(void) { static int v = -1; if (v < 0) v = getenv("STAB_SHEAR") != NULL && atoi(getenv("STAB_SHEAR")) != 0; return v; }
++// STAB_IMAGE=<file>: a picture of your own instead of the noise (repeated by mirroring, pixel for pixel), STAB_TURN=<degrees> and STAB_ZOOM=<percent> a frame with the pan
++static uint8_t *g_simg; static int g_siw, g_sih; static float g_spd = 1, g_sturn, g_szoom;
++static uint8_t *png_rgba(const char *f, int *w, int *h) {
++    CGImageSourceRef is = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:@(f)], NULL); CGImageRef im = is ? CGImageSourceCreateImageAtIndex(is, 0, NULL) : NULL; if (!im) die("frame generation test: cannot read %s", f);
++    *w = (int)CGImageGetWidth(im); *h = (int)CGImageGetHeight(im); uint8_t *p = calloc((size_t)*w * (size_t)*h, 4);
++    CGContextRef c = CGBitmapContextCreate(p, (size_t)*w, (size_t)*h, 8, (size_t)*w * 4, CGImageGetColorSpace(im), (CGBitmapInfo)kCGImageAlphaNoneSkipLast); if (!c) die("frame generation test: cannot draw %s", f);
++    CGContextDrawImage(c, CGRectMake(0, 0, *w, *h), im); CGContextRelease(c); CGImageRelease(im); CFRelease(is); return p;
++}
++static void sb_image_load(void) {
++    const char *f = getenv("STAB_IMAGE"), *t = getenv("STAB_TURN"), *z = getenv("STAB_ZOOM"); g_sturn = t ? (float)atof(t) : 0; g_szoom = z ? (float)atof(z) : 0; if (!f || g_simg) return;
++    g_simg = png_rgba(f, &g_siw, &g_sih);
++}
++static const uint8_t *sb_texel(int x, int y) {
++    int w2 = 2 * g_siw, h2 = 2 * g_sih; x = ((x % w2) + w2) % w2; y = ((y % h2) + h2) % h2; if (x >= g_siw) x = w2 - 1 - x; if (y >= g_sih) y = h2 - 1 - y;
++    return g_simg + 4 * ((size_t)y * g_siw + x);
++}
+ static void sb_scene(float ox, float x, float y, float *r, float *g, float *b) {
++    if (g_simg) {
++        float t = ox / g_spd, a = t * g_sturn * (float)M_PI / 180, z = 1 / (1 + t * g_szoom / 100), cx = x - g_sw / 2, cy = y - g_sh / 2;
++        float u = (cosf(a) * cx - sinf(a) * cy) * z + g_sw / 2 + ox, v = (sinf(a) * cx + cosf(a) * cy) * z + g_sh / 2, fx = u - floorf(u), fy = v - floorf(v), o[3]; int ix = (int)floorf(u), iy = (int)floorf(v);
++        const uint8_t *p = sb_texel(ix, iy), *q = sb_texel(ix + 1, iy), *m = sb_texel(ix, iy + 1), *n = sb_texel(ix + 1, iy + 1);
++        for (int c = 0; c < 3; c++) o[c] = ((p[c] * (1 - fx) + q[c] * fx) * (1 - fy) + (m[c] * (1 - fx) + n[c] * fx) * fy) / 255;
++        *r = o[0]; *g = o[1]; *b = o[2]; return;
++    }
+     float u = x + ox * (sb_shear() ? 0.4f + 1.2f * y / g_sh : 1.0f);
+     float n1 = sb_noise(u, y, 64), n2 = sb_noise(u + 1000, y, 12), n3 = sb_noise(u + 2000, y, 3);
+     *r = 0.15f + 0.5f * n1 + 0.25f * n3; *g = 0.2f + 0.35f * n2 + 0.3f * n1; *b = 0.1f + 0.3f * n3 + 0.2f * n2;
+@@ -161,8 +186,9 @@ static void sb_pixel(float ox, int x, int y, uint8_t *px) {
+     px[0] = (uint8_t)fminf(255, r * 255 + 0.5f); px[1] = (uint8_t)fminf(255, g * 255 + 0.5f); px[2] = (uint8_t)fminf(255, b * 255 + 0.5f); px[3] = 255;
+ }
+ static uint8_t *sb_image(float ox) { uint8_t *p = malloc((size_t)g_sw * g_sh * 4); for (int y = 0; y < g_sh; y++) for (int x = 0; x < g_sw; x++) sb_pixel(ox, x, y, p + 4 * ((size_t)y * g_sw + x)); return p; }
+-static tex_t sb_tex(float ox, int i) {
+-    uint8_t *p = sb_image(ox);
++static tex_t rgba_tex(uint8_t *p, int i);
++static tex_t sb_tex(float ox, int i) { return rgba_tex(sb_image(ox), i); }
++static tex_t rgba_tex(uint8_t *p, int i) {
+     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)g_sw height:(NSUInteger)g_sh mipmapped:NO];
+     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead; id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+     [mt replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)g_sw, (NSUInteger)g_sh) mipmapLevel:0 withBytes:p bytesPerRow:(NSUInteger)g_sw * 4]; free(p);
+@@ -181,23 +207,39 @@ static double sb_luma(const uint8_t *p, int x, int y) {
+     size_t o = 4 * ((size_t)y * g_sw + x);
+     return (0.299 * p[o] + 0.587 * p[o + 1] + 0.114 * p[o + 2]) / 255.0;
+ }
++// With DM_FRAMEGEN_ENGINE other than gpu: presents of t until its session is there (0 when this Mac has none)
++static int off_gpu_session(tex_t *t) {
++    g_fga_any_size = 1;
++    for (int i = 0; i < 1500; i++) {
++        present_enqueue(t, 1 / 30.0, NULL, 0, 0, NULL); if (g_dm_present_link) { tick(); tick(); } else mtl_present_flush();
++        copied();
++        if (g_fga && !atomic_load(&g_fga_setting)) return 1;
++        if (atomic_load(&g_fga_state) != FGA_ON) return 0;
++        usleep(20000);
++    }
++    return 0;
++}
++static int made(int k) { uint64_t job = g_snap[k].job; return !job || atomic_load(&g_fga_end[job % FGA_END]) == (job << 1 | 1); }   // slot k's generated picture is there
++static double frame_gpu_ms(void) { return g_snap[last_slot()].job ? g_fga_st.in_gpu * 1e3 + g_fga_st.gpu[(g_fga_st.n + 599) % 600] : g_fg_gpu_last * 1e3; }
+ static int stab_case(void) {
+     const char *se = getenv("STAB_SIZE"); if (se) sscanf(se, "%dx%d", &g_sw, &g_sh);
+     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
+-    mtl_init();
++    sb_image_load(); mtl_init();
+     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+     mtl_present_layer(g_sw, g_sh);
++    if (fg_engine() != FG_ENGINE_GPU) { tex_t t = sb_tex(0, 900); if (!off_gpu_session(&t)) { printf("stab: %s does not start here\n", getenv("DM_FRAMEGEN_ENGINE")); return 0; } }
+     const char *e = getenv("STAB_SPEEDS"); int sp[2] = {24, 96}; if (e) sscanf(e, "%d,%d", &sp[0], &sp[1]);
+     for (int run = 0; run < 2; run++) {
+-        float off = 0, prev_off = 0, obj = 0, prev_obj = 0;
++        float off = 0, prev_off = 0, obj = 0, prev_obj = 0; g_spd = (float)sp[run];
+         double es = 0, eh = 0, ep = 0, fl = 0, eo = 0, ea = 0, eheld = 0, mse_sum = 0, sharp_g = 0, sharp_i = 0;
+-        double gpus[32]; int ngpu = 0, n = 0, nf = 0; uint8_t *last = NULL;
+-        for (int i = 0; i < 16; i++) {
++        double gpus[32]; int ngpu = 0, n = 0, nf = 0, none = 0; uint8_t *last = NULL;
++        for (int i = 0; i < 22; i++) {
+             prev_off = off; off += sp[run]; prev_obj = obj; obj += 32;
+             g_sb_obj = obj; tex_t t = sb_tex(off, run * 100 + i);
+             present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied();
+-            int k = last_slot(); if (!g_snap[k].gen_ok || i < 5) continue;
+-            if (g_fg_gpu_last > 0 && ngpu < 32) gpus[ngpu++] = g_fg_gpu_last * 1e3;
++            int k = last_slot(); if (!g_snap[k].gen_ok || i < 11) continue;   // the HUD has been there for a while
++            if (!made(k)) { none++; continue; }   // the job left this present without one
++            if (frame_gpu_ms() > 0 && ngpu < 32) gpus[ngpu++] = frame_gpu_ms();
+             g_sb_obj = obj; uint8_t *cur = sb_image(off); g_sb_obj = prev_obj; uint8_t *prv = sb_image(prev_off);
+             g_sb_obj = (obj + prev_obj) / 2; uint8_t *g = sb_read(g_snap[k].gen), *ideal = sb_image((off + prev_off) / 2);
+             double s = 0, h = 0, pl = 0, ob = 0, oa = 0, mse = 0, sg = 0, si = 0;
+@@ -229,6 +271,10 @@ static int stab_case(void) {
+                 for (int y = 30; y < 90; y++) for (int x = 40; x < 300; x++) { size_t o = 4 * ((size_t)y * g_sw + x); f += fabs(g[o] - last[o]) / 255.0; nn++; }
+                 fl += f / nn; nf++;
+             }
++            const char *dump = getenv("STAB_DUMP");   // <folder>: the last generated picture and the ideal one, as raw RGBA
++            if (dump && i == 21) for (int w = 0; w < 2; w++) {
++                char f[600]; snprintf(f, sizeof f, "%s/%s_%d_%dx%d.rgba", dump, w ? "ideal" : "made", sp[run], g_sw, g_sh); FILE *o = fopen(f, "wb"); if (o) { fwrite(w ? ideal : g, 4, (size_t)g_sw * g_sh, o); fclose(o); }
++            }
+             free(cur); free(prv); free(last); last = g; free(ideal);
+         }
+         free(last);
+@@ -238,6 +284,7 @@ static int stab_case(void) {
+         double sharp = sharp_i > 0 ? sharp_g / sharp_i : 0;
+         printf("stab[%dx%d%s] %3d px/f: PSNR %.2f dB, sharpness %.2f, scene_err %.4f, HUD_err %.4f (flicker %.4f), panel_err %.4f, obj_err %.4f (art %.4f), held30 %.1f%%, GPU_p50 %.2f ms\n",
+                g_sw, g_sh, sb_shear() ? " shear" : "", sp[run], psnr, sharp, es / n, eh / n, nf ? fl / nf : 0, ep / n, eo / n, ea / n, 100 * eheld / n, gpu_p50);
++        if (none) printf("stab: %d of 11 presents were left without a generated picture (cuts %llu, unchanged %llu, failed %llu so far)\n", none, (unsigned long long)g_fga_st.cuts, (unsigned long long)g_fga_st.same, (unsigned long long)g_fga_st.failed);
+         g_fg_warm = 0;
+     }
+     mtl_drain(); return 0;
+@@ -263,7 +310,277 @@ static int bench_case(void) {
+     mtl_drain(); return 0;
+ }
+ 
++// ---------- DM_FRAMEGEN_ENGINE: the pictures made apart from the snapshot (nvn_fga.inc) ----------
++// "t_framegen jobs": the rules, with a maker of the test's own, so that it runs on a Mac without VideoToolbox's
++static _Atomic int st_ms, st_open_ms, st_fail, st_no_open, st_runs, st_opens;   // how long run and open take, and whether they fail
++static dispatch_semaphore_t st_gate;   // run waits for it (NULL: does not)
++static int st_open(fga_ses *s, char *why, size_t n) {
++    atomic_fetch_add(&st_opens, 1); usleep((useconds_t)atomic_load(&st_open_ms) * 1000);
++    if (atomic_load(&st_no_open)) { snprintf(why, n, "the test says so"); return 0; }
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:(s->w + 15) / 16 height:(s->h + 15) / 16 mipmapped:NO];
++    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
++    s->mv = [g_dev newTextureWithDescriptor:d]; s->pick = fgw_tex(MTLPixelFormatRG16Float, s->w / 2, s->h / 2);
++    return s->mv && s->pick && fga_buffer(s, &s->out, &s->oy, &s->oc);
++}
++static int st_run(fga_ses *s, int cur, int prev, uint64_t seq, char *why, size_t n) {   // what a search says of frame()'s square: 16 pixels a present; and the present's own picture as the whole one
++    (void)prev; int trial = seq <= FGA_TRIAL && !g_fga; if (!trial) atomic_fetch_add(&st_runs, 1);
++    if (!trial && st_gate) dispatch_semaphore_wait(st_gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
++    if (!trial) usleep((useconds_t)atomic_load(&st_ms) * 1000);
++    if (!trial && atomic_load(&st_fail)) { snprintf(why, n, "the test says so"); return 0; }
++    CVPixelBufferLockBaseAddress(s->in[cur], kCVPixelBufferLock_ReadOnly); CVPixelBufferLockBaseAddress(s->out, 0);
++    for (size_t p = 0; p < 2; p++) for (size_t y = 0, b = CVPixelBufferGetBytesPerRowOfPlane(s->out, p); y < CVPixelBufferGetHeightOfPlane(s->out, p); y++)
++        memcpy((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(s->out, p) + y * b, (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(s->in[cur], p) + y * b, b);
++    const uint8_t *l = CVPixelBufferGetBaseAddressOfPlane(s->in[cur], 0); size_t row = CVPixelBufferGetBytesPerRowOfPlane(s->in[cur], 0), w = s->mv.width, h = s->mv.height; __fp16 *v = calloc(w * h, 8);
++    for (size_t y = 0; y < s->h; y++) for (size_t x = 0; x < s->w; x++) if (l[y * row + x] > 128 && x < STILL * s->w / W - 4) v[4 * (y / 16 * w + x / 16)] = v[4 * (y / 16 * w + x / 16) + 2] = (__fp16)(-16.0 * s->w / W);
++    [s->mv replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:v bytesPerRow:w * 8]; free(v); s->all[0] = s->all[1] = 0;
++    CVPixelBufferUnlockBaseAddress(s->out, 0); CVPixelBufferUnlockBaseAddress(s->in[cur], kCVPixelBufferLock_ReadOnly); return 1;
++}
++static void st_close(fga_ses *s) { (void)s; }
++static void show_kind(tex_t t, double period, uint64_t *own, uint64_t *gen) { present_enqueue(&t, period, NULL, 0, 0, NULL); int k = last_slot(); *own = g_snap[k].serial; *gen = g_snap[k].gen_ok ? g_snap[k].gen_serial : 0; }
++static void fga_reset(int engine) {   // as a new run starts, with the test's makers
++    fga_drain(); while (atomic_load(&g_fga_setting)) usleep(1000);
++    fga_teardown(); g_fg_engine = engine; dispatch_sync(fga_queue(0), ^{});
++}
++static void in_step(int i0, int n) { for (int i = 0; i < n; i++) { uint64_t o, g; show_kind(frame(i0 + i), 1 / 30.0, &o, &g); copied(); tick(); tick(); } }
++static int jobs_case(void) {
++    alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); unsetenv("DM_FRAMEGEN_ENGINE");
++    int bad = 0;
++    CHECK("jobs: values of DM_FRAMEGEN_ENGINE", fg_engine_parse(NULL, &bad) == FG_ENGINE_GPU && !bad && fg_engine_parse("", &bad) == FG_ENGINE_GPU && !bad && fg_engine_parse("gpu", &bad) == FG_ENGINE_GPU && !bad &&
++          fg_engine_parse("media", &bad) == FG_ENGINE_MEDIA && !bad && fg_engine_parse("ane", &bad) == FG_ENGINE_ANE && !bad && fg_engine_parse("auto", &bad) == FG_ENGINE_AUTO && !bad && fg_engine_parse("npu", &bad) == FG_ENGINE_GPU && bad);
++    NSUInteger w, h; fga_size(1280, 720, &w, &h); int sz = w == 1280 && h == 720; fga_size(1920, 1080, &w, &h); sz &= w == 1280 && h == 720; fga_size(1001, 563, &w, &h); sz &= w == 1000 && h == 562;
++    fga_size(2560, 1080, &w, &h); sz &= w * h <= FGA_MAX_PIXELS && w * h > FGA_MAX_PIXELS * 9 / 10 && !(w & 1) && !(h & 1); CHECK("jobs: 420v picture's size", sz);
++    mtl_init();
++    g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++    mtl_present_layer(W, H);
++    fga_maker media = {"test's search", 0, st_open, st_run, st_close}, whole = {"test's interpolator", 1, st_open, st_run, st_close}; g_fga_media = media; g_fga_ane = whole;
++    g_fg_engine = FG_ENGINE_MEDIA;
++    pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 1; pthread_mutex_unlock(&g_pq_mu);
++    CAMetalLayer *link_layer = [CAMetalLayer layer]; link_layer.device = g_dev; g_test_link = [[CAMetalDisplayLink alloc] initWithMetalLayer:link_layer]; g_dm_present_link = 1; g_link_started = 1;
++    uint64_t own, gen, a, b;
++
++    // The session is made elsewhere: no present waits for it, and they show their own pictures
++    atomic_store(&st_open_ms, 1000); uint64_t t0 = now_ns(); double most = 0; int none = 1;
++    for (int i = 0; i < 4; i++) { uint64_t e0 = now_ns(); show_kind(frame(i), 1 / 30.0, &own, &gen); most = fmax(most, (now_ns() - e0) / 1e6); none &= !gen; copied(); none &= tick() == own; tick(); }
++    CHECK("jobs: presents do not wait for the session", none && (now_ns() - t0) / 1e6 < 900 && most < 300 && atomic_load(&st_opens) == 1);
++    while (atomic_load(&g_fga_setting)) usleep(1000);
++    atomic_store(&st_open_ms, 0);
++
++    // The picture: halfway, at the right size and format, on the first tick, then the present's own
++    in_step(0, 2 + FGA_WARM); in_step(4, 4); int ok = 1, where = 1;
++    for (int i = 8; i < 14; i++) {
++        show_kind(frame(i), 1 / 30.0, &own, &gen); copied(); int k = last_slot(), lo, hi, still; ok &= gen && made(k); a = tick(); b = tick(); ok &= a == gen && b == own;
++        bright(g_snap[k].gen, &lo, &hi, &still); int want = (square_x(i - 1) + square_x(i)) / 2; if (square_x(i) < square_x(i - 1)) continue;   // (the square starts again on the left)
++        if (abs(lo - want) > 2 || abs(hi - (want + SQ - 1)) > 2 || !still) { where = 0; printf("jobs: square at %d..%d (halfway %d..%d), still square %s\n", lo, hi, want, want + SQ - 1, still ? "in place" : "moved"); }
++    }
++    CHECK("jobs: generated picture on the first tick, then the present's own", ok); CHECK("jobs: moving square is halfway, still square stays", where);
++    CHECK("jobs: the GPU's search is not used", g_fg_made == 0 && !g_fgw_msel);
++    CHECK("jobs: time in the snapshot's command buffer is measured", g_fga_st.in_gpu > 0 && g_fga_st.in_gpu < 0.5);
++
++    // Unchanged and cut: nothing to make, nobody waits, nobody is late
++    int runs = atomic_load(&st_runs); uint64_t late = g_fga_st.late, waits = g_fga_st.waits;
++    show_kind(frame(13), 1 / 30.0, &own, &gen); copied(); a = tick(); b = tick();
++    CHECK("jobs: unchanged picture makes no work", gen && a == own && !b && atomic_load(&st_runs) == runs && g_fga_st.same == 1);
++    show_kind(frame_fmt(3, MTLPixelFormatRGBA8Unorm, 0xe0, 0xd0, 0xf0), 1 / 30.0, &own, &gen); copied(); a = tick(); b = tick();
++    CHECK("jobs: nothing between two scenes", gen && a == own && !b && atomic_load(&st_runs) == runs && g_fga_st.cuts == 1);
++    CHECK("jobs: neither is late", g_fga_st.late == late && g_fga_st.waits == waits && !g_fga_bits);
++    in_step(14, 6);
++
++    // Not ready for its tick: the present stays queued for one tick, once, then shows its own picture; the work that comes too late is not shown
++    st_gate = dispatch_semaphore_create(0); show_kind(frame(20), 1 / 30.0, &own, &gen); snap_drain_gpu(); a = tick(); dispatch_semaphore_signal(st_gate); fga_drain(); uint64_t c1 = tick(), c2 = tick();
++    CHECK("jobs: a picture that is not ready is waited for, once", gen && !a && c1 == gen && c2 == own && g_fga_st.waits == waits + 1 && g_fga_st.late == late);
++    show_kind(frame(21), 1 / 30.0, &own, &gen); snap_drain_gpu(); a = tick(); b = tick(); dispatch_semaphore_signal(st_gate); fga_drain();
++    CHECK("jobs: the next late one shows its own picture", gen && a == own && !b && g_fga_st.late == late + 1 && g_fga_st.waits == waits + 1);
++    show_kind(frame(22), 1 / 30.0, &own, &gen); dispatch_semaphore_signal(st_gate); copied(); a = tick(); b = tick(); CHECK("jobs: the next one is in time again", a == gen && b == own);
++    double ms = 0; for (int i = 0; i < 6; i++) { uint64_t e0 = now_ns(); show_kind(frame(23 + i), 1 / 30.0, &own, &gen); ms = fmax(ms, (now_ns() - e0) / 1e6); snap_drain_gpu(); tick(); ms = fmax(ms, g_tick_ms); tick(); ms = fmax(ms, g_tick_ms); }
++    CHECK("jobs: a stuck maker blocks neither the presents nor the display link", ms < 60);
++    printf("jobs: late %llu, ticks waited %llu, bits %x\n", (unsigned long long)g_fga_st.late, (unsigned long long)g_fga_st.waits, g_fga_bits); CHECK("jobs: repeated lateness stops it for a while", fga_paused() && g_fga_pauses == 1 && atomic_load(&g_fga_state) == FGA_ON);
++    for (int i = 0; i < 12; i++) dispatch_semaphore_signal(st_gate);
++    for (int i = 0; i < 8; i++) tick();
++    fga_drain(); st_gate = nil; runs = atomic_load(&st_runs); none = 1;
++    for (int i = 0; i < 4; i++) { show_kind(frame(30 + i), 1 / 30.0, &own, &gen); copied(); none &= !gen && tick() == own; tick(); }
++    CHECK("jobs: meanwhile frames are the game's, with no work", none && atomic_load(&st_runs) == runs);
++    atomic_store(&g_fga_pause_until, 0); in_step(34, 5); show_kind(frame(39), 1 / 30.0, &own, &gen); copied(); a = tick(); tick();
++    CHECK("jobs: then it is tried again", gen && a == gen && g_fga_pause_ns == 2 * FGA_PAUSE_NS);
++
++    // Failures
++    atomic_store(&st_fail, 1); none = 1; for (int i = 0; i < 3; i++) { show_kind(frame(40 + i), 1 / 30.0, &own, &gen); copied(); none &= tick() == own; tick(); }
++    CHECK("jobs: a failure shows the present's own picture, three stop it", none && fga_paused() && g_fga_st.failed == 3); atomic_store(&st_fail, 0); atomic_store(&g_fga_pause_until, 0);
++
++    // Memory pressure lets the session go
++    in_step(44, 3); int had = g_fga != NULL; atomic_store(&g_mp_cur, 2); show_kind(frame(47), 1 / 30.0, &own, &gen); copied(); tick(); tick();
++    CHECK("jobs: memory pressure lets the session go", had && !gen && !g_fga && fga_paused()); atomic_store(&g_mp_cur, 0); atomic_store(&g_fga_pause_until, 0);
++    in_step(48, 1); while (atomic_load(&g_fga_setting)) usleep(1000);
++    in_step(41, FGA_WARM); in_step(49, 4); show_kind(frame(53), 1 / 30.0, &own, &gen); copied(); a = tick(); tick(); CHECK("jobs: and a new one comes", gen && a == gen);
++
++    // Another size: the session goes on with scaled pictures, then one of that size takes over
++    g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2); int opens = atomic_load(&st_opens), half = 1;
++    in_step(54, 2);
++    for (int i = 56; i < 60; i++) { show_kind(frame(i), 1 / 30.0, &own, &gen); copied(); int k = last_slot(); half &= gen && made(k) && g_snap[k].gen.width == W / 2 && g_fga->w == W; tick(); tick(); }
++    CHECK("jobs: a new size goes on in the old session", half && atomic_load(&st_opens) == opens);
++    for (int i = 60; i < 60 + FGA_SETTLE; i++) in_step(i, 1);
++    while (atomic_load(&g_fga_setting)) usleep(1000);
++    in_step(90, 3); show_kind(frame(93), 1 / 30.0, &own, &gen); copied(); { int k = last_slot(), lo, hi, still; bright_d(g_snap[k].gen, 2, &lo, &hi, &still); int want = (square_x(92) + square_x(93)) / 4;
++        CHECK("jobs: and in its own once the size has settled", atomic_load(&st_opens) == opens + 1 && g_fga->w == W / 2 && made(k) && abs(lo - want) <= 2 && abs(hi - (want + SQ / 2 - 1)) <= 2 && still); }
++    tick(); tick(); copied(); NSUInteger resident = g_snap_res.allocationCount; in_step(94, 3);
++    CHECK("jobs: the old session's pictures leave the residency set", g_snap_res.allocationCount == resident && g_fgw_retire_n == 0);
++    g_test_layer.drawableSize = CGSizeMake(W, H);
++
++    // Formats, through 420v and back (the whole-picture maker gives the present's own picture): an even colour in every format, and a float swapchain is left alone
++    fga_reset(FG_ENGINE_ANE); const MTLPixelFormat pf[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGB10A2Unorm}; const uint8_t bg[3] = {200, 90, 40}; int far = 0, all = 1;
++    in_step(0, 1); while (atomic_load(&g_fga_setting)) usleep(1000);
++    for (int f = 0; f < 4; f++) for (int i = 0; i < 3; i++) {
++        show_kind(frame_fmt(i, pf[f], bg[0], bg[1], bg[2]), 1 / 30.0, &own, &gen); copied(); int k = last_slot(); tick(); tick(); if (i < 2) continue;
++        double c[3]; all &= gen && made(k) && present_read_rgb(g_snap[k].gen, MTLPixelFormatBGRA8Unorm, W, H, 8, 8, c); for (int j = 0; j < 3; j++) far = MAX(far, (int)lround(fabs(c[j] - bg[j])));
++    }
++    printf("jobs: 420v and back: at most %d of 255 off\n", far); CHECK("jobs: formats go through 420v and back", all && far <= 3);
++
++    // Nothing starts: ane leaves the frames alone, auto lets the GPU make them
++    atomic_store(&st_no_open, 1); fga_reset(FG_ENGINE_MEDIA); in_step(0, 1); while (atomic_load(&g_fga_setting)) usleep(1000);
++    show_kind(frame(1), 1 / 30.0, &own, &gen); copied(); show_kind(frame(2), 1 / 30.0, &own, &gen); copied(); CHECK("jobs: media that does not start leaves the frames alone", !gen && atomic_load(&g_fga_state) == FGA_TO_NONE && !g_fg_made);
++    for (int i = 0; i < 6; i++) tick();
++    opens = atomic_load(&st_opens); fga_reset(FG_ENGINE_AUTO); in_step(0, 1); while (atomic_load(&g_fga_setting)) usleep(1000);
++    in_step(1, 3); show_kind(frame(4), 1 / 30.0, &own, &gen); copied(); a = tick(); b = tick();
++    CHECK("jobs: auto tries both, then the GPU makes them", atomic_load(&st_opens) == opens + 2 && atomic_load(&g_fga_state) == FGA_TO_GPU && gen && a == gen && b == own && g_fg_made > 0 && !g_snap[last_slot()].job);
++    atomic_store(&st_no_open, 0);
++
++    // A whole picture is not for a present larger than it
++    fga_reset(FG_ENGINE_ANE); CHECK("jobs: ane is not for presents over 1280x720", fga_too_big(1920, 1080) && !fga_too_big(1280, 720)); g_fg_engine = FG_ENGINE_MEDIA; CHECK("jobs: media is", !fga_too_big(1920, 1080));
++
++    fga_reset(FG_ENGINE_GPU); present_drop_for_suspend(); mtl_drain();
++    printf("frame generation jobs: %d checks, %d failed\n", checks, failed); return failed != 0;
++}
++
++// "t_framegen real": the makers of this Mac, where they start: the square halfway, the still one in place
++static int real_case(void) {
++    alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
++    mtl_init();
++    g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++    mtl_present_layer(W, H);
++    for (int e = FG_ENGINE_MEDIA; e <= FG_ENGINE_ANE; e++) {
++        fga_reset(e); const char *name = e == FG_ENGINE_MEDIA ? "media" : "ane"; tex_t t = frame(0);
++        if (!off_gpu_session(&t)) { printf("real: %s does not start on this Mac: not tested\n", name); continue; }
++        int near = 0, n = 0, stay = 1;
++        for (int i = 1; i < 16; i++) {
++            tex_t f = frame(i); present_enqueue(&f, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); int k = last_slot(), lo, hi, still; if (square_x(i) < square_x(i - 1) || !made(k)) continue;
++            bright(g_snap[k].gen, &lo, &hi, &still); int want = (square_x(i - 1) + square_x(i)) / 2, ok = abs(lo - want) <= 2 && abs(hi - (want + SQ - 1)) <= 2; near += ok; n++; stay &= still;
++            if (!ok || !still) printf("real: %s: square at %d..%d (halfway %d..%d), still square %s\n", name, lo, hi, want, want + SQ - 1, still ? "in place" : "moved");
++        }
++        char m[80]; snprintf(m, sizeof m, "real: %s: moving square is halfway", name); CHECK(m, n >= 10 && near == n); snprintf(m, sizeof m, "real: %s: still square stays", name); CHECK(m, stay);
++    }
++    fga_reset(FG_ENGINE_GPU); mtl_drain(); printf("frame generation real: %d checks, %d failed\n", checks, failed); return failed != 0;
++}
++
++// "t_framegen engines": the engines side by side on a pan of 24 pixels a present (at 1280 wide), 30 presents a second as a game makes them (a chip's blocks run slower when they are asked
++// less often): the maker's time, the GPU's, and how near the picture is to the one truly halfway. STAB_SIZE for another size than the two, STAB_IMAGE for a picture of your own
++static double pct(double *v, int n, int p) { for (int a = 1; a < n; a++) { double x = v[a]; int b = a - 1; while (b >= 0 && v[b] > x) { v[b + 1] = v[b]; b--; } v[b + 1] = x; } return n ? v[(n - 1) * p / 100] : 0; }
++static double footprint_mb(void) { task_vm_info_data_t v; mach_msg_type_number_t c = TASK_VM_INFO_COUNT; return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &c) == KERN_SUCCESS ? v.phys_footprint / 1048576.0 : 0; }
++static int engines_case(void) {
++    enum { NP = 8, RUN = 150 }; int sizes[2][2] = {{1280, 720}, {1920, 1080}}, ns = 2; const char *se = getenv("STAB_SIZE"); if (se && sscanf(se, "%dx%d", &sizes[0][0], &sizes[0][1]) == 2) ns = 1;
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
++    sb_image_load(); mtl_init(); g_fga_any_size = 1; g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++    for (int z = 0; z < ns; z++) {
++        g_sw = sizes[z][0]; g_sh = sizes[z][1]; float step = 24.0f * g_sw / 1280; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
++        tex_t fr[NP]; for (int i = 0; i < NP; i++) { g_sb_obj = i * step; fr[i] = sb_tex(i * step, 1000 * (z + 1) + i); }
++        for (int e = FG_ENGINE_GPU; e <= FG_ENGINE_ANE; e++) {
++            fga_reset(e); static const char *const name[] = {"gpu", "media", "ane"}; double mb = footprint_mb();
++            if (e != FG_ENGINE_GPU && !off_gpu_session(&fr[0])) { printf("engines[%dx%d] %-5s: does not start here\n", g_sw, g_sh, name[e]); continue; }
++            double mk[RUN], gp[RUN], mse = 0, sg = 0, si = 0; int n = 0, m = 0, at = 0, dir = 1, before = 0; uint64_t next = now_ns();
++            for (int i = 0; i < RUN + 30; i++) {
++                before = at; at += dir; if (at == NP - 1 || at == 0) dir = -dir;
++                present_enqueue(&fr[at], 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); int k = last_slot();
++                if (i >= 30 && g_snap[k].gen_ok && made(k) && n < RUN) { mk[n] = e == FG_ENGINE_GPU ? 0 : g_fga_st.ms[(g_fga_st.n + 599) % 600]; gp[n++] = frame_gpu_ms(); }
++                if (i >= 30 && i < 40 && g_snap[k].gen_ok && made(k)) {
++                    uint8_t *g = sb_read(g_snap[k].gen), *t; g_sb_obj = (at + before) * step / 2; t = sb_image((at + before) * step / 2); m++; long c = 0; double q = 0, a = 0, b = 0;
++                    for (int y = 100; y < g_sh - 170; y++) for (int x = 60; x < g_sw - 60; x++) {
++                        size_t o = 4 * ((size_t)y * g_sw + x); for (int j = 0; j < 3; j++) { double d = (g[o + j] - t[o + j]) / 255.0; q += d * d / 3; }
++                        a += fabs(4 * sb_luma(g, x, y) - sb_luma(g, x - 1, y) - sb_luma(g, x + 1, y) - sb_luma(g, x, y - 1) - sb_luma(g, x, y + 1)); b += fabs(4 * sb_luma(t, x, y) - sb_luma(t, x - 1, y) - sb_luma(t, x + 1, y) - sb_luma(t, x, y - 1) - sb_luma(t, x, y + 1)); c++;
++                    }
++                    mse += q / c; sg += a / c; si += b / c; free(g); free(t); next = now_ns();
++                }
++                next += 33333333; uint64_t now = now_ns(); if (next > now) usleep((useconds_t)((next - now) / 1000)); else next = now;
++            }
++            printf("engines[%dx%d] %-5s: ", g_sw, g_sh, name[e]); if (e == FG_ENGINE_GPU) printf("maker none               "); else { double a = pct(mk, n, 50); printf("maker p50 %5.2f p95 %5.2f ms", a, pct(mk, n, 95)); }
++            { double a = pct(gp, n, 50); printf(", GPU p50 %5.2f p95 %5.2f ms, PSNR %.2f dB, sharpness %.2f, %+.0f MB in this process (%d pictures)\n", a, pct(gp, n, 95), m && mse > 0 ? 10 * log10(m / mse) : 0, si > 0 ? sg / si : 0, footprint_mb() - mb, n); }
++        }
++    }
++    fga_reset(FG_ENGINE_GPU); mtl_drain(); return 0;
++}
++
++// "t_framegen truth <folder>": a run of a game's consecutive pictures (its PNG files, by name; DM_NVN_SHOT writes them). Every other one is presented, and what each engine makes between two is
++// held against the one the game drew there. TRUTH_FROM: the first of the presents counted (10: the HUD has been still for a while)
++static int truth_case(const char *dir) {
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    NSMutableArray<NSString *> *f = [NSMutableArray array]; for (NSString *n in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:@(dir) error:NULL] sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) if ([n hasSuffix:@".png"]) [f addObject:n];
++    int n = (int)f.count, from = getenv("TRUTH_FROM") ? atoi(getenv("TRUTH_FROM")) : 10; if (n < 5) die("frame generation test: %d pictures in %s", n, dir);
++    uint8_t **px = calloc((size_t)n, sizeof *px); for (int i = 0; i < n; i++) px[i] = png_rgba([@(dir) stringByAppendingPathComponent:f[(NSUInteger)i]].fileSystemRepresentation, &g_sw, &g_sh);
++    mtl_init(); g_fga_any_size = 1; g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
++    tex_t *t = calloc((size_t)n, sizeof *t); size_t bytes = (size_t)g_sw * g_sh * 4;
++    for (int i = 0; i < n; i += 2) { uint8_t *c = malloc(bytes); memcpy(c, px[i], bytes); t[i] = rgba_tex(c, 7000 + i); }
++    for (int e = FG_ENGINE_GPU; e <= FG_ENGINE_ANE + 1; e++) {   // the last: the present before, held, as without frame generation
++        static const char *const name[] = {"gpu", "media", "ane", "held"}; int held = e > FG_ENGINE_ANE; fga_reset(held ? FG_ENGINE_GPU : e);
++        if (e != FG_ENGINE_GPU && !held && !off_gpu_session(&t[0])) { printf("truth: %s does not start here\n", name[e]); continue; }
++        double ps = 0, worst = 99, sg = 0, si = 0; int m = 0;
++        for (int i = 0; i < n; i += 2) {
++            present_enqueue(&t[i], 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); int k = last_slot(); if (i / 2 < from || (!held && (!g_snap[k].gen_ok || !made(k)))) continue;
++            uint8_t *g = held ? NULL : sb_read(g_snap[k].gen), *q = g ?: px[i - 2], *w = px[i - 1]; double se = 0;
++            for (int y = 1; y < g_sh - 1; y++) for (int x = 1; x < g_sw - 1; x++) {
++                size_t o = 4 * ((size_t)y * g_sw + x); for (int j = 0; j < 3; j++) { double d = (q[o + j] - w[o + j]) / 255.0; se += d * d / 3; }
++                if ((x ^ y) & 3) continue;
++                sg += fabs(4 * sb_luma(q, x, y) - sb_luma(q, x - 1, y) - sb_luma(q, x + 1, y) - sb_luma(q, x, y - 1) - sb_luma(q, x, y + 1)); si += fabs(4 * sb_luma(w, x, y) - sb_luma(w, x - 1, y) - sb_luma(w, x + 1, y) - sb_luma(w, x, y - 1) - sb_luma(w, x, y + 1));
++            }
++            double p = se > 0 ? fmin(10 * log10((double)(g_sw - 2) * (g_sh - 2) / se), 60) : 60; ps += p; worst = fmin(worst, p); m++;
++            const char *dump = getenv("STAB_DUMP"); if (dump && !held && i / 2 == from + 5) { char fn[600]; snprintf(fn, sizeof fn, "%s/%s_%dx%d.rgba", dump, name[e], g_sw, g_sh); FILE *o = fopen(fn, "wb"); if (o) { fwrite(g, 1, bytes, o); fclose(o); } }
++            free(g);
++        }
++        printf("truth[%dx%d] %-5s: PSNR %.2f dB on average, %.2f at worst, sharpness %.2f, %.2f ms of GPU (%d pictures)\n", g_sw, g_sh, name[e], m ? ps / m : 0, m ? worst : 0, si > 0 ? sg / si : 0, held ? 0 : frame_gpu_ms(), m);
++    }
++    fga_reset(FG_ENGINE_GPU); mtl_drain(); return 0;
++}
++
++// "t_framegen pace [ms]": what a game of 30 frames a second shows, tick by tick in real time: each frame is queued PACE_CPU ms (10) after its tick and its GPU work ends <ms> later (a gate on the
++// queue in front of its copy, so the GPU is not really busy). For no frame generation, media and ane: how many presents had their generated picture, and when the game's own picture was shown
++static int pace_case(double gpu_ms) {
++    enum { RUN = 240 }; const char *pe = getenv("PACE_CPU"); double cpu_ms = pe ? atof(pe) : 10; int none = getenv("PACE_OFF") != NULL;
++    setenv("DM_FRAMEGEN", none ? "0" : "1", 1); setenv("DM_PRESENT_SNAP", none ? "2" : "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
++    g_sw = 1280; g_sh = 720; sb_image_load(); mtl_init(); g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
++    tex_t fr[8]; for (int i = 0; i < 8; i++) { g_sb_obj = i * 24; fr[i] = sb_tex(i * 24, 3000 + i); }
++    pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 1; pthread_mutex_unlock(&g_pq_mu);
++    CAMetalLayer *link_layer = [CAMetalLayer layer]; link_layer.device = g_dev; g_test_link = [[CAMetalDisplayLink alloc] initWithMetalLayer:link_layer]; g_dm_present_link = 1; g_link_started = 1;
++    id<MTLSharedEvent> gate = [g_dev newSharedEvent]; uint64_t gv = 0; dispatch_queue_t q = dispatch_queue_create("gpu", DISPATCH_QUEUE_SERIAL);
++    for (int e = none ? 0 : FG_ENGINE_MEDIA; e <= (none ? 0 : FG_ENGINE_ANE); e++) {
++        const char *only = getenv("DM_FRAMEGEN_ENGINE"); if (only && *only && fg_engine_parse(only, NULL) != e) continue;
++        fga_reset(e); static const char *const name[] = {"none", "media", "ane"};
++        if (e && !off_gpu_session(&fr[0])) { printf("pace: %s does not start here\n", name[e]); continue; }
++        for (int i = 0; i < 6; i++) tick();
++        static uint64_t own[RUN], gen[RUN]; static double tin[RUN], shown[RUN], took[RUN]; static uint64_t job[RUN]; static int with[RUN]; int nq = 0, look = 0; memset(with, 0, sizeof with); memset(shown, 0, sizeof shown); g_fga_st.late = g_fga_st.waits = 0;
++        uint64_t t0 = now_ns(), tn = 0;
++        while (look < RUN && tn < 2 * RUN + 60) {
++            @autoreleasepool { g_tick_dr = [g_test_layer nextDrawable]; }
++            uint64_t at = t0 + tn * 16666667ull, now = now_ns(); if (at > now) usleep((useconds_t)((at - now) / 1000));
++            double tt = now_ns() / 1e6; uint64_t s = tick();   // what this tick showed: the generated picture or the own one of the oldest present not shown yet
++            if (s) for (int i = look; i < nq; i++) { if (gen[i] && s == gen[i] && !with[i] && !shown[i]) { with[i] = 1; took[i] = atomic_load(&g_fga_ready_ns[job[i] % FGA_END]) / 1e6 - tin[i] - gpu_ms; break; } if (s == own[i] && !shown[i]) { double end = tin[i] + gpu_ms; while (tt < end) tt += 16.667; shown[i] = tt; look = i + 1; break; } }   // the screen cannot show it before the GPU has drawn it
++            if (!(tn & 1) && nq < RUN) {
++                usleep((useconds_t)(cpu_ms * 1000)); int i = nq, d = i % 14; uint64_t v = ++gv; [g_q4 waitForEvent:gate value:v]; tin[i] = now_ns() / 1e6;
++                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gpu_ms * 1e6)), q, ^{ gate.signaledValue = v; });
++                show_kind(fr[d < 7 ? d : 14 - d], 1 / 30.0, &own[i], &gen[i]); job[i] = g_snap[last_slot()].job; nq++;
++            }
++            tn++;
++        }
++        double lat[RUN], tk[RUN], sum = 0; int n = 0, g = 0, gaps = 0; for (int i = 30; i < RUN; i++) if (shown[i]) { lat[n++] = shown[i] - tin[i]; sum += shown[i] - tin[i]; if (with[i]) tk[g++] = took[i]; if (shown[i - 1] && fabs(shown[i] - shown[i - 1] - 33.3) > 8) gaps++; }
++        printf("pace: CPU %.0f ms, GPU %.0f ms: %-5s: %3.0f %% of %d presents with a generated picture (late %llu, ticks waited %llu, given back %llu, stops %llu, ready %.1f ms after the frame, p95 %.1f, and %.1f before their tick); own picture shown %.1f ms after it was queued (p95 %.1f), %d uneven\n", cpu_ms, gpu_ms, name[e],
++               n ? 100.0 * g / n : 0, n, (unsigned long long)g_fga_st.late, (unsigned long long)g_fga_st.waits, (unsigned long long)g_fga_st.back, (unsigned long long)g_fga_pauses, pct(tk, g, 50), pct(tk, g, 95), fga_pct(g_fga_st.lead, MIN(g_fga_st.nlead, 600), 50), n ? sum / n : 0, pct(lat, n, 95), gaps);
++    }
++    gate.signaledValue = gv + 1000; fga_reset(FG_ENGINE_GPU); present_drop_for_suspend(); mtl_drain(); return 0;
++}
++
+ int main(int argc, char **argv) { @autoreleasepool {
++    if (argc > 1 && !strcmp(argv[1], "engines")) return engines_case();
++    if (argc > 2 && !strcmp(argv[1], "truth")) return truth_case(argv[2]);
++    if (argc > 1 && !strcmp(argv[1], "pace")) return pace_case(argc > 2 ? atof(argv[2]) : 12);
++    if (argc > 1 && !strcmp(argv[1], "jobs")) return jobs_case();
++    if (argc > 1 && !strcmp(argv[1], "real")) return real_case();
+     if (argc > 1 && !strcmp(argv[1], "size")) return size_case();
+     if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case();
+     if (argc > 1 && !strcmp(argv[1], "bench")) return bench_case();
+diff --git a/dm/ios/Sources/player_env.h b/dm/ios/Sources/player_env.h
+--- a/dm/ios/Sources/player_env.h
++++ b/dm/ios/Sources/player_env.h
+@@ -16,7 +16,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
+         "DM_CHEATS_WINDOW", "DM_CTRL_PROMPT_TEXT", "DM_CURSOR_HIDDEN", "DM_CURSOR_HIDE",
+         "DM_DISCONNECT_PAUSE", "DM_DISPLAY_RES", "DM_DYNAMIC_RESOLUTION", "DM_EVENTS",
+         "DM_EXEFS_PATCHES", "DM_EXPERIMENTAL_BUILDER", "DM_FOCUS_KEEP", "DM_FONT_DIR",
+-        "DM_FPS_HOLD", "DM_FPS_TARGET", "DM_FRAMEGEN", "DM_FRAMEGEN_SCALE",
++        "DM_FPS_HOLD", "DM_FPS_TARGET", "DM_FRAMEGEN", "DM_FRAMEGEN_ENGINE", "DM_FRAMEGEN_SCALE",
+         "DM_FRAMEWORK", "DM_FRAMEWORK_NAME", "DM_FRAMEWORK_ONLY", "DM_FULLSCREEN",
+         "DM_FX_DIRECT", "DM_FX_INPLACE", "DM_GAME_ENV", "DM_GAME_MENU_TEXT",
+         "DM_GIP_PADS", "DM_GPU_KEEP", "DM_GUEST_FILE", "DM_GUEST_FILE_CHUNK",
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1076,6 +1076,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - on draw-heavy NVN passes (tens of thousands of draws per frame), the replay thread spends substantial CPU re-computing unchanged Metal dynamic state (viewports, scissors, depth-bias, cull, depth-bounds, stencil ref, blend color), re-hashing the same render/mesh PSO keys, re-scanning vertex attributes and streams (`vbuf_prepare`, `bind_vbufs`, `pull_bind`, `vconv_bind`), re-locking `g_rmu` in `border_need`, rebuilding `cbsize_table_u` and all reflected argument bindings on UBO-only changes, and dispatching hot `state_op` / `OP_DRAW*` records through cold switches. → [Per-draw state, pipeline, vertex-stream, and argument-patch overhead](../reference/frame-rate.md#per-draw-state-pipeline-vertex-stream-and-argument-patch-overhead)
+ - on draw-heavy NVN2 scenes with task/mesh pipelines and bindless texture pools, queue replay burns tens of millions of CPU instructions per frame rebuilding argument blocks (`@args_enc`) and re-walking `g_treg` / pool tables after serial-note overflows (`ser_sync`). → [Program switches, task/mesh draws, bindless pool patching, and serial-note overflow](../reference/frame-rate.md#program-switches-taskmesh-draws-bindless-pool-patching-and-serial-note-overflow)
+ - a game held at 30 fps on a 60 Hz display link shows each frame for two ticks; running real 60 fps doubles CPU/GPU work and heat (and is unreachable on slower GPUs such as M1 Max docked in Ocarina of Time). → [Frame generation between held presents](../reference/frame-rate.md#frame-generation-between-held-presents)
++- `DM_FRAMEGEN=1` adds 5 to 12 ms of GPU work to every frame, on the queue the game itself is waiting for: a game that already fills a phone's GPU at 30 fps slows down or heats it instead of looking smoother. → [Frame generation off the GPU](../reference/frame-rate.md#frame-generation-off-the-gpu)
+ - `DM_NVN_TSV` and `DM_SLOWFRAME=1` report zero `@wait_ms` when acquire blocks on a display-link tick, or report the planned fallback delay instead of the elapsed wait. → [Acquire-wait telemetry measures elapsed pacing time](../reference/frame-rate.md#acquire-wait-telemetry-measures-elapsed-pacing-time)
+ - a game whose 60 fps patch is a `MATCH_CUTS` rule in `patches.py` (without `fps_target` in `game.tsv`) cannot be switched back to its original 30 fps from the launcher on Mac or iOS, and **Frame generation** stays visible despite `needs=DM_FPS_TARGET=30`. → [Runtime-selectable 60 fps function-matched cuts (`fps_60`)](../reference/frame-rate.md#runtime-selectable-60-fps-function-matched-cuts-fps_60)
+ - on NVN games that allocate many sparse/virtual memory pools (such as Unreal Engine 4 streamed textures), the submitting thread burns most of its time in `mtl_ubq_take` (`nvn_sparse_alias` + `nvn_host_readable`), `mtl_exec` spends tens of percent in `sm_plan` / `draw_samples_rt`, and continued multi-MRT render passes split repeatedly on `continued pass split: color-alias` even when sampling unrelated sparse textures—adding ~100 MB/frame of extra tile loads/stores and multi-millisecond GPU idle gaps between passes. → [Linear virtual-pool scans and false sparse render-target splits](../reference/frame-rate.md#linear-virtual-pool-scans-and-false-sparse-render-target-splits)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -69,6 +69,7 @@ DM_FONT_DIR	path	Folder of the shared-font stand-ins (`standard.ttf`, `nintendo_
+ DM_FPS_HOLD	player	`on` / `off` overrides the profile's `fps_hold`: whether late frames may raise the hold above the frame cap's vsyncs (on by default)
+ DM_FPS_TARGET	player	Frame-rate cap: `30` or `60`, `40` for a build whose frame step takes ticks of 1/120 s (`FRAME_STEP_120`: Ocarina of Time; 30 elsewhere, on a screen not at a multiple of 120 Hz, in Low Power Mode, or with `DM_PRESENT_LINK=1`) ([40 fps in ticks of 1/120 s](reference/frame-rate.md#40-fps-in-ticks-of-1120-s)), `120` for a game whose profile has `fps_max 120` (60 otherwise), or `0` for the game's own limit; overrides the profile's `fps_target`
+ DM_FRAMEGEN	player	`1` (launcher: Frame generation, offered with the 30 fps frame rate): synthesizes a halfway frame between each two held presents on the display link, showing 60 pictures a second while the game draws 30; turns present snapshots on with a ring of at least 3; supports compute-writable formats and sRGB swapchains (normalized to raw non-sRGB storage; unsupported formats log `[RED]` once). `0` off (default) ([Frame generation between held presents](reference/frame-rate.md#frame-generation-between-held-presents))
++DM_FRAMEGEN_ENGINE	switch	What finds the motion for `DM_FRAMEGEN=1` (iOS / macOS 26 for all but the first): `gpu` (unset) the host's own search on the GPU; `media` the video encoder's motion search, the GPU only moving the game's two pictures by it, at their size; `ane` the Neural Engine's frame interpolator, which gives the whole picture, for presents of at most 1280x720; `auto` the first of `media`, `ane`, `gpu` that starts on this device. A picture that is not ready for its tick is not shown (the game's own is), and repeated lateness, failures or memory pressure stop it for a time ([Frame generation off the GPU](reference/frame-rate.md#frame-generation-off-the-gpu))
+ DM_FRAMEGEN_SCALE	switch	`0.5` to `1.0` scales the snapshot and generated picture size below the shown size under `DM_FRAMEGEN=1`; unset (`0`) uses the shown size (clamped to the drawable)
+ DM_FRAMEWORK	switch	`=1` (route C M1) compiles the game's modules into `DmIOS.app/Frameworks/DmGame.framework` instead of the executable, which `dlopen`s it at launch (`dm/ios/project-framework.yml`; the NSP script's `--framework` sets it); the default 0 keeps the usual in-executable build
+ DM_FRAMEWORK_NAME	switch	`=<name>` overrides the game framework product name (`FW_NAME`) in `build_ipa.sh` (default `DmGame`, or `DmGame<title ID>` with `DM_FRAMEWORK_ONLY`)
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -1603,6 +1603,32 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_framegen` (pacing, halfway moving square, still HUD, drop pause, non-blocking allocator and snapshot ring, crops and downscaling, sRGB `RGBA8Unorm_sRGB` / `BGRA8Unorm_sRGB` 1:1 + `fg_scale` transfer-function and SDR/MetalFX/HDR presentation coverage, `RGB10A2Unorm → RGBA8Unorm_sRGB` transition, unsupported-format `[RED]` logging, 5-level periodic tilted stairs under rotation (#3904), plus `stab` synthetic quality/sharpness/HUD and `bench` sustained GPU benchmarks: 4.85 ms p50 at 1920×1080 and 5.12 ms p50 at 2560×1440 on an Apple M4 Pro).
+ - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game); sRGB swapchain support on [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md#found-on-this-game) ([issue #3622](https://github.com/seedds/nxnative/issues/3622)).
+ 
++### Frame generation off the GPU
++
++- **Symptom:** `DM_FRAMEGEN=1` adds 5 to 12 ms of GPU work to every frame, on the queue the game itself is waiting for: a game that already fills a phone's GPU at 30 fps slows down or heats it instead of looking smoother.
++- **Cause:** about three quarters of that work is `fgwarp.metal`'s search for the motion between two presents. Two other blocks of the chip can find it, through VideoToolbox (iOS / macOS 26), while the GPU draws the next frame.
++- **Fix:** `DM_FRAMEGEN_ENGINE` (`gpu` by default, `media`, `ane`, `auto`; `dm/gfx/nvn/nvn_fga.inc`, `dm/gfx/msl/fga.metal`). `snap_take`'s command buffer also writes the snapshot as a 420v picture of at most 1280x720 into an IOSurface; when it has run (`g_snap_ev`), a job on a queue of its own runs the maker and draws the result into the ring slot's `gen` texture on a classic command queue of its own. Nothing else is added on the game's threads. Presentation (display link, HDR, sRGB, crops, MetalFX) is that of [Frame generation between held presents](#frame-generation-between-held-presents).
++  - **`media`:** `VTMotionEstimationSession`, the video encoder's motion search (16x16 blocks, multi-pass). `fga_pick` chooses for each 2x2 pixels between the block's vector, the field between the blocks, the vectors around it, the picture's median and none, and `fga_warp` moves the game's two pictures, at their own size, by half of it. A block that fits nearly as well where it is has not moved, whatever the search says (`fga_media_vectors`: a light that sweeps over a glittering floor made it take another piece of the floor). Any size, a session in 10 to 20 ms.
++  - **`ane`:** `VTLowLatencyFrameInterpolationConfiguration`, a model on the Neural Engine that gives the whole picture. It takes 420v pictures of at most 921,600 pixels (`maximumPixelCount` says 2,073,600, but every size between 1280x720 and 1920x1080 answers "Processor is not initialized", and 1920x1080 leaves the Neural Engine), and a session takes 0.05 to 6 s to start. Its picture is softer than the game's, so the screen alternates between a sharp and a soft one 60 times a second; larger presents are left alone (`fga_too_big`).
++  - **`auto`:** `media` where it starts, else `ane`, else the GPU's search. The first trial pictures decide (`fga_try`, 20 ms at most).
++- **Rules:** a pixel of the presents' own pictures that has not changed for six presents is taken as it is (`fga_age`: the HUD); after two it can also be sky a leaf flies past. An unchanged picture or a cut (samples and histogram of the luma, `fga_compare`) makes nothing. The work can only start when the GPU has drawn the frame, so the first present waits for its picture, up to three ticks, and every later one is shown that much later (`fga_gate`); a tick that turns out not to be needed is given back. A picture that is late after that is never shown: the present shows its own. Five late of the last 30, three failures in a row or memory pressure stop it for 10 s, then 20, up to 320, with one log line; the GPU does not take over then, since a chip that is late has no room for more work. A new size goes on in the old session, scaled, until it has held for 30 presents.
++- **Measured:** on an M1 Pro (macOS 27.3), 30 presents a second of a pan of 24 pixels a present (`t_framegen engines`), p50 / p95:
++
++  | Size | Engine | Maker | GPU | PSNR (noise / a game's picture) | Sharpness against the true picture |
++  |---|---|---|---|---|---|
++  | 1280x720 | `gpu` | | 6.7 / 8.0 ms | 34.9 / 25.6 dB | 1.02 / 1.04 |
++  | 1280x720 | `media` | 5.1 / 5.2 ms | 1.4 / 2.0 ms | 39.2 / 29.6 dB | 1.02 / 1.01 |
++  | 1280x720 | `ane` | 15.0 / 15.6 ms | 0.3 / 0.6 ms | 26.8 / 25.3 dB | 0.75 / 0.72 |
++  | 1920x1080 | `gpu` | | 11.1 / 13.8 ms | 33.2 / 25.8 dB | 1.05 / 1.04 |
++  | 1920x1080 | `media` | 5.1 / 5.2 ms | 2.5 / 3.6 ms | 39.9 / 33.7 dB | 1.01 / 1.00 |
++  | 1920x1080 | `ane` (not offered) | 14.9 / 15.6 ms | 0.6 / 0.8 ms | 26.4 / 24.7 dB | 0.38 / 0.33 |
++
++  The GPU times are at the low clock an almost idle GPU keeps; under a game all shrink alike. In a real NVN program (the menu of Super Mario 3D All-Stars held at 30 presents a second, 1920x1080, videos of its games beside still text) 1,200 pictures each: `gpu` 6.4 to 6.6 ms of GPU a picture (p95 up to 10.6), `media` 1.1 to 1.5 ms of GPU after 2.4 to 4.8 ms of the encoder (p95 up to 5.5), none failed. Against pictures the same program really drew between two presents (its opening at 60 fps, `t_framegen truth`): `gpu` 40.8 dB, `media` 40.4, `ane` 28.8, no frame generation 38.7; on a nearly still screen 57.0, 59.0, 35.0 and 51.8.
++- **Latency:** `DM_FRAMEGEN` itself shows a frame 16.7 ms later (the generated picture goes first). Off the GPU the frame also has to be drawn before the work starts: in `t_framegen pace`, with the game's GPU work ending 5, 12, 20 and 28 ms after the present is queued, 99 to 100 % of the presents had their picture, and the game's own was shown 36, 37, 45 and 35 ms later than without frame generation with `media`, 46, 51, 46 and 33 ms with `ane`.
++- **Limits:** NVN games only, as `DM_FRAMEGEN` itself: Vulkan and OpenGL presents (`mtl_present_ext`) take no snapshot. Nothing is made for presents of one tick (60 fps). Whether an iPhone or iPad has either block, and how fast, is decided at run time: the log says which one works and at what speed.
++- **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_framegen` (`jobs`: the rules, with a maker of the test's own: session off the game's threads, halfway square, still square, waiting once, lateness, failures, memory pressure, resizes, formats through 420v, fallback of `auto`; `real`: the makers this Mac has). By hand: `t_framegen engines` (the table; `STAB_IMAGE` for a picture of your own), `t_framegen pace <GPU ms>`, `t_framegen truth <folder of consecutive pictures>`, `DM_FRAMEGEN_ENGINE=<engine> t_framegen stab`.
++- **Found on:** synthetic pans and still pictures of games (iBuilderNX lot A, 2026-12-22); no game that shows 30 fps through NVN was at hand.
++
+ ### Acquire-wait telemetry measures elapsed pacing time
+ 
+ - **Symptom:** `DM_NVN_TSV` and `DM_SLOWFRAME=1` report zero `@wait_ms` when acquire blocks on a display-link tick, or report the planned fallback delay instead of the elapsed wait.

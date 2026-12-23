@@ -42,7 +42,7 @@ on the phone use no `fork`, `exec` or embedded interpreter.
 | `ibuilder-shadersplit`, `ibuilder-shader`, `ibuilder-shaderbuild`, `ibuilder-lzham` | stage 3 for NVN games ([reference/shaders.md](reference/shaders.md), [reference/shader-split.md](reference/shader-split.md)); LZHAM decompression for `.DATNX` shader archives |
 | `ibuilder-ooz`, `ibuilder-lz5` | the built-in Oodle (Kraken, Mermaid, Selkie, Leviathan) and LZ5 decoders of the shader split, tried before the game's own |
 | `ibuilder-glvk` | stage 3 for OpenGL / Vulkan games (GLSL and SPIR-V to MSL) |
-| `ibuilder-air` | on-device Apple AIR / `.metallib` emitter, in progress ([PLAN-ONDEVICE-AIR-COMPILER.md](PLAN-ONDEVICE-AIR-COMPILER.md)) |
+| `ibuilder-air` | the on-device compiler from SPIR-V to Apple AIR (`.metallib`), with `.metal` source as the fallback ([PLAN-ONDEVICE-AIR-COMPILER.md](PLAN-ONDEVICE-AIR-COMPILER.md)) |
 | `ibuilder-macho`, `ibuilder-sign`, `ibuilder-pack` | assembler, ad hoc signer, `.nxgame` packager ([reference/assemble-sign-pack.md](reference/assemble-sign-pack.md)) |
 | `ibuilder-export` | a built game exported as its own IPA ([EXPORT-LIVECONTAINER.md](EXPORT-LIVECONTAINER.md)) |
 | `ibuilder-mods` | Atmosphere-style mods and cheats ([reference/mods.md](reference/mods.md)) |
@@ -59,7 +59,7 @@ and the Rust core:
 ```
  SwiftUI views (Library, Build, Settings, Player)      ios-app/HyperCore/
    |  Engine.swift: the only door to the Rust core (bridging header -> ibuilder.h)
-   |  ShaderBridge.swift: dlopen of RyujinxShaderBridge.framework (NativeAOT), in a build session only
+   |  ShaderBridge.swift: dlopen of RyujinxShaderBridge.framework (NativeAOT), in a build session, or in a game that lacks a shader
    v
  libgameappshim_rust.a   app/gameapp_shim_rust.c : Keychain identity, nsz, host symbols, translator trampoline
                           zsign + OpenSSL, SPIRV-Cross wrapper, glslang wrapper, zstd   (scripts/build-app.sh)
@@ -117,7 +117,7 @@ post-process one:
 Payload/<Name>.app/
   Info.plist                      its own bundle id (dev.ibuildernx.game.<title id>), the game's name and icon, IBExportedGame
   HyperCore                       the app executable (becomes the player because ExportedGame/manifest.tsv exists)
-  host-prebuilt.dylib, dm/, HyperBuild.plist, Frameworks/ (OpenSSL, the shader bridge when present)
+  host-prebuilt.dylib, dm/, HyperBuild.plist, Frameworks/ (OpenSSL, and the shader bridge: the player translates what its library lacks)
   Frameworks/DmGameProbe.framework/DmGameProbe   the game: host + rewritten modules, signed
   GameIcon60x60@2x.png, @3x.png
   ExportedGame/

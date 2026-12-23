@@ -50,6 +50,8 @@ struct SaveTimelineView: View {
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var storedBytes: Int64 = 0
     @State private var loading = true
+    @State private var busy = false
+    @State private var reloadGen = 0
     @State private var feedback: (text: String, ok: Bool)?
     @State private var restoreCandidate: Saves.Snapshot?
     @State private var deleteCandidate: Saves.Snapshot?
@@ -81,7 +83,7 @@ struct SaveTimelineView: View {
                     summary
                     profilesCard
                     if chain.running {
-                        Label("Un build est en cours : la restauration attendra qu'il soit fini.", systemImage: "hourglass")
+                        Label("Un build est en cours : tu pourras restaurer quand il sera fini.", systemImage: "hourglass")
                             .font(Theme.body(13)).foregroundStyle(Theme.warn)
                     }
                     if let feedback {
@@ -197,7 +199,11 @@ struct SaveTimelineView: View {
                 .font(Theme.body(12)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 CapsuleButton(title: "Faire une copie", symbol: "plus.circle", kind: .secondary, height: 36, font: 13, expand: false) { takeManual() }
+                    .disabled(busy)
                     .accessibilityIdentifier("save-timeline-snapshot")
+                if busy {
+                    ProgressView().controlSize(.small)
+                }
                 Spacer(minLength: 0)
             }
         }
@@ -229,7 +235,7 @@ struct SaveTimelineView: View {
                         Text("En cours").font(Theme.body(12, .semibold)).foregroundStyle(accent)
                     } else {
                         Button("Charger") { switchCandidate = p }
-                            .font(Theme.body(13, .semibold)).disabled(chain.running)
+                            .font(Theme.body(13, .semibold)).disabled(chain.running || busy)
                             .accessibilityIdentifier("save-profile-load")
                     }
                 }
@@ -237,25 +243,37 @@ struct SaveTimelineView: View {
             HStack(spacing: 10) {
                 CapsuleButton(title: activeProfile == nil ? "Enregistrer comme profil" : "Nouveau profil", symbol: "person.crop.circle.badge.plus",
                               kind: .secondary, height: 34, font: 13, expand: false) { profileName = ""; naming = true }
+                    .disabled(busy)
                     .accessibilityIdentifier("save-profile-new")
                 if let activeProfile {
                     CapsuleButton(title: "Enregistrer", symbol: "square.and.arrow.down", kind: .secondary, height: 34, font: 13, expand: false) {
-                        let r = Saves.saveProfile(titleID: titleID, name: activeProfile)
-                        feedback = (r.message, r.ok)
-                        reload()
+                        saveActiveProfile(activeProfile)
                     }
+                    .disabled(busy)
                     .accessibilityIdentifier("save-profile-save")
                 }
                 Spacer(minLength: 0)
             }
             Button("Repartir d'une sauvegarde vide…") { blankConfirm = true }
-                .font(Theme.body(12, .semibold)).foregroundStyle(Theme.muted).disabled(chain.running)
+                .font(Theme.body(12, .semibold)).foregroundStyle(Theme.muted).disabled(chain.running || busy)
                 .accessibilityIdentifier("save-profile-blank")
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+    }
+
+    private func saveActiveProfile(_ name: String) {
+        guard !busy else { return }
+        busy = true
+        let tid = titleID
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.saveProfile(titleID: tid, name: name) }.value
+            feedback = (r.message, r.ok)
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private func saveNewProfile() {
@@ -265,9 +283,16 @@ struct SaveTimelineView: View {
                         : String(localized: "Un profil porte déjà ce nom."), false)
             return
         }
-        let r = Saves.saveProfile(titleID: titleID, name: profileName)
-        feedback = (r.message, r.ok)
-        reload()
+        guard !busy else { return }
+        busy = true
+        let tid = titleID
+        let name = profileName
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.saveProfile(titleID: tid, name: name) }.value
+            feedback = (r.message, r.ok)
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private func switchTo(_ p: SaveProfilesLogic.Profile) {
@@ -275,9 +300,16 @@ struct SaveTimelineView: View {
             feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
             return
         }
-        let r = Saves.switchProfile(titleID: titleID, to: p.name)
-        feedback = (r.message, r.ok)
-        reload()
+        guard !busy else { return }
+        busy = true
+        let tid = titleID
+        let name = p.name
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.switchProfile(titleID: tid, to: name) }.value
+            feedback = (r.message, r.ok)
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private func startBlank() {
@@ -285,9 +317,15 @@ struct SaveTimelineView: View {
             feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
             return
         }
-        let r = Saves.startBlankProfile(titleID: titleID)
-        feedback = (r.message, r.ok)
-        reload()
+        guard !busy else { return }
+        busy = true
+        let tid = titleID
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.startBlankProfile(titleID: tid) }.value
+            feedback = (r.message, r.ok)
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private var summaryLine: String {
@@ -315,7 +353,7 @@ struct SaveTimelineView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: Self.relative.localizedString(for: s.date, relativeTo: Date()))
+                    Text(verbatim: Self.relativeText(s.date))
                         .font(Theme.body(15, .semibold)).foregroundStyle(Theme.text)
                     if s.pinned {
                         Image(systemName: "pin.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(accent)
@@ -346,28 +384,32 @@ struct SaveTimelineView: View {
                 if !comparing {
                     HStack(spacing: 14) {
                         Button("Restaurer") { restoreCandidate = s }
-                            .font(Theme.body(13, .semibold)).foregroundStyle(chain.running ? Theme.dim : accent)
-                            .disabled(chain.running)
+                            .font(Theme.body(13, .semibold)).foregroundStyle((chain.running || busy) ? Theme.dim : accent)
+                            .disabled(chain.running || busy)
                             .accessibilityIdentifier("save-timeline-restore")
                         Spacer(minLength: 0)
                         Menu {
                             Button { pin(s, !s.pinned) } label: {
                                 Label(s.pinned ? "Désépingler" : "Épingler", systemImage: s.pinned ? "pin.slash" : "pin")
                             }
+                            .disabled(busy)
                             Button {
                                 renameText = s.label ?? ""
                                 renaming = s
                             } label: { Label("Renommer…", systemImage: "pencil") }
+                            .disabled(busy)
                             if !oldest {
                                 Button { compareWithPrevious(s) } label: { Label("Comparer avec la précédente", systemImage: "arrow.left.arrow.right") }
                             }
                             Button { compareWithLive(s) } label: { Label("Comparer avec la sauvegarde actuelle", systemImage: "doc.on.doc") }
                             Divider()
                             Button(role: .destructive) { deleteCandidate = s } label: { Label("Supprimer…", systemImage: "trash") }
+                            .disabled(busy)
                         } label: {
                             Image(systemName: "ellipsis.circle").font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.muted)
                                 .frame(width: 32, height: 28)
                         }
+                        .disabled(busy)
                         .accessibilityLabel(Text("Actions"))
                         .accessibilityIdentifier("save-timeline-actions")
                     }
@@ -417,17 +459,28 @@ struct SaveTimelineView: View {
     private func load() async {
         loading = true
         _ = await Saves.migrate(titleID: titleID)
-        reload()
+        await reloadAsync()
         loading = false
     }
 
-    private func reload() {
-        snaps = Saves.snapshots(for: titleID)
-        profiles = Saves.profiles(for: titleID)
-        activeProfile = Saves.activeProfile(for: titleID)
-        deltas = SaveVault.deltas(newestFirst: snaps.map(\.entries))
+    private func reloadAsync() async {
+        reloadGen &+= 1
+        let gen = reloadGen
+        let tid = titleID
+        let loaded = await Task.detached(priority: .userInitiated) { () -> ([Saves.Snapshot], [SaveProfilesLogic.Profile], String?, [SaveVault.Diff?]) in
+            let s = Saves.snapshots(for: tid)
+            let p = Saves.profiles(for: tid)
+            let a = Saves.activeProfile(for: tid)
+            let d = SaveVault.deltas(newestFirst: s.map(\.entries))
+            return (s, p, a, d)
+        }.value
+        guard reloadGen == gen else { return }
+        snaps = loaded.0
+        profiles = loaded.1
+        activeProfile = loaded.2
+        deltas = loaded.3
         picked = picked.filter { id in snaps.contains { $0.id == id } }
-        let folder = Saves.snapshotsDir(for: titleID)
+        let folder = Saves.snapshotsDir(for: tid)
         let currentSnaps = snaps
         Task.detached(priority: .utility) {
             let bytes = Saves.storedBytes(folder)
@@ -439,6 +492,7 @@ struct SaveTimelineView: View {
             }
             let finalThumbs = loadedThumbs
             await MainActor.run {
+                guard reloadGen == gen else { return }
                 storedBytes = bytes
                 thumbnails = finalThumbs
             }
@@ -446,15 +500,22 @@ struct SaveTimelineView: View {
     }
 
     private func takeManual() {
-        switch Saves.snapshotOutcome(titleID: titleID, origin: .manuelle) {
-        case .made, .unchanged:
-            feedback = (String(localized: "Copie de la sauvegarde faite."), true)
-        case .noSave:
-            feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
-        case .failed(let reason):
-            feedback = (String(localized: "Copie impossible : \(reason)"), false)
+        guard !busy else { return }
+        busy = true
+        let tid = titleID
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) { Saves.snapshotOutcome(titleID: tid, origin: .manuelle) }.value
+            switch outcome {
+            case .made, .unchanged:
+                feedback = (String(localized: "Copie de la sauvegarde faite."), true)
+            case .noSave:
+                feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
+            case .failed(let reason):
+                feedback = (String(localized: "Copie impossible : \(reason)"), false)
+            }
+            await reloadAsync()
+            busy = false
         }
-        reload()
     }
 
     private func restore(_ snap: Saves.Snapshot) {
@@ -463,31 +524,58 @@ struct SaveTimelineView: View {
             feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
             return
         }
-        let r = Saves.restore(snap)
-        feedback = (r.message, r.ok)
-        reload()
+        guard !busy else { return }
+        busy = true
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.restoreChosen(snap) }.value
+            feedback = (r.message, r.ok)
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private func delete(_ snap: Saves.Snapshot) {
-        feedback = Saves.delete(snap)
-            ? (String(localized: "Copie supprimée."), true)
-            : (String(localized: "Suppression impossible : \(snap.folder)"), false)
-        reload()
+        guard !busy else { return }
+        busy = true
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) { Saves.delete(snap) }.value
+            feedback = ok
+                ? (String(localized: "Copie supprimée."), true)
+                : (String(localized: "Suppression impossible : \(snap.folder)"), false)
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private func pin(_ snap: Saves.Snapshot, _ on: Bool) {
-        if !Saves.setPinned(snap, on) {
-            feedback = (String(localized: "Impossible de modifier cette copie."), false)
+        guard !busy else { return }
+        busy = true
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) { Saves.setPinned(snap, on) }.value
+            if !ok {
+                feedback = (String(localized: "Impossible de modifier cette copie."), false)
+            }
+            await reloadAsync()
+            busy = false
         }
-        reload()
     }
 
     private func rename(_ snap: Saves.Snapshot) {
-        if !Saves.rename(snap, label: renameText) {
-            feedback = (String(localized: "Impossible de modifier cette copie."), false)
-        }
+        guard !busy else { return }
+        let label = renameText
         renaming = nil
-        reload()
+        busy = true
+        Task {
+            let problem: String? = await Task.detached(priority: .userInitiated) {
+                if let why = Saves.profileRenameProblem(snap, label: label) { return why }
+                return Saves.rename(snap, label: label) ? nil : String(localized: "Impossible de modifier cette copie.")
+            }.value
+            if let problem {
+                feedback = (problem, false)
+            }
+            await reloadAsync()
+            busy = false
+        }
     }
 
     private func pick(_ s: Saves.Snapshot) {
@@ -543,8 +631,14 @@ struct SaveTimelineView: View {
     private static let relative: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .full
+        f.dateTimeStyle = .named   // « maintenant », not « dans 0 seconde »
         return f
     }()
+
+    private static func relativeText(_ date: Date) -> String {
+        let now = Date()   // a copy's date is written in whole seconds: one just made can be a moment ahead
+        return relative.localizedString(for: min(date, now), relativeTo: now)
+    }
 }
 
 /// « Comparer » : the files added, removed and changed from one copy to another.

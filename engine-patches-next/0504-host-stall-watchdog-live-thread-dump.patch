@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index 31e0bda..b78b91f 100644
+index cc037606..b044b2b4 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -10,6 +10,7 @@
@@ -10,7 +11,7 @@ index 31e0bda..b78b91f 100644
  #include "nvn_protos.h"
  #include "nvn_count.h"
  #include "nvn_tex.h"
-@@ -2305,6 +2306,37 @@ void dm_gfx_suspend(int on) {
+@@ -2596,6 +2597,37 @@ void dm_gfx_suspend(int on) {
      pthread_mutex_unlock(&g_susp_mu);
      if (timed_out) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), (void *)timed_out, gfx_suspend_timeout);
  }
@@ -49,7 +50,7 @@ index 31e0bda..b78b91f 100644
  void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
  _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the pipeline archive the time a quit does");
 diff --git a/dm/gfx/nvn/hle_nvn_teardown.inc b/dm/gfx/nvn/hle_nvn_teardown.inc
-index 7b20ff9..db55484 100644
+index 35a0984d..c3b89153 100644
 --- a/dm/gfx/nvn/hle_nvn_teardown.inc
 +++ b/dm/gfx/nvn/hle_nvn_teardown.inc
 @@ -30,6 +30,7 @@ static void pk_free_cb(const void *key, const void *value, void *context) {
@@ -61,10 +62,10 @@ index 7b20ff9..db55484 100644
      pthread_mutex_lock(&g_vp_mu);
      for (int i = 0; i < g_nvp; i++) {
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 09f551e..23382f6 100644
+index b99341a8..f23670fd 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -17989,7 +17989,16 @@ static int arch_recent_present(void) {
+@@ -19264,7 +19264,16 @@ static int arch_recent_present(void) {
  static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
  static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
  static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
@@ -81,7 +82,7 @@ index 09f551e..23382f6 100644
      pthread_mutex_lock(&g_ser_mu);
      if (g_ser_want) {
          uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
-@@ -17999,7 +18008,7 @@ static void ser_compile_enter(int plain) {
+@@ -19274,7 +19283,7 @@ static void ser_compile_enter(int plain) {
  }
  static void ser_compile_begin(void) { ser_compile_enter(0); }
  static void plain_compile_begin(void) { ser_compile_enter(1); }
@@ -92,7 +93,7 @@ index 09f551e..23382f6 100644
  // A stuck capture must not stop every later compile behind a waiting write: after g_ser_wait_ms the write can proceed beside captures of other periods. An unresolved plain compile
 diff --git a/dm/gfx/nvn/nvn_stall_watch.h b/dm/gfx/nvn/nvn_stall_watch.h
 new file mode 100644
-index 0000000..4c36d59
+index 00000000..4c36d592
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_stall_watch.h
 @@ -0,0 +1,20 @@
@@ -117,10 +118,10 @@ index 0000000..4c36d59
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index dc22ec6..ea1723c 100644
+index 686ee614..c0f2d49d 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1500,3 +1500,8 @@ check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
+@@ -1517,3 +1517,8 @@ check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
  # engine-patches/0415 revision 3 (review L8): the learned list's state is set back at graphics teardown
  t_session_reset: t_session_reset.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
@@ -131,7 +132,7 @@ index dc22ec6..ea1723c 100644
 +	clang $(CFLAGS) -fobjc-arc -o $@ t_submit_compile.m $(MTL_T_SRC) $(FW)
 diff --git a/dm/gfx/tests/t_stall_watch.c b/dm/gfx/tests/t_stall_watch.c
 new file mode 100644
-index 0000000..2413c12
+index 00000000..2413c12a
 --- /dev/null
 +++ b/dm/gfx/tests/t_stall_watch.c
 @@ -0,0 +1,57 @@
@@ -194,7 +195,7 @@ index 0000000..2413c12
 +}
 diff --git a/dm/gfx/tests/t_submit_compile.m b/dm/gfx/tests/t_submit_compile.m
 new file mode 100644
-index 0000000..0fc0279
+index 00000000..0fc02796
 --- /dev/null
 +++ b/dm/gfx/tests/t_submit_compile.m
 @@ -0,0 +1,34 @@
@@ -234,7 +235,7 @@ index 0000000..0fc0279
 +} }
 diff --git a/dm/host/dm_lockowner.h b/dm/host/dm_lockowner.h
 new file mode 100644
-index 0000000..3e46c54
+index 00000000..3e46c541
 --- /dev/null
 +++ b/dm/host/dm_lockowner.h
 @@ -0,0 +1,14 @@
@@ -253,7 +254,7 @@ index 0000000..3e46c54
 +}
 +#endif
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index 76e5c08..d690bd7 100644
+index a642e26e..43dc4db9 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
 @@ -11,6 +11,7 @@
@@ -264,7 +265,7 @@ index 76e5c08..d690bd7 100644
  #include <errno.h>
  #include <ctype.h>
  #include <sched.h>
-@@ -798,6 +799,39 @@ int thr_find_by_name(const char *name, pthread_t *out) {
+@@ -880,6 +881,39 @@ int thr_find_by_name(const char *name, pthread_t *out) {
      return ok;
  }
  // State dump (called from crash.c on watchdog / crash; read-only, takes no lock): what each guest thread is waiting on and where its most recent SVC was issued from
@@ -304,7 +305,7 @@ index 76e5c08..d690bd7 100644
  // During a state dump, take the backtrace of other guest threads: suspend → read registers and raw stack/frame words → resume → format and log (never call fprintf or dladdr while a thread is suspended)
  static void thr_bt(thr_t *t) {
      if (!t->mport || t->exited || t->mport == mach_thread_self()) return;
-@@ -868,8 +902,14 @@ void svc_thread_dump(void) {
+@@ -950,8 +984,14 @@ void svc_thread_dump(void) {
          if (t->mport && !t->exited) { thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
              if (thread_info(t->mport, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) == KERN_SUCCESS)
                  cpu = bi.user_time.seconds + bi.user_time.microseconds / 1e6 + bi.system_time.seconds + bi.system_time.microseconds / 1e6; }
@@ -321,7 +322,7 @@ index 76e5c08..d690bd7 100644
          if (t->wkind == 2 && t->waddr) { uint32_t w = 0, k = 0; vm_size_t g2 = 0;              // Condition wait: current values of the associated lock word and the condition key (the deadlock dump lacked this item)
              vm_read_overwrite(mach_task_self(), t->waddr, 4, (vm_address_t)&w, &g2); vm_read_overwrite(mach_task_self(), t->wkey, 4, (vm_address_t)&k, &g2);
              snprintf(own, sizeof own, " lock word %#x condvar key %#llx=%#x wait #%llu", w, t->wkey, k, (unsigned long long)t->wseq); }   // wait #: the order the waiters arrived in, which SignalProcessWideKey wakes them in at equal priority
-@@ -897,11 +937,28 @@ void svc_thread_dump(void) {
+@@ -979,11 +1019,28 @@ void svc_thread_dump(void) {
                      if (m2 && stk[i] - (uint64_t)m2->base < m2->text_end) { q += snprintf(sl + q, sizeof sl - q, " [%d]%s+%#llx", i * 8, m2->name, stk[i] - (uint64_t)m2->base); nfr++; } }
                  q += snprintf(sl + q, sizeof sl - q, " | x19=%#llx x20=%#llx x21=%#llx x22=%#llx x23=%#llx x24=%#llx x25=%#llx x26=%#llx x27=%#llx x28=%#llx", sr[19], sr[20], sr[21], sr[22], sr[23], sr[24], sr[25], sr[26], sr[27], sr[28]);
                  fprintf(stderr, "%s\n", sl); } }
@@ -352,7 +353,7 @@ index 76e5c08..d690bd7 100644
          for (mach_msg_type_number_t i = 0; i < nth; i++) {
              int guest = 0; for (thr_t *t = g_all; t; t = t->all) if (t->mport == ths[i]) { guest = 1; break; }
              if (!guest && ths[i] != mach_thread_self() && thread_suspend(ths[i]) == KERN_SUCCESS) {
-@@ -937,6 +994,22 @@ void svc_thread_dump(void) {
+@@ -1019,6 +1076,22 @@ void svc_thread_dump(void) {
      }
  }
  
@@ -375,7 +376,7 @@ index 76e5c08..d690bd7 100644
  // Same-core wake handoffs apply to every game. core_preempt additionally checks
  // already-runnable peers after every thread SVC; DM_PREEMPT overrides that option.
  // These are cooperative boundaries, not an asynchronous guest-core scheduler.
-@@ -1414,7 +1487,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+@@ -1496,7 +1569,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
              // Horizon (KConditionVariable::WaitForAddress) waits only behind the thread the owner handle names, looked up without the current-thread pseudo handle: a handle that names
              // no thread (0, a closed handle, another object's) answers InvalidHandle at once, with no wait; what the caller does next is its own code's choice. The host used to block
              // on the tag match alone, so a lock word whose owner handle named no thread held its caller until some thread released that address

@@ -31,6 +31,43 @@ enum StorageLeftoverLogic {
         }
     }
 
+    /// An entry of `shaders/` or `shaders/<profile>/` that belongs to a game: its pack `<TID>` or its build's work folder `<TID>.work`; nil for
+    /// anything else (a cache profile's folder, a `.trash-*`).
+    static func shaderOwner(_ name: String) -> (tid: String, isWork: Bool)? {
+        let isWork = name.hasSuffix(".work")
+        let tid = (isWork ? String(name.dropLast(".work".count)) : name).uppercased()
+        guard tid.count == 16, tid.allSatisfy(\.isHexDigit) else { return nil }
+        return (tid, isWork)
+    }
+
+    /// Every shader folder of the disk: `shaders/<profile>/<TID>[.work]` and the older `shaders/<TID>[.work]`.
+    static func shaderFolders(in shadersRoot: URL) -> [(url: URL, tid: String, isWork: Bool)] {
+        let fm = FileManager.default
+        func entries(_ dir: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? [])
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
+        }
+        var out: [(url: URL, tid: String, isWork: Bool)] = []
+        for top in entries(shadersRoot) {
+            if let o = shaderOwner(top.lastPathComponent) { out.append((top, o.tid, o.isWork)); continue }
+            for u in entries(top) {
+                if let o = shaderOwner(u.lastPathComponent) { out.append((u, o.tid, o.isWork)) }
+            }
+        }
+        return out
+    }
+
+    /// Whether deleting a library entry takes its shaders too: the built game's (its `games/<TID>` is gone), or those of a file never built when
+    /// nothing else in the library is that game (no folder in `games/`, no second file with its id).
+    static func dropsShaders(wasBuilt: Bool, gameFolderExists: Bool, otherFileOfGame: Bool) -> Bool {
+        !gameFolderExists && (wasBuilt || !otherFileOfGame)
+    }
+
+    /// A work folder « Stockage » may delete: what a finished build kept (`kept.split`), or one no build can go on from.
+    static func workIsDeletable(keptSplit: Bool, hasResume: Bool, isExtractionOwner: Bool, killedBuildNoted: Bool) -> Bool {
+        keptSplit || (!hasResume && !isExtractionOwner && !killedBuildNoted)
+    }
+
     /// An entry of `slots/`, measured once the library has loaded.  A half-written slot is one once stale.  A slot of a game the library
     /// lists, or the active game's, never is.  An unfinished one (no `COMPLETE`) of a game the library does not list is; a whole one only
     /// when its game folder (`games/<id>`) is gone from the disk too: the library may not list a game mid-import, a deleted game's folder

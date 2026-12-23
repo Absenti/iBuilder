@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 350d400..7543901 100644
+index e5aaef53..42c8c1f8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -34556,6 +34556,15 @@ static double link_gpu_lead(uint64_t frame, double t_in, double cb, double wk_cb
+@@ -37111,6 +37111,15 @@ static double link_gpu_lead(uint64_t frame, double t_in, double cb, double wk_cb
      if (t_in > end) end = t_in;
      return end + pres_gpu - wk_cb;
  }

@@ -115,10 +115,10 @@ of Time) run with the step and stay identical to their oracles.
 cargo test --release -p ibuilder-a64 -p ibuilder-nso -p ibuilder-rewrite
 ```
 
-Fixture-dependent tests skip (with a message) without game files or the engine tree:
+Fixture-dependent tests are ignored by default (`-- --ignored` runs them where the files are):
 
-* `tests/oracle.rs`, `tests/grizzy.rs`, `tests/ocarina.rs`: real game modules against the oracle's file hashes and log
-  (needs the extracted game modules). Output identical at 1, 2 and 8 threads.
+* `tests/oracle.rs`, `tests/grizzy.rs`: real game modules against the oracle's file hashes and log
+  (needs the extracted game modules; `grizzy.rs` was recorded again on the current engine on 2026-12-23). Output identical at 1, 2 and 8 threads.
 * `tests/synthetic.rs`: 21 synthetic modules with the oracle's hashes in `tests/fixtures/synth/manifest.tsv`
   (no game code; rebuilt by `tools/export_fixtures.py` + `tools/synth_manifest.py`). 17 are rewritten file for
   file; 4 stop with the Python's message.
@@ -134,7 +134,7 @@ Fixture-dependent tests skip (with a message) without game files or the engine t
 * `ibuilder-nso/tests/zbic.rs`, `zstd_machinery.rs`: ZBIC/zstd decoder.
 * Development-only differential fuzzers against the Python (not cargo tests): `tools/difftest.py`, `jsfuzz.py`,
   `selecttest.py`, `stubtest.py`, `bigtext.py`, `layoutcases.py`. They need a Python with Capstone 5 (and lz4 for
-  `stubtest.py --export`). `tests/ocarina.rs` finds the game with `IBUILDER_OCARINA_EXEFS=<extract>/ExeFS`.
+  `stubtest.py --export`).
 
 Oracle comparisons were run on Grizzy and Ocarina of Time (Switch 2) modules; everything else is covered by the
 synthetic and fuzz tests, not by game files.

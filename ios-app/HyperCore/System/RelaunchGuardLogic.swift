@@ -36,6 +36,22 @@ enum RelaunchGuardLogic {
         }
     }
 
+    /// The run ended because the game asked to be started again: the guest log's exit cause names the call (`[dm] received oe::RestartProgram: graceful exit`).
+    /// DELTARUNE restarts at each chapter, Super Smash Bros. Ultimate after a change of language.  `oe::ExecuteProgram` leaves `program.bin` instead (`ProgramSwitch`).
+    static func restartedItself(exitCause: String) -> Bool {
+        ["received oe::RestartProgram", "received oe::RequestToRelaunchApplication"].contains { exitCause.contains($0) }
+    }
+
+    /// Whether a game that restarted itself is booted again by itself.  `endedAt` is the guest log's last write: older than the run's own marker, the line read
+    /// in it is an earlier run's (this one died before its log opened).  Not hours later, and not for ever: a game that asks again within a minute of each
+    /// start is let go after three times (`shortRuns`: the ones before this one).
+    static func selfRestart(startedAt: TimeInterval, endedAt: TimeInterval, now: TimeInterval, shortRuns: Int) -> (isThisRun: Bool, relaunch: Bool, shortRuns: Int) {
+        guard endedAt >= startedAt else { return (false, false, 0) }
+        let count = endedAt - startedAt < 60 ? shortRuns + 1 : 0
+        let age = now - endedAt
+        return (true, count <= 3 && age <= maxAgeSeconds && age >= -maxFutureSkewSeconds, count)
+    }
+
     static func encode(_ marker: Marker) -> Data? {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]

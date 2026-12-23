@@ -628,6 +628,7 @@ fn engine_list(tid: &str) -> String {
 
 /// The engine's lists: each is longer than 500 lines, so each gets the share that makes about 500 lines before the first frame. The files are read in place (DM_PSO_MANIFEST names them); nothing is copied.
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn the_engines_own_lists_fall_on_the_right_sides_of_the_threshold() {
     let (ocarina, sports, mk8d) = (
         engine_list(TID),

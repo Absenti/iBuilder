@@ -136,7 +136,7 @@ Oracles are the Python's own outputs on the same inputs. Fixture-dependent tests
 cargo test --release -p ibuilder-shader
 cargo test --release -p ibuilder-shaderbuild --features host-tools,f2-finish
 cargo test --release -p ibuilder-shadersplit
-cargo test --release -p ibuilder-shader --test oracle -- --ignored full_grizzy_chain   # full-game chain run (needs a capture)
+cargo test --release -p ibuilder-shader --test all -- --ignored full_grizzy_chain   # full-game chain run (needs a capture)
 ```
 
 | what | result |

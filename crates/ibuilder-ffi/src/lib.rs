@@ -256,6 +256,36 @@ fn guard<R>(default: R, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// A heap string holding a secret (password, key, passphrase) whose backing buffer is overwritten with zeros on drop.
+struct SecretStr(String);
+
+impl std::ops::Deref for SecretStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretStr {
+    fn drop(&mut self) {
+        // SAFETY: overwriting the String's own bytes with 0 keeps valid UTF-8 (all NULs) before freeing.
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        for b in bytes.iter_mut() {
+            // SAFETY: `b` is a valid, aligned mutable pointer inside `self.0`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
+/// # Safety
+/// `p` is NULL or a NUL-terminated string valid for the call.
+unsafe fn cstr_secret(p: *const c_char) -> Option<SecretStr> {
+    // SAFETY: forwarded from caller's contract.
+    unsafe { cstr(p) }.map(SecretStr)
+}
+
 /// # Safety
 /// `p` is NULL or a NUL-terminated string valid for the call.
 unsafe fn cstr(p: *const c_char) -> Option<String> {
@@ -1744,7 +1774,7 @@ pub unsafe extern "C" fn ibuilder_classify_previous_run_exit(
     })
 }
 
-/// The guest log's last exit-cause line (`[dm] received <cause>: graceful exit`, `state::last_exit_cause_of`), read from the end of the file, written into `buf`
+/// The guest log's last exit-cause line (`[dm] received <cause>: graceful exit`, else `[dm] CRASH sig=`: `state::last_exit_cause_of`), read from the end of the file, written into `buf`
 /// (NUL-terminated): 1 when the log holds one, 0 when it holds none (or cannot be read), `E_BAD_ARG` for a NULL path. This is the value
 /// `ibuilder_classify_previous_run_exit` expects as `exit_cause`: without it a game that called `svcExitProcess` and then let the host write more
 /// lines is classified `IBUILDER_PREV_KILLED_OR_UNKNOWN`, which `ibuilder_host_reconcile` counts as an abnormal start.
@@ -1770,6 +1800,33 @@ pub unsafe extern "C" fn ibuilder_last_exit_cause(
             }
             None => 0,
         }
+    })
+}
+
+/// The last line of `gameapp.chain.log` that belongs to the previous run (`state::last_run_line_of`: this launch's own lines and the app's `[app]` lines are skipped),
+/// written into `buf` (NUL-terminated): 1 when the log holds one, 0 when it holds none (or cannot be read), `E_BAD_ARG` for a NULL path. This is the value
+/// `ibuilder_classify_previous_run_exit` expects as `chain_last`.
+///
+/// # Safety
+/// `chain_log` is NULL or NUL-terminated; `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_last_run_line(
+    chain_log: *const c_char,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let Some(p) = (unsafe { cstr(chain_log) }) else {
+            return E_BAD_ARG;
+        };
+        let line = state::last_run_line_of(Path::new(&p));
+        if line == "(none)" {
+            return 0;
+        }
+        // SAFETY: the caller's buffer contract.
+        unsafe { fill(buf, cap, &line) };
+        1
     })
 }
 
@@ -1992,6 +2049,40 @@ pub unsafe extern "C" fn ibuilder_log_trim(
 }
 
 // ---- the cover of a Switch 2 package ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// List the programs and update versions inside a `.nup` container as TSV lines
+/// (`<index>\t<program_id_hex>\t<has_base:0|1>\t<v1,v2,...>`, R9-H9).
+/// Same buffer protocol as `ibuilder_content_meta`: returns length needed (excluding NUL),
+/// or `E_NUP` / `E_BAD_ARG`.
+///
+/// # Safety
+/// `nup_path` is NUL-terminated; `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_nup_programs(
+    nup_path: *const c_char,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let Some(path) = (unsafe { cstr(nup_path) }) else {
+            return E_BAD_ARG;
+        };
+        if cap < 0 || (buf.is_null() && cap > 0) {
+            return E_BAD_ARG;
+        }
+        match ibuilder_nup::list_programs_tsv(Path::new(&path)) {
+            Ok(text) => {
+                // SAFETY: `buf` is NULL or writable for `cap` bytes by contract.
+                unsafe { fill(buf, cap, &text) }
+            }
+            Err(e) => {
+                set_error(e.to_string());
+                E_NUP
+            }
+        }
+    })
+}
 
 /// `ibuilder_nup_icon`: the file is not a readable `.nup` (it cannot be opened, is not one, or its head is damaged or truncated); `ibuilder_last_error()` says why.
 pub const E_NUP: c_int = -3;

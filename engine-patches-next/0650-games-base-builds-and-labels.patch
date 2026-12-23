@@ -1,17 +1,9 @@
-Subject: [PATCH] 0650: game tables: Ni no Kuni base 1.0.0 is a known build, Pikmin 3 Deluxe's update is 1.1.3
-
-Ni no Kuni (0100E5600D446000) 1.0.0 without its update: translated, 2159 of
-2159 shaders converted, and played on a Mac from the title to Motorville
-(with 0649). package and shader_versions stay on 1.0.2, which the app
-recommends on the game page.
-
-Pikmin 3 Deluxe (0100F4C009322000) v327680 is the update Nintendo calls 1.1.3
-(same main build id); the table said 1.2.0, a version that does not exist and
-that the app would have told the player to look for.
-
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
+diff --git a/dm/games/0100E5600D446000/game.tsv b/dm/games/0100E5600D446000/game.tsv
+index d14ecdb9..950a0c3e 100644
 --- a/dm/games/0100E5600D446000/game.tsv
 +++ b/dm/games/0100E5600D446000/game.tsv
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,7 @@ pad_layout	full
  fps_target	60
  
  build	v131072	1.0.2	main=c32b29cb5fba96d9cbae5927951d3589	subsdk0=8c7efbf9ec30fbec1463fb1fb28487a2	sdk=df8e03941d2c1b847fe69b8c070a249f
@@ -19,9 +11,11 @@ that the app would have told the player to look for.
  package	v131072
  shader_versions	v131072
  
+diff --git a/dm/games/0100F4C009322000/game.tsv b/dm/games/0100F4C009322000/game.tsv
+index 153e3a3c..46a91606 100644
 --- a/dm/games/0100F4C009322000/game.tsv
 +++ b/dm/games/0100F4C009322000/game.tsv
-@@ -15,7 +15,7 @@
+@@ -15,7 +15,7 @@ app_category	public.app-category.strategy-games
  pad_layout	full
  
  # ---- Versions ----

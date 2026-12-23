@@ -389,9 +389,15 @@ pub fn shad_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
         mut a: usize,
         end: usize,
         depth: usize,
+        visits: &mut usize,
     ) -> Res<()> {
         if depth > 64 {
             red!("{label}: chunks nest too deep");
+        }
+        // PRM[ offsets may name the same chunk again and again: cap the total walk, not only its depth
+        *visits += 1;
+        if *visits > 1 << 20 {
+            red!("{label}: too many chunk visits (PRM[ offsets loop back)");
         }
         while a < end {
             if a + 28 > end {
@@ -434,10 +440,10 @@ pub fn shad_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
                 }
                 for i in 0..cnt {
                     let o = u32le(d, a + hl + 4 * i)? as usize;
-                    walk(d, label, out, a + ds + o, a + size, depth + 1)?;
+                    walk(d, label, out, a + ds + o, a + size, depth + 1, visits)?;
                 }
             } else if tag == b"SHAD" || tag == b"SHMD" {
-                walk(d, label, out, a + ds, a + size, depth + 1)?;
+                walk(d, label, out, a + ds, a + size, depth + 1, visits)?;
             }
             a += size;
             if tag == b"BTCD" && depth != 0 {
@@ -446,7 +452,7 @@ pub fn shad_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
         }
         Ok(())
     }
-    walk(d, label, &mut out, 0, d.len(), 0)?;
+    walk(d, label, &mut out, 0, d.len(), 0, &mut 0)?;
     Ok(out)
 }
 
@@ -757,6 +763,88 @@ pub fn referenced_shader_copy<'a>(
     Ok(Some((stage, at(d, cands[0], size))))
 }
 
+/// `glacier_embedded(d, label)`: Glacier's quad vertex programs in `main` (HITMAN World of Assassination).
+/// The two NVN2 code areas precede their controls in reverse order; verify each pairing at the loader call,
+/// which takes code in x1, control in x2 and the control length in w3 (`mov w3, #nc`).
+pub fn glacier_embedded(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    let needle = [
+        CTL_MAGIC[0],
+        CTL_MAGIC[1],
+        CTL_MAGIC[2],
+        CTL_MAGIC[3],
+        0xc9,
+        0,
+        0,
+        0,
+    ];
+    let mut built: Option<HashMap<i64, Vec<i64>>> = None;
+    for pos in memchr::memmem::find_iter(d, &needle) {
+        let mut c = pos;
+        let mut k = pos;
+        let mut pair = Vec::with_capacity(2);
+        for _ in 0..2 {
+            if c + NVN2_KEY_CTL > d.len() || !nvn2_ctl(&d[c..c + NVN2_KEY_CTL]) {
+                break;
+            }
+            let nc = u32le(d, c + 0x30)? as usize;
+            let nk = u32le(d, c + 0x44)? as usize;
+            if !(NVN2_KEY_CTL..=0xffff).contains(&nc)
+                || c + nc > d.len()
+                || !(0x80..=k).contains(&nk)
+            {
+                break;
+            }
+            k -= nk;
+            let ctl = &d[c..c + nc];
+            let code = &d[k..k + nk];
+            if nvn2_stage(ctl, code) != Some(St::Vs) {
+                break;
+            }
+            let map = built.get_or_insert_with(|| adrp_targets(d, 0, d.len() as i64));
+            let size_arg = 0x5280_0003u32 | ((nc as u32) << 5); // mov w3, #nc
+            let mut matched = false;
+            if let (Some(ps), Some(qs)) = (map.get(&(k as i64)), map.get(&(c as i64))) {
+                'outer: for &p in ps {
+                    let pu = p as usize;
+                    if (d[pu] & 31) != 1 {
+                        continue;
+                    }
+                    for &q in qs {
+                        let diff = q - p;
+                        if diff <= 0 || diff > 16 {
+                            continue;
+                        }
+                        let qu = q as usize;
+                        if (d[qu] & 31) != 2 || qu + 24 > d.len() {
+                            continue;
+                        }
+                        for step in 0..5 {
+                            if u32le(d, qu + 4 + step * 4)? == size_arg {
+                                matched = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched {
+                break;
+            }
+            pair.push(Shader {
+                label: format!("{label}#RAW@{c:#x}"),
+                st: St::Vs,
+                ctl: ctl.to_vec(),
+                code: code.to_vec(),
+            });
+            c += nc;
+        }
+        if pair.len() == 2 {
+            return Ok(pair);
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// `raw_shaders(d, label, known)`: control sections in main that are in no GLSLC output and no BNSH file (see the Python's docstring for the whole story)
 pub fn raw_shaders(
     cx: &Ctx<'_>,
@@ -1003,6 +1091,7 @@ pub fn raw_shaders(
 
 pub const RFRM: &[u8] = b"RFRM";
 pub const SNVN: &[u8] = b"SNVN";
+pub const NVN2: &[u8] = b"NVN2";
 
 /// the byte order of the RFRM form or chunk at o, from its u64 length at +4: the reading that is a length is the small one
 pub fn rfrm_order(d: &[u8], o: usize) -> Res<bool> {
@@ -1021,9 +1110,69 @@ pub fn rfrm_chunk(d: &[u8], o: usize) -> Res<(&[u8], usize, usize, bool)> {
     Ok((at(d, o, 4), o + 0x18, (o + 0x18).saturating_add(len), le))
 }
 
+/// One RFRM leaf chunk: (fourcc, data start, data end, little-endian)
+pub type RfrmChunk<'a> = (&'a [u8], usize, usize, bool);
+
+const RFRM_MAX_DEPTH: usize = 64;
+
+/// `rfrm_chunks(d, a, b, e)` (nxnative 4a226034): Retro Studios RFRM chunks walked by structure over d[a:b], into RFRM forms (0x20-byte header) and out to the leaf chunks (0x18-byte
+/// header): (fourcc, data start, data end, little-endian). A fourcc that occurs by chance inside compressed shader data is not taken for a chunk
+pub fn rfrm_chunks(d: &[u8], a: usize, b: usize, e: Option<bool>) -> Res<Vec<RfrmChunk<'_>>> {
+    let mut out = Vec::new();
+    rfrm_walk(d, a, b, e, 0, &mut out)?;
+    Ok(out)
+}
+
+fn rfrm_walk<'d>(
+    d: &'d [u8],
+    a: usize,
+    b: usize,
+    e: Option<bool>,
+    depth: usize,
+    out: &mut Vec<RfrmChunk<'d>>,
+) -> Res<()> {
+    if depth >= RFRM_MAX_DEPTH {
+        red!("RFRM nesting depth exceeds {RFRM_MAX_DEPTH}");
+    }
+    let mut cur = a;
+    while cur + 0x18 <= b {
+        let tag = at(d, cur, 4);
+        let le = match e {
+            Some(le) => le,
+            None => rfrm_order(d, cur)?,
+        };
+        let sz = if le {
+            u64le(d, cur + 4)?
+        } else {
+            u64be(d, cur + 4)?
+        };
+        let sz = usize::try_from(sz).unwrap_or(usize::MAX);
+        let cend;
+        if tag == RFRM {
+            let mut c = (cur + 0x20).saturating_add(sz);
+            if c > b {
+                c = b.min((cur + 0x18).saturating_add(sz));
+            }
+            if cur + 0x20 <= c {
+                rfrm_walk(d, cur + 0x20, c, Some(le), depth + 1, out)?;
+            }
+            cend = c;
+        } else {
+            cend = (cur + 0x18).saturating_add(sz);
+            if cend > b || cend <= cur {
+                break;
+            }
+            out.push((tag, cur + 0x18, cend, le));
+        }
+        cur = cend;
+    }
+    Ok(())
+}
+
 type Stages = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// `snvn_records(d, a, b, label, e)`: the program records of an SNVN chunk's data d[a:b]: [(offset, [(ctl, code), ...])]
+/// `snvn_records(d, a, b, label, e, nvn2=)`: the program records of an SNVN or (nxnative 4a226034) NVN2 chunk's data d[a:b]: [(offset, [(ctl, code), ...])]. An NVN2 chunk's control
+/// sections are NVN2 ones: their own length at +0x30, their code area's at +0x44
 pub fn snvn_records(
     cx: &Ctx<'_>,
     d: &[u8],
@@ -1031,7 +1180,9 @@ pub fn snvn_records(
     b: usize,
     label: &str,
     le: bool,
+    nvn2: bool,
 ) -> Res<Vec<(usize, Stages)>> {
+    let kind = if nvn2 { "NVN2" } else { "SNVN" };
     let mut out = Vec::new();
     let mut i = a + 12;
     loop {
@@ -1087,18 +1238,28 @@ pub fn snvn_records(
         let (mut stages, mut k, mut c) = (Vec::new(), 0usize, ncode);
         while c < y.len() {
             if !eq_at(&y, c, &CTL_MAGIC) {
-                red!("{label} SNVN record @{i:#x}: no control section at {c:#x}");
+                red!("{label} {kind} record @{i:#x}: no control section at {c:#x}");
             }
-            let (mut n, nk) = (
-                u32le(&y, c + 0x20)? as usize,
-                u32le(&y, c + 0x704)? as usize,
-            );
-            let (x, xn) = (
-                u32le(&y, c + 0x7e8)? as usize,
-                u32le(&y, c + 0x7ec)? as usize,
-            ); // data GLSLC put after the section, not in its own length
-            if xn != 0 && x >= n {
-                n = x + xn;
+            let (n, nk);
+            if nvn2 {
+                if c + NVN2_KEY_CTL > y.len() || !nvn2_ctl(&y[c..c + NVN2_KEY_CTL]) {
+                    red!("{label} NVN2 record @{i:#x}: bad NVN2 control section at {c:#x}");
+                }
+                (n, nk) = (u32le(&y, c + 0x30)? as usize, u32le(&y, c + 0x44)? as usize);
+                if n < NVN2_KEY_CTL || c + n > y.len() || k + nk > ncode {
+                    red!("{label} NVN2 record @{i:#x}: bad NVN2 stage lengths at {c:#x}");
+                }
+            } else {
+                let n0 = u32le(&y, c + 0x20)? as usize;
+                nk = u32le(&y, c + 0x704)? as usize;
+                let (x, xn) = (
+                    u32le(&y, c + 0x7e8)? as usize,
+                    u32le(&y, c + 0x7ec)? as usize,
+                ); // data GLSLC put after the section, not in its own length
+                n = if xn != 0 && x >= n0 { x + xn } else { n0 };
+                if n == 0 {
+                    red!("{label} record @{i:#x}: empty control section at {c:#x}");
+                }
             }
             stages.push((at(&y, c, n).to_vec(), at(&y, k, nk).to_vec()));
             k += nk;
@@ -1109,7 +1270,7 @@ pub fn snvn_records(
         }
         if k != ncode {
             red!(
-                "{label} SNVN record @{i:#x}: the code areas end at {k:#x}, the control sections start at {ncode:#x}"
+                "{label} {kind} record @{i:#x}: the code areas end at {k:#x}, the control sections start at {ncode:#x}"
             );
         }
         out.push((i, stages));
@@ -1118,30 +1279,38 @@ pub fn snvn_records(
     Ok(out)
 }
 
+/// `snvn_shaders(d, label)`: Retro Studios' engine (Donkey Kong Country: Tropical Freeze, Metroid Prime Remastered, Metroid Prime 4: Beyond): NVN programs in SNVN chunks (Switch 1) or
+/// (nxnative 4a226034) NVN2 chunks (Switch 2, read when the target is NVN2: [`Ctx::target_nvn2`]), found by walking the RFRM structure. Each record is one program (`#var`)
 pub fn snvn_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    let nvn2 = cx.target_nvn2 == Some(true);
+    let (want, kind) = if nvn2 { (NVN2, "NVN2") } else { (SNVN, "SNVN") };
     let mut out = Vec::new();
-    let mut p = find(d, SNVN, 0);
-    while let Some(pp) = p {
-        let (_, a, b, le) = rfrm_chunk(d, pp)?;
-        for (i, stages) in snvn_records(cx, d, a, b, label, le)? {
+    for (tag, a, b, le) in rfrm_chunks(d, 0, d.len(), None)? {
+        if tag != want {
+            continue;
+        }
+        for (i, stages) in snvn_records(cx, d, a, b, label, le, nvn2)? {
             for (ctl, code) in stages {
-                let st = glslc_stage(&ctl, &code)?;
+                let st = if nvn2 {
+                    nvn2_stage(&ctl, &code)
+                } else {
+                    glslc_stage(&ctl, &code)?
+                };
                 let why = match st {
                     Some(st) => check(st, &ctl, &code)?.map(str::to_string),
                     None => Some("no stage in the code area".to_string()),
                 };
                 if let Some(w) = why {
-                    red!("{label} SNVN record @{i:#x}: {w}");
+                    red!("{label} {kind} record @{i:#x}: {w}");
                 }
                 out.push(Shader {
-                    label: format!("{label}#SNVN@{i:#x}#var"),
+                    label: format!("{label}#{kind}@{i:#x}#var"),
                     st: st.unwrap(),
                     ctl,
                     code,
                 });
             }
         }
-        p = find(d, SNVN, b);
     }
     Ok(out)
 }
@@ -1280,6 +1449,108 @@ mod tests {
     use crate::unity::Trees;
     use crate::zstd::Ruzstd;
 
+    /// nxnative 4a226034 (`test_nvn2_records_and_rfrm_structural_walk`): an MTRL form with a decoy `SNVN` inside another chunk, an NVN2 chunk and an SNVN chunk; the target decides
+    /// which generation is read, and the decoy (whose length would run past everything) is not taken for a chunk
+    #[test]
+    fn nvn2_records_and_rfrm_structural_walk() {
+        use crate::bethesda::testkit::shader;
+        use std::io::Write;
+        fn zlib(d: &[u8]) -> Vec<u8> {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(d).unwrap();
+            e.finish().unwrap()
+        }
+        fn chunk(code: &[u8], ctl: &[u8]) -> Vec<u8> {
+            let mut d = vec![0u8; 16];
+            let mut y = code.to_vec();
+            y.extend_from_slice(ctl);
+            let z = zlib(&y);
+            d.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            d.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+            d.push(0);
+            d.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            d.extend_from_slice(&z);
+            d.extend_from_slice(&[0; 44]);
+            d
+        }
+        fn leaf(tag: &[u8], payload: &[u8]) -> Vec<u8> {
+            let mut d = tag.to_vec();
+            d.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            d.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+            d.extend_from_slice(payload);
+            d
+        }
+        let ((c2v, k2v), (c2p, k2p)) =
+            (nvn2(11, St::Vs, 0xd8, 0x100), nvn2(13, St::Ps, 0xd8, 0x100));
+        let nvn2_chunk = leaf(
+            b"NVN2",
+            &chunk(&[k2v.clone(), k2p.clone()].concat(), &[c2v, c2p].concat()),
+        );
+        let ((mut c1v, k1v), (mut c1p, k1p)) =
+            (shader(21, St::Vs, 0x100), shader(23, St::Ps, 0x100));
+        for c in [&mut c1v, &mut c1p] {
+            c[0x7e8..0x7f4].fill(0); // no entries after the section
+        }
+        let snvn_chunk = leaf(
+            b"SNVN",
+            &chunk(&[k1v.clone(), k1p.clone()].concat(), &[c1v, c1p].concat()),
+        );
+        let mut decoy = b"SNVN".to_vec();
+        decoy.extend_from_slice(&((1u64 << 63) + 0x1234).to_le_bytes());
+        decoy.extend_from_slice(&[0; 16]);
+        let body = [leaf(b"SDX ", &decoy), nvn2_chunk, snvn_chunk].concat();
+        let mut mtrl = leaf(b"EXPT", &[0; 16]);
+        mtrl.extend_from_slice(b"RFRM");
+        mtrl.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        mtrl.extend_from_slice(&0u64.to_le_bytes());
+        mtrl.extend_from_slice(b"MTRL");
+        mtrl.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0]);
+        mtrl.extend_from_slice(&body);
+
+        let rules = KeyRules::default();
+        let zstd = Ruzstd;
+        let trees = Trees::new();
+        let dicts = HashMap::new();
+        let files = FileIndex::empty();
+        let log = |_: &str| {};
+        let read = |target: Option<bool>| {
+            let cx = Ctx {
+                rules: &rules,
+                zstd: &zstd,
+                common: None,
+                borrowed: &trees,
+                zdicts: &dicts,
+                log: &log,
+                files: &files,
+                oodle: None,
+                bahs_var: std::cell::RefCell::new(HashMap::new()),
+                target_nvn2: target,
+            };
+            snvn_shaders(&cx, &mtrl, "/x").unwrap()
+        };
+        let got2 = read(Some(true));
+        assert_eq!(
+            got2.iter().map(|s| s.st).collect::<Vec<_>>(),
+            [St::Vs, St::Ps]
+        );
+        assert!(
+            got2.iter()
+                .all(|s| s.label.contains("#NVN2@") && s.label.ends_with("#var"))
+        );
+        assert_eq!(got2[0].code, k2v);
+        assert_eq!(got2[1].code, k2p);
+        for target in [Some(false), None] {
+            let got1 = read(target);
+            assert_eq!(
+                got1.iter().map(|s| s.st).collect::<Vec<_>>(),
+                [St::Vs, St::Ps]
+            );
+            assert!(got1.iter().all(|s| s.label.contains("#SNVN@")));
+            assert_eq!(got1[0].code, k1v);
+            assert_eq!(got1[1].code, k1p);
+        }
+    }
+
     #[test]
     fn raw_shaders_nvn2_fxp_in_main() {
         let (ctl, code) = nvn2(601, St::Ps, 0x100, 0x80);
@@ -1309,6 +1580,7 @@ mod tests {
             files: &files,
             oodle: None,
             bahs_var: std::cell::RefCell::new(HashMap::new()),
+            target_nvn2: None,
         };
 
         let got = raw_shaders(&cx, &img, "main", &HashSet::new()).unwrap();
@@ -1320,5 +1592,57 @@ mod tests {
         let known = HashSet::from([ctl]);
         let got2 = raw_shaders(&cx, &img, "main", &known).unwrap();
         assert!(got2.is_empty());
+    }
+
+    #[test]
+    fn glacier_embedded_pair_in_main() {
+        let (mut ctl1, code1) = nvn2(701, St::Vs, 0x100, 0x80);
+        let (mut ctl2, code2) = nvn2(702, St::Vs, 0x100, 0x80);
+        // Set nc at +0x30 and nk at +0x44 (glacier_embedded layout)
+        let (nc1, nk1) = (ctl1.len() as u32, code1.len() as u32);
+        let (nc2, nk2) = (ctl2.len() as u32, code2.len() as u32);
+        ctl1[0x30..0x34].copy_from_slice(&nc1.to_le_bytes());
+        ctl1[0x44..0x48].copy_from_slice(&nk1.to_le_bytes());
+        ctl2[0x30..0x34].copy_from_slice(&nc2.to_le_bytes());
+        ctl2[0x44..0x48].copy_from_slice(&nk2.to_le_bytes());
+
+        // Layout: [0..0x1000: loader code] [0x1000: code2][0x1080: code1][0x1100: ctl1][0x1200: ctl2]
+        let mut img = vec![0u8; 0x1000];
+        let k2 = img.len();
+        img.extend_from_slice(&code2);
+        let k1 = img.len();
+        img.extend_from_slice(&code1);
+        let c1 = img.len();
+        img.extend_from_slice(&ctl1);
+        let c2 = img.len();
+        img.extend_from_slice(&ctl2);
+
+        let emit_adrp_add = |buf: &mut [u8], pc: usize, rd: u32, target: usize| {
+            let page_delta = ((target as i64) >> 12) - ((pc as i64) >> 12);
+            let immlo = (page_delta as u32) & 3;
+            let immhi = ((page_delta >> 2) as u32) & 0x7ffff;
+            let adrp = 0x9000_0000u32 | (immlo << 29) | (immhi << 5) | rd;
+            let add = 0x9100_0000u32 | (((target as u32) & 0xfff) << 10) | (rd << 5) | rd;
+            buf[pc..pc + 4].copy_from_slice(&adrp.to_le_bytes());
+            buf[pc + 4..pc + 8].copy_from_slice(&add.to_le_bytes());
+        };
+        let mov_w3 = |nc: usize| -> u32 { 0x5280_0003u32 | ((nc as u32) << 5) };
+
+        // Call 1: x1 = k1, x2 = c1, mov w3, #0x100
+        emit_adrp_add(&mut img, 0x100, 1, k1);
+        emit_adrp_add(&mut img, 0x108, 2, c1);
+        img[0x110..0x114].copy_from_slice(&mov_w3(ctl1.len()).to_le_bytes());
+
+        // Call 2: x1 = k2, x2 = c2, mov w3, #0x100
+        emit_adrp_add(&mut img, 0x200, 1, k2);
+        emit_adrp_add(&mut img, 0x208, 2, c2);
+        img[0x210..0x214].copy_from_slice(&mov_w3(ctl2.len()).to_le_bytes());
+
+        let got = glacier_embedded(&img, "main").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].label, format!("main#RAW@{c1:#x}"));
+        assert_eq!(got[0].code, code1);
+        assert_eq!(got[1].label, format!("main#RAW@{c2:#x}"));
+        assert_eq!(got[1].code, code2);
     }
 }

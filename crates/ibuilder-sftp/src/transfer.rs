@@ -44,10 +44,20 @@ async fn make_dirs(sftp: &SftpSession, dir: &str) -> Result<()> {
         }
     }
     for d in missing.iter().rev() {
-        tokio::time::timeout(STEP_TIMEOUT, sftp.create_dir(d.as_str()))
+        let created = tokio::time::timeout(STEP_TIMEOUT, sftp.create_dir(d.as_str()))
             .await
-            .map_err(|_| Error::Timeout("dossier"))?
-            .map_err(|e| write_err(&format!("créer le dossier {d}"), &e.to_string()))?;
+            .map_err(|_| Error::Timeout("dossier"))?;
+        if let Err(e) = created {
+            // Two concurrent uploads (e.g. AutoSaveSync) can race to create the same parent
+            // directory: re-check metadata before failing with SSH_FX_FAILURE.
+            let exists_as_dir = matches!(
+                tokio::time::timeout(STEP_TIMEOUT, sftp.metadata(d.as_str())).await,
+                Ok(Ok(m)) if m.is_dir()
+            );
+            if !exists_as_dir {
+                return Err(write_err(&format!("créer le dossier {d}"), &e.to_string()));
+            }
+        }
     }
     Ok(())
 }
@@ -90,16 +100,40 @@ async fn write_failed(sftp: &SftpSession, dir: &str, remote: &str, need: u64, te
     Error::Sftp(format!("écriture sur {remote} : {text}"))
 }
 
+/// Short timeout used for best-effort cleanup after cancellation or a transport timeout so cancelling
+/// an upload never blocks for another 30–60 s.
+const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether an SFTP error from `set_metadata` is an explicit server refusal (as opposed to a timeout
+/// or broken transport), so a multi-GB `.part` is never deleted on a transient disconnect.
+fn is_server_truncate_refusal(e: &russh_sftp::client::error::Error) -> bool {
+    use russh_sftp::protocol::StatusCode;
+    matches!(
+        e,
+        russh_sftp::client::error::Error::Status(s)
+            if matches!(
+                s.status_code,
+                StatusCode::OpUnsupported
+                    | StatusCode::PermissionDenied
+                    | StatusCode::Failure
+                    | StatusCode::BadMessage
+            )
+    )
+}
+
 /// After a write that failed, the part may hold writes that came after the failed one (a server goes on with the requests already in flight): only what is
-/// before the last checkpoint is known to be whole. The part is cut back to it (or removed when the server does not let it be cut).
-async fn cut_back(sftp: &SftpSession, part: &str, checkpoint: u64) {
+/// before the last checkpoint is known to be whole. The part is cut back to it (or removed ONLY when the server explicitly refuses the truncate, never on a
+/// timeout or disconnect).
+async fn cut_back(sftp: &SftpSession, part: &str, checkpoint: u64, timeout: Duration) {
     let attrs = FileAttributes {
         size: Some(checkpoint),
         ..Default::default()
     };
-    let cut = tokio::time::timeout(STEP_TIMEOUT, sftp.set_metadata(part, attrs)).await;
-    if !matches!(cut, Ok(Ok(()))) {
-        let _ = tokio::time::timeout(STEP_TIMEOUT, sftp.remove_file(part)).await;
+    let cut = tokio::time::timeout(timeout, sftp.set_metadata(part, attrs)).await;
+    if let Ok(Err(ref err)) = cut
+        && is_server_truncate_refusal(err)
+    {
+        let _ = tokio::time::timeout(timeout, sftp.remove_file(part)).await;
     }
 }
 
@@ -142,8 +176,8 @@ pub fn upload(
         .rsplit_once('/')
         .map(|(d, _)| if d.is_empty() { "/" } else { d })
         .unwrap_or("");
-    runtime()?.block_on(async {
-        let (h, sftp) = session(login).await?;
+    crate::run(async {
+        let (h, sftp) = session(login, cancel).await?;
         if !dir.is_empty() {
             make_dirs(&sftp, dir).await?;
         }
@@ -156,18 +190,25 @@ pub fn upload(
         if have > 0 {
             let n = have.min(TAIL_CHECK) as usize;
             let mut theirs = vec![0u8; n];
-            let ok = async {
+            let mut theirs_head = vec![0u8; n];
+            let ok = tokio::time::timeout(STEP_TIMEOUT, async {
                 let mut f = sftp.open(part.as_str()).await.ok()?;
+                f.read_exact(&mut theirs_head).await.ok()?;
                 f.seek(SeekFrom::Start(have - n as u64)).await.ok()?;
                 f.read_exact(&mut theirs).await.ok()?;
                 Some(())
-            }
+            })
             .await
+            .ok()
+            .flatten()
             .is_some();
             let mut mine = vec![0u8; n];
+            let mut mine_head = vec![0u8; n];
+            src.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            src.read_exact(&mut mine_head).map_err(io_err)?;
             src.seek(SeekFrom::Start(have - n as u64)).map_err(io_err)?;
             src.read_exact(&mut mine).map_err(io_err)?;
-            if !ok || mine != theirs {
+            if !ok || mine != theirs || mine_head != theirs_head {
                 have = 0;
             }
         }
@@ -202,38 +243,60 @@ pub fn upload(
                 let closed = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
                 drop(out);
                 if !matches!(closed, Ok(Ok(()))) {
-                    cut_back(&sftp, &part, checkpoint).await;
+                    cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
                 }
                 return Err(Error::Cancelled);
             }
             let want = CHUNK.min((total - done) as usize);
             src.read_exact(&mut buf[..want])
                 .map_err(|e| Error::Io(format!("lecture interrompue : {e}")))?;
-            let sent =
-                tokio::time::timeout(Duration::from_secs(60), out.write_all(&buf[..want])).await;
+            let sent = crate::run_cancellable(
+                Duration::from_secs(60),
+                cancel,
+                out.write_all(&buf[..want]),
+            )
+            .await;
             match sent {
-                Err(_) => return Err(Error::Timeout("écriture")),
+                Err(crate::CancelOrTimeout::Cancelled) => {
+                    drop(out);
+                    cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
+                    return Err(Error::Cancelled);
+                }
+                Err(crate::CancelOrTimeout::TimedOut) => {
+                    drop(out);
+                    cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
+                    return Err(Error::Timeout("écriture"));
+                }
                 Ok(Err(e)) => {
                     let _ = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
                     drop(out);
                     let err =
                         write_failed(&sftp, dir, remote, total - checkpoint, &e.to_string()).await;
-                    cut_back(&sftp, &part, checkpoint).await;
+                    cut_back(&sftp, &part, checkpoint, STEP_TIMEOUT).await;
                     return Err(err);
                 }
                 Ok(Ok(())) => {}
             }
             done += want as u64;
             if done - checkpoint >= CHECKPOINT {
-                match tokio::time::timeout(Duration::from_secs(120), out.flush()).await {
-                    Err(_) => return Err(Error::Timeout("écriture")),
+                match crate::run_cancellable(Duration::from_secs(120), cancel, out.flush()).await {
+                    Err(crate::CancelOrTimeout::Cancelled) => {
+                        drop(out);
+                        cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
+                        return Err(Error::Cancelled);
+                    }
+                    Err(crate::CancelOrTimeout::TimedOut) => {
+                        drop(out);
+                        cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
+                        return Err(Error::Timeout("écriture"));
+                    }
                     Ok(Err(e)) => {
                         let _ = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
                         drop(out);
                         let err =
                             write_failed(&sftp, dir, remote, total - checkpoint, &e.to_string())
                                 .await;
-                        cut_back(&sftp, &part, checkpoint).await;
+                        cut_back(&sftp, &part, checkpoint, STEP_TIMEOUT).await;
                         return Err(err);
                     }
                     Ok(Ok(())) => checkpoint = done,
@@ -245,13 +308,22 @@ pub fn upload(
             }
         }
         // the acknowledgements still in flight: a write the server refused shows here
-        match tokio::time::timeout(Duration::from_secs(120), out.shutdown()).await {
-            Err(_) => return Err(Error::Timeout("fin de l'écriture")),
+        match crate::run_cancellable(Duration::from_secs(120), cancel, out.shutdown()).await {
+            Err(crate::CancelOrTimeout::Cancelled) => {
+                drop(out);
+                cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
+                return Err(Error::Cancelled);
+            }
+            Err(crate::CancelOrTimeout::TimedOut) => {
+                drop(out);
+                cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
+                return Err(Error::Timeout("fin de l'écriture"));
+            }
             Ok(Err(e)) => {
                 drop(out);
                 let err =
                     write_failed(&sftp, dir, remote, total - checkpoint, &e.to_string()).await;
-                cut_back(&sftp, &part, checkpoint).await;
+                cut_back(&sftp, &part, checkpoint, STEP_TIMEOUT).await;
                 return Err(err);
             }
             Ok(Ok(())) => {}
@@ -273,19 +345,21 @@ pub fn upload(
             .await
             .map_err(|_| Error::Timeout("renommage"))?;
         if !matches!(renamed, Ok(true)) {
-            if sftp.try_exists(remote).await.unwrap_or(false) {
-                sftp.remove_file(remote)
+            if matches!(
+                tokio::time::timeout(STEP_TIMEOUT, sftp.try_exists(remote)).await,
+                Ok(Ok(true))
+            ) {
+                tokio::time::timeout(STEP_TIMEOUT, sftp.remove_file(remote))
                     .await
+                    .map_err(|_| Error::Timeout("remplacement"))?
                     .map_err(|e| write_err(&format!("remplacer {remote}"), &e.to_string()))?;
             }
-            sftp.rename(part.as_str(), remote)
+            tokio::time::timeout(STEP_TIMEOUT, sftp.rename(part.as_str(), remote))
                 .await
+                .map_err(|_| Error::Timeout("renommage"))?
                 .map_err(|e| write_err(&format!("renommer {part}"), &e.to_string()))?;
         }
-        let _ = sftp.close().await;
-        let _ = h
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+        crate::close_session(&h, &sftp).await;
         Ok(total)
     })
 }
@@ -299,11 +373,37 @@ pub struct Connection {
     sftp: SftpSession,
 }
 
+fn block_or_shutdown<T>(
+    rt: tokio::runtime::Runtime,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<(Arc<tokio::runtime::Runtime>, T)> {
+    match rt.block_on(fut) {
+        Ok(v) => Ok((Arc::new(rt), v)),
+        Err(e) => {
+            // Dropping a runtime waits for any in-flight blocking task (e.g. a stalled DNS lookup)
+            // that outlived CONNECT_TIMEOUT; detach it in the background as `crate::run` does.
+            rt.shutdown_background();
+            Err(e)
+        }
+    }
+}
+
 impl Connection {
     /// Connects (the host key checked first), logs in and opens the SFTP subsystem.
     pub fn open(login: &Login<'_>) -> Result<Connection> {
-        let rt = Arc::new(runtime()?);
-        let (h, sftp) = rt.block_on(session(login))?;
+        let (rt, (h, sftp)) = block_or_shutdown(
+            runtime()?,
+            crate::session_with(
+                login,
+                crate::patient(russh_sftp::client::Config {
+                    // positioned reads of a few KB: the default would queue 16 replies of 256 KiB behind each and throw them away, 4 MiB of the NAS's line for a cover's block
+                    max_packet_len: 64 * 1024,
+                    max_concurrent_reads: 1,
+                    ..Default::default()
+                }),
+                &crate::NEVER,
+            ),
+        )?;
         Ok(Connection { rt, h, sftp })
     }
 
@@ -401,5 +501,59 @@ impl RemoteReader {
         })?;
         self.fetched += out.len() as u64;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_or_shutdown_detaches_blocking_task_on_error() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let t = Instant::now();
+        let res = block_or_shutdown(runtime().unwrap(), async move {
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_secs(10));
+            }));
+            let _ = started_rx.recv();
+            Err::<(), _>(Error::Timeout("connexion"))
+        });
+        assert_eq!(res.err(), Some(Error::Timeout("connexion")));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+
+        let (_rt, val) =
+            block_or_shutdown(runtime().unwrap(), async { Ok::<_, Error>(42) }).unwrap();
+        assert_eq!(val, 42);
+    }
+
+    #[test]
+    fn cut_back_refusal_distinguishes_server_refusal_from_transport_loss() {
+        use russh_sftp::client::error::Error as SftpErr;
+        use russh_sftp::protocol::{Status, StatusCode};
+        let status = |code| {
+            SftpErr::Status(Status {
+                id: 1,
+                status_code: code,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        };
+        assert!(is_server_truncate_refusal(&status(
+            StatusCode::OpUnsupported
+        )));
+        assert!(is_server_truncate_refusal(&status(
+            StatusCode::PermissionDenied
+        )));
+        assert!(is_server_truncate_refusal(&status(StatusCode::Failure)));
+        assert!(!is_server_truncate_refusal(&status(
+            StatusCode::ConnectionLost
+        )));
+        assert!(!is_server_truncate_refusal(&status(
+            StatusCode::NoConnection
+        )));
+        assert!(!is_server_truncate_refusal(&SftpErr::Timeout));
+        assert!(!is_server_truncate_refusal(&SftpErr::IO("reset".into())));
     }
 }

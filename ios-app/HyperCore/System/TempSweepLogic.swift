@@ -22,8 +22,10 @@ enum TempSweepLogic {
         if n.hasPrefix("upload-") && n.hasSuffix(".zip") { return true }                       // UploadStore zips
         if n.hasPrefix("mod-import-") { return true }                                           // ModsSheet
         if n.hasPrefix("snapshot-") { return true }                                             // SaveVault.materializedPayload for an upload
+        if n.hasPrefix("save-export-") { return true }                                          // Saves.withLiveSaveArchiveFolder staging dir
         if n.hasPrefix("shader-sync-") { return true }                                          // ShaderPackSync: NAS pack download (.tar.part), listing, staging, PSO and CAS delta files
         if n.hasPrefix(".shader-sync-") { return true }                                         // ShaderDeltaSyncLogic.exportCasDelta's partial delta, next to ShaderPackSync's
+        if n.hasSuffix(".p12") || n.hasSuffix(".pfx") || n == "prod.keys" || n.hasSuffix(".keys") { return true } // SafeFileImporter asCopy: true copies of signing/key secrets
         return false
     }
 
@@ -31,12 +33,17 @@ enum TempSweepLogic {
         age >= minAge && isOurs(name)
     }
 
-    /// A file handed to the share sheet is removed once the sheet is closed, when it is one of these temporary files (a capture or an IPA in
-    /// Documents is the user's and stays).
-    static func removeAfterShare(_ url: URL, tmpRoot: URL) -> Bool {
+    /// Returns `true` when `url` resides inside `tmpRoot` (e.g. a `UIDocumentPickerViewController(..., asCopy: true)` temporary copy).
+    static func isInTemp(_ url: URL, tmpRoot: URL = FileManager.default.temporaryDirectory) -> Bool {
         let path = url.standardizedFileURL.path
         let root = tmpRoot.standardizedFileURL.path
         let prefix = root.hasSuffix("/") ? root : root + "/"
-        return path.hasPrefix(prefix) && isOurs(url.lastPathComponent)
+        return path.hasPrefix(prefix)
+    }
+
+    /// A file handed to the share sheet is removed once the sheet is closed, when it is one of these temporary files (a capture or an IPA in
+    /// Documents is the user's and stays).
+    static func removeAfterShare(_ url: URL, tmpRoot: URL) -> Bool {
+        isInTemp(url, tmpRoot: tmpRoot) && isOurs(url.lastPathComponent)
     }
 }

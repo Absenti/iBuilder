@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub fn tmp(name: &str) -> PathBuf {
     let base = std::env::var_os("CARGO_TARGET_TMPDIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(ibuilder_testkit::temp_dir);
     let d = base.join(format!("ibuilder-export-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();

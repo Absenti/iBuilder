@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index f50f464..735824d 100644
+index fa18b03a..feafc8c8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -38453,3 +38453,70 @@ static int msf_cut(void) {
+@@ -41050,3 +41050,70 @@ static int msf_cut(void) {
      return msf_prove(&x, end, ndraw) != 0;
  }
  #pragma clang attribute pop
@@ -74,10 +75,10 @@ index f50f464..735824d 100644
 +    }
 +}
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 21e5537..7c131b6 100644
+index d2c48f0f..0ecf4482 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1595,3 +1595,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
+@@ -1612,3 +1612,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
  	clang $(CFLAGS) -DDM_TEST_NVN_SDK -fobjc-arc -o $@ t_stall_watch.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
  t_submit_compile: t_submit_compile.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_submit_compile.m $(MTL_T_SRC) $(FW)
@@ -90,7 +91,7 @@ index 21e5537..7c131b6 100644
 +	MTL_DEBUG_LAYER=1 ./t_prep_libs && MTL_DEBUG_LAYER=1 ./t_prep_libs off
 diff --git a/dm/gfx/tests/t_prep_libs.m b/dm/gfx/tests/t_prep_libs.m
 new file mode 100644
-index 0000000..eab6d64
+index 00000000..eab6d641
 --- /dev/null
 +++ b/dm/gfx/tests/t_prep_libs.m
 @@ -0,0 +1,89 @@

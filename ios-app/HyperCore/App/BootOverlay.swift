@@ -38,7 +38,7 @@ final class BootProgress: ObservableObject {
     private var timer: Timer?
     private var presented = false
     private var scanInFlight = false
-    private let started = Date()
+    private var started = Date()
     private var offset: UInt64 = 0
     private let logURL: URL
 
@@ -66,6 +66,20 @@ final class BootProgress: ObservableObject {
         stop()
         failure = reason
         withAnimation(.easeOut(duration: 0.2)) { visible = true }
+    }
+
+    /// The failure is gone: another launch has begun on this screen (or the one shown was the launch before's).  The panel starts again with it.
+    func retry() {
+        guard failure != nil else { return }
+        failure = nil
+        started = Date()
+        compiled = 0
+        lines = 0
+        prepared = 0
+        sawPreparation = false
+        offset = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? UInt64) ?? 0
+        visible = true
+        start()
     }
 
     private func tick() {
@@ -185,6 +199,7 @@ final class BootProgress: ObservableObject {
     var detail: String {
         if let failure { return failure }
         // whole sentences, full stop included: the punctuation is the translator's (a Chinese full stop is not a Latin one)
+        if compiled == 1 { return String(localized: "1 bibliothèque compilée pour l'instant.") }
         if compiled > 0 { return String(localized: "\(compiled) bibliothèques compilées pour l'instant.") }
         if sawPreparation || seconds < Self.quietAfter { return String(localized: "démarrage.") }
         return String(localized: "Le jeu démarre, mais rien n'indique encore une préparation de shaders.")
@@ -198,7 +213,7 @@ final class BootProgress: ObservableObject {
     var showsNote: Bool { failure == nil && (sawPreparation || compiled > 0 || lines > 0) }
 
     var note: String {
-        String(localized: "Premier lancement de ce jeu sur cet \(DeviceCompat.deviceWord) : il compile ses shaders une seule fois. Les lancements suivants prennent quelques secondes.")
+        String(localized: "Le jeu prépare ses shaders avant la première image. C'est plus long la première fois, quelques secondes ensuite.")
     }
 }
 
@@ -207,8 +222,8 @@ struct BootOverlay: View {
     var onDisplay = false
     /// The chain's run ended without booting (nil while it is under way): the reason, in plain French.
     var failure: String?
-    /// The card's button leaves the player: only the full-screen cover closes, the app is not quit.
-    @Environment(\.dismiss) private var dismiss
+    /// The card's button leaves the player, by the player's own way out (`PlayerView.onQuit`): closing the cover alone left a flag doctor's test armed and the relaunch marker set.
+    let onClose: () -> Void
     @StateObject private var progress = BootProgress()
 
     var body: some View {
@@ -233,7 +248,7 @@ struct BootOverlay: View {
                             .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     }
                     if progress.failure != nil {
-                        Button { dismiss() } label: {
+                        Button(action: onClose) {
                             Text("Fermer").font(Theme.body(15, .semibold)).padding(.horizontal, 22).padding(.vertical, 8)
                         }
                         .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
@@ -252,7 +267,7 @@ struct BootOverlay: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: onDisplay ? .bottom : .center)
         .allowsHitTesting(progress.failure != nil)
         .onAppear { progress.start(); if let failure { progress.fail(failure) } }
-        .onChange(of: failure) { _, reason in if let reason { progress.fail(reason) } }
+        .onChange(of: failure) { _, reason in if let reason { progress.fail(reason) } else { progress.retry() } }
         .onDisappear { progress.stop() }
     }
 }

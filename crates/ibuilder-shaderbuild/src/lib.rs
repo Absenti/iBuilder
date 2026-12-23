@@ -27,6 +27,8 @@ pub mod prewarm_share;
 pub mod pyjson;
 pub mod records;
 pub mod rt_build;
+pub mod rt_compile;
+mod share;
 pub mod shared_cache;
 pub mod tablerows;
 pub mod toolmemo;

@@ -1,0 +1,95 @@
+The console mode picked while the picture is on a TV stays when the TV goes; it went back to the one from before. Needs engine-patches-next/0696.
+A test for the portrait rectangle the app gives its game view (C-5.14).
+
+--- a/load/front_logic.h
++++ b/load/front_logic.h
+@@ -9,6 +9,16 @@
+ // The rate a game can be shown at on a screen: Low Power Mode holds a ProMotion screen at 60 Hz.
+ static inline int front_screen_rate(int max_fps, int low_power) { return low_power && max_fps > 60 ? 60 : max_fps; }
+ 
++// The console mode while the picture is on a TV: docked, then the player's own again. `before` is what comes back, -1 with no TV.
++// Each call returns the mode to set, -1 none.
++static inline int front_tv_on(int *before, int mode) {
++    if (*before >= 0) return -1;   // told twice: a mode picked meanwhile stays
++    *before = mode;
++    return 1;
++}
++static inline void front_tv_picked(int *before, int mode) { if (*before >= 0) *before = mode; }   // a choice made on the TV is the player's own mode from now on
++static inline int front_tv_off(int *before) { int m = *before; *before = -1; return m; }
++
+ // The player's own landscape frame (DM_VIEWPORT_CUSTOM=1 and its SCALE, X, Y, each NULL when not set).
+ typedef struct { BOOL on; double scale, x, y; } FrontViewport;
+ static inline double front_number(const char *s, double fallback) {
+--- a/load/front_tv.m
++++ b/load/front_tv.m
+@@ -15,6 +15,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #import "DmLayout.h"
++#import "front_logic.h"
+ 
+ void dm_gamepad_arrange(UIView *view, DmLayout layout);   // DmGamepad.m
+ void dm_gamepad_opmode_changed(void);                     // DmGamepad.m
+@@ -36,21 +37,29 @@
+     front_layout_changed();
+ }
+ 
+-static int g_mode_was = -1;   // the console mode before the TV took it; -1 = no TV
++static int g_mode_was = -1;   // the player's console mode, for when the TV goes (front_logic.h); -1 = no TV
++static BOOL g_setting;        // this file changes the mode, not the player
+ 
++static void tv_mode(int m)
++{
++    if (m < 0) return;
++    g_setting = YES;
++    dm_set_opmode(m);
++    dm_gamepad_opmode_changed();
++    g_setting = NO;
++}
++// DmGamepad.m dm_gamepad_opmode_changed (engine-patches-next/0696): both in-game menus call it after a change of the console mode.
++void dm_front_opmode_changed(void) { if (!g_setting) front_tv_picked(&g_mode_was, dm_opmode()); }
++
+ DM_EXPORT void dm_front_tv_attached(int on)
+ {
+     if (on) {
+-        if (g_mode_was < 0) g_mode_was = dm_opmode();
+-        dm_set_opmode(1);   // docked, as a Switch is on a TV
+-        dm_gamepad_opmode_changed();
++        tv_mode(front_tv_on(&g_mode_was, dm_opmode()));   // docked, as a Switch is on a TV
+         const char *haptics = getenv("DM_TOUCH_HAPTICS");   // a press is felt on the phone: the only feedback with the picture elsewhere, unless the player turned it off
+         if (!(haptics && !atoi(haptics))) dm_gamepad_touch_feedback(true);
+         fprintf(stderr, "[front_tv] the picture is on an external display: docked, the phone is the controller\n");
+     } else if (g_mode_was >= 0) {
+-        dm_set_opmode(g_mode_was);
+-        g_mode_was = -1;
+-        dm_gamepad_opmode_changed();
++        tv_mode(front_tv_off(&g_mode_was));
+         fprintf(stderr, "[front_tv] the external display is gone: the player's console mode again\n");
+     }
+ }
+--- a/load/tests/test_front_logic.m
++++ b/load/tests/test_front_logic.m
+@@ -45,6 +45,23 @@
+         CGRect fill = front_picture_layout(f, pad, DM_PICTURE_16_9, 1, off).game;
+         if (fill.size.height != pad.size.height || fill.size.width <= pad.size.width) FAIL("Fill does not cover the screen");
+ 
++        // the console mode on a TV: docked, and the player's own when it goes, the one picked meanwhile included
++        int was = -1;
++        if (front_tv_on(&was, 0) != 1 || front_tv_on(&was, 1) != -1 || front_tv_off(&was) != 0 || was != -1) FAIL("handheld does not come back");
++        front_tv_on(&was, 0); front_tv_picked(&was, 1);
++        if (front_tv_off(&was) != 1) FAIL("docked picked on the TV is lost");
++        front_tv_on(&was, 1); front_tv_picked(&was, 0);
++        if (front_tv_on(&was, 0) != -1 || front_tv_off(&was) != 0) FAIL("handheld picked on the TV is lost");
++        front_tv_picked(&was, 1);
++        if (was != -1) FAIL("a pick without a TV is kept for one");
++
++        // held upright: the picture is in the upper half, where its touches are read (the app gives its game view this rectangle)
++        for (int mode = 0; mode < 3; mode += 2) {
++            CGRect g = front_picture_layout(dm_layout(port, in, NO, CGRectNull, DM_PICTURE_16_9), port, DM_PICTURE_16_9, mode, off).game;
++            CGPoint top = dm_game_touch_point(g, CGPointMake(CGRectGetMidX(g), CGRectGetMinY(g) + g.size.height * 0.1));
++            if (CGRectGetMaxY(g) > 466 || fabs(top.y - 0.1) > 0.01) FAIL("portrait: 10%% of the picture reads %g", top.y);
++        }
++
+         // the screen's rate
+         if (front_screen_rate(120, 0) != 120 || front_screen_rate(120, 1) != 60 || front_screen_rate(60, 1) != 60 || front_screen_rate(30, 1) != 30) FAIL("screen rate");
+         if (g_fail == 0) printf("ok: front logic\n");

@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): adapted on 9f59267e
 From c3caf7cc2391e61cf6b53f1c4f22337edc4e8615 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:21:47 +0100
@@ -12,10 +13,10 @@ Subject: [PATCH] 0508: nvn draw drops by reason and metal hud
  create mode 100644 dm/gfx/tests/t_drop_reasons.m
 
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index a4b3016..4d1b7ed 100644
+index 8a8b80bb..aaa6f7c5 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -3931,7 +3931,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -4196,7 +4196,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
          }
          trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
          { extern uint64_t mtl_vbuf_skips(void) __attribute__((weak_import)); static uint64_t pvs; uint64_t vs = mtl_vbuf_skips ? mtl_vbuf_skips() : 0; trow(f, "@vbuf_skips", (double)(vs - pvs)); pvs = vs; }
@@ -29,10 +30,10 @@ index a4b3016..4d1b7ed 100644
          trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
          uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 8611b99..0380a03 100644
+index 70f847f1..eae2ea57 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3057,6 +3057,37 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
+@@ -3193,6 +3193,37 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
      return mtl_lookup_why(addr, len, why, buf, off, gpu, blen);
  }
  
@@ -70,7 +71,7 @@ index 8611b99..0380a03 100644
  // Vertex streams, iBuilder's safety net beside upstream's proof (bind_vbufs, pull_layout_fill; engine-patches/0506). NVN binds a vertex buffer as an address and a size, and the
  // GPU fetches only the vertices a draw reads. Snowdrop (South Park: The Fractured But Whole, 01008F2005154000) binds from offsets inside a buffer with the whole buffer's size, so the
  // declared range runs past the pool's end. When the full-range lookup fails, upstream (nxnative c96c45e9, 79555b67) proves the bytes this draw reads: from its vertex and instance
-@@ -3094,15 +3125,23 @@ static uint64_t vbuf_fallback_bytes(uint64_t addr, uint64_t size, uint64_t prove
+@@ -3230,15 +3261,23 @@ static uint64_t vbuf_fallback_bytes(uint64_t addr, uint64_t size, uint64_t prove
      pthread_mutex_lock(&g_mu); uint64_t room = pool_tail(addr); pthread_mutex_unlock(&g_mu);
      return room && room < size ? room : 0;
  }
@@ -96,7 +97,7 @@ index 8611b99..0380a03 100644
  }
  
  // ---------- Submission ----------
-@@ -11651,6 +11690,42 @@ static void ps_note_present(const tex_t *t, const void *mt, uint64_t frame_draws
+@@ -11926,6 +11965,42 @@ static void ps_note_present(const tex_t *t, const void *mt, uint64_t frame_draws
          MLOG("presented textures up to present %llu (DM_NVN_PRESENT_KEEP %s):%s", (unsigned long long)n, present_keep_on() ? "on" : "off", o ? b : " none");
      }
  }
@@ -139,7 +140,7 @@ index 8611b99..0380a03 100644
  
  static void sd_finish(void);
  static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
-@@ -27958,7 +28033,7 @@ static void fsp_encode(id<MTLRenderCommandEncoder> en, MTLPrimitiveType mp, cons
+@@ -29890,7 +29965,7 @@ static void fsp_encode(id<MTLRenderCommandEncoder> en, MTLPrimitiveType mp, cons
          const wide_ent *w = wide_wanted(di) ? wide_find(di) : NULL; ty = MTLIndexTypeUInt16; il = (uint64_t)di->count * 2;
          if (w && w->gpu) gpu = w->gpu;
          else { void *mb; uint64_t mo; const uint8_t *src;
@@ -148,7 +149,7 @@ index 8611b99..0380a03 100644
              __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab); (void)ab;
              uint16_t *d = (uint16_t *)(void *)at.cpu; src += mo;
              for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
-@@ -29807,7 +29882,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
+@@ -31804,7 +31879,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
              uint32_t nt = prim == 7 ? (uint32_t)(di->count / 4) * 2 : di->count >= 3 ? (uint32_t)di->count - 2 : 0;
              if (!nt) return;
              void *mb; uint64_t mo; const uint8_t *src;
@@ -157,7 +158,7 @@ index 8611b99..0380a03 100644
              if (pend_hits(di->ibuf, (uint64_t)di->count * isz)) RED_ONCE(73, "triangle fan / quad index buffer has GPU-side writes in this submission: expanded from the current content");
              src += mo;
              __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)nt * 12 + 15) & ~(size_t)15, &ab); (void)ab;
-@@ -29846,7 +29921,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
+@@ -31843,7 +31918,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
                  return;
              }
              void *mb; uint64_t mo; const uint8_t *src;
@@ -166,7 +167,7 @@ index 8611b99..0380a03 100644
              if (pend_hits(di->ibuf, di->count)) RED_ONCE(48, "8-bit index buffer has GPU-side writes in this submission and the GPU expansion failed: expanded from the current content");
              __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab); (void)ab;
              uint16_t *d = (uint16_t *)(void *)at.cpu; src += mo;
-@@ -29855,7 +29930,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
+@@ -31852,7 +31927,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
              return;
          }
          uint64_t gpu, rem = 0;
@@ -175,7 +176,7 @@ index 8611b99..0380a03 100644
          if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, rem,
                  di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
      }
-@@ -29986,10 +30061,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32049,10 +32124,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_enc && g_fsp_pass) rp_end();   // a face-split pass holds its one draw (fsp_plan)
      if (g_enc && !g_geo_program && !g_geo_mesh.on) pass_split_try();
      int mdx_on = (dw && dw->mdi_cnt) || (di && di->mdi_cnt) ? mdx_wanted(dw, di) : 0;   // an indirect-count multi-draw's record masked on the GPU (mdx_run), else read after a wait
@@ -188,7 +189,7 @@ index 8611b99..0380a03 100644
      __unsafe_unretained NvProg *pr = g_geo_program ? g_geo_program : (bound_pr ?: PROG_GET(S.prog));
      if (!g_enc) g_nua_pend = 0;   // discard any pending image write from an earlier draw that exited before opening a pass
      ua_prepare_prog(pr, 0x1f);
-@@ -30000,7 +30075,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32063,7 +32138,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (!g_geo_program && S.tf_on && pr && pr->sh[0] && pr->sh[0]->tf_fn) tf_draw(pr, dw, di);
      // Rasterizer discard suppresses fragments, not vertex execution or its storage and image writes (the build gives such a vertex shader main0_discard).
      // Xenoblade Chronicles 3 uses vertex-only work before its skinned-model draws; Metroid Prime Remastered fills its fog volume with image stores from points.
@@ -197,7 +198,7 @@ index 8611b99..0380a03 100644
      if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
      if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
      if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
-@@ -30017,19 +30092,19 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32080,14 +32155,14 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      uint64_t mdx = 0;   // the masked copy of the record (mdx_run); a draw it could not copy waits for the count instead
      if (mdx_on) { uint64_t ind = dw ? dw->ind : di->ind, cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i;
          if (!mdx_find(ind, cnt, &mdx)) { mdx_run(dw, di); if (!mdx_find(ind, cnt, &mdx)) mdx = 0; }
@@ -208,51 +209,44 @@ index 8611b99..0380a03 100644
      // Draws that cannot draw anything (both faces culled, empty scissor) return before the render pass is opened: otherwise the render pass is already open and on TBDR the whole attachment is loaded and stored for nothing
      // (Mac character select page: 3 render passes are opened only because of such draws, all loaded, zero draws)
      // DM_NVN_SKIP_FS / DM_NVN_UB (skip_fs_draw)
--    { if (skip_fs_draw(pr)) return;
--      if (ms_draw(pr)) return; }
-+    { if (skip_fs_draw(pr)) { drop_note(DR_DIAG, "DM_NVN_SKIP_FS / A-B phase"); return; }
-+      if (ms_draw(pr)) { drop_note(DR_DIAG, "the particle A-B switch"); return; } }
-     // Similar diagnostic DM_NVN_SKIP_SMALL=<width>: drop all draws whose target width (by the attached level) is <= this value -- measures how much "dropping tiny render passes in bulk" is worth under the parallel pipeline (fixed per-pass overhead)
-     { static int small = -1; if (small < 0) { const char *e = getenv("DM_NVN_SKIP_SMALL"); small = e ? atoi(e) : 0; if (small) MLOG("DM_NVN_SKIP_SMALL: dropping draws whose target width is ≤ %d (diagnostic; the picture is wrong)", small); }
-       if (small > 0 && R.has_rt) { int k = R.rt.n && R.rt.color[0] ? 0 : R.rt.depth ? 8 : -1;
--        if (k >= 0) { uint64_t s_; int lv, sl; rt_sub(&R.rt, k, &s_, &lv, &sl); const tex_t *t = k == 8 ? R.rt.depth : R.rt.color[0]; if ((int)MAX(t->d.width >> lv, 1u) <= small) return; } } }
+-    if (skip_fs_draw(pr)) return;
 -    if (S.poly.cull == NVN_FACE_FRONT_AND_BACK && !S.rast_discard && !g_wl.on) { PD("Z %llu draw skipped (before the pass begins): both faces culled", g_stat_pass + !g_enc); return; }
-+        if (k >= 0) { uint64_t s_; int lv, sl; rt_sub(&R.rt, k, &s_, &lv, &sl); const tex_t *t = k == 8 ? R.rt.depth : R.rt.color[0]; if ((int)MAX(t->d.width >> lv, 1u) <= small) { drop_note(DR_DIAG, "DM_NVN_SKIP_SMALL"); return; } } } }
++    if (skip_fs_draw(pr)) { drop_note(DR_DIAG, "DM_NVN_SKIP_FS / A-B phase"); return; }
 +    if (S.poly.cull == NVN_FACE_FRONT_AND_BACK && !S.rast_discard && !g_wl.on) { PD("Z %llu draw skipped (before the pass begins): both faces culled", g_stat_pass + !g_enc); drop_note(DR_CULL, NULL); return; }
      if (__builtin_expect(S.dbnd.on, 0) && !S.rast_discard && rt_has_depth() && dbnd_on()) {
          float b_[2];
          if (dbnd_resolve(1, S.dbnd.lo, S.dbnd.hi, b_) == DBND_EMPTY && dbnd_hw()) {
-@@ -30070,7 +30145,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32133,7 +32208,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
          NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
          long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
          if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;
 -        if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped (before the pass begins): empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass + 1, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw0, (unsigned long)th0); return; }
 +        if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped (before the pass begins): empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass + 1, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw0, (unsigned long)th0); drop_note(DR_SCISSOR, NULL); return; }
      }
-     if (!g_enc && !g_geo_program && cshoist_on() && !g_split_resume) cs_hoist_try(pr, dw, di);   // see DM_NVN_CS_HOIST
-     g_split_resume = 0;
-@@ -30087,7 +30162,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
-     unsigned vbuf_bias = g_geo_mesh.on ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : vbuf_prepare_draw(vertex, dw, di, allow_bias);
+     if (!g_enc && dual_c0) {
+         if (g_nlc && !g_lc_landing) lc_take_rt();
+@@ -32157,7 +32232,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     g_dual_c0 = dual_c0;
      __unsafe_unretained id en = g_enc ? (id)g_enc : (id)rp_begin_ex(0);   // unretained: g_enc holds the strong reference for the pass
-     g_rp_layered = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0;
+     g_rp_layered = 0; g_dual_c0 = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0;
 -    if (!en) { PD("Z %llu draw skipped: the render pass did not begin vs=%.16s fs=%.16s", g_stat_pass, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
 +    if (!en) { PD("Z %llu draw skipped: the render pass did not begin vs=%.16s fs=%.16s", g_stat_pass, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-");
 +               drop_note(DR_NOPASS, "vertex %s fragment %s", pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
      if ((g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) && !fb_early_after()) {   // planned a tile read for another pass than the one that opened: its snapshot, then the pass again
          rp_end(); g_fb_noearly = 1; fb_prepare(pr); g_fb_noearly = 0;
-         g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
-@@ -30095,7 +30171,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+         g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out; g_dual_c0 = dual_c0;
+@@ -32165,7 +32241,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
          if (g_geo_mesh.on) vbuf_prepare_slow(vertex, dw, di, 1, 0);
          else vbuf_bias = vbuf_prepare_draw(vertex, dw, di, allow_bias);
-         en = (id)rp_begin_ex(0); g_rp_layered = 0;
+         en = (id)rp_begin_ex(0); g_rp_layered = 0; g_dual_c0 = 0;
 -        if (!en) return;
 +        if (!en) { drop_note(DR_NOPASS, "after a tile-read snapshot"); return; }
      }
      // The pipeline depends only on (program, render pass targets, blend / color / write mask / multisample state, vertex layout): if these did not change, reuse the previous one
      // … and on whether a sampler the draw binds has a border colour twin (pso_key.border), early-depth read-only eligibility, or pool read-mark elision.
-@@ -30108,15 +30184,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
-     int sparse = sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) || sbuf_sparse_need_sh(pr->sh[1], 1);
-     uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3));
+@@ -32180,15 +32256,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     int sb_checked = bc ? sb_checked_need(pr->sh[0], NULL) : (g_mtk.on ? sb_checked_need3(g_mtk.ts, g_mtk.ms, pr->sh[1]) : sb_checked_need(pr->sh[0], pr->sh[1]));
+     uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((sb_checked != 0) << 6));
      if (g_fb_tseq == g_draw_seq && g_fb_tfn) { g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc; PSO_DIRTY(); }   // same-pass feedback read from the tile (fb_tile_plan)
 -    if (g_mtk.on) { g_draw_cur_ps = mtk_pso(pr); g_draw_cur_pull = 0; g_draw_cur_pr = nil; if (!g_draw_cur_ps) { g_mtk.miss = 1; return; } }   // a task / mesh draw (mesh_tasks_draw)
 +    if (g_mtk.on) { g_draw_cur_ps = mtk_pso(pr); g_draw_cur_pull = 0; g_draw_cur_pr = nil; if (!g_draw_cur_ps) { g_mtk.miss = 1; drop_note(DR_MESH, "task / mesh"); return; } }   // a task / mesh draw (mesh_tasks_draw)
@@ -269,7 +263,7 @@ index 8611b99..0380a03 100644
      else if (g_fsp_pass) { g_draw_cur_ps = nil; for (int i = 0; i < g_fsp_n && !g_draw_cur_ps; i++) g_draw_cur_ps = g_fsp_ps[i]; g_draw_cur_pull = 0; g_draw_cur_pr = nil; g_pso_dirty = 1; }   // a face-split draw: its pipelines (fsp_encode); the next draw fetches its own
      else if (g_pso_dirty || pr != g_draw_cur_pr || g_draw_cur_ps_pass != g_pass.serial || pso_flags != g_draw_cur_pso_flags || g_draw_cur_vbuf_bias != vbuf_bias) {
          g_draw_cur_vbuf_bias = vbuf_bias;
-@@ -30132,13 +30208,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32204,13 +32280,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      }
      if (!g_draw_cur_ps && g_sm_pass) {   // a draw whose amplified pipeline is not built yet (sm_amp_get queued it): the slice-merged pass ends and the draw opens a pass of its own
          g_sm_nwait++; PD("M %llu slice-merged pass: no amplified pipeline yet for vertex %s fragment %s; split here", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
@@ -287,7 +281,7 @@ index 8611b99..0380a03 100644
      if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
      if (g_sm_pass && g_sm_applied != g_sm_cur) {   // the layer this draw goes to (see g_sm_plan)
          MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_sm_applied = g_sm_cur; }
-@@ -30183,12 +30261,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32255,12 +32333,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                  if (R.has_sc && !S.rast_discard) {   // raster state cannot suppress vertex storage writes
                      long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y <= 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
                      if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
@@ -302,16 +296,16 @@ index 8611b99..0380a03 100644
              // Depth bounds: a pass without a depth attachment has no stored depth to test, as on the Switch. Bounds that no stored depth meets pass no fragment (nvn_dbnd.h)
              // and Metal refuses them: skip the draw on a GPU with the test. A GPU without it draws as if the test were off, those draws too
              if (ed_need & ED_DBND) {
-@@ -30250,7 +30328,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
-     // a 4096x1024 texture sampled through another format's view at its first loading screen). The texture is upgraded now, so the draw is encoded again in a new pass
+@@ -32330,7 +32408,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     // drawMeshThreadgroupsWithIndirectBuffer on the active blit compute encoder). The texture is upgraded now, so the draw is encoded again in a new pass
      if (g_enc != en) {
          if (ks_w) ks_clear_draw();
--        static int again; if (again) { RED_ONCE(130, "binding a draw's arguments ended its render pass twice; draw skipped"); return; }
-+        static int again; if (again) { RED_ONCE(130, "binding a draw's arguments ended its render pass twice; draw skipped"); drop_note(DR_ARGS, NULL); return; }
+-        static int again; if (again >= 4) { RED_ONCE(130, "binding a draw's arguments ended its render pass too many times; draw skipped"); return; }
++        static int again; if (again >= 4) { RED_ONCE(130, "binding a draw's arguments ended its render pass too many times; draw skipped"); drop_note(DR_ARGS, NULL); return; }
          PD("M %llu binding the draw's arguments ended the render pass (texture upgrade); encoded again", g_stat_pass);
-         again = 1; draw(dw, di); again = 0; return;
+         again++; draw_(dw, di); again--; return;
      }
-@@ -30272,7 +30350,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -32375,7 +32453,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
          case 4: case 6: case 7: mp = MTLPrimitiveTypeTriangle; break; case 5: mp = MTLPrimitiveTypeTriangleStrip; break;   // 6 triangle fan, 7 quads: Metal has neither, expanded into triangle lists
          default: { static int n; if (n++ < 8) MLOG("[RED] primitive type %d not implemented (vertex %s hull %s domain %s fragment %s; draw skipped)", prim, pr->sh[0] ? pr->sh[0]->key : "-",
                                                      pr->sh[3] ? pr->sh[3]->key : "-", pr->sh[4] ? pr->sh[4]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); }
@@ -320,7 +314,7 @@ index 8611b99..0380a03 100644
      }
      if (g_vis_counting && g_vis_need && !g_fsp_pass) {   // Occlusion query counting: a new slot for this render pass (fsp_encode allocates one per face-split draw on its last face)
          if (!g_enc_has_vis) RED_ONCE(34, "occlusion query counting began in a pass without a visibility buffer (the first reset happened mid-pass); that pass's samples are not counted");
-@@ -33864,9 +33942,11 @@ void mtl_exec(const uint8_t *p) {
+@@ -35976,9 +36054,11 @@ void mtl_exec(const uint8_t *p) {
                  mtl_sub_report_value(rv->addr, rv->value);
                  break; }
              case OP_RENDER_COND: { const p_render_cond *rc = a;   // SetRenderEnable / SetRenderEnableConditional (hle_nvn.c)
@@ -332,7 +326,7 @@ index 8611b99..0380a03 100644
                      PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass, rc->mode ? "draw if not equal" : "draw if equal", (unsigned long long)rc->addr, (unsigned long long)x, (unsigned long long)y, known ? "" : " (unknown, drawn)", g_rc_skip ? " → not drawn" : ""); }
                  break; }
              case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
-@@ -33968,12 +34048,12 @@ void mtl_exec(const uint8_t *p) {
+@@ -36081,12 +36161,12 @@ void mtl_exec(const uint8_t *p) {
              case OP_MULTI_DRAW:
                  // A lookahead from outside the range stops at its boundary, including scans for inline writes to the arguments.
                  g_mdx_epoch++; g_mdx_stop = NULL;
@@ -342,13 +336,13 @@ index 8611b99..0380a03 100644
                  break;
 -            case OP_DRAW: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
 +            case OP_DRAW: { g_draw_ops++; if (g_rc_skip) { rc_note_drop("a draw"); break; } if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
-                 p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(dw->prim == DM_PRIM_MESH_TASKS, 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
+                 p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
 -            case OP_DRAW_IDX: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
 +            case OP_DRAW_IDX: { g_draw_ops++; if (g_rc_skip) { rc_note_drop("an indexed draw"); break; } if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                  p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin();
                  const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
                  if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
-@@ -34012,7 +34092,7 @@ void mtl_exec(const uint8_t *p) {
+@@ -36125,7 +36205,7 @@ void mtl_exec(const uint8_t *p) {
              case OP_COPY_B2T: g_fb_tiled_bar = 0; copy_b2t(a, h.size); ps_note_write(((const p_copy_b2t *)a)->tex); break;
              case OP_COPY_T2B: g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
              case OP_COPY_T2T: g_fb_tiled_bar = 0; copy_t2t(a); ps_note_write(((const p_copy_t2t *)a)->dst); break;
@@ -357,7 +351,7 @@ index 8611b99..0380a03 100644
              case OP_CLEAR_TEX: {
                  g_fb_tiled_bar = 0;
                  const uint8_t *next = clear_tex_batch(p);
-@@ -35393,6 +35473,23 @@ static void present_ring_free(void) {   // caller drained g_pq_inflight (every c
+@@ -37523,6 +37603,23 @@ static void present_ring_free(void) {   // caller drained g_pq_inflight (every c
      for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
      if (freed) res_commit();
  }
@@ -381,7 +375,7 @@ index 8611b99..0380a03 100644
  static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
      t_present_vi = (flags & PRESENT_VI_HDR) != 0;
      t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
-@@ -35460,6 +35557,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+@@ -37590,6 +37687,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
      if (atomic_load(&g_gpu_lost) || atomic_load(&g_present_suspended)) return 0;
      CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
      if (!layer) return 0;
@@ -389,7 +383,7 @@ index 8611b99..0380a03 100644
  #if TARGET_OS_OSX
      if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
  #endif
-@@ -36783,7 +36881,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+@@ -38936,7 +39034,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
      }
      if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
      if (!ev_val && on_sub_thread()) {
@@ -398,7 +392,7 @@ index 8611b99..0380a03 100644
      }
      static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
      link_sync();
-@@ -37010,7 +37108,9 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
+@@ -39171,7 +39269,9 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
  // Wait until all queued presents have been processed (used by mtl_finish = nvnQueueFinish etc.): goes through mtl_present_wait, so there is still a fallback when the display link stops (real device: the game called QueueFinish once while the display link was stopped,
  // and this used to wait here without a timeout; nobody took the 3 queued frames and the game stalled; those two runs on Mac did not hit this call)
  void mtl_present_flush(void) { pthread_mutex_lock(&g_pq_mu); uint64_t h = g_pq_in; pthread_mutex_unlock(&g_pq_mu); mtl_present_wait(h); }
@@ -410,10 +404,10 @@ index 8611b99..0380a03 100644
  void mtl_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t *skip, uint64_t *copies, uint64_t *copy_bytes) {
      *resolve = g_vbuf_resolve; *reuse = g_vbuf_reuse; *set = g_vbuf_set; *skip = g_vbuf_skip; *copies = g_vbuf_copies; *copy_bytes = g_vbuf_copy_bytes;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 9f9369f..1786f91 100644
+index c5febdfb..33032e3b 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -456,6 +456,8 @@ t_present_keep: t_present_keep.m $(MTL_T_DEP)
+@@ -461,6 +461,8 @@ t_present_keep: t_present_keep.m $(MTL_T_DEP)
  .PHONY: check_t_present_keep
  check_t_present_keep: t_present_keep
  	./t_present_keep && DM_NVN_PRESENT_KEEP=0 ./t_present_keep
@@ -424,7 +418,7 @@ index 9f9369f..1786f91 100644
  	./t_vbuf_clamp && DM_NVN_VBUF_CLAMP=0 ./t_vbuf_clamp && DM_NVN_VBUF_CLAMP=2 ./t_vbuf_clamp
 diff --git a/dm/gfx/tests/t_drop_reasons.m b/dm/gfx/tests/t_drop_reasons.m
 new file mode 100644
-index 0000000..a253e8b
+index 00000000..a253e8b3
 --- /dev/null
 +++ b/dm/gfx/tests/t_drop_reasons.m
 @@ -0,0 +1,53 @@
@@ -481,6 +475,3 @@ index 0000000..a253e8b
 +    printf("t_drop_reasons: %d checks, %d failed\n", checks, failed);
 +    return failed != 0;
 +} }
--- 
-2.54.0 (Apple Git-157)
-

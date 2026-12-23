@@ -578,7 +578,7 @@ pub fn output_words(src: &str) -> Result<Vec<(usize, String)>, PostError> {
                 && !d.is_empty()
                 && d.bytes().all(|c| c.is_ascii_digit())
             {
-                let n: usize = d.parse().unwrap();
+                let n: usize = d.parse().unwrap_or(usize::MAX);
                 if n >= 32 {
                     return Err(failed(
                         "capture",

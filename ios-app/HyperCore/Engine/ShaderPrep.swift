@@ -110,6 +110,10 @@ final class ShaderPrep: ObservableObject {
     private var reinsertAfterFinish: QueueItem?
     /// The boot refill (`BootRefill`) is under way: no queued run starts until `endRefill`.
     private var refillHold = false
+    /// « Refaire » under way: the run it stops ends (`finish` -> `pump`) before the game's rows are forgotten, and no other run may start in between.
+    private var resetting = 0
+    /// The game whose run the player had paused when a build, a game or a refill stopped it (`quiesceRun`): it starts again paused.
+    private var heldPause: String?
     private var seenLogSeq = 0
     private let io = DispatchQueue(label: "shader-prep", qos: .utility)
 
@@ -166,7 +170,7 @@ final class ShaderPrep: ObservableObject {
             return true
         } catch {
             log("planification refusée : \(error.localizedDescription)")
-            notice = String(localized: "iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualisation en arrière-plan).")
+            notice = String(localized: "iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualiser en arrière-plan).")
             return false
         }
     }
@@ -175,25 +179,44 @@ final class ShaderPrep: ObservableObject {
     /// player's pause, and the next night is asked for again).
     private func beginBackgroundWarmup(_ task: BGProcessingTask) {
         endBackground(success: false, reschedule: false)   // an older task still held is released first
-        guard !ExportedGame.isPlayer, !queue.isEmpty else { task.setTaskCompleted(success: true); return }
-        // Only when the person asked the preparation to pause when the phone is hot (`heatPause`, off by default: it is their choice): then do not start hot, ask again for later.
-        if heatPause, ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+        let waiting = overnightWaiting
+        guard !ExportedGame.isPlayer, !queue.isEmpty || !waiting.isEmpty else { task.setTaskCompleted(success: true); return }
+        guard ShaderPrepPolicy.overnightMayStart(thermalRaw: ProcessInfo.processInfo.thermalState.rawValue) else {
             log("appareil trop chaud : pré-chauffe nocturne reportée")
             task.setTaskCompleted(success: false)
             scheduleOvernightWarmup()
             return
         }
+        if !waiting.isEmpty {
+            overnight = waiting.filter { $0.id == current }   // the run of its start goes on: the rest another time
+            queue.removeAll { q in q.id != current && waiting.contains { $0.id == q.id } }
+            queue += waiting.filter { $0.id != current }
+            tonight = Set(waiting.map(\.id))
+            saveQueue()
+        }
         backgroundTask = task
         task.expirationHandler = {
             Task { @MainActor in ShaderPrep.shared.backgroundExpired() }
         }
+        // the run a former night paused when its time was over is still here (the app was suspended, not killed): it goes on, `pump` starts nothing
+        if current != nil, pausedByExpiry, autoPaused, !userPaused, !busyElsewhere {
+            pausedByExpiry = false
+            autoPaused = false
+            ibuilder_prepare_pause(0)
+        }
         resumeQueue()
-        // nothing could start (a game runs, the first start failed): say so instead of holding the task for nothing
-        if current == nil, !starting { endBackground(success: false, reschedule: true) }
+        // nothing could start (a game runs, the first start failed) or the run has to stay paused: say so instead of holding the task for nothing
+        if current == nil ? !starting : (userPaused || autoPaused) { endBackground(success: false, reschedule: true) }
     }
 
     private func backgroundExpired() {
         guard backgroundTask != nil else { return }
+        // the app is in front (the person opened it meanwhile): the run needs no background time, and no return to the app would resume it
+        if current != nil, UIApplication.shared.applicationState == .active {
+            log("temps d'arrière-plan terminé alors que l'app est au premier plan : la préparation continue")
+            endBackground(success: false, reschedule: true)
+            return
+        }
         if current != nil {
             ibuilder_prepare_pause(1)
             autoPaused = true
@@ -206,15 +229,23 @@ final class ShaderPrep: ObservableObject {
     /// Called when the queue went empty or a run finished: the task is completed once nothing is left to do.
     private func backgroundMayEnd(lastState: String) {
         guard backgroundTask != nil, current == nil, !starting else { return }
-        if queue.isEmpty || stopped { endBackground(success: lastState == "done", reschedule: !queue.isEmpty && !stopped) }
+        if queue.isEmpty || stopped { endBackground(success: lastState == "done", reschedule: !stopped) }
     }
 
     private func endBackground(success: Bool, reschedule: Bool) {
         guard let t = backgroundTask else { return }
         backgroundTask = nil
         t.expirationHandler = nil
+        // the games of the charger that did not start in this time wait for another one: left in the queue they would run in front of the player, on battery
+        let left = queue.filter { tonight.contains($0.id) && $0.id != current }
+        tonight = []
+        if !left.isEmpty {
+            queue.removeAll { q in left.contains { $0.id == q.id } }
+            saveQueue()
+            overnight = overnight.filter { o in !left.contains { $0.id == o.id } } + left
+        }
         t.setTaskCompleted(success: success)
-        if reschedule, !queue.isEmpty { scheduleOvernightWarmup() }
+        if reschedule, !queue.isEmpty || !overnightWaiting.isEmpty { scheduleOvernightWarmup() }
     }
 
     /// The app leaves the front (Control Center, Face ID, the Home gesture all say so) with a run under way and « Continuer quand je quitte l'app » on: only when no task is held yet, ask for one. The normal
@@ -396,7 +427,18 @@ final class ShaderPrep: ObservableObject {
         return nil
     }
 
-    /// Enqueues a freshly built game for cold-charger overnight Metal precompilation when enabled.
+    /// Games whose whole plan waits for the charger.  After a build the automatic preparation (`auto_shader_prep`) queues the start of the game alone, and that run is long over when iOS
+    /// hands the task: without this the night found an empty queue.
+    private var overnight: [QueueItem] {
+        get { UserDefaults.standard.data(forKey: Self.overnightKey).flatMap { try? JSONDecoder().decode([QueueItem].self, from: $0) } ?? [] }
+        set { UserDefaults.standard.set(newValue.isEmpty ? nil : try? JSONEncoder().encode(newValue), forKey: Self.overnightKey) }
+    }
+    private static let overnightKey = "shaderPrepOvernight"
+    private var overnightWaiting: [QueueItem] { AppSettings.bool("auto_overnight_prep", default: false) ? overnight : [] }
+    /// Those the task held now put in the queue.
+    private var tonight: Set<String> = []
+
+    /// Leaves what a freshly built game still has to prepare for the charger, when « Pré-chauffe nocturne sur chargeur » is on.  Never in the queue, which runs now.
     func scheduleColdChargerIfEnabled(gameID: String, name: String) {
         let key = gameID.uppercased()
         guard !ExportedGame.isPlayer,
@@ -407,9 +449,9 @@ final class ShaderPrep: ObservableObject {
             let plan = await self.planNow(key)
             let remaining = max(0, plan.total - plan.prepared)
             guard !self.isComplete(plan), remaining > 25 else { return }
-            if !self.isQueued(key) {
-                self.queue.append(QueueItem(id: key, name: name))
-                self.saveQueue()
+            // nothing to leave when the queue already holds the whole of it
+            if !self.queue.contains(where: { $0.id.uppercased() == key && $0.scope != Scope.start.rawValue }) {
+                self.overnight = self.overnight.filter { $0.id != key } + [QueueItem(id: key, name: name)]
             }
             _ = self.scheduleOvernightWarmup()
         }
@@ -417,13 +459,17 @@ final class ShaderPrep: ObservableObject {
 
     func dequeue(_ id: String) {
         let key = id.uppercased()
+        if heldPause == key { heldPause = nil }
         if isCurrent(key) { dequeuedCurrent = true; ibuilder_prepare_cancel() }
+        overnight.removeAll { $0.id == key }
         queue.removeAll { $0.id.uppercased() == key }
         saveQueue()
     }
 
     func clearQueue() {
         if current != nil { ibuilder_prepare_cancel() }
+        heldPause = nil
+        overnight = []
         queue.removeAll()
         saveQueue()
     }
@@ -439,11 +485,17 @@ final class ShaderPrep: ObservableObject {
     func pause() {
         userPaused = true
         ibuilder_prepare_pause(1)
+        ScreenAwake.release("shader-prep")   // nothing runs: the screen may lock
     }
 
     func resume() {
         userPaused = false
         if !busyElsewhere { ibuilder_prepare_pause(0) }
+        if current != nil {
+            ScreenAwake.hold("shader-prep")
+            // a run that started paused asked for no background time
+            if UIApplication.shared.applicationState == .active { ensureContinuedTask() }
+        }
         pump()
     }
 
@@ -454,10 +506,29 @@ final class ShaderPrep: ObservableObject {
     }
 
     /// « Refaire »: forget the game's rows (the Metal cache is the system's: the libraries are compiled again, and are a cache hit if the system still has them).
+    /// The game's run under way ends first (its last rows are written when it ends: a reset before that would see `prepare.tsv` come back),
+    /// as for an environment change: the other games' queue is not stopped, and the game goes back to the head of the queue.
     func reset(_ id: String) {
         let key = id.uppercased()
-        _ = Engine.documents.path.withCString { d in key.withCString { ibuilder_prepare_reset(d, $0) } }
-        refreshPlan(key, force: true)
+        let docsPath = Engine.documents.path
+        if heldPause == key { heldPause = nil }   // « Refaire » asks for the work: a pause kept across a game or a build does not outlive it
+        resetting += 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.resetting -= 1; self.pump() }
+            // (`starting`: its run is about to be the current one)
+            if self.current == key || (self.starting && self.queue.first?.id == key) {
+                self.userPaused = false   // « Refaire » asks for the work: the pause does not outlive it
+                guard await self.quiesceRun() else {
+                    self.log("« Refaire » : la préparation en cours n'a pas pu être arrêtée, rien n'est effacé")
+                    return
+                }
+            }
+            await Task.detached(priority: .userInitiated) {
+                _ = docsPath.withCString { d in key.withCString { ibuilder_prepare_reset(d, $0) } }
+            }.value
+            self.refreshPlan(key, force: true)
+        }
     }
 
     // MARK: Build and play
@@ -506,6 +577,7 @@ final class ShaderPrep: ObservableObject {
         guard let id = current else { return true }
         let item = queue.first { $0.id == id }
         dequeuedCurrent = true   // `finish`: no « annulée » notice, and the queue is not stopped
+        if userPaused { heldPause = id }   // `finish` forgets the pause, and the run would go on by itself after the game or the build
         ibuilder_prepare_cancel()
         var waited = 0
         while current != nil, waited < 1200 {   // 2 minutes at most: the library under way ends
@@ -646,15 +718,19 @@ final class ShaderPrep: ObservableObject {
         return (Engine.documents.path, root, engine.chain, stamp, ShaderPrepCompile.sizeLevelFromEnvironment() ? 1 : 0)
     }
 
+    private var clearingCount = 0
+
     func setClearing(_ on: Bool) {
-        guard on != clearing else { return }
-        clearing = on
-        if !on { pump() }
+        clearingCount = on ? clearingCount + 1 : max(0, clearingCount - 1)
+        let active = clearingCount > 0
+        guard active != clearing else { return }
+        clearing = active
+        if !active { pump() }
     }
 
     /// Starts the head of the queue when nothing runs and nothing is in the way.
     private func pump() {
-        guard current == nil, !starting, !stopped, !busyElsewhere, !refillHold, !clearing, let head = queue.first else { return }
+        guard current == nil, !starting, !stopped, !busyElsewhere, !refillHold, resetting == 0, !clearing, let head = queue.first else { return }
         let (docs, root, chain, stamp, _) = inputs(for: head.id)
         var flags = ShaderPrepCompile.flags
         if head.scope == Scope.start.rawValue { flags |= 16 }   // IBUILDER flags bit 4: « Début du jeu » (played + seen)
@@ -695,23 +771,20 @@ final class ShaderPrep: ObservableObject {
                 return
             }
             current = id
-            userPaused = false
-            if busyElsewhere {
-                ibuilder_prepare_pause(1)
-                autoPaused = true
-            } else {
-                autoPaused = false
-            }
+            userPaused = heldPause == id   // paused by the player before a game or a build stopped it: it waits for « Reprendre »
+            heldPause = nil
+            autoPaused = busyElsewhere
+            if userPaused || autoPaused { ibuilder_prepare_pause(1) }
             seenLogSeq = 0
             live = Live(state: "running", title: id)
-            ScreenAwake.hold("shader-prep")   // the screen stays on: iOS suspends the app (and its compiles) when it locks
+            if !userPaused { ScreenAwake.hold("shader-prep") }   // the screen stays on: iOS suspends the app (and its compiles) when it locks
             ibuilder_prepare_set_heat(Int32(BuildHeat.state), lowPerformance ? 1 : 0)
             ibuilder_prepare_set_cooling(cooling ? 1 : 0)
             ibuilder_prepare_set_heat_pause(heatPause ? 1 : 0)
             startTimer()
             ProgressNotification.shared.requestPermissionIfNotDetermined()
             // the continued task is asked for here, from the foreground, as a build does at its start; a queue of several games keeps the one task (its title follows the game in `poll`)
-            if UIApplication.shared.applicationState == .active { ensureContinuedTask() }
+            if UIApplication.shared.applicationState == .active, !userPaused { ensureContinuedTask() }
         case -2:
             // a game runs in this process, or a run is already under way. busyElsewhere stays owned by setBusy(_:) / quiesceForEnvironmentChange()
             // (setting it here could outlive the setBusy(false) that already came). When RootView knows of the game, its setBusy(false) pumps again;
@@ -722,6 +795,8 @@ final class ShaderPrep: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.pump() }
             } else {
                 stopped = true
+                // iOS's background time is not held for a queue that will not start in it; it stopped by itself, not the player: another charge is asked for
+                endBackground(success: false, reschedule: true)
             }
             endContinuedTaskIfIdle(success: false)
         default:
@@ -808,7 +883,6 @@ final class ShaderPrep: ObservableObject {
         let finishedGames = batchDone
         pump()
         if current == nil, starting == false {
-            ScreenAwake.release("shader-prep")
             // the queue is over (pump started nothing): said when it ended out of sight (« Prévenez-moi »); a cancel needs no word
             if UIPrefs.notifyOnBuildEnd, UIApplication.shared.applicationState != .active {
                 switch state {
@@ -831,6 +905,8 @@ final class ShaderPrep: ObservableObject {
     /// Ends the continued task and the queue's progress count when no run is under way and none is starting.
     private func endContinuedTaskIfIdle(success: Bool) {
         guard current == nil, !starting else { return }
+        // here and not in `finish`: a next game that does not start ends the queue without going through it
+        ScreenAwake.release("shader-prep")
         batchDone = 0
         ProgressNotification.shared.clear(.shaderPrep)
         ShaderPrepBackground.shared.end(success: success)

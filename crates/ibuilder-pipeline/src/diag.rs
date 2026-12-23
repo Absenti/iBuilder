@@ -302,18 +302,23 @@ pub fn host_env(ctx: &Ctx) {
     let memstat_name = format!("memstat-{session}.tsv");
     rotate_memstat(&d, &memstat_name);
     let memstat = d.join(memstat_name);
+    // a `DM_MEMSTAT` of env.txt or a harness keeps its own pace
+    let own_memstat = ctx.env.get("DM_MEMSTAT").is_none_or(|v| v.is_empty());
     let wanted: [(&str, String); 7] = [
         ("DM_BOOTPROF", "1".into()), // the boot's timing: mapping, relocation, Metal library loading, pipeline creation, uploads, the first present
         ("DM_MEMSTAT", memstat.to_string_lossy().into_owned()), // one line a second: footprint, Metal allocation, resident and charged memory by region class
+        ("DM_MEMSTAT_WALK", "60".into()), // the regions once a minute: each walk of the whole map takes 45 ms, 4.5% of a core at one a second; the totals stay per second
         ("DM_PSO_WAITLOG", "1".into()), // every draw that waited more than 20 ms for its pipeline, with its shader pair
         ("DM_SLOWFRAME", "1".into()),   // the timing breakdown of the frames that dropped
         ("DM_HITCH_DUMP", "2000:20".into()), // no frame for 2 s (from the 20th second): every guest thread once per stall
         ("DM_FD_LOG", "120".into()),         // the open file descriptors, every 2 minutes
-        ("DM_NVN_CMDSTAT", "1".into()),      // the command recording's usage, every 300 frames
     ];
     let mut set = Map::new();
     let mut kept = Map::new();
     for (name, value) in wanted {
+        if name == "DM_MEMSTAT_WALK" && !own_memstat {
+            continue;
+        }
         match ctx.env.get(name).filter(|v| !v.is_empty()) {
             Some(have) => {
                 kept.insert(name.into(), json!(have));
@@ -524,6 +529,14 @@ mod tests {
                 .unwrap()
                 .contains(".diag/memstat-")
         );
+        // the walk of the whole map every second, and the lock at each command of the picture: paid in every game for figures nobody read
+        assert_eq!(ctx.env.get("DM_MEMSTAT_WALK").as_deref(), Some("60"));
+        assert!(ctx.env.get("DM_NVN_CMDSTAT").is_none());
+        // a measure asked for in env.txt keeps the engine's own pace
+        let ctx = Ctx::builder(d.path()).build();
+        ctx.env.set("DM_MEMSTAT", "mine.tsv");
+        host_env(&ctx);
+        assert!(ctx.env.get("DM_MEMSTAT_WALK").is_none());
     }
 
     #[test]

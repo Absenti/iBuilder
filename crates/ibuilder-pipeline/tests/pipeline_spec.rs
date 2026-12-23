@@ -728,6 +728,102 @@ fn heap_check_without_signal_does_not_copy_bundled_game_tsv_to_derived() {
     assert!(fx.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
 }
 
+/// Tropical Freeze and Metroid Prime Remastered find their heap by a binary search up to 6 GB: the first launch ran, the next ones reserved 6 GB of addresses instead of 4.
+#[test]
+fn a_heap_request_the_console_refuses_too_changes_nothing() {
+    let table = format!(
+        "title_id\t{SP}\nmem_reserve\t0x100000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x0\n"
+    );
+    let oom = |req: &str| format!("[dm] SetHeapSize OOM: req {req} > cap 0xd0000000\n");
+    let heap = |gb: &str| format!("[dm] [mem] heap {gb} GB (heap region 3.25 GB)\n");
+    let case = |run: String, derived: Option<String>| {
+        let mut fx = Fx::new();
+        let prof = Arc::new(RecordingProfile::default());
+        fx.ctx.adapters.profile = prof.clone();
+        write(
+            fx.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+            &table,
+        );
+        fx.profile(&format!("title_id\t{SP}\n"));
+        write(
+            fx.p("gameapp.guest.log"),
+            format!("[dm] build: x, profile {SP}\n[dm] >>> nninitStartup\n{run}"),
+        );
+        let gtsv = fx.p(&format!("profile-derived/{SP}/game.tsv"));
+        if let Some(t) = derived {
+            write(&gtsv, t);
+        }
+        let got = apply_heap_check(&fx.ctx);
+        let renders = prof.renders.lock().unwrap().len();
+        (got, fs::read_to_string(&gtsv).ok(), renders)
+    };
+    let search = oom("0x120000000") + &oom("0xf0000000") + &heap("3.00") + &oom("0xd8000000");
+    let (got, t, _) = case(search.clone(), None);
+    assert!(got.is_empty() && t.is_none(), "{got:?}");
+    // a heap refused, then one near it: the game got over it. One refused down to nothing, or never followed by another, is the region's fault
+    let (got, ..) = case(oom("0xcd000000") + &heap("3.00"), None);
+    assert!(got.is_empty(), "{got:?}");
+    for run in [
+        oom("0xcd000000"),
+        heap("3.00") + &oom("0xcd000000"),
+        oom("0xcd000000") + &heap("0.12"),
+    ] {
+        let (got, ..) = case(run.clone(), None);
+        assert_eq!(
+            got.get("mem_reserve").map(String::as_str),
+            Some("0x130000000"),
+            "{run}"
+        );
+    }
+    // the copy an earlier version made: the row goes back to the app's table, which then takes the copy's place
+    let note = |v: &str, gb: &str| {
+        format!("# heap check (this device): mem_reserve {v}: the game asked for a {gb} GB heap\n")
+    };
+    let moved = |v: &str| table.replace("mem_reserve\t0x100000000", &format!("mem_reserve\t{v}"));
+    let (got, t, renders) = case(
+        search.clone(),
+        Some(moved("0x180000000") + &note("0x180000000", "4.50")),
+    );
+    assert!(got.is_empty() && t.is_none() && renders == 1, "{got:?}");
+    // the device's other keys stay, and so does an earlier note's value
+    let depth =
+        "# heap check (this device): depth_mode zero: the game calls it\ndepth_mode\tzero\n";
+    let good = note("0x130000000", "3.20");
+    let (_, t, _) = case(
+        search.clone(),
+        Some(moved("0x180000000") + depth + &good + &note("0x180000000", "4.50")),
+    );
+    assert_eq!(t, Some(moved("0x130000000") + depth + &good));
+    // a right note, a row somebody changed since, a request of the whole pool: left as they are
+    for t in [
+        moved("0x130000000") + &good,
+        moved("0x200000000") + &note("0x180000000", "4.50"),
+        moved("0x130000000") + &note("0x130000000", "3.21"),
+    ] {
+        assert_eq!(case(search.clone(), Some(t.clone())).1, Some(t));
+    }
+    // a table the app guessed: what it guessed, or the block of the first boot
+    let guessed = "# Provisional game profile\n# mem_reserve 0x140000000: main sets a heap\n"
+        .to_string()
+        + &moved("0x260000000");
+    let first = "# first boot heap (this device): mem_reserve 0x208000000: a 3.25 GB heap region\n";
+    for (extra, own) in [("", "0x140000000"), (first, "0x208000000")] {
+        let mut fx = Fx::new();
+        fx.ctx.adapters.profile = Arc::new(RecordingProfile::default());
+        fx.profile(&format!("title_id\t{SP}\n"));
+        let gtsv = fx.p(&format!("profile-derived/{SP}/game.tsv"));
+        write(
+            &gtsv,
+            guessed.clone() + extra + &note("0x260000000", "6.00"),
+        );
+        apply_heap_check(&fx.ctx);
+        assert_eq!(
+            fs::read_to_string(&gtsv).unwrap(),
+            guessed.replace("mem_reserve\t0x260000000", &format!("mem_reserve\t{own}")) + extra
+        );
+    }
+}
+
 const CAP_TABLE: &str = "mem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x1000000\n";
 
 /// A game the bundle knows, with a guest log whose last run printed `mem`.
@@ -1247,8 +1343,8 @@ fn the_rewrite_cache() {
 // ---- a library of another chain is removed before stage 3 builds ------------------------------------------------------------------------------------------------------
 
 #[test]
-fn a_library_of_another_chain_is_removed_before_the_build() {
-    // py: "a library of another chain is removed before the build"
+fn a_library_of_another_chain_stays_when_nothing_can_be_built() {
+    // py removed it before the build; C2-C-2.12: with the pack the new library replaces (resume_spec.rs), here there is nothing to build it from
     let mut fx = Fx::new();
     let pack = fx.p(&format!("shaders/{TID}"));
     write(pack.join("b-19d183a2b462.img"), "old library");
@@ -1256,9 +1352,9 @@ fn a_library_of_another_chain_is_removed_before_the_build() {
     fx.profile(&format!("title_id\t{TID}\n"));
     fx.set_cfg("shader_chain", "cc0f2129e1de");
     build_shaders_on_device(&mut fx.ctx);
-    assert!(!pack.join("b-19d183a2b462.img").exists());
+    assert!(pack.join("b-19d183a2b462.img").exists());
     assert!(
-        fx.log.contains("removed (chain 19d183a2b462"),
+        !fx.log.contains("removed (chain 19d183a2b462"),
         "{:?}",
         fx.log.lines()
     );
@@ -1372,7 +1468,7 @@ fn launcher_json_rows_notes_and_gameapp_additions() {
         note("DM_OPMODE").contains("lower the resolution"),
         "the replacement note wins over the catalogue's short one"
     );
-    assert!(note("DM_FRAMEGEN").contains("120"));
+    assert!(note("DM_FRAMEGEN").contains("runs at 30 fps"));
     let show_fps = doc["settings"]
         .as_array()
         .unwrap()
@@ -1740,7 +1836,11 @@ fn the_heap_region_is_sized_before_a_games_first_boot() {
         "little room, a game that sets a heap: the heap region comes out of the alias region"
     );
     assert!(gt.contains("mem_reserve\t0x140000000"));
-    let (got, gt, _, _) = presize_case(4 * G, "no heap set (Unity)", None);
+    let (got, gt, _, _) = presize_case(
+        4 * G,
+        "the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself",
+        None,
+    );
     assert!(
         got.is_empty() && gt.contains("mem_alias\t0x118000000"),
         "a game that sets no heap keeps its alias region"
@@ -1754,6 +1854,79 @@ fn the_heap_region_is_sized_before_a_games_first_boot() {
         got.is_empty(),
         "a game already booted on this device is left to the heap check"
     );
+}
+
+/// Dying Light on an iPhone 14 Pro Max with 6 GB of addresses in one piece: the presized heap region left 1.25 GB for the 8 GB region it reserves in its static constructors.
+#[test]
+fn a_presized_heap_region_the_game_did_not_use_goes_back_to_the_alias_region() {
+    let mut fx = Fx::new();
+    fx.mem.set_address_space(space(6 * G, 6 * G, false));
+    let table = fx.p(&format!("profile-derived/{SP}/game.tsv"));
+    write(
+        &table,
+        format!(
+            "title_id\t{SP}\nmodules\tmain sdk\n# mem_reserve 0x140000000: main sets a heap\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0xc00000\n"
+        ),
+    );
+    fx.profile(&format!("title_id\t{SP}\n"));
+    fx.ctx.adapters.profile = Arc::new(RecordingProfile::default());
+    presize_heap(&fx.ctx);
+    let presized = fs::read_to_string(&table).unwrap();
+    assert!(presized.contains("\nmem_alias\t0x50000000\n"));
+    let log = fx.p("gameapp.guest.log");
+    let head = |alias: &str| {
+        format!(
+            "[dm] build: commit not recorded, shader chain x, profile {SP}\n[dm] guest AS 0x7000000000 +0x140000000  heap 0x7010000000 +0xd0000000 alias 0x70f0000000 +{alias} (1.25 GB) stack 0x70e0000000 +0x10000000 (0.25 GB)\n[dm] >>> nninitStartup\n"
+        )
+    };
+    let crash = "[dm] CRASH sig=5 addr=main+0x744334 pc=main+0x744334\n";
+    let after = |fx: &Fx, run: String| {
+        write(&table, &presized);
+        write(&log, run);
+        apply_heap_check(&fx.ctx).get("mem_alias").cloned()
+    };
+    // nothing to correct: the game ran, or it set the heap the region was made for, or that boot had another alias region
+    let heap = |gb: &str| format!("[dm] [mem] heap {gb} GB (heap region 3.25 GB)\n");
+    assert_eq!(after(&fx, head("0x50000000")), None);
+    assert_eq!(after(&fx, head("0x50000000") + &heap("3.14") + crash), None);
+    assert_eq!(after(&fx, head("0xc00000000") + crash), None);
+    // what the game did set stays, the rest goes back
+    assert_eq!(
+        after(&fx, head("0x50000000") + &heap("1.47") + crash).as_deref(),
+        Some("0xc0000000")
+    );
+    let past = "[dm] [RED] [mem] SVC 0x2c at alias +1.30 GB (+0x10000) exceeded backed alias region (1.25 GB backed, 64.00 GB reported)\n[dm] [mem] alias region mapped up to +1.24 GB (alias region 1.25 GB)\n";
+    assert_eq!(
+        after(&fx, head("0x50000000") + past).as_deref(),
+        Some("0x118000000")
+    );
+    let t = fs::read_to_string(&table).unwrap();
+    assert!(!t.contains("stdalloc_cap"), "{t}");
+    // the phone's log: the profile's alias region is back, and stays
+    assert_eq!(
+        after(&fx, head("0x50000000") + crash).as_deref(),
+        Some("0x118000000")
+    );
+    let t = fs::read_to_string(&table).unwrap();
+    assert!(
+        t.contains("\nmem_alias\t0x118000000\n")
+            && t.contains(
+                "# heap check (this device): mem_alias 0x118000000: the last boot crashed"
+            ),
+        "{t}"
+    );
+    assert!(apply_heap_check(&fx.ctx).is_empty() && presize_heap(&fx.ctx).is_empty());
+    // a game that does set a heap, later: the region follows what it asked for, once
+    let oom = "[dm] SetHeapSize OOM: req 0xc9400000 > cap 0x8000000\n";
+    write(&log, head("0x118000000") + oom);
+    assert_eq!(
+        apply_heap_check(&fx.ctx)
+            .get("mem_alias")
+            .map(String::as_str),
+        Some("0x50000000")
+    );
+    write(&log, head("0x50000000") + crash);
+    assert!(apply_heap_check(&fx.ctx).is_empty(), "no swinging back");
 }
 
 // ---- the alias region from the address space (trap 47) ----------------------------------------------------------------------------------------------------------------------
@@ -1783,13 +1956,70 @@ fn the_alias_region_from_the_address_space() {
     assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
 }
 
+/// The region of the game that starts: none for a game without virtual address memory, less than the profile's when the block does not fit whole, and a collection's other program has its own.
+#[test]
+fn the_alias_region_is_the_started_programs() {
+    let mut fx = Fx::new();
+    fx.mem.set_address_space(space(64 * G, 64 * G, true));
+    let size = |fx: &Fx| {
+        let got = set_alias_size(&fx.ctx);
+        let env = fx.env.get("DM_ALIAS_SIZE");
+        fx.env.remove("DM_ALIAS_SIZE");
+        assert_eq!(got.map(|v| format!("{v:#x}")), env);
+        got.map(|v| v as u64)
+    };
+    // GRID Autosport: a larger region left the engine no room to grow its stacks
+    let layout = "mem_reserve\t0x140000000\nmem_alias\t0x118000000\n";
+    fx.profile(&format!(
+        "title_id\t0100AAAA00001000\n{layout}sys_resource\t0x0\n"
+    ));
+    assert_eq!(size(&fx), None);
+    // the launcher of a collection with one program that needs 5.75 GB (Super Mario Sunshine) and one that asks for 64.6 (Jamboree TV)
+    fx.profile("title_id\t0100965017338000\nmem_reserve\t0x100000000\nmem_alias\t0x10000000\nsys_resource\t0x1000000\n");
+    let sunshine = fx.p("sunshine.tsv");
+    write(
+        &sunshine,
+        "title_id\t010049900F546002\nmem_reserve\t0x170000000\nmem_alias\t0x110000000\nsys_resource\t0x800000\n",
+    );
+    let jamboree = fx.p("jamboree.tsv");
+    write(
+        &jamboree,
+        "title_id\t0400965017338001\nmem_reserve\t0x1028000000\nmem_alias\t0x1000000000\nsys_resource\t0x1000000\n",
+    );
+    fx.mem.set_address_space(space(17 * G, 17 * G, false));
+    assert_eq!(size(&fx), Some(G), "the launcher's own region");
+    fx.env.set("DM_PROFILE", &sunshine.to_string_lossy());
+    assert_eq!(size(&fx), None, "its block fits whole: never under 4.25 GB");
+    fx.log.clear();
+    assert_eq!(check_address_space(&fx.ctx).unwrap().reserve, 0x1_7000_0000);
+    fx.env.set("DM_PROFILE", &jamboree.to_string_lossy());
+    fx.mem.set_address_space(space(64 * G, 64 * G, true));
+    assert_eq!(size(&fx), Some(48 * G));
+    // what this program's last boot used is remembered for it, not for the launcher
+    write(
+        fx.p("gameapp.guest.log"),
+        "[dm] build: x, profile 010049900F546002\n[dm] guest AS 0x7000000000 +0xc28000000  heap 0x7010000000 +0x8000000 alias 0x7028000000 +0xc00000000 (48.00 GB) stack 0x7018000000 +0x10000000 (0.25 GB)\n[dm] [mem] alias region mapped up to +9.07 GB (alias region 48.00 GB)\n[dm] CRASH sig=6 addr=__pthread_kill+0x8\n[dm] address space: 507.98 GB in 29437 regions between 0x100ed0000 and 0x8000000000 (507.99 GB); largest free 256.0 KB at 0x7fb8110000, then 256.0 KB and 16.0 KB; threads 87\n",
+    );
+    fx.env.set("DM_PROFILE", &sunshine.to_string_lossy());
+    assert_eq!(size(&fx), Some(10 * G));
+    assert!(is_file(&fx.p("games/010049900F546002/alias-keep")));
+    assert!(!fx.p("games/0100965017338000/alias-keep").exists());
+    // a 32-bit game: the engine maps its own 4 GB, and that is what the address space is checked for
+    let flat = fx.p("extract/flat/main.fixups.tsv");
+    write(&flat, "# ARCH\t32\n");
+    fx.env.remove("DM_PROFILE");
+    assert_eq!(size(&fx), None);
+    assert_eq!(check_address_space(&fx.ctx).unwrap().reserve, 0x1_0001_0000);
+}
+
 #[test]
 fn mario_kart_world_keeps_the_profiles_alias_region() {
-    // a 43 GB alias region left Mario Kart World's sparse textures no addresses (FATAL sparse upload staging)
+    // a 43 GB alias region left Mario Kart World's sparse textures no addresses (FATAL sparse upload staging); with no switch at all the engine takes 16 GB of them
     let mut fx = Fx::new();
     fx.profile("title_id\t0400C3F00006E000\nmem_reserve\t0x140000000\nmem_alias\t0x100000000\n");
     fx.mem.set_address_space(space(64 * G, 64 * G, false));
-    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert_eq!(set_alias_size(&fx.ctx), Some(4 * G as i128));
+    assert_eq!(fx.env.get("DM_ALIAS_SIZE").as_deref(), Some("0x100000000"));
     assert!(
         fx.log.any(|l| l.contains("sparse textures")),
         "{:?}",
@@ -1858,17 +2088,19 @@ fn a_game_that_ran_out_of_addresses_keeps_the_profiles_alias_region() {
         fx.p("gameapp.guest.log"),
         boot("0xac0000000", true, "1.62 MB"),
     );
-    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert_eq!(set_alias_size(&fx.ctx), Some(4 * G as i128));
+    fx.env.remove("DM_ALIAS_SIZE");
     assert!(is_file(&keep), "{:?}", fx.log.lines());
     // the next boot ran well with the profile's region: it stays
     write(
         fx.p("gameapp.guest.log"),
         boot("0x100000000", false, "36.75 GB"),
     );
-    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert_eq!(set_alias_size(&fx.ctx), Some(4 * G as i128));
+    fx.env.remove("DM_ALIAS_SIZE");
     // deleting the file tries the larger region again
     fs::remove_file(&keep).unwrap();
-    assert!(set_alias_size(&fx.ctx).is_some());
+    assert!(set_alias_size(&fx.ctx).is_some_and(|v| v > 4 * G as i128));
 }
 
 #[test]
@@ -1942,7 +2174,8 @@ fn a_game_out_of_addresses_keeps_the_alias_region_it_uses() {
     assert!(!is_file(&keep));
     // a file the player wrote keeps the profile's, whatever the log says
     write(&keep, "mine\n");
-    assert!(boot(&fx).is_none() && is_file(&keep));
+    assert_eq!(boot(&fx), Some(0x1_1800_0000));
+    assert!(is_file(&keep));
 }
 
 // ---- a library split by another version of the split is built again; the DLC set ------------------------------------------------------------------------------------------------------

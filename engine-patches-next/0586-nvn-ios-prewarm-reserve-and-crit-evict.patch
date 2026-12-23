@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 0f3b2ff..6112b1f 100644
+index 27a5dfb9..8415a70b 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -7833,7 +7833,7 @@ static int oom_trim_retry(const char *what) {
+@@ -8080,7 +8080,7 @@ static int oom_trim_retry(const char *what) {
      if (on_sub_thread()) {
          spare_trim(1, &sn);
          movie_trim(1);
@@ -12,10 +13,10 @@ index 0f3b2ff..6112b1f 100644
          for (unsigned s = 0; s < 3; s++) {
              if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 0d8526b..679cf08 100644
+index 95f91414..6825a2a4 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -647,6 +647,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -668,6 +668,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_res_objects = nil;
      g_res_last_use = nil;
      g_res = nil;
@@ -24,10 +25,10 @@ index 0d8526b..679cf08 100644
      pthread_mutex_unlock(&g_res_commit_mu);
  
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 1e053da..7b90f1f 100644
+index 3e79ec80..100d8dfb 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -604,6 +604,19 @@ static void tail_floor_case(void) {
+@@ -1003,6 +1003,19 @@ static void tail_floor_case(void) {
      // an unbounded prewarm keeps no floor
      warm_load_begin(); warm_budget_begin(0); warm_tail_floor_begin();
      EXPECT("unbounded prewarm: no tail floor", 0, (long)atomic_load(&g_warm_avail_floor));

@@ -3,7 +3,8 @@
 //! * `pack.txt` says `partial 1` because the build SAID it kept a subset (its `fast_boot.tsv`), not because one map file is smaller than another;
 //! * the next build of that game does not find "a library of its chain: nothing to build": it completes the pack, with fast boot off, and says so;
 //! * fast boot keeps the translation cache and the split (as `shader_cache_keep=1` does), which the completion reads;
-//! * what shaped the library (`shader_minify`, `shader_dedup`) is recorded in `pack.txt`; with the defaults, nothing is.
+//! * what shaped the library (`shader_minify`, the image's shared ranges) is recorded in `pack.txt`;
+//! * a build that refuses to start for lack of space takes nothing away.
 
 mod common;
 
@@ -26,6 +27,8 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 struct Stub {
     builds: AtomicUsize,
     partial: bool,
+    /// the build refuses for lack of space, as `ibuilder_shaderbuild::build` does
+    no_space: bool,
     /// `(fast boot mode, complete_partial, cache kept)` seen by each build
     seen: Mutex<Vec<(u8, bool, bool)>>,
 }
@@ -58,6 +61,11 @@ impl ShaderBackend for Stub {
         _p: &mut dyn FnMut(&str),
     ) -> ibuilder_pipeline::Result<PathBuf> {
         self.builds.fetch_add(1, Ordering::SeqCst);
+        if self.no_space {
+            return Err(ibuilder_pipeline::PipelineError::failed(format!(
+                "{NO_SPACE} 30.1 GB free, the shaders of this game need about 40.0 GB"
+            )));
+        }
         self.seen.lock().unwrap().push((
             ibuilder_pipeline::shaderpack::fast_boot_mode(),
             ibuilder_pipeline::shaderpack::complete_partial(),
@@ -253,34 +261,104 @@ fn partial_comes_from_the_builds_word_not_from_the_size_of_the_maps() {
 }
 
 #[test]
-fn with_the_defaults_pack_txt_records_no_minify_or_dedup_and_with_them_it_does() {
+fn pack_txt_records_the_options_the_library_was_made_with() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     let mut fx = fixture();
     with_stub(&mut fx, false);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
     let t = pack_txt(&fx);
-    for off in ["msl_minify", "lib_dedup", "partial"] {
+    for off in ["msl_minify", "partial"] {
         assert!(!t.contains(off), "{off} is off by default: {t}");
     }
-    assert!(
-        t.contains("single_file_cas\t1\n"),
-        "single_file_cas is on by default: {t}"
-    );
+    for on in ["single_file_cas\t1\n", "lib_dedup\t1\n"] {
+        assert!(t.contains(on), "{on:?} is on by default: {t}");
+    }
     assert!(fx.log.lines().iter().all(|l| !l.contains("PARTIAL")));
 
     let mut fx = fixture();
     write(
         fx.ctx.docs.app_settings(),
-        "shader_minify\t1\nshader_dedup\t1\nshader_single_file_cas\t0\n",
+        "shader_minify\t1\nshader_single_file_cas\t0\n",
     );
+    fx.set_cfg("shader_dedup", "0");
     with_stub(&mut fx, false);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
     let t = pack_txt(&fx);
+    assert!(t.contains("msl_minify\t1\n"), "{t}");
     assert!(
-        t.contains("msl_minify\t1\n") && t.contains("lib_dedup\t1\n"),
+        !t.contains("single_file_cas") && !t.contains("lib_dedup"),
         "{t}"
     );
-    assert!(!t.contains("single_file_cas"), "{t}");
+}
+
+/// The image's shared ranges are on by default now: a library made without them holds the same files, and is not built again for them. The `shader_dedup 0` row older apps wrote with the minify
+/// switch turns nothing off.
+#[test]
+fn a_library_without_shared_ranges_is_not_built_again() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut fx = fixture();
+    fx.set_cfg("shader_dedup", "0");
+    with_stub(&mut fx, false);
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert!(!pack_txt(&fx).contains("lib_dedup"));
+    write(fx.ctx.docs.app_settings(), "shader_dedup\t0\n");
+    fx.set_cfg("shader_dedup", "");
+    assert!(ibuilder_pipeline::shaderpack::lib_dedup_wanted(&fx.ctx));
+    relaunch();
+    assert!(!shaders_will_build(&fx.ctx));
+    let again = with_stub(&mut fx, false);
+    build_shaders_on_device(&mut fx.ctx).expect("the library that is there");
+    assert_eq!(again.builds.load(Ordering::SeqCst), 0);
+}
+
+/// The build that would complete a partial library refuses for lack of space: the partial one stays playable, the split stays, and the next run with room completes it
+#[test]
+fn a_build_refused_for_lack_of_space_keeps_the_partial_library_and_the_split() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut fx = fixture();
+    write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
+    with_stub(&mut fx, true);
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert!(
+        fx.log
+            .contains("(40 of 100 shaders, the next build completes it"),
+        "{:?}",
+        fx.log.lines()
+    );
+    let pack = fx.p(&format!("shaders/{STID}"));
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    let before = pack_txt(&fx);
+    fx.ctx.adapters.shaders = Some(Arc::new(Stub {
+        no_space: true,
+        ..Default::default()
+    }));
+    for _ in 0..2 {
+        fx.log.clear();
+        let e = build_shaders(&mut fx.ctx).unwrap_err().to_string();
+        assert!(
+            e.contains("30.1 GB free") && e.contains("about 40.0 GB"),
+            "{e}"
+        );
+        assert!(
+            fx.log.contains("[RED] not enough free space")
+                && !fx.log.contains("the translation failed"),
+            "{:?}",
+            fx.log.lines()
+        );
+        assert_eq!(pack_txt(&fx), before);
+        assert!(pack.join(format!("b-{CHAIN}.img")).is_file());
+        assert!(work.join("split.ok").is_file() && work.join("pkg/ps_a.bin").is_file());
+        assert!(
+            work.join("kept.split").is_file() && !work.join("stopped.by.user").exists(),
+            "not a paused build"
+        );
+        assert!(!work.join("out").exists());
+    }
+    let done = with_stub(&mut fx, false);
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert_eq!(done.builds.load(Ordering::SeqCst), 1);
+    assert_eq!(partial_pack(&pack), None);
+    assert!(!ibuilder_pipeline::shaderpack::space_gate());
 }
 
 #[test]
@@ -436,6 +514,7 @@ fn relaunch() {
     set_lib_dedup(false);
     set_fp16_relax(false);
     set_struct_dedup(false);
+    ibuilder_pipeline::sys::qos::set_xlate_optimized(false);
 }
 
 #[test]
@@ -443,9 +522,10 @@ fn a_pack_built_with_shader_options_is_not_stale_after_a_relaunch() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     for settings in [
         "",
-        "shader_minify\t1\nshader_dedup\t1\n",
+        "shader_minify\t1\n",
         "shader_fp16_relax\t1\nshader_struct_dedup\t1\n",
         "shader_single_file_cas\t0\n",
+        "xlate_optimized\t1\nshader_carve\t1\n",
     ] {
         let mut fx = fixture();
         write(fx.ctx.docs.app_settings(), settings);
@@ -470,9 +550,11 @@ fn a_shader_option_turned_on_or_off_builds_the_pack_again_once() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     for (key, row) in [
         ("shader_minify", "msl_minify"),
-        ("shader_dedup", "lib_dedup"),
         ("shader_fp16_relax", "fp16_relax"),
         ("shader_struct_dedup", "struct_dedup"),
+        // C2-C-3.13 and C2-C-3.21: the switch that brings a damaged game back, and the one that looks for the shaders it lacks
+        ("xlate_optimized", "xlate_optimized"),
+        ("shader_carve", "shader_carve"),
     ] {
         let mut fx = fixture();
         with_stub(&mut fx, false);

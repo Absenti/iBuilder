@@ -26,6 +26,7 @@ fn hashes(files: &[(String, Vec<u8>)], key: &str) -> Value {
 }
 
 #[test]
+#[ignore = "needs FRAGMENT_REAL"]
 fn typed_entry_and_side_libraries_of_real_shaders() {
     let Ok(dir) = std::env::var("FRAGMENT_REAL") else {
         ibuilder_testkit::skip("no $FRAGMENT_REAL folder (made locally from a game's build)");

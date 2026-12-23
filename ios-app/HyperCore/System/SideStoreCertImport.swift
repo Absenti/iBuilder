@@ -34,10 +34,9 @@ enum CertStore: String, CaseIterable, Identifiable {
     }
     var exportHost: String { self == .feather ? "export-certificate" : "certificate" }
 
-    /// The stores a button is shown for: the installed ones, or SideStore when none is found.
+    /// The stores a button is shown for: only installed ones (empty when none is found; `.p12` is shown beside it, C2-C-2.11).
     static func offered(isInstalled: (CertStore) -> Bool) -> [CertStore] {
-        let found = allCases.filter(isInstalled)
-        return found.isEmpty ? [.sideStore] : found
+        allCases.filter(isInstalled)
     }
 
     #if canImport(UIKit)
@@ -63,11 +62,14 @@ final class SideStoreCertImport: ObservableObject {
     static let callbackHost = "sidestore-cert"
 
     /// How long after `openStore()` the store's answer is accepted (the user may have to unlock or confirm there).
-    static let pendingRequestLifetime: TimeInterval = 10 * 60
-    /// Persisted deadline key so the 10-minute window survives an iOS cold relaunch while the user is in the store.
+    static let pendingRequestLifetime: TimeInterval = 5 * 60
+    /// Persisted deadline key so the 5-minute window survives an iOS cold relaunch while the user is in the store.
     static let pendingRequestDeadlineKey = "dev.ibuilder.sidestore.pendingRequestDeadline"
     /// The store the pending request was sent to, for the messages (persisted like the deadline).
     static let pendingStoreKey = "dev.ibuilder.sidestore.pendingStore"
+    /// One-time random nonce bound to the outgoing `openStore()` request so another app/page cannot hijack the callback.
+    static let pendingNonceKey = "dev.ibuilder.sidestore.pendingNonce"
+    var pendingNonce: String? { defaults.string(forKey: Self.pendingNonceKey) }
     private let defaults: UserDefaults
     /// Set by `openStore()`, cleared by the first callback that uses it: a callback nobody asked for (another app, a web
     /// page) must not replace the signing identity. Persisted in `UserDefaults` for `pendingRequestLifetime` so a cold relaunch
@@ -88,6 +90,7 @@ final class SideStoreCertImport: ObservableObject {
             defaults.set(deadline.timeIntervalSince1970, forKey: Self.pendingRequestDeadlineKey)
         } else {
             defaults.removeObject(forKey: Self.pendingRequestDeadlineKey)
+            defaults.removeObject(forKey: Self.pendingNonceKey)
         }
     }
 
@@ -114,8 +117,9 @@ final class SideStoreCertImport: ObservableObject {
         return now <= deadline
     }
 
-    static func requestURL(for store: CertStore = .sideStore) -> URL? {
-        let template = "\(callbackScheme)://\(callbackHost)?cert=$(BASE64_CERT)&pw=$(PASSWORD)"
+    static func requestURL(for store: CertStore = .sideStore, nonce: String? = nil) -> URL? {
+        let noncePart = nonce.map { "nonce=\($0)&" } ?? ""
+        let template = "\(callbackScheme)://\(callbackHost)?\(noncePart)cert=$(BASE64_CERT)&pw=$(PASSWORD)"
         let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         guard let encoded = template.addingPercentEncoding(withAllowedCharacters: unreserved) else { return nil }
         return URL(string: "\(store.scheme)://\(store.exportHost)?callback_template=\(encoded)")
@@ -125,14 +129,16 @@ final class SideStoreCertImport: ObservableObject {
         lastMessage = ""
         lastSuccess = false
         setPendingDeadline(nil)
-        guard let url = Self.requestURL(for: store) else {
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        guard let url = Self.requestURL(for: store, nonce: nonce) else {
             Self.onAutoImportLog?("\(store.name) 1 tap : URL de demande invalide")
             lastMessage = String(localized: "URL \(store.name) invalide.")
             return
         }
         defaults.set(store.rawValue, forKey: Self.pendingStoreKey)
+        defaults.set(nonce, forKey: Self.pendingNonceKey)
         setPendingDeadline(now.addingTimeInterval(Self.pendingRequestLifetime))
-        Self.onAutoImportLog?("\(store.name) 1 tap : demande d'export envoyée (fenêtre 10 min)")
+        Self.onAutoImportLog?("\(store.name) 1 tap : demande d'export envoyée (fenêtre 5 min)")
         #if canImport(UIKit)
         UIApplication.shared.open(url) { [weak self] ok in
             guard let self else { return }
@@ -174,15 +180,21 @@ final class SideStoreCertImport: ObservableObject {
         return false
     }
 
-    /// Parses `ibuildernx://sidestore-cert?cert=<base64>&pw=<passphrase>`.
-    static func parseCallbackURL(_ url: URL) -> (p12: Data, passphrase: String, rawPassphrase: String)? {
+    /// Parses `ibuildernx://sidestore-cert?[nonce=<hex>&]cert=<base64>&pw=<passphrase>`.
+    static func parseCallbackURL(_ url: URL) -> (p12: Data, passphrase: String, rawPassphrase: String, nonce: String?)? {
         guard url.scheme?.lowercased() == callbackScheme,
               url.host?.lowercased() == callbackHost,
               let baseQuery = url.query else {
             return nil
         }
         // Reattach fragment in case an unencoded `#` appeared inside the substituted passphrase.
-        let query = url.fragment.map { "\(baseQuery)#\($0)" } ?? baseQuery
+        var query = url.fragment.map { "\(baseQuery)#\($0)" } ?? baseQuery
+        var nonce: String? = nil
+        if query.hasPrefix("nonce="), let amp = query.range(of: "&") {
+            let n = String(query[query.index(query.startIndex, offsetBy: "nonce=".count)..<amp.lowerBound])
+            if !n.isEmpty { nonce = n }
+            query = String(query[amp.upperBound...])
+        }
         let certRaw: String
         let pwRaw: String
         if let pwRange = query.range(of: "&pw=") {
@@ -196,7 +208,7 @@ final class SideStoreCertImport: ObservableObject {
         let b64Encoded = String(certRaw.dropFirst("cert=".count))
         guard let data = decodeBase64Flexible(b64Encoded) else { return nil }
         let passphrase = pwRaw.removingPercentEncoding ?? pwRaw
-        return (data, passphrase, pwRaw)
+        return (data, passphrase, pwRaw, nonce)
     }
 
     // MARK: - LiveContainer
@@ -296,11 +308,24 @@ final class SideStoreCertImport: ObservableObject {
               url.host?.lowercased() == Self.callbackHost else { return false }
         let store = pendingStore.name
         Self.onAutoImportLog?("\(store) 1 tap : callback reçu")
-        // one-time: whatever this callback holds, the request it answers is used up
-        let deadline = consumePendingDeadline()
-        let requested = Self.acceptsCallback(pendingDeadline: deadline, now: now)
+        // R7-10: verify the request is open AND the callback carries the matching one-time nonce BEFORE consuming the
+        // pending request, so a stray/malformed URL from another app cannot cancel an import in progress.
+        let currentDeadline: Date? = pendingRequestDeadline ?? {
+            let ts = defaults.double(forKey: Self.pendingRequestDeadlineKey)
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }()
+        let requested = Self.acceptsCallback(pendingDeadline: currentDeadline, now: now)
         guard requested else {
+            if currentDeadline != nil { setPendingDeadline(nil) }
             Self.onAutoImportLog?("\(store) 1 tap : callback refusé (aucune demande en cours ou expirée)")
+            lastSuccess = false
+            lastMessage = String(localized: "Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app.")
+            return true
+        }
+        guard let expectedNonce = defaults.string(forKey: Self.pendingNonceKey), !expectedNonce.isEmpty else {
+            // Persisted deadline without a nonce (e.g. upgrade mid-flow): refuse rather than skipping the nonce check.
+            setPendingDeadline(nil)
+            Self.onAutoImportLog?("\(store) 1 tap : callback refusé (jeton de demande manquant)")
             lastSuccess = false
             lastMessage = String(localized: "Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app.")
             return true
@@ -311,6 +336,14 @@ final class SideStoreCertImport: ObservableObject {
             lastMessage = String(localized: "Réponse \(store) illisible ou certificat vide.")
             return true
         }
+        guard parsed.nonce == expectedNonce else {
+            Self.onAutoImportLog?("\(store) 1 tap : callback refusé (jeton de demande invalide)")
+            lastSuccess = false
+            lastMessage = String(localized: "Certificat refusé : aucun import n'est en cours. Le certificat actuel est conservé ; pour en importer un, touche le bouton de ton store dans l'app.")
+            return true
+        }
+        // Valid nonce for this pending request: consume it now so it remains strictly one-time.
+        _ = consumePendingDeadline()
         // The stores put the password in as it is, not percent-encoded: one holding a "%41" must not be decoded.
         if !Self.isValidPKCS12(parsed.p12, passphrase: parsed.passphrase), parsed.rawPassphrase != parsed.passphrase,
            Self.isValidPKCS12(parsed.p12, passphrase: parsed.rawPassphrase) {
@@ -356,7 +389,10 @@ final class SideStoreCertImport: ObservableObject {
     nonisolated static func readPickedP12(at url: URL) async -> (Data?, String?) {
         await Task.detached { () -> (Data?, String?) in
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
+            }
             var err: NSError?
             var read: Data?
             var readError: Error?

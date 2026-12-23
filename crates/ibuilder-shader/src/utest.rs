@@ -1,9 +1,9 @@
-//! dmsh_rewrite.uniform_tests: a game uniform word tested against constants more than once becomes a volatile load (`dm_uword`).
+//! dmsh_rewrite.uniform_tests: a game uniform word tested against constants more than once (or masked with both 5 and 10 in a 4-bit bit-reversal idiom) becomes a volatile load (`dm_uword`).
 use crate::templates as t;
 use crate::text::*;
 use crate::{PostError, failed};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct Read {
     end: usize,
@@ -139,6 +139,50 @@ fn utest_left(s: &[u8], start: usize) -> bool {
     }
 }
 
+/// ` & (5|10)u?(?![\w.])` at `e` -> Some(1) for 5, Some(2) for 10
+fn bitrev_right(s: &[u8], e: usize) -> Option<u8> {
+    if !starts(s, e, " & ") {
+        return None;
+    }
+    let i = e + 3;
+    let (bit, mut j) = if starts(s, i, "10") {
+        (2u8, i + 2)
+    } else if i < s.len() && s[i] == b'5' {
+        (1u8, i + 1)
+    } else {
+        return None;
+    };
+    if j < s.len() && s[j] == b'u' {
+        j += 1;
+    }
+    if j < s.len() && (is_word(s[j]) || s[j] == b'.') {
+        return None;
+    }
+    Some(bit)
+}
+
+/// `(?<![\w.])(5|10)u? & ` ending exactly at `p` -> Some(1) for 5, Some(2) for 10
+fn bitrev_left(s: &[u8], p: usize) -> Option<u8> {
+    if p < 4 || &s[p - 3..p] != b" & " {
+        return None;
+    }
+    let mut k = p - 3;
+    if k > 0 && s[k - 1] == b'u' {
+        k -= 1;
+    }
+    let (bit, start) = if k >= 2 && &s[k - 2..k] == b"10" {
+        (2u8, k - 2)
+    } else if k >= 1 && s[k - 1] == b'5' {
+        (1u8, k - 1)
+    } else {
+        return None;
+    };
+    if start > 0 && (is_word(s[start - 1]) || s[start - 1] == b'.') {
+        return None;
+    }
+    Some(bit)
+}
+
 pub fn uniform_tests(src: &str) -> Result<Cow<'_, str>, PostError> {
     if !contains(src, "spvDescriptorSet0") || !contains(src, "as_type<") {
         return Ok(Cow::Borrowed(src));
@@ -193,15 +237,48 @@ pub fn uniform_tests(src: &str) -> Result<Cow<'_, str>, PostError> {
     for f in &found {
         *tested.entry((&src[f.r.0..f.r.1], f.c)).or_insert(0) += 1;
     }
-    if !tested.values().any(|&n| n > 1) {
+    let mut reps: Vec<F> = found
+        .into_iter()
+        .filter(|f| tested[&(&src[f.r.0..f.r.1], f.c)] > 1)
+        .collect();
+    if contains(src, " & 5") || contains(src, "5 & ") {
+        let mut bmasks: HashMap<(&str, u8), u8> = HashMap::new();
+        let mut bfound: Vec<F> = Vec::new();
+        let mut bfrom = 0;
+        while let Some(p) = find_b(s, b"as_type<", bfrom) {
+            bfrom = p + 1;
+            let Some(rd) = parse_read(s, p) else { continue };
+            let bit = bitrev_left(s, p).or_else(|| bitrev_right(s, rd.end));
+            if let Some(bit) = bit {
+                *bmasks.entry((&src[rd.r.0..rd.r.1], rd.c)).or_insert(0) |= bit;
+                bfound.push(F {
+                    start: p,
+                    end: rd.end,
+                    ty: rd.ty,
+                    r: rd.r,
+                    c: rd.c,
+                });
+                bfrom = rd.end;
+            }
+        }
+        if bmasks.values().any(|&m| m == 3) {
+            let seen: HashSet<(usize, usize)> = reps.iter().map(|f| (f.start, f.end)).collect();
+            for f in bfound {
+                if bmasks.get(&(&src[f.r.0..f.r.1], f.c)) == Some(&3)
+                    && !seen.contains(&(f.start, f.end))
+                {
+                    reps.push(f);
+                }
+            }
+        }
+    }
+    if reps.is_empty() {
         return Ok(Cow::Borrowed(src));
     }
+    reps.sort_by_key(|f| f.start);
     let mut out = String::with_capacity(src.len() + 512);
     let mut at = 0;
-    for f in &found {
-        if tested[&(&src[f.r.0..f.r.1], f.c)] <= 1 {
-            continue;
-        }
+    for f in &reps {
         out.push_str(&src[at..f.start]);
         let idx = b"xyzw".iter().position(|&x| x == f.c).unwrap();
         out.push_str(&format!(
@@ -213,6 +290,9 @@ pub fn uniform_tests(src: &str) -> Result<Cow<'_, str>, PostError> {
         at = f.end;
     }
     out.push_str(&src[at..]);
+    if contains(&out, "DM_UWORD") {
+        return Ok(Cow::Owned(out));
+    }
     // `^using namespace metal;\n` (re.M)
     let needle = b"using namespace metal;\n";
     let ob = out.as_bytes();
@@ -233,4 +313,31 @@ pub fn uniform_tests(src: &str) -> Result<Cow<'_, str>, PostError> {
     };
     out.insert_str(h, t::UWORD);
     Ok(Cow::Owned(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrev_uniform_masks_5_and_10_use_dm_uword() {
+        let src = concat!(
+            "using namespace metal;\n",
+            "kernel void main0()\n{\n",
+            "    uint _1 = (as_type<uint>((*spvDescriptorSet0.cs_c3)._m0[2].y) & 5u) << 1u;\n",
+            "    uint _2 = (10u & as_type<uint>((*spvDescriptorSet0.cs_c3)._m0[2].y)) >> 1u;\n",
+            "    uint _3 = as_type<uint>((*spvDescriptorSet0.cs_c3)._m0[2].z) & 5u;\n",
+            "}\n",
+        );
+        let out = uniform_tests(src).unwrap();
+        assert!(out.contains("DM_UWORD"));
+        assert!(out.contains("as_type<uint>(dm_uword((*spvDescriptorSet0.cs_c3)._m0[2], 1)) & 5u"));
+        assert!(
+            out.contains("10u & as_type<uint>(dm_uword((*spvDescriptorSet0.cs_c3)._m0[2], 1))")
+        );
+        // .z only has & 5u, not & 10u, so untouched
+        assert!(out.contains("as_type<uint>((*spvDescriptorSet0.cs_c3)._m0[2].z) & 5u"));
+        // idempotent (doesn't duplicate DM_UWORD)
+        assert_eq!(out.matches("#ifndef DM_UWORD").count(), 1);
+    }
 }

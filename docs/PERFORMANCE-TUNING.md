@@ -7,16 +7,16 @@ Toutes les options ci-dessous sont **génériques** et disponibles pour **tous l
 ## 1. Accélérer le build initial des shaders (tous jeux)
 
 Dans **Réglages › Build** :
-- **Build rapide des shaders** (`fast_boot_shaders`) :
-  - `Complet` *(défaut)* : traduit 100 % des shaders.
+- **Shaders construits avant le premier lancement** (`fast_boot_shaders`) :
+  - `Tous` (`off`, *défaut* depuis la 0.2.7) : traduit 100 % des shaders. Un très gros jeu peut demander des dizaines de Go (Pokopia : 131 505 shaders, 40 à 50 Go estimés) : `Essentiels` lui convient mieux.
   - `Essentiels` (`seen`) : ne traduit avant le premier lancement que `shader_seen.tsv` + compute shaders + paires vertex/pixel (fermeture dans les **deux** sens, jusqu'au point fixe : un vertex shader retenu entraîne ses pixel shaders, un pixel shader retenu ses vertex shaders ; `~17 %` sur Ocarina of Time), et écrit une carte réduite pour que les shaders manquants passent en traduction à la volée (`DM_LIVE_SHADERS`).
   - `Sans effets` (`no_effects`) : exclut les shaders `/Effect/`, `/Vfx/`, `/Particle/` (utile pour tout jeu sans `shader_seen.tsv`).
   - **Un pack partiel est complété par le build suivant.** Le build rapide écrit `partial 1` dans `pack.txt` (avec `fast_boot_mode`, `fast_boot_built`, `fast_boot_total`) : c'est le build lui-même qui le déclare (fichier `fast_boot.tsv`), pas une comparaison de tailles de cartes. Au lancement suivant de l'étape 3, la bibliothèque n'est plus « déjà là » : le build la complète (tous les shaders, mode rapide coupé, ceux déjà présents repris de la bibliothèque et du cache) et le dit dans le journal (`holds a fast-boot PARTIAL library ... this build completes it`).
   - Le mode rapide **force la conservation du cache de traduction et du split** (comme `shader_cache_keep=1`) : la complétion en a besoin, un cache effacé après le premier build la ferait repartir de zéro.
-- **Minifier MSL & dédupliquer** (`shader_minify`, `shader_dedup`) :
+- **Minifier MSL** (`shader_minify`) et **plages partagées** (toujours actives) :
   - Supprime commentaires, espaces superflus et helpers `dm_*` inutilisés avant l'empaquetage. Il garde la ligne `// dmsh_metalwa:` (la passe de contournements Metal la lit pour ne pas réécrire deux fois) et tout helper atteignable par collage de jetons (`dm_##x`) ; une variable `static inline` n'est plus prise pour la fonction suivante ;
-  - Partage les plages identiques dans `b-*.img` (économie d'environ ~2,5 Go sur Ocarina). La bibliothèque dédupliquée écrit sa table `.digests` comme l'écriture normale : la reconstruction suivante réutilise les shaders inchangés ;
-  - `pack.txt` enregistre `msl_minify 1`, `lib_dedup 1`, `single_file_cas 1` quand ils sont actifs (rien par défaut).
+  - Tout build partage les plages identiques dans `b-*.img`, sans réglage (`shader_dedup=0` dans la configuration du build les coupe) (économie d'environ ~2,5 Go sur Ocarina). La bibliothèque dédupliquée écrit sa table `.digests` comme l'écriture normale : la reconstruction suivante réutilise les shaders inchangés ;
+  - `pack.txt` enregistre `msl_minify 1`, `lib_dedup 1`, `single_file_cas 1` quand ils sont actifs (`lib_dedup` l'est par défaut, et un pack sans lui n'est pas reconstruit pour autant).
 - **Cache mono-fichier (`.pack`)** (`shader_single_file_cas`) :
   - Stocke le cache zstd dans 2 fichiers (`cas-<chain>.pack` + `.idx`) au lieu de ~42 000 petits fichiers dans `Documents/`, évitant le ralentissement des scans iOS.
   - L'index est un **journal en ajout seul** (une insertion = un enregistrement de ~100 octets, les écritures sont linéaires : 40 000 entrées ≈ 4 Mo d'index au lieu de ~70 Go de réécritures) ; les accès (`last_touch`) sont écrits par lots et à la fermeture ; un pack ou un index abîmé est reconstruit depuis le pack (queue tronquée coupée), jamais un `panic` ; le pack est compacté (entrées les moins récentes d'abord) quand il dépasse de 25 % `shader_cache_gib`. Une écriture refusée par le pack (disque plein, entrée trop grosse) retombe sur le cache en dossier au lieu de perdre l'entrée.

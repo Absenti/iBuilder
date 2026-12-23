@@ -88,7 +88,9 @@ fn the_c_program_drives_the_whole_chain_through_the_abi() {
         .env("CARGO_TARGET_DIR", &target)
         .args([
             "build",
-            "--release",
+            // release without its link-time optimisation: the same code and the same ABI, in a fraction of the time
+            "--profile",
+            "release-check",
             "-p",
             "ibuilder-ffi",
             "--features",
@@ -101,7 +103,7 @@ fn the_c_program_drives_the_whole_chain_through_the_abi() {
         "cargo build failed:\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let lib = target.join("release/libibuilder_ffi.a");
+    let lib = target.join("release-check/libibuilder_ffi.a");
     assert!(lib.is_file(), "{} was not built", lib.display());
 
     // 2. the C program

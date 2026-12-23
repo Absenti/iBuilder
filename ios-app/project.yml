@@ -16,6 +16,9 @@ settings:
     # Localisation (docs/LOCALIZATION.md): the compiler writes the .stringsdata of every localizable literal, which
     # scripts/l10n-extract.sh reads to build the key list.
     SWIFT_EMIT_LOC_STRINGS: YES
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -Osize
 
 targets:
   HyperCore:
@@ -52,7 +55,7 @@ targets:
         INFOPLIST_FILE: HyperCore/Support/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "0.2.6"
+        MARKETING_VERSION: "0.2.7"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/HyperCore/Support/Bridging-Header.h
         HEADER_SEARCH_PATHS:

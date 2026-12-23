@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): adapted on 9f59267e (dropped removed g_variable_due)
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index f448af4..e3ff885 100644
+index aaa6f7c5..36272dbd 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -18,6 +18,7 @@
@@ -10,7 +11,7 @@ index f448af4..e3ff885 100644
  #include "nvn_rt.h"
  #include "nvn_raytrace.h"
  #include "nvn_timestamp.h"
-@@ -3434,6 +3435,48 @@ static int fps_present_cap(void) {
+@@ -3723,6 +3724,48 @@ static int fps_present_cap(void) {
      }
      return g_present_cap;
  }
@@ -46,7 +47,7 @@ index f448af4..e3ff885 100644
 +    if (link_pin < 0) { const char *le = getenv("DM_PRESENT_LINK"); link_pin = le && atoi(le) != 0 && atoi(le) != 2; }
 +    int hz = front_screen_capable_fps(); if (hz <= 0) hz = mtl_display_hz();
 +    nvn_fps40_now n = { .window = mtl_has_window(), .link_pinned_60 = link_pin, .low_power = dm_low_power_now(), .screen_hz = hz,
-+                        .movie = dm_movie_hz() != 0, .thermal = thermal_capped(), .variable_due = atomic_load(&g_variable_due) != 0 };
++                        .movie = dm_movie_hz() != 0, .thermal = thermal_capped() };
 +    const char *why = nvn_fps40_now_refused(&n); int rate = why ? 0 : 40;
 +    atomic_store(&g_fps40_rate, rate); atomic_store(&g_fps40_at, now);
 +    static _Atomic(const char *) why_was = "";
@@ -59,16 +60,16 @@ index f448af4..e3ff885 100644
  static nvn_fstep g_fs;   // present thread only
  static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fstep_gpu_slowed)
  static nvn_fstep_screen g_fscr;   // present snapshots' on-screen lateness judge and hold-change epoch (nvn_fstep_screen_verdict)
-@@ -3473,7 +3516,7 @@ static int vrr_link_pinned_below_120(void) {
+@@ -3770,7 +3813,7 @@ static int native_120(void) {
  int nvn_vrr_available(void) {   // hle_vi.c: what vi::QueryDisplayVrrSupported answers
  #if TARGET_OS_OSX
      int m = vrr_env();
--    if (!m || dm_fps_state || fps_high() || fps_present_cap() || atomic_load(&g_variable_due)) return 0;
-+    if (!m || dm_fps_state || fps_high() || fps_present_cap() || atomic_load(&g_variable_due) || fps40_game()) return 0;   // 0607: the generic 40 owns the rate
+-    if (!m || dm_fps_state || fps_high() || fps_present_cap()) return 0;
++    if (!m || dm_fps_state || fps_high() || fps_present_cap() || fps40_game()) return 0;   // 0607: the generic 40 owns the rate
      if (m == 2) return 1;
-     if (vrr_link_pinned_below_120()) return 0;
+     if (link_pinned_below_120()) return 0;
      return front_screen_variable_refresh() && front_screen_max_fps() >= 120;
-@@ -3482,6 +3525,8 @@ int nvn_vrr_available(void) {   // hle_vi.c: what vi::QueryDisplayVrrSupported a
+@@ -3779,6 +3822,8 @@ int nvn_vrr_available(void) {   // hle_vi.c: what vi::QueryDisplayVrrSupported a
  #endif
  }
  int nvn_vrr_fps(void) {   // active VRR rate (also synced to nvn_mtl.m link_sync / gpu_keep); off path is relaxed loads only
@@ -79,10 +80,10 @@ index f448af4..e3ff885 100644
      mtl_set_vrr_fps(active);
 diff --git a/dm/gfx/nvn/nvn_fps40.h b/dm/gfx/nvn/nvn_fps40.h
 new file mode 100644
-index 0000000..8ecbc82
+index 00000000..8ecbc823
 --- /dev/null
 +++ b/dm/gfx/nvn/nvn_fps40.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,69 @@
 +// engine-patches-next only (0607): 40 fps by presentation alone for games that step by the time that passed (pure C; dm/gfx/tests/t_fps40_generic.c).
 +//
 +// DM_FPS_TARGET=40 reaches a game's simulation only through a frame step whose stub takes ticks of 1/120 s (FRAME_STEP_120: Ocarina of Time). Every other game keeps
@@ -96,8 +97,8 @@ index 0000000..8ecbc82
 +// 25 ms (presentAfterMinimumDuration) and three ticks of the 120 Hz display link (nvn_mtl.m link_sync takes the 120 Hz link for it). Not for a game with a frame step
 +// state page (its stubs step it in whole vsyncs: 40 there is the 30 the loader already writes), an engine limit the host writes (it would keep its own 30 / 60 while the
 +// presents run at 40), a runtime frame-rate patch, 120 fps mode, or a game in present_interval game mode (fixed step: it would slow down). While the screen cannot show
-+// 40 evenly (below 120 Hz or not a multiple of it, Low Power Mode, DM_PRESENT_LINK=1), a movie plays (its pictures are paced for 30 / 60), the thermal cap is on, or
-+// the game is on elapsed-time steps, the game's own present interval runs, as without the switch.
++// 40 evenly (below 120 Hz or not a multiple of it, Low Power Mode, DM_PRESENT_LINK=1), a movie plays (its pictures are paced for 30 / 60), or the thermal cap is on,
++// the game's own present interval runs, as without the switch.
 +#ifndef NVN_FPS40_H
 +#define NVN_FPS40_H
 +#include <stddef.h>
@@ -133,12 +134,10 @@ index 0000000..8ecbc82
 +    int screen_hz;       // the screen's capable rate (front_screen_capable_fps, else the display's)
 +    int movie;           // a movie plays (dm_movie_hz)
 +    int thermal;         // the thermal cap is on
-+    int variable_due;    // elapsed-time steps are due (g_variable_due)
 +} nvn_fps40_now;
 +
 +// Whether 40 can be shown now: NULL = yes, else why the game's own interval runs
 +static inline const char *nvn_fps40_now_refused(const nvn_fps40_now *n) {
-+    if (n->variable_due) return "elapsed-time steps are due";
 +    if (n->movie) return "a movie plays";
 +    if (n->thermal) return "the thermal cap is on";
 +    if (!n->window) return NULL;
@@ -156,10 +155,10 @@ index 0000000..8ecbc82
 +#endif
 diff --git a/dm/gfx/tests/t_fps40_generic.c b/dm/gfx/tests/t_fps40_generic.c
 new file mode 100644
-index 0000000..12a6581
+index 00000000..12a6581f
 --- /dev/null
 +++ b/dm/gfx/tests/t_fps40_generic.c
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,43 @@
 +// engine-patches-next 0607: DM_FPS40_GENERIC, which games may be presented at 40 fps and when (nvn_fps40.h); t_nvn.c checks the pacing it drives (25 ms, the link's target)
 +#include "../nvn/nvn_fps40.h"
 +#include <stdio.h>
@@ -198,17 +197,16 @@ index 0000000..12a6581
 +    n = promo; n.link_pinned_60 = 1; CHECK("DM_PRESENT_LINK=1: refused", nvn_fps40_now_refused(&n));
 +    n = promo; n.movie = 1; CHECK("a movie plays: refused", nvn_fps40_now_refused(&n));
 +    n = promo; n.thermal = 1; CHECK("thermal cap: refused", nvn_fps40_now_refused(&n));
-+    n = promo; n.variable_due = 1; CHECK("elapsed-time steps due: refused", nvn_fps40_now_refused(&n));
 +    n = (nvn_fps40_now){0}; CHECK("headless: the pacer's clock holds 25 ms", nvn_fps40_generic_rate(&ok, &n) == 40);
 +    n = (nvn_fps40_now){.movie = 1}; CHECK("headless with a movie: refused", !nvn_fps40_generic_rate(&ok, &n));
 +    printf("t_fps40_generic: %d/%d checks passed\n", checks - fails, checks);
 +    return fails != 0;
 +}
 diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
-index ef9cb19..b9fd5ce 100644
+index c32eabec..90383cd6 100644
 --- a/dm/gfx/tests/t_nvn.c
 +++ b/dm/gfx/tests/t_nvn.c
-@@ -515,6 +515,41 @@ int main(void) {
+@@ -542,6 +542,37 @@ int main(void) {
        EXPECT("the cap asked for before the window's first interval: display mode from the environment",30,fps_present_cap());
        unsetenv("DM_PRESENT_INTERVAL");unsetenv("DM_FPS_TARGET");g_present_cap=-1;g_engine_stub=1;nvn_present_config(0,0);
      }
@@ -229,10 +227,6 @@ index ef9cb19..b9fd5ce 100644
 +      w.interval=0;
 +      EXPECT("generic 40 with interval 0: still paced",0,present_unpaced(&w));
 +      w.interval=2;
-+      atomic_store(&g_variable_due,1);g_fps40_at=0;
-+      EXPECT("generic 40: elapsed-time steps due: none",0,nvn_vrr_fps());
-+      atomic_store(&g_variable_due,0);g_fps40_at=0;
-+      EXPECT("generic 40: back",40,nvn_vrr_fps());
 +      nvn_present_config(60,0);g_fps40_game=-1;g_fps40_at=0;
 +      EXPECT("game mode (the game counts frames): no 40",0,nvn_vrr_fps());
 +      EXPECT("game mode: the game's interval 2 stays",2,present_itv(&w));

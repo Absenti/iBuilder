@@ -296,13 +296,17 @@ int ibuilder_framework_previous_engine(const char *stamp_content, const char *pa
 #define IBUILDER_PREV_KILLED_OR_UNKNOWN 4
 #define IBUILDER_PREV_GUEST_EXIT 5   /* the game ended itself: the guest called svcExitProcess (not the player's Quit, the time limit or a fault) */
 int ibuilder_classify_previous_run(const char *stage_line, const char *chain_last, const char *guest_last);   /* any may be NULL */
-/* The same with the guest log's last "[dm] received <cause>: graceful exit" line (NULL: none): a game that called svcExitProcess is IBUILDER_PREV_GUEST_EXIT. */
+/* The same with the guest log's exit cause (ibuilder_last_exit_cause; NULL: none): a game that called svcExitProcess is IBUILDER_PREV_GUEST_EXIT, one whose
+ * cause is the engine's "[dm] CRASH sig=" line is IBUILDER_PREV_FAULT_IN_GUEST. */
 int ibuilder_classify_previous_run_exit(const char *stage_line, const char *chain_last, const char *guest_last, const char *exit_cause);
-/* The guest log's last "[dm] received <cause>: graceful exit" line, read from the end of the file, into buf (NUL-terminated):
+/* The last boot's "[dm] received <cause>: graceful exit" line of the guest log, else its last "[dm] CRASH sig=" line, read from the end of the file, into buf (NUL-terminated):
  * 1 when the log holds one, 0 when it holds none (or cannot be read), IBUILDER_E_BAD_ARG for a NULL path. Pass it as exit_cause above:
  * a game that called svcExitProcess and then let the host write more lines is otherwise KILLED_OR_UNKNOWN (4), which the OTA host
  * reconcile counts as an abnormal start. */
 int ibuilder_last_exit_cause(const char *guest_log, char *buf, int cap);
+/* The last line of gameapp.chain.log that belongs to the previous run (this launch's own lines and the app's "[app] " lines are skipped): the `chain_last` of
+   ibuilder_classify_previous_run_exit. 1 when the log holds one, 0 when it holds none. */
+int ibuilder_last_run_line(const char *chain_log, char *buf, int cap);
 
 typedef struct ibuilder_stage {
     int32_t valid, step, of;
@@ -345,6 +349,11 @@ int ibuilder_log_trim(const char *documents_dir, const char *name, int64_t now_e
  *   IBUILDER_E_PANIC     a panic was caught (debug builds; a release build aborts).
  * *title_id (when not NULL) is set whenever the result is >= 0: the program ID the build names the game by (the title ID of Documents/games/<id>/), or 0 when the file does not say. */
 int ibuilder_nup_icon(const char *nup_path, uint8_t *buf, int cap, uint64_t *title_id);
+
+/* List the programs and update versions in a .nup container as TSV lines:
+ * "<index>\t<program_id_hex>\t<has_base:0|1>\t<v1,v2,...>\n" (R9-H9).
+ * Same buf/cap protocol as ibuilder_content_meta; returns length needed, or IBUILDER_E_NUP / IBUILDER_E_BAD_ARG. */
+int ibuilder_nup_programs(const char *nup_path, char *buf, int cap);
 
 /* ---- HyperExperimentalFlags: the per-game acceleration switches (contracts/hyper_abi.h) ----
  * One flag word per game, in Documents/games/<title id>/hyperflags.tsv.  The Rust core owns the
@@ -434,11 +443,11 @@ int ibuilder_lan_download_cancellable(const char *addr, const char *title_id, co
  *          (the container and, for .nsp/.xci, prod.keys must then be in the player's Documents), a full image already on disk is shipped whole.
  *   free_bytes: free space on the volume of out_dir, or < 0 when unknown; the export refuses to start without the room (the IPA + the Mach-Os it stages + 64 MiB).
  * Return values: 0 ok, IBUILDER_E_BAD_ARG, IBUILDER_E_IO (the reason in buf and ibuilder_last_error()).  A buffer longer than cap is cut (the usual protocol).
- *   _plan: key=value lines (ipa, bundle_id, app, game, shaders, romfs, total, needed, files, romfs_kind full|descriptor1|descriptor2, romfs_image_len, containers, shaders_omitted, total_with_shaders, total_without_shaders) then `warning: ...`.
+ *   _plan: key=value lines (ipa, bundle_id, app, game, shaders, romfs, total, needed, files, romfs_kind full|descriptor1|descriptor2, romfs_image_len, containers, shaders_omitted, total_with_shaders, total_without_shaders, system_bytes: what IBUILDER_EXPORT_SYSTEM adds, shaders_partial=<built>/<total> only when the library is not finished, translator=1 only when the IPA carries the shader translator) then `warning: ...`.
  *   _full_image: the game's files as a full image at `image`, read through the container the descriptor names (the keys of ibuilder_direct_set_keys); cancelled by ibuilder_export_cancel.
  *   _ipa: writes <out_dir>/<Name>.ipa; buf gets ipa=, size=, bundle_id=, entries=, one `signed<TAB>entry<TAB>identifier<TAB>mode` per Mach-O, `warning: ...` lines. */
 #define IBUILDER_EXPORT_IDENTITY     0x1u
-#define IBUILDER_EXPORT_KEEP_BRIDGE  0x2u  /* keep RyujinxShaderBridge.framework (~35 MB): only a build needs it */
+#define IBUILDER_EXPORT_KEEP_BRIDGE  0x2u  /* keep RyujinxShaderBridge.framework (10 MB, 4 in the IPA): the exported app translates in play what its library lacks */
 #define IBUILDER_EXPORT_NO_SHADERS   0x4u  /* « sans les shaders »: the shader library (ExportedGame/pack, 11 GB for Ocarina of Time) stays out of the IPA; only its small tables travel
                                             * (ExportedGame/shader-tables/) and the manifest says `shaders absent`: the player needs the game's <id>.shaders.tar in its Documents before it can play.
                                             * _plan keeps weighing both ways (shaders_omitted, total_with_shaders, total_without_shaders), whichever this flag says. */
@@ -447,6 +456,7 @@ int ibuilder_lan_download_cancellable(const char *addr, const char *title_id, co
 #define IBUILDER_EXPORT_ENT_EXTENDED_VA     0x20u /* com.apple.developer.kernel.extended-virtual-addressing */
 #define IBUILDER_EXPORT_ENT_DEBUG_MEM       0x40u /* com.apple.developer.kernel.increased-debugging-memory-limit */
 #define IBUILDER_EXPORT_NO_ROMFS            0x80u /* « sans RomFS.img »: omit RomFS.img from the IPA (player prompts for RomFS.img in Documents) */
+#define IBUILDER_EXPORT_SYSTEM              0x100u /* put the Miis and system archives of Documents/system in the IPA */
 
 typedef struct ibuilder_export_options {
     uint32_t struct_size;               /* sizeof(ibuilder_export_options) */
@@ -488,13 +498,18 @@ int ibuilder_export_built_game(const char *documents_dir, char *buf, int cap);
  * ibuilder_sftp_hostkey   Fills buf with "SHA256:<base64> TAB <algorithm>"; returns the length the whole text needs.
  * ibuilder_sftp_list      Fills buf with "root TAB <folder as the server names it> LF", an optional "note TAB <text> LF", then one "file TAB <path under the folder> TAB <size> TAB <full remote path> LF" per
  *                         regular file of the folder and of its direct subfolders (200 at most, NAS system folders and hidden files left out).  folder NULL or "" is the login folder.  Returns the length needed.
+ * ibuilder_sftp_list_cancellable  The same with a cancel flag, heard from the connection on (IBUILDER_E_SFTP_CANCELLED).
  * ibuilder_sftp_download  Copies remote into part (a .part file, continued where it stops when it is already there; the caller renames it).  cancel is NULL or points to an int the caller
- *                         sets to 1 from another thread to stop it (IBUILDER_E_SFTP_CANCELLED, the part stays).  0 on success.
+ *                         sets to 1 from another thread to stop it, while it connects too (IBUILDER_E_SFTP_CANCELLED, the part stays).  0 on success.
  * All three: IBUILDER_E_BAD_ARG (a NULL argument, a port outside 1..65535, an auth_kind that is neither), IBUILDER_E_SFTP_HOSTKEY, IBUILDER_E_SFTP_AUTH, IBUILDER_E_IO (anything else, ibuilder_last_error() says what). */
 int ibuilder_sftp_hostkey(const char *host, int port, char *buf, int cap);
 int ibuilder_sftp_list(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *folder, char *buf, int cap);
+int ibuilder_sftp_list_cancellable(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *folder, int *cancel, char *buf, int cap);
 int ibuilder_sftp_list_dirs(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *folder, char *buf, int cap);
 int ibuilder_sftp_download(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *remote, const char *part, int *cancel);
+/* What the last ibuilder_sftp_download of THIS thread did, ended or stopped: "from=<offset> bytes=<n> connect_ms= wait_ms= write_ms= replies= first= min= max= reprobes=" (wait: the network and the
+ * NAS; write: this device's disk; first/min/max: the server's replies, bytes).  Returns the length needed. */
+int ibuilder_sftp_download_stats(char *buf, int cap);
 
 /* ibuilder_sftp_upload    Sends the local file to the remote path (the folders above it are created): the bytes go to "<remote>.part", renamed once whole (an old file is replaced only then); a part left
  *                         by a cut connection or a cancel is continued after its last 64 KB were compared with the local file (a part that does not match starts again).  cancel as for the download;
@@ -506,8 +521,8 @@ int ibuilder_sftp_upload(const char *host, int port, const char *user, const cha
  * .nsp .xci (.nsz .xcz with a plain control NCA): the control NCA only (a few hundred KB), decrypted with prod.keys (keys_path; NULL: not read).  Per game at most `budget` bytes are read (0 or less:
  * 4 MiB) through aligned blocks and ranged reads; past it the answer is "budget" and the app uses the generated cover.  items is one game per line, "key TAB remote TAB size TAB ext LF" (key: the
  * cover's file name without extension, no slash; remote: the full remote path (SFTP) or the title id (LAN); ext: nsp, xci, nsz, xcz or nup).  Each cover found is written to <out_dir>/<key>.jpg.
- * buf gets one line per game, "key TAB status TAB bytes read TAB requests TAB title id TAB message LF", status being icon, none (no icon in the package, said why), keys (prod.keys needed), budget,
- * failed.  Returns the length the whole text needs, or a negative code when the session itself could not be opened (SFTP: IBUILDER_E_SFTP_HOSTKEY / _AUTH / IBUILDER_E_IO).  cancel as above:
+ * buf gets one line per game, "key TAB status TAB bytes read TAB requests TAB title id TAB message TAB arch TAB main build TAB file title id LF", status being icon, none (no icon in the
+ * package, said why), keys (prod.keys needed), budget, failed.  "file title id" is what ibuilder_file_title_id gives, read in the same pass (empty: the file did not say).  Returns the length the whole text needs, or a negative code when the session itself could not be opened (SFTP: IBUILDER_E_SFTP_HOSTKEY / _AUTH / IBUILDER_E_IO).  cancel as above:
  * looked at before each game and before each ranged read.  A cancel is NOT an error code: the call stops and returns the text of the games finished before it (their covers stay
  * written); the game being read when it came has no line (read it again later, as a game the cancel came before), and the games after it have none either.  Key material is never
  * printed or put in a result.
@@ -520,6 +535,10 @@ int ibuilder_sftp_upload(const char *host, int port, const char *user, const cha
 int ibuilder_sftp_covers(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *items, const char *keys_path, const char *out_dir, int64_t budget, int *cancel, char *buf, int cap);
 int ibuilder_lan_covers(const char *addr, const char *items, const char *keys_path, const char *out_dir, int64_t budget, int *cancel, char *buf, int cap);
 int ibuilder_local_covers(const char *items, const char *keys_path, const char *out_dir, int64_t budget, int *cancel, char *buf, int cap);
+/* The title a .nsp / .xci / .nsz / .xcz on this device is, whatever its file name says: the game when it holds one, else its update, else its DLC.  Read from the headers of its content
+ * metas with prod.keys' header_key (keys too old for the game still tell), else, without keys (keys_path NULL), from its ticket's name.  A few small reads.  1 and *title_id when the file
+ * says, 0 when it does not (or holds several games), IBUILDER_E_BAD_ARG, IBUILDER_E_IO (unreadable file).  The caller holds any security scope for the call. */
+int ibuilder_file_title_id(const char *path, const char *keys_path, uint64_t *title_id);
 
 /* ---- Mods et cheats (crates/ibuilder-mods, `manage`): the game sheet's side.  Nothing here applies a mod: stage 2 applies the code patches, the boot the RomFS files and the cheats, both
  * reading the store these calls write (<docs>/games/<TITLE ID>/mods/<mod>/{romfs,exefs,cheats} and mods.tsv).  title_id is 16 hex digits.
@@ -688,10 +707,14 @@ int ibuilder_preset_rows(const char *preset, const char *title_id, char *buf, in
 
 /* Export a built game's shader pack (<TID>/<files>) to out_tar_path (.shaders.tar) atomically. Returns 0 on success. */
 int ibuilder_shader_pack_export(const char *documents_dir, const char *title_id, const char *cache_profile, const char *out_tar_path, char *err, int err_cap);
-/* ibuilder_shader_pack_export for the pack an export « sans les shaders » writes beside its IPA: stops (IBUILDER_E_IO, no file left) when ibuilder_export_cancel ends the export session. */
-int ibuilder_export_shader_pack(const char *documents_dir, const char *title_id, const char *cache_profile, const char *out_tar_path, char *err, int err_cap);
+/* The same for a person who waits (« Partager le pack de shaders », an export « sans les shaders »): the big files of the pack are compressed (about a tenth of the size; read by this version of
+ * the app and later ones), progress (NULL, or two int64: bytes read, bytes in all) is kept up to date, and *cancel (NULL, or an int valid for the call) set to 1 stops it: IBUILDER_E_CANCELLED, no
+ * file left.  Refused (IBUILDER_E_IO) while the same archive is being written. */
+int ibuilder_shader_pack_share(const char *documents_dir, const char *title_id, const char *cache_profile, const char *out_tar_path, int *cancel, int64_t *progress, char *err, int err_cap);
+/* The room a <TID>.shaders.tar takes once unpacked, from its headers (fast); <0 when it is not a whole pack. */
+int64_t ibuilder_shader_pack_unpacked_size(const char *tar_path);
 
-/* The player of an export « sans les shaders » (IBUILDER_EXPORT_NO_SHADERS) has no library and cannot translate the game's shaders: it is given the <TID>.shaders.tar the main app made.
+/* The player of an export « sans les shaders » (IBUILDER_EXPORT_NO_SHADERS) has no library and cannot make one (no ExeFS/main): it is given the <TID>.shaders.tar the main app made.
  *   _state:   what the game's library is under Documents/shaders/<cache_profile>/<TID>: "ready" (a library of shader_chain and its map), "tar" (a <TID>.shaders.tar waits in Documents) or
  *             "missing", in buf.  Writes nothing.  cache_profile and shader_chain may be NULL (the profile-less Documents/shaders, any chain).
  *   _install: unpacks the waiting <TID>.shaders.tar into Documents/shaders/<cache_profile>/<TID> (the boot does the same by itself); 0 when the library is there afterwards,
@@ -704,6 +727,10 @@ int ibuilder_shader_pack_install(const char *documents_dir, const char *title_id
  * air_emit whether stage 3 would build this game's library as AIR (the same air_emit_wanted it asks: the game's settings.tsv, IBUILDER_AIR_EMIT, the app's shader_air_emit).
  * Writes nothing.  Returns the length the text needs; IBUILDER_E_BAD_ARG for a title id that is not 16 hex digits. */
 int ibuilder_shader_pack_sync_key(const char *documents_dir, const char *title_id, char *buf, int cap);
+
+/* Inspect an unpacked console dump or Switch 2 KaiDump folder (`base/`, `updates/<ver>/`, `dlc/`, flat `exefs/`+`romfs/`, or `game_switch1/`+`game_switch2/`).
+ * Writes `key=value\n` lines (`title_id`, `updates`, `dlc_count`, `kaidump`) into `buf` (usual buf/cap protocol: returns length needed >= 0) or `IBUILDER_E_IO` / `IBUILDER_E_BAD_ARG` if not a dump. */
+int ibuilder_dump_inspect(const char *dump_dir, char *buf, int cap);
 
 #ifdef __cplusplus
 }

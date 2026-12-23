@@ -1,0 +1,228 @@
+From: iBuilderNX <dev@ibuilder.app>
+Subject: [PATCH] hle_svc: report virtual alias overcommit size on iOS while bounding MapPhysicalMemory to backed alias
+
+On unentitled iOS (e.g. LiveContainer without increased-memory-limit), iOS caps
+the guest address-space reservation at ~6 GiB (~5.38 GiB alias region). Games
+that over-reserve large virtual address ranges via nn::os::AllocateAddressRegion
+(e.g. Frostbite's 2 GiB virtual NVN arenas or engines reserving precautionary
+address space they never physically map) fail at reservation time when GetInfo
+reports only the 5.38 GiB backed alias size.
+
+Report the console alias size (64 GiB Switch 1 / 128 GiB Switch 2, or
+mem_alias if larger, respecting mem_39bit) via GetInfo(I_AliasSize) and
+correspondingly extend GetInfo(I_AslrSize) on iOS for virtual-address-memory
+profiles (sys_resource != 0), while keeping g_alias_cap, all alias bitmaps,
+svc_alias_range, alias_room(), and svcMapPhysicalMemory / svcUnmapPhysicalMemory
+strictly bounded to the real backed host reservation. Any actual physical map
+attempt past g_alias_cap fails cleanly with ResultLimitReached (0x10801) and a
+diagnostic [RED] log instead of touching unowned host memory.
+
+Controlled by DM_ALIAS_OVERCOMMIT (default on for iOS VAM profiles, off on
+macOS; set 0 to disable, 1 for console size, or an explicit size).
+
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -48,6 +48,7 @@
+     if (open_len) *open_len = g_heap ? atomic_load(&g_heap_cur) : 0;
+ }
+ static uint8_t *g_alias; static size_t g_alias_cap;
++static size_t g_alias_reported;   // alias size reported via GetInfo(I_AliasSize); >= g_alias_cap when iOS alias overcommit is active
+ static _Atomic uint64_t *g_alias_bits;   // alias region page bitmap (alias_pages)
+ static uint64_t *g_alias_exposed;   // one bit per host page ever opened; protected by g_map_lock
+ static uint64_t *g_alias_rel, *g_alias_aged;   // guest files: host pages of the alias region given back and not punched yet, and those of them already given back at the last sweep (g_map_lock)
+@@ -433,6 +434,39 @@
+ #define IOS_PROBE_ALIAS    UINT64_C(0x400000000)   // 16 GiB alias target when iOS provides large VA
+ #define IOS_PROBE_HEADROOM UINT64_C(0x400000000)   // 16 GiB contiguous VA headroom verified beside the guest block
+ 
++static size_t alias_overcommit_size(size_t backed, uintptr_t alias_base) {
++    const char *e = getenv("DM_ALIAS_OVERCOMMIT");
++    size_t want = 0;
++    if (e && *e) {
++        if (!strcmp(e, "0")) return backed;
++        if (!strcmp(e, "1")) {
++            want = dm_sdk_ounce() ? DM_SWITCH2_ALIAS : DM_SWITCH_ALIAS;
++            if ((dm_profile()->mem_alias) > want) want = (dm_profile()->mem_alias);
++        } else {
++            want = env_size("DM_ALIAS_OVERCOMMIT", 0x10000000, (size_t)getpagesize());
++        }
++    } else {
++#if TARGET_OS_IPHONE
++        if (!(dm_profile()->sys_resource)) return backed;
++        want = dm_sdk_ounce() ? DM_SWITCH2_ALIAS : DM_SWITCH_ALIAS;
++        if ((dm_profile()->mem_alias) > want) want = (dm_profile()->mem_alias);
++#else
++        return backed;
++#endif
++    }
++    if (want <= backed) return backed;
++    if (dm_profile()->mem_39bit && alias_base < (UINT64_C(1) << 39)) {
++        uint64_t room39 = ((UINT64_C(1) << 39) - alias_base) & ~UINT64_C(0x1fffff);
++        if (room39 < want) want = (size_t)room39;
++        if (want <= backed) return backed;
++    }
++    if (want > UINTPTR_MAX - alias_base) {
++        want = (size_t)((UINTPTR_MAX - alias_base) & ~UINT64_C(0x1fffff));
++        if (want <= backed) return backed;
++    }
++    return want;
++}
++
+ static int ios_alias_expand_allowed(const char *alias_env, uint64_t sys_resource, size_t base_alias) {
+     return !(alias_env && *alias_env) && sys_resource != 0 && base_alias > 0x10000000 && base_alias < IOS_PROBE_ALIAS;
+ }
+@@ -503,7 +537,7 @@
+         g_as = g_guest32_base;
+         g_reserve = 0x100000000ULL;
+         g_stack = g_as + ARM32_STACK_START; g_stack_cap = ARM32_STACK_SIZE;
+-        g_alias = g_as + ARM32_ALIAS_START; g_alias_cap = ARM32_ALIAS_SIZE;
++        g_alias = g_as + ARM32_ALIAS_START; g_alias_cap = ARM32_ALIAS_SIZE; g_alias_reported = g_alias_cap;
+         g_heap  = g_as + ARM32_HEAP_START;  g_heap_cap  = ARM32_HEAP_SIZE;
+         if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+         if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+@@ -601,6 +635,7 @@
+     g_heap  = g_as + 0x10000000; g_heap_cap = heap_cap;
+     g_stack = g_heap + g_heap_cap; g_stack_cap = stack;
+     g_alias = g_stack + g_stack_cap; g_alias_cap = alias;
++    g_alias_reported = alias_overcommit_size(g_alias_cap, (uintptr_t)g_alias);
+     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+     if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
+@@ -614,6 +649,9 @@
+         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
+         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
+         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
++    if (g_alias_reported > g_alias_cap)
++        LOG("[mem] alias overcommit: reporting %.2f GB to guest (backed %.2f GB; MapPhysicalMemory strictly bounded to %.2f GB; DM_ALIAS_OVERCOMMIT=0 disables)",
++            g_alias_reported / 1073741824.0, g_alias_cap / 1073741824.0, g_alias_cap / 1073741824.0);
+     if (alias != base_alias && !below_39)
+         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
+             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
+@@ -1253,7 +1291,7 @@
+ static void region_got(uint64_t *r, int param) {
+     mem_init();
+     uint64_t a = param >= 0 && param < 31 ? r[param] : 0, ab = (uint64_t)(uintptr_t)g_alias;
+-    if (a < ab || a - ab >= g_alias_cap) return;
++    if (a < ab || a - ab >= g_alias_reported) return;
+     pthread_mutex_lock(&g_rgn_lock);
+     if (g_nrgn == g_rgn_cap) {
+         region_t *t = realloc(g_rgn, sizeof *t * (size_t)(g_rgn_cap ? 2 * g_rgn_cap : 256));
+@@ -1519,8 +1557,10 @@
+             pthread_mutex_lock(&g_rgn_lock); int n = g_nrgn; region_t *t = malloc(sizeof *t * (size_t)(n ? n : 1)); if (t && n) memcpy(t, g_rgn, sizeof *t * (size_t)n); pthread_mutex_unlock(&g_rgn_lock);
+             pthread_mutex_lock(&g_map_lock);
+             for (int i = 0; t && g_alias_bits && g_alias_exposed && i < n; i++) {
+-                uint64_t lo = t[i].off, hi = t[i].off + t[i].size > g_alias_cap ? g_alias_cap : t[i].off + t[i].size, mapped = bits_set(g_alias_bits, lo >> 12, hi >> 12);
+-                int64_t first, last; bits_span(g_alias_exposed, lo / hpg, (hi + hpg - 1) / hpg, &first, &last);
++                uint64_t lo = t[i].off, hi = t[i].off + t[i].size > g_alias_cap ? g_alias_cap : t[i].off + t[i].size;
++                uint64_t mapped = lo < hi ? bits_set(g_alias_bits, lo >> 12, hi >> 12) : 0;
++                int64_t first = -1, last = -1;
++                if (lo < hi) bits_span(g_alias_exposed, lo / hpg, (hi + hpg - 1) / hpg, &first, &last);
+                 char fo[24] = "-", lo2[24] = "-";
+                 if (first >= 0) { snprintf(fo, sizeof fo, "%#llx", (unsigned long long)((uint64_t)first * hpg > lo ? (uint64_t)first * hpg - lo : 0));
+                                   snprintf(lo2, sizeof lo2, "%#llx", (unsigned long long)((uint64_t)(last + 1) * hpg - lo)); }
+@@ -1637,7 +1677,7 @@
+         if (!memory_contains((uintptr_t)g_as, g_reserve, dst, size) ||
+             (dst < (uintptr_t)g_heap + g_heap_cap && (uintptr_t)g_heap < dend) ||
+             (dst < (uintptr_t)g_stack + g_stack_cap && (uintptr_t)g_stack < dend) ||
+-            (g_alias_cap && dst < (uintptr_t)g_alias + g_alias_cap && (uintptr_t)g_alias < dend)) {
++            (g_alias_reported && dst < (uintptr_t)g_alias + g_alias_reported && (uintptr_t)g_alias < dend)) {
+             regs[0] = 0xDC01; return 0;   // InvalidMemoryRegion
+         }
+         if (!dm_exl_view_source_ok(src, size)) {
+@@ -1797,6 +1837,15 @@
+     case 0x2C: case 0x2D: {  // MapPhysicalMemory / UnmapPhysicalMemory(addr, size): only allowed inside the alias region (used by the SDK's VammManager)
+         uintptr_t a = regs[0]; size_t size = regs[1];
+         if (!size || ((a | size) & 0xfff) || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, size)) {
++            if (size && !((a | size) & 0xfff) && g_alias_reported > g_alias_cap &&
++                memory_contains((uintptr_t)g_alias, g_alias_reported, a, size)) {
++                static _Atomic int nov;
++                if (atomic_fetch_add(&nov, 1) < 8)
++                    LOG("[RED] [mem] SVC %#x at alias +%.2f GB (+%#zx) exceeded backed alias region (%.2f GB backed, %.2f GB reported): game needs real address space (increased-memory-limit)",
++                        num, (a - (uintptr_t)g_alias) / 1073741824.0, size, g_alias_cap / 1073741824.0, g_alias_reported / 1073741824.0);
++                regs[0] = (num == 0x2C) ? 0x10801u : 0xD401u;
++                return 0;
++            }
+             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0;
+         }
+         pthread_mutex_lock(&g_map_lock);
+@@ -1900,9 +1949,9 @@
+         // The application has cores 0–5 on Switch 2 and 0–2 on Switch (the NPDM thread capabilities).
+         case I_CoreMask: v = dm_sdk_ounce() ? 0x3f : 0x7; break;
+         case I_PriorityMask: v = 0; break;
+-        case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
++        case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_reported; break;
+         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
+-        case I_AslrAddr:  v = (uint64_t)g_as;    break;   case I_AslrSize:  v = g_reserve;   break;
++        case I_AslrAddr:  v = (uint64_t)g_as;    break;   case I_AslrSize:  v = g_reserve + (g_alias_reported - g_alias_cap); break;
+         case I_StackAddr: v = (uint64_t)g_stack; break;   case I_StackSize: v = g_stack_cap; break;
+         case I_TotalMem: case I_TotalNonSys: v = APP_POOL; break;
+         case I_UsedMem:  case I_UsedNonSys:  pthread_mutex_lock(&g_map_lock);
+diff --git a/dm/host/hle_svc_teardown.inc b/dm/host/hle_svc_teardown.inc
+--- a/dm/host/hle_svc_teardown.inc
++++ b/dm/host/hle_svc_teardown.inc
+@@ -44,7 +44,7 @@
+     }
+     g_gf_n = 0;
+     g_as = g_heap = g_alias = g_stack = NULL;
+-    g_reserve = g_heap_cur = g_heap_cap = g_heap_seen = g_alias_cap = g_stack_cap = 0;
++    g_reserve = g_heap_cur = g_heap_cap = g_heap_seen = g_alias_cap = g_alias_reported = g_stack_cap = 0;
+     g_nmap = 0;
+     atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0);
+     pthread_mutex_lock(&g_dshare_mu);
+diff --git a/dm/host/tests/t_svc_memory.c b/dm/host/tests/t_svc_memory.c
+--- a/dm/host/tests/t_svc_memory.c
++++ b/dm/host/tests/t_svc_memory.c
+@@ -1396,6 +1396,53 @@
+     dm_guest_memory_release(1);
+     assert(g_as == NULL && g_reserve == 0 && g_alias_bits == NULL && g_alias_exposed == NULL && g_alias_rel == NULL && g_alias_aged == NULL && !atomic_load(&g_alias_hw) && !atomic_load(&g_gf_punched) && g_gf_n == 0 && !g_aw_th_on);
+     ios_va_expansion();
++    // Virtual alias overcommit (0660): GetInfo reports virtual alias size while MapPhysicalMemory stays strictly bounded to g_alias_cap.
++    {
++        pid_t p = fork(); assert(p >= 0);
++        if (!p) {
++            setenv("DM_GUEST_FILE", "0", 1); g_gf_decided = 0;
++            setenv("DM_ALIAS_SIZE", "0x20000000", 1);
++            setenv("DM_ALIAS_OVERCOMMIT", "1", 1);
++            mem_init();
++            size_t want = dm_sdk_ounce() ? SWITCH2_ALIAS : SWITCH_ALIAS;
++            if (DM_GAME_MEM_ALIAS > want) want = DM_GAME_MEM_ALIAS;
++            if (DM_GAME_MEM_39BIT && (uintptr_t)g_alias < (UINT64_C(1) << 39)) {
++                uint64_t r39 = ((UINT64_C(1) << 39) - (uintptr_t)g_alias) & ~UINT64_C(0x1fffff);
++                if (r39 < want) want = (size_t)r39;
++            }
++            assert(g_alias_cap == 0x20000000);
++            assert(info(I_AliasSize) == want);
++            assert(info(I_AslrAddr) + info(I_AslrSize) == info(I_AliasAddr) + info(I_AliasSize));
++            uint8_t *ab = NULL; size_t an = 0;
++            svc_alias_range(&ab, &an);
++            assert(ab == g_alias && an == g_alias_cap);
++            uint64_t r_ok[31] = { (uint64_t)(uintptr_t)g_alias, 0x10000 };
++            svc_dispatch(0x2C, r_ok, 0);
++            assert(r_ok[0] == 0);
++            uint64_t r_over[31] = { (uint64_t)(uintptr_t)g_alias + g_alias_cap, 0x10000 };
++            svc_dispatch(0x2C, r_over, 0);
++            assert(r_over[0] == 0x10801);
++            uint64_t r_unmap[31] = { (uint64_t)(uintptr_t)g_alias + g_alias_cap, 0x10000 };
++            svc_dispatch(0x2D, r_unmap, 0);
++            assert(r_unmap[0] == 0xD401);
++            _exit(0);
++        }
++        int st = 0;
++        assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
++    }
++    {
++        pid_t p = fork(); assert(p >= 0);
++        if (!p) {
++            setenv("DM_GUEST_FILE", "0", 1); g_gf_decided = 0;
++            setenv("DM_ALIAS_SIZE", "0x20000000", 1);
++            setenv("DM_ALIAS_OVERCOMMIT", "0", 1);
++            mem_init();
++            assert(g_alias_cap == 0x20000000 && info(I_AliasSize) == 0x20000000);
++            _exit(0);
++        }
++        int st = 0;
++        assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
++    }
+ #if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+     mem_39bit_reservation();
+ #endif

@@ -319,8 +319,28 @@ impl Extractor {
                     ))?
                 }
                 let from = offset - whole_match_distance;
-                let to = from + dst_bytes_left;
-                output.copy_within(from..to, offset);
+                if offset
+                    .checked_add(dst_bytes_left)
+                    .is_none_or(|end| end > output.len())
+                {
+                    self.raise(format!(
+                        "WholeMatch out of bounds: offset={offset} len={dst_bytes_left} out={}",
+                        output.len()
+                    ))?
+                }
+                if whole_match_distance >= dst_bytes_left {
+                    output.copy_within(from..from + dst_bytes_left, offset);
+                } else if whole_match_distance == 1 {
+                    let byte = output[from];
+                    output[offset..offset + dst_bytes_left].fill(byte);
+                } else {
+                    let mut n = 0;
+                    while n < dst_bytes_left {
+                        let chunk = whole_match_distance.min(dst_bytes_left - n);
+                        output.copy_within(from + n..from + n + chunk, offset + n);
+                        n += chunk;
+                    }
+                }
                 Ok(dst_bytes_left)
             }
             QuantumHeader::Memset { value } => {
@@ -415,10 +435,13 @@ impl Extractor {
 
     fn decoder_type(&mut self, value: u8) -> Res<DecoderType> {
         match value {
-            // ibuilder: LZB16 (0x2), LZNA (0x5) and BitKnit (0xB) are refused, so that their decoders (not made
-            // panic-free) are never reached; such streams go to the game's own Oodle decoder
+            // ibuilder: LZB16 (0x2), LZNA (0x5), Kraken (0x6), Mermaid (0xA), BitKnit (0xB),
+            // and Leviathan (0xC) are all audited for panic-freedom.
+            0x2 => Ok(DecoderType::Lzb16),
+            0x5 => Ok(DecoderType::Lzna),
             0x6 => Ok(DecoderType::Kraken),
             0xA => Ok(DecoderType::Mermaid),
+            0xB => Ok(DecoderType::Bitknit),
             0xC => Ok(DecoderType::Leviathan),
             _ => self.raise(format!("Unknown decoder type {:X}", value))?,
         }
@@ -430,15 +453,27 @@ impl Extractor {
     ) -> Res<usize> {
         let v = usize::from_be_bytes(self.read_bytes(input, 2).await?);
         if v < 0x8000 {
-            let mut x = 0;
+            let mut x: usize = 0;
             let mut pos = 0u32;
             while let Ok([b]) = self.read_bytes(input, 1).await {
+                ensure!(pos < (usize::BITS - 16));
                 if b & 0x80 == 0 {
-                    x += (b as usize + 0x80) << pos;
+                    let term = (b as usize + 0x80)
+                        .checked_shl(pos)
+                        .ok_or_else(ErrorBuilder::default)?;
+                    x = x.checked_add(term).ok_or_else(ErrorBuilder::default)?;
                     pos += 7;
                 } else {
-                    x += (b as usize - 0x80) << pos;
-                    return Ok(v + 0x8000 + (x << 15) + 1);
+                    let term = (b as usize - 0x80)
+                        .checked_shl(pos)
+                        .ok_or_else(ErrorBuilder::default)?;
+                    x = x.checked_add(term).ok_or_else(ErrorBuilder::default)?;
+                    let shifted = x.checked_shl(15).ok_or_else(ErrorBuilder::default)?;
+                    return Ok(v
+                        .checked_add(0x8000)
+                        .and_then(|s| s.checked_add(shifted))
+                        .and_then(|s| s.checked_add(1))
+                        .ok_or_else(ErrorBuilder::default)?);
                 }
             }
             self.raise(format!("{}, {}, {}", v, x, pos))?

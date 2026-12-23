@@ -132,6 +132,7 @@ fn check(module: &str, threads: usize) {
 }
 
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn oracle_sdk() {
     if fixtures("sdk") {
         check(
@@ -144,6 +145,7 @@ fn oracle_sdk() {
 }
 
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn oracle_subsdk0() {
     if fixtures("subsdk0") {
         check(
@@ -156,6 +158,7 @@ fn oracle_subsdk0() {
 }
 
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn oracle_main() {
     if fixtures("main") {
         check(
@@ -169,6 +172,7 @@ fn oracle_main() {
 
 /// The output does not depend on the thread count: sdk and subsdk0 on 1, 2 and 8 threads
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn thread_counts_small_modules() {
     for module in ["sdk", "subsdk0"] {
         if fixtures(module) {
@@ -181,6 +185,7 @@ fn thread_counts_small_modules() {
 
 /// ... and main (the large one) on 1, 2 and 8 threads
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn thread_counts_main() {
     if fixtures("main") {
         for t in [1, 2, 8] {

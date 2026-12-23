@@ -316,11 +316,17 @@ fn pacx4_unchunk(
     for &(c, u) in chunks {
         let raw = span(d, a, c, wh)?;
         if c == u {
+            if out.len().saturating_add(u) > inflate::MAX_DECODED {
+                red!("{wh}: {}", inflate::cap_error(inflate::MAX_DECODED));
+            }
             out.extend_from_slice(raw);
         } else {
             if u > i32::MAX as usize {
                 // lz4.block.decompress takes the size as a C int
                 red!("OverflowError: signed integer is greater than maximum");
+            }
+            if out.len().saturating_add(u) > inflate::MAX_DECODED {
+                red!("{wh}: {}", inflate::cap_error(inflate::MAX_DECODED));
             }
             let mut buf = lz4_buffer(u)?;
             // c07a3cc5: a chunk that does not decode is the reader's red line, named by its offset (lz4's own words after it)
@@ -332,7 +338,9 @@ fn pacx4_unchunk(
             buf.truncate(k);
             out.extend_from_slice(&buf);
         }
-        a += c;
+        a = a
+            .checked_add(c)
+            .ok_or_else(|| Failure::Red(format!("{wh}: chunk offset overflow")))?;
     }
     if out.len() != n {
         red!(
@@ -434,6 +442,7 @@ pub fn pacx4_parts(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
     if 0x10 + blocks.iter().map(|b| 0x20 + 8 * b.4).sum::<usize>() != info {
         red!("{wh} block table is not {info:#x} bytes");
     }
+    let mut total_decoded = root.len();
     for (i, (name, stored, ln, off, nch, cptr)) in blocks.into_iter().enumerate() {
         // a zero name pointer is an unnamed block (2b67b381); `root[name:root.find(b'\0', name)]` (no NUL: up to the last byte)
         let nm = if 0 < name && name < root.len() {
@@ -444,11 +453,19 @@ pub fn pacx4_parts(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
         };
         let mut cks = Vec::new();
         for k in 0..nch {
-            let b = span(&root, cptr + 8 * k, 8, &format!("{label}/{nm}: chunk {k}"))?;
+            let off_k = k
+                .checked_mul(8)
+                .and_then(|d| cptr.checked_add(d))
+                .ok_or_else(|| Failure::Red(format!("{label}/{nm}: chunk {k} offset overflow")))?;
+            let b = span(&root, off_k, 8, &format!("{label}/{nm}: chunk {k}"))?;
             cks.push((u32le(b, 0)? as usize, u32le(b, 4)? as usize));
         }
         if cks.iter().map(|c| c.0).sum::<usize>() != stored {
             red!("{label}/{nm}: the chunks do not add up to the block's stored length {stored:#x}");
+        }
+        total_decoded = total_decoded.saturating_add(ln);
+        if total_decoded > inflate::MAX_DECODED {
+            red!("{label}/{nm}: {}", inflate::cap_error(inflate::MAX_DECODED));
         }
         out.push((
             nm.clone(),
@@ -626,6 +643,10 @@ pub fn is_shadercache_nx(d: &[u8]) -> bool {
 /// `shadercache_nx(d, label, need)`: the NVN graphics programs of shadercache.nx / startupshadercache.nx (BioShock Remastered v13, BioShock 2 Remastered v28): the zlib blocks joined
 /// (records cross block boundaries), then records `{u32 control length (the record's own: 0x880..0x1000), u32 code length, u32, u32}`, the code area, the 0x880-byte control section
 pub fn shadercache_nx(d: &[u8], label: &str, need: bool) -> Res<Vec<Shader>> {
+    shadercache_nx_capped(d, label, need, inflate::MAX_DECODED)
+}
+
+fn shadercache_nx_capped(d: &[u8], label: &str, need: bool, cap: usize) -> Res<Vec<Shader>> {
     field_ok(d, 0, 8, label)?;
     let (ver, count) = (u32le(d, 0)?, u32le(d, 4)? as usize);
     let Some(word) = shadercache_nx_framing_by(d.len() as u64, &mut |o, n| {
@@ -659,6 +680,9 @@ pub fn shadercache_nx(d: &[u8], label: &str, need: bool) -> Res<Vec<Shader>> {
                 "{wh}: decompresses to {} bytes, its header says {r}",
                 part.len()
             );
+        }
+        if s.len().saturating_add(part.len()) > cap {
+            red!("{wh}: {}", inflate::cap_error(cap));
         }
         s.extend_from_slice(&part);
         at += word + stored;
@@ -973,31 +997,51 @@ pub fn bea_members(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<(String, Vec<
     let inline = eq_at(d, arr, b"ASST");
     let mut o = arr;
     let mut out = Vec::new();
+    let mut total_decoded = 0usize;
     for i in 0..n {
         if !inline {
-            o = u64le(d, arr + 8 * i)? as usize;
+            let slot = i
+                .checked_mul(8)
+                .and_then(|d| arr.checked_add(d))
+                .ok_or_else(|| Failure::Red(format!("{label}: entry {i} table offset overflow")))?;
+            o = u64le(d, slot)? as usize;
         }
         if !eq_at(d, o, b"ASST") {
             red!("{label}: entry {i} @{o:#x} is not an ASST entry");
         }
         let size = if inline {
-            u32le(d, o + 4)? as usize
+            let off_sz = o
+                .checked_add(4)
+                .ok_or_else(|| Failure::Red(format!("{label}: entry {i} offset overflow")))?;
+            u32le(d, off_sz)? as usize
         } else {
             0x30
         };
         if size < 0x20 {
             red!("{label}: entry {i} @{o:#x} is {size:#x} bytes, shorter than an ASST entry");
         }
+        let end_o = o
+            .checked_add(size)
+            .ok_or_else(|| Failure::Red(format!("{label}: entry {i} size overflow")))?;
         let (csz, usz) = (u32le(d, o + 0x14)? as usize, u32le(d, o + 0x18)? as usize);
         let (off, nm) = (
-            u64le(d, o + size - 0x10)? as usize,
-            u64le(d, o + size - 8)? as usize,
+            u64le(d, end_o - 0x10)? as usize,
+            u64le(d, end_o - 8)? as usize,
         );
         if inline {
-            o += size;
+            o = end_o;
         }
         let nl = u16le(d, nm)? as usize;
-        let path = String::from_utf8_lossy(at(d, nm + 2, nl)).into_owned();
+        let nm_body = nm
+            .checked_add(2)
+            .ok_or_else(|| Failure::Red(format!("{label}: entry {i} name offset overflow")))?;
+        let path = String::from_utf8_lossy(at(d, nm_body, nl)).into_owned();
+        if total_decoded.saturating_add(usz) > inflate::MAX_DECODED {
+            red!(
+                "{label}/{path}: {}",
+                inflate::cap_error(inflate::MAX_DECODED)
+            );
+        }
         let mut data = at(d, off, csz).to_vec();
         if data.len() >= 4 && data[..4] == ZSTD_MAGIC {
             data = cx.zstd.decompress(&data, None, None).map_err(zstd_err)?;
@@ -1008,6 +1052,7 @@ pub fn bea_members(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<(String, Vec<
                 data.len()
             );
         }
+        total_decoded = total_decoded.saturating_add(data.len());
         out.push((path, data));
     }
     Ok(out)
@@ -1026,14 +1071,21 @@ pub fn gfpak_members(
     }
     let (n, files) = (u32le(d, 0x10)? as usize, u64le(d, 0x18)? as usize);
     let mut out = Vec::new();
+    let mut total_decoded = 0usize;
     for i in 0..n {
-        let b = files + 0x18 * i;
+        let b = i
+            .checked_mul(0x18)
+            .and_then(|d| files.checked_add(d))
+            .ok_or_else(|| Failure::Red(format!("{label}: GFPAK entry {i} offset overflow")))?;
         let (ct, usz, csz, off) = (
             u16le(d, b + 2)?,
             u32le(d, b + 4)? as usize,
             u32le(d, b + 8)? as usize,
             u64le(d, b + 16)? as usize,
         );
+        if total_decoded.saturating_add(usz) > inflate::MAX_DECODED {
+            red!("{label}#{i}: {}", inflate::cap_error(inflate::MAX_DECODED));
+        }
         let raw = at(d, off, csz);
         let data: Vec<u8> = match ct {
             2 => {
@@ -1061,6 +1113,7 @@ pub fn gfpak_members(
                 data.len()
             );
         }
+        total_decoded = total_decoded.saturating_add(data.len());
         out.push((format!("#{i}"), data));
     }
     Ok(out)
@@ -1307,6 +1360,10 @@ pub fn heaps_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
 
 /// `kt_gz(d)`: the older KTGL's chunked zlib → the inflated data, or None when d is not in that form
 pub fn kt_gz(d: &[u8]) -> Option<Vec<u8>> {
+    kt_gz_capped(d, inflate::MAX_DECODED)
+}
+
+fn kt_gz_capped(d: &[u8], cap: usize) -> Option<Vec<u8>> {
     if d.len() < 16 {
         return None;
     }
@@ -1326,14 +1383,27 @@ pub fn kt_gz(d: &[u8]) -> Option<Vec<u8>> {
     let mut o = (12 + 4 * n + 0x7f) & !0x7f;
     let mut out = Vec::new();
     for (i, &s) in sizes.iter().enumerate() {
-        if o + s > d.len() {
+        if o > d.len() || s > d.len() - o {
             return None;
         }
         if s == cs.min(tot - i * cs) {
+            if out.len().saturating_add(s) > cap {
+                return None;
+            }
             out.extend_from_slice(&d[o..o + s]);
         } else {
+            if s < 4 {
+                return None;
+            }
             let ln = u32le(d, o).ok()? as usize;
-            out.extend_from_slice(&inflate::zlib_decompress(at(d, o + 4, ln)).ok()?);
+            if ln > s - 4 {
+                return None;
+            }
+            let part = inflate::zlib_decompress(at(d, o + 4, ln)).ok()?;
+            if out.len().saturating_add(part.len()) > cap {
+                return None;
+            }
+            out.extend_from_slice(&part);
         }
         o = (o + s + 0x7f) & !0x7f;
     }
@@ -1342,6 +1412,10 @@ pub fn kt_gz(d: &[u8]) -> Option<Vec<u8>> {
 
 /// `gust_gz(d)`: Gust's chunked zlib → the inflated data, or None when d is not in that form
 pub fn gust_gz(d: &[u8]) -> Option<Vec<u8>> {
+    gust_gz_capped(d, inflate::MAX_DECODED)
+}
+
+fn gust_gz_capped(d: &[u8], cap: usize) -> Option<Vec<u8>> {
     let (mut o, mut out) = (0usize, Vec::new());
     while o + 4 <= d.len() {
         let n = u32le(d, o).ok()? as usize;
@@ -1353,11 +1427,20 @@ pub fn gust_gz(d: &[u8]) -> Option<Vec<u8>> {
                 None
             };
         }
-        if o + n > d.len() || d[o] != 0x78 {
+        if n > d.len() - o || d[o] != 0x78 {
             return None;
         }
-        let z = inflate::run(&d[o..o + n], Wrap::Zlib, None).ok()?;
+        let z = inflate::run_capped(
+            &d[o..o + n],
+            Wrap::Zlib,
+            None,
+            cap.saturating_sub(out.len()),
+        )
+        .ok()?;
         if !z.eof || z.used != n {
+            return None;
+        }
+        if out.len().saturating_add(z.out.len()) > cap {
             return None;
         }
         out.extend_from_slice(&z.out);
@@ -1541,29 +1624,65 @@ pub fn xnb_decompress(d: &[u8], _label: &str, first_block: bool) -> Res<Vec<u8>>
 pub const IDRK: &[u8] = b"IDRK0000";
 pub const PDRK: &[u8] = b"PDRK0000";
 
-/// `idrk_entries(d)` over a source: (start of the stored data, its end, flags) of each entry. `find` of the next entry's magic goes in chunks.
-pub fn idrk_entries(src: &dyn crate::source::Source) -> Res<Vec<(u64, u64, u32)>> {
+/// Koei Tecmo KTGL `type_info_ktid` hashes (IDRK header offset +0x28) of binary asset types that have their own
+/// dedicated 4-byte magic and can never hold `_S2G` (`0x7bcd279f`) or `_DOK` (`0x20a6a0bb`) shaders.
+/// Skipping these during shader scanning avoids decompressing tens of thousands of textures, models, animations
+/// and audio streams in giant RDBs (e.g. Pokopia: ~40k non-shader entries / ~2.1 GB skipped).
+pub const fn is_known_non_shader_ktid(t_ktid: u32) -> bool {
+    matches!(
+        t_ktid,
+        0x6fa9_1671 // G1A / G2A (_A1G / _A2G animations)
+            | 0xafbe_c60c // G1T (GT1G textures)
+            | 0x563b_def1 // G1M (_M1G 3D models)
+            | 0xb097_d41f // G1FX (XF1G particle effects)
+            | 0xbbd3_9f2d // SRSA (ASRS KTSR sound archive)
+            | 0x0d34_474d // SRST (TSRS KTSR streaming audio)
+            | 0x786d_cd84 // G1N (_N1G)
+            | 0xb163_0f51 // KGR (_RGK)
+            | 0x4d01_02ac // G1EM (ME1G)
+            | 0x5473_8c76 // G1CO (OC1G)
+            | 0x27bc_54b7 // RIGB (BGIR)
+    )
+}
+
+fn idrk_entries_filtered(
+    src: &dyn crate::source::Source,
+    skip_non_shaders: bool,
+) -> Res<Vec<(u64, u64, u32)>> {
     let io = |e: std::io::Error| Failure::Red(format!("OSError: {e}"));
     let len = src.len();
     let (mut o, mut out) = (0u64, Vec::new());
     // Python's integers never wrap: an `o` past `u64::MAX - 0x30` simply ends the scan.
     while o.checked_add(0x30).is_some_and(|e| e <= len) {
-        let head = src.read(o, 8).map_err(io)?;
-        if head != IDRK {
-            match crate::source::find_from(src, IDRK, o).map_err(io)? {
-                Some(p) => o = p,
-                None => return Ok(out),
+        let mut hdr = src.read(o, 0x30).map_err(io)?;
+        if hdr.len() < 8 || &hdr[..8] != IDRK {
+            // Entries are padded to 16 bytes: look there before the chunked search, which reads a whole chunk.
+            let pad = src.read(o, 0x40).map_err(io)?;
+            if let Some(p) = pad.windows(8).position(|w| w == IDRK) {
+                o += p as u64;
+                hdr = src.read(o, 0x30).map_err(io)?;
+            } else {
+                match crate::source::find_from(src, IDRK, o).map_err(io)? {
+                    Some(p) => {
+                        o = p;
+                        hdr = src.read(o, 0x30).map_err(io)?;
+                    }
+                    None => return Ok(out),
+                }
             }
         }
-        let h = src.read(o + 8, 0x28).map_err(io)?;
-        if h.len() < 0x28 {
+        if hdr.len() < 0x30 {
             return Err(short("idrk"));
         }
-        let (esz, csz) = (u64le(&h, 0)?, u64le(&h, 8)?);
+        let (esz, csz) = (u64le(&hdr, 0x08)?, u64le(&hdr, 0x10)?);
+        let t_ktid = u32le(&hdr, 0x28)?;
+        let flags = u32le(&hdr, 0x2c)?;
         let Some(end) = o.checked_add(esz) else {
             red!("IDRK entry at {o:#x} of length {esz:#x} wraps past u64");
         };
-        out.push((end.saturating_sub(csz), end, u32le(&h, 0x24)?));
+        if !skip_non_shaders || !is_known_non_shader_ktid(t_ktid) {
+            out.push((end.saturating_sub(csz), end, flags));
+        }
         o = end;
         if esz == 0 {
             red!("IDRK entry of length 0 at {o:#x}");
@@ -1572,35 +1691,61 @@ pub fn idrk_entries(src: &dyn crate::source::Source) -> Res<Vec<(u64, u64, u32)>
     Ok(out)
 }
 
+/// `idrk_entries(d)` over a source: (start of the stored data, its end, flags) of each entry. `find` of the next entry's magic goes in chunks.
+pub fn idrk_entries(src: &dyn crate::source::Source) -> Res<Vec<(u64, u64, u32)>> {
+    idrk_entries_filtered(src, false)
+}
+
+/// Like [`idrk_entries`], but omits entries whose `type_info_ktid` is a known non-shader KTGL asset type.
+pub fn idrk_shader_entries(src: &dyn crate::source::Source) -> Res<Vec<(u64, u64, u32)>> {
+    idrk_entries_filtered(src, true)
+}
+
 /// `idrk_data(d, a, b, flags, head)`: an entry's data (head: only the first bytes)
 pub fn idrk_data(
+    src: &dyn crate::source::Source,
+    a: u64,
+    b: u64,
+    flags: u32,
+    head: Option<usize>,
+) -> Res<Vec<u8>> {
+    idrk_data_capped(src, a, b, flags, head, inflate::MAX_DECODED)
+}
+
+fn idrk_data_capped(
     src: &dyn crate::source::Source,
     mut a: u64,
     b: u64,
     flags: u32,
     head: Option<usize>,
+    cap: usize,
 ) -> Res<Vec<u8>> {
     let io = |e: std::io::Error| Failure::Red(format!("OSError: {e}"));
     let (new, lz4b) = (flags & 0x400000 != 0, flags & 0x500000 == 0x500000);
     if flags & 0x500000 == 0 {
         let end = match head {
-            Some(h) if h != 0 => b.min(a + h as u64),
+            Some(h) if h != 0 => b.min(a.saturating_add(h as u64)),
             _ => b,
         };
         return src.read(a, end.saturating_sub(a) as usize).map_err(io);
     }
+    let hdr_len: u64 = if new { 10 } else { 4 };
     let mut out: Vec<u8> = Vec::new();
-    while a + 4 <= b {
-        let cs;
-        if new {
-            cs = u16le(&src.read(a, 2).map_err(io)?, 0)? as u64;
-            a += 10;
+    while b.saturating_sub(a) >= hdr_len {
+        let cs = if new {
+            u16le(&src.read(a, 2).map_err(io)?, 0)? as u64
         } else {
-            cs = u32le(&src.read(a, 4).map_err(io)?, 0)? as u64;
-            a += 4;
-        }
+            u32le(&src.read(a, 4).map_err(io)?, 0)? as u64
+        };
+        a += hdr_len;
         if cs == 0 {
             break;
+        }
+        if cs > b - a {
+            red!("IDRK chunk at {a:#x} of length {cs:#x} exceeds entry end {b:#x}");
+        }
+        if cs > inflate::MAX_DECODED as u64 {
+            red!("{}", inflate::cap_error(inflate::MAX_DECODED));
         }
         let raw = src.read(a, cs as usize).map_err(io)?;
         let r: Vec<u8>;
@@ -1620,10 +1765,106 @@ pub fn idrk_data(
         } else {
             r = inflate::zlib_decompress(&raw).map_err(zerr)?;
         }
+        if out.len().saturating_add(r.len()) > cap {
+            red!("{}", inflate::cap_error(cap));
+        }
         out.extend_from_slice(&r);
         a += cs;
     }
     Ok(out)
+}
+
+fn is_idrk_shader_magic(head: &[u8]) -> bool {
+    head.len() >= 4 && (&head[..4] == b"_S2G" || &head[..4] == b"_DOK")
+}
+
+/// Reads and decompresses an IDRK entry only if its payload starts with `_S2G` or `_DOK`.
+/// Unlike calling `idrk_data(..., Some(4))` followed by `idrk_data(..., None)`, chunk 0 is read
+/// from disk once (and for LZ4B, decompressed only once).
+pub fn idrk_data_if_shader(
+    src: &dyn crate::source::Source,
+    a: u64,
+    b: u64,
+    flags: u32,
+) -> Res<Option<Vec<u8>>> {
+    idrk_data_if_shader_capped(src, a, b, flags, inflate::MAX_DECODED)
+}
+
+fn idrk_data_if_shader_capped(
+    src: &dyn crate::source::Source,
+    mut a: u64,
+    b: u64,
+    flags: u32,
+    cap: usize,
+) -> Res<Option<Vec<u8>>> {
+    let io = |e: std::io::Error| Failure::Red(format!("OSError: {e}"));
+    let (new, lz4b) = (flags & 0x400000 != 0, flags & 0x500000 == 0x500000);
+    if flags & 0x500000 == 0 {
+        let len = b.saturating_sub(a);
+        if len < 4 {
+            return Ok(None);
+        }
+        let head = src.read(a, 4).map_err(io)?;
+        if !is_idrk_shader_magic(&head) {
+            return Ok(None);
+        }
+        return src.read(a, len as usize).map_err(io).map(Some);
+    }
+    let hdr_len: u64 = if new { 10 } else { 4 };
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    while b.saturating_sub(a) >= hdr_len {
+        let cs = if new {
+            u16le(&src.read(a, 2).map_err(io)?, 0)? as u64
+        } else {
+            u32le(&src.read(a, 4).map_err(io)?, 0)? as u64
+        };
+        a += hdr_len;
+        if cs == 0 {
+            break;
+        }
+        if cs > b - a {
+            red!("IDRK chunk at {a:#x} of length {cs:#x} exceeds entry end {b:#x}");
+        }
+        if cs > inflate::MAX_DECODED as u64 {
+            red!("{}", inflate::cap_error(inflate::MAX_DECODED));
+        }
+        let raw = src.read(a, cs as usize).map_err(io)?;
+        if lz4b {
+            let mut buf = vec![0u8; 0x4000];
+            let k = lz4_flex::block::decompress_into(&raw, &mut buf)
+                .map_err(|e| Failure::Red(format!("LZ4BlockError: {e}")))?;
+            buf.truncate(k);
+            if first {
+                if !is_idrk_shader_magic(&buf) {
+                    return Ok(None);
+                }
+                out.reserve(b.saturating_sub(a).min(256 << 10) as usize);
+                first = false;
+            }
+            if out.len().saturating_add(buf.len()) > cap {
+                red!("{}", inflate::cap_error(cap));
+            }
+            out.extend_from_slice(&buf);
+        } else {
+            if first {
+                let z = inflate::run(at(&raw, 0, 1024.min(cs as usize)), Wrap::Zlib, Some(4))
+                    .map_err(zerr)?;
+                if !is_idrk_shader_magic(&z.out) {
+                    return Ok(None);
+                }
+                out.reserve(b.saturating_sub(a).min(256 << 10) as usize);
+                first = false;
+            }
+            let r = inflate::zlib_decompress(&raw).map_err(zerr)?;
+            if out.len().saturating_add(r.len()) > cap {
+                red!("{}", inflate::cap_error(cap));
+            }
+            out.extend_from_slice(&r);
+        }
+        a += cs;
+    }
+    if first { Ok(None) } else { Ok(Some(out)) }
 }
 
 /// `idrk_entries_shaders`: G2S containers and bare GLSLC outputs in a slice of Koei Tecmo RDB entries
@@ -1634,10 +1875,9 @@ pub fn idrk_entries_shaders(
     out: &mut Vec<Shader>,
 ) -> Res<()> {
     for &(a, b, flags) in entries {
-        let h = idrk_data(src, a, b, flags, Some(4))?;
-        if h == b"_S2G" || h == b"_DOK" {
+        if let Some(data) = idrk_data_if_shader(src, a, b, flags)? {
             out.extend(crate::glslc::glslc_shaders(
-                &idrk_data(src, a, b, flags, None)?,
+                &data,
                 &format!("{label}#IDRK@{a:#x}"),
                 false,
                 &[],
@@ -1653,7 +1893,7 @@ pub fn idrk_shaders(
     label: &str,
     out: &mut Vec<Shader>,
 ) -> Res<()> {
-    let entries = idrk_entries(src)?;
+    let entries = idrk_shader_entries(src)?;
     idrk_entries_shaders(src, &entries, label, out)
 }
 
@@ -1674,8 +1914,9 @@ pub fn ipk_shaders(
             h.len()
         );
     }
-    let (ver, base, n) = (
+    let (ver, plat, base, n) = (
         u32be(&h, 4)?,
+        u32be(&h, 8)?,
         u32be(&h, 12)? as u64,
         u32be(&h, 16)? as usize,
     );
@@ -1692,14 +1933,29 @@ pub fn ipk_shaders(
             );
         }
     }
-    let t = src
-        .read(hdr_len, base.saturating_sub(hdr_len) as usize)
-        .map_err(io)?;
-    if base < hdr_len || t.len() as u64 != base - hdr_len {
+    if base < hdr_len || base > src.len() {
+        red!("{label}: the IPK header puts its data at {base:#x}, outside the file");
+    }
+    let table_len = (base - hdr_len) as usize;
+    if table_len > inflate::MAX_DECODED {
+        red!("{label}: {}", inflate::cap_error(inflate::MAX_DECODED));
+    }
+    let t = src.read(hdr_len, table_len).map_err(io)?;
+    if t.len() as u64 != base - hdr_len {
         red!("{label}: the IPK header puts its data at {base:#x}, outside the file");
     }
     let latin1 = |b: &[u8]| -> String { b.iter().map(|&c| c as char).collect() };
-    let mut p = 0usize;
+    // Version 7 on platform 12 (Valiant Hearts) repeats the file count at +0x38
+    // instead of +0x34. Check the platform too: a single entry's offset count can also be 1.
+    let mut p = if ver == 7
+        && plat == 12
+        && h.get(0x34..0x38) == Some(&[0, 0, 0, 0][..])
+        && t.get(..4) == h.get(0x10..0x14)
+    {
+        4usize
+    } else {
+        0usize
+    };
     for i in 0..n {
         // `struct.error` (an unpack past the table, or one of the reader's own length checks) is the one red line below
         let r = (|| -> Option<(String, u32, u32, u64)> {
@@ -1744,12 +2000,21 @@ pub fn ipk_shaders(
             continue;
         }
         let want = if csize != 0 { csize } else { size } as usize;
-        let mut b = src.read(base + off, want).map_err(io)?;
-        if b.len() != want {
+        let Some(pos) = base.checked_add(off) else {
+            red!("{label}/{name}: IPK entry offset overflow");
+        };
+        if pos.checked_add(want as u64).is_none_or(|e| e > src.len()) {
+            red!("{label}/{name}: the entry at {pos:#x} runs past the end of the archive");
+        }
+        if want > inflate::MAX_DECODED {
             red!(
-                "{label}/{name}: the entry at {:#x} runs past the end of the archive",
-                base + off
+                "{label}/{name}: {}",
+                inflate::cap_error(inflate::MAX_DECODED)
             );
+        }
+        let mut b = src.read(pos, want).map_err(io)?;
+        if b.len() != want {
+            red!("{label}/{name}: the entry at {pos:#x} runs past the end of the archive");
         }
         if csize != 0 {
             b = inflate::zlib_decompress(&b)
@@ -1876,12 +2141,13 @@ pub fn d11_pack_shaders(
 // ---- Snowdrop BERG -----------------------------------------------------------------------------------------------------------------
 
 fn snowdrop_record_at(d: &[u8], h: usize) -> bool {
-    // SNOWDROP_RECORD = rb'[\xc5\xc6]\x00\xcd\xab'
+    // SNOWDROP_RECORD = rb'(?:[\xc5\xc6]\x00\xcd\xab|\xef\x02\xbc\xda)'
     h + 4 <= d.len()
-        && (d[h] == 0xc5 || d[h] == 0xc6)
-        && d[h + 1] == 0
-        && d[h + 2] == 0xcd
-        && d[h + 3] == 0xab
+        && (((d[h] == 0xc5 || d[h] == 0xc6)
+            && d[h + 1] == 0
+            && d[h + 2] == 0xcd
+            && d[h + 3] == 0xab)
+            || (d[h] == 0xef && d[h + 1] == 0x02 && d[h + 2] == 0xbc && d[h + 3] == 0xda))
 }
 
 /// `snowdrop_wrapped(d, label)`: shader cache records that are themselves zstd chunks: (start, end, decoded bytes)
@@ -1925,28 +2191,9 @@ fn snowdrop_wrapped(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<(usize, usiz
     Ok(out)
 }
 
-/// `snowdrop_objects(raw, where)`: the shader objects of one decoded Snowdrop cache record: each GLSLC control section sits immediately before its code area; control +0x20 and +0x704 give their lengths
+/// `snowdrop_objects(raw, where)`: delegates to [`crate::snowdrop::snowdrop_objects`] (both GLSLC and NVN2).
 fn snowdrop_objects(raw: &[u8], wh: &str) -> Res<Vec<Shader>> {
-    let mut out = Vec::new();
-    for c in find_all(raw, &CTL_MAGIC) {
-        if c + 0x708 > raw.len() {
-            continue;
-        }
-        let (nc, nk) = (
-            u32le(raw, c + 0x20)? as usize,
-            u32le(raw, c + 0x704)? as usize,
-        );
-        if nc < 0x760 || nc & 3 != 0 || nk < 0x34 || c + nc + nk > raw.len() {
-            continue;
-        }
-        let (ctl, code) = (&raw[c..c + nc], &raw[c + nc..c + nc + nk]);
-        if let Some(st) = glslc_stage(ctl, code)?
-            && check(st, ctl, code)?.is_none()
-        {
-            out.push(Shader::new(format!("{wh}:{c:#x}"), st, ctl, code));
-        }
-    }
-    Ok(out)
+    crate::snowdrop::snowdrop_objects(raw, wh)
 }
 
 /// `SNOWDROP_CACHE`: 0xabcd00d4, the decoded head of a bare cache record (`.mcache`)
@@ -2156,7 +2403,7 @@ pub fn snowdrop_shaders(cx: &Ctx<'_>, d: &[u8], label: &str, wrapped: bool) -> R
     }
     let mut ci = 0usize;
     let mut p = 0usize;
-    while let Some(i) = memchr::memchr2(0xc5, 0xc6, &d[p.min(d.len())..]) {
+    while let Some(i) = memchr::memchr3(0xc5, 0xc6, 0xef, &d[p.min(d.len())..]) {
         let h = p + i;
         p = h + 1;
         if !snowdrop_record_at(d, h) {
@@ -2182,7 +2429,11 @@ pub fn snowdrop_shaders(cx: &Ctx<'_>, d: &[u8], label: &str, wrapped: bool) -> R
             continue;
         }
         let (nraw, nstored) = (u32le(d, h + 12)? as usize, u32le(d, h + 16)? as usize);
-        if nstored == 0 || h + 20 + nstored > d.len() {
+        if nstored == 0
+            || h.checked_add(20)
+                .and_then(|v| v.checked_add(nstored))
+                .is_none_or(|e| e > d.len())
+        {
             red!("{label} Snowdrop record @{h:#x}: stored bytes out of bounds");
         }
         let stored = &d[h + 20..h + 20 + nstored];
@@ -2216,9 +2467,15 @@ pub const UE3_TAG: [u8; 4] = [0xc1, 0x83, 0x2a, 0x9e];
 /// Whole-file compression starts with the 128 KiB chunk size (Arkham City).
 pub const UE3_WRAPPED: [u8; 8] = [0xc1, 0x83, 0x2a, 0x9e, 0x00, 0x00, 0x02, 0x00];
 const UE3_LZ4_PACKAGE: [u8; 8] = [0xc1, 0x83, 0x2a, 0x9e, 0xd7, 0x02, 0x4e, 0x00];
+/// Bulletstorm: Duke of Switch Edition (UE3 888/41, `CompressionFlags = 0x8`) stores compressed chunks as raw LZ4 blocks.
+const UE3_BULLETSTORM_LZ4_PACKAGE: [u8; 8] = [0xc1, 0x83, 0x2a, 0x9e, 0x78, 0x03, 0x29, 0x00];
 const UE3_DNBC_CACHE: [u8; 12] = [
     b'B', b'M', b'S', b'G', 0xd7, 0x02, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00,
 ];
+
+fn is_ue3_lz4_package(d: &[u8]) -> bool {
+    starts(d, &UE3_LZ4_PACKAGE) || starts(d, &UE3_BULLETSTORM_LZ4_PACKAGE)
+}
 
 pub fn ue3_chunk_start(d: &[u8]) -> Option<usize> {
     if starts(d, &UE3_WRAPPED) {
@@ -2254,11 +2511,20 @@ pub fn ue3_body(
     label: &str,
     oodle: Option<&dyn crate::oodle::OodleDecoder>,
 ) -> Res<Vec<u8>> {
+    ue3_body_capped(d, label, oodle, inflate::MAX_DECODED)
+}
+
+fn ue3_body_capped(
+    d: &[u8],
+    label: &str,
+    oodle: Option<&dyn crate::oodle::OodleDecoder>,
+    cap: usize,
+) -> Res<Vec<u8>> {
     let i0 = match ue3_chunk_start(d) {
         Some(i) => i,
         None => return Ok(d.to_vec()),
     };
-    let mut use_lz4 = starts(d, &UE3_LZ4_PACKAGE);
+    let mut use_lz4 = is_ue3_lz4_package(d);
     let mut out: Vec<u8> = d[..i0].to_vec();
     let mut i = i0;
     while i < d.len() {
@@ -2308,6 +2574,12 @@ pub fn ue3_body(
                     d.len()
                 );
             }
+            if (out.len() as u128).saturating_add(u as u128) > cap as u128 {
+                red!(
+                    "{label}: chunk at {i:#x} block {k}: {}",
+                    inflate::cap_error(cap)
+                );
+            }
             let blk = &d[o..o + c as usize];
             let decoded: std::borrow::Cow<'_, [u8]> = if c == u {
                 std::borrow::Cow::Borrowed(blk)
@@ -2317,7 +2589,7 @@ pub fn ue3_body(
                 std::borrow::Cow::Owned(inflate::zlib_decompress(blk).map_err(zerr)?)
             } else if i == 0 && k == 0 && u <= 0x20000 {
                 if let Ok(cand) = lz4_block_exact(blk, u as usize)
-                    && starts(&cand, &UE3_LZ4_PACKAGE)
+                    && is_ue3_lz4_package(&cand)
                 {
                     std::borrow::Cow::Owned(cand)
                 } else if let Some(dec) = oodle {
@@ -2345,7 +2617,13 @@ pub fn ue3_body(
                 );
             }
             if i == 0 && k == 0 {
-                use_lz4 = starts(&decoded, &UE3_LZ4_PACKAGE);
+                use_lz4 = is_ue3_lz4_package(&decoded);
+            }
+            if out.len().saturating_add(decoded.len()) > cap {
+                red!(
+                    "{label}: chunk at {i:#x} block {k}: {}",
+                    inflate::cap_error(cap)
+                );
             }
             out.extend_from_slice(&decoded);
             o += c as usize;
@@ -2468,25 +2746,48 @@ pub fn ue3_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
         if n > c {
             continue;
         }
-        let a = c - n;
-        if a < 12 || !(eq_at(d, a, &GFX_MAGIC) || eq_at(d, a, &CS_MAGIC)) {
-            continue;
-        }
-        let mut nctl = None;
-        for k in [4usize, 8] {
-            if a >= k + 4 {
-                let (ln, lc) = (u32le(d, a - k - 4)? as usize, u32le(d, a - k)? as usize);
-                if ln == n && (0x760..=0x1000).contains(&lc) {
-                    nctl = Some(lc);
-                    break;
+        // Two length-prefixed arrays (Bulletstorm: Duke of Switch Edition):
+        // `{u32 code_len, code[code_len], u32 ctl_len, ctl[ctl_len]}`
+        let two_array = if c >= 8 + n {
+            let a = c - 4 - n;
+            let lc = u32le(d, c - 4)? as usize;
+            let own = u32le(d, c + 0x20)? as usize;
+            if u32le(d, a - 4)? as usize == n
+                && (eq_at(d, a, &GFX_MAGIC) || eq_at(d, a, &CS_MAGIC))
+                && (0x760..=lc).contains(&own)
+                && lc <= 0x10000
+                && c + lc <= d.len()
+            {
+                Some((a, lc))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (a, code_end, nctl) = if let Some((a, lc)) = two_array {
+            (a, c - 4, lc)
+        } else {
+            let a = c - n;
+            if a < 12 || !(eq_at(d, a, &GFX_MAGIC) || eq_at(d, a, &CS_MAGIC)) {
+                continue;
+            }
+            let mut nctl = None;
+            for k in [4usize, 8] {
+                if a >= k + 4 {
+                    let (ln, lc) = (u32le(d, a - k - 4)? as usize, u32le(d, a - k)? as usize);
+                    if ln == n && (0x760..=0x1000).contains(&lc) {
+                        nctl = Some(lc);
+                        break;
+                    }
                 }
             }
-        }
-        let nctl = match nctl {
-            Some(x) if c + x <= d.len() => x,
-            _ => continue,
+            let Some(x) = nctl.filter(|&x| c + x <= d.len()) else {
+                continue;
+            };
+            (a, c, x)
         };
-        let (ctl, code) = (&d[c..c + nctl], &d[a..c]);
+        let (ctl, code) = (&d[c..c + nctl], &d[a..code_end]);
         let st = if sl(code, 0, 4) == CS_MAGIC {
             Some(St::Cs)
         } else {
@@ -2832,5 +3133,216 @@ mod tests {
         for (s, e) in [(0x40, 0x41), (0, 9), (4, 2)] {
             assert!(sarc_members(&sarc(s, e), "t").is_err());
         }
+    }
+
+    #[test]
+    fn idrk_data_and_if_shader_enforce_bounds_and_cumulative_cap() {
+        use crate::source::{MemSource, Source};
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let zenc = |plain: &[u8]| {
+            let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        };
+
+        // 1. Truncated `new` header (b - a < 10) must not advance past b or read out of range.
+        let short_new = [0x10u8, 0x00, 0, 0, 0, 0];
+        assert!(
+            idrk_data(&MemSource(&short_new), 0, 6, 0x400000, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            idrk_data_if_shader(&MemSource(&short_new), 0, 6, 0x400000)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. cs > b - a is rejected in both idrk_data and idrk_data_if_shader.
+        let mut oob = 100u32.to_le_bytes().to_vec();
+        oob.extend_from_slice(&[0u8; 8]);
+        assert!(idrk_data(&MemSource(&oob), 0, 12, 0x100000, None).is_err());
+        assert!(idrk_data_if_shader(&MemSource(&oob), 0, 12, 0x100000).is_err());
+
+        // 3. cs > MAX_DECODED is rejected before src.read even when b - a is large.
+        struct HugeSrc(Vec<u8>, u64);
+        impl Source for HugeSrc {
+            fn len(&self) -> u64 {
+                self.1
+            }
+            fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(buf.len() <= 16, "must not allocate huge read");
+                let s = (off as usize).min(self.0.len());
+                let n = buf.len().min(self.0.len() - s);
+                buf[..n].copy_from_slice(&self.0[s..s + n]);
+                Ok(n)
+            }
+        }
+        let too_big = inflate::MAX_DECODED as u32 + 1;
+        let huge = HugeSrc(too_big.to_le_bytes().to_vec(), 2 << 30);
+        let want_cap = inflate::cap_error(inflate::MAX_DECODED);
+        let e1 = idrk_data(&huge, 0, 2 << 30, 0x100000, None)
+            .unwrap_err()
+            .to_string();
+        let e2 = idrk_data_if_shader(&huge, 0, 2 << 30, 0x100000)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e1.contains(&want_cap) && e2.contains(&want_cap),
+            "{e1} / {e2}"
+        );
+
+        // 4. Cumulative cap across chunks (zlib and lz4b).
+        let c1 = zenc(b"_S2G0123456789abcdef");
+        let c2 = zenc(&[b'Z'; 20]);
+        let mut zbuf = Vec::new();
+        for c in [&c1, &c2] {
+            zbuf.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            zbuf.extend_from_slice(c);
+        }
+        assert_eq!(
+            idrk_data_capped(&MemSource(&zbuf), 0, zbuf.len() as u64, 0x100000, None, 40)
+                .unwrap()
+                .len(),
+            40
+        );
+        assert!(
+            idrk_data_capped(&MemSource(&zbuf), 0, zbuf.len() as u64, 0x100000, None, 32)
+                .unwrap_err()
+                .to_string()
+                .contains(&inflate::cap_error(32))
+        );
+        assert!(
+            idrk_data_if_shader_capped(&MemSource(&zbuf), 0, zbuf.len() as u64, 0x100000, 32)
+                .unwrap_err()
+                .to_string()
+                .contains(&inflate::cap_error(32))
+        );
+
+        let b1 = lz4_flex::block::compress(b"_S2G0123456789abcdef");
+        let b2 = lz4_flex::block::compress(&[b'L'; 20]);
+        let mut lbuf = Vec::new();
+        for b in [&b1, &b2] {
+            lbuf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            lbuf.extend_from_slice(&[0u8; 8]);
+            lbuf.extend_from_slice(b);
+        }
+        assert_eq!(
+            idrk_data_if_shader_capped(&MemSource(&lbuf), 0, lbuf.len() as u64, 0x500000, 40)
+                .unwrap()
+                .unwrap()
+                .len(),
+            40
+        );
+        assert!(
+            idrk_data_if_shader_capped(&MemSource(&lbuf), 0, lbuf.len() as u64, 0x500000, 32)
+                .unwrap_err()
+                .to_string()
+                .contains(&inflate::cap_error(32))
+        );
+    }
+
+    #[test]
+    fn chunked_decoders_enforce_cumulative_cap_and_kt_gz_bounds() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let zenc = |plain: &[u8]| {
+            let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        };
+
+        // 1. shadercache_nx cumulative cap across blocks
+        let z1 = zenc(&[1u8; 32]);
+        let z2 = zenc(&[2u8; 32]);
+        let mut sc = Vec::new();
+        sc.extend_from_slice(&13u32.to_le_bytes());
+        sc.extend_from_slice(&2u32.to_le_bytes());
+        for z in [&z1, &z2] {
+            sc.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            sc.extend_from_slice(z);
+        }
+        let err = shadercache_nx_capped(&sc, "sc", false, 48)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&inflate::cap_error(48)), "{err}");
+
+        // 2. kt_gz bounds (s < 4, ln > s - 4) and cumulative cap
+        let make_kt_gz = |cs: u32, tot: u32, chunks: &[(&[u8], usize)]| {
+            let n = chunks.len() as u32;
+            let mut d = Vec::new();
+            d.extend_from_slice(&cs.to_le_bytes());
+            d.extend_from_slice(&n.to_le_bytes());
+            d.extend_from_slice(&tot.to_le_bytes());
+            for &(_, s) in chunks {
+                d.extend_from_slice(&(s as u32).to_le_bytes());
+            }
+            let pad = (0x80 - (d.len() % 0x80)) % 0x80;
+            d.resize(d.len() + pad, 0);
+            for &(payload, s) in chunks {
+                let start = d.len();
+                d.extend_from_slice(payload);
+                let end = start + s;
+                if d.len() < end {
+                    d.resize(end, 0);
+                }
+                let next = (end + 0x7f) & !0x7f;
+                if d.len() < next {
+                    d.resize(next, 0);
+                }
+            }
+            d
+        };
+        let zsmall = zenc(&[0x55u8; 64]);
+        let mut good_chunk = (zsmall.len() as u32).to_le_bytes().to_vec();
+        good_chunk.extend_from_slice(&zsmall);
+        // s < 4 must be rejected even though valid bytes follow in padding
+        let bad_s_lt_4 = make_kt_gz(0x10000, 64, &[(&good_chunk, 2)]);
+        assert!(kt_gz(&bad_s_lt_4).is_none());
+        // ln > s - 4 must be rejected even though the full zlib stream sits right after s
+        let bad_ln = make_kt_gz(0x10000, 64, &[(&good_chunk, 8)]);
+        assert!(kt_gz(&bad_ln).is_none());
+        // Two valid compressed chunks enforce cumulative cap
+        let good_two = make_kt_gz(
+            0x10000,
+            0x10001,
+            &[
+                (&good_chunk, good_chunk.len()),
+                (&good_chunk, good_chunk.len()),
+            ],
+        );
+        assert_eq!(kt_gz_capped(&good_two, 128).unwrap().len(), 128);
+        assert!(kt_gz_capped(&good_two, 100).is_none());
+
+        // 3. gust_gz cumulative cap
+        let mut gg = Vec::new();
+        for z in [&z1, &z2] {
+            gg.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            gg.extend_from_slice(z);
+        }
+        gg.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(gust_gz_capped(&gg, 64).unwrap().len(), 64);
+        assert!(gust_gz_capped(&gg, 48).is_none());
+
+        // 4. ue3_body cumulative cap
+        let mut ue3 = vec![0u8; 4];
+        ue3.extend_from_slice(&UE3_TAG);
+        ue3.extend_from_slice(&32u32.to_le_bytes()); // bs
+        ue3.extend_from_slice(&((z1.len() + z2.len()) as u32).to_le_bytes()); // cs
+        ue3.extend_from_slice(&64u32.to_le_bytes()); // us
+        ue3.extend_from_slice(&(z1.len() as u32).to_le_bytes());
+        ue3.extend_from_slice(&32u32.to_le_bytes());
+        ue3.extend_from_slice(&(z2.len() as u32).to_le_bytes());
+        ue3.extend_from_slice(&32u32.to_le_bytes());
+        ue3.extend_from_slice(&z1);
+        ue3.extend_from_slice(&z2);
+        assert_eq!(ue3_body_capped(&ue3, "u.upk", None, 68).unwrap().len(), 68);
+        let err = ue3_body_capped(&ue3, "u.upk", None, 48)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&inflate::cap_error(48)), "{err}");
     }
 }

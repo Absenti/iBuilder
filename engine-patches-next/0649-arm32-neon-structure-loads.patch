@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 Subject: [PATCH] 0649: arm32 translator: NEON structure loads and stores of three elements, every lane size
 
 arm32_xlate.c knew VLD1/2/4 and VST1/2/4 of multiple structures, and one lane
@@ -10,12 +11,12 @@ vld3.32 {d16,d18,d20}, [r1:64]!), right after New Game.
 t_arm32_xlate.c checks 150 of these forms against a plain model.
 
 diff --git a/dm/host/tests/t_arm32_xlate.c b/dm/host/tests/t_arm32_xlate.c
-index daf35c6..9cf945d 100644
+index 6b704a32..aa610744 100644
 --- a/dm/host/tests/t_arm32_xlate.c
 +++ b/dm/host/tests/t_arm32_xlate.c
-@@ -424,6 +424,41 @@ int main(int argc, char **argv) {
-         assert(!memcmp(ctx.v + 20 * 8, mask, sizeof mask));
-         assert(ctx.v[23 * 8] == 0xcd && ctx.v[23 * 8 + 1] == 0xab && ctx.v[23 * 8 + 2] == 0);
+@@ -538,6 +538,41 @@ int main(int argc, char **argv) {
+         }
+         printf("PASS test 8 (smmul[r]/smmla[r]/smmls[r] arithmetic, rounding, overflow, aliasing, reserved fallbacks)\n");
      }
 +    {
 +        // VLD2-4 / VST2-4: three-register structures, one lane, and all lanes, against a plain model of each form
@@ -56,10 +57,10 @@ index daf35c6..9cf945d 100644
          mixed = 1;
          arm32_ctx_t ctx = {0};
 diff --git a/dm/tools/arm32_xlate.c b/dm/tools/arm32_xlate.c
-index 303de25..c33482e 100644
+index ab47922e..b778e735 100644
 --- a/dm/tools/arm32_xlate.c
 +++ b/dm/tools/arm32_xlate.c
-@@ -941,6 +941,22 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
+@@ -942,6 +942,22 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                  else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                  return 1;
              }
@@ -82,7 +83,7 @@ index 303de25..c33482e 100644
              return 0;
          } else { // Single element load/store/replicate (bit23 == 1)
              uint32_t op8_11 = (w >> 8) & 0xFu;
-@@ -957,17 +973,34 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
+@@ -958,17 +974,34 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                  else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                  return 1;
              }

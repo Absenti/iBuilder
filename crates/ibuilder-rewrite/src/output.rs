@@ -154,6 +154,9 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     if rw.fs_state_off != 0 {
         f.push_str(&format!("# FPS_STATE_OFF\t{:#x}\n", rw.fs_state_off));
     }
+    if rw.cheat_state_off != 0 {
+        f.push_str(&format!("# CHEAT_STATE_OFF\t{:#x}\n", rw.cheat_state_off));
+    }
     if rw.fs_state_off != 0 && rw.no_step {
         // its stubs only read the settings (ctx.no_step): no frame step, the host paces as without the page
         f.push_str("# NO_FRAME_STEP\t1\n");
@@ -162,6 +165,11 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
         f.push_str(&format!(
             "# UE_MALLOC_VT\t{:#x}\n# UE_MALLOC_SLOT\t{:#x}\n",
             m.vtable, m.slot
+        ));
+    } else if let Some(u) = &rw.ue3_malloc {
+        f.push_str(&format!(
+            "# UE_MALLOC_VT\t{:#x}\n# UE_MALLOC_OBJ\t{:#x}\n# UE_MALLOC_CUT\t{:#x}\n# UE_MALLOC_CUT_INSN\t{:#x}\n",
+            u.vtable, u.obj, u.cut_site, u.cut_insn
         ));
     }
     if let Some(c) = rw.ue_region_call {
@@ -176,11 +184,34 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     if rw.fps_target_f32 {
         f.push_str("# FPS_TARGET_F32\t0x1\n");
     }
-    if !rw.fps_cuts.is_empty() {
+    if let Some(skip) = rw.lanoire_render_skip {
+        f.push_str(&format!("# LANOIRE_RENDER_SKIP\t{skip:#x}\n"));
+    }
+    if let Some(itv) = rw.fps_interval_u8 {
+        f.push_str(&format!("# FPS_INTERVAL_U8\t{itv:#x}\n"));
+    }
+    if let Some((tbl, cnt)) = rw.fromsoft_flipper {
         f.push_str(&format!(
-            "# FPS_CUT_MODE\t{:#x}\n",
-            rw.key_page_off + 0x4000
+            "# FROMSOFT_FLIPPER_TABLE\t{tbl:#x}\n# FROMSOFT_FLIPPER_COUNT\t{cnt:#x}\n"
         ));
+    }
+    if let Some(nlg) = rw.nlg_limit_ms {
+        f.push_str(&format!("# NLG_LIMIT_MS\t{nlg:#x}\n"));
+    }
+    if let Some((mode_off, step_ptr, ticks_off)) = rw.criterion_timing {
+        f.push_str(&format!(
+            "# CRITERION_MODE_OFF\t{mode_off:#x}\n# CRITERION_STEP_PTR\t{step_ptr:#x}\n# CRITERION_TICKS_OFF\t{ticks_off:#x}\n"
+        ));
+    }
+    let timing_page = rw.key_page_off + 0x4000;
+    if rw.level5_startup.is_some() {
+        f.push_str(&format!("# FPS_STARTUP_INTERVAL\t{timing_page:#x}\n"));
+    }
+    if !rw.fps_cuts.is_empty() {
+        f.push_str(&format!("# FPS_CUT_MODE\t{timing_page:#x}\n"));
+    }
+    if rw.liquid_sites.is_some() {
+        f.push_str(&format!("# LIQUID_RENDER_PERIOD\t{timing_page:#x}\n"));
     }
     if let Some(m) = rw.monolith_interval {
         f.push_str(&format!("# MONOLITH_INTERVAL\t{m:#x}\n"));
@@ -290,6 +321,15 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
             w.last().unwrap().address + 4
         ));
     }
+    for (seg1, seg2) in &rw.split_windows {
+        sites.push_str(&format!(
+            "{:#x}\tW\t{:#x}\t{:#x}\t{:#x}\n",
+            seg1[0].address,
+            seg1.last().unwrap().address + 4,
+            seg2[0].address,
+            seg2.last().unwrap().address + 4
+        ));
+    }
     for (a, (b, c)) in rw.jumps.items.iter() {
         sites.push_str(&format!("{a:#x}\tJ\t{b:#x}\t{c}\n"));
     }
@@ -318,6 +358,12 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     for w in &rw.windows {
         let (lo, hi) = (w[0].address, w.last().unwrap().address + 4);
         words.extend((lo..hi).step_by(4));
+    }
+    for (s1, s2) in &rw.split_windows {
+        for seg in [s1, s2] {
+            let (lo, hi) = (seg[0].address, seg.last().unwrap().address + 4);
+            words.extend((lo..hi).step_by(4));
+        }
     }
     words.extend(rw.spin_words.iter().copied());
     let mut runs: Vec<(i64, i64)> = Vec::new();
@@ -377,6 +423,7 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
         changed,
         obs,
         match_tsv: rw.match_tsv.take(),
+        cheat_trampolines: rw.cheat_trampolines.take(),
         build_src,
         log: std::mem::take(&mut rw.log),
     })

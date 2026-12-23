@@ -71,14 +71,14 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   if [ -z "${IBUILDER_ENGINE_NEXT_DM:-}" ] && [ ! -f "$(dirname "$NEXT_ENGINE_TREE")/.complete" ]; then
     echo "package-ipa.sh: $NEXT_ENGINE_TREE is not from a finished scripts/build-host.sh run (no $(dirname "$NEXT_ENGINE_TREE")/.complete): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
   fi
-  # ... and built from the patches in this checkout: every engine-patches-next/0[456]*, host/*, load/*, and base/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
+  # ... and built from the patches in this checkout: every engine-patches-next/0[4567]*, host/*, load/*, and base/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
   NEXT_MANIFEST="$HOSTDIR/HOST-MANIFEST.txt"
   [ -f "$NEXT_MANIFEST" ] || { echo "package-ipa.sh: no $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2; }
   if grep -qE "^  ${KIND}[[:space:]].*NOT built by this run" "$NEXT_MANIFEST"; then
     echo "package-ipa.sh: $HOSTSRC is marked 'NOT built by this run' in $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
   fi
   STALE=""
-  for p in "${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"/0[456]*.patch; do
+  for p in "${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"/0[4567]*.patch; do
     [ -f "$p" ] || continue
     grep -qF "  engine-patches/$(basename "$p")  $(shasum -a 256 "$p" | cut -d' ' -f1)" "$NEXT_MANIFEST" || STALE="$STALE $(basename "$p")"
   done
@@ -330,6 +330,16 @@ SLOTS
   echo "  $SLOT_COUNT jeu(x) sous $APP/SlotGames" >&2
 fi
 
+# ---- 4d-bis. strip local/debug symbols from Mach-O binaries ---------------------------------
+# `strip -x` drops local/static symbols (~26 MB raw / ~3.5 MB zipped) while keeping every global
+# export (`ibuilder_*`, `gameapp_*`, `dm_*`, `mtl_*`) required by verify-ipa.sh and runtime dlsym.
+say "4d-bis. strip -x (local Mach-O symbols)"
+for bin in "$APP/$APPNAME" "$APP/host-prebuilt.dylib" "$APP/Frameworks/OpenSSL.framework/OpenSSL"; do
+  [ -f "$bin" ] || continue
+  strip -x "$bin" 2>/dev/null || true
+done
+[ -f "$APP/host-prebuilt.dylib" ] && codesign -f -s - --timestamp=none "$APP/host-prebuilt.dylib" >/dev/null 2>&1 || true
+
 # ---- 4e. the build machine's home directory, blanked out of the bundle ----------------------
 # Compilers write absolute paths into what they produce (the executable's __FILE__ strings, the host's object paths): an IPA
 # that is shared must not tell who built it. Every `/Users/<this user>` in every file of the bundle becomes `/Users/xxxx` of
@@ -420,7 +430,7 @@ else
   cp -R "$APP" "$STAGE/Payload/"
   SUFFIX=""; [ "$VARIANT" = light ] && SUFFIX="-Light"; [ "$VARIANT" = slot ] && SUFFIX="-Slot"
   IPA="$OUT/iBuilderNX$SUFFIX-$(date +%Y%m%d-%H%M%S).ipa"
-  ( cd "$STAGE" && zip -qry "$IPA" Payload )
+  ( cd "$STAGE" && zip -9qry "$IPA" Payload )
   shasum -a 256 "$IPA" > "$IPA.sha256"
 fi
 

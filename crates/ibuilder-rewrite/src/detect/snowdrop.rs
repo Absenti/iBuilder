@@ -1,18 +1,15 @@
 //! Snowdrop's three-pool page allocator in main, found by the engine's own code, without a build ID
-//! (`snowdrop_pools.py`): its pools get the sizes the profile decides on. The constructor reserves 12 GB in one
-//! address region, three adjacent 4 GB ranges: large allocations, 512 KB pages, 64 KB pages.
+//! (`snowdrop_pools.py`): patch_nso.py puts observation gates `OBS_SNOWDROP_POOLS` and
+//! `OBS_SNOWDROP_PAGES` on its constructor so the host decides the pool sizes at run time from the
+//! alias region's room.
 
 use super::find;
-use crate::{Fail, Res};
 use ibuilder_a64::bits::rd32;
 
 const G4: u64 = 0x1_0000_0000;
 const G12: u64 = 0x3_0000_0000;
-const W1_ZERO: u32 = 0x2A1F03E1; // mov w1, wzr
-const X2_ZERO: u32 = 0xAA1F03E2; // mov x2, xzr
 const W5_64K: [u32; 2] = [0x52A00025, 0x321003E5]; // mov w5, #0x10000: movz, or orr w5, wzr, #0x10000
 const WINDOW: i64 = 48;
-pub const DEFAULT: (i64, i64, i64) = (2048, 512, 1280);
 
 /// the text as a sequence of little-endian words, read in place (no copy of a 120 MB text)
 pub struct W<'a> {
@@ -81,19 +78,16 @@ fn stores_pair_at(w: u32, rn: u32, off: i64) -> bool {
     (if imm & 0x40 != 0 { imm - 0x80 } else { imm }) * 8 == off
 }
 
-/// the instruction indices of the constructor's parts (the Python dict, in word units until `find` scales them)
-#[derive(Debug, Clone, Default)]
+/// the instruction indices of the constructor's parts (the Python dict, in word units until `find_sites` scales them)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sites {
     pub sizes: i64,
     pub end: i64,
     pub total: i64,
     pub pages: i64,
-    pub w1_meta: i64,
-    pub x2_meta: i64,
-    pub w1: i64,
-    pub x2: i64,
     pub field: i64,
     pub xs: u32,
+    pub xb: u32,
 }
 
 fn check(w: &W, a: usize, k: usize) -> Result<Sites, String> {
@@ -141,7 +135,7 @@ fn check(w: &W, a: usize, k: usize) -> Result<Sites, String> {
     let f = fields.iter().copied().min().unwrap_or(0);
     let mut sorted = fields.clone();
     sorted.sort();
-    if sorted != vec![f, f + 8, f + 0x10] {
+    if sorted != vec![f, f + 8, f + 0x10] || !((0..0x8000).contains(&f) && f % 8 == 0) {
         let mut l: Vec<String> = sorted
             .iter()
             .map(|&x| format!("'{}'", crate::hx(x)))
@@ -149,21 +143,11 @@ fn check(w: &W, a: usize, k: usize) -> Result<Sites, String> {
         l.sort(); // sorted(hex(x) for x in fields): the strings sort as text
         return Err(format!("the 4 GB goes to fields [{}]", l.join(", ")));
     }
-    // the two reservations and their free argument moves
+    // the two reservations call the same wrapper and store both [base, end] pairs beside the fields
     let t1 = bl_target(w.at(b1), b1 as i64 * 4);
     let t2 = bl_target(w.at(b2), b2 as i64 * 4);
     if t1 != t2 {
         return Err("the two reservations call different functions".into());
-    }
-    let mut args = Vec::new();
-    for (lo, hi) in [(b0, b1), (b1, b2)] {
-        let w1: Vec<usize> = (lo..hi).filter(|&j| w.at(j) == W1_ZERO).collect();
-        let x2: Vec<usize> = (lo..hi).filter(|&j| w.at(j) == X2_ZERO).collect();
-        if w1.len() != 1 || x2.len() != 1 || w1[0] > x2[0] {
-            return Err("a reservation without mov w1, wzr then mov x2, xzr".into());
-        }
-        args.push(w1[0]);
-        args.push(x2[0]);
     }
     if !(b1..b2).any(|j| stores_pair_at(w.at(j), xs, f + 0x28)) {
         return Err("the metadata's base does not go beside the fields".into());
@@ -174,32 +158,18 @@ fn check(w: &W, a: usize, k: usize) -> Result<Sites, String> {
     if !(b2..b3).any(|j| w.at(j) & 0xFFE0FC00 == 0x8B000000 && (w.at(j) >> 16) & 31 == xb) {
         return Err("the region's end is not an add of the 12 GB register".into());
     }
-    // R overwrites x1 before it calls on: its incoming x1 and x2 do not count
-    let r = t1 / 4;
-    if !(0 <= r && (r as usize) < w.len.saturating_sub(12)) {
-        return Err("the reservation function is out of the text".into());
-    }
-    let r = r as usize;
-    let end = (r..r + 12).find(|&j| is_bl(w.at(j)));
-    match end {
-        Some(end) if (r..end).any(|j| w.at(j) & 0xFFE0FFFF == 0xAA0003E1) => {}
-        _ => return Err("the reservation function does not overwrite x1".into()),
-    }
     Ok(Sites {
         sizes: a as i64,
         end: g12[0] as i64,
         total: g12[1] as i64,
         pages: k as i64,
-        w1_meta: args[0] as i64,
-        x2_meta: args[1] as i64,
-        w1: args[2] as i64,
-        x2: args[3] as i64,
         field: f,
         xs,
+        xb,
     })
 }
 
-/// (sites in bytes, why): the instruction offsets of the one constructor in the text and a line for the log; (None, why)
+/// (sites in bytes, why): the instruction offsets and registers of the one constructor in the text and a line for the log; (None, why)
 /// otherwise, with why starting "[RED] " when the shape is there but something differs, or is there twice
 pub fn find_sites(img: &[u8], text_end: i64) -> (Option<Sites>, String) {
     let n = (text_end / 4) as usize;
@@ -265,126 +235,83 @@ pub fn find_sites(img: &[u8], text_end: i64) -> (Option<Sites>, String) {
     }
     let g = &good[0];
     let why = format!(
-        "Snowdrop three-pool allocator at {:#x}, size fields at +{:#x}",
+        "Snowdrop three-pool allocator at {:#x}, size fields at +{:#x} (x{}, end x{})",
         g.sizes * 4,
-        g.field
+        g.field,
+        g.xs,
+        g.xb
     );
     let s = Sites {
         sizes: g.sizes * 4,
         end: g.end * 4,
         total: g.total * 4,
         pages: g.pages * 4,
-        w1_meta: g.w1_meta * 4,
-        x2_meta: g.x2_meta * 4,
-        w1: g.w1 * 4,
-        x2: g.x2 * 4,
         field: g.field,
         xs: g.xs,
+        xb: g.xb,
     };
     (Some(s), why)
 }
 
-fn movz_x(rd: u32, value: i64) -> Res<u32> {
-    if !(value & 0xFFFF == 0 && 0 < value && value < 1 << 32) {
-        return Err(Fail::new(format!("{value:#x}")));
-    }
-    Ok(0xD2A00000 | ((value >> 16) as u32) << 5 | rd)
-}
-fn str_x(rt: u32, rn: u32, off: i64) -> Res<u32> {
-    if !(off % 8 == 0 && (0..0x8000).contains(&off)) {
-        return Err(Fail::new(format!("{off:#x}")));
-    }
-    Ok(0xF9000000 | ((off / 8) as u32) << 10 | rn << 5 | rt)
-}
-fn movz_w5(n: i64) -> Res<u32> {
-    if !(0 < n && n < 1 << 16) {
-        return Err(Fail::new(n.to_string()));
-    }
-    Ok(0x52800005 | (n as u32) << 5)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The rewriter's cuts, (offset, old hex, new hex, why), for the sites of `find_sites` and the sizes in MB
-pub fn cuts(
-    img: &[u8],
-    s: &Sites,
-    sizes: (i64, i64, i64),
-) -> Res<Vec<(i64, String, String, String)>> {
-    let (large, p512, p64) = (sizes.0 << 20, sizes.1 << 20, sizes.2 << 20);
-    let total = large + p512 + p64;
-    let xa = rd32(img, s.sizes as usize) & 31;
-    let xb = rd32(img, s.end as usize) & 31;
-    let mut new: Vec<(i64, u32, String)> = vec![
-        (
-            s.sizes,
-            movz_x(xa, p512)?,
-            format!(
-                "each range {} MB; the two that differ are set below",
-                sizes.1
-            ),
-        ),
-        (
-            s.end,
-            movz_x(xb, total)?,
-            format!("combined range end {} MB", total >> 20),
-        ),
-        (
-            s.w1,
-            movz_x(1, large)?,
-            "the large range; the reservation discards incoming x1".into(),
-        ),
-        (
-            s.total,
-            movz_x(0, total)?,
-            format!("combined reservation {} MB", total >> 20),
-        ),
-        (
-            s.x2,
-            str_x(1, s.xs, s.field + 0x10)?,
-            format!(
-                "the large range field {} MB; the reservation never reads x2",
-                sizes.0
-            ),
-        ),
-        (
-            s.pages,
-            movz_w5(large >> 16)?,
-            format!(
-                "the large allocator's maximum 64 KB page count, matching its {} MB",
-                sizes.0
-            ),
-        ),
-    ];
-    if p64 != p512 {
-        new.push((
-            s.w1_meta,
-            movz_x(1, p64)?,
-            "the 64 KB range; the reservation discards incoming x1".into(),
-        ));
-        new.push((
-            s.x2_meta,
-            str_x(1, s.xs, s.field)?,
-            format!(
-                "the 64 KB range field {} MB; the reservation never reads x2",
-                sizes.2
-            ),
-        ));
+    fn emit_bl(pc_word: usize, target_word: usize) -> u32 {
+        let diff = (target_word as i64 - pc_word as i64) as i32;
+        0x9400_0000 | ((diff as u32) & 0x03FF_FFFF)
     }
-    new.sort_by_key(|x| (x.0, x.1)); // sorted(new): tuples compare by offset, then word
-    let hex = |w: u32| {
-        w.to_le_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    Ok(new
-        .into_iter()
-        .map(|(o, w, why)| {
-            (
-                o,
-                hex(rd32(img, o as usize)),
-                hex(w),
-                format!("Snowdrop allocator: {why}"),
-            )
-        })
-        .collect())
+
+    #[test]
+    fn finds_snowdrop_constructor_without_w1_x2_zero() {
+        // Synthetic Snowdrop three-pool constructor without mov w1,wzr / mov x2,xzr
+        // (matching upstream snowdrop_pools.py 9f59267e).
+        let mut insns: Vec<u32> = vec![0xD503_201F; 64]; // NOPs
+        let r_fn = 48usize;
+        let meta_fn = 52usize;
+        let init_fn = 56usize;
+        // 0: mov x19, x0
+        insns[0] = 0xAA00_03F3;
+        // 1: movz x8, #1, lsl #32 (4 GB)
+        insns[1] = 0xD2C0_0028;
+        // 2: stp x8, x8, [x19, #0x40] (fields 0x40, 0x48)
+        insns[2] = 0xA904_2268;
+        // 3: str x8, [x19, #0x50] (field 0x50)
+        insns[3] = 0xF900_2A68;
+        // 4: bl meta_fn (b0)
+        insns[4] = emit_bl(4, meta_fn);
+        // 5: bl r_fn (b1)
+        insns[5] = emit_bl(5, r_fn);
+        // 6: stp x0, x1, [x19, #0x68] (f + 0x28)
+        insns[6] = 0xA906_8660;
+        // 7: movz x20, #3, lsl #32 (12 GB, xb = 20)
+        insns[7] = 0xD2C0_0074;
+        // 8: movz x0, #3, lsl #32 (12 GB, x0 = total gate)
+        insns[8] = 0xD2C0_0060;
+        // 9: bl r_fn (b2)
+        insns[9] = emit_bl(9, r_fn);
+        // 10: add x1, x0, x20
+        insns[10] = 0x8B14_0001;
+        // 11: stp x0, x1, [x19, #0x58] (f + 0x18)
+        insns[11] = 0xA905_8660;
+        // 12: movz w5, #0x1, lsl #16 (0x10000, pages gate)
+        insns[12] = 0x52A0_0025;
+        // 13: bl init_fn (b3)
+        insns[13] = emit_bl(13, init_fn);
+
+        let mut img = Vec::with_capacity(insns.len() * 4);
+        for w in insns {
+            img.extend_from_slice(&w.to_le_bytes());
+        }
+        let (sites, why) = find_sites(&img, img.len() as i64);
+        let s = sites.expect("expected Snowdrop constructor to match");
+        assert_eq!(s.sizes, 4);
+        assert_eq!(s.end, 28);
+        assert_eq!(s.total, 32);
+        assert_eq!(s.pages, 48);
+        assert_eq!(s.field, 0x40);
+        assert_eq!(s.xs, 19);
+        assert_eq!(s.xb, 20);
+        assert!(why.contains("(x19, end x20)"), "unexpected why: {why}");
+    }
 }

@@ -15,17 +15,40 @@ use std::path::{Path, PathBuf};
 use hc_vfs::extract::{self, Options};
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let (Some(container), Some(keys_path), Some(out)) = (args.next(), args.next(), args.next())
-    else {
-        eprintln!("usage: extract <nsp|xci> <prod.keys> <out_dir> [update]");
+    let mut allow_damaged = false;
+    let mut extract_html = false;
+    let mut positional = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--allow-damaged" => allow_damaged = true,
+            "--extract-html" => extract_html = true,
+            _ if arg.starts_with("--") => {
+                eprintln!("extract: option inconnue: {arg}");
+                eprintln!(
+                    "usage: extract [--allow-damaged] [--extract-html] <nsp|xci> <prod.keys> <out_dir> [update]"
+                );
+                std::process::exit(2);
+            }
+            _ => positional.push(arg),
+        }
+    }
+    if positional.len() < 3 || positional.len() > 4 {
+        eprintln!(
+            "usage: extract [--allow-damaged] [--extract-html] <nsp|xci> <prod.keys> <out_dir> [update]"
+        );
         std::process::exit(2);
-    };
+    }
+    let container = PathBuf::from(&positional[0]);
+    let keys_path = PathBuf::from(&positional[1]);
+    let out = PathBuf::from(&positional[2]);
+    let update = positional.get(3).map(PathBuf::from);
     if let Err(e) = run(
-        Path::new(&container),
-        Path::new(&keys_path),
-        PathBuf::from(out),
-        args.next().map(PathBuf::from),
+        &container,
+        &keys_path,
+        out,
+        update,
+        allow_damaged,
+        extract_html,
     ) {
         eprintln!("extract: {e}");
         std::process::exit(1);
@@ -37,10 +60,18 @@ fn run(
     keys_path: &Path,
     out: PathBuf,
     update: Option<PathBuf>,
+    allow_damaged: bool,
+    extract_html: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let keys = hc_keys::Keys::parse(&std::fs::read_to_string(keys_path)?)?;
     let say = |line: &str| println!("{line}");
-    let opts = Options::with_say(&say).with_exefs_verification();
+    let mut opts = Options::with_say(&say).with_exefs_verification();
+    if allow_damaged {
+        opts = opts.allowing_damaged();
+    }
+    if extract_html {
+        opts = opts.with_html();
+    }
     let started = std::time::Instant::now();
     let report = match &update {
         Some(update) => extract::extract_with_update_with(container, update, &keys, &out, &opts)?,
@@ -112,6 +143,15 @@ fn run(
             .map(|n| n.to_string())
             .unwrap_or_else(|| "absente".into())
     );
+    if report.html_ncas > 0 {
+        println!("  html     : {} manuel(s) extrait(s)", report.html_ncas);
+    }
+    if !report.damaged.is_empty() {
+        println!(
+            "  endommagé: {} erreur(s) d'intégrité tolérée(s) (--allow-damaged)",
+            report.damaged.len()
+        );
+    }
     println!("  sortie   : {}", out.display());
     Ok(())
 }

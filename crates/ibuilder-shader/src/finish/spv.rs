@@ -124,7 +124,10 @@ pub fn spv_single_lane(d: &[u8]) -> Result<Option<Vec<u8>>, String> {
         .iter()
         .find(|x| op(x) == 21 && x.len() >= 4 && x[2] == 32 && x[3] == 0)
         .map(|x| x[1]);
-    let mut boolt = ins.iter().find(|x| op(x) == 20).map(|x| x[1]);
+    let mut boolt = ins
+        .iter()
+        .find(|x| op(x) == 20 && x.len() >= 2)
+        .map(|x| x[1]);
     let mut uvec4 = uint.and_then(|u| {
         ins.iter()
             .find(|x| op(x) == 23 && x.len() >= 4 && x[2] == u && x[3] == 4)

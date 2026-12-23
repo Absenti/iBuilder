@@ -284,7 +284,7 @@ fn an_oodle_file_in_a_trinity_pack_is_refused() {
     let dir = games().join("sync-trinity/RomFS/arc");
     let (fs, fd) = (dir.join("data.trpfs"), dir.join("data.trpfd"));
     let (src, desc) = (FileSource::open(&fs).unwrap(), std::fs::read(&fd).unwrap());
-    let packs = packs_of("arc/data.trpfs", &MemSource(&desc), &src).unwrap();
+    let (packs, _) = packs_of("arc/data.trpfs", &MemSource(&desc), &src).unwrap();
     let v = View::new(&src);
     let pr = v.root(packs[0].0 as i128).unwrap();
     let t = v.refs(pr, 1).unwrap()[0];
@@ -327,7 +327,7 @@ fn the_record_names_the_two_families() {
     }
     let rec = ibuilder_shadersplit::record::revisions();
     assert!(
-        rec.contains("smash-arc=1") && rec.contains("trinity=2"),
+        rec.contains("smash-arc=2") && rec.contains("trinity=3"),
         "{rec}"
     );
 }

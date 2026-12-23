@@ -4,6 +4,10 @@ description = "Stage 3's build driver in Rust (dmsh_build.py module level + job_
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
+
+[lib]
+doctest = false
 
 [features]
 default = []
@@ -46,9 +50,27 @@ memmap2 = { workspace = true }
 [[bin]]
 name = "shaderbuild"
 path = "src/bin/shaderbuild.rs"
+test = false
 required-features = ["host-tools"]
 
 [[bin]]
 name = "libdiff"
 path = "src/bin/libdiff.rs"
+test = false
 required-features = ["host-tools"]
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]] # asks the process to stop
+name = "stop_build"
+path = "tests/stop_build.rs"
+
+[[test]] # asks the process to stop
+name = "stop_chain"
+path = "tests/stop_chain.rs"
+
+[[test]] # asks the process to stop
+name = "stream_build"
+path = "tests/stream_build.rs"

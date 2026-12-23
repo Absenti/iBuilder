@@ -69,12 +69,14 @@ pub mod record;
 pub mod redengine;
 pub mod renderdragon;
 pub mod rpf6;
+pub mod rpkg;
 pub mod rt;
 pub mod saber;
 pub mod scan;
 pub mod scan_types;
 pub mod sharc;
 pub mod smash_arc;
+pub mod snowdrop;
 pub mod source;
 pub mod spelunky;
 pub mod spill;
@@ -86,11 +88,13 @@ pub mod ttdat;
 pub mod uepak;
 pub mod uestore;
 pub mod unity;
+pub mod unity_bundle;
 pub mod vbf;
 pub mod vc;
 pub mod vfs2;
 pub mod vfs3;
 pub mod vfs3_early;
+pub mod ycd;
 // generated file, kept exactly as tools/gen_known_trees.py writes it (rustfmt would reflow it, so a regeneration would not reproduce the committed text)
 #[rustfmt::skip]
 mod unity_trees;

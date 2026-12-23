@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import MetalKit
 import GameController
 
@@ -32,7 +33,7 @@ struct GameScreen: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> GameScreenController {
         // Before anything else touches audio: the layer is registered once this view is in a window, and the boot waits for
         // it, so the session is always set before the host opens its audio output (GameAudioSession.swift).
-        GameAudioSession.configure()
+        GameAudioSession.configure(gameID: gameID)
         let vc = GameScreenController()
         vc.model = model
         vc.gameID = gameID
@@ -105,6 +106,13 @@ final class GameScreenController: UIViewController {
 
     // MARK: Lifecycle
 
+    /// « Orientation de l'écran » of this game (`GameOrientation` applies it to the app, SwiftUI's hosting controller included).
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { orientationChoice ?? super.supportedInterfaceOrientations }
+    private var orientationChoice: UIInterfaceOrientationMask? {
+        guard let gid = gameID, !gid.isEmpty else { return nil }
+        return GameOrientation.mask(row: GameSettingsFile.effective(gid, "rotation")?.value)
+    }
+
     override func loadView() {
         let root = UIView()
         root.backgroundColor = .black
@@ -129,9 +137,19 @@ final class GameScreenController: UIViewController {
         // a hardware controller coming or going changes what the phone shows while the picture is on a TV
         observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.updateTvCover() })
         observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.updateTvCover() })
-        // the system may reset the audio session after an interruption: set again when the app becomes active
-        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in GameAudioSession.configure() })
+        // the audio session is set again by `GameLifecycle` (the return to the app, an interruption, iOS's audio service restarted)
+        // a new audio route has its own channel maximum: the channel preference is set again (removed in teardown)
+        observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            // a configuration change of the same route (which setting the preference itself may cause) is not a new route
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if let raw, AVAudioSession.RouteChangeReason(rawValue: raw) == .routeConfigurationChange { return }
+            GameAudioSession.routeChanged(gameID: self?.gameID)
+        })
         observers.append(nc.addObserver(forName: .hyperCoreCounterModeChanged, object: nil, queue: .main) { [weak self] _ in self?.hideNativeFpsLabel() })
+        // the gear's menu changed a setting the app keeps too (front_pad.m)
+        observers.append(nc.addObserver(forName: Notification.Name("DmFrontSettingChanged"), object: nil, queue: .main) { [weak self] note in
+            InGameLiveBridge.frontSettingChanged(note.userInfo, gameID: self?.gameID)
+        })
         observers.append(nc.addObserver(forName: .coolBoostStateChanged, object: nil, queue: .main) { [weak self] note in
             guard let self, let info = note.userInfo else { return }
             if let fpsCap = info["fpsCap"] as? Int {
@@ -143,11 +161,12 @@ final class GameScreenController: UIViewController {
                 }
             }
         })
-        if Self.debugPlayer { startDebug() } else { lifecycle = GameLifecycle() }
+        if Self.debugPlayer { startDebug() } else { lifecycle = GameLifecycle(gameID: gameID) }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        GameOrientation.apply(orientationChoice)
         if Self.debugPlayer, ProcessInfo.processInfo.arguments.contains("-debugTV"), let phone = view.window?.windowScene {
             ExternalDisplay.shared.useDebugDisplay(phone)   // the phone's own scene plays the external display
         }
@@ -163,7 +182,14 @@ final class GameScreenController: UIViewController {
         guard !tornDown else { return }
         tornDown = true
         if Self.current === self { Self.current = nil }
+        // not now either (see below): the turn lays the windows out.  A game screen opened meanwhile has its own choice
+        DispatchQueue.main.async {
+            guard Self.current == nil else { return }
+            GameOrientation.apply(nil)
+            GameAudioSession.deactivate()   // the music of another app plays again
+        }
         lifecycle?.stop(); lifecycle = nil
+        Engine.stopHostCapture()   // a game that ended by itself; after Quit the host is gone
         ExternalDisplay.shared.end(self)
         padTimer?.invalidate(); padTimer = nil
         telemetryTimer?.invalidate(); telemetryTimer = nil
@@ -185,6 +211,14 @@ final class GameScreenController: UIViewController {
 
     // MARK: The touch gamepad
 
+    /// The engine's vibration output (`haptics_apple.m`: the game's rumble on the phone and on the controllers). The engine's own screen starts it
+    /// (`front_ios.m`, just before the pad); the host the app loads does not carry that screen, so no vibration of a game was ever played.
+    /// Before the pad: the controllers it finds are told to an output that must be there. Does nothing until the boot has loaded the host, nor twice.
+    private func startRumble() {
+        guard let p = "dm_haptics_apple_init".withCString({ ibuilder_host_symbol($0) }) else { return }
+        unsafeBitCast(p, to: (@convention(c) () -> Void).self)()
+    }
+
     private func tryMakePad() {
         if onDisplay, !syncedTVToHost,
            "dm_front_set_layer".withCString({ ibuilder_host_symbol($0) }) != nil {
@@ -193,6 +227,7 @@ final class GameScreenController: UIViewController {
         }
         if pad != nil || padRefused { padTimer?.invalidate(); padTimer = nil; return }
         if onDisplay { updateTvCover() }   // the menu button needs the host, which the boot loads a moment after the window
+        startRumble()
         let b = view.bounds
         var why: Int32 = 0
         guard let raw = gameapp_pad_create(Double(b.width), Double(b.height), &why) else {
@@ -220,6 +255,7 @@ final class GameScreenController: UIViewController {
         }   // the picture may be on a TV
         if let toggleButton { view.bringSubviewToFront(toggleButton) }
         model?.padUp = true
+        InGameLiveBridge.tellHostCounter(gameID: gameID)
         hideNativeFpsLabel()
         updateTvCover()
         view.setNeedsLayout()
@@ -245,20 +281,50 @@ final class GameScreenController: UIViewController {
         // cropped (the engine centres its picture in whatever drawable it gets); stretch: the full screen, the drawable keeping the picture's shape
         view.clipsToBounds = true
         let mode = InGameLiveBridge.appPictureMode(gameID: gameID), aspect = InGameLiveBridge.pictureAspect()
-        game.stretchedAspect = PictureFitFallback.stretches(mode, in: b) ? aspect : 0
-        game.frame = PictureFitFallback.frame(in: b, mode: mode, aspect: aspect)
+        var hostPicture = CGRect.zero
         if let pad {
             let i = view.safeAreaInsets
             var rect = [Double](repeating: 0, count: 4)
-            // the host lays its controls out for this window and the safe area; the picture's rectangle it answers is not used
-            // here: the engine's present (or MetalFX's A1 pillarbox) already centres the 16:9 image inside the full-screen drawable
+            // the host lays its controls out for this window and the safe area, and answers where it reads the touches on the picture
             if gameapp_pad_layout(Unmanaged.passUnretained(pad).toOpaque(), Double(b.width), Double(b.height),
-                                  Double(i.top), Double(i.left), Double(i.bottom), Double(i.right), &rect) != 0, pad.frame.isEmpty {
-                pad.frame = b
+                                  Double(i.top), Double(i.left), Double(i.bottom), Double(i.right), &rect) != 0 {
+                hostPicture = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+                if pad.frame.isEmpty { pad.frame = b }
             }
             hideNativeFpsLabel()
         }
+        if b.height > b.width, hostPicture.width > 0, hostPicture.height > 0 {
+            // held upright: the host puts the picture above its controls and reads the touches there, while a full-screen drawable centres it lower, under
+            // the buttons.  In landscape both agree: the engine's present (or MetalFX's A1 pillarbox) centres the image in the full-screen drawable
+            game.stretchedAspect = 0
+            game.frame = hostPicture
+        } else if let vp = customLandscapeViewport(in: b, aspect: aspect) {
+            game.stretchedAspect = 0
+            game.frame = vp
+        } else {
+            game.stretchedAspect = PictureFitFallback.stretches(mode, in: b) ? aspect : 0
+            game.frame = PictureFitFallback.frame(in: b, mode: mode, aspect: aspect)
+        }
         if let toggleButton { toggleButton.frame = CGRect(x: 16 + view.safeAreaInsets.left, y: b.height - 60 - view.safeAreaInsets.bottom, width: 170, height: 36) }
+    }
+
+    private func customLandscapeViewport(in b: CGRect, aspect: CGFloat) -> CGRect? {
+        guard b.width > b.height else { return nil }
+        let envOrSetting: (String, String) -> String? = { envKey, settingKey in
+            if let p = getenv(envKey) {
+                let s = String(cString: p)
+                if !s.isEmpty { return s }
+            }
+            if let gid = self.gameID, !gid.isEmpty {
+                return GameSettingsFile.effective(gid, settingKey)?.value
+            }
+            return nil
+        }
+        guard envOrSetting("DM_VIEWPORT_CUSTOM", "viewport_custom") == "1" else { return nil }
+        let scale = envOrSetting("DM_VIEWPORT_SCALE", "viewport_scale").flatMap(Double.init).map { CGFloat($0) } ?? 1.0
+        let x = envOrSetting("DM_VIEWPORT_X", "viewport_x").flatMap(Double.init).map { CGFloat($0) } ?? 0.0
+        let y = envOrSetting("DM_VIEWPORT_Y", "viewport_y").flatMap(Double.init).map { CGFloat($0) } ?? 0.0
+        return PictureFitFallback.customLandscapeFrame(in: b, scale: scale, x: x, y: y, aspect: aspect)
     }
 
     // MARK: The picture on an external display (External/ExternalDisplay.swift)
@@ -454,6 +520,9 @@ final class GameScreenController: UIViewController {
     }
 
     // MARK: Quit
+
+    /// The gear's « Quitter » asks: a controller must not drive the menu behind the question.
+    var asksToQuit: Bool { presentedViewController is UIAlertController }
 
     private func askToQuit() {
         guard presentedViewController == nil else { return }

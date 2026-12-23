@@ -30,9 +30,9 @@ enum QualityAdvisor {
                 title: String(localized: "Le GPU peine"), logTitle: "Le GPU peine",
                 detail: String(localized: "La dernière partie a dépassé \(String(format: "%.0f", p95)) ms de GPU sur 5 % des images. Limiter ce jeu à 30 images par seconde."),
                 rows: [("fps", "30")])
-        } else if GameSettingsFile.screenIs120Hz, GameSettingsFile.autoTuneAllows40(gameID) {
+        } else if GameSettingsFile.screenIs120Hz, allows40Advice(for: gameID) {
             // advised where 40 applies: the build's own 40 (GameSettingsFile.fps40Games), or the engine's generic 40 on a game that presents
-            // at the display's rate (`present_interval display`); other games keep their own rate, so it is not advised to them
+            // at the display's rate (`present_interval display`) without an `fps_target > 40` unlocked by the table (C2-C-4.4)
             candidate = Advice(
                 title: String(localized: "40 images par seconde"), logTitle: "40 images par seconde",
                 detail: String(localized: "Cet écran va à 120 Hz : 40 images par seconde y sont régulières (une image sur trois) et chauffent moins que 60."),
@@ -47,14 +47,28 @@ enum QualityAdvisor {
         return advice
     }
 
-    /// Reads GPU p95 from live `PerfMeter` when still in memory, otherwise falls back to the persisted
-    /// `last_session.json` (quitting a game terminates the process on iOS, clearing `PerfMeter.shared`).
-    private static func measuredGpuP95(for gameID: String) -> Double? {
-        if PerfMeter.shared.lastGameID?.caseInsensitiveCompare(gameID) == .orderedSame,
-           let p95 = PerfMeter.shared.p95, PerfMeter.shared.count >= 120 {
-            return p95
+    /// True when 40 fps can be advised for `gameID` on a 120 Hz display (C2-C-4.4):
+    /// natively supported 40 fps, or `present_interval display` without a table-unlocked `fps_target > 40`.
+    static func allows40Advice(for gameID: String, documentsDir: URL = Engine.documents, bundleDir: URL? = Bundle.main.bundleURL) -> Bool {
+        if GameSettingsFile.natively40(gameID) { return true }
+        guard let text = UnrealGameDetector.gameTsvText(titleID: gameID, documentsDir: documentsDir, bundleDir: bundleDir) else {
+            return false
         }
-        return SessionTelemetryStore.load(titleID: gameID, documentsDir: Engine.documents)?.gpuP95ForAdvice
+        return allowsGeneric40(gameTsv: text)
+    }
+
+    nonisolated static func allowsGeneric40(gameTsv text: String) -> Bool {
+        guard UnrealGameDetector.gameTsvPresentsAtDisplayRate(text) else { return false }
+        if let target = UnrealGameDetector.gameTsvFpsTarget(text), target > 40 {
+            return false
+        }
+        return true
+    }
+
+    /// Reads GPU p95 from the full persisted session (`last_session.json`, C2-C-2.22),
+    /// avoiding `PerfMeter.shared`'s 300-frame (~5 s) exit-menu window.
+    private static func measuredGpuP95(for gameID: String) -> Double? {
+        SessionTelemetryStore.load(titleID: gameID, documentsDir: Engine.documents)?.gpuP95ForAdvice
     }
 
     /// Writes exactly the advice's rows.  Returns the line to show.

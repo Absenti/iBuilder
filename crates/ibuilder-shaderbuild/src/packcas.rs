@@ -20,7 +20,7 @@
 //! that the build writes it again). The zstd frames carry a content checksum.
 //!
 //! **Bounded growth.** With a limit (`set_limit`, the pipeline's `shader_cache_gib`) the pack is
-//! compacted (least recently used dropped) when it passes the limit by a quarter, and on open.
+//! compacted (least recently used dropped) when it passes the limit by a quarter: by an insert, and at the end of a build.
 
 use crate::cache::{Meta, encode, entry_can_supply_tables, pack_frame, write_atomic};
 use sha2::{Digest, Sha256};
@@ -32,11 +32,13 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PACK_MAGIC: &[u8; 8] = b"DMSBCASP";
 const PACK_VERSION: u32 = 1;
+/// Uncompressed `DMSBCAS1` payload record: used when the cache is discarded at the end of the build (`shader_cache_keep=0`).
+const PACK_VERSION_RAW: u32 = 2;
 const IDX_MAGIC: &[u8; 8] = b"DMSBIDX2";
 const MAX_ENTRY_BYTES: usize = 64 << 20;
 /// the largest record (header + zstd frame) a pack may hold: a zstd frame of `MAX_ENTRY_BYTES` plus slack
@@ -178,8 +180,12 @@ pub struct PackCas {
     pack_written: AtomicU64,
     idx_written: AtomicU64,
     compactions: AtomicU64,
+    /// a compaction that failed was said in the log (once per store)
+    compact_failed: AtomicBool,
     /// 0 = the wall clock; a test sets it
     clock: AtomicU64,
+    /// true = zstd-compressed records (PACK_VERSION=1); false = raw uncompressed records (PACK_VERSION_RAW=2)
+    compress: AtomicBool,
     /// the index was rebuilt from the pack on open (it was missing, damaged or stale)
     rebuilt: bool,
 }
@@ -211,7 +217,9 @@ impl PackCas {
             .write(true)
             .open(&pack_path)?;
         let file_len = file.metadata()?.len();
-        let (mut entries, idx_records, torn) = match load_index(&idx_path, file_len) {
+        let index =
+            load_index(&idx_path, file_len).filter(|l| index_is_of(&l.entries, &file, file_len));
+        let (mut entries, idx_records, torn) = match index {
             Some(l) => (l.entries, l.records, l.torn),
             None => (HashMap::new(), 0, true),
         };
@@ -248,7 +256,9 @@ impl PackCas {
             pack_written: AtomicU64::new(0),
             idx_written: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
+            compact_failed: AtomicBool::new(false),
             clock: AtomicU64::new(0),
+            compress: AtomicBool::new(true),
             rebuilt,
         };
         {
@@ -265,17 +275,13 @@ impl PackCas {
         Ok(cas)
     }
 
-    /// The pack's bound in bytes (0 = unbounded): past it by a quarter an insert compacts, and so does this call when the pack already is
+    /// The pack's bound in bytes (0 = unbounded): past it by a quarter an insert compacts, and so does `compact_if_over_limit`.
+    /// The quarter is what keeps a full cache from being rewritten at each build. This call drops nothing: a build sets the limit before its lookups, and a paused build's pack is past it
+    /// with the very shaders the lookups are about to find (and pin).
     pub fn set_limit(&self, max_bytes: u64) {
-        let over = {
-            let mut st = self.inner.lock().unwrap();
-            st.limit = max_bytes;
-            st.next_compact_at = max_bytes.saturating_add(max_bytes / 4);
-            max_bytes > 0 && st.end_offset > max_bytes
-        };
-        if over {
-            let _ = self.compact(max_bytes);
-        }
+        let mut st = self.inner.lock().unwrap();
+        st.limit = max_bytes;
+        st.next_compact_at = max_bytes.saturating_add(max_bytes / 4);
     }
 
     pub fn len(&self) -> usize {
@@ -383,7 +389,7 @@ impl PackCas {
                 return corrupt("bad delta pack magic");
             }
             let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-            if ver != PACK_VERSION {
+            if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
                 return corrupt("bad delta pack version");
             }
             let dlen = u16::from_le_bytes(hdr[12..14].try_into().unwrap()) as usize;
@@ -577,6 +583,11 @@ impl PackCas {
     }
 
     /// Inserts `digest` and pins it atomically under the same lock before any auto-compaction can run.
+    /// Controls whether newly written records are zstd-compressed (`true`, default) or stored raw (`false`, for transient builds).
+    pub fn set_compress(&self, compress: bool) {
+        self.compress.store(compress, Ordering::Relaxed);
+    }
+
     pub fn put_pinned(
         &self,
         digest: &str,
@@ -601,8 +612,12 @@ impl PackCas {
             return corrupt("digest too long");
         }
         // compressed outside the lock: the workers do not wait for each other's zstd
-        let compressed = pack_frame(&payload)?;
-        let record = encode_record(digest, &compressed);
+        let record = if self.compress.load(Ordering::Relaxed) {
+            let compressed = pack_frame(&payload)?;
+            encode_record_version(PACK_VERSION, digest, &compressed)
+        } else {
+            encode_record_version(PACK_VERSION_RAW, digest, &payload)
+        };
         let now = self.now();
         let new_has_tables = entry_can_supply_tables(meta, files.iter().map(|(n, _)| n.as_str()));
         let mut st = self.inner.lock().unwrap();
@@ -718,11 +733,11 @@ impl PackCas {
         st.next_compact_at = st.limit.saturating_add(st.limit / 4);
     }
 
-    /// Compacts the pack to its configured limit if currently over it.
+    /// Compacts the pack to its configured limit when it is past it by a quarter (as an insert does).
     pub fn compact_if_over_limit(&self) -> io::Result<(usize, u64)> {
         let mut st = self.inner.lock().unwrap();
         let limit = st.limit;
-        if limit > 0 && st.end_offset > limit {
+        if limit > 0 && st.end_offset > st.next_compact_at {
             self.compact_locked(&mut st, limit)
         } else {
             Ok((0, st.end_offset))
@@ -736,6 +751,22 @@ impl PackCas {
     }
 
     fn compact_locked(&self, st: &mut Inner, max_bytes: u64) -> io::Result<(usize, u64)> {
+        let r = self.compact_now(st, max_bytes);
+        if let Err(e) = &r {
+            // a drive too full for the copy, most of the time: every insert that follows would write it again (gigabytes each) and fail the same way. The next try is a quarter of
+            // the limit further on, or at the end of the build (`clear_pins`)
+            st.next_compact_at = st.end_offset.saturating_add((st.limit / 4).max(1));
+            if !self.compact_failed.swap(true, Ordering::Relaxed) {
+                ibuilder_pipeline::diag::log_line(&format!(
+                    "shader cache: {} could not be cut back to its limit ({e}): it is kept as it is and grows by a quarter of the limit before the next try",
+                    self.pack_path.display()
+                ));
+            }
+        }
+        r
+    }
+
+    fn compact_now(&self, st: &mut Inner, max_bytes: u64) -> io::Result<(usize, u64)> {
         if st.end_offset <= max_bytes {
             return Ok((0, st.end_offset));
         }
@@ -773,8 +804,15 @@ impl PackCas {
         let tmp_pack = self.pack_path.with_extension("pack.tmp");
         let mut kept = HashMap::new();
         let mut out_off = 0u64;
-        let written = (|| -> io::Result<()> {
-            let mut dst = io::BufWriter::with_capacity(4 << 20, File::create(&tmp_pack)?);
+        // open for reading too: this handle is the pack's once it is renamed, so nothing that can fail is left between the rename and the new offsets
+        let written = (|| -> io::Result<File> {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_pack)?;
+            let mut dst = io::BufWriter::with_capacity(4 << 20, file);
             let mut buf = Vec::new();
             for (digest, entry) in keep_list {
                 buf.resize(entry.total_len as usize, 0);
@@ -797,23 +835,22 @@ impl PackCas {
                 );
                 out_off += entry.total_len;
             }
-            dst.flush()
+            dst.into_inner().map_err(|e| e.into_error())
         })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp_pack);
-            return Err(e);
-        }
-        fs::rename(&tmp_pack, &self.pack_path).inspect_err(|_| {
+        let new_pack = written.inspect_err(|_| {
             let _ = fs::remove_file(&tmp_pack);
         })?;
-        // The pack on disk now has new offsets: drop the old append handle immediately so a failed save_index forces a full index rewrite on the next flush instead of appending to stale offsets.
+        // The new pack has other offsets: the old index goes first, and its append handle with it. A kill between the two renames then finds no index and scans the pack, instead of
+        // believing offsets of the old one; a failed save_index makes the next flush write the index whole. An index that cannot be removed keeps the old pack too.
         st.idx = None;
-        st.file = Arc::new(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.pack_path)?,
-        );
+        match fs::remove_file(&self.idx_path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => fs::rename(&tmp_pack, &self.pack_path),
+        }
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_pack);
+        })?;
+        st.file = Arc::new(new_pack);
         st.end_offset = out_off;
         st.entries = kept;
         st.dirty = 0;
@@ -847,15 +884,20 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_record(digest: &str, compressed: &[u8]) -> Vec<u8> {
+    encode_record_version(PACK_VERSION, digest, compressed)
+}
+
+fn encode_record_version(version: u32, digest: &str, body: &[u8]) -> Vec<u8> {
     let db = digest.as_bytes();
-    let mut out = Vec::with_capacity(REC_FIXED + db.len() + compressed.len());
+    let mut out = Vec::with_capacity(REC_FIXED + db.len() + body.len());
     out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&PACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(db.len() as u16).to_le_bytes());
     out.extend_from_slice(db);
-    out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-    out.extend_from_slice(compressed);
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(body);
     out
 }
 
@@ -891,7 +933,8 @@ fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
     if c.take(8, "short record")? != PACK_MAGIC {
         return corrupt("bad pack magic");
     }
-    if c.u32("short record")? != PACK_VERSION {
+    let ver = c.u32("short record")?;
+    if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
         return corrupt("bad pack version");
     }
     let dlen = c.u16("short record")? as usize;
@@ -900,8 +943,14 @@ fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
     }
     let clen = c.u64("truncated pack")?;
     let clen = usize::try_from(clen).map_err(|_| PackError::Corrupt("short zstd frame"))?;
-    let zbytes = c.take(clen, "short zstd frame")?;
-    crate::cache::unpack_frame(zbytes, MAX_ENTRY_BYTES)
+    let body = c.take(clen, "short zstd frame")?;
+    if ver == PACK_VERSION_RAW {
+        if body.len() > MAX_ENTRY_BYTES {
+            return corrupt("raw record exceeds max entry size");
+        }
+        return Ok(body.to_vec());
+    }
+    crate::cache::unpack_frame(body, MAX_ENTRY_BYTES)
         .map_err(|_| PackError::Corrupt("zstd frame does not decode"))
 }
 
@@ -986,7 +1035,8 @@ fn parse_record_at(file: &File, off: u64, file_len: u64, now: u64) -> Option<(St
     if file.read_exact_at(&mut hdr, off).is_err() || &hdr[..8] != PACK_MAGIC {
         return None;
     }
-    if u32::from_le_bytes(hdr[8..12].try_into().unwrap()) != PACK_VERSION {
+    let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
         return None;
     }
     let dlen = u16::from_le_bytes(hdr[12..14].try_into().unwrap()) as usize;
@@ -1086,6 +1136,18 @@ fn save_index(path: &Path, entries: &HashMap<String, IndexEntry>) -> io::Result<
     }
     write_atomic(path, &out)?;
     Ok(out.len() as u64)
+}
+
+/// Whether the index is this pack's: its first and its last entry are where it says. An index of the pack before a compaction fails at the last one, every record after the first dropped one
+/// having moved (an app killed between the two files left such a pair behind)
+fn index_is_of(entries: &HashMap<String, IndexEntry>, pack: &File, pack_len: u64) -> bool {
+    let there = |(digest, e): (&String, &IndexEntry)| {
+        parse_record_at(pack, e.offset, pack_len, 0)
+            .is_some_and(|(d, r)| d == *digest && r.total_len == e.total_len)
+    };
+    let at = |x: &(&String, &IndexEntry)| x.1.offset;
+    entries.iter().min_by_key(at).is_none_or(there)
+        && entries.iter().max_by_key(at).is_none_or(there)
 }
 
 struct LoadedIndex {
@@ -1509,9 +1571,10 @@ mod tests {
         assert_eq!(cas.get(&last).unwrap().unwrap().1[0].1, payload(399));
         assert!(cas.get(&format!("{:064x}", 0)).unwrap().is_none());
         drop(cas);
-        // a smaller limit on the next open compacts at once
+        // a smaller limit on the next open: the end of the build compacts
         let cas = PackCas::open(&dir, "c").unwrap();
         cas.set_limit(20_000);
+        cas.compact_if_over_limit().unwrap();
         assert!(cas.bytes_on_disk() <= 20_000 + 4096);
         assert!(cas.get(&last).unwrap().is_some());
         let _ = fs::remove_dir_all(&dir);
@@ -1656,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_save_index_after_pack_rename_invalidates_idx_handle() {
+    fn an_index_that_cannot_be_removed_stops_the_compaction() {
         let dir = tmpdir("idx-inval");
         let cas = PackCas::open(&dir, "c").unwrap();
         let payload = |i: u32| -> Vec<u8> {
@@ -1673,18 +1736,20 @@ mod tests {
             cas.put(&format!("{i:064x}"), &meta(), &[("f".into(), payload(i))])
                 .unwrap();
         }
-        // Make save_index fail on rename by replacing idx_path with a non-empty directory.
+        // Neither the old index can be removed nor a new one written: a non-empty directory is in its place. The pack stays as it was.
         fs::remove_file(&cas.idx_path).unwrap();
         fs::create_dir(&cas.idx_path).unwrap();
         fs::write(cas.idx_path.join("block"), b"x").unwrap();
         let err = cas.compact(4_000);
         assert!(
             err.is_err(),
-            "save_index must fail when idx_path is a non-empty directory"
+            "an index that cannot be removed stops the compaction"
         );
+        assert_eq!(cas.len(), 4);
+        assert!(!cas.pack_path.with_extension("pack.tmp").exists());
         assert!(
             cas.inner.lock().unwrap().idx.is_none(),
-            "st.idx must be invalidated immediately after pack rename if save_index fails"
+            "the append handle goes with the index"
         );
         // Removing the obstruction lets flush() rewrite the clean index from in-memory entries.
         fs::remove_dir_all(&cas.idx_path).unwrap();
@@ -1696,6 +1761,64 @@ mod tests {
             !reopened.was_rebuilt(),
             "reopened pack should trust the rewritten index"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A kill (or a full drive) after the compacted pack took the old one's place and before its index is written: the index of the old pack must not be read against the new one
+    #[test]
+    fn a_kill_between_the_compacted_pack_and_its_index_leaves_no_stale_index() {
+        let dir = tmpdir("compact-kill");
+        let cas = PackCas::open(&dir, "c").unwrap();
+        let payload = |i: u32| -> Vec<u8> {
+            let mut x = i.wrapping_mul(1664525).wrapping_add(1013904223);
+            (0..3000)
+                .map(|_| {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        for i in 0..6u32 {
+            cas.clock.store(100 + i as u64, Ordering::Relaxed);
+            cas.put(&format!("{i:064x}"), &meta(), &[("f".into(), payload(i))])
+                .unwrap();
+            if i == 1 {
+                cas.inner.lock().unwrap().idx = None; // the index log stops at two entries: it stays shorter than the compacted pack
+            }
+        }
+        let old_index = fs::read(&cas.idx_path).unwrap();
+        // the new index cannot be written: a folder is where its temporary file goes
+        let mut tmp = cas.idx_path.as_os_str().to_owned();
+        tmp.push(crate::cache::tmp_suffix());
+        fs::create_dir(PathBuf::from(tmp)).unwrap();
+        assert!(cas.compact(16_000).is_err());
+        assert!(
+            !cas.idx_path.exists(),
+            "the old index went before the old pack"
+        );
+        let whole = |c: &PackCas| {
+            assert_eq!(c.len(), 5, "the oldest entry was dropped, no other");
+            for i in 1..6u32 {
+                let (_, files) = c.get(&format!("{i:064x}")).unwrap().unwrap();
+                assert_eq!(files[0].1, payload(i));
+            }
+        };
+        whole(&cas); // the running build reads the new pack at the new offsets
+        // what a kill at this point leaves on the drive, and what one left before the index went first
+        for stale in [None, Some(old_index)] {
+            let after = tmpdir("compact-kill-after");
+            fs::copy(&cas.pack_path, after.join("cas-c.pack")).unwrap();
+            if let Some(idx) = stale {
+                fs::write(after.join("cas-c.idx"), idx).unwrap();
+            }
+            let back = PackCas::open(&after, "c").unwrap();
+            assert!(back.was_rebuilt());
+            whole(&back);
+            drop(back);
+            assert!(!PackCas::open(&after, "c").unwrap().was_rebuilt());
+            let _ = fs::remove_dir_all(&after);
+        }
+        drop(cas);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1850,6 +1973,91 @@ mod tests {
         assert!(cas.import_delta(&bad_delta).is_err());
         assert_eq!(cas.len(), 1);
         assert!(cas.get(&d0).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_pack_is_not_rewritten_at_each_build() {
+        let dir = tmpdir("full-pack");
+        let body: Vec<u8> = (0..2000u32)
+            .map(|j| (j.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        {
+            let cas = PackCas::open(&dir, "c").unwrap();
+            cas.set_compress(false);
+            for i in 0..10u32 {
+                cas.put(&format!("{i:064x}"), &meta(), &[("f".into(), body.clone())])
+                    .unwrap();
+            }
+        }
+        let cas = PackCas::open(&dir, "c").unwrap();
+        let size = cas.bytes_on_disk();
+        // past the limit by less than a quarter: kept as it is, at the open and at the end of the build
+        cas.set_limit(size * 9 / 10);
+        cas.clear_pins();
+        cas.compact_if_over_limit().unwrap();
+        assert_eq!((cas.compactions(), cas.len()), (0, 10));
+        // past it by more: cut back to the limit, once
+        cas.set_limit(size / 2);
+        assert_eq!(
+            (cas.compactions(), cas.len()),
+            (0, 10),
+            "not by the limit alone"
+        );
+        cas.compact_if_over_limit().unwrap();
+        assert_eq!(cas.compactions(), 1);
+        cas.compact_if_over_limit().unwrap();
+        assert_eq!(cas.compactions(), 1);
+        assert!(cas.bytes_on_disk() <= size / 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C2-C-1.32: a compaction that fails (a full drive; here a folder where its copy goes) is not started again by every insert that follows
+    #[test]
+    fn a_failed_compaction_waits_for_a_quarter_of_the_limit() {
+        let dir = tmpdir("failed-compaction");
+        let cas = PackCas::open(&dir, "c").unwrap();
+        cas.set_compress(false);
+        let limit = 10_000u64;
+        cas.set_limit(limit);
+        fs::create_dir_all(dir.join("cas-c.pack.tmp")).unwrap();
+        let put = |i: u32| {
+            cas.put(
+                &format!("{i:064x}"),
+                &meta(),
+                &[("f".into(), vec![i as u8; 1000])],
+            )
+            .unwrap();
+            let st = cas.inner.lock().unwrap();
+            (st.end_offset, st.next_compact_at)
+        };
+        // the first insert past the limit by a quarter tries, fails, and says when the next try is
+        let mut i = 0;
+        let (end, next) = loop {
+            let r = put(i);
+            i += 1;
+            if r.0 > limit + limit / 4 {
+                break r;
+            }
+        };
+        assert_eq!(next, end + limit / 4);
+        assert!(cas.compact_failed.load(Ordering::Relaxed));
+        assert_eq!(
+            put(i),
+            (end + (end / u64::from(i)), next),
+            "not tried again"
+        );
+        assert_eq!((cas.compactions(), cas.len()), (0, i as usize + 1));
+        // room again: the next try is the one that was put off, and nothing was lost meanwhile
+        fs::remove_dir(dir.join("cas-c.pack.tmp")).unwrap();
+        while cas.compactions() == 0 {
+            i += 1;
+            assert!(i < 40);
+            let (end, _) = put(i);
+            assert!(end <= next || cas.compactions() == 1);
+        }
+        assert!(cas.bytes_on_disk() <= limit);
+        assert!(cas.get(&format!("{i:064x}")).unwrap().is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

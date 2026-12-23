@@ -7,6 +7,9 @@
 "CFBundleName" = "iBuilderNX";
 
 /* Support/Info.plist */
+"NSBluetoothAlwaysUsageDescription" = "iBuilderNX utilise le Bluetooth pour connecter les manettes Nintendo Switch 2 (Joy-Con 2 et Pro Controller 2).";
+
+/* Support/Info.plist */
 "NSLocalNetworkUsageDescription" = "iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.";
 
 /* Support/Info.plist */

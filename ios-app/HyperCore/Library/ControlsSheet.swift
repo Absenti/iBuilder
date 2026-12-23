@@ -24,6 +24,19 @@ struct ControlsSheet: View {
     private typealias L = ControllerMapLogic
     private var fileURL: URL { L.url(gameDir: Engine.gameDir(titleId)) }
 
+    /// What the row or the tile that opens it says: the buttons' layout of `controller_map.json` (every controller), « + manettes » when the in-game menu set some per controller
+    static func line(titleId: String) -> String {
+        let root = L.root(try? Data(contentsOf: L.url(gameDir: Engine.gameDir(titleId))))
+        let base: String
+        switch L.preset(of: L.map(root: root)) {
+        case .standard?: base = String(localized: "Standard")
+        case .swapAB?: base = String(localized: "A/B inversés")
+        case .swapABXY?: base = String(localized: "A/B + X/Y")
+        case nil: base = String(localized: "Perso")
+        }
+        return L.modelEntries(root: root).isEmpty ? base : String(localized: "\(base) + manettes")
+    }
+
     var body: some View {
         ZStack {
             Theme.sheet.ignoresSafeArea()
@@ -69,7 +82,7 @@ struct ControlsSheet: View {
     private var note: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "info.circle").font(.system(size: 13, weight: .semibold)).foregroundStyle(gameAccent)
-            Text("Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons.")
+            Text("Appliqué au prochain lancement du jeu. Le menu en jeu « Reconfigurer les boutons » modifie les mêmes boutons.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -179,7 +192,7 @@ struct ControlsSheet: View {
                         Image(systemName: "hand.draw").font(.system(size: 15, weight: .semibold)).foregroundStyle(gameAccent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Modifier la disposition").font(Theme.body(14, .semibold)).foregroundStyle(Theme.text)
-                            Text("Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Edit controls » modifie la même disposition.")
+                            Text("Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Modifier les contrôles » modifie la même disposition.")
                                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .multilineTextAlignment(.leading)

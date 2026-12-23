@@ -16,6 +16,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAGIC: &[u8; 8] = b"SSMEMO02"; // 02: pair kinds (geo, mesh, cover) and deferred trees (nxnative 34a7b06)
 
+/// Exact byte offsets of one shader's control section and code area inside a committed `SSMEMO02` `.job` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoSpan {
+    pub ctl_off: u64,
+    pub nctl: u32,
+    pub code_off: u64,
+    pub ncode: u32,
+}
+
 pub struct JobMemo {
     folder: PathBuf,
     pub hits: AtomicUsize,
@@ -54,13 +63,22 @@ impl JobMemo {
 
     /// The result of a finished job, or None (absent or damaged: the job runs again). The file is decoded as it is read: a job's result is never held twice (raw bytes and decoded).
     pub fn get(&self, key: &str) -> Option<Vec<FileResult>> {
+        self.get_with_spans(key).map(|(v, _, _)| v)
+    }
+
+    /// Like [`Self::get`], also returning the committed `.job` file path and per-shader byte spans
+    /// inside that file so the split can read shader bytes directly instead of duplicating them into `Spill`.
+    pub fn get_with_spans(
+        &self,
+        key: &str,
+    ) -> Option<(Vec<FileResult>, PathBuf, Vec<Vec<MemoSpan>>)> {
         let p = self.path(key);
         let f = fs::File::open(&p).ok()?;
         let len = f.metadata().ok()?.len();
-        match decode_from(std::io::BufReader::with_capacity(64 << 10, f), len) {
-            Some(v) => {
+        match decode_from_with_spans(std::io::BufReader::with_capacity(64 << 10, f), len) {
+            Some((v, spans)) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(v)
+                Some((v, p, spans))
             }
             None => {
                 let _ = fs::remove_file(&p);
@@ -70,24 +88,40 @@ impl JobMemo {
     }
 
     /// Keeps a finished job's result. The file is encoded as it is written: the result is not copied into one more buffer first.
-    pub fn put(&self, key: &str, value: &[FileResult]) {
+    /// Returns `true` if the `.job` file was atomically committed on disk, `false` if writing or renaming failed (e.g. disk full).
+    pub fn put(&self, key: &str, value: &[FileResult]) -> bool {
+        self.put_with_spans(key, value).is_some()
+    }
+
+    /// Like [`Self::put`], returning `Some((path, spans))` iff the `.job` file was flushed and
+    /// atomically renamed into place. Returns `None` on I/O failure so callers can fall back to `Spill`.
+    pub fn put_with_spans(
+        &self,
+        key: &str,
+        value: &[FileResult],
+    ) -> Option<(PathBuf, Vec<Vec<MemoSpan>>)> {
         let path = self.path(key);
         let tmp = self.folder.join(format!(
             "{key}.job.tmp-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
-        let r = (|| -> std::io::Result<()> {
+        let r = (|| -> std::io::Result<Vec<Vec<MemoSpan>>> {
             let mut w = std::io::BufWriter::with_capacity(64 << 10, fs::File::create(&tmp)?);
-            encode_to(&mut w, value)?;
+            let spans = encode_to_with_spans(&mut w, value)?;
             w.flush()?;
             drop(w);
-            fs::rename(&tmp, &path)
+            fs::rename(&tmp, &path)?;
+            Ok(spans)
         })();
-        if r.is_err() {
-            let _ = fs::remove_file(&tmp); // a full drive: the job just is not kept
-        }
         self.runs.fetch_add(1, Ordering::Relaxed);
+        match r {
+            Ok(spans) => Some((path, spans)),
+            Err(_) => {
+                let _ = fs::remove_file(&tmp); // a full drive: the job just is not kept
+                None
+            }
+        }
     }
 
     /// Computes a deterministic fingerprint over the split's input identity (version, game id, and
@@ -168,13 +202,16 @@ pub(crate) fn write_atomic(
 struct W<'a, T: Write> {
     out: &'a mut T,
     err: Option<std::io::Error>,
+    pos: u64,
 }
 impl<T: Write> W<'_, T> {
     fn raw(&mut self, b: &[u8]) {
-        if self.err.is_none()
-            && let Err(e) = self.out.write_all(b)
-        {
-            self.err = Some(e);
+        if self.err.is_none() {
+            if let Err(e) = self.out.write_all(b) {
+                self.err = Some(e);
+            } else {
+                self.pos += b.len() as u64;
+            }
         }
     }
     fn u8(&mut self, v: u8) {
@@ -183,12 +220,14 @@ impl<T: Write> W<'_, T> {
     fn u32(&mut self, v: u32) {
         self.raw(&v.to_le_bytes())
     }
-    fn bytes(&mut self, b: &[u8]) {
+    fn bytes(&mut self, b: &[u8]) -> u64 {
         self.u32(b.len() as u32);
+        let off = self.pos;
         self.raw(b);
+        off
     }
     fn str(&mut self, s: &str) {
-        self.bytes(s.as_bytes())
+        let _ = self.bytes(s.as_bytes());
     }
 }
 
@@ -221,19 +260,40 @@ fn node<T: Write>(w: &mut W<'_, T>, n: &Node) {
 
 /// The memo file of a job's results, written to `out`
 pub fn encode_to<T: Write>(out: &mut T, rs: &[FileResult]) -> std::io::Result<()> {
-    let mut w = W { out, err: None };
+    encode_to_with_spans(out, rs).map(|_| ())
+}
+
+/// Like [`encode_to`], also returning the exact byte offsets of every shader's `(ctl, code)` payload in `out`.
+pub fn encode_to_with_spans<T: Write>(
+    out: &mut T,
+    rs: &[FileResult],
+) -> std::io::Result<Vec<Vec<MemoSpan>>> {
+    let mut w = W {
+        out,
+        err: None,
+        pos: 0,
+    };
+    let mut spans = Vec::with_capacity(rs.len());
     w.raw(MAGIC);
     w.u32(rs.len() as u32);
     for r in rs {
         w.str(&r.rel);
         w.u32(r.uniq.len() as u32);
+        let mut file_spans = Vec::with_capacity(r.uniq.len());
         for (k, s) in &r.uniq {
             w.str(k);
             w.str(&s.label);
             w.u8(s.st as u8);
-            w.bytes(&s.ctl);
-            w.bytes(&s.code);
+            let ctl_off = w.bytes(&s.ctl);
+            let code_off = w.bytes(&s.code);
+            file_spans.push(MemoSpan {
+                ctl_off,
+                nctl: s.ctl.len() as u32,
+                code_off,
+                ncode: s.code.len() as u32,
+            });
         }
+        spans.push(file_spans);
         w.u32(r.pairs.len() as u32);
         for p in &r.pairs {
             w.str(&p.a);
@@ -271,7 +331,7 @@ pub fn encode_to<T: Write>(out: &mut T, rs: &[FileResult]) -> std::io::Result<()
     }
     match w.err {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => Ok(spans),
     }
 }
 
@@ -286,6 +346,7 @@ struct R<T: Read> {
     inp: T,
     /// bytes of the file not yet read: a length field larger than this is damage, whatever it says
     left: u64,
+    pos: u64,
 }
 impl<T: Read> R<T> {
     fn take(&mut self, n: usize) -> Option<Vec<u8>> {
@@ -295,6 +356,7 @@ impl<T: Read> R<T> {
         let mut v = vec![0u8; n];
         self.inp.read_exact(&mut v).ok()?;
         self.left -= n as u64;
+        self.pos += n as u64;
         Some(v)
     }
     fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -304,6 +366,7 @@ impl<T: Read> R<T> {
         let mut b = [0u8; N];
         self.inp.read_exact(&mut b).ok()?;
         self.left -= N as u64;
+        self.pos += N as u64;
         Some(b)
     }
     fn u8(&mut self) -> Option<u8> {
@@ -312,9 +375,14 @@ impl<T: Read> R<T> {
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.fixed::<4>()?))
     }
-    fn bytes(&mut self) -> Option<Vec<u8>> {
+    fn bytes_with_off(&mut self) -> Option<(u64, Vec<u8>)> {
         let n = self.u32()? as usize;
-        self.take(n)
+        let off = self.pos;
+        let v = self.take(n)?;
+        Some((off, v))
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        Some(self.bytes_with_off()?.1)
     }
     fn str(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?).ok()
@@ -356,16 +424,30 @@ fn read_trees<T: Read>(r: &mut R<T>) -> Option<Trees> {
 
 /// A job's results from a memo file of `len` bytes, read as it is decoded; None when the file is damaged (any way)
 pub fn decode_from<T: Read>(inp: T, len: u64) -> Option<Vec<FileResult>> {
-    let mut r = R { inp, left: len };
+    decode_from_with_spans(inp, len).map(|(rs, _)| rs)
+}
+
+/// Like [`decode_from`], also returning the exact byte offsets of every shader's `(ctl, code)` inside the `SSMEMO02` stream.
+pub fn decode_from_with_spans<T: Read>(
+    inp: T,
+    len: u64,
+) -> Option<(Vec<FileResult>, Vec<Vec<MemoSpan>>)> {
+    let mut r = R {
+        inp,
+        left: len,
+        pos: 0,
+    };
     if &r.fixed::<8>()? != MAGIC {
         return None;
     }
     let n = r.u32()? as usize;
     let mut out = Vec::new();
+    let mut spans = Vec::new();
     for _ in 0..n {
         let rel = r.str()?;
         let nu = r.u32()? as usize;
         let mut uniq = Vec::new();
+        let mut file_spans = Vec::new();
         for _ in 0..nu {
             let key = r.str()?;
             let label = r.str()?;
@@ -381,8 +463,14 @@ pub fn decode_from<T: Read>(inp: T, len: u64) -> Option<Vec<FileResult>> {
                 8 => St::Rt,
                 _ => return None,
             };
-            let ctl = r.bytes()?;
-            let code = r.bytes()?;
+            let (ctl_off, ctl) = r.bytes_with_off()?;
+            let (code_off, code) = r.bytes_with_off()?;
+            file_spans.push(MemoSpan {
+                ctl_off,
+                nctl: ctl.len() as u32,
+                code_off,
+                ncode: code.len() as u32,
+            });
             uniq.push((
                 key,
                 Shader {
@@ -393,6 +481,7 @@ pub fn decode_from<T: Read>(inp: T, len: u64) -> Option<Vec<FileResult>> {
                 },
             ));
         }
+        spans.push(file_spans);
         let np = r.u32()? as usize;
         let mut pairs = Vec::new();
         for _ in 0..np {
@@ -450,7 +539,7 @@ pub fn decode_from<T: Read>(inp: T, len: u64) -> Option<Vec<FileResult>> {
     if r.left != 0 {
         return None;
     }
-    Some(out)
+    Some((out, spans))
 }
 
 pub fn decode(raw: &[u8]) -> Option<Vec<FileResult>> {
@@ -462,7 +551,7 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
+        let d = ibuilder_testkit::temp_dir().join(format!(
             "ibuilder-shadersplit-atomic-{name}-{}",
             std::process::id()
         ));
@@ -550,6 +639,86 @@ mod tests {
         assert_ne!(fp1, fp2);
         assert!(!memo.validate_or_invalidate(&fp2).unwrap());
         assert!(memo.get("k1").is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn memo_spans_match_file_bytes_and_failed_put_returns_none() {
+        let d = dir("spans");
+        let memo = JobMemo::open(&d).unwrap();
+        let results = vec![
+            FileResult {
+                rel: "Data/a.bnsh".into(),
+                uniq: vec![
+                    (
+                        "0123456789abcdef".into(),
+                        Shader::new("/Data/a.bnsh#0", St::Vs, &[1, 2, 3, 4, 5], &[10, 20, 30]),
+                    ),
+                    (
+                        "fedcba9876543210".into(),
+                        Shader::new(
+                            "/Data/a.bnsh#1",
+                            St::Ps,
+                            &[0xaa; 0x50],
+                            &(0u8..0x70).collect::<Vec<_>>(),
+                        ),
+                    ),
+                ],
+                pairs: vec![Pair::new(
+                    "0123456789abcdef",
+                    "fedcba9876543210",
+                    PairKind::Var,
+                )],
+                extra: Extra::Trees(Trees::new()),
+            },
+            FileResult::empty("Data/empty.bin"),
+            FileResult {
+                rel: "Data/b.bnsh".into(),
+                uniq: vec![(
+                    "1111222233334444".into(),
+                    Shader::new("/Data/b.bnsh#0", St::Cs, &[9; 17], &[7; 33]),
+                )],
+                pairs: vec![],
+                extra: Extra::Trees(Trees::new()),
+            },
+        ];
+
+        let (put_path, put_spans) = memo.put_with_spans("job1", &results).unwrap();
+        let (decoded, get_path, get_spans) = memo.get_with_spans("job1").unwrap();
+        assert_eq!(put_path, get_path);
+        assert_eq!(put_spans, get_spans);
+        assert_eq!(decoded.len(), results.len());
+
+        let raw = fs::read(&put_path).unwrap();
+        assert_eq!(&raw[..8], MAGIC);
+        for (fr, fspans) in results.iter().zip(&put_spans) {
+            assert_eq!(fr.uniq.len(), fspans.len());
+            for ((_, sh), sp) in fr.uniq.iter().zip(fspans) {
+                assert_eq!(sp.nctl as usize, sh.ctl.len());
+                assert_eq!(sp.ncode as usize, sh.code.len());
+                assert_eq!(sp.code_off, sp.ctl_off + sp.nctl as u64 + 4);
+                let ctl = &raw[sp.ctl_off as usize..sp.ctl_off as usize + sp.nctl as usize];
+                let code = &raw[sp.code_off as usize..sp.code_off as usize + sp.ncode as usize];
+                assert_eq!(ctl, sh.ctl.as_slice());
+                assert_eq!(code, sh.code.as_slice());
+            }
+        }
+
+        // If the target `.job` path is blocked by a directory, `put_with_spans` fails cleanly
+        // (returning `None`, cleaning up `.tmp`, still counting the run).
+        fs::create_dir(d.join("blocked.job")).unwrap();
+        let runs_before = memo.runs.load(Ordering::Relaxed);
+        assert!(memo.put_with_spans("blocked", &results).is_none());
+        assert!(!memo.put("blocked", &results));
+        assert_eq!(memo.runs.load(Ordering::Relaxed), runs_before + 2);
+        assert!(
+            fs::read_dir(&d).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp"))
+        );
+
         let _ = fs::remove_dir_all(&d);
     }
 }

@@ -27,13 +27,9 @@ fn wired_flags_drive_proven_engine_switches() {
     );
     assert_eq!(
         Flags::new(METALFX_UPSCALER).engine_env(),
-        vec![
-            ("DM_PRESENT_UPSCALE", "metalfx"),
-            ("DM_NVN_MFX_DIRECT", "1"),
-        ],
-        "HYPER_EXP_METALFX_UPSCALER must turn the engine's present scaler on; \
-         DM_NVN_MFX_DIRECT alone only changes how its input is fed and is inert while \
-         DM_PRESENT_UPSCALE is off (its default)"
+        vec![("DM_PRESENT_UPSCALE", "metalfx")],
+        "HYPER_EXP_METALFX_UPSCALER must turn the engine's present scaler on \
+         (DM_NVN_MFX_DIRECT was retired upstream in nxnative bcc66f48)"
     );
     assert_eq!(
         Flags::new(SMART_MIP_DROP_8GB).engine_env(),

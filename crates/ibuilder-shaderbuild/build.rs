@@ -5,6 +5,25 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+/// Sources whose output was compared, file by file, with an earlier app's and is the same: `(theirs, the earlier fingerprint)`. They keep that fingerprint, so what the earlier app
+/// translated is served again. An edit gives other sources: the entry then matches nothing, and the cache is keyed apart as always. Add a row only after such a comparison of whole libraries.
+///
+/// 2026-12-22: each distinct shader finished once (`share.rs`), the shadow-input idioms, the fast-boot list, the space check, the cache's compaction. Asterix's 20,956 shaders (73,875 files)
+/// and Pokopia's 27,046 (113,212 files) are identical to those of commit dbe59f2c, every cache entry's facts included.
+///
+/// 2026-12-23: those sources, and `packcas.rs` putting off a compaction of the cache that failed (C2-C-1.32): when the cache's file is cut back, never what is in an entry.
+///
+/// 2026-12-23, C2-G-1.11: those sources, and what `struct_dedup` compares: only a build with that option on, which has a word of its own in the digest, runs that code. Asterix's 73,875 files are
+/// identical to those of commit fb490115 with the option off, with AIR and without.
+///
+/// 2026-12-23, 0.2.7: those sources as `cargo fmt` lays them out (two expressions of `rt_build.rs`): the same program.
+const SAME_OUTPUT: &[(&str, &str)] = &[
+    ("bc04e4a22eea72e4", "5ba1b5834951a8df"),
+    ("26edf11591ad3cee", "5ba1b5834951a8df"),
+    ("07e787d4d0e3bd52", "5ba1b5834951a8df"),
+    ("053988e2db3e0195", "5ba1b5834951a8df"),
+];
+
 fn collect(dir: &Path, recurse: bool, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -44,7 +63,10 @@ fn main() {
         }
     }
     let d = h.finalize();
-    let hex: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let mut hex: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    if let Some((_, earlier)) = SAME_OUTPUT.iter().find(|(now, _)| *now == hex) {
+        hex = earlier.to_string();
+    }
     println!(
         "cargo:rustc-env=IBSB_SRC_FP={}",
         if have_shader { hex } else { "none".to_string() }

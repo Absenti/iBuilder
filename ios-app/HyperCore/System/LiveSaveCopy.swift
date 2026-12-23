@@ -43,14 +43,15 @@ enum LiveSaveCopy {
 
     nonisolated static func snapshot(titleID: String, thumbnailJPEG: Data? = nil) -> (ok: Bool, message: String) {
         let fm = FileManager.default
-        let source = Engine.gamesDir.appendingPathComponent(titleID, isDirectory: true).appendingPathComponent("save", isDirectory: true)
+        let slot = Saves.activeUser(for: titleID)
+        let source = Saves.liveSave(titleID, user: slot)
         guard fm.fileExists(atPath: source.path) else { return (false, String(localized: "Pas encore de sauvegarde pour ce jeu.")) }
         flushHostSaves(timeoutMs: 5_000)
         let stampFormat = DateFormatter()
         stampFormat.locale = Locale(identifier: "en_US_POSIX")
         stampFormat.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let now = Date()
-        let root = Engine.documents.appendingPathComponent("Saves", isDirectory: true).appendingPathComponent(titleID, isDirectory: true)
+        let root = Saves.snapshotsDir(for: titleID, user: slot)
         do { try fm.createDirectory(at: root, withIntermediateDirectories: true) } catch {
             return (false, String(localized: "Copie impossible : \(error.localizedDescription)"))
         }
@@ -72,10 +73,23 @@ enum LiveSaveCopy {
             guard rc == 0 else {
                 return .failed(String(localized: "Copie impossible pendant la partie (\(String(cString: hc_clonefile_error(rc)))). Fais-la depuis la page du jeu, après avoir quitté."))
             }
+            // account 1's copy carries the console's own save and the capacity records too, beside `save`, where `SaveVault.migrate` takes them
+            if slot == 1 {
+                let gameDir = source.deletingLastPathComponent()
+                for name in [SaveVault.deviceSaveDirName] + SaveVault.sizeFileNames {
+                    let from = gameDir.appendingPathComponent(name)
+                    guard fm.fileExists(atPath: from.path) else { continue }
+                    let to = staging.appendingPathComponent(name)
+                    let rc = from.path.withCString { s in to.path.withCString { d in hc_clonefile(s, d) } }
+                    guard rc == 0 else {
+                        return .failed(String(localized: "Copie impossible pendant la partie (\(String(cString: hc_clonefile_error(rc)))). Fais-la depuis la page du jeu, après avoir quitté."))
+                    }
+                }
+            }
+            let bytes = Storage.sizeOffMain(staging)
             if let thumbnailJPEG, !thumbnailJPEG.isEmpty {
                 try? thumbnailJPEG.write(to: staging.appendingPathComponent(thumbnailFileName), options: .atomic)
             }
-            let bytes = Storage.sizeOffMain(payload)
             let manifest: [String: Any] = [
                 "titleID": titleID,
                 "date": ISO8601DateFormatter().string(from: now),

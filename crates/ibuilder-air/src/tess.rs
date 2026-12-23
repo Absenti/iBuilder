@@ -142,9 +142,16 @@ impl Module {
             if n == 0 || i + n > w.len() {
                 return Err("spv:truncated".into());
             }
+            let o = (w[i] & 0xffff) as u16;
+            if let Some(&(_, min_w)) = crate::spirv_grammar::MIN_WORDS
+                .iter()
+                .find(|&&(k, _)| k == o)
+                && n < min_w as usize
+            {
+                return Err("spv:truncated".into());
+            }
             let x = w[i..i + n].to_vec();
             i += n;
-            let o = opc(&x);
             if let Some(f) = cur.as_mut() {
                 f.push(x);
                 if o == op::OpFunctionEnd {

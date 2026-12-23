@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 Subject: [PATCH] 0656: diagnostic logs for early game crashes (boot trace, failed memory calls, short reads)
 
 Super Mario Odyssey crashes on an iPhone 15 Pro shortly after boot: the
@@ -19,9 +20,10 @@ the device log needs more detail:
   at most 64 lines.
 ---
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 126468ae..aa52132f 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
-@@ -2145,6 +2145,11 @@
+@@ -2161,6 +2161,11 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
      } else {
          rr = read_at(fd, src_img, base + off, buf, sz, &got, &reprep);
      }
@@ -34,9 +36,10 @@ diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
      *out = got;
      if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index 9f331272..90cc9837 100644
 --- a/dm/host/hle_svc.c
 +++ b/dm/host/hle_svc.c
-@@ -987,6 +987,10 @@
+@@ -933,6 +933,10 @@ static void alias_query(uint64_t addr, uint64_t *base, uint64_t *size, int *mapp
  // alias: the range lies in the alias region, where the game maps and unmaps the same ranges every frame (Zelda: about 0.5 GB a second): punching those at once would make every page fault
  // in again from a hole; they are only marked (g_alias_rel), and guest_file_sweep punches those still given back after a whole sweep interval. The heap's are punched at once
  static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
@@ -47,7 +50,7 @@ diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
      if (g_gf_n) {
          if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
          if (g_gf_punch && !alias) guest_file_punch(lo, hi);
-@@ -1499,7 +1503,7 @@
+@@ -1518,7 +1522,7 @@ int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchroni
  __attribute__((weak)) int dm_host_has_shell_quit(void) { return 0; }
  __attribute__((weak)) void dm_teardown_park_self(void) { _exit(0); }
  
@@ -56,7 +59,7 @@ diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
      { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
      mem_init();
      if (svc_thread(num, regs)) return regs[0];
-@@ -1918,4 +1922,23 @@
+@@ -1936,4 +1940,23 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
          regs[0] = 0; return 0;
      }
  }
@@ -81,9 +84,10 @@ diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
 +}
  #include "hle_svc_teardown.inc"
 diff --git a/dm/host/main.c b/dm/host/main.c
+index deb78d82..cb8a7dd9 100644
 --- a/dm/host/main.c
 +++ b/dm/host/main.c
-@@ -72,10 +72,26 @@
+@@ -71,10 +71,26 @@ static void guest_main(void) {
  
  struct dm_flags g_flag;
  uint64_t g_t0_ns;

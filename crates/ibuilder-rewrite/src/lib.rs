@@ -6,7 +6,9 @@
 
 pub mod arm32;
 pub mod arm32_thumb;
+pub mod cheat_bake;
 pub mod detect;
+pub mod exefs_mod;
 pub mod fde;
 pub mod frame;
 pub mod ins;
@@ -78,6 +80,11 @@ pub fn hx(v: i64) -> String {
 }
 
 pub use rewriter::{Options, Rewritten, rewrite};
+
+/// The version of this code: a digest of its sources (`build.rs`), part of the key of a cached rewrite.
+pub fn code_version() -> &'static str {
+    env!("IBUILDER_REWRITE_CODE")
+}
 
 /// `IBR_TIMING=1`: print the time since the previous mark to stderr (development aid; no effect on the output)
 pub fn mark(what: &str) {

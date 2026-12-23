@@ -1,0 +1,56 @@
+iBuilderNX: a front end that keeps the pad / Tap pick with the game (dm_pad_layout_keep, load/0221) replaces the app-wide DmPadLayout preference; DM_PROF_PAD_LAYOUT
+also takes "pad" and the profile's words "simple" and "touch"; dm_gamepad_touch_feedback_on tells the touch feedback's state (load/0222).
+
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -280,11 +280,14 @@
+ 
+ static int parse_pad_layout_mode(const char *_Nullable v) {
+     if (!v || !*v) return -1;
+-    if (!strcmp(v, "2d") || !strcmp(v, "0")) return 0;
++    if (!strcmp(v, "2d") || !strcmp(v, "0") || !strcmp(v, "pad") || !strcmp(v, "simple")) return 0;   // simple, full, touch: the profile's own words (hle_profile.c)
+     if (!strcmp(v, "3d") || !strcmp(v, "1") || !strcmp(v, "full")) return 1;
+-    if (!strcmp(v, "tap") || !strcmp(v, "2")) return 2;
++    if (!strcmp(v, "tap") || !strcmp(v, "2") || !strcmp(v, "touch")) return 2;
+     return -1;
+ }
++// iBuilderNX: DmPadLayout is one preference for the whole app, which holds every game. A front end that keeps the pick with the game (load/front_pad.m: its settings, read back as
++// DM_PROF_PAD_LAYOUT) answers 1, and DmPadLayout is neither read nor written. -1 only asks; 0 (the pad) or 2 (Tap) is the player's pick, to keep
++__attribute__((weak)) int dm_pad_layout_keep(int layout) { (void)layout; return 0; }
+ int dm_opmode(void);   // hle_oe.c: 0 = handheld
+ void front_ios_quit_poll(void);          // front_ios.m: a controller's buttons changed (the Home hold, A and B in the quit prompt)
+ int front_ios_quit_blocks_input(void);   // front_ios.m: the quit prompt has the controllers, the game gets none
+@@ -481,7 +484,7 @@
+         int profLayout = dm_profile()->pad_layout;
+         int ovDefault = parse_pad_layout_mode(getenv("DM_PROF_PAD_LAYOUT"));
+         int defaultLayout = ovDefault >= 0 ? ovDefault : profLayout;
+-        NSNumber *saved = _ignoreSaved ? nil : [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
++        NSNumber *saved = _ignoreSaved || dm_pad_layout_keep(-1) ? nil : [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+         int l = saved ? (int)saved.integerValue : defaultLayout;
+         _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
+         [self applyOpacity];
+@@ -641,7 +644,7 @@
+     BOOL want = on && dm_opmode() == 0;
+     [self reset];
+     _tap = want;
+-    [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
++    if (!dm_pad_layout_keep(want ? 2 : 0)) [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
+     [self applyLayout]; [self setNeedsLayout];
+ }
+ - (void)opmodeChanged {   // docked: Tap goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
+@@ -772,6 +775,7 @@
+ }
+ - (BOOL)menuRevealedBy:(UIEvent *)e { return e && _menuRevealedAt > 0 && e.timestamp == _menuRevealedAt; }
+ - (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
++- (BOOL)touchFeedbackOn { return _touchFeedback != nil; }
+ - (void)setTouchFeedback:(BOOL)on {
+     if (!on) { _touchFeedback = nil; return; }
+     if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
+@@ -1778,6 +1782,7 @@
+ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
+ void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
+ void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
++bool dm_gamepad_touch_feedback_on(void) { return g_view && [g_view touchFeedbackOn]; }   // iBuilderNX: the state itself, for every menu that shows the switch
+ bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
+ bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
+ void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }

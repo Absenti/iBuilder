@@ -1,0 +1,23 @@
+# iBuilderNX (Claude) 2026-12-22: Super Mario Sunshine: a load barrier in the reader of Hagi's GX command buffers, which read the commands with nothing keeping them behind the write pointer (rare crash at main+0x220978 / main+0xc0280)
+diff --git a/dm/games/010049900F546002/patches.py b/dm/games/010049900F546002/patches.py
+--- a/dm/games/010049900F546002/patches.py
++++ b/dm/games/010049900F546002/patches.py
+@@ -7,6 +7,10 @@ CUTS = {
+   'b21e3733e11d6fcf1a8d57ce51bef4a5': [
+     (0x151214, 'e2030232', '0280a052', 'coroutine stack region size: orr w2,wzr,#0x40000000 → mov w2,#0x4000000 (1 GB → 64 MB)'),
+     (0x151398, 'e2030232', '0280a052', 'coroutine stack region size, the other start path: 1 GB → 64 MB'),
++    # Hagi's GX command buffers (three of 4 MB in its heap): the recompiled code stores commands, then the write pointer with a store-release (nro+0x3a16cc); the GX thread reads that pointer with a plain
++    # load (main+0x99f90, called from main+0x35d84) and then the commands. Nothing keeps the second load behind the first: an Apple core can read the commands from before the pointer it then uses, and
++    # the parser (main+0xbf370) takes stale bytes for commands. The function's last return becomes the barrier, the padding word after it the return
++    (0x9a198, 'c0035fd600000000', 'bf3903d5c0035fd6', 'GX command buffer read pointer: ret; (padding) → dmb ishld; ret'),
+   ],
+ }
+ 
+@@ -15,4 +19,7 @@ BINDING = [
+   {'what': 'Hagi coroutine stack region 1 GB → 64 MB', 'now': 'build', 'goal': 'game', 'purpose': 'memory',
+    'why': "a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot", 'checked': 'the final build 1.1.4 (the only one the profile packs), 2026-11-04',
+    'kept': '1.1.4 is the last update; a match over Hagi would serve no other build of this game'},
++  {'what': 'Hagi GX command buffer: load barrier after the write pointer', 'now': 'build', 'goal': 'game', 'purpose': 'race',
++   'why': "a missing acquire in Hagi's own reader: the host does not see the two loads", 'checked': 'the final build 1.1.4 (the only one the profile packs), 2026-12-22',
++   'kept': '1.1.4 is the last update; the other Hagi games were not looked at'},
+ ]

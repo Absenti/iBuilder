@@ -1,0 +1,83 @@
+# iBuilderNX (Claude) 2026-12-22: 0665 ended a polling game thread on the game's own stack, which can be 8 KB and is unmapped with the guest memory while the thread's destructors may still run. dm_bigstack_top now puts dm_teardown_check_current_thread in the entry's frame in place of the implementation, so the thread ends on its host stack, which 0598 keeps until it is dead (G-1.1).
+diff --git a/dm/host/hle_bigstack.c b/dm/host/hle_bigstack.c
+--- a/dm/host/hle_bigstack.c
++++ b/dm/host/hle_bigstack.c
+@@ -96,16 +96,22 @@
+ 
+ __attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }   // hle_thread_teardown.inc; the unit tests link this file without it
+ __attribute__((weak)) void dm_teardown_check_current_thread(void) {}
++__attribute__((weak)) int dm_teardown_is_guest_thread(void) { return 0; }
+ static void log_emit(const char *fmt, va_list *ap) __attribute__((used));
+ 
+ // sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch). fn: the implementation about to run.
+ // The teardown gives the game's threads half a second to leave, then the guest memory goes. A game that polls (Unity's GPUEndFrameThread: SyncWait after SyncWait, each one back at once) never blocks in a
+ // call that looks at the teardown, so it was still running when its stack was unmapped: SIGSEGV on the way out of the host call (ldr x19, [sp, #0x98] in dm_bigstack_ret), the app gone with the game.
+-// Every call from the game looks here instead: it comes from a guest stack, so nothing of the host is under it and no host lock is held. A log line is not one: host code may log with a lock held
++// Every call from the game looks here instead: it comes from a guest stack, so nothing of the host is under it and no host lock is held. A log line is not one: host code may log with a lock held.
++// The thread does not end here, still on the game's stack: that one can be 8 KB, too small for the destructors of pthread_exit (Foundation's NSThread among them), and is unmapped with the guest memory
++// while they may still run. The frame's x16 (the entry reads the implementation back from it) becomes teardown_leave, which so runs, and exits, on the host stack; bs_free retires that one
++// The teardown may be over between the look above it and the thread's arrival here (it waits half a second at most): the check then comes back, and the call the game made has not been run,
++// so going back to the game would hand it whatever the registers hold. Its memory is going or gone: the thread ends all the same
++static void teardown_leave(void) { dm_teardown_check_current_thread(); pthread_exit(NULL); }
+ uintptr_t dm_bigstack_top(uintptr_t sp, const void *fn);
+ uintptr_t dm_bigstack_top(uintptr_t sp, const void *fn) {
+     if (!dm_guest_as_contains(sp)) return 0;
+-    if (__builtin_expect(dm_teardown_is_parking(), 0) && fn != (const void *)log_emit) dm_teardown_check_current_thread();
++    if (__builtin_expect(dm_teardown_is_parking(), 0) && fn != (const void *)log_emit && dm_teardown_is_guest_thread()) ((void **)sp)[9] = (void *)teardown_leave;
+     pthread_once(&g_bs_once, bs_init);
+     uint8_t *top = pthread_getspecific(g_bs_key);
+     if (!top) {
+@@ -118,7 +124,7 @@
+     return (uintptr_t)top;
+ }
+ 
+-// x16 = implementation. dm_bigstack_enter carries over no stack arguments (the NVN, Vulkan and GL layers' entries, log lines, take-overs with 8 parameters or fewer);
++// x16 = implementation (dm_bigstack_top may replace it in the frame). dm_bigstack_enter carries over no stack arguments (the NVN, Vulkan and GL layers' entries, log lines, take-overs with 8 parameters or fewer);
+ // dm_bigstack_enter_n takes their size in x17 (16-64 bytes, a multiple of 16; the take-over's stub sets it). Frame (on the original stack, 0xb0 bytes): +0x00 x0-x8, x16,
+ // +0x50 d0-d7, +0x90 x17 / x19, +0xa0 x29 / x30. After the switch the original sp and the game's return address are stored at the new stack top, the stack arguments copied below
+ // them, and x19 (callee-saved, so the implementation keeps it) holds where the pair is; the sp and x19 are restored when the implementation returns
+diff --git a/dm/host/tests/t_bigstack.c b/dm/host/tests/t_bigstack.c
+--- a/dm/host/tests/t_bigstack.c
++++ b/dm/host/tests/t_bigstack.c
+@@ -99,7 +99,14 @@
+ static _Atomic int g_parking, g_polls;
+ static __thread int t_game;
+ int dm_teardown_is_parking(void) { return g_parking; }
+-void dm_teardown_check_current_thread(void) { if (g_parking && t_game) pthread_exit((void *)(uintptr_t)33); }
++static _Atomic int g_over;   // the teardown ends right after this many looks: the thread has been told to leave, and the check finds nothing to leave for
++int dm_teardown_is_guest_thread(void) { if (t_game && g_over && !--g_over) g_parking = 0; return t_game; }
++static _Atomic int g_left, g_left_guest;   // threads that ended there, and how many of them did it on the fake guest stack
++void dm_teardown_check_current_thread(void) {
++    if (!g_parking || !t_game) return;
++    g_left++; if (dm_guest_as_contains((uintptr_t)__builtin_frame_address(0))) g_left_guest++;
++    pthread_exit((void *)(uintptr_t)33);
++}
+ // A game thread that polls (Unity's GPUEndFrameThread): one short host call after another, none of them blocks
+ static void *poll_worker(void *p) {
+     (void)p; t_game = 1;
+@@ -115,6 +122,13 @@
+     return NULL;
+ }
+ 
++static _Atomic int g_came_back;
++static void *over_worker(void *p) {
++    (void)p; t_game = 1;
++    call_on(1, 2, 0.0, g_hi, probe_bs);
++    g_came_back = 1;
++    return NULL;
++}
+ static void *plain_worker(void *p) {
+     (void)p;
+     call_on(1, 2, 0.0, g_hi, probe_bs);
+@@ -193,7 +207,11 @@
+     CHECK(pthread_join(th4, &ret4) == 0 && (uintptr_t)ret4 == 33, "a polling game thread leaves at its next host call once the teardown parks");
+     CHECK(pthread_create(&th5, NULL, log_worker, NULL) == 0, "spawn the logging thread");
+     CHECK(pthread_join(th5, &ret5) == 0 && g_logged == 42 && (uintptr_t)ret5 == 33, "a log line does not end the thread, its next call does");
++    CHECK(g_left == 2 && g_left_guest == 0, "both ended on their host stack, not on the game's (its destructors do not fit there, and it is unmapped)");
+     CHECK(call_on(5, 7, 2.0, g_hi, probe_bs) == 5 * 3 + 7 + 2 + 3, "a thread that is not the game's keeps its calls while the teardown parks");
++    g_fp = 0; g_over = 1; pthread_t th6;
++    CHECK(pthread_create(&th6, NULL, over_worker, NULL) == 0 && pthread_join(th6, NULL) == 0, "spawn a thread whose teardown is over as it leaves");
++    CHECK(!g_parking && !g_came_back && !g_fp, "it ends too: its call was not run, so it does not go back to the game");
+     g_parking = 0;
+     dm_bigstack_teardown();
+ 

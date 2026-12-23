@@ -1,10 +1,14 @@
-//! Installation d'un manifeste vérifié dans `games_dir` (`Documents/games/<TitleID>/game.tsv`).
+//! Installation d'un manifeste vérifié dans `games_dir` (`<games_dir>/<TitleID>/game.tsv`; pour l'app, `Documents/profile-packs`, [`crate::trusted::profiles_dir`]).
 //!
 //! Règles:
 //! * l'ensemble est **validé avant la première écriture** — manifeste, chemins, octets chargés,
-//!   versions installées. Un refus (profil plus récent, même révision au contenu différent) est
-//!   rendu sans avoir touché au disque; l'installation est donc tout-ou-rien à l'échelle du
-//!   pack;
+//!   versions installées. Un refus (profil posé par une révision plus récente du même pack, même
+//!   révision au contenu différent) est rendu sans avoir touché au disque; l'installation est donc
+//!   tout-ou-rien à l'échelle du pack;
+//! * la révision comparée est celle du PACK, signée dans son manifeste, et notée à côté du profil
+//!   ([`ORIGIN_FILE`]). Le `build vN` d'un `game.tsv` est la version du jeu: comparé, il refusait
+//!   toute correction d'un profil. Un profil venu d'un autre pack (un autre titre) est remplacé:
+//!   leurs révisions ne se comparent pas;
 //! * chaque fichier est écrit en temporaire (`.<nom>.tmp.<pid>.<n>`) puis `rename` — jamais de
 //!   `game.tsv` à moitié écrit, et un échec en cours de route laisse les anciens profils
 //!   intacts;
@@ -18,18 +22,47 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::format::install_relative_path;
-use crate::manifest::{MAX_PROFILE_BYTES, Manifest, installed_revision};
+use crate::manifest::{MAX_PROFILE_BYTES, Manifest};
+
+/// À côté de chaque `game.tsv` installé: une ligne `pack<TAB>N<TAB>titre` par pack passé par là, avec sa plus haute révision; la première est le pack qui a posé le profil. Celles
+/// des autres restent: un autre pack posé entre-temps ne permet pas de revenir à une vieille révision du premier.
+pub const ORIGIN_FILE: &str = "pack.txt";
+
+fn origins(dir: &Path) -> Vec<(u32, String)> {
+    fs::read_to_string(dir.join(ORIGIN_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (version, title) = l.strip_prefix("pack\t")?.split_once('\t')?;
+            Some((version.parse().ok()?, title.to_string()))
+        })
+        .collect()
+}
+
+/// Le refus que la révision du pack mérite devant ce qui est installé dans `dir`; `same`: le fichier installé a les mêmes octets.
+fn refusal_for(dir: &Path, title: &str, incoming: u32, same: bool) -> Option<Refusal> {
+    let known = origins(dir);
+    let at = known.iter().position(|(_, t)| t == title)?;
+    let existing = known[at].0;
+    if existing > incoming {
+        Some(Refusal::Higher { existing, incoming })
+    } else if existing == incoming && at == 0 && !same {
+        Some(Refusal::Same { version: incoming })
+    } else {
+        None
+    }
+}
 
 /// Ce que l'installation ferait (ou a fait) d'un profil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Le fichier n'existe pas encore.
     Create,
-    /// Le fichier existe en révision inférieure: il est remplacé.
+    /// Le fichier vient d'une révision inférieure du pack, ou d'ailleurs: il est remplacé.
     Replace,
     /// Le fichier existe avec exactement les mêmes octets: rien à faire.
     Unchanged,
-    /// Le fichier existant est plus récent (ou de la même révision, au contenu différent): refus.
+    /// Le fichier vient d'une révision plus récente du pack (ou de la même, au contenu différent): refus.
     Refused,
 }
 
@@ -47,7 +80,7 @@ impl Action {
 /// Pourquoi une entrée est refusée, avec de quoi reconstruire l'erreur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// Le profil installé est plus récent.
+    /// Une révision plus récente du pack est installée.
     Higher { existing: u32, incoming: u32 },
     /// Même révision, contenu différent.
     Same { version: u32 },
@@ -60,7 +93,7 @@ pub struct PlanEntry {
     pub path: PathBuf,
     /// Le chemin relatif du manifeste (`<TitleID>/game.tsv`).
     pub profile: String,
-    /// Révision du profil apportée par le pack.
+    /// Révision du pack.
     pub version: u32,
     /// Taille des octets à écrire.
     pub bytes: u64,
@@ -123,6 +156,7 @@ fn plan(manifest: &Manifest, games_dir: &Path) -> Result<Vec<PlanEntry>> {
     for profile in &manifest.profiles {
         let rel = install_relative_path(&profile.path)?;
         let dest = games_dir.join(&rel);
+        let incoming = manifest.version;
         let existing = match fs::metadata(&dest) {
             Ok(md) => {
                 if md.len() > MAX_PROFILE_BYTES {
@@ -144,35 +178,24 @@ fn plan(manifest: &Manifest, games_dir: &Path) -> Result<Vec<PlanEntry>> {
                 ));
             }
         };
-        let (action, refusal) = match existing {
-            None => (Action::Create, None),
-            Some(old) if old == profile.bytes => (Action::Unchanged, None),
-            Some(old) => {
-                let rev = installed_revision(&old);
-                if rev > profile.version {
-                    (
-                        Action::Refused,
-                        Some(Refusal::Higher {
-                            existing: rev,
-                            incoming: profile.version,
-                        }),
-                    )
-                } else if rev == profile.version {
-                    (
-                        Action::Refused,
-                        Some(Refusal::Same {
-                            version: profile.version,
-                        }),
-                    )
-                } else {
-                    (Action::Replace, None)
-                }
-            }
+        // la révision d'abord: une ancienne aux octets identiques serait sinon « inchangée », et le registre reviendrait à elle
+        let same = existing.as_ref().is_some_and(|old| *old == profile.bytes);
+        let refusal = refusal_for(
+            dest.parent().unwrap_or(games_dir),
+            &manifest.title,
+            incoming,
+            same || existing.is_none(),
+        );
+        let action = match existing {
+            _ if refusal.is_some() => Action::Refused,
+            None => Action::Create,
+            Some(_) if same => Action::Unchanged,
+            Some(_) => Action::Replace,
         };
         entries.push(PlanEntry {
             path: dest,
             profile: profile.path.clone(),
-            version: profile.version,
+            version: incoming,
             bytes: profile.bytes.len() as u64,
             action,
             refusal,
@@ -227,6 +250,25 @@ pub fn install(manifest: &Manifest, games_dir: &Path, dry_run: bool) -> Result<R
                     .get(entry.profile.as_str())
                     .ok_or_else(|| Error::bad("profil sans octets chargés"))?;
                 write_atomic(&entry.path, data)?;
+            }
+            // après le profil: coupée entre les deux, l'installation refaite trouve les mêmes octets (« inchangé ») et n'a plus que la note à poser
+            let dir = entry.path.parent().unwrap_or(games_dir);
+            let was = origins(dir);
+            let mut now = was.clone();
+            now.retain(|(_, t)| *t != manifest.title);
+            // des octets identiques posés par un autre pack restent les siens
+            let owner = entry.action != Action::Unchanged
+                || was.first().is_none_or(|(_, t)| *t == manifest.title);
+            now.insert(
+                if owner { 0 } else { now.len() },
+                (manifest.version, manifest.title.clone()),
+            );
+            if now != was {
+                let note: String = now
+                    .iter()
+                    .map(|(v, t)| format!("pack\t{v}\t{t}\n"))
+                    .collect();
+                write_atomic(&dir.join(ORIGIN_FILE), note.as_bytes())?;
             }
         }
     }

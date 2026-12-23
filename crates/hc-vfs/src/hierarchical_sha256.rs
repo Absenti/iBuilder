@@ -339,7 +339,12 @@ impl HierarchicalSha256 {
                 ),
             });
         }
-        let need = self.blocks() * 32;
+        let need = self.blocks().checked_mul(32).ok_or_else(|| Error::Region {
+            layer: 0,
+            offset: table.offset,
+            size: table.size,
+            why: format!("nombre de blocs ({}) trop grand", self.blocks()),
+        })?;
         if table.size < need {
             return Err(Error::TableTooShort {
                 table: table.size,
@@ -663,6 +668,18 @@ mod tests {
         assert!(matches!(
             overlap.check(sec.len() as u64),
             Err(Error::Region { layer: 1, .. })
+        ));
+
+        // Block count * 32 overflowing u64 must be refused rather than wrapping.
+        let mut huge = h.clone();
+        huge.block_size = 1;
+        huge.layers[0].offset = 0;
+        huge.layers[0].size = 64;
+        huge.layers[1].offset = 64;
+        huge.layers[1].size = 1u64 << 59;
+        assert!(matches!(
+            huge.check(u64::MAX),
+            Err(Error::Region { layer: 0, .. })
         ));
     }
 }

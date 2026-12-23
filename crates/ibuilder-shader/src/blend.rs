@@ -32,7 +32,11 @@ pub fn color_members(body: &str) -> Vec<(&str, &str, u32)> {
         if d1 == d0 || !starts(b, d1, ")]];") {
             continue;
         }
-        out.push((&l[i..t1], &l[j..n1], l[d0..d1].parse().unwrap()));
+        // an index no u32 holds is no colour output
+        let Ok(index) = l[d0..d1].parse() else {
+            continue;
+        };
+        out.push((&l[i..t1], &l[j..n1], index));
     }
     out
 }
@@ -791,6 +795,7 @@ fn match_discarded_return_block(
     immut: &std::collections::HashSet<String>,
     defs: &Defs,
     killed: &[Conjs],
+    ret_stmt: &str,
 ) -> Option<usize> {
     let n = m_lines.len();
     let mut i = start;
@@ -812,22 +817,22 @@ fn match_discarded_return_block(
     if depth == 0 || !killed.iter().any(|kc| kc.is_subset(&conjs)) {
         return None;
     }
-    // the inner body: dead output writes / dm_blend0, then `return out;`
+    // the inner body: optional dead output writes / dm_blend0 (only for main0_out), then `ret_stmt`
     let mut returned = false;
     while i < n {
         let ms = crate::finish::pycompat::strip(m_lines[i]);
         if ms.is_empty() {
             return None;
         }
-        if ms == "return out;" {
-            if py_rstrip(m_lines[i]) != format!("{ind}return out;") {
+        if ms == ret_stmt {
+            if py_rstrip(m_lines[i]) != format!("{ind}{ret_stmt}") {
                 return None;
             }
             i += 1;
             returned = true;
             break;
         }
-        if lead(m_lines[i]) != ind {
+        if ret_stmt != "return out;" || lead(m_lines[i]) != ind {
             return None;
         }
         if raw_lines[i].contains("/*") || raw_lines[i].contains("*/") || !is_dead_output_stmt(ms) {
@@ -854,7 +859,7 @@ fn match_discarded_return_block(
     Some(i)
 }
 
-/// `_UNIFY_UNSAFE` (100a5f2): loops, image writes, atomics, raw pointers, stores into device arrays, the engine's memory helpers and barriers
+/// `_UNIFY_UNSAFE`: loops, image writes, atomics, raw pointers, stores into device arrays, the engine's memory helpers, barriers and `simd_is_helper_thread`
 fn unify_unsafe(l: &str) -> bool {
     use std::sync::OnceLock;
     static RE: OnceLock<fancy_regex::Regex> = OnceLock::new();
@@ -862,13 +867,207 @@ fn unify_unsafe(l: &str) -> bool {
         crate::pyre::compile(concat!(
             r"\b(?:for|while|do)\b|\.write\s*\(|\batomic_\w+|reinterpret_cast\s*<|",
             r"\._m\d+\[[^\n;]*?(?<![=!<>])=(?!=)|",
-            r"\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier)\w*"
+            r"\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier|simd_is_helper_thread)\w*"
         ))
     });
     re.is_match(l).unwrap_or(true)
 }
 
-fn unify_body(body: &str, full_msl: &str) -> Option<(String, u32)> {
+fn sample_is_implicit(line: &str, open_paren: usize) -> bool {
+    use std::sync::OnceLock;
+    static EXPLICIT_LOD: OnceLock<regex::Regex> = OnceLock::new();
+    let exp =
+        EXPLICIT_LOD.get_or_init(|| regex::Regex::new(r"^(?:level|gradient\w*)\s*\(").unwrap());
+    let b = line.as_bytes();
+    let mut depth = 0i32;
+    let mut arg_start = open_paren + 1;
+    for (i, &ch) in b.iter().enumerate().skip(open_paren) {
+        if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return !exp.is_match(crate::finish::pycompat::strip(&line[arg_start..i]));
+            }
+        } else if ch == b',' && depth == 1 {
+            if exp.is_match(crate::finish::pycompat::strip(&line[arg_start..i])) {
+                return false;
+            }
+            arg_start = i + 1;
+        }
+    }
+    true
+}
+
+fn has_helper_call(line: &str, fn_name: &str) -> bool {
+    let b = line.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(fn_name) {
+        let start = from + rel;
+        let end = start + fn_name.len();
+        let left_ok = start == 0 || !is_word(b[start - 1]);
+        if left_ok {
+            let mut k = end;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b'(' {
+                return true;
+            }
+        }
+        from = start + 1;
+        while from < line.len() && !line.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+fn line_has_convergent_op(line: &str, conv_helpers: &[String]) -> bool {
+    use std::sync::OnceLock;
+    static CONV_SIMPLE: OnceLock<regex::Regex> = OnceLock::new();
+    static SAMPLE_CALL: OnceLock<regex::Regex> = OnceLock::new();
+    let cs = CONV_SIMPLE.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:dfdx|dfdy|fwidth|quad_\w+)\s*\(|\.calculate_(?:clamped|unclamped)_lod\s*\(",
+        )
+        .unwrap()
+    });
+    if cs.is_match(line) {
+        return true;
+    }
+    if line.contains(".sample") {
+        let sc =
+            SAMPLE_CALL.get_or_init(|| regex::Regex::new(r"\.sample(?:_compare)?\s*\(").unwrap());
+        for m in sc.find_iter(line) {
+            if sample_is_implicit(line, m.end() - 1) {
+                return true;
+            }
+        }
+    }
+    for fn_name in conv_helpers {
+        if has_helper_call(line, fn_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn convergent_helpers(full_msl: &str, main_start: usize) -> Vec<String> {
+    use std::collections::BTreeSet;
+    use std::sync::OnceLock;
+    static HELPER_ATTR: OnceLock<regex::Regex> = OnceLock::new();
+    static HELPER_SIG: OnceLock<regex::Regex> = OnceLock::new();
+    let ha = HELPER_ATTR.get_or_init(|| {
+        regex::Regex::new(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)").unwrap()
+    });
+    let hs = HELPER_SIG.get_or_init(|| regex::Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap());
+    let prefix = mask_comments(&full_msl[..main_start]);
+    let lines: Vec<&str> = prefix.lines().collect();
+    let mut found = BTreeSet::new();
+    let (mut i, n) = (0usize, lines.len());
+    while i < n {
+        if py_rstrip(lines[i]) == "{" && i > 0 {
+            let cleaned = ha.replace_all(py_rstrip(lines[i - 1]), " ");
+            let sig = hs.captures(&cleaned);
+            let mut j = i + 1;
+            while j < n && py_rstrip(lines[j]) != "}" {
+                j += 1;
+            }
+            if let Some(sig) = sig
+                && j < n
+            {
+                let name = &sig[1];
+                if !name.starts_with("dm_")
+                    && !name.starts_with("spv")
+                    && (i + 1..j).any(|k| line_has_convergent_op(lines[k], &[]))
+                {
+                    found.insert(name.to_string());
+                }
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[allow(clippy::type_complexity)]
+fn top_level_stmts(m_lines: &[&str]) -> Option<(Vec<(usize, usize)>, usize, usize)> {
+    use std::sync::OnceLock;
+    static CONT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let cont_re = CONT_RE.get_or_init(|| regex::Regex::new(r"^    (?:else\b|while\s*\()").unwrap());
+    let n = m_lines.len();
+    let mut open_brace = 0usize;
+    while open_brace < n && crate::finish::pycompat::strip(m_lines[open_brace]).is_empty() {
+        open_brace += 1;
+    }
+    if open_brace >= n || crate::finish::pycompat::strip(m_lines[open_brace]) != "{" {
+        return None;
+    }
+    let mut close_brace = n - 1;
+    while close_brace > open_brace
+        && crate::finish::pycompat::strip(m_lines[close_brace]).is_empty()
+    {
+        close_brace -= 1;
+    }
+    if close_brace <= open_brace || crate::finish::pycompat::strip(m_lines[close_brace]) != "}" {
+        return None;
+    }
+    let mut stmts = Vec::new();
+    let mut depth = 1i64;
+    let mut i = open_brace + 1;
+    while i < close_brace {
+        if crate::finish::pycompat::strip(m_lines[i]).is_empty() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < close_brace {
+            let ml = m_lines[i];
+            for ch in ml.bytes() {
+                if ch == b'{' {
+                    depth += 1;
+                } else if ch == b'}' {
+                    depth -= 1;
+                    if depth < 1 {
+                        return None;
+                    }
+                }
+            }
+            i += 1;
+            if depth == 1 {
+                let ms = crate::finish::pycompat::strip(ml);
+                if ms.ends_with(';') {
+                    break;
+                }
+                if ms.ends_with('}') {
+                    let mut j = i;
+                    while j < close_brace && crate::finish::pycompat::strip(m_lines[j]).is_empty() {
+                        j += 1;
+                    }
+                    if j < close_brace && cont_re.is_match(m_lines[j]) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if depth != 1 {
+            return None;
+        }
+        stmts.push((start, i));
+    }
+    Some((stmts, open_brace, close_brace))
+}
+
+fn unify_body(
+    body: &str,
+    full_msl: &str,
+    ret_kind: &str,
+    main_start: usize,
+) -> Option<(String, u32)> {
     use std::collections::{HashMap, HashSet};
     use std::sync::OnceLock;
     static STOP_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -885,122 +1084,210 @@ fn unify_body(body: &str, full_msl: &str) -> Option<(String, u32)> {
         return None;
     }
     let n = m_lines.len();
-    let out_decl = m_lines
-        .iter()
-        .position(|l| py_rstrip(l) == "    main0_out out = {};")?;
+    let (stmts, open_brace, close_brace) = top_level_stmts(&m_lines)?;
+    let is_void = ret_kind == "void";
+    let ret_stmt = if is_void { "return;" } else { "return out;" };
+    let decl_after = if is_void {
+        open_brace
+    } else {
+        m_lines
+            .iter()
+            .position(|l| py_rstrip(l) == "    main0_out out = {};")?
+    };
     let immut = immutable_bools(&masked, full_msl);
     let defs = ssa_pure_defs(&masked, full_msl);
-    // every `discard_fragment();` a top-level (depth 1) 4-line `if (c) { discard_fragment(); }`
-    let mut discards: Vec<(usize, usize, &str)> = Vec::new();
-    let mut disc_returns: Vec<(usize, usize)> = Vec::new();
-    let mut killed: Vec<Conjs> = Vec::new();
-    let mut depth: i64 = 0;
-    let mut i = 0usize;
-    while i < n {
-        let ml = m_lines[i];
-        let mlr = py_rstrip(ml);
-        let ms = crate::finish::pycompat::strip(mlr);
-        if depth == 1 {
-            if let Some((di, cond)) = discard_cond(mlr)
-                && di == "    "
-                && i + 3 < n
-                && py_rstrip(m_lines[i + 1]) == "    {"
-                && py_rstrip(m_lines[i + 2]) == "        discard_fragment();"
-                && py_rstrip(m_lines[i + 3]) == "    }"
-            {
-                let mut j = i + 4;
-                while j < n && crate::finish::pycompat::strip(m_lines[j]).is_empty() {
-                    j += 1;
-                }
-                if j < n && else_line(m_lines[j]) {
-                    return None;
-                }
-                let cs = bool_conjuncts(cond, &defs, &immut, 0)?;
-                discards.push((i, i + 4, cond));
-                if !killed.contains(&cs) {
-                    killed.push(cs);
-                }
-                i += 4;
-                continue;
-            }
-            if !killed.is_empty()
-                && let Some(end) =
-                    match_discarded_return_block(&m_lines, &raw_lines, i, &immut, &defs, &killed)
-            {
-                disc_returns.push((i, end));
-                i = end;
-                continue;
-            }
-        }
-        if ms.contains("discard_fragment") {
-            return None; // nested or non-standard discard: fail closed
-        }
-        for ch in ml.bytes() {
-            if ch == b'{' {
-                depth += 1;
-            } else if ch == b'}' {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-        }
-        i += 1;
-    }
-    if depth != 0 || discards.len() < 2 || disc_returns.is_empty() {
-        return None;
-    }
-    let first_disc = discards[0].0;
-    let last_disc_end = discards[discards.len() - 1].1;
-    let ret_lines: HashSet<usize> = disc_returns.iter().flat_map(|&(a, b)| a..b).collect();
-    let last_ret = disc_returns[disc_returns.len() - 1];
-    let early = last_ret.0 >= last_disc_end;
+    let conv_helpers = convergent_helpers(full_msl, main_start);
+
+    // Identify final top-level return (and optional preceding dm_blend0) for end-of-function exit placement
     let mut insert_end_at: Option<usize> = None;
-    let check_end = if early {
-        // the last discard has its own discarded early return: it becomes the single structured exit
-        last_ret.1
-    } else {
-        // no early return of its own: the single discard goes before the final top-level `return out;`
-        let mut j = n as isize - 1;
-        while j >= 0 && py_rstrip(m_lines[j as usize]) != "}" {
-            j -= 1;
+    if let Some(&(last_s, last_e)) = stmts.last() {
+        if last_e - last_s == 1 && py_rstrip(m_lines[last_s]) == format!("    {ret_stmt}") {
+            insert_end_at = Some(last_s);
+            if !is_void && stmts.len() >= 2 {
+                let (prev_s, prev_e) = stmts[stmts.len() - 2];
+                if prev_e - prev_s == 1
+                    && py_rstrip(m_lines[prev_s]) == "    dm_blend0(out, dm_blend);"
+                {
+                    insert_end_at = Some(prev_s);
+                }
+            }
+        } else if is_void {
+            insert_end_at = Some(close_brace);
         }
-        j -= 1;
-        while j >= 0 && crate::finish::pycompat::strip(m_lines[j as usize]).is_empty() {
-            j -= 1;
-        }
-        if j < last_disc_end as isize || py_rstrip(m_lines[j as usize]) != "    return out;" {
-            return None;
-        }
-        let j = j as usize;
-        insert_end_at = Some(j);
-        if j > 0 && py_rstrip(m_lines[j - 1]) == "    dm_blend0(out, dm_blend);" {
-            insert_end_at = Some(j - 1);
-        }
-        j
-    };
-    // soundness across the collapsed span: no loops, memory writes, atomics, raw pointers or barriers, no live returns, no `out.` before the last discard (anywhere for an early exit)
+    }
+
+    struct Seg<'a> {
+        discards: Vec<(usize, usize, &'a str)>,
+        disc_returns: Vec<(usize, usize)>,
+        killed_conjs: Vec<Conjs>,
+        last_conv_end: Option<usize>,
+        out_lines: Vec<usize>,
+        reaches_end: bool,
+    }
     let ret_re = RETURN_RE.get_or_init(|| regex::Regex::new(r"\breturn\b").unwrap());
     let out_re = OUT_RE.get_or_init(|| regex::Regex::new(r"\bout\.").unwrap());
-    for (idx, line) in m_lines.iter().enumerate().take(check_end).skip(first_disc) {
-        if ret_lines.contains(&idx) {
-            continue;
-        }
-        if unify_unsafe(line) || ret_re.is_match(line) {
-            return None;
-        }
-        if (early || idx < last_disc_end) && out_re.is_match(line) {
-            return None;
+    let mut segments: Vec<Seg<'_>> = Vec::new();
+    let mut seg: Option<Seg<'_>> = None;
+    fn flush_seg<'a>(segments: &mut Vec<Seg<'a>>, seg: &mut Option<Seg<'a>>, reaches_end: bool) {
+        if let Some(mut s) = seg.take() {
+            s.reaches_end = reaches_end;
+            segments.push(s);
         }
     }
-    let disc_by_start: HashMap<usize, (usize, &str)> =
-        discards.iter().map(|&(a, b, c)| (a, (b, c))).collect();
-    let ret_by_start: HashMap<usize, usize> = disc_returns.iter().copied().collect();
-    let last_ret_start = if early { Some(last_ret.0) } else { None };
+
+    let mut broke = false;
+    for &(s, e) in &stmts {
+        if insert_end_at.is_some_and(|end_at| s >= end_at) {
+            flush_seg(&mut segments, &mut seg, true);
+            broke = true;
+            break;
+        }
+        if e - s == 4
+            && let Some((di, cond)) = discard_cond(py_rstrip(m_lines[s]))
+            && di == "    "
+            && py_rstrip(m_lines[s + 1]) == "    {"
+            && py_rstrip(m_lines[s + 2]) == "        discard_fragment();"
+            && py_rstrip(m_lines[s + 3]) == "    }"
+            && let Some(cs) = bool_conjuncts(cond, &defs, &immut, 0)
+        {
+            let cur = seg.get_or_insert_with(|| Seg {
+                discards: Vec::new(),
+                disc_returns: Vec::new(),
+                killed_conjs: Vec::new(),
+                last_conv_end: None,
+                out_lines: Vec::new(),
+                reaches_end: false,
+            });
+            cur.discards.push((s, e, cond));
+            if !cur.killed_conjs.contains(&cs) {
+                cur.killed_conjs.push(cs);
+            }
+            continue;
+        }
+        if let Some(cur) = seg.as_mut()
+            && match_discarded_return_block(
+                &m_lines,
+                &raw_lines,
+                s,
+                &immut,
+                &defs,
+                &cur.killed_conjs,
+                ret_stmt,
+            ) == Some(e)
+        {
+            cur.disc_returns.push((s, e));
+            continue;
+        }
+        let mut is_barrier = false;
+        let mut has_conv = false;
+        let mut stmt_out = Vec::new();
+        for (idx, line) in m_lines.iter().enumerate().take(e).skip(s) {
+            if line.contains("discard_fragment") || unify_unsafe(line) || ret_re.is_match(line) {
+                is_barrier = true;
+                break;
+            }
+            if seg.is_some() {
+                if line_has_convergent_op(line, &conv_helpers) {
+                    has_conv = true;
+                }
+                if !is_void && out_re.is_match(line) {
+                    stmt_out.push(idx);
+                }
+            }
+        }
+        if is_barrier {
+            flush_seg(&mut segments, &mut seg, false);
+            continue;
+        }
+        if let Some(cur) = seg.as_mut() {
+            if has_conv {
+                cur.last_conv_end = Some(e);
+            }
+            if !stmt_out.is_empty() {
+                cur.out_lines.extend(stmt_out);
+            }
+        }
+    }
+    if !broke {
+        flush_seg(&mut segments, &mut seg, insert_end_at.is_some());
+    }
+
+    let mut disc_by_start: HashMap<usize, (usize, &str)> = HashMap::new();
+    let mut ret_by_start: HashMap<usize, usize> = HashMap::new();
+    let mut replace_ret_at: HashSet<usize> = HashSet::new();
+    let mut insert_early_at: HashSet<usize> = HashSet::new();
+    let mut insert_end_flag = false;
+    let mut unified = 0u32;
+
+    for seg in segments {
+        if seg.discards.is_empty() || seg.disc_returns.is_empty() || seg.discards[0].0 <= decl_after
+        {
+            continue;
+        }
+        let need_defer = seg
+            .last_conv_end
+            .is_some_and(|lce| seg.disc_returns.iter().any(|&(rs, _)| rs < lce));
+        let need_unify = seg.discards.len() >= 2;
+        if !need_defer && !need_unify {
+            continue;
+        }
+        let last_disc_end = seg.discards[seg.discards.len() - 1].1;
+        let min_exit = last_disc_end.max(seg.last_conv_end.unwrap_or(0));
+        let last_ret_start = seg.disc_returns[seg.disc_returns.len() - 1].0;
+
+        if last_ret_start >= min_exit && !seg.out_lines.iter().any(|&idx| idx < last_ret_start) {
+            for &(a, b, cond) in &seg.discards {
+                disc_by_start.insert(a, (b, cond));
+            }
+            for &(a, b) in &seg.disc_returns {
+                ret_by_start.insert(a, b);
+            }
+            replace_ret_at.insert(last_ret_start);
+            unified += seg.discards.len() as u32;
+        } else if need_defer
+            && insert_end_at.is_none_or(|end_at| min_exit < end_at)
+            && !seg.out_lines.iter().any(|&idx| idx < min_exit)
+        {
+            for &(a, b, cond) in &seg.discards {
+                disc_by_start.insert(a, (b, cond));
+            }
+            for &(a, b) in &seg.disc_returns {
+                ret_by_start.insert(a, b);
+            }
+            insert_early_at.insert(min_exit);
+            unified += seg.discards.len() as u32;
+        } else if seg.reaches_end
+            && insert_end_at.is_some()
+            && !seg.out_lines.iter().any(|&idx| idx < last_disc_end)
+        {
+            for &(a, b, cond) in &seg.discards {
+                disc_by_start.insert(a, (b, cond));
+            }
+            for &(a, b) in &seg.disc_returns {
+                ret_by_start.insert(a, b);
+            }
+            insert_end_flag = true;
+            unified += seg.discards.len() as u32;
+        }
+    }
+    if unified == 0 {
+        return None;
+    }
+
+    let early_exit = format!(
+        "    if (dm_disc)\n    {{\n        discard_fragment();\n        {ret_stmt}\n    }}\n"
+    );
+    let end_exit = "    if (dm_disc)\n    {\n        discard_fragment();\n    }\n";
     let mut out = String::with_capacity(body.len() + 128);
     let mut i = 0usize;
     while i < n {
-        if i == out_decl {
+        if insert_early_at.contains(&i) {
+            out.push_str(&early_exit);
+        }
+        if insert_end_flag && Some(i) == insert_end_at {
+            out.push_str(end_exit);
+        }
+        if i == decl_after {
             out.push_str(raw_lines[i]);
             out.push_str("    bool dm_disc = false;\n");
             i += 1;
@@ -1008,36 +1295,32 @@ fn unify_body(body: &str, full_msl: &str) -> Option<(String, u32)> {
             out.push_str(&format!("    dm_disc |= ({cond});\n"));
             i = end;
         } else if let Some(&end) = ret_by_start.get(&i) {
-            if Some(i) == last_ret_start {
-                out.push_str("    if (dm_disc)\n    {\n        discard_fragment();\n        return out;\n    }\n");
+            if replace_ret_at.contains(&i) {
+                out.push_str(&early_exit);
             }
             i = end;
         } else {
-            if Some(i) == insert_end_at {
-                out.push_str("    if (dm_disc)\n    {\n        discard_fragment();\n    }\n");
-            }
             out.push_str(raw_lines[i]);
             i += 1;
         }
     }
-    Some((out, discards.len() as u32))
+    Some((out, unified))
 }
 
-/// `dmsh_rewrite.discard_unify` (nxnative abc92036 / 8b45c672, in the chain since 100a5f2; finish() runs it after discard_outputs): main0's top-level conditional discards and their
-/// discarded early returns as one non-short-circuit `bool dm_disc` and a single structured exit. Apple's Metal 4 compiler (M4 Pro / Max, macOS 27.2) miscompiles the quad
-/// execution mask of several discard / early-return branches (black G-buffer pixels, GPU lockups; upstream issue #1723). -> (msl, discards unified); unchanged (0) when main0 has
-/// fewer than 2 discards, no discarded early return, does not return `main0_out`, has its body shared already, or has nested discards, loops, writes or live returns in the span
+/// `dmsh_rewrite.discard_unify` (nxnative 75505cbd, #4115 / #1723; finish() runs it after discard_outputs):
+/// unifies top-level conditional discards and defers discarded early returns past subsequent implicit-LOD
+/// texture samples and derivatives in each safe top-level segment of `main0` (`main0_out` or `void`).
 pub fn discard_unify(src: &str) -> (Cow<'_, str>, u32) {
-    if src.matches("discard_fragment();").count() < 2 || side::body(src).is_some() {
+    if !src.contains("discard_fragment();") || side::body(src).is_some() {
         return (Cow::Borrowed(src), 0);
     }
     let Ok(Some(e)) = side::entry(src, "main0") else {
         return (Cow::Borrowed(src), 0);
     };
-    if e.ret != "main0_out" {
+    if !matches!(e.ret.as_str(), "main0_out" | "void") {
         return (Cow::Borrowed(src), 0);
     }
-    match unify_body(&src[e.head..e.end], src) {
+    match unify_body(&src[e.head..e.end], src, &e.ret, e.start) {
         Some((body, k)) if k > 0 => {
             let mut out = String::with_capacity(src.len() + 128);
             out.push_str(&src[..e.head]);
@@ -1123,5 +1406,11 @@ fragment main0_out main0()
 "#;
         let (_, k_impure) = discard_outputs(impure);
         assert_eq!(k_impure, 0);
+    }
+
+    #[test]
+    fn a_colour_index_out_of_range_is_no_output() {
+        let body = "float4 a [[color(99999999999999999999)]];\nfloat4 b [[color(1)]];\n";
+        assert_eq!(color_members(body), [("float4", "b", 1)]);
     }
 }

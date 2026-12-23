@@ -33,6 +33,8 @@ enum SFTPSecrets {
     /// When the Keychain refuses (an app signed with no application identifier, as the simulator build is: -34018), the secret is held
     /// in memory until the app quits and is never written anywhere else: the user types it again at the next launch.
     private static var memory: [String: String] = [:]
+    /// What this process read or stored, for the files of a transfer that start once the phone is locked (the item cannot be read then).
+    private static var seen: [String: String] = [:]
     private static let lock = NSLock()
 
     /// The Keychain's status (0 = stored there).
@@ -40,7 +42,7 @@ enum SFTPSecrets {
     static func set(_ value: String, source id: String, field: String) -> OSStatus {
         var q = query(id, field)
         SecItemDelete(q as CFDictionary)
-        lock.lock(); memory["\(id).\(field)"] = nil; lock.unlock()
+        lock.lock(); memory["\(id).\(field)"] = nil; seen["\(id).\(field)"] = value.isEmpty ? nil : value; lock.unlock()
         guard !value.isEmpty else { return errSecSuccess }
         q[kSecValueData as String] = Data(value.utf8)
         q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -56,14 +58,22 @@ enum SFTPSecrets {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        if status == errSecInteractionNotAllowed {
+            lock.lock(); defer { lock.unlock() }
+            return seen["\(id).\(field)"]
+        }
+        let value = status == errSecSuccess ? (out as? Data).flatMap { String(data: $0, encoding: .utf8) } : nil
+        lock.lock(); seen["\(id).\(field)"] = value; lock.unlock()
+        return value
     }
 
     static func hasSecret(source id: String) -> Bool { get(source: id, field: "secret") != nil }
 
     static func delete(source id: String) {
-        lock.lock(); memory["\(id).secret"] = nil; memory["\(id).passphrase"] = nil; lock.unlock()
+        lock.lock()
+        for f in ["secret", "passphrase"] { memory["\(id).\(f)"] = nil; seen["\(id).\(f)"] = nil }
+        lock.unlock()
         for f in ["secret", "passphrase"] { SecItemDelete(query(id, f) as CFDictionary) }
     }
 }
@@ -87,14 +97,18 @@ enum SFTP {
         return .success(HostKey(fingerprint: f[0], algorithm: f[1]))
     }
 
-    /// Lists the games folder (one level of subfolders).  `secret` is the password or the private key text.
-    static func list(_ cfg: SFTPConfig, secret: String, passphrase: String?) -> Result<Listing, SourceError> {
+    /// Lists the games folder (one level of subfolders).  `secret` is the password or the private key text.  `cancel` stops it at any step, the
+    /// connection included (`SourceError.cancelledText`).
+    static func list(_ cfg: SFTPConfig, secret: String, passphrase: String?, cancel: CancelFlag = CancelFlag()) -> Result<Listing, SourceError> {
         var cap = 64 * 1024
         for _ in 0..<2 {
             var buf = [CChar](repeating: 0, count: cap)
-            let rc = call(cfg, secret: secret, passphrase: passphrase) { host, user, kind, sec, pass, pin in
-                cfg.folder.withCString { ibuilder_sftp_list(host, Int32(cfg.port), user, kind, sec, pass, pin, $0, &buf, Int32(cap)) }
+            let rc = cancel.bridgingToCore(partPath: nil, total: 0, progress: nil) { flag in
+                call(cfg, secret: secret, passphrase: passphrase) { host, user, kind, sec, pass, pin in
+                    cfg.folder.withCString { ibuilder_sftp_list_cancellable(host, Int32(cfg.port), user, kind, sec, pass, pin, $0, flag, &buf, Int32(cap)) }
+                }
             }
+            if rc == cancelled { return .failure(SourceError(text: SourceError.cancelledText)) }
             if rc < 0 { return .failure(SourceError(text: Engine.lastError())) }
             if Int(rc) >= cap { cap = Int(rc) + 1; continue }
             var root = "", note: String?
@@ -143,6 +157,11 @@ enum SFTP {
                 ibuilder_sftp_download(host, Int32(cfg.port), user, kind, sec, pass, pin, r, p, cancel)
             } }
         }
+    }
+
+    /// What the download that just returned on this thread did (`ibuilder_sftp_download_stats`).
+    static func lastDownloadStats() -> DownloadReport {
+        DownloadReport(parsing: Engine.text { buf, cap in ibuilder_sftp_download_stats(buf, cap) })
     }
 
     /// Uploads `local` to `remote` atomically (`<remote>.part`, then rename). Returns the core's code: 0, `cancelled`, or an error.

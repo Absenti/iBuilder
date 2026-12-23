@@ -272,6 +272,71 @@ pub fn content_identity(ctx: &Ctx) -> String {
     format!("base={base}|upd={upd}|dlc={dlc}")
 }
 
+/// Beside the extraction: which files it was read from ([`container_stamp`]). [`content_identity`] knows them by name only, and a file replaced by another version under the same name
+/// was then built from the old one's extraction.
+pub const CONTAINER_STAMP: &str = "container.stamp";
+
+/// Name, size and time of each container file this build reads (the game, its update, its DLC), and the program and version asked of a `.nup`. `None` when the game's file cannot be
+/// looked at or is empty (« Optimiser le stockage » empties it once read): nothing to compare.
+fn container_stamp(ctx: &Ctx) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let base = ctx
+        .cfg
+        .get_nonempty("nsp")
+        .or_else(|| ctx.cfg.get_nonempty("nup"))?;
+    let line = |p: &str| {
+        let m = fs::metadata(p)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)?;
+        let name = std::path::Path::new(p).file_name()?.to_string_lossy();
+        Some(format!("{name}\t{}\t{}\n", m.len(), m.mtime()))
+    };
+    let mut out = line(base)?;
+    let mut others: Vec<String> = ctx
+        .cfg
+        .get_nonempty("nsp_update")
+        .into_iter()
+        .chain(ctx.cfg.get_or("nsp_dlc", "").split('|'))
+        .filter_map(|p| line(p.trim()))
+        .collect();
+    others.sort();
+    out.extend(others);
+    for k in ["nup_program", "nup_version"] {
+        out.push_str(&format!("{k}\t{}\n", ctx.cfg.get_or(k, "")));
+    }
+    Some(out)
+}
+
+/// Stage 1 is about to read a container into `extract/`: what was there is no longer the file the stamp names.
+pub fn drop_container_stamp(extract: &std::path::Path) {
+    let _ = fs::remove_file(extract.join(CONTAINER_STAMP));
+}
+
+/// Stage 1 read the container into `extract/`: remember which one.
+pub fn note_container(ctx: &Ctx, extract: &std::path::Path) {
+    if let Some(s) = container_stamp(ctx)
+        && let Err(e) = crate::util::write_atomic(&extract.join(CONTAINER_STAMP), s.as_bytes())
+    {
+        ctx.log(&format!(
+            "stage 1: the container's stamp could not be written ({e})"
+        ));
+    }
+}
+
+/// `extract/` was read from the files this build names: false when one of them changed since. True without a stamp (an extraction from before it) or when the file cannot be looked at.
+pub fn container_unchanged(ctx: &Ctx, extract: &std::path::Path) -> bool {
+    let (Ok(was), Some(now)) = (
+        fs::read_to_string(extract.join(CONTAINER_STAMP)),
+        container_stamp(ctx),
+    ) else {
+        return true;
+    };
+    if was != now {
+        ctx.log("stage 1: continuation ignored: the game's file, its update or its DLC changed since the build that stopped read them; read again");
+    }
+    was == now
+}
+
 /// `take_continue`: the build this one continues (`Documents/gameapp.continue.run`: the app renamed gameapp.continue, or gameapp.killed's Resume wrote it), taken away so
 /// it is used once. Empty for a build that continues nothing, and for a note another game left (game A stopped for its shaders, then game B was started:
 /// B's build would skip reading its container and build A's `extract/` under B's name).
@@ -316,6 +381,9 @@ pub fn take_continue(ctx: &Ctx) -> BTreeMap<String, String> {
 
 /// 2400 MiB: stage 3 wants this much left under the ceiling (1 GiB kept free + 3 translations).
 pub const SHADER_RESTART_MIB: i64 = 2400;
+
+/// `why=` of the note `restart_for_shaders` leaves.
+pub const RESTART_WHY: &str = "memory between the rewrite and the shaders";
 
 /// `restart_for_shaders`: gives the rewrite's memory back before stage 3, when stage 3 would not fit in what is left. An allocator that keeps what the rewrite's threads
 /// freed (the CPython runtime did: ~3 GB, trap 71) cannot hand it back inside a process; here the same decision stays, because the rewrite's peak is still the number the
@@ -370,7 +438,7 @@ pub fn restart_for_shaders(ctx: &Ctx, rewrote_here: bool, launch_available: u64)
         return false;
     }
     let text = format!(
-        "game={}\nstage=3\nwhy=memory between the rewrite and the shaders\nat={}\nleft_mib={}\ncontent={}\n",
+        "game={}\nstage=3\nwhy={RESTART_WHY}\nat={}\nleft_mib={}\ncontent={}\n",
         ctx.cfg.get_or("game", ""),
         utc_now_iso(),
         left / MIB,

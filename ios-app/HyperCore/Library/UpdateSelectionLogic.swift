@@ -99,6 +99,14 @@ enum UpdateSelectionLogic {
             let version: UInt32
         }
 
+        /// Whether a game built from `source` (its `source.txt`: the container's base name) can take a separate update package:
+        /// only a `.nsp` / `.xci` / `.nsz` / `.xcz` build gets `nsp_update=`; a dump folder or a `.nup` carries its own versions and
+        /// never writes `update.used`, so an update file beside it must not read as « Mise à jour disponible ».  Unknown source: true.
+        static func takesSeparateUpdate(source: String?) -> Bool {
+            guard let source = source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty else { return true }
+            return ["nsp", "xci", "nsz", "xcz"].contains((source as NSString).pathExtension.lowercased())
+        }
+
         static func stampURL(gameDir: URL) -> URL {
             gameDir.appendingPathComponent("update.used")
         }

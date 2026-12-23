@@ -11,6 +11,7 @@ enum OverlayGamepadTab: Int, CaseIterable, Equatable {
 enum OverlayFocusItem: Equatable {
     case counterMode
     case consoleMode
+    case heatGears
     case pictureFill
     case lowLatency
     case sharpness
@@ -41,6 +42,7 @@ enum OverlayGamepadAction: Equatable {
     case setTab(OverlayGamepadTab)
     case cycleCounter(Int)
     case toggleConsoleMode
+    case toggleHeatGears
     case stepPictureMode(Int)
     case toggleLowLatency
     case stepSharpness(Int)
@@ -56,7 +58,10 @@ enum OverlayGamepadAction: Equatable {
 
 struct OverlayGamepadCapabilities: Equatable {
     var hasLowLatency: Bool = false
+    var hasHeatGears: Bool = false
     var hasSharpness: Bool = false
+    /// An app exported without the translator has no choice of what a missing shader does (`ExportedGame.translates`).
+    var hasLiveShaders: Bool = true
     var hasPadLayouts: Bool = false
     var hasGameID: Bool = true
     var presetCount: Int = 4
@@ -88,10 +93,12 @@ struct OverlayGamepadState: Equatable {
     func items(caps: OverlayGamepadCapabilities) -> [OverlayFocusItem] {
         switch tab {
         case .image:
-            var out: [OverlayFocusItem] = [.counterMode, .consoleMode, .pictureFill]
+            var out: [OverlayFocusItem] = [.counterMode, .consoleMode]
+            if caps.hasHeatGears { out.append(.heatGears) }
+            out.append(.pictureFill)
             if caps.hasLowLatency { out.append(.lowLatency) }
             if caps.hasSharpness { out.append(.sharpness) }
-            out.append(.liveShaders)
+            if caps.hasLiveShaders { out.append(.liveShaders) }
             if caps.hasGameID { out.append(.saveCheckpoint) }
             return out
         case .controller:
@@ -181,6 +188,7 @@ struct OverlayGamepadState: Equatable {
             switch item {
             case .counterMode: return .cycleCounter(delta)
             case .consoleMode: return .toggleConsoleMode
+            case .heatGears: return .toggleHeatGears
             case .pictureFill: return .stepPictureMode(delta)
             case .lowLatency: return .toggleLowLatency
             case .sharpness: return .stepSharpness(delta)
@@ -202,6 +210,7 @@ struct OverlayGamepadState: Equatable {
             switch item {
             case .counterMode: return .cycleCounter(1)
             case .consoleMode: return .toggleConsoleMode
+            case .heatGears: return .toggleHeatGears
             case .pictureFill: return .stepPictureMode(1)
             case .lowLatency: return .toggleLowLatency
             case .sharpness: return .stepSharpness(1)
@@ -317,7 +326,8 @@ final class OverlayGamepadMonitor: ObservableObject {
             guard let self, let pad else { return }
             let l3 = pad.leftThumbstickButton?.isPressed ?? false
             let r3 = pad.rightThumbstickButton?.isPressed ?? false
-            if !self.state.isOpen, self.canOpenOverlay?() == false { return }
+            // neither opened nor closed while a sheet or a question is over the game (`dispatch` too)
+            if self.canOpenOverlay?() == false { return }
             if let act = self.state.updateChord(leftDown: l3, rightDown: r3) {
                 self.onAction?(act)
             }
@@ -383,6 +393,7 @@ final class OverlayGamepadMonitor: ObservableObject {
     }
 
     private func dispatch(_ input: OverlayGamepadInput) {
+        guard canOpenOverlay?() != false else { return }   // a sheet or a question over the menu takes the controller's place
         guard state.isOpen || input == .chordToggle else { return }
         let caps = capabilitiesProvider?() ?? OverlayGamepadCapabilities()
         if let act = state.handle(input, caps: caps) {

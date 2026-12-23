@@ -7,7 +7,8 @@
 //! 2. every shader's digest (`key::shader_digest`; a vertex shader with pairs takes its pixel shaders') and a look into the cache (`cache::Store`): the **hits** need nothing more;
 //! 3. the **misses** as one stream: `jobs` workers, each taking a few shaders at a time (`BuildOptions::xlate_group`), making their jobs (`job_for`), running the translator once over
 //!    them and finishing them one by one (`Finisher`) into the cache. A vertex shader with pixel-shader partners (`vs_pad` reads their MSL's locations) is taken as soon as its own
-//!    partners are finished (the Python's two phases, per shader instead of a barrier over all of phase 1); its partners are taken first. A group's working folder goes with the group;
+//!    partners are finished (the Python's two phases, per shader instead of a barrier over all of phase 1); its partners are taken first. A group's working folder goes with the group.
+//!    A shader that is another one under a second key waits for it and takes its files (`share.rs`);
 //! 4. the tables (`c1_full.tsv`, `cb_extent.tsv`: rows came with each shader), the stamp (`inputs.tsv`) and the library image, streamed from the entries in name order.
 //!
 //! A shader that fails (translator, spirv-cross, `finish`) has no files and is counted by its status, as in the Python; the build still returns its image.
@@ -23,6 +24,9 @@ use crate::mesh::{RecordPartners, build_mesh_libs};
 use crate::order::{self, Priority};
 use crate::pyjson::{Opts, dumps};
 use crate::records::Packages;
+use crate::rt_build;
+use crate::rt_compile;
+use crate::share::{Claim, First, Groups, ShareId, files_of, share_id};
 use crate::tablerows::{CB_COMMENT, c1_lines, cb_lines, rows_of, table_head};
 use crate::toolmemo::{self, MemoTools};
 use crate::tools::CountingTools;
@@ -95,12 +99,15 @@ pub struct BuildOptions {
     pub fp16_fast: bool,
     /// Developer-only lazy side-variants (`IBUILDER_UNSAFE_LAZY_VARIANTS=1`; no app setting: see `shaderpack::lazy_variants_wanted`): skips `_bx`/`_bf` and their reflection unless `bf_want` or `fs_uint` needs it.
     pub lazy_variants: bool,
-    /// Opt-in extent deduplication in `b-*.img` (`IBUILDER_LIB_DEDUP=1`).
+    /// Extent deduplication in `b-*.img`: identical files share one range. The pipeline turns it on (`shaderpack::lib_dedup_wanted`); alone, `IBUILDER_LIB_DEDUP=1` does.
     pub dedup_extents: bool,
     /// Opt-in single-file append-only CAS (`IBUILDER_SINGLE_FILE_CAS=1`).
     pub single_file_cas: bool,
     /// the single-file cache's bound in bytes (0 = unbounded): the pack is compacted, least recently used first, when it passes it by a quarter. Default: what the pipeline set (`shader_cache_gib`)
     pub pack_limit_bytes: u64,
+    /// The free space of a folder (-1: unknown), asked once the build knows what it has to make: a build that cannot fit is refused before the first translation (`space_need`).
+    /// `None`: not checked (a live translation, the tools). Default: what the pipeline set for this run (`ibuilder_pipeline::shaderpack::space_gate`)
+    pub free_space: Option<fn(&Path) -> i64>,
     /// On-device AIR (`.metallib`) emitter: translates eligible `vs`/`ps`/`cs` SPIR-V directly to iOS 18 AIR 2.7 `.metallib` with transparent `.metal` fallback.
     /// Part of the translation-cache key. The pipeline always sets it explicitly (stage 3: `BuildRequest::air_emit`; a live translation: the pack's `LiveRequest::air_emit`);
     /// `new` only gives the default of a build nothing configured: `IBUILDER_AIR_EMIT` from the process environment, else `shaderpack::AIR_EMIT_DEFAULT` (`default_air_emit`).
@@ -192,6 +199,8 @@ impl BuildOptions {
             single_file_cas: env_bool("IBUILDER_SINGLE_FILE_CAS")
                 || ibuilder_pipeline::shaderpack::single_file_cas(),
             pack_limit_bytes: ibuilder_pipeline::shaderpack::pack_limit(),
+            free_space: ibuilder_pipeline::shaderpack::space_gate()
+                .then_some(ibuilder_pipeline::sys::free_bytes),
             air_emit: default_air_emit(),
         }
     }
@@ -242,8 +251,10 @@ pub struct BuildReport {
     pub mesh_built: usize,
     pub mesh_missing: usize,
     pub mesh_not_composed: usize,
-    /// ray-tracing modules (stage `rt` / `raytracing`) the map lists: left out of the per-shader path as the Python does, and NOT built into `rt_library` (not ported)
+    /// ray-tracing modules (stage `rt` / `raytracing`) the map lists: left out of the per-shader path and built into universal `rt_library` product(s) per RTCore fingerprint
     pub rt_modules: usize,
+    /// universal ray-tracing libraries built or restored from cache in this build
+    pub rt_libraries: usize,
     pub translate_calls: u64,
     pub translate_s: f64,
     pub spirv_cross_calls: u64,
@@ -283,7 +294,7 @@ struct SchedState {
     ready: VecDeque<usize>,
     /// miss -> its partners not done yet (paired vertex shaders only)
     left: Vec<usize>,
-    /// paired vertex shaders still waiting for a partner
+    /// shaders still waiting: a paired vertex shader for a partner, a shader for the first of its group (`share.rs`)
     waiting: usize,
     /// a worker ended by a panic: nobody takes work any more (the scope then hands the panic on instead of the others waiting for its shaders)
     broken: bool,
@@ -381,6 +392,23 @@ impl Sched {
         }
     }
 
+    /// A shader that was taken waits for another one: the workers with nothing to take stay
+    fn park(&self) {
+        self.m.lock().unwrap().waiting += 1;
+    }
+
+    /// Parked shaders are to be taken again, before any other
+    fn unpark(&self, them: Vec<usize>) {
+        if them.is_empty() {
+            return;
+        }
+        let mut g = self.m.lock().unwrap();
+        g.waiting -= them.len();
+        g.released.extend(them);
+        drop(g);
+        self.cv.notify_all();
+    }
+
     /// shader `i` is done (finished, or failed): the vertex shaders that waited for it alone are ready
     fn done(&self, i: usize) {
         let deps = &self.dependents[i];
@@ -463,6 +491,19 @@ struct Group {
     pre_fail: HashMap<String, (String, String)>,
     /// the translator's `[RED] key: message` lines
     xerr: HashMap<String, String>,
+    /// the shaders that are the first of their group (`share.rs`)
+    firsts: HashMap<String, ShareId>,
+    /// those that wait for the first of theirs: not this worker's any more
+    parked: HashSet<String>,
+    /// those that take the files of the first of theirs
+    copies: HashMap<String, SharedFiles>,
+}
+
+/// A shader's entry made from the first of its group
+struct SharedFiles {
+    first: Arc<First>,
+    meta: Meta,
+    files: Vec<(String, Vec<u8>)>,
 }
 
 impl Drop for Group {
@@ -531,9 +572,42 @@ fn xlate_dedup_hash(job: &serde_json::Map<String, Value>, code: &[u8]) -> [u8; 3
     h.finalize().into()
 }
 
+struct StructDedupCache {
+    entries: HashMap<String, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl StructDedupCache {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: usize = 48 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Arc<Vec<u8>>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: String, data: Vec<u8>) {
+        if self.entries.contains_key(&key) || self.entries.len() >= Self::MAX_ENTRIES {
+            return;
+        }
+        let item_bytes = key.len() + data.len();
+        if self.bytes.saturating_add(item_bytes) > Self::MAX_BYTES {
+            return;
+        }
+        self.bytes += item_bytes;
+        self.entries.insert(key, Arc::new(data));
+    }
+}
+
 /// `struct_dedup`: each `.metal` output of `key` whose source is structurally identical (`specialize::structural_key`: whitespace and a consistent renaming of
 /// `_<digits>` only, comments kept) to one this build already finished under the same output suffix, AND whose reflection (`<stem>.json`, or none) is
-/// byte-identical to that one's, takes that one's bytes. Interchangeable by construction; identical bytes then share the library's dedup and Metal's compile cache.
+/// that one's but for the names of its shader, takes that one's bytes. Interchangeable by construction; identical bytes then share the library's dedup and Metal's compile cache.
 fn struct_dedup_outputs(sh: &Shared<'_>, key: &str, outputs: &mut [(String, Vec<u8>)]) {
     let refl: HashMap<String, Vec<u8>> = outputs
         .iter()
@@ -552,11 +626,12 @@ fn struct_dedup_outputs(sh: &Shared<'_>, key: &str, outputs: &mut [(String, Vec<
         };
         let refl_digest: String = match refl.get(&format!("{stem}.json")) {
             Some(j) => {
-                // Strip per-shader identity fields (`key`, `dm_ctl`) before hashing so structurally identical shaders can merge.
+                // Which shader the reflection is of (`Ctx::refl_names`) is not what it says of it: left in, no two would ever be equal.
                 let canonical = serde_json::from_slice::<Value>(j).ok().and_then(|mut v| {
                     let obj = v.as_object_mut()?;
-                    obj.remove("key");
-                    obj.remove("dm_ctl");
+                    for own in ["key", "dm_ctl", "source", "pc_paired"] {
+                        obj.remove(own);
+                    }
                     Some(dumps(&v, &Opts::COMPACT_SORTED).into_bytes())
                 });
                 let bytes = canonical.as_deref().unwrap_or(j.as_slice());
@@ -579,7 +654,7 @@ fn struct_dedup_outputs(sh: &Shared<'_>, key: &str, outputs: &mut [(String, Vec<
             }
             Some(_) => {}
             None => {
-                map.insert(k, Arc::new(data.clone()));
+                map.insert(k, data.clone());
             }
         }
     }
@@ -617,11 +692,14 @@ struct Shared<'a> {
     air_side_fallback_reasons: Mutex<HashMap<String, (usize, String)>>,
     xlate_dedup: Mutex<XlateDedupCache>,
     xlate_dedup_hits: AtomicUsize,
-    /// `struct_dedup`: (shader-relative output name, structural key, reflection digest) -> the first source built with that key
-    struct_sources: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// `struct_dedup`: (shader-relative output name, structural key, reflection digest) -> the first source built with that key (bounded)
+    struct_sources: Mutex<StructDedupCache>,
     struct_dedup_hits: AtomicUsize,
     /// `fp16_relax`: the pixel-shader sources that had at least one temporary relaxed
     fp16_relaxed: AtomicUsize,
+    /// the distinct shaders of this build, and how many took the files of one
+    groups: Groups,
+    shared: AtomicUsize,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,9 +938,29 @@ pub(crate) fn parse_xlate_errors(stderr: &str, into: &mut HashMap<String, String
     }
 }
 
+/// Why a shader has no translation when the translator named no reason for it: what it said of the whole call, with its return code (« no spv » alone left nothing to work from).
+fn no_output(rc: i32, stderr: &str) -> String {
+    let said = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("nothing said");
+    head_chars(&format!("no spv (translator rc {rc}: {said})"), 200)
+}
+
+/// [`no_output`] for the shaders of a call through files that have neither a `.spv` nor a reason.
+fn note_silent(keys: &[&str], dir: &Path, r: &ToolRun, xerr: &mut HashMap<String, String>) {
+    for &k in keys {
+        if !xerr.contains_key(k) && !dir.join(format!("{k}.spv")).exists() {
+            xerr.insert(k.to_string(), no_output(r.rc, &r.stderr));
+        }
+    }
+}
+
 /// `translate(batch)` for one worker's group: the shaders' jobs, and one translator call over them (the Python's `miss[i::nj]` chunk of a batch, here the group). A stop seen while the jobs
-/// are made leaves the rest without one and calls no translator: the worker starts none of them
-fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
+/// are made leaves the rest without one and calls no translator: the worker starts none of them.
+/// `taken`: the shaders' places in `sched`. Of a group of the same shader only the first is translated (`share.rs`): the others are parked, or already have its files
+fn translate_group(sh: &Shared, sched: &Sched, id: usize, taken: &[usize], keys: &[&str]) -> Group {
     let dir = sh.tmp.join(format!("group_{id}"));
     let in_mem = !sh.o.tool_memo && sh.tools.supports_in_memory();
     if !in_mem {
@@ -874,7 +972,10 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
     let mut order: Vec<&str> = Vec::new();
     let mut pre_fail: HashMap<String, (String, String)> = HashMap::new();
     let mut xerr: HashMap<String, String> = HashMap::new();
-    for &k in keys {
+    let mut firsts: HashMap<String, ShareId> = HashMap::new();
+    let mut parked: HashSet<String> = HashSet::new();
+    let mut copies: HashMap<String, SharedFiles> = HashMap::new();
+    for (&m, &k) in taken.iter().zip(keys) {
         if sh.stopping() {
             return Group {
                 dir,
@@ -883,6 +984,9 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
                 mem_items,
                 pre_fail,
                 xerr,
+                firsts,
+                parked,
+                copies,
             };
         }
         let (name, _) = &sh.map.loc[k];
@@ -903,8 +1007,26 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
             });
         match made {
             Ok(j) => {
+                let mut copy = None;
+                if let Some(sid) = identity(sh, k, &j.job, &j.code) {
+                    match sh.groups.claim(sid, m, || sched.park()) {
+                        Claim::First => {
+                            firsts.insert(k.to_string(), sid);
+                        }
+                        Claim::Wait => {
+                            parked.insert(k.to_string());
+                            continue;
+                        }
+                        Claim::Same(first) => copy = copy_of(sh, first, k),
+                        Claim::Apart => {}
+                    }
+                }
                 for n in &j.notes {
                     sh.log(n);
+                }
+                if let Some(c) = copy {
+                    copies.insert(k.to_string(), c);
+                    continue;
                 }
                 if in_mem {
                     codes.insert(k.to_string(), j.code);
@@ -967,6 +1089,11 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
                     .collect();
                 if let Some(mx) = sh.tools.xlate_mem(&text, &code_refs) {
                     parse_xlate_errors(&mx.stderr, &mut xerr);
+                    for &k in &uncached {
+                        if !mx.items.contains_key(k) && !xerr.contains_key(k) {
+                            xerr.insert(k.to_string(), no_output(mx.rc, &mx.stderr));
+                        }
+                    }
                     {
                         let mut cache = sh.xlate_dedup.lock().unwrap();
                         for (k, item) in &mx.items {
@@ -990,6 +1117,7 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
                             dir.to_string_lossy().into_owned(),
                         ]);
                         parse_xlate_errors(&r.stderr, &mut xerr);
+                        note_silent(&uncached, &dir, &r, &mut xerr);
                     }
                 }
             }
@@ -1015,6 +1143,7 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
                         dir.to_string_lossy().into_owned(),
                     ]);
                     parse_xlate_errors(&r.stderr, &mut xerr);
+                    note_silent(&order, &dir, &r, &mut xerr);
                 }
             }
         }
@@ -1026,7 +1155,87 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
         mem_items,
         pre_fail,
         xerr,
+        firsts,
+        parked,
+        copies,
     }
+}
+
+/// The identity of what this build makes of a shader (`share::share_id`), `None` for one that is made for itself: the finisher does not say what it reads, a stage whose files name more than the
+/// shader (geometry, task, mesh), or a paired shader whose own locations are not settled yet
+fn identity(sh: &Shared, key: &str, job: &Map<String, Value>, code: &[u8]) -> Option<ShareId> {
+    let stage = job.get("stage")?.as_str()?;
+    if !matches!(stage, "vs" | "ps" | "cs" | "hs" | "ds") || job.contains_key("mesh_stage") {
+        return None;
+    }
+    let own = sh.env.finisher.own_facts(key)?;
+    let pairs = sh.pairs.get(key);
+    let settled = |ps: &BTreeSet<String>| ps.iter().all(|p| !sh.pairs.contains_key(p));
+    if !pairs.is_none_or(settled) || own.pairs.is_some_and(|p| Some(p) != pairs) {
+        return None;
+    }
+    let locs = pairs.map(|_| partner_locs(sh, key));
+    Some(share_id(
+        &xlate_dedup_hash(job, code),
+        locs.as_ref(),
+        own.pairs.and(locs.as_ref()),
+        own.bf_want,
+        sh.mesh_vs_keys.contains(key),
+    ))
+}
+
+/// The shaders the cache holds are the first of their groups (`share.rs`): what is left of a paused or partial build is made from them where it can be
+fn known_firsts(sh: &Shared, hits: &[String]) {
+    let tables = sh.o.tables && sh.o.keys.is_none(); // what `fin` puts in an entry
+    hits.par_iter().for_each(|k| {
+        if sh.stopping() {
+            return;
+        }
+        let Some(st) = sh.stored.lock().unwrap().get(k).cloned() else {
+            return;
+        };
+        // a paired shader this build has yet to make: the locations the entry was made with are not all known
+        let settled = sh.pairs.get(k).is_none_or(|ps| {
+            let locs = sh.locs.lock().unwrap();
+            ps.iter()
+                .all(|p| locs.contains_key(p) || !sh.map.loc.contains_key(p))
+        });
+        if !settled || st.meta.tables != tables {
+            return;
+        }
+        let name = &sh.map.loc[k].0;
+        let Ok(rec) = sh.packs.record(name, k) else {
+            return;
+        };
+        let Ok(j) = job_for(k, name, &rec, "", sh.facts.get(k), &sh.o.xlate) else {
+            return;
+        };
+        let compute = j.job.get("stage").and_then(Value::as_str) == Some("cs");
+        if let Some(id) = identity(sh, k, &j.job, &j.code)
+            && let Some(first) = First::of_entry(k, &st, sh.o.air_emit, compute)
+        {
+            sh.groups.known(id, first);
+        }
+    });
+}
+
+/// The locations the pixel shaders paired with `key` read, of those that are finished
+fn partner_locs(sh: &Shared, key: &str) -> BTreeSet<u32> {
+    let locs = sh.locs.lock().unwrap();
+    sh.pairs
+        .get(key)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| locs.get(p))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+fn copy_of(sh: &Shared, first: Arc<First>, key: &str) -> Option<SharedFiles> {
+    let stored = sh.stored.lock().unwrap().get(&first.key).cloned()?;
+    let (meta, files) = files_of(sh.env.finisher, &first, &stored, key)?;
+    Some(SharedFiles { first, meta, files })
 }
 
 /// the working files of a finished shader (`<key>.bin` / `.spv` / `.res.json` / `.metal`, the geometry variants' `<key>_g<n>.*`, `job1_<key>.json`)
@@ -1042,10 +1251,86 @@ fn remove_work_files(dir: &Path, key: &str) {
     }
 }
 
-/// `fin(key, wb)` for a miss
-fn fin(sh: &Shared, b: &mut Group, key: &str) {
-    let digest = &sh.digests[key];
+/// The shader's entry goes to the store: (status, detail, entry)
+fn commit(
+    sh: &Shared,
+    key: &str,
+    meta: &Meta,
+    files: &[(String, Vec<u8>)],
+    ps_locs: BTreeSet<u32>,
+) -> (String, String, Option<Arc<Stored>>) {
+    // a vertex shader built without a paired pixel shader's MSL (that shader failed, or was not built) is not cached: its padding is incomplete
+    // (`publish_cache`'s rule); pairs naming a shader the map does not hold have no MSL in the Python either, and do not stop the cache
+    let cacheable = sh
+        .pairs
+        .get(key)
+        .map(|ps| {
+            ps.iter()
+                .filter(|p| sh.map.loc.contains_key(*p))
+                .all(|p| sh.locs.lock().unwrap().contains_key(p))
+        })
+        .unwrap_or(true);
+    match sh.store.commit(&sh.digests[key], meta, files, cacheable) {
+        Ok(st) => {
+            sh.locs.lock().unwrap().insert(key.to_string(), ps_locs);
+            ("ok".into(), String::new(), Some(Arc::new(st)))
+        }
+        Err(e) => (
+            "library write failed".into(),
+            head_chars(&e.to_string(), 160),
+            None,
+        ),
+    }
+}
+
+/// `shader_pipelined_prep`: the app prepares the source of a compute or priority shader while the build runs
+fn notify_prep(sh: &Shared, key: &str, compute: bool, files: &[(String, Vec<u8>)]) {
+    if !ibuilder_pipeline::shaderpack::pipelined_prep()
+        || !(compute || sh.marks.is_priority(key))
+        || sh.live_prep_count.load(Ordering::Relaxed) >= 1500
+    {
+        return;
+    }
+    let b_name = format!("{key}_b.metal");
+    if let Some((_, data)) = files.iter().find(|(n, _)| *n == b_name)
+        && sh.live_prep_count.fetch_add(1, Ordering::Relaxed) < 1500
+    {
+        ibuilder_pipeline::shaderpack::live_prep_notify(&sh.o.game_id, &format!("{key}_b"), data);
+    }
+}
+
+/// `fin` of a shader that takes the files of the first of its group: counted and logged as if it had been made
+fn fin_copy(sh: &Shared, key: &str, c: SharedFiles) -> (String, String, Option<Arc<Stored>>) {
+    let f = &c.first;
+    for l in f.log_of(key) {
+        sh.log(&l);
+    }
+    if f.direct_air {
+        sh.air_direct_hits.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(r) = &f.air_fallback {
+        record_air_fallback(sh, key, r.clone());
+    }
+    for r in &f.side_fallbacks {
+        record_air_side_fallback(sh, key, r.clone());
+    }
+    sh.fp16_relaxed.fetch_add(f.fp16_relaxed, Ordering::Relaxed);
+    sh.shared.fetch_add(1, Ordering::Relaxed);
+    notify_prep(sh, key, f.compute, &c.files);
+    let locs = c.meta.locs.iter().copied().collect();
+    commit(sh, key, &c.meta, &c.files, locs)
+}
+
+/// `fin(key, wb)` for a miss. Returns what the others of its group need to take its files (`None`: it failed)
+fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
+    let mut said = First {
+        key: key.to_string(),
+        ..First::default()
+    };
     let outcome = (|| -> (String, String, Option<Arc<Stored>>) {
+        if let Some(c) = b.copies.remove(key) {
+            return fin_copy(sh, key, c);
+        }
         if let Some((st, d)) = b.pre_fail.get(key) {
             return (st.clone(), d.clone(), None);
         }
@@ -1102,18 +1387,7 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
             };
         let direct_partner_locs: Option<BTreeSet<u32>> =
             if direct_inputs.is_some() && job.get("stage").and_then(|v| v.as_str()) == Some("vs") {
-                if let Some(ps) = sh.pairs.get(key) {
-                    let locs_guard = sh.locs.lock().unwrap();
-                    let mut pad = BTreeSet::new();
-                    for p in ps {
-                        if let Some(pl) = locs_guard.get(p) {
-                            pad.extend(pl.iter().copied());
-                        }
-                    }
-                    Some(pad)
-                } else {
-                    Some(BTreeSet::new())
-                }
+                Some(partner_locs(sh, key))
             } else {
                 None
             };
@@ -1149,6 +1423,7 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
             };
             meta.locs = plan.ps_locs.iter().copied().collect();
             sh.air_direct_hits.fetch_add(1, Ordering::Relaxed);
+            said.direct_air = true;
             let f = Finished {
                 status: "ok".into(),
                 detail: String::new(),
@@ -1210,10 +1485,15 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                 Meta::default()
             };
             meta.locs = f.ps_locs.iter().copied().collect();
+            said.log = std::mem::take(&mut f.log);
+            let mut fell_back = |reason: String| {
+                record_air_fallback(sh, key, reason.clone());
+                said.air_fallback = Some(reason);
+            };
             if sh.o.air_emit {
                 let stage = job.get("stage").and_then(|v| v.as_str()).unwrap_or("");
                 if !matches!(stage, "vs" | "ps" | "cs" | "hs" | "ds") {
-                    record_air_fallback(sh, key, format!("stage:{stage}"));
+                    fell_back(format!("stage:{stage}"));
                 } else {
                     let spv_cow: Option<std::borrow::Cow<'_, [u8]>> = f
                         .final_spv
@@ -1240,21 +1520,10 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                         air_ineligible_reason(key, &job, f.refl.as_ref(), metal_src)
                             .map_or(Ok(()), Err)
                     {
-                        record_air_fallback(sh, key, reason);
+                        fell_back(reason);
                     } else if let Some(spv_bytes) = spv_cow.as_deref() {
                         let vs_pad_locs: Vec<u32> = if stage == "vs" {
-                            if let Some(ps) = sh.pairs.get(key) {
-                                let locs_guard = sh.locs.lock().unwrap();
-                                let mut pad = BTreeSet::new();
-                                for p in ps {
-                                    if let Some(pl) = locs_guard.get(p) {
-                                        pad.extend(pl.iter().copied());
-                                    }
-                                }
-                                pad.into_iter().collect()
-                            } else {
-                                Vec::new()
-                            }
+                            partner_locs(sh, key).into_iter().collect()
                         } else {
                             Vec::new()
                         };
@@ -1272,16 +1541,17 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                                 if let Some(msl_bytes) = mesh_msl {
                                     f.outputs.push((format!("{key}_b.meshsrc"), msl_bytes));
                                 }
-                                for r in side_fallbacks {
-                                    record_air_side_fallback(sh, key, r);
+                                for r in &side_fallbacks {
+                                    record_air_side_fallback(sh, key, r.clone());
                                 }
+                                said.side_fallbacks = side_fallbacks;
                             }
                             Err(reason) => {
-                                record_air_fallback(sh, key, reason);
+                                fell_back(reason);
                             }
                         }
                     } else {
-                        record_air_fallback(sh, key, "no_spv".into());
+                        fell_back("no_spv".into());
                     }
                 }
             }
@@ -1314,6 +1584,7 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                         );
                         if r.applied && r.relaxed_lines > 0 {
                             sh.fp16_relaxed.fetch_add(1, Ordering::Relaxed);
+                            said.fp16_relaxed += 1;
                         }
                         cur = r.msl;
                     }
@@ -1333,58 +1604,22 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
             }
             (f, meta)
         };
-        if ibuilder_pipeline::shaderpack::pipelined_prep() {
-            let is_priority = job.get("stage").and_then(|v| v.as_str()) == Some("cs")
-                || sh.marks.is_priority(key);
-            if is_priority && sh.live_prep_count.load(Ordering::Relaxed) < 1500 {
-                let b_name = format!("{key}_b.metal");
-                if let Some((_, data)) = f.outputs.iter().find(|(n, _)| *n == b_name)
-                    && sh.live_prep_count.fetch_add(1, Ordering::Relaxed) < 1500
-                {
-                    ibuilder_pipeline::shaderpack::live_prep_notify(
-                        &sh.o.game_id,
-                        &format!("{key}_b"),
-                        data,
-                    );
-                }
-            }
-        }
+        said.compute = job.get("stage").and_then(|v| v.as_str()) == Some("cs");
+        notify_prep(sh, key, said.compute, &f.outputs);
         // `meta` was already computed from the pre-AIR `.metal` outputs above.
-        // a vertex shader built without a paired pixel shader's MSL (that shader failed, or was not built) is not cached: its padding is incomplete
-        // (`publish_cache`'s rule); pairs naming a shader the map does not hold have no MSL in the Python either, and do not stop the cache
-        let cacheable = sh
-            .pairs
-            .get(key)
-            .map(|ps| {
-                ps.iter()
-                    .filter(|p| sh.map.loc.contains_key(*p))
-                    .all(|p| sh.locs.lock().unwrap().contains_key(p))
-            })
-            .unwrap_or(true);
-        match sh.store.commit(digest, &meta, &f.outputs, cacheable) {
-            Ok(st) => {
-                sh.locs
-                    .lock()
-                    .unwrap()
-                    .insert(key.to_string(), f.ps_locs.clone());
-                ("ok".into(), String::new(), Some(Arc::new(st)))
-            }
-            Err(e) => (
-                "library write failed".into(),
-                head_chars(&e.to_string(), 160),
-                None,
-            ),
-        }
+        commit(sh, key, &meta, &f.outputs, f.ps_locs)
     })();
     if b.dir.exists() {
         remove_work_files(&b.dir, key);
     }
+    let made = outcome.2.is_some();
     if let Some(st) = outcome.2 {
         sh.stored.lock().unwrap().insert(key.to_string(), st);
     }
     sh.record_result(key, &outcome.0, &outcome.1);
     sh.marks.finished(key, sh.env.log);
     sh.finished_one();
+    made.then_some(said)
 }
 
 /// The build ends because of a stop. What it made for this run only (the stage folder of hard links, the batches' folders) goes; every shader that finished is in the translation cache, whole.
@@ -1407,6 +1642,82 @@ fn clean_failed_build(
     }
     for t in tables {
         let _ = std::fs::remove_file(t);
+    }
+}
+
+/// Library bytes per byte of split record when the build has nothing to measure it on (`space_need`): the least, and a usual value. Measured on whole libraries (2026-12-21): 12.1, 17.4 and
+/// 17.9 for three games of 544 to 20,956 shaders (10.4, 14.2 and 12.9 without their pulling libraries), about 10.4 for Pokopia's partial one (7.5 without), about 21 for Ocarina of Time.
+const LIBRARY_PER_CODE: (f64, f64) = (7.0, 13.0);
+/// Below this many finished shaders their sizes say nothing about the rest
+const MEASURE_MIN: usize = 256;
+/// The least share of the files' bytes a deduplicated library keeps: measured whole, five libraries keep 0.17, 0.60, 0.61, 0.73 and 0.86 of them (`unique_share`, which sees each shader
+/// alone, says 0.72, 0.78, 0.81, 0.75 and 0.86 for the same). A build is refused only when even this does not fit
+const LEAST_UNIQUE: f64 = 0.17;
+/// What a kept single-file cache takes for the files it packs (Pokopia: 2.11 GiB for 9.24)
+const CACHE_PACKED: f64 = 0.2;
+
+/// The shaders this build already has (the cache's, the previous library's): how many, their split records' bytes, their library files' bytes
+#[derive(Default)]
+struct Made {
+    n: usize,
+    code: u64,
+    files: u64,
+}
+
+impl Made {
+    fn add(&mut self, code: u64, files: u64) {
+        self.n += 1;
+        self.code += code;
+        self.files += files;
+    }
+    fn measured(&self) -> bool {
+        self.n >= MEASURE_MIN && self.code > 0
+    }
+}
+
+/// What this build still writes, `(at least, likely)` bytes: the whole library (the one it replaces stays until the new one is in place) and the cache entries of the shaders left, `left` bytes
+/// of split records. A shader's files follow the size of its record, so the rest of a game is told by the shaders it has (a partial library, a paused build), `at least` being 10 % under
+/// that; with none, by the range other games gave. `unique`: the share of the files' bytes the library keeps, `(at least, likely)`. `cache`: what the cache takes per byte of files.
+fn space_need(made: &Made, left: u64, unique: (f64, f64), cache: f64) -> (u64, u64) {
+    let need = |per_code: f64, unique: f64| {
+        let rest = left as f64 * per_code;
+        (made.files as f64 + rest) * unique + rest * cache
+    };
+    let (least, likely) = if made.measured() {
+        let per_code = made.files as f64 / made.code as f64;
+        (0.9 * need(per_code, unique.0), need(per_code, unique.1))
+    } else {
+        (
+            need(LIBRARY_PER_CODE.0, unique.0),
+            need(LIBRARY_PER_CODE.1, unique.1),
+        )
+    };
+    (least as u64, likely as u64)
+}
+
+/// The share of the files' bytes left when each shader's identical files are stored once, over a few hundred shaders spread over `made`. Files shared between shaders are not counted (they save
+/// more on top: 14 to 83 % in all on five libraries, against 14 to 28 % inside the shaders, `LEAST_UNIQUE`).
+fn unique_share(made: &[&Arc<Stored>]) -> f64 {
+    let step = made.len().div_ceil(MEASURE_MIN).max(1);
+    let (all, unique) = made
+        .par_iter()
+        .step_by(step)
+        .filter_map(|st| st.read_all().ok())
+        .map(|files| {
+            let mut seen: HashSet<&[u8]> = HashSet::new();
+            let all: u64 = files.iter().map(|f| f.1.len() as u64).sum();
+            let unique: u64 = files
+                .iter()
+                .filter(|f| seen.insert(&f.1))
+                .map(|f| f.1.len() as u64)
+                .sum();
+            (all, unique)
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    if all == 0 {
+        1.0
+    } else {
+        unique as f64 / all as f64
     }
 }
 
@@ -1470,6 +1781,95 @@ fn tools_fingerprint(t: &dyn ShaderTools) -> (String, ToolRun) {
         format!("spirv-cross {}\0{}", r.stdout.trim(), r.stderr.trim()),
         r,
     )
+}
+
+/// Plan the complete current RT catalog (one library per RTCore fingerprint); fail hard only on requested groups (`dmsh_build.py plan_rt`).
+#[allow(clippy::type_complexity)]
+fn plan_rt(
+    map: &ShaderMap,
+    packs: &Packages,
+    want_rt: &HashSet<String>,
+    log: &dyn Fn(&str),
+) -> Result<(Vec<(String, rt_build::BuiltJob)>, Vec<(String, String)>), String> {
+    let mut rt_keys: Vec<&String> = map.rt_keys.iter().collect();
+    rt_keys.sort();
+    let mut records = Vec::with_capacity(rt_keys.len());
+    for key in rt_keys {
+        let Some((pkg_name, _)) = map.loc.get(key) else {
+            return Err(format!(
+                "[RED] RT library inputs: {key} is not in the shader map"
+            ));
+        };
+        let raw = packs
+            .record(pkg_name, key)
+            .map_err(|e| format!("[RED] RT library inputs: {e}"))?;
+        let rec = rt_compile::package_record(key, &raw)
+            .map_err(|e| format!("[RED] RT library inputs: {e}"))?;
+        records.push(rec);
+    }
+    let (groups, unparsed) = match rt_build::group_records(records) {
+        Ok(g) => g,
+        Err(e) => {
+            if !want_rt.is_empty() {
+                return Err(format!("[RED] RT library inputs: {e}"));
+            }
+            log(&format!("[RED] RT library skipped: {e}"));
+            return Ok((Vec::new(), vec![(rt_compile::KEY.to_string(), e)]));
+        }
+    };
+    let want_int: HashSet<u64> = want_rt
+        .iter()
+        .filter_map(|k| u64::from_str_radix(k, 16).ok())
+        .collect();
+    let mut plans = Vec::new();
+    let mut skips = Vec::new();
+    if !unparsed.is_empty() {
+        for (mod_key, err) in &unparsed {
+            if want_int.contains(mod_key) {
+                return Err(format!("[RED] RT library inputs: {err}"));
+            }
+        }
+        if groups.is_empty() {
+            let err = unparsed[0].1.clone();
+            log(&format!("[RED] RT library skipped: {err}"));
+            return Ok((Vec::new(), vec![(rt_compile::KEY.to_string(), err)]));
+        }
+        for (mod_key, err) in &unparsed {
+            log(&format!("[RED] RT module {mod_key:016x} skipped: {err}"));
+            skips.push((format!("{}:{mod_key:016x}", rt_compile::KEY), err.clone()));
+        }
+    }
+    let multi = groups.len() > 1 || !unparsed.is_empty();
+    let mut seen_keys = HashSet::new();
+    for (fp, group) in groups {
+        let requested = !want_int.is_empty() && group.iter().any(|r| want_int.contains(&r.key));
+        let key = if multi {
+            rt_compile::library_key(&fp)
+        } else {
+            rt_compile::KEY.to_string()
+        };
+        if !seen_keys.insert(key.clone()) {
+            return Err(format!(
+                "[RED] RT library inputs: duplicate library key {key}"
+            ));
+        }
+        match rt_build::make_job(group) {
+            Ok(job) => plans.push((key, job)),
+            Err(e) => {
+                if requested {
+                    return Err(format!("[RED] RT library inputs: {e}"));
+                }
+                let label = if multi {
+                    format!(" {key}")
+                } else {
+                    String::new()
+                };
+                log(&format!("[RED] RT library{label} skipped: {e}"));
+                skips.push((key, e));
+            }
+        }
+    }
+    Ok((plans, skips))
 }
 
 pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
@@ -1568,19 +1968,24 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     }
     let keys_input = fast_subset.as_ref().or(o.keys.as_ref());
     let keys = build_keys(keys_input, &map, &pairs)?;
-    // `keys = [key for key in keys if key not in RT_KEYS]`: the ray-tracing modules are not shaders of the per-shader path (the Python gives them one universal library)
+    // `keys = [key for key in keys if key not in RT_KEYS]`: the ray-tracing modules are not shaders of the per-shader path (the Python gives them one universal library per RTCore fingerprint)
     let rt_modules = map.rt_keys.len();
+    let want_rt: HashSet<String> = keys_input
+        .map(|ks| {
+            ks.iter()
+                .filter(|k| map.rt_keys.contains(k.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let build_rt = !map.rt_keys.is_empty() && (keys_input.is_none() || !want_rt.is_empty());
     let keys: Vec<String> = keys
         .into_iter()
         .filter(|k| !map.rt_keys.contains(k))
         .collect();
-    if rt_modules > 0 {
-        log(&format!(
-            "[RED] {rt_modules} ray-tracing module(s) in the shader map: the universal RT library (dmsh_rt_build / dmsh_rt_compile, `rt_library`) is not built by this port -- ray-traced draws of this game will not work"
-        ));
-    }
     let counting = CountingTools::new(env.tools);
     let (mut tools_fp, cross_version) = tools_fingerprint(&counting);
+    let mut rt_tools_fp = tools_fp.clone();
     if o.minify_msl {
         tools_fp.push_str("\0minify=1");
     }
@@ -1594,7 +1999,8 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         tools_fp.push_str("\0fp16_relax=1");
     }
     if o.struct_dedup {
-        tools_fp.push_str("\0struct_dedup=1");
+        // 2: 1 compared the names of the shaders too, and merged nothing
+        tools_fp.push_str("\0struct_dedup=2");
     }
     if o.air_emit {
         tools_fp.push_str(&format!("\0air_emit={}", ibuilder_air::COMPILER_FP));
@@ -1608,7 +2014,9 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     // but a chain given by hand on the Mac may not; without the memo nothing changes, the translator is not asked)
     let xlate_id = o.tool_memo.then(|| {
         let r = env.tools.xlate(&["--source-sha".to_string()]);
-        tools_fp.push_str(&format!("\0xlate {}\0{}", r.stdout.trim(), r.rc));
+        let xlate_part = format!("\0xlate {}\0{}", r.stdout.trim(), r.rc);
+        tools_fp.push_str(&xlate_part);
+        rt_tools_fp.push_str(&xlate_part);
         toolmemo::xlate_identity(&r)
     });
     let base = DigestBase::new(
@@ -1620,6 +2028,11 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         &game,
     );
     let packs = Packages::new(&o.pkg_dir);
+    let (rt_plans, rt_skips) = if build_rt {
+        plan_rt(&map, &packs, &want_rt, &|l| log(l))?
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let swept = Store::sweep_other_chains(&o.cas, &o.chain);
     for n in &swept {
@@ -1684,13 +2097,14 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         .start_handler(|_| ibuilder_pipeline::sys::qos::lower_worker_qos())
         .build()
         .map_err(|e| e.to_string())?;
-    let plain = |k: &str| -> Result<String, String> {
+    // a shader's digest, and its record's size in the split (what `space_need` estimates from)
+    let plain = |k: &str| -> Result<(String, u64), String> {
         if stop_asked(env, o) {
             return Err("cancelled".into()); // one read of the process-wide byte per shader: the 22,000 digests are a long loop too
         }
         let (name, _) = &map.loc[k];
         let rec = packs.record(name, k)?;
-        Ok(base.shader_digest(
+        let digest = base.shader_digest(
             name,
             &rec,
             map.rows.get(k).map(|v| v.as_slice()),
@@ -1699,9 +2113,10 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             pairs.get(k),
             bf_want.contains(k),
             mesh_vs_keys.contains(k),
-        ))
+        );
+        Ok((digest, rec.len() as u64))
     };
-    let plain_digests: Vec<Result<String, String>> =
+    let plain_digests: Vec<Result<(String, u64), String>> =
         pool.install(|| keys.par_iter().map(|k| plain(k)).collect());
     if stop_asked(env, o) {
         log(
@@ -1710,8 +2125,11 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         return Err(stopped_build(o, &store, &tmp));
     }
     let mut digests: HashMap<String, String> = HashMap::with_capacity(keys.len());
+    let mut code_sizes: Vec<u64> = Vec::with_capacity(keys.len());
     for (k, d) in keys.iter().zip(plain_digests) {
-        digests.insert(k.clone(), d?);
+        let (digest, code) = d?;
+        digests.insert(k.clone(), digest);
+        code_sizes.push(code);
     }
     for k in &keys {
         if let Some(ps) = pairs.get(k) {
@@ -1719,7 +2137,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             for p in ps {
                 pd.push(match digests.get(p) {
                     Some(d) => d.clone(),
-                    None if map.loc.contains_key(p) => plain(p)?, // a paired pixel shader that is not built this time
+                    None if map.loc.contains_key(p) => plain(p)?.0, // a paired pixel shader that is not built this time
                     None => "missing".to_string(),
                 });
             }
@@ -1758,6 +2176,58 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         .filter(|k| !hit_set.contains(k))
         .cloned()
         .collect();
+    if let Some(have) = o
+        .free_space
+        .map(|free| free(&out_dir))
+        .and_then(|b| u64::try_from(b).ok())
+        && !misses.is_empty()
+    {
+        let (mut made, mut left) = (Made::default(), 0u64);
+        for (k, code) in keys.iter().zip(&code_sizes) {
+            match stored.get(k) {
+                Some(st) => made.add(*code, st.total_bytes()),
+                None => left += code,
+            }
+        }
+        let unique = if !o.dedup_extents {
+            (1.0, 1.0)
+        } else if made.measured() {
+            let made: Vec<&Arc<Stored>> = keys.iter().filter_map(|k| stored.get(k)).collect();
+            let u = pool.install(|| unique_share(&made));
+            (u.min(LEAST_UNIQUE), u)
+        } else {
+            (LEAST_UNIQUE, 1.0)
+        };
+        // the cache grows by the shaders left: packed as they come in a kept single-file cache, else plain until the build ends
+        let cache = if o.cache_keep && o.single_file_cas {
+            CACHE_PACKED
+        } else {
+            1.0
+        };
+        let (least, likely) = space_need(&made, left, unique, cache);
+        let gb = |n: u64| n as f64 / (1u64 << 30) as f64;
+        log(&format!(
+            "shader build: about {:.1} GB to write ({} shaders to translate of {}), {:.1} GB free",
+            gb(likely),
+            misses.len(),
+            keys.len(),
+            gb(have)
+        ));
+        if have < least {
+            clean_failed_build(o, &store, &tmp, None, &[]);
+            return Err(format!(
+                "{} {:.1} GB free, the shaders of this game need about {:.1} GB",
+                ibuilder_pipeline::shaders::NO_SPACE,
+                gb(have),
+                gb(likely)
+            ));
+        }
+        if have < likely {
+            log(
+                "[ORANGE] the shader library may not fit: free some space while it builds (what is translated is kept if it does not)",
+            );
+        }
+    }
     // the order of the work (`order.rs`): the game's own shaders first. It changes when a shader is made, never what is made
     let (misses, classes) = match o.priority.then(|| Priority::load(&game)).flatten() {
         Some(p) if !misses.is_empty() => {
@@ -1815,9 +2285,11 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         air_side_fallback_reasons: Mutex::new(HashMap::new()),
         xlate_dedup: Mutex::new(XlateDedupCache::new()),
         xlate_dedup_hits: AtomicUsize::new(0),
-        struct_sources: Mutex::new(HashMap::new()),
+        struct_sources: Mutex::new(StructDedupCache::new()),
         struct_dedup_hits: AtomicUsize::new(0),
         fp16_relaxed: AtomicUsize::new(0),
+        groups: Groups::default(),
+        shared: AtomicUsize::new(0),
     };
 
     // ---- translate and finish --------------------------------------------------------------------------------------------------------
@@ -1825,6 +2297,9 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     // (vs_pad): each waits for its own partners only (`Sched`), not for every shader without pairs.
     let sched = Sched::new(&misses, &pairs, nj, o.xlate_group, &classes);
     let group_ids = AtomicUsize::new(0);
+    if !misses.is_empty() {
+        pool.install(|| known_firsts(&shared, &hits));
+    }
     std::thread::scope(|s| {
         for i in 0..nj {
             let (shared, sched, misses, group_ids) = (&shared, &sched, &misses, &group_ids);
@@ -1839,14 +2314,22 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
                         let keys: Vec<&str> = taken.iter().map(|&m| misses[m].as_str()).collect();
                         let mut g = translate_group(
                             shared,
+                            sched,
                             group_ids.fetch_add(1, Ordering::Relaxed),
+                            &taken,
                             &keys,
                         );
-                        for (&m, k) in taken.iter().zip(&keys) {
+                        for (&m, &k) in taken.iter().zip(&keys) {
                             if shared.stopping() {
                                 break; // a stop: no shader is started any more (the one in hand was finished above)
                             }
-                            fin(shared, &mut g, k);
+                            if g.parked.contains(k) {
+                                continue; // taken again once the first of its group is done
+                            }
+                            let first = fin(shared, &mut g, k);
+                            if let Some(id) = g.firsts.get(k) {
+                                sched.unpark(shared.groups.end(id, first));
+                            }
                             sched.done(m);
                         }
                     }
@@ -1871,6 +2354,114 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         keys.len(),
         true,
     );
+
+    // ---- universal ray-tracing libraries (`dmsh_build.py finish_rt_step`) -------------------------------------------------------------
+    let mut rt_digests: HashMap<String, String> = HashMap::new();
+    let mut rt_built: Vec<(String, rt_build::BuiltJob)> = Vec::new();
+    let mut rt_cache_hits = 0usize;
+    let mut rt_cache_misses = 0usize;
+    if !rt_skips.is_empty() || !rt_plans.is_empty() {
+        {
+            let mut res_guard = shared.results.lock().unwrap();
+            for (key, err) in &rt_skips {
+                res_guard.push(ShaderResult {
+                    key: key.clone(),
+                    status: "RT failed".into(),
+                    detail: err.clone(),
+                });
+            }
+        }
+        if !rt_plans.is_empty() {
+            let rt_work = tmp.join("rt");
+            let profile_rows = game.profile_rows();
+            let code_fp = rt_compile::rt_code_fingerprint(
+                &env.finisher.fingerprint(),
+                o.xlate.debug,
+                o.xlate.reduced,
+                &o.chain,
+            );
+            let total_rt = rt_plans.len();
+            log(&format!("compiling RT library: 0/{total_rt} shaders"));
+            for (idx, (key, plan)) in rt_plans.into_iter().enumerate() {
+                if stop_asked(env, o) {
+                    return Err(stopped_build(o, &store, &tmp));
+                }
+                let digest =
+                    rt_compile::cache_digest(&plan, &rt_tools_fp, &code_fp, &profile_rows, &key);
+                let requested = !want_rt.is_empty()
+                    && (key == rt_compile::KEY
+                        || plan
+                            .modules
+                            .iter()
+                            .any(|m| want_rt.contains(&format!("{:016x}", m.key))));
+                let cached = store.lookup(&digest);
+                let step_result: Result<Stored, String> = if let Some(st) = cached {
+                    rt_cache_hits += 1;
+                    Ok(st)
+                } else {
+                    rt_cache_misses += 1;
+                    match rt_compile::build_library(
+                        &plan,
+                        &rt_work,
+                        tools,
+                        &o.chain,
+                        o.xlate.debug,
+                        o.xlate.reduced,
+                        &key,
+                    ) {
+                        Ok((source, refl)) => {
+                            let refl_bytes = dumps(&refl, &Opts::INDENT1).into_bytes();
+                            let out_files = vec![
+                                (format!("{key}_b.metal"), source.into_bytes()),
+                                (format!("{key}_b.json"), refl_bytes),
+                            ];
+                            store
+                                .commit(&digest, &Meta::default(), &out_files, true)
+                                .map_err(|e| format!("library write failed: {e}"))
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match step_result {
+                    Ok(st) => {
+                        rt_digests.insert(key.clone(), digest);
+                        shared
+                            .stored
+                            .lock()
+                            .unwrap()
+                            .insert(key.clone(), Arc::new(st));
+                        shared.results.lock().unwrap().push(ShaderResult {
+                            key: key.clone(),
+                            status: "ok".into(),
+                            detail: String::new(),
+                        });
+                        rt_built.push((key, plan));
+                    }
+                    Err(e) => {
+                        if requested {
+                            clean_failed_build(o, &store, &tmp, None, &[]);
+                            return Err(format!("[RED] {e}"));
+                        }
+                        let label = if key != rt_compile::KEY {
+                            format!(" {key}")
+                        } else {
+                            String::new()
+                        };
+                        log(&format!("[RED] RT library{label} skipped: {e}"));
+                        shared.results.lock().unwrap().push(ShaderResult {
+                            key,
+                            status: "RT failed".into(),
+                            detail: e,
+                        });
+                    }
+                }
+                log(&format!(
+                    "compiling RT library: {}/{total_rt} shaders",
+                    idx + 1
+                ));
+            }
+        }
+    }
 
     // ---- summary ---------------------------------------------------------------------------------------------------------------------
     let results = shared.results.lock().unwrap().clone();
@@ -1954,7 +2545,13 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     let mut entries: Vec<(&String, &Arc<Stored>)> = stored.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut files: Vec<(String, Source)> = Vec::new();
-    let precomputed_origins = collect_precomputed_origins(&entries, shared.digests);
+    let precomputed_origins = if rt_digests.is_empty() {
+        collect_precomputed_origins(&entries, shared.digests)
+    } else {
+        let mut all_digests = shared.digests.clone();
+        all_digests.extend(rt_digests);
+        collect_precomputed_origins(&entries, &all_digests)
+    };
     let mut total_names = 0usize;
     for (_, st) in &entries {
         for (n, off, len) in &st.files {
@@ -1980,6 +2577,11 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     }
     let _ = total_names;
     files.extend(mesh_files);
+    if !rt_built.is_empty() && rt_built.iter().any(|(k, _)| k != rt_compile::KEY) {
+        let index = rt_compile::index_document(&rt_built, &o.chain);
+        let index_bytes = dumps(&index, &Opts::INDENT1).into_bytes();
+        files.push((rt_compile::INDEX.into(), Source::Bytes(index_bytes)));
+    }
     let (mut c1_n, mut cb_n) = (0usize, 0usize);
     if tables_wanted {
         let head = table_head(&o.chain, &inputs);
@@ -2142,6 +2744,13 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             shared.struct_dedup_hits.load(Ordering::Relaxed)
         ));
     }
+    let same = shared.shared.load(Ordering::Relaxed);
+    if same > 0 {
+        log(&format!(
+            "same shaders: {same} of {} are another one under a second key and took its files",
+            misses.len()
+        ));
+    }
     let xlate_dedup_hits = shared.xlate_dedup_hits.load(Ordering::Relaxed);
     if xlate_dedup_hits > 0 {
         log(&format!(
@@ -2209,8 +2818,8 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         ok,
         failed,
         failures,
-        cache_hit: hits.len(),
-        cache_miss: misses.len(),
+        cache_hit: hits.len() + rt_cache_hits,
+        cache_miss: misses.len() + rt_cache_misses,
         files: nfiles,
         bytes: size,
         c1_unproven: c1_n,
@@ -2220,6 +2829,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         mesh_missing: mesh_stats.missing,
         mesh_not_composed: mesh_stats.not_composed,
         rt_modules,
+        rt_libraries: rt_built.len(),
         translate_calls: st.xlate_calls.load(Ordering::Relaxed),
         translate_s: st.xlate_ns.load(Ordering::Relaxed) as f64 / 1e9,
         spirv_cross_calls: st.spirv_calls.load(Ordering::Relaxed),
@@ -2356,7 +2966,9 @@ fn air_ineligible_reason(
                         && parse_layer_from(v).is_some()
                         && obj.get("entry_layer").is_some_and(|x| is_str(x, "main0_l"))
                 }
-                "layer_out" | "pull" | "vin" => stage == "vs",
+                // `bias_depth` (`<key>_bd`, the bias-clamp depth-only library, vsunit.rs) names a side library with a file of its own, as
+                // `pull` does: `_bd` stays a source the host loads next to the base (nvn_mtl.m bc_vs_fn), so the base `_b` can still be emitted
+                "layer_out" | "pull" | "vin" | "bias_depth" => stage == "vs",
                 // ps: blend_zero is lowered by enable_blend_zero; alpha / logic / fetch / entry_u_side describe the `_bx` / `_bf`
                 // side libraries (emitted by try_emit_air_ps_side, or left as sources). main0_u inline in `_b` is not emitted
                 "blend_zero" | "alpha" | "logic" | "fetch" | "entry_u_side" | "entry_u_alpha"
@@ -2908,6 +3520,12 @@ fn try_emit_air_for_shader(
                     && let Some(sf) = side_fallbacks.as_deref_mut()
                 {
                     sf.push("side_bp".into());
+                }
+                let bd_name = format!("{key}_bd.metal");
+                if outputs.iter().any(|(n, _)| *n == bd_name)
+                    && let Some(sf) = side_fallbacks.as_deref_mut()
+                {
+                    sf.push("side_bd".into());
                 }
             }
             if stage == "ps"
@@ -4199,6 +4817,41 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         );
         assert_eq!(outs_side[0].0, "k_b.metallib");
         assert!(sf.iter().any(|r| r == "side_bp"));
+
+        // R9-M11: a vertex shader with its bias-clamp depth library (`bias_depth`, `<key>_bd`) stays eligible; `_bd` stays a source
+        let vs = json!({"stage": "vs"});
+        let bd_refl = json!({"bias_depth": {"entry": "main0_bc"}, "pull": {"entry": "main0_p"}});
+        assert_eq!(air_ineligible_reason("k", &vs, Some(&bd_refl), None), None);
+        assert_eq!(
+            air_ineligible_reason(
+                "k",
+                &ps,
+                Some(&json!({"bias_depth": {"entry": "main0_bc"}})),
+                None
+            )
+            .as_deref(),
+            Some("refl:bias_depth")
+        );
+        let mut sf = Vec::new();
+        let mut outs_bd = vec![
+            ("k_b.metal".into(), b"void main0() {}".to_vec()),
+            ("k_bd.metal".into(), b"void main0_bc() {}".to_vec()),
+        ];
+        assert!(
+            try_emit_air_for_shader(
+                "k",
+                "vs",
+                &vs_spv,
+                &[],
+                Some(&bd_refl),
+                &mut outs_bd,
+                Some(&mut sf),
+            )
+            .is_ok()
+        );
+        assert_eq!(outs_bd[0].0, "k_b.metallib");
+        assert_eq!(outs_bd[1].0, "k_bd.metal");
+        assert!(sf.iter().any(|r| r == "side_bd"));
     }
 
     #[test]
@@ -4511,6 +5164,70 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             hits_miss.is_empty() && st_miss.is_empty(),
             "mesh_vs cache entry without _b.metal or _b.meshsrc must be a cache miss"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_room_a_build_needs_is_the_one_the_device_log_shows() {
+        const GIB: f64 = (1u64 << 30) as f64;
+        let gib = |n: u64| n as f64 / GIB;
+        // Pokopia (iPhone 15 Pro, 2026-12-21): 131,505 shaders, 4.32 GiB of split; the partial library took 9.24 GiB for 27,046 of them, and the cache 2.11 GiB
+        let split = 4.32 * GIB / 131_505.0;
+        let made = Made {
+            n: 27_046,
+            code: (split * 27_046.0) as u64,
+            files: 9_922_206_461,
+        };
+        let left = (split * 104_459.0) as u64;
+        // completing it: 45 GiB of library and 7 of cache with no shared ranges, about 40 with the 30 % its pulling libraries repeat
+        let (least, likely) = space_need(&made, left, (1.0, 1.0), CACHE_PACKED);
+        assert!((51.0..53.5).contains(&gib(likely)), "{}", gib(likely));
+        assert!(
+            gib(least) < 53.59,
+            "that phone had 53.59 GiB free: not refused"
+        );
+        let (least, likely) = space_need(&made, left, (LEAST_UNIQUE, 0.7), CACHE_PACKED);
+        assert!((37.0..40.0).contains(&gib(likely)), "{}", gib(likely));
+        assert!(gib(least) > 8.0, "the fixed 8 GiB said nothing of it");
+        // what shaders share between them is not in the 0.7: 30 GiB free are warned about, not refused (they were)
+        assert!(gib(least) < 30.0, "{}", gib(least));
+        // its first build knew no shader of it: 11.35 GiB were written, and a phone that has them is not refused
+        let none = Made::default();
+        let (least, likely) =
+            space_need(&none, (split * 27_046.0) as u64, (1.0, 1.0), CACHE_PACKED);
+        assert!(
+            gib(least) < 11.35 && gib(likely) > 11.35 && gib(likely) < 14.0,
+            "{} {}",
+            gib(least),
+            gib(likely)
+        );
+        // an ordinary game (20,956 shaders, 125 MiB of split) stays under the fixed 8 GiB, a cache that is not packed included
+        let (least, _) = space_need(&none, 131_188_768, (1.0, 1.0), 1.0);
+        assert!(gib(least) < 8.0);
+        // a resumed build only adds what is left
+        let (_, whole) = space_need(&made, 0, (1.0, 1.0), CACHE_PACKED);
+        assert_eq!(whole, made.files);
+    }
+
+    #[test]
+    fn the_unique_share_counts_a_shaders_own_repeats_once() {
+        let dir = std::env::temp_dir().join(format!("ibsb-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("cas"), "c1", &dir.join("stage")).unwrap();
+        let st = store
+            .commit(
+                &"a".repeat(64),
+                &Meta::default(),
+                &[
+                    ("k_bd.metal".into(), vec![1; 300]),
+                    ("k_bp.metal".into(), vec![1; 300]),
+                    ("k_b.json".into(), vec![2; 400]),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(unique_share(&[&Arc::new(st)]), 0.7);
+        assert_eq!(unique_share(&[]), 1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

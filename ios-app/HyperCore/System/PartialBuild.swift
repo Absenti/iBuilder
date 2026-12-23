@@ -20,8 +20,19 @@ enum PartialBuild {
 
     static var title: String { String(localized: "Écarter le build partiel") }
     static var keeps: String { String(localized: "Chaque shader terminé reste dans le cache de shaders (un nouveau build le réutilise) ; les réglages, sauvegardes, couverture et mods du jeu ne sont pas touchés. Le jeu redevient « pas construit ».") }
-    /// True while a background partial-build discard is deleting files in Documents.
-    private(set) static var isDiscarding = false
+    /// Posted when a cancelled build's files are gone: the library shows the game « pas construit ».
+    static let discarded = Notification.Name("PartialBuild.discarded")
+    /// True while a background partial-build discard is deleting files in Documents.  Read off the main thread too (`BuildSlots.blocker`).
+    nonisolated static var isDiscarding: Bool {
+        discardLock.lock(); defer { discardLock.unlock() }
+        return discarding
+    }
+    nonisolated private static let discardLock = NSLock()
+    nonisolated(unsafe) private static var discarding = false
+    nonisolated private static func setDiscarding(_ on: Bool) {
+        discardLock.lock(); defer { discardLock.unlock() }
+        discarding = on
+    }
 
     static func offer(for item: ShelfItem, chain: ChainRunner, playing: Bool = false) -> Offer {
         switch item.state {
@@ -50,10 +61,12 @@ enum PartialBuild {
         var extractIsThis: Bool
     }
 
-    static func plan(for item: ShelfItem) -> Plan {
+    static func plan(for item: ShelfItem) -> Plan { plan(titleId: item.titleId) }
+
+    static func plan(titleId: String?) -> Plan {
         let docs = Engine.documents
         let fm = FileManager.default
-        let tid = item.titleId?.uppercased()
+        let tid = titleId?.uppercased()
         // the extraction on disk is this build's unless its profile names another title
         var extractIsThis = true
         if let tid, let text = Engine.readCappedString(at: docs.appendingPathComponent("profile.tsv"), maxBytes: 1_048_576),
@@ -121,6 +134,31 @@ enum PartialBuild {
         return total
     }
 
+    /// A cancelled build (rc 130) gives back what it made, as the chain's contract asks (`stop.rs`: « the caller then removes the partial build »), so it is
+    /// not left looking paused and holding the slots.  Only when the chain got as far as removing the finished build's stamp: a cancel before that left
+    /// the playable build whole, and its files stay.
+    static func discardAfterCancel(titleId: String?) {
+        let docs = Engine.documents
+        guard !isDiscarding, !FileManager.default.fileExists(atPath: docs.appendingPathComponent("gameapp.framework").path) else { return }
+        let p = plan(titleId: titleId)
+        let continueFile = docs.appendingPathComponent("gameapp.continue")
+        setDiscarding(true)
+        RunJournal.app("build annulé : retire le build partiel (\(p.folders.count) dossier(s), \(p.files.count) fichier(s))")
+        Task {
+            let freed = await Task.detached(priority: .utility) { () -> Int64 in
+                let fm = FileManager.default
+                var n: Int64 = 0
+                for f in p.folders { n += sizeOnDisk(f); try? fm.removeItem(at: f) }
+                for f in p.files { n += sizeOnDisk(f); try? fm.removeItem(at: f) }
+                try? fm.removeItem(at: continueFile)
+                return n
+            }.value
+            setDiscarding(false)
+            RunJournal.app("build annulé : \(byteText(freed)) libérés")
+            NotificationCenter.default.post(name: discarded, object: nil)
+        }
+    }
+
     /// Asks (with sizes measured off the main thread), then discards.  `done` is told the line to show.
     static func confirm(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue, done: @escaping (String) -> Void) {
         guard offer(for: item, chain: chain) == .offered else { return }
@@ -150,8 +188,8 @@ enum PartialBuild {
         let continueFile = Engine.documents.appendingPathComponent("gameapp.continue")
         let name = item.name
         // Clear pause state, resume note, and queue entry BEFORE background deletion so « Reprendre » cannot race with it.
-        isDiscarding = true
-        let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() })
+        setDiscarding(true)
+        let file = item.fileName ?? item.external.map({ $0.containerName })
         if let file { queue.remove(file) }
         chain.forgetPause()
         if let file, ChainRunner.sameContainer(ResumeBuild.shared.note?.game, file) { ResumeBuild.shared.dismiss() }
@@ -165,7 +203,7 @@ enum PartialBuild {
                 try? fm.removeItem(at: continueFile)
                 return n
             }.value
-            isDiscarding = false
+            setDiscarding(false)
             library.refresh()
             let line = String(localized: "Build partiel de « \(name) » écarté : \(byteText(freed)) libérés.")
             RunJournal.app("build partiel écarté : \(name), \(byteText(freed)) libérés")

@@ -16,6 +16,7 @@ private func fcheckEqual<T: Equatable>(_ a: T, _ b: T, _ msg: String) {
 func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     featureCheckHook = assertFn
     defer { featureCheckHook = nil }
+    testHeatGearNotices()
     testOverlayGamepadNavigation()
     testRelaunchGuardAntiLoop()
     testShaderDeltaAndPsoMergeAndAirStats()
@@ -31,6 +32,121 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     testRenderScaleAndDisplayRateDetection()
     testCustomProfilesDropSupersampleElsewhere()
     testPreLaunchMemoryPurgeAndInGameMenuL10n()
+    testCompanionsSkipWholeGames()
+    testSavedTransfersAtLaunch()
+    testResumedUploadSpeed()
+    testCasDeltaInParts()
+    testPackMadeOtherwiseIsNotPulled()
+    testGeminiNightBatchFixes()
+    testSavesReviewFixes()
+    testSavesReviewLeftovers()
+    testCampagne2GeminiFixes()
+}
+
+/// A paused game's updates / DLCs outlive the app, and nothing of them starts at launch.
+private func testSavedTransfersAtLaunch() {
+    typealias S = CompanionDownloadScheduler
+    let base = S.SavedEntry(id: "game", baseId: "game", done: 500, hasPart: true)
+    let r = S.atLaunch(paused: [base, .init(id: "dlc9", baseId: "old")], queued: [.init(id: "upd", baseId: "game"), .init(id: "dlc1", baseId: "game")])
+    fcheckEqual(r.paused, ["game", "dlc9"], "launch: a pause that had received nothing has no part, and is kept")
+    fcheckEqual(r.waiting, ["upd", "dlc1"], "launch: the companions of a paused game go on waiting behind it, in order")
+    fcheckEqual(r.parked, [], "launch: nothing else is paused")
+    // the queue as `drainNextCompanion` sees it: nothing may start
+    let queue = r.waiting.map { S.QueueEntry(id: $0, baseId: "game") }
+    fcheckEqual(S.nextIndicesToStart(queue: queue, activeCount: 0, pausedBaseIds: Set(r.paused)), [], "launch: nothing starts by itself")
+    fcheckEqual(S.nextIndicesToStart(queue: queue, activeCount: 1, pausedBaseIds: ["dlc9"]), [0, 1], "launch: resuming the game starts them")
+    // the game was running (or had ended) when the app was killed
+    let running = S.atLaunch(paused: [], queued: [.init(id: "upd", baseId: "game"), .init(id: "dlc1", baseId: "game", onDevice: true), .init(id: "x", baseId: "g2", hasSource: false)])
+    fcheckEqual(running.parked, ["upd"], "launch: companions with no paused game are paused, but the ones here or whose source is gone")
+    fcheck(running.waiting.isEmpty && running.paused.isEmpty, "launch: none is left in the queue, where the next download would start it")
+    // the sweep removed the game's part
+    let swept = S.atLaunch(paused: [.init(id: "game", baseId: "game", done: 500)], queued: [.init(id: "upd", baseId: "game")])
+    fcheck(swept.paused.isEmpty && swept.parked == ["upd"], "launch: a pause whose part is gone is dropped, not its companions")
+}
+
+/// A resumed upload reports 0 while it connects, then all an earlier attempt had sent: that is not the line's speed.
+private func testResumedUploadSpeed() {
+    var t = DownloadSpeedTracker()
+    let gib: Int64 = 1 << 30
+    fcheckEqual(t.record(bytes: 0, total: 0, at: 100).speedBytesPerSec, 0, "resumed upload: connecting")
+    fcheckEqual(t.record(bytes: 3 * gib, total: 4 * gib, at: 102).speedBytesPerSec, 0, "resumed upload: the bytes already there are not speed")
+    let s = t.record(bytes: 3 * gib + 10_000_000, total: 4 * gib, at: 103).speedBytesPerSec
+    fcheck(abs(s - 10_000_000) < 1, "resumed upload: 10 MB in a second (got \(s))")
+}
+
+/// Translations too big for one delta file go in several, each one a device fetches.
+private func testCasDeltaInParts() {
+    typealias D = ShaderDeltaSyncLogic
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cas-parts-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func le<T: FixedWidthInteger>(_ v: T) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+    let digests = ["aa01", "aa02", "aa03", "aa04", "aa05"]
+    var pack = Data(), idx = D.idxMagic
+    for (i, d) in digests.enumerated() {
+        // the last one alone is larger than a part may be
+        let payload = Data(repeating: UInt8(i), count: i == 4 ? 900 : 100)
+        let rec = D.packMagic + le(D.packVersion) + le(UInt16(d.utf8.count)) + Data(d.utf8) + le(UInt64(payload.count)) + payload
+        idx.append(D.encodeIndexRecord(.init(digest: d, offset: UInt64(pack.count), totalLen: UInt64(rec.count), lastTouch: 1)))
+        pack.append(rec)
+    }
+    let (packURL, idxURL) = (dir.appendingPathComponent("a.pack"), dir.appendingPathComponent("a.idx"))
+    try? pack.write(to: packURL)
+    try? idx.write(to: idxURL)
+    let (outPack, outIdx) = (dir.appendingPathComponent("b.pack"), dir.appendingPathComponent("b.idx"))
+    var sent = Set<String>()
+    var parts = 0, more = true
+    while more, parts < 10 {
+        let part = dir.appendingPathComponent("p\(parts).pack")
+        guard let e = try? D.exportCasDelta(packURL: packURL, idxURL: idxURL, excludeDigests: sent, deltaOutURL: part, maxBytes: 300), e.exported > 0 else {
+            fcheck(false, "part \(parts) is written"); return
+        }
+        fcheck(e.bytes <= 300 && sent.isDisjoint(with: e.digests), "part \(parts): under the limit, nothing sent twice")
+        fcheckEqual((try? D.importCasDelta(deltaURL: part, packURL: outPack, idxURL: outIdx))?.imported, e.exported, "part \(parts) is a delta of its own")
+        sent.formUnion(e.digests)
+        more = e.more
+        parts += 1
+    }
+    fcheckEqual(parts, 2, "four records of 128 bytes under 300: two parts")
+    fcheckEqual(sent, Set(digests.dropLast()), "a record no part can hold is not announced")
+    fcheckEqual((try? D.exportCasDelta(packURL: packURL, idxURL: idxURL, excludeDigests: [], deltaOutURL: dir.appendingPathComponent("all.pack")))?.more, false, "under the limit: one file")
+}
+
+/// The NAS's pack is newer but stage 3 may refuse it here: the pack of this device stays.
+private func testPackMadeOtherwiseIsNotPulled() {
+    typealias L = ShaderPackSyncLogic
+    let fp = "0123456789abcdef"
+    let k = L.key(titleID: "0100ABCDEF012000", chain: "da51882ee408", profile: "classic_v1", compilerFP: fp, airEmit: true)!
+    func pack(_ day: String, _ more: String = "", made: String = "on this device, ", inputs: String = "split\t7\ndlc\t1:42\nromfs_fp\t9:aa\nmain_fp\t3:bb\n") -> L.PackSummary {
+        L.summary(packTxt: "chain\tda51882ee408\nmade\t\(made)2026-12-\(day)T10:00:00Z\nshaders\t10\nair_emit\t1\nair_emit_fp\t\(fp)\n\(inputs)\(more)",
+                  entries: [("pack.txt", 1)])!
+    }
+    func decision(_ local: L.PackSummary, _ remote: L.PackSummary, old: Bool = false, gameChanged: Bool = false) -> L.PullDecision {
+        var m = L.meta(for: k, summary: remote, tarSize: 10, sha256: String(repeating: "a", count: 64))
+        if old { m.rows = nil }
+        return L.pullDecision(key: k, local: local, remote: L.decode(L.encode(m)), remoteTarSize: 10, gameChanged: gameChanged)
+    }
+    let here = pack("01")
+    fcheckEqual(decision(here, pack("02")), .pull, "a newer pack of the same inputs is fetched")
+    fcheckEqual(decision(here, pack("02", "lib_dedup\t1\n")), .pull, "how the library is stored makes no pack unusable")
+    for (row, other) in [
+        ("msl_minify", pack("02", "msl_minify\t1\n")), ("fp16_relax", pack("02", "fp16_relax\t1\n")), ("struct_dedup", pack("02", "struct_dedup\t1\n")),
+        ("captures_fp", pack("02", "captures_fp\tvk:1\n")), ("siblings_fp", pack("02", "siblings_fp\t1:cc\n")),
+        ("dlc", pack("02", inputs: "split\t7\nromfs_fp\t9:aa\nmain_fp\t3:bb\n")), ("split", pack("02", inputs: "split\t8\ndlc\t1:42\nromfs_fp\t9:aa\nmain_fp\t3:bb\n")),
+        ("romfs_fp", pack("02", inputs: "split\t7\ndlc\t1:42\nromfs_fp\t9:ff\nmain_fp\t3:bb\n")), ("main_fp", pack("02", inputs: "split\t7\ndlc\t1:42\nromfs_fp\t9:aa\nmain_fp\t3:ff\n")),
+    ] {
+        fcheckEqual(decision(here, other), .madeOtherwise(row), "another \(row): the local pack stays")
+        fcheckEqual(decision(here, other, gameChanged: true), L.gameRows.contains(row) ? .pull : .madeOtherwise(row), "after a game update only the game's files may differ (\(row))")
+        fcheckEqual(decision(here, other, old: true), .pull, "a sidecar without the rows is judged as before (\(row))")
+    }
+    fcheckEqual(decision(pack("03"), pack("02", "msl_minify\t1\n")), .keepLocal, "an older pack is not fetched, whatever it is")
+    fcheckEqual(decision(here, pack("02", inputs: "split\t7\ndlc\t1:42\n")), .pull, "a pack from before the file fingerprints is not compared on them")
+    fcheckEqual(decision(here, pack("02", made: "Mac, ", inputs: "romfs_fp\t9:aa\n")), .pull, "stage 3 never second-guesses a pack from a Mac on its split, DLC or options")
+    let many = "dlc\t" + (1...2000).map { "\($0):1048576" }.joined(separator: ",") + "\n"
+    fcheckEqual(decision(pack("01", inputs: many), pack("02", inputs: many)), .pull, "a game with 2000 DLC: the sidecar stays readable")
+    fcheckEqual(decision(pack("01", inputs: many), pack("02")), .madeOtherwise("dlc"), "... and its DLC are still compared")
+    fcheck(L.hasWantedOptions(here, wanted: ["msl_minify": false]) && !L.hasWantedOptions(here, wanted: ["msl_minify": true]),
+           "a pack the settings make stage 3 build again does not hold a fetch back")
 }
 
 private func testAutoTuneLogic() {
@@ -183,29 +299,8 @@ private func testPreLaunchMemoryPurgeAndInGameMenuL10n() {
     fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 2048, availableBytes: 6000 * mb), 128, "purge: capped at 2048 MiB (128 chunks)")
     fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 9999, availableBytes: 8000 * mb), 256, "purge: hard-capped at 4096 MiB (256 chunks)")
 
-    let amiiboJSON = InGameMenuLocalization.amiiboMenuJSON()
-    fcheck(amiiboJSON != nil, "l10n: amiibo menu JSON encodes")
-    if let data = amiiboJSON?.data(using: .utf8),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-        fcheck(obj["menuTitle"] == "Amiibo", "l10n: amiibo menuTitle present")
-        fcheck(obj["scanAction"]?.isEmpty == false, "l10n: amiibo scanAction present")
-        fcheck(obj["removeAction"]?.contains("%@") == true, "l10n: amiibo removeAction keeps %@")
-    } else {
-        fcheck(false, "l10n: amiibo menu JSON parses as dictionary")
-    }
-
-    let cheatsJSON = InGameMenuLocalization.cheatsMenuJSON()
-    fcheck(cheatsJSON != nil, "l10n: cheats menu JSON encodes")
-    if let data = cheatsJSON?.data(using: .utf8),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-        fcheck(obj["cheatsTitle"]?.isEmpty == false, "l10n: cheatsTitle present")
-        fcheck(obj["memoryScannerMenu"]?.isEmpty == false, "l10n: memoryScannerMenu present")
-        // the engine passes the count as a String (GameMenuCheats.swift: format(tHitsSummary, String(totalHits))): %@, never %d
-        fcheck(obj["hitsSummary"]?.contains("%@") == true && obj["hitsSummary"]?.contains("%d") == false, "l10n: hitsSummary uses %@")
-        fcheck(obj["modifyMessage"]?.contains("%@") == true, "l10n: modifyMessage keeps %@")
-    } else {
-        fcheck(false, "l10n: cheats menu JSON parses as dictionary")
-    }
+    let envPairs = InGameMenuLocalization.environmentPairs()
+    fcheck(envPairs.contains { $0.0 == "DM_TOUCH_HINT" && !$0.1.isEmpty }, "l10n: DM_TOUCH_HINT present")
 }
 
 private func testGLCaptureNotice() {
@@ -261,6 +356,33 @@ private func testLogExcerptKeepsTheBoot() {
     let env = AirReportLogic.EnvironmentInfo(appVersion: "1.0", deviceModel: "iPhone16,1", osVersion: "iOS 18.0")
     fcheck(AirReportLogic.mailSubject(env: env, packCount: 2, includesLogs: true).contains("iBuilderNX Logs"), "logs email subject names Logs")
     fcheck(AirReportLogic.mailBody(env: env, games: [], attachmentName: "iBuilderNX logs.zip", includesLogs: true).contains("iBuilderNX logs.zip"), "logs email body names the zip attachment")
+}
+
+private func testHeatGearNotices() {
+    typealias L = HeatGearLogic
+    fcheck(L.notice(from: nil, to: 0) == nil, "heat: a game that starts cool is told nothing")
+    fcheckEqual(L.notice(from: nil, to: 1), .lighterPicture, "heat: first reading already in handheld picture")
+    fcheckEqual(L.notice(from: 0, to: 1), .lighterPicture, "heat: 0 to 1, the lighter picture")
+    fcheckEqual(L.notice(from: 1, to: 2), .rateHeld, "heat: 1 to 2, the frame rate")
+    fcheckEqual(L.notice(from: 0, to: 2), .rateHeld, "heat: straight to the frame rate (a game that cannot change)")
+    fcheckEqual(L.notice(from: 2, to: 1), .rateBack, "heat: 2 to 1, the frame rate is back")
+    fcheckEqual(L.notice(from: 1, to: 0), .normal, "heat: 1 to 0, normal")
+    fcheckEqual(L.notice(from: 2, to: 0), .normal, "heat: 2 to 0, normal")
+    fcheck(L.notice(from: 1, to: 0, hot: true) == nil && L.notice(from: 2, to: 0, hot: true) == nil, "heat: turned off while hot, nothing has cooled")
+    fcheckEqual(L.notice(from: 0, to: 1, hot: true), .lighterPicture, "heat: the other notices come while hot")
+    for g in 0...2 { fcheck(L.notice(from: g, to: g) == nil, "heat: no change, no notice") }
+    fcheck(L.notice(from: 0, to: 7) == nil && L.notice(from: 1, to: -1) == nil, "heat: an unknown gear says nothing")
+
+    // the in-game menu: the switch is between the console mode and the framing, and only with an engine that has it
+    var st = OverlayGamepadState(); _ = st.updateChord(leftDown: true, rightDown: true)
+    let with = OverlayGamepadCapabilities(hasHeatGears: true), without = OverlayGamepadCapabilities()
+    fcheckEqual(Array(st.items(caps: with).prefix(4)), [.counterMode, .consoleMode, .heatGears, .pictureFill], "heat: the switch in the in-game menu")
+    fcheck(!st.items(caps: without).contains(.heatGears), "heat: no switch without the engine's")
+    fcheck(without.hasLiveShaders && st.items(caps: without).contains(.liveShaders), "in-game menu: the missing shaders' choice in the app")
+    fcheck(!st.items(caps: OverlayGamepadCapabilities(hasLiveShaders: false)).contains(.liveShaders), "in-game menu: not in an exported app, which translates none")
+    _ = st.handle(.down, caps: with); _ = st.handle(.down, caps: with)
+    fcheckEqual(st.handle(.right, caps: with), .toggleHeatGears, "heat: right toggles it")
+    fcheckEqual(st.handle(.confirm, caps: with), .toggleHeatGears, "heat: A toggles it")
 }
 
 private func testOverlayGamepadNavigation() {
@@ -754,7 +876,712 @@ private func testAirReportLogic() {
         let rec = ["A.shaders.tar": stamp, "RomFS.img": L.Stamp(size: 1, mtimeMs: 2)]
         fcheckEqual(L.parseRecord(L.formatRecord(rec)), rec, ".ipa-export.tsv round-trips")
         fcheckEqual(L.parseRecord("bad\n../x\t1\t2\nok\tz\t3\n"), [:], "malformed / path rows of .ipa-export.tsv skipped")
+        fcheckEqual([".export-romfs-0100.img", ".export-romfs-0100.img.part", ".export-93-1", ".aoc-93-2", "Jeu.ipa.part", "Jeu.ipa", "Jeu", ".x"]
+            .filter { L.isKilledExportLeftover($0, inGameFolder: false) }.count, 5, "what a killed export was writing in Exports/, never an IPA nor a folder")
+        fcheckEqual([".RomFS.img.new", ".RomFS.img.new.part", "0400A3A01EE4C000.shaders.tar.part", "RomFS.img", "0400A3A01EE4C000.shaders.tar", ".ipa-export.tsv"]
+            .filter { L.isKilledExportLeftover($0, inGameFolder: true) }.count, 3, "the same in the game's folder, never a whole file")
         fcheckEqual(L.folderName(name: "A/B: C?", titleId: "0100aa"), "A-B- C-", "folder name made safe")
         fcheckEqual(L.folderName(name: " .. ", titleId: "0100aa"), "0100AA", "empty name falls back to the title id")
     }
+}
+
+/// « Dead or Alive [01009CC00C97C800].xci » (10.6 Go, the game with its update and DLCs) and « [01009CC00C97C800].nsp » (the game, 4.75 Go): named
+/// with the update's id, they were offered, and downloaded, as updates of the game.
+private func testCompanionsSkipWholeGames() {
+    typealias L = CompanionChoiceLogic
+    func c(_ id: String, _ name: String, size: Int64) -> L.Candidate {
+        L.Candidate(id: id, sourceId: "nas", name: name, display: (name as NSString).deletingPathExtension, titleId: nil, size: size)
+    }
+    let files = [
+        c("base", "DOA [01009CC00C97C000][v0].nsp", size: 4_750),
+        c("xci", "DOA [01009CC00C97C800].xci", size: 10_590),
+        c("copy", "DOA [01009CC00C97C800].nsp", size: 4_750),
+        c("u6", "DOA [01009CC00C97C800][v393216].nsp", size: 128),
+        c("small", "DOA [01009CC00C97C800].nsp.part2.nsp", size: 100),
+        c("d1", "DOA DLC [01009CC00C97D001].nsp", size: 30),
+        c("dx", "DOA DLC [01009CC00C97D002].xcz", size: 30),
+    ]
+    let got = L.offerable(baseTitleId: "01009CC00C97C000", candidates: files, localNames: [], busyIds: [], sourceId: "nas")
+    fcheckEqual(got.map(\.id), ["u6", "small", "d1"], "a cartridge image and a game-sized update without version are not offered")
+    let noBase = L.offerable(baseTitleId: "01009CC00C97C000", candidates: Array(files.dropFirst()), localNames: [], busyIds: [], sourceId: "nas")
+    fcheckEqual(noBase.map(\.id), ["copy", "u6", "small", "d1"], "without the game beside it, sizes say nothing: only the cartridge is left out")
+}
+
+/// Regression tests for Gemini's night bug-hunt batch:
+/// C-1.1 (ShaderPackSyncLogic wanted options & GL/Vulkan layer),
+/// C-1.9 (LogExcerptLogic critical crash lines preserved from skipped middle),
+/// G-3.9 (SaveSyncLogic multi-source reachedSourceIDs),
+/// C-4.3 (SaveVault save_device + .size snapshot, GC, rollback, backward-compat, device-only),
+/// C-4.8 (CustomProfilesStore accepts closure for dynamic iPad widescreen aspect).
+private func testGeminiNightBatchFixes() {
+    // 1. C-1.1: ShaderPackSyncLogic
+    do {
+        typealias L = ShaderPackSyncLogic
+        let key = L.Key(titleID: "010049900F546000", chain: "bfe61e92d46e", profile: "classic_v1",
+                        compilerFP: "62347dce23b76cdd", airEmit: true)
+        let vkPack = ["made": "on this device, 2026-12-21", "layer": "vk 1"]
+        let vkRows = L.stageRows(vkPack)
+        fcheck(vkRows["msl_minify"] == nil && vkRows["fp16_relax"] == nil && vkRows["struct_dedup"] == nil,
+               "C-1.1: GL/Vulkan layer pack does not synthesize 0 for NVN option rows")
+
+        let nvnLocal = L.PackSummary(
+            chain: key.chain, made: "2026-12-21T10:00:00Z", shaders: 1000, files: 10, bytes: 10_000,
+            partial: false, airEmit: true, airFP: key.compilerFP, stamp: "same-stamp",
+            rows: ["msl_minify": "0", "fp16_relax": "0", "struct_dedup": "0"]
+        )
+        let nvnRemoteOld = L.meta(for: key, summary: nvnLocal, tarSize: 10_000, sha256: String(repeating: "a", count: 64))
+        fcheckEqual(L.pullDecision(key: key, local: nvnLocal, remote: nvnRemoteOld, remoteTarSize: 10_000,
+                                   wanted: ["msl_minify": "1"]),
+                    .upToDate,
+                    "C-1.1: changing local option never re-pulls an identical remote stamp")
+
+        var wrongSummary = nvnLocal
+        wrongSummary.shaders = 1200
+        wrongSummary.stamp = "other-stamp"
+        let nvnRemoteWrongOpt = L.meta(for: key, summary: wrongSummary, tarSize: 10_000, sha256: String(repeating: "b", count: 64))
+        fcheckEqual(L.pullDecision(key: key, local: nvnLocal, remote: nvnRemoteWrongOpt, remoteTarSize: 10_000,
+                                   wanted: ["msl_minify": "1"]),
+                    .madeOtherwise("msl_minify"),
+                    "C-1.1: remote pack with wrong option is rejected instead of pulled")
+
+        var matchSummary = nvnLocal
+        matchSummary.shaders = 1200
+        matchSummary.stamp = "newer-stamp"
+        matchSummary.rows["msl_minify"] = "1"
+        let nvnRemoteMatchingOpt = L.meta(for: key, summary: matchSummary, tarSize: 10_000, sha256: String(repeating: "c", count: 64))
+        fcheckEqual(L.pullDecision(key: key, local: nvnLocal, remote: nvnRemoteMatchingOpt, remoteTarSize: 10_000,
+                                   wanted: ["msl_minify": "1"]),
+                    .pull,
+                    "C-1.1: remote pack matching wanted option is pulled")
+    }
+
+    // 2. C-1.9: LogExcerptLogic critical middle lines
+    do {
+        typealias L = LogExcerptLogic
+        let filler = String(repeating: "[dm] fs open not found: rom:/Config/Default.ini\n", count: 500)
+        let middle = filler + "[dm] FATAL jit::CreateJitEnvironment: iOS runs no code\n[dm] CRASH sig=6\n" + filler
+        var scanner = L.CriticalLineScanner()
+        scanner.feed(Data(middle.utf8))
+        scanner.finish()
+        fcheckEqual(scanner.lines.count, 2, "C-1.9: scanner keeps FATAL and CRASH lines from skipped middle")
+        let joined = L.join(head: Data("head\n".utf8), tail: Data("tail\n".utf8), size: 900_000,
+                            criticalLines: scanner.lines, omittedCritical: scanner.omittedCount)
+        let joinedStr = String(decoding: joined, as: UTF8.self)
+        fcheck(joinedStr.contains("FATAL jit::CreateJitEnvironment") && joinedStr.contains("CRASH sig=6"),
+               "C-1.9: joined log preserves critical crash lines")
+    }
+
+    // 3. G-3.9: SaveSyncLogic multi-source reachedSourceIDs
+    do {
+        struct Entry: Equatable { let src: String; let ts: Int }
+        let tid = "0100152000022000"
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var found: [String: Entry] = [tid: Entry(src: "nas-b", ts: 200)]
+        var lastCheck: [String: Date] = [:]
+        SaveSyncLogic.applyCheckResult(
+            due: [tid], now: now,
+            queriedSourceIDs: ["nas-a", "nas-b"],
+            reachedSourceIDs: ["nas-a"],
+            results: [:],
+            sourceIDOf: { $0.src },
+            isNewer: { $0.ts > $1.ts },
+            found: &found, lastCheck: &lastCheck
+        )
+        fcheckEqual(found[tid], Entry(src: "nas-b", ts: 200),
+                    "G-3.9: reaching nas-a does not erase a pending newer save found on offline nas-b")
+        fcheck(lastCheck[tid] == nil,
+               "G-3.9: lastCheck is not throttled when one queried NAS was unreachable")
+
+        SaveSyncLogic.applyCheckResult(
+            due: [tid], now: now,
+            queriedSourceIDs: ["nas-a", "nas-b"],
+            reachedSourceIDs: ["nas-a", "nas-b"],
+            results: [:],
+            sourceIDOf: { $0.src },
+            isNewer: { $0.ts > $1.ts },
+            found: &found, lastCheck: &lastCheck
+        )
+        fcheck(found[tid] == nil && lastCheck[tid] == now,
+               "G-3.9: once nas-b is reached with no newer save, found clears and lastCheck updates")
+    }
+
+    // 4. C-4.3: SaveVault save_device + .size support
+    do {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("feature-save-device-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let store = SaveVault.Store(root: root.appendingPathComponent("vault", isDirectory: true))
+        let gameDir = root.appendingPathComponent("game", isDirectory: true)
+        let live = gameDir.appendingPathComponent("save", isDirectory: true)
+        let device = gameDir.appendingPathComponent("save_device", isDirectory: true)
+        try? fm.createDirectory(at: live, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: device.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+        try? Data("acct-v1".utf8).write(to: live.appendingPathComponent("slot.dat"))
+        try? Data("dev-v1".utf8).write(to: device.appendingPathComponent("sub/course.dat"))
+        try? Data("4096\n".utf8).write(to: gameDir.appendingPathComponent("save.size"))
+        try? Data("8192\n".utf8).write(to: gameDir.appendingPathComponent("save_device.size"))
+
+        let res1 = try? SaveVault.takeSnapshot(live: live, store: store, titleID: "0100152000022000",
+                                               origin: "manuelle", label: "v1", skipIfUnchanged: true,
+                                               app: "test", deviceLive: device, sizeFilesDir: gameDir)
+        guard case .created(let folder1, let m1) = res1 else {
+            fcheck(false, "C-4.3: initial snapshot with save_device created")
+            return
+        }
+        fcheck(m1.hasDeviceSave && (m1.deviceEntries?.count == 1) && (m1.sizeFiles?.count == 2),
+               "C-4.3: manifest records save_device entries and .size files")
+
+        let resSame = try? SaveVault.takeSnapshot(live: live, store: store, titleID: "0100152000022000",
+                                                  origin: "auto", label: nil, skipIfUnchanged: true,
+                                                  app: "test", deviceLive: device, sizeFilesDir: gameDir)
+        if case .unchanged = resSame { fcheck(true, "C-4.3: unchanged skips duplicate") } else {
+            fcheck(false, "C-4.3: unchanged snapshot should skip")
+        }
+
+        // Modifying ONLY save_device triggers a new snapshot
+        try? Data("dev-v2".utf8).write(to: device.appendingPathComponent("sub/course.dat"))
+        let res2 = try? SaveVault.takeSnapshot(live: live, store: store, titleID: "0100152000022000",
+                                               origin: "auto", label: nil, skipIfUnchanged: true,
+                                               app: "test", deviceLive: device, sizeFilesDir: gameDir)
+        if case .created = res2 { fcheck(true, "C-4.3: save_device change triggers new snapshot") } else {
+            fcheck(false, "C-4.3: save_device change must create new snapshot")
+        }
+
+        // GC preserves device & size blobs
+        _ = SaveVault.gc(store)
+        try? Data("acct-corrupt".utf8).write(to: live.appendingPathComponent("slot.dat"))
+        try? Data("dev-corrupt".utf8).write(to: device.appendingPathComponent("sub/course.dat"))
+        try? Data("9999\n".utf8).write(to: gameDir.appendingPathComponent("save_device.size"))
+
+        let snapDir1 = store.root.appendingPathComponent(folder1, isDirectory: true)
+        let restoreRes = SaveVault.restore(snapshotDir: snapDir1, store: store, live: live,
+                                           stagingParent: gameDir, deviceLive: device, sizeFilesDir: gameDir)
+        if case .swap(.swapped) = restoreRes {
+            let acctGot = (try? String(contentsOf: live.appendingPathComponent("slot.dat"), encoding: .utf8)) ?? ""
+            let devGot = (try? String(contentsOf: device.appendingPathComponent("sub/course.dat"), encoding: .utf8)) ?? ""
+            let szGot = (try? String(contentsOf: gameDir.appendingPathComponent("save_device.size"), encoding: .utf8)) ?? ""
+            fcheckEqual(acctGot, "acct-v1", "C-4.3: restore recovers account save")
+            fcheckEqual(devGot, "dev-v1", "C-4.3: restore recovers save_device")
+            fcheckEqual(szGot, "8192\n", "C-4.3: restore recovers save_device.size")
+        } else {
+            fcheck(false, "C-4.3: restore after GC succeeds (got \(restoreRes))")
+        }
+
+        // Device-save-only game (no live save/ folder)
+        let devOnlyDir = root.appendingPathComponent("devonly", isDirectory: true)
+        let devOnlyLive = devOnlyDir.appendingPathComponent("save", isDirectory: true)
+        let devOnlyDevice = devOnlyDir.appendingPathComponent("save_device", isDirectory: true)
+        let devOnlyStore = SaveVault.Store(root: root.appendingPathComponent("vault-devonly", isDirectory: true))
+        try? fm.createDirectory(at: devOnlyDevice, withIntermediateDirectories: true)
+        try? Data("only-device".utf8).write(to: devOnlyDevice.appendingPathComponent("cfg.bin"))
+        let devOnlyRes = try? SaveVault.takeSnapshot(live: devOnlyLive, store: devOnlyStore, titleID: "0100152000022000",
+                                                     origin: "manuelle", label: nil, skipIfUnchanged: false,
+                                                     app: "test", deviceLive: devOnlyDevice, sizeFilesDir: devOnlyDir)
+        if case .created(let devFolder, let mDev) = devOnlyRes {
+            fcheck(!mDev.includesAccountSave && mDev.hasDeviceSave,
+                   "C-4.3: device-only snapshot records hasAccountSave=false")
+            try? fm.removeItem(at: devOnlyDevice)
+            let devSnapDir = devOnlyStore.root.appendingPathComponent(devFolder, isDirectory: true)
+            if case .swap(.swapped) = SaveVault.restore(snapshotDir: devSnapDir, store: devOnlyStore, live: devOnlyLive,
+                                                        stagingParent: devOnlyDir, deviceLive: devOnlyDevice, sizeFilesDir: devOnlyDir) {
+                fcheck(!fm.fileExists(atPath: devOnlyLive.path) && fm.fileExists(atPath: devOnlyDevice.appendingPathComponent("cfg.bin").path),
+                       "C-4.3: device-only restore restores save_device without creating empty save/")
+            } else {
+                fcheck(false, "C-4.3: device-only restore succeeds")
+            }
+        } else {
+            fcheck(false, "C-4.3: device-only snapshot succeeds")
+        }
+    }
+
+    // 5. C-4.8: CustomProfilesStore accepts closure
+    do {
+        let p = CustomProfile(id: "ipad-wide", name: "iPad Wide", basePreset: "standard",
+                              rows: ["widescreen_aspect": "2752:2064", "fps_target": "60"])
+        let accepted = ["widescreen_aspect": ["off", "16:10", "19.5:9", "21:9"], "fps_target": ["30", "60"]]
+        let acceptsFn: (String, String) -> Bool = { k, v in
+            if k == "widescreen_aspect" { return v == "2752:2064" || accepted[k]?.contains(v) == true }
+            return accepted[k]?.contains(v) == true
+        }
+        let rows = CustomProfilesStore.applicableRows(
+            for: p, supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted, accepts: acceptsFn
+        )
+        fcheckEqual(rows["widescreen_aspect"], "2752:2064", "C-4.8: dynamic iPad aspect preserved when accepts closure allows it")
+        fcheck(CustomProfilesStore.matches(
+            profile: p, basePreset: "standard", effectiveRows: rows,
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted, accepts: acceptsFn
+        ), "C-4.8: CustomProfilesStore.matches honors accepts closure")
+    }
+
+    // 6. C-5.28, C-5.30, C-5.31: UpstreamRefresh deferred reporting & GameAudioSession deactivation / route notification
+    let hyperCoreDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("HyperCore", isDirectory: true)
+    func sourceSlice(_ rel: String, from start: String, to end: String? = nil) -> String {
+        let src = (try? String(contentsOf: hyperCoreDir.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+        guard let a = src.range(of: start) else { return "" }
+        if let end, let b = src.range(of: end, range: a.upperBound..<src.endIndex) {
+            return String(src[a.lowerBound..<b.lowerBound])
+        }
+        return String(src[a.lowerBound...])
+    }
+
+    // C-5.28: UpstreamRefresh counts deferred games and never claims "Tout est à jour" when deferred > 0
+    do {
+        let passResult = sourceSlice("Engine/UpstreamRefresh.swift", from: "struct PassResult {", to: "@Published private(set) var status")
+        fcheck(passResult.contains("var deferred = 0"), "C-5.28: PassResult tracks deferred game count")
+
+        let passFn = sourceSlice("Engine/UpstreamRefresh.swift", from: "nonisolated static func pass(", to: "nonisolated static func summaryMessage(")
+        fcheck(passFn.contains("case \"deferred\": r.deferred += 1"), "C-5.28: pass() counts deferred status entries")
+
+        let summaryFn = sourceSlice("Engine/UpstreamRefresh.swift", from: "nonisolated static func summaryMessage(for r: PassResult, indexOnly: Bool) -> (text: String, isError: Bool)", to: "private func report(")
+        fcheck(!summaryFn.isEmpty, "C-5.28: pure summaryMessage helper exists")
+        fcheck(!summaryFn.contains("jeu(x)"), "C-5.28: summaryMessage uses distinct singular/plural keys instead of jeu(x)")
+
+        let updDef = summaryFn.range(of: "r.updated > 0 && r.deferred > 0")
+        let updOne = summaryFn.range(of: "r.updated == 1 {")
+        let failDef = summaryFn.range(of: "r.failed > 0 && r.deferred > 0")
+        let failAny = summaryFn.range(of: "else if r.failed > 0 {")
+        let defOnly = summaryFn.range(of: "else if r.deferred > 0 {")
+        let allUpToDate = summaryFn.range(of: "Tout est à jour")
+        if let updDef, let updOne, let failDef, let failAny, let defOnly, let allUpToDate {
+            fcheck(updDef.lowerBound < updOne.lowerBound, "C-5.28: updated+deferred branch precedes plain updated branch")
+            fcheck(failDef.lowerBound < failAny.lowerBound, "C-5.28: failed+deferred branch precedes plain failed branch")
+            fcheck(defOnly.lowerBound < allUpToDate.lowerBound, "C-5.28: deferred-only branch precedes 'Tout est à jour'")
+        } else {
+            fcheck(false, "C-5.28: all deferred summary branches present")
+        }
+        fcheck(summaryFn.contains("mais 1 jeu reste à vérifier") && summaryFn.contains("jeux restent à vérifier"),
+               "C-5.28: deferred-only branch distinguishes singular and plural")
+
+        let reportFn = sourceSlice("Engine/UpstreamRefresh.swift", from: "private func report(", to: "private func say(")
+        fcheck(reportFn.contains("Self.summaryMessage(for: r, indexOnly: indexOnly)"), "C-5.28: report() delegates to summaryMessage()")
+
+        let startFn = sourceSlice("Engine/UpstreamRefresh.swift", from: "private func start(", to: "nonisolated static func pass(")
+        fcheck(startFn.contains("if !automatic || r.updated > 0 || r.error != nil { self.report(r, indexOnly: indexOnly) }"),
+               "C-5.28: automatic mode stays quiet when only deferred > 0")
+    }
+
+    // C-5.30: GameAudioSession.deactivate() deactivates cleanly with bounded isBusy retry guarded against re-activation
+    do {
+        let configureFn = sourceSlice("App/GameAudioSession.swift", from: "static func configure(gameID: String? = nil)", to: "private(set) static var active")
+        fcheck(configureFn.contains("generation &+= 1"), "C-5.30: configure() bumps generation to invalidate stale deactivate retries")
+        fcheck(configureFn.contains("lastRouteSnapshot = currentRouteSnapshot(session: session)"), "C-5.31: configure() records initial route snapshot")
+
+        let deactivateSection = sourceSlice("App/GameAudioSession.swift", from: "static func deactivate()", to: "private static func applyChannels(")
+        if let guardActive = deactivateSection.range(of: "guard active else { return }"),
+           let clearActive = deactivateSection.range(of: "active = false"),
+           let callSetActive = deactivateSection.range(of: "session.setActive(false, options: .notifyOthersOnDeactivation)") {
+            fcheck(guardActive.lowerBound < clearActive.lowerBound && clearActive.lowerBound < callSetActive.lowerBound,
+                   "C-5.30: deactivate() guards active, clears active immediately, then calls setActive(false, .notifyOthersOnDeactivation)")
+        } else {
+            fcheck(false, "C-5.30: deactivate() core sequence present")
+        }
+        fcheck(deactivateSection.contains("lastRouteSnapshot = nil"), "C-5.30: deactivate() clears lastRouteSnapshot")
+        fcheck(deactivateSection.contains("nextDeactivateRetryDelay(attempt: attempt, isBusy: isSessionBusyError(error))"),
+               "C-5.30: deactivate() retries on AVAudioSession.ErrorCode.isBusy")
+        fcheck(deactivateSection.contains("DispatchQueue.main.asyncAfter") && deactivateSection.contains("guard !Self.active, Self.generation == token else { return }"),
+               "C-5.30: async retry guards against re-activated session")
+        fcheck(deactivateSection.contains("NSLog(") && deactivateSection.contains("RunJournal.app(") && deactivateSection.contains("lastLine = line"),
+               "C-5.30: deactivate() logs via NSLog + RunJournal.app and updates lastLine")
+
+        let busyHelper = sourceSlice("App/GameAudioSession.swift", from: "static let deactivateRetryDelays", to: "private(set) static var lastLine")
+        fcheck(busyHelper.contains("[0.15, 0.50]"), "C-5.30: bounded 2-step retry delays configured (0.15s, 0.50s)")
+        fcheck(busyHelper.contains("AVAudioSession.ErrorCode.isBusy.rawValue") && busyHelper.contains("NSOSStatusErrorDomain"),
+               "C-5.30: isSessionBusyError checks NSOSStatusErrorDomain + AVAudioSession.ErrorCode.isBusy")
+    }
+
+    // C-5.31: GameAudioSession.routeChanged() notifies host dm_audio_route_changed() even when plan.setPreferred == false
+    do {
+        let routeSection = sourceSlice("App/GameAudioSession.swift", from: "static func routeChanged(gameID: String?)", to: "private static func mixWanted(")
+        if let applyCall = routeSection.range(of: "applyChannels(session: session, gameID: gameID)"),
+           let notifyCall = routeSection.range(of: "let notifiedHost = notifyHostRouteChanged()"),
+           let logGuard = routeSection.range(of: "guard shouldLog else { return }") {
+            fcheck(applyCall.lowerBound < notifyCall.lowerBound && notifyCall.lowerBound < logGuard.lowerBound,
+                   "C-5.31: routeChanged() applies channels, notifies host unconditionally, then filters duplicate logs")
+        } else {
+            fcheck(false, "C-5.31: routeChanged() applies channels, notifies host, and checks shouldLog")
+        }
+        fcheck(!routeSection.contains("guard plan.setPreferred || !problem.isEmpty else { return }"),
+               "C-5.31: early return on !plan.setPreferred removed so 5.1->2ch unplug notifies host and logs")
+        fcheck(routeSection.contains("ibuilder_host_torn_down() == 0")
+               && routeSection.contains("sym(\"dm_audio_route_changed\")")
+               && routeSection.contains("ibuilder_host_symbol($0)"),
+               "C-5.31: notifyHostRouteChanged guards torn-down host and resolves dm_audio_route_changed via ibuilder_host_symbol")
+        fcheck(routeSection.contains("lastLine = line") && routeSection.contains("NSLog(") && routeSection.contains("RunJournal.app("),
+               "C-5.31: routeChanged() updates lastLine and logs via NSLog + RunJournal.app")
+    }
+}
+
+/// Review of the night batch, the saves: a half replaced save is said, one replacement at a time, the iCloud choices reach the boot, a JKSV zip holds the
+/// account's save alone, a deletion copies the saves off the main thread.
+private func testSavesReviewFixes() {
+    let fm = FileManager.default
+    // the device save refuses to be replaced after the account's was: not « nothing was replaced »
+    do {
+        let root = fm.temporaryDirectory.appendingPathComponent("feature-half-restore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let store = SaveVault.Store(root: root.appendingPathComponent("vault", isDirectory: true))
+        let gameDir = root.appendingPathComponent("game", isDirectory: true)
+        let live = gameDir.appendingPathComponent("save", isDirectory: true)
+        let device = gameDir.appendingPathComponent("save_device", isDirectory: true)
+        for d in [live, device] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        try? Data("a1".utf8).write(to: live.appendingPathComponent("a.dat"))
+        try? Data("d1".utf8).write(to: device.appendingPathComponent("d.dat"))
+        guard case .created(let folder, _)? = try? SaveVault.takeSnapshot(live: live, store: store, titleID: "0100152000022000", origin: "manuelle", label: nil,
+                                                                         skipIfUnchanged: false, app: "test", deviceLive: device, sizeFilesDir: gameDir) else {
+            fcheck(false, "half restore: snapshot made"); return
+        }
+        try? Data("a2".utf8).write(to: live.appendingPathComponent("a.dat"))
+        try? Data("d2".utf8).write(to: device.appendingPathComponent("d.dat"))
+        struct Refused: Error {}
+        let real = SaveVault.SwapOps.real
+        let ops = SaveVault.SwapOps(
+            replace: { l, s in if l.lastPathComponent == "save_device" { throw Refused() }; try real.replace(l, s) },
+            move: { a, b in if a.lastPathComponent == "save_device" { throw Refused() }; try real.move(a, b) },
+            remove: real.remove)
+        let out = SaveVault.restore(snapshotDir: store.root.appendingPathComponent(folder, isDirectory: true), store: store, live: live, stagingParent: gameDir,
+                                    ops: ops, deviceLive: device, sizeFilesDir: gameDir)
+        fcheckEqual(out, .swap(.liveAside(device)), "a restore that replaced one half only sends the player to the copy made before it")
+        fcheckEqual((try? String(contentsOf: device.appendingPathComponent("d.dat"), encoding: .utf8)) ?? "", "d2", "the device save that refused is intact")
+        fcheck(((try? fm.contentsOfDirectory(atPath: gameDir.path)) ?? []).allSatisfy { !$0.hasPrefix(".restauration") }, "no staging folder is left")
+    }
+    // one replacement at a time, and « Jouer » can see it
+    do {
+        let gate = SaveVault.LiveSaveGate()
+        fcheck(!gate.isBusy, "no replacement: the game may start")
+        let order = NSMutableArray(), entered = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0), done = DispatchGroup()
+        DispatchQueue.global().async(group: done) {
+            gate.replace {
+                entered.signal(); go.wait()
+                gate.replace { order.add("first") }   // a change of profile restores
+            }
+        }
+        entered.wait()
+        fcheck(gate.isBusy, "a replacement under way holds the game back")
+        DispatchQueue.global().async(group: done) { gate.replace { order.add("second") } }
+        go.signal()
+        fcheck(done.wait(timeout: .now() + 10) == .success, "a nested replacement does not wait for itself")
+        fcheckEqual((order as? [String]) ?? [], ["first", "second"], "two screens replace one after the other")
+        fcheck(!gate.isBusy, "over: the game may start")
+    }
+    fcheck(SaveSyncLogic.isBlankSave(entries: []) && SaveSyncLogic.isBlankSave(entries: [".DS_Store"]) && !SaveSyncLogic.isBlankSave(entries: ["slot.dat"]),
+           "a blank start stays offline until the game has written its own save")
+
+    // the wiring, in files this target cannot compile
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func slice(_ rel: String, _ start: String, _ end: String) -> String {
+        let src = (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+        guard let a = src.range(of: start), let b = src.range(of: end, range: a.upperBound..<src.endIndex) else { return "" }
+        return String(src[a.lowerBound..<b.lowerBound])
+    }
+    func order(_ s: String, _ a: String, _ b: String, _ what: String) {
+        if let x = s.range(of: a), s.range(of: b, range: x.upperBound..<s.endIndex) != nil { fcheck(true, what) } else { fcheck(false, what) }
+    }
+    let boot = slice("Engine/ChainRunner.swift", "private func bootNow() async {", "let rc = gameapp_run_chain()")
+    order(boot, "Saves.liveSaveGate.isBusy", "CloudSavesBookmark.launchEnvironment(", "a boot waits for the save being restored or imported")
+    fcheck(boot.contains("titleID: lastRunGameID, consumeOneShot: false)"), "C-3.15 / C-3.16: the boot applies this game's own iCloud choice")
+    order(boot, "gameapp.boot-only", "CloudSavesBookmark.consumeChoice(for: lastRunGameID)", "a refused launch keeps the player's iCloud choice")
+    let env = slice("Engine/CloudSaves.swift", "static func launchEnvironment(", "static func consumeChoice(")
+    order(env, "if stillBlank {", "perTitleChoice = \"offline\"", "C-3.15: offline as long as the new save is empty")
+    let clear = slice("Engine/CloudSaves.swift", "static func clearBlankStart(", "// MARK:")
+    fcheck(clear.contains("hasPrefix(\"cloud:\")"), "a save put back after « Garder iCloud » is not replaced at the next launch")
+    let probe = slice("Library/GameSheet.swift", "private func refreshCloudConflict()", "private var glCaptureBanner")
+    fcheck(probe.contains("saveDir: Saves.liveSave(tid, user: slot).path") && !probe.contains("Engine.gameDir("), "C-3.16: the engine compares the save folder, not the game's")
+    let quit = slice("Engine/Engine.swift", "static func quitGame(", "static func stopHostCapture(")
+    order(quit, "LiveSaveCopy.flushHostSaves(", "CloudSavesBookmark.recordConflictBeforeTeardown(", "C-3.16: the conflict is read after the last send")
+    order(quit, "CloudSavesBookmark.recordConflictBeforeTeardown(", "ibuilder_quit_game_in_process(", "…and before the host goes")
+    let card = slice("Library/GameSettingsCard.swift", "static func applyCustomProfile(", "static func applyBuiltInPreset(")
+    let match = slice("Library/GameSettingsCard.swift", "private var activeCustomID", "var body: some View")
+    fcheck(card.contains("accepts: accepts(key:value:)") && match.contains("accepts: GameSettingsFile.accepts(key:value:)"), "C-4.8: the sheet passes its own check")
+    let jksv = slice("System/Storage.swift", "static func exportJKSVOffMain(", "// MARK: - Snapshot internals")
+    fcheck(jksv.contains("ibuilder_jksv_export(folder.path") && !jksv.contains("withLiveSaveArchiveFolder"), "a JKSV zip holds the account's save alone")
+    fcheck(slice("Settings/SettingsView.swift", "private func exportJKSV(game: String, snapshot", "private func exportJKSV(game: String, folder").contains("includeCompanions: false"),
+           "…a snapshot's too")
+    let delete = slice("Library/Shelf.swift", "func delete(_ item: ShelfItem", "private func deleteNow(")
+    order(delete, "Task.detached(", "Saves.snapshot(", "G-2.2: a deletion copies the saves off the main thread")
+    order(delete, "guard kept else {", "if let why = deleteBlocker(item, chain: chain) { notice = why; return }", "…deletes nothing when a copy failed, and asks again what runs")
+    let resign = slice("Engine/BackgroundTransfer.swift", "private func appWillResign()", "static var prefix")
+    fcheck(resign.contains("if currentID == nil, task == nil, heartbeat != nil"), "G-2.11: a refused background task is asked for again when the app is left")
+}
+
+/// The leftovers of the saves' review: a checkpoint made while playing holds the console's save, the exported app's sheet asks and works off the main thread,
+/// the last critical lines of a log are kept.
+private func testSavesReviewLeftovers() {
+    let fm = FileManager.default
+    do {
+        let root = fm.temporaryDirectory.appendingPathComponent("feature-checkpoint-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let store = SaveVault.Store(root: root.appendingPathComponent("vault", isDirectory: true))
+        let gameDir = root.appendingPathComponent("game", isDirectory: true)
+        let live = gameDir.appendingPathComponent("save", isDirectory: true), device = gameDir.appendingPathComponent("save_device", isDirectory: true)
+        // as `LiveSaveCopy` leaves it: `save`, `save_device` and a capacity record side by side, a format-1 manifest
+        let snap = store.root.appendingPathComponent("2026-12-22_02-00-00-pendant-la-partie", isDirectory: true)
+        for d in [live, device, snap.appendingPathComponent("save"), snap.appendingPathComponent("save_device/sub")] {
+            try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        func put(_ t: String, _ u: URL) { try? Data(t.utf8).write(to: u) }
+        func get(_ u: URL) -> String { (try? String(contentsOf: u, encoding: .utf8)) ?? "" }
+        put("a1", snap.appendingPathComponent("save/a.dat")); put("d1", snap.appendingPathComponent("save_device/sub/d.dat")); put("8192", snap.appendingPathComponent("save_device.size"))
+        put(#"{"titleID":"0100152000022000","date":"2026-12-22T02:00:00Z","origin":"manuelle","bytes":8,"method":"clonefile"}"#, snap.appendingPathComponent("manifest.json"))
+        put("a2", live.appendingPathComponent("a.dat")); put("d2", device.appendingPathComponent("d.dat")); put("1", gameDir.appendingPathComponent("save_device.size"))
+
+        fcheckEqual(SaveVault.migrateAll(store).migrated, 1, "the checkpoint is migrated")
+        let m = SaveVault.readManifest(snap).manifest
+        fcheck(m?.deviceEntries?.map(\.path) == ["sub/d.dat"] && m?.sizeFiles?.map(\.path) == ["save_device.size"] && m?.files == 3, "…with the console's save and its capacity record")
+        fcheckEqual(((try? fm.contentsOfDirectory(atPath: snap.path)) ?? []).sorted(), ["manifest.json"], "nothing of the full copy is left")
+        _ = SaveVault.gc(store)
+        fcheckEqual(SaveVault.restore(snapshotDir: snap, store: store, live: live, stagingParent: gameDir, deviceLive: device, sizeFilesDir: gameDir), .swap(.swapped), "…and restored")
+        fcheckEqual([get(live.appendingPathComponent("a.dat")), get(device.appendingPathComponent("sub/d.dat")), get(gameDir.appendingPathComponent("save_device.size"))],
+                    ["a1", "d1", "8192"], "both saves and the record are the checkpoint's")
+    }
+    do {
+        var scanner = LogExcerptLogic.CriticalLineScanner()
+        for i in 0..<500 { scanner.feed(Data("[RED] line \(i)\n".utf8)) }
+        scanner.feed(Data("[dm] CRASH sig=11\n".utf8))
+        scanner.finish()
+        fcheckEqual(scanner.lines.first, "[RED] line 0", "the first critical line is kept")
+        fcheckEqual(scanner.lines.last, "[dm] CRASH sig=11", "a crash after a flood of [RED] lines is kept")
+        fcheck(scanner.lines.count == LogExcerptLogic.maxCriticalLines && scanner.omittedCount == 501 - LogExcerptLogic.maxCriticalLines, "the rest is counted")
+        var big = LogExcerptLogic.CriticalLineScanner()
+        for _ in 0..<100 { big.feed(Data(("[RED] " + String(repeating: "x", count: 1000) + "\n").utf8)) }
+        big.feed(Data("[dm] FATAL end\n".utf8))
+        big.finish()
+        fcheck(big.lines.last == "[dm] FATAL end" && big.lines.reduce(0) { $0 + $1.utf8.count + 1 } <= LogExcerptLogic.maxCriticalBytes, "long lines stay within the byte limit, the last one kept")
+    }
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func slice(_ rel: String, _ start: String, _ end: String) -> String {
+        let src = (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+        guard let a = src.range(of: start), let b = src.range(of: end, range: a.upperBound..<src.endIndex) else { return "" }
+        return String(src[a.lowerBound..<b.lowerBound])
+    }
+    let sheet = slice("Player/PlayerSheets.swift", "struct PlayerSavesSheet: View {", "// MARK: - Réglages")
+    fcheck(sheet.contains("Button { deleteCandidate = s }") && sheet.contains("Supprimer cette copie ?"), "G-2.7: the exported app asks before it deletes a copy")
+    fcheck(sheet.contains("await Task.detached(priority: .userInitiated) { work() }.value") && sheet.components(separatedBy: "Saves.restoreChosen(").count == 2
+           && sheet.contains("run({ Saves.restoreChosen(snap) })"), "G-2.2: …and works off the main thread")
+    let copy = slice("System/LiveSaveCopy.swift", "nonisolated static func snapshot(", "RunJournal.app(")
+    fcheck(copy.contains("[SaveVault.deviceSaveDirName] + SaveVault.sizeFileNames"), "C-4.3: a checkpoint made while playing copies the console's save too")
+    let close = slice("Engine/Engine.swift", "static func quitGameGracefully()", "private static func endProcess()")
+    fcheck(close.contains("probe.wait(timeout: .now() + 1)") && close.contains("else { endProcess(); return }"), "C-3.16: closing the app waits a second at most for the conflict, and only when the sync asks")
+    // 120 fps governor, impact estimator, custom profile gating, and SaveVault empty-restore guard
+    do {
+        let prevTarget = getenv("DM_FPS_TARGET").map { String(cString: $0) }
+        let prevLink = getenv("DM_PRESENT_LINK").map { String(cString: $0) }
+        let prevHz = DynamicScaleGovernor.testMaxScreenHz
+        defer {
+            DynamicScaleGovernor.testMaxScreenHz = prevHz
+            if let prevTarget { setenv("DM_FPS_TARGET", prevTarget, 1) } else { unsetenv("DM_FPS_TARGET") }
+            if let prevLink { setenv("DM_PRESENT_LINK", prevLink, 1) } else { unsetenv("DM_PRESENT_LINK") }
+        }
+        unsetenv("DM_PRESENT_LINK")
+        DynamicScaleGovernor.testMaxScreenHz = 120
+        setenv("DM_FPS_TARGET", "120", 1)
+        fcheck(DynamicScaleGovernor.wants120Hz(), "120 fps target enables 120 Hz ProMotion policy")
+        fcheckEqual(DynamicScaleGovernor.nominalFpsCap(), 120, "120 fps nominal cap reaches 120 Hz")
+        let p120 = CustomProfile(name: "120", basePreset: "standard", rows: ["fps": "120"])
+        let accepted = ["fps": ["auto", "30", "40", "60", "120"]]
+        let downgraded = CustomProfilesStore.applicableRows(
+            for: p120, supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false, supports120: false, accepted: accepted
+        )
+        fcheckEqual(downgraded["fps"], "60", "custom profile 120 fps falls back to 60 on non-120 games")
+        let kept120 = CustomProfilesStore.applicableRows(
+            for: p120, supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false, supports120: true, accepted: accepted
+        )
+        fcheckEqual(kept120["fps"], "120", "custom profile 120 fps stays 120 when supported")
+        // SaveVault.restore must not return .swapped when neither account nor device save is materialized.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ibnx-empty-restore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let store = SaveVault.Store(root: root.appendingPathComponent("vault", isDirectory: true))
+        let gameDir = root.appendingPathComponent("game", isDirectory: true)
+        let dev = gameDir.appendingPathComponent("save_device", isDirectory: true)
+        try? fm.createDirectory(at: dev, withIntermediateDirectories: true)
+        try? Data("d".utf8).write(to: dev.appendingPathComponent("d.dat"))
+        let snap = try? SaveVault.takeSnapshot(
+            live: gameDir.appendingPathComponent("save", isDirectory: true),
+            store: store, titleID: "0100152000022000", origin: "manuelle", label: nil, skipIfUnchanged: false, app: nil, deviceLive: dev
+        )
+        if case .created(let folder, _) = snap {
+            let out = SaveVault.restore(
+                snapshotDir: store.root.appendingPathComponent(folder, isDirectory: true),
+                store: store,
+                live: gameDir.appendingPathComponent("save_user2", isDirectory: true),
+                stagingParent: gameDir,
+                deviceLive: nil
+            )
+            if case .unreadable = out {
+                fcheck(true, "device-only snapshot restored without deviceLive returns unreadable instead of no-op swapped")
+            } else {
+                fcheck(false, "expected unreadable for no-op restore, got \(out)")
+            }
+        } else {
+            fcheck(false, "failed to create device-only snapshot for empty-restore test")
+        }
+    }
+    // Cross-review polish guards: save-export temp sweep, AppSettings writeLock, Inbox dedup, BG subtitle reset, GameSheet & SettingsView races
+    fcheck(TempSweepLogic.isOurs("save-export-12345678"), "TempSweepLogic cleans up abandoned save-export-* staging folders")
+    fcheck(slice("Engine/AppSettings.swift", "private static let cacheLock", "private static func fileStamp").contains("writeLock"), "AppSettings.set serializes concurrent writes with writeLock")
+    fcheck(slice("System/IncomingFileRouter.swift", "guard openInPlace && !inInbox else {", "if isDumpDir {").contains("waitingInbox.removeAll(where: same)"), "IncomingFileRouter removes promoted Inbox URL from waitingInbox")
+    fcheck(slice("System/IncomingFileRouter.swift", "private func offerWaiting()", "func discardInbox()").contains("fileExists(atPath: next.path)"), "IncomingFileRouter skips vanished waitingInbox URLs")
+    fcheck(slice("Engine/BackgroundTransfer.swift", "task = continued", "private func tick()").contains("lastSubtitle = \"\""), "BackgroundTransfer resets lastSubtitle when a resubmitted task starts")
+    fcheck(slice("Settings/SettingsView.swift", "private var exportsBusy: Bool {", "private static var exportsBusyText").contains("saveBusy"), "SettingsView exportsBusy blocks clearing Exports during an async save/JKSV export")
+    let gsReload = slice("Library/GameSheet.swift", "private func reload() {", "nonisolated private static func shaderBytes")
+    fcheck(gsReload.contains("snapsGen &+= 1") && gsReload.contains("self.snapsGen == sGen"), "GameSheet reload coordinates snaps updates through snapsGen")
+    fcheck(slice("Library/GameSheet.swift", "private var cloudConflictBanner", "private var updateAdviceBanner").contains("cloudProbeGen &+= 1"), "GameSheet bumps cloudProbeGen when resolving an iCloud conflict")
+    fcheck(slice("Library/GameSheet.swift", "Button(\"Restaurer\") { confirmNasSave = found }", "Button(\"Ignorer\")").contains("savesActionBusy"), "GameSheet NAS Restore button disables on savesActionBusy")
+}
+
+/// Regression tests for Gemini's Campagne 2 Swift fixes.
+private func testCampagne2GeminiFixes() {
+    let fm = FileManager.default
+    // C2-G-4.1: AutoSaveSyncLogic.account(ofFolder:) extracts user 2..8 only strictly after `[<ID>]`
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades [0100535012974000]"), 1, "C2-G-4.1: no suffix -> user 1")
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades [0100535012974000] (user2)"), 2, "C2-G-4.1: (user2) -> 2")
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades [0100535012974000] (user8)"), 8, "C2-G-4.1: (user8) -> 8")
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades [0100535012974000] (user1)"), 1, "C2-G-4.1: (user1) -> 1")
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades [0100535012974000] (user9)"), 1, "C2-G-4.1: out-of-range (user9) -> 1")
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades (user3) [0100535012974000]"), 1, "C2-G-4.1: (user3) before [ID] ignored -> 1")
+    fcheckEqual(AutoSaveSyncLogic.account(ofFolder: "Hades [0100535012974000] (user3) copy"), 1, "C2-G-4.1: trailing text after (user3) -> 1")
+
+    // C2-C-3.17: stampKey separates accounts 1..8
+    let sk1 = AutoSaveSyncLogic.stampKey(targetId: "nas1", titleID: "0100535012974000", user: 1)
+    let sk2 = AutoSaveSyncLogic.stampKey(targetId: "nas1", titleID: "0100535012974000", user: 2)
+    fcheck(sk1 != sk2, "C2-C-3.17: stampKey differs between user 1 and user 2")
+    fcheckEqual(AutoSaveSyncLogic.stampKey(targetId: "nas1", titleID: "0100535012974000"), sk1, "C2-C-3.17: default user 1 keeps backward-compatible key")
+
+    // C2-G-1.24: profile-packs/<TID>/game.tsv takes precedence ahead of profile-derived, bundle, and profiles-cache
+    do {
+        let root = fm.temporaryDirectory.appendingPathComponent("ibnx-c2-g124-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let tid = "0100AAAA00001000"
+        let packDir = root.appendingPathComponent("profile-packs/\(tid)", isDirectory: true)
+        let derivedDir = root.appendingPathComponent("profile-derived/\(tid)", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("profiles-cache/\(tid)", isDirectory: true)
+        try? fm.createDirectory(at: packDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: derivedDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try? "present_interval\tdisplay\nfps_target\t60\n".write(to: packDir.appendingPathComponent("game.tsv"), atomically: true, encoding: .utf8)
+        try? "fps_target\t30\n".write(to: derivedDir.appendingPathComponent("game.tsv"), atomically: true, encoding: .utf8)
+        try? "fps_target\t30\n".write(to: cacheDir.appendingPathComponent("game.tsv"), atomically: true, encoding: .utf8)
+        let text = UnrealGameDetector.gameTsvText(titleID: tid, documentsDir: root, bundleDir: nil)
+        fcheck(text?.contains("present_interval\tdisplay") == true, "C2-G-1.24: profile-packs wins ahead of profile-derived")
+        fcheckEqual(text.flatMap(UnrealGameDetector.gameTsvFpsTarget), 60, "C2-C-4.4: gameTsvFpsTarget parses positive integer")
+        fcheckEqual(UnrealGameDetector.gameTsvFpsTarget("# fps_target\t60\nfps_target\t0\n"), nil, "C2-C-4.4: comments and zero ignored")
+    }
+
+    // C2-C-3.20 & C2-C-4.5: PerfImpactEstimator pso_warm_max only when pso_mtl4=="off" (or "0"), and no false ue_tex_pool RAM delta
+    do {
+        let withMtl4Auto = PerfImpactEstimator.estimate(
+            preset: "standard",
+            rows: ["pso_warm_max": "3000", "pso_mtl4": "auto"]
+        )
+        let withMtl4Off = PerfImpactEstimator.estimate(
+            preset: "standard",
+            rows: ["pso_warm_max": "3000", "pso_mtl4": "off"]
+        )
+        fcheckEqual(withMtl4Auto.ram.tone, .neutral, "C2-C-3.20: pso_warm_max shows no RAM gain when Metal 4 is auto")
+        fcheckEqual(withMtl4Off.ram.tone, .accent, "C2-C-3.20: pso_warm_max shows RAM gain when Metal 4 is off")
+        let uePool = PerfImpactEstimator.estimate(
+            preset: "standard",
+            rows: ["ue_tex_pool": "512"]
+        )
+        fcheckEqual(uePool.ram.tone, .neutral, "C2-C-4.5: ue_tex_pool no longer claims a false RAM reduction")
+    }
+
+    // C2-K.4: settings.tsv alone in an unbuilt folder is treated as a sidecar leftover, not a game card
+    fcheck(BuiltStateLogic.isPreparationLeftover(["settings.tsv"]), "C2-K.4: settings.tsv alone is not a standalone unbuilt game card")
+    fcheck(BuiltStateLogic.isPreparationLeftover(["settings.tsv", ".DS_Store"]), "C2-K.4: settings.tsv + .DS_Store is not a standalone card")
+    fcheck(!BuiltStateLogic.isPreparationLeftover(["settings.tsv", "name.txt"]), "C2-K.4: settings.tsv + name.txt stays a game")
+    fcheck(!BuiltStateLogic.isPreparationLeftover(["settings.tsv", "save"]), "C2-K.4: settings.tsv + save stays a game")
+
+    // C2-C-2.11: CertStore.offered returns [] when no store is installed
+    fcheckEqual(CertStore.offered { _ in false }, [], "C2-C-2.11: no store found returns empty list instead of dead SideStore button")
+
+    // C2-G-1.17: ModsReportLogic does not count relocatedFiles when kept == 0, still counts setAside
+    do {
+        let rep = ModsReportLogic.cheats(tsv: "m\ta.txt\tAAAA\trelocated\t0\t3\n")
+        fcheckEqual(rep["m"], ModsReportLogic.Cheats(relocatedFiles: 0, setAside: 3), "C2-G-1.17: 0 kept / 3 set_aside shows warning without green relocated badge")
+    }
+
+    // C2-G-5.5: AmiiboBridge.readTagAsync reads off main thread and validates size
+    do {
+        let dir = fm.temporaryDirectory.appendingPathComponent("ibnx-c2-amiibo-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        var good = Data(repeating: 0, count: 540)
+        good[0x0C] = 0xF1; good[0x0D] = 0x10; good[0x0E] = 0xFF; good[0x0F] = 0xEE; good[0x5B] = 0x02
+        let okURL = dir.appendingPathComponent("ok.bin")
+        let badURL = dir.appendingPathComponent("bad.bin")
+        try? good.write(to: okURL)
+        try? Data(repeating: 1, count: 100).write(to: badURL)
+        let sem = DispatchSemaphore(value: 0)
+        var okRes: Result<Data, Error>?
+        var badRes: Result<Data, Error>?
+        Task.detached {
+            okRes = await AmiiboBridge.readTagAsync(from: okURL)
+            badRes = await AmiiboBridge.readTagAsync(from: badURL)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 5)
+        if case .success(let d) = okRes {
+            fcheckEqual(d.count, 540, "C2-G-5.5: readTagAsync reads valid tag bytes")
+        } else {
+            fcheck(false, "C2-G-5.5: expected readTagAsync success on valid tag")
+        }
+        if case .failure = badRes {
+            fcheck(true, "C2-G-5.5: readTagAsync rejects out-of-range size")
+        } else {
+            fcheck(false, "C2-G-5.5: expected readTagAsync failure on 100-byte file")
+        }
+    }
+
+    // Source contracts for SwiftUI / app-side C2 Gemini fixes
+    let here = URL(fileURLWithPath: #filePath)
+    let dir = here.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func readSrc(_ rel: String) -> String {
+        (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+    let sh = readSrc("Settings/SettingsHome.swift")
+    fcheck(sh.contains("Storage.totalBuildsBytes(docs: docs)"), "C2-C-3.33: SettingsHome uses Storage.totalBuildsBytes")
+    fcheck(!sh.contains("shaderPull") && !sh.contains("Shaders hybrides Metal 4 (_bp)"), "C2-C-3.15: obsolete shader_pull row removed")
+    fcheck(sh.contains("reloadGen &+= 1") && sh.contains("if isActive { reload() }"), "C2-C-2.24: SettingsHome gates reload by isActive and reloadGen")
+    fcheck(sh.contains("if let n = s.notice, !n.isEmpty"), "C2-C-2.23: SourcesPage displays per-source notice")
+    let src = readSrc("Engine/Sources.swift")
+    fcheck(src.contains("var notice: String?") && src.contains("skippedDuplicates"), "C2-C-2.23: Sources tracks SFTP duplicate filenames and per-source notice")
+    let rc = readSrc("Engine/RemoteCovers.swift")
+    fcheck(rc.contains("profile-packs/\\(id)/game.tsv") && rc.contains("ticketV2") && rc.contains("prev.status == \"icon\" || prev.status == \"none\""),
+           "C2-G-1.24/K.1/C-1.18/G-1.8: RemoteCovers checks profile-packs, preserves prior outcomes, and re-probes legacy ticket rows")
+    let qa = readSrc("Engine/QualityAdvisor.swift")
+    fcheck(qa.contains("allows40Advice") && qa.contains("allowsGeneric40") && !qa.contains("PerfMeter.shared.p95"),
+           "C2-C-2.22/4.4: QualityAdvisor uses full session p95 and checks fps_target <= 40 for generic 40")
+    let ifr = readSrc("System/IncomingFileRouter.swift")
+    fcheck(ifr.contains("private static let ioLock = NSLock()") && ifr.contains("prodKeysStamp") && ifr.contains("forgetAsked") && ifr.contains("LongJob(\"import-normalize\")"),
+           "C2-G-1.25/C-1.7/K.2/G-2.6: ExternalLibrary locked, asked keyed by prod.keys stamp, LongJob on staging")
+    fcheck(ifr.contains("Fichier non pris en charge"), "C2-C-1.12: unknown incoming file shows user message")
+    let pp = readSrc("System/PickerPresenter.swift")
+    fcheck(pp.contains(".shaders.tar") && pp.contains("IncomingFileRouter.shared.handle"), "C2-C-1.6: copy-mode picker routes .shaders.tar to shader pack import")
+    let gf = readSrc("System/GamesFolder.swift")
+    fcheck(gf.contains("adoptRootXcz") && gf.contains("hasSuffix(\"-Inbox\")") && gf.contains("LongJob(\"games-prepare\")"),
+           "C2-G-1.27a/2.2/2.6: GamesFolder adopts root .xcz, sweeps tmp/*-Inbox, and wraps prepareNext in LongJob")
+    let dlc = readSrc("Library/DLCSheet.swift")
+    fcheck(dlc.contains("case .directArchive:") && dlc.contains("DMROMFS2") && dlc.contains("LongJob(\"dlc-import\")"),
+           "C2-G-2.13/2.6: DLCSheet rejects DMROMFS2 images and wraps copies in LongJob")
+    fcheck(readSrc("Library/AirStatusCard.swift").contains("locale: .current"), "C2-C-1.15: AirStatusCard formats percentage with current locale")
+    fcheck(readSrc("Pad/PadShell.swift").contains("\\.padLibraryActive, tab == .library") && readSrc("Pad/PadLibrary.swift").contains(".disabled(!padLibraryActive"),
+           "C2-G-2.5: PadLibrary keyboard shortcuts disabled when tab inactive or modal open")
+    fcheck(readSrc("Library/ConsoleLandscapeLibraryView.swift").contains("AppActions.keysAreFree, shelf.preparing == nil"),
+           "C2-G-2.7: ConsoleLandscapeLibraryView checks AppActions.keysAreFree && shelf.preparing == nil on gamepad press")
+    let ppc = readSrc("Settings/ProfilePacksCard.swift")
+    fcheck(ppc.contains("maxPackBytes: Int64 = 64 << 20") && ppc.contains("retryAfterAddKey"),
+           "C2-G-3.1/5.2: ProfilePacksCard enforces 64 MiB before copy and uses retryAfterAddKey only from onAddKey")
+    let tle = readSrc("Library/TouchLayoutEditor.swift")
+    fcheck(tle.contains("canHide: Bool") && tle.contains("if canHide"), "C2-G-5.4: TouchLayoutEditor hides collapse button when not fullscreen")
+    let st = readSrc("System/Storage.swift")
+    fcheck(st.contains("nonisolated static func buildBytes(") && st.contains("nonisolated static func totalBuildsBytes(") && st.contains("exclusiveEntrySize(") && st.contains("clearExtractOutcome("),
+           "C2-C-1.10/2.17/3.33: Storage exposes unified buildBytes/totalBuildsBytes and exclusive/unshared accounting")
 }

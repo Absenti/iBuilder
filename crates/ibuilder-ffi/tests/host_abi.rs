@@ -312,6 +312,9 @@ fn a_real_host_installs_signs_resolves_confirms_and_rolls_back_through_the_c_abi
         return;
     };
     let host = fs::read(host_path).unwrap();
+    // the app's chain is the one this dylib carries (a local host is rebuilt on whatever chain the engine is at)
+    let img = inspect(&host).unwrap();
+    let chain = img.chain.clone().expect("the host's shader chain");
     let d = tmp("real");
     let docs_s = d.join("Documents");
     fs::create_dir_all(&docs_s).unwrap();
@@ -319,11 +322,10 @@ fn a_real_host_installs_signs_resolves_confirms_and_rolls_back_through_the_c_abi
     let (seed, pubkey) = throwaway();
     let trust = trust_of(&pubkey);
     let tj = c(&trust.to_json());
-    let app = App::new("6c53446391cc", 202_611_291_200);
-    let mut contract = AppContract::new("6c53446391cc", 202_611_291_200, Platform::Ios);
+    let app = App::new(&chain, 202_611_291_200);
+    let mut contract = AppContract::new(&chain, 202_611_291_200, Platform::Ios);
     contract.abi = ibuilder_ffi::ABI_VERSION;
     // an older host without dm_romfs_set_fs_ops is accepted here only for apps that do not resolve it: keep what this dylib really has
-    let img = inspect(&host).unwrap();
     contract.required.retain(|r| img.exports.contains(r));
     let signer = c_signer(adhoc_sign, std::ptr::null_mut());
     let (a_pack, a) = make_pack(&d, "A", &host, 0, &seed, &contract);
@@ -346,11 +348,11 @@ fn a_real_host_installs_signs_resolves_confirms_and_rolls_back_through_the_c_abi
     let e = &v["entries"][0];
     assert_eq!(
         (e["id"].as_str(), e["status"].as_str(), e["chain"].as_str()),
-        (Some(a.as_str()), Some("active"), Some("6c53446391cc"))
+        (Some(a.as_str()), Some("active"), Some(chain.as_str()))
     );
     // resolve: the contract of the C app lists every symbol the shipped app needs; with a dylib that lacks some, the active host no longer fits and the call falls back by itself
     let bundled = c("/App.app/host-prebuilt.dylib");
-    let missing = AppContract::new("6c53446391cc", 1, Platform::Ios)
+    let missing = AppContract::new(&chain, 1, Platform::Ios)
         .required
         .iter()
         .any(|r| !img.exports.contains(r));
@@ -486,9 +488,10 @@ fn without_a_certificate_the_c_signer_refusal_reads_in_french() {
     let host = fs::read(host_path).unwrap();
     let d = tmp("nocert");
     let (seed, pubkey) = throwaway();
-    let mut contract = AppContract::new("6c53446391cc", 202_611_291_200, Platform::Ios);
-    contract.abi = ibuilder_ffi::ABI_VERSION;
     let img = inspect(&host).unwrap();
+    let chain = img.chain.clone().expect("the host's shader chain");
+    let mut contract = AppContract::new(&chain, 202_611_291_200, Platform::Ios);
+    contract.abi = ibuilder_ffi::ABI_VERSION;
     contract.required.retain(|r| img.exports.contains(r));
     let (p, _) = make_pack(&d, "A", &host, 0, &seed, &contract);
     let signer = c_signer(no_cert_sign, std::ptr::null_mut());

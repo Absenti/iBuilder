@@ -209,7 +209,16 @@ fn validate_module(
             54 => in_function = true,  // OpFunction
             56 => in_function = false, // OpFunctionEnd
             OP_VARIABLE if n >= 4 && !in_function => vars.push((w[i + 2], w[i + 1], w[i + 3])),
-            _ if (19..=39).contains(&op) && n >= 2 => {
+            _ if (19..=39).contains(&op) => {
+                let min_n = match op {
+                    OP_TYPE_IMAGE => 8,
+                    OP_TYPE_VECTOR | OP_TYPE_ARRAY => 4,
+                    OP_TYPE_SAMPLED_IMAGE | OP_TYPE_RTARRAY => 3,
+                    _ => 2,
+                };
+                if n < min_n {
+                    return Err("a malformed module");
+                }
                 ty.insert(w[i + 1], (op, i));
             }
             _ => {}

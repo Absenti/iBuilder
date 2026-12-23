@@ -1,0 +1,454 @@
+Bug hunt C2, reviewed by Gemini (C2-C-1.24 to 1.30, 3.32): no deadlock between a setting changed in play and the app leaving the screen; the software keyboard shows accents and
+keeps OK off until the game's minimum length; a remapped controller's held button no longer reaches the game; the controls editor follows a rotation, undoes « default » on the disk
+too, and in portrait its panel starts at the top and leaves the buttons free; the Photos message names iOS's page. Tests: tests/run_tests.sh (ui_front_edit, ui_front_pad, ui_front_pads).
+
+--- a/load/front_capture.m
++++ b/load/front_capture.m
+@@ -35,7 +35,7 @@ static void with_photos_access(void (^go)(void), void (^refused)(void)) {
+     void (^answer)(PHAuthorizationStatus) = ^(PHAuthorizationStatus st) {
+         dispatch_async(dispatch_get_main_queue(), ^{
+             if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited) go();
+-            else { if (refused) refused(); front_toast(front_l10n(@"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos", @"Photos access is off: allow adding photos in Settings > Privacy > Photos")); }
++            else { if (refused) refused(); front_toast(front_l10n(@"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité et sécurité › Photos", @"Photos access is off: allow adding photos in Settings > Privacy & Security > Photos")); }
+         });
+     };
+     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:answer];
+--- a/load/front_edit.m
++++ b/load/front_edit.m
+@@ -18,6 +18,7 @@
+ static BOOL g_editing;
+ static TlBoxes g_boxes;     // the groups' rectangles as last laid out (pad coordinates)
+ static int g_set;           // 0 landscape, 1 portrait: what the last layout used
++static __weak UIView *g_editor;   // the open editor, which shows g_boxes
+ 
+ static NSString *game_file(void) { NSString *d = front_game_dir(); return d ? [d stringByAppendingPathComponent:@"touch_layout.json"] : nil; }
+ static NSString *default_file(void) { return [front_documents_dir() stringByAppendingPathComponent:@"touch_layout.json"]; }
+@@ -47,6 +48,7 @@ void dm_pad_geo_user(DmPadGeo *g, BOOL full, BOOL separated, CGRect bounds) {
+     g_set = tl_set_for(bounds);
+     tl_apply(g_tl.g[g_set], g, full, bounds, g_editing);
+     tl_boxes(g, full, &g_boxes);
++    [g_editor setNeedsLayout];   // the screen turned, or the picture took another shape: the rectangles are elsewhere
+ }
+ double dm_pad_user_opacity(void) { tl_ensure_loaded(); return g_tl.opacity; }
+ 
+@@ -59,14 +61,16 @@ @implementation FrontTouchEditor {
+     TlLayout _before;                    // what Cancel goes back to
+     int _restoreLayout;                  // the pad layout to put back (Tap is edited as 2D)
+     int _sel, _selPart;                  // the selected group (-1 none) and which of its rectangles the finger took
++    int _shown;                          // the set (g_set) the panel and the selection are for
+     TlGroup _gestureStart;
+     CAShapeLayer *_box[TL_N][2]; CATextLayer *_name[TL_N];
++    NSLayoutConstraint *_atTop, *_atBottom;   // the panel's place, one or the other (layoutSubviews)
+     UIView *_panel; UILabel *_title; UISlider *_size, *_opacity; UILabel *_sizeValue, *_opacityValue; UISegmentedControl *_layoutPick;
+ }
+ 
+ - (instancetype)initWithPad:(UIView *)pad {
+     if ((self = [super initWithFrame:pad.frame])) {
+-        _pad = pad; _sel = -1; _before = g_tl;
++        _pad = pad; _sel = -1; _before = g_tl; g_editor = self;
+         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+         self.accessibilityIdentifier = @"touch-editor";
+@@ -90,9 +94,24 @@ - (instancetype)initWithPad:(UIView *)pad {
+         [self addGestureRecognizer:pan]; [self addGestureRecognizer:pinch]; [self addGestureRecognizer:tap];
+         [self buildPanel];
+         [self relayout];
++        _shown = g_set; [self updatePanel];
+     }
+     return self;
+ }
++// The screen was turned (or the pad laid out again under the editor): the frames are drawn where the controls are now. The other
++// orientation is another layout, so the selection and a drag under way end with the turn: they were about the one before.
++- (void)layoutSubviews {
++    // Upright, the lower half is the controls and the panel would lie on the stick, the D-pad and A B X Y: it goes over the picture
++    BOOL up = tl_set_for(self.bounds) == 1; NSLayoutConstraint *on = up ? _atTop : _atBottom, *off = up ? _atBottom : _atTop;
++    if (!on.active) { off.active = NO; on.active = YES; }
++    [super layoutSubviews];
++    if (_shown != g_set) {
++        _shown = g_set; _sel = -1; _panel.alpha = 1;
++        for (UIGestureRecognizer *r in self.gestureRecognizers) { r.enabled = NO; r.enabled = YES; }
++        [self updatePanel];
++    }
++    [self redraw];
++}
+ - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { return YES; }
+ - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t { return ![t.view isDescendantOfView:_panel]; }
+ 
+@@ -145,10 +164,10 @@ - (void)buildPanel {
+         [col.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:12], [col.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12]]];
+     panel.translatesAutoresizingMaskIntoConstraints = NO;
+     [self addSubview:panel];
++    _atBottom = [panel.bottomAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.bottomAnchor constant:-8];
++    _atTop = [panel.topAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:36];   // under the app's menu button (PlayerView.swift: 24 high, at the safe area's top)
+     [NSLayoutConstraint activateConstraints:@[
+-        [panel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+-        [panel.bottomAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.bottomAnchor constant:-8],
+-        [panel.widthAnchor constraintEqualToConstant:350]]];
++        [panel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor], [panel.widthAnchor constraintEqualToConstant:350]]];
+     [self updatePanel];
+ }
+ - (void)updatePanel {
+@@ -163,6 +182,9 @@ - (void)updatePanel {
+ - (void)relayout {
+     dm_gamepad_user_layout_changed();
+     [_pad layoutIfNeeded];
++    [self redraw];
++}
++- (void)redraw {
+     [CATransaction begin]; [CATransaction setDisableActions:YES];
+     for (int i = 0; i < TL_N; i++) {
+         for (int k = 0; k < 2; k++) {
+@@ -250,6 +272,7 @@ - (void)done {
+ }
+ - (void)saveDefault {
+     BOOL ok = tl_write(default_file()) && (game_file() == nil || tl_write(game_file()));
++    if (ok) _before = g_tl;   // both files have it now: Cancel goes back to this one, not to one the next start would not find
+     fprintf(stderr, "[front_pad] touch layout editor: saved as the default for every game: %s\n", ok ? "yes" : "no");
+     front_toast(ok ? front_l10n(@"Enregistré par défaut pour les jeux sans disposition propre", @"Saved as the default for games without a layout of their own") : front_l10n(@"Impossible d'enregistrer la disposition", @"The layout could not be saved"));
+ }
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -180,13 +180,16 @@ DM_EXPORT void dm_front_picture_mode_set(int mode)
+ 
+ // While the game waits for a shader its library lacked (paches/0008, "Pause the game" in the game's settings): the app's
+ // shim posts GameAppLiveShader (busy 1, then 0) from the submit thread, and a capsule over the picture says why it stopped.
++// That thread must not wait for the main one: as the app leaves the screen, the main thread waits up to 3 s for it to let go of the
++// GPU (dm_gfx_suspend). An observer on the main queue holds the poster until its block has run, so the block goes there by itself.
+ static UILabel *g_live_note;
+ static void live_note_watch(void)
+ {
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        [NSNotificationCenter.defaultCenter addObserverForName:@"GameAppLiveShader" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
++        [NSNotificationCenter.defaultCenter addObserverForName:@"GameAppLiveShader" object:nil queue:nil usingBlock:^(NSNotification *n) {
+             BOOL busy = [n.userInfo[@"busy"] boolValue];
++            dispatch_async(dispatch_get_main_queue(), ^{
+             UIView *pad = g_fps_pad;
+             if (busy && pad && !g_live_note) {
+                 UILabel *l = [UILabel new];
+@@ -201,6 +204,7 @@ static void live_note_watch(void)
+             } else if (!busy && g_live_note) {
+                 [g_live_note removeFromSuperview]; g_live_note = nil;
+             }
++            });
+         }];
+     });
+ }
+@@ -287,6 +291,7 @@ DM_EXPORT void dm_front_pad_layout(void *pad, double width, double height,
+ // The choice is kept for the next start too: the game's settings file (Documents/games/<id>/settings.tsv, what the
+ // settings sheet writes and the boot reads), found beside DM_SAVE (Documents/games/<id>/save).
+ // Only the file: the game's threads read the environment meanwhile, which setenv is not safe with. What must change now has its own setter.
++// value NULL: the row goes, and the next start is as if nobody had chosen.
+ static void setting_keep(const char *env, const char *value)
+ {
+     const char *save = getenv("DM_SAVE");
+@@ -297,9 +302,9 @@ static void setting_keep(const char *env, const char *value)
+     NSMutableArray<NSString *> *lines = [NSMutableArray array];
+     for (NSString *line in [text componentsSeparatedByString:@"\n"])
+         if (line.length && ![line hasPrefix:[key stringByAppendingString:@"\t"]]) [lines addObject:line];
+-    [lines addObject:[NSString stringWithFormat:@"%@\t%s", key, value]];
++    if (value) [lines addObject:[NSString stringWithFormat:@"%@\t%s", key, value]];
+     [[[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+-    fprintf(stderr, "[front_pad] in-game menu: %s=%s (now, and kept for the next start)\n", env, value);
++    fprintf(stderr, "[front_pad] in-game menu: %s=%s (now, and kept for the next start)\n", env, value ? value : "as when it is not set");
+ }
+ 
+ // The app's own in-game menu and the gear's show the same settings, so each has ONE state, here or in the engine, and both menus read
+@@ -379,7 +384,11 @@ int dm_pad_layout_keep(int layout)
+         dm_gamepad_touch_feedback(on); setting_keep("DM_TOUCH_HAPTICS", on ? "1" : "0"); setting_tell(@"DM_TOUCH_HAPTICS", on ? @"1" : @"0"); })];
+     if (mtl_low_latency_set != NULL && mtl_low_latency_on != NULL)
+         [items addObject:toggle(front_l10n(@"Faible latence", @"Low latency"), @"bolt", mtl_low_latency_on() != 0, ^(BOOL on) {
+-            mtl_low_latency_set(on); setting_keep("DM_PRESENT_DRAIN", on ? "1" : "0"); setting_keep("DM_PRESENT_LATCH", on ? "1" : "0"); })];
++            mtl_low_latency_set(on);
++            // Off is what an iPhone has when nobody chose, and there the frames standing in the queue are let out too (engine 0671): a 0 kept here would stop that at every start. The settings
++            // sheet's own row goes with the two, or the next start would turn it on again.
++            if (!on) setting_keep("low_latency", NULL);
++            setting_keep("DM_PRESENT_DRAIN", on ? "1" : NULL); setting_keep("DM_PRESENT_LATCH", on ? "1" : NULL); })];
+     if (mtl_present_sharp_milli_set != NULL && mtl_present_sharp_milli_get != NULL) {
+         int cur = mtl_present_sharp_milli_get();
+         NSMutableArray<UIMenuElement *> *sharps = [NSMutableArray array];
+@@ -532,23 +541,32 @@ static void alert_present(UIAlertController *a, int tries)
+ // Confirm: 1 and the UTF-8 text in out; cancel: 0; no game window (front_metal_layer() NULL): -1, nothing shown. The calling
+ // (guest) thread waits; the guest clock keeps running, as on the Switch (hle_swkbd.c freezes it itself for the inline keyboard).
+ void *front_metal_layer(void);   // tools/front_stub.c
++extern int g_swkbd_min_chars;    // hle_swkbd.c: the fewest characters this input takes, -1 any number
+ DM_EXPORT int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap)
+ {
+     (void) max_chars;   // hle_swkbd.c truncates, in UTF-16 units
+     if (!front_metal_layer() || NSThread.isMainThread || !out || out_cap <= 0) return -1;
+     __block int r = 0;
+     __block NSString *text = nil;
++    const NSUInteger least = g_swkbd_min_chars > 0 ? (NSUInteger) g_swkbd_min_chars : 0;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+     NSString *t = title && *title ? @(title) : @"";
+-    NSString *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+-    NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
++    NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"", *s = sub ? @(sub) : @"";
++    NSString *m = [NSString stringWithFormat:@"%@%@%@", s ?: @"", s.length && ph.length ? @"\n" : @"", ph ?: @""];   // %s would read the game's UTF-8 as the system's old 8-bit encoding
+     dispatch_async(dispatch_get_main_queue(), ^{
+         FrontAnswer *answer = [[FrontAnswer alloc] initWith:done];
+         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+         __weak UIAlertController *weak = ac;   // its own actions must not hold it
+-        [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
+-        [ac addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+-            (void) x; r = 1; text = weak.textFields.firstObject.text; [answer give]; }]];
++        UIAlertAction *ok = [UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
++            (void) x; r = 1; text = weak.textFields.firstObject.text; [answer give]; }];
++        // As on the Switch, OK stays grey until the text is long enough: a game that asks for a letter at least got an empty name, or asked again for ever
++        ok.enabled = init.length >= least;
++        __weak UIAlertAction *weakOk = ok;
++        [ac addTextFieldWithConfigurationHandler:^(UITextField *f) {
++            f.text = init; f.placeholder = ph;
++            if (least) [f addAction:[UIAction actionWithHandler:^(UIAction *x) { weakOk.enabled = ((UITextField *) x.sender).text.length >= least; }] forControlEvents:UIControlEventEditingChanged];
++        }];
++        [ac addAction:ok];
+         [ac addAction:[UIAlertAction actionWithTitle:front_l10n(@"Annuler", @"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+             (void) x; [answer give]; }]];
+         alert_present(ac, 20);
+--- a/load/front_pads.m
++++ b/load/front_pads.m
+@@ -55,11 +55,16 @@ static void map_store(const char *vendor, const pad_map *m) {
+ // ---- reading one press for the remap screen ---------------------------------------------------------------------------------
+ static BOOL g_cap_on;
+ static int g_cap_player;
++static uint64_t g_cap_held;              // what was down in the last report the screen took
+ static void (^g_cap_done)(int source);   // main thread
+ // Called for every read of a controller while paches/0013's read_pad has a button state: 1 = the press belongs to the screen.
++// It does until the button is let go: a stick that moves while + is still down makes another report, and with that one the game
++// opened its own pause menu behind the screen.
+ int dm_pad_capture(int player, uint64_t buttons) {
+-    if (!g_cap_on || player != g_cap_player) return 0;
++    if ((!g_cap_on && !g_cap_held) || player != g_cap_player) return 0;
+     uint64_t b = buttons & 0xffff;
++    g_cap_held = b;
++    if (!g_cap_on) return b != 0;
+     int src = -1, n = 0;
+     for (int i = 0; i < IM_BUTTONS; i++) if (b >> i & 1) { src = i; n++; }
+     if (n == 1) {   // one button, not a chord: a diagonal D-pad press or two buttons together are not a choice
+--- a/load/tests/pad_harness/stubs.c
++++ b/load/tests/pad_harness/stubs.c
+@@ -41,6 +41,7 @@ static char g_profile[8192];
+ const void *dm_profile(void) { return g_profile; }
+ void dm_web_failed(const char *why) { (void) why; }
+ int front_web_touch(void) { return 0; }
++int g_swkbd_min_chars = -1;
+ void *g_harness_layer;
+ void *front_metal_layer(void) { return g_harness_layer; }
+ uint64_t mtl_present_count(void) { static uint64_t n; n += 60; return n; }   // the frame counter reads 60 fps
+--- a/load/tests/run_tests.sh
++++ b/load/tests/run_tests.sh
+@@ -14,4 +14,14 @@ for t in touch_layout pad_remap front_logic cheats_keep touch_click front_answer
+     clang -x objective-c -fobjc-arc -Wall -Werror -Wno-unused-function "${INC[@]}" "$HERE/test_$t.m" -framework Foundation -framework CoreGraphics -o "$T/$t" || { echo "FAIL: $t did not build"; rc=1; continue; }
+     "$T/$t" || rc=1
+ done
++# The files that need UIKit itself, as Mac Catalyst tools: the views and alerts are real, there is no window and no simulator. What the rest of the
++# engine answers is the test's or missing (dynamic_lookup: a call of it would end the test). Their files stay in $T: a home folder of their own.
++SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null)"; UIK="$SDK/System/iOSSupport/System/Library/Frameworks"
++if [ -d "$UIK/UIKit.framework" ]; then
++    for t in ui_front_pad ui_front_pads ui_front_edit; do
++        clang -target arm64-apple-ios17.0-macabi -isysroot "$SDK" -iframework "$UIK" -L"$SDK/System/iOSSupport/usr/lib" -fobjc-arc -Wall -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations \
++            -I"$ENGINE/dm/ios/Sources" -I"$ENGINE/dm/host" -I"$HERE/.." "$HERE/$t.m" -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Metal -Wl,-undefined,dynamic_lookup -o "$T/$t" || { echo "FAIL: $t did not build"; rc=1; continue; }
++        mkdir -p "$T/$t.dir"; FRONT_TEST_DIR="$T/$t.dir" CFFIXED_USER_HOME="$T/$t.dir" HOME="$T/$t.dir" "$T/$t" 2>"$T/$t.log" || { rc=1; tail -5 "$T/$t.log"; }
++    done
++else echo "SKIP front end with UIKit: no Mac Catalyst SDK"; fi
+ exit $rc
+new file mode 100644
+--- /dev/null
++++ b/load/tests/ui_front_edit.m
+@@ -0,0 +1,71 @@
++// load/front_edit.m itself, as a Mac Catalyst tool: the editor over a pad of the test's that makes its geometry as DmGamepad.m does.
++// The screen turned under it, the panel's place, "Save as default" then Cancel. Built and run by load/tests/run_tests.sh; every line
++// starting with FAIL is a broken rule.
++#include "../front_edit.m"
++#include <stdio.h>
++
++static int g_fail;
++#define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
++static NSString *g_toast; static UIView *g_pad;
++void front_toast(NSString *t) { g_toast = t; }
++UIView *front_pad_view(void) { return g_pad; }
++void dm_gamepad_reset(void) {}
++int dm_pad_layout(void) { return 0; }
++void dm_pad_layout_set(int l) { (void) l; }
++bool dm_pad_layout_offered(int l) { return l == 0; }
++void dm_gamepad_user_layout_changed(void) { [g_pad setNeedsLayout]; }
++@interface TestPad : UIView
++@end
++@implementation TestPad
++- (void)layoutSubviews {
++    CGRect b = self.bounds; BOOL up = b.size.height > b.size.width; UIEdgeInsets in = up ? UIEdgeInsetsMake(59, 0, 34, 0) : UIEdgeInsetsMake(0, 59, 21, 59);
++    DmLayout l = dm_layout(b, in, NO, CGRectNull, DM_PICTURE_16_9); DmPadGeo g = dm_pad_geo(b, in, l, YES, (DmPadOptions){1, DM_PAD_STICK_CORNER, NULL});
++    dm_pad_geo_user(&g, YES, l.separated, b);
++}
++@end
++@implementation FrontTouchEditor (Test)
++// The frames are drawn where the controls are, the title names this orientation, and the panel lies where it should
++- (void)look:(const char *)when upright:(BOOL)up {
++    [self.superview layoutIfNeeded]; CGRect b = self.superview.bounds, p = _panel.frame;
++    if (!CGRectEqualToRect(self.frame, b)) FAIL("%s: the editor does not cover the screen", when);
++    for (int i = 0; i < TL_N; i++) for (int k = 0; k < g_boxes.n[i]; k++) {
++        CGRect r = CGPathGetBoundingBox(_box[i][k].path), want = CGRectInset(g_boxes.box[i][k], -4, -4);
++        if (_box[i][k].hidden || fabs(r.origin.x - want.origin.x) > 0.6 || fabs(r.origin.y - want.origin.y) > 0.6) FAIL("%s: the frame of %s is at %g %g, the control's at %g %g", when, tl_titles[i], r.origin.x, r.origin.y, want.origin.x, want.origin.y);
++        if (up && CGRectIntersectsRect(p, want)) FAIL("%s: the panel lies on %s", when, tl_titles[i]);
++    }
++    if (![_title.text hasPrefix:up ? @"Portrait" : @"Landscape"]) FAIL("%s: the title reads '%s'", when, _title.text.UTF8String);
++    CGFloat at = up ? p.origin.y - 36 : CGRectGetMaxY(b) - 8 - CGRectGetMaxY(p);
++    if (p.size.height < 60 || fabs(at) > 0.6 || fabs(CGRectGetMidX(p) - CGRectGetMidX(b)) > 0.6) FAIL("%s: the panel is at %s", when, NSStringFromCGRect(p).UTF8String);
++}
++- (void)take:(int)g { [self select:g part:0]; _panel.alpha = 0.25; }   // as in the middle of a drag
++- (BOOL)takesNothing { return _sel < 0 && !_size.enabled && _panel.alpha == 1; }
++@end
++
++int main(void) {
++    @autoreleasepool {
++        alarm(60); NSString *dir = @(getenv("FRONT_TEST_DIR") ?: "/nonexistent");
++        setenv("DM_SAVE", [dir stringByAppendingPathComponent:@"game/save"].UTF8String, 1);
++        CGRect up = CGRectMake(0, 0, 393, 852), land = CGRectMake(0, 0, 852, 393);
++        UIView *root = [[UIView alloc] initWithFrame:up]; g_pad = [[TestPad alloc] initWithFrame:up]; g_pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++        [root addSubview:g_pad]; [root layoutIfNeeded];
++        edit_begin(); FrontTouchEditor *ed = (FrontTouchEditor *) root.subviews.lastObject;
++        if (![ed isKindOfClass:FrontTouchEditor.class]) { FAIL("no editor"); return 1; }
++        [ed look:"opened upright" upright:YES];
++        [ed take:TL_FACE]; root.frame = land; [ed look:"turned" upright:NO]; if (![ed takesNothing]) FAIL("turned: a group of the other orientation stays selected");
++        root.frame = up; [ed look:"turned back" upright:YES];
++        [ed close];
++        root.frame = land; [root layoutIfNeeded]; edit_begin(); ed = (FrontTouchEditor *) root.subviews.lastObject; [ed look:"opened in landscape" upright:NO];
++
++        // Save as default writes the game's file too: Cancel goes back to what was saved, as the next start does
++        if (![front_documents_dir() hasPrefix:dir]) FAIL("Documents is %s: the files are not written", front_documents_dir().UTF8String);
++        else {
++            g_tl.g[0][TL_FACE].dx = -0.1; [ed saveDefault]; g_tl.g[0][TL_FACE].dx = -0.3; [ed cancel];
++            TlLayout kept; tl_from_json([NSData dataWithContentsOfFile:game_file()], &kept);
++            if (fabs(kept.g[0][TL_FACE].dx + 0.1) > 1e-6 || fabs(g_tl.g[0][TL_FACE].dx - kept.g[0][TL_FACE].dx) > 1e-6) FAIL("Save as default, then Cancel: %g on the screen, %g at the next start", g_tl.g[0][TL_FACE].dx, kept.g[0][TL_FACE].dx);
++            edit_begin(); ed = (FrontTouchEditor *) root.subviews.lastObject; g_tl.g[0][TL_FACE].dx = 0.2; [ed cancel];
++            if (fabs(g_tl.g[0][TL_FACE].dx + 0.1) > 1e-6) FAIL("Cancel alone goes back to %g", g_tl.g[0][TL_FACE].dx);
++        }
++        if (!g_fail) printf("ok: touch editor with UIKit\n");
++    }
++    return g_fail > 100 ? 100 : g_fail;
++}
+new file mode 100644
+--- /dev/null
++++ b/load/tests/ui_front_pad.m
+@@ -0,0 +1,88 @@
++// load/front_pad.m itself, as a Mac Catalyst tool: the menu's switches, the keyboard's alert and the note over a missing shader, with
++// UIKit and without a simulator or a game. Built and run by load/tests/run_tests.sh; every line starting with FAIL is a broken rule.
++#include "../front_pad.m"
++#include <pthread.h>
++#import <objc/runtime.h>
++
++static int g_fail;
++#define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
++// What front_pad.m calls in this test (the rest of the engine is not there: run_tests.sh links with -undefined dynamic_lookup)
++static int g_low; static CAMetalLayer *g_layer;
++int g_swkbd_min_chars = -1;
++void mtl_low_latency_set(int on) { g_low = on; }
++int mtl_low_latency_on(void) { return g_low; }
++void mtl_present_sharp_milli_set(int m) { (void) m; }
++int mtl_present_sharp_milli_get(void) { return 0; }
++int dm_opmode(void) { return 0; }
++int dm_haptics_enabled(void) { return 1; }
++bool dm_gamepad_touch_feedback_on(void) { return true; }
++void *front_metal_layer(void) { return (__bridge void *) g_layer; }   // none before main: front_pad.m asks as it is loaded
++int dm_teardown_is_parking(void) { return 0; }
++void dm_teardown_check_current_thread(void) {}
++
++static NSString *g_rows;   // settings.tsv
++static void choose(NSString *title) {
++    for (UIMenuElement *e in game_settings_menu().children)
++        if ([e.title isEqualToString:title]) { [(UIAction *) e performWithSender:nil target:nil]; return; }
++    FAIL("no '%s' in the menu", title.UTF8String);
++}
++static void low_latency(void) {
++    NSString *(^read)(void) = ^{ return [NSString stringWithContentsOfFile:g_rows encoding:NSUTF8StringEncoding error:nil]; };
++    g_low = 0; [@"mode\tdocked\nlow_latency\toff\n" writeToFile:g_rows atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    choose(@"Low latency");
++    if (!g_low || ![read() isEqualToString:@"mode\tdocked\nlow_latency\toff\nDM_PRESENT_DRAIN\t1\nDM_PRESENT_LATCH\t1\n"]) FAIL("low latency on is kept as %s", read().UTF8String);
++    choose(@"Low latency");
++    if (g_low || ![read() isEqualToString:@"mode\tdocked\n"]) FAIL("low latency off leaves %s", read().UTF8String);   // a row left would be the next start's choice
++}
++
++// The alert front_text_input made: UIKit shows none here, so it is taken as it is created
++static UIAlertController *g_alert; static IMP g_make;
++static id make(id self, SEL s, NSString *t, NSString *m, UIAlertControllerStyle st) { return g_alert = ((id (*)(id, SEL, id, id, UIAlertControllerStyle)) g_make)(self, s, t, m, st); }
++typedef struct { const char *sub, *guide, *init; int least; } ask_t;
++static void *asks(void *p) { ask_t *a = p; char out[256]; g_swkbd_min_chars = a->least; front_text_input("Pr\xc3\xa9nom", a->sub, a->guide, a->init, 10, out, sizeof out); return NULL; }
++static void ask(ask_t a, NSString *message, NSString *typed, BOOL before, BOOL after) {
++    pthread_t t; g_alert = nil; atomic_store(&g_front_quit, 1);   // no screen here to present it on: alert_present leaves it to the test
++    pthread_create(&t, NULL, asks, &a);
++    for (int k = 0; k < 200 && !g_alert.actions.count; k++) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
++    @autoreleasepool {
++        UIAlertAction *ok = g_alert.actions.firstObject; UITextField *f = g_alert.textFields.firstObject;
++        if (![g_alert.message isEqualToString:message]) FAIL("the keyboard's message reads '%s'", g_alert.message.UTF8String);
++        if (ok.enabled != before) FAIL("OK with '%s', %d characters at least: %d", a.init, a.least, ok.enabled);
++        f.text = typed; [f sendActionsForControlEvents:UIControlEventEditingChanged];
++        if (ok.enabled != after) FAIL("OK once '%s' is typed, %d characters at least: %d", typed.UTF8String, a.least, ok.enabled);
++        g_alert = nil;
++    }
++    pthread_join(t, NULL);   // the alert is gone without a choice: that answers (front_answer.h)
++}
++
++static dispatch_semaphore_t g_posted;
++static void *poster(void *busy) {
++    [NSNotificationCenter.defaultCenter postNotificationName:@"GameAppLiveShader" object:nil userInfo:@{@"busy": @(busy != NULL)}];
++    dispatch_semaphore_signal(g_posted); return NULL;
++}
++static void live_shader(void) {   // the main thread waits for the game's, as dm_gfx_suspend does when the app leaves the screen
++    UIView *pad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 800, 400)]; g_fps_pad = pad; g_posted = dispatch_semaphore_create(0); live_note_watch();
++    for (int busy = 1; busy >= 0; busy--) {
++        pthread_t t; pthread_create(&t, NULL, poster, busy ? (void *) 1 : NULL);
++        if (dispatch_semaphore_wait(g_posted, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) FAIL("the game's thread waits for the main thread (busy %d)", busy);
++        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
++        if ((pad.subviews.count == 1) != busy) FAIL("the note over the picture with busy %d: %lu views", busy, (unsigned long) pad.subviews.count);
++        pthread_join(t, NULL);
++    }
++}
++
++int main(void) {
++    @autoreleasepool {
++        alarm(60); g_layer = [CAMetalLayer layer]; NSString *dir = @(getenv("FRONT_TEST_DIR") ?: "/nonexistent");
++        g_rows = [dir stringByAppendingPathComponent:@"game/settings.tsv"]; [NSFileManager.defaultManager createDirectoryAtPath:g_rows.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
++        setenv("DM_SAVE", [dir stringByAppendingPathComponent:@"game/save"].UTF8String, 1);
++        low_latency();
++        Method m = class_getClassMethod(UIAlertController.class, @selector(alertControllerWithTitle:message:preferredStyle:)); g_make = method_setImplementation(m, (IMP) make);
++        ask((ask_t){"\xc3\x89" "cris ton pr\xc3\xa9nom", "\xe5\x90\x8d\xe5\x89\x8d", "", -1}, @"Écris ton prénom\n名前", @"", YES, YES);
++        ask((ask_t){"", "Guide", "", 1}, @"Guide", @"é", NO, YES);
++        ask((ask_t){"Sub", "", "Link", 3}, @"Sub", @"Li", YES, NO);
++        live_shader();
++        if (!g_fail) printf("ok: front pad with UIKit\n");
++    }
++    return g_fail > 100 ? 100 : g_fail;
++}
+new file mode 100644
+--- /dev/null
++++ b/load/tests/ui_front_pads.m
+@@ -0,0 +1,29 @@
++// load/front_pads.m itself, as a Mac Catalyst tool: the press the remap screen reads belongs to it until the button is let go. Built
++// and run by load/tests/run_tests.sh; every line starting with FAIL is a broken rule.
++#include "../front_pads.m"
++#include <stdio.h>
++
++static int g_fail, g_maps;
++#define FAIL(...) do { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } while (0)
++void dm_pad_maps_reload(void) { g_maps++; }
++
++int main(void) {
++    @autoreleasepool {
++        alarm(30);
++        const uint64_t A = 1, PLUS = 1 << 10; __block int chosen = -1;
++        if (dm_pad_capture(0, PLUS)) FAIL("a press is taken with no screen waiting");
++        g_cap_player = 0; g_cap_on = YES; g_cap_done = ^(int src) { chosen = src; };
++        if (dm_pad_capture(1, A)) FAIL("another player's press is taken");
++        if (!dm_pad_capture(0, 0) || !dm_pad_capture(0, PLUS)) FAIL("the screen does not take the press");
++        for (int i = 0; i < 4; i++) if (!dm_pad_capture(0, PLUS)) FAIL("+ still down, report %d goes to the game", i + 1);
++        if (!dm_pad_capture(0, PLUS | A)) FAIL("a second button while + is down goes to the game");
++        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
++        if (chosen != 10) FAIL("the screen was told button %d", chosen);
++        if (dm_pad_capture(0, 0) || !(dm_pad_capture(0, PLUS) == 0)) FAIL("once let go, the button is the game's again");
++        // the screen closes while a button is down
++        g_cap_on = YES; g_cap_done = nil; dm_pad_capture(0, PLUS | A); g_cap_on = NO;
++        if (!dm_pad_capture(0, PLUS) || dm_pad_capture(0, 0) || dm_pad_capture(0, A)) FAIL("a button down as the screen closes goes to the game before it is let go");
++        if (!g_fail) printf("ok: remap press with UIKit\n");
++    }
++    return g_fail > 100 ? 100 : g_fail;
++}

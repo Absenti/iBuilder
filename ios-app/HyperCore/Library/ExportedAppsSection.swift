@@ -14,6 +14,7 @@ struct ExportedAppsSection: View {
     @EnvironmentObject private var chain: ChainRunner
     @EnvironmentObject private var shelf: Shelf
     @StateObject private var model = ExportedAppsModel()
+    @ObservedObject private var uploads = UploadStore.shared
     @State private var deleting: ExportedApp?
     /// this app's engine identity now (`FrameworkCheck.appIdentity`), read when the list is reloaded: an IPA assembled with another one is behind
     @State private var currentFrameworkId = ""
@@ -49,6 +50,9 @@ struct ExportedAppsSection: View {
             }
         }
         }
+        .alert(model.failure ?? "", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
+            Button("OK", role: .cancel) {}
+        }
         .onAppear { if !ExportedGame.isPlayer { reload() } }
         .onChange(of: scenePhase) { _, p in if p == .active, !ExportedGame.isPlayer { reload() } }
         .onChange(of: shelf.exporting?.id) { _, now in if now == nil, !ExportedGame.isPlayer { reload() } }
@@ -79,6 +83,7 @@ struct ExportedAppsSection: View {
 
     private func row(_ app: ExportedApp) -> some View {
         let g = game(for: app)
+        let uploading = uploads.isRunning(file: app.url, kind: .export)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 CoverView(name: app.name, icon: g?.icon, radius: 10, initialsSize: 18)
@@ -112,8 +117,9 @@ struct ExportedAppsSection: View {
                 } label: { action("Réexporter", "arrow.clockwise", canReexport(app) ? Theme.text : Theme.dim) }
                     .buttonStyle(.plain).disabled(!canReexport(app))
                     .accessibilityIdentifier("exported-reexport")
-                Button { deleting = app } label: { action("Supprimer", "trash", Theme.error) }
+                Button { deleting = app } label: { action("Supprimer", "trash", uploading ? Theme.dim : Theme.error) }
                     .buttonStyle(.plain)
+                    .disabled(uploading)
                     .accessibilityIdentifier("exported-delete")
             }
             if !canReexport(app) {
@@ -131,10 +137,11 @@ struct ExportedAppsSection: View {
     }
 
     private func action(_ title: LocalizedStringKey, _ symbol: String, _ tint: Color) -> some View {
-        Label(title, systemImage: symbol)
-            .font(Theme.body(12, .semibold))
-            .lineLimit(1).minimumScaleFactor(0.8)
-            .frame(maxWidth: .infinity).padding(.vertical, 9)
+        HStack(spacing: 4) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+            Text(title).font(Theme.body(12, .semibold)).lineLimit(1).minimumScaleFactor(0.7)
+        }
+            .padding(.horizontal, 5).frame(maxWidth: .infinity).padding(.vertical, 9)
             .background(Capsule().fill(Theme.raised))
             .foregroundStyle(tint)
     }

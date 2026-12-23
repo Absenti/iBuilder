@@ -5,8 +5,8 @@ import GameController
 
 /// The screen of an exported app (`ExportedGame.isPlayer`): ONE game, as iBuilderRust's player screen (`GameAppLibrary.BuildPlayerPage`).
 ///
-/// The game's cover large on a ground lit by its colour, its name and when it was last saved, one « Jouer », then three tiles
-/// (Sauvegardes, Réglages, Journaux) and the diagnostics.  No tabs, and nothing about importing, building, sources, keys or other
+/// The game's cover large on a ground lit by its colour, its name and when it was last saved, one « Jouer », then the tiles
+/// (saves, settings, controls, mods, captures, NAS, language, diagnostics) and the logs.  No tabs, and nothing about importing, building, sources, keys or other
 /// games: none of that is reachable from here, and `ChainRunner` itself refuses to start a build in a player (see `startInner`).
 /// Nothing in this folder reads `GamesFolder`, `IncomingFileRouter` or `BuildQueue`, so a player never watches a folder for games;
 /// `SourceStore` holds at most the NAS its saves are sent to (`NASLink`, « NAS »), never a source of games.
@@ -21,6 +21,7 @@ struct PlayerRoot: View {
         PlayerHome(isPlaying: playing != nil, play: start)
             .environmentObject(chain)
             .environmentObject(shaderPack)
+            .onChange(of: playing?.id) { _, id in if id != nil { chain.forgetPlayFailure() } }   // the last launch's failure is not this one's
             .onChange(of: chain.running || playing != nil) { wasBusy, busy in
                 ShaderPrep.shared.setBusy(busy)
                 // a session just ended (both playing == nil and chain.running == false): its save is copied and sent
@@ -33,14 +34,19 @@ struct PlayerRoot: View {
                     if chain.playFailure != nil {
                         playing = nil
                     } else {
-                        Engine.quitGame { playing = nil }
+                        chain.quitPlay { playing = nil }
                     }
                 }
                 .onAppear {
                     // same order as the app's player: the present path first, a snapshot of the save, then the boot
                     GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id)
-                    _ = Saves.snapshot(titleID: game.id, origin: .auto)
-                    chain.play(game: game)
+                    let id = game.id
+                    Task {
+                        // the save is read and copied off the main thread; closed meanwhile: nothing boots
+                        _ = await Task.detached(priority: .userInitiated) { Saves.snapshot(titleID: id, origin: .auto) }.value
+                        guard playing?.id == id else { return }
+                        chain.play(game: game)
+                    }
                 }
             }
             .modifier(HeatAlert())
@@ -99,15 +105,18 @@ struct PlayerHome: View {
     @State private var copies = 0
     @State private var settingsLine = ""
     @State private var modsLine = ""
+    @State private var controlsLine = ""
+    @State private var capturesLine = ""
     @State private var nasLine = ""
     @State private var languageLine = AppLanguageRow.currentValue
     @State private var shareURL: URL?
     @State private var logsMessage: String?
+    @State private var sharingLogs = false
     @State private var showGuide = false
     @State private var hasGuide = false
     @Environment(\.scenePhase) private var scenePhase
 
-    enum Panel: String, Identifiable { case saves, settings, diagnostics, mods, nas, language; var id: String { rawValue } }
+    enum Panel: String, Identifiable { case saves, settings, controls, mods, captures, nas, language, diagnostics; var id: String { rawValue } }
     enum ImportTarget {
         case romfs
         case container(String)
@@ -148,11 +157,11 @@ struct PlayerHome: View {
                             statusPill(game: game, palette: palette)
                         }
 
-                        if (ExportedGame.romfsAbsent && !romfsReady) || !shaderPack.ready {
+                        if (ExportedGame.romfsAbsent && !romfsReady) || shaderPack.wanted {
                             beforePlayCard(palette: palette)
                         }
 
-                        if !shaderPack.ready {
+                        if shaderPack.wanted {
                             PlayerShaderCard(pack: shaderPack)
                         } else if let prepCard = shaderPrepProgressCard(game: game, palette: palette) {
                             prepCard
@@ -192,13 +201,20 @@ struct PlayerHome: View {
                         HStack(spacing: 10) {
                             glassTile("Sauvegardes", symbol: "clock.arrow.circlepath", line: Text(copiesLine), id: "player-saves") { panel = .saves }
                             glassTile("Réglages", symbol: "slider.horizontal.3", line: Text(settingsLine), id: "player-settings") { panel = .settings }
-                            glassTile("Diagnostic", symbol: "waveform.path.ecg", line: Text("Moteur & espace"), id: "player-diagnostics") { panel = .diagnostics }
+                            glassTile("Commandes", symbol: "gamecontroller", line: Text(controlsLine), id: "player-controls") { panel = .controls }
                         }
+                        .fixedSize(horizontal: false, vertical: true)   // the three tiles as tall as the tallest
                         HStack(spacing: 10) {
                             glassTile("Mods et cheats", symbol: "puzzlepiece.extension", line: Text(modsLine), id: "player-mods") { panel = .mods }
+                            glassTile("Captures", symbol: "photo.on.rectangle", line: Text(capturesLine), id: "player-captures") { panel = .captures }
                             glassTile("NAS", symbol: "externaldrive.connected.to.line.below", line: Text(nasLine), id: "player-nas") { panel = .nas }
-                            glassTile("Langue", symbol: "globe", line: Text(languageLine), id: "player-language") { panel = .language }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            glassTile("Langue", symbol: "globe", line: Text(languageLine), id: "player-language") { panel = .language }
+                            glassTile("Diagnostic", symbol: "waveform.path.ecg", line: Text("Moteur & espace"), id: "player-diagnostics") { panel = .diagnostics }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
 
                         if hasGuide {
                             Button { showGuide = true } label: {
@@ -230,6 +246,7 @@ struct PlayerHome: View {
                             .overlay(Capsule().strokeBorder(Theme.line))
                         }
                         .buttonStyle(.plain)
+                        .disabled(sharingLogs)
                         .accessibilityIdentifier("player-logs")
 
                         if let logsMessage {
@@ -261,14 +278,22 @@ struct PlayerHome: View {
         .onChange(of: scenePhase) { _, p in if p == .active { refresh() } }
         .onChange(of: chain.running) { _, _ in refresh() }
         // a pack just imported: its shader plan (the card that precompiles what is missing) shows at once
-        .onChange(of: shaderPack.ready) { _, ready in
-            if ready, let g = game { prep.refreshPlan(g.id, force: true) }
+        .onChange(of: shaderPack.wanted) { _, wanted in
+            if !wanted, let g = game { prep.refreshPlan(g.id, force: true) }
         }
         .sheet(item: $panel, onDismiss: refresh) { p in
             switch p {
             case .saves: PlayerSavesSheet(game: game)
             case .settings: PlayerSettingsSheet(game: game)
             case .diagnostics: PlayerDiagnosticsSheet(game: game).environmentObject(chain)
+            case .controls:
+                if let game {
+                    let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+                    ControlsSheet(name: game.name, titleId: game.id)
+                        .environment(\.gameAccent, palette.bright)
+                        .environment(\.gameOnAccent, palette.onAccent)
+                }
+            case .captures: PlayerCapturesSheet(game: game)
             case .mods:
                 if let game {
                     // RomFS files and cheats are applied at each start (`apply_mods`): no rebuild, which a player cannot do
@@ -318,9 +343,23 @@ struct PlayerHome: View {
     }
 
     private func statusPill(game: GameEntry, palette: CoverPalette) -> some View {
+        // same source of truth as the prep card below: "ready" only once the pack is here AND nothing is left to precompile
         let ready = shaderPack.ready
-        let dotTone = ready ? Theme.ok : Theme.warn
-        let shaderSummary = ready ? String(localized: "Shaders prêts") : String(localized: "Shaders requis")
+        let running = ready && prep.isCurrent(game.id)
+        let toPrepare = ready && !running && hasIncompletePrepPlan(game.id)
+        let dotTone = (ready && !shaderPack.outdated && !running && !toPrepare) ? Theme.ok : Theme.warn
+        let shaderSummary: String
+        if !ready {
+            shaderSummary = String(localized: "Shaders requis")
+        } else if shaderPack.outdated {
+            shaderSummary = String(localized: "Shaders à mettre à jour")
+        } else if running {
+            shaderSummary = String(localized: "Préparation des shaders en cours")
+        } else if toPrepare {
+            shaderSummary = String(localized: "Shaders à préparer")
+        } else {
+            shaderSummary = String(localized: "Shaders prêts")
+        }
         return HStack(spacing: 6) {
             Circle().fill(dotTone).frame(width: 7, height: 7)
             Text(shaderSummary)
@@ -340,11 +379,14 @@ struct PlayerHome: View {
         .overlay(Capsule().strokeBorder(Theme.line))
     }
 
+    private func hasIncompletePrepPlan(_ id: String) -> Bool {
+        prep.plan(id).map { $0.nothing == nil && $0.total > 0 && !prep.isComplete($0) } ?? false
+    }
+
     private func shaderPrepProgressCard(game: GameEntry, palette: CoverPalette) -> AnyView? {
         let isRunning = prep.isCurrent(game.id)
         let plan = prep.plan(game.id)
-        let incompletePlan = plan.map { $0.nothing == nil && $0.total > 0 && !prep.isComplete($0) } ?? false
-        guard isRunning || incompletePlan else { return nil }
+        guard isRunning || hasIncompletePrepPlan(game.id) else { return nil }
 
         let frac: Double
         let countLabel: String
@@ -430,7 +472,7 @@ struct PlayerHome: View {
                     .multilineTextAlignment(.leading)
             }
             .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 86, maxHeight: .infinity, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(.ultraThinMaterial)
@@ -446,7 +488,8 @@ struct PlayerHome: View {
         game = ExportedGame.entry
         guard let g = game else { return }
         hasGuide = GameGuide.hasContent(g.id)
-        let live = Saves.all().first { $0.id.caseInsensitiveCompare(g.id) == .orderedSame }
+        // the game makes its save folder at its first start: an empty one is no save yet
+        let live = Saves.all().first { $0.id.caseInsensitiveCompare(g.id) == .orderedSame && $0.bytes > 0 }
         lastSaved = live?.date.map { String(localized: "Sauvegarde : \($0.formatted(.relative(presentation: .named)))") }
             ?? String(localized: "Aucune sauvegarde")
         copies = Saves.snapshots(for: g.id).count
@@ -456,6 +499,9 @@ struct PlayerHome: View {
         settingsLine = "\(preset) · \(fps)"
         let activeMods = Mods.list(titleId: g.id).filter(\.enabled).count
         modsLine = activeMods == 0 ? String(localized: "Aucun mod actif") : (activeMods == 1 ? String(localized: "1 mod actif") : String(localized: "\(activeMods) mods actifs"))
+        controlsLine = ControlsSheet.line(titleId: g.id)
+        let shots = GameCaptures.list(for: g.id).count
+        capturesLine = shots == 0 ? String(localized: "aucune") : shots == 1 ? String(localized: "1 image") : String(localized: "\(shots) images")
         nasLine = NASLink.playerLine()
         languageLine = AppLanguageRow.currentValue
         Self.moveRootContainersIntoPlace()
@@ -466,10 +512,10 @@ struct PlayerHome: View {
         prep.refreshPlan(g.id, force: false)
     }
 
-    /// Something other than a panel covers the screen (share sheet, file picker, a copy in progress, the heat question): the controller buttons
+    /// Something other than a panel covers the screen (guide, share sheet, file picker, a copy in progress, the heat question): the controller buttons
     /// must not start a game or open a panel behind it.
     private var otherModalOpen: Bool {
-        shareURL != nil || pickingImport || copyingFile || HeatGate.shared.ask != nil
+        showGuide || shareURL != nil || pickingImport || copyingFile || HeatGate.shared.ask != nil
     }
 
     private func syncGamepad() {
@@ -481,7 +527,8 @@ struct PlayerHome: View {
                 onX: { if !isPlaying, !chain.running, panel == nil, !otherModalOpen { panel = .settings } },
                 onY: { if !isPlaying, !chain.running, panel == nil, !otherModalOpen { panel = .saves } },
                 onB: {
-                    guard !isPlaying, !chain.running, !otherModalOpen else { return }
+                    // « Commandes » is left with its own buttons: a layout being moved is not lost to a press of B
+                    guard !isPlaying, !chain.running, !otherModalOpen, panel != .controls else { return }
                     if panel != nil { panel = nil }
                     else { panel = .diagnostics }
                 }
@@ -490,20 +537,20 @@ struct PlayerHome: View {
     }
 
     static func missingContainerPaths() -> [String] {
-        let containers = (ExportedGame.manifest?["containers"] ?? "").split(separator: ";").map(String.init).filter { !$0.isEmpty }
+        let containers = ExportPlanInfo.containerNames(ExportedGame.manifest?["containers"] ?? "")
         guard !containers.isEmpty else { return [] }
         return containers.filter { !FileManager.default.fileExists(atPath: Engine.documents.appendingPathComponent($0).path) }
     }
 
     static func requiresKeys() -> Bool {
-        let containers = (ExportedGame.manifest?["containers"] ?? "").split(separator: ";").map(String.init).filter { !$0.isEmpty }
+        let containers = ExportPlanInfo.containerNames(ExportedGame.manifest?["containers"] ?? "")
         guard !containers.isEmpty else { return false }
         return containers.contains(where: { !$0.lowercased().hasSuffix(".nup") }) && !Engine.keysPresent
     }
 
     /// Moves any required container dropped at the root of `Documents/` into `Documents/games/...`.
     private static func moveRootContainersIntoPlace() {
-        let containers = (ExportedGame.manifest?["containers"] ?? "").split(separator: ";").map(String.init).filter { !$0.isEmpty }
+        let containers = ExportPlanInfo.containerNames(ExportedGame.manifest?["containers"] ?? "")
         guard !containers.isEmpty else { return }
         let fm = FileManager.default
         for rel in containers {
@@ -519,7 +566,7 @@ struct PlayerHome: View {
     }
 
     private func playerReferenceFilesCard(palette: CoverPalette) -> some View {
-        let allContainers = (ExportedGame.manifest?["containers"] ?? "").split(separator: ";").map(String.init).filter { !$0.isEmpty }
+        let allContainers = ExportPlanInfo.containerNames(ExportedGame.manifest?["containers"] ?? "")
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "folder.badge.plus")
@@ -620,11 +667,6 @@ struct PlayerHome: View {
                     .disabled(copyingFile)
                 }
             }
-
-            Text("Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
-                .font(Theme.body(11))
-                .foregroundStyle(Theme.dim)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .background(
@@ -641,9 +683,9 @@ struct PlayerHome: View {
         let id = ExportedGame.titleId?.uppercased() ?? ""
         var steps: [(name: String, done: Bool)] = []
         if ExportedGame.romfsAbsent { steps.append(("RomFS.img", romfsReady)) }
-        if ExportedGame.shadersAbsent { steps.append(("\(id).shaders.tar", shaderPack.ready)) }
+        if ExportedGame.shadersAbsent { steps.append(("\(id).shaders.tar", !shaderPack.wanted)) }
         let whereText = String(localized: "Dans l'app Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder). iBuilderNX les y écrit à l'export de cet IPA.")
-        let howText = String(localized: "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».")
+        let howText = String(localized: "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers », et « Importer » ici.")
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "list.number")
@@ -711,6 +753,11 @@ struct PlayerHome: View {
             }
             if copyingFile {
                 ProgressBar(value: max(0.03, copyProgress), height: 7, tint: palette.bright)
+            } else if importError == nil, ExportedGame.romfsOutdated {
+                Text(ExportedGame.romfsOutdatedText)
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let importError {
                 Text(importError)
@@ -769,8 +816,10 @@ struct PlayerHome: View {
         copyingFile = true
         copyProgress = 0
         let scoped = url.startAccessingSecurityScopedResource()
+        let job = LongJob("player-import")
         Task.detached(priority: .userInitiated) {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let errorMessage: String?
             do {
                 var coordErr: NSError?
                 var innerErr: Error?
@@ -781,12 +830,20 @@ struct PlayerHome: View {
                             guard ExportedGame.isValidFullRomfs(readURL) else {
                                 throw NSError(domain: "ExportImport", code: 1, userInfo: [NSLocalizedDescriptionKey: String(localized: "Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).")])
                             }
+                            guard ExportedGame.isThisRomfs(readURL) else {
+                                throw NSError(domain: "ExportImport", code: 3, userInfo: [NSLocalizedDescriptionKey: ExportedGame.romfsOutdatedText])
+                            }
+                            // the image of an earlier export plays no more: its room (as much again) is for this one
+                            if ExportedGame.romfsOutdated { try? FileManager.default.removeItem(at: dest) }
                             _ = try GameImport.place(src: readURL, dest: dest, expected: 0, cancel: CancelFlag()) { done, total in
                                 let frac = total > 0 ? min(1, Double(done) / Double(total)) : 0
                                 Task { @MainActor in self.copyProgress = frac }
                             }
                             try? FileManager.default.removeItem(at: Engine.documents.appendingPathComponent("extract/RomFS.img.src"))
                         case .prodKeys:
+                            defer {
+                                if TempSweepLogic.isInTemp(readURL) { try? FileManager.default.removeItem(at: readURL) }
+                            }
                             let attrs = try FileManager.default.attributesOfItem(atPath: readURL.path)
                             let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                             guard sz > 0 && sz <= 262_144,
@@ -808,15 +865,18 @@ struct PlayerHome: View {
                     }
                 }
                 if let err = innerErr ?? coordErr { throw err }
-                await MainActor.run {
-                    self.copyingFile = false
+                errorMessage = nil
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            await MainActor.run {
+                job.end()
+                self.copyingFile = false
+                if let errorMessage {
+                    self.importError = errorMessage
+                } else {
                     self.copyProgress = 1
                     self.refresh()
-                }
-            } catch {
-                await MainActor.run {
-                    self.copyingFile = false
-                    self.importError = error.localizedDescription
                 }
             }
         }
@@ -825,11 +885,11 @@ struct PlayerHome: View {
     /// An export that references the game's files (or DirectArchive DLCs) needs its containers in Documents, and `prod.keys`
     /// for a `.nsp`/`.xci`: said here, before a « Jouer » that could not read its game.
     static func missingGameFiles() -> String? {
-        let containers = (ExportedGame.manifest?["containers"] ?? "").split(separator: ";").map(String.init).filter { !$0.isEmpty }
+        let containers = ExportPlanInfo.containerNames(ExportedGame.manifest?["containers"] ?? "")
         guard !containers.isEmpty else { return nil }
         let gone = containers.filter { !FileManager.default.fileExists(atPath: Engine.documents.appendingPathComponent($0).path) }
         if !gone.isEmpty {
-            return String(localized: "Les fichiers du jeu ne sont pas dans cet export : place \(gone.joined(separator: ", ")) dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
+            return String(localized: "Les fichiers du jeu ne sont pas dans cet export : importe \(gone.joined(separator: ", ")) avec le bouton d'import de cette app.")
         }
         if containers.contains(where: { !$0.lowercased().hasSuffix(".nup") }), !Engine.keysPresent {
             return String(localized: "prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans.")
@@ -838,7 +898,15 @@ struct PlayerHome: View {
     }
 
     private func shareLogs(_ game: GameEntry) {
-        if let url = PlayerLogs.zip(name: game.name) { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Il n'y a pas encore de log.") }
+        guard !sharingLogs else { return }
+        sharingLogs = true
+        let name = game.name
+        Task {
+            // every log is read, scrubbed and zipped: seconds, off the main thread
+            let url = await Task.detached(priority: .userInitiated) { PlayerLogs.zip(name: name) }.value
+            sharingLogs = false
+            if let url { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Il n'y a pas encore de log.") }
+        }
     }
 }
 

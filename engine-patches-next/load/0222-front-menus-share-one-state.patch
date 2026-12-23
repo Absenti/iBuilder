@@ -1,0 +1,89 @@
+C-4.7: the gear's menu and the app's in-game menu read one state for "Missing shaders" (dm_front_live_shaders_get / _set) and "Touch feedback"
+(dm_gamepad_touch_feedback_on, engine-patches-next/0681); a change made in the gear's menu is posted as DmFrontSettingChanged {key, value}.
+
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -250,6 +250,7 @@
+ void dm_haptics_set_enabled(int on);
+ int dm_haptics_enabled(void);
+ void dm_gamepad_touch_feedback(bool on);
++bool dm_gamepad_touch_feedback_on(void);
+ extern void mtl_low_latency_set(int on) __attribute__((weak_import));   // device host only (nvn_mtl.m); absent on the simulator
+ extern int mtl_low_latency_on(void) __attribute__((weak_import));
+ extern void mtl_present_sharp_milli_set(int milli) __attribute__((weak_import));
+@@ -273,6 +274,28 @@
+     fprintf(stderr, "[front_pad] in-game menu: %s=%s (now, and kept for the next start)\n", env, value);
+ }
+ 
++// The app's own in-game menu and the gear's show the same settings, so each has ONE state, here or in the engine, and both menus read
++// it: a value a menu keeps for itself is wrong as soon as the other one changes it. What the app must do with a change of the gear's
++// (hand the missing-shader mode to its translation queue, which does not read the environment again) comes as DmFrontSettingChanged,
++// userInfo {"key", "value"} as in settings.tsv, on the main thread.
++static void setting_tell(NSString *key, NSString *value)
++{
++    [NSNotificationCenter.defaultCenter postNotificationName:@"DmFrontSettingChanged" object:nil userInfo:@{@"key": key, @"value": value}];
++}
++// Missing shaders: 0 off, 1 keep playing, 2 pause (ibuilder.h IBUILDER_LIVE_SHADERS_*). DM_LIVE_SHADERS is the start's choice.
++static _Atomic int g_live_shaders = -1;
++static NSString *const k_live_shaders[3] = {@"off", @"skip", @"pause"};
++DM_EXPORT int dm_front_live_shaders_get(void)
++{
++    int m = atomic_load(&g_live_shaders);
++    if (m >= 0) return m;
++    const char *e = getenv("DM_LIVE_SHADERS");
++    m = !e || !*e || !strcmp(e, "pause") || !strcmp(e, "1") ? 2 : !strcmp(e, "skip") ? 1 : 0;   // as the app reads it (live.rs live_mode)
++    atomic_store(&g_live_shaders, m);
++    return m;
++}
++DM_EXPORT void dm_front_live_shaders_set(int mode) { if (mode >= 0 && mode <= 2) atomic_store(&g_live_shaders, mode); }   // the app's menu, which already told its queue
++
+ // The pad layout is the game's: Tap picked in one handheld game must not start every other one without buttons, which is what the
+ // engine's own preference (DmPadLayout, one for the whole app) did. DmGamepad.m asks with -1 and tells a pick (0 the pad, 2 Tap);
+ // at the start it reads DM_PROF_PAD_LAYOUT, which the game's settings give from this same row.
+@@ -286,12 +309,6 @@
+     return 1;
+ }
+ 
+-static BOOL env_on(const char *env, BOOL fallback)
+-{
+-    const char *e = getenv(env);
+-    return e && *e ? atoi(e) != 0 : fallback;
+-}
+-
+ static UIAction *toggle(NSString *title, NSString *symbol, BOOL on, void (^set)(BOOL))
+ {
+     UIAction *a = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:symbol] identifier:nil handler:^(UIAction *x) { (void) x; set(!on); }];
+@@ -329,8 +346,8 @@
+     NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithObjects:console, picture, nil];
+     [items addObject:toggle(front_l10n(@"Vibrations du jeu", @"Game rumble"), @"iphone.radiowaves.left.and.right", dm_haptics_enabled() != 0, ^(BOOL on) {
+         dm_haptics_set_enabled(on); setting_keep("DM_RUMBLE", on ? "1" : "0"); })];
+-    [items addObject:toggle(front_l10n(@"Retour tactile", @"Touch feedback"), @"hand.tap", env_on("DM_TOUCH_HAPTICS", YES), ^(BOOL on) {
+-        dm_gamepad_touch_feedback(on); setting_keep("DM_TOUCH_HAPTICS", on ? "1" : "0"); })];
++    [items addObject:toggle(front_l10n(@"Retour tactile", @"Touch feedback"), @"hand.tap", dm_gamepad_touch_feedback_on(), ^(BOOL on) {
++        dm_gamepad_touch_feedback(on); setting_keep("DM_TOUCH_HAPTICS", on ? "1" : "0"); setting_tell(@"DM_TOUCH_HAPTICS", on ? @"1" : @"0"); })];
+     if (mtl_low_latency_set != NULL && mtl_low_latency_on != NULL)
+         [items addObject:toggle(front_l10n(@"Faible latence", @"Low latency"), @"bolt", mtl_low_latency_on() != 0, ^(BOOL on) {
+             mtl_low_latency_set(on); setting_keep("DM_PRESENT_DRAIN", on ? "1" : "0"); setting_keep("DM_PRESENT_LATCH", on ? "1" : "0"); })];
+@@ -353,16 +370,18 @@
+         }
+         [items addObject:[UIMenu menuWithTitle:front_l10n(@"Netteté (RCAS)", @"Sharpness (RCAS)") image:[UIImage systemImageNamed:@"sparkles"] identifier:nil options:UIMenuOptionsSingleSelection children:sharps]];
+     }
+-    // A shader the game's library lacks is translated while the game runs (paches/0008, the app's shim reads the choice at
++    // A shader the game's library lacks is translated while the game runs (paches/0008, the app's queue reads the choice at
+     // each new shader): pause the game a moment so the object is drawn from its first frame, keep playing (it appears a
+     // moment later), or draw without it.
+-    const char *lm = getenv("DM_LIVE_SHADERS");
+-    NSString *live = lm && *lm ? @(lm) : @"pause";
++    NSString *live = k_live_shaders[dm_front_live_shaders_get()];
+     NSMutableArray<UIMenuElement *> *lives = [NSMutableArray array];
+     NSArray *choices = @[@[@"pause", front_l10n(@"Mettre le jeu en pause un instant", @"Pause the game a moment")], @[@"skip", front_l10n(@"Continuer à jouer (affiché juste après)", @"Keep playing (drawn a moment later)")], @[@"off", front_l10n(@"Désactivé (affiché sans)", @"Off (drawn without)")]];
+     for (NSArray *c in choices) {
+         NSString *value = c[0];
+-        UIAction *a = [UIAction actionWithTitle:c[1] image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_LIVE_SHADERS", value.UTF8String); }];
++        UIAction *a = [UIAction actionWithTitle:c[1] image:nil identifier:nil handler:^(UIAction *x) { 
++            (void) x; dm_front_live_shaders_set((int) [@[@"off", @"skip", @"pause"] indexOfObject:value]);
++            setting_keep("DM_LIVE_SHADERS", value.UTF8String); setting_tell(@"DM_LIVE_SHADERS", value);
++        }];
+         a.state = [live isEqualToString:value] ? UIMenuElementStateOn : UIMenuElementStateOff;
+         [lives addObject:a];
+     }

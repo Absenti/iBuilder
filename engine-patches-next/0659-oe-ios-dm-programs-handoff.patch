@@ -1,0 +1,54 @@
+From: iBuilderNX <dev@ibuilder.app>
+Subject: [PATCH] hle_oe: validate iOS DM_EXEC_OUT program index against DM_PROGRAMS
+
+The generic iOS host (libdmhost-ios.a) is compiled without DM_GAME_MULTI, so
+prog_name(index) always returns NULL. When a multi-program game (such as Super
+Mario 3D All-Stars) calls nn::oe::ExecuteProgram(index, param, n), oe_start
+previously treated every index as unknown, forced ix = 0, and dropped the
+launch parameter bytes.
+
+Fall back to checking DM_PROGRAMS (the same programs.tsv manifest already read
+by oe_plan on macOS) so valid sibling program indices and their launch
+parameters are recorded verbatim into DM_EXEC_OUT (Documents/program.bin).
+
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+index 1111111..2222222 100644
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -369,6 +369,22 @@ static const char *prog_name(int index) {   // the profile's name of a program o
+ #endif
+     (void)index; return NULL;
+ }
++static int prog_in_dm_programs(int index) {
++    if (index < 0) return 0;
++    const char *pf = getenv("DM_PROGRAMS");
++    if (!pf || !*pf) return 0;
++    FILE *fp = fopen(pf, "rb");
++    if (!fp) return 0;
++    char ln[512]; int found = 0, bol = 1;
++    while (fgets(ln, (int)sizeof ln, fp)) {
++        int cur_bol = bol;
++        bol = strchr(ln, '\n') != NULL;
++        if (!cur_bol || ln[0] < '0' || ln[0] > '9') continue;
++        if (atoi(ln) == index) { found = 1; break; }
++    }
++    fclose(fp);
++    return found;
++}
+ __attribute__((weak)) void front_program_handoff(int index, const char *name) { (void)index; (void)name; }   // front.h; the iOS front end has it
+ enum oe_start_kind { OE_EXECUTE, OE_RELAUNCH, OE_RESTART };
+ static void oe_start(int index, const void *param, size_t n, enum oe_start_kind kind) {
+@@ -384,10 +400,10 @@ static void oe_start(int index, const void *param, size_t n, enum oe_start_kind
+ #endif
+     const char *rec = getenv("DM_EXEC_OUT");
+     if (rec && *rec) {   // the iPhone, an app holding several programs
+-        const char *name = prog_name(index); int32_t ix = name ? index : 0;
+-        if (!name) LOG("[RED] %s: this application has no such program here; its first program starts instead", call);
++        const char *name = prog_name(index); int known = name != NULL || prog_in_dm_programs(index); int32_t ix = known ? index : 0;
++        if (!known) LOG("[RED] %s: this application has no such program here; its first program starts instead", call);
+         FILE *fp = fopen(rec, "wb");
+-        if (!fp || fwrite(&ix, 4, 1, fp) != 1 || (name && n && fwrite(param, n, 1, fp) != 1)) LOG("[RED] %s: cannot write DM_EXEC_OUT %s", call, rec);
++        if (!fp || fwrite(&ix, 4, 1, fp) != 1 || (known && n && fwrite(param, n, 1, fp) != 1)) LOG("[RED] %s: cannot write DM_EXEC_OUT %s", call, rec);
+         if (fp) fclose(fp);
+         LOG("%s: program %d recorded, this program ends", call, ix);
+         front_program_handoff(ix, prog_name(ix));

@@ -155,8 +155,12 @@ pub struct Relocation {
 }
 
 impl Relocation {
+    pub fn checked_instruction_offset(&self) -> Option<u64> {
+        (self.region_base as u64).checked_add(self.patch_offset)
+    }
+
     pub fn instruction_offset(&self) -> u64 {
-        self.region_base as u64 + self.patch_offset
+        self.checked_instruction_offset().unwrap_or(u64::MAX)
     }
 }
 
@@ -460,10 +464,17 @@ pub fn parse_module(
         require(!sources.is_empty(), "relocation base has no region")?;
         require(
             rel.patch_offset.is_multiple_of(16)
-                && sources.iter().any(|r| rel.patch_offset + 16 <= r.size),
+                && sources.iter().any(|r| {
+                    rel.patch_offset
+                        .checked_add(16)
+                        .is_some_and(|e| e <= r.size)
+                }),
             "relocation instruction outside region",
         )?;
-        span(code, rel.instruction_offset(), 16, "relocation instruction")?;
+        let insn_off = rel
+            .checked_instruction_offset()
+            .ok_or_else(|| "relocation instruction outside region".to_string())?;
+        span(code, insn_off, 16, "relocation instruction")?;
         if rel.kind < 0 {
             require(
                 (rel.target as usize) < regions.len(),
@@ -767,8 +778,8 @@ impl BuiltJob {
     }
 }
 
-/// `_module(control, code)`: one record's control section and code, checked, as a parsed module
-fn module_of(control: &[u8], code: &[u8]) -> R<Module> {
+/// `_parse_record(control, code)`: parse one record's control section and code without executable-feature checks.
+pub fn parse_record(control: &[u8], code: &[u8]) -> R<Module> {
     require(control.len() >= 0x68, "truncated RT control header")?;
     let u32_at = |o: usize| u32::from_le_bytes(control[o..o + 4].try_into().unwrap());
     require(
@@ -793,11 +804,16 @@ fn module_of(control: &[u8], code: &[u8]) -> R<Module> {
         code_size == code.len() as u64 && u32_at(0x44) as u64 == code.len() as u64,
         "RT control code size disagrees with code bytes",
     )?;
-    let module = parse_module(
+    parse_module(
         &control[offset as usize..(offset + size) as usize],
         code,
         None,
-    )?;
+    )
+}
+
+/// `_module(control, code)`: one record's control section and code, checked, as a parsed module
+fn module_of(control: &[u8], code: &[u8]) -> R<Module> {
+    let module = parse_record(control, code)?;
     require(
         module.native_module160_bytes == 0
             && module.entries.iter().all(|e| e.native_stack_bytes() == 0),
@@ -861,16 +877,17 @@ fn layout_of(module: &Module) -> R<Vec<ResourceLayout>> {
 }
 
 /// One input of `make_job`: `{key, control, code}`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtRecord {
     pub key: u64,
     pub control: Vec<u8>,
     pub code: Vec<u8>,
 }
 
-/// `make_job(records)`: deterministic code, translator input, IDs and a named resource map. Identical repeated keys collapse, conflicting copies fail; the inputs are sorted by u64 key and
-/// concatenated at 256-byte boundaries; IDs start at one and stay positive signed16 values; compatibility needs equal opaque fingerprints and equal named resource layouts.
-pub fn make_job(records: impl IntoIterator<Item = RtRecord>) -> R<BuiltJob> {
+#[allow(clippy::type_complexity)]
+fn dedupe_records(
+    records: impl IntoIterator<Item = RtRecord>,
+) -> R<BTreeMap<u64, (Vec<u8>, Vec<u8>)>> {
     let mut unique: BTreeMap<u64, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
     for rec in records {
         let payload = (rec.control, rec.code);
@@ -881,6 +898,40 @@ pub fn make_job(records: impl IntoIterator<Item = RtRecord>) -> R<BuiltJob> {
         unique.insert(rec.key, payload);
     }
     require(!unique.is_empty(), "RT library has no modules")?;
+    Ok(unique)
+}
+
+/// `group_records(records)`: partition stage-8 RT records by opaque RTCore link fingerprint.
+///
+/// Returns `(groups, unparsed)` with fingerprints in sorted byte order and each group's records
+/// sorted by u64 key. Grouping inspects only outer/inner metadata so an unsupported executable
+/// feature in one RTCore build (such as native stack bytes or non-raygen continuations) cannot
+/// prevent another RTCore build from planning and compiling.
+#[allow(clippy::type_complexity)]
+pub fn group_records(
+    records: impl IntoIterator<Item = RtRecord>,
+) -> R<(BTreeMap<[u8; 16], Vec<RtRecord>>, Vec<(u64, String)>)> {
+    let unique = dedupe_records(records)?;
+    let mut groups: BTreeMap<[u8; 16], Vec<RtRecord>> = BTreeMap::new();
+    let mut unparsed: Vec<(u64, String)> = Vec::new();
+    for (key, (control, code)) in unique {
+        match parse_record(&control, &code) {
+            Ok(module) => {
+                groups
+                    .entry(module.fingerprint)
+                    .or_default()
+                    .push(RtRecord { key, control, code });
+            }
+            Err(err) => unparsed.push((key, err)),
+        }
+    }
+    Ok((groups, unparsed))
+}
+
+/// `make_job(records)`: deterministic code, translator input, IDs and a named resource map. Identical repeated keys collapse, conflicting copies fail; the inputs are sorted by u64 key and
+/// concatenated at 256-byte boundaries; IDs start at one and stay positive signed16 values; compatibility needs equal opaque fingerprints and equal named resource layouts.
+pub fn make_job(records: impl IntoIterator<Item = RtRecord>) -> R<BuiltJob> {
+    let unique = dedupe_records(records)?;
     let mut image: Vec<u8> = Vec::new();
     let mut modules = Vec::new();
     let mut moves: Vec<PlannedMove> = Vec::new();

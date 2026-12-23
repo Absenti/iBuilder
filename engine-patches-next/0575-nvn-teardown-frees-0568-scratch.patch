@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
-index 9d71ba1..3fdba04 100644
+index 8f08ff9c..cf0c93c1 100644
 --- a/dm/gfx/nvn/nvn_dirty.c
 +++ b/dm/gfx/nvn/nvn_dirty.c
-@@ -774,6 +774,10 @@ void nvn_dirty_teardown(void) {
+@@ -840,6 +840,10 @@ void nvn_dirty_teardown(void) {
      atomic_store(&g_busy_red, 0);
      atomic_store(&g_mp_begun, 0);
      atomic_store(&g_mp_done, 0);
@@ -14,10 +15,10 @@ index 9d71ba1..3fdba04 100644
      pthread_mutex_unlock(&g_slot_mu);
  }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 2fcbc48..db31707 100644
+index 238b44a2..11738f49 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -732,7 +732,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -761,7 +761,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_pso_fsfn = nil; g_pso_lmap = NULL; g_pso_fz = (pso_fz_desc){0};
      g_ev = nil; g_ext_ev = nil;
      g_read_ev = nil; g_read_v = 0;

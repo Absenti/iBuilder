@@ -101,7 +101,7 @@ struct ModsSheet: View {
                     Text("Mods et cheats").font(Theme.display(22, .bold)).foregroundStyle(Theme.text)
                     InfoHintButton(
                         title: "Formats & application des mods",
-                        message: "Prend en charge les dossiers Atmosphere (atmosphere/contents/<ID>/romfs, exefs, cheats), Ryujinx, yuzu, ainsi que les patchs .pchtxt / .ips en .zip ou dossier.\n\nLes patchs de code nécessitent une reconstruction ; les fichiers RomFS et cheats s'appliquent dès le prochain lancement."
+                        message: "Prend en charge les dossiers Atmosphere (atmosphere/contents/<ID>/romfs, exefs, cheats), Ryujinx, yuzu, ainsi que les patchs .pchtxt / .ips en .zip ou dossier.\n\nLes patchs et les cheats qui modifient le code demandent une reconstruction. Les fichiers RomFS et les autres cheats s'appliquent au prochain lancement."
                     )
                 }
                 Text(name).font(Theme.body(13)).foregroundStyle(Theme.muted).lineLimit(2)
@@ -319,7 +319,10 @@ struct ModsSheet: View {
         Task.detached {
             let fm = FileManager.default
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                if TempSweepLogic.isInTemp(url) { try? fm.removeItem(at: url) }
+            }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             var path = url.path
             var scratch: URL?

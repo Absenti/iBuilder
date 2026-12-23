@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 From 6a06a426b832d1071dd19a0ab2767a05ea08aab3 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:22:49 +0100
@@ -10,10 +11,10 @@ Subject: [PATCH] 0581: nvn ser gate track detached compiles
  3 files changed, 62 insertions(+), 10 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index aacf355..1c2a6e5 100644
+index e3a4f85e..31200532 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -19016,9 +19016,12 @@ static int arch_recent_present(void) {
+@@ -20038,9 +20038,12 @@ static int arch_recent_present(void) {
  // every time with the MTLBinaryArchive_Serialize thread in airntSerializeToURL (Super Mario Party's prebuild of 39,111 pairs, three crashes on an M4 Pro with macOS 27.2,
  // after 4,000 to 22,000 pairs; GitHub issue #2513). The cause is in Metal: the host keeps the two apart. A serialization waits for the compiles under way and holds new ones
  // back until it is written (writer first: the prebuild's 14 workers would otherwise keep it waiting for good); the compiles of the archive's own paths go through here
@@ -27,7 +28,7 @@ index aacf355..1c2a6e5 100644
  static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
  // Whether a compile runs on the SUBMIT path (engine-patches/0504, review L6): the stall watchdog does not count seconds in which one does. A compile is on that path when its thread is inside a
  // graphics API call (dm_host_work, set by gfx_enter) or is the encode thread; the prewarm head and tail, the archive's queue and the Metal 4 harvesters are not (their threads are not)
-@@ -19035,11 +19038,27 @@ static void ser_compile_enter(int plain) {
+@@ -20057,11 +20060,27 @@ static void ser_compile_enter(int plain) {
          uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
          atomic_fetch_add(&g_ser_held_ns, bp_now() - t0); atomic_fetch_add(&g_ser_holds, 1);
      }
@@ -56,7 +57,7 @@ index aacf355..1c2a6e5 100644
  static void ser_compile_end(void) { ser_compile_leave(0); }
  static void plain_compile_end(void) { ser_compile_leave(1); }
  // A stuck capture must not stop every later compile behind a waiting write: after g_ser_wait_ms the write can proceed beside captures of other periods. An unresolved plain compile
-@@ -19051,15 +19070,14 @@ static void ser_compile_enter(int plain) {
+@@ -20073,15 +20092,14 @@ static void ser_compile_enter(int plain) {
  static int g_ser_wait_ms = SER_WAIT_MS, g_ser_tool_wait_ms = SER_TOOL_WAIT_MS;
  static int ser_begin(void) {
      pthread_mutex_lock(&g_ser_mu);
@@ -76,7 +77,7 @@ index aacf355..1c2a6e5 100644
              plain ? "the period is not written before those compiles report their errors" : "the write goes ahead beside captures of other periods (Metal may crash on that, see ser_begin)");
      }
      int plain = g_ser_plain; pthread_mutex_unlock(&g_ser_mu);
-@@ -21050,8 +21068,6 @@ @implementation WarmTask @end
+@@ -22466,8 +22484,6 @@ @implementation WarmTask @end
  @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
  @implementation WarmLoad @end
  static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
@@ -85,23 +86,23 @@ index aacf355..1c2a6e5 100644
  static _Atomic int g_warm_prepare_detached;
  static void (*g_warm_task_hook)(long idx);
  static void warm_dict_reset(void) {
-@@ -21775,6 +21791,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+@@ -23613,6 +23629,7 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
      __block _Atomic long next = 0;
      dispatch_group_t g = dispatch_group_create();
-     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+     for (int w = 0; w < prog->workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 +        t_warm_prepare_state = st;
          for (;;) {
              if (warm_task_abort(st) || warm_budget_exceeded()) break;
              WarmLater *wl = warm_later_take(0);
-@@ -21785,6 +21802,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
-             warm_task_c(tasks[(NSUInteger)i], st);
+@@ -23623,6 +23640,7 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+             warm_task_c(ordered[(NSUInteger)i], st);
          }
          for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
 +        t_warm_prepare_state = nil;
          os_unfair_lock_lock(&st->lock);
          if (atomic_load_explicit(&st->detached, memory_order_relaxed)) atomic_fetch_sub(&g_warm_detached_inflight, 1);
          else st->live_workers--;
-@@ -21818,7 +21836,13 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+@@ -23657,7 +23675,13 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
              st->live_workers = 0;
              if (inflight > 0) atomic_fetch_add(&g_warm_detached_inflight, inflight);
              os_unfair_lock_unlock(&st->lock);
@@ -114,13 +115,13 @@ index aacf355..1c2a6e5 100644
 +            pthread_cond_broadcast(&g_ser_cv);
 +            pthread_mutex_unlock(&g_ser_mu);
              atomic_store(&g_warm_prepare_detached, 1);
-             detached = 1;
+             prog->detached = 1;
              if (stop_break && !stall_break) {
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index fe9a71e..e3b7acb 100644
+index 11738f49..95f91414 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -76,6 +76,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -83,6 +83,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      pthread_mutex_unlock(&g_pp_mu);
      mtl_wake_teardown();
      dispatch_group_wait(bg_group(), DISPATCH_TIME_FOREVER);
@@ -130,7 +131,7 @@ index fe9a71e..e3b7acb 100644
  
      if (g_q) {
 diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
-index 11ab57e..a412902 100644
+index 11ab57e6..a4129024 100644
 --- a/dm/gfx/tests/t_pso_warm_stall.m
 +++ b/dm/gfx/tests/t_pso_warm_stall.m
 @@ -200,6 +200,32 @@ int main(void) {
@@ -166,6 +167,3 @@ index 11ab57e..a412902 100644
          g_warm_task_hook = NULL;
          dm_gfx_teardown();
          [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];
--- 
-2.54.0 (Apple Git-157)
-

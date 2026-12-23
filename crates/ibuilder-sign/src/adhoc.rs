@@ -508,6 +508,9 @@ pub fn verify_source<S: Source + ?Sized>(src: &S) -> Result<VerifyInfo, Error> {
     };
     let dataoff = rd_u32(&header, sig_lo + 8)?;
     let datasize = rd_u32(&header, sig_lo + 12)?;
+    if datasize > 64 << 20 {
+        return fmt_err(format!("implausible LC_CODE_SIGNATURE size {datasize}"));
+    }
     let b0 = (dataoff as u64).min(len);
     let b1 = (dataoff as u64 + datasize as u64).min(len);
     let mut blob = vec![0u8; (b1 - b0) as usize];

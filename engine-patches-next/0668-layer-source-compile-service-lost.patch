@@ -1,0 +1,73 @@
+# iBuilderNX (Claude) 2026-12-22: when Metal's compiler service dies (it is a process of the system, another shader or a lack of memory can end it), every compile under way fails; the GL and Vulkan layers' source mode took that as a bad shader for the rest of the run. Such a compile is made again, 3 times in all (C-3.10). The NVN layer's half is in host/0007 (src_compile).
+diff --git a/dm/gfx/layer_msl.h b/dm/gfx/layer_msl.h
+--- a/dm/gfx/layer_msl.h
++++ b/dm/gfx/layer_msl.h
+@@ -3,7 +3,7 @@
+ // instead of <api>_shaders.metallib: the file of function <api>_<name> (vk_<key>, vk_<key>_d, vk_<key>_vp<n>; gl_<key>_v, gl_<key>_f) holds that function alone, as the temporary
+ // .metal files gl_shaders.py / vk_shaders.py compile one by one before they link the metallib (crates/ibuilder-glvk writes them). The layer (hle_gl.m, hle_vk.m) includes this file
+ // once and asks layer_fn for every function of the game's library; with no metallib, lmsl_lib compiles that name's file with newLibraryWithSource, once: one library per name, cached
+-// under a lock (a name whose file is missing or does not compile is cached as such, and reported once).
++// under a lock (a name whose file is missing or does not compile is cached as such, and reported once; a compile that lost Metal's compiler service is made again first).
+ // Options: the family of the NVN layer's source compiles (iOSBuilder's paches/0007 with engine-patches/0535): mathMode Relaxed, preserveInvariance YES, optimizationLevel Size
+ // (DM_MTL_OPT_SIZE=0: Default, the switch 0535 reads, read here once too). A plain [MTLCompileOptions new] with the three set: 0535's DmMslCompileOptions exists only because 0007's
+ // line cannot be edited, and a subclass of the class (a facade) would have none of its properties. The Mac's gl_shaders.py / vk_shaders.py compile with `metal -fpreserve-invariance
+@@ -78,6 +78,12 @@
+     atomic_fetch_add(&g_lmsl_air_bad, 1);
+     return nil;
+ }
++// Metal's compiler service was lost under the compile (it died under this one or another): nothing said of the source, and the system starts it again. The text is what tells it apart (nvn_mtl.m err_compiler_died)
++#define LMSL_DIED_MAX 3
++static int lmsl_service_died(NSError *e) {
++    NSString *t = e.localizedDescription;
++    return t && ([t containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"] || [t containsString:@"interrupted connection"]);
++}
+ // The library of function name, compiled from its file on the first call (concurrent first calls may both compile; the first stored is kept). nil: not source mode, no such file,
+ // or it does not compile (logged once, with Metal's message, by red: the layer's own [RED] log line, called with the name, the path and the message)
+ static id<MTLLibrary> lmsl_lib(id<MTLDevice> dev, NSString *name, void (*red)(const char *name, const char *path, const char *why)) {
+@@ -95,7 +101,7 @@
+         if (!src) atomic_fetch_add(&g_lmsl_missing, 1);   // a variant the tools did not make (vk_<key>_d of a shader without a second output): nil, as newFunctionWithName gives
+         else {
+             uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-            lib = [dev newLibraryWithSource:src options:lmsl_options() error:&err];
++            for (unsigned n = 1; !(lib = [dev newLibraryWithSource:src options:lmsl_options() error:&err]) && n < LMSL_DIED_MAX && lmsl_service_died(err); n++) { usleep(100000u * n); err = nil; }   // 0668: not a bad shader for the rest of the run
+             atomic_fetch_add(&g_lmsl_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+             if (lib) atomic_fetch_add(&g_lmsl_compiled, 1);
+             else { atomic_fetch_add(&g_lmsl_failed, 1); if (red) red(name.UTF8String, p, err.localizedDescription.UTF8String ? err.localizedDescription.UTF8String : "no message"); }
+diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
+--- a/dm/gfx/tests/t_vk_msl_src.m
++++ b/dm/gfx/tests/t_vk_msl_src.m
+@@ -31,6 +31,18 @@
+     VkShaderModule m = NULL; h_vkCreateShaderModule(&g_device, &ci, NULL, &m); return m;
+ }
+ 
++// The device's source compile, losing the compiler service g_flaky_deaths times
++static int g_flaky_deaths, g_flaky_asked;
++@interface FlakyDevice : NSObject
++@end
++@implementation FlakyDevice
++- (id)newLibraryWithSource:(NSString *)s options:(MTLCompileOptions *)o error:(NSError **)error {
++    g_flaky_asked++;
++    if (g_flaky_deaths <= 0) return [g_dev newLibraryWithSource:s options:o error:error];
++    g_flaky_deaths--; *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED."}]; return nil;
++}
++@end
++
+ int main(int argc, char **argv) { @autoreleasepool {
+     int off = argc > 1 && !strcmp(argv[1], "off");
+     if (off) setenv("DM_MTL_OPT_SIZE", "0", 1); else unsetenv("DM_MTL_OPT_SIZE");
+@@ -106,6 +118,15 @@
+     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSource1Color; pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Color;
+     CHECK([g_dev newRenderPipelineStateWithDescriptor:pd error:&pe], "and a dual-source one (%s)", pe ? pe.localizedDescription.UTF8String : "ok");
+ 
++    // 0668: a compile that lost Metal's compiler service is made again, LMSL_DIED_MAX times in all; before, the shader was bad for the rest of the run
++    id<MTLDevice> flaky = (id)[FlakyDevice new]; uint64_t f0 = atomic_load(&g_lmsl_failed);
++    pthread_mutex_lock(&g_lmsl_mu); [g_lmsl_libs removeAllObjects]; pthread_mutex_unlock(&g_lmsl_mu);
++    g_flaky_deaths = 2; g_flaky_asked = 0;
++    CHECK(lmsl_lib(flaky, rn, NULL) && g_flaky_asked == 3 && atomic_load(&g_lmsl_failed) == f0, "the compiler service lost twice: compiled the third time (%d compiles)", g_flaky_asked);
++    pthread_mutex_lock(&g_lmsl_mu); [g_lmsl_libs removeAllObjects]; pthread_mutex_unlock(&g_lmsl_mu);
++    g_flaky_deaths = 100; g_flaky_asked = 0;
++    CHECK(!lmsl_lib(flaky, rn, NULL) && !lmsl_lib(flaky, rn, NULL) && g_flaky_asked == LMSL_DIED_MAX && atomic_load(&g_lmsl_failed) == f0 + 1, "lost each time: %d compiles, then remembered", g_flaky_asked);
++
+     lmsl_teardown();
+     CHECK(!lmsl_on() && !g_lmsl_libs && !atomic_load(&g_lmsl_compiled), "teardown drops the libraries and the folder");
+     [[NSFileManager defaultManager] removeItemAtPath:@(root) error:nil];

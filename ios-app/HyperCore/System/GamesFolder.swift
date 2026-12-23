@@ -44,6 +44,28 @@ final class GamesFolder: ObservableObject {
     private var runningSourceKey: String?
     /// Read by the core between blocks: 1 stops the preparation that runs.
     private var cancelFlag: UnsafeMutablePointer<Int32>?
+    /// Keeps the screen awake and holds background grace while a multi-GB unpack/conversion runs (C2-G-2.6).
+    private var preparingJob: LongJob?
+    /// A source already converted that a build still reads: removed at the first scan after it.  On the disk too (`heldKey`): an app closed meanwhile
+    /// would convert it again, and fail on the file already made.
+    private struct Held: Codable {
+        struct File: Codable { var path: String; var size: Int64; var date: TimeInterval; var isFolder: Bool }   // `path`: under the games folder
+        var files: [File]
+        var folder: [String: File]?
+        var made: [String]?   // what it was converted to: the source stays when one of them is missing
+        var target: String?
+    }
+    private static let heldKey = "games.heldSources"
+    private var heldSources: [Held] = (UserDefaults.standard.data(forKey: heldKey)).flatMap { try? JSONDecoder().decode([Held].self, from: $0) } ?? [] {
+        didSet {
+            if heldSources.isEmpty { UserDefaults.standard.removeObject(forKey: Self.heldKey) }
+            else { UserDefaults.standard.set(try? JSONEncoder().encode(heldSources), forKey: Self.heldKey) }
+        }
+    }
+    /// The files the build under way or paused in this session reads (`ChainRunner.inputNames`), before `gameapp.config` and the build's marker say so; nil when there is none.
+    var sessionInputs: (() -> Set<String>?)?
+    /// A file was replaced by another one (`old name, new name`): the build queue names its games by file.
+    var onReplaced: ((String, String, Bool) -> Void)?   // old name, new name, the old file is gone
 
     var url: URL { Engine.gamesRootDir }
 
@@ -142,6 +164,8 @@ final class GamesFolder: ObservableObject {
         let root = url
         Task.detached(priority: .utility) {
             let fm = FileManager.default
+            // C2-G-1.27a: move `.xcz` dropped at Documents/ or Documents/imports/ into Documents/games/ so it gets converted to .nsz.
+            Self.adoptRootXcz(into: root, fm: fm)
             let keys: [URLResourceKey] = [.fileSizeKey, .isDirectoryKey, .contentModificationDateKey]
             let keySet = Set(keys)
             let found = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
@@ -153,11 +177,12 @@ final class GamesFolder: ObservableObject {
                 let vals = try? item.resourceValues(forKeys: keySet)
                 let isDir = vals?.isDirectory ?? false
                 let name = item.lastPathComponent
-                if !isDir && Self.kinds.contains(item.pathExtension.lowercased()) {
+                let isDumpDir = isDir && DumpFolderLogic.isDumpFolder(item)
+                if (!isDir && Self.kinds.contains(item.pathExtension.lowercased())) || isDumpDir {
                     nextFiles.append(item)
                 }
-                let isLooseNca = isDir && Self.isLooseNcaFolder(item)
-                let wanted = Self.mayNeedPreparing(name, isDirectory: isDir) || isLooseNca
+                let isLooseNca = isDir && !isDumpDir && Self.isLooseNcaFolder(item)
+                let wanted = !isDumpDir && (Self.mayNeedPreparing(name, isDirectory: isDir) || isLooseNca)
                 var entries: [(String, URLResourceValues?)] = [(name, vals)]
                 if isDir, wanted {
                     let inner = (try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
@@ -231,11 +256,22 @@ final class GamesFolder: ObservableObject {
     private func prepareNext(_ snapshot: ScanSnapshot) {
         let folder = snapshot.folderFingerprint
         defer { lastFolder = folder }
+        if !heldSources.isEmpty {
+            let inputs = buildInputs()
+            let over = heldSources.filter { !Self.isInput(heldPaths($0), inputs) }
+            if !over.isEmpty {
+                heldSources.removeAll { Self.isInput(heldPaths($0), inputs) == false }
+                for h in over { removeHeld(h) }
+                return   // this listing names the ones just removed
+            }
+            // those still there are inputs: not converted again below
+        }
         guard running == nil, folder == lastFolder, Date().timeIntervalSince(snapshot.newestDate) > 10 else { return }
         let state = folder.hashValue
-        guard let candidate = snapshot.candidates.first(where: {
-            !looked.contains("\($0.name)|\(state)") && !skippedSources.contains($0.sourceKey)
-        }) else { return }
+        let open = snapshot.candidates.filter { !looked.contains("\($0.name)|\(state)") && !skippedSources.contains($0.sourceKey) }
+        guard !open.isEmpty else { return }
+        let inputs = buildInputs()   // a file a build reads (or will read again when resumed) waits
+        guard let candidate = open.first(where: { !Self.isInput([$0.url.path], inputs) }) else { return }
         let name = candidate.name
         looked.insert("\(name)|\(state)")
         running = name
@@ -254,16 +290,38 @@ final class GamesFolder: ObservableObject {
         }
     }
 
+    /// Moves regular `.xcz` files dropped in `Documents/` or `Documents/imports/` into `Documents/games/`
+    /// so `GamesFolder` normalizes them to `.nsz` instead of leaving them invisible (C2-G-1.27a).
+    nonisolated static func adoptRootXcz(into gamesDir: URL, fm: FileManager = .default) {
+        let sources = [Engine.documents, Engine.importsDir]
+        let gamesStd = gamesDir.resolvingSymlinksInPath().standardizedFileURL.path
+        for dir in sources where dir.resolvingSymlinksInPath().standardizedFileURL.path != gamesStd {
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for item in entries where item.pathExtension.lowercased() == "xcz" {
+                let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
+                try? fm.createDirectory(at: gamesDir, withIntermediateDirectories: true)
+                let dest = uniqueCollisionURL(in: gamesDir, for: item.lastPathComponent)
+                try? fm.moveItem(at: item, to: dest)
+            }
+        }
+    }
+
     /// Work has started on `name`: the banner shows (a file that needs nothing reports no progress and never shows it).
     private func progressed(_ name: String, _ fraction: Double) {
         guard running == name else { return }
+        if preparingJob == nil { preparingJob = LongJob("games-prepare") }
         preparing = name
         preparingFraction = fraction
     }
 
     /// The banner's Annuler: the core stops between blocks, removes what it was writing and leaves the sources as they were.
     func cancelPreparing() {
-        cancelFlag?.pointee = 1
+        if let cancelFlag { hc_atomic_store_i32(cancelFlag, 1) }
     }
 
     nonisolated private static func directorySnapshot(_ dir: URL) -> [String: (Int64, TimeInterval)] {
@@ -277,6 +335,107 @@ final class GamesFolder: ObservableObject {
         return snap
     }
 
+    /// The files the build under way, paused or killed by iOS reads (names of gameapp.config); empty when there is none.
+    private func buildInputs() -> Set<String> {
+        let session = sessionInputs?()
+        let fm = FileManager.default
+        var out = session ?? []
+        // the notes of a killed or paused build name its file even when gameapp.config was written again without it (a re-assembly)
+        for note in [ResumeBuild.killedURL, ResumeBuild.continueRunURL, Engine.documents.appendingPathComponent("gameapp.continue")] {
+            guard let text = try? String(contentsOf: note, encoding: .utf8) else { continue }
+            for line in text.split(whereSeparator: \.isNewline) where line.hasPrefix("game=") {
+                let name = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { out.insert((name as NSString).lastPathComponent.lowercased()) }
+            }
+        }
+        guard session != nil || RunJournal.running || fm.fileExists(atPath: ResumeBuild.killedURL.path)
+                || fm.fileExists(atPath: Engine.documents.appendingPathComponent("gameapp.continue").path) || BuildSlots.pausedOwner() != nil,
+              let data = try? Data(contentsOf: Engine.documents.appendingPathComponent("gameapp.config")) else { return out }
+        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            guard let eq = line.firstIndex(of: "="), ["game", "nsp_update", "nsp_dlc"].contains(line[..<eq].trimmingCharacters(in: .whitespaces)) else { continue }
+            for part in line[line.index(after: eq)...].split(separator: "|") {
+                out.insert((part.trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent.lowercased())
+            }
+        }
+        return out
+    }
+
+    private static func isInput(_ sources: [String], _ inputs: Set<String>) -> Bool {
+        !inputs.isEmpty && sources.contains { p in
+            let n = p as NSString
+            return inputs.contains(n.lastPathComponent.lowercased()) || inputs.contains((n.deletingLastPathComponent as NSString).lastPathComponent.lowercased())
+        }
+    }
+
+    private func heldPaths(_ h: Held) -> [String] { h.files.map { url.appendingPathComponent($0.path).path } }
+
+    /// Under the games folder when it is there (the container's own path changes with an update).
+    private func relative(_ file: String) -> String {
+        let root = url.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let path = URL(fileURLWithPath: file).resolvingSymlinksInPath().standardizedFileURL.path
+        return path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path
+    }
+
+    /// Notes `sources` for later; what is outside the games folder is not ours to remove.
+    private func hold(_ sources: [String], dirSnap: [String: (Int64, TimeInterval)]?, made: [String], target: String?) {
+        let root = url.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let files = sources.compactMap { source -> Held.File? in
+            let u = URL(fileURLWithPath: source)
+            let path = u.resolvingSymlinksInPath().standardizedFileURL.path
+            guard path.hasPrefix(root), let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]) else { return nil }
+            return Held.File(path: String(path.dropFirst(root.count)), size: Int64(v.fileSize ?? 0),
+                             date: v.contentModificationDate?.timeIntervalSince1970 ?? 0, isFolder: v.isDirectory == true)
+        }
+        guard !files.isEmpty else { return }
+        let folder = dirSnap.map { $0.reduce(into: [String: Held.File]()) { $0[$1.key] = Held.File(path: $1.key, size: $1.value.0, date: $1.value.1, isFolder: false) } }
+        heldSources.append(Held(files: files, folder: folder, made: made.map(relative), target: target))
+    }
+
+    /// The build is over: its converted sources go, unless another file took the name meanwhile.
+    private func removeHeld(_ h: Held) {
+        // the converted file was deleted meanwhile (taken for a duplicate): the original is the only copy left
+        let missing = (h.made ?? []).contains { !FileManager.default.fileExists(atPath: $0.hasPrefix("/") ? $0 : url.appendingPathComponent($0).path) }
+        guard !missing else { return }
+        let same = h.files.filter { f in
+            guard let v = try? url.appendingPathComponent(f.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return false }
+            return f.isFolder || (Int64(v.fileSize ?? 0) == f.size && v.contentModificationDate?.timeIntervalSince1970 == f.date)
+        }
+        removeSources(same.map { url.appendingPathComponent($0.path).path }, dirSnap: h.folder.map { $0.mapValues { ($0.size, $0.date) } })
+        if let target = h.target { for f in same { replaced(url.appendingPathComponent(f.path).path, by: target) } }
+    }
+
+    private func replaced(_ source: String, by target: String) {
+        onReplaced?((source as NSString).lastPathComponent, target, !FileManager.default.fileExists(atPath: source))
+    }
+
+    /// Only what is inside the games folder; a folder only while it holds what was converted.
+    private func removeSources(_ sources: [String], dirSnap: [String: (Int64, TimeInterval)]?) {
+        let fm = FileManager.default
+        let rootPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        for source in sources {
+            let srcURL = URL(fileURLWithPath: source)
+            let resolved = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved != rootPath && resolved.hasPrefix(rootPath + "/") else { continue }
+            if let snap = dirSnap, (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                let current = Self.directorySnapshot(srcURL)
+                let unchanged = current.count == snap.count && snap.allSatisfy { k, v in
+                    guard let cv = current[k] else { return false }
+                    return cv.0 == v.0 && cv.1 == v.1
+                }
+                if unchanged {
+                    for file in snap.keys {
+                        try? fm.removeItem(at: srcURL.appendingPathComponent(file))
+                    }
+                    let left = ((try? fm.contentsOfDirectory(at: srcURL, includingPropertiesForKeys: nil)) ?? [])
+                        .filter { $0.lastPathComponent != ".DS_Store" }
+                    if left.isEmpty { try? fm.removeItem(at: srcURL) }
+                }
+            } else {
+                try? fm.removeItem(at: srcURL)
+            }
+        }
+    }
+
     private func prepared(_ name: String, _ result: Result<Engine.ImportNormalized, Engine.ImportNormalizeError>) {
         let srcKey = runningSourceKey
         let dirSnap = runningDirSnapshot
@@ -286,11 +445,12 @@ final class GamesFolder: ObservableObject {
         runningDirSnapshot = nil
         cancelFlag?.deallocate()
         cancelFlag = nil
+        preparingJob?.end()
+        preparingJob = nil
         switch result {
         case .success(let out) where out.made.isEmpty:
             break   // usable as it is
         case .success(let out):
-            let fm = FileManager.default
             let made = out.made.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
             if out.made.count == 1 {
                 let target = URL(fileURLWithPath: out.made[0])
@@ -298,29 +458,19 @@ final class GamesFolder: ObservableObject {
                     Self.repointDLCLists(from: URL(fileURLWithPath: source), to: target)
                 }
             }
-            let rootPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-            for source in out.sources {
-                let srcURL = URL(fileURLWithPath: source)
-                let resolved = srcURL.resolvingSymlinksInPath().standardizedFileURL.path
-                guard resolved != rootPath && resolved.hasPrefix(rootPath + "/") else { continue }
-                if let snap = dirSnap, (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                    let current = Self.directorySnapshot(srcURL)
-                    let unchanged = current.count == snap.count && snap.allSatisfy { k, v in
-                        guard let cv = current[k] else { return false }
-                        return cv.0 == v.0 && cv.1 == v.1
-                    }
-                    if unchanged {
-                        for file in snap.keys {
-                            try? fm.removeItem(at: srcURL.appendingPathComponent(file))
-                        }
-                        let left = ((try? fm.contentsOfDirectory(at: srcURL, includingPropertiesForKeys: nil)) ?? [])
-                            .filter { $0.lastPathComponent != ".DS_Store" }
-                        if left.isEmpty { try? fm.removeItem(at: srcURL) }
-                    }
-                } else {
-                    try? fm.removeItem(at: srcURL)
-                }
+            // a held archive whose file was converted in its turn (unpacked, then recut) now stands on the new one
+            let gone = Set(out.sources.map(relative))
+            for i in heldSources.indices where !gone.isDisjoint(with: heldSources[i].made ?? []) {
+                heldSources[i].made = (heldSources[i].made ?? []).filter { !gone.contains($0) } + out.made.map(relative)
+                if heldSources[i].target != nil { heldSources[i].target = out.made.count == 1 ? made : nil }
             }
+            if Self.isInput(out.sources, buildInputs()) {
+                hold(out.sources, dirSnap: dirSnap, made: out.made, target: out.made.count == 1 ? made : nil)
+            } else {
+                removeSources(out.sources, dirSnap: dirSnap)
+            }
+            // after the removal: a paused build's place in the queue takes the new name only when the old file is gone
+            if out.made.count == 1 { for source in out.sources { replaced(source, by: made) } }
             preparingFailure = nil
             // a bare .ncz is one NCA: wrapped, it has no CNMT / other NCAs, so it cannot be built or played by itself
             if (name as NSString).pathExtension.lowercased() == "ncz" {
@@ -351,7 +501,11 @@ final class GamesFolder: ObservableObject {
         for dir in dirs {
             let id = dir.lastPathComponent
             guard DLCStore.listExists(id), DLCStore.stored(id).contains(oldStored) else { continue }
-            DLCStore.add(id, file: new)
+            // the old line goes only once the new one is written (disk full): the DLC would leave the list without a word
+            guard DLCStore.add(id, file: new) else {
+                RunJournal.app("dlc.list de \(id) non écrit : \(new.lastPathComponent) n'y remplace pas \(old.lastPathComponent)")
+                continue
+            }
             DLCStore.remove(id, stored: oldStored)
         }
     }
@@ -366,9 +520,14 @@ final class GamesFolder: ObservableObject {
     /// The Files app opens the folder itself; the path is percent-encoded (spaces, accents).
     func openInFiles() {
         let path = url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.path
+        let root = URL(string: "shareddocuments://")
         if let deep = URL(string: "shareddocuments://\(path)"), UIApplication.shared.canOpenURL(deep) {
-            UIApplication.shared.open(deep)
-        } else if let root = URL(string: "shareddocuments://") {
+            UIApplication.shared.open(deep) { ok in
+                if !ok, let root {
+                    UIApplication.shared.open(root)   // Files lands on "On My iPhone"; the folder is one tap away
+                }
+            }
+        } else if let root {
             UIApplication.shared.open(root)   // Files lands on "On My iPhone"; the folder is one tap away
         }
     }
@@ -388,11 +547,6 @@ final class GamesFolder: ObservableObject {
                 }
             }
         }
-    }
-
-    private func stopPolling() {
-        pollTask?.cancel()
-        pollTask = nil
     }
 
     private static let formatter: DateFormatter = {
@@ -419,23 +573,37 @@ enum TemporaryImportCleanup {
                 if (try? fm.removeItem(at: item)) != nil { freed += Int(size) }
             }
         }
-        // Keep recent Inbox items (< 24h) so a user who tapped "Plus tard" does not lose their dump at next launch.
+        // R8-A1: keep Inbox items for 7 days so a user who tapped "Plus tard" does not lose their dump the next day,
+        // never delete an item whose modification date is unreadable, and never touch an item currently awaiting user choice.
         let inbox = Engine.documents.appendingPathComponent("Inbox", isDirectory: true)
-        let cutoff = Date().addingTimeInterval(-86_400)
-        if let items = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) {
+        let pendingInbox = IncomingFileRouter.shared.pendingInbox?.standardizedFileURL
+        let cutoff = Date().addingTimeInterval(-7 * 86_400)
+        if let items = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey]) {
             for item in items {
-                let vals = try? item.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                if let modified = vals?.contentModificationDate, modified > cutoff { continue }
+                if let pendingInbox, item.standardizedFileURL == pendingInbox { continue }
+                // counted from its arrival: a copy keeps the date of an old dump, and this runs at launch before the file is offered
+                let vals = try? item.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey])
+                guard let modified = vals?.contentModificationDate, let arrived = vals?.addedToDirectoryDate, max(modified, arrived) < cutoff else { continue }
                 let size = vals?.fileSize.map(Int64.init) ?? 0
                 if (try? fm.removeItem(at: item)) != nil { freed += Int(size) }
             }
         }
         // What the app put in tmp/ to share or read back once (TempSweepLogic: shader packs, log zips, packs, NAS downloads...), left there
         // when a share sheet was not finished or the app was killed.
+        // C2-G-2.2: also empty `tmp/*-Inbox/` (asCopy picker copies) at launch without age test, since no picker is open at launch.
         let tmp = fm.temporaryDirectory
-        if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .contentModificationDateKey]) {
+        if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .contentModificationDateKey, .isDirectoryKey]) {
             for item in items {
-                let vals = try? item.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .contentModificationDateKey])
+                let vals = try? item.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .contentModificationDateKey, .isDirectoryKey])
+                if item.lastPathComponent.hasSuffix("-Inbox"), vals?.isDirectory == true {
+                    if let children = try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) {
+                        for child in children {
+                            let size = (try? child.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+                            if (try? fm.removeItem(at: child)) != nil { freed += size }
+                        }
+                    }
+                    continue
+                }
                 let age = Date().timeIntervalSince(vals?.contentModificationDate ?? .distantPast)
                 guard TempSweepLogic.shouldRemove(name: item.lastPathComponent, age: age) else { continue }
                 let size = vals?.totalFileAllocatedSize ?? 0

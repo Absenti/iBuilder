@@ -47,6 +47,8 @@ struct RootView: View {
     @State private var pickFolder = false
     @State private var folderSheet: FolderImportModel?
     @State private var relaunchChecked = false
+    @State private var playLaunchToken: UUID?
+    @State private var playLaunchTask: Task<Void, Never>?
     @ObservedObject private var router = IncomingFileRouter.shared
 
     /// `-startTab build` (a launch argument) opens a tab directly: the simulator screenshots and
@@ -164,40 +166,28 @@ struct RootView: View {
         }
         .onChange(of: shelf.playing) { _, game in
             GamesFolder.shared.pollingPaused = (game != nil)
+            // the last launch's failure is not this one's
+            if game != nil { chain.forgetPlayFailure() }
             // Set before the fullScreenCover constructs GameView/GameMetalView so framebufferOnly starts aligned.
             if let game { GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id) }
         }
         .fullScreenCover(item: $shelf.playing) { game in
-            PlayerView(title: game.name, gameID: game.id, failure: chain.playFailure) {
-                if GameScreenController.debugPlayer || chain.playFailure != nil {
-                    if chain.playFailure != nil {
-                        RelaunchGuardStore.clear(documentsDir: Engine.documents)
-                    }
-                    shelf.playing = nil
-                } else {
-                    // the host stops in this process and the player is back in the app (Réglages can ask for the old close instead)
-                    Engine.quitGame { shelf.playing = nil }
-                }
+            PlayerView(title: game.name, gameID: game.id, failure: playLaunchTask != nil ? nil : chain.playFailure) {
+                dismissPlaying()
             }
-            .onAppear {
-                // The present path is settled before the player view builds its MTKView: A1 pillarbox by
-                // default (framebufferOnly stays YES), A2 only when asked for and legal on this drawable.
-                GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id)
-                // `-debugPlayer`: the game screen with a test picture and no game (External/GameScreen.swift), nothing is booted
-                guard !GameScreenController.debugPlayer else { return }
-                // the launch pass over the saves stops: nothing reads a save in the background while a game plays
-                Saves.maintenanceCancel.set()
-                // « avant la partie »: a manifest only when the save did not change since the newest snapshot (`Library/SaveTimeline.swift`)
-                _ = Saves.snapshot(titleID: game.id, origin: .auto)
-                chain.play(game: game)
-            }
+            .onAppear { startPlaying(game) }
+            .onDisappear { cancelPlayLaunch() }
         }
         .coverChooser()
         .overlay { if let name = shelf.preparing { PreparingOverlay(name: name) } }
         .overlay { BootRefillOverlay() }   // « Vérification des shaders du démarrage… » (Engine/BootRefill.swift), up between « Jouer » and the game
         .onChange(of: optimizeRequest.pending, initial: true) { _, asked in if asked { tab = .settings } }
         .modifier(DeleteAndUpdate())
-        .alert("Les shaders de ce jeu ne sont pas préparés", isPresented: Binding(get: { shelf.prepareAsk != nil }, set: { if !$0 { shelf.prepareAsk = nil } })) {
+        .alert("Les shaders de ce jeu ne sont pas préparés", isPresented: Binding(get: { shelf.prepareAsk != nil }, set: { shown in
+            // the setter can run before the tapped button's action (HeatAlert): the question is dropped once the tap is over
+            guard !shown, let id = shelf.prepareAsk?.id else { return }
+            DispatchQueue.main.async { shelf.dropPrepareAsk(id) }
+        })) {
             Button("Préparer d'abord") { shelf.answerPrepareAsk(prepareFirst: true) }
             Button("Jouer quand même", role: .destructive) { shelf.answerPrepareAsk(prepareFirst: false) }
         } message: {
@@ -222,10 +212,16 @@ struct RootView: View {
             }
             shelf.requestedTab = nil
         }
-        .onChange(of: chain.running || shelf.playing != nil) { _, busy in ShaderPrep.shared.setBusy(busy) }   // « Préparer les shaders » waits for a build or a game
-        .onChange(of: chain.running) { _, running in
-            if running { queue.startHeat() } else { queue.stopHeat() }
+        .onChange(of: chain.running || shelf.playing != nil) { wasBusy, busy in
+            ShaderPrep.shared.setBusy(busy)   // « Préparer les shaders » waits for a build or a game
+            if wasBusy, !busy, chain.lastRunWasPlay, let tid = chain.lastRunGameID { keepSave(of: tid) }
         }
+        .onChange(of: chain.running) { _, running in
+            // the build's thermal gate reads the file; a game has no reader, and a write every 3 s on the main thread
+            if running, !chain.lastRunWasPlay { queue.startHeat() } else { queue.stopHeat() }
+        }
+        .onChange(of: queue.items) { _, _ in shelf.refreshQueueNotice(queue) }
+        .onChange(of: queue.autostart) { _, _ in shelf.refreshQueueNotice(queue) }
         .onChange(of: chain.finishCount) { _, _ in
             // the run that ended (`ended*`): an automatic resume may already have started the next one and changed `currentContainer` / `lastRC`
             let entry = chain.endedContainer.flatMap { cur in
@@ -236,10 +232,18 @@ struct RootView: View {
             let name = tid.flatMap { id in library.games.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }?.name }
                 ?? chain.endedContainer.map { Shelf.clean(($0 as NSString).deletingPathExtension) }
                 ?? String(localized: "Le jeu")
+            // a resumed build that ended before the chain read `gameapp.killed` still has its note, and its banner
+            ResumeBuild.shared.load(library: library)
             // the update that went into a successful build is stamped by ChainRunner (`update.used`, file/size/version/date)
             queue.chainEnded(rc: chain.endedRC, container: chain.endedContainer, name: name, autoResumes: chain.endedAutoResumes, library: library, chain: chain)
+            shelf.refreshQueueNotice(queue)
+            // a build started from the library that fails at once (a damaged file) changed nothing on that screen: the reason is in the Build tab
+            if !chain.lastRunWasPlay, tab != .build, CrashDoctor.isFailure(chain.endedRC) {
+                shelf.flashNotice(String(localized: "« \(name) » : le build s'est arrêté, la raison est dans l'onglet Build."), duration: 6)
+            }
             library.refresh()
         }
+        .onReceive(NotificationCenter.default.publisher(for: PartialBuild.discarded)) { _ in library.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: SourceStore.landed)) { _ in
             GamesFolder.shared.scan()
             library.refresh()
@@ -286,6 +290,8 @@ struct RootView: View {
             }
         }
         .task {
+            // its first answer comes a moment after it starts: asked for the first time by the pass 30 s below, it said « costly » on Wi-Fi too
+            _ = NetworkGate.shared
             // the sources the user added are listed again at launch (the cached list shows at once)
             if !sources.sources.isEmpty { lastRefreshAll = Date(); sources.refreshAll() }
             // the saves: a session ends by quitting the app, so « after the game » is the next launch: a snapshot of every save that changed,
@@ -336,11 +342,95 @@ struct RootView: View {
         .environmentObject(shelf)
     }
 
-    /// Consumes `gameapp.relaunch-once` at most once per app open, only after `library.games` has loaded.
+    private func cancelPlayLaunch() {
+        playLaunchTask?.cancel()
+        playLaunchTask = nil
+        playLaunchToken = nil
+    }
+
+    private func dismissPlaying() {
+        if playLaunchTask != nil {
+            cancelPlayLaunch()
+            FlagDoctor.shared.withdrawUnstarted()
+            shelf.playing = nil
+        } else if GameScreenController.debugPlayer || chain.playFailure != nil {
+            if chain.playFailure != nil
+                && chain.playFailure != ChainRunner.reopenToPlayText
+                && chain.playFailure != ChainRunner.programSwitchReopenText {
+                RelaunchGuardStore.clear(documentsDir: Engine.documents)
+            }
+            // a launch refused before the chain (no surface, the shader preparation still running) leaves a test of the flag doctor armed
+            FlagDoctor.shared.withdrawUnstarted()
+            shelf.playing = nil
+        } else {
+            // the host stops in this process (or the launch is cancelled) and the player is back in the app (Réglages can ask for the old close instead)
+            chain.quitPlay { shelf.playing = nil }
+        }
+    }
+
+    /// The session ended and the app stays open: the save is copied now (nothing new when it did not change), then sent.  The launch's own pass is over, and
+    /// the next one may be days away: another device would have started from an old save.
+    private func keepSave(of titleID: String) {
+        let job = LongJob("save-after-game")   // « Quitter » then Accueil: iOS suspends the app within seconds, the copy needs its grace
+        Task {
+            _ = await Task.detached(priority: .userInitiated) { Saves.snapshot(titleID: titleID, origin: .auto) }.value
+            // the sync reads the copies first; once its upload is there, the transfer keeps the app alive by itself (`BackgroundTransfer`)
+            await AutoSaveSync.syncPendingSavesIfEnabled(library: library, chain: chain)?.value
+            job.end()
+        }
+    }
+
+    private func startPlaying(_ game: GameEntry) {
+        // The present path is settled before the player view builds its MTKView: A1 pillarbox by
+        // default (framebufferOnly stays YES), A2 only when asked for and legal on this drawable.
+        GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id)
+        // `-debugPlayer`: the game screen with a test picture and no game (External/GameScreen.swift), nothing is booted
+        guard !GameScreenController.debugPlayer else { return }
+        // the launch pass over the saves stops: nothing reads a save in the background while a game plays
+        Saves.maintenanceCancel.set()
+        cancelPlayLaunch()
+        let token = UUID()
+        playLaunchToken = token
+        // « avant la partie »: a manifest only when the save did not change since the newest snapshot (`Library/SaveTimeline.swift`)
+        let gameId = game.id
+        playLaunchTask = Task.detached(priority: .userInitiated) {
+            _ = Saves.snapshot(titleID: gameId, origin: .auto)
+            await MainActor.run {
+                guard !Task.isCancelled, self.playLaunchToken == token, shelf.playing?.id == gameId else { return }
+                self.playLaunchTask = nil
+                chain.play(game: game)
+            }
+        }
+    }
+
+    /// Consumes `gameapp.relaunch-once` (or a pending in-game `program.bin` handoff from `oe::ExecuteProgram`)
+    /// at most once per app open, only after `library.games` has loaded.
     private func consumePendingRelaunchIfReady() async {
         guard !relaunchChecked, library.hasLoaded, !ExportedGame.isPlayer, !GameScreenController.debugPlayer, shelf.playing == nil else { return }
         relaunchChecked = true
-        guard RelaunchGuardStore.hasPendingMarker(documentsDir: Engine.documents) else { return }
+        if !RelaunchGuardStore.hasPendingMarker(documentsDir: Engine.documents) {
+            _ = RunJournal.previousRun()
+            if let handoff = ProgramSwitch.pendingHandoff(documentsDir: Engine.documents) {
+                // only right after the run that made the switch: a leftover `program.bin` (the game died before its boot read it, or a relaunch
+                // the anti-loop guard refused) is kept for the player's next Play, never booted by itself on every app open
+                guard RunJournal.lastRunWasProgramHandoff,
+                      !chain.running, !RunJournal.running,
+                      BuildSlots.blocker() == nil,
+                      BuildSlots.isPlayable(handoff.titleID),
+                      let game = library.games.first(where: { $0.id.caseInsensitiveCompare(handoff.titleID) == .orderedSame })
+                else { return }
+                await relaunch(game, why: "relance directe pour bascule de programme (programme \(handoff.programIndex))")
+            } else if let tid = RunJournal.lastRunRestartedGame {
+                // a game of one program asked for its own restart (DELTARUNE's chapters, a change of language): the boot reads the parameters it left
+                guard !chain.running, !RunJournal.running,
+                      BuildSlots.blocker() == nil,
+                      BuildSlots.isPlayable(tid),
+                      let game = library.games.first(where: { $0.id.caseInsensitiveCompare(tid) == .orderedSame })
+                else { return }
+                await relaunch(game, why: "relance directe demandée par le jeu")
+            }
+            return
+        }
         // the launch's verdict, whichever comes first (this or `LaunchRecovery`): once per process, kept in `lastVerdict` for the other
         _ = RunJournal.previousRun()
         let verdict = RunJournal.lastVerdict
@@ -356,19 +446,7 @@ struct RootView: View {
         switch decision {
         case .launch(let tid):
             if let game = library.games.first(where: { $0.id.caseInsensitiveCompare(tid) == .orderedSame }) {
-                RunJournal.app("relance directe après « Appliquer et quitter » : \(tid)")
-                if !BuildSlots.isActive(tid) {
-                    let outcome = await Task.detached(priority: .userInitiated) {
-                        BuildSlots.activate(titleID: tid)
-                    }.value
-                    if case .failed(let why) = outcome {
-                        RunJournal.app("relance directe refusée : \(why)")
-                    } else {
-                        shelf.playing = game
-                    }
-                } else {
-                    shelf.playing = game
-                }
+                await relaunch(game, why: "relance directe par marqueur")
             } else {
                 RunJournal.app("relance directe ignorée : jeu \(tid) introuvable dans la bibliothèque")
             }
@@ -381,6 +459,22 @@ struct RootView: View {
         case .invalid, .none:
             break
         }
+    }
+
+    /// Boots `game` by itself, its files swapped in first when Documents holds another one (its pending `program.bin` survives the swap).  A program that
+    /// cannot run here (Super Mario Galaxy, chosen in the collection's own menu) is said, instead of a game that stops at its start.
+    private func relaunch(_ game: GameEntry, why reason: String) async {
+        if let why = ProgramSwitch.takePendingBlocker(titleID: game.id, collectionName: game.name, documentsDir: Engine.documents, activeOwner: BuildSlots.owner()) {
+            RunJournal.app("\(reason) refusée, \(game.id) : \(why)")
+            shelf.notice = why
+            return
+        }
+        RunJournal.app("\(reason) : \(game.id)")
+        if !BuildSlots.isActive(game.id), case .failed(let why) = await BuildSlots.ensureActive(titleID: game.id) {
+            RunJournal.app("relance directe refusée : \(why)")
+            return
+        }
+        shelf.playing = game
     }
 
     /// Is a NAS save of a built game newer than this device's? (`SaveSyncCheck`: background, throttled to once per 10 minutes per title,
@@ -447,6 +541,9 @@ private struct FluidBottomTabBar: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel(item.title)
                         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                        .accessibilityAction {
+                            withAnimation(.snappy(duration: 0.18)) { tab = item }
+                        }
                         .accessibilityIdentifier("tab-" + item.rawValue.lowercased())
                     }
                 }
@@ -611,7 +708,7 @@ struct DeleteAndUpdate: ViewModifier {
                 }
                 Button("Annuler", role: .cancel) { shelf.confirmDelete = nil }
             } message: {
-                Text("Libère le fichier du jeu, son build et ses réglages. Les sauvegardes sont gardées (une copie reste dans Exports et Saves) sauf si tu choisis de les supprimer. Cela ne peut pas être annulé.")
+                Text("Libère le fichier du jeu, son build, ses shaders, ses réglages et ses mods. Les sauvegardes sont gardées dans l'app sauf si tu choisis de les supprimer. Cela ne peut pas être annulé.")
             }
             // « Depuis le NAS » is asked whenever a source is set up (the scan may have paired nothing with this game: a name with no title id,
             // a file deeper than one subfolder); with no source, the Files picker opens at once, as before.  Asked from the game's sheet on the
@@ -650,7 +747,7 @@ struct DeleteAndUpdate: ViewModifier {
                 }
             }
             .sheet(item: $shelf.pickingDLC, onDismiss: { library.refresh() }) { item in
-                DLCSheet(item: item, id: item.game?.id ?? item.titleId ?? "").environmentObject(library)
+                DLCSheet(item: item, id: item.game?.id ?? item.titleId ?? "").environmentObject(library).environmentObject(chain)
             }
             .safeFileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 if case .failure(let error) = result {
@@ -706,7 +803,7 @@ struct DeleteAndUpdate: ViewModifier {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let name = url.lastPathComponent
-            guard ["nsp", "xci", "nsz"].contains(url.pathExtension.lowercased()) else { refused.append(String(localized: "\(name) (pas un .nsp, .xci ou .nsz)")); continue }
+            guard ["nsp", "xci", "nsz", "xcz"].contains(url.pathExtension.lowercased()) else { refused.append(String(localized: "\(name) (pas un .nsp, .xci, .nsz ou .xcz)")); continue }
             // the name's [ID] first, else what the file's metas say: an update with no id in its name is an update, not a refused DLC
             let nameTid = FolderScan.titleId(in: name)
             let meta = nameTid == nil ? Engine.readContentMetas(path: url.path).flatMap(PackageMetaLogic.primary) : nil

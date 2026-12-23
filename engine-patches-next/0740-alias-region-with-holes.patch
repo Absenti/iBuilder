@@ -1,0 +1,577 @@
+# iBuilderNX (Claude) 2026-12-22: a guest block with holes in its alias region (DM_AS_AT, DM_AS_FRONT, DM_AS_HEAP_AT, DM_AS_HOLES), for a game that reserves far more addresses than it maps on an iPhone without the memory entitlements; profile key mem_alias_holes, read by the app, which looks for dm_as_holes_version first (the piece of mem_init that reads them is in host/0006, which brings DM_AS_AT after this patch)
+diff --git a/dm/games/README.md b/dm/games/README.md
+--- a/dm/games/README.md
++++ b/dm/games/README.md
+@@ -749,6 +749,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
+ | `nro_optional` | SHA-256 hashes of registered NROs known to be absent from the supplied files and unnecessary for the tested route. The packer does not wait for them in its boot capture. An NRO with that hash is still collected if present. |
+ | `mem_reserve`, `mem_alias`, `mem_stack`, `app_pool` | Guest address-space partition and application pool (`hle_svc.c`); `mem_alias` and `mem_stack` are the unentitled iPhone's sizes, while [the Mac uses at least the console's alias region](../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb) (64 GB for Switch 1, 128 GB for Switch 2) and [Horizon's 2 GB stack region](../../docs/reference/memory.md#live-thread-stacks-exceeding-the-256-mb-unentitled-stack-region) (and entitled iOS probe-expands both when large VA is available) |
+ | `mem_alias_align` | Required guest alias base alignment in bytes (power of two, at least a host page; default `0` uses the host's natural alignment). [Spelunky 2's window selection](../../docs/reference/memory.md#an-allocator-needs-a-fixed-alias-base-alignment) needs a 4 GiB boundary. |
++| `mem_alias_holes` | The parts of the alias region the game never maps: `<offset>+<size>` pairs separated by spaces, ascending, in whole 16 KB pages, from an alias region that starts on a 2 MB boundary. For a game that reserves far more than it maps. On an iPhone without the memory entitlements, where the whole block does not fit, the app leaves them to the system and puts the heap and stack regions inside one ([An alias region with holes](../../docs/reference/memory.md#an-alias-region-with-holes)); nothing changes elsewhere. List the maps with `DM_SVC=1` on the Mac, leave margins, and play with `DM_AS_HOLE_FILL=1`. |
+ | `mem_39bit` | `on` / `off` (the default). Enable it when the game uses only the low 39 address bits for pointers or allocator lookups. On the Mac the host tries to keep the heap, stacks and alias region below 2^39, reducing the alias region to `mem_alias` and then the stack region as far as `mem_stack` if needed. See [Addresses past 2^39](../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb). |
+ | `snowdrop_pools` | Snowdrop games: compact address ranges of the large, 512 KB and 64 KB page pools in MB, under 4 GB in all, used when the alias region cannot hold 12 GB (unentitled iOS; Mac and entitled iOS keep the native 12 GB via `OBS_SNOWDROP_POOLS` in `dm/tools/snowdrop_pools.py` and `hle_svc.c`; [Separate virtual ranges in Snowdrop's page allocator](../../docs/reference/memory.md#separate-virtual-ranges-in-snowdrops-page-allocator)). Without it, 2048 512 1280. On unentitled iOS each pool's peak must fit: one that outgrows its range aborts or faults |
+ | `mem_used` | Memory `GetInfo(UsedMemorySize)` reports beside the heap (default `0x4000000`, 64 MB), which `SetHeapSize` and `MapPhysicalMemory` charge too: a game that sizes its heap as total − used gets the pool less this, so it decides the heap size, not whether the request fits ([Heap sized from the application pool less used memory](../../docs/reference/memory.md#heap-sized-from-the-application-pool-less-used-memory)). Monster Hunter Rise: 328 MB for its 2.88 GB heap. Most profiles' values are their rewritten modules' size plus 4 MB (Hyrule Warriors: Age of Calamity 72 MB, Cuphead 84 MB), which `SetHeapSize` once charged; they give a heap close to hardware's |
+diff --git a/dm/games/game.py b/dm/games/game.py
+--- a/dm/games/game.py
++++ b/dm/games/game.py
+@@ -242,6 +242,11 @@ def header_one(g):
+     if g.get('mem_map_limit', ''): print(f'{g.id}: mem_map_limit is ignored: MapPhysicalMemory enforces the application pool for every game', file=sys.stderr)
+     m39 = g.get('mem_39bit', 'off')   # the game keeps tags at bit 39 and above of its pointers: the Mac keeps the guest block below 2^39 (hle_svc.c)
+     if m39 not in ('on', 'off'): sys.exit(f'{g.id}: mem_39bit must be on or off: {m39}')
++    ah, last = g.words('mem_alias_holes', ''), 0   # the parts of the alias region the game never maps, <offset>+<size>, ascending, in 16 KB host pages: the iOS app leaves them to the system when the whole block does not fit (it sets DM_AS_HOLES; hle_svc.c)
++    for w in ah:
++        m = re.fullmatch(r'(0x[0-9a-fA-F]+|\d+)\+(0x[0-9a-fA-F]+|\d+)', w); off, size = (int(m[1], 0), int(m[2], 0)) if m else (0, 0)
++        if not size or (off | size) & 0x3fff or off < last or off + size > g.int('mem_alias'): sys.exit(f'{g.id}: mem_alias_holes takes ascending <offset>+<size> pairs inside mem_alias, in whole 16 KB pages: {w}')
++        last = off + size
+     sp = g.words('snowdrop_pools', '')   # Snowdrop's large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (hle_svc.c snowdrop_pools; under 4 GB in all)
+     if sp:
+         try:
+@@ -367,6 +372,7 @@ if __name__ == '__main__':
+         L.append(f'device_api\t{api[0]}.{api[1] or 0}' if api[0] is not None else 'device_api\t0.0')   # 0.0 = by the SDK version: a key left out would keep the compiled game's value
+         if val('SHARED_FONT_TTF') is None: L.append('shared_font\tauto')   # by the SDK version, likewise
+         L.append(f'shader_key_skip\t{val("SHADER_KEY_SKIP_OFF")}+{val("SHADER_KEY_SKIP_LEN")}')   # 0x0+0x0 = none: written always, a key left out would keep the compiled game's
++        if g.words('mem_alias_holes', ''): L.append(f'mem_alias_holes\t{" ".join(g.words("mem_alias_holes"))}')   # for the iOS app, not the host
+         for b, d in re.findall(r'\{"([0-9a-f]+)", "([^"]*)"\}', M.get('DM_GAME_DISPLAY_VERSIONS', '')):
+             L.append(f'display_version\t{b}\t{d}')
+         text = '\n'.join(L) + '\n'
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -48,14 +48,85 @@ void dm_guest_heap_range(uint64_t *base, size_t *open_len) {
+     if (open_len) *open_len = g_heap ? atomic_load(&g_heap_cur) : 0;
+ }
+ static uint8_t *g_alias; static size_t g_alias_cap;
++static uint8_t *g_stack; static size_t g_stack_cap;
+ static size_t g_alias_reported;   // alias size reported via GetInfo(I_AliasSize); >= g_alias_cap when iOS alias overcommit is active
+ static _Atomic uint64_t *g_alias_bits;   // alias region page bitmap (alias_pages)
+ static uint64_t *g_alias_exposed;   // one bit per host page ever opened; protected by g_map_lock
+ static uint64_t *g_alias_rel, *g_alias_aged;   // guest files: host pages of the alias region given back and not punched yet, and those of them already given back at the last sweep (g_map_lock)
+-static uint8_t *g_stack; static size_t g_stack_cap;
+ static _Atomic uint64_t g_alias_hw;   // how far into the alias region the game has mapped (its end's offset)
++static size_t g_front_cap;          // the part of the block before the first region (services' shared memory and an exlaunch plugin's views of module code go there): 256 MB, or DM_AS_FRONT
++
++// ---- An alias region with holes (engine-patches-next/0740) ----
++// A game can reserve far more of its alias region than it ever maps: Super Mario Sunshine and the other games on NERD's Hagi layer keep one 4 GB address region for the GameCube's 32-bit address
++// space, so that recompiled code adds a 32-bit address to one base, and map under 0.1 GB of it. The region must be one range of addresses for that addition, but nothing says the host must own the parts
++// the game never maps. An iPhone without the memory entitlements has one free range of 5 to 6 GB for the guest AND for Metal: a block with everything in one piece (256 MB in front + 1 GB heap +
++// 256 MB of stacks + 4.25 GB of alias region) does not fit, and what fits leaves Metal nothing.
++// So the app may lay the block out with holes: DM_AS_AT=<front, then the alias region>, DM_AS_HOLES=<offset>+<size>,... (the parts of the alias region the game never maps, from the alias region's
++// start) and DM_AS_HEAP_AT=<the heap and stack regions, one piece>, which lies inside one of the holes. The guest sees the same regions of the same sizes; only their addresses are new: the heap and
++// stack regions lie inside the alias region's range, in a part no address region of the game's own is ever mapped. What is left of the holes belongs to whoever asks the kernel: Metal, the heap of the app.
++// A map in a hole still works as long as nobody took those pages: they are claimed from the kernel without overwriting (as_claim), and refused with a red line otherwise.
++// Every range below is whole host pages. g_hole and the block's edges are written once, before g_mem_ready; g_hole_own only under g_map_lock
++// The app looks for dm_as_holes_version before it does any of this: a host without it would read DM_AS_AT alone and map its block in one piece there, over what nobody holds
++int dm_as_holes_version(void) { return 1; }
++#define AS_HOLES_MAX 32
++static struct { uintptr_t lo, hi; } g_hole[AS_HOLES_MAX + 1];   // ascending; one more than asked for: the heap and stack regions cut the one they lie in in two
++static int g_nhole;
++static _Atomic uint64_t *g_hole_own;   // one bit per host page of the alias region: a page of a hole claimed since. Kept past the teardown, which other threads' dm_guest_as_contains may cross
++static uint64_t g_hole_pages;          // its bits
++static int as_hole_owned(uintptr_t a) {
++    uint64_t h = (a - (uintptr_t)g_alias) / (size_t)getpagesize();
++    return h < g_hole_pages && (int)(atomic_load_explicit(&g_hole_own[h >> 6], memory_order_relaxed) >> (h & 63) & 1);
++}
++// An address of the block's range that is not the guest's: in a hole, and not claimed
++static int as_foreign(uintptr_t a) {
++    for (int i = 0; i < g_nhole; i++) if (a >= g_hole[i].lo && a < g_hole[i].hi) return !as_hole_owned(a);
++    return 0;
++}
++// The end of the run of [a, end) that starts at a and is all the guest's (*ours = 1) or all someone else's (0); a run may stop early at a hole's edge
++static uintptr_t as_run(uintptr_t a, uintptr_t end, int *ours) {
++    size_t pg = (size_t)getpagesize();
++    *ours = 1;
++    for (int i = 0; i < g_nhole; i++) {
++        if (a >= g_hole[i].hi) continue;
++        if (a < g_hole[i].lo) return end < g_hole[i].lo ? end : g_hole[i].lo;
++        uintptr_t e = end < g_hole[i].hi ? end : g_hole[i].hi, p = a & ~(uintptr_t)(pg - 1);
++        *ours = as_hole_owned(p);
++        do p += pg; while (p < e && as_hole_owned(p) == *ours);
++        return p < e ? p : e;
++    }
++    return end;
++}
++// The same for the pages the alias region's own calls may touch: the heap and stack regions, which lie in the alias region's range here (DM_AS_HEAP_AT), are someone else's to them too
++static uintptr_t as_alias_run(uintptr_t a, uintptr_t end, int *ours) {
++    uintptr_t lo = (uintptr_t)g_heap, hi = lo + g_heap_cap + g_stack_cap;
++    if (a >= lo && a < hi) { *ours = 0; return end < hi ? end : hi; }
++    return as_run(a, a < lo && end > lo ? lo : end, ours);
++}
++// Take the pages of [lo, hi) that lie in a hole from the kernel, never over anyone's: 1 when the whole range is the guest's now. Under g_map_lock
++static int as_claim(uintptr_t lo, uintptr_t hi) {
++    size_t pg = (size_t)getpagesize();
++    for (uintptr_t a = lo; a < hi;) {
++        int ours; uintptr_t e = as_alias_run(a, hi, &ours);
++        if (!ours) {
++            vm_address_t at = a;
++            kern_return_t kr = vm_allocate(mach_task_self(), &at, e - a, VM_FLAGS_FIXED);   // KERN_NO_SPACE when any page of it is taken
++            static _Atomic int nlog;
++            if (kr != KERN_SUCCESS) {
++                if (atomic_fetch_add(&nlog, 1) < 8) LOG("[RED] [mem] alias +%#lx (+%#lx) lies in a part of the alias region left to the system (DM_AS_HOLES), which something else took (%d): the map is refused",
++                                                        (unsigned long)(a - (uintptr_t)g_alias), (unsigned long)(e - a), kr);
++                return 0;
++            }
++            if (atomic_fetch_add(&nlog, 1) < 8) LOG("[mem] alias +%#lx (+%#lx) mapped in a part of the alias region left to the system (DM_AS_HOLES): it was still free, but the game's profile (mem_alias_holes) should not name it",
++                                                    (unsigned long)(a - (uintptr_t)g_alias), (unsigned long)(e - a));
++            for (uint64_t h = (a - (uintptr_t)g_alias) / pg, last = (e - 1 - (uintptr_t)g_alias) / pg; h <= last; h++) atomic_fetch_or(&g_hole_own[h >> 6], UINT64_C(1) << (h & 63));
++        }
++        a = e;
++    }
++    return 1;
++}
+ // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
+-int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
++// A hole of the block (DM_AS_HOLES) is not the guest's: a host thread's own stack may lie there
++int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve && !(g_nhole && as_foreign(a)); }
+ 
+ // A size switch: bytes (decimal or 0x hex), or whole K / M / G (DM_GUEST_FILE_CHUNK=1G); 0 when unset. At least min, in whole units of align
+ static size_t env_size(const char *name, size_t min, size_t align) {
+@@ -530,6 +601,51 @@ static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, si
+ }
+ #endif
+ 
++// DM_AS_HOLES (0740): the parts of the alias region at `alias` the app left to the system, <offset>+<size> pairs separated by commas or spaces, ascending, whole host pages. The heap and stack
++// regions [block, block + len) must lie inside one of them and are cut out of it. Fills g_hole; dies on anything else: the app and the engine would not own the same ranges
++static void as_holes_parse(const char *s, uintptr_t alias, size_t cap, uintptr_t block, size_t len) {
++    size_t pg = (size_t)getpagesize(); int n = 0, asked = 0, placed = 0; uint64_t last = 0;
++    for (const char *p = s; *p;) {
++        if (*p == ',' || *p == ' ') { p++; continue; }
++        char *e; uint64_t off = strtoull(p, &e, 0), size = 0;
++        if (e != p && *e == '+') { const char *q = e + 1; size = strtoull(q, &e, 0); if (e == q) size = 0; }
++        if (!size || (*e && *e != ',' && *e != ' ') || ((off | size) & (pg - 1)) || off < last || size > cap || off > cap - size || ++asked > AS_HOLES_MAX)
++            die("DM_AS_HOLES=%s: ascending <offset>+<size> pairs inside the alias region (%#zx), in whole host pages, at most %d", s, cap, AS_HOLES_MAX);
++        uintptr_t lo = alias + off, hi = lo + size;
++        if (len && block >= lo && len <= hi - lo && block - lo <= hi - lo - len) {
++            placed = 1;
++            if (block > lo) { g_hole[n].lo = lo; g_hole[n++].hi = block; }
++            if (hi > block + len) { g_hole[n].lo = block + len; g_hole[n++].hi = hi; }
++        } else { g_hole[n].lo = lo; g_hole[n++].hi = hi; }
++        last = off + size; p = e;
++    }
++    if (len && !placed) die("DM_AS_HEAP_AT=%#lx: the heap and stack regions (%#zx) do not lie inside one hole of the alias region (%s)", (unsigned long)block, len, s);
++    g_nhole = n;
++}
++// The block with holes: map every part of it that is the guest's, no access, over what the app holds there. DM_AS_HOLE_FILL=1 (diagnostic) puts inaccessible pages of nobody's in the holes, as if
++// Metal had taken them: an access of the game there then ends in a crash instead of going unseen, and a map there is refused
++static void as_fill(uintptr_t a, uintptr_t e) {   // what is free of [a, e)
++    vm_address_t at = a; size_t pg = (size_t)getpagesize();
++    if (vm_allocate(mach_task_self(), &at, e - a, VM_FLAGS_FIXED) == KERN_SUCCESS) (void)mprotect((void *)a, e - a, PROT_NONE);
++    else if (e - a > pg) { uintptr_t m = a + (e - a) / 2 / pg * pg; as_fill(a, m); as_fill(m, e); }
++}
++static void as_map_with_holes(void) {
++    uintptr_t end = (uintptr_t)g_as + g_reserve; size_t held = 0, left = 0; const char *fe = getenv("DM_AS_HOLE_FILL"); int fill = fe && atoi(fe) > 0;
++    for (uintptr_t a = (uintptr_t)g_as; a < end;) {
++        int ours; uintptr_t e = as_run(a, end, &ours);
++        if (ours) {
++            if (mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) die("reserve guest AS at %#lx+%#lx (DM_AS_HOLES, errno %d)", (unsigned long)a, (unsigned long)(e - a), errno);
++            held += e - a;
++        } else {
++            if (fill) as_fill(a, e);
++            left += e - a;
++        }
++        a = e;
++    }
++    LOG("[mem] the alias region has %d holes: %.2f GB of addresses held, %.2f GB left to the system%s; the heap and stack regions lie in one of them (DM_AS_HOLES, DM_AS_HEAP_AT)", g_nhole, held / 1073741824.0, left / 1073741824.0,
++        fill ? " (filled: DM_AS_HOLE_FILL)" : "");
++}
++
+ static void mem_init_once(void) {
+     atomic_store(&g_gf_stop, 0);
+     size_t pg = (size_t)getpagesize();
+@@ -539,6 +655,7 @@ static void mem_init_once(void) {
+         g_stack = g_as + ARM32_STACK_START; g_stack_cap = ARM32_STACK_SIZE;
+         g_alias = g_as + ARM32_ALIAS_START; g_alias_cap = ARM32_ALIAS_SIZE; g_alias_reported = g_alias_cap;
+         g_heap  = g_as + ARM32_HEAP_START;  g_heap_cap  = ARM32_HEAP_SIZE;
++        g_front_cap = ARM32_HEAP_START;
+         if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+         if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+         if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
+@@ -622,7 +756,8 @@ static void mem_init_once(void) {
+             g_as += before;
+         }
+     }
+-    guest_file_init();
++    if (!g_nhole) guest_file_init();
++    else if (guest_file_decide()) LOG("[RED] [mem] guest memory: anonymous (DM_GUEST_FILE): files cannot lie under a block with holes (DM_AS_HOLES)");
+     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.
+     // The alias region is last because a Switch's addresses stay below 2^39 and a 64 GB alias region cannot: macOS 27 reserves 0x1000000000-0x7000000000, which leaves exactly 64 GB below
+     // 2^39, some of it taken by its own reservations at random addresses, and the block is larger than 64 GB. So the block crosses 2^39, at a place that changes per launch (docs/reference/memory.md,
+@@ -632,9 +767,10 @@ static void mem_init_once(void) {
+     //   and resource loading then MapPhysicalMemory's into the alias region after the node area on demand. With a 1.25 GB alias region only about 256 MB was left there, and 3 MB-class layout archives (WipeCourseIn / WipeWarp)
+     //   got no address, were skipped, and crashed on a null pointer when used (main +0x373e04). So alias = node area + 1.75 GB + slack; the heap needs only 1.47 GB, and 2.625 GB is plenty.
+     // The alias and stack sizes come from the platform sizing above (or the game profile's mem_alias / mem_stack); the heap takes the rest of the profile's mem_reserve.
+-    g_heap  = g_as + 0x10000000; g_heap_cap = heap_cap;
++    g_front_cap = front;
++    g_heap  = heap ? heap : g_as + front; g_heap_cap = heap_cap;
+     g_stack = g_heap + g_heap_cap; g_stack_cap = stack;
+-    g_alias = g_stack + g_stack_cap; g_alias_cap = alias;
++    g_alias = heap ? g_as + alias_offset : g_stack + g_stack_cap; g_alias_cap = alias;
+     g_alias_reported = alias_overcommit_size(g_alias_cap, (uintptr_t)g_alias);
+     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+@@ -988,7 +1124,7 @@ static void alias_query(uint64_t addr, uint64_t *base, uint64_t *size, int *mapp
+ // bytes, so the call returns 0 and alias_initialize zeroes what does not read 0 when they are mapped again
+ // alias: the range lies in the alias region, where the game maps and unmaps the same ranges every frame (Zelda: about 0.5 GB a second): punching those at once would make every page fault
+ // in again from a hole; they are only marked (g_alias_rel), and guest_file_sweep punches those still given back after a whole sweep interval. The heap's are punched at once
+-static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
++static int guest_release_run(uintptr_t lo, uintptr_t hi, int alias) {
+     if (dm_trace_svc() && !alias) {   // 0656: the heap / mapped ranges given back (alias ranges come every frame in some games: left out)
+         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 400)
+             LOG("[diag] guest_release %#lx+%#lx (guest +%#lx) files %d punch %d", (unsigned long)lo, (unsigned long)(hi - lo), (unsigned long)(lo - (uintptr_t)g_as), g_gf_n, g_gf_punch);
+@@ -1004,6 +1140,16 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
+     if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
+     return 0;
+ }
++// The same, with the pages of a hole (DM_AS_HOLES) that were never the guest's left alone: the SDK unmaps ranges larger than what it mapped, and a fresh mapping over the rest would take someone else's memory
++static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
++    int zero = 1;
++    for (uintptr_t a = lo; a < hi;) {
++        int ours = 1; uintptr_t e = !g_nhole ? hi : alias ? as_alias_run(a, hi, &ours) : as_run(a, hi, &ours);
++        if (ours) zero &= guest_release_run(a, e, alias);
++        a = e;
++    }
++    return zero;
++}
+ // Zero the 4 KB pages [a, a + n) over the files: one that reads 0 already is left as it is, since reading a hole maps a clean zero page and dirties nothing, where the memset would dirty it and the
+ // kernel then write zeros back, as it would for all of a range the game mapped and unmapped without touching it
+ static void guest_zero(uint8_t *a, uint64_t n) {
+@@ -1738,8 +1884,7 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+         else if (in_alias && mapped) { base=rb; size=rn; state=5; perm=3; }
+         else if (a >= g_as && a < g_as + g_reserve) {   // free: up to the adjacent mapping/heap boundary
+             uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve;
+-            if (a >= g_heap) lo = (uint64_t)g_heap + g_heap_cur;
+-            else if (hi > (uint64_t)g_heap) hi = (uint64_t)g_heap;
++            query_gap_bound(addr, (uint64_t)g_heap, (uint64_t)g_heap + g_heap_cur, &lo, &hi);   // the heap, before the alias region or inside its range (DM_AS_HEAP_AT)
+             if (in_alias) {
+                 if (rb > ab && rb > lo) lo = rb;
+                 if (rb + rn < ae && rb + rn < hi) hi = rb + rn;
+@@ -1811,7 +1956,7 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+         if (num == 0x13 && regs[3] != 1) { regs[0] = 0xd801u; return 0; }
+         // Horizon's Shared state uses the ASLR region and excludes the heap and physical-memory alias regions.
+         // Free pages in the stack region are also eligible. Occupied stacks are already in g_map.
+-        if (!memory_contains((uintptr_t)g_as, g_heap - g_as, addr, size) &&
++        if (!memory_contains((uintptr_t)g_as, g_front_cap, addr, size) &&
+             !memory_contains((uintptr_t)g_stack, g_stack_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
+         pthread_mutex_lock(&g_map_lock);
+         int k = map_find(addr, size);
+@@ -1880,6 +2025,7 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+         }
+         if (changed && mhi > mlo) {
+             if (commit) {
++                if (g_nhole && !as_claim(mlo, mhi)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0; }   // nothing published yet
+                 if (mprotect((void *)mlo, mhi - mlo, PROT_READ | PROT_WRITE))
+                     die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
+                 dm_guest_write_prepare((void *)mlo, mhi - mlo);
+diff --git a/dm/host/hle_svc_teardown.inc b/dm/host/hle_svc_teardown.inc
+--- a/dm/host/hle_svc_teardown.inc
++++ b/dm/host/hle_svc_teardown.inc
+@@ -35,16 +35,20 @@ void dm_guest_memory_release(int unmap_as) {
+     if (g_rf_th_on) { pthread_join(g_rf_th, NULL); g_rf_th_on = 0; }
+     pthread_mutex_lock(&g_map_lock);
+     if (g_as != g_guest32_base) {
+-        madvise(g_as, g_reserve, MADV_FREE);
+-        munmap(g_as, g_reserve);
++        for (uintptr_t a = (uintptr_t)g_as, end = a + g_reserve; a < end;) {   // one run, unless the block has holes (DM_AS_HOLES), which are not the guest's to unmap
++            int ours = 1; uintptr_t e = g_nhole ? as_run(a, end, &ours) : end;
++            if (ours) { madvise((void *)a, e - a, MADV_FREE); munmap((void *)a, e - a); }
++            a = e;
++        }
+     }
++    g_nhole = 0;
+     for (int i = 0; i < g_gf_n; i++) {
+         if (g_gf_tab[i] >= 0) close(g_gf_tab[i]);
+         g_gf_tab[i] = -1;
+     }
+     g_gf_n = 0;
+     g_as = g_heap = g_alias = g_stack = NULL;
+-    g_reserve = g_heap_cur = g_heap_cap = g_heap_seen = g_alias_cap = g_alias_reported = g_stack_cap = 0;
++    g_front_cap = g_reserve = g_heap_cur = g_heap_cap = g_heap_seen = g_alias_cap = g_alias_reported = g_stack_cap = 0;
+     g_nmap = 0;
+     atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0);
+     pthread_mutex_lock(&g_dshare_mu);
+diff --git a/dm/host/memstat.m b/dm/host/memstat.m
+--- a/dm/host/memstat.m
++++ b/dm/host/memstat.m
+@@ -21,14 +21,12 @@
+ #endif
+ #include "dm.h"
+ 
+-void svc_guest_range(uint8_t **base, size_t *size);
+ enum { C_GUEST, C_CODE, C_MALLOC, C_GPU, C_STACK, C_FILE, C_OTHER, NC };
+ enum { C_SYS = NC, NCC };
+ static const char *k_cls[NCC] = {"guest", "code", "malloc", "gpu", "stack", "file", "other", "system"};
+ 
+ static int classify(vm_address_t a, const vm_region_submap_info_data_64_t *in) {
+-    uint8_t *gb; size_t gs; svc_guest_range(&gb, &gs);
+-    if (gb && a >= (vm_address_t)gb && a < (vm_address_t)gb + gs) return C_GUEST;
++    if (dm_guest_as_contains(a)) return C_GUEST;   // not the holes of the block (DM_AS_HOLES): Metal's memory may lie there
+     for (int i = 0; i < g_nmod; i++)
+         if (a >= (vm_address_t)g_mod[i].base && a < (vm_address_t)g_mod[i].base + g_mod[i].size) return C_CODE;
+     switch (in->user_tag) {
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -616,7 +616,12 @@ $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
+ 	$(CLANG) $(MEM_FLAGS) -fsanitize=thread -o $@ t_svc_memory.c ../hle_profile.c
+ $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h | $(B)
+ 	$(CLANG) $(MEM_FLAGS) -DTEST_REAL_DIRTY -o $@ t_svc_memory.c ../../gfx/nvn/nvn_dirty.c ../hle_profile.c
+-.PHONY: memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
++# The guest block with holes in its alias region (engine-patches-next/0740), someone else's memory in them; also on 16K pages only (Apple silicon)
++$(B)/t_as_holes: t_as_holes.c memory_profile/game_profile.h ../hle_svc.c ../hle_svc_teardown.inc ../hle.h ../dm.h ../hle_profile.c ../hle_profile.h | $(B)
++	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -o $@ t_as_holes.c ../hle_profile.c
++memory-holes: $(B)/t_as_holes
++	$(B)/t_as_holes
++.PHONY: memory-holes memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
+ memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
+ 	$(B)/t_svc_memory
+ 	$(B)/t_svc_memory_39bit
+@@ -633,7 +638,7 @@ memory-ounce-unlimited: $(B)/t_svc_memory_ounce_unlimited
+ 	$(B)/t_svc_memory_ounce_unlimited
+ memory-16k: $(B)/t_svc_memory_16k
+ 	$(B)/t_svc_memory_16k
+-memory: memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k
++memory: memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-holes
+ memory-tsan: $(B)/t_svc_memory_tsan
+ 	$(B)/t_svc_memory_tsan
+ 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
+diff --git a/dm/host/tests/t_as_holes.c b/dm/host/tests/t_as_holes.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_as_holes.c
+@@ -0,0 +1,163 @@
++// The guest block with holes in its alias region (engine-patches-next/0740; DM_AS_AT, DM_AS_HEAP_AT, DM_AS_HOLES, DM_AS_FRONT): the production dispatcher over a block laid out as the iOS app
++// lays it out when the process has too few addresses, with someone else's memory in the holes. That memory must come through everything the guest does, and the guest must see the regions a
++// block in one piece gives it.
++#include "../dm.h"
++#include <assert.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include "../hle_svc.c"
++
++static module_t test_modules[1];
++module_t *g_mod = test_modules;
++int g_nmod;
++struct dm_flags g_flag;
++uint64_t now_ns(void) { return 0; }
++void hlecount_svc(int num) { (void)num; }
++int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
++static const uint8_t readonly_bytes[0x4000] = { 0x53, [0x3fff] = 0x49 };
++static const hle_readonly_shmem readonly_memory = { readonly_bytes, sizeof readonly_bytes };
++const hle_readonly_shmem *hle_get_readonly_shmem(uint32_t handle) { return handle == 0x1042 ? &readonly_memory : NULL; }
++uint32_t hle_new_transfer_memory(hle_transfer_memory memory) { (void)memory; return 0; }
++int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) { (void)handle; (void)memory; return 0; }
++void dm_backtrace(uint64_t fp) { (void)fp; }
++const uint32_t dm_exl_process_handle = 0xFFFF8001u;
++int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) { (void)addr; (void)base; (void)size; (void)state; (void)perm; return 0; }
++uint64_t dm_exl_rtld_base(void) { return 0; }
++uint64_t dm_exl_rtld_size(void) { return 0; }
++int dm_exl_view_source_ok(uint64_t src, uint64_t size) { (void)src; (void)size; return 0; }
++void dm_exl_code_prepare(uint64_t src) { (void)src; }
++int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
++int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
++int dm_sdk_ounce(void) { return 0; }
++void guest_clock_read_wait(void) {}
++uint64_t guest_ns(void) { return 0; }
++uint64_t guest_ticks(void) { return 0; }
++uint64_t dm_entropy64(void) { return 0; }
++int thr_limit_used(void) { return 0; }
++int dm_ue_heap_owns(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
++void gate_obs_set(int id, void (*fn)(uint64_t *, int)) { (void)id; (void)fn; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++void dm_guest_write_prepare(void *addr, size_t size) { (void)addr; (void)size; }
++
++// The layout: 1 MB in front, a 256 MB alias region, a 16 MB heap region and 20 MB of stacks (memory_profile/game_profile.h) in the hole [0x1000000, 0x6000000) of the alias region;
++// a second hole [0x7000000, 0x10000000) up to the region's end, which the app did not even find free
++#define FRONT  UINT64_C(0x100000)
++#define ALIAS  UINT64_C(0x10000000)
++#define HEAP   UINT64_C(0x1000000)
++#define STACK  UINT64_C(0x1400000)
++#define H0     UINT64_C(0x1000000)
++#define H0E    UINT64_C(0x6000000)
++#define H1     UINT64_C(0x7000000)
++static uint8_t *as, *alias, *block, *other, *top;   // other: someone's memory in the first hole; top: in the second
++
++static uint32_t call(int num, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *x1) {
++    uint64_t regs[100] = {a, b, c, d};
++    svc_dispatch(num, regs, 0);
++    if (x1) *x1 = regs[1];
++    return (uint32_t)regs[0];
++}
++static uint64_t info(uint32_t id) { uint64_t v = 0; assert(!call(0x29, 0, id, 0xFFFF8001u, 0, &v)); return v; }
++static struct { uint64_t base, size; uint32_t state, attr, perm, x[3]; } mi;
++static void query(const void *p) { assert(!call(0x06, (uint64_t)(uintptr_t)&mi, 0, (uint64_t)(uintptr_t)p, 0, NULL)); }
++static int region_at(const void *p, vm_size_t *size) {   // whether an address is in some mapping of this process
++    vm_address_t a = (vm_address_t)p; natural_t depth = 9; vm_region_submap_info_data_64_t in; mach_msg_type_number_t n = VM_REGION_SUBMAP_INFO_COUNT_64;
++    return vm_region_recurse_64(mach_task_self(), &a, size, &depth, (vm_region_recurse_info_t)&in, &n) == KERN_SUCCESS && a <= (vm_address_t)p;
++}
++static void put(uint8_t *at, size_t n, int v) { assert(mmap(at, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == at); memset(at, v, n); }
++static int all(const uint8_t *p, size_t n, int v) { for (size_t i = 0; i < n; i++) if (p[i] != v) return 0; return 1; }
++
++static void layout(const char *holes) {   // what the app does before the boot (crates/ibuilder-pipeline/src/sys/vm.rs)
++    as = mmap(NULL, FRONT + ALIAS, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    assert(as != MAP_FAILED);
++    alias = as + FRONT;
++    block = alias + H0 + 0x800000;
++    assert(!munmap(alias + H0, H0E - H0) && !munmap(alias + H1, ALIAS - H1));
++    assert(mmap(block, HEAP + STACK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == block);
++    other = alias + H0 + 0x400000; put(other, 0x20000, 0xA5);
++    top = alias + H1 + 0x200000; put(top, 0x20000, 0x5A);
++    char s[32];
++    snprintf(s, sizeof s, "%p", (void *)as); setenv("DM_AS_AT", s, 1);
++    snprintf(s, sizeof s, "%p", (void *)block); setenv("DM_AS_HEAP_AT", s, 1);
++    setenv("DM_AS_FRONT", "0x100000", 1);
++    setenv("DM_AS_HOLES", holes, 1);
++}
++static void dies(const char *holes) {
++    pid_t p = fork(); assert(p >= 0);
++    if (!p) { freopen("/dev/null", "w", stderr); layout(holes); info(I_HeapAddr); _exit(0); }
++    int st; assert(waitpid(p, &st, 0) == p);
++    if (WIFEXITED(st) && !WEXITSTATUS(st)) { fprintf(stderr, "DM_AS_HOLES=%s was taken\n", holes); abort(); }
++}
++
++int main(void) {
++    setenv("DM_PROF_MEM_RESERVE", "0x22400000", 1); setenv("DM_PROF_MEM_ALIAS", "0x10000000", 1); setenv("DM_ALIAS_SIZE", "0x10000000", 1); setenv("DM_STACK_SIZE", "0x1400000", 1);
++    dies("0x1000000");                                 // no size
++    dies("0x1000000+0x5000001");                       // not whole pages
++    dies("0x7000000+0x9000000,0x1000000+0x5000000");   // not ascending
++    dies("0x1000000+0x5000000,0x7000000+0xa000000");   // past the region's end
++    dies("0x1000000+0x1000000,0x7000000+0x9000000");   // the heap and stacks are not in one hole
++
++    for (int fill = 0; fill < 2; fill++) {
++        setenv("DM_AS_HOLE_FILL", fill ? "1" : "0", 1);
++        layout("0x1000000+0x5000000,0x7000000+0x9000000");
++        // The regions the guest is told, where the app put them
++        assert(info(I_AliasAddr) == (uintptr_t)alias && info(I_AliasSize) == ALIAS);
++        assert(info(I_HeapAddr) == (uintptr_t)block && info(I_HeapSize) == HEAP);
++        assert(info(I_StackAddr) == (uintptr_t)block + HEAP && info(I_StackSize) == STACK);
++        assert(info(I_AslrAddr) == (uintptr_t)as && info(I_AslrSize) == FRONT + ALIAS);
++        assert(all(other, 0x20000, 0xA5) && all(top, 0x20000, 0x5A));
++        // Whose addresses they are
++        assert(dm_guest_as_contains((uintptr_t)as) && dm_guest_as_contains((uintptr_t)alias) && dm_guest_as_contains((uintptr_t)block) && dm_guest_as_contains((uintptr_t)block + HEAP + STACK - 1));
++        assert(dm_guest_as_contains((uintptr_t)alias + H0E) && !dm_guest_as_contains((uintptr_t)alias + H0) && !dm_guest_as_contains((uintptr_t)other) && !dm_guest_as_contains((uintptr_t)top));
++        assert(!dm_guest_as_contains((uintptr_t)as - 1) && !dm_guest_as_contains((uintptr_t)block + HEAP + STACK));
++
++        // Free memory of the guest's block ends at the heap, on both sides of it, whoever owns the pages
++        query(alias + H0); assert(mi.state == 0 && mi.base == (uintptr_t)as && mi.base + mi.size == (uintptr_t)block);
++        assert(!call(0x01, 0, 0x200000, 0, 0, NULL));   // SetHeapSize
++        block[0] = 1; block[0x1fffff] = 2;
++        query(block + 0x1000); assert(mi.state == 5 && mi.base == (uintptr_t)block && mi.size == 0x200000);
++        query(alias + H0E); assert(mi.state == 0 && mi.base == (uintptr_t)block + 0x200000 && mi.base + mi.size == (uintptr_t)alias + ALIAS);
++
++        // A thread's stack, moved from the heap into the stack region and back
++        memset(block + 0x10000, 0x33, 0x4000);
++        assert(!call(0x04, (uintptr_t)block + HEAP + 0x40000, (uintptr_t)block + 0x10000, 0x4000, 0, NULL));
++        assert(block[HEAP + 0x40000] == 0x33); block[HEAP + 0x40001] = 0x44;
++        assert(!call(0x05, (uintptr_t)block + HEAP + 0x40000, (uintptr_t)block + 0x10000, 0x4000, 0, NULL));
++        assert(block[0x10001] == 0x44);
++
++        // Shared memory goes in front, and nowhere else outside the stacks: not in the alias region below the heap
++        assert(!call(0x13, 0x1042, (uintptr_t)as + 0x8000, 0x4000, 1, NULL) && as[0x8000] == 0x53);
++        assert(call(0x13, 0x1042, (uintptr_t)alias + 0x8000, 0x4000, 1, NULL) == 0xdc01u);
++        assert(!call(0x14, 0x1042, (uintptr_t)as + 0x8000, 0x4000, 0, NULL));
++
++        // The parts the game does use
++        assert(!call(0x2C, (uintptr_t)alias, 0x40000, 0, 0, NULL)); memset(alias, 7, 0x40000);
++        assert(!call(0x2C, (uintptr_t)alias + H0 - 0x10000, 0x10000, 0, 0, NULL)); memset(alias + H0 - 0x10000, 8, 0x10000);
++        query(alias + H0 - 0x8000); assert(mi.state == 5 && mi.base == (uintptr_t)alias + H0 - 0x10000 && mi.size == 0x10000);
++        // A map in a hole: taken while the pages are free, refused when someone has them (or holds all of them, DM_AS_HOLE_FILL), never over them
++        uint32_t want = fill ? 0x10801u : 0;
++        assert(call(0x2C, (uintptr_t)alias + H0, 0x20000, 0, 0, NULL) == want);
++        if (!fill) { assert(all(alias + H0, 0x20000, 0)); memset(alias + H0, 9, 0x20000); assert(dm_guest_as_contains((uintptr_t)alias + H0)); }
++        assert(call(0x2C, (uintptr_t)other - 0x10000, 0x20000, 0, 0, NULL) == 0x10801u);
++        assert(call(0x2C, (uintptr_t)top + 0x10000, 0x20000, 0, 0, NULL) == 0x10801u);
++        assert(call(0x2C, (uintptr_t)block + HEAP - 0x4000, 0x8000, 0, 0, NULL) == 0x10801u);   // nor over the heap and stack regions
++        assert(all(other, 0x20000, 0xA5) && all(top, 0x20000, 0x5A));
++        // An unmap larger than what was mapped, over someone else's memory, as the SDK makes them
++        assert(!call(0x2D, (uintptr_t)alias, H0E, 0, 0, NULL));
++        assert(all(other, 0x20000, 0xA5) && info(I_AliasSize) == ALIAS && atomic_load(&g_alias_mapped) == 0);
++        assert(block[0] == 1 && block[0x10001] == 0x44);   // nor the heap, which lies in that range too
++        // Mapped again, a claimed page reads zero
++        if (!fill) { assert(!call(0x2C, (uintptr_t)alias + H0, 0x4000, 0, 0, NULL)); assert(all(alias + H0, 0x4000, 0)); }
++
++        // The end of the host: everything that was the guest's goes, nothing else
++        dm_guest_memory_release(1);
++        assert(all(other, 0x20000, 0xA5) && all(top, 0x20000, 0x5A));
++        vm_size_t n; assert(!region_at(as, &n) && !region_at(alias, &n) && !region_at(block, &n) && !region_at(block + HEAP + STACK - 0x4000, &n) && !region_at(alias + H0E, &n));
++        if (!fill) assert(!region_at(alias + H0, &n));
++        assert(!dm_guest_as_contains((uintptr_t)alias));
++        munmap(alias + H0, H0E - H0); munmap(alias + H1, ALIAS - H1);
++    }
++    puts("t_as_holes: ok");
++    return 0;
++}
+diff --git a/dm/host/tests/t_crash_diag.m b/dm/host/tests/t_crash_diag.m
+--- a/dm/host/tests/t_crash_diag.m
++++ b/dm/host/tests/t_crash_diag.m
+@@ -28,7 +28,7 @@
+ extern void t_bt_caller(void);
+ extern void t_bt_next(void);
+ 
+-void svc_guest_range(uint8_t **base, size_t *size) { *base = NULL; *size = 0; }
++int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+ int thr_name_of(pthread_t pt, char *b, size_t n) { (void)pt; (void)b; (void)n; return 0; }
+ uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+ 
+diff --git a/dm/host/tests/t_memstat.m b/dm/host/tests/t_memstat.m
+--- a/dm/host/tests/t_memstat.m
++++ b/dm/host/tests/t_memstat.m
+@@ -20,7 +20,7 @@
+ 
+ module_t *g_mod;
+ int g_nmod;
+-void svc_guest_range(uint8_t **base, size_t *size) { *base = NULL; *size = 0; }
++int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+ int thr_name_of(pthread_t pt, char *b, size_t n) { (void)pt; (void)b; (void)n; return 0; }
+ uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+ 
+diff --git a/dm/tools/tests/test_game_profile.py b/dm/tools/tests/test_game_profile.py
+--- a/dm/tools/tests/test_game_profile.py
++++ b/dm/tools/tests/test_game_profile.py
+@@ -156,6 +156,13 @@ class MemMapLimit(unittest.TestCase):
+         self.assertNotEqual(rc, 0)
+         self.assertIn('mem_39bit must be on or off: maybe', out)
+ 
++    def test_mem_alias_holes_are_ascending_pages_inside_the_alias_region(self):
++        self.assertEqual(self.header_text('mem_alias_holes\t0x4000+0x8000 0x10000+0x4000\n')[0], 0)
++        for row in ('0x4000', '0x4000+0', '0x4000+0x1000', '0x10000+0x4000 0x4000+0x4000', '0x4000+0x4000000000'):
++            rc, out = self.header_text(f'mem_alias_holes\t{row}\n')
++            self.assertNotEqual(rc, 0, row)
++            self.assertIn('mem_alias_holes takes ascending <offset>+<size> pairs', out)
++
+     def test_multi_program_header_keeps_scalar_fields(self):
+         other = '0400000000F0F001'
+         with tempfile.TemporaryDirectory() as d:
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -11,6 +11,11 @@ DM_AOC_OVERLAY_<n>	path	`=<dir>[:<dir>…]`: mod folders for add-on content inde
+ DM_AOC_OWNED	switch	`0` reports no add-on content even when `DM_AOC_DIR` has some, for runs without the DLC
+ DM_APP_DM	path	Set by the iOS app of a game of several programs: the running program's `dm/p<N>` folder, where the settings screen finds its `launcher.json`
+ DM_APP_VERSION	switch	Overrides the IPA's version in `build_ipa.sh`; by default it is the packed game's display version from its control data (the update's when one is packed)
++DM_AS_AT	switch	`=<address>`: the block of guest addresses the iOS app reserved before the boot, over which the host maps its own (`hle_svc.c` `mem_init_once`). Alone: the whole block, in one piece. With `DM_AS_HEAP_AT` and `DM_AS_HOLES`: the part in front and the alias region. Set it on the Mac, with `DM_ALIAS_SIZE`, `DM_STACK_SIZE` and `DM_ALIAS_OVERCOMMIT=1`, for the layout an iPhone got (its log names the values)
++DM_AS_FRONT	switch	`=<bytes>`: with `DM_AS_HEAP_AT`, the size of the part in front of the alias region (default 256 MB)
++DM_AS_HEAP_AT	switch	`=<address>`: the heap and stack regions, in one piece, inside one of the holes of the alias region (`DM_AS_HOLES`) instead of in front of it
++DM_AS_HOLES	switch	`=<offset>+<size>,…`: the parts of the alias region (from its start, ascending, in whole host pages) the iOS app left to the system, from the profile's `mem_alias_holes`. The host never touches them, unless the game maps one that is still free
++DM_AS_HOLE_FILL	diagnostic	`1` puts inaccessible pages in the holes of `DM_AS_HOLES`, as if the system had taken them all: a game that reads or writes one crashes there, and one that maps one is refused. For checking a profile's `mem_alias_holes`
+ DM_AUDIO	switch	`1` plays audio through Core Audio, `0` uses the silent sink; real output is the default on iOS, the silent sink on the Mac (the Mac launcher sets `1`)
+ DM_AUDIO_CAPTURE	test	`=<file>`: `tests/t_audio_live.c` records the output device's input (a loopback device such as BlackHole) there as 32-bit float samples, for `dm/tools/audio_channel_check.py`
+ DM_AUDIO_CAPTURE_CH	test	`=<n>`: the channels `tests/t_audio_live.c` records with `DM_AUDIO_CAPTURE` (6 by default)
+diff --git a/docs/reference/memory.md b/docs/reference/memory.md
+--- a/docs/reference/memory.md
++++ b/docs/reference/memory.md
+@@ -31,6 +31,15 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Fix:** `mem_alias_align` aligns the start of the guest alias region. `hle_svc.c` reserves enough address space to choose the aligned subrange, then releases the padding. The heap capacity, stack size and amount of address space visible to the guest are preserved. Spelunky 2 aligns to 4 GiB, so the SDK's first 20 GiB region fits the game's window. The profile reserves 20.25 GiB of alias space on iOS, enough for that region and the SDK's address nodes.
+ - **Found on:** [Spelunky 2](../../dm/games/01007EC013ABC000/README.md).
+ 
++### An alias region with holes
++
++- **Symptom:** on an iPhone without the memory entitlements (LiveContainer), Super Mario Sunshine loads its shaders and quits by itself: `SVC 0x2c at alias +3.56 GB (+0x4000) exceeded backed alias region`, then `nnMain returned`.
++- **Cause:** NERD's Hagi layer keeps the GameCube's 32-bit addresses in one 4 GB address region and its coroutine stacks in a second one, so the alias region must be 4.25 GB long; with 256 MB in front, a 1 GB heap region and 256 MB of stacks the block takes 5.75 GB. After the game's framework was loaded the process had one free range of 5.17 GB. The app cut the block's end, where the locked cache (`0xE0000000`), the last megabytes (`0xFFF00000`) and the coroutine stacks are. Growing the block back by what the message names would not do: all three lie past it. And a block that fits leaves Metal nothing.
++- **Fix:** the game maps 27 MB of the first region and up to 64 MB of the second. Its profile names what it never maps (`mem_alias_holes`), and when the whole block does not fit the app reserves everything but that: the part in front and the alias region in one range (4.38 GB, less the holes), the heap and stack regions inside the first hole (`DM_AS_AT`, `DM_AS_HOLES`, `DM_AS_HEAP_AT`). 1.85 GB of addresses are held instead of 5.75, every region has its full size, and about 3.3 GB of holes are left for Metal. The guest is told the same regions; only the heap's and the stacks' addresses are new, inside the alias region's range. `hle_svc.c` keeps apart what is the guest's: `UnmapPhysicalMemory` over a range larger than what was mapped, the end of the host and `QueryMemory` leave the holes alone, `dm_guest_as_contains` does not count them, and a map in one is taken from the kernel without overwriting (logged) or refused.
++- **Check:** `make -C dm/host/tests GAME=<id> memory-holes` (someone else's memory in the holes comes through maps, unmaps and the teardown). On the Mac, the layout the app logged with `DM_AS_HOLE_FILL=1`: played to Delfino Airstrip; the 3.50 GB alias region of the phone's log quits as it did there.
++- **Limit:** guest memory in files (`DM_GUEST_FILE`) needs one piece: with holes the guest stays anonymous.
++- **Found on:** [Super Mario Sunshine](../../dm/games/010049900F546002/README.md#memory), iPhone 15 Pro in LiveContainer, iOS 27.2.1.
++
+ ### Provisional Unreal profiles asked an iPhone for 64 GB
+ 
+ - **Symptom:** an iPhone build from a provisional profile of an Unreal game stops at launch, before the game runs any code: `FATAL reserve guest AS` right after `>>> nnosInitialize`, from `mem_init_once`.

@@ -9,6 +9,7 @@ use crate::red;
 use crate::source::Source;
 use crate::unity_trees::KNOWN_TREES;
 use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
 
 pub const CLASS_SHADER: i32 = 48;
@@ -42,6 +43,12 @@ fn lz4(raw: &[u8], size: usize) -> Res<Vec<u8>> {
     if size > crate::inflate::MAX_DECODED {
         red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
     }
+    if (size as u128) > 255u128 * (raw.len() as u128) {
+        red!(
+            "LZ4BlockError: impossible length {size:#x} for {:#x} stored bytes",
+            raw.len()
+        );
+    }
     let mut out = vec![0u8; size];
     match lz4_flex::block::decompress_into(raw, &mut out) {
         Ok(n) => {
@@ -54,26 +61,37 @@ fn lz4(raw: &[u8], size: usize) -> Res<Vec<u8>> {
     }
 }
 
-fn decomp(raw: &[u8], size: usize, kind: u32) -> Res<Vec<u8>> {
+/// Unity's LZMA: 5 property bytes, then the raw stream of `size` bytes
+pub(crate) fn lzma(raw: &mut dyn BufRead, size: usize, mut out: &mut dyn Write) -> Res<()> {
+    let mut props = [0u8; 5];
+    if raw.read_exact(&mut props).is_err() {
+        red!("LZMA: the stream is shorter than its properties");
+    }
+    let dict_cap = size.min(64 << 20) as u32;
+    let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]).min(dict_cap);
+    let mut hdr = vec![props[0]];
+    hdr.extend_from_slice(&dict_size.to_le_bytes());
+    hdr.extend_from_slice(&(size as u64).to_le_bytes());
+    let opts = lzma_rs::decompress::Options {
+        memlimit: Some(64 << 20),
+        ..Default::default()
+    };
+    let mut inp = std::io::Cursor::new(hdr).chain(raw);
+    if let Err(e) = lzma_rs::lzma_decompress_with_options(&mut inp, &mut out, &opts) {
+        red!("LZMAError: {e}");
+    }
+    Ok(())
+}
+
+pub(crate) fn decomp(raw: &[u8], size: usize, kind: u32) -> Res<Vec<u8>> {
     if size > crate::inflate::MAX_DECODED {
         red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
     }
     match kind {
         0 => Ok(raw.to_vec()),
         1 => {
-            // Unity's LZMA: 5 property bytes + raw stream
-            if raw.len() < 5 {
-                red!("LZMA: the stream is shorter than its properties");
-            }
-            let mut hdr = Vec::with_capacity(raw.len() + 8);
-            hdr.extend_from_slice(&raw[..5]);
-            hdr.extend_from_slice(&(size as u64).to_le_bytes());
-            hdr.extend_from_slice(&raw[5..]);
-            let mut out = Vec::with_capacity(size);
-            let mut inp = std::io::Cursor::new(hdr);
-            if let Err(e) = lzma_rs::lzma_decompress(&mut inp, &mut out) {
-                red!("LZMAError: {e}");
-            }
+            let mut out = Vec::with_capacity(size.min(4 << 20));
+            lzma(&mut &raw[..], size, &mut out)?;
             out.truncate(size);
             Ok(out)
         }
@@ -82,14 +100,14 @@ fn decomp(raw: &[u8], size: usize, kind: u32) -> Res<Vec<u8>> {
     }
 }
 
-fn cstr(d: &[u8], p: usize) -> Res<(String, usize)> {
+pub(crate) fn cstr(d: &[u8], p: usize) -> Res<(String, usize)> {
     match find(d, &[0], p) {
         Some(e) => Ok((String::from_utf8_lossy(&d[p..e]).into_owned(), e + 1)),
         None => red!("ValueError: subsection not found"),
     }
 }
 
-fn bundle_header(d: &[u8]) -> Option<(u32, i64, usize, usize, u32, usize)> {
+pub(crate) fn bundle_header(d: &[u8]) -> Option<(u32, i64, usize, usize, u32, usize)> {
     if !starts(d, b"UnityFS\0") {
         return None;
     }
@@ -129,8 +147,9 @@ pub fn bundle_payload(d: &[u8]) -> Option<&[u8]> {
     Some(&d[start..end])
 }
 
-/// `bundle_files(d)`: a UnityFS bundle to `[(node path, bytes)]`
-pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
+/// `bundle_files(d)`: a UnityFS bundle to `[(node path, bytes)]`, unpacked whole as the Python does: what `unity_bundle`'s tests compare it with
+#[cfg(test)]
+pub(crate) fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
     let Some((_, _, csz, usz, flags, mut p)) = bundle_header(d) else {
         red!("ValueError: not UnityFS");
     };
@@ -1171,7 +1190,9 @@ mod tests {
     fn every_known_layout_parses_into_a_tree() {
         let t = known_trees();
         assert_eq!(t.len(), KNOWN_TREES.len());
-        assert_eq!(t.len(), 21); // 17: the Unity 2017.2 Shader (de4ca24d); 21: 2b67b381 (Shader 5.6 hash, 2020.1 Shader and ComputeShader, 5.5 ComputeShader)
+        // 17: the Unity 2017.2 Shader (de4ca24d); 21: 2b67b381; 22: 4a412892 (Unity 2020.2 Shader, DUSK); 26: the 2018.1 ComputeShader (LANGRISSER I & II), the Shaders of
+        // 2017.1 (43334801, Fe), 2019.2 (59544aa2, Boomerang Fu) and 2021.3 before stageCounts (f0807904, Richman 4 Fun)
+        assert_eq!(t.len(), 26);
         for ((cid, _), n) in &t {
             assert!(
                 matches!(n.ty.as_str(), "Shader" | "ComputeShader"),
@@ -1180,6 +1201,108 @@ mod tests {
             );
             assert_eq!(n.name, "Base");
             assert!(!n.kids.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_layouts_added_from_upstream_have_the_dumps_nodes() {
+        fn count(n: &Node) -> usize {
+            1 + n.kids.iter().map(count).sum::<usize>()
+        }
+        fn has(n: &Node, name: &str) -> bool {
+            n.name == name || n.kids.iter().any(|k| has(k, name))
+        }
+        let all: HashMap<_, _> = known_trees().into_iter().collect();
+        // the node counts of AssetRipper's release dumps, as upstream checked them
+        for (cid, hash, nodes) in [
+            (48, "5d6434c04f879e08410f59355c6dfe0a", 1167),
+            (48, "ba38e7fa8c2561e09fad219bd4b98f3b", 1345),
+            (48, "e47d12aaab7beae7d1f2f7c9fa1fba32", 2300),
+            (72, "b2324bdca4e0f8f72db4287f5798e319", 108),
+        ] {
+            let (_, t) = all
+                .iter()
+                .find(|((c, h), _)| *c == cid && hex(h) == hash)
+                .unwrap_or_else(|| panic!("{hash}"));
+            assert_eq!(count(t), nodes, "{hash}");
+            assert!(!has(t, "stageCounts"), "{hash}");
+        }
+    }
+
+    /// Upstream's `test_stripped_2017_1_shader_layout` and `test_stripped_2019_2_shader_layout`: a stripped file's Shader, read with the borrowed tree
+    #[test]
+    fn a_stripped_shader_of_unity_2017_1_and_2019_2_reads_to_its_end() {
+        let text = |b: &[u8]| {
+            let mut v = (b.len() as u32).to_le_bytes().to_vec();
+            v.extend_from_slice(b);
+            v.resize(v.len().next_multiple_of(4), 0);
+            v
+        };
+        let ints = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        for (version, format, hash, extra) in [
+            (
+                "2017.1.2p4",
+                17u32,
+                "5d6434c04f879e08410f59355c6dfe0a",
+                0usize,
+            ),
+            ("2019.2.21f1", 19, "ba38e7fa8c2561e09fad219bd4b98f3b", 1), // m_NonModifiableTextures
+        ] {
+            let mut object = text(b"Legacy");
+            // m_PropInfo and m_SubShaders empty, the names, no dependency, m_DisableNoSubshadersMessage
+            object.extend(ints(&[0, 0]));
+            for name in [&b"Legacy/Blit"[..], b"", b""] {
+                object.extend(text(name));
+            }
+            object.extend(ints(&[0, 1]));
+            // platforms, offsets, compressedLengths, decompressedLengths, the blob, no dependency
+            object.extend(ints(&[1, 38, 1, 0, 1, 4, 1, 4, 4, 0x0403_0201, 0]));
+            object.extend(ints(&vec![0; extra]));
+            object.extend(ints(&[1])); // m_ShaderIsBaked
+            let (key, tree) = known_trees()
+                .into_iter()
+                .find(|((_, h), _)| hex(h) == hash)
+                .unwrap();
+            let mut meta = version.as_bytes().to_vec();
+            meta.push(0);
+            meta.extend(ints(&[38]));
+            meta.push(0); // no type trees
+            meta.extend(ints(&[1, 48]));
+            meta.extend([0, 0xff, 0xff]);
+            meta.extend(key.1);
+            meta.extend(ints(&[1]));
+            meta.resize((20 + meta.len()).next_multiple_of(4) - 20, 0);
+            meta.extend(1u64.to_le_bytes());
+            meta.extend(ints(&[0, object.len() as u32, 0]));
+            let mut file = Vec::new();
+            for v in [
+                meta.len() as u32,
+                0x200 + object.len() as u32,
+                format,
+                0x200,
+            ] {
+                file.extend(v.to_be_bytes());
+            }
+            file.extend([0; 4]);
+            file.extend(&meta);
+            file.resize(0x200, 0);
+            file.extend(&object);
+            let read = |trees: &mut Trees| {
+                let mut names = Vec::new();
+                let src = crate::source::MemSource(&file);
+                for_each_object(&src, None, &[CLASS_SHADER], Some(trees), |_, _, o| {
+                    let form = o.get("m_ParsedForm").unwrap();
+                    names.push(form.get("m_Name").unwrap().str());
+                    assert_eq!(o.get("platforms").unwrap().list()[0].int(), Some(38));
+                    assert_eq!(o.get("compressedBlob").unwrap().bytes(), [1, 2, 3, 4]);
+                    assert!(o.get("m_ShaderIsBaked").unwrap().truthy());
+                    Ok(())
+                })
+                .map(|()| names)
+            };
+            assert!(matches!(read(&mut Trees::new()), Err(Failure::NoTree(_))));
+            let mut trees = Trees::from([(key, Some(tree))]);
+            assert_eq!(read(&mut trees).unwrap(), ["Legacy/Blit"], "{version}");
         }
     }
 
@@ -1480,5 +1603,37 @@ mod tests {
         assert!(err_k2.contains(&want), "expected cap error, got: {err_k2}");
         let err_k3 = decomp(&valid_lz4, too_big, 3).unwrap_err().to_string();
         assert!(err_k3.contains(&want), "expected cap error, got: {err_k3}");
+    }
+
+    #[test]
+    fn unity_lz4_rejects_impossible_expansion_ratio() {
+        let valid_lz4 = lz4_flex::block::compress(&[0x42u8; 16]);
+        assert_eq!(lz4(&valid_lz4, 16).unwrap(), [0x42u8; 16]);
+        let err = lz4(&valid_lz4, 100 << 20).unwrap_err().to_string();
+        assert!(
+            err.contains("impossible length"),
+            "expected ratio rejection, got: {err}"
+        );
+        assert!(lz4(&[0u8], 0).unwrap().is_empty());
+        assert!(lz4(&[], 1).unwrap_err().to_string().contains("impossible"));
+    }
+
+    #[test]
+    fn unity_lzma_clamps_dictionary_and_capacity() {
+        let payload = b"UnityFS LZMA payload with clamped dictionary size!".repeat(16);
+        let mut lzma_full = Vec::new();
+        lzma_rs::lzma_compress(&mut &payload[..], &mut lzma_full).unwrap();
+        // Unity LZMA format: 5-byte props + raw stream (without the 8-byte unpacked size)
+        let mut unity_lzma = [&lzma_full[..5], &lzma_full[13..]].concat();
+        // Forge a 4 GiB - 1 dictionary size in props[1..5]
+        unity_lzma[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decomp(&unity_lzma, payload.len(), 1).unwrap(), payload);
+
+        // Truncated LZMA declaring 512 MiB and 4 GiB dict fails quickly without huge allocation.
+        let mut bad = vec![0x5d, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let err = decomp(&bad, 512 << 20, 1).unwrap_err().to_string();
+        assert!(err.starts_with("LZMAError:"), "unexpected error: {err}");
+        bad.truncate(4);
+        assert!(decomp(&bad, 16, 1).is_err());
     }
 }

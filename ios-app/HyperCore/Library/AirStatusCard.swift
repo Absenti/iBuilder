@@ -17,7 +17,7 @@ struct AirStatusCard: View {
                     .foregroundStyle(Theme.text)
                 Spacer(minLength: 6)
                 if let pct = stats.metallibSharePercent {
-                    Text(String(format: "%.1f %%", pct))
+                    Text(String(format: "%.1f %%", locale: .current, pct))
                         .font(Theme.display(13, .bold))
                         .foregroundStyle(accent)
                 }
@@ -31,7 +31,7 @@ struct AirStatusCard: View {
                     .fixedSize(horizontal: false, vertical: true)
 
             case .mslOnly(let total):
-                Text("Compilé en source Metal (.metal) sur cet appareil (\(total) shaders). Active l'émission AIR pour mesurer la part .metallib locale.")
+                Text("Compilé en source Metal (.metal) sur cet appareil (\(total) shaders). Active « Compilateur AIR automatique » dans Réglages, puis reconstruis le jeu, pour mesurer la part .metallib locale.")
                     .font(Theme.body(12))
                     .foregroundStyle(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)

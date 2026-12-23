@@ -270,3 +270,335 @@ enum AppLanguageLogic {
         return n.prefix(1).uppercased() + n.dropFirst()
     }
 }
+
+/// Multi-account slot (`DM_USER`, `user` row of settings.tsv) and explicit LAN peer IPv4 list
+/// (`DM_LAN_PEERS`, `lan_peers` row of settings.tsv). Pure: in the logic tests.
+enum LanPeersLogic {
+    static let key = "lan_peers"
+    static let userKey = "user"
+    static let userSlots = ["1", "2", "3", "4", "5", "6", "7", "8"]
+
+    /// Validates and normalizes a `DM_LAN_PEERS` list (comma, semicolon, or whitespace separated IPv4s,
+    /// matching `settings.rs::normalize_lan_peers`). Returns `nil` when empty or any entry is not valid IPv4.
+    static func normalize(_ raw: String) -> String? {
+        let tokens = raw.split { $0 == "," || $0 == ";" || $0.isWhitespace }.map(String.init)
+        guard !tokens.isEmpty else { return nil }
+        var out: [String] = []
+        out.reserveCapacity(tokens.count)
+        for token in tokens {
+            guard isValidIPv4(token) else { return nil }
+            out.append(token)
+        }
+        return out.joined(separator: ",")
+    }
+
+    static func isValidIPv4(_ s: String) -> Bool {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3, p.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+            if p.count > 1, p.first == "0" { return false }
+            guard let n = Int(p), (0...255).contains(n) else { return false }
+        }
+        return true
+    }
+}
+
+/// Local multi-account registry (`<DM_SAVE>.users`) and per-account save layout
+/// (`save` for slot 1, `save_user2`..`save_user8` for slots 2..8), matching `nxnative`
+/// (`dm/host/hle_account_users.c`). Pure: in the logic tests.
+enum AccountUsersLogic {
+    static let maxUsers = 8
+    static let maxNickBytes = 32
+
+    struct Registry: Equatable {
+        /// Bitmask of registered slots (bit `i` = slot `i + 1`). Bit 0 (user 1) is always set.
+        var mask: UInt8
+        /// Optional custom UTF-8 nicknames keyed by 1-based slot (`1...8`).
+        var nicknames: [Int: String]
+
+        static let defaultSingle = Registry(mask: 1, nicknames: [:])
+
+        func isRegistered(_ slot: Int) -> Bool {
+            guard (1...maxUsers).contains(slot) else { return false }
+            return (mask & (1 << (slot - 1))) != 0
+        }
+    }
+
+    static func isValidNickname(_ nick: String) -> Bool {
+        let bytes = Array(nick.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxNickBytes else { return false }
+        if bytes.first == 0x20 || bytes.last == 0x20 { return false }
+        return !bytes.contains { $0 < 0x20 || $0 == 0x7f }
+    }
+
+    static func defaultNickname(for slot: Int) -> String {
+        slot <= 1 ? "Player" : "Player \(slot)"
+    }
+
+    static func displayName(for slot: Int, in registry: Registry) -> String {
+        if let custom = registry.nicknames[slot], !custom.isEmpty { return custom }
+        return defaultNickname(for: slot)
+    }
+
+    static func saveDirName(for slot: Int) -> String {
+        (2...maxUsers).contains(slot) ? "save_user\(slot)" : "save"
+    }
+
+    static let allSaveDirNames: [String] = ["save"] + (2...maxUsers).map { "save_user\($0)" }
+
+    /// The accounts whose save folder exists (`exists` answers for a folder name of `allSaveDirNames`), ascending.
+    static func saveSlots(present exists: (String) -> Bool) -> [Int] {
+        (1...maxUsers).filter { exists(saveDirName(for: $0)) }
+    }
+
+    /// The accounts the Saves screen lists for one game: the active one first (even without a save: its import stays reachable),
+    /// then every other account that has a save, ascending.
+    static func savesListSlots(active: Int, withSave: [Int]) -> [Int] {
+        let a = (1...maxUsers).contains(active) ? active : 1
+        return [a] + withSave.filter { $0 != a && (1...maxUsers).contains($0) }.sorted()
+    }
+
+    static func snapshotsFolderName(titleID: String, slot: Int) -> String {
+        (2...maxUsers).contains(slot) ? "\(titleID)_user\(slot)" : titleID
+    }
+
+    /// The account slot a snapshots folder belongs to (`<TID>` → 1, `<TID>_userN` → N); 1 for any other name.
+    static func slot(ofSnapshotsFolder name: String) -> Int {
+        guard let r = name.range(of: "_user", options: .backwards), let n = Int(name[r.upperBound...]),
+              (2...maxUsers).contains(n) else { return 1 }
+        return n
+    }
+
+    /// Parses `<DM_SAVE>.users` (`nxnative-users-1` or `nxnative-users-2` + `name <1..8> <utf8>`).
+    static func parse(_ text: String) -> Registry? {
+        guard !text.isEmpty, !text.utf8.contains(0) else { return nil }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let rawFirst = lines.first else { return nil }
+        let first = rawFirst.hasSuffix("\r") ? String(rawFirst.dropLast()) : rawFirst
+        guard !first.isEmpty, first.utf8.count < 256 else { return nil }
+
+        let version: Int
+        let rest: Substring
+        if first.hasPrefix("nxnative-users-1 ") {
+            version = 1
+            rest = first.dropFirst("nxnative-users-1 ".count)
+        } else if first.hasPrefix("nxnative-users-2 ") {
+            version = 2
+            rest = first.dropFirst("nxnative-users-2 ".count)
+        } else {
+            return nil
+        }
+        let hexTok = rest.trimmingCharacters(in: .whitespaces)
+        guard !hexTok.isEmpty, !hexTok.contains(where: \.isWhitespace),
+              let maskInt = UInt32(hexTok, radix: 16),
+              (maskInt & 1) != 0, maskInt < (1 << maxUsers) else { return nil }
+        let mask = UInt8(maskInt)
+
+        var nicks: [Int: String] = [:]
+        var seen: UInt8 = 0
+        // Reject internal blank lines identically to host `hle_account_users.c::users_parse_buf`;
+        // only a trailing newline after the last line is ignored.
+        var tail = Array(lines.dropFirst())
+        if tail.last == "" { tail.removeLast() }
+        for rawLine in tail {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            guard !line.isEmpty, version >= 2, line.utf8.count < 256 else { return nil }
+            guard line.hasPrefix("name ") else { return nil }
+            let afterPrefix = String(line.dropFirst(5))
+            let chars = Array(afterPrefix)
+            guard chars.count >= 3, let slot = Int(String(chars[0])), (1...maxUsers).contains(slot),
+                  chars[1] == " " else { return nil }
+            let bit: UInt8 = 1 << (slot - 1)
+            guard (mask & bit) != 0, (seen & bit) == 0 else { return nil }
+            let nick = String(chars.dropFirst(2))
+            guard isValidNickname(nick) else { return nil }
+            nicks[slot] = nick
+            seen |= bit
+        }
+        return Registry(mask: mask, nicknames: nicks)
+    }
+
+    /// Formats the registry identically to `hle_account_users.c::users_persist_locked`.
+    static func format(_ registry: Registry) -> String {
+        let mask = registry.mask | 1
+        let activeNicks: [(Int, String)] = (1...maxUsers).compactMap { slot in
+            guard (mask & (1 << (slot - 1))) != 0,
+                  let nick = registry.nicknames[slot], isValidNickname(nick) else { return nil }
+            return (slot, nick)
+        }
+        let version = activeNicks.isEmpty ? 1 : 2
+        var out = String(format: "nxnative-users-%d %02x\n", version, mask)
+        for (slot, nick) in activeNicks {
+            out += "name \(slot) \(nick)\n"
+        }
+        return out
+    }
+
+    static func registryURL(gameDir: URL) -> URL {
+        gameDir.appendingPathComponent("save.users")
+    }
+
+    /// Reads `<gameDir>/save.users`. Returns `.defaultSingle` when absent, `nil` when corrupt/unreadable.
+    static func readRegistry(gameDir: URL) -> Registry? {
+        let url = registryURL(gameDir: gameDir)
+        guard FileManager.default.fileExists(atPath: url.path) else { return .defaultSingle }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return parse(text)
+    }
+
+    /// Registers `slot` (`1...8`) in `<gameDir>/save.users` and creates `save_user<slot>/` for slots 2..8.
+    /// Never overwrites a corrupt `save.users`.
+    @discardableResult
+    static func registerSlot(_ slot: Int, in gameDir: URL) -> Bool {
+        guard (1...maxUsers).contains(slot) else { return false }
+        let fm = FileManager.default
+        guard var reg = readRegistry(gameDir: gameDir) else { return false }
+        let bit: UInt8 = 1 << (slot - 1)
+        if (reg.mask & bit) == 0 {
+            reg.mask |= bit
+            do {
+                try fm.createDirectory(at: gameDir, withIntermediateDirectories: true)
+                try format(reg).write(to: registryURL(gameDir: gameDir), atomically: true, encoding: .utf8)
+            } catch {
+                return false
+            }
+        }
+        if slot > 1 {
+            try? fm.createDirectory(at: gameDir.appendingPathComponent(saveDirName(for: slot), isDirectory: true),
+                                    withIntermediateDirectories: true)
+        }
+        return true
+    }
+
+    /// Sets or clears (`nil` / empty) the custom nickname for `slot` (`1...8`) in `<gameDir>/save.users`.
+    /// Registers the slot if needed. Never overwrites a corrupt `save.users`.
+    @discardableResult
+    static func setNickname(_ nickname: String?, for slot: Int, in gameDir: URL) -> Bool {
+        guard (1...maxUsers).contains(slot) else { return false }
+        let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty, !isValidNickname(trimmed) { return false }
+        guard var reg = readRegistry(gameDir: gameDir) else { return false }
+        reg.mask |= (1 << (slot - 1))
+        if trimmed.isEmpty {
+            reg.nicknames.removeValue(forKey: slot)
+        } else {
+            reg.nicknames[slot] = trimmed
+        }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: gameDir, withIntermediateDirectories: true)
+            if slot > 1 {
+                try? fm.createDirectory(at: gameDir.appendingPathComponent(saveDirName(for: slot), isDirectory: true),
+                                        withIntermediateDirectories: true)
+            }
+            try format(reg).write(to: registryURL(gameDir: gameDir), atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Unpacked console dump and Switch 2 KaiDump folder detection (`hc_vfs::dump::is_dump`) and
+/// `ibuilder_dump_inspect` output parser. Pure: in the logic tests.
+enum DumpFolderLogic {
+    struct DumpInfo: Equatable {
+        let titleId: String
+        let updates: [UInt32]
+        let dlcCount: Int
+        let isKaiDump: Bool
+    }
+
+    private static func hasCode(_ dir: URL) -> Bool {
+        var isDir: ObjCBool = false
+        let npdm = dir.appendingPathComponent("exefs").appendingPathComponent("main.npdm")
+        return FileManager.default.fileExists(atPath: npdm.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    private static func hasRomfs(_ dir: URL) -> Bool {
+        var isDir: ObjCBool = false
+        let romfs = dir.appendingPathComponent("romfs")
+        return FileManager.default.fileExists(atPath: romfs.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    private static func isVersion(_ dir: URL) -> Bool {
+        hasCode(dir) && hasRomfs(dir)
+    }
+
+    private static func updateDirs(_ folder: URL) -> [URL] {
+        let fm = FileManager.default
+        let u = folder.appendingPathComponent("updates")
+        guard let entries = try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        return entries.filter { entry in
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            let name = entry.lastPathComponent
+            return isDir && !name.isEmpty && name.allSatisfy({ $0.isASCII && $0.isNumber }) && UInt32(name) != nil
+        }
+    }
+
+    /// The `ACI0` program id of a `main.npdm`, as `hc_vfs::dump::parse_npdm_program_id`: nil when it is not an NPDM
+    /// (magic `META`, header 0x80 bytes) or its ACI0 section (offset/size at 0x70/0x74, >= 0x18 bytes) is out of range.
+    static func npdmProgramId(_ data: Data) -> UInt64? {
+        let b = [UInt8](data)
+        guard b.count >= 0x80, b[0] == 0x4D, b[1] == 0x45, b[2] == 0x54, b[3] == 0x41 else { return nil }
+        func le32(_ o: Int) -> Int { Int(b[o]) | Int(b[o + 1]) << 8 | Int(b[o + 2]) << 16 | Int(b[o + 3]) << 24 }
+        let off = le32(0x70), size = le32(0x74)
+        let (end, overflow) = off.addingReportingOverflow(size)
+        guard !overflow, off >= 0x80, size >= 0x18, end <= b.count,
+              b[off] == 0x41, b[off + 1] == 0x43, b[off + 2] == 0x49, b[off + 3] == 0x30 else { return nil }
+        return (0..<8).reduce(UInt64(0)) { $0 | UInt64(b[off + 0x10 + $1]) << (8 * UInt64($1)) }
+    }
+
+    private static func programId(_ dir: URL) -> UInt64? {
+        let npdm = dir.appendingPathComponent("exefs").appendingPathComponent("main.npdm")
+        return (try? Data(contentsOf: npdm, options: .mappedIfSafe)).flatMap(npdmProgramId)
+    }
+
+    /// A Switch 2 Edition KaiDump as the engine takes it (`hc_vfs::dump::discover_kaidump_programs`): `game_switch1/` and
+    /// `game_switch2/` both whole versions, with readable `main.npdm` whose program index is 0 for the first and not 0 for the second.
+    static func isKaiDump(_ folder: URL) -> Bool {
+        let s1 = folder.appendingPathComponent("game_switch1")
+        let s2 = folder.appendingPathComponent("game_switch2")
+        guard isVersion(s1), isVersion(s2), let id1 = programId(s1), let id2 = programId(s2) else { return false }
+        return id1 & 0xFFF == 0 && id2 & 0xFFF != 0
+    }
+
+    /// Mirrors `hc_vfs::dump::is_dump`: true for `base/` + romfs, flat `exefs/`+`romfs/`,
+    /// `updates/<ver>/` with code+romfs, or Switch 2 KaiDump (`game_switch1/` + `game_switch2/`, valid `main.npdm`).
+    static func isDumpFolder(_ folder: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        if isKaiDump(folder) { return true }
+        let ups = updateDirs(folder)
+        let baseDir = folder.appendingPathComponent("base")
+        if hasCode(baseDir) {
+            return hasRomfs(baseDir) || ups.contains(where: hasRomfs)
+        }
+        if isVersion(folder) { return true }
+        return ups.contains(where: isVersion)
+    }
+
+    /// Parses the `key=value\n` output of `ibuilder_dump_inspect`.
+    static func parseInspectOutput(_ text: String) -> DumpInfo? {
+        var map: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                map[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                    String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard let tid = map["title_id"], tid.count == 16, tid.allSatisfy(\.isHexDigit) else { return nil }
+        let updates = (map["updates"] ?? "")
+            .split(separator: ",")
+            .compactMap { UInt32($0.trimmingCharacters(in: .whitespaces)) }
+        let dlcCount = Int(map["dlc_count"] ?? "0") ?? 0
+        let isKaiDump = map["kaidump"] == "1"
+        return DumpInfo(titleId: tid.uppercased(), updates: updates, dlcCount: dlcCount, isKaiDump: isKaiDump)
+    }
+}

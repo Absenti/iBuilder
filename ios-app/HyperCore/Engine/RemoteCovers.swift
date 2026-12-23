@@ -15,6 +15,8 @@ import ImageIO
 /// `Documents/.covers/<key>.jpg` and what each read said in `Documents/.covers/outcomes.tsv` (source, remote path, size, outcome, why), so a game is not read again
 /// until its size changes (a failure is tried again once per launch; « needs keys » once `prod.keys` is there).  One session per source for the whole pass, off the main thread,
 /// after the listing.  Nothing here runs before the user added a source.
+///
+/// The same read says which title each file is (`fileTitleId`): an update whose name carries no id is not listed as a second copy of its game.
 @MainActor
 final class RemoteCovers: ObservableObject {
     static let shared = RemoteCovers()
@@ -22,7 +24,7 @@ final class RemoteCovers: ObservableObject {
     nonisolated static let exts: Set<String> = ["nsp", "xci", "nsz", "xcz", "nup"]
 
     @Published private(set) var revision: Int = 0
-    private var running = false
+    private(set) var running = false
     /// The cancel flag and the source of the read in flight (`cancelRunning`).
     private var runningCancel: CancelFlag?
     private var runningSourceId: String?
@@ -38,6 +40,7 @@ final class RemoteCovers: ObservableObject {
     private var memory = BoundedDataCache(costLimit: 64 << 20, countLimit: 600)
     private var missingCache = Set<String>()
     private var archCache: [String: (size: Int64, arch: String, build: String)] = [:]
+    private var idCache: [String: (size: Int64, id: String)] = [:]
     private var archLoaded = false
 
     nonisolated static var dir: URL { Engine.documents.appendingPathComponent(".covers", isDirectory: true) }
@@ -127,14 +130,22 @@ final class RemoteCovers: ObservableObject {
     /// Persists cover artwork for a downloaded or locally imported archive file.
     func persistCover(_ data: Data, forFileName name: String, notify: Bool = true) {
         guard !data.isEmpty, !name.isEmpty else { return }
-        let data = data.count > Self.shrinkAbove ? (Self.shrunk(data) ?? data) : data
         let k = Self.localKey(forFileName: name)
         memory[k] = data
         missingCache.remove(k)
         let outURL = Self.dir.appendingPathComponent(k + ".jpg")
+        let shouldShrink = data.count > Self.shrinkAbove
         Task.detached(priority: .utility) {
+            let finalData = shouldShrink ? (Self.shrunk(data) ?? data) : data
             try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
-            try? data.write(to: outURL, options: .atomic)
+            try? finalData.write(to: outURL, options: .atomic)
+            if shouldShrink, finalData.count < data.count {
+                await MainActor.run {
+                    if RemoteCovers.shared.memory[k] == data {
+                        RemoteCovers.shared.memory[k] = finalData
+                    }
+                }
+            }
         }
         if notify {
             revision &+= 1
@@ -236,7 +247,10 @@ final class RemoteCovers: ObservableObject {
 
     /// `probed` is false for a row written before the arch column existed (4 columns): its game was never probed for the CPU architecture,
     /// so a base game with such a row is read once more (see `scan`) instead of downloading a 32-bit game without the confirmation.
-    private struct Outcome { var status: String; var size: Int64; var why: String; var arch: String = ""; var probed = true; var build = "" }
+    /// `idAsked` is false for a row written before the file was asked its title id (6 columns): one whose name does not settle it is read once more.
+    /// `ticketV2` is false for rows written before the C2-G-1.8 / C2-C-1.18 ticket-offset and rights-id fixes:
+    /// legacy `"none"` rows (and `.nsp` rows without arch/fileId) are re-probed once when `prod.keys` is present.
+    private struct Outcome { var status: String; var size: Int64; var why: String; var arch: String = ""; var probed = true; var build = ""; var fileId = ""; var idAsked = true; var ticketV2 = true }
 
     nonisolated private static func loadOutcomes() -> [String: Outcome] {
         guard let text = try? String(contentsOf: outcomesURL, encoding: .utf8) else { return [:] }
@@ -244,31 +258,48 @@ final class RemoteCovers: ObservableObject {
         for line in text.split(separator: "\n") where !line.hasPrefix("#") {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             if f.count >= 4, let size = Int64(f[2]) {
-                out[f[0]] = Outcome(status: f[1], size: size, why: f[3], arch: f.count > 4 ? f[4] : "", probed: f.count > 4, build: f.count > 5 ? f[5] : "")
+                out[f[0]] = Outcome(status: f[1], size: size, why: f[3], arch: f.count > 4 ? f[4] : "", probed: f.count > 4, build: f.count > 5 ? f[5] : "",
+                                    fileId: f.count > 6 ? f[6] : "", idAsked: f.count > 6, ticketV2: f.count > 7 && f[7] == "1")
             }
         }
         return out
     }
 
     nonisolated private static func saveOutcomes(_ o: [String: Outcome]) {
-        var text = "# covers read before the download: key, outcome, size, why, arch, main build id (32-bit games)\n"
+        var text = "# covers read before the download: key, outcome, size, why, arch, main build id (32-bit games), title id read in the file, ticket_v2\n"
         for (k, v) in o.sorted(by: { $0.key < $1.key }) {
             let cleanWhy = v.why.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
-            // a legacy row keeps its 4 columns so it is still known as never probed after another pass rewrites the list
-            text += v.probed ? "\(k)\t\(v.status)\t\(v.size)\t\(cleanWhy)\t\(v.arch)\t\(v.build)\n" : "\(k)\t\(v.status)\t\(v.size)\t\(cleanWhy)\n"
+            // a legacy row keeps its 4 (or 6 / 7) columns so it is still known as never probed (or never asked its id / pre-ticketV2) after another pass rewrites the list
+            text += "\(k)\t\(v.status)\t\(v.size)\t\(cleanWhy)"
+            if v.probed { text += "\t\(v.arch)\t\(v.build)" }
+            if v.probed, v.idAsked { text += "\t\(v.fileId)" }
+            if v.probed, v.idAsked, v.ticketV2 { text += "\t1" }
+            text += "\n"
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? text.write(to: outcomesURL, atomically: true, encoding: .utf8)
     }
 
+    /// Fills `archCache` and `idCache` from the outcomes of earlier launches, once.
+    private func loadCaches() {
+        guard !archLoaded else { return }
+        archLoaded = true
+        for (ok, ov) in Self.loadOutcomes() {
+            if !ov.arch.isEmpty { archCache[ok] = (ov.size, ov.arch, ov.build) }
+            if !ov.fileId.isEmpty { idCache[ok] = (ov.size, ov.fileId) }
+        }
+    }
+
+    /// The title id read in the remote file itself (`ibuilder_file_title_id`), if known for its current size.
+    func fileTitleId(for r: RemoteFile) -> String? {
+        loadCaches()
+        guard let entry = idCache[Self.key(r)], entry.size == r.size else { return nil }
+        return entry.id
+    }
+
     /// Cached CPU architecture (`"arm32"` / `"arm64"`) read from the remote file's `main.npdm`, if known for its current size.
     func remoteArch(for r: RemoteFile) -> String? {
-        if !archLoaded {
-            archLoaded = true
-            for (ok, ov) in Self.loadOutcomes() where !ov.arch.isEmpty {
-                archCache[ok] = (ov.size, ov.arch, ov.build)
-            }
-        }
+        loadCaches()
         guard let entry = archCache[Self.key(r)], entry.size == r.size, !entry.arch.isEmpty else { return nil }
         return entry.arch
     }
@@ -288,7 +319,9 @@ final class RemoteCovers: ObservableObject {
     nonisolated static func arm32ProfileText(titleId: String) -> String? {
         let id = titleId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard id.count == 16 else { return nil }
+        // C2-G-1.24: installed OTA profile packs take precedence ahead of profile-derived, bundle, and profiles-cache.
         let candidates = [
+            Engine.documents.appendingPathComponent("profile-packs/\(id)/game.tsv"),
             Engine.documents.appendingPathComponent("profile-derived/\(id)/game.tsv"),
             Bundle.main.bundleURL.appendingPathComponent("dm/games/\(id)/game.tsv"),
             Engine.documents.appendingPathComponent("profiles-cache/\(id)/game.tsv"),
@@ -324,7 +357,9 @@ final class RemoteCovers: ObservableObject {
     nonisolated static func knownGameTable(titleId: String) -> String? {
         let id = titleId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard id.count == 16 else { return nil }
+        // C2-G-1.24: installed OTA profile packs take precedence ahead of bundle and profiles-cache.
         return [
+            Engine.documents.appendingPathComponent("profile-packs/\(id)/game.tsv"),
             Bundle.main.bundleURL.appendingPathComponent("dm/games/\(id)/game.tsv"),
             Engine.documents.appendingPathComponent("profiles-cache/\(id)/game.tsv"),
         ].lazy.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.first
@@ -388,7 +423,13 @@ final class RemoteCovers: ObservableObject {
             guard Self.exts.contains(ext), !r.placeholder, !localNames.contains(r.name.lowercased()) else { continue }
             let k = Self.key(r)
             // read before the arch probe existed: a base game (or an unknown title) is read once more for its CPU architecture
-            let reprobe = outcomes[k].map { !$0.probed && $0.size == r.size } == true && ext != "nup" && Self.mayBeBaseGame(r)
+            // read before the app asked the file its title: one whose name leaves a doubt is read once more too (once per launch when it fails)
+            // C2-C-1.18 / C2-G-1.8: rows written before the ticket-offset / rights-id fix with "none" (or .nsp missing arch/fileId) are re-probed once when prod.keys is present
+            let old = outcomes[k].flatMap { $0.size == r.size ? $0 : nil }
+            let legacyTicketRetry = old.map { !$0.ticketV2 && ($0.status == "none" || (ext == "nsp" && ($0.arch.isEmpty || $0.fileId.isEmpty))) } == true
+            let reprobe = ext != "nup" && (old.map { !$0.probed } == true && Self.mayBeBaseGame(r)
+                || old.map { !$0.idAsked } == true && haveKeys && Self.nameLeavesDoubt(r) && !triedThisLaunch.contains(k)
+                || legacyTicketRetry && haveKeys && !triedThisLaunch.contains(k))
             if !reprobe, fm.fileExists(atPath: Self.dir.appendingPathComponent(k + ".jpg").path), outcomes[k]?.size == r.size { continue }
             if !reprobe, let o = outcomes[k], o.size == r.size {
                 switch o.status {
@@ -424,12 +465,17 @@ final class RemoteCovers: ObservableObject {
         return false
     }
 
+    /// Whether only the file can tell which title `r` is (`CompanionChoiceLogic.nameLeavesDoubt`), by its name and the one a LAN server serves it under.
+    nonisolated static func nameLeavesDoubt(_ r: RemoteFile) -> Bool {
+        [r.name, r.payload ?? r.name].contains { CompanionChoiceLogic.nameLeavesDoubt($0, titleId: r.payload == nil ? FolderScan.titleId(in: r.name) : r.titleId) }
+    }
+
     nonisolated private static func extOf(_ r: RemoteFile, _ src: GameSource) -> String {
         let name = src.kind == .lan ? (r.payload ?? r.name) : r.name
         return (name as NSString).pathExtension.lowercased()
     }
 
-    private struct Line { var key: String; var status: String; var bytes: Int64; var requests: Int; var title: String; var message: String; var arch: String; var build: String }
+    private struct Line { var key: String; var status: String; var bytes: Int64; var requests: Int; var title: String; var message: String; var arch: String; var build: String; var fileId: String }
 
     /// The batch, in one session.  Returns the result lines, or a failure for the session itself.
     nonisolated private static func read(_ src: GameSource, todo: [(RemoteFile, String)], keysPath: String, secret: String?, passphrase: String?,
@@ -498,7 +544,9 @@ final class RemoteCovers: ObservableObject {
                 guard f.count >= 6 else { continue }
                 let arch = f.count >= 7 ? f[6] : ""
                 let build = f.count >= 8 ? f[7] : ""
-                lines.append(Line(key: f[0], status: f[1], bytes: Int64(f[2]) ?? 0, requests: Int(f[3]) ?? 0, title: f[4], message: f[5], arch: arch, build: build))
+                let fileId = f.count >= 9 ? f[8] : ""
+                lines.append(Line(key: f[0], status: f[1], bytes: Int64(f[2]) ?? 0, requests: Int(f[3]) ?? 0, title: f[4], message: f[5], arch: arch, build: build,
+                                  fileId: fileId))
             }
             return .success(lines)
         }
@@ -518,17 +566,44 @@ final class RemoteCovers: ObservableObject {
         runningSourceId = nil
         var outcomes = Self.loadOutcomes()
         var landed = 0
+        var newIds = false
         switch result {
         case .failure(let e):
             RunJournal.app("couvertures (\(src.name)) : lecture impossible : \(e.text) (réessayé au prochain lancement)")
-            for (r, _) in todo { outcomes[Self.key(r)] = Outcome(status: "failed", size: r.size, why: e.text) }
+            for (r, _) in todo {
+                // a file read before and only asked its id again keeps what it said, and is asked at the next launch
+                if let old = outcomes[Self.key(r)], old.size == r.size, old.status != "failed" { continue }
+                outcomes[Self.key(r)] = Outcome(status: "failed", size: r.size, why: e.text, idAsked: false, ticketV2: false)
+            }
         case .success(let lines):
             let byKey = Dictionary(lines.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
             for (r, _) in todo {
                 let k = Self.key(r)
                 guard let l = byKey[k] else { continue }   // cancelled before this game
-                outcomes[k] = Outcome(status: l.status, size: r.size, why: l.message, arch: l.arch, build: l.build)
+                let prev = outcomes[k].flatMap { $0.size == r.size ? $0 : nil }
+                // C2-K.1: a re-probe that fails or hits budget must never overwrite a prior valid cover/outcome.
+                if (l.status == "failed" || l.status == "budget"), let prev, prev.status == "icon" || prev.status == "none" {
+                    let fileId = l.fileId.isEmpty ? prev.fileId : l.fileId
+                    let arch = l.arch.isEmpty ? prev.arch : l.arch
+                    let build = l.build.isEmpty ? prev.build : l.build
+                    outcomes[k] = Outcome(status: prev.status, size: prev.size, why: prev.why, arch: arch,
+                                          probed: prev.probed || !arch.isEmpty, build: build, fileId: fileId,
+                                          idAsked: prev.idAsked || !fileId.isEmpty, ticketV2: prev.ticketV2)
+                } else {
+                    // a read cut short says nothing against the id/arch read before
+                    let fileId = l.fileId.isEmpty ? (prev?.fileId ?? "") : l.fileId
+                    let arch = l.arch.isEmpty ? (prev?.arch ?? "") : l.arch
+                    let build = l.build.isEmpty ? (prev?.build ?? "") : l.build
+                    outcomes[k] = Outcome(status: l.status, size: r.size, why: l.message, arch: arch, build: build,
+                                          fileId: fileId, idAsked: l.status != "failed" || !fileId.isEmpty,
+                                          ticketV2: l.status != "failed")
+                }
                 if !l.arch.isEmpty { archCache[k] = (r.size, l.arch, l.build) }
+                if !l.fileId.isEmpty, idCache[k]?.id != l.fileId || idCache[k]?.size != r.size {
+                    idCache[k] = (r.size, l.fileId)
+                    newIds = true
+                    if l.fileId != r.titleId?.uppercased() { RunJournal.app("identifiant lu dans le fichier : \(r.name) → \(l.fileId)") }
+                }
                 memory[k] = nil
                 missingCache.remove(k)
                 let cost = "lu en \(l.requests) requête\(l.requests > 1 ? "s" : ""), \(fileByteText(l.bytes))"
@@ -542,6 +617,7 @@ final class RemoteCovers: ObservableObject {
             }
         }
         Self.saveOutcomes(outcomes)
+        if newIds { SourceStore.shared.noteFileIds() }
         if landed > 0 {
             revision &+= 1
             NotificationCenter.default.post(name: SourceStore.landed, object: nil)

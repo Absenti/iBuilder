@@ -31,8 +31,10 @@ mod ooz;
 pub use crate::ooz::error::OozError;
 pub use crate::ooz::Extractor;
 
+#[cfg(all(feature = "x86_sse", any(target_arch = "x86", target_arch = "x86_64")))]
+pub use crate::decoder::huffman::reverse_x86;
 #[cfg(feature = "x86_sse")]
-pub use crate::decoder::huffman::{reverse_naive, reverse_portable, reverse_x86};
+pub use crate::decoder::huffman::{reverse_naive, reverse_portable};
 
 #[cfg(test)]
 mod tests {
@@ -49,7 +51,9 @@ mod tests {
             (seed >> 33) as u32
         };
         let headers = [0x8C, 0xCC, 0x0C, 0x4C];
-        let types = [0x06, 0x0A, 0x0C, 0x86, 0x8A, 0x8C];
+        let types = [
+            0x02, 0x05, 0x06, 0x0A, 0x0B, 0x0C, 0x82, 0x85, 0x86, 0x8A, 0x8B, 0x8C,
+        ];
         for i in 0..20000u32 {
             let len = match i % 4 {
                 0 => (next() % 16) as usize,
@@ -101,10 +105,15 @@ mod tests {
             }
             let mut input = Vec::with_capacity(payload.len() + 5);
             input.push(headers[(next() % 4) as usize]);
-            input.push(types[(next() % 6) as usize]);
+            let dt = types[(next() as usize) % types.len()];
+            input.push(dt);
             if next() % 4 != 0 && !payload.is_empty() && payload.len() <= 0x3FFFF {
                 // quantum header: compressed size - 1, so the whole payload reaches the decoder
-                input.extend_from_slice(&((payload.len() - 1) as u32).to_be_bytes()[1..]);
+                if matches!(dt & 0x7F, 0x02 | 0x05 | 0x0B) && payload.len() <= 0x3FFF {
+                    input.extend_from_slice(&((payload.len() - 1) as u16).to_be_bytes());
+                } else {
+                    input.extend_from_slice(&((payload.len() - 1) as u32).to_be_bytes()[1..]);
+                }
             }
             input.extend_from_slice(&payload);
             let out_len = match next() % 4 {
@@ -157,5 +166,57 @@ mod tests {
         assert!(Extractor::new()
             .read_from_slice(&stream, &mut rec_out)
             .is_err());
+    }
+
+    #[test]
+    fn decodes_lzna_and_bitknit_blocks() {
+        // Stored blocks (0xCC = restart + uncompressed) for LZB16 (0x02), LZNA (0x05) and BitKnit (0x0B)
+        let raw: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(13) ^ 0x5A).collect();
+        for codec in [0x02u8, 0x05, 0x0B] {
+            let mut stored = vec![0xCC, codec];
+            stored.extend_from_slice(&raw);
+            let mut out = vec![0u8; raw.len()];
+            let n = Extractor::new()
+                .read_from_slice(&stored, &mut out)
+                .unwrap_or_else(|e| panic!("codec {codec:#x} stored failed: {e:?}"));
+            assert_eq!(n, raw.len());
+            assert_eq!(out, raw);
+
+            // Small-block memset quantum: 0x8C <codec>, u16 BE (1 << 14) | 0x3FFF = 0x7FFF, fill byte
+            let memset = [0x8C, codec, 0x7F, 0xFF, 0xA5];
+            let mut out = vec![0u8; 64];
+            let n = Extractor::new()
+                .read_from_slice(&memset, &mut out)
+                .unwrap_or_else(|e| panic!("codec {codec:#x} memset failed: {e:?}"));
+            assert_eq!(n, 64);
+            assert!(out.iter().all(|&b| b == 0xA5));
+
+            // Small-block uncompressed quantum: 0x8C <codec>, u16 BE (2 << 14) | 0x3FFF = 0xBFFF, raw bytes
+            let mut uncomp = vec![0x8C, codec, 0xBF, 0xFF];
+            uncomp.extend_from_slice(&raw);
+            let mut out = vec![0u8; raw.len()];
+            let n = Extractor::new()
+                .read_from_slice(&uncomp, &mut out)
+                .unwrap_or_else(|e| panic!("codec {codec:#x} uncomp failed: {e:?}"));
+            assert_eq!(n, raw.len());
+            assert_eq!(out, raw);
+        }
+
+        // Compressed LZB16 (0x02) quantum: 4 literals "ABCD" + match(len=4, dist=4) => "ABCDABCD"
+        let lzb16_stream = [
+            0x8C, 0x02, 0x00, 0x06, 0x04, b'A', b'B', b'C', b'D', 0x04, 0x00,
+        ];
+        let mut lzb16_out = [0u8; 8];
+        let n = Extractor::new()
+            .read_from_slice(&lzb16_stream, &mut lzb16_out)
+            .expect("compressed LZB16 quantum failed");
+        assert_eq!(n, 8);
+        assert_eq!(&lzb16_out, b"ABCDABCD");
+
+        // Malformed whole-match distance varint with many continuation bytes must fail without panicking
+        let mut bad_wm = vec![0x8C, 0x05, 0x3F, 0xFF, 0x00, 0x01];
+        bad_wm.extend_from_slice(&[0x01; 32]);
+        let mut out = vec![0u8; 64];
+        assert!(Extractor::new().read_from_slice(&bad_wm, &mut out).is_err());
     }
 }

@@ -247,7 +247,7 @@ fn monolith_s1_rule() -> Rule {
         alias_only: false,
         fps_60: false,
         dynamic: Some(DynamicRule::Located {
-            locate: ("locate_monolith_region_lock", "cc79dca3470a2e93"),
+            locate: ("locate_monolith_region_lock", "f66e5ee29b08b691"),
         }),
     }
 }
@@ -260,7 +260,7 @@ fn monolith_s2_rule() -> Rule {
         alias_only: false,
         fps_60: false,
         dynamic: Some(DynamicRule::Located {
-            locate: ("locate_monolith_region_lock_s2", "32a94e289ab3e941"),
+            locate: ("locate_monolith_region_lock_s2", "ae23e9dab9ea79e3"),
         }),
     }
 }
@@ -900,8 +900,13 @@ fn rule5_mario_tennis_match_absent_and_truncated() {
 // ============================================================================
 
 fn engine_dm() -> Option<PathBuf> {
-    let dm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/engine-sync/base-next/dm");
-    (dm.join("tools/engine_patches.py").is_file() && dm.join("games").is_dir()).then_some(dm)
+    // the engine that is shipped first: `base-next` may be the copy of an older one
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    ibuilder_testkit::local_env("IBUILDER_ENGINE_DM")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(["host-work-next/engine/dm", "engine-sync/base-next/dm"].map(|d| target.join(d)))
+        .find(|dm| dm.join("tools/engine_patches.py").is_file() && dm.join("games").is_dir())
 }
 
 /// Verify `gen_patch_tables.py` generates valid `DynamicRule` entries with the exact names and
@@ -1129,4 +1134,106 @@ print(json.dumps([[o, a, b, w] for o, a, b, w in cuts], ensure_ascii=False))
             "{tag}: Rust vs Python cuts differ"
         );
     }
+}
+
+// ============================================================================
+// Frostbite 2 GiB virtual arenas (engine-wide: any game whose main has the constructor)
+// ============================================================================
+
+fn frostbite_rule() -> Rule {
+    ibuilder_rewrite::patches::extra_sdk_match_cuts("main")
+        .into_iter()
+        .find(|r| r.name.starts_with("Frostbite 2 GiB virtual arenas"))
+        .expect("the Frostbite rule is engine-wide (extra_sdk_match_cuts), not tied to one title")
+}
+
+fn build_frostbite_image() -> (Vec<u8>, i64, i64) {
+    let mut img = SynthImage::new(0x4000, 0x8000);
+    let ctor = 0x1000i64;
+    let callee = 0x1800i64;
+    let words = vec![
+        0x5280_0741, // mov w1, #0x3a (nvnDeviceGetInteger MEMORY_POOL_PAGE_SIZE)
+        NOP,
+        0x3201_03e1, // mov w1, #0x80000000 (AllocateAddressRegion size)
+        enc_bl(ctor + 12, callee),
+        0x3201_03f4, // mov w20, #0x80000000 (virtual NVN pool descriptor)
+        0x3201_03e2, // mov w2, #0x80000000 (range tracker)
+        enc_bl(ctor + 24, callee),
+        NOP,
+        RET,
+    ];
+    img.add_function(ctor, &words);
+    img.add_function(callee, &[NOP, RET]);
+    let (bytes, text_end) = img.finish();
+    (bytes, text_end, ctor)
+}
+
+#[test]
+fn frostbite_arenas_shrink_in_any_game_and_stay_quiet_elsewhere() {
+    let (bytes, text_end, ctor) = build_frostbite_image();
+    let rule = frostbite_rule();
+    assert!(rule.alias_only, "Mac hosts with a 64 GiB alias keep 2 GiB");
+    // no game profile carries it any more: it would run twice for Plants vs. Zombies
+    assert!(
+        ibuilder_rewrite::patches::profile_match_cuts("0100C56010FD8000", "main")
+            .iter()
+            .all(|r| !r.name.starts_with("Frostbite"))
+    );
+    let mut logs = Vec::new();
+    let cuts = matching::resolve(
+        &bytes,
+        text_end,
+        &[rule],
+        &mut |l| logs.push(l),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(cuts.len(), 3, "logs: {logs:?}");
+    let got: Vec<(i64, &str, &str)> = cuts
+        .iter()
+        .map(|c| (c.0, c.1.as_str(), c.2.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (ctor + 8, "e1030132", "e1030332"),
+            (ctor + 16, "f4030132", "f4030332"),
+            (ctor + 20, "e2030132", "e2030332"),
+        ]
+    );
+
+    // a game without the constructor: no cut, no error (engine-wide rules are quiet)
+    let (other, other_end, _) = build_monolith_s1_image();
+    let mut logs = Vec::new();
+    let cuts = matching::resolve(
+        &other,
+        other_end,
+        &[frostbite_rule()],
+        &mut |l| logs.push(l),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(cuts.is_empty());
+    assert!(logs.iter().all(|l| !l.contains("[RED]")), "logs: {logs:?}");
+
+    // the page-size query without the three 2 GiB loads: no cut
+    let mut partial = bytes.clone();
+    partial[(ctor + 20) as usize..(ctor + 24) as usize].copy_from_slice(&NOP.to_le_bytes());
+    assert!(
+        matching::resolve(
+            &partial,
+            text_end,
+            &[frostbite_rule()],
+            &mut |_| {},
+            None,
+            false,
+            None
+        )
+        .unwrap()
+        .is_empty()
+    );
 }

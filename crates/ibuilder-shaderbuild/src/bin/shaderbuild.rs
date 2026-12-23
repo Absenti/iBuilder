@@ -4,8 +4,9 @@
 //! shaderbuild build --pkg <split pkg dir> --profile <profile dir (<id>/game.tsv inside)> --game <title id> --out <dir> --chain <chain id>
 //!                   [--keys <file of 16-hex keys>] [--jobs N] [--tables 0|1] [--pulling 0|1] [--cas <dir>]
 //!                   [--engine <engine dir> | --xlate <bin> --spirv-cross <bin>] [--finisher mock|replay:<library image>|rust]
-//!                   [--tool-memo 0|1] [--finisher-salt <text>] [--xlate-group N]
+//!                   [--tool-memo 0|1] [--finisher-salt <text>] [--xlate-group N] [--struct-dedup 0|1]
 //! ```
+//! `--struct-dedup 1`: the app's « Fusion des shaders identiques (expérimental) » (`BuildOptions::struct_dedup`, off by default).
 //! `--cache-keep 1` (with `--tool-memo 1`): the cache is kept packed, and bounded to `--cache-gib N` (default 4) after the build by the least recently used (what the pipeline's `shader_cache_keep=1` does).
 //! `--tool-memo 1`: the second cache level (`toolmemo`, the tools' answers); `--finisher-salt`: a text added to the finisher's fingerprint, which is what a change of the finishing code does to
 //! every shader's digest (measuring only: a build after a "finishing change" without changing the code).
@@ -192,6 +193,7 @@ fn main() {
             o.keep_work = args.iter().any(|a| a == "--keep-work");
             o.tool_memo = arg(&args, "--tool-memo").is_some_and(|s| s != "0");
             o.cache_keep = arg(&args, "--cache-keep").is_some_and(|s| s != "0");
+            o.struct_dedup = arg(&args, "--struct-dedup").is_some_and(|s| s != "0");
             if let Some(g) = arg(&args, "--xlate-group").and_then(|s| s.parse().ok()) {
                 o.xlate_group = g;
             }

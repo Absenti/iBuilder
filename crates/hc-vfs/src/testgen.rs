@@ -794,10 +794,19 @@ pub fn title_set(
     );
     let sub = sub.then(|| {
         let image = romfs(&[("sub.bin", pattern(app + 1, 600_000 + extra))], &[]);
-        (
-            file(6, false),
-            retitled(program_nca(exefs(b"SUB-PROGRAMME"), &image), app + 1),
-        )
+        let (sub_plain, sub_hd) = hashed_exefs(b"SUB-PROGRAMME");
+        let pad = 0x1000u64;
+        let mut rom_plain = vec![0u8; pad as usize];
+        rom_plain.extend_from_slice(&image);
+        let sub_nca = nca(
+            0,
+            &[
+                Section::ctr(1, sub_plain, Some(sub_hd)),
+                Section::ctr(0, rom_plain, Some(ivfc(pad, image.len() as u64))),
+            ],
+            &ctr_seal,
+        );
+        (file(6, false), retitled(sub_nca, app + 1))
     });
     let base_meta = (
         file(4, true),

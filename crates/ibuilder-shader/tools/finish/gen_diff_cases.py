@@ -601,7 +601,7 @@ class _SrcMTL:
         for l in libs: _shutil.copyfile(msl, l)
 _LIBDIR = os.path.join(TMP, '_vlib_ios'); _W = os.path.join(TMP, '_vlib_w')
 _libns = {'os': os, 're': re, 'subprocess': __import__('subprocess'), 'collections': collections, 'dmsh_pull': P, 'dmsh_vin': V, 'dmsh_side': S, 'MTL': _SrcMTL(), 'out': os.path.join(TMP, '_vlib_mac'), 'IOSOUT': _LIBDIR,
-          'w': _W, 'TARGETS': {'ios'}, 'PULL_STATS': collections.Counter(), 'VIN_STATS': collections.Counter()}
+          'w': _W, 'TARGETS': {'ios'}, 'PULL_STATS': collections.Counter(), 'VIN_STATS': collections.Counter(), 'BC_STATS': collections.Counter()}
 # nxnative a886c5a1: vs_libraries writes through stage_dir(label) (the exFAT-safe scratch folder, else label_dir); here no scratch folder, so the output folders themselves
 _libns['stage_dir'] = lambda t: _libns['out'] if t == 'mac' else _libns['IOSOUT'] or ''
 exec(compile(_ast.fix_missing_locations(_ast.Module(body=list(_libs.values()), type_ignores=[])), 'dmsh_build.py', 'exec'), _libns)

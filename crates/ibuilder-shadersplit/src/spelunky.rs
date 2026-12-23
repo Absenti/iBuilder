@@ -369,7 +369,7 @@ fn read_index(image: &[u8], mut start: i128, end: i128) -> R<(u64, Index)> {
         let flag_at = name_at + name_size;
         if stored == 0
             || !(0 < name_size && name_size <= 256)
-            || flag_at + stored > end
+            || flag_at + stored > end.min(image.len() as i128)
             || byte(image, flag_at)? > 1
         {
             break;

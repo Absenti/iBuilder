@@ -1,8 +1,8 @@
 //! Shared test helpers: byte-exact file comparison against the Python oracle, SHA-256, peak RSS, and [`skip`] for a test that cannot run on this machine.
 //! Test-only utility crate: it is never linked into the shipped app.
 use sha2::{Digest, Sha256};
-use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Once, OnceLock};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -33,6 +33,58 @@ extern "C" fn report_skips_at_exit() {
     );
     // SAFETY: write(2) of a buffer that lives for the call; nothing else is done at exit.
     unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+}
+
+/// The name of [`temp_dir`]'s folder, before the process id.
+const TEMP_PREFIX: &str = "ibuilder-tests-";
+static TEMP: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the tests of this process put their temporary files: `<temp>/ibuilder-tests-<pid>`, made at the first call and removed when the process ends, whether its tests
+/// passed or not (`IBUILDER_KEEP_TMP=1` keeps it, to look at what a failed test wrote). A folder whose process was killed goes at the next run. The tests used to leave
+/// theirs in the system's temporary folder: 215 MB per run of the workspace.
+pub fn temp_dir() -> PathBuf {
+    TEMP.get_or_init(|| {
+        let base = std::env::temp_dir();
+        let keep = std::env::var_os("IBUILDER_KEEP_TMP").is_some();
+        if !keep {
+            remove_abandoned(&base); // else the next test program of the run removes what this one kept
+        }
+        let dir = base.join(format!("{TEMP_PREFIX}{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        if !keep {
+            // SAFETY: registers a plain function that lives as long as the process.
+            unsafe { libc::atexit(remove_temp_at_exit) };
+        }
+        dir
+    })
+    .clone()
+}
+
+extern "C" fn remove_temp_at_exit() {
+    // a forked child ends here too: the folder is its parent's
+    let own = format!("{TEMP_PREFIX}{}", std::process::id());
+    if let Some(d) = TEMP.get().filter(|d| d.ends_with(&own)) {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// Removes the folders of [`temp_dir`] whose process is gone.
+fn remove_abandoned(base: &Path) {
+    for e in fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(TEMP_PREFIX))
+            .and_then(|p| p.parse::<i32>().ok())
+            .filter(|p| *p > 0);
+        // SAFETY: signal 0 sends nothing, it asks whether the process is there.
+        if let Some(pid) = pid
+            && unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Set to `1` and a test that [`skip`]s FAILS instead: nothing may be silently unverified (a CI machine with every fixture, or a check before a release).
@@ -421,6 +473,26 @@ pub fn peak_rss_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_temporary_folder_is_this_processs_and_abandoned_ones_go() {
+        let base = temp_dir().join("abandoned");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = base.join(format!("{TEMP_PREFIX}{}", child.id()));
+        child.wait().unwrap();
+        let kept = [
+            base.join(format!("{TEMP_PREFIX}{}", std::process::id())),
+            base.join(format!("{TEMP_PREFIX}notes")),
+            base.join("other"),
+        ];
+        for d in kept.iter().chain([&gone]) {
+            fs::create_dir_all(d.join("sub")).unwrap();
+        }
+        remove_abandoned(&base);
+        assert!(!gone.exists());
+        assert!(kept.iter().all(|d| d.join("sub").is_dir()));
+        assert_eq!(temp_dir(), temp_dir());
+    }
     use std::sync::Mutex;
     /// the env vars are the process's: the skip tests run one at a time
     static ENV: Mutex<()> = Mutex::new(());
@@ -576,6 +648,7 @@ mod tests {
 
     /// This machine's `scripts/local.env`, when there is one, gives every variable the value bash gives it (names only in the message: the values are machine paths).
     #[test]
+    #[ignore = "needs scripts/local.env"]
     fn this_machines_local_env_reads_like_bash() {
         let file = repo_root().join("scripts/local.env");
         let Ok(text) = fs::read_to_string(&file) else {

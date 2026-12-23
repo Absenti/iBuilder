@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 Subject: [PATCH] 0653: support NVN_DRAW_PRIMITIVE_POLYGON (primitive type 9) as a triangle fan
 
 Pokemon Scarlet emits NVN_DRAW_PRIMITIVE_POLYGON (primitive type 9) draws that
@@ -16,7 +17,7 @@ t_primitive_restart covers indexed (1/2/4-byte, default & custom restart),
 non-indexed, and indirect array/indexed polygon draws on the real GPU.
 ---
 diff --git a/dm/gfx/msl/ixc.metal b/dm/gfx/msl/ixc.metal
-index 9053731..013374f 100644
+index 9053731a..013374f8 100644
 --- a/dm/gfx/msl/ixc.metal
 +++ b/dm/gfx/msl/ixc.metal
 @@ -7,8 +7,8 @@ kernel void ixc_arrays(device const ajob *j [[buffer(0)]], uint i [[threadgroup_
@@ -30,12 +31,11 @@ index 9053731..013374f 100644
 -  uint t = i / 3, c = i % 3, p = j.prim == 7 ? t / 2 * 4 + (c ? c + (t & 1) : 0) : j.prim == 6 ? (c ? t + c : 0) : i, x = j.rec[2] + p;
 +  uint t = i / 3, c = i % 3, p = j.prim == 7 ? t / 2 * 4 + (c ? c + (t & 1) : 0) : (j.prim == 6 || j.prim == 9) ? (c ? t + c : 0) : i, x = j.rec[2] + p;
    j.out[i] = (ulong)x * j.isz + j.isz > j.ilen ? 0u : j.isz == 1 ? uint(j.ib[x]) : j.isz == 2 ? uint(((device const ushort *)j.ib)[x]) : ((device const uint *)j.ib)[x]; }
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index fdeaa66..cfccbc1 100644
+index 3fab50d6..f5f48b9d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -29242,8 +29242,8 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
+@@ -31160,8 +31160,8 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
  static ixc_ent g_ixc[IXC_MAX]; static int g_ixc_n; static uint64_t g_ixc_epoch, g_ixc_sub, g_ixc_runs, g_ixc_splits, g_ixc_wr = ~0ull;
  // The kernels: dm/gfx/msl/ixc.metal
  static int ixc_wanted(const p_draw *dw, const p_draw_idx *di) {
@@ -46,7 +46,7 @@ index fdeaa66..cfccbc1 100644
  }
  static const ixc_ent *ixc_find(const p_draw *dw, const p_draw_idx *di) {
      if (g_ixc_epoch != g_wr_epoch || g_ixc_sub != g_sub_serial) return NULL;
-@@ -29326,7 +29326,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
+@@ -31244,7 +31244,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
  typedef struct { uint64_t ibuf; int32_t count; uint64_t gpu; } wide_ent;   // gpu: the 16-bit indices in the frame arena (0: not widened)
  static wide_ent g_wide[WIDE_MAX]; static int g_wide_n; static uint64_t g_wide_epoch, g_wide_sub, g_wide_runs, g_wide_draws, g_wide_splits, g_wide_wr = ~0ull;
  // The kernel wide_u8: dm/gfx/msl/wide.metal
@@ -55,7 +55,7 @@ index fdeaa66..cfccbc1 100644
  static const wide_ent *wide_find(const p_draw_idx *di) {
      if (g_wide_epoch != g_wr_epoch || g_wide_sub != g_sub_serial) return NULL;
      for (int i = 0; i < g_wide_n; i++) if (g_wide[i].ibuf == di->ibuf && g_wide[i].count == di->count) return &g_wide[i];
-@@ -32221,14 +32221,14 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
+@@ -34204,14 +34204,14 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
      } else if (dw && prim == 7) {   // Quads: shared indices 0,1,2,0,2,3
          quad_ib_make();
          if (dw->count >= 4) enc_r_draw_indexed(en, mp, (dw->count / 4) * 6, MTLIndexTypeUInt32, g_quad_gpu, g_quad_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
@@ -72,7 +72,7 @@ index fdeaa66..cfccbc1 100644
                                          // indexed triangle fans / quads (13 Sentinels): at replay the indices are read from guest memory and expanded into a 32-bit triangle list in this frame's arena (as for 8-bit indices)
              int isz = di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4;
              uint32_t nt = prim == 7 ? (uint32_t)(di->count / 4) * 2 : di->count >= 3 ? (uint32_t)di->count - 2 : 0;
-@@ -32734,7 +32734,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -34823,7 +34823,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_wl.on) mp = MTLPrimitiveTypeTriangle;   // a wide line's quads (nvn_wline.inc)
      else switch (prim) {
          case 0: mp = MTLPrimitiveTypePoint; break; case 1: mp = MTLPrimitiveTypeLine; break; case 3: mp = MTLPrimitiveTypeLineStrip; break;
@@ -81,9 +81,8 @@ index fdeaa66..cfccbc1 100644
          default: { static int n; if (n++ < 8) MLOG("[RED] primitive type %d not implemented (vertex %s hull %s domain %s fragment %s; draw skipped)", prim, pr->sh[0] ? pr->sh[0]->key : "-",
                                                      pr->sh[3] ? pr->sh[3]->key : "-", pr->sh[4] ? pr->sh[4]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); }
              PD("Z %llu draw skipped: primitive type %d", g_stat_pass, prim); drop_note(DR_PRIM, "primitive %d", prim); return;
-
 diff --git a/dm/gfx/nvn/nvn_primitive.h b/dm/gfx/nvn/nvn_primitive.h
-index 7d7b7de..e5c3a8b 100644
+index 7d7b7de8..e5c3a8b5 100644
 --- a/dm/gfx/nvn/nvn_primitive.h
 +++ b/dm/gfx/nvn/nvn_primitive.h
 @@ -11,7 +11,7 @@ static inline uint32_t nvn_expand_primitive(uint32_t *out, const uint8_t *src, u
@@ -95,9 +94,8 @@ index 7d7b7de..e5c3a8b 100644
              if (!have) first = index;
              else if (have >= 2) { out[used++] = first; out[used++] = previous; out[used++] = index; }
              previous = index;
-
 diff --git a/dm/gfx/tests/t_primitive_restart.m b/dm/gfx/tests/t_primitive_restart.m
-index c9f0ad5..92c2b73 100644
+index c9f0ad5c..d016af37 100644
 --- a/dm/gfx/tests/t_primitive_restart.m
 +++ b/dm/gfx/tests/t_primitive_restart.m
 @@ -117,8 +117,9 @@ int main(void) { @autoreleasepool {

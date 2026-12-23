@@ -1019,6 +1019,10 @@ struct ParsedSpv {
   bool need_lane_arg = false;
   bool has_subgroup_ops = false;
   std::unordered_set<uint32_t> subgroup_fns;
+  std::unordered_set<uint32_t> sb_length_tests;  // find_storage_length_tests
+  bool calls_sparse_storage = false;             // a `dmsh_sparse_storage_*` helper is there (is_sparse_storage_helper)
+  bool kill_lowered = false;                    // lower_kill_to_helper rewrote an OpKill
+  std::deque<std::vector<uint32_t>> own_words;  // the instructions it wrote (stable addresses, padded as padded_words)
 };
 
 static const Decos kEmptyDecos;
@@ -1052,6 +1056,338 @@ inline int match_dmsh_shared_store_bits(const IdTable<std::string> &names, uint3
     if (s[i] < '0' || s[i] > '9') return 0;
   }
   return bits;
+}
+
+// The translator's sized sparse storage helpers, `dmsh_sparse_storage_load` / `_store` / `_address`: what an access past
+// the memory the host bound reads or writes in a sparse pool's page table. The host turns them off (dm_sparse_off) when
+// every buffer fits.
+inline bool is_sparse_storage_helper(const IdTable<std::string> &names, uint32_t id) {
+  auto it = names.find(id);
+  return it != names.end() && it->second.compare(0, 20, "dmsh_sparse_storage_") == 0;
+}
+
+// The tests `index + before < total` of an access against the host's table of storage lengths (uniform bank 27, two words
+// a buffer: `X_s<N>`'s are 2N and 2N + 1), which the host turns off (dm_sb_fits) when it bound every buffer whole. It
+// keeps count of that for a shader whose bounded buffers all come from NVN's own slots (nvn_refl.m sblen_fits), and turns
+// them off in every shader that declares the constant: guards::sb_fits (ibuilder-shader) declares it for such a shader
+// alone, by the translator's answer. The module says the same: for a buffer of an NVN slot, and no other, each access
+// also reads its row 16 + N of the table (its page table: Ryujinx SparseStorageBuffers). Anything else, an unknown shape
+// or a buffer without a test, gives no test: the shader keeps them all, as without the constant.
+void find_storage_length_tests(ParsedSpv &out) {
+  uint32_t table = 0;
+  std::unordered_map<uint32_t, uint32_t> buffers;  // variable -> N
+  for (const auto &iv : out.insns) {
+    if (iv.op == OpFunction) break;
+    if (iv.op != OpVariable || iv.wc < 4) continue;
+    auto it = out.names.find(iv.w[2]);
+    if (it == out.names.end()) continue;
+    const std::string &s = it->second;
+    size_t digits = s.size();
+    while (digits > 0 && s[digits - 1] >= '0' && s[digits - 1] <= '9') --digits;
+    if (digits < 2 || s[digits - 2] != '_' || s.size() - digits > 2 || digits == s.size()) continue;
+    const uint32_t n = static_cast<uint32_t>(std::stoul(s.substr(digits)));
+    if (s[digits - 1] == 'c' && n == 27) table = iv.w[2];
+    if (s[digits - 1] == 's') buffers[iv.w[2]] = n;
+  }
+  if (!table || buffers.empty()) return;
+  std::unordered_map<uint32_t, uint32_t> consts, word_ptrs, words;  // id -> value / word of the table
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> sums;
+  std::unordered_set<uint32_t> accessed, paged, tested, untested_totals, tests;
+  for (const auto &iv : out.insns) {
+    if (iv.op == OpConstant && iv.wc == 4) {
+      consts[iv.w[2]] = iv.w[3];
+    } else if ((iv.op == OpAccessChain || iv.op == OpInBoundsAccessChain) && iv.wc >= 5) {
+      if (auto b = buffers.find(iv.w[3]); b != buffers.end()) accessed.insert(b->second);
+      if (iv.w[3] != table) continue;
+      auto row = iv.wc >= 6 ? consts.find(iv.w[5]) : consts.end();
+      if (row == consts.end()) return;
+      if (iv.wc == 6) {
+        if (row->second < 16) return;
+        paged.insert(row->second - 16);
+      } else {
+        auto lane = consts.find(iv.w[6]);
+        if (lane == consts.end() || row->second >= 16) return;
+        word_ptrs[iv.w[2]] = row->second * 4 + lane->second;
+      }
+    } else if (iv.op == OpLoad && iv.wc >= 4) {
+      if (iv.w[3] == table) return;
+      if (auto w = word_ptrs.find(iv.w[3]); w != word_ptrs.end()) {
+        words[iv.w[2]] = w->second;
+        if (w->second & 1) untested_totals.insert(iv.w[2]);
+      }
+    } else if (iv.op == OpFunctionCall || iv.op == OpCopyObject || iv.op == OpSelect || iv.op == OpPhi || iv.op == OpArrayLength) {
+      // a buffer that goes elsewhere than into an access chain
+      for (uint32_t i = 3; i < iv.wc; ++i)
+        if (iv.w[i] == table || buffers.count(iv.w[i])) return;
+    } else if (iv.op == OpIAdd && iv.wc >= 5) {
+      sums[iv.w[2]] = {iv.w[3], iv.w[4]};
+    } else if (iv.op == OpULessThan && iv.wc >= 5) {
+      auto total = words.find(iv.w[4]);
+      auto sum = sums.find(iv.w[3]);
+      if (total == words.end() || !(total->second & 1) || sum == sums.end()) continue;
+      auto before = [&](uint32_t id) {
+        auto w = words.find(id);
+        return w != words.end() && w->second == total->second - 1;
+      };
+      if (before(sum->second.first) == before(sum->second.second)) continue;
+      tests.insert(iv.w[2]);
+      tested.insert(total->second / 2);
+      untested_totals.erase(iv.w[4]);
+    }
+  }
+  if (!untested_totals.empty()) return;
+  for (uint32_t n : accessed)
+    if (!tested.count(n) || !paged.count(n)) return;
+  for (uint32_t n : tested)
+    if (!paged.count(n)) return;
+  out.sb_length_tests = std::move(tests);
+}
+
+// A discarded pixel goes on as a helper. On Maxwell a KIL stops the pixel's writes, not its work: the other pixels of its
+// 2x2 quad take their mip levels and derivatives from it in the samples that follow. SPIRV-Cross writes OpKill as
+// `discard_fragment();` with the rest of the shader after it, which is the same; the translator's own OpKill ends the
+// invocation, and Metal then gave its neighbours undefined derivatives (a wrong mip along every alpha-tested edge).
+// So each OpKill becomes OpDemoteToHelperInvocation and a branch to the merge block of the innermost `if` or `switch`
+// around it, where the text of the MSL goes on; outside of any, a return. A merge block that ends in OpUnreachable (no arm
+// goes on) stands for the one of the construct around: `if (a) { if (b) discard; else discard; } out = texture();`. A phi
+// of the merge block takes undef for the new edge (id 0: no value), as the MSL's variable is not written there. An OpKill
+// that comes to a loop's body that way has no such block: 2, the shader keeps its .metal.
+int lower_kill_to_helper(ParsedSpv &out, char *err_buf, size_t err_cap) {
+  bool any = false;
+  for (const auto &iv : out.insns) any |= iv.op == OpKill;
+  if (!any) return 0;
+
+  struct Construct {
+    uint32_t merge = 0;
+    bool loop = false;
+    size_t parent = 0;  // the construct its header is in
+  };
+  struct Block {
+    size_t start = 0, end = 0;  // [label, terminator]
+    size_t merge_insn = SIZE_MAX;
+  };
+  auto is_i64 = [&](uint32_t id) {
+    uint32_t ty = 0;
+    for (const auto &iv : out.insns)
+      if (spv_has_result_type(iv.op) && iv.wc >= 3 && iv.w[2] == id) ty = iv.w[1];
+    for (const auto &iv : out.insns)
+      if (iv.op == OpTypeInt && iv.w[1] == ty) return iv.w[2] == 64;
+    return false;
+  };
+  auto own = [&](std::vector<uint32_t> w) -> InsView {
+    const uint16_t wc = static_cast<uint16_t>(w.size());
+    const uint16_t op = static_cast<uint16_t>(w[0]);
+    w[0] = (uint32_t(wc) << 16) | op;
+    w.resize(w.size() + kSpvTailPad, 0);
+    out.own_words.push_back(std::move(w));
+    return {op, out.own_words.back().data(), wc};
+  };
+
+  std::vector<InsView> done;
+  done.reserve(out.insns.size() + 16);
+  for (size_t at = 0; at < out.insns.size();) {
+    if (out.insns[at].op != OpFunction) {
+      done.push_back(out.insns[at++]);
+      continue;
+    }
+    size_t fn_end = at;
+    bool kills = false;
+    while (fn_end < out.insns.size() && out.insns[fn_end].op != OpFunctionEnd) kills |= out.insns[fn_end++].op == OpKill;
+    if (!kills) {
+      done.insert(done.end(), out.insns.begin() + at, out.insns.begin() + fn_end);
+      at = fn_end;
+      continue;
+    }
+    const uint32_t ret_ty = out.insns[at].w[1];
+    std::unordered_map<uint32_t, Block> blocks;
+    std::unordered_set<uint32_t> joins;  // merge blocks and continue targets: entered in their header's own construct
+    uint32_t cur = 0, first = 0;
+    for (size_t k = at; k < fn_end; ++k) {
+      const auto &iv = out.insns[k];
+      if (iv.op == OpLabel) {
+        cur = iv.w[1];
+        if (!first) first = cur;
+        blocks[cur] = {k, k, SIZE_MAX};
+      } else if (cur) {
+        blocks[cur].end = k;
+        if (iv.op == OpSelectionMerge || iv.op == OpLoopMerge) {
+          blocks[cur].merge_insn = k;
+          joins.insert(iv.w[1]);
+          if (iv.op == OpLoopMerge) joins.insert(iv.w[2]);
+        }
+      }
+    }
+    // The innermost construct of every block, from the entry block on (0: none).
+    std::vector<Construct> constructs(1);
+    std::unordered_map<uint32_t, size_t> inside;
+    std::vector<std::pair<uint32_t, size_t>> todo{{first, 0}};
+    while (!todo.empty()) {
+      auto [bid, c] = todo.back();
+      todo.pop_back();
+      auto bit = blocks.find(bid);
+      if (bit == blocks.end() || !inside.emplace(bid, c).second) continue;
+      if (bit->second.merge_insn != SIZE_MAX) {
+        const auto &mi = out.insns[bit->second.merge_insn];
+        todo.push_back({mi.w[1], c});
+        constructs.push_back({mi.w[1], mi.op == OpLoopMerge, c});
+        c = constructs.size() - 1;
+        if (mi.op == OpLoopMerge) todo.push_back({mi.w[2], c});
+      }
+      const auto &t = out.insns[bit->second.end];
+      auto next = [&](uint32_t s) {
+        if (!joins.count(s)) todo.push_back({s, c});
+      };
+      if (t.op == OpBranch) {
+        next(t.w[1]);
+      } else if (t.op == OpBranchConditional) {
+        next(t.w[2]);
+        next(t.w[3]);
+      } else if (t.op == OpSwitch) {
+        next(t.w[2]);
+        const uint16_t step = is_i64(t.w[1]) ? 3 : 2;  // a case: its literal, one word or two, then its label
+        for (uint16_t j = 3; j + step - 1 < t.wc; j += step) next(t.w[j + step - 1]);
+      }
+    }
+
+    std::unordered_map<uint32_t, std::vector<uint32_t>> new_preds;  // merge block -> the blocks that now reach it
+    std::unordered_map<size_t, uint32_t> target;                    // OpKill -> merge block (0: return)
+    for (const auto &[bid, blk] : blocks) {
+      if (out.insns[blk.end].op != OpKill) continue;
+      auto cit = inside.find(bid);
+      if (cit == inside.end()) continue;  // no path reaches it
+      uint32_t to = 0;
+      for (size_t c = cit->second; c != 0 && !to; c = constructs[c].parent) {
+        if (constructs[c].loop) {
+          set_err(err_buf, err_cap, "OpKill in a loop body, with no merge block of a selection to go on at");
+          return 2;
+        }
+        auto mit = blocks.find(constructs[c].merge);
+        if (mit == blocks.end() || mit->second.start == mit->second.end) {
+          set_err(err_buf, err_cap, "malformed SPIR-V: a merge block is missing or has no terminator");
+          return 1;
+        }
+        if (out.insns[mit->second.end].op != OpUnreachable) to = constructs[c].merge;
+      }
+      target[blk.end] = to;
+      if (to) new_preds[to].push_back(bid);
+    }
+    for (auto &[to, preds] : new_preds) std::sort(preds.begin(), preds.end());  // the map's order is not the module's
+
+    const std::vector<uint32_t> *phi_preds = nullptr;
+    for (size_t k = at; k < fn_end; ++k) {
+      const auto &iv = out.insns[k];
+      if (iv.op == OpLabel) {
+        auto pit = new_preds.find(iv.w[1]);
+        phi_preds = pit == new_preds.end() ? nullptr : &pit->second;
+      }
+      if (iv.op == OpPhi && phi_preds) {
+        std::vector<uint32_t> w(iv.w, iv.w + iv.wc);
+        for (uint32_t p : *phi_preds) w.insert(w.end(), {0u, p});
+        done.push_back(own(std::move(w)));
+        continue;
+      }
+      auto tit = iv.op == OpKill ? target.find(k) : target.end();
+      if (tit == target.end()) {
+        done.push_back(iv);
+        continue;
+      }
+      done.push_back(own({OpDemoteToHelperInvocation}));
+      if (tit->second) {
+        done.push_back(own({OpBranch, tit->second}));
+      } else {
+        bool is_void = false;
+        for (size_t d = 0; d < at && !is_void; ++d) is_void = out.insns[d].op == OpTypeVoid && out.insns[d].w[1] == ret_ty;
+        if (!is_void) {
+          set_err(err_buf, err_cap, "OpKill at the end of a function that returns a value");
+          return 2;
+        }
+        done.push_back(own({OpReturn}));
+      }
+      out.kill_lowered = true;
+    }
+    at = fn_end;
+  }
+  out.insns = std::move(done);
+  return 0;
+}
+
+// Whether every value is still defined on every path to its uses. The branch lower_kill_to_helper adds gives a merge
+// block one more way in, and a value the module could use there, because only the other arm of the `if` reached it, no
+// longer reaches it from everywhere. The translator keeps what crosses blocks in variables, so this is another
+// compiler's module, and its shader keeps the .metal.
+bool values_reach_their_uses(const airbc::Function *f) {
+  const size_t n = f->blocks.size();
+  std::unordered_map<const airbc::BasicBlock *, uint32_t> num;  // reverse postorder
+  std::vector<const airbc::BasicBlock *> order;
+  {
+    std::unordered_map<const airbc::BasicBlock *, size_t> next;
+    std::vector<const airbc::BasicBlock *> stack{f->blocks[0]};
+    next.reserve(n);
+    next[f->blocks[0]] = 0;
+    while (!stack.empty()) {
+      const auto *b = stack.back();
+      const auto *t = b->insts.back();
+      const bool branches = t->op == airbc::Op::Br || t->op == airbc::Op::Switch;
+      size_t &k = next[b];
+      if (branches && k < t->bbs.size()) {
+        const auto *s = t->bbs[k++];
+        if (next.emplace(s, 0).second) stack.push_back(s);
+      } else {
+        order.push_back(b);
+        stack.pop_back();
+      }
+    }
+    std::reverse(order.begin(), order.end());
+    for (uint32_t i = 0; i < order.size(); ++i) num[order[i]] = i;
+  }
+  std::vector<std::vector<uint32_t>> preds(order.size());
+  std::unordered_map<const airbc::Value *, uint32_t> home;
+  for (uint32_t i = 0; i < order.size(); ++i) {
+    const auto *t = order[i]->insts.back();
+    if (t->op == airbc::Op::Br || t->op == airbc::Op::Switch)
+      for (const auto *s : t->bbs) preds[num[s]].push_back(i);
+    for (const auto *in : order[i]->insts) home[in] = i;
+  }
+  std::vector<uint32_t> idom(order.size(), UINT32_MAX);
+  idom[0] = 0;
+  auto meet = [&](uint32_t a, uint32_t b) {
+    while (a != b) {
+      while (a > b) a = idom[a];
+      while (b > a) b = idom[b];
+    }
+    return a;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (uint32_t i = 1; i < order.size(); ++i) {
+      uint32_t d = UINT32_MAX;
+      for (uint32_t p : preds[i])
+        if (idom[p] != UINT32_MAX) d = d == UINT32_MAX ? p : meet(d, p);
+      if (d != idom[i]) idom[i] = d, changed = true;
+    }
+  }
+  // dominator tree numbered in and out, so that each question is one comparison
+  std::vector<uint32_t> in(order.size(), 0), size(order.size(), 1);
+  for (uint32_t i = static_cast<uint32_t>(order.size()); --i > 0;) size[idom[i]] += size[i];
+  std::vector<uint32_t> used(order.size(), 1);
+  for (uint32_t i = 1; i < order.size(); ++i) in[i] = in[idom[i]] + used[idom[i]], used[idom[i]] += size[i];
+  auto dominates = [&](uint32_t a, uint32_t b) { return in[a] <= in[b] && in[b] < in[a] + size[a]; };
+  for (uint32_t i = 0; i < order.size(); ++i) {
+    for (const auto *u : order[i]->insts) {
+      for (size_t k = 0; k < u->ops.size(); ++k) {
+        if (u->ops[k]->vk != airbc::Value::Inst) continue;
+        auto def = home.find(u->ops[k]);
+        uint32_t at = i;
+        if (u->op == airbc::Op::Phi) {
+          auto from = num.find(u->bbs[k]);
+          if (from == num.end()) continue;  // an edge no path takes
+          at = from->second;
+        }
+        if (def == home.end() || !dominates(def->second, at)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 int parse_spirv_module(
@@ -1092,6 +1428,7 @@ int parse_spirv_module(
     out.insns.push_back({op, &pw[i], wc});
     i += wc;
   }
+  if (int rc = lower_kill_to_helper(out, err_buf, err_cap); rc != 0) return rc;
 
   bool in_function = false;
   uint32_t cur_fn_id = 0;
@@ -1281,6 +1618,9 @@ int parse_spirv_module(
       }
     }
   }
+  find_storage_length_tests(out);
+  for (const auto &iv : out.insns)
+    out.calls_sparse_storage |= iv.op == OpFunctionCall && iv.wc >= 4 && is_sparse_storage_helper(out.names, iv.w[3]);
   if (!out.subgroup_fns.empty()) {
     bool changed = true;
     while (changed) {
@@ -3054,10 +3394,31 @@ int translate_single_module(
     }));
   }
 
-  // blend_zero (dm_blend [[buffer(28)]] + FC 217) on Fragment shaders with float4 color outputs
+  // An optional function constant of the host's, by the name nvn_mtl.m looks it up by (fn_load, fn_off)
+  auto host_fc = [&](const char *name, uint32_t idx, bool is_bool) -> airbc::GlobalVariable * {
+    auto *ty = m.intTy(is_bool ? 8 : 32);
+    auto *gv = m.addGlobal("_Z" + std::to_string(std::strlen(name)) + name + ".MTL_FC_INIT_" + std::to_string(idx) + (is_bool ? "_b" : "_j"),
+                           ty, 2, m.constUndef(ty), is_bool ? 1 : 4, airbc::Link_Internal, 1, true);
+    gv->section = "air.fc_initializer";
+    gv->externallyInitialized = true;
+    fc_names.push_back(name);
+    fc_tags.push_back({fc_names.back(), static_cast<uint8_t>(is_bool ? 53 /*MTLDataTypeBool*/ : 33 /*MTLDataTypeUInt*/),
+                       static_cast<uint16_t>(idx), 0 /*optional*/});
+    fc_md_nodes.push_back(m.mdNode({
+        m.mdValue(gv),
+        m.mdString(is_bool ? "bool" : "uint"),
+        m.mdString(fc_names.back()),
+        m.mdValue(m.constInt(m.intTy(32), idx)),
+    }));
+    return gv;
+  };
+  auto *fc_sparse_off = parsed.calls_sparse_storage ? host_fc("dm_sparse_off", 219, /*is_bool=*/true) : nullptr;
+  auto *fc_sb_fits = parsed.sb_length_tests.empty() ? nullptr : host_fc("dm_sb_fits", 223, /*is_bool=*/true);
+
+  // blend_zero (dm_blend [[buffer(28)]] + FC 217, 221) on Fragment shaders with float4 color outputs
   airbc::Type *dm_blend_ty = nullptr;
   unsigned blend_arg_idx = UINT32_MAX;
-  airbc::GlobalVariable *fc_blend_off = nullptr;
+  airbc::GlobalVariable *fc_blend_zero = nullptr, *fc_blend_round = nullptr;
   bool blend_zero_active = false;
   if (enable_blend_zero && exec_model == EM_Fragment) {
     for (const auto &fo : flat_outputs) {
@@ -3074,17 +3435,8 @@ int translate_single_module(
       blend_arg_idx = static_cast<unsigned>(param_tys.size());
       param_tys.push_back(m.ptrTy(dm_blend_ty, 2));
       param_attrs.push_back({airbc::Attr::get("readonly"), airbc::Attr::get("nocapture"), airbc::Attr::get("align", 4), airbc::Attr::str("air-buffer-no-alias")});
-      fc_blend_off = m.addGlobal("_Z12dm_blend_off.MTL_FC_INIT_217_b", m.intTy(8), 2, m.constUndef(m.intTy(8)), 1, airbc::Link_Internal, 1, true);
-      fc_blend_off->section = "air.fc_initializer";
-      fc_blend_off->externallyInitialized = true;
-      fc_names.push_back("dm_blend_off");
-      fc_tags.push_back({fc_names.back(), 53 /*MTLDataTypeBool*/, 217, 0 /*optional*/});
-      fc_md_nodes.push_back(m.mdNode({
-          m.mdValue(fc_blend_off),
-          m.mdString("bool"),
-          m.mdString(fc_names.back()),
-          m.mdValue(m.constInt(m.intTy(32), 217)),
-      }));
+      fc_blend_zero = host_fc("dm_bz_fc", 217, /*is_bool=*/false);
+      fc_blend_round = host_fc("dm_rop_fc", 221, /*is_bool=*/false);
     }
   }
 
@@ -4855,6 +5207,17 @@ int translate_single_module(
   for (const auto &[wid, wgv] : workgroup_globals) {
     global_values[wid] = wgv;
   }
+  // Whether the host's constant is set and true, once for the function
+  auto host_fc_on = [&](airbc::GlobalVariable *gv) -> airbc::Value * {
+    if (!gv) return nullptr;
+    auto *fn_isdef = get_or_declare_intrinsic(
+        m, "air.is_function_constant_defined", m.intTy(1), {m.ptrTy(m.intTy(8), 2)}, false, false, false, &intrinsic_cache);
+    auto *is_def = entry_b.call(fn_isdef, {gv});
+    auto *on = entry_b.icmp(33 /*ICMP_NE*/, entry_b.load(m.intTy(8), gv, 1), m.constInt(m.intTy(8), 0));
+    return entry_b.select(is_def, on, m.constInt(m.intTy(1), 0));
+  };
+  auto *sparse_off = host_fc_on(fc_sparse_off);
+  auto *sb_fits = host_fc_on(fc_sb_fits);
   // Load all spec constants once in entry_bb so their SSA values dominate all blocks,
   // falling back to each constant's SPIR-V default `c.raw` when the host did not specialize SpecId.
   for (uint32_t cid : spec_cids) {
@@ -6723,7 +7086,17 @@ int translate_single_module(
           ++inline_uid;
           auto *cont_bb = m.addBlock(cur_fn);
           std::vector<std::pair<airbc::Value *, airbc::BasicBlock *>> crets;
-          int rc = self(self, callee_id, cargs, cur_bb, cont_bb, &crets, depth + 1);
+          auto *callee_bb = cur_bb;
+          if (sparse_off && is_sparse_storage_helper(names, callee_id)) {
+            // as steps::sparse_storage_inline: a load gives its last argument, what the buffer itself gave, an address 0
+            callee_bb = m.addBlock(cur_fn);
+            b.condBr(sparse_off, cont_bb, callee_bb);
+            if (types[ret_tid].kind != SpvType::Void)
+              crets.push_back({cargs.size() >= 4 && cargs.back()->type == types[ret_tid].air_ty ? cargs.back()
+                                                                                               : m.constNull(types[ret_tid].air_ty),
+                               cur_bb});
+          }
+          int rc = self(self, callee_id, cargs, callee_bb, cont_bb, &crets, depth + 1);
           if (rc != 0) return rc;
           cur_bb = cont_bb;
           if (cur_spv_bb_id != 0) block_end_bb[cur_spv_bb_id] = cur_bb;
@@ -7338,7 +7711,7 @@ int translate_single_module(
           case OpFAdd: opc = airbc::FAdd; flags = kFmfRelaxed; break;
           case OpFSub: opc = airbc::FSub; flags = kFmfRelaxed; break;
           case OpFMul: opc = airbc::FMul; flags = kFmfRelaxed; break;
-          case OpFDiv: opc = airbc::FDiv; flags = airbc::FMF_Strict; break;
+          case OpFDiv: opc = airbc::FDiv; flags = kFmfRelaxed; break;  // as the .metal: x / y may be x * (1 / y)
           case OpFRem: opc = airbc::FRem; flags = airbc::FMF_Strict; break;  // exact quotient, as OpFMod
           default: break;
         }
@@ -7636,6 +8009,7 @@ int translate_single_module(
         if (!lhs || !rhs) { set_err(err_buf, err_cap, "icmp missing operand"); return 3; }
         if (int rc = require_cmp(iv, lhs, rhs)) return rc;
         values[iv.w[2]] = b.icmp(static_cast<uint8_t>(llvm_icmp_pred(iv.op)), lhs, rhs);
+        if (sb_fits && parsed.sb_length_tests.count(iv.w[2])) values[iv.w[2]] = b.binop(airbc::Or, sb_fits, values[iv.w[2]]);
         break;
       }
       case OpFOrdEqual: case OpFUnordEqual:
@@ -9954,18 +10328,13 @@ int translate_single_module(
           break;
         }
       case OpKill: {
-        auto *disc = get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/true, false, false, &intrinsic_cache);
-        b.call(disc, {});
-        b.unreachable();
+        b.unreachable();  // lower_kill_to_helper left it: no path reaches this block
         break;
       }
       case OpDemoteToHelperInvocation: {
         auto *disc = get_or_declare_intrinsic(
             m, "air.discard_fragment", m.voidTy(), {},
             /*is_noreturn=*/false, /*is_sample=*/false, /*is_side_effect_willreturn=*/true, &intrinsic_cache);
-        // If an earlier OpKill in this module already declared air.discard_fragment with noreturn,
-        // override its attributes so OpDemoteToHelperInvocation is neither readnone nor noreturn.
-        disc->attrs = m.attrList({airbc::Attr::get("convergent"), airbc::Attr::get("nounwind"), airbc::Attr::get("willreturn")});
         b.call(disc, {});
         break;
       }
@@ -10713,29 +11082,28 @@ int translate_single_module(
           }
 
           // Apply blend_zero (dm_blend0: dm_bz + dm_rop) on fragment float4 color outputs when active
-          if (blend_zero_active && fc_blend_off) {
+          if (blend_zero_active) {
             auto *f32 = m.floatTy();
             auto *f4 = m.vecTy(f32, 4);
             auto *u4 = m.vecTy(i32, 4);
             auto *i1 = m.intTy(1);
             auto *orig_bb = cur_bb;
-            auto *bz_chk = m.addBlock(cur_fn);
             auto *bz_run = m.addBlock(cur_fn);
             auto *bz_done = m.addBlock(cur_fn);
-
-            // if (!(is_function_constant_defined(dm_blend_off) && dm_blend_off))
             auto *fn_isdef = get_or_declare_intrinsic(
                 m, "air.is_function_constant_defined", i1, {m.ptrTy(m.intTy(8), 2)}, false, false, false, &intrinsic_cache);
-            auto *is_def = b.call(fn_isdef, {fc_blend_off});
-            auto *fc_val = b.load(m.intTy(8), fc_blend_off, 1);
-            auto *fc_false = b.icmp(32 /*EQ*/, fc_val, m.constInt(m.intTy(8), 0));
-            auto *blend_live = b.select(is_def, fc_false, m.constInt(i1, 1));
-            b.condBr(blend_live, bz_chk, bz_done);
-
-            b.setInsertBlock(bz_chk);
             auto *blend_ptr = cur_fn->args[blend_arg_idx];
-            auto *m_word = b.load(i32, b.gep(dm_blend_ty, blend_ptr, {m.constInt(i32, 0), m.constInt(i32, 0)}, true), 4);
-            auto *r_word = b.load(i32, b.gep(dm_blend_ty, blend_ptr, {m.constInt(i32, 0), m.constInt(i32, 1)}, true), 4);
+            // templates.rs dm_blend0: the pipeline's own word when the host set it and it is not the « dynamic » one (bit
+            // 31), else the one of the buffer. Set to 0, all that follows goes when the pipeline is made.
+            auto blend_word = [&](airbc::GlobalVariable *fc, int member) -> airbc::Value * {
+              auto *is_def = b.call(fn_isdef, {m.constCast(airbc::BitCast, fc, m.ptrTy(m.intTy(8), 2))});
+              auto *own = b.load(i32, fc, 4);
+              auto *use_own = b.binop(airbc::And, is_def, b.icmp(39 /*SGE*/, own, m.constInt(i32, 0)));
+              auto *dyn = b.load(i32, b.gep(dm_blend_ty, blend_ptr, {m.constInt(i32, 0), m.constInt(i32, member)}, true), 4);
+              return b.select(use_own, own, dyn);
+            };
+            auto *m_word = blend_word(fc_blend_zero, 0);
+            auto *r_word = blend_word(fc_blend_round, 1);
             auto *any_nz = b.icmp(33 /*NE*/, b.binop(airbc::Or, m_word, r_word), m.constInt(i32, 0));
             b.condBr(any_nz, bz_run, bz_done);
 
@@ -10804,7 +11172,7 @@ int translate_single_module(
                 auto *el = b.extractElement(scaled, m.constInt(i32, l));
                 rounded = b.insertElement(rounded, b.call(fn_rint, {el}), m.constInt(i32, l));
               }
-              auto *rop_unorm = b.binop(airbc::FDiv, rounded, scale);
+              auto *rop_unorm = b.binop(airbc::FDiv, rounded, scale, kFmfRelaxed);  // as the .metal: times 1 / scale
               auto *rop_nz = b.select(b.icmp(32 /*EQ*/, mr, m.constInt(i32, 4)), rop4, rop_unorm);
               fixed_vals[oi] = b.select(b.icmp(32 /*EQ*/, mr, m.constInt(i32, 0)), cval, rop_nz);
             }
@@ -10817,7 +11185,6 @@ int translate_single_module(
               if (fixed_vals[oi] == out_vals[oi]) continue;
               auto *phi = b.phi(out_vals[oi]->type, {});
               phi->ops.push_back(out_vals[oi]); phi->bbs.push_back(orig_bb);
-              phi->ops.push_back(out_vals[oi]); phi->bbs.push_back(bz_chk);
               phi->ops.push_back(fixed_vals[oi]); phi->bbs.push_back(bz_run);
               out_vals[oi] = phi;
             }
@@ -10858,9 +11225,12 @@ int translate_single_module(
               auto *pass_bb = alpha_done_bb ? alpha_done_bb : m.addBlock(cur_fn);
               b.condBr(pass, pass_bb, disc_bb);
               b.setInsertBlock(disc_bb);
-              auto *disc_fn = get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/true, false, false, &intrinsic_cache);
+              // the call returns, as OpDemoteToHelperInvocation's of the same declaration: with `unreachable` after it LLVM
+              // would take the test for always passed
+              auto *disc_fn = get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/false, false,
+                                                       /*is_side_effect_willreturn=*/true, &intrinsic_cache);
               b.call(disc_fn, {});
-              b.unreachable();
+              b.br(pass_bb);
               cur_bb = pass_bb;
               if (cur_spv_bb_id != 0) block_end_bb[cur_spv_bb_id] = cur_bb;
               b.setInsertBlock(pass_bb);
@@ -11178,6 +11548,10 @@ int translate_single_module(
   if (!pre_verr.empty()) {
     set_err(err_buf, err_cap, "IR verification failed before the passes: " + pre_verr);
     return 4;
+  }
+  if (parsed.kill_lowered && !values_reach_their_uses(cur_fn)) {
+    set_err(err_buf, err_cap, "a value defined beside an OpKill is used after the merge block");
+    return 2;
   }
 
   // Pass 4: SSA promotion (mem2reg) + instsimplify + cleanup + CSE + simplifyCfg + verify

@@ -15,7 +15,7 @@ use std::time::Duration;
 pub const CHAIN: &str = ibuilder_shader::CHAIN; // the chain the stage implements: a build for another is refused
 
 pub fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("ibsb-stop-{name}-{}", std::process::id()));
+    let d = ibuilder_testkit::temp_dir().join(format!("ibsb-stop-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d

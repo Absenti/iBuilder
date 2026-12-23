@@ -15,8 +15,10 @@
 #   - ios-app/HyperCore/Settings/SettingsSearchLogic.swift (search field of the settings)
 #   - ios-app/HyperCore/System/SaveSyncLogic.swift (NAS save newer than the device's: sidecar manifest, verdict, names, throttle)
 #   - ios-app/HyperCore/Engine/GameLifecycleLogic.swift (what a running game is told when the app leaves or comes back)
+#   - ios-app/HyperCore/Engine/HeatGearLogic.swift (the notices of the engine's heat gearbox)
 #   - ios-app/HyperCore/System/ShaderPackSyncLogic.swift (shader packs over the NAS: remote layout, sidecar, pull / push decisions)
 #   - ios-app/HyperCore/Engine/MemoryFitLogic.swift (the game page's memory advisory: ibuilder_memory_fit's text, verdict wording)
+#   - ios-app/HyperCore/Engine/ShaderBridgeLogic.swift (when a running game may open the shader translator, and its heap there)
 #   - ios-app/HyperCore/System/StorageLeftoverLogic.swift (« Optimiser le stockage »: what an interrupted copy, import or build left behind)
 #   - ios-app/HyperCore/Library/DLCImportStaging.swift (a DLC picked in Files: staged and checked before it replaces a file of the same name)
 #   - ios-app/HyperCore/Engine/CompanionChoiceLogic.swift (« Mises à jour et DLC »: which updates / DLCs of a source go with a base game)
@@ -99,6 +101,8 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/Engine/DownloadMetrics.swift" \
   "$ROOT/ios-app/HyperCore/Engine/ProgressEta.swift" \
   "$ROOT/ios-app/HyperCore/Engine/GameLifecycleLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/LaunchChoicesLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/HeatGearLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/SyncAndBatchLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/ContrastMath.swift" \
   "$ROOT/ios-app/HyperCore/System/SaveArchiveNaming.swift" \
@@ -122,6 +126,7 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/Engine/ModsReportLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/PackageMetaLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/MemoryFitLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/ShaderBridgeLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/CompanionChoiceLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/PlayConfigLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/ShaderPackSyncLogic.swift" \
@@ -131,7 +136,14 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/System/AccessibilityLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/AirReportLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/BackgroundTaskIDs.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/ProgramSwitch.swift" \
   "$ROOT/ios-app/HyperCore/Settings/SFTPSetupLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Build/StageTextLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Build/BuildScreenLogic.swift" \
+  "$ROOT/ios-app/HyperCore/System/CrashDoctorLogic.swift" \
+  "$ROOT/ios-app/HyperCore/System/BuildSlotsLogic.swift" \
+  "$ROOT/ios-app/HyperCore/System/ExportInstallLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Library/ExplicitRowsLogic.swift" \
   "$ROOT/ios-app/Tests/FeatureLogicTests.swift" \
   "$ROOT/ios-app/Tests/HyperCoreLogicTests.swift" || {
     echo "FAIL swift-tests: swiftc compilation failed" >&2

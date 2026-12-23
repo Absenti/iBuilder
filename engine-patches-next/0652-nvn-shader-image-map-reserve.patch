@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 Subject: [PATCH] 0652: a big shader image is not mapped whole on iOS when it takes the room the game still needs
 
 Resident Evil 4 (issue #56) stopped on an iPad with "cannot reserve 0x40000000
@@ -20,10 +21,10 @@ t_library_data checks the decision with the sizes of that report.
  2 files changed, 35 insertions(+), 4 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 271e11f..fdeaa66 100644
+index d7848bcd..3fab50d6 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -13518,10 +13518,22 @@ static int msl_path_in_dir(NSString *path, NSString *dir) {
+@@ -13815,10 +13815,22 @@ static int msl_path_in_dir(NSString *path, NSString *dir) {
  static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
      return msl_image_file_slot(path, img, NULL);
  }
@@ -47,7 +48,7 @@ index 271e11f..fdeaa66 100644
  static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
      msl_img_slot_t *sl = &g_msl_slots[slot];
      pthread_mutex_lock(&sl->lock);
-@@ -13533,9 +13545,9 @@ static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
+@@ -13830,9 +13842,9 @@ static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
          uint64_t len = (uint64_t)fst.st_size, pg = (uint64_t)getpagesize();
          uint64_t map_bytes = len <= UINT64_MAX - (pg - 1) ? (len + pg - 1) / pg * pg : 0;
          uint64_t free_va = 0, largest = 0;
@@ -59,7 +60,7 @@ index 271e11f..fdeaa66 100644
              void *p = mmap(NULL, (size_t)len, PROT_READ, MAP_SHARED, img->fd, 0);
              if (p != MAP_FAILED) {
                  size_t mlen = (size_t)len;
-@@ -14069,7 +14081,7 @@ + (instancetype)new {
+@@ -14382,7 +14394,7 @@ + (instancetype)new {
  @end
  #define MTLCompileOptions DmMslCompileOptions   // engine-patches/0535: up to the #undef after lib_from_file (paches/0007's src_compile)
  // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
@@ -69,7 +70,7 @@ index 271e11f..fdeaa66 100644
  // give Metal owned bytes and unmap immediately; on macOS, borrow the per-file mapping and unmap in the destructor. DM_MSL_LIB_COPY=1 forces owned copies everywhere (no whole-image
  // mapping or borrowing); =0 borrows loose files on iOS too.
 diff --git a/dm/gfx/tests/t_library_data.m b/dm/gfx/tests/t_library_data.m
-index 20723c8..7a1bb81 100644
+index 20723c8f..7a1bb811 100644
 --- a/dm/gfx/tests/t_library_data.m
 +++ b/dm/gfx/tests/t_library_data.m
 @@ -205,6 +205,25 @@ int main(void) { @autoreleasepool {

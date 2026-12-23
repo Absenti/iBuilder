@@ -49,7 +49,8 @@ pub use boot::{
     write_cheats_folder_with_relocation,
 };
 pub use chain::{
-    ModPlan, apply_module, is_module_name, mark_applied, plan, record_build_ids, remove_patched,
+    ModPlan, apply_module, is_module_name, mark_applied, mark_applied_as, plan, record_build_ids,
+    remove_patched,
 };
 pub use error::{ModsError, Result};
 pub use nso::{Patched, apply_writes, build_nso, nso_build_id, nso_image, patch_nso};
@@ -69,5 +70,7 @@ pub const CONFLICTS_NAME: &str = "mods-conflicts.tsv";
 pub const CHEATS_REPORT_NAME: &str = "cheats-report.tsv";
 /// The patched copies of the modules, only while stage 2 reads them.
 pub const PATCHED_DIR: &str = "mods-exefs";
+/// Saved copies of `main` NSOs keyed by 16-hex build id (`<bid16>.bin`), kept across updates so cheats can be relocated even after `extract/ExeFS` is removed.
+pub const MODS_REF_DIR: &str = "mods-ref";
 /// What `DM_CHEATS` names: regenerated at each boot from the store and `mods.tsv`.
 pub const CHEATS_DIR: &str = "cheats-run";

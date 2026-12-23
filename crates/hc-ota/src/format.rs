@@ -45,8 +45,8 @@ pub const VERSION: u32 = 1;
 pub const HEADER: usize = 112;
 /// Limite du manifeste JSON.
 pub const MAX_MANIFEST: u32 = 16 << 20;
-/// Limite volontaire du fichier (les profils sont du texte).
-pub const MAX_BYTES: u64 = 4 << 30;
+/// Limite volontaire du fichier (les profils sont du texte ; 64 Mio protège contre l'OOM avant vérification de signature).
+pub const MAX_BYTES: u64 = 64 << 20;
 
 const FLAGS_OFF: usize = 12;
 const TOTAL_OFF: usize = 16;

@@ -22,11 +22,12 @@
 //!
 //! **Address space.** The engine takes the guest's block in ONE reservation (`hle_svc.c` `mem_init_once`): `mem_reserve - mem_alias + alias in use`, plus
 //! `mem_alias_align - page` of alignment padding ([`guest_block`]). The alias in use is what this pipeline gives the next boot: `DM_ALIAS_SIZE` from env.txt, else the profile's when the
-//! block is taken at launch (`sys::vm::reserve_decision`: ceiling under 5 GiB, `DM_AS_AT`, `set_alias_size` does nothing), else [`crate::profile::alias_for_hole`] of the
-//! largest free hole (up to 48 GB on a 64 GB extended address space). Then, as `profile::check_address_space` judges it: block <= largest hole → fits; larger with
+//! block is taken at launch (`sys::vm::reserve_decision`: ceiling under 5 GiB, `DM_AS_AT`, `set_alias_size` does nothing) or the game has no virtual address memory, else
+//! [`crate::profile::alias_for_hole`] of the largest free hole (up to 48 GB on a 64 GB extended address space). Then, as `profile::check_address_space` judges it: block <= largest hole → fits; larger with
 //! Extended Virtual Addressing → tight (« may stop »); larger without it → will not fit (« will most likely stop at startup », iOS grants one reservation of about 6 GiB
 //! there); a block taken at launch shrinks in 128 MB steps (`sys::vm::reserve_block`) → tight, unless even its floor (`plan_reserve`: the part that is not alias region and
-//! 256 MB) is over the 6 GiB iOS grants one reservation without the entitlements → will not fit.
+//! 256 MB) is over the 6 GiB iOS grants one reservation without the entitlements, or its alias region has an alignment and must be whole (Spelunky 2) → will not fit. A 32-bit game takes
+//! no block: the engine maps 4 GB of its own ([`crate::sys::vm::ARM32_BLOCK`]), which nothing shrinks.
 //!
 //! **Documented titles** ([`TITLE_NOTES`]): numbers the engine's game notes (dm/games/<id>/README.md) give, as conditions: the address the game reaches in its alias region
 //! (the region in use must hold it), a measured footprint (more than the room → will not fit), the ceiling at which the note says the game comes close to the limit.
@@ -36,7 +37,7 @@ use crate::memory::{AddressSpace, MemSource};
 use crate::tsv::{game_table_dir, table_int};
 use crate::util::{GIB, MIB, parse_int0, read_text};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `hle_svc.c` `GUEST_HOST_PCT`: the host's margin, in percent of the memory pool.
 pub const GUEST_HOST_PCT: u64 = 50;
@@ -208,6 +209,12 @@ pub struct GameMem {
     pub mem_reserve: u64,
     pub mem_alias: u64,
     pub mem_alias_align: u64,
+    /// the system resource size: a virtual-address-memory game (patch 0660 reports the console's alias size to it on iOS)
+    pub sys_resource: u64,
+    /// the one range of addresses the game's block needs when its profile names the parts of the alias region it never maps (`mem_alias_holes`, `sys::vm::split_need`); 0: it names none
+    pub split_need: u64,
+    /// a 32-bit program: its table's `arch` row, or the modules themselves once it is built ([`game_mem`])
+    pub arm32: bool,
 }
 
 impl GameMem {
@@ -219,18 +226,35 @@ impl GameMem {
             mem_reserve: k("mem_reserve"),
             mem_alias: k("mem_alias"),
             mem_alias_align: k("mem_alias_align"),
+            sys_resource: crate::profile::sys_resource(text).max(0) as u64,
+            split_need: crate::sys::vm::split_need(text, k("mem_alias")),
+            arm32: crate::preflight::profile_is_arm32(text),
         }
     }
 }
 
 /// The engine switches that change the decision, from env.txt.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overrides {
     /// `DM_GUEST_FILE`: `atoi(e) > 0`
     pub guest_file: Option<bool>,
     pub guest_file_host: Option<u64>,
     pub guest_file_min_free: Option<u64>,
     pub alias_size: Option<u64>,
+    /// `sys::vm::headroom_setting` of `DM_ALIAS_OVERCOMMIT` and `DM_AS_HEADROOM`
+    pub as_headroom: u64,
+}
+
+impl Default for Overrides {
+    fn default() -> Overrides {
+        Overrides {
+            guest_file: None,
+            guest_file_host: None,
+            guest_file_min_free: None,
+            alias_size: None,
+            as_headroom: crate::sys::vm::DEFAULT_HEADROOM as u64,
+        }
+    }
 }
 
 /// `hle_svc.c` `env_size`'s syntax: a number in base 0 with an optional K / M / G suffix.
@@ -267,6 +291,10 @@ impl Overrides {
                 .and_then(parse_int0)
                 .filter(|v| *v > 0)
                 .map(|v| v as u64),
+            as_headroom: crate::sys::vm::headroom_setting(
+                get("DM_ALIAS_OVERCOMMIT"),
+                get("DM_AS_HEADROOM"),
+            ) as u64,
         }
     }
 }
@@ -441,6 +469,19 @@ pub fn assess(
 
     // ---- address space: hle_svc.c mem_init_once, as profile::check_address_space judges it
     match dev.space {
+        Some(space) if g.arm32 => {
+            fit.largest = space.largest;
+            fit.extended = space.extended;
+            fit.block = crate::sys::vm::ARM32_BLOCK;
+            let (level, code) = if fit.block <= space.largest {
+                (Level::Fits, "block_fits")
+            } else if space.extended {
+                (Level::Tight, "block_no_hole_now")
+            } else {
+                (Level::NoFit, "block_no_hole")
+            };
+            rs.push(r(level, code, fit.block, space.largest));
+        }
         Some(space) if g.mem_reserve > 0 => {
             fit.largest = space.largest;
             fit.extended = space.extended;
@@ -450,22 +491,63 @@ pub fn assess(
             let alias = if let Some(a) = ov.alias_size {
                 a as i128
             } else if early {
-                profile_alias
+                // sys::vm::reserve_block shrinks a refused block by its alias region. Where no hole is over the one reservation iOS grants without the entitlements
+                // (6 GiB, nxnative issue #3506), that is all it gets: the user's iPhone 15 Pro in LiveContainer took 6.00 GB, alias 5.38 GB of Plants vs. Zombies' 16.
+                let full = guest_block(
+                    g.mem_reserve as i128,
+                    profile_alias,
+                    profile_alias,
+                    g.mem_alias_align as i128,
+                );
+                let grant = IOS_SINGLE_RESERVATION as i128;
+                if !space.extended
+                    && space.largest as i128 <= grant
+                    && full > grant
+                    && g.mem_alias_align == 0
+                {
+                    // then a virtual-address-memory game gives the GPU room back (sys::vm::keep_after_wall)
+                    let rest = full - profile_alias;
+                    // the block takes the largest hole, at most the one reservation iOS grants
+                    let took = (space.largest as i128).min(grant);
+                    let kept = crate::sys::vm::trim_for_headroom(
+                        took as usize,
+                        full as usize,
+                        (rest + 0x1000_0000) as usize,
+                        g.sys_resource > 0,
+                        ov.as_headroom as usize,
+                    ) as i128;
+                    (kept - rest).max(0x1000_0000)
+                } else {
+                    profile_alias
+                }
             } else {
                 crate::profile::alias_for_hole(
                     g.mem_reserve as i128,
                     profile_alias,
+                    g.mem_alias_align as i128,
+                    g.sys_resource > 0,
                     space.largest as i128,
                 )
                 .unwrap_or(profile_alias)
             };
-            let block = guest_block(
+            let mut block = guest_block(
                 g.mem_reserve as i128,
                 profile_alias,
                 alias,
                 g.mem_alias_align as i128,
             )
             .max(0) as u64;
+            // sys::vm::reserve_block: a block that does not fit whole is laid out around the parts of the alias region the game never maps, and needs less in one piece
+            let mut alias = alias;
+            if early
+                && ov.alias_size.is_none()
+                && g.split_need > 0
+                && g.split_need <= space.largest
+                && g.mem_reserve > space.largest
+            {
+                alias = profile_alias;
+                block = g.split_need;
+            }
             fit.alias = alias.max(0) as u64;
             fit.block = block;
             if let Some(reach) = note.and_then(|n| n.alias_reach) {
@@ -487,14 +569,20 @@ pub fn assess(
                     },
                 ));
             }
-            // sys::vm::plan_reserve: a block taken at launch shrinks down to the part that is not alias region and 256 MB of alias region, no further
-            let floor = (g.mem_reserve.saturating_sub(g.mem_alias)) + 0x1000_0000;
+            // sys::vm::plan_reserve: a block taken at launch shrinks down to the part that is not alias region and 256 MB of alias region, no further; not at all for a game that asks for an
+            // aligned region, to which a smaller one is no use
+            let whole = g.mem_alias_align > 0;
+            let floor = if whole {
+                block
+            } else {
+                g.mem_reserve.saturating_sub(g.mem_alias) + 0x1000_0000
+            };
             if block <= space.largest {
                 rs.push(r(Level::Fits, "block_fits", block, space.largest));
-            } else if early && !space.extended && floor > IOS_SINGLE_RESERVATION {
+            } else if early && !space.extended && (whole || floor > IOS_SINGLE_RESERVATION) {
                 // even the smallest block is over the one reservation iOS grants without the entitlements (hle_svc.c's « reserve guest AS » message)
                 rs.push(r(Level::NoFit, "block_no_hole", floor, space.largest));
-            } else if early {
+            } else if early && !whole {
                 rs.push(r(Level::Tight, "block_early", block, space.largest));
             } else if space.extended {
                 rs.push(r(Level::Tight, "block_no_hole_now", block, space.largest));
@@ -520,9 +608,24 @@ pub fn assess(
 /// The game's `game.tsv` where the pipeline looks for it (`tsv::game_table_dir`: Documents/profile-derived, the bundle's dm/games, Documents/profiles-cache).
 pub fn game_mem(docs: &Docs, bundle: &Path, tid: &str) -> Option<GameMem> {
     let d = game_table_dir(&docs.profile_derived(), bundle, tid)?;
-    read_text(&d.join("game.tsv"))
-        .ok()
-        .map(|t| GameMem::from_table(&t))
+    let mut g = GameMem::from_table(&read_text(&d.join("game.tsv")).ok()?);
+    // a built game is judged on its modules: Mario Kart 8 Deluxe's table says `arch 32` for 1.0.0, its updates are 64-bit
+    if let Some(flat) = built_flat(docs, tid) {
+        g.arm32 = crate::sys::vm::flat_is_arm32(&flat);
+    }
+    Some(g)
+}
+
+/// The rewritten modules of game `tid` when it is built: Documents' own when they are this game's, else its slot's (`BuildSlots`).
+fn built_flat(docs: &Docs, tid: &str) -> Option<PathBuf> {
+    let active = crate::tsv::profile_title_id(&docs.join("profile.tsv"));
+    let root = if active.is_some_and(|t| t.eq_ignore_ascii_case(tid)) {
+        docs.root().to_path_buf()
+    } else {
+        docs.join("slots").join(tid)
+    };
+    Some(root.join("extract").join("flat"))
+        .filter(|d| crate::util::is_file(&d.join("main.fixups.tsv")))
 }
 
 /// The verdict for title `tid` on this device as `mem` measures it, with the profile and env.txt the next boot will read.
@@ -546,7 +649,11 @@ pub fn assess_game(docs: &Docs, bundle: &Path, tid: &str, mem: &dyn MemSource) -
     ));
     // set_alias_size keeps these games at a smaller alias region: predict that one
     if ov.alias_size.is_none()
-        && let Some(a) = game.as_ref().map(|g| g.mem_alias).filter(|&a| a > 0)
+        && let Some(a) = game
+            .as_ref()
+            .filter(|g| g.sys_resource > 0)
+            .map(|g| g.mem_alias)
+            .filter(|&a| a > 0)
     {
         ov.alias_size = crate::profile::kept_alias(docs, &tid, a as i128).map(|k| k as u64);
     }
@@ -564,42 +671,63 @@ mod tests {
         mem_reserve: 0x1_4000_0000,
         mem_alias: 0x1_1800_0000,
         mem_alias_align: 0,
+        sys_resource: 0,
+        split_need: 0,
+        arm32: false,
     };
     const SW2: GameMem = GameMem {
         app_pool: 0x2_4000_0000,
         mem_reserve: 0x1_4000_0000,
         mem_alias: 0x1_1800_0000,
         mem_alias_align: 0,
+        sys_resource: 0,
+        split_need: 0,
+        arm32: false,
     };
     const ONE_GB: GameMem = GameMem {
         app_pool: 0x4000_0000,
         mem_reserve: 0x1_4000_0000,
         mem_alias: 0x1_1800_0000,
         mem_alias_align: 0,
+        sys_resource: 0,
+        split_need: 0,
+        arm32: false,
     };
     const BOTW: GameMem = GameMem {
         app_pool: 0xCD50_0000,
         mem_reserve: 0x1_0000_0000,
         mem_alias: 0x1000_0000,
         mem_alias_align: 0,
+        sys_resource: 0,
+        split_need: 0,
+        arm32: false,
     };
     const TRAILS2: GameMem = GameMem {
         app_pool: 0xCD50_0000,
         mem_reserve: 0x1_4000_0000,
         mem_alias: 0x9800_0000,
         mem_alias_align: 0,
+        sys_resource: 0x100_0000,
+        split_need: 0,
+        arm32: false,
     };
     const ZA: GameMem = GameMem {
         app_pool: 0xCD50_0000,
         mem_reserve: 0x1_4000_0000,
         mem_alias: 0x1_1000_0000,
         mem_alias_align: 0,
+        sys_resource: 0x200_0000,
+        split_need: 0,
+        arm32: false,
     };
     const LEFT: GameMem = GameMem {
         app_pool: 0xCD50_0000,
         mem_reserve: 0x1_4000_0000,
         mem_alias: 0x1_1800_0000,
         mem_alias_align: 0,
+        sys_resource: 0x100_0000,
+        split_need: 0,
+        arm32: false,
     };
 
     /// The user's iPhone 15 Pro: increased memory limit and extended addressing in effect (« as-reserve: skipped -- this process may use 6.50 GB … 6132 MiB ceiling »,
@@ -763,6 +891,67 @@ mod tests {
         assert!(codes(&go(&small(), &LEFT, "0100354017668000")).contains(&"alias_holds"));
     }
 
+    /// Plants vs. Zombies: Battle for Neighborville in LiveContainer on the user's iPhone 15 Pro (« as-reserve: took 6.00 GB … the alias region follows at 5.38 GB instead
+    /// of 16.00 GB (DM_ALIAS_SIZE 0x158000000) », « this process may use only 3.29 GB »), then installed with the entitlement. No note: its README's +10.53 GiB was
+    /// measured before the Frostbite arena cut (2 GiB → 512 MiB), so it would warn about a run that may now fit.
+    #[test]
+    fn plants_vs_zombies_in_livecontainer_and_installed_directly() {
+        let pvz = GameMem {
+            app_pool: 0xCD50_0000,
+            mem_reserve: 0x4_2800_0000,
+            mem_alias: 0x4_0000_0000,
+            mem_alias_align: 0,
+            sys_resource: 0x100_0000,
+            split_need: 0,
+            arm32: false,
+        };
+        let lc = Device {
+            available: 3370 * MIB - 300 * MIB,
+            footprint: 300 * MIB,
+            disk_free: 100 * GIB,
+            space: Some(AddressSpace {
+                free: 7 * GIB,
+                largest: 6 * GIB,
+                extended: false,
+                increased_memory: 0,
+            }),
+        };
+        assert!(title_note("0100C56010FD8000").is_none());
+        // the 6 GB hole, then 1 GB given back to Metal and the GPU (sys::vm::keep_after_wall): the phone-proven 5 GB block, a 4.375 GB alias region
+        let f = go(&lc, &pvz, "0100C56010FD8000");
+        assert_eq!(f.alias, 0x1_1800_0000, "{:?}", f.reasons);
+        assert!(!codes(&f).contains(&"alias_short"), "{:?}", f.reasons);
+        // a game told only its real region keeps the whole hole: the 5.38 GB the launch got
+        let plain = GameMem {
+            sys_resource: 0,
+            ..pvz
+        };
+        assert_eq!(go(&lc, &plain, "0100C56010FD8000").alias, 0x1_5800_0000);
+        // the same in env.txt: DM_ALIAS_OVERCOMMIT=0 (0660 off) or DM_AS_HEADROOM=0 keeps the whole hole
+        for (k, v) in [("DM_ALIAS_OVERCOMMIT", "0"), ("DM_AS_HEADROOM", "0")] {
+            let ov = Overrides::from_values(&[(k.to_string(), v.to_string())].into());
+            let f = assess(&lc, Some(&pvz), &ov, None);
+            assert_eq!(f.alias, 0x1_5800_0000, "{k}={v}");
+        }
+        // a 5.5 GB hole: the block takes it and gives back only down to the proven 5 GB
+        let small = Device {
+            space: Some(AddressSpace {
+                largest: 5 * GIB + GIB / 2,
+                ..lc.space.unwrap()
+            }),
+            ..lc
+        };
+        assert_eq!(go(&small, &pvz, "0100C56010FD8000").alias, 0x1_1800_0000);
+        // a 5.5 GB hole for a game told only its real region: all 5.5 GB, less the 0.625 GB rest
+        assert_eq!(go(&small, &plain, "0100C56010FD8000").alias, 0x1_3800_0000);
+        // installed directly with increased-memory-limit: the 64 GB hole holds the region
+        let f = go(&big(), &pvz, "0100C56010FD8000");
+        assert!(f.alias >= 16 * GIB, "{}", f.alias);
+        assert_ne!(f.level, Some(Level::NoFit), "{:?}", f.reasons);
+        // a block that fits the one reservation keeps the profile's region (A Little to the Left, 5 GB)
+        assert_eq!(go(&lc, &LEFT, "0100354017668000").alias, LEFT.mem_alias);
+    }
+
     /// The engine's real layouts: Mario Kart 8 Deluxe (a 4 GB block, 3.2 GB pool) and Mario Kart World (a 12.5 GB block, 9 GB pool).
     #[test]
     fn real_layouts_on_both_devices() {
@@ -771,12 +960,18 @@ mod tests {
             mem_reserve: 0x1_0000_0000,
             mem_alias: 0x1000_0000,
             mem_alias_align: 0,
+            sys_resource: 0,
+            split_need: 0,
+            arm32: false,
         };
         let mkw = GameMem {
             app_pool: 0x2_4000_0000,
             mem_reserve: 0x3_2000_0000,
             mem_alias: 0x1_0000_0000,
             mem_alias_align: 0,
+            sys_resource: 0x400_0000,
+            split_need: 0,
+            arm32: false,
         };
         let f = go(&big(), &mk8d, "0100152000022000");
         assert_eq!(f.level, Some(Level::Fits), "{:?}", f.reasons);
@@ -798,6 +993,89 @@ mod tests {
             go(&small(), &mk8d, "0100152000022000").level,
             Some(Level::Tight)
         );
+    }
+
+    /// Atelier Yumia, HITMAN, Welcome Tour and Mario Party Jamboree TV ask for a 64 GB alias region, more than the one 64 GB hole holds: the boot gives 48. A game without virtual address
+    /// memory keeps the profile's, and so does Spelunky 2 where its aligned region does not fit: less is no use to it, and in LiveContainer it does not run.
+    #[test]
+    fn a_region_too_large_shrinks_unless_it_must_be_whole() {
+        let yumia = GameMem {
+            app_pool: 0xCD50_0000,
+            mem_reserve: 0x10_2800_0000,
+            mem_alias: 0x10_0000_0000,
+            sys_resource: 0x100_0000,
+            ..GameMem::default()
+        };
+        let f = go(&big(), &yumia, "0100544020572000");
+        assert_eq!((f.alias, f.level), (48 * GIB, Some(Level::Fits)));
+        assert!(codes(&f).contains(&"block_fits"));
+        let no_vam = GameMem {
+            sys_resource: 0,
+            ..LEFT
+        };
+        assert_eq!(go(&big(), &no_vam, "").alias, LEFT.mem_alias);
+        let spelunky = GameMem {
+            app_pool: 0xCD50_0000,
+            mem_reserve: 0x5_F000_0000,
+            mem_alias: 0x5_1000_0000,
+            mem_alias_align: 0x1_0000_0000,
+            sys_resource: 0x20_0000,
+            ..GameMem::default()
+        };
+        assert_eq!(go(&big(), &spelunky, "").level, Some(Level::Fits));
+        let f = go(&small(), &spelunky, "");
+        assert_eq!(
+            (f.level, f.reasons[0].code),
+            (Some(Level::NoFit), "block_no_hole")
+        );
+        // with extended addressing the hole is only short now: another launch may have it
+        let mut d = small();
+        d.space = Some(AddressSpace {
+            largest: 20 * GIB,
+            extended: true,
+            ..d.space.unwrap()
+        });
+        let f = go(&d, &spelunky, "");
+        assert!(codes(&f).contains(&"block_no_hole_now"), "{:?}", f.reasons);
+        assert_ne!(f.level, Some(Level::NoFit));
+    }
+
+    /// A 32-bit game needs one piece of 4 GB, whatever its table reserves; once built, its modules say what it is.
+    #[test]
+    fn a_32_bit_game_is_judged_on_the_engine_s_own_4_gb() {
+        let t = TempDir::new("memfit-arm32");
+        let (docs, bundle) = (Docs::new(t.join("Documents")), t.join("app"));
+        let tid = "0100152000022000"; // Mario Kart 8 Deluxe: 1.0.0 is 32-bit, its updates are not
+        write(
+            bundle.join("dm/games").join(tid).join("game.tsv"),
+            format!(
+                "title_id\t{tid}\narch\t32\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\napp_pool\t0x40000000\n"
+            ),
+        );
+        let mem = FakeMem::new(3000 * MIB);
+        mem.free
+            .store(100 * GIB, std::sync::atomic::Ordering::SeqCst);
+        let block = |largest: u64| {
+            mem.set_address_space(Some(AddressSpace {
+                largest,
+                ..Default::default()
+            }));
+            let f = assess_game(&docs, &bundle, tid, &mem);
+            let r = f.reasons.iter().find(|r| r.code.starts_with("block"));
+            (f.block, r.unwrap().code)
+        };
+        let window = crate::sys::vm::ARM32_BLOCK;
+        assert_eq!(block(5 * GIB), (window, "block_fits"));
+        assert_eq!(block(4 * GIB), (window, "block_no_hole"));
+        // built from an update: 64-bit modules, in its slot, then in Documents
+        for root in [docs.join("slots").join(tid), docs.root().to_path_buf()] {
+            let fixups = root.join("extract/flat/main.fixups.tsv");
+            write(&fixups, "# BUILD_ID\t1\n# PATCH_OFF\t4000\n");
+            assert_eq!(block(6 * GIB), (5 * GIB, "block_fits"));
+            write(&fixups, "# ARCH\t32\n# BUILD_ID\t1\n");
+            write(docs.join("profile.tsv"), format!("title_id\t{tid}\n"));
+        }
+        assert_eq!(block(6 * GIB), (window, "block_fits"));
     }
 
     #[test]
@@ -896,6 +1174,9 @@ mod tests {
             mem_reserve: 0x3_2000_0000,
             mem_alias: 0x2_f800_0000,
             mem_alias_align: 0,
+            sys_resource: 0,
+            split_need: 0,
+            arm32: false,
         };
         let f = go(&d, &oot, "0400486024DEC000");
         assert_eq!(
@@ -957,5 +1238,50 @@ mod tests {
             assess_game(&docs, &bundle, "0100000000000BAD", &mem).level,
             None
         );
+    }
+
+    /// Super Mario Sunshine in LiveContainer: 5.75 GB do not go in the 5.17 GB the framework of the collection leaves, a block with holes does (`sys::vm::split_layout`).
+    #[test]
+    fn a_game_that_names_its_holes_fits_where_its_whole_block_does_not() {
+        let rows = "mem_reserve\t0x170000000\nmem_alias\t0x110000000\nmem_stack\t0x10000000\napp_pool\t0x40000000\nsys_resource\t0x800000\n";
+        let holes = "mem_alias_holes\t0x6000000+0x7c000000 0x86000000+0x3e000000 0xc6000000+0xa000000 0xd0200000+0x11e00000 0xe6000000+0x1c000000 0x108800000+0x7800000\n";
+        let old = GameMem::from_table(rows);
+        let new = GameMem::from_table(&format!("{rows}{holes}"));
+        assert_eq!(
+            (old.split_need, new.split_need),
+            (0, 0x1_0880_0000 + 0x220_0000)
+        );
+        let lc = |largest: u64| Device {
+            available: 3369 * MIB,
+            footprint: 57 * MIB,
+            disk_free: 80 * GIB,
+            space: Some(AddressSpace {
+                largest,
+                extended: false,
+                ..Default::default()
+            }),
+        };
+        let hole = 0x71_8000_0000u64 - 0x70_3566_0000;
+        let level = |g: &GameMem, largest: u64| {
+            let f = assess(&lc(largest), Some(g), &Overrides::default(), None);
+            let address = f
+                .reasons
+                .iter()
+                .find(|r| r.code.starts_with("block"))
+                .unwrap()
+                .level;
+            (address, f.alias, f.block)
+        };
+        assert_eq!(level(&old, hole).0, Level::Tight);
+        assert_eq!(
+            level(&new, hole),
+            (Level::Fits, new.mem_alias, new.split_need)
+        );
+        // it fits whole: as before
+        assert_eq!(
+            level(&new, 6 * GIB),
+            (Level::Fits, new.mem_alias, new.mem_reserve)
+        );
+        assert_eq!(level(&new, 4 * GIB).0, Level::Tight);
     }
 }

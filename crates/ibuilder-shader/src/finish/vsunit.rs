@@ -1,6 +1,7 @@
 //! `dmsh_side.vs_unit` / `vs_entries`: a vertex shader's libraries from one compile unit, which holds the body once (`dm_vs_body`, always inline, and its out-of-line copy
 //! `dm_vs_body_o` for the wide-line entries and the capture entry main0_gs), and `dmsh_build.vs_libraries` as source mode makes the iOS image: the unit under every library
 //! name it is cut into (`<key>_b`, `<key>_bp`, `<key>_bv`), or, when the source is not of the shape the unit knows, each library from its own source with a red line.
+use crate::finish::abi;
 use crate::finish::pyjson::J;
 use crate::finish::texts;
 use crate::finish::vin;
@@ -25,6 +26,11 @@ re!(
 );
 re!(MAIN0_IN_V, r"(?s)\nstruct main0_in_v\n\{\n.*?\n\};");
 re!(LAYER_ENTRY, r"(?m)^vertex \S+ main0_l\(");
+re!(MAIN0_OUT, r"(?s)\nstruct main0_out\n\{\n(.*?)\n\};");
+re!(
+    BC_FIELD,
+    r"^(\w+)\s+(\w+)(?:\[(\d+)\])?\s*\[\[([^\]]*)\]\](?:\s*\[(\d+)\])?;$"
+);
 
 /// `text.matches(needle).count()` with a searcher made for `needle` (the empty needle keeps `str`'s answer: a match at every character boundary)
 fn count_of(text: &str, f: &Finder, needle: &str) -> usize {
@@ -59,6 +65,46 @@ pub const VS_BODY_OUT: &str = "static main0_out dm_vs_body_o(";
 pub const VS_PULLED: [(&str, &str); 2] = [("main0", "main0_p"), ("main0_z", "main0_zp")];
 /// the shadow-input ones
 pub const VS_SHADOW: [(&str, &str); 2] = [("main0", "main0_v"), ("main0_z", "main0_zv")];
+/// the bias-clamp depth-only entry points (`<key>_bd`; depth convention via `DMSH_BIAS_Z0_FC`)
+pub const VS_BIAS: &str = "main0_bc";
+pub const VS_BIAS_SHADOW: &str = "main0_v_bc";
+
+fn bc_struct(full: &str) -> Option<String> {
+    let m = MAIN0_OUT.captures(full)?;
+    let mut fields: Vec<&str> = Vec::new();
+    let mut copies: Vec<String> = Vec::new();
+    let mut pos: Option<String> = None;
+    for ln in m[1].split('\n') {
+        let s = ln.trim();
+        if s.is_empty() || s.contains("[[user(") {
+            continue;
+        }
+        let mm = BC_FIELD.captures(s)?;
+        let name = &mm[2];
+        let arr = mm.get(3).or_else(|| mm.get(5)).map(|g| g.as_str());
+        let attr = &mm[4];
+        fields.push(ln);
+        if attr.contains("position") {
+            pos = Some(name.to_string());
+        }
+        if let Some(a) = arr {
+            copies.push(format!(
+                "    for (int i = 0; i < {a}; i++) r.{name}[i] = o.{name}[i];"
+            ));
+        } else {
+            copies.push(format!("    r.{name} = o.{name};"));
+        }
+    }
+    let pos = pos?;
+    fields.push("    float2 dm_zw [[user(locn0)]];");
+    copies.push(format!("    r.dm_zw = float2(o.{pos}.z, o.{pos}.w);"));
+    Some(format!(
+        "\nconstant bool dm_bc_z0 [[function_constant({})]];\nstruct dm_bc_out\n{{\n{}\n}};\nstatic inline dm_bc_out dm_to_bc(main0_out o)\n{{\n    dm_bc_out r = {{}};\n{}\n    return r;\n}}\n",
+        abi::BIAS_Z0_FC,
+        fields.join("\n"),
+        copies.join("\n"),
+    ))
+}
 
 /// one vertex entry point as `vs_entries` gives it (byte offsets)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +179,17 @@ pub fn vs_unit(
     pulled: Option<&str>,
     shadowed: Option<&str>,
 ) -> Result<(String, Names, Names), String> {
+    let (src, pn, vn, _) = vs_unit_bias(full, pulled, shadowed, false)?;
+    Ok((src, pn, vn))
+}
+
+/// `dmsh_side.vs_unit(full, pulled, shadowed, with_bias=with_bias)` → (the compile unit, pulling names, shadow-input names, bias-depth names)
+pub fn vs_unit_bias(
+    full: &str,
+    pulled: Option<&str>,
+    shadowed: Option<&str>,
+    with_bias: bool,
+) -> Result<(String, Names, Names, Names), String> {
     let es = vs_entries(full)?;
     let (Some(e0), Some(ez)) = (get(&es, "main0"), get(&es, "main0_z")) else {
         return Err("no main0 and main0_z".into());
@@ -148,17 +205,17 @@ pub fn vs_unit(
     {
         return Err("main0 is not main0_z with the depth line".into());
     }
-    let mut taken: Vec<&str> = [
-        "main0_p",
-        "main0_zp",
-        "main0_v",
-        "main0_zv",
-        "main0_wl",
-        "main0_z_wl",
-    ]
-    .into_iter()
-    .filter(|n| get(&es, n).is_some())
-    .collect();
+    let mut check_names: Vec<&str> = vec!["main0_p", "main0_zp", "main0_v", "main0_zv"];
+    if with_bias {
+        check_names.push(VS_BIAS);
+        check_names.push(VS_BIAS_SHADOW);
+    }
+    check_names.push("main0_wl");
+    check_names.push("main0_z_wl");
+    let mut taken: Vec<&str> = check_names
+        .into_iter()
+        .filter(|n| get(&es, n).is_some())
+        .collect();
     taken.extend(
         ["dm_vs_body", "dm_wl_in"]
             .into_iter()
@@ -205,6 +262,20 @@ pub fn vs_unit(
             &format!("    return {f}({args});\n}}\n"),
         ))
     };
+    let calling_bc = |text: &str, f: &str| -> Result<String, String> {
+        let cg = count_of(text, &gl_f, gl);
+        if cg != 1 {
+            return Err(format!("{cg} copies of the body where 1 belongs"));
+        }
+        Ok(replace_of(
+            text,
+            &gl_f,
+            gl,
+            &format!(
+                "    main0_out out = {f}({args});\n    if (!dm_bc_z0) {{ {VS_DEPTH} }}\n    return dm_to_bc(out);\n}}\n"
+            ),
+        ))
+    };
     // a variant's main0 / main0_z under the unit's names: each keeps its prologue and calls the body
     let renamed = |variant: &str, names: &[(&str, &str)]| -> Result<(String, Names), String> {
         let ve = vs_entries(variant)?;
@@ -233,6 +304,25 @@ pub fn vs_unit(
             }
         }
         Ok((text, got))
+    };
+    let renamed_bc = |variant: &str, new: &str, key: &str| -> Result<(String, Names), String> {
+        let ve = vs_entries(variant)?;
+        let Some(e) = get(&ve, "main0") else {
+            return Err("a variant without main0".into());
+        };
+        let one = &variant[e.start..e.end];
+        let head = "vertex main0_out main0(";
+        if !one.starts_with(head) {
+            return Err("the variant's main0 does not return main0_out".into());
+        }
+        let text = format!(
+            "\n{}",
+            calling_bc(
+                &format!("vertex dm_bc_out {new}({}", &one[head.len()..]),
+                "dm_vs_body",
+            )?
+        );
+        Ok((text, vec![(key.to_string(), new.to_string())]))
     };
     let wide = pulled.is_some_and(|p| p.contains("\nstatic inline main0_in dm_wl_in("));
     let mut rest = full[ez.end..].to_string();
@@ -280,7 +370,11 @@ pub fn vs_unit(
             &head[ui..]
         );
     }
-    let mut src = format!("{head}{VS_BODY}{decl})\n{{\n{z}\n");
+    let bc_decl = if with_bias { bc_struct(full) } else { None };
+    let mut src = format!(
+        "{head}{}{VS_BODY}{decl})\n{{\n{z}\n",
+        bc_decl.as_deref().unwrap_or("")
+    );
     if wide || gs_call {
         src.push_str(&format!(
             "{VS_BODY_OUT}{decl})\n{{\n    return dm_vs_body({args});\n}}\n\n"
@@ -288,7 +382,14 @@ pub fn vs_unit(
     }
     src.push_str(&calling(&full[e0.start..ez.end], "dm_vs_body", 1, 1)?);
     src.push_str(&rest);
-    let (mut pn, mut vn) = (Names::new(), Names::new());
+    let (mut pn, mut vn, mut bn) = (Names::new(), Names::new(), Names::new());
+    if bc_decl.is_some() {
+        src.push_str(&format!(
+            "\nvertex dm_bc_out {VS_BIAS}({})\n{{\n    main0_out out = dm_vs_body({args});\n    if (!dm_bc_z0) {{ {VS_DEPTH} }}\n    return dm_to_bc(out);\n}}\n",
+            e0.params
+        ));
+        bn.push(("entry".to_string(), VS_BIAS.to_string()));
+    }
     if let Some(pv) = pulled {
         let (text, n) = renamed(pv, &VS_PULLED)?;
         pn = n;
@@ -322,18 +423,24 @@ pub fn vs_unit(
         src.push_str(st.as_str());
         src.push('\n');
         src.push_str(&text);
+        if bc_decl.is_some() {
+            let (btext, bgot) = renamed_bc(sv, VS_BIAS_SHADOW, "entry_v")?;
+            src.push_str(&btext);
+            bn.extend(bgot);
+        }
     }
-    Ok((src, pn, vn))
+    Ok((src, pn, vn, bn))
 }
 
 /// What `vs_libraries` gives the iOS image and the reflection
 #[derive(Debug, Clone, Default)]
 pub struct VsLibraries {
-    /// the image's files: `<key>_b.metal` (the unit, or the plain source), `<key>_bp.metal`, `<key>_bv.metal`
+    /// the image's files: `<key>_b.metal` (the unit, or the plain source), `<key>_bp.metal`, `<key>_bv.metal`, `<key>_bd.metal`
     pub outputs: Vec<(String, Vec<u8>)>,
-    /// the reflection's `pull` and `vin`, set in that order after the rest of the reflection (`refl.update(side)`)
+    /// the reflection's `pull`, `vin`, and `bias_depth`, set in that order after the rest of the reflection (`refl.update(side)`)
     pub pull: Option<J>,
     pub vin: Option<J>,
+    pub bias_depth: Option<J>,
     /// the iOS base library was cut from a unit: `<key>_b.json` gets `chain_metal_cut: true` (after chain_metal / chain_compiler)
     pub cut: bool,
     /// the red lines the build prints, in order
@@ -393,7 +500,14 @@ fn without_nulls(info: &J) -> J {
 pub fn vs_libraries(key: &str, full: &str, pulling: bool) -> VsLibraries {
     let mut r = VsLibraries::default();
     let mut why: Option<String> = None;
-    if let Ok((pv, pinfo)) = vin::pull_variant(full) {
+    let pull_res = vin::pull_variant(full);
+    let has_pull = pull_res.is_ok();
+    let no_stage_input = matches!(&pull_res, Err(e) if e == "no stage input");
+    if has_pull || no_stage_input {
+        let (pv, pinfo) = match pull_res {
+            Ok((v, i)) => (Some(v), Some(i)),
+            Err(_) => (None, None),
+        };
         let (vv, shadows) = match vin::vin_variant(full) {
             Ok((v, s)) => (Some(v), s),
             Err(_) => (None, Vec::new()),
@@ -403,20 +517,27 @@ pub fn vs_libraries(key: &str, full: &str, pulling: bool) -> VsLibraries {
         } else {
             vv.as_deref()
         };
-        let built = vs_unit(full, Some(&pv), vu).and_then(|whole| {
-            let rest = match (pulling, vu) {
-                (false, Some(_)) => Some(vs_unit(full, None, vu)?),
-                _ => None,
+        let built = vs_unit_bias(full, pv.as_deref(), vu, true).and_then(|whole| {
+            let rest = if has_pull && !pulling && (vu.is_some() || !whole.3.is_empty()) {
+                Some(vs_unit_bias(full, None, vu, true)?)
+            } else {
+                None
             };
             Ok((whole, rest))
         });
         match built {
             Err(e) => why = Some(e.chars().take(120).collect()),
             Ok((whole, rest)) => {
-                let target = if pulling { Some(&whole) } else { rest.as_ref() };
+                let target = if pulling || !has_pull {
+                    Some(&whole)
+                } else {
+                    rest.as_ref()
+                };
                 let b = format!("{key}_b.metal");
                 match target {
-                    Some((src, pn, vn)) => {
+                    Some((src, pn, vn, bn))
+                        if !pn.is_empty() || !vn.is_empty() || !bn.is_empty() =>
+                    {
                         r.outputs.push((b, src.clone().into_bytes()));
                         if !pn.is_empty() {
                             r.outputs
@@ -426,15 +547,24 @@ pub fn vs_libraries(key: &str, full: &str, pulling: bool) -> VsLibraries {
                             r.outputs
                                 .push((format!("{key}_bv.metal"), src.clone().into_bytes()));
                         }
+                        if !bn.is_empty() {
+                            r.outputs
+                                .push((format!("{key}_bd.metal"), src.clone().into_bytes()));
+                        }
                         r.cut = true;
                     }
-                    None => r.outputs.push((b, full.as_bytes().to_vec())),
+                    _ => r.outputs.push((b, full.as_bytes().to_vec())),
                 }
-                let mut pull = pinfo.clone();
-                for (k, v) in &whole.1 {
-                    pull.set(k, v.as_str());
+                if let Some(pinfo) = pinfo {
+                    let mut pull = pinfo;
+                    for (k, v) in &whole.1 {
+                        pull.set(k, v.as_str());
+                    }
+                    r.pull = Some(without_nulls(&pull));
                 }
-                r.pull = Some(without_nulls(&pull));
+                if !whole.3.is_empty() {
+                    r.bias_depth = Some(names_j(&whole.3));
+                }
                 if vu.is_none() {
                     vin_separate(full, key, &mut r); // none, or the layer shader's own compile
                 } else {
@@ -459,4 +589,44 @@ pub fn vs_libraries(key: &str, full: &str, pulling: bool) -> VsLibraries {
     r.log.extend(pull.log);
     r.pull = pull.pull;
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vs_libraries_emits_bias_depth_for_no_stage_input_vs() {
+        let full = concat!(
+            "#include <metal_stdlib>\nusing namespace metal;\n\n",
+            "struct main0_out\n{\n",
+            "    float4 gl_Position [[position]];\n",
+            "    float4 m_0 [[user(locn0)]];\n",
+            "};\n\n",
+            "vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n{\n",
+            "    main0_out out = {};\n",
+            "    out.gl_Position = float4(float(gl_VertexIndex), 0.0, 0.5, 1.0);\n",
+            "    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n",
+            "    return out;\n}\n\n",
+            "vertex main0_out main0_z(uint gl_VertexIndex [[vertex_id]])\n{\n",
+            "    main0_out out = {};\n",
+            "    out.gl_Position = float4(float(gl_VertexIndex), 0.0, 0.5, 1.0);\n",
+            "    return out;\n}\n",
+        );
+        let libs = vs_libraries("k", full, false);
+        assert!(libs.cut);
+        assert!(libs.pull.is_none());
+        let bd = libs.bias_depth.expect("bias_depth");
+        assert_eq!(bd.get("entry").and_then(|v| v.as_str()), Some("main0_bc"));
+        let bd_file = libs
+            .outputs
+            .iter()
+            .find(|(n, _)| n == "k_bd.metal")
+            .expect("k_bd.metal");
+        let text = std::str::from_utf8(&bd_file.1).unwrap();
+        assert!(text.contains("constant bool dm_bc_z0 [[function_constant(222)]];"));
+        assert!(text.contains("struct dm_bc_out"));
+        assert!(text.contains("float2 dm_zw [[user(locn0)]];"));
+        assert!(text.contains("vertex dm_bc_out main0_bc("));
+    }
 }

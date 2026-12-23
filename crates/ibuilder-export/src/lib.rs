@@ -15,6 +15,9 @@
 //!   ExportedGame/documents/...       small files seeded into Documents at the first launch (stamp, profile, game folder)
 //!   ExportedGame/extract/flat/       the rewritten modules and their tables (the boot reads them)
 //!   ExportedGame/extract/control.nacp  the game's control data, when extracted (save sizes, error codes, LDN LocalCommunicationId)
+//!   ExportedGame/extract/html/       the game's offline pages (legal notice, manual), when it has any
+//!   ExportedGame/extract/romfs-defaults/  the game files the build changed (`romfs_defaults`), read over the RomFS
+//!   ExportedGame/extract/programs.tsv  a collection's first program (the only one carried): the tag of its modules in the framework
 //!   ExportedGame/extract/RomFS.img   the game's files, when embedded (full image)
 //!   ExportedGame/extract/RomFS.img.sparse + .src   the index and the DirectArchive descriptor, when only referenced
 //!   ExportedGame/pack/               the game's shader library (the player clones it into Documents/shaders/<cache>/<id> at its first launch)
@@ -128,7 +131,7 @@ pub struct Request<'a> {
     pub romfs: Romfs,
     /// `(file name, PNG bytes)` of the home-screen icon (`GameIcon60x60@2x.png` 120 px, `@3x` 180 px). Empty: the app's own.
     pub icons: Vec<(String, Vec<u8>)>,
-    /// Keep `RyujinxShaderBridge.framework` (the shader translator, ~35 MB, only a *build* needs it). Default: dropped.
+    /// Keep `RyujinxShaderBridge.framework` (the shader translator, 10 MB, 4 in the IPA): the exported app then translates while it plays the shaders its library lacks, as this app does.
     pub keep_bridge: bool,
     /// Override of the bundle identifier (default `dev.ibuildernx.game.<title id>`).
     pub bundle_id: Option<&'a str>,
@@ -145,10 +148,12 @@ pub struct Request<'a> {
     pub host_label: Option<&'a str>,
     /// Ship the shader library (`ExportedGame/pack`). `false`: the export is « sans les shaders »: the library (11 GB for Ocarina of Time, which pushes the IPA past
     /// 4 GB) stays out, only its small tables travel under `ExportedGame/shader-tables/`, and the manifest says `shaders\tabsent`: the player must get the library
-    /// from a `<id>.shaders.tar` the main app made (its Documents), it cannot translate the game's shaders by itself (no `ExeFS/main`, no translator in the IPA).
+    /// from a `<id>.shaders.tar` the main app made (its Documents), it cannot make the whole library by itself (no `ExeFS/main` in the IPA).
     pub include_shaders: bool,
     /// Ship `RomFS.img` (or its DirectArchive descriptor). `false`: « sans RomFS.img » omits `RomFS.img` from the IPA and sets `romfs\tabsent` in `manifest.tsv`.
     pub include_romfs: bool,
+    /// Ship the console data the app holds for every game: the Mii database and the system archives (`Documents/system`). `false`: they stay home.
+    pub include_system: bool,
     /// Optional bitmask (`ENT_*`) overriding which memory entitlements are embedded in the ad-hoc signature (`None` keeps existing auto-filtering).
     pub entitlement_mask: Option<u32>,
     /// Add-on images that travel FULL instead of sparse: `(path relative to games/<id>/, e.g. "aoc/0.img", full DMROMFS1 image)`. A sparse add-on named here needs
@@ -159,7 +164,7 @@ pub struct Request<'a> {
 /// The files of a shader library that stay in an export without its shaders: the registered game's small input tables ([`SHADER_PACK_INPUT_TABLES`], what the
 /// pipeline's `PACK_INPUT_TABLES` names), the shader map (how many shaders the library holds) and `pack.txt` (the stamps: split version, DLC signature). Top-level files only,
 /// each under [`SHADER_TABLE_MAX_BYTES`].
-pub const SHADER_PACK_INPUT_TABLES: [&str; 8] = [
+pub const SHADER_PACK_INPUT_TABLES: [&str; 9] = [
     "bf_want.tsv",
     "dual_want.tsv",
     "geo_mesh.tsv",
@@ -168,6 +173,7 @@ pub const SHADER_PACK_INPUT_TABLES: [&str; 8] = [
     "pso_manifest.tsv.gz",
     "shader_seen.tsv",
     "bench.tsv",
+    "bc3_keep_rgba8.tsv",
 ];
 pub const SHADER_TABLE_EXTRA: [&str; 2] = ["shader_map.tsv", "pack.txt"];
 pub const SHADER_TABLE_MAX_BYTES: u64 = 32 << 20;
@@ -263,6 +269,12 @@ pub struct Plan {
     pub display_name: String,
     pub sizes: Sizes,
     pub warnings: Vec<String>,
+    /// `(built, total)` of a library « Essentiels » left unfinished (0, 0: not said): without the translator (`translates`), what is missing is never drawn.
+    pub shaders_partial: Option<(u64, u64)>,
+    /// The IPA carries the shader translator: what the library lacks is translated while the game runs.
+    pub translates: bool,
+    /// What `include_system` would add, whatever the request says (0: the app holds no Mii nor system archive).
+    pub system_bytes: u64,
     /// `<out_dir>/<file name>.ipa`
     pub ipa: PathBuf,
     app_prefix: String,
@@ -338,6 +350,15 @@ pub fn safe_name(name: &str, fallback: &str) -> String {
     }
 }
 
+/// The `containers` value (manifest and plan): the names separated by `;`, with a `;` or a `%` of a name written `%3B` / `%25` (`ExportPlanInfo.containerNames` reads it).
+pub fn container_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| n.replace('%', "%25").replace(';', "%3B"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -369,20 +390,21 @@ fn mtime_of(md: &fs::Metadata) -> i64 {
 fn game_file_exported(rel: &str, md: &fs::Metadata) -> bool {
     let first = rel.split('/').next().unwrap_or("");
     !(first.starts_with('.')
+        // `save_device`, the other accounts' saves (`save_user2..8`), and what the engine keeps beside a save: its capacity (`save.size`), the accounts' names
+        // (`save.users`), the copy it writes in while a game runs (`save.work`: the whole save)
+        || first.starts_with("save_")
+        || first.starts_with("save.")
         || matches!(
             first,
-            "save"
-                | "saves"
-                | "save_device"
-                | "snapshots"
-                | "captures"
-                | "rewrite-cache"
-                | "temp"
-                | "sessions.json"
-                // the engine's capacity records of the player's saves (hle_fs.c save_size_path, save_sync.c SIZE_FILES)
-                | "save.size"
-                | "save_device.size"
+            "save" | "saves" | "snapshots" | "captures" | "rewrite-cache" | "temp" | "sessions.json"
         )
+        // what a session of this app leaves for its own next one: a translation under way (`shaders::learn_shaders`; read in the exported app, it would blame a shader for a crash that was not
+        // there), a translator that had no room (`ShaderBridge.prepareForGame`; the exported app would open it before the engine, where addresses are short)
+        || rel == "learned_shaders/translating.txt"
+        || rel == "learned_shaders/translator_first.txt"
+        || rel.starts_with("learned_shaders/work/")
+        // exported from where the boot reads it (`extract/`), see `plan`
+        || first == ROMFS_DEFAULTS
         || rel == "env.txt.part"
         || md.file_type().is_symlink())
 }
@@ -390,8 +412,17 @@ fn game_file_exported(rel: &str, md: &fs::Metadata) -> bool {
 /// Whether the plan packs a file of the game's folder as a SPARSE add-on image (its bytes stay in the add-on's container, which must be placed beside the exported app): an
 /// `aoc/...img` of at least 32 bytes that is a DirectArchive image (`DMROMFS2`) with its descriptor (`<name>.img.src`) beside it. Any other add-on file is copied whole.
 fn is_sparse_aoc(rel: &str, path: &Path, md: &fs::Metadata) -> Result<bool> {
-    Ok(rel.split('/').next() == Some("aoc")
-        && rel.ends_with(".img")
+    Ok(rel.split('/').next() == Some("aoc") && is_sparse_image(rel, path, md)?)
+}
+
+/// `ibuilder-nup`'s folder of the other programs' RomFS images beside `extract/RomFS.img` (`ibuilder_nup::extract::PROGRAMS`; the engine's `DM_ROMFS_PROGRAMS` default).
+const ROMFS_PROGRAMS: &str = "romfs_programs";
+/// The game files the build changed, laid over the RomFS at the boot (`ibuilder_pipeline::romfs_defaults`): in `extract/`, or in `games/<id>/` for an older build.
+const ROMFS_DEFAULTS: &str = "romfs-defaults";
+
+/// An `.img` of at least 32 bytes that is a DirectArchive image (`DMROMFS2`) with its descriptor (`<name>.img.src`) beside it: the export packs it sparse.
+fn is_sparse_image(rel: &str, path: &Path, md: &fs::Metadata) -> Result<bool> {
+    Ok(rel.ends_with(".img")
         && md.len() >= 32
         && is_dmromfs2(path)?
         && path.with_extension("img.src").is_file())
@@ -456,6 +487,93 @@ fn is_shader_table(rel: &str, md: &fs::Metadata) -> bool {
         && md.len() <= SHADER_TABLE_MAX_BYTES
 }
 
+/// Adds every regular file of `dir` that `keep` takes (its path in `dir`) under `at` in the archive, and returns their bytes. A folder that is not there adds nothing.
+fn add_tree(
+    entries: &mut Vec<Entry>,
+    dir: &Path,
+    at: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Result<u64> {
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut bytes = 0;
+    for (rel, path, md) in walk(dir)? {
+        if !md.is_file() || rel.ends_with(".DS_Store") || !keep(&rel) {
+            continue;
+        }
+        bytes += md.len();
+        entries.push(Entry {
+            name: format!("{at}{rel}"),
+            mode: 0o100644,
+            mtime: mtime_of(&md),
+            src: Src::File(path),
+            size: md.len(),
+        });
+    }
+    Ok(bytes)
+}
+
+/// The value of a `key<TAB>value` row.
+fn tsv_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .find_map(|(k, v)| (k.trim() == key).then(|| v.trim()))
+}
+
+/// `(built, total)` of a library made with « Shaders construits avant le premier lancement : Essentiels » and not finished since (`pack.txt`: `partial 1`, the pipeline's
+/// `partial_pack`); a count it does not say is 0.
+fn partial_library(pack: &Path) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(pack.join("pack.txt")).ok()?;
+    if tsv_value(&text, "partial") != Some("1") {
+        return None;
+    }
+    let n = |k| {
+        tsv_value(&text, k)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    Some((n("fast_boot_built"), n("fast_boot_total")))
+}
+
+/// `8297` as `8 297` (no-break spaces).
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The one row of `programs.tsv` an export carries, from the build's (`stage_multi_program_flat`): program 0, with the tag its modules have in the framework. Without the table the boot
+/// (`set_programs_env`) looks for untagged modules and finds none. The other fields are paths of this device, and only the Mac reads them.
+fn first_program_row(tsv: &str) -> Option<String> {
+    let row = tsv.lines().find(|l| {
+        let first = l.split('\t').next().unwrap_or("").trim();
+        first.parse::<u16>() == Ok(0)
+    })?;
+    let tag = row
+        .split('\t')
+        .find_map(|f| f.strip_prefix("DM_EMBED_TAG="))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("p0");
+    Some(format!(
+        "# The first program of this collection, the only one this export carries\n0\tDM_EMBED_TAG={tag}\n"
+    ))
+}
+
+/// What the app holds for every game that a player may want in the exported one: the Miis (imported, or made in a game) and the system archives, under `Documents/system`.
+fn is_system_data(rel: &str) -> bool {
+    rel.starts_with("sysdata/")
+        || rel == "save/8000000000000030/MiiDatabase.dat"
+        || rel == "host/MiiDatabase.dat"
+}
+
 /// `pack` relative to Documents (the manifest's `shader_pack`, where the player installs the library).
 fn pack_relative(pack: &Path, docs: &Path) -> Result<String> {
     Ok(pack
@@ -488,6 +606,20 @@ fn is_live_container_file(rel: &str) -> bool {
     ) || base.ends_with("_LiveContainerPatchBackUp")
 }
 
+const USAGE_DESCRIPTION_KEYS: [&str; 3] = [
+    "NSLocalNetworkUsageDescription",
+    "NSPhotoLibraryAddUsageDescription",
+    "NSBluetoothAlwaysUsageDescription",
+];
+
+fn rewrite_usage_descriptions(d: &mut Value, game_name: &str) {
+    for k in USAGE_DESCRIPTION_KEYS {
+        if let Some(s) = d.get(k).and_then(Value::as_str).map(str::to_string) {
+            d.set(k, Value::String(s.replace("iBuilderNX", game_name)));
+        }
+    }
+}
+
 /// The Info.plist of the player: the app's, with its own identity.
 fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) -> Value {
     let mut d = src.clone();
@@ -495,6 +627,7 @@ fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) 
     d.set("CFBundleDisplayName", Value::String(name.into()));
     d.set("CFBundleName", Value::String(short_bundle_name(name)));
     d.set("IBExportedGame", Value::String(tid.into()));
+    rewrite_usage_descriptions(&mut d, name);
     // The player builds nothing and imports nothing: the app's document types and background build tasks stay behind.
     for k in [
         "CFBundleDocumentTypes",
@@ -504,6 +637,10 @@ fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) 
         "UTImportedTypeDeclarations",
         "BGTaskSchedulerPermittedIdentifiers",
         "UIBackgroundModes",
+        // Never expose the exported game's Documents folder or the maintainer report email. `NSBonjourServices` stays: local multiplayer's discovery
+        // (lan_discovery.m) needs it, and it only runs when the player turns « Multijoueur local » on (off by default).
+        "UIFileSharingEnabled",
+        "IBNXReportEmail",
         // LiveContainer's own notes about the guest (see is_live_container_file)
         "LCDataUUID",
         "LCContainers",
@@ -538,14 +675,7 @@ fn player_info_plist_strings(raw: &[u8], game_name: &str) -> Option<Vec<u8>> {
     }
     d.set("CFBundleDisplayName", Value::String(game_name.into()));
     d.set("CFBundleName", Value::String(short_bundle_name(game_name)));
-    for k in [
-        "NSLocalNetworkUsageDescription",
-        "NSPhotoLibraryAddUsageDescription",
-    ] {
-        if let Some(s) = d.get(k).and_then(Value::as_str).map(str::to_string) {
-            d.set(k, Value::String(s.replace("iBuilderNX", game_name)));
-        }
-    }
+    rewrite_usage_descriptions(&mut d, game_name);
     Some(d.to_xml())
 }
 
@@ -637,7 +767,7 @@ fn stamp_matches(stamp: &str, bundle: &Path, expected: Option<&str>) -> Result<(
             }
         };
         Err(Error::Stale(format!(
-            "le jeu a été construit par une autre version de l'app ({}, cette app : {}) : reconstruisez-le avant de l'exporter",
+            "le jeu a été construit par une autre version de l'app ({}, cette app : {}) : reconstruis-le avant de l'exporter",
             id(&have_fw, &have_build),
             id(&want_fw, &want_build)
         )))
@@ -679,6 +809,24 @@ fn is_valid_title_id(tid: &str) -> bool {
     tid.len() == 16 && tid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The shader translator, in the app's bundle.
+const BRIDGE: &str = "Frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge";
+
+fn skip_app_entry(rel: &str, has_custom_icons: bool, keep_bridge: bool) -> bool {
+    rel == "Info.plist"
+        || (has_custom_icons
+            && (rel == "Assets.car" || (rel.starts_with("AppIcon") && rel.ends_with(".png"))))
+        || rel == "embedded.mobileprovision"
+        || rel.starts_with("_CodeSignature/")
+        || rel.contains("/_CodeSignature/")
+        || rel.strip_prefix(FOLDER).is_some_and(|r| r.starts_with('/'))
+        || rel.starts_with("SlotGames/")
+        || rel.starts_with("Frameworks/DmGameProbe.framework/")
+        || rel.ends_with(".DS_Store")
+        || is_live_container_file(rel)
+        || (!keep_bridge && rel.starts_with("Frameworks/RyujinxShaderBridge.framework/"))
+}
+
 pub fn plan(req: &Request<'_>) -> Result<Plan> {
     let docs = req.documents;
     let tid = req.title_id;
@@ -692,7 +840,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             Ok(p)
         } else {
             Err(Error::Missing(format!(
-                "{what} est absent ({}) : construisez le jeu, puis exportez-le",
+                "{what} est absent ({}) : construis le jeu, puis exporte-le",
                 p.display()
             )))
         }
@@ -728,20 +876,8 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     };
 
     // -- the player: the app's own files
-    let skip_app = |rel: &str| -> bool {
-        rel == "Info.plist"
-            || rel == "Assets.car"
-            || (rel.starts_with("AppIcon") && rel.ends_with(".png"))
-            || rel == "embedded.mobileprovision"
-            || rel.starts_with("_CodeSignature/")
-            || rel.contains("/_CodeSignature/")
-            || rel.starts_with(&format!("{FOLDER}/"))
-            || rel.starts_with("SlotGames/")
-            || rel.starts_with("Frameworks/DmGameProbe.framework/")
-            || rel.ends_with(".DS_Store")
-            || is_live_container_file(rel)
-            || (!req.keep_bridge && rel.starts_with("Frameworks/RyujinxShaderBridge.framework/"))
-    };
+    let skip_app =
+        |rel: &str| -> bool { skip_app_entry(rel, !req.icons.is_empty(), req.keep_bridge) };
     for (rel, path, md) in walk(req.app_bundle)? {
         if skip_app(&rel) {
             continue;
@@ -806,9 +942,11 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
                 } else {
                     Role::Loose
                 };
+                // LiveContainer drops the executable bit of what it patches, and a copy may lose it too:
+                // every Mach-O goes out 0755, as Xcode ships them, so no re-signer trips on it
                 entries.push(Entry {
                     name,
-                    mode,
+                    mode: 0o100755,
                     mtime: mtime_of(&md),
                     src: Src::Macho {
                         orig: path,
@@ -980,6 +1118,48 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             });
         }
     }
+    // the table fetched online for a game the app does not know, with the tables beside it, and the pack the derived one was made from: where the boot looks for them
+    // (`tsv::game_table_sources`, `profilepack::base_table`), so that a table of upstream or of a publisher is not taken for a guessed one
+    let from_pack = derived.join("from-pack.txt").is_file();
+    for folder in ["profiles-cache", "profile-packs"] {
+        if folder == "profile-packs" && !from_pack {
+            continue;
+        }
+        sizes.game += add_tree(
+            &mut entries,
+            &docs.join(folder).join(tid),
+            &format!("{g}documents/{folder}/{tid}/"),
+            |_| true,
+        )?;
+    }
+    // what the player made for every game: the touch buttons' layout (a game without its own uses it) and the settings profiles
+    for name in ["touch_layout.json", "custom-profiles.json"] {
+        let file = docs.join(name);
+        let Ok(md) = fs::metadata(&file) else {
+            continue;
+        };
+        if md.is_file() {
+            sizes.game += md.len();
+            entries.push(Entry {
+                name: format!("{g}documents/{name}"),
+                mode: 0o100644,
+                mtime: mtime_of(&md),
+                src: Src::File(file),
+                size: md.len(),
+            });
+        }
+    }
+    let mut system = Vec::new();
+    let system_bytes = add_tree(
+        &mut system,
+        &docs.join("system"),
+        &format!("{g}documents/system/"),
+        is_system_data,
+    )?;
+    if req.include_system {
+        sizes.game += system_bytes;
+        entries.append(&mut system);
+    }
     let game_dir = docs.join("games").join(tid);
     let (mut have_name, mut have_icon) = (false, false);
     let mut aoc_sparse: Vec<String> = Vec::new();
@@ -1092,7 +1272,99 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         });
     }
 
+    // -- the offline pages (`DM_HTML`): BioShock stops on its legal notice without them
+    sizes.game += add_tree(
+        &mut entries,
+        &docs.join("extract").join("html"),
+        &format!("{g}extract/html/"),
+        |_| true,
+    )?;
+
+    // -- the game files the build changed, laid over the RomFS
+    let new_defaults = docs.join("extract").join(ROMFS_DEFAULTS);
+    let defaults = if new_defaults.is_dir() {
+        new_defaults
+    } else {
+        game_dir.join(ROMFS_DEFAULTS) // a build from before they moved to extract/
+    };
+    sizes.game += add_tree(
+        &mut entries,
+        &defaults,
+        &format!("{g}extract/{ROMFS_DEFAULTS}/"),
+        |_| true,
+    )?;
+
+    // -- the other programs' RomFS (`extract/romfs_programs/<index>.img`, a Switch 2 Edition's upgrade beside its Switch 1 game): the engine mounts
+    // them beside `extract/RomFS.img`. A full image travels whole; a DirectArchive one travels as its index and descriptor, rebuilt like a sparse add-on.
+    let progs = docs.join("extract").join(ROMFS_PROGRAMS);
+    let mut programs_sparse = false;
+    if progs.is_dir() {
+        for (rel, path, md) in walk(&progs)? {
+            if !md.is_file() || rel.contains('/') {
+                continue;
+            }
+            let as_docs = format!("extract/{ROMFS_PROGRAMS}/{rel}");
+            if is_sparse_image(&rel, &path, &md)? {
+                let (piece, total_len, idx_off) = pack_sparse_dmromfs2(&path, md.len())?;
+                sizes.game += piece.len() as u64;
+                add_bytes(
+                    &mut entries,
+                    format!("{g}aoc-sparse/{as_docs}.sparse"),
+                    piece,
+                );
+                aoc_sparse.push(format!("{as_docs}:{total_len}:{idx_off}"));
+                programs_sparse = true;
+                continue;
+            }
+            sizes.game += md.len();
+            entries.push(Entry {
+                name: format!("{g}documents/{as_docs}"),
+                mode: 0o100644,
+                mtime: mtime_of(&md),
+                src: Src::File(path),
+                size: md.len(),
+            });
+        }
+    }
+    if programs_sparse {
+        warnings.push("les autres programmes du jeu (Switch 2 Edition) restent liés à son conteneur : importe-le (et prod.keys pour un .nsp/.xci) dans l'app exportée avec ses boutons d'import".into());
+    }
+
+    // the games of a collection (`extract/flat_multi`, `programs.tsv`) are not carried: only its menu boots in the exported app
+    let programs =
+        fs::read_to_string(docs.join("extract").join("programs.tsv")).unwrap_or_default();
+    if let Some(row) = first_program_row(&programs) {
+        sizes.game += row.len() as u64;
+        add_bytes(
+            &mut entries,
+            format!("{g}extract/programs.tsv"),
+            row.into_bytes(),
+        );
+    }
+    if programs
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .count()
+        > 1
+    {
+        warnings.push("ce jeu est une collection : l'app exportée n'emporte que son programme principal, les autres jeux du menu n'y démarrent pas".into());
+    }
+
     // -- the shader library
+    let shaders_partial = partial_library(req.shader_pack);
+    let translates = req.keep_bridge && req.app_bundle.join(BRIDGE).is_file();
+    if let Some((built, total)) = shaders_partial {
+        let count = if built > 0 && total > built {
+            format!(" ({} sur {})", grouped(built), grouped(total))
+        } else {
+            String::new()
+        };
+        warnings.push(if translates {
+            format!("Bibliothèque de shaders incomplète{count} : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois.")
+        } else {
+            format!("Bibliothèque de shaders incomplète{count} : l'app exportée ne sait pas traduire les shaders qui manquent, des objets resteront invisibles en jeu. Touche d'abord « Reconstruire » sur la fiche du jeu : ce build la termine.")
+        });
+    }
     let mut shader_rows: Option<usize> = None;
     let pack_rel;
     if req.include_shaders {
@@ -1118,7 +1390,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         }
         if pack_files == 0 {
             return Err(Error::Missing(format!(
-                "la bibliothèque de shaders {} est vide : construisez le jeu",
+                "la bibliothèque de shaders {} est vide : construis le jeu",
                 pack.display()
             )));
         }
@@ -1203,7 +1475,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         sizes.romfs_omitted = omitted;
         romfs_kv.push(("romfs".into(), "absent".into()));
         romfs_kv.push(("romfs_omitted_bytes".into(), omitted.to_string()));
-        warnings.push("export sans RomFS.img : les fichiers du jeu ne sont pas dans l'IPA ; placez RomFS.img dans Fichiers › Sur mon iPhone › cette app (ou extract/RomFS.img) avant de jouer".into());
+        warnings.push("export sans RomFS.img : les fichiers du jeu ne sont pas dans l'IPA ; importe RomFS.img dans l'app exportée avec son bouton d'import avant de jouer".into());
     } else {
         let effective_romfs = if req.include_romfs {
             &req.romfs
@@ -1270,12 +1542,12 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
                 });
                 if !req.containers.is_empty() {
                     warnings.push(format!(
-                        "le jeu n'est pas dans l'IPA : placez {} dans les Documents de l'app exportée{}",
+                        "le jeu n'est pas dans l'IPA : importe {}{} dans l'app exportée avec ses boutons d'import",
                         req.containers.join(", "),
                         if req.containers.iter().any(|c| !c.to_ascii_lowercase().ends_with(".nup")) { " (et prod.keys)" } else { "" }
                     ));
                 } else {
-                    warnings.push("le jeu n'est pas dans l'IPA : placez son conteneur (et prod.keys pour un .nsp/.xci) dans les Documents de l'app exportée".into());
+                    warnings.push("le jeu n'est pas dans l'IPA : importe son conteneur (et prod.keys pour un .nsp/.xci) dans l'app exportée avec ses boutons d'import".into());
                 }
             }
             _ => {
@@ -1357,7 +1629,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         kv("aoc_sparse", &aoc_sparse.join(";"));
     }
     if !req.containers.is_empty() && (is_reference || !aoc_sparse.is_empty()) {
-        kv("containers", &req.containers.join(";"));
+        kv("containers", &container_list(&req.containers));
     }
     add_bytes(
         &mut entries,
@@ -1393,6 +1665,9 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         display_name: req.game_name.to_string(),
         sizes,
         warnings,
+        shaders_partial,
+        translates,
+        system_bytes,
         ipa,
         app_prefix: prefix,
         info_plist: info,
@@ -1493,6 +1768,16 @@ fn sign_all(
                 let mut out = File::create(&dst).map_err(io_err(what.clone()))?;
                 io::copy(&mut src.take(*len), &mut out).map_err(io_err(what))?;
             }
+        }
+        if *role == Role::Main {
+            // iBuilderNX running inside LiveContainer: its executable was turned into a dylib on install, undo that or iOS
+            // refuses to open the player (« doit être mis à jour »)
+            macho::undo_live_container_patch(&dst).map_err(|er| Error::Sign {
+                file: e.name.clone(),
+                why: format!(
+                    "exécutable modifié par LiveContainer, impossible de le rétablir : {er}"
+                ),
+            })?;
         }
         staged.push((i, dst, dir));
     }
@@ -2178,6 +2463,12 @@ mod tests {
         assert!(!game_file_exported("sessions.json", &md));
         assert!(!game_file_exported("save.size", &md));
         assert!(!game_file_exported("save_device.size", &md));
+        assert!(!game_file_exported("save_user2/slot0", &md));
+        assert!(!game_file_exported("save_user8.size", &md));
+        assert!(!game_file_exported("save.users", &md));
+        // the save as the engine writes it while the game runs
+        assert!(!game_file_exported("save.work/GameData.bin", &md));
+        assert!(!game_file_exported("save.lock", &md));
         assert!(game_file_exported("settings.tsv", &md));
         // the game sheet's language and HDR rows read it in the exported app
         assert!(game_file_exported("launcher.json", &md));
@@ -2199,9 +2490,22 @@ mod tests {
             "LSApplicationQueriesSchemes",
             Value::Array(vec![Value::String("sidestore".into())]),
         );
+        src.set("UIFileSharingEnabled", Value::Bool(true));
+        src.set(
+            "NSBonjourServices",
+            Value::Array(vec![Value::String("_ibuildernx._tcp".into())]),
+        );
+        src.set(
+            "IBNXReportEmail",
+            Value::String("maintainer@example.com".into()),
+        );
         let out = player_info_plist(&src, "dev.ibuildernx.game.0100", "Game", "0100", false);
         assert!(out.get("CFBundleURLTypes").is_none());
         assert!(out.get("LSApplicationQueriesSchemes").is_none());
+        assert!(out.get("UIFileSharingEnabled").is_none());
+        // local multiplayer stays the player's choice: the discovery's declaration travels
+        assert!(out.get("NSBonjourServices").is_some());
+        assert!(out.get("IBNXReportEmail").is_none());
     }
 
     #[test]
@@ -2216,6 +2520,10 @@ mod tests {
         src.set(
             "NSPhotoLibraryAddUsageDescription",
             Value::String("iBuilderNX enregistre des captures.".into()),
+        );
+        src.set(
+            "NSBluetoothAlwaysUsageDescription",
+            Value::String("iBuilderNX utilise le Bluetooth.".into()),
         );
         src.set("OtherKey", Value::String("kept".into()));
 
@@ -2240,9 +2548,35 @@ mod tests {
                 .and_then(Value::as_str),
             Some("The Legend of  Zelda enregistre des captures.")
         );
+        assert_eq!(
+            out.get("NSBluetoothAlwaysUsageDescription")
+                .and_then(Value::as_str),
+            Some("The Legend of  Zelda utilise le Bluetooth.")
+        );
         assert_eq!(out.get("OtherKey").and_then(Value::as_str), Some("kept"));
 
-        // Usage description keys are not invented when absent.
+        // Root Info.plist rewrites all three usage descriptions too.
+        let root_out = player_info_plist(&src, "dev.ibuildernx.game.0100", game, "0100", false);
+        assert_eq!(
+            root_out
+                .get("NSLocalNetworkUsageDescription")
+                .and_then(Value::as_str),
+            Some("The Legend of  Zelda accède au réseau local.")
+        );
+        assert_eq!(
+            root_out
+                .get("NSPhotoLibraryAddUsageDescription")
+                .and_then(Value::as_str),
+            Some("The Legend of  Zelda enregistre des captures.")
+        );
+        assert_eq!(
+            root_out
+                .get("NSBluetoothAlwaysUsageDescription")
+                .and_then(Value::as_str),
+            Some("The Legend of  Zelda utilise le Bluetooth.")
+        );
+
+        // Usage description keys are not invented when absent (in either strings or root Info.plist).
         let mut minimal = Value::dict();
         minimal.set("CFBundleDisplayName", Value::String("iBuilderNX".into()));
         let minimal_out =
@@ -2257,14 +2591,159 @@ mod tests {
             minimal_out.get("CFBundleName").and_then(Value::as_str),
             Some("Pikmin")
         );
-        assert!(minimal_out.get("NSLocalNetworkUsageDescription").is_none());
-        assert!(
-            minimal_out
-                .get("NSPhotoLibraryAddUsageDescription")
-                .is_none()
+        let minimal_root = player_info_plist(
+            &minimal,
+            "dev.ibuildernx.game.0100",
+            "Pikmin",
+            "0100",
+            false,
         );
+        for k in USAGE_DESCRIPTION_KEYS {
+            assert!(minimal_out.get(k).is_none());
+            assert!(minimal_root.get(k).is_none());
+        }
 
         // Invalid plist returns None so the exporter keeps the original file.
         assert!(player_info_plist_strings(b"not a plist", "Pikmin").is_none());
+    }
+
+    #[test]
+    fn skip_app_entry_preserves_app_icons_only_when_no_custom_icons() {
+        for icon in [
+            "Assets.car",
+            "AppIcon60x60@2x.png",
+            "AppIcon76x76@2x~ipad.png",
+        ] {
+            assert!(
+                !skip_app_entry(icon, false, false),
+                "{icon} must be kept when req.icons is empty"
+            );
+            assert!(
+                skip_app_entry(icon, true, false),
+                "{icon} must be skipped when custom icons replace it"
+            );
+        }
+        assert!(skip_app_entry("Info.plist", false, false));
+        assert!(skip_app_entry("ExportedGame/manifest.tsv", false, false));
+        assert!(skip_app_entry(
+            "Frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge",
+            false,
+            false
+        ));
+        assert!(!skip_app_entry(
+            "Frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge",
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn plan_preserves_app_icons_when_request_has_no_custom_icons() {
+        let root =
+            std::env::temp_dir().join(format!("ibuilder-export-g24-icons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("App.app");
+        let docs = root.join("Documents");
+        let pack = docs.join("shaders/p");
+        let out = root.join("out");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(docs.join("DmGameProbe.framework")).unwrap();
+        fs::create_dir_all(docs.join("extract/flat")).unwrap();
+        fs::create_dir_all(&pack).unwrap();
+
+        let fake_macho = |filetype: u32| {
+            let mut b = vec![0u8; 32];
+            b[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+            b[12..16].copy_from_slice(&filetype.to_le_bytes());
+            b
+        };
+        let mut info = Value::dict();
+        info.set("CFBundleExecutable", Value::String("HyperCore".into()));
+        info.set("CFBundleIconName", Value::String("AppIcon".into()));
+        fs::write(app.join("Info.plist"), info.to_xml()).unwrap();
+        fs::write(app.join("HyperCore"), fake_macho(2)).unwrap();
+        fs::write(app.join("Assets.car"), b"car-bytes").unwrap();
+        fs::write(app.join("AppIcon60x60@2x.png"), b"png-bytes").unwrap();
+
+        fs::write(
+            docs.join("DmGameProbe.framework/DmGameProbe"),
+            fake_macho(6),
+        )
+        .unwrap();
+        fs::write(docs.join("gameapp.framework"), "app_build=1\n").unwrap();
+        fs::write(docs.join("profile.tsv"), "title_id\t0100DFA027504000\n").unwrap();
+        fs::write(docs.join("extract/flat/main.bin"), b"m").unwrap();
+        let mut romfs = b"DMROMFS1".to_vec();
+        romfs.resize(32, 0);
+        fs::write(docs.join("extract/RomFS.img"), &romfs).unwrap();
+        fs::write(pack.join("a.bin"), b"s").unwrap();
+
+        let mk_req = |icons| Request {
+            app_bundle: &app,
+            documents: &docs,
+            out_dir: &out,
+            title_id: "0100DFA027504000",
+            game_name: "Game",
+            shader_pack: &pack,
+            romfs: Romfs::Reference,
+            icons,
+            keep_bridge: false,
+            bundle_id: None,
+            containers: Vec::new(),
+            free_bytes: None,
+            expected_framework_id: None,
+            host_sha: None,
+            host_label: None,
+            include_shaders: true,
+            include_romfs: true,
+            include_system: false,
+            entitlement_mask: None,
+            aoc_full: Vec::new(),
+        };
+
+        let keep_plan = plan(&mk_req(Vec::new())).unwrap();
+        assert!(
+            keep_plan
+                .entries
+                .iter()
+                .any(|e| e.name == "Payload/Game.app/Assets.car")
+        );
+        assert!(
+            keep_plan
+                .entries
+                .iter()
+                .any(|e| e.name == "Payload/Game.app/AppIcon60x60@2x.png")
+        );
+        let keep_plist = Value::parse(&keep_plan.info_plist).unwrap();
+        assert_eq!(
+            keep_plist.get("CFBundleIconName").and_then(Value::as_str),
+            Some("AppIcon")
+        );
+
+        let replace_plan = plan(&mk_req(vec![(
+            "GameIcon60x60@2x.png".into(),
+            b"custom".to_vec(),
+        )]))
+        .unwrap();
+        assert!(
+            !replace_plan
+                .entries
+                .iter()
+                .any(|e| e.name == "Payload/Game.app/Assets.car")
+        );
+        assert!(
+            !replace_plan
+                .entries
+                .iter()
+                .any(|e| e.name == "Payload/Game.app/AppIcon60x60@2x.png")
+        );
+        assert!(
+            replace_plan
+                .entries
+                .iter()
+                .any(|e| e.name == "Payload/Game.app/GameIcon60x60@2x.png")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

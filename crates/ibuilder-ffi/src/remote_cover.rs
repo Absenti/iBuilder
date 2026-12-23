@@ -9,11 +9,14 @@
 //! stops and the answer is [`Outcome::OverBudget`] (the app falls back to the generated cover). The transport is a closure `fetch(offset, len)`: SFTP random reads
 //! ([`ibuilder_sftp::RemoteReader`]) or the LAN protocol's ranged `GET` ([`hc_forge_lan::Client::read_range_with_cancel`]).
 //!
+//! The same pass says which title the file is ([`file_title_id`]), from its content meta NCAs: a file name need not carry the id, and an update named without one is not
+//! taken for a second copy of its game.
+//!
 //! Key material is read from `prod.keys` for the call, is never printed, and appears in no result line.
 //!
 //! The C doors are at the end: [`ibuilder_sftp_covers`] and [`ibuilder_lan_covers`] read a batch of games in one session and write `<out_dir>/<key>.jpg`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::os::raw::{c_char, c_int};
@@ -38,6 +41,8 @@ const KEEP: usize = 16;
 const MAX_TABLE: u64 = 1 << 20;
 /// A control NCA (or any NCA looked at for a cover) bigger than this is not one: the control one is a few hundred KB.
 const MAX_CONTROL_NCA: u64 = 16 << 20;
+/// The most content metas looked at to tell a file's title: the bytes come out of the cover's budget, and a file with more is a DLC pack the name describes as well.
+const MAX_METAS: usize = 64;
 /// The default budget per game.
 pub const DEFAULT_BUDGET: u64 = 4 << 20;
 
@@ -201,7 +206,31 @@ pub fn read_cover_arch_and_build(
     ext: &str,
     keys: Option<&Keys>,
 ) -> (Outcome, Option<&'static str>, Option<String>) {
+    let head = read_head(src, stats, ext, keys);
+    (head.outcome, head.arch, head.main_build)
+}
+
+/// What one pass over the head of a file says.
+#[derive(Debug)]
+pub struct Head {
+    pub outcome: Outcome,
+    /// see [`read_cover_and_arch`]
+    pub arch: Option<&'static str>,
+    /// see [`read_cover_arch_and_build`]
+    pub main_build: Option<String>,
+    /// [`file_title_id`]; known as well when the cover could not be read (keys older than the game). `None` for a `.nup`.
+    pub title_id: Option<u64>,
+}
+
+/// The cover, the architecture and the title of the file behind `src`, in one pass.
+pub fn read_head(src: Box<dyn ReadAt>, stats: &Stats, ext: &str, keys: Option<&Keys>) -> Head {
     let over = |stats: &Stats| stats.over_budget.load(Ordering::Relaxed);
+    let only = |outcome: Outcome, title_id: Option<u64>| Head {
+        outcome,
+        arch: None,
+        main_build: None,
+        title_id,
+    };
     if is_nup(ext) {
         let out = match ibuilder_nup::application_icon_from(src, Path::new("(remote .nup)")) {
             Ok(c) => match c.icon {
@@ -214,16 +243,96 @@ pub fn read_cover_arch_and_build(
             Err(_) if over(stats) => Outcome::OverBudget,
             Err(e) => Outcome::Failed(e.to_string()),
         };
-        return (out, None, None);
+        return only(out, None);
     }
     let Some(keys) = keys else {
-        return (Outcome::NeedsKeys, None, None);
+        return only(Outcome::NeedsKeys, None);
     };
-    match nx_cover_and_arch(&*src, keys) {
-        Ok(triple) => triple,
-        Err(_) if over(stats) => (Outcome::OverBudget, None, None),
-        Err(e) => (Outcome::Failed(e), None, None),
+    let mut title_id = None;
+    match nx_cover_and_arch(&*src, keys, &mut title_id) {
+        Ok((outcome, arch, main_build)) => Head {
+            outcome,
+            arch,
+            main_build,
+            title_id,
+        },
+        Err(_) if over(stats) => only(Outcome::OverBudget, title_id),
+        Err(e) => only(Outcome::Failed(e), title_id),
     }
+}
+
+/// The title a `.nsp` / `.xci` / `.nsz` / `.xcz` stands for, whatever its name says: the game when it holds one (a SuperXCI also has its update and DLC), else its
+/// update, else the first of its DLC. Read from the headers of its content meta NCAs, which only need `prod.keys`' `header_key`: the same in every `prod.keys`, so keys
+/// too old for the game itself still tell. Without keys, from the ticket's name (see [`title_by_ticket`]). `None` when the file does not say, or holds several games.
+pub fn file_title_id(src: &dyn ReadAt, keys: Option<&Keys>) -> Option<u64> {
+    let all = parts(src).ok()?;
+    title_of(src, &all, keys.and_then(header_xts).as_ref())
+}
+
+fn header_xts(keys: &Keys) -> Option<Xts> {
+    keys.get(nca::HEADER_KEY)
+        .and_then(|k| k.as32())
+        .map(Xts::new)
+}
+
+fn title_of(src: &dyn ReadAt, all: &[Part], xts: Option<&Xts>) -> Option<u64> {
+    let metas: Vec<&Part> = all
+        .iter()
+        .filter(|p| p.name.to_ascii_lowercase().ends_with(".cnmt.nca"))
+        .collect();
+    xts.and_then(|x| title_by_metas(src, &metas, x))
+        .or_else(|| title_by_ticket(all, metas.len()))
+}
+
+/// By the title id of each content meta NCA. One that cannot be read may be the game's own: no answer then.
+fn title_by_metas(src: &dyn ReadAt, metas: &[&Part], xts: &Xts) -> Option<u64> {
+    if metas.len() > MAX_METAS {
+        return None;
+    }
+    let ids = metas
+        .iter()
+        .map(|p| {
+            nca_header(src, p.offset, xts)
+                .ok()
+                .flatten()
+                .filter(|h| h.content == Content::Meta && h.title_id != 0)
+                .map(|h| h.title_id)
+        })
+        .collect::<Option<BTreeSet<u64>>>()?;
+    main_title(&ids)
+}
+
+/// The title a set of content metas goes by: its only game, else its only update, else the lowest DLC of one game. By the numbering of Switch title ids (`…000` a game,
+/// `…800` its update, the rest DLC), as the app reads an id in a file name.
+fn main_title(ids: &BTreeSet<u64>) -> Option<u64> {
+    for low in [0, 0x800] {
+        let mut of_kind = ids.iter().filter(|id| *id & 0xFFF == low);
+        if let Some(&first) = of_kind.next() {
+            return of_kind.next().is_none().then_some(first);
+        }
+    }
+    let &first = ids.first()?;
+    ids.iter()
+        .all(|id| id & !0xFFF == first & !0xFFF)
+        .then_some(first)
+}
+
+/// By the ticket's name, `<rights id>.tik`: a rights id starts with the title id. Only for a file of ONE content meta whose tickets all name the same title: a game
+/// from a cartridge has no ticket, so in a file that also holds its update the only ticket is the update's.
+fn title_by_ticket(all: &[Part], metas: usize) -> Option<u64> {
+    if metas != 1 {
+        return None;
+    }
+    let mut ids = all.iter().filter_map(|p| {
+        let base = p.name.rsplit('/').next().unwrap_or(&p.name);
+        let stem = base.to_ascii_lowercase().strip_suffix(".tik")?.to_string();
+        (stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(&stem[..16], 16).ok())
+            .flatten()
+            .filter(|id| *id != 0)
+    });
+    let first = ids.next()?;
+    ids.all(|id| id == first).then_some(first)
 }
 
 /// One entry of a container: its name and where its bytes are.
@@ -248,7 +357,8 @@ fn table(src: &dyn ReadAt, at: u64, entry: u64) -> Result<Vec<u8>, String> {
 /// The files of an `.nsp` (a PFS0 at the start) or of the `secure` partition of an `.xci`.
 fn parts(src: &dyn ReadAt) -> Result<Vec<Part>, String> {
     let len = src.len();
-    let head = read_exact(src, 0, 0x200.min(len as usize)).map_err(|e| io_text(&e))?;
+    // 0x1200 covers both standard XCI (HEAD at 0x100) and key-area XCI (HEAD at 0x1100, C2-C-2.41).
+    let head = read_exact(src, 0, 0x1200.min(len as usize)).map_err(|e| io_text(&e))?;
     if let Some(root) = hfs0::xci_root_offset(&head) {
         let rt = table(src, root, 0x40)?;
         let root_t = hfs0::Hfs0::parse(&rt, len, root).map_err(|e| e.to_string())?;
@@ -331,7 +441,7 @@ fn find_ticket<'a>(all: &'a [Part], rights_id: &[u8; 16]) -> Option<&'a Part> {
     let mut single: Option<&Part> = None;
     let mut tik_count = 0usize;
     for p in all {
-        if p.size < 0x190 {
+        if p.size < 0x2B0 {
             continue;
         }
         let base = p.name.rsplit('/').next().unwrap_or(&p.name);
@@ -356,18 +466,27 @@ enum TicketError {
     Other(String),
 }
 
-/// Reads and decrypts the 16-byte title key from a common ticket (`t[0x141] == 0`).
-/// Personalized tickets (`t[0x141] != 0`, console-bound RSA) are refused explicitly.
+/// Reads and decrypts the 16-byte title key from a common RSA-2048 ticket (`t[0x281] == 0`,
+/// matching `hc-vfs/src/extract.rs`: 0x140 signature + 0x141 title_key_type = 0x281, rights_id at
+/// 0x2A0..0x2B0, encrypted title key block at 0x180..0x190; C2-G-1.8).
+/// Personalized tickets (`t[0x281] != 0`, console-bound RSA) are refused explicitly.
 fn decrypt_title_key(
     src: &dyn ReadAt,
     tik: &Part,
     keys: &Keys,
     master_rev: u8,
+    rights_id: &[u8; 16],
 ) -> Result<[u8; 16], TicketError> {
-    let t = read_exact(src, tik.offset, 0x190).map_err(|e| TicketError::Other(io_text(&e)))?;
+    let t = read_exact(src, tik.offset, 0x2B0).map_err(|e| TicketError::Other(io_text(&e)))?;
     // a personalised ticket carries a title key wrapped for one console (RSA): not readable here
-    if t[0x141] != 0 {
+    if t[0x281] != 0 {
         return Err(TicketError::Personalized);
+    }
+    let embedded = &t[0x2A0..0x2B0];
+    if embedded != [0u8; 16] && embedded != rights_id {
+        return Err(TicketError::Other(
+            "ticket .tik pour un autre rights id que cette NCA".into(),
+        ));
     }
     let kek = keys
         .titlekek(master_rev)
@@ -377,16 +496,15 @@ fn decrypt_title_key(
     Ok(hc_keys::aes_kek(&kek, &block))
 }
 
+/// `title_id` is set as soon as it is known: a cover that then fails (`Err`) does not lose it.
 fn nx_cover_and_arch(
     src: &dyn ReadAt,
     keys: &Keys,
+    title_id: &mut Option<u64>,
 ) -> Result<(Outcome, Option<&'static str>, Option<String>), String> {
-    let header_key = keys
-        .get(nca::HEADER_KEY)
-        .and_then(|k| k.as32())
-        .ok_or("prod.keys sans header_key")?;
-    let xts = Xts::new(header_key);
+    let xts = header_xts(keys).ok_or("prod.keys sans header_key")?;
     let all = parts(src)?;
+    *title_id = title_of(src, &all, Some(&xts));
     let outcome = nx_cover_parts(src, &all, &xts, keys)?;
     let (arch, main_build) = probe_program_arch_parts(src, &all, &xts, keys).unzip();
     Ok((outcome, arch, main_build.flatten()))
@@ -441,8 +559,9 @@ fn probe_program_arch_parts(
     let sec_key = match exefs.encryption {
         1 => None,
         3 => if h.has_rights_id() {
-            let tik = find_ticket(all, &h.rights_id())?;
-            decrypt_title_key(src, tik, keys, h.master_revision()).ok()?
+            let rid = h.rights_id();
+            let tik = find_ticket(all, &rid)?;
+            decrypt_title_key(src, tik, keys, h.master_revision(), &rid).ok()?
         } else {
             h.content_key(keys, 2)?
         }
@@ -574,13 +693,21 @@ fn nx_cover_parts(
         None
     } else if let Some(k) = h.content_key(keys, 2) {
         Some(k)
+    } else if !h.has_rights_id() {
+        // C2-C-1.18: no rights_id means the NCA uses a KAEK from prod.keys, NOT a missing ticket.
+        // Return Err (retryable once prod.keys is updated) instead of permanent Outcome::NoIcon.
+        return Err(format!(
+            "prod.keys trop anciennes (clé génération {:02x} absente)",
+            h.master_revision()
+        ));
     } else {
-        let Some(tik) = find_ticket(all, &h.rights_id()) else {
+        let rid = h.rights_id();
+        let Some(tik) = find_ticket(all, &rid) else {
             return Ok(Outcome::NoIcon(
                 "NCA du control à rights id, sans ticket correspondant dans le fichier".into(),
             ));
         };
-        match decrypt_title_key(src, tik, keys, h.master_revision()) {
+        match decrypt_title_key(src, tik, keys, h.master_revision(), &rid) {
             Ok(k) => Some(k),
             Err(TicketError::Personalized) => {
                 return Ok(Outcome::NoIcon(
@@ -733,10 +860,11 @@ pub fn fetch_remote_exefs(
         1 => None,
         3 => {
             if h.has_rights_id() {
-                let tik = find_ticket(&all, &h.rights_id()).ok_or(
+                let rid = h.rights_id();
+                let tik = find_ticket(&all, &rid).ok_or(
                     "NCA programme à rights id, sans ticket correspondant dans le fichier",
                 )?;
-                match decrypt_title_key(&rf, tik, keys, h.master_revision()) {
+                match decrypt_title_key(&rf, tik, keys, h.master_revision(), &rid) {
                     Ok(k) => Some(k),
                     Err(TicketError::Personalized) => {
                         return Err(
@@ -821,6 +949,8 @@ pub fn fetch_remote_exefs(
 pub type OpenResult = Result<(Fetch, u64), String>;
 
 /// Run a cover-fetch pass over `items`, returning a TSV log line per item.
+/// `key TAB <status> TAB bytes TAB requests TAB control title id TAB message TAB arch TAB main build TAB file title id`, the last one from [`file_title_id`] (empty when the
+/// file did not say); it is given with any status, the cover having failed included.
 /// `<status>` is `icon` (wrote `<out>/<key>.jpg`), `none`, `keys`, `budget` or `failed`. `open` gives the transport of one item and the file's size as the server has it; an error there is that item's failure.
 ///
 /// `cancelled` is looked at before each game and once a game's read has failed: a failure that came with the cancel (the transport stopped mid-read, see
@@ -840,12 +970,7 @@ pub fn run_batch(
         if cancelled() {
             break;
         }
-        let line = |status: &str,
-                    stats: Option<&Stats>,
-                    title: u64,
-                    msg: &str,
-                    arch: Option<&str>,
-                    build: Option<&str>| {
+        let line = |status: &str, stats: Option<&Stats>, title: u64, msg: &str, head: &Head| {
             let (b, r) = stats
                 .map(|s| {
                     (
@@ -855,12 +980,21 @@ pub fn run_batch(
                 })
                 .unwrap_or((0, 0));
             format!(
-                "{}\t{status}\t{b}\t{r}\t{title:016X}\t{}\t{}\t{}\n",
+                "{}\t{status}\t{b}\t{r}\t{title:016X}\t{}\t{}\t{}\t{}\n",
                 clean(&it.key),
                 clean(msg),
-                arch.unwrap_or(""),
-                build.unwrap_or("")
+                head.arch.unwrap_or(""),
+                head.main_build.as_deref().unwrap_or(""),
+                head.title_id
+                    .map(|id| format!("{id:016X}"))
+                    .unwrap_or_default(),
             )
+        };
+        let unread = Head {
+            outcome: Outcome::NeedsKeys,
+            arch: None,
+            main_build: None,
+            title_id: None,
         };
         if !is_nup(&it.ext) && keys.is_none() {
             text.push_str(&line(
@@ -868,55 +1002,46 @@ pub fn run_batch(
                 None,
                 0,
                 "prod.keys absent : la couverture d'un .nsp, .xci ou .nsz se lit avec",
-                None,
-                None,
+                &unread,
             ));
             continue;
         }
         let (fetch, size) = match open(it) {
             Ok(f) => f,
             Err(e) => {
-                text.push_str(&line("failed", None, 0, &e, None, None));
+                text.push_str(&line("failed", None, 0, &e, &unread));
                 continue;
             }
         };
         let (reader, stats) = cached(size, budget, fetch);
-        let (outcome, arch, build) =
-            read_cover_arch_and_build(Box::new(reader), &stats, &it.ext, keys);
-        let build = build.as_deref();
-        if matches!(outcome, Outcome::Failed(_)) && cancelled() {
+        let head = read_head(Box::new(reader), &stats, &it.ext, keys);
+        if matches!(head.outcome, Outcome::Failed(_)) && cancelled() {
             break;
         }
-        let l = match outcome {
+        let stats = Some(&*stats);
+        let l = match &head.outcome {
             Outcome::Icon { jpeg, title_id } => {
                 let tmp = out.join(format!("{}.jpg.tmp", it.key));
                 let dest = out.join(format!("{}.jpg", it.key));
-                match std::fs::write(&tmp, &jpeg).and_then(|_| std::fs::rename(&tmp, &dest)) {
-                    Ok(()) => line("icon", Some(&stats), title_id, "", arch, build),
+                match std::fs::write(&tmp, jpeg).and_then(|_| std::fs::rename(&tmp, &dest)) {
+                    Ok(()) => line("icon", stats, *title_id, "", &head),
                     Err(e) => {
                         let _ = std::fs::remove_file(&tmp);
-                        line(
-                            "failed",
-                            Some(&stats),
-                            title_id,
-                            &format!("couverture non écrite : {e}"),
-                            arch,
-                            build,
-                        )
+                        let why = format!("couverture non écrite : {e}");
+                        line("failed", stats, *title_id, &why, &head)
                     }
                 }
             }
-            Outcome::NoIcon(why) => line("none", Some(&stats), 0, &why, arch, build),
-            Outcome::NeedsKeys => line("keys", Some(&stats), 0, "prod.keys requis", None, None),
+            Outcome::NoIcon(why) => line("none", stats, 0, why, &head),
+            Outcome::NeedsKeys => line("keys", stats, 0, "prod.keys requis", &head),
             Outcome::OverBudget => line(
                 "budget",
-                Some(&stats),
+                stats,
                 0,
                 &format!("plus de {budget} octets à lire : couverture générée à la place"),
-                None,
-                None,
+                &head,
             ),
-            Outcome::Failed(why) => line("failed", Some(&stats), 0, &why, None, None),
+            Outcome::Failed(why) => line("failed", stats, 0, why, &head),
         };
         text.push_str(&l);
     }
@@ -940,6 +1065,24 @@ fn until_cancelled(
         }
         fetch(off, len)
     })
+}
+
+/// Positioned reads of an open file, shorter at its end.
+fn file_range(file: std::fs::File) -> impl FnMut(u64, usize) -> io::Result<Vec<u8>> + Send {
+    use std::os::unix::fs::FileExt;
+    move |off, len| {
+        let mut b = vec![0u8; len];
+        let mut got = 0;
+        while got < len {
+            let n = file.read_at(&mut b[got..], off + got as u64)?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        b.truncate(got);
+        Ok(b)
+    }
 }
 
 fn load_keys(path: Option<&str>) -> Option<Keys> {
@@ -1002,7 +1145,7 @@ pub unsafe extern "C" fn ibuilder_sftp_covers(
             unsafe { cstr(host) },
             unsafe { cstr(user) },
             unsafe { cstr(auth_kind) },
-            unsafe { cstr(secret) },
+            unsafe { crate::cstr_secret(secret) },
             unsafe { cstr(pinned) },
             unsafe { cstr(items) },
             unsafe { cstr(out_dir) },
@@ -1011,7 +1154,7 @@ pub unsafe extern "C" fn ibuilder_sftp_covers(
             return E_BAD_ARG;
         };
         // SAFETY: NULL or NUL-terminated by contract.
-        let (passphrase, keys_path) = unsafe { (cstr(passphrase), cstr(keys_path)) };
+        let (passphrase, keys_path) = unsafe { (crate::cstr_secret(passphrase), cstr(keys_path)) };
         let Some(port) = u16::try_from(port).ok().filter(|p| *p != 0) else {
             return E_BAD_ARG;
         };
@@ -1184,7 +1327,6 @@ pub unsafe extern "C" fn ibuilder_local_covers(
     buf: *mut c_char,
     cap: c_int,
 ) -> c_int {
-    use std::os::unix::fs::FileExt;
     guard(E_PANIC, || {
         // SAFETY: NUL-terminated by contract.
         let (Some(items), Some(out)) = (unsafe { cstr(items) }, unsafe { cstr(out_dir) }) else {
@@ -1205,22 +1347,7 @@ pub unsafe extern "C" fn ibuilder_local_covers(
             let file =
                 std::fs::File::open(&it.remote).map_err(|e| format!("lecture impossible : {e}"))?;
             let size = file.metadata().map_err(|e| e.to_string())?.len();
-            Ok((
-                until_cancelled(bridge.shared(), move |off: u64, len: usize| {
-                    let mut b = vec![0u8; len];
-                    let mut got = 0;
-                    while got < len {
-                        let n = file.read_at(&mut b[got..], off + got as u64)?;
-                        if n == 0 {
-                            break;
-                        }
-                        got += n;
-                    }
-                    b.truncate(got);
-                    Ok(b)
-                }),
-                size,
-            ))
+            Ok((until_cancelled(bridge.shared(), file_range(file)), size))
         };
         let text = run_batch(
             &items,
@@ -1232,5 +1359,46 @@ pub unsafe extern "C" fn ibuilder_local_covers(
         );
         // SAFETY: `buf` is valid for `cap` bytes by contract.
         unsafe { fill(buf, cap, &text) }
+    })
+}
+
+/// The title a `.nsp` / `.xci` / `.nsz` / `.xcz` the app can read is, whatever its name says ([`file_title_id`]): a few small reads, never the game itself. `keys_path` is
+/// the `prod.keys` file or NULL (then only the ticket's name tells). 1 and `*title_id` when the file says, 0 when it does not, `IBUILDER_E_IO` when it cannot be read.
+/// The caller holds any security scope for the call.
+///
+/// # Safety
+/// `path` is NUL-terminated, `keys_path` NUL-terminated or NULL; `title_id` points to a `uint64_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_file_title_id(
+    path: *const c_char,
+    keys_path: *const c_char,
+    title_id: *mut u64,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated or NULL by contract.
+        let (Some(path), keys_path) = (unsafe { cstr(path) }, unsafe { cstr(keys_path) }) else {
+            return E_BAD_ARG;
+        };
+        if title_id.is_null() {
+            return E_BAD_ARG;
+        }
+        let opened = std::fs::File::open(&path).and_then(|f| Ok((f.metadata()?.len(), f)));
+        let (size, file) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                set_error(format!("ibuilder_file_title_id: {e}"));
+                return E_IO;
+            }
+        };
+        let keys = load_keys(keys_path.as_deref());
+        let (reader, _) = cached(size, DEFAULT_BUDGET, Box::new(file_range(file)));
+        match file_title_id(&reader, keys.as_ref()) {
+            Some(id) => {
+                // SAFETY: checked non-NULL, valid by contract.
+                unsafe { title_id.write(id) };
+                1
+            }
+            None => 0,
+        }
     })
 }

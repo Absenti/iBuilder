@@ -4,8 +4,8 @@
 //! the image is read after earlier phases changed it, stats and log lines come out in that order).
 
 use crate::detect::{
-    fps_target, monolith, snowdrop, ue_cvar, ue_fixed_rate, ue_malloc, ue_region, ue_ring,
-    unity_bucket, unity_fps,
+    fps_target, monolith, monolith_region, re_engine_region, snowdrop, ue_cvar, ue_fixed_rate,
+    ue_malloc, ue_region, ue_ring, unity_bucket, unity_fps,
 };
 use crate::matching::{self, Outcome, hex, unhex};
 use crate::patches;
@@ -27,6 +27,10 @@ pub const OBS_REGION_GOT: i64 = 23;
 pub const OBS_REGION_FREE: i64 = 24;
 pub const OBS_STDALLOC_INIT: i64 = 25;
 pub const OBS_UE_REGION: i64 = 26;
+pub const OBS_SNOWDROP_POOLS: i64 = 27;
+pub const OBS_SNOWDROP_PAGES: i64 = 28;
+pub const OBS_MONOLITH_REGION: i64 = 29;
+pub const OBS_RE_ENGINE_REGION: i64 = 30;
 
 /// Switches of the Python driver (environment variables there)
 #[derive(Debug, Clone, Default)]
@@ -53,6 +57,15 @@ pub struct Options {
     /// opt-in widescreen aspect ratio target (e.g. `16.0 / 10.0`, `21.0 / 9.0`) to patch
     /// code-referenced `16:9` / `9:16` constants in `main`.
     pub target_aspect: Option<f64>,
+    /// Original unpatched NSO file when an ExeFS mod (IPS / `.pchtxt`) patched the input module:
+    /// used to classify inline mod data in `.text` (`exefs_mod::data_ranges_from_diff`) so the rewriter leaves it intact.
+    pub exefs_orig: Option<PathBuf>,
+    /// Precomputed inline-data ranges in `.text` from ExeFS mods (`EXEFS_DATA_RANGES`).
+    pub exefs_data_ranges: Vec<(i64, i64)>,
+    /// Optional Atmosphère cheat file (`.txt`) to bake into `main` as NZCV-preserving trampolines.
+    pub cheat_file: Option<PathBuf>,
+    /// Optional directory of Atmosphère cheat files (`<build_id_16>.txt`) to resolve for `main`.
+    pub cheat_dir: Option<PathBuf>,
 }
 
 /// `(offset, original bytes hex, new bytes hex, reason)` of a cut applied to the image
@@ -153,6 +166,20 @@ impl Img {
             .copied()
             .unwrap_or_else(|| self.w(off))
     }
+    /// Full image bytes with any modified text words restored to their original values.
+    /// Borrows `self.b` without cloning when no text words have been modified yet.
+    pub fn orig_image(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.orig.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.b);
+        }
+        let mut out = self.b.clone();
+        for (&a, &w) in &self.orig {
+            if a + 4 <= out.len() {
+                out[a..a + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
     fn log(&mut self, off: usize) {
         let a = off & !3;
         if a + 4 <= self.text_end && !self.orig.contains_key(&a) {
@@ -243,6 +270,7 @@ pub struct Rewritten {
     pub changed: String,
     pub obs: String,
     pub match_tsv: Option<String>,
+    pub cheat_trampolines: Option<String>,
     pub build_src: Option<String>,
     /// the lines the Python prints, the last being the stats line
     pub log: Vec<String>,
@@ -304,12 +332,14 @@ pub struct Rw<'o> {
     // text structure
     pub starts: Vec<i64>,
     pub data_blocks: Vec<(i64, i64)>,
+    pub exefs_data_ranges: Vec<(i64, i64)>,
     pub code_ranges: Vec<(i64, i64)>,
     // analysis results
     pub kinds: Vec<(i64, Kind)>,
     pub done: HashSet<i64>,
     pub windows: Vec<Vec<Ins>>,
-    pub retries: Vec<Vec<(Vec<Ins>, i64)>>,
+    pub split_windows: Vec<(Vec<Ins>, Vec<Ins>)>,
+    pub retries: Vec<Vec<(Vec<Ins>, Option<i64>)>>,
     pub jumps: OrdMap<(i64, i64)>,
     pub tabjumps: OrdMap<Vec<i64>>,
     pub tailcalls: HashSet<i64>,
@@ -319,15 +349,36 @@ pub struct Rw<'o> {
     // detector results (the fixups table)
     pub ue_cvars: Vec<(String, i64)>,
     pub fps_target: Option<(i64, i64)>,
-    /// the target frame rate is a float (`FPS_TARGET_F32`: `fps_target.find_float` found it)
+    /// the target frame rate is a float (`FPS_TARGET_F32`: `fps_target.find_float` or `lanoire_clock` found it)
     pub fps_target_f32: bool,
+    /// L.A. Noire render-skip flag (`LANOIRE_RENDER_SKIP`)
+    pub lanoire_render_skip: Option<i64>,
+    /// Level-5 live frame interval byte (`FPS_INTERVAL_U8`)
+    pub fps_interval_u8: Option<i64>,
+    /// FromSoftware CSFlipper frame-time table `(table_off, count)`
+    pub fromsoft_flipper: Option<(i64, i64)>,
+    /// Next Level Games 33.333332f ms limiter constant (`NLG_LIMIT_MS`)
+    pub nlg_limit_ms: Option<i64>,
+    /// Criterion timing `(mode_off, step_ptr, ticks_off)`
+    pub criterion_timing: Option<(i64, i64, i64)>,
+    /// Liquid Engine render-limit immediate loads `(site0, site1)` (`LIQUID_RENDER_PERIOD`)
+    pub liquid_sites: Option<(i64, i64)>,
+    /// Level-5 startup frame interval `(load_off, interval_va)` (`FPS_STARTUP_INTERVAL`)
+    pub level5_startup: Option<(i64, i64)>,
     pub monolith_interval: Option<i64>,
     pub ue_fixed: Option<(i64, i64, u32)>,
     pub unity: unity_fps::UnityFps,
     pub ue_malloc: Option<ue_malloc::Found>,
+    pub ue3_malloc: Option<ue_malloc::Ue3Found>,
     pub ue_region: Option<(i64, u32, Option<i64>)>,
     /// the engine region's reservation bl (`UE_REGION_CALL`): fixups UE_REGION_RET is its return address
     pub ue_region_call: Option<i64>,
+    /// Snowdrop's three-pool allocator sites (`OBS_SNOWDROP_POOLS`, `OBS_SNOWDROP_PAGES`)
+    pub snowdrop_sites: Option<snowdrop::Sites>,
+    /// Monolith's 60 GiB allocator wrapper `(offset, call_count)` (`OBS_MONOLITH_REGION`)
+    pub monolith_region: Option<(i64, u32)>,
+    /// Switch 2 RE Engine 32 GiB VA + 16 GiB GPU budget sites (`OBS_RE_ENGINE_REGION`)
+    pub re_engine_region: Option<re_engine_region::ReEngineSites>,
     // frame step / stubs
     pub fs_state_off: i64,
     pub step_max: i64,
@@ -343,6 +394,12 @@ pub struct Rw<'o> {
     pub shared_stub_matches: Vec<crate::stubs::FsMatch>,
     pub native_fps_blocked: bool,
     pub match_tsv: Option<String>,
+    /// 16 KB writable cheat state page offset (`CHEAT_STATE_OFF`) when cheats are baked into `main`
+    pub cheat_state_off: i64,
+    /// Serialized `cheat_trampolines.tsv` when cheats were analyzed/baked for `main`
+    pub cheat_trampolines: Option<String>,
+    /// Resolved cheat file path for `main` (populated in `apply_patches`, baked after `scan::run`)
+    pub cheat_path: Option<PathBuf>,
     /// the applied cuts that exist only to fit an iPhone's alias region (`ALIAS_APPLIED`): (offset, old, new), fixups ALIAS_CUT rows
     pub alias_applied: Vec<(i64, String, String)>,
     /// runtime-selectable 60 fps cuts (`FPS_CUTS`): compiled into patch-area trampolines reading `TIMING_PAGE` (`FPS_CUT_MODE`)
@@ -401,6 +458,10 @@ impl<'o> Rw<'o> {
         self.windows
             .iter()
             .any(|w| w[0].address <= off && off < w.last().unwrap().address + 4)
+            || self.split_windows.iter().any(|(s1, s2)| {
+                (s1[0].address <= off && off < s1.last().unwrap().address + 4)
+                    || (s2[0].address <= off && off < s2.last().unwrap().address + 4)
+            })
     }
 
     // ---- hops: branches beyond a b's reach ----
@@ -537,6 +598,21 @@ fn align_up(v: i64, a: i64) -> i64 {
 pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) -> Res<Rewritten> {
     let module =
         ibuilder_nso::load(file, file_name).map_err(|e| Fail::new(format!("[RED] {}", e.0)))?;
+    // Classify inline data written by ExeFS mods in `.text` before relayout (`exefs_patch.code_words` / `EXEFS_DATA_RANGES`)
+    let mut exefs_data_ranges = opts.exefs_data_ranges.clone();
+    if let Some(orig_path) = &opts.exefs_orig
+        && let Ok(orig_bytes) = std::fs::read(orig_path)
+    {
+        let orig_name = orig_path.to_string_lossy();
+        if let Ok(orig_mod) = ibuilder_nso::load(&orig_bytes, &orig_name) {
+            let extra = crate::exefs_mod::data_ranges_from_diff(
+                &module.image,
+                &orig_mod.image,
+                module.text_end() as usize,
+            );
+            exefs_data_ranges = crate::exefs_mod::merge_data_blocks(exefs_data_ranges, &extra);
+        }
+    }
     // Horizon maps modules at 4 KB, Apple hosts at 16 KB (W^X / signed __TEXT): writable data that would share the code's 16 KB page moves up by whole 4 KB
     // pages (`layout`, nxnative mod_layout.py). `ORIG_TEXT` is the text as the file has it, before the move: the words it changes count as changed
     let pre_text = (!opts.no_relayout
@@ -545,7 +621,7 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
     let (module, _relayout, relayout_notes) = if opts.no_relayout {
         (module, 0, Vec::new())
     } else {
-        crate::layout::relayout_module(module)
+        crate::layout::relayout_module_with_data_blocks(module, &exefs_data_ranges)
             .map_err(|e| Fail::new(format!("[RED] {name}: {e}")))?
     };
     let bss = module.bss as i64;
@@ -651,10 +727,12 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         hops: Vec::new(),
         starts: Vec::new(),
         data_blocks: Vec::new(),
+        exefs_data_ranges,
         code_ranges: Vec::new(),
         kinds: Vec::new(),
         done: HashSet::new(),
         windows: Vec::new(),
+        split_windows: Vec::new(),
         retries: Vec::new(),
         jumps: OrdMap::default(),
         tabjumps: OrdMap::default(),
@@ -664,12 +742,23 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         ue_cvars: Vec::new(),
         fps_target: None,
         fps_target_f32: false,
+        lanoire_render_skip: None,
+        fps_interval_u8: None,
+        fromsoft_flipper: None,
+        nlg_limit_ms: None,
+        criterion_timing: None,
+        liquid_sites: None,
+        level5_startup: None,
         monolith_interval: None,
         ue_fixed: None,
         unity: unity_fps::UnityFps::default(),
         ue_malloc: None,
+        ue3_malloc: None,
         ue_region: None,
         ue_region_call: None,
+        snowdrop_sites: None,
+        monolith_region: None,
+        re_engine_region: None,
         fs_state_off: 0,
         step_max: 0,
         no_step: false,
@@ -680,6 +769,9 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         shared_stub_matches: Vec::new(),
         native_fps_blocked: false,
         match_tsv: None,
+        cheat_state_off: 0,
+        cheat_trampolines: None,
+        cheat_path: None,
         alias_applied: Vec::new(),
         fps_cuts: Vec::new(),
         spin_sites: Vec::new(),
@@ -744,12 +836,21 @@ impl Rw<'_> {
                 if name_is_main {
                     s.spawn(|_| r_cvar = Some(ue_cvar::find_all(img_b, te, ro, da)));
                     s.spawn(|_| {
-                        let (mut g, mut f, mut why) = fps_target::find_float(img_b, te, da, de);
-                        let f32_flag = g.is_some();
-                        if why.is_empty() {
-                            (g, f, why) = fps_target::find(img_b, te, ro, da);
+                        let (la, la_why) = fps_target::lanoire_clock(img_b, te, da, de);
+                        if !la_why.is_empty() {
+                            let (g, f, skip) = match la {
+                                Some((c, fl, sk)) => (Some(c), Some(fl), Some(sk)),
+                                None => (None, None, None),
+                            };
+                            r_fps = Some((g, f, g.is_some(), la_why, skip));
+                        } else {
+                            let (mut g, mut f, mut why) = fps_target::find_float(img_b, te, da, de);
+                            let f32_flag = g.is_some();
+                            if why.is_empty() {
+                                (g, f, why) = fps_target::find(img_b, te, ro, da);
+                            }
+                            r_fps = Some((g, f, f32_flag, why, None));
                         }
-                        r_fps = Some((g, f, f32_flag, why));
                     });
                     s.spawn(|_| r_mono = Some(monolith::find(img_b, te, ro, da)));
                     s.spawn(|_| r_unity = Some(unity_fps::find_fps(img_b, te, ro, da)));
@@ -781,12 +882,68 @@ impl Rw<'_> {
             }
             crate::mark("ue_cvar");
             // ---- a target frame rate the game steps by ----
-            let (g, f, f32_flag, why) = fps_res.unwrap();
+            let (g, f, f32_flag, why, la_skip) = fps_res.unwrap();
             self.fps_target_f32 = f32_flag;
+            self.lanoire_render_skip = la_skip;
             if let (Some(g), Some(f)) = (g, f) {
                 self.fps_target = Some((g, f));
                 self.say(format!("{n}: {why} (fps_target.py)"));
             } else if let Some(r) = why.strip_prefix("[RED] ") {
+                self.say(format!("[RED] {n}: {r}: the host cannot write it"));
+            }
+            let has_fs = crate::stubs::has_frame_step(self);
+            if !has_fs
+                && self.level5_startup.is_none()
+                && let Some(itv) = fps_target::level5_live_interval(
+                    &self.img.b,
+                    self.text_end,
+                    self.ro_off,
+                    self.data_off,
+                    self.data_end,
+                )
+            {
+                self.fps_interval_u8 = Some(itv);
+                self.say(format!(
+                    "{n}: Level-5 live frame interval at main+{itv:#x} (fps_target.py)"
+                ));
+            }
+            if !has_fs {
+                let (tbl, cnt, f_why) = fps_target::fromsoft_flipper_table(
+                    &self.img.b,
+                    self.text_end,
+                    self.ro_off,
+                    self.data_off,
+                );
+                if let Some(t) = tbl {
+                    self.fromsoft_flipper = Some((t, cnt));
+                    self.say(format!("{n}: {f_why} (fps_target.py)"));
+                } else if let Some(r) = f_why.strip_prefix("[RED] ") {
+                    self.say(format!("[RED] {n}: {r}: the host cannot write it"));
+                }
+            }
+            let (nlg, nlg_why) = fps_target::find_nlg_limiter(
+                &self.img.b,
+                self.text_end,
+                self.ro_off,
+                self.data_off,
+            );
+            if let Some(t) = nlg {
+                self.nlg_limit_ms = Some(t);
+                self.say(format!("{n}: {nlg_why} (fps_target.py)"));
+            } else if let Some(r) = nlg_why.strip_prefix("[RED] ") {
+                self.say(format!("[RED] {n}: {r}: the host cannot write it"));
+            }
+            let orig_img = self.img.orig_image();
+            let (crit, crit_why) = fps_target::find_criterion_timing(
+                &orig_img,
+                self.text_end,
+                self.data_off,
+                self.data_end,
+            );
+            if let Some(c) = crit {
+                self.criterion_timing = Some(c);
+                self.say(format!("{n}: {crit_why} (fps_target.py)"));
+            } else if let Some(r) = crit_why.strip_prefix("[RED] ") {
                 self.say(format!("[RED] {n}: {r}: the host cannot write it"));
             }
             crate::mark("fps_target");
@@ -831,7 +988,9 @@ impl Rw<'_> {
         crate::mark("unity_fps");
         // ---- Unreal's FMallocBinned3 (any module) ----
         let (found, why) = malloc_res;
-        if let Some(f) = found {
+        if let Some(mut f) = found {
+            f.tls_calls =
+                ue_malloc::tls_virtual_calls(&self.img.b, self.text_end, &f.calls, f.slot);
             for &c in &f.calls {
                 let old = hex(&self.img.b[c as usize..c as usize + 4]);
                 self.cuts.push(CutRow {
@@ -848,6 +1007,27 @@ impl Rw<'_> {
             self.ue_malloc = Some(f);
         } else if let Some(r) = why.strip_prefix("[RED] ") {
             self.say(format!("[RED] {n}: {r}: Unreal's own allocator runs"));
+        } else {
+            let orig_img = self.img.orig_image();
+            let (ue3, ue3_why) = ue_malloc::find_ue3(
+                &orig_img,
+                self.text_end,
+                self.ro_off,
+                self.data_off,
+                self.data_end,
+            );
+            if let Some(u) = ue3 {
+                if self.img.w(u.cut_site) != u.cut_insn {
+                    self.say(format!(
+                        "[RED] {n}: {ue3_why}: rewritten without the allocator cut; Unreal's own allocator runs"
+                    ));
+                } else {
+                    self.say(format!("{n}: {ue3_why}"));
+                    self.ue3_malloc = Some(u);
+                }
+            } else if let Some(r) = ue3_why.strip_prefix("[RED] ") {
+                self.say(format!("[RED] {n}: {r}: Unreal's own allocator runs"));
+            }
         }
 
         crate::mark("ue_malloc");
@@ -870,23 +1050,33 @@ impl Rw<'_> {
             // ---- Snowdrop's three-pool page allocator ----
             let (sites, why) = snowdrop::find_sites(&self.img.b, self.text_end);
             if let Some(s) = sites {
-                let (sizes, from) = self.snowdrop_sizes()?;
-                for (off, ob, nb, cwhy) in snowdrop::cuts(&self.img.b, &s, sizes)? {
-                    self.img.set_bytes(off, &unhex(&nb));
-                    self.cuts.push(CutRow {
-                        off,
-                        old: ob,
-                        new: nb,
-                        why: cwhy,
-                    });
-                }
-                self.say(format!(
-                    "{n}: {why}: large {} MB, 512 KB pages {} MB, 64 KB pages {} MB ({from})",
-                    sizes.0, sizes.1, sizes.2
-                ));
+                self.snowdrop_sites = Some(s);
+                self.say(format!("{n}: {why}"));
             } else if let Some(r) = why.strip_prefix("[RED] ") {
                 self.say(format!(
                     "[RED] {n}: {r}: its 12 GB reservation stays and fails on an iPhone"
+                ));
+            }
+            // ---- Monolith's 60 GB allocator wrapper (Switch 2 / unpatched main) ----
+            let (m_off, m_cnt, m_why) =
+                monolith_region::find_monolith_region(&self.img.b, self.text_end);
+            if let Some(off) = m_off {
+                self.monolith_region = Some((off, m_cnt));
+                self.say(format!("{n}: {m_why}"));
+            } else if let Some(r) = m_why.strip_prefix("[RED] ") {
+                self.say(format!(
+                    "[RED] {n}: {r}: its 60 GB reservation stays and fails on iOS"
+                ));
+            }
+            // ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) ----
+            let (re_sites, re_why) =
+                re_engine_region::find_re_engine_region(&self.img.b, self.text_end);
+            if let Some(s) = re_sites {
+                self.re_engine_region = Some(s);
+                self.say(format!("{n}: {re_why}"));
+            } else if let Some(r) = re_why.strip_prefix("[RED] ") {
+                self.say(format!(
+                    "[RED] {n}: {r}: its 32 GB / 16 GB reservations stay and fail on iOS"
                 ));
             }
             // ---- Unreal's engine address region ----
@@ -920,43 +1110,6 @@ impl Rw<'_> {
 
         crate::mark("snowdrop/region/ring");
         self.analyze_and_emit()
-    }
-
-    /// `snowdrop_pools.profile_sizes()`: the selected profile's key, else DEFAULT
-    fn snowdrop_sizes(&self) -> Res<((i64, i64, i64), String)> {
-        let Some(game) = self.opts.game.as_deref().filter(|g| !g.is_empty()) else {
-            return Ok((snowdrop::DEFAULT, "default, no DM_GAME".into()));
-        };
-        let Some(path) = crate::frame::find_game_tsv(self.opts, game) else {
-            return Ok((snowdrop::DEFAULT, "default, no profile".into()));
-        };
-        let rows = crate::frame::read_rows(&path);
-        let Some(words) = rows
-            .iter()
-            .find(|(k, _)| k == "snowdrop_pools")
-            .map(|(_, v)| v.join("\t"))
-        else {
-            return Ok((
-                snowdrop::DEFAULT,
-                "default, the profile has no snowdrop_pools".into(),
-            ));
-        };
-        let ws: Vec<&str> = words.split_whitespace().collect();
-        let parsed: Option<Vec<i64>> = ws.iter().map(|x| crate::ins::try_pyint(x)).collect();
-        match parsed {
-            Some(v)
-                if v.len() == 3
-                    && v.iter().min().is_some_and(|&m| m > 0)
-                    && v.iter().sum::<i64>() < 4096 =>
-            {
-                Ok(((v[0], v[1], v[2]), "profile".into()))
-            }
-            _ => Err(Fail::new(format!(
-                "[RED] {}: snowdrop_pools takes the large, 512 KB and 64 KB ranges in MB, under 4 GB in all: {}",
-                path.display(),
-                ws.join(" ")
-            ))),
-        }
     }
 
     /// Lines 140-190 of the Python: the build's registered cuts, or the function-matched ones, then applying them.
@@ -1056,10 +1209,29 @@ impl Rw<'_> {
                 Some(&mut fps60_offs),
             )
             .map_err(|e| Fail::new(e.0))?;
+            // iBuilderNX's engine-wide rules: a miss stays silent (the game is not on that engine)
+            let (mut extra_lines, mut extra_outcomes): (Vec<String>, Vec<Outcome>) =
+                (Vec::new(), Vec::new());
+            let r3 = matching::resolve_in(
+                &mut shared,
+                &patches::extra_sdk_match_cuts(&self.name),
+                &mut |l| extra_lines.push(l),
+                Some(&mut extra_outcomes),
+                false,
+                Some(&mut alias_offs),
+                Some(&mut fps60_offs),
+            )
+            .map_err(|e| Fail::new(e.0))?;
+            lines.extend(
+                extra_lines
+                    .into_iter()
+                    .filter(|l| !l.contains(" skipped: ")),
+            );
+            sdk_outcomes.extend(extra_outcomes.into_iter().filter(|o| o.1.is_some()));
             for l in lines {
                 self.say(l);
             }
-            for (off, old, new, why) in r1.into_iter().chain(r2) {
+            for (off, old, new, why) in r1.into_iter().chain(r2).chain(r3) {
                 cuts.push(CutRow { off, old, new, why });
             }
             if !own.contains(&self.build_id)
@@ -1103,8 +1275,38 @@ impl Rw<'_> {
         // the frame step of a main with no FRAME_STEP of its build, placed by the function it patches (MATCH_FRAME_STEP)
         crate::stubs::locate(self)?;
         let has_fs = self.name == "main" && crate::stubs::has_frame_step(self);
+        let mut liquid_sites = if self.name == "main" && !has_fs {
+            fps_target::liquid_render_limit(&self.img.b, self.text_end)
+        } else {
+            None
+        };
+        let mut level5_startup = if self.name == "main" && !has_fs && liquid_sites.is_none() {
+            fps_target::level5_startup_interval(
+                &self.img.b,
+                self.text_end,
+                self.ro_off,
+                self.data_off,
+                self.data_end,
+            )
+        } else {
+            None
+        };
         let timing_page = self.key_page_off + 0x4000;
-        if !fps_cuts.is_empty() && has_fs {
+        if liquid_sites.is_some() && timing_page >= (1i64 << 32) {
+            self.say(format!(
+                "[RED] {}: Liquid Engine render period is out of range; keeping the original wait",
+                self.name
+            ));
+            liquid_sites = None;
+        }
+        if level5_startup.is_some() && timing_page >= (1i64 << 32) {
+            self.say(format!(
+                "[RED] {}: Level-5 startup interval is out of range; keeping the original timing",
+                self.name
+            ));
+            level5_startup = None;
+        }
+        if !fps_cuts.is_empty() && (has_fs || liquid_sites.is_some() || level5_startup.is_some()) {
             self.say(format!(
                 "[RED] {}: fps_60 cuts conflict with another timing-page user; keeping the original timing",
                 self.name
@@ -1118,15 +1320,67 @@ impl Rw<'_> {
             ));
             fps_cuts.clear();
         }
+        let has_scratch = crate::stubs::has_scratch(self);
+        if has_scratch && timing_page - self.patch_off.min(0) >= (1i64 << 32) {
+            return Err(Fail::new(format!(
+                "[RED] {}: stub scratch page is out of range",
+                self.name
+            )));
+        }
+        self.liquid_sites = liquid_sites;
+        self.level5_startup = level5_startup;
         self.fps_cuts = fps_cuts;
         // Keep the timing data on the writable page just after the key page. When that
         // is also the start of the appended patch area, move the executable area up.
-        if has_fs || !self.fps_cuts.is_empty() {
+        let has_timing = has_fs
+            || self.liquid_sites.is_some()
+            || self.level5_startup.is_some()
+            || !self.fps_cuts.is_empty()
+            || has_scratch;
+        if has_timing {
             if self.far {
                 self.image_size = self.image_size.max(timing_page + 0x4000);
             } else if self.patch_off == timing_page {
                 self.patch_off += 0x10000;
             }
+        }
+        // Offline Atmosphère cheat trampoline baking (`cheat_bake`): reserve a 16 KB writable
+        // `cheat_state_page` right after the key/timing page when `main` has bakeable `.text` cheats.
+        if self.name == "main"
+            && let Some(cpath) = crate::cheat_bake::resolve_cheat_file(
+                &self.build_id,
+                self.opts.cheat_file.as_deref(),
+                self.opts.cheat_dir.as_deref(),
+                // `opts.game` is the profile path, not a title id: the cheat folder holds `<build id>.txt` directly
+                None,
+            )
+            && let Ok(entries) = crate::cheat_bake::parse_cheat_file(&cpath)
+        {
+            let orig_text = self.orig_text_bytes();
+            let pre = crate::cheat_bake::build_plan(
+                entries,
+                &orig_text,
+                &self.build_id,
+                self.text_end,
+                &HashSet::new(),
+            );
+            if pre.needs_state_page() {
+                let cso = self.key_page_off + if has_timing { 0x8000 } else { 0x4000 };
+                let can_reserve =
+                    !self.two || cso + crate::cheat_bake::CHEAT_STATE_PAGE_SIZE <= self.back_off;
+                if can_reserve {
+                    self.cheat_state_off = cso;
+                    if self.far {
+                        self.image_size = self
+                            .image_size
+                            .max(cso + crate::cheat_bake::CHEAT_STATE_PAGE_SIZE);
+                    } else if self.patch_off < cso + crate::cheat_bake::CHEAT_STATE_PAGE_SIZE {
+                        self.patch_off =
+                            align_up(cso + crate::cheat_bake::CHEAT_STATE_PAGE_SIZE, 0x10000);
+                    }
+                }
+            }
+            self.cheat_path = Some(cpath);
         }
         self.alias_applied = cuts
             .iter()
@@ -1167,6 +1421,84 @@ impl Rw<'_> {
     fn analyze_and_emit(&mut self) -> Res<()> {
         self.apply_widescreen_aspect();
         crate::scan::run(self)?;
+        self.bake_cheats()?;
+        Ok(())
+    }
+
+    fn orig_text_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.text_end as usize);
+        let mut a = 0i64;
+        while a + 4 <= self.text_end {
+            out.extend_from_slice(&self.img.orig_word(a).to_le_bytes());
+            a += 4;
+        }
+        out
+    }
+
+    fn bake_cheats(&mut self) -> Res<()> {
+        let Some(cpath) = self.cheat_path.clone() else {
+            return Ok(());
+        };
+        let entries = crate::cheat_bake::parse_cheat_file(&cpath)?;
+        let orig_text = self.orig_text_bytes();
+        let mut protected: HashSet<i64> = HashSet::new();
+        for (off, _, _) in self.img.changed() {
+            protected.insert(off as i64);
+        }
+        for c in &self.cuts {
+            let n = (c.old.len() / 2) as i64;
+            let mut a = c.off & !3;
+            while a < c.off + n {
+                protected.insert(a);
+                a += 4;
+            }
+        }
+        for o in &self.obs {
+            protected.insert(o.off);
+        }
+        // the rest of patch_nso.py's `_protected`: rewritten sites (`spin_touched`), spin wait
+        // copies and hop words, whose original words already live elsewhere
+        protected.extend(self.kinds.iter().map(|(off, _)| *off));
+        protected.extend(self.done.iter().copied());
+        protected.extend(self.spin_words.iter().copied());
+        protected.extend(self.hops.iter().flat_map(|(_, hs)| hs.iter().copied()));
+        let mut plan = crate::cheat_bake::build_plan(
+            entries,
+            &orig_text,
+            &self.build_id,
+            self.text_end,
+            &protected,
+        );
+        if plan.needs_state_page() && self.cheat_state_off != 0 {
+            let cso = self.cheat_state_off;
+            crate::cheat_bake::emit_trampolines(&mut plan, &orig_text, cso, self)?;
+            self.stat("cheat_trampolines");
+            if !self.far {
+                let need = (cso + crate::cheat_bake::CHEAT_STATE_PAGE_SIZE) as usize;
+                if self.img.b.len() < need {
+                    self.img.b.resize(need, 0);
+                }
+            }
+        } else if plan.needs_state_page() {
+            // the state page could not be reserved: no trampoline was emitted, so no entry is
+            // announced as baked (the engine keeps applying these cheats as plain writes)
+            self.cheat_state_off = 0;
+            self.say(format!(
+                "{}: cheat_bake: no room for the cheat state page -- cheats left to the runtime",
+                self.name
+            ));
+            return Ok(());
+        } else {
+            self.cheat_state_off = 0;
+        }
+        self.say(format!(
+            "{}: cheat_bake: {} baked site(s), {} slot(s), {} skipped",
+            self.name,
+            plan.baked_sites.len(),
+            plan.slots_used,
+            plan.skipped.len()
+        ));
+        self.cheat_trampolines = Some(crate::cheat_bake::format_trampolines_tsv(&plan));
         Ok(())
     }
 
@@ -1225,5 +1557,34 @@ impl Rw<'_> {
 
     fn finish(self) -> Res<Rewritten> {
         crate::output::finish(self)
+    }
+}
+
+impl crate::cheat_bake::TrampolineSink for Rw<'_> {
+    fn use_area(&mut self, site_off: i64) {
+        self.use_area(site_off);
+    }
+    fn here(&self) -> i64 {
+        self.here()
+    }
+    fn emit(&mut self, word: u32) {
+        self.emit(word);
+    }
+    // through a hop when the trampoline is out of `b` range, as patch_nso.py (`BX`)
+    fn bx(&mut self, frm: i64, to: i64) -> Res<u32> {
+        Rw::bx(self, frm, to)
+    }
+    fn put_branch(&mut self, site_off: i64, tramp_start: i64) -> Res<()> {
+        Rw::put_branch(self, site_off, tramp_start)
+    }
+    fn patch_word_at(&mut self, pc: i64, word: u32) {
+        let base = self.patch_base();
+        let off = (pc - base) as usize;
+        let buf = if self.in_back {
+            &mut self.patch_back
+        } else {
+            &mut self.patch_front
+        };
+        buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
     }
 }

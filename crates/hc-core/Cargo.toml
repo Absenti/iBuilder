@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Résilience du run: checkpoints atomiques (5 s), seed.ibseed versionné (CRC32), close_all_fds (anti-0xdead10cc). Lib pure, sans I/O implicite."
 
+[dev-dependencies]
+ibuilder-testkit = { path = "../ibuilder-testkit" }
+
+[lib]
+doctest = false
+
 [dependencies]
 libc = { workspace = true }
 serde = { version = "1", features = ["derive"] }

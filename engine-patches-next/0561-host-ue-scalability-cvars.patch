@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
-index 4371aa1..fff017f 100644
+index 4371aa11..fff017f3 100644
 --- a/dm/host/hle_lifecycle.c
 +++ b/dm/host/hle_lifecycle.c
 @@ -109,6 +109,7 @@ __attribute__((weak)) void dm_gfx_teardown(void) {}
@@ -19,7 +20,7 @@ index 4371aa1..fff017f 100644
      dm_modules_teardown();
      dm_thread_sig_teardown();
 diff --git a/dm/host/hle_uecvar.c b/dm/host/hle_uecvar.c
-index cffd142..5b59ab9 100644
+index cffd142a..ea261367 100644
 --- a/dm/host/hle_uecvar.c
 +++ b/dm/host/hle_uecvar.c
 @@ -4,6 +4,8 @@
@@ -124,7 +125,7 @@ index cffd142..5b59ab9 100644
 +// engine-patches-next/0561: the next game in the same process (the shell's game switch, dm_host_teardown_for_shell) looks its variables up again in its own main
 +void dm_ue_cvar_teardown(void) { g_ue_scale_active = -1; state = -1; target = 0; nlog = 0; obj_off = 0; src = NULL; }
 diff --git a/dm/host/tests/t_uecvar.c b/dm/host/tests/t_uecvar.c
-index 81e14bd..1448efd 100644
+index 81e14bd1..838da27f 100644
 --- a/dm/host/tests/t_uecvar.c
 +++ b/dm/host/tests/t_uecvar.c
 @@ -37,9 +37,26 @@ static void check(int which) {
@@ -157,7 +158,7 @@ index 81e14bd..1448efd 100644
      }
      puts("Unreal console variables: named by the rewriter, the texture pool raised, kept and left as set, a missing variable left alone");
 diff --git a/dm/tools/ue_cvar.py b/dm/tools/ue_cvar.py
-index fe42231..9432e7a 100644
+index 7c59169f..80e90c53 100644
 --- a/dm/tools/ue_cvar.py
 +++ b/dm/tools/ue_cvar.py
 @@ -12,7 +12,7 @@ import re, struct, sys, os

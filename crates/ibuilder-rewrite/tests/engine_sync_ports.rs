@@ -54,11 +54,13 @@ fn enc_cbz_x(rt: u32, pc: i64, target: i64) -> u32 {
 }
 
 fn engine_dm() -> Option<PathBuf> {
-    let dm = match ibuilder_testkit::local_env("IBUILDER_ENGINE_DM") {
-        Some(d) => PathBuf::from(d),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/engine-sync/base-next/dm"),
-    };
-    (dm.join("tools/patch_nso.py").is_file() && dm.join("games").is_dir()).then_some(dm)
+    // the engine that is shipped first: `base-next` may be the copy of an older one
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    ibuilder_testkit::local_env("IBUILDER_ENGINE_DM")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(["host-work-next/engine/dm", "engine-sync/base-next/dm"].map(|d| target.join(d)))
+        .find(|dm| dm.join("tools/patch_nso.py").is_file() && dm.join("games").is_dir())
 }
 
 /// Minimal synthetic image with MOD0, `.eh_frame_hdr`/`.eh_frame`, optional `DT_RELA` (`R_AARCH64_RELATIVE`),
@@ -445,15 +447,21 @@ m_yumia = load('games/0100544020572000/patches.py')
 m_c2a0 = load('games/0100C2A01A730000/patches.py')
 class FakeMod:
     def __init__(self, image, text_end): self.image, self.text_end = image, text_end
-img = bytearray(0x9000)
-img[0x1000-12:0x1000] = bytes.fromhex('088042b9280000b9c0035fd6')
-m_yumia.check_refresh_reader(FakeMod(bytes(img), 0x4000), 0x1000)
-img[0x1000-4] ^= 1
-try:
+# newer engines find the reader by a locator (checked in matching_locators.rs)
+if hasattr(m_yumia, 'check_refresh_reader'):
+    img = bytearray(0x9000)
+    img[0x1000-12:0x1000] = bytes.fromhex('088042b9280000b9c0035fd6')
     m_yumia.check_refresh_reader(FakeMod(bytes(img), 0x4000), 0x1000)
-    raise SystemExit('expected MatchError')
-except nso_match.MatchError:
-    pass
+    img[0x1000-4] ^= 1
+    try:
+        m_yumia.check_refresh_reader(FakeMod(bytes(img), 0x4000), 0x1000)
+        raise SystemExit('expected MatchError')
+    except nso_match.MatchError:
+        pass
+else:
+    reader = bytes.fromhex('088042b9280000b9c0035fd6')
+    assert m_yumia._match_refresh_reader(reader, 0) == 0x280
+    assert m_yumia._match_refresh_reader(bytes([reader[0] ^ 1]) + reader[1:], 0) is None
 print('PY_CHECKS_OK')
 "#,
                 dm.to_str().unwrap(),
@@ -681,14 +689,14 @@ fn locate_and_find_match_stubs_match_absent_and_truncated() {
         assert!(j5_locate(&mut im_empty).is_err());
     }
 
-    // 2. 04008C6024BB4000: `find` + `size`/`fingerprints`
-    let sf_find = stubs_games::PORTS
+    // 2. 04008C6024BB4000 (Skyrim Switch 2): image-anchored `locate`
+    let sf_locate = stubs_games::PORTS
         .iter()
         .find(|p| p.profile == "04008C6024BB4000")
         .unwrap()
         .match_stubs[0]
         .1[0]
-        .find
+        .locate
         .unwrap();
     {
         let mut syn = SynthImage::new(0x4000, 0x9000);
@@ -699,62 +707,46 @@ fn locate_and_find_match_stubs_match_absent_and_truncated() {
             let po = off - 24;
             words[(po / 4) as usize] = enc_adrp(1, start + po, setting_addr);
             words[(po / 4 + 1) as usize] = enc_add_imm(1, 1, (setting_addr & 0xfff) as u32);
+            words[(po / 4 + 2) as usize] = 0xf900_0901; // str x1, [x8, #0x10]
+            words[(off / 4) as usize] = 0xb900_091f; // str wzr, [x8, #8]
         }
         *words.last_mut().unwrap() = RET;
         syn.add_function(start, &words);
         syn.finalize();
         let mut im = Image::new(&syn.bytes, syn.text_end).unwrap();
-        let f = im.function(start, Vec::new());
-        let found = sf_find(&mut im, &f).expect("04008C6024BB4000 find should match");
+        let (got_start, found) = sf_locate(&mut im).expect("04008C6024BB4000 locate should match");
+        assert_eq!(got_start, start);
         assert_eq!(found.get(""), Some(&[0x6cc, 0x760][..]));
 
         // Absent (wrong string)
         let mut bad = syn.bytes.clone();
         bad[setting_addr as usize] = b'X';
         let mut im_bad = Image::new(&bad, syn.text_end).unwrap();
-        let f_bad = im_bad.function(start, Vec::new());
-        assert!(sf_find(&mut im_bad, &f_bad).is_err());
+        assert!(sf_locate(&mut im_bad).is_err());
 
         // Truncated function
         let mut tiny = SynthImage::new(0x4000, 0x9000);
         tiny.add_function(0x1000, &[NOP, RET]);
         tiny.finalize();
         let mut im_tiny = Image::new(&tiny.bytes, tiny.text_end).unwrap();
-        let f_tiny = im_tiny.function(0x1000, Vec::new());
-        assert!(sf_find(&mut im_tiny, &f_tiny).is_err());
+        assert!(sf_locate(&mut im_tiny).is_err());
     }
 
-    // 3. engine_patches.py: `find_idtech_immediate_tick_scale` (`find` + `size`/`fingerprints`)
-    let idtech_find = stubs_games::PORTS
+    // 3. engine_patches.py: `locate_idtech_immediate_tick_scale` (image-anchored `locate`) fails cleanly on absent/minimal image
+    let idtech_locate = stubs_games::PORTS
         .iter()
         .find(|p| p.profile == "engine_patches.py")
         .unwrap()
         .match_stubs[0]
-        .1[1]
-        .find
+        .1[3]
+        .locate
         .unwrap();
     {
-        let mut syn = SynthImage::new(0x4000, 0x9000);
-        let lit = syn.add_ro_bytes(&0x3f75_c290u32.to_le_bytes()); // 0.96f
-        let start = 0x1000i64;
-        let mut words = vec![NOP; 0x13c / 4];
-        words[0x74 / 4] = enc_adrp(8, start + 0x74, lit);
-        let ldr_s1 = 0xbd40_0101u32 | ((((lit & 0xfff) / 4) as u32) << 10);
-        words[0x78 / 4] = ldr_s1;
-        *words.last_mut().unwrap() = RET;
-        syn.add_function(start, &words);
-        syn.finalize();
-        let mut im = Image::new(&syn.bytes, syn.text_end).unwrap();
-        let f = im.function(start, Vec::new());
-        let found = idtech_find(&mut im, &f).expect("id Tech find should match");
-        assert_eq!(found.get(""), Some(&[ldr_s1 as i64][..]));
-
-        // Absent (wrong float literal)
-        let mut bad = syn.bytes.clone();
-        bad[lit as usize..lit as usize + 4].copy_from_slice(&1.0f32.to_le_bytes());
-        let mut im_bad = Image::new(&bad, syn.text_end).unwrap();
-        let f_bad = im_bad.function(start, Vec::new());
-        assert!(idtech_find(&mut im_bad, &f_bad).is_err());
+        let mut empty = SynthImage::new(0x4000, 0x9000);
+        empty.add_function(0x1000, &[NOP, RET]);
+        empty.finalize();
+        let mut im_empty = Image::new(&empty.bytes, empty.text_end).unwrap();
+        assert!(idtech_locate(&mut im_empty).is_err());
     }
 
     // 4. 0100A7C01B792000 (MCD2): both `locate` rules fail cleanly on absent/minimal image

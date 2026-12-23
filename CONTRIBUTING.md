@@ -40,8 +40,15 @@ commit; it needs no network and writes nothing in the tree. It accepts a sub-fol
 script itself): it prints `== ffi cache <target>: HIT` or `MISS: <what changed>`. `FFI_CACHE=0` always runs cargo; `FFI_CACHE_DRY=1` shows the key and the decision without building.
 
 Many tests compare against the reference toolchain's outputs or use a game's files, which the repository does not
-contain. Such a test calls `ibuilder_testkit::skip(reason)` and is **listed as skipped**, not passed:
-`scripts/test-report.sh` says "N passed, K of them skipped for missing fixtures". Quote both numbers in your PR.
+contain. Such a test is marked `#[ignore = "needs ..."]`: cargo counts it as ignored, not passed, and
+`cargo test -p <crate> -- --ignored` runs it where the files are. A test that finds out while it runs that something is
+missing calls `ibuilder_testkit::skip(reason)` and is **listed as skipped**: `scripts/test-report.sh` says "N passed, K of
+them skipped for missing fixtures". Quote both numbers in your PR.
+
+The larger crates link their integration tests as one program, `tests/all.rs` (`cargo test -p <crate> --test all <file>::`
+runs one file). A new file goes in its list, or in a `[[test]]` of its own when it changes something the whole process
+shares (an environment variable, the stop request); `ibuilder-testkit`'s `every_test_runs` fails when a file is in neither.
+Temporary files go in `ibuilder_testkit::temp_dir()`, removed when the test program ends (`IBUILDER_KEEP_TMP=1` keeps it).
 CI (`.github/workflows/ci.yml`) runs the same suite with `cargo nextest run --profile ci` (`.config/nextest.toml`) plus `cargo test --doc`,
 and counts the skips from the same log; it also runs the C tests of `app/c` (`app/c/test/run.sh`) and a self-test of the no-spawn gate.
 
@@ -82,8 +89,9 @@ embeds fonts derived from macOS's: it is for your own phone and must never be sh
   any reference Python with `PYTHONDONTWRITEBYTECODE=1`, from copies in a scratch folder.
 * **Scratch folders** (generated oracle outputs, Python reference environments, cargo target directories) live outside the
   repository; `target/` is ignored.
-* **Fixtures that are absent skip, loudly.** A test that needs a file the repository does not contain calls
-  `ibuilder_testkit::skip(reason)` and returns (`ibuilder_testkit::have(path)` is the usual check). Never a bare
+* **Fixtures that are absent skip, loudly.** A test that needs a file the repository does not contain is
+  `#[ignore = "needs ..."]`, and still calls `ibuilder_testkit::skip(reason)` and returns when run without it
+  (`ibuilder_testkit::have(path)` is the usual check). Never a bare
   `eprintln!("SKIP")` or a silent `return`: libtest counts those as passed. `skip` prints, appends to
   `$CARGO_TARGET_DIR/skipped-tests.log`, and panics when `IBUILDER_STRICT_FIXTURES=1`.
 * **A test count is `scripts/test-report.sh`'s count**, not cargo's: "N passed, K of them skipped for missing fixtures".

@@ -2,28 +2,10 @@
 CAPABILITIES	-	3c10ec35c5ef4c3686b4053afb0e58e7	-	-
 CAPABILITIES	-	98397a10419894652f372d4dc1b6fc2c	-	-
 CUTS	01000F0002BB6000	19a9436dc75ce18aa5f6c63d1c0fb165	-	Wargroove
-CUTS	01001920156C2000	98e40ed2f1636e1012850145fda41100	-	The Legend of Heroes: Trails from Zero
-CUTS	0100277011F1A000	ef1e5ea4171b94b0f22a6c565bb30017	-	Super Mario Bros. 35
-CUTS	010029B0118E8000	799d1061182c1302e08e706b84ce76e5	-	Need For Speed™ Hot Pursuit Remastered
-CUTS	0100453019AA8000	3f2425864cf226844511065f77aa3e36	-	Xenoblade Chronicles X: Definitive Edition
 CUTS	010049900F546002	b21e3733e11d6fcf1a8d57ce51bef4a5	-	Super Mario 3D All-Stars: Super Mario Sunshine
-CUTS	01004AB00A260000	df3766a2bb651a3e822828abf10b6f7b	-	DARK SOULS: REMASTERED
-CUTS	010055D009F78000	89048449ba238c8cf565518b83bf02d3	-	Fire Emblem: Three Houses
 CUTS	010056B015FE8000	3c10ec35c5ef4c3686b4053afb0e58e7	-	NieR:Automata The End of YoRHa Edition
-CUTS	01006A800016E000	21450c647b8c5940ed5b68218ea128fd	-	Super Smash Bros. Ultimate
-CUTS	01006BB00C6F0000	909e904af78ac1b8deefe97ab2ccdb51	-	The Legend of Zelda: Link's Awakening
-CUTS	01006E001823C000	6455a932b210658fff0eaccc1d143a22	-	Sonic Racing: CrossWorlds
-CUTS	0100726014352000	db0507f36b84200ac05f75d76ed5026f	-	Diablo II: Resurrected
-CUTS	010074F013262000	82d187fe9ef9be921b8e1b1cddf7bd28	-	Xenoblade Chronicles 3
-CUTS	0100ACD0163D0000	feae83dc9e9fb34c77d0a62f1fa9ae9f	-	Batman: Arkham Knight
 CUTS	0100B8E016F76000	98397a10419894652f372d4dc1b6fc2c	-	NieR:Automata The End of YoRHa Edition
-CUTS	0100DCD01E9EE001	13ce09432baf2ce0930f29201cd2556f	-	LUNAR Remastered Collection
-CUTS	0100DCD01E9EE002	339936de341db6d2b7af51796e455c0d	-	LUNAR Remastered Collection
-CUTS	0100ECD018EBE000	0effe4af1dec3a7966b934d4a7c3d2bf	-	Paper Mario: The Thousand-Year Door
-FRAME_STEP	01002B00111A2000	c3cf52bf2b05d7310884971b50bcccb8	4d29f25150d5d6ab	Hyrule Warriors: Age of Calamity
-FRAME_STEP	01006F8002326000	ff1d1c05670db6021c85b624a710b963	1cd904f3eed12918	Animal Crossing: New Horizons
 FRAME_STEP	01007300020FA000	4b159f0f7a360669738390ee8657b4f0	1734e6db8d0a54af	ASTRAL CHAIN
-FRAME_STEP	0100ECD018EBE000	0effe4af1dec3a7966b934d4a7c3d2bf	3e95811b9093c606	Paper Mario: The Thousand-Year Door
 FRAME_STEP	0400A3A01EE4C000	76a489f3bd3642fa5e18bd83d32c98ba	acdb884974c84dd1	Pokemon Pokopia
 MATCH_CUTS	010003F003A34000	main:one-tick render and simulation periods	-	Pokémon: Let's Go, Pikachu!
 MATCH_CUTS	0100111004460000	main:SONIC FORCES 60 fps render cadence	-	SONIC FORCES
@@ -31,28 +13,35 @@ MATCH_CUTS	01001270012B6000	main:SONIC FORCES 60 fps render cadence	-	SONIC FORC
 MATCH_CUTS	010017A0128C4000	main:JoJo All-Star Battle R native 60 fps	-	JoJo's Bizarre Adventure: All-Star Battle R
 MATCH_CUTS	010017A0128C4000	main:JoJo All-Star Battle R native 60 fps	-	JoJo's Bizarre Adventure: All-Star Battle R
 MATCH_CUTS	0100187003A36000	main:one-tick render and simulation periods	-	Pokémon: Let's Go, Eevee!
+MATCH_CUTS	01001920156C2000	main:DXVK D3D11 feature-level predicates	-	The Legend of Heroes: Trails from Zero
+MATCH_CUTS	01001A5014220000	main:Atelier Lydie & Suelle DX boot system-load banner deadlock	-	Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX
 MATCH_CUTS	01001E9023920000	main:SORA allocator reservation multiplier for the iPhone alias region	-	Trails in the Sky 1st Chapter (Asia)
 MATCH_CUTS	01001F5010DFA000	main:capture demo: the empty result when the weak reference at +0x88 is unset or dead	-	Pokémon Legends: Arceus
 MATCH_CUTS	0100276009872000	main:Ōkami HD native 60 Hz timing	-	ŌKAMI HD
 MATCH_CUTS	0100277011F1A000	main:Offline Course Practice	-	Super Mario Bros. 35
+MATCH_CUTS	010029B0118E8000	main:frame limiter spin: its branch back cut	-	Need For Speed™ Hot Pursuit Remastered
 MATCH_CUTS	01002C9022770000	main:SORA allocator reservation multiplier for the iPhone alias region	-	Trails in the Sky 1st Chapter
 MATCH_CUTS	0100300012F2A000	main:Advance Wars battle map renders at 60 fps	-	Advance Wars 1+2: Re-Boot Camp
 MATCH_CUTS	0100346017304000	main:frame limiter threshold: 0 when N = 1	-	Taiko Risshiden V DX
 MATCH_CUTS	0100346017304000	main:frame limiter threshold: 0 when N = 1	-	Taiko Risshiden V DX
 MATCH_CUTS	010036E00FB20000	main:The Great Ace Attorney Chronicles 60 fps	-	The Great Ace Attorney Chronicles
 MATCH_CUTS	0100453019AA8000	main:Monolith malloc region and first arena	-	Xenoblade Chronicles X: Definitive Edition
+MATCH_CUTS	01004AB00A260000	main:frame limiter target 30 → 60 fps	-	DARK SOULS: REMASTERED
+MATCH_CUTS	01004AB00A260000	main:frame update step 1/30 → 1/60	-	DARK SOULS: REMASTERED
 MATCH_CUTS	0100544020572000	main:Atelier Yumia native 60 Hz interval	-	Atelier Yumia: The Alchemist of Memories & the Envisioned Land
+MATCH_CUTS	010055D009F78000	main:render intervals: KTGL table readers	-	Fire Emblem: Three Houses
 MATCH_CUTS	0100582010AE0000	main:CryEngine render period: 33 to 16.5 ms	-	Crysis 2 Remastered
 MATCH_CUTS	0100582010AE0000	main:CryEngine render period: 33 to 16.5 ms	-	Crysis 2 Remastered
 MATCH_CUTS	01005EA01C0FC000	main:Hedgehog Engine 2 texture mip unmap offsets	-	SONIC X SHADOW GENERATIONS
 MATCH_CUTS	01005EA01C0FC001	main:Hedgehog Engine frame wait for 60 Hz	-	Sonic Generations
 MATCH_CUTS	010062E01FE0C000	main:PoseManager lock scope	-	Digimon Story Time Stranger
 MATCH_CUTS	010062E01FE0C000	main:Time Stranger 60 fps startup	-	Digimon Story Time Stranger
-MATCH_CUTS	010062E01FE0C000	main:Time Stranger 60 fps startup	-	Digimon Story Time Stranger
 MATCH_CUTS	01006A800016E000	main:engine region 62 GB → 4 GB (11 instructions in four functions)	-	Super Smash Bros. Ultimate
 MATCH_CUTS	01006BB00800A000	main:Storm 3 Full Burst native 60 fps	-	NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
+MATCH_CUTS	01006BB00C6F0000	main:PhysX completion task release	-	The Legend of Zelda: Link's Awakening
 MATCH_CUTS	01006F600FFC8000	main:first-run auto-load selects gameplay slots only	-	LEGO® MARVEL Super Heroes
 MATCH_CUTS	0100726014352000	main:offline allowed without a recent Battle.net login	-	Diablo II: Resurrected
+MATCH_CUTS	010074F013262000	main:malloc region 60 GB → 4 GB and its first arena	-	Xenoblade Chronicles 3
 MATCH_CUTS	010078D000F88000	main:Keep the incoming base rate in Conton City	-	DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH
 MATCH_CUTS	010078D000F88000	main:Use Xenoverse 2 full-rate timing	-	DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH
 MATCH_CUTS	010078D000F88000	main:Use Xenoverse 2 full-rate timing	-	DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH
@@ -68,6 +57,8 @@ MATCH_CUTS	010099801C4FA001	main:Peace Walker native 60 Hz timing	-	METAL GEAR S
 MATCH_CUTS	0100A3D008C5C000	main:Trinity 60 fps refresh rate	-	Pokémon Scarlet
 MATCH_CUTS	0100A3D008C5C000	main:Trinity 60 fps refresh rate	-	Pokémon Scarlet
 MATCH_CUTS	0100ABF008968000	main:Pokémon Sword and Shield 60 Hz scheduler	-	Pokémon Sword
+MATCH_CUTS	0100ACD0163D0000	main:UE3's GMalloc setup skipped	-	Batman: Arkham Knight
+MATCH_CUTS	0100ACD0163D0000	main:task ring push and pop barriers	-	Batman: Arkham Knight
 MATCH_CUTS	0100BDE00862A000	main:Mario Tennis Aces 60 fps render scheduler	-	Mario Tennis Aces
 MATCH_CUTS	0100BF00112C0000	main:Catherine 60 fps startup and simulation	-	Catherine: Full Body
 MATCH_CUTS	0100C2A01A730000	main:native 60 fps timing	-	ROMANCE OF THE THREE KINGDOMS 8 REMAKE
@@ -78,92 +69,83 @@ MATCH_CUTS	0100CBF022E18000	main:Visual Concepts default frame lock 2 → 1 vsyn
 MATCH_CUTS	0100CD3010AE2000	main:CryEngine render period: 22 to 16.51 ms	-	Crysis 3 Remastered
 MATCH_CUTS	0100CF5010FEC000	main:Bayonetta Origins 60 fps default timing	-	Bayonetta Origins: Cereza and the Lost Demon
 MATCH_CUTS	0100D2F00D5C0000	main:font glyph cache height clamped to 16384	-	Nintendo Switch Sports
+MATCH_CUTS	0100DCD01E9EE001	main:separate NVN control memory from persistent blend states	-	LUNAR Remastered Collection
+MATCH_CUTS	0100DCD01E9EE002	main:separate NVN control memory from persistent blend states	-	LUNAR Remastered Collection
 MATCH_CUTS	0100E66010ADE000	main:CryEngine render period: 22 to 16.51 ms	-	Crysis Remastered
 MATCH_CUTS	0100E66010ADE000	main:CryEngine render period: 22 to 16.51 ms	-	Crysis Remastered
 MATCH_CUTS	0100EB100AB42000	main:one tick per frame when the scene allows it	-	FINAL FANTASY XII THE ZODIAC AGE
 MATCH_CUTS	0100EB100AB42000	main:one tick per frame when the scene allows it	-	FINAL FANTASY XII THE ZODIAC AGE
 MATCH_CUTS	0100EBF00E702000	main:60 Hz update and present modes	-	STAR OCEAN First Departure R
+MATCH_CUTS	0100ECD018EBE000	main:frame step floor in 60 Hz vsyncs	-	Paper Mario: The Thousand-Year Door
 MATCH_CUTS	0100F43008C44000	main:Legends Z-A native 60 fps mode	-	Pokémon Legends: Z-A
 MATCH_CUTS	0100FE701475A000	main:character selection without EOS lobby updates	-	Teenage Mutant Ninja Turtles: Shredder's Revenge
 MATCH_CUTS	0400486024DEC000	main:movie frame: the pictures the player has taken (its +0xc), not 1 more for each frame drawn	-	The Legend of Zelda: Ocarina of Time
 MATCH_CUTS	0400486024DEC000	main:movie pictures a frame: up to 2, the constructor's value for an argument of 2 or more, whatever its caller passes (1)	-	The Legend of Zelda: Ocarina of Time
 MATCH_CUTS	0400486024DEC000	main:movie update cap: 3 pictures a frame, the frame step's largest hold, in place of the limit (2), which also sizes the decoder pipeline	-	The Legend of Zelda: Ocarina of Time
+MATCH_CUTS	04007EF01F8AE000	main:PhysX scene simulation timestep	-	Fire Emblem Fortune's Weave
 MATCH_CUTS	sdk	main:Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads	-	-
 MATCH_CUTS	sdk	main:Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads	-	-
-MATCH_CUTS	sdk	main:REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region	-	-
 MATCH_CUTS	sdk	main:REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region	-	-
 MATCH_CUTS	sdk	main:Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region	-	-
 MATCH_CUTS	sdk	main:Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases	-	-
 MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
-MATCH_CUTS	sdk	sdk:AddressRegionManager node area 1 GB → 62 MB	-	-
 MATCH_CUTS	sdk	sdk:AllocateAddressRegion: regions of 4 MB and more aligned to 2 MB, as SDK 20	-	-
-MATCH_CUTS	sdk	sdk:AllocateAddressRegion: regions of 4 MB and more aligned to 2 MB, as SDK 20	-	-
-MATCH_CUTS	sdk	sdk:AllocateAddressRegion: regions of 4 MB and more aligned to 2 MB, as SDK 20	-	-
-MATCH_CUTS	sdk	sdk:AllocateAddressRegion: regions of 4 MB and more aligned to 2 MB, as SDK 20	-	-
+MATCH_CUTS	sdk	sdk:AllocateAddressRegion: the lowest hole that fits, with no guard between regions	-	-
 MATCH_CUTS	sdk	sdk:Older VammManager: 64 MB node area and 32 MB large-region alignment	-	-
-MATCH_CUTS	sdk	sdk:Older VammManager: 64 MB node area and 32 MB large-region alignment	-	-
-MATCH_FRAME_STEP	01002B00111A2000	main#0:60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters	4d29f25150d5d6ab	Hyrule Warriors: Age of Calamity
-MATCH_FRAME_STEP	010051F0207B2000	main#0:frame interval from the host step	b250d64f34d2243f	Tomodachi Life: Living the Dream
-MATCH_FRAME_STEP	01005C600AC68000	main#0:Fenrir frame step through the game timing setters	448b890474f19743	Valkyria Chronicles 4
-MATCH_FRAME_STEP	01007EF00011E000	main#0:VFR frame step	e6bf17645364f646	The Legend of Zelda: Breath of the Wild
+MATCH_FRAME_STEP	01002B00111A2000	main#0:60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters	64078c83934c85b8	Hyrule Warriors: Age of Calamity
+MATCH_FRAME_STEP	010051F0207B2000	main#0:frame interval from the host step	8e0a0f71f77a961e	Tomodachi Life: Living the Dream
+MATCH_FRAME_STEP	01005C600AC68000	main#0:Fenrir frame step through the game timing setters	5f06d0f2b818103a	Valkyria Chronicles 4
+MATCH_FRAME_STEP	01007EF00011E000	main#0:VFR frame step	adacc347ecfbf05e	The Legend of Zelda: Breath of the Wild
 MATCH_FRAME_STEP	0100A00019DE0000	main#0:render size from the host's render scale	4e3b160adf47cb59	Hades II
 MATCH_FRAME_STEP	0100A3900C3E2000	main#0:Origami King base clock	da005ed4d2ef6322	Paper Mario: The Origami King
 MATCH_FRAME_STEP	0100D2F00D5C0000	main#0:frame interval from the host step	c69e9b483a8f8341	Nintendo Switch Sports
-MATCH_FRAME_STEP	0100F2C0115B6000	main#0:60 fps frame step and render scale	21e5c5e4aa49bf57	The Legend of Zelda: Tears of the Kingdom
-MATCH_FRAME_STEP	0400486024DEC000	main#0:frame ratio from the host's step	25df54c82aed114b	The Legend of Zelda: Ocarina of Time
-MATCH_FRAME_STEP	0400486024DEC000	main#1:frame ratio from the host's step	25df54c82aed114b	The Legend of Zelda: Ocarina of Time
-MATCH_FRAME_STEP	0400C3F00006E000	main#0:frame interval from the host's step	236905b34e8165d7	Mario Kart World
-MATCH_FRAME_STEP	0400C3F00006E000	main#1:frame interval from the host's step	236905b34e8165d7	Mario Kart World
+MATCH_FRAME_STEP	0100ECD018EBE000	main#0:frame step clock	0a1224844dc62186	Paper Mario: The Thousand-Year Door
+MATCH_FRAME_STEP	0100F2C0115B6000	main#0:60 fps frame step and render scale	1837da8281259a60	The Legend of Zelda: Tears of the Kingdom
+MATCH_FRAME_STEP	0400486024DEC000	main#0:frame ratio from the host's step	7a62a5a9e1179cd4	The Legend of Zelda: Ocarina of Time
+MATCH_FRAME_STEP	0400C3F00006E000	main#0:frame interval from the host's step	5e119d2e1a7b47d9	Mario Kart World
+MATCH_STUBS	010003402954C000	main#0:First-run license loads before the inactive menu scene	21596a7d391a5f3b	GRIME II
 MATCH_STUBS	01000A10041EA000	main#0:keep startup input and file I/O outside the Havok router table	4c08cd0417c9fe78	The Elder Scrolls V: Skyrim
 MATCH_STUBS	01000A10041EA000	main#1:keep startup input and file I/O outside the Havok router table	4c08cd0417c9fe78	The Elder Scrolls V: Skyrim
 MATCH_STUBS	010014E00DB56000	main#0:Cyber Sleuth scripted 60 fps	b9d8da07a269aab2	Digimon Story Cyber Sleuth: Complete Edition
 MATCH_STUBS	0100183010F12000	main#0:J5 battle substep count follows t.MaxFPS	653d128160586e6c	JUMP FORCE Deluxe Edition
-MATCH_STUBS	010038B015560000	main#0:job pool wake-up	f2d23bb80226f369	FINAL FANTASY TACTICS - The Ivalice Chronicles
-MATCH_STUBS	01003F800CF5C000	main#0:Storm 4 60 fps display cadence and Scaleform input	fca64489cbc1d927	NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO
-MATCH_STUBS	0100453019AA8000	main#0:camera angular integration uses elapsed time	f435a833d11b6ac0	Xenoblade Chronicles X: Definitive Edition
+MATCH_STUBS	010038B015560000	main#0:job pool wake-up	f6499b10ed4fb1f9	FINAL FANTASY TACTICS - The Ivalice Chronicles
+MATCH_STUBS	0100453019AA8000	main#0:camera angular integration uses elapsed time	b1c0416faff50b21	Xenoblade Chronicles X: Definitive Edition
 MATCH_STUBS	01004AB00A260000	main#0:FXR 60 fps emitter rate	6f17f333a317fbc8	DARK SOULS: REMASTERED
+MATCH_STUBS	010055D009F78000	main#0:render wait timeout and forced-interval flag	23f903291a257c1c	Fire Emblem: Three Houses
 MATCH_STUBS	01006CF00CF60000	main#0:Storm 4 60 fps display cadence and Scaleform input	fca64489cbc1d927	NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO
-MATCH_STUBS	010074F013262000	main#0:event completion follows the native frame interval	c65eb8177cde2d42	Xenoblade Chronicles 3
+MATCH_STUBS	01006E001823C000	main#0:Select the native 60 fps timing mode for one-player races	6fca4085ec00607d	Sonic Racing: CrossWorlds
+MATCH_STUBS	010074F013262000	main#0:event completion follows the native frame interval	beeea70a15cb4f5f	Xenoblade Chronicles 3
+MATCH_STUBS	01007EF00011E000	main#0:render scale	adacc347ecfbf05e	The Legend of Zelda: Breath of the Wild
+MATCH_STUBS	01008DD013200000	main#0:Unity's constant-buffer table locked on the shared device	b1fddf1000194ba3	Ori and the Will of the Wisps
 MATCH_STUBS	010099801C4FA001	main#0:render-thread synchronization	0705de0a3a9783a0	METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)
 MATCH_STUBS	0100A5B00BDC6000	main#0:Preserve the three mixed-case RomFS paths in BaseEngine file opens	8a6252480498a1b0	FINAL FANTASY VII
 MATCH_STUBS	0100A7C01B792000	main#0:offline skin verification skips empty entitlement set	3b9975c31285723d	Minecraft Dungeons II
 MATCH_STUBS	0100A7C01B792000	main#1:lobby disconnect null-player guard	3b9975c31285723d	Minecraft Dungeons II
+MATCH_STUBS	0100B7C00933A000	main#0:cutscene fade scheduling uses the sequence frame rate	8b2a14873f48a9d4	Pikmin 4
 MATCH_STUBS	0100C6F01C4F8001	main#0:render-thread synchronization	0705de0a3a9783a0	METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)
 MATCH_STUBS	0100C9F009F7A000	main#0:player camera angular step follows the native interval	7b058683143c9d9c	Xenoblade Chronicles 2: Torna - The Golden Country
-MATCH_STUBS	0100CE4010AAC000	main#0:CFlat gameplay ticks under the Unity 60 fps target	36ab0a48eb093914	FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition
-MATCH_STUBS	0100D0400D27A000	main#0:script and transition timing under the Unity 60 fps target	1f36eb73298f49c8	Romancing SaGa 3
-MATCH_STUBS	0100D2D0190A4000	main#0:Storm Connections native 60 fps, logo clock and stage selection	96345ce4f76ef3d3	NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS
-MATCH_STUBS	0100D2D0190A4000	main#1:Storm Connections native 60 fps, logo clock and stage selection	96345ce4f76ef3d3	NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS
+MATCH_STUBS	0100CE4010AAC000	main#0:CFlat gameplay ticks under the Unity 60 fps target	5376691f4e512eb6	FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition
+MATCH_STUBS	0100D0400D27A000	main#0:script and transition timing under the Unity 60 fps target	5e5fb5b8238aff89	Romancing SaGa 3
+MATCH_STUBS	0100D2D0190A4000	main#0:Storm Connections native 60 fps, logo clock and stage selection	69cdb89314417906	NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS
 MATCH_STUBS	0100D2F00D5C0000	main#0:Bowling step rate synced to the framework interval	c69e9b483a8f8341	Nintendo Switch Sports
 MATCH_STUBS	0100D2F00D5C0000	main#1:Bowling step rate synced to the framework interval	c69e9b483a8f8341	Nintendo Switch Sports
 MATCH_STUBS	0100DCA0064A6000	main#0:RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672)	d2e07f5c2c96efa9	Luigi's Mansion 3
 MATCH_STUBS	0100DCA0064A6000	main#1:RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672)	d2e07f5c2c96efa9	Luigi's Mansion 3
 MATCH_STUBS	0100E7A019246000	main#0:Use initialized game options when the title controller runs before the splash ends	8b64de058f4687a8	Library Of Ruina
 MATCH_STUBS	0100E95004038000	main#0:player camera angular step follows the native interval	7b058683143c9d9c	Xenoblade Chronicles 2
-MATCH_STUBS	0100ED7012DB2000	main#0:Romance XIV 60 fps startup	5df58d2d9970e78d	ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
-MATCH_STUBS	0100ED7012DB2000	main#1:Romance XIV 60 fps startup	5df58d2d9970e78d	ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
+MATCH_STUBS	0100ED7012DB2000	main#0:Romance XIV 60 fps startup	97635a7f4cd78c4f	ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
 MATCH_STUBS	0100F0E0136BE000	main#0:60 fps frame wait and game clock	f4d62d38666348ef	Uncharted Waters IV with Power-Up Kit HD Version
-MATCH_STUBS	04008C6024BB4000	main#0:native Performance mode default	71fe2f3a8edd7513	The Elder Scrolls V: Skyrim Anniversary Edition
-MATCH_STUBS	engine_patches.py	main#0:id Tech adaptive gameplay present interval	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#1:id Tech immediate adaptive tick scale	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#2:gsys ModelResource command pool request rounded to backing pool size	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#3:KTGL compressed stream parallel inflate batching	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#4:HAL Basil BaseSystem initialization precedes Info setup	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#5:HAL Basil BaseSystem initialization precedes Info setup	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#6:Unity renderer cleanup after culling	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#7:Anvil indirect culling count barrier	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#8:REDengine 3 luminance histogram clear barrier	8edf9688bc22d7bd	engine_patches.py
-MATCH_STUBS	engine_patches.py	main#9:REDengine 3 luminance histogram clear barrier	8edf9688bc22d7bd	engine_patches.py
-STUBS	010003402954C000	84f418985659f64a9a056a212ca8d5ed	dea1677f856d1f88	GRIME II
-STUBS	01007EF00011E000	cd57b23fa4bbad65803d9788c01821ee	e6bf17645364f646	The Legend of Zelda: Breath of the Wild
-STUBS	01008DD013200000	11c33c7c2dbd3c5491841f67495c7ee8	e8e4ec5c299a4b67	Ori and the Will of the Wisps
-STUBS	0100B7C00933A000	060f827bd2b38703e9ea11e3210d89bc	7ae3f18445886adb	Pikmin 4
-STUBS	0100DE501433A000	02e64f62153c1f009b699806197e82db	1f9c1e7bc71cfc3a	Tetris® Effect: Connected
-STUBS	0400DDB020648000	afd670b6ba27b9e68d268e601bf91acd	6ce65a945fb18411	Cyberpunk 2077
+MATCH_STUBS	04007EF01F8AE000	main#0:cloth and hair Verlet solver timing	372b65ccd048d176	Fire Emblem Fortune's Weave
+MATCH_STUBS	04008C6024BB4000	main#0:native Performance mode default	21e0c3e5fd5e9b38	The Elder Scrolls V: Skyrim Anniversary Edition
+MATCH_STUBS	0400DDB020648000	main#0:Publish shader-cache references after initialization	fc435cbd7ab48156	Cyberpunk 2077
+MATCH_STUBS	engine_patches.py	main#0:Unreal movie end marker timing	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#10:REDengine 3 luminance histogram clear barrier	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#1:Saber visibility barrier	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#2:id Tech adaptive gameplay present interval	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#3:id Tech immediate adaptive tick scale	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#4:gsys ModelResource command pool request rounded to backing pool size	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#5:KTGL compressed stream parallel inflate batching	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#6:HAL Basil BaseSystem initialization precedes Info setup	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#7:Unity renderer cleanup after culling	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#8:Anvil indirect culling count barrier	3e4ddc7850ef5d2c	engine_patches.py
+MATCH_STUBS	engine_patches.py	main#9:REDengine 3 luminance histogram clear barrier	3e4ddc7850ef5d2c	engine_patches.py

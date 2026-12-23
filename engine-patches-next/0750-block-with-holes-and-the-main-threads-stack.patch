@@ -1,0 +1,281 @@
+# iBuilderNX (Claude) 2026-12-22: the block with holes (0740) after review: the main thread's host stack may lie in a hole and QueryMemory says so, a refused map gives back what it took, an unmap over the heap's place leaves it alone, one hole of the heap's own size keeps its protection
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -71,6 +71,7 @@ int dm_as_holes_version(void) { return 1; }
+ #define AS_HOLES_MAX 32
+ static struct { uintptr_t lo, hi; } g_hole[AS_HOLES_MAX + 1];   // ascending; one more than asked for: the heap and stack regions cut the one they lie in in two
+ static int g_nhole;
++static int g_split;    // the block has the DM_AS_HEAP_AT layout: the heap and stack regions lie in the alias region's range, even when they fill the one hole there is (g_nhole is 0 then)
+ static _Atomic uint64_t *g_hole_own;   // one bit per host page of the alias region: a page of a hole claimed since. Kept past the teardown, which other threads' dm_guest_as_contains may cross
+ static uint64_t g_hole_pages;          // its bits
+ static int as_hole_owned(uintptr_t a) {
+@@ -105,6 +106,7 @@ static uintptr_t as_alias_run(uintptr_t a, uintptr_t end, int *ours) {
+ // Take the pages of [lo, hi) that lie in a hole from the kernel, never over anyone's: 1 when the whole range is the guest's now. Under g_map_lock
+ static int as_claim(uintptr_t lo, uintptr_t hi) {
+     size_t pg = (size_t)getpagesize();
++    struct { uintptr_t lo, hi; } took[AS_HOLES_MAX + 1]; int ntook = 0;   // given back when a later part of the range is refused: nobody would unmap them
+     for (uintptr_t a = lo; a < hi;) {
+         int ours; uintptr_t e = as_alias_run(a, hi, &ours);
+         if (!ours) {
+@@ -114,8 +116,13 @@ static int as_claim(uintptr_t lo, uintptr_t hi) {
+             if (kr != KERN_SUCCESS) {
+                 if (atomic_fetch_add(&nlog, 1) < 8) LOG("[RED] [mem] alias +%#lx (+%#lx) lies in a part of the alias region left to the system (DM_AS_HOLES), which something else took (%d): the map is refused",
+                                                         (unsigned long)(a - (uintptr_t)g_alias), (unsigned long)(e - a), kr);
++                while (ntook--) {
++                    for (uint64_t h = (took[ntook].lo - (uintptr_t)g_alias) / pg, last = (took[ntook].hi - 1 - (uintptr_t)g_alias) / pg; h <= last; h++) atomic_fetch_and(&g_hole_own[h >> 6], ~(UINT64_C(1) << (h & 63)));
++                    (void)vm_deallocate(mach_task_self(), took[ntook].lo, took[ntook].hi - took[ntook].lo);
++                }
+                 return 0;
+             }
++            if (ntook <= AS_HOLES_MAX) { took[ntook].lo = a; took[ntook++].hi = e; }
+             if (atomic_fetch_add(&nlog, 1) < 8) LOG("[mem] alias +%#lx (+%#lx) mapped in a part of the alias region left to the system (DM_AS_HOLES): it was still free, but the game's profile (mem_alias_holes) should not name it",
+                                                     (unsigned long)(a - (uintptr_t)g_alias), (unsigned long)(e - a));
+             for (uint64_t h = (a - (uintptr_t)g_alias) / pg, last = (e - 1 - (uintptr_t)g_alias) / pg; h <= last; h++) atomic_fetch_or(&g_hole_own[h >> 6], UINT64_C(1) << (h & 63));
+@@ -721,7 +728,7 @@ static void mem_init_once(void) {
+             die("trim aligned guest address-space reservation (errno %d)", errno);
+         g_as += before;
+     }
+-    if (!g_nhole) guest_file_init();
++    if (!g_split) guest_file_init();
+     else if (guest_file_decide()) LOG("[RED] [mem] guest memory: anonymous (DM_GUEST_FILE): files cannot lie under a block with holes (DM_AS_HOLES)");
+     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.
+     // The alias region is last because a Switch's addresses stay below 2^39 and a 64 GB alias region cannot: macOS 27 reserves 0x1000000000-0x7000000000, which leaves exactly 64 GB below
+@@ -1109,7 +1116,7 @@ static int guest_release_run(uintptr_t lo, uintptr_t hi, int alias) {
+ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
+     int zero = 1;
+     for (uintptr_t a = lo; a < hi;) {
+-        int ours = 1; uintptr_t e = !g_nhole ? hi : alias ? as_alias_run(a, hi, &ours) : as_run(a, hi, &ours);
++        int ours = 1; uintptr_t e = !g_split ? hi : alias ? as_alias_run(a, hi, &ours) : as_run(a, hi, &ours);
+         if (ours) zero &= guest_release_run(a, e, alias);
+         a = e;
+     }
+@@ -1209,6 +1216,15 @@ static int device_shared(uint64_t addr, uint64_t size, const char *what) {
+                                                   what, (unsigned long long)addr, (unsigned long long)size, (unsigned long long)lo, (unsigned long long)hi);
+     return hi != 0;
+ }
++// A range UnmapPhysicalMemory may not touch. The heap and stack regions inside the range (DM_AS_HEAP_AT) are not the alias region's: the call leaves them alone, so what the game shares there does not refuse it
++static int alias_range_busy(uintptr_t a, uint64_t size) {
++    for (uintptr_t end = a + size; a < end;) {
++        int ours = 1; uintptr_t e = g_split ? as_alias_run(a, end, &ours) : end;
++        if (ours && (map_source_busy(a, e - a) || device_shared(a, e - a, "UnmapPhysicalMemory"))) return 1;
++        a = e;
++    }
++    return 0;
++}
+ // Loader text/patch seals use 16 KiB boundaries, independently of host page size.
+ static void module_readonly_run(uint64_t off, uint64_t start, uint64_t end,
+                                 uint64_t *lo, uint64_t *hi, uint64_t *perm) {
+@@ -1306,23 +1322,51 @@ static void query_gap_bound(uint64_t addr, uint64_t start, uint64_t end, uint64_
+     if (start > addr && start < *hi) *hi = start;
+ }
+ 
+-static void query_external_gap(uint64_t addr, uint64_t stack_lo, uint64_t stack_hi, const module_t *inactive,
+-                               uint64_t *base, uint64_t *size) {
+-    uint64_t lo = 0, hi = MACH_VM_MAX_ADDRESS;
+-    uint64_t guest = (uintptr_t)g_as;
+-    query_gap_bound(addr, guest, guest + g_reserve, &lo, &hi);
+-    query_gap_bound(addr, stack_lo, stack_hi, &lo, &hi);
+-    if (dm_exl_rtld_base()) query_gap_bound(addr, dm_exl_rtld_base(), dm_exl_rtld_base() + dm_exl_rtld_size(), &lo, &hi);
++// This thread's host stack, as the system made it
++static int host_stack(uint64_t *base, uint64_t *size) {
++    uint64_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self()), n = pthread_get_stacksize_np(pthread_self());
++    *base = top - n; *size = n; return n && n < top;
++}
++// The game's main thread starts on a host stack (64 MB, sys/boot.rs), which the system puts where it finds room: with the low addresses taken that is a hole of the block (DM_AS_HOLES), as the
++// block lies in the largest range there is. The SDK asks QueryMemory for the stack its main thread starts on and stops the game when the answer is not a stack that holds sp
++// Kept from its first question on, for the game's other threads: it lives as long as the game
++static uint64_t g_main_stack, g_main_stack_n;   // under g_map_lock
++static int host_stack_in_hole(uint64_t addr, uint64_t *base, uint64_t *size) {
++    uint64_t b, n;
++    if (!g_nhole || addr - (uintptr_t)g_as >= g_reserve || !as_foreign(addr)) return 0;
++    if (addr - g_main_stack < g_main_stack_n) { *base = g_main_stack; *size = g_main_stack_n; return 1; }
++    if (!host_stack(&b, &n) || addr - b >= n) return 0;
++    if (!g_main_stack_n) { g_main_stack = b; g_main_stack_n = n; }
++    *base = b; *size = n; return 1;
++}
++
++// The modules and the stand-in rtld, none of which is free memory
++static void query_code_bounds(uint64_t addr, const module_t *inactive, uint64_t *lo, uint64_t *hi) {
++    if (dm_exl_rtld_base()) query_gap_bound(addr, dm_exl_rtld_base(), dm_exl_rtld_base() + dm_exl_rtld_size(), lo, hi);
+     for (int i = 0; i < g_nmod; ++i) {
+         const module_t *m = &g_mod[i];
+         if (m == inactive || !m->loaded) continue;
+         uint64_t start = (uintptr_t)m->base;
+-        query_gap_bound(addr, start, start + m->size, &lo, &hi);
++        query_gap_bound(addr, start, start + m->size, lo, hi);
+         if (m->patch_off < 0 && m->patch_len) {
+             uint64_t patch = start + m->patch_off;
+-            query_gap_bound(addr, patch, patch + m->patch_len, &lo, &hi);
++            query_gap_bound(addr, patch, patch + m->patch_len, lo, hi);
+         }
+     }
++}
++// addr lies in a hole of the block, in a module or the stand-in rtld the system put there: the branches that describe those answer
++static int code_in_hole(uint64_t addr) {
++    if (!g_nhole || addr - (uintptr_t)g_as >= g_reserve || !as_foreign(addr)) return 0;
++    const module_t *m = module_of((void *)(uintptr_t)addr);
++    return (m && m->loaded) || (dm_exl_rtld_base() && addr - dm_exl_rtld_base() < dm_exl_rtld_size());
++}
++static void query_external_gap(uint64_t addr, uint64_t stack_lo, uint64_t stack_hi, const module_t *inactive,
++                               uint64_t *base, uint64_t *size) {
++    uint64_t lo = 0, hi = MACH_VM_MAX_ADDRESS;
++    uint64_t guest = (uintptr_t)g_as;
++    query_gap_bound(addr, guest, guest + g_reserve, &lo, &hi);
++    query_gap_bound(addr, stack_lo, stack_hi, &lo, &hi);
++    query_code_bounds(addr, inactive, &lo, &hi);
+     *base = lo;
+     *size = hi - lo;
+ }
+@@ -1847,8 +1891,14 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+         if (a >= g_heap && a < g_heap + g_heap_cur) { base=(uint64_t)g_heap; size=g_heap_cur; state=5/*Heap*/; perm=3; }
+         else if ((k = map_find(addr, 1))) { base=g_map[k-1].base; size=g_map[k-1].size; state=g_map[k-1].state; perm=state == SHARED_MEMORY_STATE ? 1 : 3; }
+         else if (in_alias && mapped) { base=rb; size=rn; state=5; perm=3; }
+-        else if (a >= g_as && a < g_as + g_reserve) {   // free: up to the adjacent mapping/heap boundary
+-            uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve;
++        else if (host_stack_in_hole(addr, &rb, &rn)) { base=rb; size=rn; state=0xB/*Stack*/; perm=3; }
++        else if (a >= g_as && a < g_as + g_reserve && !code_in_hole(addr)) {   // free: up to the adjacent mapping/heap boundary
++            uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve, sb = 0, sn = 0;
++            if (g_nhole) {   // nor over what the system put in a hole: this thread's stack, the main thread's, the modules
++                if (host_stack(&sb, &sn)) query_gap_bound(addr, sb, sb + sn, &lo, &hi);
++                if (g_main_stack_n) query_gap_bound(addr, g_main_stack, g_main_stack + g_main_stack_n, &lo, &hi);
++                query_code_bounds(addr, NULL, &lo, &hi);
++            }
+             query_gap_bound(addr, (uint64_t)g_heap, (uint64_t)g_heap + g_heap_cur, &lo, &hi);   // the heap, before the alias region or inside its range (DM_AS_HEAP_AT)
+             if (in_alias) {
+                 if (rb > ab && rb > lo) lo = rb;
+@@ -1962,7 +2012,7 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+         // The SDK extends committed windows across borrowed stack sources
+         // (Raging Loop, StandardAllocator). Recommit preserves every live byte;
+         // only decommit can invalidate backing required for eventual copyback.
+-        if (num == 0x2D && (map_source_busy(a, size) || device_shared(a, size, "UnmapPhysicalMemory"))) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0; }
++        if (num == 0x2D && alias_range_busy(a, size)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0; }
+         uint64_t off = a - (uintptr_t)g_alias;
+         int64_t need = alias_unmapped(off, size) * 4096;
+         // MapPhysicalMemory enforces the application pool: a map that would take the process past the pool fails with ResultLimitReached, as on Horizon.
+@@ -1990,7 +2040,7 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+         }
+         if (changed && mhi > mlo) {
+             if (commit) {
+-                if (g_nhole && !as_claim(mlo, mhi)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0; }   // nothing published yet
++                if (g_split && !as_claim(mlo, mhi)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0; }   // nothing published yet
+                 if (mprotect((void *)mlo, mhi - mlo, PROT_READ | PROT_WRITE))
+                     die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
+                 dm_guest_write_prepare((void *)mlo, mhi - mlo);
+diff --git a/dm/host/hle_svc_teardown.inc b/dm/host/hle_svc_teardown.inc
+--- a/dm/host/hle_svc_teardown.inc
++++ b/dm/host/hle_svc_teardown.inc
+@@ -41,15 +41,14 @@ void dm_guest_memory_release(int unmap_as) {
+             a = e;
+         }
+     }
+-    g_nhole = 0;
+     for (int i = 0; i < g_gf_n; i++) {
+         if (g_gf_tab[i] >= 0) close(g_gf_tab[i]);
+         g_gf_tab[i] = -1;
+     }
+     g_gf_n = 0;
+-    g_as = g_heap = g_alias = g_stack = NULL;
++    g_as = g_heap = g_alias = g_stack = NULL;   // g_as first: a host thread whose stack lies in a hole asks dm_guest_as_contains without a lock, and the holes stay known until the next block
+     g_front_cap = g_reserve = g_heap_cur = g_heap_cap = g_heap_seen = g_alias_cap = g_alias_reported = g_stack_cap = 0;
+-    g_nmap = 0;
++    g_nmap = 0; g_main_stack = g_main_stack_n = 0;
+     atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0);
+     pthread_mutex_lock(&g_dshare_mu);
+     free(g_dshare); g_dshare = NULL; g_ndshare = g_cdshare = 0;
+diff --git a/dm/host/tests/t_as_holes.c b/dm/host/tests/t_as_holes.c
+--- a/dm/host/tests/t_as_holes.c
++++ b/dm/host/tests/t_as_holes.c
+@@ -3,6 +3,7 @@
+ // block in one piece gives it.
+ #include "../dm.h"
+ #include <assert.h>
++#include <pthread.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/wait.h>
+@@ -38,7 +39,7 @@ uint64_t dm_entropy64(void) { return 0; }
+ int thr_limit_used(void) { return 0; }
+ int dm_ue_heap_owns(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
+ void gate_obs_set(int id, void (*fn)(uint64_t *, int)) { (void)id; (void)fn; }
+-module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *module_of(const void *p) { module_t *m = &test_modules[0]; return m->base && (const uint8_t *)p >= m->base && (const uint8_t *)p < m->base + m->size ? m : NULL; }
+ void dm_guest_write_prepare(void *addr, size_t size) { (void)addr; (void)size; }
+ 
+ // The layout: 1 MB in front, a 256 MB alias region, a 16 MB heap region and 20 MB of stacks (memory_profile/game_profile.h) in the hole [0x1000000, 0x6000000) of the alias region;
+@@ -90,6 +91,41 @@ static void dies(const char *holes) {
+     if (WIFEXITED(st) && !WEXITSTATUS(st)) { fprintf(stderr, "DM_AS_HOLES=%s was taken\n", holes); abort(); }
+ }
+ 
++// The game's main thread starts on a host stack the system may have put in a hole: the SDK takes what QueryMemory says of it as the main thread's stack, and stops the game when that is not one
++static void *on_a_stack_in_a_hole(void *want) {
++    uint8_t here; uintptr_t top_ = (uintptr_t)pthread_get_stackaddr_np(pthread_self()), n = pthread_get_stacksize_np(pthread_self()), low = top_ - n;
++    assert(low >= (uintptr_t)want && (uintptr_t)&here > low && (uintptr_t)&here < top_ && !dm_guest_as_contains((uintptr_t)&here));
++    query(&here); assert(mi.state == 0xB && mi.perm == 3 && mi.base == low && mi.size == n);
++    query((void *)(low - 0x4000)); assert(mi.state == 0 && mi.base + mi.size == low);   // what is free beside it stops at it, on both sides
++    query((void *)top_); assert(mi.state == 0 && mi.base == top_ && mi.base + mi.size == (uintptr_t)alias + ALIAS);
++    return NULL;
++}
++static void main_stack_in_a_hole(void) {
++    uint8_t *s = alias + H1 + 0x400000; put(s, 0x100000, 0);
++    pthread_attr_t at; pthread_t t; assert(!pthread_attr_init(&at) && !pthread_attr_setstack(&at, s, 0x100000));
++    assert(!pthread_create(&t, &at, on_a_stack_in_a_hole, s) && !pthread_join(t, NULL)); pthread_attr_destroy(&at);
++    query(s + 0x80000); assert(mi.state == 0xB && mi.base == (uintptr_t)s);   // asked by another thread of the game: still the main thread's stack
++    query(s - 0x4000); assert(mi.state == 0 && mi.base + mi.size == (uintptr_t)s);
++}
++// A module the system put in a hole: it is described as one, and a walk over free memory (base + size, again and again) comes by it
++static void module_in_a_hole(void) {
++    module_t *m = &test_modules[0]; *m = (module_t){.name = "t.nro", .base = alias + H1 + 0x800000, .size = 0x10000, .ro_off = 0x4000, .data_off = 0x8000, .text_end = 0x4000, .loaded = 1}; g_nmod = 1;
++    put(m->base, m->size, 0);
++    query(m->base + 0x1000); assert(mi.state == 3 && mi.perm == 5 && mi.base == (uintptr_t)m->base && mi.size == 0x4000);
++    int seen = 0; for (uintptr_t a = (uintptr_t)alias + H0E; a < (uintptr_t)alias + ALIAS; a = mi.base + mi.size) { query((void *)a); assert(mi.size); seen += mi.base == (uintptr_t)m->base && mi.state == 3; }
++    assert(seen == 1); *m = (module_t){0}; g_nmod = 0;
++}
++static void one_hole_of_the_blocks_own_size(void) {   // nothing is left of the hole, yet the heap and stack regions still lie in the alias region's range
++    pid_t p = fork(); assert(p >= 0);
++    if (!p) {
++        layout("0x1800000+0x2400000"); assert(info(I_HeapAddr) == (uintptr_t)block && !g_nhole);
++        assert(!call(0x01, 0, 0x200000, 0, 0, NULL)); block[0] = 1;
++        assert(call(0x2C, (uintptr_t)block - 0x4000, 0x8000, 0, 0, NULL) == 0x10801u && !call(0x2D, (uintptr_t)alias, H0E, 0, 0, NULL) && block[0] == 1);
++        _exit(0);
++    }
++    int st; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && !WEXITSTATUS(st));
++}
++
+ int main(void) {
+     setenv("DM_PROF_MEM_RESERVE", "0x22400000", 1); setenv("DM_PROF_MEM_ALIAS", "0x10000000", 1); setenv("DM_ALIAS_SIZE", "0x10000000", 1); setenv("DM_STACK_SIZE", "0x1400000", 1);
+     dies("0x1000000");                                 // no size
+@@ -98,6 +134,8 @@ int main(void) {
+     dies("0x1000000+0x5000000,0x7000000+0xa000000");   // past the region's end
+     dies("0x1000000+0x1000000,0x7000000+0x9000000");   // the heap and stacks are not in one hole
+ 
++    one_hole_of_the_blocks_own_size();
++
+     for (int fill = 0; fill < 2; fill++) {
+         setenv("DM_AS_HOLE_FILL", fill ? "1" : "0", 1);
+         layout("0x1000000+0x5000000,0x7000000+0x9000000");
+@@ -119,6 +157,8 @@ int main(void) {
+         query(block + 0x1000); assert(mi.state == 5 && mi.base == (uintptr_t)block && mi.size == 0x200000);
+         query(alias + H0E); assert(mi.state == 0 && mi.base == (uintptr_t)block + 0x200000 && mi.base + mi.size == (uintptr_t)alias + ALIAS);
+ 
++        if (!fill) { main_stack_in_a_hole(); module_in_a_hole(); }
++
+         // A thread's stack, moved from the heap into the stack region and back
+         memset(block + 0x10000, 0x33, 0x4000);
+         assert(!call(0x04, (uintptr_t)block + HEAP + 0x40000, (uintptr_t)block + 0x10000, 0x4000, 0, NULL));
+@@ -142,8 +182,14 @@ int main(void) {
+         assert(call(0x2C, (uintptr_t)other - 0x10000, 0x20000, 0, 0, NULL) == 0x10801u);
+         assert(call(0x2C, (uintptr_t)top + 0x10000, 0x20000, 0, 0, NULL) == 0x10801u);
+         assert(call(0x2C, (uintptr_t)block + HEAP - 0x4000, 0x8000, 0, 0, NULL) == 0x10801u);   // nor over the heap and stack regions
++        if (!fill) {   // free pages, then the guest's own, then someone's: refused at the third part, so the first goes back to the system
++            assert(!call(0x2C, (uintptr_t)other - 0x8000, 0x4000, 0, 0, NULL));
++            assert(call(0x2C, (uintptr_t)other - 0xC000, 0x10000, 0, 0, NULL) == 0x10801u && !dm_guest_as_contains((uintptr_t)other - 0xC000) && dm_guest_as_contains((uintptr_t)other - 0x8000));
++            vm_size_t left; assert(!region_at(other - 0xC000, &left));
++        }
+         assert(all(other, 0x20000, 0xA5) && all(top, 0x20000, 0x5A));
+-        // An unmap larger than what was mapped, over someone else's memory, as the SDK makes them
++        // An unmap larger than what was mapped, over someone else's memory, as the SDK makes them; a memory pool's storage in the heap does not refuse it
++        dm_device_share(block, 0x4000, 1);
+         assert(!call(0x2D, (uintptr_t)alias, H0E, 0, 0, NULL));
+         assert(all(other, 0x20000, 0xA5) && info(I_AliasSize) == ALIAS && atomic_load(&g_alias_mapped) == 0);
+         assert(block[0] == 1 && block[0x10001] == 0x44);   // nor the heap, which lies in that range too

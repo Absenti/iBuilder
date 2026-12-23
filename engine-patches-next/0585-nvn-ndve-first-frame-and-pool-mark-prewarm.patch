@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): adapted on 9f59267e (WarmCpsItem dropped, superseded by 1569b3ff; NDVE guards kept)
 From 78b15ae701dcfea9cdb20d9530c60b648d4bc707 Mon Sep 17 00:00:00 2001
 From: Momo <47861319+Absenti@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:22:58 +0100
@@ -10,22 +11,19 @@ Subject: [PATCH] 0585: nvn ndve first frame and pool mark prewarm
  3 files changed, 111 insertions(+), 6 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 63adce9..711a002 100644
+index 87efa01e..27a5dfb9 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -21562,6 +21562,11 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
- static void warm_run_later(WarmLater *wl) {
-     @autoreleasepool { warm_compile_capture(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1); }
+@@ -23294,6 +23294,8 @@ static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
+     }
+     return 1;
  }
 +static int pool_mark_skip_mode(void);
 +static int ndve_prewarm_skip(const char *key);   // engine-patches-next/0585 (nvn_ndve.inc)
-+// engine-patches-next/0585: a compute pipeline built by the prewarm, with the variant (off) g_cps keys it by
-+@interface WarmCpsItem : WarmItem { @public int off; } @end
-+@implementation WarmCpsItem @end
  static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
      @autoreleasepool {
          if (warm_task_abort(st)) return;
-@@ -21575,10 +21580,13 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -23307,6 +23309,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
              g_warm_done++; return;
          }
          if (t->kind == 2) {
@@ -34,46 +32,17 @@ index 63adce9..711a002 100644
 +            if (ndve_prewarm_skip(t->key.UTF8String)) { g_warm_done++; return; }
              NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
              if (warm_task_abort_mid(st)) return;
--            NSError *e = nil;
-             if (compile_only) {
-+                NSError *e = nil;
-                 MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
-                 if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
-                     MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-@@ -21591,10 +21599,18 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
-                 }
-                 g_warm_done++; return;
-             }
--            id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
--            if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
--            if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
--            else if (ps && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
-+            // engine-patches-next/0585: the pipelines dispatch_pso looks up. A kernel that reads the global pool is dispatched without the pool marking (FN_OFF_POOL_MARK)
-+            // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
-+            // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
-+            const int offs[2] = {FN_OFF_BORDER | FN_OFF_SPARSE, FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK};   // upstream: without the sparse storage fallback
-+            const int n = cs && cs->rf.pool && sw_on(pool_mark_skip_mode()) ? 2 : 1;
-+            for (int v = 0; v < n; v++) {
-+                NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, offs[v], &e) : nil;   // the pipeline g_cps keys by (shader, off)
-+                if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-+                if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
-+                else if (ps && !warm_task_abort_mid(st)) { WarmCpsItem *item = [WarmCpsItem new]; item->kind = 2; item->off = offs[v]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+             NSError *e = nil;
+@@ -23345,6 +23350,7 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+                 if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+                 if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
+                 else if (ps && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 2; item->off = offs[vi]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
 +                if (!ps || warm_task_abort_mid(st)) break;
-+            }
+             }
              g_warm_done++; return;
          }
-         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
-@@ -32180,7 +32196,7 @@ static void warm_claim(void) {
-         } else {
-             NvShader *cs = g_shcache[item->key];
-             if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }
--            cps_key key = {(__bridge const void *)cs, FN_OFF_BORDER | FN_OFF_SPARSE};   // warm_task built the common function, without border corrections or sparse storage fallback
-+            cps_key key = {(__bridge const void *)cs, (uintptr_t)([item isKindOfClass:WarmCpsItem.class] ? ((WarmCpsItem *)item)->off : FN_OFF_BORDER | FN_OFF_SPARSE)};   // the variant warm_task built (0585: with or without the pool marking)
-             if (!hm_get_id(&g_cps, &key)) { hm_put_id(&g_cps, &key, item->object); g_warm_claim_cps++; }
-         }
-     }
 diff --git a/dm/gfx/nvn/nvn_ndve.inc b/dm/gfx/nvn/nvn_ndve.inc
-index e132965..bb66dbc 100644
+index e1329654..bb66dbc5 100644
 --- a/dm/gfx/nvn/nvn_ndve.inc
 +++ b/dm/gfx/nvn/nvn_ndve.inc
 @@ -255,6 +255,32 @@ static int ndve_dispatch_index(NvShader *cs) {
@@ -118,10 +87,10 @@ index e132965..bb66dbc 100644
          g_nd.model = m;
      } else if (g_nd.model != m || g_nd.pos >= NDVE_L || ndve_index(cs, m, g_nd.pos + M->first) != g_nd.pos + M->first) return ndve_fail(cs, "a dispatch out of the network's order");
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 16e69db..06bc7be 100644
+index f737f608..3e79ec80 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -659,6 +659,67 @@ static void tail_floor_case(void) {
+@@ -1006,6 +1006,67 @@ static void tail_floor_case(void) {
      unsetenv("DM_PSO_TAIL_FLOOR_MB"); g_warm_avail_fn = NULL; warm_load_begin();
  }
  
@@ -189,14 +158,11 @@ index 16e69db..06bc7be 100644
  int main(int argc, char **argv) { @autoreleasepool {
      alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
      if (argc == 4 && !strncmp(argv[1], "--compile-only-", 15))
-@@ -677,6 +738,7 @@ int main(int argc, char **argv) { @autoreleasepool {
-     budget_stop_case(@(dir));
+@@ -1026,6 +1087,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     warm_order_case();
      if (g_comp4) run_compile_only_suite(argv[0], @(dir));
      tail_floor_case();
 +    compute_pool_variants_case(@(dir));
      const char *mode = getenv("DM_PSO_MTL4");
      if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);
      [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
--- 
-2.54.0 (Apple Git-157)
-

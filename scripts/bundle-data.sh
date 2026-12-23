@@ -43,12 +43,13 @@ for p in "$ENGINE"/dm/games/*/game.tsv; do
   [ -f "$p" ] || continue
   d="$(basename "$(dirname "$p")")"
   mkdir -p "$APP/dm/games/$d"; cp "$p" "$APP/dm/games/$d/game.tsv"
-  for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
+  for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv.gz pso_manifest.tsv shader_seen.tsv bench.tsv gl_capture.tsv vk_capture.tsv bc3_keep_rgba8.tsv; do
+    # Skip uncompressed pso_manifest.tsv when pso_manifest.tsv.gz is already bundled: the host, Rust (seedlist/shaderpack/shaderbuild/refresh),
+    # and Swift (ShaderPrepPolicy/GameGfxFeatureDetector) all read pso_manifest.tsv.gz directly. Avoids ~102 MiB raw / ~6.2 MiB zipped duplication.
+    if [ "$extra" = "pso_manifest.tsv" ] && [ -f "$APP/dm/games/$d/pso_manifest.tsv.gz" ]; then continue; fi
     [ -f "$(dirname "$p")/$extra" ] && cp "$(dirname "$p")/$extra" "$APP/dm/games/$d/$extra"
     # NEXT: a table the shipped tree has for this game and the next one does not (upstream dropped dual_want.tsv for its general rule, three games lost a manual-facts or mesh table; v1.5.3
     # dropped bf_want.tsv everywhere and ships the prewarm seed list gzipped, pso_manifest.tsv.gz) is kept: nothing that ships today is left out. The next tree's own table always wins.
-    # pso_manifest.tsv.gz goes to the bundle as it is (the next host reads it before pso_manifest.tsv, beside the shader map: nvn_mtl.m pso_manifest_seed_path); the shipped tree's
-    # pso_manifest.tsv still comes along for what reads only that name (the Rust pack top-up, stage 3's shader order). 405 MiB once unpacked: never unpacked here.
     if [ -n "$OLD_ENGINE" ] && [ ! -f "$APP/dm/games/$d/$extra" ] && [ -f "$OLD_ENGINE/dm/games/$d/$extra" ]; then
       cp "$OLD_ENGINE/dm/games/$d/$extra" "$APP/dm/games/$d/$extra"; carried="$carried $d/$extra"
     fi
@@ -69,7 +70,8 @@ if [ -n "$OLD_ENGINE" ]; then
     d="$(basename "$(dirname "$p")")"
     [ -f "$ENGINE/dm/games/$d/game.tsv" ] && continue
     mkdir -p "$APP/dm/games/$d"; cp "$p" "$APP/dm/games/$d/game.tsv"
-    for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
+    for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv.gz pso_manifest.tsv shader_seen.tsv bench.tsv gl_capture.tsv vk_capture.tsv bc3_keep_rgba8.tsv; do
+      if [ "$extra" = "pso_manifest.tsv" ] && [ -f "$APP/dm/games/$d/pso_manifest.tsv.gz" ]; then continue; fi
       [ -f "$(dirname "$p")/$extra" ] && cp "$(dirname "$p")/$extra" "$APP/dm/games/$d/$extra"
     done
     for over in "$ROOT/app/game-tables/$d"/*.tsv; do
@@ -99,10 +101,33 @@ for p in "$ENGINE"/dm/games/*/pso_manifest.tsv.gz; do
   cp "$p" "$APP/dm/games/$d/pso_manifest.tsv.gz"
   pso_only=$((pso_only + 1))
 done
-say "game tables: $tables (+ $pso_only pso_manifest-only folders)"
+# RomFS native defaults (upstream build_ipa_from_nsp.py packed_romfs: dm/games/<tid>/{feral,kt,ini,basil,ue3,gro}_defaults.tsv and the static
+# dm/games/<tid>/romfs_defaults/ tree), read by ibuilder_pipeline::romfs_defaults at stage 2. Most of these games have no game.tsv (a derived profile),
+# so they are copied for every folder, not only the registered ones. The next tree's own files win; the shipped tree only fills a folder that has none.
+defaults_n=0
+for src_engine in "$ENGINE" ${OLD_ENGINE:+"$OLD_ENGINE"}; do
+  for gd in "$src_engine"/dm/games/*/; do
+    d="$(basename "$gd")"
+    has=0
+    for k in feral kt ini basil ue3 gro; do [ -f "$gd${k}_defaults.tsv" ] && has=1; done
+    [ -d "${gd}romfs_defaults" ] && has=1
+    [ "$has" = 1 ] || continue
+    if [ "$src_engine" != "$ENGINE" ]; then
+      already=0
+      for k in feral kt ini basil ue3 gro; do [ -f "$APP/dm/games/$d/${k}_defaults.tsv" ] && already=1; done
+      [ -d "$APP/dm/games/$d/romfs_defaults" ] && already=1
+      [ "$already" = 1 ] && continue
+    fi
+    mkdir -p "$APP/dm/games/$d"
+    for k in feral kt ini basil ue3 gro; do [ -f "$gd${k}_defaults.tsv" ] && cp "$gd${k}_defaults.tsv" "$APP/dm/games/$d/"; done
+    if [ -d "${gd}romfs_defaults" ]; then rm -rf "$APP/dm/games/$d/romfs_defaults"; cp -R "${gd}romfs_defaults" "$APP/dm/games/$d/romfs_defaults"; fi
+    defaults_n=$((defaults_n + 1))
+  done
+done
+say "game tables: $tables (+ $pso_only pso_manifest-only folders, $defaults_n with RomFS defaults)"
 if [ -n "$OLD_ENGINE" ]; then
   say "per-game tables, next tree -> bundle (game.tsv, then the kinds the chain reads), and what the shipped tree had that the next one lacks:"
-  for k in game.tsv bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
+  for k in game.tsv bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv vk_capture.tsv bc3_keep_rgba8.tsv; do
     say "  $k: shipped tree $(ls "$OLD_ENGINE"/dm/games/*/"$k" 2>/dev/null | wc -l | tr -d ' '), next tree $(ls "$ENGINE"/dm/games/*/"$k" 2>/dev/null | wc -l | tr -d ' '), bundle $(ls "$APP"/dm/games/*/"$k" 2>/dev/null | wc -l | tr -d ' ')"
   done
   say "  carried from the shipped tree (absent in the next one):${carried:- none}"

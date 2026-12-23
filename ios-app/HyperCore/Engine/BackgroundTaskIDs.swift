@@ -228,6 +228,17 @@ enum BuildQueueEndLogic {
         var notice: Notice
     }
 
+    /// A pause the player asked for (or the stop after step 2) holds a queue that was going on: resuming that build lets it go on.
+    /// A cancel or a failure ends it: the player starts it again.
+    static func holds(_ d: Decision, autostart: Bool, hasQueued: Bool) -> Bool {
+        d.item == .paused && autostart && hasQueued
+    }
+
+    /// Whether what the app said about a waiting game still holds: the game still waits, and the queue still is (or is not) going on, as when it was said.
+    static func noticeHolds(stillQueued: Bool, autostartThen: Bool, autostartNow: Bool) -> Bool {
+        stillQueued && autostartThen == autostartNow
+    }
+
     /// `autoResumes`: `BackgroundBuild.end` resumed the run or will on the way back to the app; `inForeground`: the app is active now.
     static func decide(rc: Int32?, autoResumes: Bool, inForeground: Bool) -> Decision {
         switch rc {

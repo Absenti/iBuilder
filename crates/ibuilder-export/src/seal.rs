@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// One sealed file: its bundle-relative path and what to hash.
@@ -34,18 +34,34 @@ pub fn sha256_file(p: &Path) -> io::Result<[u8; 32]> {
     sha256_file_until(p, &AtomicBool::new(false))
 }
 
+enum HashStep {
+    Done([u8; 32]),
+    Stopped,
+}
+
 /// [`sha256_file`] that stops with [`cancelled_error`] once `stop` is set, looked at every MiB.
 pub fn sha256_file_until(p: &Path, stop: &AtomicBool) -> io::Result<[u8; 32]> {
     let mut buf = vec![0u8; 1 << 20];
-    sha256_file_until_with_buf(p, stop, &mut buf)
+    match sha256_file_until_with_buf(p, stop, None, &mut buf)? {
+        HashStep::Done(h) => Ok(h),
+        HashStep::Stopped => Err(cancelled_error()),
+    }
 }
 
-fn sha256_file_until_with_buf(p: &Path, stop: &AtomicBool, buf: &mut [u8]) -> io::Result<[u8; 32]> {
+fn sha256_file_until_with_buf(
+    p: &Path,
+    stop: &AtomicBool,
+    io_failed: Option<&AtomicBool>,
+    buf: &mut [u8],
+) -> io::Result<HashStep> {
+    if stop.load(Ordering::Relaxed) || io_failed.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Ok(HashStep::Stopped);
+    }
     let mut f = File::open(p)?;
     let mut h = Sha256::new();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(cancelled_error());
+        if stop.load(Ordering::Relaxed) || io_failed.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(HashStep::Stopped);
         }
         let n = f.read(buf)?;
         if n == 0 {
@@ -53,7 +69,7 @@ fn sha256_file_until_with_buf(p: &Path, stop: &AtomicBool, buf: &mut [u8]) -> io
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().into())
+    Ok(HashStep::Done(h.finalize().into()))
 }
 
 fn rule(weight: f64, flags: &[(&str, bool)]) -> Value {
@@ -63,6 +79,26 @@ fn rule(weight: f64, flags: &[(&str, bool)]) -> Value {
     }
     d.set("weight", Value::Real(weight));
     d
+}
+
+/// The dictionary of `entries`, which come sorted by path: a path given twice (the later value stays, as with [`Value::set`]) can only be the previous one. `Value::set` looks
+/// through every key at each insert: a time that grows with the square of the number of files.
+fn files_dict<'a>(
+    entries: impl Iterator<Item = (&'a str, io::Result<Value>)>,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Value> {
+    let mut dict: Vec<(String, Value)> = Vec::new();
+    for (i, (path, value)) in entries.enumerate() {
+        if i % 4096 == 0 && cancelled() {
+            return Err(cancelled_error());
+        }
+        let value = value?;
+        match dict.last_mut() {
+            Some(last) if last.0 == path => last.1 = value,
+            _ => dict.push((path.to_string(), value)),
+        }
+    }
+    Ok(Value::Dict(dict))
 }
 
 /// The CodeResources property list (XML bytes) of `files`, sorted by path.
@@ -91,43 +127,66 @@ pub fn code_resources_until(
                 || f.path.ends_with(".DS_Store"))
         })
         .collect();
-    // The files are hashed on every core (the game's data is gigabytes): the files are dealt out round-robin, the results come back in order.
+    // The files are hashed on every core (the game's data is gigabytes): workers pull indices
+    // dynamically via a shared counter so one large file cannot stall sibling entries, and
+    // results are reassembled in sorted path order.
     let n = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
         .clamp(1, 8)
         .min(sealed.len().max(1));
-    let mut hashes: Vec<Option<io::Result<Value>>> = (0..sealed.len()).map(|_| None).collect();
+    let mut hashes: Vec<Option<Value>> = (0..sealed.len()).map(|_| None).collect();
+    let mut first_io_err: Option<(usize, io::Error)> = None;
+    let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let io_failed = AtomicBool::new(false);
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..n)
-            .map(|t| {
+            .map(|_| {
                 let sealed = &sealed;
+                let next = &next;
                 let stop = &stop;
+                let io_failed = &io_failed;
                 s.spawn(move || {
                     let mut buf = vec![0u8; 1 << 20];
-                    (t..sealed.len())
-                        .step_by(n)
-                        .map(|i| {
-                            let mut e = Value::dict();
-                            let r = match &sealed[i].content {
-                                _ if stop.load(Ordering::Relaxed) => Err(cancelled_error()),
-                                SealSource::File(p) => {
-                                    sha256_file_until_with_buf(p, stop, &mut buf)
-                                        .map(|h| e.set("hash2", Value::Data(h.to_vec())))
+                    let mut done = Vec::new();
+                    let mut failed: Option<(usize, io::Error)> = None;
+                    loop {
+                        if stop.load(Ordering::Relaxed) || io_failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= sealed.len() {
+                            break;
+                        }
+                        let mut e = Value::dict();
+                        match &sealed[i].content {
+                            SealSource::File(p) => {
+                                match sha256_file_until_with_buf(p, stop, Some(io_failed), &mut buf)
+                                {
+                                    Ok(HashStep::Done(h)) => {
+                                        e.set("hash2", Value::Data(h.to_vec()));
+                                        done.push((i, e));
+                                    }
+                                    Ok(HashStep::Stopped) => break,
+                                    Err(err) => {
+                                        io_failed.store(true, Ordering::Relaxed);
+                                        failed = Some((i, err));
+                                        break;
+                                    }
                                 }
-                                SealSource::Bytes(b) => {
-                                    e.set("hash2", Value::Data(Sha256::digest(b).to_vec()));
-                                    Ok(())
-                                }
-                                SealSource::Symlink(t) => {
-                                    e.set("symlink", Value::String(t.clone()));
-                                    Ok(())
-                                }
-                            };
-                            (i, r.map(|()| e))
-                        })
-                        .collect::<Vec<_>>()
+                            }
+                            SealSource::Bytes(b) => {
+                                e.set("hash2", Value::Data(Sha256::digest(b).to_vec()));
+                                done.push((i, e));
+                            }
+                            SealSource::Symlink(t) => {
+                                e.set("symlink", Value::String(t.clone()));
+                                done.push((i, e));
+                            }
+                        }
+                    }
+                    (done, failed)
                 })
             })
             .collect();
@@ -139,18 +198,30 @@ pub fn code_resources_until(
             std::thread::sleep(Duration::from_millis(20));
         }
         for h in handles {
-            for (i, r) in h.join().expect("a hashing thread panicked") {
-                hashes[i] = Some(r);
+            let (done, failed) = h.join().expect("a hashing thread panicked");
+            if let Some((i, err)) = failed
+                && first_io_err.as_ref().is_none_or(|(best, _)| i < *best)
+            {
+                first_io_err = Some((i, err));
+            }
+            for (i, v) in done {
+                hashes[i] = Some(v);
             }
         }
     });
+    if let Some((_, err)) = first_io_err {
+        return Err(err);
+    }
     if stop.load(Ordering::Relaxed) {
         return Err(cancelled_error());
     }
-    let mut files2 = Value::dict();
-    for (f, h) in sealed.iter().zip(hashes) {
-        files2.set(&f.path, h.expect("every file was hashed")?);
-    }
+    let files2 = files_dict(
+        sealed
+            .iter()
+            .zip(hashes)
+            .map(|(f, h)| (f.path.as_str(), Ok(h.expect("every file was hashed")))),
+        cancelled,
+    )?;
     let mut rules2 = Value::dict();
     rules2.set(r".*\.dSYM($|/)", rule(11.0, &[]));
     rules2.set(r"^(.*/)?\.DS_Store$", rule(2000.0, &[("omit", true)]));
@@ -247,6 +318,52 @@ mod tests {
         );
     }
 
+    /// The files' dictionary is the one `Value::set` builds, a path given twice included, and « Annuler » is heard while it is built.
+    #[test]
+    fn the_files_dictionary_is_the_one_set_builds() {
+        let mut paths: Vec<String> = (0..9000)
+            .map(|i| format!("d{}/f{}", i % 8000 % 7, i % 8000 * 31))
+            .collect();
+        paths.sort();
+        let value = |i: usize| Value::Integer(i as i64);
+        let mut slow = Value::dict();
+        for (i, p) in paths.iter().enumerate() {
+            slow.set(p, value(i));
+        }
+        let entries = || {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.as_str(), Ok(value(i))))
+        };
+        let fast = files_dict(entries(), &|| false).unwrap();
+        assert!(matches!(&fast, Value::Dict(d) if d.len() < paths.len()));
+        assert!(fast.to_xml() == slow.to_xml());
+        let asked = Cell::new(0);
+        let second_time = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        };
+        let e = files_dict(entries(), &second_time).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    }
+
+    /// An unpacked game's worth of files: the seal's time follows their number, not its square (minutes with `Value::set`, in a debug build).
+    #[test]
+    fn a_seal_of_many_files_is_quick() {
+        let files = (0..200_000)
+            .map(|i| Sealed {
+                path: format!("ExportedGame/extract/romfs/{i:07}.bin"),
+                content: SealSource::Bytes(b"x"),
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let xml = code_resources(files, &[]).unwrap();
+        assert!(xml.len() > 200_000 * 100);
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+    }
+
     /// Reusing the per-thread 1 MiB buffer across multiple files produces identical digests to hashing each file independently.
     #[test]
     fn reused_worker_buffer_hashes_multiple_files_identically() {
@@ -282,6 +399,42 @@ mod tests {
         assert_eq!(
             code_resources(by_file, &[]).unwrap(),
             code_resources(by_bytes, &[]).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An I/O error in one worker stops sibling workers hashing large files early and preserves
+    /// the real I/O error instead of turning it into a cancel (`ErrorKind::Interrupted`).
+    #[test]
+    fn io_error_stops_sibling_workers_without_turning_into_cancel() {
+        let dir = std::env::temp_dir().join(format!("seal-io-fail-{}", std::process::id()));
+        fs_reset(&dir);
+        let big1 = dir.join("big1.img");
+        let big2 = dir.join("big2.img");
+        let missing = dir.join("missing.bin");
+        File::create(&big1).unwrap().set_len(1 << 30).unwrap();
+        File::create(&big2).unwrap().set_len(1 << 30).unwrap();
+        let files = vec![
+            Sealed {
+                path: "0_big1.img".into(),
+                content: SealSource::File(&big1),
+            },
+            Sealed {
+                path: "1_missing.bin".into(),
+                content: SealSource::File(&missing),
+            },
+            Sealed {
+                path: "2_big2.img".into(),
+                content: SealSource::File(&big2),
+            },
+        ];
+        let t = std::time::Instant::now();
+        let e = code_resources_until(files, &[], &|| false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

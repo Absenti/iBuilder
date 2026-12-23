@@ -1,42 +1,6 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Sharing
-
-/// The system share sheet, presented the UIKit way: on the top-most view controller, not as the
-/// content of a SwiftUI `.sheet`.  A `UIActivityViewController` hosted inside a sheet comes up with
-/// no size (measured: a black screen), and presenting it from the window's root is what the
-/// documentation assumes.  iPad needs a popover anchor, hence the source rect.
-@MainActor
-final class SharePresenter {
-    static let shared = SharePresenter()
-    private var presenting = false
-
-    func present(_ url: URL) {
-        guard !presenting, let host = Self.topViewController() else { return }
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        if let popover = controller.popoverPresentationController {
-            popover.sourceView = host.view
-            popover.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.maxY, width: 0, height: 0)
-            popover.permittedArrowDirections = []
-        }
-        presenting = true
-        controller.completionWithItemsHandler = { [weak self] _, _, _, _ in
-            Task { @MainActor in self?.presenting = false }
-        }
-        host.present(controller, animated: true)
-    }
-
-    private static func topViewController() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController
-        while let presented = vc?.presentedViewController { vc = presented }
-        return vc
-    }
-}
-
 // MARK: - Mode « validation memoryless » (dans la carte Accélérateurs)
 
 /// The switch that is not a switch: `Documents/env.txt`.  Three things are said here, in this order,
@@ -231,7 +195,7 @@ struct MemorylessEvidenceCard: View {
                     .font(.hyper(9)).foregroundStyle(Theme.dim)
             }
             HStack(spacing: 6) {
-                Button { SharePresenter.shared.present(item.url) } label: { smallPill("Partager") }
+                Button { TopPresenter.share([item.url]) } label: { smallPill("Partager") }
                 Button { copy(item) } label: { smallPill("Copier le chemin") }
                 Spacer(minLength: 0)
             }

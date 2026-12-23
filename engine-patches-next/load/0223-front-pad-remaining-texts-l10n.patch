@@ -1,0 +1,114 @@
+C-4.9: the last English texts of the front end go through front_l10n: right stick hint, "more players" card, preparing graphics, save failed, user choice,
+keyboard buttons, and the names of a controller's buttons in the remap screen.
+
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -175,7 +175,7 @@
+             UIView *pad = g_fps_pad;
+             if (busy && pad && !g_live_note) {
+                 UILabel *l = [UILabel new];
+-                l.text = @"  Preparing graphics…  "; l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
++                l.text = [NSString stringWithFormat:@"  %@  ", front_l10n(@"Préparation des graphismes…", @"Preparing graphics…")]; l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+                 l.textColor = UIColor.whiteColor; l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+                 l.layer.cornerRadius = 14; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO; l.accessibilityIdentifier = @"live-shader";
+                 [l sizeToFit];
+@@ -201,6 +201,13 @@
+     // The official front end's quit prompt (hold − and + for two seconds) is not linked: its hint would promise a way out
+     // that does not exist here. Empty turns it off (DmGamepad.m DM_PAD_QUIT_HINT); the gear's menu has "Quit game".
+     setenv("DM_PAD_QUIT_HINT", "", 0);
++    // DmGamepad.m's own words, in English unless the front end passes the player's: the right stick's hint, the "more players" card
++    // (ctrl_prompt.h: title, hint, count, done, cancel, one per line).
++    setenv("DM_TOUCH_HINT", front_l10n(@"Stick droit : glisse ici", @"Right stick: drag here").UTF8String, 0);
++    setenv("DM_CTRL_PROMPT_TEXT", [@[front_l10n(@"{min} joueurs demandés", @"{min} players wanted"),
++                                     front_l10n(@"Appuie sur un bouton de chaque manette pour rejoindre la partie.", @"Press a button on each controller to join."),
++                                     front_l10n(@"Joueurs : {joined} sur {min}", @"Players: {joined} of {min}"),
++                                     front_l10n(@"Terminé", @"Done"), front_l10n(@"Annuler", @"Cancel")] componentsJoinedByString:@"\n"].UTF8String, 0);
+     UIView *pad = dm_gamepad_view(CGRectMake(0, 0, width, height));
+     g_fps_pad = pad;
+     fprintf(stderr, "[front_pad] the touch gamepad is up (layout %d: 0 = 2D, 1 = 3D, 2 = Tap)\n", dm_pad_layout());
+@@ -499,9 +506,9 @@
+     dispatch_async(dispatch_get_main_queue(), ^{
+         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+         [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
+-        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
++        [ac addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+             (void) x; r = 1; text = ac.textFields.firstObject.text; dispatch_semaphore_signal(done); }]];
+-        [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
++        [ac addAction:[UIAlertAction actionWithTitle:front_l10n(@"Annuler", @"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+             (void) x; dispatch_semaphore_signal(done); }]];
+         UIViewController *vc = top_view_controller();
+         if (!vc) { dispatch_semaphore_signal(done); return; }
+@@ -520,10 +527,10 @@
+     dispatch_async(dispatch_get_main_queue(), ^{
+         UIViewController *vc = top_view_controller();
+         if (!vc) return;
+-        NSString *m = err == 28 /* ENOSPC */ ? @"Storage is full, so progress was not saved. Free up space (Settings > General > iPhone Storage) and save again."
+-                                             : [NSString stringWithFormat:@"Saving failed (errno %d); progress was not saved.", err];
+-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Save failed" message:m preferredStyle:UIAlertControllerStyleAlert];
+-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
++        NSString *m = err == 28 /* ENOSPC */ ? front_l10n(@"Le stockage est plein : ta progression n'a pas été enregistrée. Libère de la place (Réglages › Général › Stockage), puis sauvegarde à nouveau.", @"Storage is full, so progress was not saved. Free up space (Settings > General > Storage) and save again.")
++                                             : [NSString stringWithFormat:front_l10n(@"La sauvegarde a échoué (erreur %lld) : ta progression n'a pas été enregistrée.", @"Saving failed (error %lld); progress was not saved."), (long long) err];
++        UIAlertController *a = [UIAlertController alertControllerWithTitle:front_l10n(@"Échec de la sauvegarde", @"Save failed") message:m preferredStyle:UIAlertControllerStyleAlert];
++        [a addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+         [vc presentViewController:a animated:YES completion:nil];
+     });
+ }
+@@ -637,20 +644,21 @@
+     dispatch_async(dispatch_get_main_queue(), ^{
+         UIViewController *vc = top_view_controller();
+         if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
+-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Choose a user"
+-                                                                       message:@"Choose who will play. Each user keeps separate progress."
++        UIAlertController *alert = [UIAlertController alertControllerWithTitle:front_l10n(@"Choisis un utilisateur", @"Choose a user")
++                                                                       message:front_l10n(@"Choisis qui va jouer. Chaque utilisateur garde sa propre progression.", @"Choose who will play. Each user keeps separate progress.")
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+         for (int i = 0; i < count; i++) {
+             int slot = users[i].slot;
+-            NSString *title = [NSString stringWithFormat:@"%s (user %d)%s", users[i].nickname, slot + 1, users[i].open ? " - in use" : ""];
++            NSString *title = [NSString stringWithFormat:users[i].open ? front_l10n(@"%@ (utilisateur %lld), en cours", @"%@ (user %lld), in use") : front_l10n(@"%@ (utilisateur %lld)", @"%@ (user %lld)"),
++                               [NSString stringWithUTF8String:users[i].nickname] ?: @"", (long long) (slot + 1)];
+             [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                 (void) a; result = slot; dispatch_semaphore_signal(done); }]];
+         }
+-        if (allow_create) [alert addAction:[UIAlertAction actionWithTitle:@"Add user" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
++        if (allow_create) [alert addAction:[UIAlertAction actionWithTitle:front_l10n(@"Ajouter un utilisateur", @"Add user") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+             (void) a; result = FRONT_USER_CREATE; dispatch_semaphore_signal(done); }]];
+-        if (allow_skip) [alert addAction:[UIAlertAction actionWithTitle:@"Skip" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
++        if (allow_skip) [alert addAction:[UIAlertAction actionWithTitle:front_l10n(@"Passer", @"Skip") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+             (void) a; result = FRONT_USER_SKIP; dispatch_semaphore_signal(done); }]];
+-        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
++        [alert addAction:[UIAlertAction actionWithTitle:front_l10n(@"Annuler", @"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+             (void) a; dispatch_semaphore_signal(done); }]];
+         dm_gamepad_reset();
+         [vc presentViewController:alert animated:YES completion:nil];
+@@ -704,7 +712,7 @@
+         UIViewController *vc = top_view_controller();
+         if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }   // a refused presentation would never answer
+         UIAlertController *a = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void) x; dispatch_semaphore_signal(done); }]];
++        [a addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void) x; dispatch_semaphore_signal(done); }]];
+         shown = 1;
+         dm_gamepad_reset();
+         [vc presentViewController:a animated:YES completion:nil];
+--- a/load/front_pads.m
++++ b/load/front_pads.m
+@@ -74,6 +74,10 @@
+ static const char *const k_where[IM_BUTTONS] = {"right face button", "bottom face button", "top face button", "left face button", "left stick click", "right stick click",
+                                                 "left bumper", "right bumper", "left trigger", "right trigger", "menu / start", "view / select",
+                                                 "D-pad left", "D-pad up", "D-pad right", "D-pad down"};
++// The app's keys for the same words (front_l10n)
++static const char *const k_where_fr[IM_BUTTONS] = {"Bouton de droite", "Bouton du bas", "Bouton du haut", "Bouton de gauche", "Clic stick gauche (L3)", "Clic stick droit (R3)",
++                                                   "Bouton L1 / LB", "Bouton R1 / RB", "Gâchette gauche", "Gâchette droite", "Bouton Menu / Start", "Bouton View / Select",
++                                                   "Croix gauche", "Croix haut", "Croix droite", "Croix bas"};
+ 
+ @interface FrontRemapController : UITableViewController
+ - (instancetype)initWithPlayer:(int)p name:(NSString *)name key:(NSString *)key;
+@@ -108,7 +112,7 @@
+     int a = (int) ip.row, src = pr_source_of(&_map, a);
+     UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
+     cfg.text = front_l10n(@(pr_titles_fr[a]), @(pr_titles[a]));
+-    cfg.secondaryText = _waiting == a ? front_l10n(@"Appuie sur un bouton de la manette…", @"Press a button on the controller...") : src < 0 ? front_l10n(@"aucun", @"nothing") : @(k_where[src]);
++    cfg.secondaryText = _waiting == a ? front_l10n(@"Appuie sur un bouton de la manette…", @"Press a button on the controller...") : src < 0 ? front_l10n(@"aucun", @"nothing") : front_l10n(@(k_where_fr[src]), @(k_where[src]));
+     if (_waiting == a) cfg.secondaryTextProperties.color = UIColor.systemOrangeColor;
+     else if (src != a) cfg.secondaryTextProperties.color = UIColor.systemBlueColor;   // changed
+     c.contentConfiguration = cfg;

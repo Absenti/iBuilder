@@ -1,0 +1,13 @@
+# iBuilderNX (Claude) 2026-12-22: the events log named every game 0000000000000000 (the compiled profile's id) in a host that takes its game from DM_PROFILE; it names the game that runs (C-6.3).
+diff --git a/dm/host/main.c b/dm/host/main.c
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -147,7 +147,7 @@
+         rlim_t was = rl.rlim_cur; rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
+         if (setrlimit(RLIMIT_NOFILE, &rl)) LOG("open file limit %llu could not be raised", (unsigned long long)was);
+     }
+-    dm_session_events_init(NULL, DM_GAME_ID, 1);
++    dm_session_events_init(NULL, *dm_profile()->id ? dm_profile()->id : DM_GAME_ID, 1);   // the game this process runs, not the one the host was compiled for
+     crash_install();
+     {   // Which build this is: the commit the packer stamped into the app (DMCommit; a run outside an app has none), the shader chain the host loads, the profile
+         CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL; char cs[64] = "not recorded";

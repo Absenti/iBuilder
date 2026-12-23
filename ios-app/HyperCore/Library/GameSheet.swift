@@ -37,12 +37,19 @@ struct GameSheet: View {
     @State private var snaps: [Saves.Snapshot] = []
     @State private var sizes: (build: Int64, shaders: Int64) = (0, 0)
     @State private var shareURL: URL?
+    @State private var sharingLogs = false
+    @ObservedObject private var packShare = ShaderPackShare.shared
     @State private var restoring: Saves.Snapshot?
+    @State private var deleteCandidate: Saves.Snapshot?
+    @State private var saveBusy = false
     /// bumped when rows were written behind the segments' back (the advice, the diagnostic): the settings card reads them again
     @State private var tick = 0
     /// the answer of the last action on this page (a copy, a restore, the advice, the re-assembly), shown under the buttons
     @State private var feedback: (text: String, ok: Bool)?
     @State private var reassembling = false
+    @State private var nupPrograms: [Engine.NupProgramInfo] = []
+    @State private var nupProgramSel: Int? = nil
+    @State private var nupVersionSel: UInt32? = nil
     @State private var resigningCert = false
     @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
     @State private var hasIdentity = false
@@ -70,7 +77,10 @@ struct GameSheet: View {
     @State private var captures: [URL] = []
     @State private var captureThumbs: [URL: UIImage] = [:]
     @State private var isExportOnly = false
+    @State private var collectionPrograms: [ProgramSwitch.ProgramOption] = []
     @State private var viewingCapture: URL?
+    @State private var perfMetaGen: Int = 0
+    @State private var reloadGen: Int = 0
     @State private var gfxFeatures = GameGfxFeatures(
         hasRuntimeFile: false,
         shadows: true, trilinear: true, aniso: true,
@@ -93,8 +103,15 @@ struct GameSheet: View {
     /// A save of this game put on the NAS by another device after this one's last change (`SaveSyncCheck`); the person confirms before it replaces anything.
     @ObservedObject private var saveSync = SaveSyncCheck.shared
     @State private var confirmNasSave: SaveSyncCheck.Found?
+    /// Unresolved iCloud DMSYNC1 conflict for this game (`CloudSavesBookmark`), resolved via one-shot `DM_SAVE_SYNC_CHOICE`.
+    @State private var cloudConflict: CloudSavesBookmark.PendingConflict?
+    @State private var cloudProbeGen: Int = 0
+    @State private var snapsGen: Int = 0
     /// the updates / DLCs of this game a source holds and this device does not (failed, skipped or added since): « Disponible sur le NAS »
     @State private var nasOffer: SourceStore.CompanionChoice?
+    private var nasOfferWatchKey: [Int] {
+        [sources.files.count, sources.downloads.count, sources.pausedDownloads.count, sources.queuedCompanions.count]
+    }
     /// the base game without its update while a newer version is known: « Mise à jour recommandée », which never disables « Build » or « Jouer »
     @State private var updateAdvice: UpdateSelectionLogic.Recommendation?
     /// the last build is a 32-bit program with a profile the app guessed
@@ -123,11 +140,51 @@ struct GameSheet: View {
     private var isBuilt: Bool { item.state == .built || (game?.built ?? false) }
     /// the game's file is there locally to build from: imported, or a Files bookmark
     private var hasSource: Bool { item.importEntry != nil || item.external != nil }
+
+    /// The .nup the program/version picker reads: one in the app's folders, or one opened in place.
+    private var nupSourceKey: String { item.importEntry?.id ?? item.external?.id ?? "" }
+    /// Persistence key for NUP program/version selection: title ID when known, else the source key (R10-14).
+    private var nupSelKey: String { !id.isEmpty ? id : nupSourceKey }
+
+    private func clearStaleNupVersion(for prog: Engine.NupProgramInfo?) {
+        guard let v = nupVersionSel else { return }
+        let valid: Bool = {
+            guard let p = prog else { return false }
+            return v == 0 ? p.hasBase : p.versions.contains(v)
+        }()
+        if !valid {
+            nupVersionSel = nil
+            Engine.NupSelectionStore.setVersion(nil, for: nupSelKey)
+        }
+    }
+
+    /// The .nup's programs for the picker (R9-H9); an opened-in-place one is read through its bookmark, inside its security scope.
+    private func loadNupPrograms() async {
+        nupProgramSel = Engine.NupSelectionStore.program(for: nupSelKey)
+        nupVersionSel = Engine.NupSelectionStore.version(for: nupSelKey)
+        let path: String? = item.importEntry?.id
+        let external: ExternalGame? = item.external
+        guard item.kind == "NUP", path != nil || external != nil else { nupPrograms = []; return }
+        let progs: [Engine.NupProgramInfo] = await Task.detached(priority: .utility) { () -> [Engine.NupProgramInfo] in
+            if let path { return Engine.readNupPrograms(path: path) ?? [] }
+            guard let external else { return [] }
+            let read: [Engine.NupProgramInfo]?? = ExternalLibrary.withURL(external) { Engine.readNupPrograms(path: $0.path) }
+            return (read ?? nil) ?? []
+        }.value
+        guard !Task.isCancelled else { return }
+        nupPrograms = progs
+        if let sel = nupProgramSel, !progs.contains(where: { $0.index == sel }) {
+            nupProgramSel = nil
+            Engine.NupSelectionStore.setProgram(nil, for: nupSelKey)
+        }
+        let active = progs.first(where: { $0.index == nupProgramSel }) ?? progs.last
+        clearStaleNupVersion(for: active)
+    }
     /// the local file is gone, but a copy of this game still sits on a NAS source
     private var remoteFallback: RemoteFile? { hasSource ? nil : item.remote }
     /// Why « Build » / « Reconstruire » is greyed, nil when it can start.
     private var buildBlockedReason: String? {
-        EngineRebuildBannerLogic.buildBlockedReason(hasSource: hasSource, keysNeeded: item.kind != "NUP", keysPresent: library.keysPresent,
+        EngineRebuildBannerLogic.buildBlockedReason(hasSource: hasSource, keysNeeded: item.needsProdKeys, keysPresent: library.keysPresent,
                                                     deviceBlockReason: DeviceCompat.blockReason)
     }
     private var resolvedItem: ShelfItem {
@@ -151,8 +208,11 @@ struct GameSheet: View {
                         AnyView(engineRebuildBanner(palette: palette))
                         AnyView(tabPicker(palette: palette))
                         AnyView(feedbackBanner)
+                        AnyView(updateAdviceBanner)
                         AnyView(nasSaveBanner)
+                        AnyView(cloudConflictBanner)
                         AnyView(glCaptureBanner)
+                        AnyView(collectionProgramsCard(palette: palette))
                         // « Médecin automatique » (System/FlagDoctor.swift): after a failed play run, on every tab (a search runs over several launches)
                         if !id.isEmpty && !ExportedGame.isPlayer {
                             FlagDoctorCard(
@@ -202,6 +262,7 @@ struct GameSheet: View {
             reload()
             loadPerfMeta()
             checkNasSave()
+            refreshCloudConflict()
         }
         .onChange(of: item.id) { _, _ in
             feedback = nil
@@ -210,6 +271,7 @@ struct GameSheet: View {
             reload()
             loadPerfMeta()
             checkNasSave()
+            refreshCloudConflict()
         }
         .onChange(of: sheetTab) { _, newTab in
             if newTab == .perf {
@@ -217,11 +279,19 @@ struct GameSheet: View {
             }
         }
         .task(id: DiagnosisKey(rc: chain.lastRC, running: chain.running, game: chain.lastRunGameID)) { await loadDiagnosis() }
+        .task(id: nupSourceKey) { await loadNupPrograms() }
         .onChange(of: chain.runEndCount) { _, _ in
             library.refresh()
             reload()
+            refreshCloudConflict()
         }
         .onChange(of: chain.running, handleChainRunningChange)
+        .onReceive(NotificationCenter.default.publisher(for: CloudSavesBookmark.stateDidChange).receive(on: DispatchQueue.main)) { _ in
+            cloudProbeGen &+= 1
+            cloudConflict = (!ExportedGame.isPlayer && CloudSavesBookmark.hasBookmark && !id.isEmpty)
+                ? CloudSavesBookmark.pendingConflict(for: id)
+                : nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in
             refreshIdentityState()
             if hasIdentity && !certHealth.isProblem {
@@ -239,6 +309,8 @@ struct GameSheet: View {
             Button("Annuler", role: .cancel) {}
         } message: { Text(diagnosis?.fix?.question ?? "") }
         .sheet(item: $shareURL) { url in ShareSheet(url: url) }
+        .onAppear { takeShaderPack() }
+        .onChange(of: packShare.ended?.titleID) { _, tid in if tid != nil { takeShaderPack() } }
         .sheet(item: $viewingCapture) { url in
             CapturePreviewSheet(
                 url: url,
@@ -255,7 +327,7 @@ struct GameSheet: View {
         }
         .sheet(isPresented: $showMods, onDismiss: { reload() }) {
             ModsSheet(name: item.name, titleId: id, built: item.state == .built) {
-                dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue)
+                dismiss(); shelf.build(item, library: library, chain: chain, queue: queue)
             }
             .environment(\.gameAccent, palette.bright)
             .environment(\.gameOnAccent, palette.onAccent)
@@ -269,19 +341,24 @@ struct GameSheet: View {
             GameGuideEditorSheet(name: item.name, titleId: id)
         }
         .onAppear { refreshGuideLine(); refreshControlsLine() }
-        .onChange(of: [sources.files.count, sources.downloads.count, sources.queuedCompanions.count], initial: true) { _, _ in refreshNasOffer() }
+        .onChange(of: nasOfferWatchKey, initial: true) { _, _ in refreshNasOffer() }
         .onChange(of: item.id) { _, _ in refreshNasOffer() }
+        // the settings card can switch the account: the save copies listed are then the other account's
+        .onChange(of: tick) { _, _ in
+            refreshSnapshotsOffMain()
+            refreshCloudConflict()
+        }
         .task(id: updateAdviceKey) { await loadUpdateAdvice(updateAdviceKey) }
         .alert("Restaurer cette sauvegarde ?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
-            Button("Restaurer") {
-                // a build or a game reads that save folder: never swapped under it (same guard as the NAS restore and the timeline)
-                guard !chain.running else {
-                    feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false); return
-                }
-                let r = Saves.restore(snap); feedback = (r.message, r.ok); reload()
-            }
+            Button("Restaurer") { restoreSnapshot(snap) }
             Button("Annuler", role: .cancel) {}
         } message: { _ in Text("Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).") }
+        .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }), presenting: deleteCandidate) { snap in
+            Button("Supprimer", role: .destructive) { deleteSnapshot(snap) }
+            Button("Annuler", role: .cancel) {}
+        } message: { snap in
+            Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.")
+        }
         .alert("Remplacer la sauvegarde de cet appareil ?", isPresented: Binding(get: { confirmNasSave != nil }, set: { if !$0 { confirmNasSave = nil } }), presenting: confirmNasSave) { found in
             Button("Remplacer") { restoreRemoteBackup(found.zip, pinFirst: true) }
             Button("Annuler", role: .cancel) {}
@@ -434,7 +511,9 @@ struct GameSheet: View {
                 supportsDynRes: GameSettingsFile.supportsDynamicResolution(id),
                 gfxFeatures: gfxFeatures,
                 supportsSupersample: GameSettingsFile.supportsSupersample(id),
-                accepted: GameSettingsFile.accepted
+                supports120: GameSettingsFile.supports120(id),
+                accepted: GameSettingsFile.accepted,
+                accepts: GameSettingsFile.accepts(key:value:)
             )
         }?.id
 
@@ -443,10 +522,11 @@ struct GameSheet: View {
             accent: palette.primary,
             onReduceHeat: id.isEmpty ? nil : {
                 GameSettingsFile.set(id, "coolboost", "balanced")
-                if gfxFeatures.shadows { GameSettingsFile.set(id, "skip_shadows", "rate2") }
-                if gfxFeatures.trilinear { GameSettingsFile.set(id, "no_trilinear", "1") }
+                var applied = ["CoolBoost"]   // only what this game has
+                if gfxFeatures.shadows { GameSettingsFile.set(id, "skip_shadows", "rate2"); applied.append(String(localized: "Ombres 1/2")) }
+                if gfxFeatures.trilinear { GameSettingsFile.set(id, "no_trilinear", "1"); applied.append(String(localized: "Bilinéaire")) }
                 tick += 1
-                feedback = (String(localized: "Réglages anti-chauffe appliqués (CoolBoost, Ombres 1/2, Bilinéaire)."), true)
+                feedback = (String(localized: "Réglages anti-chauffe appliqués : \(applied.formatted(.list(type: .and, width: .narrow)))."), true)
             }
         )
 
@@ -704,7 +784,8 @@ struct GameSheet: View {
         let titleId = key.id
         experimentalArm32 = await Task.detached(priority: .utility) { RemoteCovers.isExperimentalArm32(titleId: titleId) }.value
         guard !Task.isCancelled else { return }
-        guard !key.id.isEmpty, item.kind != "NUP", item.importEntry != nil || item.external != nil || isBuilt, key.update == nil else {
+        // a .nup or a dump folder carries its own updates: no .nsp update is offered or advised for it
+        guard !key.id.isEmpty, item.kind != "NUP", item.kind != "DUMP", item.importEntry != nil || item.external != nil || isBuilt, key.update == nil else {
             updateAdvice = nil
             return
         }
@@ -746,7 +827,7 @@ struct GameSheet: View {
             Button { dismiss(); shelf.pickingCover = item } label: { ListRow(title: "Choisir une couverture…", symbol: "photo") }
                 .buttonStyle(.plain)
             Hairline()
-            if item.kind != "NUP" {
+            if item.kind != "NUP" && item.kind != "DUMP" {
                 Button { dismiss(); shelf.pickingUpdate = item } label: {
                     ListRow(title: "Ajouter mise à jour ou DLC…", value: item.extras ?? String(localized: "aucune"), symbol: "plus.square.on.square")
                 }.buttonStyle(.plain)
@@ -760,7 +841,52 @@ struct GameSheet: View {
                     .accessibilityIdentifier("game-nas-companions")
                     Hairline()
                 }
-                DLCRow(item: item, id: id); Hairline()
+            }
+            DLCRow(item: item, id: id); Hairline()
+            if item.kind == "NUP", !nupPrograms.isEmpty {
+                let activeProg = nupPrograms.first(where: { $0.index == nupProgramSel }) ?? nupPrograms.last
+                if nupPrograms.count > 1 {
+                    Menu {
+                        Button(String(localized: "Auto")) {
+                            nupProgramSel = nil
+                            Engine.NupSelectionStore.setProgram(nil, for: nupSelKey)
+                            clearStaleNupVersion(for: nupPrograms.last)
+                        }
+                        ForEach(nupPrograms, id: \.index) { p in
+                            Button("p\(p.index) · \(p.programId)") {
+                                nupProgramSel = p.index
+                                Engine.NupSelectionStore.setProgram(p.index, for: nupSelKey)
+                                clearStaleNupVersion(for: p)
+                            }
+                        }
+                    } label: {
+                        ListRow(title: "NUP", value: nupProgramSel.map { "p\($0)" } ?? String(localized: "Auto"), symbol: "square.stack.3d.up")
+                    }.buttonStyle(.plain)
+                    Hairline()
+                }
+                if let p = activeProg, (p.versions.count + (p.hasBase ? 1 : 0)) > 1 {
+                    Menu {
+                        Button(String(localized: "Auto")) {
+                            nupVersionSel = nil
+                            Engine.NupSelectionStore.setVersion(nil, for: nupSelKey)
+                        }
+                        if p.hasBase {
+                            Button("v0") {
+                                nupVersionSel = 0
+                                Engine.NupSelectionStore.setVersion(0, for: nupSelKey)
+                            }
+                        }
+                        ForEach(p.versions.reversed(), id: \.self) { v in
+                            Button("v\(v)") {
+                                nupVersionSel = v
+                                Engine.NupSelectionStore.setVersion(v, for: nupSelKey)
+                            }
+                        }
+                    } label: {
+                        ListRow(title: "Version", value: nupVersionSel.map { "v\($0)" } ?? String(localized: "Auto"), symbol: "tag")
+                    }.buttonStyle(.plain)
+                    Hairline()
+                }
             }
             if !id.isEmpty {
                 Button { showControls = true } label: { ListRow(title: "Commandes", value: controlsLine, symbol: "gamecontroller") }
@@ -798,8 +924,9 @@ struct GameSheet: View {
                     .buttonStyle(.plain).accessibilityIdentifier("game-guide")
                 Hairline()
             }
-            Button { shareLogs() } label: { ListRow(title: "Logs", value: "10 dernières minutes, un zip", symbol: "doc.text") }
+            Button { shareLogs() } label: { ListRow(title: "Logs", value: "Les plus récents, dans un zip", symbol: "doc.text") }
                 .buttonStyle(.plain)
+                .disabled(sharingLogs)
             if !id.isEmpty {
                 Hairline()
                 Button { shareCompatCard() } label: {
@@ -820,13 +947,8 @@ struct GameSheet: View {
                 .accessibilityIdentifier("game-export-ipa")
             }
             if !id.isEmpty, ShaderPackTransfer.hasInstalledPack(titleID: id, flags: game?.flags ?? 0) {
-                let packExt = ".shaders.tar"
                 Hairline()
-                Button { exportShaderPack() } label: {
-                    ListRow(title: "Partager le pack de shaders", value: packExt, symbol: "square.and.arrow.up",
-                            caption: "Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre \(DeviceCompat.deviceWord) (aucun fichier du jeu).")
-                }
-                .buttonStyle(.plain)
+                shaderPackRow
             }
             if !id.isEmpty {
                 let airOff = GameSettingsFile.value(id, "air_emit") == "0"
@@ -872,8 +994,8 @@ struct GameSheet: View {
                 .accessibilityIdentifier("game-redownload-nas")
             } else {
                 let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
-                Button { dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: {
-                    ListRow(title: Text("Reconstruire (mettre en file)"), symbol: "arrow.clockwise", caption: missing.map { Text(verbatim: $0) })
+                Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
+                    ListRow(title: chain.running ? Text("Reconstruire (mettre en file)") : Text("Reconstruire"), symbol: "arrow.clockwise", caption: missing.map { Text(verbatim: $0) })
                 }.buttonStyle(.plain).disabled(!hasSource)
             }
             // a game of a previous engine whose library is of another shader chain: this host would refuse its library, only a rebuild moves it
@@ -884,7 +1006,7 @@ struct GameSheet: View {
                     .accessibilityIdentifier("game-reassemble-refused")
                 if hasIdentity, !ExportedGame.isPlayer {
                     Hairline()
-                    Button { resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
+                    Button { guard !chain.running else { return }; resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
                         ListRow(title: "Re-signer le jeu (nouveau .p12)", value: chain.running && resigningCert ? "en cours…" : nil, symbol: "signature", chevron: false,
                                 caption: "Re-signe uniquement le framework du jeu avec ton certificat .p12 actuel en quelques secondes, sans toucher au moteur ni aux shaders.")
                     }
@@ -893,7 +1015,7 @@ struct GameSheet: View {
                 }
             } else if isBuilt, !id.isEmpty {
                 Hairline()
-                Button { reassembling = true; chain.reassembleHost(for: id) } label: {
+                Button { guard !chain.running else { return }; reassembling = true; chain.reassembleHost(for: id) } label: {
                     ListRow(title: "Réassembler le moteur", value: chain.running && reassembling && !resigningCert ? "en cours…" : nil, symbol: "bolt.shield", chevron: false,
                             caption: "Refait seulement le fichier du moteur de ce jeu, avec le moteur actif : plus rapide qu'une reconstruction, rien d'autre n'est retraité.")
                 }
@@ -901,7 +1023,7 @@ struct GameSheet: View {
                 .accessibilityIdentifier("game-reassemble")
                 if hasIdentity, !ExportedGame.isPlayer {
                     Hairline()
-                    Button { resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
+                    Button { guard !chain.running else { return }; resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
                         ListRow(title: "Re-signer le jeu (nouveau .p12)", value: chain.running && resigningCert ? "en cours…" : nil, symbol: "signature", chevron: false,
                                 caption: "Re-signe uniquement le framework du jeu avec ton certificat .p12 actuel en quelques secondes, sans toucher au moteur ni aux shaders.")
                     }
@@ -981,14 +1103,6 @@ struct GameSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("game-memory-warning")
         }
-        if let updateAdvice, resolvedItem.state != .building {
-            Label(Self.updateAdviceText(updateAdvice), systemImage: "arrow.up.circle")
-                .font(Theme.body(12))
-                .foregroundStyle(Theme.warn)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("game-update-recommended")
-        }
         if experimentalArm32, resolvedItem.state != .building {
             Label("Jeu 32 bits : expérimental. Son profil est deviné par l'app ; il peut ne pas démarrer ou s'arrêter en cours de partie.", systemImage: "testtube.2")
                 .font(Theme.body(12))
@@ -1021,7 +1135,7 @@ struct GameSheet: View {
                     }
                     .buttonStyle(.plain).disabled(downloading)
                 } else {
-                    let ok = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                    let ok = hasSource && (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
                     Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
                         Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
                             .font(Theme.display(16, .bold))
@@ -1051,8 +1165,9 @@ struct GameSheet: View {
                 }
                 .buttonStyle(.plain)
             case .cloudOnly:
+                let paused = item.remote.map(sources.isPaused) ?? false
                 Button { if let r = item.remote { sources.download(r) }; dismiss() } label: {
-                    Label("Télécharger", systemImage: "icloud.and.arrow.down")
+                    Label(paused ? "Reprendre" : "Télécharger", systemImage: paused ? "play.fill" : "icloud.and.arrow.down")
                         .font(Theme.display(16, .bold))
                         .foregroundStyle(palette.onPrimary)
                         .frame(maxWidth: .infinity).frame(height: 50)
@@ -1061,12 +1176,24 @@ struct GameSheet: View {
                 .buttonStyle(.plain)
             case .downloading:
                 let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+                let canPause = item.remote.map(sources.canPause) ?? false
+                let isPausing = item.remote.map(sources.isPausing) ?? false
+                if canPause || isPausing {
+                    Button { if let r = item.remote { sources.pause(r) } } label: {
+                        Label(isPausing ? "Mise en pause…" : "Pause", systemImage: "pause.fill")
+                            .font(Theme.display(16, .bold))
+                            .foregroundStyle(Theme.text)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Capsule().fill(Theme.raised))
+                    }
+                    .buttonStyle(.plain).disabled(!canPause || isPausing)
+                }
                 Button { if let r = item.remote { sources.cancel(r) }; dismiss() } label: {
-                    Label("Annuler", systemImage: "xmark")
-                        .font(Theme.display(16, .bold))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(Theme.error)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(Theme.raised))
+                        .frame(width: 50, height: 50)
+                        .background(Circle().fill(Theme.raised))
                 }
                 .buttonStyle(.plain).disabled(!canCancel)
             }
@@ -1199,6 +1326,8 @@ struct GameSheet: View {
 
     private func loadPerfMeta() {
         customProfiles = CustomProfilesStore.load(from: GameSettingsFile.customProfilesURL)
+        perfMetaGen &+= 1
+        let gen = perfMetaGen
         let tid = id
         let built = isBuilt
         let docs = Engine.documents
@@ -1207,7 +1336,10 @@ struct GameSheet: View {
             // the memory advisory: the core reads the game's table and measures this device (os_proc_available_memory, the address space), off the main thread
             Task.detached(priority: .utility) {
                 let fit = MemoryFitView.load(titleID: tid, documents: docs, bundle: bundle)
-                await MainActor.run { self.memoryFit = fit }
+                await MainActor.run {
+                    guard self.perfMetaGen == gen else { return }
+                    self.memoryFit = fit
+                }
             }
         }
         Task.detached(priority: .userInitiated) {
@@ -1215,6 +1347,7 @@ struct GameSheet: View {
             let gfx = GameGfxFeatureDetector.detect(titleID: tid, documentsDir: docs, bundleDir: bundle)
             let plan = (!tid.isEmpty && built) ? await ShaderPrep.shared.planNow(tid) : nil
             await MainActor.run {
+                guard self.perfMetaGen == gen else { return }
                 self.sessionRecord = rec
                 self.gfxFeatures = gfx
                 self.shaderPlan = plan
@@ -1252,7 +1385,7 @@ struct GameSheet: View {
             if let banner {
                 let must = banner.kind == .mustRebuild
                 let tint = must ? Theme.warn : Theme.accent
-                let canRebuild = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                let canRebuild = hasSource && (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
                 let missing = buildBlockedReason
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -1289,8 +1422,7 @@ struct GameSheet: View {
                     } else {
                         Button {
                             dismiss()
-                            if must { shelf.build(item, library: library, chain: chain, queue: queue) }
-                            else { shelf.enqueue(item, library: library, chain: chain, queue: queue) }
+                            shelf.build(item, library: library, chain: chain, queue: queue)
                         } label: {
                             Label(chain.running ? String(localized: "Reconstruire (mettre en file)") : String(localized: "Reconstruire"),
                                   systemImage: "arrow.clockwise")
@@ -1336,7 +1468,7 @@ struct GameSheet: View {
                     } else {
                         HStack(spacing: 16) {
                             Button("Restaurer") { confirmNasSave = found }
-                                .font(Theme.body(13, .semibold)).disabled(chain.running || restoringRemoteBackup)
+                                .font(Theme.body(13, .semibold)).disabled(chain.running || savesActionBusy)
                             Button("Ignorer") { saveSync.dismiss(found) }
                                 .font(Theme.body(13, .medium)).foregroundStyle(Theme.dim)
                         }
@@ -1350,9 +1482,99 @@ struct GameSheet: View {
         }
     }
 
+    /// C-3.16: unresolved iCloud save conflict (`DMSYNC1`), letting the player choose local or iCloud for the next launch.
+    private var cloudConflictBanner: some View {
+        Group {
+            if !ExportedGame.isPlayer, let conflict = cloudConflict {
+                let r = conflict.report
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(
+                        conflict.cloudMissing
+                            ? String(localized: "Conflit de sauvegarde iCloud : la sauvegarde iCloud a disparu, alors que cet appareil en a une (\(CloudSaveSyncReport.formatDate(r.localSaved)), \(CloudSaveSyncReport.formatSize(r.localSize))).")
+                            : String(localized: "Conflit de sauvegarde iCloud : cet appareil (\(CloudSaveSyncReport.formatDate(r.localSaved)), \(CloudSaveSyncReport.formatSize(r.localSize))) et \(r.cloudDeviceKind) (\(CloudSaveSyncReport.formatDate(r.cloudSaved)), \(CloudSaveSyncReport.formatSize(r.cloudSize))) ont tous deux modifié la sauvegarde."),
+                        systemImage: "exclamationmark.icloud"
+                    )
+                    .font(Theme.body(13, .medium)).foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 16) {
+                        Button("Garder local") {
+                            cloudProbeGen &+= 1
+                            CloudSavesBookmark.setOneShotChoice(conflict.localChoice, for: id)
+                            cloudConflict = nil
+                            feedback = (String(localized: "Sauvegarde locale choisie : elle sera envoyée sur iCloud au prochain lancement."), true)
+                        }
+                        .font(Theme.body(13, .semibold)).foregroundStyle(Theme.warn)
+                        .disabled(chain.running)
+                        .accessibilityIdentifier("game-icloud-keep-local")
+                        if let cloudChoice = conflict.cloudChoice {
+                            Button("Garder iCloud") {
+                                cloudProbeGen &+= 1
+                                CloudSavesBookmark.setOneShotChoice(cloudChoice, for: id)
+                                cloudConflict = nil
+                                feedback = (String(localized: "Sauvegarde iCloud choisie : elle sera chargée au prochain lancement."), true)
+                            }
+                            .font(Theme.body(13, .semibold)).foregroundStyle(Theme.accent)
+                            .disabled(chain.running)
+                            .accessibilityIdentifier("game-icloud-keep-cloud")
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.warn.opacity(0.12))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warn.opacity(0.32), lineWidth: 1))
+                )
+                .accessibilityIdentifier("game-icloud-conflict")
+            }
+        }
+    }
+
+    /// Reads any recorded iCloud conflict for this game and, when the host is already loaded, probes `save_sync_report_user` off the main thread.
+    private func refreshCloudConflict() {
+        cloudProbeGen &+= 1
+        let gen = cloudProbeGen
+        let tid = id
+        guard !ExportedGame.isPlayer, CloudSavesBookmark.hasBookmark, !tid.isEmpty else {
+            cloudConflict = nil
+            return
+        }
+        cloudConflict = CloudSavesBookmark.pendingConflict(for: tid)
+        guard !chain.running, shelf.playing == nil else { return }
+        Task.detached(priority: .utility) {
+            let slot = Saves.activeUser(for: tid)
+            // the save folder itself: given the game's folder, the engine hashed the whole game and called it a conflict
+            _ = CloudSavesBookmark.probeAndRecordConflict(saveDir: Saves.liveSave(tid, user: slot).path, titleID: tid, userSlot: Int32(slot - 1), waitMs: 5_000)
+            await MainActor.run {
+                guard self.cloudProbeGen == gen, self.id == tid else { return }
+                self.cloudConflict = CloudSavesBookmark.pendingConflict(for: tid)
+            }
+        }
+    }
+
     /// « Deux lancements nécessaires » (Library/EngineRebuildBannerLogic.swift `GLCaptureNoticeLogic`): an NVN game that also draws through OpenGL records
     /// those shaders on its first session and gets them translated on the next boot; until then its menus can stay missing.  A few stats, so per render;
     /// `tick` moves after a session and the note follows.
+    private var updateAdviceBanner: some View {
+        Group {
+            if let updateAdvice, resolvedItem.state != .building {
+                Label(Self.updateAdviceText(updateAdvice), systemImage: "arrow.up.circle")
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Theme.warn.opacity(0.12))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warn.opacity(0.28), lineWidth: 1))
+                    )
+                    .accessibilityIdentifier("game-update-recommended")
+            }
+        }
+    }
+
     private var glCaptureBanner: some View {
         Group {
             if isBuilt, !id.isEmpty, let note = { () -> GLCaptureNoticeLogic.Notice? in
@@ -1374,6 +1596,63 @@ struct GameSheet: View {
                 .accessibilityIdentifier("game-gl-capture")
             }
         }
+    }
+
+    /// Multi-program collections (e.g. Super Mario 3D All-Stars): lets the player launch any
+    /// program directly by writing `Documents/program.bin` before starting the game.
+    @ViewBuilder
+    private func collectionProgramsCard(palette: CoverPalette) -> some View {
+        let programs = (isBuilt && !id.isEmpty && !ExportedGame.isPlayer) ? collectionPrograms : []
+        if programs.count >= 2 {
+            let canPlay = !chain.running && DeviceCompat.canRun && !isExportOnly
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Programmes de la collection", systemImage: "square.stack.3d.up")
+                    .font(Theme.body(13, .semibold)).foregroundStyle(Theme.text)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(programs) { prog in
+                            Button {
+                                dismiss()
+                                shelf.play(resolvedItem, programIndex: prog.index)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "play.fill").font(.system(size: 11, weight: .bold))
+                                    Text(programButtonLabel(prog))
+                                        .font(Theme.body(13, .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(canPlay ? palette.onPrimary : Theme.dim)
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .background(Capsule().fill(canPlay ? palette.primary : Theme.raised))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canPlay || prog.blocked)
+                            .opacity(prog.blocked ? 0.5 : 1)
+                            .accessibilityIdentifier("game-program-\(prog.index)")
+                        }
+                    }
+                }
+                ForEach(programs.filter(\.blocked)) { prog in
+                    Label(ProgramSwitch.blockerText(prog, name: programButtonLabel(prog)) ?? "", systemImage: "exclamationmark.triangle.fill")
+                        .font(Theme.body(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("game-program-blocked-\(prog.index)")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.raised.opacity(0.6)))
+            .accessibilityIdentifier("game-collection-programs")
+        }
+    }
+
+    private func programButtonLabel(_ prog: ProgramSwitch.ProgramOption) -> String {
+        if let short = prog.shortName(collectionName: resolvedItem.name) {
+            if short.isEmpty {
+                return prog.index == 0 ? String(localized: "Menu") : String(localized: "Programme \(prog.index)")
+            }
+            return short
+        }
+        return String(localized: "Programme \(prog.index)")
     }
 
     /// In the background, never while a build or a game runs; throttled (a minute here, ten in the foreground).
@@ -1403,8 +1682,14 @@ struct GameSheet: View {
         // a failed hot re-assembly is not a failed build: its own message says why (the logs of the last build would tell another story)
         guard !chain.running, !chain.lastRunWasReassembly, let rc = chain.lastRC, CrashDoctor.isFailure(rc), !id.isEmpty,
               let failed = chain.lastRunGameID, failed.caseInsensitiveCompare(id) == .orderedSame else { diagnosis = nil; return }
-        diagnosis = await CrashDoctor.diagnose(rc: rc, container: chain.lastRunContainer)
-        if diagnosis?.gameStarted == false { return }
+        let wasPlay = chain.lastRunWasPlay
+        let reloadRefused = wasPlay && ibuilder_boot_refused_reload() != 0
+        // the app must be opened again before a game can start: the game screen said so, nothing of this game failed
+        if reloadRefused { diagnosis = nil; return }
+        diagnosis = await CrashDoctor.diagnose(rc: rc, container: chain.lastRunContainer, wasPlay: wasPlay)
+        // « plante » is said of a game that ran: not of a failed build nor of a launch refused before its start
+        guard diagnosis?.gameStarted != false,
+              CrashDoctorLogic.gameRan(wasPlay: wasPlay, hostSpent: ibuilder_host_spent() != 0, reloadRefused: reloadRefused) else { return }
         CompatRecordStore.record(id, state: .crashes, settings: GameSettingsFile.allEffectiveRows(id))
     }
 
@@ -1444,38 +1729,40 @@ struct GameSheet: View {
 
     private var profileUndoButton: some View {
         CapsuleButton(title: "Revenir au profil d'origine", symbol: "arrow.uturn.backward", kind: .secondary, height: 40, font: 14) {
-            let line = CrashDoctor.undo(id)
-            feedback = (line, true)
+            let result = CrashDoctor.undo(id)
+            feedback = (result.line, result.ok)
             tick += 1
         }
         .accessibilityIdentifier("diagnosis-undo")
     }
 
+    private var savesActionBusy: Bool { saveBusy || restoringRemoteBackup }
+
     private func importSaveAction(_ accentColor: Color) -> some View {
         Button { importingSave = true } label: {
-            Text("Importer").font(Theme.body(13, .semibold)).foregroundStyle((id.isEmpty || chain.running) ? Theme.dim : accentColor)
+            Text("Importer").font(Theme.body(13, .semibold)).foregroundStyle((id.isEmpty || chain.running || savesActionBusy) ? Theme.dim : accentColor)
         }
         .buttonStyle(.plain)
-        .disabled(id.isEmpty || chain.running)
+        .disabled(id.isEmpty || chain.running || savesActionBusy)
         .accessibilityIdentifier("game-save-import")
     }
     @ViewBuilder private func remoteSaveAction(_ accentColor: Color) -> some View {
         if !id.isEmpty && !UploadStore.shared.targets.isEmpty {
             Button { openRemoteBackups() } label: {
-                Text("Depuis la NAS").font(Theme.body(13, .semibold)).foregroundStyle(chain.running ? Theme.dim : accentColor)
-            }.buttonStyle(.plain).disabled(chain.running)
+                Text("Depuis la NAS").font(Theme.body(13, .semibold)).foregroundStyle((chain.running || savesActionBusy) ? Theme.dim : accentColor)
+            }.buttonStyle(.plain).disabled(chain.running || savesActionBusy)
         }
     }
     private func saveTimelineAction() -> some View { SaveTimelineButton(titleID: id, gameName: item.name) { reload() } }
     private func shareSaveAction(_ accentColor: Color) -> some View {
         Button { shareLiveSave() } label: {
-            Text("Partager").font(Theme.body(13, .semibold)).foregroundStyle(accentColor)
-        }.buttonStyle(.plain).disabled(id.isEmpty)
+            Text("Partager").font(Theme.body(13, .semibold)).foregroundStyle((id.isEmpty || savesActionBusy) ? Theme.dim : accentColor)
+        }.buttonStyle(.plain).disabled(id.isEmpty || savesActionBusy)
     }
     private func copySaveAction(_ accentColor: Color) -> some View {
         Button { copySave() } label: {
-            Text("Faire une copie").font(Theme.body(13, .semibold)).foregroundStyle(accentColor)
-        }.buttonStyle(.plain).disabled(id.isEmpty)
+            Text("Faire une copie").font(Theme.body(13, .semibold)).foregroundStyle((id.isEmpty || savesActionBusy) ? Theme.dim : accentColor)
+        }.buttonStyle(.plain).disabled(id.isEmpty || savesActionBusy)
     }
 
     private func savesCard(palette: CoverPalette) -> some View {
@@ -1505,6 +1792,9 @@ struct GameSheet: View {
                     remoteSaveAction(palette.bright)
                 }
             }
+            if saveBusy {
+                ProgressView().controlSize(.small)
+            }
             if snaps.isEmpty {
                 Text("Aucune copie. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé ; la frise garde tout sur 24 h, puis une copie par jour pendant 2 semaines, puis une par semaine.").font(Theme.body(12)).foregroundStyle(Theme.muted)
             }
@@ -1520,29 +1810,29 @@ struct GameSheet: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    Button("Restaurer") { restoring = s }.font(Theme.body(13, .semibold)).foregroundStyle(palette.bright)
-                    Button {
-                        let r = Saves.exportArchive(s, gameName: item.name)
-                        if let u = r.url { shareURL = u; feedback = (r.message, true) }
-                        else { feedback = (r.message, false) }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up").foregroundStyle(Theme.muted)
+                    Button("Restaurer") { restoring = s }.font(Theme.body(13, .semibold)).foregroundStyle(savesActionBusy ? Theme.dim : palette.bright)
+                        .lineLimit(1).fixedSize()
+                        .disabled(savesActionBusy)
+                    Button { exportSnapshotArchive(s) } label: {
+                        Image(systemName: "square.and.arrow.up").foregroundStyle(savesActionBusy ? Theme.dim : Theme.muted)
                     }
+                    .disabled(savesActionBusy)
                     SendToSourceMenu(file: s.payload, kind: .save, title: s.folder, components: UploadStore.components(for: s)) {
                         HStack(spacing: 4) {
                             Image(systemName: "icloud.and.arrow.up").font(.system(size: 11, weight: .semibold))
-                            Text("Envoyer").font(Theme.body(11, .semibold))
+                            Text("Envoyer").font(Theme.body(11, .semibold)).lineLimit(1).fixedSize()
                         }
                         .foregroundStyle(palette.bright)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(palette.bright.opacity(0.16)))
                     }
-                    Button { if Saves.delete(s) { reload() } } label: { Image(systemName: "trash").foregroundStyle(Theme.error.opacity(0.8)) }
+                    Button { deleteCandidate = s } label: { Image(systemName: "trash").foregroundStyle(savesActionBusy ? Theme.dim : Theme.error.opacity(0.8)) }
+                        .disabled(savesActionBusy)
                 }
                 .buttonStyle(.plain)
             }
-            if snaps.count > 5 { Text(snaps.count == 6 ? String(localized: "+ 1 autre dans Réglages › Avancé › Stockage") : String(localized: "+ \(snaps.count - 5) autres dans Réglages › Avancé › Stockage")).font(Theme.body(11)).foregroundStyle(Theme.dim) }
+            if snaps.count > 5 { Text(snaps.count == 6 ? String(localized: "+ 1 autre dans « Frise »") : String(localized: "+ \(snaps.count - 5) autres dans « Frise »")).font(Theme.body(11)).foregroundStyle(Theme.dim) }
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface))
@@ -1593,64 +1883,138 @@ struct GameSheet: View {
         }
     }
 
-    private func shareLiveSave() {
-        let r = Saves.exportArchive(titleID: id, gameName: item.name)
-        if let u = r.url {
-            shareURL = u
-            feedback = (r.message, true)
-        } else {
-            feedback = (r.message, false)
-        }
-    }
-
-    private func importLocalSave(_ url: URL) {
-        guard !id.isEmpty else { return }
+    private func restoreSnapshot(_ snap: Saves.Snapshot) {
+        // a build or a game reads that save folder: never swapped under it (same guard as the NAS restore and the timeline)
         guard !chain.running else {
             feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
             return
         }
+        guard !savesActionBusy else { return }
+        saveBusy = true
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.restoreChosen(snap) }.value
+            saveBusy = false
+            feedback = (r.message, r.ok)
+            reload()
+        }
+    }
+
+    private func deleteSnapshot(_ snap: Saves.Snapshot) {
+        guard !savesActionBusy else { return }
+        saveBusy = true
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) { Saves.delete(snap) }.value
+            saveBusy = false
+            feedback = ok
+                ? (String(localized: "Copie supprimée."), true)
+                : (String(localized: "Suppression impossible : \(snap.folder)"), false)
+            reload()
+        }
+    }
+
+    private func exportSnapshotArchive(_ snap: Saves.Snapshot) {
+        guard !savesActionBusy else { return }
+        saveBusy = true
+        let gameName = item.name
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.exportArchive(snap, gameName: gameName) }.value
+            saveBusy = false
+            if let u = r.url { shareURL = u; feedback = (r.message, true) }
+            else { feedback = (r.message, false) }
+        }
+    }
+
+    private func shareLiveSave() {
+        guard !id.isEmpty, !savesActionBusy else { return }
+        saveBusy = true
+        let tid = id
+        let gameName = item.name
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { Saves.exportArchive(titleID: tid, gameName: gameName) }.value
+            saveBusy = false
+            if let u = r.url {
+                shareURL = u
+                feedback = (r.message, true)
+            } else {
+                feedback = (r.message, false)
+            }
+        }
+    }
+
+    private func importLocalSave(_ url: URL) {
+        guard !id.isEmpty, !savesActionBusy else { return }
+        guard !chain.running else {
+            feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
+            return
+        }
+        saveBusy = true
+        let tid = id
+        let gameName = item.name
+        let user = Saves.activeUser(for: tid)
         let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let r = JKSV.importBackup(from: url, titleID: id, gameName: item.name)
-        feedback = (r.message, r.ok)
-        if r.ok { SaveSyncCheck.shared.clear(titleID: id) }
-        reload()
+        Task {
+            let r = await Task.detached(priority: .userInitiated) {
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return JKSV.importBackup(from: url, titleID: tid, gameName: gameName, user: user)
+            }.value
+            saveBusy = false
+            feedback = (r.message, r.ok)
+            if r.ok {
+                if user == 1 { SaveSyncCheck.shared.clear(titleID: tid) }   // the NAS's newer save it offers is account 1's
+                CloudSavesBookmark.clearBlankStart(titleID: tid, user: user)
+            }
+            reload()
+        }
     }
 
     private func copySave() {
-        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
-        case .made, .unchanged:
-            feedback = (String(localized: "Copie de la sauvegarde faite."), true)
-        case .noSave:
-            feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
-        case .failed(let reason):
-            feedback = (String(localized: "Copie impossible : \(reason)"), false)
+        guard !id.isEmpty, !savesActionBusy else { return }
+        saveBusy = true
+        let tid = id
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) { Saves.snapshotOutcome(titleID: tid, origin: .manuelle) }.value
+            saveBusy = false
+            switch outcome {
+            case .made, .unchanged:
+                feedback = (String(localized: "Copie de la sauvegarde faite."), true)
+            case .noSave:
+                feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
+            case .failed(let reason):
+                feedback = (String(localized: "Copie impossible : \(reason)"), false)
+            }
+            reload()
         }
-        reload()
+    }
+
+    private func refreshSnapshotsOffMain() {
+        snapsGen &+= 1
+        let gen = snapsGen
+        let gid = id
+        guard !gid.isEmpty else { snaps = []; return }
+        Task.detached(priority: .userInitiated) {
+            let list = Saves.snapshots(for: gid)
+            await MainActor.run {
+                guard self.snapsGen == gen, self.id == gid else { return }
+                self.snaps = list
+            }
+        }
     }
 
     private static let relativeDateFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .short
+        f.dateTimeStyle = .named   // « maintenant », not « dans 0 s »
         return f
     }()
 
     fileprivate static func relativeDateText(_ date: Date) -> String {
-        relativeDateFormatter.localizedString(for: date, relativeTo: Date())
+        let now = Date()   // a copy's date is written in whole seconds: one just made can be a moment ahead
+        return relativeDateFormatter.localizedString(for: min(date, now), relativeTo: now)
     }
 
-    /// « Commandes »: the buttons' layout of `controller_map.json` (every controller), « + manettes » when the in-game menu set some per controller
     private func refreshControlsLine() {
         guard !id.isEmpty else { return }
-        let root = ControllerMapLogic.root(try? Data(contentsOf: ControllerMapLogic.url(gameDir: Engine.gameDir(id))))
-        let base: String
-        switch ControllerMapLogic.preset(of: ControllerMapLogic.map(root: root)) {
-        case .standard?: base = String(localized: "Standard")
-        case .swapAB?: base = String(localized: "A/B inversés")
-        case .swapABXY?: base = String(localized: "A/B + X/Y")
-        case nil: base = String(localized: "Perso")
-        }
-        controlsLine = ControllerMapLogic.modelEntries(root: root).isEmpty ? base : String(localized: "\(base) + manettes")
+        controlsLine = ControlsSheet.line(titleId: id)
     }
 
     private func refreshGuideLine() {
@@ -1665,7 +2029,6 @@ struct GameSheet: View {
 
     private func reload() {
         if game == nil || !(game?.built ?? false) { library.refresh() }
-        snaps = id.isEmpty ? [] : Saves.snapshots(for: id)
         captures = id.isEmpty ? [] : GameCaptures.list(for: id)
         let mods = Mods.list(titleId: id)
         let on = mods.filter(\.enabled).count
@@ -1674,22 +2037,31 @@ struct GameSheet: View {
         else { modsLine = on == 1 ? String(localized: "1 actif") : String(localized: "\(on) actifs") }
         if Mods.rebuildNeeded(titleId: id), item.state == .built { modsLine += " · " + String(localized: "à reconstruire") }
         let gid = id
+        reloadGen &+= 1
+        let gen = reloadGen
+        snapsGen &+= 1
+        let sGen = snapsGen
         refreshIdentityState()
         let capList = captures
+        if gid.isEmpty { snaps = [] }
         Task.detached {
-            let build = gid.isEmpty ? 0 : Storage.sizeOffMain(Engine.gameDir(gid))
+            let loadedSnaps = gid.isEmpty ? [] : Saves.snapshots(for: gid)
+            let build = gid.isEmpty ? 0 : Storage.buildBytes(titleID: gid)   // as « Stockage » counts it
             let sh = gid.isEmpty ? 0 : Self.shaderBytes(forTitleID: gid)
             let expOnly = !gid.isEmpty && !ExportedGame.isPlayer && FrameworkCheck.exportOnly(titleID: gid)
-            var thumbs: [URL: UIImage] = [:]
-            for u in capList {
-                if let img = UIImage(contentsOfFile: u.path) {
-                    thumbs[u] = img.preparingThumbnail(of: CGSize(width: 256, height: 144)) ?? img
-                }
-            }
-            let finalThumbs = thumbs
+            // not gated on isBuilt: the library refresh that marks it built lands after this reload (the card checks isBuilt when it draws)
+            let progs: [ProgramSwitch.ProgramOption] = (!gid.isEmpty && !ExportedGame.isPlayer)
+                ? ProgramSwitch.programs(forTitleID: gid, documentsDir: Engine.documents, activeOwner: BuildSlots.owner())
+                : []
+            let finalThumbs = GameCaptures.thumbnails(capList)
             await MainActor.run {
+                if self.snapsGen == sGen, self.id == gid {
+                    snaps = loadedSnaps
+                }
+                guard self.reloadGen == gen, self.id == gid else { return }
                 sizes = (build, sh)
                 isExportOnly = expOnly
+                collectionPrograms = progs
                 captureThumbs = finalThumbs
             }
         }
@@ -1740,7 +2112,10 @@ struct GameSheet: View {
     private func restoreRemoteBackup(_ remote: RemoteSourceFile, pinFirst: Bool = false) {
         let tid = id
         let gameName = item.name
-        guard !tid.isEmpty, !restoringRemoteBackup else { return }
+        guard !tid.isEmpty, !savesActionBusy else { return }
+        // the NAS-newer save is account 1's (`SaveSyncCheck`); a picked backup goes back to the account it was made from (its folder says it), whichever is
+        // selected now: account 2's copy used to replace account 1's save
+        let user = pinFirst ? 1 : remote.user
         // said, not swallowed: a build may have started after the list was opened
         guard !chain.running else {
             remoteBackupError = String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant.")
@@ -1781,23 +2156,18 @@ struct GameSheet: View {
                 if pinFirst { feedback = remoteBackupError.map { ($0, false) }; remoteBackupError = nil }
                 return
             }
-            // nothing is lost: the current save is kept (manual, pinned) before the NAS one takes its place; no snapshot, no replacement
-            if pinFirst, FileManager.default.fileExists(atPath: Saves.liveSave(tid).path) {
-                guard let kept = Saves.snapshot(titleID: tid, origin: .manuelle, label: "avant-sync-nas") else {
-                    try? FileManager.default.removeItem(at: tmp)
-                    restoringRemoteBackup = false
-                    restoringBackupID = nil
-                    restoreCancel = nil
-                    feedback = (String(localized: "Impossible de garder la sauvegarde actuelle : restauration annulée."), false)
-                    return
-                }
-                if !Saves.setPinned(kept, true) { RunJournal.app("sync NAS : snapshot \(kept.folder) créé mais non épinglé (\(tid))") }
-            }
+            // nothing is lost: the current save is kept (manual, pinned) off the main thread before the NAS one takes its place; no snapshot, no replacement
             let outcome: (String, Bool) = await Task.detached(priority: .userInitiated) {
                 defer { try? FileManager.default.removeItem(at: tmp) }
+                if pinFirst, Saves.hasLiveSaveData(tid, user: user) {
+                    guard let kept = Saves.snapshot(titleID: tid, user: user, origin: .manuelle, label: "avant-sync-nas") else {
+                        return (String(localized: "Impossible de garder la sauvegarde actuelle : restauration annulée."), false)
+                    }
+                    if !Saves.setPinned(kept, true) { RunJournal.app("sync NAS : snapshot \(kept.folder) créé mais non épinglé (\(tid))") }
+                }
                 switch dl {
                 case .success(let zipURL):
-                    let res = JKSV.importBackup(from: zipURL, titleID: tid, gameName: gameName)
+                    let res = JKSV.importBackup(from: zipURL, titleID: tid, gameName: gameName, user: user)
                     return (res.message, res.ok)
                 case .failure(let err):
                     return (err.text, false)
@@ -1809,7 +2179,8 @@ struct GameSheet: View {
             if outcome.1 {
                 showRemoteBackups = false
                 feedback = outcome
-                SaveSyncCheck.shared.clear(titleID: tid)
+                if user == 1 { SaveSyncCheck.shared.clear(titleID: tid) }
+                CloudSavesBookmark.clearBlankStart(titleID: tid, user: user)
             } else if pinFirst {
                 feedback = outcome
             } else {
@@ -1819,16 +2190,43 @@ struct GameSheet: View {
         }
     }
 
-    private func exportShaderPack() {
-        let tid = id
-        let flags = game?.flags ?? 0
-        Task {
-            switch await ShaderPackTransfer.exportPack(titleID: tid, flags: flags) {
-            case .success(let url):
-                shareURL = url
-            case .failure(let err):
-                feedback = (err.localizedDescription, false)
+    /// « Partager le pack de shaders »: a pack can be 10 GB, so the row shows how far it is and stops it; the page may be closed meanwhile.
+    @ViewBuilder private var shaderPackRow: some View {
+        if let run = packShare.running, run.titleID == id.uppercased() {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Préparation du pack de shaders… \(Int(run.fraction * 100)) %")
+                        .font(Theme.body(14, .medium)).foregroundStyle(Theme.text).monospacedDigit()
+                    Spacer()
+                    Button("Annuler") { packShare.cancel() }
+                        .font(Theme.body(13, .semibold)).foregroundStyle(Theme.error)
+                        .accessibilityIdentifier("game-pack-cancel")
+                }
+                ProgressBar(value: max(0.02, run.fraction), height: 6, tint: Theme.ok)
+                Text("Garde l'app ouverte jusqu'au bout : l'écran reste allumé.")
+                    .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .accessibilityIdentifier("game-pack-progress")
+        } else {
+            let packExt = ".shaders.tar"
+            Button { packShare.start(titleID: id, flags: game?.flags ?? 0) } label: {
+                ListRow(title: "Partager le pack de shaders", value: packExt, symbol: "square.and.arrow.up",
+                        caption: packShare.running == nil
+                            ? "Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre \(DeviceCompat.deviceWord) (aucun fichier du jeu)."
+                            : "Un autre pack de shaders est en préparation.")
+            }
+            .buttonStyle(.plain)
+            .disabled(packShare.running != nil)
+        }
+    }
+
+    /// The pack this page asked for, now or before it was closed: the share sheet, or why there is none.
+    private func takeShaderPack() {
+        switch packShare.take(titleID: id) {
+        case .ready(let url): shareURL = url
+        case .failed(let why): feedback = (why, false)
+        case nil: break
         }
     }
 
@@ -1855,8 +2253,16 @@ struct GameSheet: View {
 
     /// The tail of every log, as one zip the share sheet can take out (scrubbed: DiagnosticLogs, LogRedactor).
     private func shareLogs() {
-        // nil: no log yet, or the zip could not be made; said instead of doing nothing
-        if let url = DiagnosticLogs.zip(name: item.name) { shareURL = url } else { feedback = (String(localized: "Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé."), false) }
+        guard !sharingLogs else { return }
+        sharingLogs = true
+        let name = item.name
+        Task {
+            // every log is read, scrubbed and zipped: seconds, off the main thread
+            let url = await Task.detached(priority: .userInitiated) { DiagnosticLogs.zip(name: name) }.value
+            sharingLogs = false
+            // nil: no log yet, or the zip could not be made; said instead of doing nothing
+            if let url { shareURL = url } else { feedback = (String(localized: "Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé."), false) }
+        }
     }
 }
 
@@ -1893,7 +2299,8 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-private struct CapturePreviewSheet: View {
+/// One capture, whole: shared or deleted from there (the game page, and the exported app's « Captures »).
+struct CapturePreviewSheet: View {
     let url: URL
     let onShare: () -> Void
     let onDelete: () -> Void
@@ -2014,7 +2421,7 @@ struct CoverChooser: ViewModifier {
             shelf.notice = String(localized: "Couverture non changée : elle n'a pas pu être enregistrée (\(error.localizedDescription)).")
             return
         }
-        shelf.notice = String(localized: "« \(item.name) » a la couverture que tu as choisie.")
+        shelf.flashNotice(String(localized: "« \(item.name) » a la couverture que tu as choisie."))
         library.refresh()
     }
 
@@ -2034,7 +2441,7 @@ struct CoverChooser: ViewModifier {
             shelf.notice = String(localized: "La couverture n'a pas pu être retirée : \(error.localizedDescription)")
             return
         }
-        shelf.notice = String(localized: "Couverture retirée : l'icône du paquet revient.")
+        shelf.flashNotice(String(localized: "Couverture retirée : l'icône du paquet revient."))
         library.refresh()
     }
 }
@@ -2052,7 +2459,8 @@ private struct GameAirBadgeCard: View {
     var body: some View {
         let totalAll = plan.airCount + plan.total
         let airPct = totalAll > 0 ? Int((Double(plan.airCount) * 100.0 / Double(totalAll)).rounded()) : 0
-        let queued = prep.current == titleID || prep.queue.contains { $0.id.caseInsensitiveCompare(titleID) == .orderedSame }
+        let running = prep.isCurrent(titleID)
+        let queued = prep.isQueued(titleID)
         let complete = ShaderPrep.shared.isComplete(plan)
 
         HStack(spacing: 10) {
@@ -2088,8 +2496,15 @@ private struct GameAirBadgeCard: View {
             Spacer()
 
             if !complete && plan.total > 0 {
-                if queued {
-                    Text("En cours…")
+                if queued && !running && prep.stopped {
+                    // A stopped queue does not start by itself: say so, and let the player start it here
+                    Button("Reprendre la file") { prep.resumeQueue() }
+                        .font(Theme.display(12, .bold))
+                        .foregroundStyle(gameOnAccent)
+                        .padding(.horizontal, 12).frame(height: 28)
+                        .background(Capsule().fill(accent))
+                } else if running || queued {
+                    Text(running ? "En cours…" : "Dans la file")
                         .font(Theme.body(11, .semibold))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 10).padding(.vertical, 5)
@@ -2143,7 +2558,7 @@ private struct RemoteSaveBackupsSheet: View {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(Theme.body(13)).foregroundStyle(Theme.error)
                 } else if blocked && !restoring {
-                    Label("Un build est en cours : la restauration attendra qu'il soit fini.", systemImage: "hourglass")
+                    Label("Un build est en cours : tu pourras restaurer quand il sera fini.", systemImage: "hourglass")
                         .font(Theme.body(13)).foregroundStyle(Theme.warn)
                 }
                 if !loading {
@@ -2172,7 +2587,7 @@ private struct RemoteSaveBackupsSheet: View {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(entry.name).font(Theme.body(14, .semibold)).foregroundStyle(Theme.text)
-                                        Text(verbatim: "\(entry.sourceName) · \(byteText(entry.size))")
+                                        Text(verbatim: "\(String(localized: "Compte \(entry.user)")) · \(entry.sourceName) · \(byteText(entry.size))")
                                             .font(Theme.body(12)).foregroundStyle(Theme.muted)
                                     }
                                     Spacer()
@@ -2215,7 +2630,7 @@ private struct RemoteSaveBackupsSheet: View {
                 }
                 Button("Annuler", role: .cancel) { confirmCandidate = nil }
             } message: { entry in
-                Text("« \(entry.name) » remplacera la sauvegarde actuelle (une copie « avant-import » est d'abord conservée).")
+                Text("« \(entry.name) » remplacera la sauvegarde du compte \(entry.user) (une copie « avant-import » est d'abord conservée).")
             }
         }
         .interactiveDismissDisabled(restoring)

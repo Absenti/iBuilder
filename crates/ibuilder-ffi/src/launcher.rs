@@ -705,11 +705,13 @@ impl LauncherBase for RustLauncher {
         derived_root: Option<&Path>,
     ) -> Result<Value> {
         let games = v.bundle.join("dm").join("games");
-        // game.load(gid): dm/games first, then DM_GAMES_DIR (the derived profiles of this app)
+        // same precedence as RustProfile::render (`game_table_dir`): derived / OTA profile-packs before bundle
         let extra: Vec<std::path::PathBuf> = derived_root
             .map(|d| vec![d.to_path_buf()])
             .unwrap_or_default();
-        let dir = find_dir(tid, &games, &extra, false);
+        let dir = derived_root
+            .and_then(|d| ibuilder_pipeline::tsv::game_table_dir(d, v.bundle, tid))
+            .unwrap_or_else(|| find_dir(tid, &games, &extra, true));
         let g = Game::load_dir(&dir).map_err(|e| PipelineError::failed(e.to_string()))?;
         let tsv_path = games.join("settings.tsv");
         let tsv = std::fs::read_to_string(&tsv_path)

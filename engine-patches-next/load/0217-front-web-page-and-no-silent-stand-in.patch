@@ -1,0 +1,181 @@
+C-3.2: a game's offline HTML page (web_apple.m) is put on screen, over the picture on the phone or on the TV. front_web_attach and front_web_detach were
+generated "return 0" stand-ins, so the page held the game's input and was never seen. prebuild_loadable.sh now makes a stand-in only for a symbol of its
+list (nothing on the device, nvn_mtl.m's own on the simulator) and stops on any other; the four other device stand-ins are written out in load/.
+
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -31,8 +31,12 @@
+ //   front_save_failed     a save the phone refused (storage full): the player is told, as front_ios.m does, instead of a
+ //                         log line only (hle_fs.c's weak default).
+ //
+-// Everything else the gamepad calls into front_ios.m (the quit prompt on − and + held, front_ios_quit_*) stays a
+-// generated stand-in answering 0, so no prompt ever holds the controllers. Main thread only, like any UIKit view.
++//   front_web_attach      a game's offline HTML page (web_apple.m): put over the picture, on the phone or on the TV.
++//
++//   front_ios_quit_*      the quit prompt on − and + held: there is none here, so nothing ever holds the controllers.
++//
++// Everything the engine calls of front_ios.m is here or in glue_front_standin.m: load/prebuild_loadable.sh stops on a symbol
++// nobody defines. Main thread only, like any UIKit view.
+ #import <UIKit/UIKit.h>
+ #include <math.h>
+ #include <stdatomic.h>
+@@ -60,6 +64,7 @@
+ // on, and the choice is kept (NSUserDefaults DMShowFPS).
+ uint64_t mtl_present_count(void);
+ void front_capture_pad_up(void);   // front_capture.m
++void front_layout_changed(void);   // below: the views were laid out, the picture may be on another screen
+ static UILabel *g_fps;
+ static NSTimer *g_fps_timer;
+ static __weak UIView *g_fps_pad;
+@@ -205,6 +210,7 @@
+ DM_EXPORT void dm_front_pad_layout(void *pad, double width, double height,
+                                    double top, double left, double bottom, double right, double *out)
+ {
++    front_layout_changed();
+     CGRect b = CGRectMake(0, 0, width, height);
+     CGFloat aspect = (CGFloat) atomic_load(&g_aspect);
+     BOOL duoPortrait = NO;
+@@ -611,4 +617,36 @@
+     });
+     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+     return result;
++}
++
++// ---- the quit prompt (front_ios.m, − and + held): the gear's menu has "Quit game" instead ------------------------------
++DM_EXPORT void front_ios_quit_poll(void) {}
++DM_EXPORT int front_ios_quit_blocks_input(void) { return 0; }
++DM_EXPORT void front_ios_quit_controllers(void) {}
++
++// ---- offline HTML pages (web_apple.m; front_ios.m front_web_attach) ------------------------------------------------------
++// The page goes right over the game's picture and under the gamepad, which lets touches on no control through to it (DmGamepad.m hitTest).
++static __weak UIView *g_web_box;
++static BOOL web_place(UIView *box)
++{
++    UIView *pic = hdr_layer_view(), *host = pic.superview;
++    if (!host) { pic = nil; host = g_fps_pad.superview; }
++    if (!host) return NO;
++    if (box.superview == host) return YES;
++    box.frame = host.bounds;
++    if (pic) [host insertSubview:box aboveSubview:pic]; else [host insertSubview:box belowSubview:g_fps_pad];
++    return YES;
+ }
++DM_EXPORT void front_web_attach(UIView *box)
++{
++    g_web_box = box;
++    // The page holds the game's input while it is up: with nowhere to show it, the game gets the "no page" answer instead of waiting for it.
++    if (!web_place(box)) dm_web_failed("no game view to put it over");
++}
++DM_EXPORT void front_web_detach(UIView *box) { (void) box; g_web_box = nil; }
++// The picture went to a TV or came back while a page is up: the page follows it (called from the layout).
++static void web_follow_picture(void) { UIView *box = g_web_box; if (box.superview) web_place(box); }
++void front_layout_changed(void)
++{
++    web_follow_picture();
++}
+--- a/load/front_tv.m
++++ b/load/front_tv.m
+@@ -22,6 +22,8 @@
+ int dm_opmode(void);                                      // hle_hid.c / hle.h
+ void dm_set_opmode(int m);
+ 
++void front_layout_changed(void);                          // front_pad.m
++
+ #define DM_EXPORT __attribute__((visibility("default")))
+ 
+ DM_EXPORT void dm_front_pad_layout_tv(void *pad, double width, double height)
+@@ -31,6 +33,7 @@
+     CGRect b = CGRectMake(0, 0, width, height);
+     view.frame = b;
+     dm_gamepad_arrange(view, dm_layout_pad_only(b));
++    front_layout_changed();
+ }
+ 
+ static int g_mode_was = -1;   // the console mode before the TV took it; -1 = no TV
+--- a/load/glue_front_standin.m
++++ b/load/glue_front_standin.m
+@@ -1,16 +1,17 @@
+-// glue_front_standin.m — the four front-end symbols the engine's ShellGlue.m body calls, for a framework
++// glue_front_standin.m — the five front-end symbols the engine's ShellGlue.m body calls, for a framework
+ // built WITHOUT the full Route C UI stack.
+ //
+ // ShellGlue.m is the engine's own file (engine/dm/ios/framework/ShellGlue.m) and is compiled in verbatim; the
+ // four dm_glue_* entry points and the marker are therefore the engine's own code. Its *body* calls into the
+-// iOS front end (engine/dm/ios/Sources/front_ios.m) through exactly four symbols — measured from
++// iOS front end (engine/dm/ios/Sources/front_ios.m) through exactly five symbols — measured from
+ // `nm -u ShellGlue.o`, not guessed:
+ //
+ //     front_ios_root()              front_ios_focus_event(int)
+ //     front_ios_audio_session()     dm_shell_quit_from_guest(const char *)
++//     dm_rotation_set(const char *)
+ //
+ // front_ios.m provides them for real, but it also pulls in the whole UI surface (DmGamepad.m, GameMenu.swift,
+-// the launcher, CloudSaves/SaveSync, …). This file supplies the four symbols with their exact signatures so
++// the launcher, CloudSaves/SaveSync, …). This file supplies the five symbols with their exact signatures so
+ // ShellGlue.m links and the framework carries the engine's real glue *interface*. It is the same substitution
+ // the repository already makes for the host probe: tools/front_stub.c stands in for front.h's front_run /
+ // front_ctrl_support / front_screen_max_fps for the same reason (docs/HOST.md §3).
+@@ -52,4 +53,8 @@
+     fprintf(stderr, "[glue_front_standin] dm_shell_quit_from_guest(%s)\n", why ? why : "(null)");
+ }
+ 
++// DmRotation.h, called by dm_glue_start_game: the app turns its own windows, the host has none.
++__attribute__((visibility("default")))
++void dm_rotation_set(const char *value) { (void) value; }
++
+ #pragma clang diagnostic pop
+--- a/load/prebuild_loadable.sh
++++ b/load/prebuild_loadable.sh
+@@ -160,8 +160,14 @@
+ clang -target "$TRIPLE" -isysroot "$SDK" -O2 -fobjc-arc "${PAD_INCS[@]}" -c "$HERE/front_tv.m" -o "$GLUE/front_tv.o" || exit 1
+ 
+ # 4. generated stand-ins for the interface the *simulator* SDK cannot compile (MetalFX + the MTL4 protocols
+-#    are device-only; 5 of the 75 sources). On the device the real Metal layer compiles and this loop converges
+-#    with zero stand-ins.
++#    are device-only; 5 of the 75 sources). On the device the real Metal layer compiles: nothing may be missing.
++#    A stand-in answers 0 and says nothing: front_web_attach was one, and a game's HTML page then took the input without being
++#    on screen. So only what is listed here gets one; any other missing symbol stops the build, to be written in load/ or listed.
++case "$KIND" in
++  device) STANDINS_OK='^$' ;;
++  # nvn_mtl.m's own prefixes, and two symbols beside them
++  *)      STANDINS_OK='^_(mtl_|nvn_cap_|own_hook_|dm_gfx_|dm_vk_wake_teardown$|front_screen_capable_fps$)' ;;
++esac
+ FW_FLAGS=(-framework Foundation -framework Metal -framework QuartzCore -framework ImageIO -framework UniformTypeIdentifiers
+           -framework UIKit -framework CoreGraphics -framework CoreVideo -framework VideoToolbox -framework AudioToolbox
+           -framework CoreMedia -framework CoreFoundation -framework CoreHaptics -framework GameController -framework CoreBluetooth
+@@ -190,6 +196,14 @@
+     echo "-- link attempt $i: rc=$rc"
+     [ $rc -eq 0 ] && break
+     grep -oE '^\s+"[^"]+",? referenced from:' "$OUT/embed/undef-raw-$PLATFORM.txt" | sed -E 's/^[[:space:]]+"//; s/",? referenced from:$//' > "$OUT/embed/undef-new-$PLATFORM.txt"
++    UNLISTED="$(grep -v -E "$STANDINS_OK" "$OUT/embed/undef-new-$PLATFORM.txt" | sort -u || true)"
++    if [ -n "$UNLISTED" ]; then
++        echo "link FAILED: no code for these symbols, and none is in the stand-in list of load/prebuild_loadable.sh (step 4):"
++        printf '%s\n' "$UNLISTED" | while read -r s; do
++            echo "   $s  $(grep -F -A1 "\"$s\", referenced from:" "$OUT/embed/undef-raw-$PLATFORM.txt" | sed -n '2s/^ */used by /p')"
++        done
++        rm -f "$PROBE"; exit 1
++    fi
+     cat "$ACC" "$OUT/embed/undef-new-$PLATFORM.txt" | sort -u > "$ACC.tmp"; mv "$ACC.tmp" "$ACC"
+     { echo '// Generated by load/prebuild_loadable.sh: stand-ins for the simulator-only gaps.'
+       grep -v -E '^_front_run$|^_front_ctrl_support$|^_front_screen_max_fps$|^_front_metal_layer$' "$ACC" | while read -r s; do printf 'long %s(void) { return 0; }\n' "${s#_}"; done
+@@ -197,7 +211,7 @@
+     clang -target "$TRIPLE" -isysroot "$SDK" -O2 -c "$OUT/embed/gfx_stubs-$PLATFORM.c" -o "$OUT/embed/gfx_stubs-$PLATFORM.o" || exit 1
+ done
+ [ -f "$PROBE" ] || { echo "link FAILED (no $PROBE)"; exit 1; }
+-echo "-- stand-ins: $(grep -c '^long ' "$OUT/embed/gfx_stubs-$PLATFORM.c" 2>/dev/null || echo 0)"
++echo "-- stand-ins: $(grep -c '^long ' "$OUT/embed/gfx_stubs-$PLATFORM.c" 2>/dev/null || true)"
+ 
+ # 5. undo the -segaddr linker quirk on the TLV descriptors (tools/fix_tlv.py, the engine's own tool, unmodified).
+ NATURAL="$OUT/host-natural-loadable-$PLATFORM.dylib"
+--- a/load/tests/pad_harness/stubs.c
++++ b/load/tests/pad_harness/stubs.c
+@@ -39,9 +39,7 @@
+ void dm_touch_set(const void *t, int n) { (void) t; (void) n; }
+ static char g_profile[8192];
+ const void *dm_profile(void) { return g_profile; }
+-int front_ios_quit_blocks_input(void) { return 0; }
+-void front_ios_quit_poll(void) {}
+-void front_ios_quit_controllers(void) {}
++void dm_web_failed(const char *why) { (void) why; }
+ int front_web_touch(void) { return 0; }
+ void *g_harness_layer;
+ void *front_metal_layer(void) { return g_harness_layer; }

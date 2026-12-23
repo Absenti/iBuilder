@@ -10,6 +10,7 @@ use ibuilder_profile::game::{Game, render_profile};
 use std::path::PathBuf;
 
 #[test]
+#[ignore = "needs PROFILE_ORACLE_ALL"]
 fn the_profile_is_the_engines_on_every_registered_game() {
     let (Some(oracle), Some(games)) = (
         std::env::var_os("PROFILE_ORACLE_ALL"),

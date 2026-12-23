@@ -83,7 +83,7 @@ pub struct MatchRule {
     pub name: &'static str,
     pub size: usize,
     pub fingerprints: &'static [&'static str],
-    pub calls: Option<&'static str>,
+    pub calls: Option<&'static [&'static str]>,
     /// true when the rule has a `find(fn)` callback (anchored on `calls` or on `size`/`fingerprints`)
     pub has_find: bool,
     /// true when the rule has a `locate(module)` image-wide callback
@@ -94,6 +94,8 @@ pub struct MatchRule {
     /// MATCH_STUBS: `fps_required`, native engine frame targets stay off unless the stub sets `ctx.fps_ready`
     pub fps_required: bool,
     pub called_by: Option<CalledBy>,
+    /// `scratch`: the bytes of the writable timing page the stub keeps its state in (`ctx.scratch`), 0: none
+    pub scratch: i64,
 }
 
 /// the profile whose patch file registers FRAME_STEP for this build ID
@@ -182,10 +184,43 @@ pub fn sdk_match_cuts(module: &str) -> Vec<Rule> {
         .collect()
 }
 
+/// iBuilderNX-only engine-wide MATCH_CUTS for `module`: resolved in their own pass that reports only matches,
+/// so a game without the engine gets the same log and match.tsv as the upstream engine gives it.
+pub fn extra_sdk_match_cuts(module: &str) -> Vec<Rule> {
+    EXTRA_SDK_MATCH_CUTS
+        .iter()
+        .filter(|(m, _)| *m == module)
+        .flat_map(|(_, r)| r.iter().copied())
+        .collect()
+}
+
+/// iBuilderNX-only engine-wide MATCH_CUTS (iOS alias-region reductions not yet in upstream `tables.rs`).
+/// Every game is scanned; only games built on that engine are cut, and the others hear nothing of it.
+const EXTRA_SDK_MATCH_CUTS: &[(&str, &[Rule])] = &[(
+    "main",
+    &[Rule {
+        // Frostbite (first seen in Plants vs. Zombies: Battle for Neighborville, 0100C56010FD8000): three 2 GiB virtual NVN arenas
+        name: "Frostbite 2 GiB virtual arenas: 2 GiB → 512 MiB for iOS alias region",
+        multi: false,
+        functions: &[],
+        alias_only: true,
+        fps_60: false,
+        dynamic: Some(DynamicRule::Located {
+            locate: ("_locate_frostbite_2g_arenas", "0100c56010fd8000"),
+        }),
+    }],
+)];
+
+type ProfileRules = (&'static str, &'static [(&'static str, &'static [Rule])]);
+
+/// iBuilderNX-only per-game MATCH_CUTS (none at present; engine-wide ones go in `EXTRA_SDK_MATCH_CUTS`).
+const EXTRA_PROFILE_MATCH_CUTS: &[ProfileRules] = &[];
+
 /// A game profile's MATCH_CUTS for a module
 pub fn profile_match_cuts(profile: &str, module: &str) -> Vec<Rule> {
     tables::PROFILE_MATCH_CUTS
         .iter()
+        .chain(EXTRA_PROFILE_MATCH_CUTS.iter())
         .filter(|(p, _)| *p == profile)
         .flat_map(|(_, mods)| {
             mods.iter()

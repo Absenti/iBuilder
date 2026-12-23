@@ -3,17 +3,20 @@
 //! stub halves yaw and pitch. Its `others` function is the Monolith 2 interval setter of `monolith_fps.REVIEWED`. The rule has `fps_required`: native engine frame targets stay
 //! off unless the stub installs the correction (`ctx.fps_ready`).
 
-use crate::stubs::{RulePort, StubCtx};
+use crate::matching::{Image, MatchError};
+use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::GamePort;
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{self, b, beq, ldrx};
+use ibuilder_a64::bits::rd32;
+use std::collections::BTreeSet;
 
 const RULES: &[(&str, &[RulePort])] = &[(
     "main",
     &[RulePort {
         stub: camera_step,
         find: None,
-        locate: None,
+        locate: Some(locate_bf2_camera_step),
     }],
 )];
 
@@ -36,6 +39,82 @@ pub static PORT_XC2: GamePort = GamePort {
     match_stubs: RULES,
 };
 
+/// `_locate_bf2_camera_step` (engine_patches.py): locate BF2's player camera orbit routine and Monolith interval setter structurally.
+fn locate_bf2_camera_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
+    let img = module.image;
+    let text_end = module.text_end;
+    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
+    starts.sort_unstable();
+    let ends: Vec<i64> = starts.iter().map(|s| module.functions[s]).collect();
+    let fn_of = |addr: i64| -> Option<(i64, i64)> {
+        let i = starts.partition_point(|&s| s <= addr);
+        if i > 0 && starts[i - 1] <= addr && addr < ends[i - 1] {
+            Some((starts[i - 1], ends[i - 1]))
+        } else {
+            None
+        }
+    };
+
+    let needle: [u8; 8] = [0x09, 0x5c, 0x8a, 0x52, 0x00, 0x69, 0x69, 0xbc];
+    let mut hits: Vec<(i64, i64)> = Vec::new();
+    let mut pos = crate::detect::find(img, &needle, 0, text_end);
+    while let Some(p) = pos {
+        let pi = p as i64;
+        if pi % 4 == 0
+            && pi + 40 <= text_end
+            && rd32(img, p + 20) == 0x1e20_0929
+            && rd32(img, p + 24) == 0xbd40_ba60
+            && rd32(img, p + 28) == 0x1e20_2900
+            && rd32(img, p + 32) == 0xbd00_be60
+            && rd32(img, p + 36) == 0x1e21_2000
+            && let Some((fs, _)) = fn_of(pi)
+        {
+            hits.push((fs, pi + 20));
+        }
+        pos = crate::detect::find(img, &needle, pi + 1, text_end);
+    }
+    if hits.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 BF2 camera orbit step, found {}",
+            hits.len()
+        )));
+    }
+    let (orbit_s, step_at) = hits[0];
+
+    let mut callers: BTreeSet<i64> = BTreeSet::new();
+    let n_words = (text_end / 4) as usize;
+    for i in 0..n_words {
+        let w = rd32(img, i * 4);
+        if (w & 0xfc00_0000) == 0x9400_0000 {
+            let mut imm = (w & 0x03ff_ffff) as i64;
+            if imm & (1 << 25) != 0 {
+                imm -= 1 << 26;
+            }
+            let pc = (i as i64) * 4;
+            if pc + (imm << 2) == orbit_s
+                && let Some((cfn_s, _)) = fn_of(pc)
+            {
+                callers.insert(cfn_s);
+            }
+        }
+    }
+    if callers.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 direct caller of BF2 camera orbit, found {}",
+            callers.len()
+        )));
+    }
+
+    let setter_s = crate::detect::monolith::locate_interval_setter(module, None)?;
+    Ok((
+        orbit_s,
+        Found {
+            values: vec![("step_delta", vec![step_at - orbit_s])],
+            others: vec![("Monolith interval setter", setter_s)],
+        },
+    ))
+}
+
 /// Keep the 30 Hz stick sensitivity at the native 60 Hz interval.
 fn camera_step(ctx: &mut StubCtx) -> Res<()> {
     let Some(setter) = ctx.other("Monolith interval setter") else {
@@ -45,7 +124,13 @@ fn camera_step(ctx: &mut StubCtx) -> Res<()> {
     if interval % 8 != 0 {
         return Err(Fail::new("AssertionError"));
     }
-    let angular_step = ctx.base + 0x8b4;
+    let step_delta = ctx
+        .found
+        .as_ref()
+        .and_then(|f| f.get("step_delta"))
+        .map(|v| v[0])
+        .unwrap_or(0x8b4);
+    let angular_step = ctx.base + step_delta;
     ctx.site(angular_step, "2909201e")?; // fmul s9, s9, s0
 
     // Both velocities have already passed through the stick response curve and the configured gain. The camera update's time argument stays at 1/30 s even at 60 Hz.

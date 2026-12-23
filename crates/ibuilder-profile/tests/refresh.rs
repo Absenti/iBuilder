@@ -41,6 +41,8 @@ struct State {
     urls: Vec<String>,
     rate_limited: bool,
     offline: bool,
+    /// the trees API answers `truncated: true`
+    truncated: bool,
     /// this file arrives with one byte changed
     corrupt: Option<String>,
 }
@@ -84,6 +86,10 @@ impl Gh {
     }
 }
 
+/// The trees above the game folders in the fake repository
+const DM_TREE: &str = "d0000000000000000000000000000000000000d0";
+const GAMES_TREE: &str = "9a0000000000000000000000000000000000009a";
+
 fn tree_sha(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut all = Vec::new();
     for (n, b) in files {
@@ -118,21 +124,31 @@ impl Fetcher for Gh {
             if rest == "commits/main" {
                 return reply(200, s.commit.as_bytes());
             }
+            if let Some(tree) = rest.strip_prefix("git/trees/") {
+                let folder = |path: &str, sha: &str| serde_json::json!({"path": path, "mode": "040000", "type": "tree", "sha": sha});
+                let entries: Vec<serde_json::Value> = if tree == s.commit {
+                    vec![folder("docs", GAMES_TREE), folder("dm", DM_TREE)]
+                } else if tree == DM_TREE {
+                    vec![folder("games", GAMES_TREE)]
+                } else if tree == GAMES_TREE {
+                    let blob =
+                        serde_json::json!({"path": "README.md", "type": "blob", "sha": DM_TREE});
+                    s.games
+                        .iter()
+                        .map(|(id, f)| folder(id, &tree_sha(f)))
+                        .chain([blob])
+                        .collect()
+                } else {
+                    return reply(404, b"{\"message\":\"Not Found\"}");
+                };
+                let v = serde_json::json!({"sha": tree, "tree": entries, "truncated": s.truncated});
+                return reply(200, v.to_string().as_bytes());
+            }
             let want = format!("?ref={}", s.commit);
             if let Some(path) = rest
                 .strip_prefix("contents/dm/games")
                 .and_then(|r| r.strip_suffix(want.as_str()))
             {
-                if path.is_empty() {
-                    let v: Vec<serde_json::Value> = s
-                        .games
-                        .iter()
-                        .map(|(id, f)| {
-                            serde_json::json!({"name": id, "type": "dir", "sha": tree_sha(f), "size": 0})
-                        })
-                        .collect();
-                    return reply(200, serde_json::to_string(&v).unwrap().as_bytes());
-                }
                 let id = path.trim_start_matches('/');
                 return match s.games.get(id) {
                     None => reply(404, b"{\"message\":\"Not Found\"}"),
@@ -279,13 +295,15 @@ fn a_bundled_game_gets_the_newer_seed_list_and_only_that() {
         OLD_SEED
     );
     assert!(!w.d.join("profiles-cache").exists());
-    // the requests: the commit, dm/games, the chain header, the game's folder, the one table. Nothing for README.md or patches.py.
+    // the requests: the commit, the trees down to dm/games, the chain header, the game's folder, the one table. Nothing for README.md or patches.py.
     let c = w.gh.commit();
     assert_eq!(
         w.gh.asked(),
         vec![
             format!("{API}/repos/seedds/nxnative/commits/main"),
-            format!("{API}/repos/seedds/nxnative/contents/dm/games?ref={c}"),
+            format!("{API}/repos/seedds/nxnative/git/trees/{c}"),
+            format!("{API}/repos/seedds/nxnative/git/trees/{DM_TREE}"),
+            format!("{API}/repos/seedds/nxnative/git/trees/{GAMES_TREE}"),
             format!("{RAW}/seedds/nxnative/{c}/dm/gfx/nvn/dmsh_chain.h"),
             format!("{API}/repos/seedds/nxnative/contents/dm/games/{BUNDLED}?ref={c}"),
             format!("{RAW}/seedds/nxnative/{c}/dm/games/{BUNDLED}/pso_manifest.tsv"),
@@ -415,7 +433,7 @@ fn a_day_gates_every_game_and_the_commit_gates_the_rest() {
     w.gh.push_commit(2);
     let rep = w.pass(&[BUNDLED], T0 + 3 * DAY, false);
     let asked = w.gh.asked();
-    assert!(asked.iter().any(|u| u.contains("contents/dm/games?ref=")));
+    assert!(asked.iter().any(|u| u.ends_with(GAMES_TREE)));
     assert!(
         !asked
             .iter()
@@ -931,4 +949,44 @@ fn the_status_for_settings_names_the_last_comparison_and_commit() {
     assert_eq!(s["last_changed_commit"], w.gh.commit());
     assert_eq!(s["refreshed"][0]["files"][0], "pso_manifest.tsv");
     let _ = SCHEMA_KEYS.len();
+}
+
+/// C-5.3: every game folder is looked at, however many there are; a listing cut short is an error, not « up to date »; the index an earlier version left cut at 1,000 games is asked again.
+#[test]
+fn every_game_of_a_large_repository_is_looked_at() {
+    let w = newer_seed_world("refresh-large");
+    // BUNDLED sorts after the first thousand names
+    for i in 0..1200u32 {
+        w.gh.set_game(&format!("00000000{i:08X}"), &[("game.tsv", b"x")]);
+    }
+    w.gh.with(|s| s.truncated = true);
+    let rep = w.pass(&[BUNDLED], T0, true);
+    assert!(
+        rep.error
+            .as_deref()
+            .is_some_and(|e| e.contains("cut short")),
+        "{rep:?}"
+    );
+    w.gh.with(|s| s.truncated = false);
+
+    // the index of the contents API: this very commit, its first 1,000 games
+    let cut = ibuilder_profile::refresh::Index {
+        git_ref: w.up().git_ref,
+        commit: w.gh.commit(),
+        fetched_unix: T0,
+        chain: String::new(),
+        games: (0..1000u32)
+            .map(|i| (format!("00000000{i:08X}"), w.gh.commit()))
+            .collect(),
+    };
+    write(
+        w.root().join(ibuilder_profile::refresh::INDEX),
+        cut.to_text(),
+    );
+    let rep = w.pass(&[BUNDLED], T0 + 60, true);
+    assert!(
+        matches!(World::outcome(&rep, BUNDLED), Outcome::Updated(..)),
+        "{:?}",
+        rep.games
+    );
 }

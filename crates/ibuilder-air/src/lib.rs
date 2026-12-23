@@ -78,7 +78,7 @@ pub struct TranslateOptions {
     /// `constant dm_border_t* dm_border`, and optional `dm_border_off [[function_constant(216)]]`.
     pub enable_border_emu: bool,
     /// When true on Fragment shaders with float4 color outputs, emit `dm_blend [[buffer(28)]]`
-    /// and optional `dm_blend_off [[function_constant(217)]]` (`blend_zero` + `dm_rop`).
+    /// and optional `dm_bz_fc [[function_constant(217)]]` / `dm_rop_fc [[function_constant(221)]]` (`blend_zero` + `dm_rop`).
     pub enable_blend_zero: bool,
     /// When `Some(n)` in ArgumentBuffer mode, fail translation (fallback) unless `spvDescriptorSetBuffer0`
     /// has exactly `n` 8-byte slots (prevents `nvn_mtl.m` `MDIE` `encodedLength != 8 * (max_aid + 1)`).
@@ -1498,7 +1498,7 @@ pub fn oracle_verify_render_textured(
     }
 }
 
-/// Verifies a `.metallib` by specializing optional FCs (empty CV + `dm_border_off`/`dm_blend_off`/`dm_pool_mark_off` = YES),
+/// Verifies a `.metallib` by specializing optional FCs (empty CV, then the host's: see gpu_oracle.mm),
 /// optionally checking `newArgumentEncoderWithBufferIndex:0.encodedLength`, and compiling a real Metal PSO.
 #[cfg(target_os = "macos")]
 pub fn oracle_verify_pso(
@@ -3396,6 +3396,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         )
         .unwrap();
         oracle_verify_pso(&lib_full, "main0", Some(40)).unwrap();
+        assert!(has_constant(&lib_full, "dm_bz_fc") && has_constant(&lib_full, "dm_rop_fc"));
 
         // Mismatched expected_argbuf0_slots must reject cleanly (prevents nvn_mtl.m MDIE)
         assert!(
@@ -6098,6 +6099,420 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         )
         .unwrap();
         oracle_load_metallib(&air_lib, "main0", false).unwrap();
+    }
+
+    /// A fragment shader over a texture, its uv in `%31` and a condition true for odd columns in `%53`, whose blocks after
+    /// the entry block's instructions are `body`. Ids 60 and up are the body's.
+    fn kill_module(body: &[Vec<u32>]) -> Vec<u8> {
+        let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 100, 0];
+        let ext = [vec![1], spv_str_words("GLSL.std.450")].concat();
+        for i in [
+            spv_ins(17, &[1]),
+            spv_ins(11, &ext),
+            spv_ins(14, &[0, 1]),
+            spv_entry_point(4, 2, "main", &[3, 4]),
+            spv_ins(16, &[2, 7]),
+            spv_ins(71, &[3, 30, 0]),
+            spv_ins(71, &[4, 30, 0]),
+            spv_ins(71, &[5, 34, 0]),
+            spv_ins(71, &[5, 33, 0]),
+            spv_ins(71, &[6, 34, 0]),
+            spv_ins(71, &[6, 33, 1]),
+            spv_ins(19, &[10]),                        // void
+            spv_ins(33, &[11, 10]),                    // fn()
+            spv_ins(20, &[12]),                        // bool
+            spv_ins(22, &[14, 32]),                    // float
+            spv_ins(23, &[15, 14, 2]),                 // float2
+            spv_ins(23, &[16, 14, 4]),                 // float4
+            spv_ins(25, &[17, 14, 1, 0, 0, 0, 1, 0]),  // texture2d<float>
+            spv_ins(26, &[18]),                        // sampler
+            spv_ins(27, &[19, 17]),                    // SampledImage
+            spv_ins(32, &[20, 1, 15]),                 // Input float2
+            spv_ins(32, &[21, 3, 16]),                 // Output float4
+            spv_ins(32, &[22, 0, 17]),                 // tex
+            spv_ins(32, &[23, 0, 18]),                 // smp
+            spv_ins(43, &[14, 24, 32.0f32.to_bits()]), // 32.0
+            spv_ins(43, &[14, 25, 0.5f32.to_bits()]),  // 0.5
+            spv_ins(43, &[14, 26, 4.0f32.to_bits()]),  // 4.0
+            spv_ins(43, &[14, 28, 0]),                 // 0.0
+            spv_ins(44, &[16, 27, 25, 25, 25, 25]),    // float4(0.5)
+            spv_ins(59, &[20, 3, 1]),
+            spv_ins(59, &[21, 4, 3]),
+            spv_ins(59, &[22, 5, 0]),
+            spv_ins(59, &[23, 6, 0]),
+            spv_ins(54, &[10, 2, 0, 11]),
+            spv_ins(248, &[30]),
+            spv_ins(61, &[15, 31, 3]),         // uv
+            spv_ins(81, &[14, 50, 31, 0]),     // uv.x
+            spv_ins(133, &[14, 51, 50, 24]),   // * 32
+            spv_ins(12, &[14, 52, 1, 10, 51]), // Fract
+            spv_ins(190, &[12, 53, 52, 25]),   // >= 0.5
+        ] {
+            w.extend(i);
+        }
+        body.iter().for_each(|i| w.extend(i));
+        w.extend(spv_ins(56, &[]));
+        spv_to_bytes(&w)
+    }
+
+    /// `out = tex.sample(smp, uv * (4 * tex.sample(smp, uv, level(0)).x))`: mip 2 of the texture (level 0 is 1.0), from
+    /// derivatives of a value which only a pixel still running has.
+    fn sample_and_return(first_id: u32) -> Vec<Vec<u32>> {
+        let i = first_id;
+        vec![
+            spv_ins(61, &[17, i, 5]),
+            spv_ins(61, &[18, i + 1, 6]),
+            spv_ins(86, &[19, i + 2, i, i + 1]),
+            spv_ins(88, &[16, i + 3, i + 2, 31, 2, 28]), // Lod 0
+            spv_ins(81, &[14, i + 4, i + 3, 0]),
+            spv_ins(133, &[14, i + 5, 26, i + 4]),
+            spv_ins(142, &[15, i + 6, 31, i + 5]),
+            spv_ins(87, &[16, i + 7, i + 2, i + 6]),
+            spv_ins(62, &[4, i + 7]),
+            spv_ins(253, &[]),
+        ]
+    }
+
+    /// `if (odd) { if (odd) <arm 0> else <arm 1> }`: the inner merge block (43) is OpUnreachable, 40 the outer one.
+    fn both_arms_kill(arms: [Vec<Vec<u32>>; 2]) -> Vec<Vec<u32>> {
+        let [yes, no] = arms;
+        [
+            vec![
+                spv_ins(247, &[40, 0]),
+                spv_ins(250, &[53, 38, 40]),
+                spv_ins(248, &[38]),
+                spv_ins(247, &[43, 0]),
+                spv_ins(250, &[53, 41, 42]),
+                spv_ins(248, &[41]),
+            ],
+            yes,
+            vec![spv_ins(248, &[42])],
+            no,
+            vec![spv_ins(248, &[43]), spv_ins(255, &[]), spv_ins(248, &[40])],
+        ]
+        .concat()
+    }
+
+    fn kill_options() -> TranslateOptions {
+        TranslateOptions {
+            platform: TargetPlatform::MacOS,
+            min_major: 14,
+            min_minor: 0,
+            ..Default::default()
+        }
+    }
+
+    /// Every second pixel of each quad is discarded before a texture is sampled: the other two take their mip level from
+    /// it, so it has to go on as a helper, as after MSL's `discard_fragment()`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_discarded_pixel_still_gives_its_quad_the_derivatives_of_a_later_sample() {
+        let ref_vs = r#"#include <metal_stdlib>
+using namespace metal;
+struct main0_in { float4 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };
+struct main0_out { float4 gl_Position [[position]]; float2 v_uv [[user(locn0)]]; };
+vertex main0_out main0(main0_in in [[stage_in]]) { return { in.pos, in.uv }; }
+"#;
+        let ref_ps = r#"#include <metal_stdlib>
+using namespace metal;
+struct main0_in { float2 v_uv [[user(locn0)]]; };
+fragment float4 main0(main0_in in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(1)]]) {
+    if (fract(in.v_uv.x * 32.0) >= 0.5) discard_fragment();
+    return t.sample(s, in.v_uv * (4.0 * t.sample(s, in.v_uv, level(0.0)).x));
+}
+"#;
+        let direct = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..kill_options()
+        };
+        let vs = translate_spirv(&build_test_spv_vertex(), &direct).unwrap();
+        // the kill in the `if` itself, then behind an inner `if` whose merge block it is
+        let plain = vec![
+            spv_ins(247, &[40, 0]),
+            spv_ins(250, &[53, 38, 40]),
+            spv_ins(248, &[38]),
+            spv_ins(252, &[]),
+            spv_ins(248, &[40]),
+        ];
+        let nested = vec![
+            spv_ins(247, &[40, 0]),
+            spv_ins(250, &[53, 38, 40]),
+            spv_ins(248, &[38]),
+            spv_ins(184, &[12, 60, 52, 25]),
+            spv_ins(247, &[42, 0]),
+            spv_ins(250, &[60, 41, 42]),
+            spv_ins(248, &[41]),
+            spv_ins(249, &[42]),
+            spv_ins(248, &[42]),
+            spv_ins(252, &[]),
+            spv_ins(248, &[40]),
+        ];
+        // both arms of an inner `if` kill: its own merge block is not reached
+        let both = both_arms_kill([vec![spv_ins(252, &[])], vec![spv_ins(252, &[])]]);
+        for head in [plain, nested, both] {
+            let spv = kill_module(&[head, sample_and_return(70)].concat());
+            let ps = translate_spirv(&spv, &direct).unwrap();
+            oracle_verify_render_textured(&vs, &ps, ref_vs, ref_ps, false, None).unwrap();
+        }
+    }
+
+    /// What a discarded pixel goes on to has to exist: a merge block (its phi takes undef from the new edge), or the end
+    /// of the shader. A kill straight in a loop, and a value of the other arm used after the `if`, keep the .metal.
+    #[test]
+    fn a_kill_goes_on_at_a_merge_block_or_the_shader_is_refused() {
+        let kill_if = |after: Vec<Vec<u32>>| {
+            let head = vec![
+                spv_ins(247, &[40, 0]),
+                spv_ins(250, &[53, 38, 39]),
+                spv_ins(248, &[38]),
+                spv_ins(252, &[]),
+                spv_ins(248, &[39]),
+                spv_ins(129, &[16, 60, 27, 27]), // 0.5 + 0.5, in the arm that goes on
+                spv_ins(249, &[40]),
+                spv_ins(248, &[40]),
+            ];
+            translate_spirv(&kill_module(&[head, after].concat()), &kill_options())
+        };
+        let store = |v: u32| vec![spv_ins(62, &[4, v]), spv_ins(253, &[])];
+        let phi = kill_if([vec![spv_ins(245, &[16, 61, 60, 39])], store(61)].concat()).unwrap();
+        #[cfg(target_os = "macos")]
+        oracle_load_metallib(&phi, "main0", false).unwrap();
+        assert!(!phi.is_empty());
+        kill_if(store(27)).unwrap();
+        let e = kill_if(store(60)).unwrap_err();
+        assert!(e.contains("beside an OpKill"), "{e}");
+
+        // both arms end the shader
+        let ends = [
+            vec![
+                spv_ins(247, &[40, 0]),
+                spv_ins(250, &[53, 38, 39]),
+                spv_ins(248, &[38]),
+                spv_ins(252, &[]),
+                spv_ins(248, &[39]),
+            ],
+            store(27),
+            vec![spv_ins(248, &[40]), spv_ins(255, &[])],
+        ]
+        .concat();
+        translate_spirv(&kill_module(&ends), &kill_options()).unwrap();
+        // no `if` around it
+        translate_spirv(&kill_module(&[spv_ins(252, &[])]), &kill_options()).unwrap();
+
+        let in_loop = [
+            spv_ins(249, &[41]),
+            spv_ins(248, &[41]),
+            spv_ins(246, &[44, 43, 0]),
+            spv_ins(250, &[53, 42, 44]),
+            spv_ins(248, &[42]),
+            spv_ins(252, &[]),
+            spv_ins(248, &[43]),
+            spv_ins(249, &[41]),
+            spv_ins(248, &[44]),
+            spv_ins(253, &[]),
+        ];
+        let e = translate_spirv(&kill_module(&in_loop), &kill_options()).unwrap_err();
+        assert!(e.contains("loop body"), "{e}");
+    }
+
+    /// No arm of the inner `if` goes on, so its merge block ends in OpUnreachable: a discarded pixel goes on after the `if`
+    /// around it, not out of the shader, and when a loop is around it the shader is refused.
+    #[test]
+    fn a_kill_climbs_out_of_an_if_that_nothing_leaves() {
+        let kill = || vec![spv_ins(252, &[])];
+        // what the kill has to become: written by hand it is no valid SPIR-V (a branch out of two constructs), hence `super::`
+        let demote_to_40 = || vec![spv_ins(5380, &[]), spv_ins(249, &[40])];
+        let lowered = |head: Vec<Vec<u32>>| {
+            let body = [head, sample_and_return(70)].concat();
+            super::translate_spirv(&kill_module(&body), &kill_options()).unwrap()
+        };
+        let translate = |head: Vec<Vec<u32>>| {
+            let body = [head, sample_and_return(70)].concat();
+            translate_spirv(&kill_module(&body), &kill_options())
+        };
+        assert!(
+            translate(both_arms_kill([kill(), kill()])).unwrap()
+                == lowered(both_arms_kill([demote_to_40(), demote_to_40()]))
+        );
+
+        // the merge block has a phi before its OpUnreachable
+        let with_phi = |yes: Vec<Vec<u32>>| {
+            let mut head = both_arms_kill([yes, vec![spv_ins(249, &[43])]]);
+            let end = head.iter().position(|i| *i == spv_ins(255, &[])).unwrap();
+            head.insert(end, spv_ins(245, &[16, 60, 27, 42]));
+            head
+        };
+        assert!(translate(with_phi(kill())).unwrap() == lowered(with_phi(demote_to_40())));
+
+        // for (;;) { if (odd) discard; else break; }
+        let in_loop = [
+            spv_ins(249, &[41]),
+            spv_ins(248, &[41]),
+            spv_ins(246, &[40, 46, 0]),
+            spv_ins(249, &[42]),
+            spv_ins(248, &[42]),
+            spv_ins(247, &[45, 0]),
+            spv_ins(250, &[53, 43, 44]),
+            spv_ins(248, &[43]),
+            spv_ins(252, &[]),
+            spv_ins(248, &[44]),
+            spv_ins(249, &[40]),
+            spv_ins(248, &[45]),
+            spv_ins(255, &[]),
+            spv_ins(248, &[46]),
+            spv_ins(249, &[41]),
+            spv_ins(248, &[40]),
+        ];
+        let e = translate(in_loop.to_vec()).unwrap_err();
+        assert!(e.contains("loop body"), "{e}");
+
+        // cut after the merge block's label (no valid SPIR-V: `super::`)
+        let cut = [
+            spv_ins(247, &[40, 0]),
+            spv_ins(250, &[53, 38, 40]),
+            spv_ins(248, &[38]),
+            spv_ins(252, &[]),
+            spv_ins(248, &[40]),
+        ];
+        let mut spv = kill_module(&cut);
+        spv.truncate(spv.len() - 4); // OpFunctionEnd
+        let e = super::translate_spirv(&spv, &kill_options()).unwrap_err();
+        assert!(e.contains("no terminator"), "{e}");
+    }
+
+    /// Whether the library lists the function constant `name`: the host sets a constant by its name.
+    fn has_constant(lib: &[u8], name: &str) -> bool {
+        lib.windows(name.len()).any(|w| w == name.as_bytes())
+    }
+
+    /// `cp_s0[i] = i + before < total ? i + 100 : dmsh_sparse_storage_load(i, page table, 7)`, `before` and `total` from
+    /// the table of lengths `cp_c27`; `paged`: the page table is the table's row 16, as for a buffer of an NVN slot.
+    /// `untested`: another buffer is written without a test.
+    fn bounded_storage_module(paged: bool, untested: bool) -> Vec<u8> {
+        let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 80, 0];
+        let name = |id: u32, s: &str| spv_ins(5, &[vec![id], spv_str_words(s)].concat());
+        for i in [
+            spv_ins(17, &[1]),
+            spv_ins(14, &[0, 1]),
+            spv_entry_point(5, 2, "main", &[3]),
+            spv_ins(16, &[2, 17, 1, 1, 1]), // LocalSize
+            name(5, "cp_c27"),
+            name(6, "cp_s0"),
+            name(8, "cp_s1"),
+            name(7, "dmsh_sparse_storage_load"),
+            spv_ins(71, &[3, 11, 28]), // GlobalInvocationId
+            spv_ins(71, &[20, 6, 16]),
+            spv_ins(71, &[21, 2]),
+            spv_ins(72, &[21, 0, 35, 0]),
+            spv_ins(71, &[22, 6, 4]),
+            spv_ins(71, &[23, 3]),
+            spv_ins(72, &[23, 0, 35, 0]),
+            spv_ins(71, &[5, 34, 0]),
+            spv_ins(71, &[5, 33, 0]),
+            spv_ins(71, &[6, 34, 0]),
+            spv_ins(71, &[6, 33, 1]),
+            spv_ins(71, &[8, 34, 0]),
+            spv_ins(71, &[8, 33, 2]),
+            spv_ins(19, &[10]),                     // void
+            spv_ins(33, &[11, 10]),                 // fn()
+            spv_ins(20, &[12]),                     // bool
+            spv_ins(21, &[13, 32, 0]),              // uint
+            spv_ins(23, &[14, 13, 3]),              // uint3
+            spv_ins(23, &[15, 13, 4]),              // uint4
+            spv_ins(23, &[16, 13, 2]),              // uint2
+            spv_ins(43, &[13, 17, 0]),              // 0
+            spv_ins(43, &[13, 18, 1]),              // 1
+            spv_ins(43, &[13, 19, 16]),             // 16
+            spv_ins(43, &[13, 24, 7]),              // 7
+            spv_ins(43, &[13, 25, 100]),            // 100
+            spv_ins(43, &[13, 26, 80]),             // 80
+            spv_ins(44, &[15, 27, 17, 17, 17, 17]), // uint4(0)
+            spv_ins(28, &[20, 15, 26]),             // uint4[80]
+            spv_ins(30, &[21, 20]),                 // the table
+            spv_ins(29, &[22, 13]),                 // uint[]
+            spv_ins(30, &[23, 22]),                 // a storage buffer
+            spv_ins(32, &[30, 1, 14]),              // Input uint3
+            spv_ins(32, &[31, 2, 21]),              // the table
+            spv_ins(32, &[32, 2, 23]),              // a storage buffer
+            spv_ins(32, &[33, 2, 13]),              // uint
+            spv_ins(32, &[34, 2, 15]),              // uint4
+            spv_ins(33, &[35, 13, 13, 16, 16, 13]), // uint(uint, uint2, uint2, uint)
+            spv_ins(59, &[30, 3, 1]),
+            spv_ins(59, &[31, 5, 2]),
+            spv_ins(59, &[32, 6, 2]),
+            spv_ins(59, &[32, 8, 2]),
+            spv_ins(54, &[10, 2, 0, 11]),
+            spv_ins(248, &[40]),
+            spv_ins(61, &[14, 41, 3]),
+            spv_ins(81, &[13, 42, 41, 0]), // i
+            spv_ins(65, &[33, 43, 5, 17, 17, 17]),
+            spv_ins(61, &[13, 44, 43]), // before
+            spv_ins(65, &[33, 45, 5, 17, 17, 18]),
+            spv_ins(61, &[13, 46, 45]), // total
+            spv_ins(128, &[13, 47, 42, 44]),
+            spv_ins(176, &[12, 48, 47, 46]), // i + before < total
+        ] {
+            w.extend(i);
+        }
+        if paged {
+            w.extend(spv_ins(65, &[34, 49, 5, 17, 19]));
+            w.extend(spv_ins(61, &[15, 50, 49]));
+        }
+        let page = if paged { 50 } else { 27 };
+        w.extend(spv_ins(79, &[16, 51, page, page, 0, 1]));
+        w.extend(spv_ins(79, &[16, 52, page, page, 2, 3]));
+        w.extend(spv_ins(57, &[13, 53, 7, 42, 51, 52, 24]));
+        w.extend(spv_ins(128, &[13, 54, 42, 25])); // i + 100
+        w.extend(spv_ins(169, &[13, 55, 48, 54, 53]));
+        w.extend(spv_ins(65, &[33, 56, 6, 17, 42]));
+        w.extend(spv_ins(62, &[56, 55]));
+        if untested {
+            w.extend(spv_ins(65, &[33, 57, 8, 17, 42]));
+            w.extend(spv_ins(62, &[57, 55]));
+        }
+        for i in [
+            spv_ins(253, &[]),
+            spv_ins(56, &[]),
+            spv_ins(54, &[13, 7, 0, 35]),
+            spv_ins(55, &[13, 60]),
+            spv_ins(55, &[16, 61]),
+            spv_ins(55, &[16, 62]),
+            spv_ins(55, &[13, 63]),
+            spv_ins(248, &[64]),
+            spv_ins(128, &[13, 65, 60, 63]), // i + 7
+            spv_ins(254, &[65]),
+            spv_ins(56, &[]),
+        ] {
+            w.extend(i);
+        }
+        spv_to_bytes(&w)
+    }
+
+    /// The host turns the tests of the storage lengths off (dm_sb_fits) in every shader that lists the constant, but only
+    /// keeps count of what it bound when all the bounded buffers are of NVN slots: another shader must not list it.
+    #[test]
+    fn storage_length_tests_go_off_only_when_the_host_counts_every_buffer() {
+        let direct = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..kill_options()
+        };
+        let lib = translate_spirv(&bounded_storage_module(true, false), &direct).unwrap();
+        assert!(has_constant(&lib, "dm_sb_fits") && has_constant(&lib, "dm_sparse_off"));
+        #[cfg(target_os = "macos")]
+        {
+            oracle_verify_pso(&lib, "main0", None).unwrap();
+            // none set: the test and the page table's read are there
+            let mut table = vec![0u32; 320];
+            (table[0], table[1]) = (1, 3);
+            let out =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &table, 4, 4);
+            assert_eq!(out.unwrap(), [100, 101, 9, 10]);
+        }
+        for (paged, untested) in [(false, false), (true, true)] {
+            let lib = translate_spirv(&bounded_storage_module(paged, untested), &direct).unwrap();
+            assert!(!has_constant(&lib, "dm_sb_fits"), "{paged} {untested}");
+            assert!(has_constant(&lib, "dm_sparse_off"));
+        }
     }
 
     #[cfg(target_os = "macos")]

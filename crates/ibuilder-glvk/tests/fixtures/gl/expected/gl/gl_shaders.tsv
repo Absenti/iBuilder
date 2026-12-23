@@ -1,17 +1,38 @@
-# GL shader ABI 2
-# GL shaders (dm/gfx/tools/gl_shaders.py): key = sha256(GLSL source)[:16], Metal function gl_<key>_v / gl_<key>_f; a: vertex inputs, u: default uniform block members (offset:type:count:stride), r: argument buffer (slot:count), b: the block (id:size), n: named blocks (name=id:size), t: combined samplers (texture-id:sampler-id:type), o: fragment outputs
-# Glslang Version: 11:16.6.0; spirv-cross Git commit: vulkan-sdk-1.4.363.0+ Timestamp: 2026-09-16T11:27:19
+# GL shader ABI 5
+# GL shaders (dm/gfx/tools/gl_shaders.py): key = sha256(GLSL source)[:16], Metal function gl_<key>_v / gl_<key>_f; a: vertex inputs, u: default uniform block members (offset:type:count:stride), r: argument buffer (slot:count), b: the block (id:size), n: named blocks (name=id:size), m: their members (name=block id:offset:type:count:array stride:matrix stride:row major), t: combined samplers (texture-id:sampler-id:type), o: fragment outputs, d: optional fragment depth
+# Glslang Version: 11:16.6.0; spirv-cross Git commit: 41c2648 Timestamp: 2026-12-04T12:24:42
+0150adb1d436721a	frag	r:0:2 o:color=0 t:FOWTexture=0:1:sampler2D:6	/nv/empty450.frag
 044b93e254f8c319	frag	r:0:3 o:dm_FragColor=0 b:2:32 u:_fa_=0:vec4:2:16 t:samp0=0:1:sampler2D	/doom/d.frag
 1a592aedeb3b04e4	vert	r:0:1 a:uv=1:vec2 a:col=2:vec4 a:pos=0:vec3 b:0:64 u:mvp=0:mat4:0:0	/legacy/l.vert
+249efef64ce22965	frag	r:0:2 o:gm_FragColor=0 t:gm_BaseTexture=0:1:sampler2D	/gm/game.win:SHDR#0
 30da25c68ea3b458	vert	r:-1:0 a:position=0:vec4	/glsl/g.glsl
 41646f8cb74b3475	vert	r:0:1 a:a_uv=1:vec2 a:a_pos=0:vec4 b:0:128 u:u_mvp=0:mat4:0:0	/mvgl/sh.mvgl:shader\m_vp.shad
+4ce7dee0d3fe013d	frag	r:0:4 o:color=0 n:Uninst=0:224:5 m:mtxPVW=0:0:mat4:0:0:16:0 m:rm3=0:64:mat3:0:0:16:1 m:arr=0:112:vec4:3:16:0:0 m:flag=0:160:bool:0:0:0:0 m:pair.a=0:176:float:0:0:0:0 m:pair.b=0:184:vec2:0:0:0:0 n:BlockA=1:128 m:BlockA.shared_m=1:0:mat4:0:0:16:1 m:BlockA.m3x4=1:64:mat3x4:0:0:16:1 n:BlockB=2:64:7 m:BlockB.shared_m=2:0:mat4:0:0:16:0 n:Tight=3:40 m:m2=3:0:mat2:0:0:8:0 m:m2x3r=3:16:mat2x3:0:0:8:1	/nv/blocks450.frag
+673c8f12beec1325	frag	r:-1:0 o:gm_FragColor=0	/nv/clash120.frag
+69698c3ae853565b	frag	r:0:1 o:color=0 b:0:64 u:lights[0].color=0:vec4:0:0 u:lights[0].enabled=16:bool:0:0 u:lights[1].color=32:vec4:0:0 u:lights[1].enabled=48:bool:0:0	/nv/lights320.frag
+6d47fb5642343044	frag	r:-1:0 o:gl_FragColor=0	/nv/output300.frag
 72b00bdada96db6d	frag	r:0:3 o:gm_FragColor=0 b:0:32 u:flip=0:bool:0:0 u:tint=16:vec4:0:0 t:texture=1:2:sampler2D	/es/a.frag
+74c466308757aaf8	frag	r:-1:0 o:gm_FragColor=0	/gm/game.win:SHDR#1
 7530c127aa3f9d0e	frag	r:0:3 o:o_color=0 b:2:16 u:u_tint=0:vec4:0:0 t:u_diffuse=0:1:sampler2D	/mvgl/sh.mvgl:shader\m_fp.shad
 777a384290159166	vert	r:0:1 a:a_texcoord=1:vec2 a:a_position=0:vec4 b:0:64 u:u_matrix=0:mat4:0:0	/dup/a.vert
 7b0ad52a20755ac7	frag	r:-1:0 o:gm_FragColor=0	/gdx/x.fs
 81bf59c0227e1b16	frag	r:0:5 o:o_color=0 b:2:8 u:u_off=0:ivec2:0:0 t:u_tex=0:1:sampler2D:2 t:u_t2=3:4:sampler2D	/es3/s.frag
+8205526a112b6af8	vert	r:0:1 a:p=0:vec4 b:0:176 u:bones=0:mat4x3:2:64 u:world=128:mat3x4:0:0	/nv/mat450.vert
+8457361936ad4a41	vert	r:0:1 a:a_pos=0:vec4 b:0:64 u:u_proj=0:mat4:0:0	/nv/legacy110.vert
 8addd60289f5dd51	vert	r:0:1 a:a_nrm=1:vec3 a:a_pos=0:vec3 b:0:136 u:u_LightEnv.m_dirLights.dir=0:vec3:2:16 u:u_LightEnv.m_dirLights.color=32:vec4:0:0 u:u_LightEnv.m_ambient=48:float:0:0 u:u_weights=64:float:4:16 u:u_on=128:bool:0:0	/es3/s.vert
+8b534d4d0876200b	frag	r:0:2 o:gm_FragColor=0 t:u_shadow=0:1:sampler2D	/nv/shadow110.frag
+9574cf67ab3fc394	frag	r:0:7 o:color=0 b:0:8 u:step_=0:ivec2:0:0 t:s1=1:2:sampler1D t:s1a=3:4:sampler1DArray t:s2=5:6:sampler2D	/nv/offset450.frag
+95dc7ed74e835caf	frag	r:0:2 o:gm_FragColor=0 t:t=0:1:sampler2D	/nv/precision100.frag
 a227d5831b8edf7a	frag	r:0:2 o:dm_LegacyFragData0=0 o:dm_LegacyFragData1=1 t:tex=0:1:sampler2D	/legacy/l.frag
 a8ce72e1394a1499	vert	r:-1:0 a:p=0:vec4	main.nso#0
 ab3f3e94cf0d3ad9	vert	r:0:1 a:a_color=1:vec4 a:a_position=0:vec4 b:0:64 u:u_projTrans=0:mat4:0:0	/gdx/x.vs
-cde7362aed88dcf2	vert	r:0:1 a:attr_Vertex=0:vec4 a:attr_Color=1:vec4 n:matrices_ubo=0:128	/doom/d.vert
+abf5877d3c15dd7c	frag	r:0:4 o:gm_FragColor=0 t:tex=0:1:sampler2D t:sky=2:3:samplerCube	/nv/lodext100.frag
+b133f9488ccc643d	frag	r:0:9 o:color=0 b:0:8 u:step_=0:ivec2:0:0 t:tex=1:2:sampler2D t:arr=3:4:sampler2DArray t:t2=5:6:sampler2D t:sh=7:8:sampler2D	/nv/fxaa320.frag
+bb7c4c74a0a6cd2a	vert	r:0:1 a:position=0:vec4 c:1 b:0:32 u:planes=0:vec4:2:16	/nv/clip450.vert
+c7f81d0a9d409eea	frag	r:0:1 o:color=0 d:1 b:0:4 u:on=0:bool:0:0	/nv/depth320.frag
+cde7362aed88dcf2	vert	r:0:1 a:attr_Vertex=0:vec4 a:attr_Color=1:vec4 n:matrices_ubo=0:128 m:matrices=0:0:vec4:8:16:0:0	/doom/d.vert
+d493121169cc00f2	vert	r:0:1 a:position=0:vec4 c:1 b:0:16 u:plane=0:vec4:0:0	/nv/clip1.vert
+d9de59e733dae1f5	frag	r:0:2 o:c=0 t:tex=0:1:sampler2D	/nv/rect320.frag
+e01d81253bc9802c	vert	r:-1:0 a:pos=0:vec4	/nv/depth320.glsl
+e8c68ecd6f87de19	vert	r:0:1 a:in_Position=0:vec3 a:in_TextureCoord=1:vec2 b:0:320 u:gm_Matrices=0:mat4:5:64	/gm/game.win:SHDR#0
+f7c7a2d8ce4acfd4	vert	r:0:1 a:pos=0:vec2 b:0:64 u:m=0:mat4:0:0	/nv/helpers100.vert

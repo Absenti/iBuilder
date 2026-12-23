@@ -304,7 +304,46 @@ fn xz_extent(d: &[u8], cap: usize) -> R<(usize, usize)> {
             break;
         }
         let start = pos;
-        pos += (h + 1) * 4;
+        let header_end = pos + (h + 1) * 4;
+        if header_end > d.len() {
+            return Err(Bad);
+        }
+        let body_end = header_end - 4;
+        let mut hp = start + 1;
+        let flags = at(hp)?;
+        hp += 1;
+        if flags & 0x3c != 0 {
+            return Err(Bad);
+        }
+        let num_filters = (flags & 0x03) + 1;
+        if flags & 0x40 != 0 {
+            vli(&d[..body_end], &mut hp)?;
+        }
+        if flags & 0x80 != 0 {
+            let unpacked = vli(&d[..body_end], &mut hp)?;
+            if unpacked > (cap - total) as u64 {
+                return Err(Cap);
+            }
+        }
+        for _ in 0..num_filters {
+            let filter_id = vli(&d[..body_end], &mut hp)?;
+            let prop_size = vli(&d[..body_end], &mut hp)?;
+            if prop_size > (body_end - hp) as u64 {
+                return Err(Bad);
+            }
+            if filter_id != 0x21 || prop_size != 1 {
+                return Err(Bad);
+            }
+            // the LZMA2 dictionary size, 40 at most; not a memory limit: `lzma-rs` allocates none, it reads back in its own output, which `cap` bounds
+            if d[hp] > 40 {
+                return Err(Bad);
+            }
+            hp += 1;
+        }
+        if d[hp..body_end].iter().any(|&b| b != 0) {
+            return Err(Bad);
+        }
+        pos = header_end;
         loop {
             let s = at(pos)?;
             let (head, packed, raw) = match s {
@@ -324,10 +363,10 @@ fn xz_extent(d: &[u8], cap: usize) -> R<(usize, usize)> {
                 _ => return Err(Bad),
             };
             pos += head + packed;
-            total += raw;
-            if total > cap {
+            if raw > cap - total {
                 return Err(Cap);
             }
+            total += raw;
         }
         pos += (4 - (pos - start) % 4) % 4 + check;
     }
@@ -814,4 +853,37 @@ pub fn zipx(d: &[u8], size: usize, cap: usize) -> R<Vec<u8>> {
         return Err(Bad);
     }
     Ok(z.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xz_extent_checks_lzma2_dictionary_property() {
+        let payload = b"XZ dictionary size test payload ".repeat(16);
+        let mut base = Vec::new();
+        lzma_rs::xz_compress(&mut &payload[..], &mut base).unwrap();
+        // lzma_rs::xz_compress writes a 12-byte block header at offset 12:
+        // [0x02, flags=0x00, filter_id=0x21, prop_size=0x01, prop=22, 0, 0, 0, crc32(4)]
+        assert_eq!(&base[12..17], &[2, 0, 0x21, 1, 22]);
+        assert_eq!(xz(&base, payload.len()).unwrap().out, payload);
+
+        let with_prop = |prop: u8| {
+            let mut d = base.clone();
+            d[16] = prop;
+            let crc = crc32fast::hash(&d[12..20]);
+            d[20..24].copy_from_slice(&crc.to_le_bytes());
+            d
+        };
+        // The dictionary a stream announces costs nothing here (`lzma-rs` keeps the output, never a dictionary), so every valid size is read; prop 41 does not exist.
+        for prop in [28, 29, 40] {
+            assert_eq!(
+                xz(&with_prop(prop), payload.len()).unwrap().out,
+                payload,
+                "prop {prop}"
+            );
+        }
+        assert_eq!(xz(&with_prop(41), 1 << 30), Err(Bad));
+    }
 }

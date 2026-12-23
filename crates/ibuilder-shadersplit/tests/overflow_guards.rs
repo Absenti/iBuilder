@@ -6,9 +6,10 @@ use ibuilder_shadersplit::glslc::raw_shaders;
 use ibuilder_shadersplit::jobs::zip_entries;
 use ibuilder_shadersplit::rt::parse_module;
 use ibuilder_shadersplit::scan_types::Ctx;
-use ibuilder_shadersplit::source::MemSource;
+use ibuilder_shadersplit::source::{MemSource, Source};
 use ibuilder_shadersplit::split::FileIndex;
-use ibuilder_shadersplit::unity::{Trees, bundle_files};
+use ibuilder_shadersplit::unity::Trees;
+use ibuilder_shadersplit::unity_bundle::Bundle;
 use ibuilder_shadersplit::zstd::Ruzstd;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,7 @@ fn with_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
         files: &files,
         oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
+        target_nvn2: None,
     };
     f(&cx)
 }
@@ -102,8 +104,10 @@ fn unity_node_extent_past_i64_max_does_not_overflow() {
     d.extend_from_slice(&(info.len() as u32).to_be_bytes());
     d.extend_from_slice(&0u32.to_be_bytes()); // stored, info after the header
     d.extend_from_slice(&info);
-    let files = bundle_files(&d).unwrap();
-    assert_eq!(files, vec![("a".to_string(), vec![])]);
+    let src = MemSource(&d);
+    let bundle = Bundle::open(&src).unwrap();
+    let files: Vec<_> = bundle.files().map(|(n, f)| (n, f.len())).collect();
+    assert_eq!(files, [("a", 0)]);
 }
 
 #[test]

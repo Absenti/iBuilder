@@ -102,22 +102,25 @@ impl Hfs0 {
 }
 
 /// The first partition table of a `.xci`, read from its `HEAD` header (root offset at 0x130).
-/// `HEAD` sits at 0x100 of a game-card image (the first 0x100 bytes are the card header proper), and
-/// the root partition table's offset at 0x130 — as the reference reader does it.
+/// `HEAD` sits at 0x100 of a standard game-card image, or at 0x1100 when a 0x1000-byte key area
+/// precedes the card header (full cart dumps). In the latter case the root partition table offset
+/// stored at 0x1130 is relative to the card header at 0x1000, so the returned file offset includes
+/// the +0x1000 base shift.
 pub const XCI_MAGIC_AT: usize = 0x100;
 pub const XCI_ROOT_OFFSET_AT: usize = 0x130;
+pub const XCI_KEY_AREA_LEN: usize = 0x1000;
 pub const XCI_MAGIC: [u8; 4] = *b"HEAD";
 
 pub fn xci_root_offset(header: &[u8]) -> Option<u64> {
-    if header.len() < XCI_ROOT_OFFSET_AT + 8 || header[XCI_MAGIC_AT..XCI_MAGIC_AT + 4] != XCI_MAGIC
-    {
-        return None;
+    for base in [0usize, XCI_KEY_AREA_LEN] {
+        let magic_at = base + XCI_MAGIC_AT;
+        let root_at = base + XCI_ROOT_OFFSET_AT;
+        if header.len() >= root_at + 8 && header[magic_at..magic_at + 4] == XCI_MAGIC {
+            let rel = u64::from_le_bytes(header[root_at..root_at + 8].try_into().unwrap());
+            return rel.checked_add(base as u64);
+        }
     }
-    Some(u64::from_le_bytes(
-        header[XCI_ROOT_OFFSET_AT..XCI_ROOT_OFFSET_AT + 8]
-            .try_into()
-            .unwrap(),
-    ))
+    None
 }
 
 /// The NCAs of a `.xci`: `secure` for a game, `update` for its update — both a PFS0.
@@ -187,6 +190,12 @@ mod tests {
         assert_eq!(xci_root_offset(&head), Some(0x10000));
         head[0x100] = b'X';
         assert_eq!(xci_root_offset(&head), None);
+
+        // C2-C-2.41: XCI with a 0x1000-byte key area (HEAD at 0x1100, root offset at 0x1130)
+        let mut key_area = vec![0u8; 0x1200];
+        key_area[0x1100..0x1104].copy_from_slice(b"HEAD");
+        key_area[0x1130..0x1138].copy_from_slice(&0x10000u64.to_le_bytes());
+        assert_eq!(xci_root_offset(&key_area), Some(0x11000));
     }
 
     /// A partition whose offset or size wraps past 2^64 is refused in every build (a release build accepted a partition of 2^64 - 1 bytes), and so is a table

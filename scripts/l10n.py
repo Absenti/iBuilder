@@ -56,14 +56,20 @@ def specifiers(text):
 
 
 def spec_map(text):
-    """{argument position: type token}.  A mix of positional and plain specifiers is reported as None (undefined behaviour)."""
+    """{argument position: type token}.  A mix of positional and plain specifiers, conflicting types for the same
+    position, or a stray `%` where `%%` was expected (when the string carries format specifiers) is reported as None."""
     items = specifiers(text)
+    if items and '%' in SPEC.sub('', text):
+        return None
     positional = [p for p, _ in items if p is not None]
     if positional and len(positional) != len(items):
         return None
     out = {}
     for i, (p, t) in enumerate(items, 1):
-        out[p if p is not None else i] = t
+        idx = p if p is not None else i
+        if idx in out and out[idx] != t:
+            return None
+        out[idx] = t
     return out
 
 
@@ -177,7 +183,11 @@ def parse_strings(path):
 
 
 def plutil_lint(path):
-    r = subprocess.run(['plutil', '-lint', path], capture_output=True, text=True)
+    try:
+        r = subprocess.run(['plutil', '-lint', path], capture_output=True, text=True)
+    except FileNotFoundError:
+        # R7-1: Linux CI runners do not ship macOS `plutil`; `parse_strings` still validates `.strings` syntax.
+        return True, ''
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
@@ -256,10 +266,12 @@ def cmd_extract(args):
         rows.append(('InfoPlist', k, v, spec_string(v), 'translate', ['Support/Info.plist']))
     rows.sort(key=lambda r: (TABLES.index(r[0]) if r[0] in TABLES else 99, r[0], r[1]))
     os.makedirs(LOC, exist_ok=True)
-    with open(KEYS, 'w', encoding='utf-8') as out:
+    keys_tmp = KEYS + '.tmp.%d' % os.getpid()
+    with open(keys_tmp, 'w', encoding='utf-8') as out:
         out.write('table\tkey\tsource\tspecifiers\tkind\tlocations\n')
         for table, key, source, spec, kind, locs in rows:
             out.write('\t'.join([table, tsv_escape(key), tsv_escape(source), spec, kind, '; '.join(sorted(locs, key=_loc_sort)[:3])]) + '\n')
+    os.replace(keys_tmp, KEYS)
     # fr.lproj: every key maps to itself (InfoPlist: the key to the French value of Info.plist)
     fr = os.path.join(LOC, SOURCE_LANG + '.lproj')
     os.makedirs(fr, exist_ok=True)
@@ -362,7 +374,7 @@ def check_language(lang, rows, verbose):
             want = spec_map(r['key']) if table != 'InfoPlist' else spec_map(r['source'])
             got = spec_map(v)
             if got is None:
-                fmt.append((k, 'mixes positional (%1$@) and plain (%@) specifiers'))
+                fmt.append((k, 'invalid format specifiers (mixed positional/plain, conflicting types, or unescaped %)'))
             elif want != got:
                 fmt.append((k, 'specifiers %s, the key has %s' % (spec_string(v), spec_string(r['key'] if table != 'InfoPlist' else r['source']))))
             if lang != SOURCE_LANG and r['kind'] == 'translate' and v == (r['source'] if table == 'InfoPlist' else r['key']):

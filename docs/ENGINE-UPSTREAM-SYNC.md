@@ -286,3 +286,33 @@ Base : `LNPANDY/NX2Apple` `65e0076938f5d1f239f344e92358006cf0cad0b7` (`main`), m
 **Contrôles** : l'hôte iOS et celui du simulateur ne perdent aucun export (4 047 et 3 376). Les tests du dépôt passent ; pas d'essai sur un iPhone avec l'IPA publiée.
 
 **Pour l'utilisateur** : nouvelle chaîne, donc **chaque jeu construit avec la 0.2.2 est à reconstruire** (les sauvegardes restent).
+
+## 13. Rebase sur NX2Apple `v1.5.5` `c2a619b3` / `nxnative` `4a226034` (2026-12-18, local, pas encore livré)
+
+Base : `LNPANDY/NX2Apple` `c2a619b3b56dee88531f14936442a29f1d8e1acd` (`main`, v1.5.5), moteur `seedds/nxnative` `4a226034aec17df6577aa6a1b7dd2e41eddb97aa` (le pin de NX2Apple, sans bump), chaîne de shaders **`52ce8b6964cb`** (avant : `802d58183c87`).
+
+**Pourquoi pas `nxnative` `main`** *(décision historique de la §13, remplacée par la §14 ci-dessous)* : un essai sur `9f59267e` (2026-12-18, 167 commits après le pin) casse 26 des 44 patchs de NX2Apple (`engine.py bump` puis un rebase avec l'historique complet : `hle_nvn.c`, `nvn_mtl.m`, teardown iOS, `settings.tsv`, `pack_app.py`...). Recouper la série de NX2Apple ferait de nous un second fork ; à cette étape on attendait que NX2Apple suive l'amont (`make-next-base.sh` prenait alors le pin de NX2Apple par défaut). La §14 a finalement versionné ce recoupement dans `engine-patches-next/fork/` et basculé `make-next-base.sh` sur `9f59267e` par défaut.
+
+**Méthode** : comme au §12 (un dépôt jetable : ancienne base, puis un commit par patch, puis `git rebase --onto` la nouvelle base, `.patch` régénérés depuis les commits). Les 103 patchs passent (4 `base/`, 92 de la racine, 7 `host/`), aucun n'est abandonné. 7 conflits résolus à la main, notés dans `PORTING.tsv` (« v1.5.5 ») et dans l'en-tête `# RE-BASED 2026-12-18` de chaque patch : `base/0203`, `0412` (l'ordre `warm_order` de l'amont s'applique à la tête seulement ; le dernier appel à 2 arguments de `t_pso_warm.m` corrigé), `0415`, `0539`, `0558`, `0591`, `host/0007`. Les `.patch` régénérés, appliqués dans l'ordre sur la base neuve, redonnent exactement l'arbre du rebase.
+
+**Chaîne Rust (étape 3)** : portée à `52ce8b6964cb` ; `SPLIT_REV` 10 (cible NVN2 lue dans `sdk`/`subsdk*`, Retro NVN2, packs Yacht Club `.pak.yc`, forge v2, ttdat, saber, trinity). `dmsh_xlate` reconstruit depuis l'arbre neuf (`scripts/build-shader-bridge.sh both`). Non porté : une bibliothèque RT par empreinte RTCore (le Rust ne construit pas encore la bibliothèque RT) et `--sibling-roms`.
+
+**Interrupteurs** : aucun `DM_*` réglé par l'app n'a disparu (126 noms vérifiés dans la base et dans nos patchs) ; `engine_reads.tsv` mis à jour. À noter : `DM_NVN_BARRIER` vaut maintenant `game` par défaut ; Metal 4 reste à l'option sur iOS.
+
+**Contrôles** : hôtes iOS (4 049 → 4 061 exports, aucun perdu) et simulateur (aucun perdu hors `_mtl_cs_ro_mask`, bouche-trou du simulateur que l'amont n'appelle plus, ajouté à `HOST_EXPORTS_ALLOW_LOST`), 163 interrupteurs de l'app, `gate-host-surface` (51 symboles), tests ciblés du moteur et du Rust. Pas d'IPA, pas d'essai sur un iPhone.
+
+**Pour l'utilisateur** : nouvelle chaîne, donc **chaque jeu est à reconstruire** (les sauvegardes restent). L'archive `engine-inputs` de la nouvelle chaîne (`sidestore/engine-inputs.env`) reste à publier avant une IPA.
+
+## 14. Rebase sur `nxnative` `main` `9f59267e` + parité Rust & support NRO (2026-12-19, local, branche `engine/nxmain`)
+
+Base : `seedds/nxnative` `9f59267e` (167 commits au-dessus du pin `4a226034`) + les **44 patchs NX2Apple** (`c2a619b3`) recoupés par Claude (`nxmain` branche `fork` `d70893f6`) + nos **104 patchs** (`engine-patches-next/` : 4 `base/`, 93 racine dont `0658-nxmain-compile-adaptations.patch`, 7 `host/`), chaîne de shaders **`bfe61e92d46e`** (avant : `52ce8b6964cb`).
+
+**Rejeu des patchs** (`target/engine-sync/rebase-nxmain`, 103 patchs rejoués + 1 adaptation de compilation `0658`) : 73 sans conflit, 23 rebasés, 7 adaptés (`0503`, `0507`, `0508`, `0585`, `0591`, `0603`, `0607`), 0 abandonné. `0585`/`0591` abandonnent `WarmCpsItem` (repris par `1569b3ff`) mais gardent les gardes NDVE et `cs->fn_lazy`.
+
+**Chaîne Rust (étape 3)** : `crates/ibuilder-shader` + `scripts/rust-shader-chain.txt` portés à **`bfe61e92d46e`** (Ampere TTU RayQuery ABI/réflexion, `dm_uword` bit-reversal, `dm_sb_fits` FC 223, shadow vertex inputs `uint4`/`int4` 0..30, `bias_depth` FC 222, `img_push`, pools 1D entiers, `RGB10A2UI`, `discard_unify` différé #4115 ; 254/254 tests verts, 0 diff sur `finish_cases`/`tessmesh_cases`/`vertex_cases`). `RyujinxShaderBridge.framework` reconstruit pour appareil et simulateur (`ee3e47315192dd59`).
+
+**Parité Rust & support NRO (`feat/nxnative-parity` fusionné)** :
+- Modules `.nro` sur appareil (`ibuilder-pipeline/src/nro.rs`, `ibuilder-macho/src/{assemble,embed}.rs`) : collecte (`.nro`, `.nrolz`, `.nro.zs` + `ZsDic.pack.zs`, `.snro`, `.dtz`), réécriture, `nro.tsv`, assemblage Mach-O. Vérifié de bout en bout sur *Horizon Chase 2* 1.6.9 (5/5 `.nro` embarqués dont `EOSSDK-Switch-Shipping.nro`, `dyld_info -validate_only` OK).
+- Réécriture, extraction, profils, mods, Vulkan, shadersplit : `exclusive_swap_spill_sites`, `sdk_patches::place()`, `monolith_region`, `re_engine_region`, 8 détecteurs `fps_target`, UE3 malloc, UE Switch 2, Unity `icall_offset_table`, `saber_visibility_barrier`, `unreal_movie_end_marker`, `arm32_xlate.c` (`VSRA`/`UHADD8`/`SMMULR`), `hc-vfs` (`PatchKeepsData`, `SelfContainedSection`, sans RomFS, NACP compressé), `pchtxt` (`@little-endian`/`@big-endian`, chaînes `"..."`), `vk.rs` (bindings SPIR-V aliasés), `ibuilder-shadersplit` (Unity 2020.2, UbiArt IPK v7, PARC GSFX5, VFS3 wide, Remedy RFX v9 + RMDP, Smash ARC 1.0.0, Glacier RPKG, Frostbite `2NVN`/codec `0x15`), `ibuilder-shaderbuild` (`nvn2_cs` `ctl[0xb6..0xb7]`).
+
+**Interrupteurs & contrôles** : `DM_NVN_MFX_DIRECT` retiré de `hc-flags` (`bcc66f48`) ; `DM_SCREEN_ASPECT` et `DM_VARIABLE_STEP` dans `HOST_ENV_ALLOW_LOST`. `build-host-next.sh device simulator` : appareil 98/98 objets (4 049 → 4 111 exports, 0 perdu), simulateur 93/98 objets (3 381 → 3 397 exports, 0 perdu), `gate-host-surface` (51 symboles), `gate-abi`, `check-l10n`, `gate-c-tests`, `gate-swift-compile` (175 fichiers), `gate-swift-tests` (2 798 checks, 0 échec), `check-forbidden-files` OK. Aucune IPA générée, aucun push.

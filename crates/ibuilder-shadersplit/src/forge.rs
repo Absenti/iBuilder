@@ -358,17 +358,30 @@ fn blocks(e: &[u8], what: &str, ver: u32) -> Result<Vec<BlockGroup>, String> {
                 "{what}: a block header at {p:#x} runs past the entry"
             ));
         }
+        // `<HBIH` at +8: version, type, chunk size (block v2), chunk count
         let v = u16::from_le_bytes([e[p + 8], e[p + 9]]);
         let typ = e[p + 10];
+        let chunk_size = u32::from_le_bytes([e[p + 11], e[p + 12], e[p + 13], e[p + 14]]);
         let n = u16::from_le_bytes([e[p + 15], e[p + 16]]) as usize;
+        // nxnative 4a226034 (The Rebel Collection): a version 2 block of the LZO forge has u32 {raw, stored} chunk sizes, version 1 u16
+        let wide = match v {
+            1 => false,
+            2 if lzo => true,
+            _ => {
+                return Err(format!(
+                    "{what}: unsupported block version {v} at {p:#x} in forge version {ver}"
+                ));
+            }
+        };
         let known = if lzo { typ == 0 } else { typ == 4 || typ == 6 };
-        if v != 1 || !known {
+        if !known {
             return Err(format!(
-                "{what}: a block at {p:#x} of version {v}, type {typ} (known: version 1, types {})",
+                "{what}: unsupported compression type {typ} at {p:#x} (known: {})",
                 if lzo { "[0]" } else { "[4, 6]" }
             ));
         }
-        let mut q = p + 17 + 4 * n;
+        let size = if wide { 8 } else { 4 };
+        let mut q = p + 17 + size * n;
         if q > end {
             return Err(format!(
                 "{what}: the chunk table of the block at {p:#x} runs past the entry"
@@ -376,9 +389,24 @@ fn blocks(e: &[u8], what: &str, ver: u32) -> Result<Vec<BlockGroup>, String> {
         }
         let mut chunks = Vec::with_capacity(n);
         for i in 0..n {
-            let t = p + 17 + 4 * i;
-            let raw = u16::from_le_bytes([e[t], e[t + 1]]) as usize;
-            let stored = u16::from_le_bytes([e[t + 2], e[t + 3]]) as usize;
+            let t = p + 17 + size * i;
+            let (raw, stored) = if wide {
+                (
+                    u32::from_le_bytes([e[t], e[t + 1], e[t + 2], e[t + 3]]) as usize,
+                    u32::from_le_bytes([e[t + 4], e[t + 5], e[t + 6], e[t + 7]]) as usize,
+                )
+            } else {
+                (
+                    u16::from_le_bytes([e[t], e[t + 1]]) as usize,
+                    u16::from_le_bytes([e[t + 2], e[t + 3]]) as usize,
+                )
+            };
+            // Rogue's v2 header has 0x80040000 at +11 for 256 KiB chunks: the LZO output is bounded before it is allocated
+            if v == 2 && raw > (chunk_size & 0x7fff_ffff) as usize {
+                return Err(format!(
+                    "{what}: chunk {i} exceeds the block chunk size at {p:#x}"
+                ));
+            }
             if q + 4 + stored > end {
                 return Err(format!(
                     "{what}: chunk {i} of the block at {p:#x} runs past the entry"
@@ -479,6 +507,12 @@ fn read(
                     }
                     None => return Err(oodle()),
                 }
+            }
+            // raw is the file's word (up to 2 GiB a chunk): cap each chunk and the joined block
+            if raw > crate::inflate::MAX_DECODED - b.len().min(crate::inflate::MAX_DECODED) {
+                return Err(ReadErr::Value(format!(
+                    "{what}: LZO chunk of {raw:#x} bytes passes the decode cap"
+                )));
             }
             let mut dst = vec![0u8; raw];
             let (rc, actual) = lzo1x_decompress_safe(c, &mut dst);
@@ -876,5 +910,53 @@ mod tests {
         let mut small = [0u8; 4];
         assert_eq!(lzo1x_decompress_safe(&inp, &mut small).0, -5);
         assert_eq!(lzo1x_decompress_safe(&inp[..7], &mut out).0, -4);
+    }
+
+    /// a block header: version, type, chunk size, then the chunk table and each chunk (a u32 checksum, its stored bytes)
+    fn block(v: u16, chunk_size: u32, chunks: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut b = BLOCK.to_vec();
+        b.extend_from_slice(&v.to_le_bytes());
+        b.push(0);
+        b.extend_from_slice(&chunk_size.to_le_bytes());
+        b.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        for (raw, data) in chunks {
+            if v == 2 {
+                b.extend_from_slice(&raw.to_le_bytes());
+                b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            } else {
+                b.extend_from_slice(&(*raw as u16).to_le_bytes());
+                b.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            }
+        }
+        for (_, data) in chunks {
+            b.extend_from_slice(&[0; 4]);
+            b.extend_from_slice(data);
+        }
+        b
+    }
+
+    /// nxnative 4a226034 (`test_v27_wide_lzo_chunks`): a v27 LZO forge's version 2 block has u32 chunk sizes, bounded by the block's chunk size; other forges keep version 1 only
+    #[test]
+    fn v27_wide_lzo_chunks() {
+        let big = vec![7u8; 0x10];
+        let e = block(2, 0x8004_0000, &[(0x40000, &big), (0x20, b"abc")]);
+        let got = blocks(&e, "x", SCIMITAR_LZO_VERSION).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].1,
+            vec![(0x40000, 0x10, 21 + 16), (0x20, 3, 21 + 16 + 0x10 + 4)]
+        );
+        let over = block(2, 0x8004_0000, &[(0x40001, b"a")]);
+        assert_eq!(
+            blocks(&over, "x", SCIMITAR_LZO_VERSION).unwrap_err(),
+            "x: chunk 0 exceeds the block chunk size at 0x0"
+        );
+        assert_eq!(
+            blocks(&e, "x", 30).unwrap_err(),
+            "x: unsupported block version 2 at 0x0 in forge version 30"
+        );
+        let v1 = block(1, 0, &[(5, b"hello")]);
+        let got = blocks(&v1, "x", SCIMITAR_LZO_VERSION).unwrap();
+        assert_eq!(got[0].1, vec![(5, 5, 21 + 4)]);
     }
 }

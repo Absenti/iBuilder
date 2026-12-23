@@ -392,10 +392,41 @@ pub fn touch(path: &Path) {
     }
 }
 
+/// `(name, offset, length)` of each file of an entry
+type FilesTable = Vec<(String, u64, u64)>;
+
+/// Whether `p` is the file `(dev, ino)` (one `stat`)
+fn same_file(p: &Path, id: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(p).is_ok_and(|m| (m.dev(), m.ino()) == id)
+}
+
+/// A packed entry's meta and files table, as `(name, offset, length)` in the unpacked stream: `None` when its frame does not unpack
+fn packed_entry(bytes: &[u8]) -> Option<(Meta, FilesTable)> {
+    let (meta, table, _) = unpack_raw(bytes)?;
+    let mut off = 0u64;
+    let files = table
+        .into_iter()
+        .map(|(n, l)| {
+            let f = (n, off, l);
+            off += l;
+            f
+        })
+        .collect();
+    Some((meta, files))
+}
+
 /// Reads and checks an entry's header (`None`: absent, damaged, or shorter than its header says)
 pub fn read_header(path: &Path) -> Option<Stored> {
+    read_header_id(path).map(|(st, _)| st)
+}
+
+/// `read_header` and the identity (device, inode) of the file whose header it read
+fn read_header_id(path: &Path) -> Option<(Stored, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
     let file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
+    let md = file.metadata().ok()?;
+    let (size, id) = (md.len(), (md.dev(), md.ino()));
     // the header is a few small reads: one buffered read of the file's start instead of one system call each
     let mut f = std::io::BufReader::with_capacity(4096, file);
     let mut head = [0u8; 12];
@@ -438,17 +469,20 @@ pub fn read_header(path: &Path) -> Option<Stored> {
     if off != size {
         return None; // truncated (or longer than it says): not an entry
     }
-    Some(Stored {
-        path: path.to_path_buf(),
-        meta,
-        files,
-        packed: false,
-        pack_cas: None,
-        cacheable: true,
-    })
+    Some((
+        Stored {
+            path: path.to_path_buf(),
+            meta,
+            files,
+            packed: false,
+            pack_cas: None,
+            cacheable: true,
+        },
+        id,
+    ))
 }
 
-fn tmp_suffix() -> String {
+pub(crate) fn tmp_suffix() -> String {
     format!(
         ".tmp-{}-{:?}",
         std::process::id(),
@@ -576,6 +610,7 @@ impl Store {
     ) -> std::io::Result<()> {
         let p = crate::packcas::PackCas::open(cas, chain)?;
         p.set_limit(limit_bytes);
+        p.set_compress(self.keep);
         self.pack_cas = Some(Arc::new(p));
         Ok(())
     }
@@ -650,7 +685,7 @@ impl Store {
             });
         }
         let cp = self.cache_path(digest);
-        let Some(mut st) = read_header(&cp) else {
+        let Some((mut st, id)) = read_header_id(&cp) else {
             // a packed entry of a kept cache
             if let Some(st) = self.packed_hit(&cp, digest) {
                 return Some(st);
@@ -665,10 +700,45 @@ impl Store {
             self.pending.lock().unwrap().push(digest.to_string());
         }
         let sp = self.stage_path(digest);
-        if sp.exists() || fs::hard_link(&cp, &sp).is_ok() {
-            st.path = sp;
+        // the stage link when there is one (an `AlreadyExists` is an earlier lookup's link), else the cache entry itself
+        let path = match fs::hard_link(&cp, &sp) {
+            Ok(()) => sp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => sp,
+            Err(_) => cp.clone(),
+        };
+        // R4-2 / R7-8: the header read above must be the file the build will read. Another process may have packed `cp` (renamed a `DMSBCAS2` over it) between
+        // the read and the link, or the stage link may be an older file: one `stat` checks it, and a different file is read again (plain or packed)
+        if same_file(&path, id) {
+            st.path = path;
+            return Some(st);
         }
-        Some(st)
+        if let Some(hit) = self.hit_at(&path) {
+            return Some(hit);
+        }
+        // the stage link is unreadable: the cache entry itself, when it is still the file whose header was read
+        if path != cp && same_file(&cp, id) {
+            st.path = cp;
+            return Some(st);
+        }
+        None
+    }
+
+    /// The entry at `p` read again (plain or packed), without linking: `None` when it is neither
+    fn hit_at(&self, p: &Path) -> Option<Stored> {
+        if let Some(mut st) = read_header(p) {
+            st.path = p.to_path_buf();
+            return Some(st);
+        }
+        let bytes = fs::read(p).ok()?;
+        let (meta, files) = packed_entry(&bytes)?;
+        Some(Stored {
+            path: p.to_path_buf(),
+            meta,
+            files,
+            packed: true,
+            pack_cas: None,
+            cacheable: true,
+        })
     }
 
     /// Packs the plain entries of the cache that this build wrote or hit (a cache that is kept): each is read, packed (`DMSBCAS2`) beside its name and renamed over it, which gives the
@@ -717,32 +787,37 @@ impl Store {
     /// A hit on a packed entry (`None`: no such entry): it is unpacked once here, which checks its frame, and a damaged one is removed (a miss, rebuilt and written again: `commit` never
     /// replaces an entry that is there). The hit is a link to the entry in the stage folder, as a plain entry's is (prune-safe), and the library's writer unpacks the files it takes from it
     fn packed_hit(&self, cp: &Path, digest: &str) -> Option<Stored> {
-        let bytes = fs::read(cp).ok()?;
+        // the bytes checked and the file linked are the same one: read through one descriptor, whose (dev, ino) the link is compared with (R7-8)
+        let (bytes, id) = {
+            use std::os::unix::fs::MetadataExt;
+            let mut f = File::open(cp).ok()?;
+            let md = f.metadata().ok()?;
+            let mut b = Vec::with_capacity(md.len() as usize);
+            f.read_to_end(&mut b).ok()?;
+            (b, (md.dev(), md.ino()))
+        };
         if bytes.len() < 8 || &bytes[..8] != MAGIC_PACKED {
             return None;
         }
-        let Some((meta, table, _)) = unpack_raw(&bytes) else {
-            let _ = fs::remove_file(cp);
+        let Some((meta, files)) = packed_entry(&bytes) else {
+            if same_file(cp, id) {
+                let _ = fs::remove_file(cp);
+            }
             return None;
         };
-        let mut off = 0u64;
-        let files = table
-            .into_iter()
-            .map(|(n, l)| {
-                let f = (n, off, l);
-                off += l;
-                f
-            })
-            .collect();
         if self.keep {
             touch(cp);
         }
         let sp = self.stage_path(digest);
-        let path = if sp.exists() || fs::hard_link(cp, &sp).is_ok() {
-            sp
-        } else {
-            cp.to_path_buf()
+        let path = match fs::hard_link(cp, &sp) {
+            Ok(()) => sp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => sp,
+            Err(_) => cp.to_path_buf(),
         };
+        if !same_file(&path, id) {
+            // the link is another file (an older stage link, or `cp` was replaced meanwhile): what it holds is read again
+            return self.hit_at(&path);
+        }
         Some(Stored {
             path,
             meta,
@@ -921,6 +996,7 @@ where
                 && !name.ends_with("_bf.metal")
                 && !name.ends_with("_bv.metal")
                 && !name.ends_with("_bp.metal")
+                && !name.ends_with("_bd.metal")
         })
 }
 
@@ -949,6 +1025,25 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn side_library_sources_do_not_supply_tables() {
+        // R9-M12: `_bd.metal` (the bias-clamp depth library) is a side library, as `_bx` / `_bf` / `_bv` / `_bp` are
+        let meta = Meta::default();
+        for side in [
+            "k_bx.metal",
+            "k_bf.metal",
+            "k_bv.metal",
+            "k_bp.metal",
+            "k_bd.metal",
+        ] {
+            assert!(
+                !entry_can_supply_tables(&meta, [side, "k_b.metallib"]),
+                "{side}"
+            );
+        }
+        assert!(entry_can_supply_tables(&meta, ["k_bd.metal", "k_b.metal"]));
     }
 
     #[test]
@@ -1110,6 +1205,56 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// R4-2 F1: the plain header read from the cache must describe the file the stage link points at. When the link is another file (another process packed the
+    /// entry between the read and the link), the hit is read from the link: the packed one's offsets, never the plain one's over packed bytes.
+    #[test]
+    fn a_hit_reads_the_header_of_the_linked_file() {
+        let d = tmp("pinned");
+        let digest = "ab".to_string() + &"3".repeat(62);
+        let files = vec![
+            ("k_c.json".to_string(), b"{\"b\": 2}".to_vec()),
+            ("k_c.metal".to_string(), b"kernel void k() {}\n".repeat(200)),
+        ];
+        let meta = Meta {
+            c1: vec!["k_c.metal".into()],
+            cb: None,
+            tables: false,
+            locs: vec![],
+        };
+        let s = Store::open(&d.join("cas"), "c1", &d.join("stage")).unwrap();
+        let cp = s.cache_path(&digest);
+        fs::create_dir_all(cp.parent().unwrap()).unwrap();
+        fs::write(&cp, encode(&meta, &files)).unwrap();
+        let sp = s.stage_path(&digest);
+        fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        fs::write(&sp, encode_packed(&meta, &files).unwrap()).unwrap();
+        let hit = s.lookup(&digest).expect("a hit");
+        assert!(hit.packed, "the linked file is the packed entry");
+        assert_eq!(hit.path, sp);
+        assert_eq!(hit.read_all().unwrap(), files);
+        // the usual case: the link is the cache's own file, read once
+        fs::remove_file(&sp).unwrap();
+        let hit = s.lookup(&digest).expect("a hit");
+        assert!(!hit.packed);
+        assert_eq!(hit.read_all().unwrap(), files);
+        // R7-8: a stage leftover that is no entry at all (a cut write) is not a miss while the cache entry is good: the entry itself is read
+        fs::remove_file(&sp).unwrap();
+        fs::write(&sp, b"not an entry").unwrap();
+        let hit = s.lookup(&digest).expect("the cache entry, not a miss");
+        assert!(!hit.packed);
+        assert_eq!(hit.path, cp);
+        assert_eq!(hit.read_all().unwrap(), files);
+        // R7-8: a packed cache entry whose stage link is another file (a plain one here) is read from the link, with the link's own offsets
+        fs::remove_file(&sp).unwrap();
+        fs::write(&cp, encode_packed(&meta, &files).unwrap()).unwrap();
+        fs::write(&sp, encode(&meta, &files)).unwrap();
+        let hit = s.lookup(&digest).expect("a hit");
+        assert!(!hit.packed, "the linked file is the plain entry");
+        assert_eq!(hit.path, sp);
+        assert_eq!(hit.read_all().unwrap(), files);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_hit_of_a_kept_cache_touches_its_entry() {
         let d = tmp("touch");
@@ -1185,6 +1330,55 @@ mod tests {
         assert!(
             d.join("cas").join("cas-c1.pack").exists() && d.join("cas").join("cas-c1.idx").exists()
         );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_resumed_build_finds_every_shader_of_the_pack_it_left_past_the_limit() {
+        let d = tmp("resume-limit");
+        let digest = |i: usize| format!("{i:064x}");
+        // incompressible, so that the pack is past the limit with a few entries
+        let body = |i: usize| -> Vec<u8> {
+            let mut x = (i as u32).wrapping_mul(2654435761).wrapping_add(1);
+            (0..2000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect()
+        };
+        let store = |stage: &str| {
+            let mut s = Store::open(&d.join("cas"), "c1", &d.join(stage)).unwrap();
+            s.keep = true;
+            s.enable_single_file(&d.join("cas"), "c1", 6_000).unwrap();
+            s
+        };
+        let s1 = store("stage1");
+        for i in 0..20 {
+            s1.commit(&digest(i), &Meta::default(), &[("f".into(), body(i))], true)
+                .unwrap();
+        }
+        drop(s1); // paused: nothing is composed, the pins go with the process
+        let s2 = store("stage2");
+        for i in 0..20 {
+            let hit = s2.lookup(&digest(i)).expect("a finished shader is there");
+            assert_eq!(hit.read_all().unwrap(), vec![("f".to_string(), body(i))]);
+        }
+        // the shaders left are written beside them, and the limit holds once the library is composed
+        s2.commit(
+            &digest(20),
+            &Meta::default(),
+            &[("f".into(), body(20))],
+            true,
+        )
+        .unwrap();
+        assert!((0..=20).all(|i| s2.lookup(&digest(i)).is_some()));
+        s2.clear_pack_pins();
+        s2.compact_pack_if_over_limit();
+        assert!(s2.pack_counts().unwrap().1 <= 6_000);
+        drop(s2);
         fs::remove_dir_all(&d).unwrap();
     }
 

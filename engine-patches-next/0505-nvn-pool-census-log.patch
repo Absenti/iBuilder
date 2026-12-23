@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 23382f6..cc2d95c 100644
+index f23670fd..f2b521d1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11047,7 +11047,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -11454,7 +11454,37 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
  };
  static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
  #define g_msl_img_whole_state (g_msl_slots[0].whole_state)
@@ -41,10 +42,10 @@ index 23382f6..cc2d95c 100644
      sys_mem_t sm = sys_mem();
      unsigned long long dr = rss_mb > last_rss ? rss_mb - last_rss : last_rss - rss_mb, dg = gpu > last_gpu ? gpu - last_gpu : last_gpu - gpu, dw = sm.wired > last_wired ? sm.wired - last_wired : last_wired - sm.wired;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index ea1723c..6fba354 100644
+index c0f2d49d..cc1f29f1 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -859,6 +859,9 @@ check_t_pso_tail_resume: t_pso_tail_resume
+@@ -866,6 +866,9 @@ check_t_pso_tail_resume: t_pso_tail_resume
  # dm/host/dm_envflag.h (engine-patches/0415, review L7): one reading of on / off switches, no GPU
  t_env_flag: t_env_flag.c ../../host/dm_envflag.h
  	clang -O1 -Wall -Wextra -Werror -o $@ t_env_flag.c
@@ -56,7 +57,7 @@ index ea1723c..6fba354 100644
  t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pool_census.m b/dm/gfx/tests/t_pool_census.m
 new file mode 100644
-index 0000000..12cc978
+index 00000000..12cc9789
 --- /dev/null
 +++ b/dm/gfx/tests/t_pool_census.m
 @@ -0,0 +1,45 @@

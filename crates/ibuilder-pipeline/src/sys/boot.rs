@@ -54,8 +54,16 @@ static TORN_DOWN: AtomicBool = AtomicBool::new(false);
 /// that one as « the player quit » (`ibuilder_host_torn_down`), which this is not.
 static ENDED: AtomicBool = AtomicBool::new(false);
 /// The last boot was refused because only a new process can boot: another build of the framework is already loaded in this process (sys::fwload), or this process's host is
-/// spent ([`host_spent`]). The app tells the player to close and reopen it.
+/// spent ([`host_spent`]), or a build left this process too little address space ([`vm::needs_new_process`]). The app tells the player to close and reopen it.
 static RELOAD_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// A build ran in this process (`chain::run_chain`): its address space is in pieces, and a boot that finds less room than a new process has is refused ([`vm::needs_new_process`]).
+static BUILT_HERE: AtomicBool = AtomicBool::new(false);
+
+/// A build starts in this process (see [`BUILT_HERE`]).
+pub fn note_build_in_process() {
+    BUILT_HERE.store(true, Ordering::SeqCst);
+}
 
 /// Whether the app currently holds a signing certificate (.p12): -1 unknown, 0 absent, 1 present.
 static HAS_SIGNING_CERT: AtomicI32 = AtomicI32::new(-1);
@@ -135,10 +143,89 @@ struct BootState {
     active: bool,
     /// what it returned, when it did
     returned: Option<c_int>,
-    /// the player's quit started tearing the host down ([`TORN_DOWN`] set for this boot): a return that comes now does not end the wait, the teardown's end ([`Self::quit`]) does
+    /// the player's quit started (the game asked to leave, then the host torn down, [`TORN_DOWN`]): a return that comes now does not end the wait, the teardown's end ([`Self::quit`]) does
     tearing: bool,
     /// the player's quit tore the host down: the wait ends without a return
     quit: bool,
+}
+
+/// How long the quit waits for a game that asked not to be ended at once (Horizon's own limit).
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The game left its exit request handling section after [`ask_game_to_leave`].
+static EXIT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Called by the engine on a guest thread: it takes no lock (the wait looks again every 100 ms should it miss this wake-up).
+extern "C" fn exit_request_done() {
+    EXIT_DONE.store(true, Ordering::SeqCst);
+    BOOT_CV.notify_all();
+}
+
+/// Asks the game to leave, as Horizon does when the player closes it, and waits until it says it is done, its boot returns or `limit` passes. Kingdom Hearts II Final Mix and The Wolf Among
+/// Us Remastered write their save only then: ended without a word, they lost it. `request`: the host's `dm_oe_request_exit`, null for a host without it. False when there is nothing to wait
+/// for: the game holds no exit lock.
+///
+/// # Safety
+/// `request` must be null or the host's `int dm_oe_request_exit(void (*done)(void))`.
+unsafe fn ask_game_to_leave(
+    request: *mut c_void,
+    limit: std::time::Duration,
+    log: &dyn Log,
+) -> bool {
+    type RequestExit = unsafe extern "C" fn(extern "C" fn()) -> c_int;
+    if request.is_null() {
+        return false;
+    }
+    EXIT_DONE.store(false, Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    // SAFETY: the caller's contract; `exit_request_done` lives as long as the process, a game that leaves after the limit still calls it.
+    if unsafe { std::mem::transmute::<*mut c_void, RequestExit>(request)(exit_request_done) } == 0 {
+        return false;
+    }
+    let mut st = BOOT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let end = loop {
+        if EXIT_DONE.load(Ordering::SeqCst) {
+            break "it is done with its save";
+        }
+        if st.returned.is_some() {
+            break "it ended by itself";
+        }
+        let Some(left) = limit.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else {
+            break "[RED] it did not answer in time";
+        };
+        st = BOOT_CV
+            .wait_timeout(st, left.min(std::time::Duration::from_millis(100)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    };
+    drop(st);
+    log.line(&format!(
+        "[gameapp] quit: the game was asked to leave first (dm_oe_request_exit): {end}, {:.2} s",
+        t0.elapsed().as_secs_f64()
+    ));
+    true
+}
+
+/// Sends out the saves the game committed (5 s at most; at once when there is nothing to send).
+///
+/// # Safety
+/// `flush` must be null or the host's `int save_sync_flush(int timeout_ms)`.
+unsafe fn flush_saves(flush: *mut c_void) {
+    if !flush.is_null() {
+        // SAFETY: the caller's contract.
+        unsafe {
+            std::mem::transmute::<*mut c_void, extern "C" fn(c_int) -> c_int>(flush)(5000);
+        }
+    }
+}
+
+/// Held by a quit from its first look at the game to its end, so that a second one (a double tap, « quit » then « close the app ») waits instead of cutting short the save the first one is
+/// waiting for. True once the SIGTERM was sent: the process is ending. Taken before [`BOOT_STATE`].
+static QUIT: Mutex<bool> = Mutex::new(false);
+
+/// The game is running in a whole host: not returned, not being quit.
+fn game_running() -> bool {
+    let st = BOOT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.active && !st.tearing && !st.quit && st.returned.is_none() && !host_torn_down()
 }
 
 /// How long the boot's wait keeps waiting for the player's quit to finish its teardown once the guest's entry point returned during it (the teardown itself takes a few seconds:
@@ -360,18 +447,41 @@ fn consume_boot_request(docs: &Path, chain_log: &dyn Log, why: &str) {
     }
 }
 
+/// The stage a boot ends with when the player cancelled the launch before the engine was loaded: the game did not run (0) and nothing failed (3, 4).
+pub const STAGE_CANCELLED: i32 = 5;
+
+/// The player's Quit while the game was still starting (`ibuilder_request_stop(2)`), looked at around the dlopen: the last points where the launch can end with no engine to tear down.
+/// The request is consumed (nothing is left to retry by itself). A pause is not one: it only keeps stage 3 from ending. Later the engine is loaded and Quit is [`quit_game_in_process`]'s.
+fn launch_cancelled(docs: &Path, log: &dyn Log, at: &str) -> bool {
+    if crate::stop::requested() != crate::stop::CANCEL {
+        return false;
+    }
+    log.line(&format!("[gameapp] stage 5 boot CANCELLED {at}: the player left while the game was starting; no game ran and this process can still boot one"));
+    consume_boot_request(docs, log, "the player cancelled the launch");
+    true
+}
+
 /// The in-process quit (`ibuilder_quit_game_in_process`): the player leaves the game and stays in the app. The host's own teardown for a shell (`dm_host_teardown_for_shell`, the engine's
 /// NX2Apple 0041: audio, graphics, the guest's threads and its address space, in that order) runs on THIS thread, then the boot's wait ends as if the host had returned, so the chain comes back
 /// to the app normally. Returns false, having done nothing, when there is no boot under way, when a quit is already done, or when the host has no teardown (an older host): the caller then takes
-/// [`quit_game`]'s way (SIGTERM, the app closes). Call it off the main thread: the teardown waits for the GPU and for the guest's threads.
+/// [`quit_game`]'s way (SIGTERM, the app closes). A game that must write its save before it ends is asked to first ([`ask_game_to_leave`]). Call it off the main thread: it waits up to
+/// 20 s for that game and its save, then for the GPU and for the guest's threads.
 pub fn quit_game_in_process(docs: &Path, chain_log: &dyn Log) -> bool {
+    let closing = QUIT.lock().unwrap_or_else(|e| e.into_inner());
+    if *closing {
+        chain_log.line("[gameapp] in-process quit: the app is already closing with the game");
+        return false;
+    }
     // What the quit calls is resolved first: once the host is marked torn down, `host_symbol` answers null.
     let teardown = raw_host_symbol("dm_host_teardown_for_shell");
+    let request_exit = raw_host_symbol("dm_oe_request_exit");
+    let save_flush = raw_host_symbol("save_sync_flush");
     let lan_stop = raw_host_symbol("dm_lan_discovery_stop");
+    let web_close = raw_host_symbol("front_web_close");
     {
         // The check and the mark under one lock: a second Quit (a double tap, the gear menu and the alert) finds the host already torn down and does nothing.
         let mut st = BOOT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.active || st.quit || st.returned.is_some() || host_torn_down() {
+        if !st.active || st.tearing || st.quit || st.returned.is_some() || host_torn_down() {
             chain_log.line("[gameapp] in-process quit: no game is running in this process, nothing to tear down");
             return false;
         }
@@ -379,10 +489,16 @@ pub fn quit_game_in_process(docs: &Path, chain_log: &dyn Log) -> bool {
             chain_log.line("[gameapp] in-process quit: this host has no dm_host_teardown_for_shell (an older host): the app closes instead");
             return false;
         }
-        TORN_DOWN.store(true, Ordering::SeqCst);
         // the boot's wait now ends with the teardown (`quit` below), even if the guest's entry point returns meanwhile
         st.tearing = true;
     }
+    // SAFETY: both are the loaded host's or null, and the host is whole until the teardown below.
+    unsafe {
+        if ask_game_to_leave(request_exit, EXIT_WAIT, chain_log) {
+            flush_saves(save_flush); // the app sent the saves out before this quit: the one the game wrote since goes too
+        }
+    }
+    TORN_DOWN.store(true, Ordering::SeqCst);
     chain_log.line("[gameapp] the player ended the game: tearing the host down in this process (dm_host_teardown_for_shell), the app stays open (the CAUSE of this end, not a crash)");
     consume_boot_request(docs, chain_log, "the player ended the game");
     // The live-shader queue: a guest thread waiting in `live_handler` for a translation is let go, and the host finds no queue to ask any more (the boot's own `live.stop()` comes only
@@ -398,6 +514,12 @@ pub fn quit_game_in_process(docs: &Path, chain_log: &dyn Log) -> bool {
     let t0 = std::time::Instant::now();
     // SAFETY: the host's `void dm_host_teardown_for_shell(void)`, called from a thread that is not a guest thread (the engine parks and ends the guest's own).
     unsafe { std::mem::transmute::<*mut c_void, extern "C" fn()>(teardown)() };
+    // The game's web page (3D All-Stars' menu): its view and its 60 Hz timer are the app's process's, and the guest thread that would have closed it is gone. Not before: the page's end is an
+    // answer the game would act on.
+    if !web_close.is_null() {
+        // SAFETY: the host's `void front_web_close(void)` (it closes what is open, on the main queue).
+        unsafe { std::mem::transmute::<*mut c_void, extern "C" fn()>(web_close)() };
+    }
     chain_log.line(&format!(
         "[gameapp] in-process quit: host torn down in {:.2} s (guest threads ended, GPU work drained, guest address space released)",
         t0.elapsed().as_secs_f64()
@@ -429,6 +551,7 @@ pub fn host_spent() -> bool {
 /// already did it.
 fn host_spent_after_boot(log: &dyn Log, why: &str) {
     let lan_stop = raw_host_symbol("dm_lan_discovery_stop");
+    let web_close = raw_host_symbol("front_web_close");
     if host_torn_down() || ENDED.swap(true, Ordering::SeqCst) {
         return; // the in-process quit tore it down and did the rest
     }
@@ -439,9 +562,16 @@ fn host_spent_after_boot(log: &dyn Log, why: &str) {
         // SAFETY: the host's `void dm_lan_discovery_stop(void)` (exported, idempotent: it stops what is running and returns).
         unsafe { std::mem::transmute::<*mut c_void, extern "C" fn()>(lan_stop)() };
     }
+    if !web_close.is_null() {
+        // SAFETY: the host's `void front_web_close(void)`: a page the game left open goes, nothing when there is none.
+        unsafe { std::mem::transmute::<*mut c_void, extern "C" fn()>(web_close)() };
+    }
     let restored = crate::env::restore_boot_env();
     log.line(&format!("[gameapp] the host's boot is over in this process ({why}): the host is spent, another game needs the app closed and opened again; {restored} environment variable(s) the boot set are back to what they were"));
 }
+
+/// The guest arguments given to `dm_host_probe_boot`: none, so the host reads the game profile's `game_args` (see `boot_framework`).
+const GUEST_ARGS_FROM_PROFILE: &str = "";
 
 /// What the host's entry point is called with, on the boot's own thread.
 struct ProbeCall {
@@ -552,13 +682,47 @@ fn run_probe_boot(call: ProbeCall, log: &dyn Log) -> ProbeEnd {
 
 /// `gameapp_quit_game`: the player's own way out of a game that has no time limit: SIGTERM to self, which the host answers with its graceful exit -- the same end as the time limit's, and the same
 /// honoured boot, but its own line, so the next launch can tell a player who left from a process that died (`classify_previous_run` reads "the player ended the game").
+/// As in [`quit_game_in_process`], a game that writes its save when it is asked to leave is asked first, then the saves are sent out: call it off the main thread, it may wait 20 s, or for
+/// the quit already under way.
 pub fn quit_game(docs: &Path, chain_log: &dyn Log) {
-    chain_log.line("[gameapp] the player ended the game: sending SIGTERM to self (the CAUSE of this exit, not a crash)");
-    consume_boot_request(docs, chain_log, "the player ended the game");
-    // SAFETY: signalling this process.
+    // SAFETY: `host_symbol` answers null (no host, or one torn down) or the loaded host's function of that name.
     unsafe {
-        libc::kill(libc::getpid(), libc::SIGTERM);
+        quit_game_with(&QUIT, &host_symbol, docs, chain_log, || {
+            libc::kill(libc::getpid(), libc::SIGTERM);
+        })
     }
+}
+
+/// [`quit_game`] with the host and the signal as parameters (a test has neither).
+///
+/// # Safety
+/// `lookup` must answer null or the host's function of that name.
+unsafe fn quit_game_with(
+    quit: &Mutex<bool>,
+    lookup: &dyn Fn(&str) -> *mut c_void,
+    docs: &Path,
+    log: &dyn Log,
+    signal: impl FnOnce(),
+) {
+    let mut closing = quit.lock().unwrap_or_else(|e| e.into_inner());
+    if *closing {
+        log.line(
+            "[gameapp] the app is already closing with the game: this second quit does nothing",
+        );
+        return;
+    }
+    log.line("[gameapp] the player ended the game: sending SIGTERM to self (the CAUSE of this exit, not a crash)");
+    consume_boot_request(docs, log, "the player ended the game");
+    // looked at once the quit before this one is over: a host it tore down has no function left, one whose boot returned has no game to ask
+    // SAFETY: the caller's contract.
+    unsafe {
+        if game_running() {
+            ask_game_to_leave(lookup("dm_oe_request_exit"), EXIT_WAIT, log);
+        }
+        flush_saves(lookup("save_sync_flush")); // always: nothing sent the saves out before this way of quitting
+    }
+    *closing = true;
+    signal();
 }
 
 /// The boot's time limit. It belongs to ONE boot (`BOOT_GEN`): a boot that returned first is not followed, `seconds` later, by a SIGTERM into an app that has nothing left to end. It wakes every
@@ -646,6 +810,22 @@ pub fn early_init(docs: &Path, force: bool) {
             ));
         }
         vm::ReserveWhen::Never => {}
+    }
+}
+
+/// [`crate::sys::imagegap::release_unused`] on the loaded framework.
+fn release_image_gaps() -> u64 {
+    let sym = host_symbol("dm_host_probe_boot");
+    if sym.is_null() {
+        return 0;
+    }
+    // SAFETY: an address inside the loaded framework; `info` is written by dladdr. The framework is linked at 0.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(sym, &mut info) == 0 {
+            return 0;
+        }
+        crate::sys::imagegap::release_unused(info.dli_fbase)
     }
 }
 
@@ -809,8 +989,13 @@ impl DlopenBoot {
             redirect::restore_output();
             return (3, -1);
         }
-        // The marker the next launch judges this boot by (engine host OTA): before anything of the host can run.
         let docs_root = v.docs.root().to_path_buf();
+        if launch_cancelled(&docs_root, log, "before the dlopen") {
+            crate::env::restore_boot_env(); // the host never ran: the boot's variables go
+            redirect::restore_output();
+            return (STAGE_CANCELLED, -1);
+        }
+        // The marker the next launch judges this boot by (engine host OTA): before anything of the host can run.
         host_marker_begin(&docs_root);
         log.line(&format!(
             "[gameapp] engine host: {} (Documents/engine/boot.marker written)",
@@ -842,6 +1027,13 @@ impl DlopenBoot {
         if let Some(id) = fw_id {
             fwload::record(id);
         }
+        // The dlopen takes seconds. HOST is not set yet and nothing of the engine was called: the image stays mapped (as after the Oodle decoder's load) and a later boot finds it as new.
+        if launch_cancelled(&docs_root, log, "right after the dlopen") {
+            let _ = std::fs::remove_file(docs_root.join("engine").join("boot.marker")); // the engine host was not tried: nothing to judge at the next launch
+            crate::env::restore_boot_env();
+            redirect::restore_output();
+            return (STAGE_CANCELLED, -1);
+        }
         HOST.store(h, Ordering::Release); // the managed side may now ask it for the touch gamepad
         let mut do_reserve = RESERVE_LATER.swap(false, Ordering::SeqCst);
         if !do_reserve
@@ -868,12 +1060,47 @@ impl DlopenBoot {
         }
         if do_reserve {
             // the low-ceiling case: the block goes in now that the framework has landed; what it sets is put back after an in-process quit (env::restore_boot_env)
-            for k in ["DM_AS_AT", "DM_ALIAS_SIZE", "DM_AS_SIZE"] {
+            for k in [
+                "DM_AS_AT",
+                "DM_ALIAS_SIZE",
+                "DM_AS_SIZE",
+                "DM_AS_FRONT",
+                "DM_AS_HEAP_AT",
+                "DM_AS_HOLES",
+            ] {
                 crate::env::note_before_boot(k);
             }
             let env = RealEnv;
             let docs = v.docs.root().to_path_buf();
-            vm::reserve_block(req.profile, &env, &|s| append_chain_log(&docs, s));
+            // From here on this process boots this program or none (host_spent): what the image holds for nothing goes back first, so that Metal finds it.
+            let freed = release_image_gaps();
+            if freed > 0 {
+                log.line(&format!(
+                    "[gameapp] the framework held {:.2} GB of addresses this game does not use (the space before its __DATA): given back",
+                    freed as f64 / 1_073_741_824.0
+                ));
+            }
+            let short = vm::reserve_for_guest(
+                req.patched,
+                req.profile,
+                &env,
+                !host_symbol("dm_as_holes_version").is_null(), // engine-patches-next/0740
+                &|s| append_chain_log(&docs, s),
+            );
+            if BUILT_HERE.load(Ordering::SeqCst)
+                && let Some(why) = short
+            {
+                log.line(&format!("[gameapp] stage 5 boot REFUSED: {why}, after the build made in this process -- close the app and open it again to play (a new process has the room)"));
+                vm::release_block();
+                RELOAD_REFUSED.store(true, Ordering::SeqCst); // the app's « ferme puis rouvre », and its relaunch marker
+                let _ = std::fs::remove_file(docs_root.join("engine").join("boot.marker")); // the engine host was not tried: nothing to judge at the next launch
+                host_spent_after_boot(
+                    log,
+                    "it did not start: too little address space after a build",
+                );
+                redirect::restore_output();
+                return (3, -1);
+            }
         }
         // The window. The engine presents into front_metal_layer(), which the host answers from what dm_front_set_layer was given; with none, the engine reads "no window" and draws nothing, which is
         // how a game that ran and played its audio was never seen (device, 2026-11-17).
@@ -945,10 +1172,13 @@ impl DlopenBoot {
             req.modules,
             req.profile.display()
         ));
+        // The entry's third argument is the guest's command line, not the profile: `dm_host_probe_boot` puts it after "--", and a "--" on the host's command line
+        // replaces the profile's `game_args` (dm/host/main.c). The profile already reaches the host through DM_PROFILE (set above), so the argument stays empty and the
+        // host takes the game's arguments from the profile (Horizon Chase 2's -SwitchVirtualAddressSpaceSize=3584: without it only 2 of its 5 NROs fit and it crashed).
         let (Ok(p), Ok(m), Ok(pr)) = (
             CString::new(req.patched.as_os_str().as_encoded_bytes()),
             CString::new(req.modules),
-            CString::new(req.profile.as_os_str().as_encoded_bytes()),
+            CString::new(GUEST_ARGS_FROM_PROFILE),
         ) else {
             log.line("[gameapp] dm_host_probe_boot: an argument has a NUL");
             host_spent_after_boot(
@@ -1014,6 +1244,17 @@ fn _assert_env_is_object_safe(_: &dyn Env) {}
 mod tests {
     use super::*;
     use crate::log::MemLog;
+
+    /// A non-empty third argument makes `dm_host_probe_boot` add "--" and the host then ignores the profile's `game_args` (Horizon Chase 2 crashed for it).
+    #[test]
+    fn the_host_gets_no_guest_arguments_so_the_profile_game_args_apply() {
+        assert!(GUEST_ARGS_FROM_PROFILE.is_empty());
+        let src = include_str!("boot.rs");
+        assert!(
+            !src.contains(&["CString::new(req.profile", ".as_os_str()"].concat()),
+            "the profile path must not be the guest's command line"
+        );
+    }
 
     /// The boot's wait is one per process: the tests that use it take turns.
     static PROBE_TESTS: Mutex<()> = Mutex::new(());
@@ -1093,6 +1334,124 @@ mod tests {
         while BOOT_STATE.lock().unwrap().returned.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    static ASKED: AtomicI32 = AtomicI32::new(0);
+    unsafe extern "C" fn no_exit_lock(_: extern "C" fn()) -> c_int {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    unsafe extern "C" fn leaves_soon(done: extern "C" fn()) -> c_int {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            done();
+        });
+        1
+    }
+    unsafe extern "C" fn leaves_at_once(done: extern "C" fn()) -> c_int {
+        done(); // a guest thread that leaves the section before the host's function returns
+        1
+    }
+    unsafe extern "C" fn never_leaves(_: extern "C" fn()) -> c_int {
+        1
+    }
+
+    /// C2-C-2.1: a game that writes its save when it is asked to leave is waited for, and only that one.
+    #[test]
+    fn a_game_that_saves_on_exit_is_asked_and_waited_for() {
+        use std::time::{Duration, Instant};
+        let _g = PROBE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        BOOT_STATE.lock().unwrap().returned = None;
+        let ask = |f: *mut c_void, limit: Duration| {
+            let (log, t0) = (MemLog::new(), Instant::now());
+            // SAFETY: null, or one of the stand-ins above, of `dm_oe_request_exit`'s type.
+            let waited = unsafe { ask_game_to_leave(f, limit, &*log) };
+            (waited, log.text(), t0.elapsed())
+        };
+        let long = Duration::from_secs(60);
+        // a host without the function, a game that holds no exit lock: on at once, with nothing to say
+        assert!(!ask(std::ptr::null_mut(), long).0);
+        let (waited, text, _) = ask(no_exit_lock as *mut c_void, long);
+        assert!(!waited && text.is_empty() && ASKED.load(Ordering::SeqCst) == 1);
+        for f in [leaves_soon as *mut c_void, leaves_at_once as *mut c_void] {
+            let (waited, text, took) = ask(f, long);
+            assert!(waited && text.contains("done with its save"), "{text}");
+            assert!(took < Duration::from_secs(30), "{took:?}");
+        }
+        let (waited, text, _) = ask(never_leaves as *mut c_void, Duration::from_millis(150));
+        assert!(waited && text.contains("did not answer in time"), "{text}");
+        // its boot returned instead (the game ended itself on the request)
+        BOOT_STATE.lock().unwrap().returned = Some(0);
+        let (waited, text, _) = ask(never_leaves as *mut c_void, long);
+        assert!(waited && text.contains("ended by itself"), "{text}");
+        BOOT_STATE.lock().unwrap().returned = None;
+    }
+
+    static QUIT_CALLS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn asked_then_leaves(done: extern "C" fn()) -> c_int {
+        QUIT_CALLS.lock().unwrap().push("ask");
+        // SAFETY: as the engine calls it.
+        unsafe { leaves_soon(done) }
+    }
+    extern "C" fn fake_flush(ms: c_int) -> c_int {
+        assert_eq!(ms, 5000);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        QUIT_CALLS.lock().unwrap().push("flush");
+        1
+    }
+
+    /// Two quits at once: the second one reset the first one's wait, skipped the save's sending and signalled in the middle of it.
+    #[test]
+    fn one_quit_at_a_time_and_the_saves_always_go() {
+        let _g = PROBE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let host = |n: &str| match n {
+            "dm_oe_request_exit" => asked_then_leaves as *mut c_void,
+            "save_sync_flush" => fake_flush as *mut c_void,
+            _ => panic!("{n}"),
+        };
+        let state = |active: bool, tearing: bool, returned: Option<c_int>| {
+            *BOOT_STATE.lock().unwrap() = BootState {
+                active,
+                returned,
+                tearing,
+                quit: false,
+            };
+        };
+        let quit = |once: &Mutex<bool>| {
+            // SAFETY: `host` answers stand-ins of the host functions' types.
+            unsafe {
+                quit_game_with(
+                    once,
+                    &host,
+                    Path::new("/nonexistent"),
+                    &*MemLog::new(),
+                    || QUIT_CALLS.lock().unwrap().push("signal"),
+                )
+            }
+        };
+        let calls = || std::mem::take(&mut *QUIT_CALLS.lock().unwrap());
+        state(true, false, None);
+        let once = Mutex::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| quit(&once));
+            }
+        });
+        assert_eq!(calls(), ["ask", "flush", "signal"]);
+        // a game that ended by itself, or one the in-app quit is on, is not asked; its saves still go
+        for (active, tearing, returned) in [(false, false, Some(0)), (true, true, None)] {
+            state(active, tearing, returned);
+            quit(&Mutex::new(false));
+            assert_eq!(calls(), ["flush", "signal"]);
+        }
+        // the in-app quit does nothing to a process that is ending
+        state(true, false, None);
+        *QUIT.lock().unwrap() = true;
+        let log = MemLog::new();
+        assert!(!quit_game_in_process(Path::new("/nonexistent"), &*log));
+        assert!(log.text().contains("already closing"), "{}", log.text());
+        *QUIT.lock().unwrap() = false;
+        state(false, false, None);
     }
 
     #[test]

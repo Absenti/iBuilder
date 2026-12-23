@@ -139,24 +139,73 @@ enum SaveSyncLogic {
         return elapsed < 0 || elapsed >= interval
     }
 
+    /// The live save holds nothing the engine's sync counts as a save (`save_sync.c has_entries`): iCloud's would be brought in.
+    static func isBlankSave(entries: [String]) -> Bool { entries.allSatisfy { $0 == ".DS_Store" } }
+
     /// Canonical title-id key for `SaveSyncCheck`'s state dictionaries.
     static func stateKey(_ titleID: String) -> String {
         titleID.trimmingCharacters(in: .whitespaces).uppercased()
     }
 
-    /// Applies one `SaveSyncCheck` run to `found` and `lastCheck`.
-    /// When no source answered (`reached == false`), both the previously found banners and the throttle timestamps stay
-    /// untouched so a transient outage neither hides a newer save nor blocks the next check for `throttleInterval`.
-    /// When at least one source answered (`reached == true`, even with an empty backup folder), each checked title gets
-    /// its new result (`nil` clears a stale banner) and its throttle timestamp.
-    static func applyCheckResult<V>(due: [String], now: Date, reached: Bool, results: [String: V],
-                                    found: inout [String: V], lastCheck: inout [String: Date]) {
-        guard reached else { return }
+    /// Applies one `SaveSyncCheck` run to `found` and `lastCheck`, tracking per-source reachability.
+    /// - When no queried source answered (`reachedSourceIDs.isEmpty`), both previously found banners and throttle
+    ///   timestamps stay untouched so a transient outage neither hides a newer save nor blocks the next check.
+    /// - An existing `found[k]` is only cleared when its source ID was reached (or is no longer among `queriedSourceIDs`).
+    ///   When an existing banner's source was unreachable, a result from another reached source replaces it only when
+    ///   `isNewer(incoming, existing)` holds.
+    /// - `lastCheck[k]` is only updated when every queried SFTP source answered (`allReached`), so unreachable sources
+    ///   stay due on reconnect.
+    static func applyCheckResult<V>(
+        due: [String],
+        now: Date,
+        queriedSourceIDs: Set<String>,
+        reachedSourceIDs: Set<String>,
+        results: [String: V],
+        sourceIDOf: (V) -> String,
+        isNewer: (V, V) -> Bool = { _, _ in true },
+        found: inout [String: V],
+        lastCheck: inout [String: Date]
+    ) {
+        guard !queriedSourceIDs.isEmpty, !reachedSourceIDs.isEmpty else { return }
+        let allReached = queriedSourceIDs.isSubset(of: reachedSourceIDs)
         for id in due {
             let k = stateKey(id)
-            found[k] = results[k]
-            lastCheck[k] = now
+            let existing = found[k]
+            let existingAuthoritative: Bool = {
+                guard let existing else { return true }
+                let src = sourceIDOf(existing)
+                return reachedSourceIDs.contains(src) || !queriedSourceIDs.contains(src)
+            }()
+            if let incoming = results[k] {
+                if let existing, !existingAuthoritative {
+                    if isNewer(incoming, existing) { found[k] = incoming }
+                } else {
+                    found[k] = incoming
+                }
+            } else if existing != nil && existingAuthoritative {
+                found[k] = nil
+            }
+            if allReached {
+                lastCheck[k] = now
+            }
         }
+    }
+
+    /// Single-source convenience overload of `applyCheckResult`.
+    /// When `reached == false`, both previously found banners and throttle timestamps stay untouched;
+    /// when `reached == true`, each checked title gets its new result (`nil` clears a stale banner) and its throttle timestamp.
+    static func applyCheckResult<V>(due: [String], now: Date, reached: Bool, results: [String: V],
+                                    found: inout [String: V], lastCheck: inout [String: Date]) {
+        applyCheckResult(
+            due: due,
+            now: now,
+            queriedSourceIDs: ["*"],
+            reachedSourceIDs: reached ? ["*"] : [],
+            results: results,
+            sourceIDOf: { _ in "*" },
+            found: &found,
+            lastCheck: &lastCheck
+        )
     }
 
     /// What « Ignorer » remembers: one NAS save of one title (a newer one asks again).

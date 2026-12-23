@@ -61,6 +61,7 @@ fn verify(cases: &[Case], img: &Image, profile: &str, max_unported: usize) {
 
 /// the 53 jobs `tools/shader_post.py` was proven on (docs/SHADER-POST.md): 40 ps, 10 cs, 3 vs, against the engine's own library image
 #[test]
+#[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn manifest_53_jobs_identical_to_the_engines_own_output() {
     let m = format!("{FIXTURES}/out-py2/manifest");
     let i = format!("{FIXTURES}/out-py2/capture-grizzy/refout/b-19d183a2b462.img");
@@ -76,6 +77,7 @@ fn manifest_53_jobs_identical_to_the_engines_own_output() {
 
 /// a random sample of Grizzy's shaders (instrumented dmsh_build.py capture + the library it built)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn grizzy_sample_identical_to_the_python_build() {
     let (cap, img) = (
         format!("{}/cap-s1800", scratch()),
@@ -120,6 +122,7 @@ fn full_grizzy_chain_identical_to_the_python_build() {
 
 /// c1_guard.py / cb_extent.py over the whole Grizzy library, against the tables of an independent full Mac build of the game (fixtures worktree out-shaders)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn tables_identical_to_the_python_tables_of_a_full_mac_build() {
     let img = format!("{}/runs/full-gil-j6/b-ce42b3f44d72.img", scratch());
     let want = format!(
@@ -151,6 +154,7 @@ fn tables_identical_to_the_python_tables_of_a_full_mac_build() {
 
 /// the image writer reproduces shader_lib.write byte for byte (the sample library the Python wrote)
 #[test]
+#[ignore = "needs the captured builds of IBUILDER_SCRATCH"]
 fn image_writer_reproduces_the_pythons_image() {
     let img = format!("{}/runs/s1800-cap/b-ce42b3f44d72.img", scratch());
     if !have(&img) {

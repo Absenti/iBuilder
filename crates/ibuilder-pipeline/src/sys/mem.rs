@@ -142,26 +142,24 @@ pub fn available_bytes() -> u64 {
 }
 
 /// Triggers an optional aggressive GC + LOH compaction on the loaded NativeAOT shader bridge (`hc_ryujinx_gc_collect`).
-/// Looked up with `dlsym(RTLD_DEFAULT, ...)` so builds without the bridge or an older bridge stay a no-op.
+/// Looked up with `dlsym(RTLD_DEFAULT, ...)` so builds without the bridge or an older bridge stay a no-op: the app opens the bridge RTLD_GLOBAL for it (a local image is not searched).
+/// A miss is not kept: the bridge may be opened later, also while a game runs.
 pub fn collect_shader_bridge_gc() {
     #[cfg(unix)]
     {
-        use std::sync::OnceLock;
-        static F: OnceLock<Option<unsafe extern "C" fn()>> = OnceLock::new();
-        let f = F.get_or_init(|| {
-            let name = c"hc_ryujinx_gc_collect";
-            // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name; when present, `hc_ryujinx_gc_collect` takes no args and returns void.
-            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        static F: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+        let mut p = F.load(Ordering::Acquire);
+        if p.is_null() {
+            // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name.
+            p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"hc_ryujinx_gc_collect".as_ptr()) };
             if p.is_null() {
-                None
-            } else {
-                Some(unsafe { std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn()>(p) })
+                return;
             }
-        });
-        if let Some(f) = f {
-            // SAFETY: see above.
-            unsafe { f() };
+            F.store(p, Ordering::Release);
         }
+        // SAFETY: when present, `hc_ryujinx_gc_collect` takes no args and returns void; NativeAOT images are never unloaded.
+        unsafe { std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn()>(p)() };
     }
 }
 

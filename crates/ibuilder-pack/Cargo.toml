@@ -14,9 +14,11 @@ libc = { workspace = true }
 ibuilder-testkit = { path = "../ibuilder-testkit" }
 
 [lib]
+doctest = false
 name = "ibuilder_pack"
 path = "src/lib.rs"
 
 [[bin]]
 name = "ibuilder-pack"
 path = "src/bin/ibuilder-pack.rs"
+test = false

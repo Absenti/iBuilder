@@ -169,7 +169,7 @@ final class BackgroundBuild {
         guard let snap = provider?() else { return }
         let pct = Int(max(0, min(1, snap.fraction)) * 100)
         let heat = BuildHeat.shortLabel(BuildHeat.state)
-        let rawStage = snap.text.isEmpty ? String(localized: "Démarrage") : snap.text
+        let rawStage = snap.text.isEmpty ? String(localized: "Démarrage") : StageTextLogic.shown(snap.text)
         let base = snap.stageCount > 0 ? "\(snap.stageIndex)/\(snap.stageCount) · \(rawStage)" : rawStage
 
         ProgressNotification.shared.update(
@@ -230,7 +230,7 @@ final class BackgroundBuild {
         case .pauseInBackgroundDeferCompletion:
             // the translation stops after the shader in hand and keeps everything; hold the expired task briefly so Rust can flush and unwind before iOS suspends us
             heartbeat?.invalidate(); heartbeat = nil
-            _ = ibuilder_request_stop(Int32(IBUILDER_STOP_PAUSE))
+            ChainRunner.requestSystemPause()
             status = String(localized: "iOS a terminé la tâche : le build se met en pause après le shader en cours")
             RunJournal.app("arrière-plan : iOS a expiré la tâche \(id) \(after) s après sa demande (\(snap?.text ?? "")) : pause demandée, rien n'est jeté")
             if let expiredTask {
@@ -265,7 +265,7 @@ final class BackgroundBuild {
         guard state.backgroundAssertionExpired(inForeground: inForeground, stopAlreadyRequested: stopAlready) == .pauseAndAutoResume else {
             return false
         }
-        _ = ibuilder_request_stop(Int32(IBUILDER_STOP_PAUSE))
+        ChainRunner.requestSystemPause()
         status = String(localized: "iOS a terminé la tâche : le build se met en pause après le shader en cours")
         return true
     }

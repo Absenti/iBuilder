@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/loader.c b/dm/host/loader.c
-index 0f3c4fa..26fe177 100644
+index 4426bae6..5101e39f 100644
 --- a/dm/host/loader.c
 +++ b/dm/host/loader.c
 @@ -12,6 +12,7 @@
@@ -10,7 +11,7 @@ index 0f3c4fa..26fe177 100644
  #if TARGET_OS_IPHONE
  #include <mach/mach.h>
  #endif
-@@ -721,8 +722,10 @@ void dm_fps_state_apply(void) {
+@@ -724,8 +725,10 @@ void dm_fps_state_apply(void) {
      // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size
      // update): 1.0 keeps the game's own size and dynamic resolution; another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.33 to the stub's largest scale: 1.0, or
      // above for a stub that also raises it, Hades II's 3.0). Independent of the frame step: written at target 0 too
@@ -25,7 +26,7 @@ index 0f3c4fa..26fe177 100644
      // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field
 diff --git a/dm/host/render_scale.h b/dm/host/render_scale.h
 new file mode 100644
-index 0000000..20da9e5
+index 00000000..20da9e58
 --- /dev/null
 +++ b/dm/host/render_scale.h
 @@ -0,0 +1,37 @@
@@ -67,10 +68,10 @@ index 0000000..20da9e5
 +
 +#endif
 diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
-index e7b819c..67b07e8 100644
+index 14897368..63904326 100644
 --- a/dm/host/tests/Makefile
 +++ b/dm/host/tests/Makefile
-@@ -294,6 +294,13 @@ $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.
+@@ -301,6 +301,13 @@ $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.
  dualsense-mic: $(B)/t_dualsense_mic
  	$(B)/t_dualsense_mic
  run: dualsense-mic
@@ -86,7 +87,7 @@ index e7b819c..67b07e8 100644
  	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_fpslock.c ../hle_profile.c
 diff --git a/dm/host/tests/t_render_scale.c b/dm/host/tests/t_render_scale.c
 new file mode 100644
-index 0000000..be7f3d8
+index 00000000..be7f3d82
 --- /dev/null
 +++ b/dm/host/tests/t_render_scale.c
 @@ -0,0 +1,43 @@

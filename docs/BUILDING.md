@@ -38,7 +38,7 @@ Without `--app-only`, `fetch-deps.sh` also prepares the previous engine (`IBUILD
 
 `.github/workflows/build-ipa.yml` builds the release IPA on a macOS runner: `gh workflow run build-ipa.yml -f tag=v<version>` (or push the tag). It builds the app half from source (`scripts/fetch-deps.sh device --app-only`, then `scripts/package-ipa.sh device`), takes the prebuilt engine half (host dylib, shader bridge, engine tables and host sources, fonts) from the archive pinned in `sidestore/engine-inputs.env` (`scripts/fetch-engine-inputs.sh`), names the result `iBuilder-<version>.ipa` + `.sha256`, attaches both to the release (a draft's notes are kept), publishes it and starts `release.yml`. `MARKETING_VERSION` in `ios-app/project.yml` must equal the tag's version.
 
-Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.6 were built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
+Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.7 are built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
 
 When the engine host is rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new `engine-inputs-*` pre-release, and update the three lines of `sidestore/engine-inputs.env` in a pull request.
 
@@ -153,9 +153,9 @@ The app grafts each game onto a prebuilt engine host (`host-prebuilt-loadable-{i
 
 | | default (unset / `1`) | `IBUILDER_ENGINE_NEXT=0` |
 | --- | --- | --- |
-| engine | nxnative `c0c465fa` + the patches of NX2Apple `main` `65e00769` (`scripts/make-next-base.sh`) | the previous engine: nxnative a3663659 + the 54 NX2Apple patches + base engine patches |
-| patches | `engine-patches-next/` with its `base/`, `host/` and `load/` (`PORTING.tsv` says patch by patch what became of the previous series) | `engine-patches/` and host patches `0006..0013` |
-| shader chain | `802d58183c87` | `6c53446391cc` |
+| engine | nxnative `9f59267e` + the 44 NX2Apple `v1.5.5` `c2a619b3` patches re-cut in `engine-patches-next/fork/` (`scripts/make-next-base.sh`) | the previous engine: nxnative a3663659 + the 54 NX2Apple patches + base engine patches |
+| patches | `engine-patches-next/` with its `fork/`, `base/`, `host/` and `load/` (`PORTING.tsv` says patch by patch what became of the previous series) | `engine-patches/` and host patches `0006..0013` |
+| shader chain | `bfe61e92d46e` | `6c53446391cc` |
 | host written to | `dist/host-next/` (`dist/host` is never touched) | `dist/host/` |
 | work folder | `target/host-work-next` | `target/host-work` |
 | data of the IPA (game tables, host sources, chain id) | the patched tree the host build left in `target/host-work-next/engine` (`IBUILDER_ENGINE_NEXT_DM` names another) | `$IBUILDER_ENGINE_DM`, else `target/deps/engine` |
@@ -182,7 +182,7 @@ What stops a build, by name:
   The assembler (`ibuilder-macho`) reads the gap from the host and refuses overlaps, a game that reaches the high segments, and a host that overlaps itself; its tests cover the next host's layout;
 * **a switch the app sets that the new host no longer reads** (`HOST_ENV_CHECK=1`, the switch sets it): every `DM_*` name in `crates/`, `ios-app/`, `app/` that the old host read must be in the new one; `HOST_ENV_ALLOW_LOST` names the ones given up on purpose;
 * **an export lost** (`HOST_EXPORTS_ALLOW_LOST` names the nine internal ones that went), a symbol the app resolves (`host_symbol`, the shim) not exported, a missing marker of a patch of the series;
-* **package-ipa.sh**: the Rust stage 3 builds libraries for the chain in `scripts/rust-shader-chain.txt` (today `802d58183c87`). It names and stamps them with the chain it is given, the host's, so with a host of another chain it would
+* **package-ipa.sh**: the Rust stage 3 builds libraries for the chain in `scripts/rust-shader-chain.txt` (today `bfe61e92d46e`). It names and stamps them with the chain it is given, the host's, so with a host of another chain it would
   make libraries the host accepts and reads wrong: `package-ipa.sh` refuses such a host. When the engine's chain moves, port it to the Rust crates first ([SHADER-CHAIN-PORT.md](SHADER-CHAIN-PORT.md)), then change that file and `EXPECT_CHAIN` in
   `scripts/lib-engine-next.sh`. `IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1` packages anyway, for verification only (the artifact says so: `HyperBuild.plist` `rust_shader_chain`). The host itself refuses a library of another chain by name and does
   not crash (`t_chain_refuse`, and the two texts `build-host.sh` checks in the dylib).
@@ -236,7 +236,7 @@ To release:
    release) and opens a pull request `release/apps-json-<tag>` that changes `apps.json` only.
 4. Review and merge it. Merging publishes the update: the clients read `main`.
 
-By hand, the way 0.2.2 to 0.2.6 were released:
+By hand, the way releases are made since 0.2.2:
 
 1. Set `MARKETING_VERSION`. When the engine host was rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new pre-release `engine-inputs-<chain>`, update `sidestore/engine-inputs.env`.
 2. `scripts/package-ipa.sh device` on a Mac with Xcode 27; copy the result as `iBuilder-<version>.ipa` and write `iBuilder-<version>.ipa.sha256` beside it (`shasum -a 256`).

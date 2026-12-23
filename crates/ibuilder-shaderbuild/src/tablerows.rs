@@ -35,10 +35,10 @@ fn output_ext(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The tables are made from the Mac side's folder, which in source mode holds none of the iOS-only files (`<key>_bx` / `_bf` / `_bv` / `_bp`)
+/// The tables are made from the Mac side's folder, which in source mode holds none of the side libraries (`<key>_bx` / `_bf` / `_bv` / `_bp` / `_bd`)
 fn mac_side(name: &str) -> bool {
     let stem = &name[18..name.rfind('.').unwrap_or(name.len())];
-    !matches!(stem, "x" | "f" | "v" | "p")
+    !matches!(stem, "x" | "f" | "v" | "p" | "d")
 }
 
 /// `c1_guard.text_of`: UTF-8 with universal newlines
@@ -129,6 +129,8 @@ mod tests {
         assert_eq!(output_ext("0123456789abcdef_b.metallib"), None);
         assert_eq!(output_ext("c1_full.tsv"), None);
         assert!(!mac_side("0123456789abcdef_bx.metal"));
+        assert!(!mac_side("0123456789abcdef_bd.metal"));
+        assert!(!mac_side("0123456789abcdef_bp.metal"));
         assert!(mac_side("0123456789abcdef_bg0.metal"));
         assert!(mac_side("0123456789abcdef_b.json"));
     }
@@ -153,5 +155,22 @@ mod tests {
                 "bb00000000000000"
             ]
         );
+    }
+
+    #[test]
+    fn rows_of_skips_bd_side_library() {
+        let base_metal = b"vertex void main0() {}\n".to_vec();
+        let base_json = br#"{"c1": "", "bindings": []}"#.to_vec();
+        // A `_bd.metal` side library has no `<key>_bd_b.json`; if `rows_of` treated it as a base
+        // shader it would mark it `c1_full` because no matching reflection exists.
+        let bd_metal = b"vertex void main0_bc() { auto x = vs_c1[0]; }\n".to_vec();
+        let files = vec![
+            ("0123456789abcdef_b.metal".to_string(), base_metal),
+            ("0123456789abcdef_b.json".to_string(), base_json),
+            ("0123456789abcdef_bd.metal".to_string(), bd_metal),
+        ];
+        let rows = rows_of(&files);
+        assert!(rows.c1.is_empty(), "c1: {:?}", rows.c1);
+        assert!(rows.cb.is_none(), "cb: {:?}", rows.cb);
     }
 }

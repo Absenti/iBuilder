@@ -1,0 +1,207 @@
+# iBuilderNX (Claude) 2026-12-22: quitting a game whose thread waits on a socket, an event descriptor, a TLS connection or a name lookup ended the app, the thread being still there when the guest memory went: every such wait now ends once the teardown parks, without entering the game for its errno (C-5.12). t_net_teardown, offline and in network mode.
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -106,8 +106,9 @@
+     g_guest_errno = (int *(*)(void))guest_sym("__errno_location");
+     atomic_store_explicit(&g_guest_errno_ready, 1, memory_order_release);
+ }
++int dm_teardown_is_parking(void);
+ static int *sk_guest_errno(void) {
+-    if (!dm_net_enabled()) return NULL;
++    if (!dm_net_enabled() || dm_teardown_is_parking()) return NULL;   // iBuilderNX: __errno_location is the game's code, and a thread the quit finds there ends without coming back to what it holds here
+     if (!atomic_load_explicit(&g_guest_errno_ready, memory_order_acquire)) pthread_once(&g_guest_errno_once, sk_find_guest_errno);
+     return g_guest_errno ? g_guest_errno() : NULL;
+ }
+@@ -422,6 +423,7 @@
+     if (!sk_udp_locked(fd)) { err = SK_EBADF; goto done; }
+     uint64_t gen = g_efd[fd].generation, start = guest_ns();
+     for (;;) {
++        if (dm_teardown_is_parking()) { pthread_mutex_unlock(&g_efd_m); dm_teardown_check_current_thread(); return sk_error(4); }   // iBuilderNX: as efd_read; a receive without a timeout outlived the game's memory
+         if (!sk_udp_locked(fd) || g_efd[fd].generation != gen) { err = SK_EBADF; break; }
+         sk_packet *p = g_efd[fd].head;
+         if (p) {
+diff --git a/dm/host/hle_net_backend.c b/dm/host/hle_net_backend.c
+--- a/dm/host/hle_net_backend.c
++++ b/dm/host/hle_net_backend.c
+@@ -285,10 +285,15 @@
+ static int net_register(int fd, int type, int nonblock) {
+     return net_register_slot(fd, (net_slot){.type = type, .nonblock = nonblock, .peer = -1, .ttl = 64});
+ }
++// iBuilderNX: the player quits (hle_thread_teardown.inc). A blocking call waits in slices for as long as the game asked, so its thread outlived the game's memory and ended the app:
++// it now returns EINTR at the next slice, with what it borrowed given back, and its thread is stopped as it returns to the game
++__attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }   // hle_thread_teardown.inc; the unit tests link this file without it
++static int net_quitting(void) { return dm_teardown_is_parking(); }
+ // Returns 0 when ready or a Horizon errno without setting the caller's errno (a partial MSG_WAITALL receive returns what it already read without clobbering errno)
+ static int net_wait(const net_ref *r, short events, int64_t timeout, uint64_t start) {
+     int lan = dm_net_lan_isolated();
+     for (;;) {
++        if (net_quitting()) return 4;
+         if (lan && r->type != NET_EVENT) {
+             dm_host_mutex_lock(&g_net_lock);
+             net_slot *s = &g_net[r->slot];
+@@ -1015,6 +1020,7 @@
+     nfds_t nfds = kq >= 0 ? (nfds_t)cap : (nfds_t)count;
+     uint64_t start = net_ms();
+     for (;;) {
++        if (net_quitting()) { result = net_error(4); break; }
+         int wait = invalid ? 0 : NET_SLICE_MS;
+         if (timeout_ms >= 0) { uint64_t elapsed = net_ms() - start, left = elapsed < (uint64_t)timeout_ms ? (uint64_t)timeout_ms - elapsed : 0; if ((uint64_t)wait > left) wait = (int)left; }
+         dm_thread_native_wait(1); int ready = poll(host, nfds, wait), err = errno; dm_thread_native_wait(0);
+@@ -1109,6 +1115,7 @@
+         }
+         int nonblock = e->nonblock; pthread_mutex_unlock(&g_net_lock);
+         if (nonblock) return net_error(11);
++        if (net_quitting()) return net_error(4);
+         dm_thread_native_wait(1); (void)poll(NULL, 0, NET_SLICE_MS); dm_thread_native_wait(0);   // a full counter waits for a read
+     }
+ }
+diff --git a/dm/host/hle_net_resolve.c b/dm/host/hle_net_resolve.c
+--- a/dm/host/hle_net_resolve.c
++++ b/dm/host/hle_net_resolve.c
+@@ -109,6 +109,7 @@
+     res_release(job);   // the reference dm_net_cancel took
+ }
+ 
++__attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }   // hle_thread_teardown.inc; the unit tests link this file without it
+ // The IPv4 addresses (network order) of a host name. 0, a Linux errno number, or RES_NO_ADDRESS
+ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
+     struct in_addr literal;
+@@ -127,8 +128,9 @@
+     pthread_mutex_unlock(&g_res_lock);
+     if (slot == RES_JOBS) { pthread_cond_destroy(&job->changed); pthread_mutex_destroy(&job->lock); free(job); return NX_EAGAIN; }
+     pthread_mutex_lock(&job->lock);
+-    if (!job->done) { dm_thread_native_wait(1); while (!job->done) pthread_cond_wait(&job->changed, &job->lock); dm_thread_native_wait(0); }
+-    int error = job->error;
++    if (!job->done) { dm_thread_native_wait(1); while (!job->done && !dm_teardown_is_parking()) { struct timespec slice = {0, 100000000}; pthread_cond_timedwait_relative_np(&job->changed, &job->lock, &slice); } dm_thread_native_wait(0); }
++    int error = job->done ? job->error : NX_ECANCELED;
++    if (!job->done) { atomic_fetch_add(&job->references, 1); dispatch_async_f(queue, job, res_cancel_job); }   // iBuilderNX: the player quits: the query goes too
+     if (!error) { *count = job->count; memcpy(addresses, job->addresses, job->count * sizeof *addresses); }
+     pthread_mutex_unlock(&job->lock);
+     res_release(job);
+diff --git a/dm/host/hle_ssl_apple.m b/dm/host/hle_ssl_apple.m
+--- a/dm/host/hle_ssl_apple.m
++++ b/dm/host/hle_ssl_apple.m
+@@ -136,8 +136,10 @@
+     if (status == errSSLWouldBlock) return error(c, DM_SSL_WOULD_BLOCK);
+     return error(c, DM_SSL_FAIL);
+ }
++__attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }   // hle_thread_teardown.inc; the unit tests link this file without it
+ static uint32_t wait_socket(DmTlsConnection *c, short events, uint64_t deadline) {
+     for (;;) {
++        if (dm_teardown_is_parking()) return error(c, DM_SSL_TIMEOUT);   // iBuilderNX: the player quits, as hle_net_backend.c net_quitting
+         if (atomic_load(&c->closed)) return error(c, DM_SSL_BAD_SOCKET);
+         uint64_t now = clock_ms();
+         if (now >= deadline) return error(c, DM_SSL_TIMEOUT);
+@@ -846,6 +848,7 @@
+     uint64_t deadline = clock_ms() + timeout_ms;
+     uint32_t result = 0;
+     for (;;) {
++        if (dm_teardown_is_parking()) break;
+         if (atomic_load(&c->closed)) { result = DM_SSL_BAD_SOCKET; break; }
+         uint64_t now = clock_ms(), remaining = deadline > now ? deadline - now : 0;
+         int ms = *out ? 0 : (int)MIN(remaining, 100);
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -370,6 +370,13 @@
+ run: $(B)/t_net_loopback
+ $(B)/t_net_loopback: t_net_loopback.c t_net_host_stub.c $(NET_SRC) | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_loopback.c ../hle_net_backend.c ../hle_net_resolve.c t_net_host_stub.c
++run: net-teardown
++.PHONY: net-teardown
++net-teardown: $(B)/t_net_teardown
++	$(B)/t_net_teardown
++	$(B)/t_net_teardown --online
++$(B)/t_net_teardown: t_net_teardown.c t_net_host_stub.c $(NET_SRC) | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_teardown.c ../hle_net.c ../hle_net_backend.c ../hle_net_resolve.c t_net_host_stub.c
+ # Network mode (DM_NETWORK=lan / DM_NETWORK=online): the guest's sockets on real loopback host sockets
+ run: $(B)/t_net
+ $(B)/t_net: t_net.c $(NET_SRC) | $(B)
+diff --git a/dm/host/tests/t_net_host_stub.c b/dm/host/tests/t_net_host_stub.c
+--- a/dm/host/tests/t_net_host_stub.c
++++ b/dm/host/tests/t_net_host_stub.c
+@@ -2,4 +2,4 @@
+ #include <stddef.h>
+ void dm_thread_native_wait(int entering) { (void)entering; }
+ void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
+-void *guest_sym(const char *name) { (void)name; return NULL; }   // a game without __errno_location: the host keeps the only errno
++__attribute__((weak)) void *guest_sym(const char *name) { (void)name; return NULL; }   // a game without __errno_location: the host keeps the only errno
+diff --git a/dm/host/tests/t_net_teardown.c b/dm/host/tests/t_net_teardown.c
+--- a/dm/host/tests/t_net_teardown.c
++++ b/dm/host/tests/t_net_teardown.c
+@@ -0,0 +1,74 @@
++// iBuilderNX: quitting a game whose thread waits on a socket or an event descriptor with no timeout (hle_thread_teardown.inc dm_threads_park_all): every such wait must end, offline
++// and in network mode, or the thread is still there when the guest's memory goes.
++#include "../hle.h"
++#include "../hle_net.h"
++#include "../net_socket.h"
++#include <assert.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++__thread _Atomic int dm_host_work;
++static _Atomic int g_parking, g_ended;
++int dm_teardown_is_parking(void) { return g_parking; }
++void dm_teardown_check_current_thread(void) { if (g_parking) pthread_exit(NULL); }
++void dm_net_wake_teardown(void);
++void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, NULL); }
++void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
++uint64_t guest_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
++int dm_detclock_enabled(void) { return 0; }
++// The game's own errno: its code, which a thread must not enter once the game is quit (it would end there, with what the host call holds)
++static _Atomic int g_entered; static __thread int t_errno;
++static int *game_errno(void) { if (g_parking) atomic_fetch_add(&g_entered, 1); return &t_errno; }
++void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno : NULL; }
++static int open_fds(void) { int n = 0; for (int fd = 0; fd < 256; fd++) n += fcntl(fd, F_GETFD) != -1; return n; }
++
++typedef struct { int fd; short events, revents; } pfd;
++typedef struct { const char *name; int kind, fd; } job;
++static pthread_key_t g_end;
++static void ended(void *p) { (void)p; atomic_fetch_add(&g_ended, 1); }
++static void *waiter(void *p) {
++    job *j = p; pthread_setspecific(g_end, j); char b[16]; uint64_t v; pfd q = {j->fd, 1, 0};
++    switch (j->kind) {
++    case 0: dm_sk_recvfrom(j->fd, b, sizeof b, 0, NULL, NULL); break;
++    case 1: dm_sk_read(j->fd, &v, sizeof v); break;
++    case 2: dm_sk_accept(j->fd, NULL, NULL); break;
++    case 3: while (dm_sk_poll(&q, 1, -1) == 0) {} break;   // a game's own endless poll
++    case 4: dm_net_poll(&q, 1, -1); break;
++    case 5: dm_net_eventfd_write(j->fd, 1); break;   // a full counter waits for a read
++    }
++    return NULL;
++}
++static int udp(void) { uint8_t a[16] = {16, 2, 0, 0, 127, 0, 0, 1}; int s = dm_sk_socket(2, 2, 0); assert(s >= 0 && dm_sk_bind(s, a, 16) == 0); return s; }
++int main(int argc, char **argv) {
++    int online = argc > 1 && !strcmp(argv[1], "--online");
++    if (online) setenv("DM_NETWORK", "online", 1); else unsetenv("DM_NETWORK");
++    pthread_key_create(&g_end, ended);
++    job jobs[6]; int n = 0;
++    jobs[n++] = (job){"recv", 0, udp()};
++    jobs[n++] = (job){"poll", 3, udp()};
++    if (online) {
++        uint8_t a[16] = {16, 2, 0, 0, 127, 0, 0, 1};
++        int l = dm_sk_socket(2, 1, 0); assert(l >= 0 && dm_sk_bind(l, a, 16) == 0 && dm_sk_listen(l, 1) == 0);
++        jobs[n++] = (job){"accept", 2, l};
++        jobs[n++] = (job){"network poll", 4, udp()};
++        int e = dm_net_eventfd(0, 0); assert(e >= 0);
++        jobs[n++] = (job){"event read", 1, e};
++        int full = dm_net_eventfd(0, 0); assert(full >= 0 && dm_net_eventfd_write(full, UINT64_MAX - 1) == 0);
++        jobs[n++] = (job){"event write", 5, full};
++    }
++    pthread_t t[6]; int fds = open_fds();
++    for (int i = 0; i < n; i++) assert(!pthread_create(&t[i], NULL, waiter, &jobs[i]));
++    dm_guest_sleep_ns(150000000);
++    assert(g_ended == 0);
++    atomic_store(&g_parking, 1); dm_net_wake_teardown();
++    for (int k = 0; k < 40 && g_ended < n; k++) dm_guest_sleep_ns(10000000);   // the park gives its threads about half a second
++    if (g_ended != n) { fprintf(stderr, "FAIL %s: %d of %d waits ended\n", online ? "online" : "offline", g_ended, n); return 1; }
++    for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
++    if (g_entered || open_fds() != fds) { fprintf(stderr, "FAIL %s: the game's errno entered %d times, %d descriptors left\n", online ? "online" : "offline", g_entered, open_fds() - fds); return 1; }
++    printf("net teardown (%s): %d waits ended\n", online ? "online" : "offline", n);
++    return 0;
++}

@@ -19,7 +19,7 @@
  "log": [
   "[RED] Pack/BROKEN.DAT: @ROMFS@/Pack/BROKEN.DAT: unsupported CC4 version 3, layout -13 (its shaders are left out)",
   "[RED] Pack/cut.dat: CC4 index: truncated header (its shaders are left out)",
-  "[RED] Pack/dup.dat: @ROMFS@/Pack/dup.dat: duplicate CC4 file hash (its shaders are left out)",
+  "[RED] Pack/dup.dat: @ROMFS@/Pack/dup.dat/shaders/x.nnx_shaders: no matching CC4 file hash (its shaders are left out)",
   "[RED] /Pack/amb.dat/shaders/amb.nnx_shaders control section @0x0: no unique code area in its program (its shaders are left out)",
   "[RED] aoc/1/DLC.DAT: ValueError: shaders/h.nnx_shaders: DFLT stream disagrees with its chunk length (its shaders are left out)",
   "[RED] 5 file(s) could not be read, their shaders are left out (first: Pack/BROKEN.DAT: @ROMFS@/Pack/BROKEN.DAT: unsupported CC4 version 3, layout -13)",

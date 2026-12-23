@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/hle_profile.c b/dm/host/hle_profile.c
-index f9c1ec9..ec872eb 100644
+index fe3ac1a8..419a29e9 100644
 --- a/dm/host/hle_profile.c
 +++ b/dm/host/hle_profile.c
 @@ -5,7 +5,7 @@
@@ -11,7 +12,7 @@ index f9c1ec9..ec872eb 100644
  
  static void copy_str(char *dst, size_t n, const char *src) {
      if (!n) return;
-@@ -295,11 +295,10 @@ static void load(void) {
+@@ -280,11 +280,10 @@ static void load(void) {
          const char *m[] = DM_GAME_MODULES; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
          for (int i = 0; i < n; i++) { copy_str(P.modbuf[i], sizeof P.modbuf[i], m[i]); P.modules[i] = P.modbuf[i]; } P.nmod = n;
      }
@@ -25,7 +26,7 @@ index f9c1ec9..ec872eb 100644
  }
  
 diff --git a/dm/host/lan_discovery.m b/dm/host/lan_discovery.m
-index af452a9..1304546 100644
+index af452a94..13045460 100644
 --- a/dm/host/lan_discovery.m
 +++ b/dm/host/lan_discovery.m
 @@ -9,6 +9,7 @@

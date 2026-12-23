@@ -1,9 +1,10 @@
+# RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
 diff --git a/dm/host/loader.c b/dm/host/loader.c
-index ecd572e..0f3c4fa 100644
+index dfa1ae24..4426bae6 100644
 --- a/dm/host/loader.c
 +++ b/dm/host/loader.c
-@@ -719,10 +719,10 @@ void dm_fps_state_apply(void) {
-     if (g_fstep_variable) memset(g_state_page + FSTEP_RATIO_OFF, 0, FSTEP_VARIABLE_SIZE - FSTEP_RATIO_OFF);
+@@ -722,10 +722,10 @@ void dm_fps_state_apply(void) {
+     if (t != 0 && t != 30 && t != 40 && t != 60) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30%s or 60; using the game's own frame step", e, g_fstep_t120 ? ", 40" : ""); t = 0; }
      nvn_fstep_target_put(g_state_page, (float)t);
      // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size
 -    // update): 1.0 keeps the game's own size and dynamic resolution; another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.5 to the stub's largest scale: 1.0, or

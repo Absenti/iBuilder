@@ -564,6 +564,15 @@ pub fn decode_ubo_img(name: &str) -> Option<(i64, i64)> {
     }
 }
 
+pub fn decode_push_img(name: &str) -> Option<i64> {
+    let m = RE_UBO_IMG.captures(name)?;
+    if dec(&m[1]) != abi::PUSH_BANK {
+        return None;
+    }
+    let off = i64_of(hex(&m[2]) * 4);
+    (off + 4 <= abi::PUSH_BLOCKS * abi::PUSH_SIZE).then_some(off)
+}
+
 fn jint(v: &Value, k: &str) -> Option<i64> {
     v.get(k).and_then(|x| x.as_i64())
 }
@@ -661,6 +670,7 @@ re!(
 );
 re!(RE_C_N, r"^[a-z]+_c(\d+)$");
 re!(RE_S_N, r"^[a-z]+_s(\d+)$");
+re!(RE_AS_N, r"^[a-z]+_as_(\d+)$");
 re!(
     RE_STORE_NOTE,
     r#"operation "(Store|Atomic\w*)" traced to no storage buffer"#
@@ -909,6 +919,9 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         } else if let Some(c) = RE_S_N.captures(&nm) {
             e.set("kind", abi::KIND_SBUF);
             e.set("index", dec(&c[1]));
+        } else if let Some(c) = RE_AS_N.captures(&nm) {
+            e.set("kind", abi::KIND_AS);
+            e.set("reg", dec(&c[1]));
         } else if let Some((texture, sampler)) = (!ty.starts_with("array<"))
             .then(|| decode_ubo_samp_id(&base_nm))
             .flatten()
@@ -956,6 +969,15 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
             e.set("kind", abi::KIND_IMG_UBO);
             e.set("reg", ui.0);
             e.set("off", ui.1);
+            if let Some(x) = buffer_image_bias(&nm, res) {
+                e.set("tbx", x);
+            }
+            if has_word(msl, &format!("{nm}.atomic_")) {
+                e.set("atomic", true);
+            }
+        } else if let Some(po) = decode_push_img(&nm) {
+            e.set("kind", abi::KIND_IMG_PUSH);
+            e.set("off", po);
             if let Some(x) = buffer_image_bias(&nm, res) {
                 e.set("tbx", x);
             }
@@ -1768,6 +1790,39 @@ pub fn user_locations(msl: &str) -> BTreeSet<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflect_decodes_as_slot_and_img_push() {
+        let msl = concat!(
+            "struct spvDescriptorSetBuffer0\n{\n",
+            "    raytracing::instance_acceleration_structure cs_as_2 [[id(0)]];\n",
+            "    texture_buffer<uint, access::read_write> cs_i_cb24_10_r32ui [[id(1)]];\n",
+            "};\n",
+            "kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n",
+            "    spvDescriptorSet0.cs_i_cb24_10_r32ui.atomic_fetch_add(0u, uint4(1u));\n",
+            "}\n",
+        );
+        let res = serde_json::json!({
+            "cbufs": [],
+            "sbufs": [],
+            "textures": [],
+            "images": [{"cbuf_slot": 24, "handle": 0x10, "tbx": 3}],
+        });
+        let binds = reflect("k", "cs", msl, &res).expect("reflect");
+        assert_eq!(binds.len(), 2);
+        assert_eq!(
+            binds[0].get("kind").and_then(|v| v.as_str()),
+            Some(abi::KIND_AS)
+        );
+        assert_eq!(binds[0].get("reg").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(
+            binds[1].get("kind").and_then(|v| v.as_str()),
+            Some(abi::KIND_IMG_PUSH)
+        );
+        assert_eq!(binds[1].get("off").and_then(|v| v.as_i64()), Some(0x10 * 4));
+        assert_eq!(binds[1].get("tbx").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(binds[1].get("atomic").and_then(|v| v.as_bool()), Some(true));
+    }
 
     #[test]
     fn a_colour_index_past_the_bitmap_does_not_overflow_the_shift() {

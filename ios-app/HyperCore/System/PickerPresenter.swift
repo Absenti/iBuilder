@@ -39,7 +39,7 @@ final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePrese
         copied = copy
         PickerLog.shared.add("présentation demandée · signé=\(signing.infoPlistBundleID) · entitlement=\(signing.entitledBundleID ?? "illisible") · mode=\(copy ? "copie (profil décalé)" : "sur place")")
 
-        guard let host = Self.topViewController(), !host.isBeingDismissed, host.presentedViewController == nil else {
+        guard let host = TopPresenter.topViewController(), !host.isBeingDismissed, host.presentedViewController == nil else {
             PickerLog.shared.add("aucun contrôleur pour présenter le sélecteur")
             let cancel = self.onCancel
             finish()
@@ -55,15 +55,6 @@ final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePrese
         picker.allowsMultipleSelection = true
         presented = picker
         host.present(picker, animated: true)
-    }
-
-    private static func topViewController() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController
-        while let presentedVC = vc?.presentedViewController { vc = presentedVC }
-        return vc
     }
 
     private func finish() {
@@ -86,6 +77,14 @@ final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePrese
         Task { @MainActor in
             for url in urls {
                 guard let adopted = TemporaryImportCleanup.adopt(url) else { continue }
+                // C2-C-1.6: route shader packs to pack import (APFS move) before keepInGames(),
+                // otherwise they sit invisible in games/ and never install.
+                let lower = adopted.lastPathComponent.lowercased()
+                if lower.hasSuffix(".shaders.tar") || ShaderPackNames.isUnfinishedPackName(adopted.lastPathComponent) {
+                    PickerLog.shared.add("copie adoptée (pack de shaders) → \(adopted.lastPathComponent)")
+                    IncomingFileRouter.shared.handle(url: adopted, openInPlace: false)
+                    continue
+                }
                 guard let kept = TemporaryImportCleanup.keepInGames(adopted) else { continue }
                 PickerLog.shared.add("copie adoptée → \(kept.lastPathComponent)")
                 handler?(kept)

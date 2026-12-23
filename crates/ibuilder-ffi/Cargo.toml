@@ -4,8 +4,10 @@ description = "Stable C ABI over ibuilder-pipeline: replaces gameapp_run_chain a
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+autotests = false # tests/all.rs: one program for the files that can share a process; the others are the [[test]] below
 
 [lib]
+doctest = false
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
@@ -52,6 +54,46 @@ ibuilder-testkit = { path = "../ibuilder-testkit" }
 # tests/nup_icon.rs writes a small synthetic `.nup` (a SHA-256 of its table of contents and of each file)
 sha2 = { workspace = true }
 # tests/export_abi.rs reads the IPA it makes (a small zip reader) and verifies the signatures it wrote
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 crc32fast = "1"
 ibuilder-sign = { path = "../ibuilder-sign" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]] # builds the static library and runs C programs on it
+name = "c_abi"
+path = "tests/c_abi.rs"
+
+[[test]] # loads keys for the whole process
+name = "content_meta"
+path = "tests/content_meta.rs"
+
+[[test]] # sets an environment variable
+name = "direct_clear_mounts"
+path = "tests/direct_clear_mounts.rs"
+
+[[test]] # one export at a time in the process
+name = "export_abi"
+path = "tests/export_abi.rs"
+
+[[test]] # loads keys for the whole process
+name = "export_real"
+path = "tests/export_real.rs"
+
+[[test]] # the process's host
+name = "host_abi"
+path = "tests/host_abi.rs"
+
+[[test]] # sets an environment variable
+name = "hyper_fs_seam"
+path = "tests/hyper_fs_seam.rs"
+
+[[test]] # counts the calls of the process's callback
+name = "prepare_abi"
+path = "tests/prepare_abi.rs"
+
+[[test]] # asks the process to stop
+name = "stop_request"
+path = "tests/stop_request.rs"

@@ -55,7 +55,8 @@ pub fn detect(file: &mut File, file_len: u64) -> Result<Kind, Error> {
     let mut head = read_head(file, 0x4010)?;
     // A PFS0 whose table and names do not fit (a multi-DLC `.nsp` past ~250 entries): read the
     // whole of it, bounded so a corrupt count cannot make this allocate much.
-    if head.len() >= crate::HEADER && head[0..4] == crate::MAGIC {
+    let has_pfs0_magic = head.len() >= crate::HEADER && head[0..4] == crate::MAGIC;
+    if has_pfs0_magic {
         let count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
         let names_len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as u64;
         let need = crate::HEADER as u64 + crate::ENTRY as u64 * count + names_len;
@@ -89,6 +90,7 @@ pub fn detect(file: &mut File, file_len: u64) -> Result<Kind, Error> {
                 Ok(Kind::Nsp)
             }
         }
+        Err(e) if has_pfs0_magic => Err(e),
         Err(_) => Ok(Kind::Unknown),
     }
 }
@@ -215,5 +217,20 @@ mod tests {
     #[test]
     fn garbage_is_unknown() {
         assert_eq!(detect_bytes(&[0u8; 64]), Kind::Unknown);
+    }
+
+    #[test]
+    fn truncated_pfs0_returns_error_not_unknown() {
+        let mut raw = pfs0(&["a.nca"]);
+        // Claim a 1 MiB payload after the header while the file ends right after the header.
+        raw[0x18..0x20].copy_from_slice(&(1u64 << 20).to_le_bytes());
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("hc-vfs-detect-trunc-{}.bin", std::process::id()));
+        std::fs::write(&tmp, &raw).unwrap();
+        let mut f = File::open(&tmp).unwrap();
+        let len = f.metadata().unwrap().len();
+        let res = detect(&mut f, len);
+        std::fs::remove_file(&tmp).ok();
+        assert!(res.is_err(), "truncated PFS0 must return Err, got {res:?}");
     }
 }

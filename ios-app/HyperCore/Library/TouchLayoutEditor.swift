@@ -26,12 +26,14 @@ struct TouchLayoutEditor: View {
     @State private var dragPart = 0
     @State private var dragStart: TouchLayoutLogic.Move?
     @State private var dragBegan = false
+    @State private var dragBase = CGSize.zero   // what the finger had already moved when this drag began (not 0 after a pinch)
     @State private var pinchStart: TouchLayoutLogic.Move?
     @State private var panelHidden = false
     @State private var confirmDefault = false
     @State private var error: String?
-    @State private var sizeScale: CGFloat = 1
-    @State private var stickPlace: String?
+    /// By set, like the moves: held upright the game uses « Taille (portrait) » and « Stick gauche (portrait) » when they are set.
+    @State private var sizeScale: [CGFloat] = [1, 1]
+    @State private var stickPlace: [String?] = [nil, nil]
     @State private var padOpacity = 1.0
 
     private typealias T = TouchLayoutLogic
@@ -60,7 +62,7 @@ struct TouchLayoutEditor: View {
                         Label(set == 0 ? "Tourne le téléphone pour modifier en plein écran, comme en jeu." : "Tiens le téléphone droit pour modifier en plein écran.",
                               systemImage: "rotate.right")
                             .font(Theme.body(12)).foregroundStyle(Theme.muted)
-                        panel(screen)
+                        panel(screen, canHide: false)
                             .padding(.horizontal, 12)
                         Spacer(minLength: i.bottom + 8)
                     }
@@ -71,6 +73,7 @@ struct TouchLayoutEditor: View {
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .defersSystemGestures(on: .all)   // a control dragged up from the bottom edge is moved, the app is not left
         .preferredColorScheme(.dark)
         .onAppear(perform: load)
         .alert("Utiliser cette disposition pour tous les jeux ?", isPresented: $confirmDefault) {
@@ -86,7 +89,7 @@ struct TouchLayoutEditor: View {
     /// The game's screen at `k` points per point: the picture's place, the controls as drawn, the picked one outlined.
     private func pad(_ screen: T.Screen, k: CGFloat) -> some View {
         var moves = layout.sets[set]
-        let g = T.drawn(screen, scale: sizeScale, stick: stickPlace, moves: &moves, writeback: false)
+        let g = T.drawn(screen, scale: sizeScale[set], stick: stickPlace[set], moves: &moves, writeback: false)
         return Canvas { context, _ in
             context.scaleBy(x: k, y: k)
             context.fill(Path(screen.bounds), with: .color(.black))
@@ -118,7 +121,7 @@ struct TouchLayoutEditor: View {
     private func change(_ screen: T.Screen, _ grp: T.Group, _ edit: (inout T.Move) -> Void) {
         var moves = layout.sets[set]
         edit(&moves[grp.rawValue])
-        _ = T.drawn(screen, scale: sizeScale, stick: stickPlace, moves: &moves, writeback: true)
+        _ = T.drawn(screen, scale: sizeScale[set], stick: stickPlace[set], moves: &moves, writeback: true)
         layout.sets[set] = moves
     }
 
@@ -128,7 +131,8 @@ struct TouchLayoutEditor: View {
                 if pinchStart != nil { return }
                 if !dragBegan {
                     dragBegan = true
-                    let p = CGPoint(x: v.startLocation.x / k, y: v.startLocation.y / k)
+                    dragBase = v.translation
+                    let p = CGPoint(x: v.location.x / k, y: v.location.y / k)
                     if let hit = T.group(at: p, in: g) {
                         selected = hit.group; dragPart = hit.part; dragStart = layout.sets[set][hit.group.rawValue]
                     } else {
@@ -138,8 +142,8 @@ struct TouchLayoutEditor: View {
                 guard let start = dragStart, let grp = selected else { return }
                 let sign: Double = grp == .clicks && dragPart == 1 ? -1 : 1   // the right L3 / R3 key moves right when the pair's x grows left
                 change(screen, grp) {
-                    $0.dx = start.dx + sign * Double(v.translation.width / k / screen.size.width)
-                    $0.dy = start.dy + Double(v.translation.height / k / screen.size.height)
+                    $0.dx = start.dx + sign * Double((v.translation.width - dragBase.width) / k / screen.size.width)
+                    $0.dy = start.dy + Double((v.translation.height - dragBase.height) / k / screen.size.height)
                 }
             }
             .onEnded { _ in dragBegan = false; dragStart = nil }
@@ -174,14 +178,14 @@ struct TouchLayoutEditor: View {
             .accessibilityLabel(Text("Afficher les réglages"))
             .position(x: screen.size.width / 2, y: centreY)
         } else {
-            panel(screen)
+            panel(screen, canHide: true)
                 .frame(maxWidth: 360)
                 .padding(.horizontal, 12)
                 .position(x: screen.size.width / 2, y: centreY)
         }
     }
 
-    private func panel(_ screen: T.Screen) -> some View {
+    private func panel(_ screen: T.Screen, canHide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Button("Annuler") { dismiss() }
@@ -219,12 +223,16 @@ struct TouchLayoutEditor: View {
                 Button("Réinitialiser") {
                     layout.sets[set] = T.Layout().sets[set]; layout.opacity = 1; selected = nil
                 }
-                Button("Pour tous les jeux") { confirmDefault = true }
+                // an exported app has one game
+                if !ExportedGame.isPlayer { Button("Pour tous les jeux") { confirmDefault = true } }
                 Spacer()
-                Button { panelHidden = true; selected = nil } label: { Image(systemName: "chevron.down.circle") }
-                    .accessibilityLabel(Text("Masquer les réglages"))
+                if canHide {
+                    Button { panelHidden = true; selected = nil } label: { Image(systemName: "chevron.down.circle") }
+                        .accessibilityLabel(Text("Masquer les réglages"))
+                }
             }
             .font(Theme.body(13, .semibold)).foregroundStyle(accent)
+            .lineLimit(1).minimumScaleFactor(0.75)
             if let error {
                 Text(error).font(Theme.body(12, .medium)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
             } else if fromDefault {
@@ -270,9 +278,11 @@ struct TouchLayoutEditor: View {
         layout = r.layout; fromDefault = r.fromDefault
         // What the game starts with: DM_TOUCH_SIZE / DM_TOUCH_STICK from settings.tsv (or the profile), DmGamepad's DmPadScale / DmPadOpacity.
         let defaults = UserDefaults.standard
-        sizeScale = T.sizeScale(GameSettingsFile.effective(titleId, ControllerMapLogic.touchSizeKey)?.value,
-                                override: defaults.object(forKey: "DmPadScale") as? Int)
-        stickPlace = GameSettingsFile.effective(titleId, ControllerMapLogic.touchStickKey)?.value
+        func value(_ key: String) -> String? { GameSettingsFile.effective(titleId, key)?.value }
+        let size = value(ControllerMapLogic.touchSizeKey), stick = value(ControllerMapLogic.touchStickKey)
+        let sizes = [size, value(ControllerMapLogic.touchSizePortraitKey).flatMap { ["small", "medium", "large"].contains($0) ? $0 : nil } ?? size]
+        sizeScale = sizes.map { T.sizeScale($0, override: defaults.object(forKey: "DmPadScale") as? Int) }
+        stickPlace = [stick, value(ControllerMapLogic.touchStickPortraitKey).flatMap { ["corner", "higher", "inward"].contains($0) ? $0 : nil } ?? stick]
         if let op = defaults.object(forKey: "DmPadOpacity") as? Int, [25, 50, 75, 100].contains(op) { padOpacity = Double(op) / 100 }
     }
 

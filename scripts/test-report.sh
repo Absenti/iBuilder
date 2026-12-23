@@ -1,5 +1,5 @@
 #!/bin/bash
-# scripts/test-report.sh -- `cargo test --release --workspace --no-fail-fast`, then what the green number really means.
+# scripts/test-report.sh -- `cargo test --profile release-check --workspace --no-fail-fast`, then what the green number really means.
 #
 # libtest counts a test that returns early as PASSED and hides its stderr, so "N passed" also counted every test that compared nothing because a fixture (a game's files, the Python oracle, a tool)
 # is not on this machine (CONTRIBUTING.md). Every such test calls `ibuilder_testkit::skip(reason)`, which prints, appends one line `crate<TAB>test<TAB>reason` to a
@@ -25,7 +25,9 @@ OUT="$TARGET/test-report.out"
 : > "$LOG"
 export IBUILDER_SKIP_LOG="$LOG"
 
-cargo test --release --workspace --no-fail-fast "$@" 2>&1 | tee "$OUT"
+# strict: the tests marked #[ignore = "needs ..."] run too, and fail where their files are missing
+[ "${IBUILDER_STRICT_FIXTURES:-0}" = 1 ] && [ "$#" -eq 0 ] && set -- -- --include-ignored
+cargo test --profile "${IBUILDER_TEST_PROFILE:-release-check}" --workspace --no-fail-fast "$@" 2>&1 | tee "$OUT"
 RC="${PIPESTATUS[0]}"
 
 # every "test result:" line of every test binary: "test result: ok. P passed; F failed; I ignored; ..."

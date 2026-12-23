@@ -24,8 +24,10 @@ struct PreFlightCard: View {
     }
 
     private var estimate: Estimate {
-        let game: Int64 = kind == "NUP" ? max(Int64(Double(item.size) * 1.1), 512 << 20) : 512 << 20
-        let shaders = max(shaderBytes, 2 << 30)
+        // a .nup is read whole and a dump folder is packed whole into RomFS.img: both need about their own size
+        let game: Int64 = kind == "NUP" || kind == "DUMP" ? max(Int64(Double(item.size) * 1.1), 512 << 20) : 512 << 20
+        // stage 3 refuses to start under `shader_free_gib` (8 GB: the translation's work plus its library), whatever the game
+        let shaders = max(shaderBytes, 8 << 30)
         let cache: Int64 = AppSettings.bool("shader_cache_keep", default: false) ? 4 << 30 : 512 << 20
         return Estimate(game: game, shaders: shaders, cache: cache)
     }

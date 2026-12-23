@@ -1,0 +1,133 @@
+# iBuilderNX (Claude) 2026-12-22: the MTLDevice pipeline archive (0648) writes its header, then renames the archive into place; when the rename failed the new header stayed beside the old file, with a count too high. The old header comes back, as 0664 does for the GL and Vulkan layers (G-1.4). Both now swap the two header files, since writing the old one again fails when a full disk is what stopped the archive.
+diff --git a/dm/gfx/file_swap.h b/dm/gfx/file_swap.h
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/file_swap.h
+@@ -0,0 +1,11 @@
++// A file put in another's place, so that it can be taken back with no room left on the disk (engine-patches-next/0670: a pipeline archive's header, written before the archive is renamed into
++// place; the disk is often what made that rename or the write fail, and writing the old header again would fail as well)
++#ifndef DM_FILE_SWAP_H
++#define DM_FILE_SWAP_H
++#include <stdio.h>
++#include <unistd.h>
++// tmp takes path's place. 1: what was there is under tmp's name now. 0: nothing was there (or the file system cannot swap, and it is gone). -1: not done, errno
++static int file_swap_in(const char *tmp, const char *path) { return !renamex_np(tmp, path, RENAME_SWAP) ? 1 : rename(tmp, path) ? -1 : 0; }
++static void file_swap_back(int in, const char *tmp, const char *path) { if (in == 1) (void)renamex_np(tmp, path, 0); else if (in == 0) unlink(path); else unlink(tmp); }
++static void file_swap_done(int in, const char *tmp) { if (in == 1) unlink(tmp); }
++#endif
+diff --git a/dm/gfx/layer_pso_archive.h b/dm/gfx/layer_pso_archive.h
+--- a/dm/gfx/layer_pso_archive.h
++++ b/dm/gfx/layer_pso_archive.h
+@@ -20,6 +20,7 @@
+ #define DM_LAYER_PSO_ARCHIVE_H
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#include "file_swap.h"
+ #include <TargetConditionals.h>
+ #include <os/lock.h>
+ #include <pthread.h>
+@@ -217,13 +218,14 @@
+     NSString *tmp = [g_lpa_f[k].path stringByAppendingString:@".tmp"]; NSError *err = nil; BOOL ok;
+     @autoreleasepool { ok = [g_lpa_f[k].ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
+     // 0664: the header goes first (an archive without its header is deleted at the next launch) and its failure is a failed write; the old one comes back when the rename fails
+-    NSString *old = [NSString stringWithContentsOfFile:g_lpa_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
+-    if (ok && [lpa_hdr_text(k) writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+-        if (!rename(tmp.fileSystemRepresentation, g_lpa_f[k].path.fileSystemRepresentation)) {
+-            atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); atomic_store(&g_lpa_f[k].since, 0); g_lpa_f[k].dirty = 0; return 1;
++    // (0670: by a swap of the two files, which a full disk does not refuse)
++    const char *hdr = g_lpa_f[k].hdr_path.fileSystemRepresentation, *htmp = [g_lpa_f[k].hdr_path stringByAppendingString:@".tmp"].fileSystemRepresentation; int swapped = -1;
++    if (ok && [lpa_hdr_text(k) writeToFile:@(htmp) atomically:NO encoding:NSUTF8StringEncoding error:&err] && (swapped = file_swap_in(htmp, hdr)) >= 0) {
++        if (!rename(tmp.fileSystemRepresentation, g_lpa_f[k].path.fileSystemRepresentation)) {
++            file_swap_done(swapped, htmp); atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); atomic_store(&g_lpa_f[k].since, 0); g_lpa_f[k].dirty = 0; return 1;
+         }
+-        if (old) [old writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil]; else [NSFileManager.defaultManager removeItemAtPath:g_lpa_f[k].hdr_path error:nil];
+-    }
++        err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]; file_swap_back(swapped, htmp, hdr);
++    } else unlink(htmp);
+     remove(tmp.fileSystemRepresentation);
+     static char buf[256]; snprintf(buf, sizeof buf, "%s", err ? err.localizedDescription.UTF8String : "the write failed"); *why = buf;
+     // What was added since the last write is built again when drawn, and offered again
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -65,6 +65,7 @@
+ #include "nvn_warm_head.h"   // DM_PSO_PREPARE_PERCENT: the head of the prewarm lists built before the first frame (pure C, dm/gfx/tests/t_warm_head.c)
+ #include "msl_image.h"
+ #include "../msl_mount.h"
++#include "../file_swap.h"
+ static NSData *msl_trailer_data(NSString *path); static int msl_trailer_log_missing(void); static int msl_trailer_lib_map(NSString *path, msl_map *out_map, int *out_in_trailer); static int msl_trailer_has_path(NSString *path);
+ #include "../../host/programs_tsv.h"
+ #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
+@@ -523,13 +524,20 @@
+         @autoreleasepool { ok = !g_dva_fail_next && [g_dva_f[k].ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
+         if (g_dva_fail_next) { g_dva_fail_next = 0; err = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"a test's failed write"}]; }
+         // The header first: a process ended between the two must not leave the new archive beside the last write's count (it says how many pipelines the file holds, the caps read it)
+-        if (ok) { NSError *he = nil; if (![dva_hdr_text(k) writeToFile:g_dva_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&he]) { ok = NO; err = he; } }
++        const char *hdr = g_dva_f[k].hdr_path.fileSystemRepresentation, *htmp = [g_dva_f[k].hdr_path stringByAppendingString:@".tmp"].fileSystemRepresentation; int swapped = -1;
++        if (ok) { NSError *he = nil; if (![dva_hdr_text(k) writeToFile:@(htmp) atomically:NO encoding:NSUTF8StringEncoding error:&he]) { ok = NO; err = he; unlink(htmp); } }
++        if (ok && (swapped = file_swap_in(htmp, hdr)) < 0) { ok = NO; err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]; unlink(htmp); }
+         if (ok && !rename(tmp.fileSystemRepresentation, g_dva_f[k].path.fileSystemRepresentation)) {
++            file_swap_done(swapped, htmp);
+             atomic_store(&g_dva_f[k].size, dva_file_size(g_dva_f[k].path));
+             atomic_store(&g_dva_f[k].since_write, 0);
+             os_unfair_lock_lock(&g_dva_lk); g_dva_f[k].dirty = 0; [g_dva_f[k].since removeAllObjects]; os_unfair_lock_unlock(&g_dva_lk);
+             continue;
+         }
++        if (ok) {   // 0670: the rename failed: the file is still the last write's, so its header comes back (a count too high would have the next start drop it, past the caps)
++            err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
++            file_swap_back(swapped, htmp, hdr);
++        }
+         remove(tmp.fileSystemRepresentation);
+         if (!failed_mask && err) snprintf(why_buf, sizeof why_buf, "%s", err.localizedDescription.UTF8String);
+         failed_mask |= (1 << k);
+diff --git a/dm/gfx/tests/t_layer_pso_archive.m b/dm/gfx/tests/t_layer_pso_archive.m
+--- a/dm/gfx/tests/t_layer_pso_archive.m
++++ b/dm/gfx/tests/t_layer_pso_archive.m
+@@ -105,10 +105,10 @@
+         EXPECT("size: 5 more of 100 bytes under 1500", 5, more);
+         _exit(failed ? 1 : 0);
+     } else if (!strcmp(s, "nohdr")) {   // 0664: a header that cannot be written is a failed write, and leaves no archive without its header
+-        build_all(1); lpa_tick(); [NSFileManager.defaultManager createDirectoryAtPath:[g_lpa_f[0].hdr_path stringByAppendingPathComponent:@"x"] withIntermediateDirectories:YES attributes:nil error:nil];
++        build_all(1); lpa_tick(); [NSFileManager.defaultManager createDirectoryAtPath:[[g_lpa_f[0].hdr_path stringByAppendingString:@".tmp"] stringByAppendingPathComponent:@"x"] withIntermediateDirectories:YES attributes:nil error:nil];
+         const char *why = NULL; EXPECT("nohdr: a failed write", 0, lpa_write_file(0, &why));
+         EXPECT("nohdr: no archive file", 0, [NSFileManager.defaultManager fileExistsAtPath:g_lpa_f[0].path]);
+-        [NSFileManager.defaultManager removeItemAtPath:g_lpa_f[0].hdr_path error:nil];
++        [NSFileManager.defaultManager removeItemAtPath:[g_lpa_f[0].hdr_path stringByAppendingString:@".tmp"] error:nil];
+         _exit(failed ? 1 : 0);
+     } else if (!strcmp(s, "off")) {
+         EXPECT("off: all built", NFMT + 2, build_all(NFMT)); EXPECT("off: state", 2, atomic_load(&g_lpa_state)); lpa_teardown();
+diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
+--- a/dm/gfx/tests/t_pso_binary_archive.m
++++ b/dm/gfx/tests/t_pso_binary_archive.m
+@@ -6,7 +6,13 @@
+ //  - heat holds adds back instead of dropping them: none at Critical or with little memory, DVA_HOT_BATCH a tick at Serious, the rest once cool; at most DVA_PENDING_MAX wait;
+ //  - a failed write does not turn the archive off: it goes on from its last written file (what was added since is lost, what was written is still found), off after DVA_FAIL_MAX;
+ //  - a file made for another host build / chain / OS / GPU is dropped, an unreadable one started again, and the Metal 4 path (DM_PSO_MTL4=1) does not use it.
++#include <stdio.h>
++static int test_rename(const char *from, const char *to);   // 0670: the archive's rename, failing once when asked
++#define rename test_rename
+ #include "../nvn/nvn_mtl.m"
++#undef rename
++static int g_rename_fail;
++static int test_rename(const char *from, const char *to) { if (g_rename_fail && g_rename_fail--) { errno = ENOSPC; return -1; } return rename(from, to); }
+ #include <fcntl.h>
+ #include <signal.h>
+ #include <spawn.h>
+@@ -209,7 +215,16 @@
+         EXPECT("M1: during a write a lookup misses at once", 1, r == nil && ms < 5); EXPECT("M1: both counted as busy", b0 + 2, atomic_load(&g_dva_busy));
+     }
+     tick();
+-    for (int k = 2; k <= DVA_FAIL_MAX; k++) { EXPECT("fail: built", 1, dev_rps(rdesc(40 + k), &e) != nil); tick(); g_dva_fail_next = 1; dispatch_sync(g_dva_q, ^{ dva_write(1); }); }
++    for (int k = 2; k <= DVA_FAIL_MAX; k++) { EXPECT("fail: built", 1, dev_rps(rdesc(40 + k), &e) != nil); tick();
++        // 0670: the second failure is the rename's, after the new header is written: the file is still the last write's, and its header must be too
++        NSString *hdr = [NSString stringWithContentsOfFile:g_dva_hdr_path encoding:NSUTF8StringEncoding error:nil];
++        struct stat hs0 = {0}, hs1 = {0}; stat(g_dva_hdr_path.fileSystemRepresentation, &hs0);
++        if (k == 2) g_rename_fail = 1; else g_dva_fail_next = 1;
++        dispatch_sync(g_dva_q, ^{ dva_write(1); });
++        EXPECT("fail: the write asked failed", 0, g_rename_fail + g_dva_fail_next);
++        EXPECT("fail: the header is still the file's", 1, hdr && [hdr isEqual:[NSString stringWithContentsOfFile:g_dva_hdr_path encoding:NSUTF8StringEncoding error:nil]]);
++        EXPECT("fail: the same file, not written again (a full disk would refuse it)", 1, !stat(g_dva_hdr_path.fileSystemRepresentation, &hs1) && hs0.st_ino == hs1.st_ino);
++        EXPECT("fail: the new one is gone", -1, access([g_dva_hdr_path stringByAppendingString:@".tmp"].fileSystemRepresentation, F_OK)); }
+     log = log_since(); show(log);
+     EXPECT("fail: off after DVA_FAIL_MAX failed writes", 2, g_dva_state);
+     EXPECT_LOG("fail: the off line", log, "[RED] pipeline binary archive: off for this run (a test's failed write)");

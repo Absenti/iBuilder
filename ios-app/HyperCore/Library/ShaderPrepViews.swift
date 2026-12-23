@@ -128,6 +128,9 @@ struct ShaderPrepSection: View {
             let mb = String(format: "%.1f", Double(gpuArchive.archiveBytes) / 1_048_576.0)
             return String(localized: "Archive GPU : \(grouped(gpuArchive.archivedPipelines)) pipelines (\(mb) Mo)")
         }
+        if gpuArchive.archiveFiles > 0 {
+            return String(localized: "Archive GPU : \(String(format: "%.1f", Double(gpuArchive.archiveBytes) / 1_048_576.0)) Mo")
+        }
         if gpuArchive.userPipelines > 0 {
             return String(localized: "Archive GPU vide · \(grouped(gpuArchive.userPipelines)) pipelines connus prêts à pré-compiler.")
         }
@@ -428,7 +431,7 @@ struct ShaderPrepQueueSheet: View {
                     .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
                 Text("Pause quand l'\(DeviceCompat.deviceWord) chauffe : désactivé, la préparation ne s'arrête ni ne ralentit jamais à cause de la chaleur et garde tes réglages, même quand l'\(DeviceCompat.deviceWord) est très chaud. Un \(DeviceCompat.deviceWord) chaud, c'est à toi de le décider : iOS peut le ralentir lui-même et la chaleur use la batterie. Activé, elle n'utilise qu'une tâche quand l'\(DeviceCompat.deviceWord) est tiède, s'arrête quand il est chaud et reprend dès qu'il est revenu à tiède ou à froid.")
                     .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
-                Text("Tâches 1 à 4 : 3 et 4 tâches tournent réellement en parallèle (jusqu'à 4 sur A17 Pro / iPad puce M une fois le Mode doux coupé), mais sur iPhone 2 tâches reste le meilleur compromis car le compilateur Metal gagne peu au-delà tout en chauffant davantage. « Basse performance » (Réglages) n'en garde qu'une, avec ou sans la pause à la chaleur. La priorité « Basse » fait travailler les cœurs économes : l'interface et les builds restent fluides, la préparation est plus lente ; « Normale » va plus vite mais se sent davantage. Un changement de priorité vaut pour la prochaine préparation.")
+                Text("Tâches 1 à 4 : 3 et 4 tâches tournent réellement en parallèle (jusqu'à 4 sur A17 Pro / iPad puce M une fois le Mode doux coupé), mais sur iPhone 2 tâches reste le meilleur compromis car le compilateur Metal gagne peu au-delà tout en chauffant davantage. « Doux » (Réglages › Cadence de build) n'en garde qu'une, avec ou sans la pause à la chaleur. La priorité « Basse » fait travailler les cœurs économes : l'interface et les builds restent fluides, la préparation est plus lente ; « Normale » va plus vite mais se sent davantage. Un changement de priorité vaut pour la prochaine préparation.")
                     .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
                 Text("Log : \("Documents/gameapp.prepare.log")").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.dim)
             }

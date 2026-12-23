@@ -38,6 +38,7 @@ fn request<'a>(f: &'a Fixture, romfs: Romfs) -> Request<'a> {
         host_label: None,
         include_shaders: true,
         include_romfs: true,
+        include_system: false,
         entitlement_mask: None,
         aoc_full: Vec::new(),
     }
@@ -687,7 +688,7 @@ fn refusals() {
     let f = fixture("nofw", "sparse");
     fs::remove_dir_all(f.docs.join("DmGameProbe.framework")).unwrap();
     let e = plan(&request(&f, Romfs::Reference)).err().unwrap();
-    assert!(e.to_string().contains("construisez le jeu"), "{e}");
+    assert!(e.to_string().contains("construis le jeu"), "{e}");
     // a descriptor image without its sidecar
     let f = fixture("nosidecar", "sparse");
     fs::remove_file(f.docs.join("extract/RomFS.img.src")).unwrap();
@@ -1149,4 +1150,220 @@ fn a_large_file_changed_in_place_is_exported_as_it_is_now() {
     );
     // and the entry's CRC is the new content's, so the archive extracts without a checksum error
     assert_eq!(z.entries[&name].crc, crc32fast::hash(&data));
+}
+
+/// The files under `ExportedGame/` of an ad hoc export of `f`, without the player's own.
+fn carried(f: &Fixture, system: bool) -> (Zip, Vec<String>) {
+    let mut r = request(f, Romfs::Reference);
+    r.include_system = system;
+    let rep = run(&r, &Signing::Adhoc).unwrap();
+    let names = Zip::open(&rep.ipa)
+        .names()
+        .iter()
+        .filter(|n| !n.ends_with('/'))
+        .filter_map(|n| n.strip_prefix(&format!("{APP}ExportedGame/")))
+        .map(str::to_string)
+        .collect();
+    (Zip::open(&rep.ipa), names)
+}
+
+/// The shaders translated in play travel with the game; what a translation under way left does not.
+#[test]
+fn the_shaders_learned_in_play_travel() {
+    let f = fixture("learned", "sparse");
+    let g = f.docs.join("games").join(TID).join("learned_shaders");
+    for n in [
+        "b-c/learned_map.tsv",
+        "b-c/k_b.metallib",
+        "raw/k.ctl",
+        "raw/k.code",
+        "translating.txt",
+        "translator_first.txt",
+        "work/pkg/vs_live.bin",
+    ] {
+        write(g.join(n), "x");
+    }
+    let (_, names) = carried(&f, false);
+    let has = |n: &str| names.contains(&format!("documents/games/{TID}/learned_shaders/{n}"));
+    assert!(
+        has("b-c/learned_map.tsv")
+            && has("b-c/k_b.metallib")
+            && has("raw/k.ctl")
+            && has("raw/k.code")
+    );
+    assert!(
+        !has("translating.txt") && !has("translator_first.txt") && !has("work/pkg/vs_live.bin")
+    );
+}
+
+/// C2-C-3.1: a library made with « Essentiels » and not finished is said by the plan, whether it goes in the IPA or beside it.
+#[test]
+fn an_unfinished_shader_library_is_said() {
+    let f = fixture("partial-library", "sparse");
+    let plan_of = |shaders| {
+        let mut r = request(&f, Romfs::Reference);
+        r.include_shaders = shaders;
+        plan(&r).unwrap()
+    };
+    write(f.pack.join("pack.txt"), "game\tx\nshaders\t26969\n");
+    assert_eq!(plan_of(true).shaders_partial, None);
+    assert!(
+        !plan_of(true)
+            .warnings
+            .iter()
+            .any(|w| w.contains("incomplète"))
+    );
+    write(
+        f.pack.join("pack.txt"),
+        "game\tx\npartial\t1\nfast_boot_mode\tseen\nfast_boot_built\t8297\nfast_boot_total\t26969\n",
+    );
+    for shaders in [true, false] {
+        let p = plan_of(shaders);
+        assert_eq!(p.shaders_partial, Some((8297, 26969)));
+        assert!(
+            p.warnings.iter().any(|w| w
+                .starts_with("Bibliothèque de shaders incomplète (8\u{a0}297 sur 26\u{a0}969) :")),
+            "{:?}",
+            p.warnings
+        );
+    }
+    // with the translator in the IPA it is only said: the exported app makes what is missing (an app that has none, the Light one, makes nothing)
+    let mut r = request(&f, Romfs::Reference);
+    r.keep_bridge = true;
+    let p = plan(&r).unwrap();
+    assert!(p.translates && p.shaders_partial == Some((8297, 26969)));
+    assert!(p.warnings.iter().any(|w| w.starts_with("Bibliothèque de shaders incomplète (8\u{a0}297 sur 26\u{a0}969) : l'app exportée traduira")), "{:?}", p.warnings);
+    std::fs::remove_dir_all(f.app.join("Frameworks/RyujinxShaderBridge.framework")).unwrap();
+    let p = plan(&r).unwrap();
+    assert!(
+        !p.translates
+            && p.warnings
+                .iter()
+                .any(|w| w.contains("ne sait pas traduire"))
+    );
+    // a library that says it is unfinished and no count
+    write(f.pack.join("pack.txt"), "partial\t1\n");
+    let p = plan_of(true);
+    assert_eq!(p.shaders_partial, Some((0, 0)));
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.starts_with("Bibliothèque de shaders incomplète : ")),
+        "{:?}",
+        p.warnings
+    );
+}
+
+/// C2-C-3.3: of a collection's table only the first program's tag travels (the framework's sections have it), never this device's paths.
+#[test]
+fn a_collection_carries_its_first_programs_tag() {
+    let f = fixture("collection", "sparse");
+    let (_, names) = carried(&f, false);
+    assert!(!names.iter().any(|n| n == "extract/programs.tsv"));
+    write(
+        f.docs.join("extract/programs.tsv"),
+        "# The programs\n0\texe=/a/host\targ=/a/Documents/extract/flat_multi/p0\tDM_EMBED_TAG=p0\tDM_ROMFS=/a/r0\n1\texe=/a/host\tDM_EMBED_TAG=p1\tDM_PROGRAM=1\n",
+    );
+    write(f.docs.join("extract/flat_multi/p1/main.patched.bin"), "x");
+    let (z, names) = carried(&f, false);
+    let text =
+        String::from_utf8(z.read(&format!("{APP}ExportedGame/extract/programs.tsv"))).unwrap();
+    let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(rows, ["0\tDM_EMBED_TAG=p0"]);
+    assert!(!names.iter().any(|n| n.contains("flat_multi")));
+}
+
+/// C2-C-3.4 and C2-C-2.13: the offline pages and the game files the build changed travel; the latter from their old place too.
+#[test]
+fn offline_pages_and_changed_game_files_travel() {
+    let f = fixture("pages", "sparse");
+    let page = "extract/html/html2/legalinfo.xml";
+    let old = f.docs.join("games").join(TID).join("romfs-defaults/a.ini");
+    write(f.docs.join(page), "<xml/>");
+    write(&old, "old");
+    let changed = format!("{APP}ExportedGame/extract/romfs-defaults/a.ini");
+    let (z, names) = carried(&f, false);
+    assert_eq!(z.read(&format!("{APP}ExportedGame/{page}")), b"<xml/>");
+    assert_eq!(z.read(&changed), b"old");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("documents/") && n.contains("romfs-defaults"))
+    );
+    write(f.docs.join("extract/romfs-defaults/a.ini"), "new");
+    assert_eq!(carried(&f, false).0.read(&changed), b"new");
+}
+
+/// C2-C-3.8: a profile fetched online travels where the boot looks for it, whole, whether or not the heap check copied its table; a profile pack only when the build used it.
+#[test]
+fn a_fetched_profile_travels_with_its_tables() {
+    let f = fixture("fetched-profile", "sparse");
+    let profiles = |f: &Fixture| -> Vec<String> {
+        let mut n = carried(f, false).1;
+        n.retain(|n| n.starts_with("documents/profile") && n != "documents/profile.tsv");
+        n.sort();
+        n
+    };
+    let before = profiles(&f);
+    let cache = f.docs.join("profiles-cache").join(TID);
+    write(cache.join("game.tsv"), "name\tcache\n");
+    write(cache.join("vk_capture.tsv"), "x\n");
+    write(
+        f.docs.join(format!("profile-packs/{TID}/game.tsv")),
+        "name\tpack\n",
+    );
+    let cached = [
+        format!("documents/profiles-cache/{TID}/game.tsv"),
+        format!("documents/profiles-cache/{TID}/vk_capture.tsv"),
+    ];
+    assert_eq!(profiles(&f), [before.clone(), cached.to_vec()].concat());
+    // what the heap check leaves after a game: the table alone
+    let derived = f.docs.join("profile-derived").join(TID);
+    write(derived.join("game.tsv"), "name\tcache\n# heap check\n");
+    let with_copy = profiles(&f);
+    assert!(cached.iter().all(|n| with_copy.contains(n)));
+    assert!(!with_copy.iter().any(|n| n.contains("profile-packs")));
+    write(derived.join("from-pack.txt"), "");
+    assert!(profiles(&f).contains(&format!("documents/profile-packs/{TID}/game.tsv")));
+}
+
+/// C2-C-3.11: the layout chosen for every game and the settings profiles travel; the Miis and system archives only when asked, and nothing else of the console's folder.
+#[test]
+fn the_default_touch_layout_travels_and_the_console_data_on_demand() {
+    let f = fixture("console-data", "sparse");
+    let (_, bare) = carried(&f, false);
+    assert!(!bare.iter().any(|n| n.ends_with("custom-profiles.json")));
+    write(f.docs.join("touch_layout.json"), "{}");
+    write(f.docs.join("custom-profiles.json"), "[]");
+    write(
+        f.docs.join("system/save/8000000000000030/MiiDatabase.dat"),
+        "miis",
+    );
+    write(f.docs.join("system/sysdata/0100000000000802/font.bin"), "f");
+    write(f.docs.join("system/save/8000000000000010/other"), "secret");
+    let (_, names) = carried(&f, false);
+    assert!(names.contains(&"documents/touch_layout.json".to_string()));
+    assert!(names.contains(&"documents/custom-profiles.json".to_string()));
+    assert!(!names.iter().any(|n| n.starts_with("documents/system/")));
+    let mut r = request(&f, Romfs::Reference);
+    assert_eq!(
+        plan(&r).unwrap().system_bytes,
+        5,
+        "weighed before it is asked for"
+    );
+    let without = plan(&r).unwrap().sizes.total;
+    r.include_system = true;
+    assert_eq!(plan(&r).unwrap().sizes.total, without + 5);
+    let (_, names) = carried(&f, true);
+    let system: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("documents/system/"))
+        .collect();
+    assert_eq!(
+        system,
+        [
+            "documents/system/save/8000000000000030/MiiDatabase.dat",
+            "documents/system/sysdata/0100000000000802/font.bin"
+        ]
+    );
 }

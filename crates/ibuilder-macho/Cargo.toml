@@ -14,21 +14,26 @@ sha2 = { workspace = true }
 ibuilder-testkit = { path = "../ibuilder-testkit" }
 
 [lib]
+doctest = false
 name = "ibuilder_macho"
 path = "src/lib.rs"
 
 [[bin]]
 name = "ibuilder-assemble"
 path = "src/bin/ibuilder-assemble.rs"
+test = false
 
 [[bin]]
 name = "ibuilder-macho-write"
 path = "src/bin/ibuilder-macho-write.rs"
+test = false
 
 [[bin]]
 name = "ibuilder-fix-tlv"
 path = "src/bin/ibuilder-fix-tlv.rs"
+test = false
 
 [[bin]]
 name = "ibuilder-gen-embed"
 path = "src/bin/ibuilder-gen-embed.rs"
+test = false

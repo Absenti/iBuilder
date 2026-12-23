@@ -1,0 +1,14 @@
+# iBuilderNX (Claude) 2026-12-22: dm_gamepad_opmode_changed tells the front end (dm_front_opmode_changed, weak): load/0227 keeps the console mode picked while the picture is on a TV.
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1793,7 +1793,8 @@
+     DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; return v;
+ }
+ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
+-void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
++__attribute__((weak)) void dm_front_opmode_changed(void) {}   // iBuilderNX: load/front_tv.m, the mode picked while the picture is on a TV
++void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; dm_front_opmode_changed(); }
+ void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+ bool dm_gamepad_touch_feedback_on(void) { return g_view && [g_view touchFeedbackOn]; }   // iBuilderNX: the state itself, for every menu that shows the switch
+ bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }

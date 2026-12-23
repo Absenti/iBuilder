@@ -248,6 +248,12 @@ fn short(sha: &str) -> &str {
     crate::text::head(sha, 8)
 }
 
+/// Temporaire laissé directement dans `Documents/engine` par un `write_atomic` interrompu
+/// (`.state.json.tmp.<pid>.<seq>`, `.active.tmp.<pid>.<seq>`, `state.json.tmp-*`, etc.).
+fn is_stale_tmp_name(name: &str) -> bool {
+    name.contains(".tmp.") || name.contains(".tmp-") || name.ends_with(".tmp")
+}
+
 /// L'historique est un fichier de `Documents`: ce qui y est écrit ne vient pas forcément de cette
 /// app (un moteur OTA écrit dans le même bac à sable, l'app Fichiers le modifie). Deux champs de
 /// `Entry` servent à construire un chemin et à découper du texte, donc ils sont validés ici — une
@@ -490,21 +496,109 @@ impl Store {
         self.root.parent().unwrap_or(Path::new("."))
     }
 
-    fn load(&self) -> State {
+    /// Charge `state.json` et indique si l'état est suffisamment sûr pour balayer les dossiers
+    /// orphelins sous `hosts/` (`true` quand `state.json` a été lu proprement, ou qu'il n'existe
+    /// pas sans `state.json.bad` et avec `active == bundled`). Un `state.json` corrompu ou
+    /// illisible rend `false` afin de ne jamais supprimer des moteurs sains.
+    fn load_checked(&self) -> (State, bool) {
         let p = self.root.join(STATE_FILE);
         match fs::read(&p) {
             Ok(b) => match serde_json::from_slice::<State>(&b) {
                 Ok(mut s) => {
                     sanitize_history(&mut s);
-                    s
+                    (s, true)
                 }
                 Err(_) => {
                     // an unreadable history must never block the app: keep the evidence, start again from the bundled host
                     let _ = fs::rename(&p, self.root.join("state.json.bad"));
-                    State::default()
+                    (State::default(), false)
                 }
             },
-            Err(_) => State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let active_bundled = match fs::read_to_string(self.root.join(ACTIVE_FILE)) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                    Ok(s) => s.trim() == BUNDLED,
+                    _ => false,
+                };
+                let clean = !self.root.join("state.json.bad").exists() && active_bundled;
+                (State::default(), clean)
+            }
+            Err(_) => (State::default(), false),
+        }
+    }
+
+    fn load(&self) -> State {
+        self.load_checked().0
+    }
+
+    /// Balaye les restes d'une installation ou d'une écriture atomique tuée en cours de route.
+    ///
+    /// Ne doit être appelée **que sous [`lock()`]** : `install()` garde le verrou pendant toute
+    /// la durée du staging et du renommage, donc tout ce qui traîne dans `staging/` ou comme
+    /// fichier `.tmp` directement sous `self.root` est nécessairement orphelin.
+    ///
+    /// Les sous-dossiers inconnus de `hosts/` ne sont balayés que si `state_clean` vaut `true`,
+    /// pour qu'un `state.json` corrompu ne fasse jamais disparaître des moteurs sains.
+    fn sweep_orphans(
+        &self,
+        _lock: &std::sync::MutexGuard<'static, ()>,
+        st: &State,
+        state_clean: bool,
+    ) {
+        if !self.root.is_dir() {
+            return;
+        }
+        // a) Tout le contenu restant dans `staging/` provient d'une installation tuée.
+        let staging = self.staging();
+        if fs::symlink_metadata(&staging).is_ok_and(|m| m.file_type().is_dir()) {
+            if let Ok(rd) = fs::read_dir(&staging) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        let _ = hc_core::path::remove_dir_all_under(&self.root, &path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            let _ = fs::remove_dir(&staging);
+        }
+
+        // b) Fichiers temporaires orphelins laissés directement sous `self.root` par `write_atomic`.
+        if let Ok(rd) = fs::read_dir(&self.root) {
+            for entry in rd.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                if is_stale_tmp_name(&name.to_string_lossy()) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // c) Sous-dossiers orphelins sous `hosts/`, uniquement quand `state.json` est propre.
+        if !state_clean {
+            return;
+        }
+        let hosts_dir = self.root.join("hosts");
+        if !fs::symlink_metadata(&hosts_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return;
+        }
+        let active = self.active();
+        if let Ok(rd) = fs::read_dir(&hosts_dir) {
+            for entry in rd.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let keep = name
+                    .to_str()
+                    .is_some_and(|n| n == active || st.entries.iter().any(|e| e.sha == n));
+                if !keep {
+                    let _ = hc_core::path::remove_dir_all_under(&self.root, &entry.path());
+                }
+            }
         }
     }
 
@@ -786,19 +880,21 @@ impl Store {
         }
         let sha = m.host.sha256.clone();
 
-        let _g = lock();
+        let g = lock();
         self.ensure_idle(r.busy)?;
-        let mut st = self.load();
+        let (mut st, state_clean) = self.load_checked();
         self.refuse_known(&st, &sha)?;
+        self.sweep_orphans(&g, &st, state_clean);
 
         // 2. stage, sign, verify the signed copy
         fs::create_dir_all(&self.root).map_err(|e| io("création de Documents/engine", e))?;
         let stage = self
             .staging()
             .join(format!("{}.{}", short(&sha), std::process::id()));
-        let _ = fs::remove_dir_all(&stage);
+        let _ = hc_core::path::remove_dir_all_under(&self.root, &stage);
         let cleanup = |p: &Path| {
-            let _ = fs::remove_dir_all(p);
+            let _ = hc_core::path::remove_dir_all_under(&self.root, p);
+            let _ = fs::remove_dir(self.staging());
         };
         if let Err(e) = write_atomic(&stage.join(HOST_FILE), &host) {
             cleanup(&stage);
@@ -856,7 +952,7 @@ impl Store {
         }
         // 3. the slot appears
         let dest = self.slot_dir(&sha);
-        let _ = fs::remove_dir_all(&dest); // a leftover of a crashed install: it has no entry
+        self.remove_slot(&sha); // a leftover of a crashed install: it has no entry
         if let Err(e) = fs::create_dir_all(dest.parent().unwrap_or(&self.root))
             .and_then(|_| fs::rename(&stage, &dest))
         {
@@ -1057,7 +1153,7 @@ impl Store {
         Ok(freed)
     }
 
-    /// N, le nombre de moteurs OTA gardés (1 à 10, 3 par défaut). Si aucun n'est en attente de confirmation, l'excédent part tout de suite.
+    /// N, le nombre de moteurs OTA gardés (1 à 10, 3 par défaut). L'excédent n'est pas retiré tout de suite : la plus ancienne part après la confirmation d'une nouvelle.
     pub fn set_max_kept(&self, n: u32, now: u64) -> Result<u32, HostError> {
         let _g = lock();
         let mut st = self.load();
@@ -1071,21 +1167,23 @@ impl Store {
                 if n > 1 { "s" } else { "" }
             ),
         );
-        if !st.entries.iter().any(|e| e.status == Status::Pending) {
-            let active = self.active();
-            self.prune(&mut st, &active, now);
-        }
         self.save(&st)?;
         Ok(n)
     }
 
     /// Retire les plus anciens au-delà de N: jamais l'actif, un épinglé, ni un moteur encore à l'essai.
+    /// Les moteurs écartés (`rolled_back`) partent d'abord, avant tout moteur confirmé plus ancien.
     fn prune(&self, st: &mut State, active: &str, now: u64) {
         while st.entries.len() > st.max_kept as usize {
             let Some(i) = st
                 .entries
                 .iter()
-                .rposition(|e| e.sha != active && !e.pinned && e.status != Status::Pending)
+                .rposition(|e| e.sha != active && !e.pinned && e.status == Status::RolledBack)
+                .or_else(|| {
+                    st.entries
+                        .iter()
+                        .rposition(|e| e.sha != active && !e.pinned && e.status != Status::Pending)
+                })
             else {
                 break;
             };
@@ -1283,7 +1381,9 @@ impl Store {
         trust: &TrustList,
         now: u64,
     ) -> Reconciled {
-        let _g = lock();
+        let g = lock();
+        let (mut st, state_clean) = self.load_checked();
+        self.sweep_orphans(&g, &st, state_clean);
         let marker = self.root.join(MARKER_FILE);
         let Ok(text) = fs::read_to_string(&marker) else {
             return Reconciled::default();
@@ -1319,7 +1419,6 @@ impl Store {
                 ..Default::default()
             };
         }
-        let mut st = self.load();
         let Some(i) = st.find(&host) else {
             return Reconciled {
                 note: format!(
@@ -1677,6 +1776,444 @@ mod tests {
             resolved.fell_back.as_ref().map(|r| r.to.as_str()),
             Some(BUNDLED)
         );
+    }
+
+    /// C-3.17: lowering `max_kept` must not prune existing confirmed slots immediately; the excess
+    /// stays on disk until a new engine is confirmed via `reconcile`.
+    #[test]
+    fn set_max_kept_defers_pruning_until_next_confirmation() {
+        let d = Dir::new("deferred-prune");
+        let s = Store::new(&d.0);
+        let trust = TrustList::empty();
+        let a = "1".repeat(64);
+        let b = "2".repeat(64);
+        let c = "3".repeat(64);
+        let st = State {
+            max_kept: 3,
+            entries: vec![
+                seed_slot(&s, &c, b"HOST_C", "pub", Status::Confirmed),
+                seed_slot(&s, &b, b"HOST_B", "pub", Status::Confirmed),
+                seed_slot(&s, &a, b"HOST_A", "pub", Status::Confirmed),
+            ],
+            ..State::default()
+        };
+        s.save(&st).unwrap();
+        s.set_active(&c).unwrap();
+
+        // Lowering max_kept to 1 while all slots are confirmed must NOT delete A or B yet.
+        assert_eq!(s.set_max_kept(1, 100).unwrap(), 1);
+        let after = s.load();
+        assert_eq!(after.max_kept, 1);
+        assert_eq!(after.entries.len(), 3, "no immediate prune on set_max_kept");
+        assert!(
+            s.host_path(&a).is_file() && s.host_path(&b).is_file() && s.host_path(&c).is_file()
+        );
+
+        // Once a new pending slot D is installed and confirmed, pruning trims down to max_kept = 1.
+        let new_sha = "4".repeat(64);
+        let mut st = s.load();
+        st.entries.insert(
+            0,
+            seed_slot(&s, &new_sha, b"HOST_D", "pub", Status::Pending),
+        );
+        s.save(&st).unwrap();
+        s.set_active(&new_sha).unwrap();
+        fs::write(
+            s.root().join(MARKER_FILE),
+            format!("host={new_sha}\npid=1\nended=returned\n"),
+        )
+        .unwrap();
+        let rec = s.reconcile(0, &app(), &trust, 200);
+        assert_eq!(rec.confirmed.as_deref(), Some(new_sha.as_str()));
+
+        let final_st = s.load();
+        assert_eq!(final_st.entries.len(), 1);
+        assert_eq!(final_st.entries[0].sha, new_sha);
+        assert!(!s.slot_dir(&a).exists() && !s.slot_dir(&b).exists() && !s.slot_dir(&c).exists());
+        assert!(s.host_path(&new_sha).is_file());
+    }
+
+    /// C-5.26: `prune` must evict eligible `RolledBack` entries (oldest first) before evicting an
+    /// older `Confirmed` engine, keep `RolledBack` entries while within `max_kept`, and still
+    /// respect `pinned` on a `RolledBack` entry.
+    #[test]
+    fn prune_evicts_rolled_back_before_older_confirmed_and_respects_pin() {
+        let d = Dir::new("prune-rolled-back");
+        let s = Store::new(&d.0);
+        let trust = TrustList::empty();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+
+        // 1. Within max_kept = 2, a RolledBack entry is retained so status_reason / refuse_known keep working.
+        let mut eb_keep = seed_slot(&s, &b, b"HOST_B", "pub", Status::RolledBack);
+        eb_keep.status_reason = "2 fins anormales".into();
+        let mut st_keep = State {
+            max_kept: 2,
+            entries: vec![
+                seed_slot(&s, &c, b"HOST_C", "pub", Status::Confirmed),
+                eb_keep,
+            ],
+            ..State::default()
+        };
+        s.prune(&mut st_keep, &c, 50);
+        assert_eq!(st_keep.entries.len(), 2);
+        assert_eq!(st_keep.entries[1].sha, b);
+        assert_eq!(st_keep.entries[1].status_reason, "2 fins anormales");
+        assert!(s.refuse_known(&st_keep, &b).is_err());
+
+        // 2. [C(Pending, active), B(RolledBack), A(Confirmed)] with max_kept = 2:
+        //    confirming C triggers prune, which must evict failed engine B instead of good engine A.
+        let mut eb = seed_slot(&s, &b, b"HOST_B", "pub", Status::RolledBack);
+        eb.status_reason = "2 fins anormales".into();
+        let st = State {
+            max_kept: 2,
+            entries: vec![
+                seed_slot(&s, &c, b"HOST_C", "pub", Status::Pending),
+                eb,
+                seed_slot(&s, &a, b"HOST_A", "pub", Status::Confirmed),
+            ],
+            ..State::default()
+        };
+        s.save(&st).unwrap();
+        s.set_active(&c).unwrap();
+        fs::write(
+            s.root().join(MARKER_FILE),
+            format!("host={c}\npid=1\nended=returned\n"),
+        )
+        .unwrap();
+        let rec = s.reconcile(0, &app(), &trust, 100);
+        assert_eq!(rec.confirmed.as_deref(), Some(c.as_str()));
+
+        let after = s.load();
+        let ids: Vec<&str> = after.entries.iter().map(|e| e.sha.as_str()).collect();
+        assert_eq!(ids, vec![c.as_str(), a.as_str()]);
+        assert!(!s.slot_dir(&b).exists(), "failed engine B must be pruned");
+        assert!(s.host_path(&a).is_file(), "good engine A must survive");
+        assert!(s.host_path(&c).is_file(), "active engine C must survive");
+
+        // 3. Multiple RolledBack entries: oldest RolledBack is evicted first.
+        let d_sha = "d".repeat(64);
+        let b2 = seed_slot(&s, &b, b"HOST_B2", "pub", Status::RolledBack);
+        let c_rb = seed_slot(&s, &c, b"HOST_C2", "pub", Status::RolledBack);
+        let mut st_multi = State {
+            max_kept: 3,
+            entries: vec![
+                seed_slot(&s, &d_sha, b"HOST_D", "pub", Status::Confirmed),
+                c_rb,
+                b2,
+                seed_slot(&s, &a, b"HOST_A", "pub", Status::Confirmed),
+            ],
+            ..State::default()
+        };
+        s.prune(&mut st_multi, &d_sha, 150);
+        let ids_multi: Vec<&str> = st_multi.entries.iter().map(|e| e.sha.as_str()).collect();
+        assert_eq!(ids_multi, vec![d_sha.as_str(), c.as_str(), a.as_str()]);
+        assert!(!s.slot_dir(&b).exists());
+        assert!(s.host_path(&c).is_file() && s.host_path(&a).is_file());
+
+        // 4. Pinned RolledBack entry is respected; prune falls back to older non-Pending A.
+        let mut eb_pinned = seed_slot(&s, &b, b"HOST_B_PIN", "pub", Status::RolledBack);
+        eb_pinned.pinned = true;
+        let mut st_pin = State {
+            max_kept: 2,
+            entries: vec![
+                seed_slot(&s, &c, b"HOST_C_ACT", "pub", Status::Confirmed),
+                eb_pinned,
+                seed_slot(&s, &a, b"HOST_A_OLD", "pub", Status::Confirmed),
+            ],
+            ..State::default()
+        };
+        s.prune(&mut st_pin, &c, 200);
+        let ids_pin: Vec<&str> = st_pin.entries.iter().map(|e| e.sha.as_str()).collect();
+        assert_eq!(ids_pin, vec![c.as_str(), b.as_str()]);
+        assert!(
+            !s.slot_dir(&a).exists(),
+            "older unpinned Confirmed A is evicted when B is pinned"
+        );
+        assert!(s.host_path(&b).is_file() && s.host_path(&c).is_file());
+    }
+
+    fn synth_test_dylib(chain: &str, salt: u32) -> Vec<u8> {
+        let uleb2 = |v: usize| -> [u8; 2] { [0x80 | (v & 0x7f) as u8, (v >> 7) as u8] };
+        let syms = AppContract::new(chain, 0, Platform::Ios).required;
+        let mut labels: Vec<Vec<u8>> = syms
+            .iter()
+            .map(|s| format!("_{s}\0").into_bytes())
+            .collect();
+        labels.sort();
+        let root_len = 1 + 1 + labels.iter().map(|l| l.len() + 2).sum::<usize>();
+        let mut trie = vec![0u8, labels.len() as u8];
+        for (i, l) in labels.iter().enumerate() {
+            trie.extend_from_slice(l);
+            trie.extend_from_slice(&uleb2(root_len + 4 * i));
+        }
+        for _ in &labels {
+            trie.extend_from_slice(&[2, 0, 0, 0]);
+        }
+        let cmds_len = 24 + 16;
+        let trie_off = 32 + cmds_len;
+        let mut b = Vec::new();
+        for v in [0xfeed_facfu32, 0x0100_000c, 0, 6, 2, cmds_len as u32, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0x32u32, 24, 2, 0x001a_0000, 0x001b_0200, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0x8000_0033u32, 16, trie_off as u32, trie.len() as u32] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&trie);
+        b.extend_from_slice(b"\0\0\0\0");
+        b.extend_from_slice(chain.as_bytes());
+        b.extend_from_slice(b"\0");
+        b.extend_from_slice(&salt.to_le_bytes());
+        b.extend_from_slice(&[0xAB; 256]);
+        b
+    }
+
+    struct AppendSigner;
+    impl HostSigner for AppendSigner {
+        fn sign(&self, dir: &Path, exe: &str) -> Result<String, String> {
+            let p = dir.join(exe);
+            let mut b = fs::read(&p).map_err(|e| e.to_string())?;
+            b.extend_from_slice(b"SIGNED!!");
+            fs::write(&p, b).map_err(|e| e.to_string())?;
+            Ok("test(append)".into())
+        }
+    }
+
+    /// C-5.27: `reconcile` sweeps leftover `staging/`, orphaned `hosts/` slots, and stale `.tmp`
+    /// files even when no `boot.marker` is present, while preserving active and known slots.
+    #[test]
+    fn reconcile_sweeps_orphans_without_boot_marker_and_spares_known_slots() {
+        let d = Dir::new("sweep-reconcile");
+        let s = Store::new(&d.0);
+        let trust = TrustList::empty();
+
+        let active_sha = "1".repeat(64);
+        let known_sha = "2".repeat(64);
+        let orphan_sha = "9".repeat(64);
+
+        let st = State {
+            entries: vec![
+                seed_slot(&s, &active_sha, b"ACTIVE_HOST", "pub", Status::Confirmed),
+                seed_slot(&s, &known_sha, b"KNOWN_HOST", "pub", Status::Confirmed),
+            ],
+            ..State::default()
+        };
+        s.save(&st).unwrap();
+        s.set_active(&active_sha).unwrap();
+
+        // Simulate a killed install + killed write_atomic with NO boot.marker.
+        let orphan_stage = s.staging().join(format!("{}.99999", short(&orphan_sha)));
+        fs::create_dir_all(&orphan_stage).unwrap();
+        fs::write(orphan_stage.join(HOST_FILE), b"LEFTOVER_STAGED_DYLIB").unwrap();
+        fs::write(s.staging().join("stray.bin"), b"stray").unwrap();
+
+        let orphan_slot = s.slot_dir(&orphan_sha);
+        fs::create_dir_all(&orphan_slot).unwrap();
+        fs::write(orphan_slot.join(HOST_FILE), b"ORPHAN_HOST_DYLIB").unwrap();
+
+        let tmp1 = s.root().join(".state.json.tmp.99999.0");
+        let tmp2 = s.root().join("active.tmp-99999");
+        fs::write(&tmp1, b"partial").unwrap();
+        fs::write(&tmp2, b"partial").unwrap();
+
+        assert!(!s.root().join(MARKER_FILE).exists());
+        let rec = s.reconcile(-1, &app(), &trust, 100);
+        assert_eq!(rec, Reconciled::default());
+
+        assert!(
+            !s.staging().exists(),
+            "staging/ must be emptied and removed"
+        );
+        assert!(!orphan_slot.exists(), "orphaned hosts/ slot must be swept");
+        assert!(
+            !tmp1.exists() && !tmp2.exists(),
+            "stale .tmp files must be swept"
+        );
+        assert!(
+            s.host_path(&active_sha).is_file() && s.host_path(&known_sha).is_file(),
+            "active and known hosts/ slots must stay intact"
+        );
+        assert!(s.root().join(STATE_FILE).is_file() && s.root().join(ACTIVE_FILE).is_file());
+
+        // Fresh store (no state.json, active == bundled): killed very first install is also swept.
+        let d_fresh = Dir::new("sweep-fresh");
+        let s_fresh = Store::new(&d_fresh.0);
+        let fresh_stage = s_fresh.staging().join("deadbeef.99999");
+        fs::create_dir_all(&fresh_stage).unwrap();
+        fs::write(fresh_stage.join(HOST_FILE), b"STAGED").unwrap();
+        let fresh_orphan = s_fresh.slot_dir(&orphan_sha);
+        fs::create_dir_all(&fresh_orphan).unwrap();
+        fs::write(fresh_orphan.join(HOST_FILE), b"ORPHAN").unwrap();
+
+        let rec = s_fresh.reconcile(-1, &app(), &trust, 100);
+        assert_eq!(rec, Reconciled::default());
+        assert!(!s_fresh.staging().exists());
+        assert!(!fresh_orphan.exists());
+    }
+
+    /// C-5.27: `install` also sweeps leftover `staging/`, orphaned `hosts/` slots, and stale `.tmp`
+    /// files under `lock()` before creating the new staging directory.
+    #[test]
+    fn install_sweeps_orphans_and_keeps_known_slots() {
+        use crate::host::manifest::{
+            AbiInfo, AppRange, EngineInfo, FORMAT, HostFile, HostManifest,
+        };
+        let d = Dir::new("sweep-install");
+        let s = Store::new(&d.0);
+
+        let seed = [0x42u8; 32];
+        let pubkey = crate::public_key(&seed);
+        let mut trust = TrustList::empty();
+        let pub_rec = trust.add("Test", &hex_lower(&pubkey), 1).unwrap();
+
+        let known_sha = "1".repeat(64);
+        let orphan_sha = "8".repeat(64);
+        let st = State {
+            entries: vec![seed_slot(
+                &s,
+                &known_sha,
+                b"KNOWN_HOST",
+                &pub_rec.fingerprint,
+                Status::Confirmed,
+            )],
+            ..State::default()
+        };
+        s.save(&st).unwrap();
+        s.set_active(&known_sha).unwrap();
+
+        // Seed leftovers from a killed install.
+        let orphan_stage = s.staging().join("deadbeef.99999");
+        fs::create_dir_all(&orphan_stage).unwrap();
+        fs::write(orphan_stage.join(HOST_FILE), b"STAGED_LEFTOVER").unwrap();
+        let orphan_slot = s.slot_dir(&orphan_sha);
+        fs::create_dir_all(&orphan_slot).unwrap();
+        fs::write(orphan_slot.join(HOST_FILE), b"ORPHAN_LEFTOVER").unwrap();
+        let tmp_file = s.root().join(".state.json.tmp.99999.0");
+        fs::write(&tmp_file, b"partial").unwrap();
+
+        // Build a valid signed host pack and install it.
+        let chain = "0123456789ab";
+        let host_bytes = synth_test_dylib(chain, 7);
+        let manifest = HostManifest {
+            format: FORMAT.into(),
+            title: "Sweep test host".into(),
+            version: 1,
+            created: "2026-01-01".into(),
+            platform: "ios".into(),
+            engine: EngineInfo {
+                base: "base".into(),
+                series: "series".into(),
+                label: "r1".into(),
+            },
+            host: HostFile {
+                file: HOST_FILE.into(),
+                size: host_bytes.len() as u64,
+                sha256: hex_lower(&sha256(&host_bytes)),
+            },
+            chain: chain.into(),
+            abi: AbiInfo {
+                app_abi: 1,
+                hyper_abi: 1,
+                symbols: AppContract::new(chain, 0, Platform::Ios).required,
+            },
+            app: AppRange {
+                min_build: 0,
+                max_build: 0,
+            },
+        };
+        let pack_path = d.0.join("new.ibhost");
+        pack::write_pack(&pack_path, &manifest, &host_bytes, &seed).unwrap();
+
+        let installed = s
+            .install(&InstallRequest {
+                pack: &pack_path,
+                trust: &trust,
+                app: &app(),
+                signer: &AppendSigner,
+                now: 200,
+                activate: true,
+                busy: None,
+            })
+            .unwrap();
+
+        assert!(!s.staging().exists(), "staging/ must be gone after install");
+        assert!(
+            !orphan_slot.exists(),
+            "orphaned hosts/ slot must be swept on install"
+        );
+        assert!(
+            !tmp_file.exists(),
+            "stale .tmp file must be swept on install"
+        );
+        assert!(
+            s.host_path(&known_sha).is_file(),
+            "previously installed slot must remain intact"
+        );
+        assert!(
+            s.host_path(&installed.sha).is_file(),
+            "newly installed slot must be present"
+        );
+    }
+
+    /// C-5.27 safety guard: when `state.json` is corrupt (or quarantined as `state.json.bad`, or
+    /// missing while `active` points to a SHA), `hosts/` MUST NOT be swept.
+    #[test]
+    fn corrupt_state_never_sweeps_hosts_directory() {
+        let d = Dir::new("sweep-corrupt-guard");
+        let s = Store::new(&d.0);
+        let trust = TrustList::empty();
+
+        let active_sha = "a".repeat(64);
+        let standby_sha = "b".repeat(64);
+        let _ = seed_slot(&s, &active_sha, b"ACTIVE_HEALTHY", "pub", Status::Confirmed);
+        let _ = seed_slot(
+            &s,
+            &standby_sha,
+            b"STANDBY_HEALTHY",
+            "pub",
+            Status::Confirmed,
+        );
+        s.set_active(&active_sha).unwrap();
+
+        // Write corrupt state.json plus leftover staging/ and .tmp file.
+        fs::write(s.root().join(STATE_FILE), b"{broken").unwrap();
+        let orphan_stage = s.staging().join("deadbeef.99999");
+        fs::create_dir_all(&orphan_stage).unwrap();
+        fs::write(orphan_stage.join(HOST_FILE), b"STAGED").unwrap();
+        let tmp_file = s.root().join(".active.tmp.99999.0");
+        fs::write(&tmp_file, b"partial").unwrap();
+
+        // First reconcile: state.json renamed to state.json.bad; staging/.tmp swept; hosts/ SPARED!
+        s.reconcile(-1, &app(), &trust, 100);
+        assert!(s.root().join("state.json.bad").exists());
+        assert!(!s.staging().exists());
+        assert!(!tmp_file.exists());
+        assert!(
+            s.host_path(&active_sha).is_file(),
+            "active engine must NOT be deleted on corrupt state.json"
+        );
+        assert!(
+            s.host_path(&standby_sha).is_file(),
+            "non-active healthy engine must NOT be deleted on corrupt state.json"
+        );
+
+        // Second reconcile after active falls back to bundled (state.json still missing, state.json.bad present):
+        // hosts/ MUST STILL be spared!
+        s.set_active(BUNDLED).unwrap();
+        s.reconcile(-1, &app(), &trust, 200);
+        assert!(s.host_path(&active_sha).is_file());
+        assert!(s.host_path(&standby_sha).is_file());
+
+        // Missing state.json with no state.json.bad, but active != bundled: hosts/ MUST STILL be spared!
+        fs::remove_file(s.root().join("state.json.bad")).unwrap();
+        s.set_active(&active_sha).unwrap();
+        s.reconcile(-1, &app(), &trust, 300);
+        assert!(s.host_path(&active_sha).is_file());
+        assert!(s.host_path(&standby_sha).is_file());
     }
 }
 
