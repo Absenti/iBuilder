@@ -553,6 +553,7 @@ fn viper_zip_member(src: &dyn Source, e: &ZipEntry) -> Res<Vec<u8>> {
 
 pub const KPKA: &[u8] = b"KPKA";
 const KPKA_BLOCKS: u16 = 0x20;
+const KPKA_HASH_TABLE: u16 = 0x40;
 const KPKA_IN_BLOCKS: i64 = 0x1000000;
 
 /// `(path hash, offset, stored length, length, attributes)`
@@ -572,9 +573,9 @@ pub fn kpka_entries(src: &dyn Source) -> Result<Option<Vec<KEntry>>, String> {
         u16::from_le_bytes([h[6], h[7]]),
         u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize,
     );
-    if ver != 4 || feat & !KPKA_BLOCKS != 0 {
+    if ver != 4 || feat & !(KPKA_BLOCKS | KPKA_HASH_TABLE) != 0 {
         return Err(format!(
-            "PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, or with a block table (0x20), is known"
+            "PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, a block table (0x20), or a hash table (0x40), is known"
         ));
     }
     let t = src.read(16, 0x30 * n).map_err(|e| e.to_string())?;
@@ -610,7 +611,17 @@ pub fn kpka_blocks(src: &dyn Source) -> Res<Option<KpkaBlocks>> {
         return Ok(None);
     }
     let n = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
-    let b = src.read(16 + 0x30 * n, 8).map_err(io)?;
+    // KPKA_HASH_TABLE (0x40, Resident Evil Requiem patch PAKs): {u32 count, u32 pad} and count
+    // 16-byte entries sit between the entry table and the block table; skip them.
+    let mut at = 16 + 0x30 * n;
+    if u16::from_le_bytes([h[6], h[7]]) & KPKA_HASH_TABLE != 0 {
+        let t = src.read(at, 8).map_err(io)?;
+        if t.len() < 8 {
+            return Err(short("kpka hash table"));
+        }
+        at += 8 + 16 * u32::from_le_bytes(t[..4].try_into().unwrap()) as u64;
+    }
+    let b = src.read(at, 8).map_err(io)?;
     if b.len() < 8 {
         return Err(short("kpka blocks"));
     }
@@ -618,7 +629,7 @@ pub fn kpka_blocks(src: &dyn Source) -> Res<Option<KpkaBlocks>> {
         u32::from_le_bytes(b[..4].try_into().unwrap()) as u64,
         u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize,
     );
-    let t = src.read(16 + 0x30 * n + 8, 8 * nb).map_err(io)?;
+    let t = src.read(at + 8, 8 * nb).map_err(io)?;
     if t.len() < 8 * nb {
         return Err(short("kpka blocks"));
     }
