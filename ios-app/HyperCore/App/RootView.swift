@@ -467,6 +467,29 @@ struct RootView: View {
         }
     }
 
+    /// Boots `game` by itself, its files swapped in first when Documents holds another one (its pending `program.bin` survives the swap).  A program that
+    /// cannot run here (Super Mario Galaxy, chosen in the collection's own menu) is said, instead of a game that stops at its start.
+    private func relaunch(_ game: GameEntry, why reason: String) async {
+        if let why = ProgramSwitch.takePendingBlocker(titleID: game.id, collectionName: game.name, documentsDir: Engine.documents, activeOwner: BuildSlots.owner()) {
+            RunJournal.app("\(reason) refusée, \(game.id) : \(why)")
+            shelf.notice = why
+            return
+        }
+        RunJournal.app("\(reason) : \(game.id)")
+        if !BuildSlots.isActive(game.id), case .failed(let why) = await BuildSlots.ensureActive(titleID: game.id) {
+            RunJournal.app("relance directe refusée : \(why)")
+            return
+        }
+        shelf.playing = game
+    }
+
+    /// Is a NAS save of a built game newer than this device's? (`SaveSyncCheck`: background, throttled to once per 10 minutes per title,
+    /// nothing without an SFTP source, never while a build or a game runs.)
+    private func checkNasSaves() {
+        guard !chain.running, !RunJournal.running, shelf.playing == nil else { return }
+        SaveSyncCheck.shared.check(titleIDs: library.games.filter(\.built).map(\.id))
+    }
+
     /// « Lancer au démarrage de l'app » (`AutoLaunch`, the game sheet's row): once per app open, after the library is loaded and the relaunch marker had its
     /// turn (a relaunch, a program switch or a game already on screen win). Not after a run that ended abnormally: a game that crashes at its start would
     /// otherwise close the app at every open, with no way back to the library.
@@ -498,29 +521,6 @@ struct RootView: View {
             return
         }
         await relaunch(game, why: "lancement au démarrage")
-    }
-
-    /// Boots `game` by itself, its files swapped in first when Documents holds another one (its pending `program.bin` survives the swap).  A program that
-    /// cannot run here (Super Mario Galaxy, chosen in the collection's own menu) is said, instead of a game that stops at its start.
-    private func relaunch(_ game: GameEntry, why reason: String) async {
-        if let why = ProgramSwitch.takePendingBlocker(titleID: game.id, collectionName: game.name, documentsDir: Engine.documents, activeOwner: BuildSlots.owner()) {
-            RunJournal.app("\(reason) refusée, \(game.id) : \(why)")
-            shelf.notice = why
-            return
-        }
-        RunJournal.app("\(reason) : \(game.id)")
-        if !BuildSlots.isActive(game.id), case .failed(let why) = await BuildSlots.ensureActive(titleID: game.id) {
-            RunJournal.app("relance directe refusée : \(why)")
-            return
-        }
-        shelf.playing = game
-    }
-
-    /// Is a NAS save of a built game newer than this device's? (`SaveSyncCheck`: background, throttled to once per 10 minutes per title,
-    /// nothing without an SFTP source, never while a build or a game runs.)
-    private func checkNasSaves() {
-        guard !chain.running, !RunJournal.running, shelf.playing == nil else { return }
-        SaveSyncCheck.shared.check(titleIDs: library.games.filter(\.built).map(\.id))
     }
 
     /// Never while a build or a game runs, never on a costly connection (`UpstreamRefresh.autoIfDue`).
