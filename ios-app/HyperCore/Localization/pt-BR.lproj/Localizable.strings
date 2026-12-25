@@ -350,7 +350,6 @@
 "Attends la fin du build ou de la partie en cours." = "Aguarde o fim do build ou da partida em andamento.";
 "Attends la fin du réassemblage des jeux." = "Aguarde o fim da remontagem dos jogos.";
 "Attends que le jeu ait fini de se préparer." = "Aguarde o jogo terminar de se preparar.";
-"Atténué" = "Atenuado";
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "Em vez de cerca de 42.000 arquivos pequenos: as varreduras do iOS ficam mais rápidas. Vale a partir do próximo build.";
 "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu." = "Em vez de parar, o jogo pode continuar sem o efeito que falta. Você também pode executar “Preparar os shaders” pela página do jogo.";
 "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "Na primeira inicialização, este jogo registra seus shaders OpenGL (menus, logo, indicações de botões): ele pode ficar nos primeiros frames ou mostrar uma interface incompleta. Saia e inicie de novo uma vez: depois a interface aparece normalmente.";
@@ -441,7 +440,6 @@
 "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant)." = "Bloco de endereços de %@: OK (%@ livres em um único bloco).";
 "Bookmark impossible : %@" = "Bookmark impossível: %@";
 "Bouton %@ en mode interrupteur" = "Botão %@ em modo interruptor";
-"Bouton menu en jeu" = "Botão de menu no jogo";
 "Boutons arrière GL / GR" = "Botões traseiros GL / GR";
 "Boutons par lettre" = "Botões por letra";
 "Bridage thermique 30 FPS" = "Limite térmico de 30 FPS";
@@ -474,7 +472,6 @@
 "Cache des profils vidé : %@" = "Cache dos perfis limpo: %@";
 "Cache libéré : %@" = "Cache liberado: %@";
 "Cache temporaire" = "Cache temporário";
-"Caché" = "Oculto";
 "Cadence & Latence" = "Ritmo e latência";
 "Cadence de build" = "Ritmo do build";
 "Cadence variable" = "Taxa variável";
@@ -1111,7 +1108,6 @@
 "Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement." = "As Chaves recusaram a senha ou a chave (código %d): ela fica na memória até o app fechar e não é gravada em lugar nenhum; digite-a novamente na próxima abertura.";
 "Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app." = "As Chaves se recusam a salvar a lista neste build (simulador): ela é mantida somente até o app fechar.";
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "O bloco de endereços de %@ será reservado na abertura e pode ser reduzido (%@ livres em um único bloco agora).";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "O botão ⚙︎ durante a partida: atenuado, invisível até você tocar na tela, ou oculto (o menu do jogo deixa então de ser acessível na tela).";
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "O build continua se você sair do app (progresso na tela bloqueada).";
 "Le build continue si tu quittes l'app." = "O build continua se você sair do app.";
 "Le build continue tant qu'iOS garde l'app." = "O build continua enquanto o iOS mantiver o app.";
@@ -1277,7 +1273,6 @@
 "Max Éco" = "Máx. Economia";
 "Me prévenir" = "Avisar-me";
 "Me prévenir à la fin d'un build" = "Avisar-me ao fim de um build";
-"Menu du jeu" = "Menu do jogo";
 "Mesure en cours…" = "Medindo…";
 "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant." = "Mede a GPU durante o primeiro minuto de jogo e depois escolhe o fps (60, 40 ou 30); reduz o tamanho do 3D antes do superaquecimento e o aumenta de novo quando esfria (jogos que aceitam um tamanho de renderização). Vale a partir da próxima abertura.";
 "Mesuré :" = "Medido:";
@@ -3019,3 +3014,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "“Todos” prepara o jogo inteiro: o build demora mais e ocupa mais espaço. “Essenciais” é mais rápido: os outros shaders são traduzidos durante a partida, com pausas curtas, e o build seguinte completa a biblioteca. Vale a partir do próximo build.";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Biblioteca de shaders incompleta (%@ de %@): o app exportado vai traduzir os shaders que faltam durante a partida, com uma pausa curta na primeira vez.";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Biblioteca de shaders incompleta: o app exportado vai traduzir os shaders que faltam durante a partida, com uma pausa curta na primeira vez.";
+"Lancer au démarrage de l'app" = "Iniciar ao abrir o app";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "Este jogo inicia sozinho quando você abre o app. Um jogo por vez: ativar aqui desativa no outro jogo.";
+"Appliquer et relancer le jeu" = "Aplicar e reiniciar o jogo";
+"Réglages du jeu" = "Ajustes do jogo";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "Início automático cancelado: a última sessão não terminou corretamente.";

@@ -1218,7 +1218,6 @@
 "Attention : ce certificat (équipe %@) n'est pas celui de l'app (équipe %@). Les jeux Oodle et le lancement des jeux échoueront. Importe le .p12 qui a servi à installer l'app." = "Attention : ce certificat (équipe %@) n'est pas celui de l'app (équipe %@). Les jeux Oodle et le lancement des jeux échoueront. Importe le .p12 qui a servi à installer l'app.";
 
 /* Library/GameSettingsCard.swift */
-"Atténué" = "Atténué";
 
 /* Settings/SettingsHome.swift */
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build.";
@@ -1551,7 +1550,6 @@
 "Bouton %@ en mode interrupteur" = "Bouton %@ en mode interrupteur";
 
 /* Library/GameSettingsCard.swift */
-"Bouton menu en jeu" = "Bouton menu en jeu";
 
 /* Library/GameSettingsCard.swift */
 "Boutons arrière GL / GR" = "Boutons arrière GL / GR";
@@ -1650,7 +1648,6 @@
 "Cache temporaire" = "Cache temporaire";
 
 /* Library/GameSettingsCard.swift */
-"Caché" = "Caché";
 
 /* Library/GameSettingsCard.swift */
 "Cadence & Latence" = "Cadence & Latence";
@@ -3870,7 +3867,6 @@
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant).";
 
 /* Library/GameSettingsCard.swift */
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).";
 
 /* Build/BuildView.swift */
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "Le build continue si tu quittes l'app (progression sur l'écran verrouillé).";
@@ -4412,7 +4408,6 @@
 "Menu" = "Menu";
 
 /* External/GameScreen.swift */
-"Menu du jeu" = "Menu du jeu";
 
 /* Settings/SettingsView.swift */
 "Mesure en cours…" = "Mesure en cours…";
@@ -8601,3 +8596,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build.";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois.";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois.";
+"Lancer au démarrage de l'app" = "Lancer au démarrage de l'app";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu.";
+"Appliquer et relancer le jeu" = "Appliquer et relancer le jeu";
+"Réglages du jeu" = "Réglages du jeu";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "Lancement automatique annulé : la dernière partie s'est mal terminée.";

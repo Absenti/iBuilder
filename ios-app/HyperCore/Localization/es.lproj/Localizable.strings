@@ -834,7 +834,6 @@
 "Max Éco" = "Eco máx.";
 "Me prévenir" = "Avisarme";
 "Me prévenir à la fin d'un build" = "Avisarme al terminar un build";
-"Menu du jeu" = "Menú del juego";
 "Mesure en cours…" = "Midiendo…";
 "MetalFX activé" = "MetalFX activado";
 "MetalFX est actif parce que la frame generation 2× l'allume ; choisis un mode pour fixer la taille de la 3D." = "MetalFX está activo porque la frame generation 2× lo activa; elige un modo para fijar el tamaño del 3D.";
@@ -2198,11 +2197,8 @@
 "×0,5" = "×0,5";
 "×1,5" = "×1,5";
 "Appuyer pour rejoindre" = "Pulsar para unirse";
-"Atténué" = "Atenuado";
-"Caché" = "Oculto";
 "Écran" = "Pantalla";
 "Portrait plein" = "Vertical completo";
-"Bouton menu en jeu" = "Botón de menú en el juego";
 "Cadence variable" = "Frecuencia variable";
 "Force des vibrations" = "Intensidad de la vibración";
 "Seuil des vibrations" = "Umbral de vibración";
@@ -2215,7 +2211,6 @@
 "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion." = "Con varios mandos: un mando se convierte en jugador al pulsar uno de sus botones. «No»: cada mando recibe un número de jugador en cuanto se conecta.";
 "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone." = "Ignora las vibraciones más débiles que este nivel, útil si un mando zumba sin parar (Mario Kart 8 Deluxe: 0,45). Sin efecto en el teléfono.";
 "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud." = "La resolución de TV que el juego cree tener en modo Dock. Más alta: más píxeles, más lento y más calor.";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "El botón ⚙︎ durante la partida: atenuado, invisible hasta que tocas la pantalla, u oculto (el menú del juego ya no se puede abrir en pantalla).";
 "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir." = "El juego avanza según el tiempo de cada fotograma: una escena pesada va entre 30 y 60 fps en lugar de ralentizarse.";
 "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran." = "El juego dibuja una imagen con la forma de la pantalla en lugar de 16:9. Más alta: más píxeles, algo más de GPU y de calor. «Vertical completo» extiende la imagen vertical hasta arriba de la pantalla.";
 "Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés." = "Los demás ajustes de controles aparecen una vez creado el build del juego: solo se ofrecen los que el juego y este dispositivo admiten.";
@@ -3034,3 +3029,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "«Todos» prepara todo el juego: la compilación tarda más y ocupa más espacio. «Esenciales» es más rápido: los demás shaders se traducen durante la partida, con pausas cortas, y el build siguiente completa la biblioteca. Se aplica al próximo build.";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Biblioteca de shaders incompleta (%@ de %@): la app exportada traducirá los shaders que faltan durante la partida, con una pausa corta la primera vez.";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Biblioteca de shaders incompleta: la app exportada traducirá los shaders que faltan durante la partida, con una pausa corta la primera vez.";
+"Lancer au démarrage de l'app" = "Iniciar al abrir la app";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "Este juego se inicia solo al abrir la app. Un solo juego a la vez: activarlo aquí lo desactiva en el otro juego.";
+"Appliquer et relancer le jeu" = "Aplicar y reiniciar el juego";
+"Réglages du jeu" = "Ajustes del juego";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "Inicio automático cancelado: la última partida no terminó bien.";

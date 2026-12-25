@@ -47,6 +47,8 @@ struct RootView: View {
     @State private var pickFolder = false
     @State private var folderSheet: FolderImportModel?
     @State private var relaunchChecked = false
+    /// « Lancer au démarrage de l'app » (AutoLaunch) had its one look at this app open
+    @State private var autoLaunchChecked = false
     @State private var playLaunchToken: UUID?
     @State private var playLaunchTask: Task<Void, Never>?
     @ObservedObject private var router = IncomingFileRouter.shared
@@ -329,10 +331,14 @@ struct RootView: View {
             // « Appliquer et quitter » (Overlay C): wait until the initial library scan completes
             // so `library.games` is populated before consuming the single-use relaunch marker.
             await consumePendingRelaunchIfReady()
+            await autoLaunchIfWanted()
         }
         .onChange(of: library.hasLoaded) { _, loaded in
             if loaded {
-                Task { await consumePendingRelaunchIfReady() }
+                Task {
+                    await consumePendingRelaunchIfReady()
+                    await autoLaunchIfWanted()
+                }
             }
         }
         // after every modifier that reads them: an environment object is seen by what is INSIDE
@@ -482,6 +488,39 @@ struct RootView: View {
     private func checkNasSaves() {
         guard !chain.running, !RunJournal.running, shelf.playing == nil else { return }
         SaveSyncCheck.shared.check(titleIDs: library.games.filter(\.built).map(\.id))
+    }
+
+    /// « Lancer au démarrage de l'app » (`AutoLaunch`, the game sheet's row): once per app open, after the library is loaded and the relaunch marker had its
+    /// turn (a relaunch, a program switch or a game already on screen win). Not after a run that ended abnormally: a game that crashes at its start would
+    /// otherwise close the app at every open, with no way back to the library.
+    private func autoLaunchIfWanted() async {
+        guard !autoLaunchChecked, relaunchChecked, library.hasLoaded, !ExportedGame.isPlayer, !GameScreenController.debugPlayer else { return }
+        autoLaunchChecked = true
+        guard let tid = AutoLaunch.titleID else { return }
+        guard shelf.playing == nil else { return }   // the relaunch marker started a game: it wins
+        guard !chain.running, !RunJournal.running else {
+            RunJournal.app("lancement au démarrage ignoré (\(tid)) : un jeu ou un build est déjà en cours")
+            return
+        }
+        if let why = DeviceCompat.blockReason {
+            RunJournal.app("lancement au démarrage ignoré (\(tid)) : \(why)")
+            return
+        }
+        _ = RunJournal.previousRun()
+        if let verdict = RunJournal.lastVerdict, !verdict.endedCleanly {
+            RunJournal.app("lancement au démarrage ignoré (\(tid)) : la partie précédente s'est mal terminée (code \(verdict.code))")
+            shelf.notice = String(localized: "Lancement automatique annulé : la dernière partie s'est mal terminée.")
+            return
+        }
+        guard let game = library.games.first(where: { $0.id.caseInsensitiveCompare(tid) == .orderedSame }), game.built else {
+            RunJournal.app("lancement au démarrage ignoré : jeu \(tid) introuvable ou pas construit")
+            return
+        }
+        guard BuildSlots.blocker() == nil, BuildSlots.isPlayable(game.id) else {
+            RunJournal.app("lancement au démarrage ignoré (\(tid)) : le jeu n'est pas jouable maintenant")
+            return
+        }
+        await relaunch(game, why: "lancement au démarrage")
     }
 
     /// Never while a build or a game runs, never on a costly connection (`UpstreamRefresh.autoIfDue`).

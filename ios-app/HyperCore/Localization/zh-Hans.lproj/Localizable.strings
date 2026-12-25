@@ -834,7 +834,6 @@
 "Max Éco" = "极致节能";
 "Me prévenir" = "通知我";
 "Me prévenir à la fin d'un build" = "构建结束时通知我";
-"Menu du jeu" = "游戏菜单";
 "Mesure en cours…" = "正在测量…";
 "MetalFX activé" = "已启用 MetalFX";
 "MetalFX est actif parce que la frame generation 2× l'allume ; choisis un mode pour fixer la taille de la 3D." = "MetalFX 已开启，因为 2× 插帧会将其打开；选择一个模式即可设定 3D 尺寸。";
@@ -2198,11 +2197,8 @@
 "×0,5" = "×0.5";
 "×1,5" = "×1.5";
 "Appuyer pour rejoindre" = "按键加入";
-"Atténué" = "半透明";
-"Caché" = "隐藏";
 "Écran" = "屏幕";
 "Portrait plein" = "竖屏全屏";
-"Bouton menu en jeu" = "游戏内菜单按钮";
 "Cadence variable" = "可变帧率";
 "Force des vibrations" = "振动强度";
 "Seuil des vibrations" = "振动阈值";
@@ -2215,7 +2211,6 @@
 "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion." = "多个手柄时：按下手柄上的任一按钮后，该手柄才成为玩家。“否”：每个手柄连接后立即获得玩家编号。";
 "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone." = "忽略低于此强度的振动，适用于手柄持续嗡嗡作响的情况（Mario Kart 8 Deluxe：0.45）。对手机无效。";
 "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud." = "游戏在底座模式下认为的电视分辨率。越高：像素越多，越慢、越热。";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "游戏中的 ⚙︎ 按钮：半透明、触摸屏幕前不可见，或隐藏（此时无法再从屏幕打开游戏内菜单）。";
 "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir." = "游戏按每帧实际耗时推进：繁重场景在 30 到 60 fps 之间运行，而不是变慢。";
 "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran." = "游戏按屏幕比例绘制画面，而非 16:9。画面越高：像素越多，GPU 负载和发热略增。“竖屏全屏”将竖屏画面延伸到屏幕顶部。";
 "Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés." = "其他控制设置在游戏构建后出现：只提供游戏和本设备支持的设置。";
@@ -3034,3 +3029,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "“全部”会准备整个游戏：构建时间更长，占用空间更多。“基本”更快：其余着色器在游戏过程中翻译，会有短暂停顿，之后的构建会补全着色器库。从下次构建起生效。";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "着色器库不完整（%@ / %@）：导出的应用会在游戏过程中翻译缺少的着色器，首次会有短暂停顿。";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "着色器库不完整：导出的应用会在游戏过程中翻译缺少的着色器，首次会有短暂停顿。";
+"Lancer au démarrage de l'app" = "打开应用时启动";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "打开应用时自动启动此游戏。一次只能一个游戏：在此开启会关闭另一个游戏的此选项。";
+"Appliquer et relancer le jeu" = "应用并重新启动游戏";
+"Réglages du jeu" = "游戏设置";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "已取消自动启动：上次游戏未正常结束。";

@@ -460,6 +460,7 @@ Localizable	Application	Application	-	translate	Settings/SettingsView.swift:84
 Localizable	Appliquer	Appliquer	-	translate	Engine/AmiiboBridge.swift:179; Library/FlagDoctorCard.swift:61; Library/FlagDoctorCard.swift:72
 Localizable	Appliquer ce réglage ?	Appliquer ce réglage ?	-	translate	Library/FlagDoctorCard.swift:71
 Localizable	Appliquer et quitter	Appliquer et quitter	-	translate	Build/PlayerView.swift:1124
+Localizable	Appliquer et relancer le jeu	Appliquer et relancer le jeu	-	translate	Build/InGameSettingsSheet.swift:36
 Localizable	Appliquer le correctif connu ?	Appliquer le correctif connu ?	-	translate	Library/FlagDoctorCard.swift:60
 Localizable	Appliquer le profil Mémoire	Appliquer le profil Mémoire	-	translate	System/CrashDoctor.swift:158
 Localizable	Appliquer les réglages recommandés	Appliquer les réglages recommandés	-	translate	Settings/SettingsHome.swift:287; Settings/SettingsHome.swift:289
@@ -504,7 +505,6 @@ Localizable	Attends la fin du build ou de la partie en cours.	Attends la fin du 
 Localizable	Attends la fin du réassemblage des jeux.	Attends la fin du réassemblage des jeux.	-	translate	System/FlagDoctor.swift:385
 Localizable	Attends que le jeu ait fini de se préparer.	Attends que le jeu ait fini de se préparer.	-	translate	System/FlagDoctor.swift:387
 Localizable	Attention : ce certificat (équipe %@) n'est pas celui de l'app (équipe %@). Les jeux Oodle et le lancement des jeux échoueront. Importe le .p12 qui a servi à installer l'app.	Attention : ce certificat (équipe %@) n'est pas celui de l'app (équipe %@). Les jeux Oodle et le lancement des jeux échoueront. Importe le .p12 qui a servi à installer l'app.	%@ %@	translate	System/SigningInspector.swift:530
-Localizable	Atténué	Atténué	-	translate	Library/GameSettingsCard.swift:1154
 Localizable	Au lancement de ce jeu. « Manette » : les boutons à l'écran. « Tactile » : pas de boutons, tu touches l'image du jeu (mode portable seulement). « Auto » : ce qui est prévu pour ce jeu. Le menu en jeu la change aussi, pour ce jeu seulement.	Au lancement de ce jeu. « Manette » : les boutons à l'écran. « Tactile » : pas de boutons, tu touches l'image du jeu (mode portable seulement). « Auto » : ce qui est prévu pour ce jeu. Le menu en jeu la change aussi, pour ce jeu seulement.	-	translate	Library/GameSettingsCard.swift:1200
 Localizable	Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build.	Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build.	-	translate	Settings/SettingsHome.swift:416
 Localizable	Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu.	Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu.	-	translate	System/CrashDoctor.swift:139
@@ -630,7 +630,6 @@ Localizable	Bouton de droite	Bouton de droite	-	translate	Build/PlayerView.swift
 Localizable	Bouton de gauche	Bouton de gauche	-	translate	Build/PlayerView.swift:1443
 Localizable	Bouton du bas	Bouton du bas	-	translate	Build/PlayerView.swift:1441
 Localizable	Bouton du haut	Bouton du haut	-	translate	Build/PlayerView.swift:1442
-Localizable	Bouton menu en jeu	Bouton menu en jeu	-	translate	Library/GameSettingsCard.swift:1153
 Localizable	Boutons arrière GL / GR	Boutons arrière GL / GR	-	translate	Library/GameSettingsCard.swift:1122
 Localizable	Boutons par lettre	Boutons par lettre	-	translate	Library/GameSettingsCard.swift:1118
 Localizable	Bridage thermique 30 FPS	Bridage thermique 30 FPS	-	translate	Library/GameSettingsCard.swift:1626
@@ -664,7 +663,6 @@ Localizable	Cache de traduction en deux fichiers	Cache de traduction en deux fic
 Localizable	Cache des profils vidé : %@	Cache des profils vidé : %@	%@	translate	Settings/UpstreamProfilesCard.swift:45
 Localizable	Cache libéré : %@	Cache libéré : %@	%@	translate	Settings/SettingsHome.swift:147
 Localizable	Cache temporaire	Cache temporaire	-	translate	System/Storage.swift:223
-Localizable	Caché	Caché	-	translate	Library/GameSettingsCard.swift:1154
 Localizable	Cadence & Latence	Cadence & Latence	-	translate	Library/GameSettingsCard.swift:1617
 Localizable	Cadence de build	Cadence de build	-	translate	Settings/SettingsHome.swift:294; Settings/SettingsHome.swift:297; Settings/SettingsHome.swift:299
 Localizable	Cadence variable	Cadence variable	-	translate	Library/GameSettingsCard.swift:1228
@@ -710,6 +708,7 @@ Localizable	Ce fichier ou cache sera supprimé de cet %@.	Ce fichier ou cache se
 Localizable	Ce jeu a été construit avec un moteur plus ancien que celui de l'app. Reconstruis-le pour pouvoir y jouer.	Ce jeu a été construit avec un moteur plus ancien que celui de l'app. Reconstruis-le pour pouvoir y jouer.	-	translate	Library/EngineRebuildBannerLogic.swift:32
 Localizable	Ce jeu demande %@ (%@ avec le moteur), cet %@ en donne %@ à l'app : il risque d'être fermé par iOS.	Ce jeu demande %@ (%@ avec le moteur), cet %@ en donne %@ à l'app : il risque d'être fermé par iOS.	%@ %@ %@ %@	translate	Engine/MemoryFitLogic.swift:99
 Localizable	Ce jeu demande %@, cet %@ en donne %@ à l'app : même avec sa mémoire en fichiers, le moteur seul (environ %@) dépasse la place libre. Il risque d'être fermé par iOS.	Ce jeu demande %@, cet %@ en donne %@ à l'app : même avec sa mémoire en fichiers, le moteur seul (environ %@) dépasse la place libre. Il risque d'être fermé par iOS.	%@ %@ %@ %@	translate	Engine/MemoryFitLogic.swift:97
+Localizable	Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu.	Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu.	-	translate	Library/GameSettingsCard.swift:1294
 Localizable	Ce jeu est déjà dans la file de shaders.	Ce jeu est déjà dans la file de shaders.	-	translate	Engine/ShaderPrep.swift:367
 Localizable	Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS.	Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS.	-	translate	Engine/RemoteCovers.swift:370
 Localizable	Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter.	Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter.	-	translate	Engine/RemoteCovers.swift:368
@@ -1443,6 +1442,8 @@ Localizable	Lance le jeu une fois pour détecter automatiquement ses effets GPU 
 Localizable	Lance un premier scan pour chercher une valeur en mémoire.	Lance un premier scan pour chercher une valeur en mémoire.	-	translate	Engine/AmiiboBridge.swift:189
 Localizable	Lance une partie pour enregistrer la courbe FPS et thermique.	Lance une partie pour enregistrer la courbe FPS et thermique.	-	translate	Library/SessionHistoryChart.swift:36
 Localizable	Lancement	Lancement	-	translate	System/DecisionJournalLogic.swift:91
+Localizable	Lancement automatique annulé : la dernière partie s'est mal terminée.	Lancement automatique annulé : la dernière partie s'est mal terminée.	-	translate	App/RootView.swift:491
+Localizable	Lancer au démarrage de l'app	Lancer au démarrage de l'app	-	translate	Library/GameSettingsCard.swift:1293
 Localizable	Lancer l'essai	Lancer l'essai	-	translate	Library/FlagDoctorCard.swift:207
 Localizable	Lancer le jeu sélectionné (espace)	Lancer le jeu sélectionné (espace)	-	translate	Pad/PadLibrary.swift:120
 Localizable	Langue	Langue	-	translate	Player/PlayerHome.swift:200; Player/PlayerSheets.swift:154; Settings/SettingsHome.swift:730
@@ -1452,7 +1453,6 @@ Localizable	Le GPU peine	Le GPU peine	-	translate	Engine/QualityAdvisor.swift:30
 Localizable	Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement.	Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement.	%d	translate	Engine/Sources.swift:557; Engine/Sources.swift:579
 Localizable	Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app.	Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app.	-	translate	Settings/EngineHostCard.swift:346
 Localizable	Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant).	Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant).	%@ %@	translate	Engine/MemoryFitLogic.swift:125
-Localizable	Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).	Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).	-	translate	Library/GameSettingsCard.swift:1153
 Localizable	Le build a demandé plus de mémoire qu'iOS n'en laisse. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés.	Le build a demandé plus de mémoire qu'iOS n'en laisse. Dans Réglages, mets « Cadence de build » sur « Doux », ferme les autres apps, puis relance le build : les shaders déjà faits sont gardés.	-	translate	System/CrashDoctor.swift:163
 Localizable	Le build continue si tu quittes l'app (progression sur l'écran verrouillé).	Le build continue si tu quittes l'app (progression sur l'écran verrouillé).	-	translate	Build/BuildView.swift:840
 Localizable	Le build continue si tu quittes l'app.	Le build continue si tu quittes l'app.	-	translate	Pad/PadLibrary.swift:209
@@ -1652,7 +1652,6 @@ Localizable	Max Éco	Max Éco	-	translate	Library/GameSettingsCard.swift:1687
 Localizable	Me prévenir	Me prévenir	-	translate	Build/BuildScreen.swift:453
 Localizable	Me prévenir à la fin d'un build	Me prévenir à la fin d'un build	-	translate	Settings/SettingsHome.swift:360
 Localizable	Menu	Menu	-	translate	Library/GameSheet.swift:1541
-Localizable	Menu du jeu	Menu du jeu	-	translate	External/GameScreen.swift:456
 Localizable	Mesure en cours…	Mesure en cours…	-	translate	Settings/SettingsView.swift:1017
 Localizable	Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant.	Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant.	-	translate	Library/GameSettingsCard.swift:1222
 Localizable	Mesuré :	Mesuré :	-	translate	System/CompatCardLogic.swift:43
@@ -2192,6 +2191,7 @@ Localizable	Réglages :	Réglages :	-	translate	Engine/HostCapabilities.swift:12
 Localizable	Réglages anti-chauffe appliqués : %@.	Réglages anti-chauffe appliqués : %@.	%@	translate	Library/GameSheet.swift:529
 Localizable	Réglages d'avant remis : ils s'appliquent au prochain lancement.	Réglages d'avant remis : ils s'appliquent au prochain lancement.	-	translate	Library/GameSettingsCard.swift:1474
 Localizable	Réglages de ce jeu	Réglages de ce jeu	-	translate	Library/ConsoleLandscapeLibraryView.swift:237; Library/GameSettingsCard.swift:1345; Library/LibraryView.swift:496
+Localizable	Réglages du jeu	Réglages du jeu	-	translate	Build/PlayerView.swift:161; External/GameScreen.swift:486
 Localizable	Réglages du jeu :	Réglages du jeu :	-	translate	System/CompatCardLogic.swift:46
 Localizable	Réglages gardés.	Réglages gardés.	-	translate	Library/GameSettingsCard.swift:1478
 Localizable	Réglages iOS de l'app	Réglages iOS de l'app	-	translate	Settings/SettingsHome.swift:1286

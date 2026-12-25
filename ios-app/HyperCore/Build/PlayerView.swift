@@ -56,6 +56,8 @@ struct PlayerView: View {
     @State private var askQuit = false
     @State private var quitting = false
     @State private var amiiboSheet = false
+    /// the app's ⚙︎ (in place of the engine's gear, always off: `ChainRunner.bootNow`): the game's settings, « Appliquer et relancer », « Quitter »
+    @State private var settingsSheet = false
     @State private var activeAmiibo: String? = nil
     @State private var amiiboStatus: String? = nil
     @State private var pickingAmiibo = false
@@ -78,13 +80,18 @@ struct PlayerView: View {
         !ExportedGame.isPlayer && failure == nil && !(gameID ?? "").isEmpty
     }
 
-    /// Beside the engine's own menu button, never over it.
+    /// Beside the menu button (the app's ⚙︎, where the engine's gear was), never over it.
     private func barButtonShift(_ geo: GeometryProxy) -> CGSize {
         let i = geo.safeAreaInsets
-        return TouchLayoutLogic.barButtonShift(.init(size: CGSize(width: geo.size.width + i.leading + i.trailing, height: geo.size.height + i.top + i.bottom),
-                                                     insets: .init(top: i.top, left: i.leading, bottom: i.bottom, right: i.trailing)),
-                                               onTV: screen.onDisplay)
+        let shift = TouchLayoutLogic.barButtonShift(.init(size: CGSize(width: geo.size.width + i.leading + i.trailing, height: geo.size.height + i.top + i.bottom),
+                                                          insets: .init(top: i.top, left: i.leading, bottom: i.bottom, right: i.trailing)),
+                                                    onTV: screen.onDisplay)
+        // held upright the top centre is the ⚙︎'s: the bar's button goes right beside it
+        return shift == .zero ? CGSize(width: Self.gearSize / 2 + 8 + TouchLayoutLogic.barButton.width / 2, height: 0) : shift
     }
+
+    /// The app's ⚙︎ at the top centre, the size of the engine's gear it replaces.
+    static let gearSize: CGFloat = 36
 
     private var overlayAnimation: Animation? {
         a11yPrefs.reduceOverlayMotion ? nil : .snappy(duration: 0.2)
@@ -133,7 +140,33 @@ struct PlayerView: View {
                 }
             }
 
-            if !controls && failure == nil && !quitting {
+            if !controls && failure == nil && !quitting && !guideOpen {
+                GeometryReader { geo in
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                settingsSheet = true
+                            } label: {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Theme.text.opacity(0.9))
+                                    .frame(width: Self.gearSize, height: Self.gearSize)
+                                    .background(.ultraThinMaterial, in: Circle())
+                                    .overlay(Circle().strokeBorder(Theme.line))
+                                    .opacity(0.62)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Réglages du jeu"))
+                            .accessibilityIdentifier("player-settings-gear")
+                            .padding(.top, max(6, geo.safeAreaInsets.top))
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .ignoresSafeArea()
+                }
                 GeometryReader { geo in
                     VStack {
                         HStack {
@@ -153,7 +186,7 @@ struct PlayerView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("player-drawer-trigger")
-                            .padding(.top, max(6, geo.safeAreaInsets.top))
+                            .padding(.top, max(6, geo.safeAreaInsets.top) + (Self.gearSize - TouchLayoutLogic.barButton.height) / 2)
                             .offset(barButtonShift(geo))
                             Spacer()
                         }
@@ -269,7 +302,7 @@ struct PlayerView: View {
             gamepad.state.isOpen = controls
             gamepad.accessibilityPrefsProvider = { AccessibilityCard.loadPrefs() }
             // never behind the guide viewer, the Amiibo sheet or the « Quitter » question (this screen's, or the gear's)
-            gamepad.canOpenOverlay = { !hasFailure && !quitting && !guideOpen && !amiiboSheet && !askQuit && GameScreenController.current?.asksToQuit != true }
+            gamepad.canOpenOverlay = { !hasFailure && !quitting && !guideOpen && !amiiboSheet && !settingsSheet && !askQuit && GameScreenController.current?.asksToQuit != true }
             gamepad.capabilitiesProvider = { [gameID] in
                 OverlayGamepadCapabilities(
                     hasLowLatency: InGameLiveBridge.isLowLatencySupported,
@@ -300,6 +333,25 @@ struct PlayerView: View {
             gamepad.stop()
         }
         .sheet(isPresented: $amiiboSheet) { amiiboSheetBody }
+        .sheet(isPresented: $settingsSheet) {
+            InGameSettingsSheet(
+                title: title,
+                gameID: gameID,
+                canApplyAndRestart: canOfferApplyAndQuit,
+                onApplyAndRestart: {
+                    // after the sheet is gone: the quit's curtain and the host's teardown are not under a sheet being dismissed
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { applyAndQuitForRelaunch() }
+                },
+                onQuit: {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { askQuit = true }
+                })
+        }
+        // the TV cover's ⚙︎ (External/GameScreen.swift)
+        .onReceive(NotificationCenter.default.publisher(for: .openInGameSettings)) { _ in
+            guard failure == nil, !quitting, !guideOpen else { return }
+            withAnimation(overlayAnimation) { controls = false }
+            settingsSheet = true
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("GameAppAmiiboRequested"))) { _ in
             refreshAmiiboState()
             amiiboSheet = true
