@@ -350,7 +350,6 @@
 "Attends la fin du build ou de la partie en cours." = "현재 빌드 또는 게임이 끝날 때까지 기다리세요.";
 "Attends la fin du réassemblage des jeux." = "게임 재조립이 끝날 때까지 기다리세요.";
 "Attends que le jeu ait fini de se préparer." = "게임 준비가 끝날 때까지 기다리세요.";
-"Atténué" = "어둡게";
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "작은 파일 약 42,000개 대신: iOS 스캔이 더 빨라집니다. 다음 빌드부터 적용됩니다.";
 "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu." = "중지하는 대신 누락된 효과 없이 게임을 계속 진행할 수 있습니다. 게임 페이지에서 ‘셰이더 준비’를 실행할 수도 있습니다.";
 "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "이 게임은 처음 실행할 때 OpenGL 셰이더(메뉴, 로고, 버튼 안내)를 기록합니다. 처음 화면에 머물거나 인터페이스가 불완전하게 표시될 수 있습니다. 게임을 종료하고 한 번 더 실행하면 인터페이스가 정상적으로 표시됩니다.";
@@ -441,7 +440,6 @@
 "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant)." = "%@의 주소 블록: 정상(연속 %@ 사용 가능).";
 "Bookmark impossible : %@" = "북마크를 만들 수 없음: %@";
 "Bouton %@ en mode interrupteur" = "%@ 버튼 전환 모드";
-"Bouton menu en jeu" = "게임 내 메뉴 버튼";
 "Boutons arrière GL / GR" = "GL / GR 후면 버튼";
 "Boutons par lettre" = "글자별 버튼";
 "Bridage thermique 30 FPS" = "30 FPS 열 제한";
@@ -474,7 +472,6 @@
 "Cache des profils vidé : %@" = "프로필 캐시를 비웠습니다: %@";
 "Cache libéré : %@" = "캐시 비움: %@";
 "Cache temporaire" = "임시 캐시";
-"Caché" = "숨김";
 "Cadence & Latence" = "페이싱 및 지연 시간";
 "Cadence de build" = "빌드 속도";
 "Cadence variable" = "가변 프레임 속도";
@@ -1111,7 +1108,6 @@
 "Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement." = "키체인이 비밀번호 또는 키를 거부했습니다(코드 %d). 앱이 종료될 때까지 메모리에만 남고 어디에도 기록되지 않으므로 다음 실행 시 다시 입력하세요.";
 "Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app." = "이 빌드(시뮬레이터)에서는 키체인이 목록 저장을 거부합니다. 앱이 종료될 때까지만 유지됩니다.";
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "%@ 주소 블록이 실행 시 확보되며 줄어들 수 있습니다(현재 연속으로 %@ 사용 가능).";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "플레이 중 ⚙︎ 버튼: 흐리게, 화면을 터치할 때까지 보이지 않게, 또는 숨김(숨기면 게임 메뉴를 화면에서 열 수 없음).";
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "앱을 나가도 빌드는 계속됩니다(진행 상황은 잠금 화면에 표시).";
 "Le build continue si tu quittes l'app." = "앱을 나가도 빌드는 계속됩니다.";
 "Le build continue tant qu'iOS garde l'app." = "iOS가 앱을 유지하는 동안 빌드는 계속됩니다.";
@@ -1277,7 +1273,6 @@
 "Max Éco" = "최대 절전";
 "Me prévenir" = "알림 받기";
 "Me prévenir à la fin d'un build" = "빌드가 끝나면 알림 받기";
-"Menu du jeu" = "게임 메뉴";
 "Mesure en cours…" = "측정 중…";
 "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant." = "플레이 첫 1분 동안 GPU를 측정한 다음 프레임 속도(60, 40 또는 30)를 고릅니다. 과열되기 전에 3D 크기를 낮추고 식으면 다시 올립니다(렌더링 크기를 지원하는 게임). 다음 실행부터 적용됩니다.";
 "Mesuré :" = "측정값:";
@@ -3019,3 +3014,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "\"전체\"는 게임 전체를 준비합니다. 빌드가 더 오래 걸리고 공간도 더 차지합니다. \"필수 항목\"은 더 빠릅니다. 나머지 셰이더는 플레이 중 짧게 멈추며 변환되고, 그다음 빌드에서 라이브러리가 완성됩니다. 다음 빌드부터 적용됩니다.";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "불완전한 셰이더 라이브러리(%@/%@): 내보낸 앱이 빠진 셰이더를 플레이 중에 변환하며, 처음에만 잠깐 멈춥니다.";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "불완전한 셰이더 라이브러리: 내보낸 앱이 빠진 셰이더를 플레이 중에 변환하며, 처음에만 잠깐 멈춥니다.";
+"Lancer au démarrage de l'app" = "앱 실행 시 시작";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "앱을 열면 이 게임이 자동으로 시작됩니다. 한 번에 한 게임만: 여기서 켜면 다른 게임은 꺼집니다.";
+"Appliquer et relancer le jeu" = "적용하고 게임 다시 시작";
+"Réglages du jeu" = "게임 설정";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "자동 실행 취소됨: 지난 세션이 정상적으로 종료되지 않았습니다.";

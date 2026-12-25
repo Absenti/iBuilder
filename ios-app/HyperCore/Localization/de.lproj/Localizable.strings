@@ -350,7 +350,6 @@
 "Attends la fin du build ou de la partie en cours." = "Warte, bis der laufende Build oder die laufende Partie beendet ist.";
 "Attends la fin du réassemblage des jeux." = "Warte, bis das Neuzusammensetzen der Spiele beendet ist.";
 "Attends que le jeu ait fini de se préparer." = "Warte, bis das Spiel die Vorbereitung beendet hat.";
-"Atténué" = "Gedämpft";
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "Statt rund 42 000 kleiner Dateien: die iOS-Scans sind schneller. Gilt ab dem nächsten Build.";
 "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu." = "Statt anzuhalten, kann das Spiel ohne den fehlenden Effekt weiterlaufen. Du kannst auch „Shader vorbereiten“ auf der Spielseite starten.";
 "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "Beim ersten Start speichert dieses Spiel seine OpenGL-Shader (Menüs, Logo, Tastenhinweise): es kann auf den ersten Bildern hängen bleiben oder eine unvollständige Oberfläche zeigen. Beende es und starte es einmal neu: die Oberfläche wird danach normal angezeigt.";
@@ -441,7 +440,6 @@
 "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant)." = "Adressblock von %@: OK (%@ zusammenhängend frei).";
 "Bookmark impossible : %@" = "Lesezeichen nicht möglich: %@";
 "Bouton %@ en mode interrupteur" = "Taste %@ im Schaltermodus";
-"Bouton menu en jeu" = "Menütaste im Spiel";
 "Boutons arrière GL / GR" = "Rückseitentasten GL / GR";
 "Boutons par lettre" = "Tasten nach Buchstabe";
 "Bridage thermique 30 FPS" = "Thermische Drosselung 30 FPS";
@@ -474,7 +472,6 @@
 "Cache des profils vidé : %@" = "Profil-Cache geleert: %@";
 "Cache libéré : %@" = "Cache freigegeben: %@";
 "Cache temporaire" = "Temporärer Cache";
-"Caché" = "Verborgen";
 "Cadence & Latence" = "Bildrate & Latenz";
 "Cadence de build" = "Build-Rate";
 "Cadence variable" = "Variable Bildrate";
@@ -1111,7 +1108,6 @@
 "Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement." = "Der Schlüsselbund hat das Passwort oder den Schlüssel abgelehnt (Code %d): Es bleibt bis zum Schließen der App im Speicher und wird nirgends geschrieben; gib es beim nächsten Start erneut ein.";
 "Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app." = "Der Schlüsselbund lehnt das Speichern der Liste in diesem Build ab (Simulator): Sie wird nur bis zum Schließen der App behalten.";
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "Der Adressblock von %@ wird ab dem Start belegt und kann verkleinert werden (jetzt %@ am Stück frei).";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "Die Schaltfläche ⚙︎ während der Partie: abgedunkelt, unsichtbar, bis du den Bildschirm berührst, oder ausgeblendet (das Menü im Spiel ist dann auf dem Bildschirm nicht mehr erreichbar).";
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "Der Build läuft weiter, wenn du die App verlässt (Fortschritt auf dem Sperrbildschirm).";
 "Le build continue si tu quittes l'app." = "Der Build läuft weiter, wenn du die App verlässt.";
 "Le build continue tant qu'iOS garde l'app." = "Der Build läuft weiter, solange iOS die App behält.";
@@ -1277,7 +1273,6 @@
 "Max Éco" = "Max Eco";
 "Me prévenir" = "Benachrichtige mich";
 "Me prévenir à la fin d'un build" = "Mich am Ende eines Builds benachrichtigen";
-"Menu du jeu" = "Spielmenü";
 "Mesure en cours…" = "Messung läuft…";
 "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant." = "Misst die GPU in der ersten Spielminute und wählt dann die Framerate (60, 40 oder 30); senkt die 3D-Größe vor der Überhitzung und erhöht sie wieder, wenn es kühl ist (Spiele, die eine Render-Größe akzeptieren). Gilt für den nächsten Start.";
 "Mesuré :" = "Gemessen:";
@@ -3019,3 +3014,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "„Alle“ bereitet das ganze Spiel vor: Der Build dauert länger und braucht mehr Platz. „Grundlagen“ geht schneller: Die übrigen Shader werden beim Spielen übersetzt, mit kurzen Pausen, und der Build danach vervollständigt die Bibliothek. Gilt ab dem nächsten Build.";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Unvollständige Shader-Bibliothek (%@ von %@): Die exportierte App übersetzt die fehlenden Shader beim Spielen, mit einer kurzen Pause beim ersten Mal.";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Unvollständige Shader-Bibliothek: Die exportierte App übersetzt die fehlenden Shader beim Spielen, mit einer kurzen Pause beim ersten Mal.";
+"Lancer au démarrage de l'app" = "Beim App-Start starten";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "Dieses Spiel startet von selbst, wenn du die App öffnest. Nur ein Spiel gleichzeitig: Hier aktiviert, wird es beim anderen Spiel deaktiviert.";
+"Appliquer et relancer le jeu" = "Übernehmen und Spiel neu starten";
+"Réglages du jeu" = "Spieleinstellungen";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "Autostart abgebrochen: Die letzte Sitzung wurde nicht richtig beendet.";

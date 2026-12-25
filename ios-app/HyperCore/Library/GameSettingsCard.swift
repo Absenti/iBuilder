@@ -1221,8 +1221,7 @@ struct GameSettingsCard: View {
         row("Zone morte stick droit", caption: "Remplace la zone morte du stick droit sur manette physique (DM_STICK_DEADZONE_R).",
             key: "stick_deadzone_r", fallback: "default",
             [("default", "Auto"), ("0", "0 %"), ("5", "5 %"), ("10", "10 %"), ("15", "15 %"), ("20", "20 %"), ("25", "25 %"), ("30", "30 %"), ("40", "40 %"), ("50", "50 %")])
-        engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
-                  env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
+        // « Bouton menu en jeu » (DM_MENU_BUTTON) is gone: the engine's gear is always off, the app's own ⚙︎ opens these settings (PlayerView)
     }
 
     /// « HDR »'s choices: « Du jeu » only for a game that renders HDR itself (its launcher.json lists `2`).
@@ -1290,6 +1289,13 @@ struct GameSettingsCard: View {
     /// The rows shown first, without opening anything.
     @ViewBuilder private func essentialRows(_ lr: [String: LauncherRow]) -> some View {
         found("Langue du jeu", key: GameLanguageLogic.key) { GameLanguagePicker(id: id) }
+        // « Lancer au démarrage de l'app » (AutoLaunch): one game at most, this row turns it off for the game that had it
+        boundRow("Lancer au démarrage de l'app",
+                 caption: "Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu.",
+                 options: [("0", "Non"), ("1", "Oui")],
+                 selection: Binding(get: { AutoLaunch.isOn(id) ? "1" : "0" },
+                                    set: { AutoLaunch.set(id, on: $0 == "1"); refresh += 1 }))
+            .accessibilityIdentifier("game-settings-auto-launch")
         row("Mode Auto", caption: "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant.",
             key: "auto_tune", fallback: "0", [("0", "Non"), ("1", "Oui")])
         row("Images par seconde", caption: fpsCaption, key: "fps", fallback: "auto",

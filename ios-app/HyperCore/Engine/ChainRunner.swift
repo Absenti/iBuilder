@@ -1328,6 +1328,12 @@ final class ChainRunner: ObservableObject {
         for (name, value) in InGameMenuLocalization.environmentPairs() {
             setenv(name, value, 1)
         }
+        // The engine's own gear (DmGamepad.m, DM_MENU_BUTTON) is always off: the app's ⚙︎ opens the game's settings instead (PlayerView, `InGameSettingsSheet`).
+        // The core passes a settings.tsv row of the game's launcher.json over the environment (`apply_game_settings`), so an older row is turned off too.
+        setenv("DM_MENU_BUTTON", "off", 1)
+        if let tid = lastRunGameID, !tid.isEmpty, let row = GameSettingsFile.effective(tid, "DM_MENU_BUTTON"), row.value != "off" {
+            _ = GameSettingsFile.set(tid, "DM_MENU_BUTTON", "off")
+        }
         #if os(iOS)
         let pendingPurgeCapMB: Int = {
             guard let gid = lastRunGameID,

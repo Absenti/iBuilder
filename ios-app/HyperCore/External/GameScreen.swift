@@ -393,10 +393,7 @@ final class GameScreenController: UIViewController {
         if telemetryTimer == nil {
             telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshTvTelemetry() }
         }
-        if tvMenu?.menu == nil, let raw = gameapp_game_menu() {   // nil until the host is loaded: asked again at the next update
-            tvMenu?.menu = Unmanaged<UIMenu>.fromOpaque(raw).takeRetainedValue()
-        }
-        tvMenu?.isHidden = tvMenu?.menu == nil
+        tvMenu?.isHidden = false   // the app's own settings: there before the host is loaded too
         tvCover?.frame = view.bounds
         if let cover = tvCover, cover.superview !== view { view.addSubview(cover) }
         if let toggleButton { view.bringSubviewToFront(toggleButton) }
@@ -483,9 +480,10 @@ final class GameScreenController: UIViewController {
         menu.tintColor = .white
         menu.backgroundColor = UIColor.white.withAlphaComponent(0.14)
         menu.layer.cornerRadius = 22
-        menu.showsMenuAsPrimaryAction = true
+        // the game's settings (PlayerView's `InGameSettingsSheet`), in place of the engine's gear menu
+        menu.addAction(UIAction { _ in NotificationCenter.default.post(name: .openInGameSettings, object: nil) }, for: .touchUpInside)
         menu.accessibilityIdentifier = "tv-menu"
-        menu.accessibilityLabel = String(localized: "Menu du jeu")
+        menu.accessibilityLabel = String(localized: "Réglages du jeu")
         menu.translatesAutoresizingMaskIntoConstraints = false
         cover.addSubview(menu)
         var snapConfig = UIButton.Configuration.plain()

@@ -350,7 +350,6 @@
 "Attends la fin du build ou de la partie en cours." = "Aspetta che il build o la partita in corso finisca.";
 "Attends la fin du réassemblage des jeux." = "Aspetta che il riassemblaggio dei giochi finisca.";
 "Attends que le jeu ait fini de se préparer." = "Aspetta che il gioco abbia finito di prepararsi.";
-"Atténué" = "Attenuato";
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "Invece di circa 42 000 file piccoli: le scansioni di iOS sono più veloci. Si applica al prossimo build.";
 "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu." = "Invece di fermarsi, il gioco può continuare senza l'effetto mancante. Puoi anche avviare «Prepara gli shader» dalla pagina del gioco.";
 "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "Al primo avvio questo gioco registra i suoi shader OpenGL (menu, logo, indicazioni dei pulsanti): può restare sui primi fotogrammi o mostrare un'interfaccia incompleta. Chiudilo e riavvialo una volta: poi l'interfaccia si mostra normalmente.";
@@ -441,7 +440,6 @@
 "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant)." = "Blocco di indirizzi da %@: OK (%@ liberi in un unico blocco).";
 "Bookmark impossible : %@" = "Segnalibro impossibile: %@";
 "Bouton %@ en mode interrupteur" = "Pulsante %@ in modalità interruttore";
-"Bouton menu en jeu" = "Pulsante menu in gioco";
 "Boutons arrière GL / GR" = "Pulsanti posteriori GL / GR";
 "Boutons par lettre" = "Pulsanti per lettera";
 "Bridage thermique 30 FPS" = "Limitazione termica a 30 FPS";
@@ -474,7 +472,6 @@
 "Cache des profils vidé : %@" = "Cache dei profili svuotata: %@";
 "Cache libéré : %@" = "Cache liberata: %@";
 "Cache temporaire" = "Cache temporanea";
-"Caché" = "Nascosto";
 "Cadence & Latence" = "Cadenza e latenza";
 "Cadence de build" = "Cadenza del build";
 "Cadence variable" = "Cadenza variabile";
@@ -1111,7 +1108,6 @@
 "Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement." = "Il Portachiavi ha rifiutato la password o la chiave (codice %d): resta in memoria fino alla chiusura dell'app e non viene scritta da nessuna parte; inseriscila di nuovo al prossimo avvio.";
 "Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app." = "Il Portachiavi rifiuta di salvare l'elenco in questo build (simulatore): viene conservato solo fino alla chiusura dell'app.";
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "Il blocco di indirizzi di %@ verrà preso fin dall'avvio e può essere ridotto (%@ liberi d'un solo blocco ora).";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "Il pulsante ⚙︎ durante la partita: attenuato, invisibile finché non tocchi lo schermo, oppure nascosto (il menu in gioco non è più raggiungibile dallo schermo).";
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "Il build continua se esci dall'app (avanzamento sulla schermata di blocco).";
 "Le build continue si tu quittes l'app." = "Il build continua se esci dall'app.";
 "Le build continue tant qu'iOS garde l'app." = "Il build continua finché iOS tiene l'app.";
@@ -1277,7 +1273,6 @@
 "Max Éco" = "Max Eco";
 "Me prévenir" = "Avvisami";
 "Me prévenir à la fin d'un build" = "Avvisami alla fine di un build";
-"Menu du jeu" = "Menu del gioco";
 "Mesure en cours…" = "Misurazione in corso…";
 "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant." = "Misura la GPU durante il primo minuto di gioco, poi sceglie il frame rate (60, 40 o 30); riduce la dimensione della 3D prima del surriscaldamento e la rialza a freddo (giochi che accettano una dimensione di rendering). Si applica al prossimo avvio.";
 "Mesuré :" = "Misurato:";
@@ -3019,3 +3014,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "«Tutti» prepara tutto il gioco: la build richiede più tempo e più spazio. «Essenziali» è più veloce: gli altri shader vengono tradotti durante la partita, con brevi pause, e la build seguente completa la libreria. Si applica alla prossima build.";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Libreria di shader incompleta (%@ di %@): l'app esportata tradurrà gli shader mancanti durante la partita, con una breve pausa la prima volta.";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "Libreria di shader incompleta: l'app esportata tradurrà gli shader mancanti durante la partita, con una breve pausa la prima volta.";
+"Lancer au démarrage de l'app" = "Avvia all'apertura dell'app";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "Questo gioco si avvia da solo quando apri l'app. Un solo gioco alla volta: attivarlo qui lo disattiva per l'altro gioco.";
+"Appliquer et relancer le jeu" = "Applica e riavvia il gioco";
+"Réglages du jeu" = "Impostazioni del gioco";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "Avvio automatico annullato: l'ultima sessione non si è chiusa correttamente.";

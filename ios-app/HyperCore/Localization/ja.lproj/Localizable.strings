@@ -350,7 +350,6 @@
 "Attends la fin du build ou de la partie en cours." = "現在のビルドまたはゲームが終了するまでお待ちください。";
 "Attends la fin du réassemblage des jeux." = "ゲームの再構成が終わるまでお待ちください。";
 "Attends que le jeu ait fini de se préparer." = "ゲームの準備が完了するまでお待ちください。";
-"Atténué" = "減光";
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "約42,000個の小さなファイルの代わりに：iOSのスキャンが高速になります。次回のビルドから適用されます。";
 "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu." = "停止せずに、足りないエフェクトなしでゲームを続行できます。ゲームのページから「シェーダを準備」を実行することもできます。";
 "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "このゲームは初回起動時にOpenGLシェーダ（メニュー、ロゴ、ボタン表示）を記録します：最初の画像のまま止まったり、インターフェースが不完全に表示されたりすることがあります。終了してもう一度起動すると、インターフェースが正しく表示されます。";
@@ -441,7 +440,6 @@
 "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant)." = "%@ のアドレスブロック：OK（連続した空き %@）。";
 "Bookmark impossible : %@" = "ブックマークを作成できませんでした：%@";
 "Bouton %@ en mode interrupteur" = "%@ ボタンの切り替えモード";
-"Bouton menu en jeu" = "ゲーム内メニューボタン";
 "Boutons arrière GL / GR" = "GL / GR 背面ボタン";
 "Boutons par lettre" = "文字別ボタン";
 "Bridage thermique 30 FPS" = "熱による30 FPS制限";
@@ -474,7 +472,6 @@
 "Cache des profils vidé : %@" = "プロファイルキャッシュを消去しました：%@";
 "Cache libéré : %@" = "キャッシュを解放しました：%@";
 "Cache temporaire" = "一時キャッシュ";
-"Caché" = "非表示";
 "Cadence & Latence" = "ペーシングとレイテンシ";
 "Cadence de build" = "ビルドのペース";
 "Cadence variable" = "可変フレームレート";
@@ -1111,7 +1108,6 @@
 "Le Trousseau a refusé le mot de passe ou la clé (code %d) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement." = "キーチェーンがパスワードまたはキーを拒否しました（コード %d）：アプリを閉じるまでメモリ上に残り、どこにも書き込まれません。次回の起動時にもう一度入力してください。";
 "Le Trousseau refuse d'enregistrer la liste dans ce build (simulateur) : elle n'est gardée que jusqu'à la fermeture de l'app." = "キーチェーンがこのビルド（シミュレータ）でのリスト保存を拒否しています：アプリを閉じるまでしか保持されません。";
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "%@ のアドレスブロックは起動時に確保され、縮小できる場合があります（現在、連続した空きは %@）。";
-"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "プレイ中の ⚙︎ ボタン：薄く表示、画面をタッチするまで非表示、または完全に非表示（その場合、ゲーム内メニューは画面から開けなくなります）。";
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "アプリを離れてもビルドは続行されます（ロック画面に進行状況を表示）。";
 "Le build continue si tu quittes l'app." = "アプリを離れてもビルドは続行されます。";
 "Le build continue tant qu'iOS garde l'app." = "iOS がアプリを維持している間、ビルドは続行されます。";
@@ -1277,7 +1273,6 @@
 "Max Éco" = "最大 省電力";
 "Me prévenir" = "通知を受け取る";
 "Me prévenir à la fin d'un build" = "ビルド完了時に通知";
-"Menu du jeu" = "ゲームメニュー";
 "Mesure en cours…" = "計測中…";
 "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant." = "プレイ開始から 1 分間の GPU を計測し、フレームレート（60、40、30）を選びます。過熱する前に 3D のサイズを下げ、温度が下がると元に戻します（レンダリングサイズに対応するゲーム）。次回の起動から適用されます。";
 "Mesuré :" = "計測値：";
@@ -3019,3 +3014,8 @@
 "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build." = "「すべて」はゲーム全体を準備します。ビルドに時間がかかり、容量も多く使います。「基本」は速く終わります。残りのシェーダはプレイ中に短い停止をはさんで変換され、その次のビルドでライブラリが完成します。次のビルドから適用されます。";
 "Bibliothèque de shaders incomplète (%@ sur %@) : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "シェーダライブラリが不完全です（%@／%@）。書き出したアプリは不足しているシェーダをプレイ中に変換します。初回だけ短く停止します。";
 "Bibliothèque de shaders incomplète : l'app exportée traduira les shaders qui manquent pendant la partie, avec une courte pause la première fois." = "シェーダライブラリが不完全です。書き出したアプリは不足しているシェーダをプレイ中に変換します。初回だけ短く停止します。";
+"Lancer au démarrage de l'app" = "アプリ起動時に開始";
+"Ce jeu démarre tout seul quand tu ouvres l'app. Un seul jeu à la fois : l'activer ici le désactive pour l'autre jeu." = "アプリを開くとこのゲームが自動で始まります。一度に1本のみ：ここでオンにすると他のゲームはオフになります。";
+"Appliquer et relancer le jeu" = "適用してゲームを再起動";
+"Réglages du jeu" = "ゲーム設定";
+"Lancement automatique annulé : la dernière partie s'est mal terminée." = "自動起動を中止しました：前回のプレイが正常に終了しませんでした。";
