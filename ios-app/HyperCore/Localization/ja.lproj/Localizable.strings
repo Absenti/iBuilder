@@ -1545,6 +1545,10 @@
 "Profil Standard appliqué." = "標準プロファイルを適用しました。";
 "Profil Turbo FPS appliqué." = "Turbo FPS プロファイルを適用しました。";
 "Profil au prochain lancement" = "次回の起動時のプロファイル";
+"Jeton GitHub (facultatif)" = "GitHub トークン（任意）";
+"Pour augmenter le quota de l'API, utilise un jeton en lecture seule limité aux dépôts publics. GitHub pourra associer les identifiants des jeux à ton compte." = "API のリクエスト上限を引き上げるには、公開リポジトリの読み取りのみに制限したトークンを使用してください。GitHub はゲーム ID とアカウントを関連付けられるようになります。";
+"Impossible de modifier le jeton dans le trousseau." = "キーチェーンのトークンを変更できませんでした。";
+"Format de jeton invalide." = "トークンの形式が正しくありません。";
 "Profil d'un jeu inconnu depuis GitHub" = "GitHub から未知のゲームのプロファイルを取得";
 "Profil décalé : le sélecteur copie au lieu d'ouvrir sur place" = "プロファイルのずれ：選択画面は、その場で開かずにコピーします";
 "Profil en ligne à jour" = "オンラインプロファイルは最新です";

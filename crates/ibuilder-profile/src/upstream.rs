@@ -4,7 +4,7 @@
 //!
 //! No network code lives here: every request goes through a [`Fetcher`] the caller supplies (on iOS `URLSession`
 //! through the FFI's `fetch` callback, on the Mac `curl` in the `ibuilder` binary, in tests a folder or a closure).
-//! The only thing a request names is the repository path of the title ID's folder; no token, no header but `Accept`.
+//! This crate supplies the repository URL and `Accept` only. Optional iOS GitHub authentication stays in the fetcher.
 //!
 //! What is taken from a folder is what the app bundles for a registered game (`scripts/bundle-data.sh`): `game.tsv`
 //! and the small input tables stage 3 and the host read beside it ([`CONSUMED`]). The shader split's
