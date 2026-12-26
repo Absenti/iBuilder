@@ -58,6 +58,8 @@ struct UpstreamProfilesCard: View {
                 Hairline()
                 tablesBlock
                 Hairline()
+                UpstreamTokenField()
+                Hairline()
                 Button { listing = true } label: { pillLabel("Jeux compatibles") }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("compatible-games-open")
@@ -136,5 +138,55 @@ struct UpstreamProfilesCard: View {
             .background(Capsule().fill(Theme.panel))
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
             .foregroundStyle(Theme.text)
+    }
+}
+
+private struct UpstreamTokenField: View {
+    @State private var input = ""
+    @State private var saved = false
+    @State private var busy = true
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Jeton GitHub (facultatif)").font(.hyper(13, .medium)).foregroundStyle(Theme.text)
+            Text("Pour augmenter le quota de l'API, utilise un jeton en lecture seule limité aux dépôts publics. GitHub pourra associer les identifiants des jeux à ton compte.")
+                .font(.hyper(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+            SecureField(text: $input) { Text(verbatim: "github_pat_… / ghp_…") }
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("upstream-github-token-field")
+            HStack {
+                Button("Enregistrer") { update(input) }
+                    .disabled(UpstreamGitHub.token(input) == nil)
+                if saved {
+                    Button("Effacer", role: .destructive) { update(nil) }
+                    Spacer()
+                    Text("Dans le Keychain").foregroundStyle(Theme.ok)
+                }
+            }
+            .buttonStyle(.bordered).font(.hyper(11, .semibold))
+            if failed {
+                Text("Impossible de modifier le jeton dans le trousseau.").font(.hyper(11)).foregroundStyle(Theme.warn)
+            } else if !input.isEmpty && UpstreamGitHub.token(input) == nil {
+                Text("Format de jeton invalide.").font(.hyper(11)).foregroundStyle(Theme.warn)
+            }
+        }
+        .disabled(busy)
+        .task {
+            saved = await Task.detached { UpstreamProfileToken.read() != nil }.value
+            busy = false
+        }
+        .onDisappear { input = "" }
+    }
+
+    private func update(_ value: String?) {
+        busy = true
+        Task {
+            let ok = await Task.detached { UpstreamProfileToken.set(value) }.value
+            if ok { saved = value != nil; input = "" }
+            failed = !ok
+            busy = false
+        }
     }
 }

@@ -3332,11 +3332,13 @@ final class StubHTTP: URLProtocol {
     struct Canned { let status: Int; let etag: String?; let body: Data }
     nonisolated(unsafe) static var script: [Canned] = []
     nonisolated(unsafe) static var seenConditions: [String?] = []
+    nonisolated(unsafe) static var seenAuthorization: [String?] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.seenConditions.append(request.value(forHTTPHeaderField: "If-None-Match"))
+        Self.seenAuthorization.append(request.value(forHTTPHeaderField: "Authorization"))
         let next = Self.script.isEmpty ? Canned(status: 500, etag: nil, body: Data()) : Self.script.removeFirst()
         var headers: [String: String] = [:]
         if let etag = next.etag { headers["ETag"] = etag }
@@ -3404,6 +3406,41 @@ func testUpstreamConditionalGet() {
     checkEqual(getter.get(url: u5, urlString: u5.absoluteString, accept: "text/plain", maxBytes: 8, outPath: out, allowConditional: true, message: &message), -1, "an oversized body is refused")
     check(!message.isEmpty, "the refusal says why")
     check(cache.etag(for: u5.absoluteString, accept: "text/plain") == nil, "a refused body keeps no ETag")
+
+    // 5. Only the three upstream API routes may receive a token, including on a cache-miss retry.
+    let fake = "github_pat_fixture"
+    checkEqual(UpstreamGitHub.token(" \(fake)\n"), fake, "strip surrounding whitespace")
+    checkEqual(UpstreamGitHub.token("ghp_fixture"), "ghp_fixture", "classic PAT format")
+    for bad in ["", "ghp_", "github_pat_", "not-a-token", "ghp_a b", "ghp_a\r\nX: bad", "ghp_" + String(repeating: "x", count: 509)] {
+        check(UpstreamGitHub.token(bad) == nil, "refuse empty, malformed or oversized tokens")
+    }
+    let api = "https://api.github.com/repos/seedds/nxnative/"
+    for path in ["commits/main", "git/trees/abc", "contents/dm/games/0123456789ABCDEF?ref=abc"] {
+        check(UpstreamGitHub.acceptsToken(URL(string: api + path)!), "authenticate a profile API request")
+    }
+    for other in ["https://raw.githubusercontent.com/seedds/nxnative/main/game.tsv", "http://api.github.com/repos/seedds/nxnative/commits/main",
+                  "https://api.github.com.example.org/repos/seedds/nxnative/commits/main", "https://api.github.com/repos/seedds/nxnative-other/commits/main",
+                  api + "issues", api + "commits/../../../other", api + "commits/%2e%2e/other"] {
+        check(!UpstreamGitHub.acceptsToken(URL(string: other)!), "reject destinations outside the profile API")
+    }
+    let commit = URL(string: api + "commits/main")!
+    let raw = URL(string: "https://raw.githubusercontent.com/seedds/nxnative/main/game.tsv")!
+    var authenticated = getter
+    authenticated.githubToken = { fake }
+    StubHTTP.seenAuthorization = []
+    StubHTTP.script = [.init(status: 200, etag: nil, body: Data([1])), .init(status: 200, etag: nil, body: Data([2])),
+                       .init(status: 304, etag: nil, body: Data()), .init(status: 200, etag: nil, body: Data([3]))]
+    for (client, target) in [(getter, commit), (authenticated, raw), (authenticated, commit)] {
+        checkEqual(client.get(url: target, urlString: target.absoluteString, accept: "text/plain", maxBytes: 1024,
+                              outPath: out, allowConditional: true, message: &message), 200, "profile fetch succeeds")
+    }
+    checkEqual(StubHTTP.seenAuthorization, [nil, nil, "Bearer \(fake)", "Bearer \(fake)"], "anonymous default, raw stays anonymous, retry retains authentication")
+    var original = URLRequest(url: commit)
+    let next = URLRequest(url: raw)
+    check(UpstreamGitHub.redirect(original: original, proposed: next) != nil, "ordinary anonymous redirects are unchanged")
+    original.setValue("Bearer \(fake)", forHTTPHeaderField: "Authorization")
+    check(UpstreamGitHub.redirect(original: original, proposed: next) == nil, "do not follow authenticated redirects")
+    check(UpstreamGitHub.redirect(original: next, proposed: original) == nil, "do not forward a proposed Authorization header")
 }
 
 func testHostPackAppFolders() {

@@ -321,6 +321,34 @@ enum HostPackFilter {
 
 // MARK: - UpstreamConditionalGet
 
+/// Only the public repository's API calls use GitHub's authenticated quota. Raw downloads stay anonymous.
+enum UpstreamGitHub {
+    static let apiPrefix = "https://api.github.com/repos/seedds/nxnative/"
+
+    static func acceptsToken(_ url: URL) -> Bool {
+        guard url.absoluteString.hasPrefix(apiPrefix),
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              !path.contains("%"), !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return false }
+        return ["commits/", "git/trees/", "contents/dm/games/"].contains { url.absoluteString.hasPrefix(apiPrefix + $0) }
+    }
+
+    /// Local syntax check only. Do not probe the account, or put a pasted value into an error message.
+    static func token(_ input: String) -> String? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.utf8.count <= 512,
+              ["github_pat_", "ghp_"].contains(where: { value.hasPrefix($0) && value.count > $0.count }),
+              value.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 })
+        else { return nil }
+        return value
+    }
+
+    static func redirect(original: URLRequest?, proposed: URLRequest) -> URLRequest? {
+        guard let original, original.value(forHTTPHeaderField: "Authorization") == nil,
+              proposed.value(forHTTPHeaderField: "Authorization") == nil else { return nil }
+        return proposed
+    }
+}
+
 /// One synchronous HTTPS GET with an ETag revalidation (`UpstreamProfiles`): the session and the cache are given, so the logic tests drive it
 /// with a stub `URLProtocol`.  A 304 is served from the cache; a 304 whose body is gone purges the entry and asks again unconditionally (once);
 /// the ETag of a 200 is kept only after its body was written.  Returns the HTTP status, or a negative number with `message` set.
@@ -328,12 +356,16 @@ struct UpstreamConditionalGet {
     let session: URLSession
     let cache: UpstreamETagCache
     var timeout: TimeInterval = 150
+    var githubToken: () -> String? = { nil }
 
     func get(url u: URL, urlString: String, accept: String, maxBytes: Int64, outPath: String,
              allowConditional: Bool, message: inout String) -> Int32 {
         var request = URLRequest(url: u)
         request.httpMethod = "GET"
         request.setValue(accept, forHTTPHeaderField: "Accept")
+        if UpstreamGitHub.acceptsToken(u), let raw = githubToken(), let token = UpstreamGitHub.token(raw) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         let expectedETag: String?
         if allowConditional,
            let tag = cache.lookup(url: urlString, accept: accept, maxBytes: maxBytes) {
