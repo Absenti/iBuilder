@@ -7,13 +7,298 @@ use crate::build::{BuildEnv, BuildOptions, build};
 use crate::cache::write_atomic;
 use crate::finish::Finisher;
 use crate::game::Game;
+use crate::pvmesh::locs_in;
 use crate::pyjson::{Opts, dumps};
 use ibuilder_shader::romfs::Image;
 use ibuilder_shader::tools::ShaderTools;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+/// Synthetic partner key written into the temporary `work/profile/<game>/shader_pairs.tsv` during
+/// `live_translate` when the game's library has a `# cover: single-stage` section. It never
+/// appears in `shader_map.tsv`, so `build_keys` does not try to build it and `commit` keeps the
+/// live vertex shader cacheable; `build()` seeds `locs_map` with `o.live_cover_locs` under this
+/// key and hashes those exact locations into the vertex shader's digest.
+pub(crate) const LIVE_COVER_KEY: &str = "__live_cover__";
+
+const MAX_COVER_INDEX_BYTES: u64 = 128 << 20;
+const MAX_COVER_ENTRY_BYTES: u64 = 16 << 20;
+const MAX_COVER_JSON_BYTES: u64 = 2 << 20;
+const MAX_COVER_VS_SCAN: usize = 256;
+
+/// Parses the `# cover: single-stage...` section of `shader_pairs.tsv` into `cover_ps -> {cover_vs}`.
+/// Games without that section return an empty map.
+fn parse_single_stage_cover(pairs_path: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    let Ok(text) = std::fs::read_to_string(pairs_path) else {
+        return BTreeMap::new();
+    };
+    let mut ps_to_vs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_cover = false;
+    for ln in text.lines() {
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') {
+            in_cover = t.starts_with("# cover: single-stage");
+            continue;
+        }
+        if !in_cover {
+            continue;
+        }
+        let mut w = t.split_whitespace();
+        if let (Some(v), Some(p), None) = (w.next(), w.next(), w.next()) {
+            ps_to_vs
+                .entry(p.to_string())
+                .or_default()
+                .insert(v.to_string());
+        }
+    }
+    ps_to_vs
+}
+
+/// Extracts `user(locnN)` fragment input locations from an uncompressed `MTLB` `.metallib`
+/// (`METADATA_STRINGS` blob in LLVM bitcode stores them as literal ASCII bytes).
+fn metallib_user_locations(bytes: &[u8]) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    if !bytes.starts_with(b"MTLB") {
+        return out;
+    }
+    const PAT: &[u8] = b"user(locn";
+    for pos in memchr::memmem::find_iter(bytes, PAT) {
+        let d0 = pos + PAT.len();
+        let mut d1 = d0;
+        while d1 < bytes.len() && d1 - d0 < 10 && bytes[d1].is_ascii_digit() {
+            d1 += 1;
+        }
+        if d1 > d0
+            && bytes.get(d1) == Some(&b')')
+            && let Ok(s) = std::str::from_utf8(&bytes[d0..d1])
+            && let Ok(loc) = s.parse::<u32>()
+        {
+            out.insert(loc);
+        }
+    }
+    out
+}
+
+fn le64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+fn read_image_entry(file: &File, off: u64, size: u64, max_bytes: u64) -> Option<Vec<u8>> {
+    if size > max_bytes {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    file.read_exact_at(&mut buf, off).ok()?;
+    Some(buf)
+}
+
+/// Every file of the DMROMFS1 image `f` (name, offset, size), from its index alone; false when it is no such image or a damaged one (what was walked before the damage is not to be used)
+fn walk_image(f: &File, each: &mut dyn FnMut(&str, u64, u64)) -> bool {
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut head = [0u8; 32];
+    if f.read_exact_at(&mut head, 0).is_err() || &head[..8] != b"DMROMFS1" {
+        return false;
+    }
+    let (ioff, isz, n) = (le64(&head, 8), le64(&head, 16), le64(&head, 24));
+    if ioff < 32
+        || !(1..=4_000_000).contains(&n)
+        || isz > MAX_COVER_INDEX_BYTES
+        || ioff as u128 + isz as u128 > len as u128
+        || (n as u128) * 24 > isz as u128
+    {
+        return false;
+    }
+    let mut index = vec![0u8; isz as usize];
+    if f.read_exact_at(&mut index, ioff).is_err() {
+        return false;
+    }
+    let pool = n as usize * 24;
+    let (first, count) = (le64(&index, 0), le64(&index, 8));
+    if first as u128 + count as u128 > n as u128 {
+        return false;
+    }
+    for i in first..first + count {
+        let e = i as usize * 24;
+        if index[e + 22] != 1 {
+            continue;
+        }
+        let (a, b) = (le64(&index, e), le64(&index, e + 8));
+        let name_at = u32::from_le_bytes(index[e + 16..e + 20].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(index[e + 20..e + 22].try_into().unwrap()) as usize;
+        let Some(name_end) = pool
+            .checked_add(name_at)
+            .and_then(|s| s.checked_add(name_len))
+        else {
+            return false;
+        };
+        if name_end > index.len() || a as u128 + b as u128 > len as u128 {
+            return false;
+        }
+        if let Ok(name) = std::str::from_utf8(&index[pool + name_at..name_end]) {
+            each(name, a, b);
+        }
+    }
+    true
+}
+
+/// The attributes the library of a game draws per vertex on a GPU before Apple10 (`pvmesh`): what its pixel shaders with a `_bpv` library read, and what its vertex shaders with a `_bm` library
+/// pass (second set). From `tables_dir/b-<chain>.img`'s index and at most [`MAX_COVER_VS_SCAN`] reflections of each, spread over the library. Both empty for a library with none
+fn library_pv_locs(tables_dir: &Path, chain: &str) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let none = || (BTreeSet::new(), BTreeSet::new());
+    let Ok(f) = File::open(tables_dir.join(format!("b-{chain}.img"))) else {
+        return none();
+    };
+    // an image's files are in name order: `<key>_b.json` comes before `<key>_bm.metal` and `<key>_bpv.metal`
+    let mut json: (String, u64, u64) = (String::new(), 0, 0);
+    let mut ps: Vec<(u64, u64)> = Vec::new();
+    let mut vs: Vec<(u64, u64)> = Vec::new();
+    let whole = walk_image(&f, &mut |name, a, b| {
+        if let Some(k) = name.strip_suffix("_b.json") {
+            json = (k.to_string(), a, b);
+        } else if ["_bpv.metal", "_bpv.metallib"]
+            .iter()
+            .any(|s| name.strip_suffix(s) == Some(json.0.as_str()))
+        {
+            ps.push((json.1, json.2));
+        } else if ["_bm.metal", "_bm.metallib"]
+            .iter()
+            .any(|s| name.strip_suffix(s) == Some(json.0.as_str()))
+        {
+            vs.push((json.1, json.2));
+        }
+    });
+    if !whole {
+        return none();
+    }
+    let read = |of: &[(u64, u64)], path: &[&str]| -> BTreeSet<u32> {
+        let n = of.len().min(MAX_COVER_VS_SCAN);
+        (0..n)
+            .filter_map(|i| {
+                let (off, size) = of[i * of.len() / n];
+                let raw = read_image_entry(&f, off, size, MAX_COVER_JSON_BYTES)?;
+                Some(locs_in(&ibuilder_libpack::plain(raw).ok()?, path))
+            })
+            .flatten()
+            .collect()
+    };
+    (read(&ps, &["per_vertex"]), read(&vs, &["pvm", "locs"]))
+}
+
+/// Reads the `user(locnN)` padding set for a single-stage game's live vertex shaders directly
+/// from `tables_dir/b-<chain>.img`'s DMROMFS1 index (never loading the full image into memory).
+/// Order per cover pixel shader:
+/// 1. `<ps>_b.metal` (source packs / AIR fallback), decompressed via `ibuilder_libpack::plain`.
+/// 2. `<ps>_b.metallib` (AIR packs), scanning `METADATA_STRINGS` for `user(locnN)`.
+/// 3. Fallback when `<ps>` is absent or yields nothing: union of `"vs_pad"` from up to
+///    [`MAX_COVER_VS_SCAN`] cover `<vs>_b.json` entries (offset-sorted, strided if larger).
+///
+/// Returns an empty set on games without `# cover: single-stage` or any missing/corrupt pack.
+fn single_stage_cover_locs(tables_dir: &Path, pairs_path: &Path, chain: &str) -> BTreeSet<u32> {
+    let ps_to_vs = parse_single_stage_cover(pairs_path);
+    if ps_to_vs.is_empty() {
+        return BTreeSet::new();
+    }
+    let img_path = tables_dir.join(format!("b-{chain}.img"));
+    let Ok(f) = File::open(&img_path) else {
+        return BTreeSet::new();
+    };
+    let all_cover_vs: HashSet<&str> = ps_to_vs
+        .values()
+        .flat_map(|vs| vs.iter().map(String::as_str))
+        .collect();
+    let mut ps_metal: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut ps_metallib: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut vs_json: HashMap<String, (u64, u64)> = HashMap::new();
+
+    let whole = walk_image(&f, &mut |name, a, b| {
+        if let Some(k) = name.strip_suffix("_b.metal") {
+            if ps_to_vs.contains_key(k) {
+                ps_metal.insert(k.to_string(), (a, b));
+            }
+        } else if let Some(k) = name.strip_suffix("_b.metallib") {
+            if ps_to_vs.contains_key(k) {
+                ps_metallib.insert(k.to_string(), (a, b));
+            }
+        } else if let Some(k) = name.strip_suffix("_b.json")
+            && all_cover_vs.contains(k)
+        {
+            vs_json.insert(k.to_string(), (a, b));
+        }
+    });
+    if !whole {
+        return BTreeSet::new();
+    }
+
+    let mut locs = BTreeSet::new();
+    let mut fallback_vs: BTreeSet<&str> = BTreeSet::new();
+    for (ps, vs_set) in &ps_to_vs {
+        if let Some(&(off, size)) = ps_metal.get(ps)
+            && let Some(raw) = read_image_entry(&f, off, size, MAX_COVER_ENTRY_BYTES)
+            && let Ok(plain) = ibuilder_libpack::plain(raw)
+        {
+            let msl = String::from_utf8_lossy(&plain);
+            let found = ibuilder_shader::vs::user_locations(&msl);
+            if !found.is_empty() {
+                locs.extend(found);
+                continue;
+            }
+        }
+        if let Some(&(off, size)) = ps_metallib.get(ps)
+            && let Some(raw) = read_image_entry(&f, off, size, MAX_COVER_ENTRY_BYTES)
+        {
+            let found = metallib_user_locations(&raw);
+            if !found.is_empty() {
+                locs.extend(found);
+                continue;
+            }
+        }
+        fallback_vs.extend(vs_set.iter().map(String::as_str));
+    }
+
+    if !fallback_vs.is_empty() {
+        let mut ranges: Vec<(u64, u64)> = fallback_vs
+            .into_iter()
+            .filter_map(|vs| vs_json.get(vs).copied())
+            .collect();
+        ranges.sort_unstable_by_key(|&(off, _)| off);
+        let sample: Vec<(u64, u64)> = if ranges.len() > MAX_COVER_VS_SCAN {
+            (0..MAX_COVER_VS_SCAN)
+                .map(|i| ranges[i * ranges.len() / MAX_COVER_VS_SCAN])
+                .collect()
+        } else {
+            ranges
+        };
+        for (off, size) in sample {
+            let Some(raw) = read_image_entry(&f, off, size, MAX_COVER_JSON_BYTES) else {
+                continue;
+            };
+            let Ok(plain) = ibuilder_libpack::plain(raw) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+                continue;
+            };
+            if let Some(arr) = v.get("vs_pad").and_then(|x| x.as_array()) {
+                for item in arr {
+                    if let Some(loc) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        locs.insert(loc);
+                    }
+                }
+            }
+        }
+    }
+
+    locs
+}
 
 /// the parts of `shader_split.py` the live path calls
 pub mod ids {
@@ -187,7 +472,12 @@ pub fn live_package(
     let mut facts: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     for LiveEntry { key, ctl, code } in entries {
         let one = || -> Result<(&'static str, Vec<u8>, Option<serde_json::Value>), String> {
-            if ctl.len() < 0x80 || code.len() < 0x10 {
+            let min_ctl = if ids::nvn2_ctl(ctl) {
+                ids::NVN2_KEY_CTL
+            } else {
+                0x80
+            };
+            if ctl.len() < min_ctl || code.len() < 0x10 {
                 return Err(format!(
                     "control section of {} bytes, code area of {}",
                     ctl.len(),
@@ -292,6 +582,152 @@ pub fn live_translate(
     cas: Option<&Path>,
     air_emit: bool,
 ) -> Result<LiveOut, String> {
+    translate(
+        entries,
+        tables_dir,
+        game_table_dir,
+        game_id,
+        work,
+        chain,
+        tools,
+        make_finisher,
+        log,
+        cas,
+        air_emit,
+        None,
+    )
+}
+
+/// The reflection the running game uses for `key`: the library's own, else that of a shader learned in play (`learned`: its `b-<chain>/` folder), as the host reads them
+fn reflection_in_use(tables_dir: &Path, chain: &str, learned: &Path, key: &str) -> Option<Value> {
+    let name = format!("{key}_b.json");
+    let mut at = None;
+    let img = File::open(tables_dir.join(format!("b-{chain}.img"))).ok();
+    let whole = img.as_ref().is_some_and(|f| {
+        walk_image(f, &mut |n, off, size| {
+            at = at.or((n == name).then_some((off, size)))
+        })
+    });
+    let raw = match (img, at.filter(|_| whole)) {
+        (Some(f), Some((off, size))) => read_image_entry(&f, off, size, MAX_COVER_JSON_BYTES)?,
+        _ => std::fs::read(tables_dir.join(format!("b-{chain}")).join(&name))
+            .or_else(|_| std::fs::read(learned.join(&name)))
+            .ok()?,
+    };
+    serde_json::from_slice(&ibuilder_libpack::plain(raw).ok()?).ok()
+}
+
+/// What a reflection says of its shader beside how it is drawn: where it comes from, and its side libraries, which stay the library's own when the text has none (a live translation makes no
+/// pulling library)
+const REFL_ASIDE: [&str; 8] = [
+    "source",
+    "pc_paired",
+    "notes",
+    "pull",
+    "vin",
+    "bias_depth",
+    "pvm",
+    "per_vertex",
+];
+
+/// The first thing `text`'s reflection says otherwise than the one the game goes on using: its buffers would then be filled for another shader
+fn reflection_differs(used: &Value, text: &Value) -> Option<String> {
+    let (Some(a), Some(b)) = (used.as_object(), text.as_object()) else {
+        return Some("no reflection".into());
+    };
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| !REFL_ASIDE.contains(&k.as_str()))
+        .find(|k| a.get(*k) != b.get(*k))
+        .cloned()
+}
+
+/// The Metal text of shaders the library (or the learned shaders) holds as a converted `.metallib` that Metal refused on this device: `<key>_b.metal` and its sides, for the learned folder. From
+/// the bytes the running game gives, as [`live_translate`]. The game keeps the reflection it has, so the text must agree with it: a vertex shader gets the outputs its library was padded with (its
+/// paired pixel shaders are not here), and a text whose reflection says otherwise is refused. One shader at a time: they are few, and each has its own padding.
+#[allow(clippy::too_many_arguments)]
+pub fn live_text(
+    entries: &[LiveEntry],
+    tables_dir: &Path,
+    game_table_dir: &Path,
+    game_id: &str,
+    work: &Path,
+    chain: &str,
+    tools: &dyn ShaderTools,
+    make_finisher: FinisherFactory,
+    log: &(dyn Fn(&str) + Sync),
+    cas: Option<&Path>,
+    learned: &Path,
+) -> Result<LiveOut, String> {
+    let mut out = LiveOut::default();
+    for e in entries {
+        let Some(used) = reflection_in_use(tables_dir, chain, learned, &e.key) else {
+            out.bad
+                .insert(e.key.clone(), "its library has no reflection".into());
+            continue;
+        };
+        let pads = used
+            .get("vs_pad")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect();
+        let one = translate(
+            std::slice::from_ref(e),
+            tables_dir,
+            game_table_dir,
+            game_id,
+            work,
+            chain,
+            tools,
+            make_finisher,
+            log,
+            cas,
+            false,
+            Some(pads),
+        )?;
+        out.bad.extend(one.bad);
+        for (k, stage) in one.ok {
+            let made: Value = one
+                .files
+                .get(&format!("{k}_b.json"))
+                .and_then(|j| serde_json::from_slice(j).ok())
+                .unwrap_or_default();
+            let why = if !one.files.contains_key(&format!("{k}_b.metal")) {
+                Some("the build gave no text for it".to_string())
+            } else {
+                reflection_differs(&used, &made)
+                    .map(|field| format!("its text is not of its library's reflection ({field})"))
+            };
+            match why {
+                Some(why) => drop(out.bad.insert(k, why)),
+                None => drop(out.ok.insert(k, stage)),
+            }
+        }
+        out.files.extend(one.files.into_iter().filter(|(n, _)| {
+            n.ends_with(".metal") && out.ok.keys().any(|k| n.starts_with(k.as_str()))
+        }));
+    }
+    Ok(out)
+}
+
+/// `pads`: the outputs a vertex shader is padded with; None: what the library's single-stage cover asks for
+#[allow(clippy::too_many_arguments)]
+fn translate(
+    entries: &[LiveEntry],
+    tables_dir: &Path,
+    game_table_dir: &Path,
+    game_id: &str,
+    work: &Path,
+    chain: &str,
+    tools: &dyn ShaderTools,
+    make_finisher: FinisherFactory,
+    log: &(dyn Fn(&str) + Sync),
+    cas: Option<&Path>,
+    air_emit: bool,
+    pads: Option<BTreeSet<u32>>,
+) -> Result<LiveOut, String> {
     // as build(): this stage translates for the chain it implements only (the library the play reads is of the host's chain)
     if let Some(why) = ibuilder_shader::chain_mismatch(chain) {
         log(&why);
@@ -337,14 +773,35 @@ pub fn live_translate(
     let mut text = keep.concat();
     text.push_str(&std::fs::read_to_string(tab.join("live_map.tsv")).map_err(|e| e.to_string())?);
     write_atomic(&smap, text.as_bytes()).map_err(|e| e.to_string())?;
+    let has_live_vs = out.ok.values().any(|st| st == "vertex");
+    let cover_locs = match pads {
+        Some(p) if has_live_vs => p,
+        None if has_live_vs => {
+            single_stage_cover_locs(tables_dir, &gdir.join("shader_pairs.tsv"), chain)
+        }
+        _ => BTreeSet::new(),
+    };
     for n in ["shader_pairs.tsv", "pso_pairs.tsv"] {
         // a pair names its partner's record, which is in no package here (the split's are gone on the phone)
         let p = gdir.join(n);
-        if let Ok(t) = std::fs::read_to_string(&p) {
-            let kept: String = t
+        let own = std::fs::read_to_string(&p).ok();
+        if let Some(t) =
+            own.or((n == "shader_pairs.tsv" && !cover_locs.is_empty()).then(String::new))
+        {
+            let mut kept: String = t
                 .split_inclusive('\n')
                 .filter(|ln| ln.starts_with('#') || !out.ok.keys().any(|k| ln.contains(k.as_str())))
                 .collect();
+            if n == "shader_pairs.tsv" && !cover_locs.is_empty() {
+                if !kept.is_empty() && !kept.ends_with('\n') {
+                    kept.push('\n');
+                }
+                for (k, st) in &out.ok {
+                    if st == "vertex" {
+                        kept.push_str(&format!("{k}\t{LIVE_COVER_KEY}\n"));
+                    }
+                }
+            }
             write_atomic(&p, kept.as_bytes()).map_err(|e| e.to_string())?;
         }
     }
@@ -374,8 +831,25 @@ pub fn live_translate(
     o.tables = false;
     o.pulling = false;
     o.air_emit = air_emit;
+    o.lib_pack = false; // read back below, then kept as loose files
     o.pack_limit_bytes = 0; // a few shaders: they never cut the cache a paused build goes on from (the next build bounds it)
     o.follow_stop = false; // the game is running: a Pause or Cancel of the chain that came late (after its last check) is not for the shaders the game is waiting on
+    o.live_cover_locs = cover_locs;
+    // Per-vertex attributes (LDTRAM, NVN2 only) on a GPU before Apple10: a vertex or mesh shader learned in play gets the mesh library the ones of its game's library have
+    let nvn2 = |stage: &str| {
+        entries.iter().any(|e| {
+            ids::nvn2_ctl(&e.ctl) && out.ok.get(&e.key).is_some_and(|s| s.as_str() == stage)
+        })
+    };
+    let (pv_read, pv_passed) = if o.pv_fallback && (nvn2("vertex") || nvn2("mesh") || nvn2("pixel"))
+    {
+        library_pv_locs(tables_dir, chain)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    if nvn2("vertex") || nvn2("mesh") {
+        o.live_pv_locs = pv_read.union(&pv_passed).copied().collect();
+    }
     let env = BuildEnv {
         tools,
         finisher: &*finisher,
@@ -388,6 +862,28 @@ pub fn live_translate(
     for f in &img.files {
         if out.ok.keys().any(|k| f.name.starts_with(k.as_str())) {
             out.files.insert(f.name.clone(), img.bytes(f).to_vec());
+        }
+    }
+    // a pixel shader learned in play with attributes no vertex shader of the library passes: it is drawn as before, wrong, and the log says what to do
+    for k in out.ok.keys() {
+        let Some(json) = out.files.get(&format!("{k}_b.json")).filter(|_| {
+            ["metal", "metallib"]
+                .iter()
+                .any(|x| out.files.contains_key(&format!("{k}_bpv.{x}")))
+        }) else {
+            continue;
+        };
+        let plain = ibuilder_libpack::plain(json.clone()).unwrap_or_default();
+        let lost: Vec<String> = locs_in(&plain, &["per_vertex"])
+            .iter()
+            .filter(|l| !pv_passed.contains(l))
+            .map(u32::to_string)
+            .collect();
+        if !lost.is_empty() {
+            log(&format!(
+                "[RED] {k}: this pixel shader reads attribute {} as the triangle's vertices hold it, which no vertex shader of this library passes to a GPU before Apple10: its picture is wrong with them until the game's shaders are built again",
+                lost.join(", ")
+            ));
         }
     }
     let gone: Vec<String> = out
@@ -561,6 +1057,176 @@ mod live_gl_tests {
         // Path traversal stage and invalid chain rejected.
         assert!(live_gl_persist(&dir, "c154", "../evil", b"a", b"b").is_err());
         assert!(live_gl_persist(&dir, "../evil", "ps", b"a", b"b").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_package_accepts_72_byte_nvn2_control_and_builds_job() {
+        let mk_nvn2 = |sph_type: u32| {
+            let mut ctl = vec![0u8; ids::NVN2_KEY_CTL];
+            ctl[..4].copy_from_slice(&ids::CTL_MAGIC);
+            ctl[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+            ctl[0x38..0x3c].copy_from_slice(&0x80u32.to_le_bytes());
+            ctl[0x40..0x44].copy_from_slice(&0x80u32.to_le_bytes());
+            ctl[0x44..0x48].copy_from_slice(&0x90u32.to_le_bytes());
+            let mut code = vec![0u8; 0x90];
+            code[..4].copy_from_slice(&((sph_type << 10) | 1).to_le_bytes());
+            code[0x80..0x90].fill(0xab);
+            let key = ids::skey(&ctl, &code, (0, 0));
+            (key, ctl, code)
+        };
+        let (vkey, vctl, vcode) = mk_nvn2(1);
+        let (pkey, pctl, pcode) = mk_nvn2(5);
+        let mut nvn1_72 = vctl.clone();
+        nvn1_72[4] = 0;
+
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-live-nvn2-72-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = Game {
+            dir: dir.clone(),
+            id: "0400208024DFE000".into(),
+            rows: Vec::new(),
+        };
+        let entries = vec![
+            LiveEntry {
+                key: vkey.clone(),
+                ctl: vctl.clone(),
+                code: vcode.clone(),
+            },
+            LiveEntry {
+                key: pkey.clone(),
+                ctl: pctl.clone(),
+                code: pcode.clone(),
+            },
+            LiveEntry {
+                key: "1111111111111111".into(),
+                ctl: vctl[..0x47].to_vec(),
+                code: vcode.clone(),
+            },
+            LiveEntry {
+                key: "2222222222222222".into(),
+                ctl: nvn1_72,
+                code: vcode.clone(),
+            },
+        ];
+        let (pkg, tables) = (dir.join("pkg"), dir.join("tables"));
+        let (ok, bad) = live_package(&entries, &game, &pkg, &tables).unwrap();
+        assert_eq!(ok.get(&vkey).map(String::as_str), Some("vertex"));
+        assert_eq!(ok.get(&pkey).map(String::as_str), Some("pixel"));
+        assert_eq!(
+            bad.get("1111111111111111").map(String::as_str),
+            Some("control section of 71 bytes, code area of 144")
+        );
+        assert_eq!(
+            bad.get("2222222222222222").map(String::as_str),
+            Some("control section of 72 bytes, code area of 144")
+        );
+
+        // Verify the packaged 72-byte NVN2 records produce valid sm86 jobs via job_for.
+        let opts = crate::jobs::XlateOpts::default();
+        for (file, key, stage) in [("vs_live.bin", &vkey, "vs"), ("ps_live.bin", &pkey, "ps")] {
+            let rec = std::fs::read(pkg.join(file)).unwrap();
+            let job = crate::jobs::job_for(key, file, &rec, "/tmp/x.bin", None, &opts).unwrap();
+            assert_eq!(job.job["stage"], stage);
+            assert_eq!(job.job["arch"], "sm86");
+            assert_eq!(job.code.len(), 0x80);
+            assert_eq!(job.c1, vec![0xab; 0x10]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_package_preserves_nvn2_cs_and_ms_local_memory() {
+        let exit_inst = [
+            0x000000000000794du64.to_le_bytes(),
+            0x000fea0003800000u64.to_le_bytes(),
+        ]
+        .concat();
+
+        // Full NVN2 compute control section (0xe0 bytes, as 0889 passes from the host) with +0x68 = 4752.
+        let mut cs_ctl = vec![0u8; 0xe0];
+        cs_ctl[0..4].copy_from_slice(&ids::CTL_MAGIC);
+        cs_ctl[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+        for off in [0x38usize, 0x40, 0x44] {
+            cs_ctl[off..off + 4].copy_from_slice(&(exit_inst.len() as u32).to_le_bytes());
+        }
+        cs_ctl[0x56] = 5;
+        cs_ctl[0x58..0x5c].copy_from_slice(&32u32.to_le_bytes());
+        cs_ctl[0x5c..0x60].copy_from_slice(&1u32.to_le_bytes());
+        cs_ctl[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        cs_ctl[0x64..0x68].copy_from_slice(&64u32.to_le_bytes());
+        cs_ctl[0x68..0x6c].copy_from_slice(&4752u32.to_le_bytes());
+        let cs_key = ids::skey(&cs_ctl, &exit_inst, (0, 0));
+
+        // Full NVN2 mesh control section + 0x80-byte SPH with words 1..3 -> 9264 B local memory.
+        let mut ms_code = vec![0u8; 0x80];
+        ms_code[4..8].copy_from_slice(&9200u32.to_le_bytes());
+        ms_code[8..12].copy_from_slice(&32u32.to_le_bytes());
+        ms_code[12..16].copy_from_slice(&1024u32.to_le_bytes());
+        ms_code.extend_from_slice(&exit_inst);
+        let mut ms_ctl = vec![0u8; 0xe0];
+        ms_ctl[0..4].copy_from_slice(&ids::CTL_MAGIC);
+        ms_ctl[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+        for off in [0x38usize, 0x40, 0x44] {
+            ms_ctl[off..off + 4].copy_from_slice(&(ms_code.len() as u32).to_le_bytes());
+        }
+        ms_ctl[0x56] = 7;
+        ms_ctl[0x58..0x5a].copy_from_slice(&32u16.to_le_bytes());
+        ms_ctl[0x5a..0x5c].copy_from_slice(&0x20u16.to_le_bytes());
+        ms_ctl[0x60..0x62].copy_from_slice(&32u16.to_le_bytes());
+        ms_ctl[0x62..0x64].copy_from_slice(&32u16.to_le_bytes());
+        let ms_key = ids::skey(&ms_ctl, &ms_code, (0, 0));
+
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-live-nvn2-lmem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = Game {
+            dir: dir.clone(),
+            id: "0400208024DFE000".into(),
+            rows: Vec::new(),
+        };
+        let entries = vec![
+            LiveEntry {
+                key: cs_key.clone(),
+                ctl: cs_ctl,
+                code: exit_inst,
+            },
+            LiveEntry {
+                key: ms_key.clone(),
+                ctl: ms_ctl,
+                code: ms_code,
+            },
+        ];
+        let (pkg, tables) = (dir.join("pkg"), dir.join("tables"));
+        let (ok, bad) = live_package(&entries, &game, &pkg, &tables).unwrap();
+        assert!(bad.is_empty(), "unexpected bad entries: {bad:?}");
+        assert_eq!(ok.get(&cs_key).map(String::as_str), Some("compute"));
+        assert_eq!(ok.get(&ms_key).map(String::as_str), Some("mesh"));
+
+        let facts = crate::game::load_facts(&tables.join("live_facts.tsv")).unwrap();
+        let opts = crate::jobs::XlateOpts::default();
+        let cs_rec = std::fs::read(pkg.join("cs_live.bin")).unwrap();
+        let cs_job = crate::jobs::job_for(
+            &cs_key,
+            "cs_live.bin",
+            &cs_rec,
+            "/tmp/cs.bin",
+            facts.get(&cs_key),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(cs_job.job.get("lmem"), Some(&json!(4752)));
+        assert_eq!(cs_job.job.get("local"), Some(&json!([32, 1, 1])));
+        assert_eq!(cs_job.job.get("shared"), Some(&json!(64)));
+
+        let ms_rec = std::fs::read(pkg.join("ms_live.bin")).unwrap();
+        let ms_job =
+            crate::jobs::job_for(&ms_key, "ms_live.bin", &ms_rec, "/tmp/ms.bin", None, &opts)
+                .unwrap();
+        assert_eq!(ms_job.job.get("lmem"), Some(&json!(9264)));
+        assert_eq!(ms_job.job.get("stage"), Some(&json!("cs")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

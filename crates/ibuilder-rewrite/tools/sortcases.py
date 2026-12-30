@@ -12,19 +12,21 @@ def chain():
         ops.append(('w',) if k == 'w' else ('and', rng.choice([7, 15, 255])) if k == 'and' else ('not', rng.choice([32, 64])) if k == 'not' else ('add', rng.choice([-1, 1, 2]), rng.choice([32, 64])))
     return tuple(ops)
 def root(depth=0):
-    k = rng.choice(['seed', 'z', 'd', 'e', 'k', 'p', 'xd', 'xj', 'r'] if depth < 2 else ['seed', 'd', 'e', 'k', 'p', 'xj'])
-    a, b = rng.randint(0, 3), rng.randint(0, 3)
+    k = rng.choice(['seed', 'z', 'd', 'e', 'k', 'p', 'ps', 'es', 'xd', 'xj', 'xsd', 'xsj', 'r'] if depth < 2 else ['seed', 'd', 'e', 'k', 'p', 'ps'])
+    a, b, w = rng.randint(0, 3), rng.randint(0, 3), rng.choice([32, 64])
     if k == 'seed': return ('seed', a, b, 64)
     if k == 'z': return ('z',)
-    if k in ('d', 'e'): return (k, a, b, rng.choice([32, 64]))
-    if k == 'k': return ('k', a, b, 64)
-    if k == 'p': return ('p', rng.choice([-1, a]), b, rng.choice([32, 64]))
-    if k == 'xd': return ('x', root(depth + 1), b, 64)
-    if k == 'xj': return ('x', a, b, rng.randint(0, 3), 64)
-    return ('r', root(depth + 1), chain(), 64)
+    if k in ('d', 'e'): return (k, a, b, w)
+    if k in ('k', 'es'): return (k, a, b, 64)
+    if k in ('p', 'ps'): return (k, rng.choice([-1, a]), b, w)
+    if k == 'xd': return ('x', root(depth + 1), b, w)
+    if k == 'xj': return ('x', a, root(depth + 1), b, w)
+    if k == 'xsd': return ('xs', root(depth + 1), 8 * b, w)
+    if k == 'xsj': return ('xs', a, root(depth + 1), 8 * b, w)
+    return ('r', root(depth + 1), chain(), w)
 lines = []
-for _ in range(N):
-    n = rng.randint(2, 12); rs = []
+for i in range(N):
+    n = rng.randint(2, 12) if i % 20 else rng.randint(64, 90); rs = []
     while len(rs) < n:
         r = root()
         if r not in rs: rs.append(r)

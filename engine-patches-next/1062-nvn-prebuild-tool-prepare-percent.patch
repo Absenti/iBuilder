@@ -1,0 +1,136 @@
+# 1062-nvn-prebuild-tool-prepare-percent
+#
+# Ours (iBuilderNX: post-build pipeline prebuild follows the app's pipeline_prepare_mode = Base).
+#
+# Defect. mtl_pso_prebuild_tool() always built 100% of every prewarm list even when DM_PSO_PREPARE_PERCENT < 100 was set for the "Base" pipeline preparation mode, and warm_paths() skipped DM_PSO_USER_FIRST for all g_pre_tool runs instead of only offline packaging (g_pre_out != nil).
+#
+# Change. In dm/gfx/nvn/nvn_mtl.m: warm_paths() keeps DM_PSO_USER_FIRST active for on-device prebuild (!g_pre_out); when !g_pre_out and prepare_percent() < 100, mtl_pso_prebuild_tool() orders parsed tasks with warm_seen_first(), slices to warm_head_count(n, pct), reports head_lines as its progress total, and sets g_tool_lists_split so pre_warm_lists_parsed() skips arch_sweep() on a partial walk. Offline packaging (g_pre_out != nil) and DM_PSO_PREPARE_PERCENT=100 are unchanged.
+#
+# Test. dm/gfx/tests/t_pso_tool_device.m (make -C dm/gfx/tests GAME=0100000000010000 check_t_pso_tool_device): verifies DM_PSO_PREPARE_PERCENT=34 builds the 2-line head of a 3-line manifest, reports 2/2 progress, skips arch_sweep and preserves existing archive files, while DM_PSO_PREPARE_PERCENT=100 builds all 3 lines (3/3).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -27307,7 +27307,7 @@
+     int has_dl = dl && (!seed || ![dl isEqualToString:seed]) && [NSFileManager.defaultManager fileExistsAtPath:dl];
+     NSString *user = pso_user_path();
+     int has_user = user && [NSFileManager.defaultManager fileExistsAtPath:user];
+-    int first = !g_pre_tool && pso_user_first();
++    int first = !g_pre_out && pso_user_first();
+     if (has_user && first) [all addObject:user];
+     if (has_seed) [all addObject:seed];
+     if (has_dl) [all addObject:dl];
+@@ -27320,7 +27320,7 @@
+ // The prewarm lists' pipelines, captured into the archive and nothing kept: the lines a prepare step builds before the first frame (warm_parse, warm_task: the same decode, the same
+ // libraries, the same descriptor pso_desc makes from a row's pso_skey and the shader's reflection, which only this code knows), as the R rows' bases, the C rows' compute pipelines
+ // and the M rows' mesh pipelines. No specialization (pso_build: none is archived). Returns the lines
+-static _Atomic int g_tool_lists_cut;
++static _Atomic int g_tool_lists_cut, g_tool_lists_split;
+ static long pre_warm_lists_parsed(NSArray<NSString *> *paths, NSArray<WarmTask *> *parsed, long lines, int threads) {
+     NSArray<WarmTask *> *tasks = warm_order(parsed);
+     MLOG("pipeline prebuild: %ld prewarm lines of %s in %lu tasks, %d workers", lines, [paths componentsJoinedByString:@" and "].UTF8String, (unsigned long)tasks.count, threads);
+@@ -27363,7 +27363,7 @@
+     os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
+     int walked_all = !atomic_load(&cut) && !atomic_load(&g_warm_stop) && !atomic_load(&g_warm_budget_stop) && !later_left && atomic_load(&next) >= n;
+     if (!walked_all) atomic_store(&g_tool_lists_cut, 1);
+-    if (walked_all && (g_warm_rps + g_warm_cps + g_warm_mps)) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }
++    if (walked_all && !atomic_load(&g_tool_lists_split) && (g_warm_rps + g_warm_cps + g_warm_mps)) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }
+     MLOG("pipeline prebuild: the prewarm lists' %ld lines in %.1f s: %llu render pipelines (bases %llu compiled, %llu already archived), %llu compute, %llu mesh, %d failed",
+          lines, (bp_now() - t0) / 1e9, (unsigned long long)g_warm_rps, (unsigned long long)(g_pb_built - built0), (unsigned long long)((g_pb_archived - arch0) + atomic_load(&g_warm_arch_hits)),
+          (unsigned long long)g_warm_cps, (unsigned long long)g_warm_mps, (int)atomic_load(&g_pre_warm_failed));
+@@ -27884,6 +27884,9 @@
+     if (done) *done = (raw > hi) ? raw : hi;
+     if (total) *total = tot;
+ }
++static NSArray<WarmTask *> *warm_seen_first(NSArray<WarmTask *> *tasks, long *lines);
++static int g_warm_seed_src;
++static NSString *g_warm_seed_path;
+ int mtl_pso_prebuild_tool(void) {
+     const char *e = getenv("DM_PSO_PREBUILD");
+     int is_export = e && !strcmp(e, "export");
+@@ -27918,8 +27921,32 @@
+     shmap_load(); pso4_init();
+     PrePairs *P = lists_only ? nil : pre_pairs_load();
+     NSArray<NSString *> *lists = warm_paths(manifest);
++    if (lists && !g_pre_out) {
++        NSString *sp = (manifest && *manifest) ? nil : pso_manifest_seed_path();
++        NSUInteger ix = sp ? [lists indexOfObject:sp] : NSNotFound;
++        g_warm_seed_src = ix == NSNotFound ? -1 : (int)ix;
++        g_warm_seed_path = g_warm_seed_src >= 0 ? sp : nil;
++    }
+     long list_lines = 0;
+     NSArray<WarmTask *> *list_tasks = (lists && g_comp4 && g_arch_cap) ? warm_parse(lists, &list_lines) : nil;
++    atomic_store(&g_tool_lists_split, 0);
++    if (list_tasks && !g_pre_out) {
++        int pct = prepare_percent();
++        if (pct < 100) {
++            list_tasks = warm_seen_first(list_tasks, &list_lines);
++            long n = (long)list_tasks.count;
++            long head = warm_head_count(n, pct);
++            if (head < n) {
++                long head_lines = 0;
++                for (long i = 0; i < head; i++) head_lines += warm_task_lines(list_tasks[(NSUInteger)i]);
++                MLOG("pipeline prebuild: DM_PSO_PREPARE_PERCENT=%d: building head %ld lines (the first %ld of %ld tasks) of %ld total lines",
++                     pct, head_lines, head, n, list_lines);
++                list_tasks = [list_tasks subarrayWithRange:NSMakeRange(0, (NSUInteger)head)];
++                list_lines = head_lines;
++                atomic_store(&g_tool_lists_split, 1);
++            }
++        }
++    }
+     int pairs_n = P ? (P->n - P->from) : 0;
+     int lists_n = list_lines > INT_MAX ? INT_MAX : (int)list_lines;
+     int total_n = pairs_n > INT_MAX - lists_n ? INT_MAX : (pairs_n + lists_n);
+
+diff --git a/dm/gfx/tests/t_pso_tool_device.m b/dm/gfx/tests/t_pso_tool_device.m
+--- a/dm/gfx/tests/t_pso_tool_device.m
++++ b/dm/gfx/tests/t_pso_tool_device.m
+@@ -421,6 +421,48 @@
+         atomic_store(&g_present_suspended, 0);
+         g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 2 * NSEC_PER_SEC; g_pre_walks++;
+         arch_pkg_reset();
++    }
++
++    // 10. Patch 1062: DM_PSO_PREPARE_PERCENT < 100 slices prewarm lists to warm_head_count in device
++    //     tool mode (!g_pre_out), reports head_lines as progress total, and skips arch_sweep().
++    {
++        remove_tree_files(archdir);
++        NSString *keep = [archdir stringByAppendingPathComponent:@"00000-1.mtl4a"];
++        assert([blob writeToFile:keep atomically:YES]);
++        ArchUse *u = [ArchUse new];
++        u->path = keep; u->hits = 0; u->gone = 0;
++        g_arch_use = [@[u] mutableCopy];
++        atomic_store(&g_sweep_pairs, 1);
++        atomic_store(&g_sweep_warm, 0);
++        g_warm_rps = 1; g_warm_cps = 0; g_warm_mps = 0;
++        atomic_store(&g_warm_stop, 0);
++        atomic_store(&g_warm_budget_stop, 0);
++        atomic_store(&g_warm_done, 0);
++        g_arch_dir = archdir;
++        g_pre_out = nil;
++
++        // 3 tasks in manifest_3 with DM_PSO_PREPARE_PERCENT=34 -> ceil(3 * 34 / 100) = 2 tasks (head = 2 lines)
++        assert([manifest_3 writeToFile:manifest_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++        unsetenv("DM_PSO_MANIFEST");
++        setenv("DM_PSO_PREBUILD", "tool-lists", 1);
++        setenv("DM_PSO_PREPARE_PERCENT", "34", 1);
++        int rc_head = mtl_pso_prebuild_tool();
++        int hd = -1, ht = -1;
++        mtl_pso_prebuild_progress(&hd, &ht);
++        CHECK("1062: tool-lists with DM_PSO_PREPARE_PERCENT=34 succeeds", rc_head == 1);
++        CHECK("1062: progress total and done match head (2 / 2, not 3)", hd == 2 && ht == 2);
++        CHECK("1062: split head does not set g_sweep_warm", atomic_load(&g_sweep_warm) == 0);
++        CHECK("1062: split head preserves existing archive file", u->gone == 0 && access(keep.fileSystemRepresentation, F_OK) == 0);
++
++        // Control: DM_PSO_PREPARE_PERCENT=100 builds all 3 tasks (total == 3 / 3)
++        atomic_store(&g_warm_done, 0);
++        setenv("DM_PSO_PREPARE_PERCENT", "100", 1);
++        int rc_all = mtl_pso_prebuild_tool();
++        mtl_pso_prebuild_progress(&hd, &ht);
++        CHECK("1062: tool-lists with DM_PSO_PREPARE_PERCENT=100 builds all 3", rc_all == 1 && hd == 3 && ht == 3);
++
++        unsetenv("DM_PSO_PREPARE_PERCENT");
++        g_arch_use = nil;
+     }
+ 
+     assert(extra_fails == 0);

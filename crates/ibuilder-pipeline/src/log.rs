@@ -57,9 +57,8 @@ impl Log for MemLog {
     }
 }
 
-/// Appends to a file, every line handed to the kernel before `line` returns (a run that is killed leaves everything written so far: iOS ends an app with SIGKILL, which no user-space buffer
-/// survives). Opening banners the run. The line and its newline go out in ONE `write(2)`, from a buffer kept with the file (`writeln!` on an unbuffered `File` made two, one for the text and
-/// one for the newline, and the `flush` after it did nothing: review r4 §6.3).
+/// Appends to a file, every line handed to the kernel before `line` returns, in ONE `write(2)`: iOS ends an app with SIGKILL, which no user-space buffer
+/// survives. Opening banners the run.
 pub struct FileLog {
     file: Mutex<(File, Vec<u8>, u64)>,
     path: PathBuf,
@@ -99,9 +98,6 @@ impl FileLog {
     pub fn with_signal_logger(mut self) -> Self {
         self.reinstall_signal_logger = true;
         self
-    }
-    pub fn path(&self) -> &Path {
-        &self.path
     }
     #[cfg(unix)]
     pub fn raw_fd(&self) -> i32 {
@@ -148,23 +144,6 @@ impl Log for TeeLog {
         for l in &self.0 {
             l.line(s);
         }
-    }
-}
-
-/// A log that can be redirected after the fact (the gates and the live thread hold one `Arc<SwitchLog>` while the chain decides where lines go).
-pub struct SwitchLog(Mutex<Arc<dyn Log>>);
-impl SwitchLog {
-    pub fn new(inner: Arc<dyn Log>) -> Arc<SwitchLog> {
-        Arc::new(SwitchLog(Mutex::new(inner)))
-    }
-    pub fn set(&self, inner: Arc<dyn Log>) {
-        *self.0.lock().unwrap() = inner;
-    }
-}
-impl Log for SwitchLog {
-    fn line(&self, s: &str) {
-        let inner = self.0.lock().unwrap().clone();
-        inner.line(s);
     }
 }
 

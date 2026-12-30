@@ -1,0 +1,254 @@
+# 1015-host-nifm-lan-request-and-select-timeout
+#
+# Upstream: seedds/nxnative 3bb518f05, 1914a0370, ac3bd9e03 (MIT license), in this order. Points G2-25-1, G2-23-17, G2-23-14.
+#
+# Defects. G2-25-1: under DM_NETWORK=lan a plain internet request settled as available, although DNS, TLS and off-subnet traffic are blocked (upstream: EA SPORTS FC 27 leaks and
+# crashes); SetLocalNetworkMode(true) alone also made the network available without any request. G2-23-17: a game that polls only IsNetworkAvailable never settled its request.
+# G2-23-14: nn::socket::Select rounded a timeout of 1 to 999 us down to poll(0), a busy loop.
+#
+# Change. nifm_ready() needs a settled request, and lan mode also needs local network mode. IsNetworkAvailable moves a pending request on (on hold at its first query, settled at
+# the second); a resubmission while on hold does not restart the hold. Select rounds partial milliseconds up.
+#
+# Differences with upstream: code and tests as upstream; documentation left out. A LAN game that never calls SetLocalNetworkMode(true) now sees no network (upstream's choice).
+#
+# Tests (dm/host/tests). Before: t_net 6 failures (lan) and 3 (online) for G2-25-1; 4 and 6 for G2-23-17; t_net_eventfd aborts on the 500 us Select for G2-23-14.
+# After: t_net 173 checks (lan), 159 (online), 0 failed; t_net_loopback, t_net_eventfd ok.
+# Not tried: no game, no iPhone.
+
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+index 6f3c00a..9679b58 100644
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -19,28 +19,36 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management
+ // the submission and settled at the next. The hold used to be 50 ms of host time: Hades' NetworkPollThread (main+0x27aaa0) polls with SleepThread(0) and cancels after 2,000
+ // queries, 2,000 IPCs on the Switch but 0.1 ms here, so it cancelled and submitted again forever (1.17 billion queries a minute, a host core). Its stamp, now_ns() | 1, also read
+ // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
+-static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
+-static _Atomic int g_nifm_submitted;   // a request is pending; in network mode it settles as accepted when the host has an interface
+-static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): local wireless / LAN local mode active in network mode
+-HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, the interface's state in network mode", void, h_nifm_Submit, void) {
+-    if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
+-    atomic_store(&g_nifm_hold, 1);
++// IsNetworkAvailable reads the same request state (IRequest GetRequestState: 2 on hold, 3 accepted), and the service moves the request on whichever of the two a game asks. So in
++// network mode it settles the request too, at its own second query; a game that asked nothing else stayed offline for good. Its first query leaves the request on hold for
++// IsNetworkRequestOnHold: "not available" and then "not on hold" would tell a game that asks both that an acceptable request was refused
++static _Atomic int g_nifm_hold;   // the pending request: 2 = on hold, 1 = on hold and IsNetworkAvailable has asked once, 0 = none, or settled
++static _Atomic int g_nifm_submitted;   // a request is pending; in online mode, or in lan mode with local network mode enabled, it settles as accepted when the host has an interface
++static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): on Horizon sets ConnectionConfirmationOption=1 (local LAN without internet check), vs 4 (internet)
++HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, local-mode only in lan, full in online", void, h_nifm_Submit, void) {
++    if (dm_net_enabled()) {
++        atomic_store(&g_nifm_submitted, 1);
++        if (atomic_load(&g_nifm_hold)) return;   // still on hold: a game that submits again after each "not available" must not start the hold over
++    }
++    atomic_store(&g_nifm_hold, 2);
+ }
+ HLE_FORCE("_ZN2nn4nifm20CancelNetworkRequestEv", "drops the pending request", void, h_nifm_Cancel, void) {
+     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 0);
+     atomic_store(&g_nifm_hold, 0);
+ }
+ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the first query after the submission", int, h_nifm_OnHold, void) {
+-    int h = atomic_load(&g_nifm_hold);
+-    while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
+-    return h > 0;
++    return atomic_load(&g_nifm_hold) && atomic_exchange(&g_nifm_hold, 0);
+ }
+ void dm_nifm_set_local_mode(int on) {
+     if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
+ }
+-// Network mode answers from the host interface once a submitted request has settled or local network mode is active, so the on-hold sequence above stays the same in both modes
++// Horizon's SetLocalNetworkMode(true) sets ConnectionConfirmationOption=1 (no internet confirmation; Mario Kart 8 Deluxe LAN play, Animal Crossing local play), while false/default
++// sets 4 (internet required). DM_NETWORK=lan provides LAN without internet (DNS, TLS and off-subnet traffic are blocked), so only local-mode requests settle as available there;
++// DM_NETWORK=online accepts both, and offline rejects both. SetLocalNetworkMode configures the request and does not satisfy IsNetworkAvailable without a submitted request.
+ static int nifm_ready(void) {
+-    return dm_net_enabled() && ((atomic_load(&g_nifm_submitted) && !atomic_load(&g_nifm_hold)) || atomic_load(&g_nifm_local_mode));
++    if (!dm_net_enabled()) return 0;
++    if (!atomic_load(&g_nifm_submitted) || atomic_load(&g_nifm_hold)) return 0;
++    return dm_net_online_enabled() || atomic_load(&g_nifm_local_mode);
+ }
+ static int nifm_available(void) { return nifm_ready() && !dm_net_ipconfig(NULL, NULL); }
+ void dm_nifm_submit_wait(void) {
+@@ -62,7 +70,12 @@ uint32_t dm_nifm_primary(uint32_t *ip) {
+     if (!ip || dm_net_ipconfig(&a, NULL)) return RES_FAIL;
+     *ip = a; return RES_OK;
+ }
+-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the host interface", int, h_nifm_Available, void) { return nifm_available(); }
++HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the host interface", int, h_nifm_Available, void) {
++    if (!dm_net_enabled()) return 0;
++    int h = atomic_load(&g_nifm_hold);
++    while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
++    return nifm_available();
++}
+ // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
+ HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "not resolved offline, shows no system network screen; network mode: resolved when available", unsigned, h_nifm_HandleErr, void) { return (unsigned)nifm_available(); }
+ HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP; network mode: the host interface's IPv4 address", Result, h_nifm_GetIp, uint32_t *a) { return dm_nifm_primary(a); }
+@@ -541,7 +554,7 @@ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t
+         for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { in = 1; ev |= ask[k]; }
+         if (in) p[np++] = (sk_pollfd){fd, ev, 0};
+     }
+-    int64_t ms = tv ? (tv[0] > 0x7fffffff / 1000 ? 0x7fffffff : tv[0] * 1000 + tv[1] / 1000) : -1;
++    int64_t ms = tv ? (tv[0] > 0x7fffffff / 1000 ? 0x7fffffff : tv[0] * 1000 + (tv[1] + 999) / 1000) : -1;
+     if (ms > 0x7fffffff) ms = 0x7fffffff;
+     if (dm_sk_poll(p, (uint64_t)np, (int)ms) < 0) { free(heap); return -1; }
+     for (int i = 0; i < np; i++) if (p[i].revents & SK_POLLNVAL) { free(heap); return sk_error(SK_EBADF); }
+diff --git a/dm/host/tests/t_net.c b/dm/host/tests/t_net.c
+index dfd0777..8bf14c4 100644
+--- a/dm/host/tests/t_net.c
++++ b/dm/host/tests/t_net.c
+@@ -97,6 +97,17 @@ static const dm_lan_hooks_t g_mock_hooks = {
+     .wifi_ipconfig = mock_lan_wifi_ipconfig,
+ };
+ 
++// A game that asks only IsNetworkAvailable after its SubmitNetworkRequest: which query first says yes (1 = the first), 0 when none of 1,000 does
++static int polls_until_available(void) {
++    for (int i = 1; i <= 1000; i++) if (h_nifm_Available()) return i;
++    return 0;
++}
++// The same for a game that submits again each time the answer is no
++static int submits_until_available(void) {
++    for (int i = 1; i <= 1000; i++) { h_nifm_Submit(); if (h_nifm_Available()) return i; }
++    return 0;
++}
++
+ int main(int argc, char **argv) {
+     alarm(20);   // a blocked socket or sandboxed send must not hang the run
+     int online = argc > 1 && !strcmp(argv[1], "--online");
+@@ -365,29 +376,69 @@ int main(int argc, char **argv) {
+               "online mode sets real kernel IP_TTL");
+     }
+ 
+-    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode
++    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode.
++    // DM_NETWORK=lan requires SetLocalNetworkMode(true) for a submitted request to settle as available; DM_NETWORK=online accepts both internet and local-mode requests.
+     h_nifm_Submit();
+-    CHECK(!h_nifm_Available(), "unavailable while the request is on hold");
++    CHECK(!h_nifm_Available() && !h_nifm_HandleErr(), "unavailable while the request is on hold");
+     CHECK(h_nifm_OnHold(), "the request is on hold at the first query");
+     CHECK(!h_nifm_OnHold(), "and settled at the next");
+     uint32_t ip = 0, mask = 0, gw = 1, dns0 = 2, dns1 = 3, want = 0, want_mask = 0; int have = !dm_net_ipconfig(&want, &want_mask);
+     if (!online) CHECK(have && want == htonl(0xc0a8010au) && want_mask == htonl(0xffffff00u) && atomic_load(&g_lan_wifi_calls) > 0,
+                        "lan mode nifm prefers the registered wifi_ipconfig hook");
+     else CHECK(atomic_load(&g_lan_wifi_calls) == 0, "online mode skips lan discovery wifi_ipconfig hook");
+-    CHECK(h_nifm_Available() == have, "available exactly when the host has an interface");
++    int want_internet = online ? have : 0;
++    CHECK(h_nifm_Available() == want_internet && h_nifm_HandleErr() == (unsigned)want_internet,
++          "default internet request settles available only in online mode, not lan");
+     CHECK((h_nifm_GetIp(&ip) == RES_OK) == have && ip == want, "GetCurrentPrimaryIpAddress is that interface's address");
+     CHECK((dm_nifm_config(&ip, &mask, &gw, &dns0, &dns1) == RES_OK) == have && ip == want && mask == want_mask && !gw && !dns0 && !dns1,
+           "dm_nifm_config fills address and mask and clears gateway/DNS");
+     h_nifm_Cancel();
+     CHECK(!h_nifm_Available(), "a cancelled request is unavailable");
+     dm_nifm_set_local_mode(1);
+-    CHECK(h_nifm_Available() == have, "SetLocalNetworkMode(true) makes nifm available in network mode");
++    CHECK(!h_nifm_Available() && !h_nifm_HandleErr(), "SetLocalNetworkMode(true) alone does not submit a request");
++    h_nifm_Submit();
++    CHECK(!h_nifm_Available(), "local-mode SubmitNetworkRequest stays unavailable while on hold");
++    CHECK(h_nifm_OnHold() && !h_nifm_OnHold(), "local-mode request settles after one on-hold query");
++    CHECK(h_nifm_Available() == have && h_nifm_HandleErr() == (unsigned)have, "settled local-mode request is available when the host has an interface");
++    h_nifm_Cancel();
++    CHECK(!h_nifm_Available(), "cancelling clears availability while local mode stays configured");
++    dm_nifm_submit_wait();
++    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "local-mode SubmitNetworkRequestAndWait settles before returning");
+     dm_nifm_set_local_mode(0);
+-    CHECK(!h_nifm_Available(), "SetLocalNetworkMode(false) clears local network availability");
++    CHECK(h_nifm_Available() == want_internet, "SetLocalNetworkMode(false) returns to internet-request rules");
++    h_nifm_Cancel();
+     dm_nifm_submit_wait();
+-    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "SubmitNetworkRequestAndWait settles before returning");
++    CHECK(!h_nifm_OnHold() && h_nifm_Available() == want_internet, "internet SubmitNetworkRequestAndWait settles available only in online mode");
+     h_nifm_Cancel();
+ 
++    // The request settles whichever question the game asks: IsNetworkRequestOnHold and IsNetworkAvailable read the same state on Horizon, and the service moves it on by itself
++    for (int local = 0; local <= 1; local++) {
++        int ready = online || local ? have : 0;
++        dm_nifm_set_local_mode(local);
++        h_nifm_Submit();
++        int polls = polls_until_available();
++        if (polls != (ready ? 2 : 0)) fprintf(stderr, "local mode %d: IsNetworkAvailable first true at query %d of 1,000 (0 = never)\n", local, polls);
++        CHECK(polls == (ready ? 2 : 0), "polling only IsNetworkAvailable: on hold at the first query, settled at the second");
++        CHECK(!h_nifm_OnHold() && h_nifm_Available() == ready, "a request settled that way is no longer on hold, and stays settled");
++        h_nifm_Cancel();
++        int submits = submits_until_available();
++        if (submits != (ready ? 2 : 0)) fprintf(stderr, "local mode %d: IsNetworkAvailable first true after submission %d of 1,000 (0 = never)\n", local, submits);
++        CHECK(submits == (ready ? 2 : 0), "submitting a request that is on hold again does not start its hold over");
++        h_nifm_Cancel();
++        h_nifm_Submit();
++        CHECK(!h_nifm_Available() && h_nifm_OnHold(), "not available yet is still on hold, never a refused request");
++        CHECK(h_nifm_Available() == ready && !h_nifm_OnHold(), "and settled after both questions");
++        h_nifm_Submit();
++        int first = h_nifm_OnHold(), second = h_nifm_OnHold();
++        CHECK(first && !second && h_nifm_Available() == ready, "waiting on IsNetworkRequestOnHold: on hold once, then settled");
++        h_nifm_Submit();
++        for (int i = 0; i < 3; i++) CHECK(!h_nifm_HandleErr(), "nothing to resolve while the request is on hold");
++        CHECK(h_nifm_OnHold(), "HandleNetworkRequestErrorResult does not settle a request on hold");
++        h_nifm_Submit(); h_nifm_Available(); h_nifm_Cancel();
++        CHECK(polls_until_available() == 0 && !h_nifm_OnHold(), "a request cancelled while on hold is gone");
++    }
++    dm_nifm_set_local_mode(0);
++
+     // POSIX libc close / fcntl / read / write route open host sockets to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
+     int pf = h_sk_Socket(2, 2, 0);
+     CHECK(pf >= DM_NET_FD_BASE, "POSIX routing test socket allocated in network range");
+diff --git a/dm/host/tests/t_net_eventfd.c b/dm/host/tests/t_net_eventfd.c
+index 026ff72..4f24237 100644
+--- a/dm/host/tests/t_net_eventfd.c
++++ b/dm/host/tests/t_net_eventfd.c
+@@ -6,8 +6,9 @@ __thread _Atomic int dm_host_work;
+ #include <time.h>
+ #include <unistd.h>
+ 
+-void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, 0); }
+-void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
++static __thread int64_t t_last_sleep_ns = -1, t_last_wait_ns = -1;
++void dm_guest_sleep_ns(int64_t ns) { t_last_sleep_ns = ns; struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, 0); }
++void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { t_last_wait_ns = ns; struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
+ uint64_t guest_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
+ int dm_detclock_enabled(void) { return 0; }
+ 
+@@ -57,6 +58,18 @@ int main(void) {
+     t0 = guest_ns();
+     assert(h_sk_Select(1024, only, NULL, NULL, tv) == 0 && only[15] == 0 && guest_ns() - t0 >= 15000000);
+     assert(h_sk_Select(0, NULL, NULL, NULL, tv) == 0);
++    // Partial milliseconds in Select round up to whole milliseconds; zero stays an immediate poll.
++    int64_t tv_zero[2] = {0, 0}, tv_sub[2] = {0, 500}, tv_one[2] = {0, 1000}, tv_frac[2] = {0, 1500}, tv_cap[2] = {0x7fffffff / 1000, 999999};
++    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_zero) == 0 && t_last_sleep_ns == 0);
++    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_sub) == 0 && t_last_sleep_ns == 1000000);
++    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_one) == 0 && t_last_sleep_ns == 1000000);
++    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_frac) == 0 && t_last_sleep_ns == 2000000);
++    rs[fd >> 6] |= 1ull << (fd & 63);
++    t_last_wait_ns = -1; assert(h_sk_Select(fd + 1, rs, NULL, NULL, tv_zero) == 0 && !(rs[fd >> 6] >> (fd & 63) & 1) && t_last_wait_ns == -1);
++    rs[fd >> 6] |= 1ull << (fd & 63);
++    t_last_wait_ns = -1; assert(h_sk_Select(fd + 1, rs, NULL, NULL, tv_sub) == 0 && !(rs[fd >> 6] >> (fd & 63) & 1) && t_last_wait_ns > 0 && t_last_wait_ns <= 1000000);
++    ws[fd >> 6] |= 1ull << (fd & 63);
++    assert(h_sk_Select(fd + 1, NULL, ws, NULL, tv_cap) == 1 && (ws[fd >> 6] >> (fd & 63) & 1));
+ 
+     int sem = h_sk_EventFd(2, 1 | 2);   // one at a time
+     assert(sem == DM_LOCAL_FD_BASE + 1);
+diff --git a/dm/host/tests/t_net_loopback.c b/dm/host/tests/t_net_loopback.c
+index 1d90169..287d545 100644
+--- a/dm/host/tests/t_net_loopback.c
++++ b/dm/host/tests/t_net_loopback.c
+@@ -43,8 +43,24 @@ static void ssl_lifecycle(void) {
+     assert(h_ssl_FinCpp() == 0xca7b);
+ }
+ 
++// Offline every request is refused, and only IsNetworkRequestOnHold moves it on: Pikmin 4 waits on hold once before it reads the answer, and other questions must not shorten that
++static void nifm_offline(void) {
++    assert(!h_nifm_OnHold() && !h_nifm_Available());
++    for (int round = 0; round < 3; round++) {
++        h_nifm_Submit();
++        for (int i = 0; i < 5; i++) assert(!h_nifm_Available() && !h_nifm_HandleErr());
++        if (round) h_nifm_Submit();   // again while on hold
++        int first = h_nifm_OnHold(), second = h_nifm_OnHold();
++        assert(first && !second);
++        assert(!h_nifm_Available() && !h_nifm_HandleErr());
++    }
++    h_nifm_Submit(); h_nifm_Cancel();
++    assert(!h_nifm_OnHold() && !h_nifm_Available());
++}
++
+ int main(void) {
+     ssl_lifecycle();
++    nifm_offline();
+     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
+     int event = h_sk_EventFd(0, 6); assert(event == DM_LOCAL_FD_BASE);
+     int self = bound(0, a); assert(self == DM_LOCAL_FD_BASE + 1); unsigned port = port_of(a); address(a, 0x7f000001, port);

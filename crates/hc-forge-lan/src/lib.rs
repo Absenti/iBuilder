@@ -36,20 +36,14 @@
 #![deny(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
-pub mod build_worker;
 pub mod catalog;
 pub mod client;
 pub mod crc;
 pub mod discovery;
 pub mod error;
-pub mod pake;
-pub mod peer_transfer;
 pub mod proto;
-pub mod remote_cache;
-pub mod remote_source;
 pub mod server;
 
-pub use build_worker::{BuildJobRequest, BuildJobResult, BuildWorker};
 pub use catalog::{Catalog, sha256_file, sha256_file_with_cancel};
 pub use client::{
     CANCEL_POLL, Client, ClientOptions, DownloadReport, VerifyReport, fetch_resumable,
@@ -57,20 +51,10 @@ pub use client::{
 };
 pub use discovery::{Advertiser, DiscoveryOptions, PeerRecord, Source};
 pub use error::{Error, Result};
-pub use pake::{
-    MAGIC_V2, RECORD_HEADER_LEN, RecordType, Role, SecureChannel, VERSION_V2,
-    generate_pairing_code, validate_pairing_code,
-};
-pub use peer_transfer::{
-    ArtifactCategory, PeerArtifact, PeerClient, PeerClientOptions, PeerGameSource,
-    PeerReceiveReport, PeerServer, PeerServerHandle, PeerServerOptions,
-};
 pub use proto::{
     CAP_RANGE, CAP_RESUME, CAP_SHA256, CAPS, CHUNK_SIZE, Frame, GameEntry, Kind, MAGIC,
     MAX_FRAME_PAYLOAD, RETIRED_CAPS, RETIRED_KINDS, VERSION,
 };
-pub use remote_cache::{RemoteCacheConfig, RemoteCacheStats, RemoteRangeCache};
-pub use remote_source::{RangeSource, RemoteConfig, RemoteImage, RemoteStats};
 pub use server::{Server, ServerHandle, ServerOptions};
 
 /// Lowercase hex for a hash or a byte slice (diagnostics, tests, CLI output).

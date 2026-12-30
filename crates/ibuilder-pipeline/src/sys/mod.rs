@@ -1,15 +1,10 @@
-//! The only module of this crate with `unsafe`: the places where the Python chain reached the OS through `gameapp_shim.c`.
+//! The only module of this crate with `unsafe`: thin calls into libc or the Mach kernel interface that have no safe std equivalent: `task_info` (the numbers
+//! jetsam is expressed in), `os_proc_available_memory` (the ceiling iOS enforces), `vm_region_recurse_64` (the address-space census, the guest block's
+//! reservation), `malloc_zone_pressure_relief`, `dlopen` / `dlsym` and the host's boot entry, `dup2` onto the guest log, the fatal-signal logger, `setenv`
+//! (once, before the guest starts). Nothing here starts a process.
 //!
-//! Why `unsafe` is justified here and nowhere else: each item is a thin call into libc or the Mach kernel interface that has no safe std equivalent --
-//! `task_info` (resident / peak / phys footprint: the numbers jetsam is expressed in), `os_proc_available_memory` (the ceiling iOS enforces), `vm_region_recurse_64`
-//! (the address-space census and the guest block's reservation), `malloc_zone_pressure_relief`, `dlopen` / `dlsym` and a call through the host's `dm_host_probe_boot`
-//! (stage 5: the guest runs in this process), `dup2` of fd 1/2 onto the guest log, the fatal-signal logger, `setenv` (edition 2024 makes `std::env::set_var` unsafe
-//! too: it races with `getenv` on other threads; it is called once, before the guest starts, with nothing else reading the environment).
-//! Nothing here starts a process: no fork, exec, posix_spawn or `Command`.
-//!
-//! Platform gating: Mach calls exist on `target_vendor = "apple"` (macOS and iOS); on other unixes `mem` falls back to `getrusage` and the vm functions report "unavailable".
-//! `os_proc_available_memory` is only looked up on iOS (it is looked up with `dlsym`, so the iOS simulator, which links the host's libSystem where the symbol is absent, reports
-//! "no ceiling" instead of failing to link).
+//! Mach calls exist on `target_vendor = "apple"`; on other unixes `mem` falls back to `getrusage` and the vm functions report "unavailable".
+//! `os_proc_available_memory` is looked up with `dlsym`, on iOS only: the simulator lacks the symbol and reports "no ceiling" instead of failing to link.
 
 pub mod boot;
 pub mod entitlements;
@@ -17,11 +12,13 @@ pub mod fwload;
 pub mod imagegap;
 pub mod mem;
 pub mod oodle;
+pub mod prebuild;
 pub mod qos;
 pub mod redirect;
 pub mod signals;
 pub mod vm;
 
+pub use hc_core::util::free_bytes_important;
 use std::ffi::CString;
 use std::path::Path;
 
@@ -76,19 +73,6 @@ pub fn free_bytes_strict(path: &Path) -> i64 {
     }
 }
 
-/// The volume's available capacity for important usage (free + purgeable), or `None` (not an Apple target, the call failed, or it gave 0).
-pub fn free_bytes_important(path: &Path) -> Option<i64> {
-    #[cfg(target_vendor = "apple")]
-    {
-        important_usage_bytes(path)
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 /// `free_bytes(path)`: the space the gates count on: the "important usage" capacity where the OS has one (iOS purges on demand for it), else the `statvfs` value; -1 when neither can be read.
 /// Never below the strict value.
 pub fn free_bytes(path: &Path) -> i64 {
@@ -99,67 +83,9 @@ pub fn free_bytes(path: &Path) -> i64 {
     }
 }
 
-/// The volume's "available capacity for important usage" (what iPhone Settings shows: free space PLUS purgeable space iOS clears on demand), through CoreFoundation
-/// (`kCFURLVolumeAvailableCapacityForImportantUsageKey`). `None` when it cannot be read or is not positive: callers fall back to `statvfs`. Apple targets only.
-#[cfg(target_vendor = "apple")]
-#[allow(unsafe_code)]
-fn important_usage_bytes(path: &Path) -> Option<i64> {
-    use std::ffi::c_void;
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFURLVolumeAvailableCapacityForImportantUsageKey: *const c_void;
-        fn CFURLCreateFromFileSystemRepresentation(
-            alloc: *const c_void,
-            buf: *const u8,
-            len: isize,
-            is_dir: u8,
-        ) -> *const c_void;
-        fn CFURLCopyResourcePropertyForKey(
-            url: *const c_void,
-            key: *const c_void,
-            value: *mut *const c_void,
-            err: *mut *const c_void,
-        ) -> u8;
-        fn CFNumberGetValue(n: *const c_void, kind: isize, out: *mut c_void) -> u8;
-        fn CFRelease(o: *const c_void);
-    }
-    const SINT64: isize = 4; // kCFNumberSInt64Type
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    // SAFETY: every CF object created here is released once; `bytes` outlives the call; out-pointers are valid locals; a CFNumber is read with its own type.
-    unsafe {
-        let url = CFURLCreateFromFileSystemRepresentation(
-            std::ptr::null(),
-            bytes.as_ptr(),
-            bytes.len() as isize,
-            0,
-        );
-        if url.is_null() {
-            return None;
-        }
-        let mut value: *const c_void = std::ptr::null();
-        let mut err: *const c_void = std::ptr::null();
-        let ok = CFURLCopyResourcePropertyForKey(
-            url,
-            kCFURLVolumeAvailableCapacityForImportantUsageKey,
-            &mut value,
-            &mut err,
-        );
-        let mut out: i64 = 0;
-        let got = ok != 0
-            && !value.is_null()
-            && CFNumberGetValue(value, SINT64, &mut out as *mut i64 as *mut c_void) != 0;
-        if !value.is_null() {
-            CFRelease(value);
-        }
-        if !err.is_null() {
-            CFRelease(err);
-        }
-        CFRelease(url);
-        (got && out > 0).then_some(out)
-    }
+/// The version of the system ("26.1", "27.3.0"); `None` when it cannot be read.
+pub fn os_version() -> Option<String> {
+    sysctl_text("kern.osproductversion")
 }
 
 /// The device's model identifier ("iPhone16,1" on iOS, "arm64" elsewhere): `hw.machine` on iOS, `uname -m` otherwise.
@@ -262,6 +188,12 @@ mod tests {
         assert_eq!(free_bytes_important(Path::new("")), None);
         assert!(free_bytes_important(Path::new(".")).is_none_or(|i| i >= 0));
         assert!(free_bytes(Path::new(".")) >= free_bytes_strict(Path::new(".")));
+    }
+
+    #[test]
+    fn the_system_version_starts_with_a_number() {
+        let v = os_version().unwrap();
+        assert!(v.split('.').next().unwrap().parse::<u32>().is_ok(), "{v}");
     }
 
     #[test]

@@ -1,14 +1,14 @@
 //! The iPhone's own nn::jit image, made from what one run of the game there captured. No Mac, no second run.
 //!
-//! On the device the engine runs the game's JIT plugin itself, as it does on the Mac: only what the plugin writes does not execute there. That code is interpreted (`a64_interp.h`), unless
-//! an image holds it: `hle_jit.c` compares each piece the plugin writes with the image, and where it is the same the CPU runs the image's signed copy. The outputs are the plugin's own, so
-//! an image needs nothing but the code, and one capture of it: there are no output words to tell from addresses, which is what two captures in different layouts are for in [`super::build`].
+//! On the device the engine runs the game's JIT plugin itself and interprets what it writes (`a64_interp.h`), unless an image holds the same code: the CPU then
+//! runs the image's signed copy. The outputs are the plugin's own, so an image needs nothing but the code, and one capture of it (unlike [`super::build`]).
 //!
-//! A capture folder of the device (`jit/capture/play-…/`) holds DMJ5 files without outputs, and `base`: which image that run had (its size and name; offsets of the code memory below that
-//! size are the image's), and the modules it was made with. [`merge`] adds what an image lacks to it, after what is there: an image only ever grows, and names every image it grew from
-//! (`jit.tsv`, `image` rows), so a folder made with any of those still fits. The folder is removed once its code is in the image.
+//! A capture folder of the device (`jit/capture/play-…/`) holds DMJ5 files without outputs, and `base`: which image that run had (offsets of the code memory
+//! below its size are the image's) and the modules it was made with. [`merge`] adds what an image lacks after what is there: an image only ever grows, and
+//! names every image it grew from (`jit.tsv`, `image` rows), so a folder made with any of those still fits. The folder is removed once its code is in the
+//! image.
 //!
-//! Whether anything is captured is the engine's decision: only when the interpreter takes a noticeable part of a core (`DM_JIT_IMAGE_LOAD`). Super Mario 64 plays without an image.
+//! The engine decides whether to capture: only when the interpreter takes a noticeable part of a core (`DM_JIT_IMAGE_LOAD`).
 
 use super::*;
 use crate::util::write_atomic;
@@ -20,6 +20,8 @@ pub const BASE: &str = "base";
 /// The part of the code memory an image's layout reserves, at least: address space beside the game's own block, of which LiveContainer has little. The game asks for more (Super Mario 64:
 /// 384 MB, of which it fills 14), and what the image lacks goes after the image.
 pub const SPAN: u64 = 64 << 20;
+/// No image comes near this: it is a section of the app. What a capture or `jit.tsv` states past it is damage, refused before it is summed or allocated.
+const MOST: u64 = 2 << 30;
 
 /// A request's row in `jit.tsv`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,9 +144,10 @@ impl Image {
     }
 
     fn free(&self, off: u64, n: u64) -> bool {
-        self.rows
-            .iter()
-            .all(|r| off + n <= r.off || r.off + r.size <= off)
+        self.rows.iter().all(|r| {
+            off.checked_add(n).is_some_and(|end| end <= r.off)
+                || r.off.checked_add(r.size).is_some_and(|end| end <= off)
+        })
     }
 }
 
@@ -179,7 +182,7 @@ fn canonical(
     let (at, len) = (c.o0.0, c.code.len() as u64);
     let rx = |off: u64| -> Result<i128, String> {
         if (at..at + len).contains(&off) {
-            return Ok(i128::from(off - at + to));
+            return Ok(i128::from(off - at) + i128::from(to));
         }
         place(off)
             .map(i128::from)
@@ -226,6 +229,14 @@ fn canonical(
     Ok(pack(&w))
 }
 
+/// A capture whose numbers cannot be real ones: its code offset and length do not add up, or a module of it is larger than any.
+fn damaged(c: &Capture) -> bool {
+    c.o0.0.checked_add(c.o0.1).is_none()
+        || c.regs
+            .iter()
+            .any(|(n, r)| !n.starts_with("jit_") && (r.size > MOST || r.pre > MOST))
+}
+
 /// What a merge did.
 #[derive(Debug)]
 pub struct Merged {
@@ -254,16 +265,23 @@ pub fn merge(
     let mut red = Vec::new();
     for n in &names {
         match read_capture(&run.join(n)) {
+            Ok(c) if damaged(&c) => red.push(format!(
+                "[RED] {what}/{n}: offsets or module sizes no code memory holds (damaged file)"
+            )),
             Ok(c) => caps.push(c),
             Err(e) => red.push(e),
         }
     }
-    let first = caps.first().ok_or_else(|| format!("{what}: no capture"))?;
+    let first = caps.first().ok_or_else(|| match red.first() {
+        Some(why) => why.clone(),
+        None => format!("{what}: no capture"),
+    })?;
     let reg = |c: &Capture, n: &str| {
         c.reg(n)
             .ok_or_else(|| format!("{what}: a capture has no {n} region"))
     };
     let rx = reg(first, "jit_rx")?.size;
+    // no sum of a capture [`damaged`] let through overflows
     let total: u64 = caps.iter().map(|c| c.o0.0 + c.o0.1).max().unwrap_or(0);
     let modules = |c: &Capture| -> Vec<(String, u64, u64)> {
         c.regs
@@ -284,8 +302,9 @@ pub fn merge(
         None if base > 0 => return Err(format!("{what}: made with an image that is gone")),
         None => {
             let span = span
-                .unwrap_or_else(|| SPAN.max(align(4 * total, PAGE)))
-                .min(rx);
+                .unwrap_or_else(|| SPAN.max(align(total.saturating_mul(4).min(MOST), PAGE)))
+                .min(rx)
+                .min(MOST);
             let mut cur = align(span, PAGE);
             let mut mods = Vec::new();
             for (n, size, pre) in modules(first) {
@@ -345,8 +364,8 @@ pub fn merge(
         };
         let form = |to: u64| canonical(c, to, &m.mods, &place);
         let have = m.rows.iter().filter(|r| r.size == n).find(|r| {
-            let p = r.off as usize;
-            form(r.off).is_ok_and(|w| m.img.get(p..p + w.len()) == Some(&w[..]))
+            let p = usize::try_from(r.off).unwrap_or(usize::MAX);
+            form(r.off).is_ok_and(|w| m.img.get(p..p.saturating_add(w.len())) == Some(&w[..]))
         });
         if let Some(r) = have {
             placed.push((at, n, r.off));
@@ -354,9 +373,10 @@ pub fn merge(
             continue;
         }
         // its own place when the image has nothing there, else after everything
-        let end = align(m.rows.iter().map(|r| r.off + r.size).max().unwrap_or(0), 64);
+        let last = m.rows.iter().map(|r| r.off.saturating_add(r.size)).max();
+        let end = align(last.unwrap_or(0).min(MOST), 64);
         let to = if m.free(at, n) { at } else { end };
-        if to + n > m.span {
+        if to.checked_add(n).is_none_or(|end| end > m.span.min(MOST)) {
             red.push(format!(
                 "{id}: no room left in the {:#x} bytes the image's layout reserves",
                 m.span
@@ -632,6 +652,49 @@ pub(super) mod tests {
         let log = refresh_from_captures(&jit, &words, &[]);
         assert!(log.iter().any(|l| l.contains("dropped")), "{log:?}");
         assert!(!waiting(&jit));
+    }
+
+    /// A damaged capture or `jit.tsv` with a number near 2^64: that piece is refused with a line, nothing overflows (the app has no unwinding: it would end at every build).
+    #[test]
+    fn numbers_that_would_overflow_refuse_their_piece() {
+        let t = Tmp::new("device-overflow");
+        let (m, o) = none();
+        let run = whole_run(&t.0, "play-new", 0x10_0000_0000, 0x20_0000_0000, 0x100);
+        // the second capture's code offset (o0.0, at byte 148 of the file)
+        let path = run.join("4-00000100-bb.jit");
+        let good = fs::read(&path).unwrap();
+        for at in [u64::MAX - 8, 1 << 63] {
+            let mut bad = good.clone();
+            assert_eq!(bad[148..156], 0x100u64.to_le_bytes());
+            bad[148..156].copy_from_slice(&at.to_le_bytes());
+            fs::write(&path, bad).unwrap();
+            let d = merge(None, &run, &m, &o, None).unwrap();
+            assert_eq!((d.added, d.red.len()), (1, 1), "{at:#x}: {:?}", d.red);
+        }
+        // a row of the image whose end is past 2^64, and one that starts there
+        fs::write(&path, &good).unwrap();
+        let image = merge(None, &run, &m, &o, Some(RX)).unwrap().image;
+        for (off, size) in [(0x40, u64::MAX - 8), (u64::MAX - 8, 0x40)] {
+            let mut bad = image.clone();
+            bad.rows = vec![Row {
+                off,
+                size,
+                text: String::new(),
+            }];
+            let d = merge(Some(bad.clone()), &run, &m, &o, None).unwrap();
+            assert_eq!(d.added + d.red.len(), 2, "{off:#x}: {:?}", d.red);
+            // a row of the same size as a piece is compared with it
+            bad.rows[0].size = 16;
+            let d = merge(Some(bad), &run, &m, &o, None).unwrap();
+            assert_eq!(d.added + d.known + d.red.len(), 2, "{off:#x}: {:?}", d.red);
+        }
+        // a first capture that is refused alone: the folder is refused with its line
+        fs::remove_file(run.join("1-00000000-aa.jit")).unwrap();
+        let mut bad = good.clone();
+        bad[148..156].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, bad).unwrap();
+        let e = merge(None, &run, &m, &o, None).unwrap_err();
+        assert!(e.starts_with("[RED]"), "{e}");
     }
 
     /// The game was rewritten since the image was made: a run without an image starts a new one, and a piece that refers to code nobody captured is left out.

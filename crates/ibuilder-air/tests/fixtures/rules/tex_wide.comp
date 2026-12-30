@@ -1,0 +1,21 @@
+#version 450
+// SURED.MAX.U64 / MIN.U64 as the translator writes them: two 32-bit atomics in a row, the low word first (the .spvasm makes the images rg32ui, which GLSL refuses here)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer In { uint data[]; } cp_s0;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D cp_i0_rg32ui;
+layout(set = 0, binding = 2, r32ui) uniform uimage2DArray cp_i1_rg32ui;
+layout(set = 0, binding = 3, r32ui) uniform uimage3D cp_i2_rg32ui;
+void main()
+{
+    uint t = gl_LocalInvocationIndex;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) >> 1;
+    if (all(lessThan(p, imageSize(cp_i0_rg32ui)))) {
+        uint depth = cp_s0.data[t] & 3u;
+        imageAtomicMax(cp_i0_rg32ui, p, t);
+        imageAtomicMax(cp_i0_rg32ui, p, depth);
+    }
+    imageAtomicMin(cp_i1_rg32ui, ivec3(p, 2), t * 5u);
+    imageAtomicMin(cp_i1_rg32ui, ivec3(p, 2), t & 1u);
+    imageAtomicMax(cp_i2_rg32ui, ivec3(p, 1), t);
+    imageAtomicMax(cp_i2_rg32ui, ivec3(p, 1), t >> 3u);
+}

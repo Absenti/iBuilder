@@ -12,7 +12,7 @@ import UniformTypeIdentifiers
 /// which needs no extension. The caller gets the copy (in the app's temporary inbox): it reads or moves
 /// it at once, as it would a picked file. `startAccessingSecurityScopedResource` on a copy returns false,
 /// which every caller already tolerates. A folder cannot be handed as a copy usefully (a source folder
-/// needs its bookmark): folder-only pickers keep `.fileImporter`, see `copyModeOffersFolders`.
+/// needs its bookmark): a folder-only picker says so instead of opening one that closes without a word.
 extension View {
     /// Single file, as `.fileImporter(isPresented:allowedContentTypes:onCompletion:)`.
     func safeFileImporter(isPresented: Binding<Bool>, allowedContentTypes: [UTType],
@@ -36,8 +36,6 @@ enum ImportMode {
         let s = SigningInspector.current
         return s.hasMismatch || s.isWildcard
     }
-    /// Whether a folder can be picked at all (a folder source needs an in-place bookmark).
-    static var copyModeOffersFolders: Bool { !copyOnly }
 }
 
 private struct SafeFileImporter: ViewModifier {
@@ -48,7 +46,15 @@ private struct SafeFileImporter: ViewModifier {
 
     func body(content: Content) -> some View {
         let folderOnly = !types.isEmpty && types.allSatisfy { $0.conforms(to: .folder) }
-        if ImportMode.copyOnly && !folderOnly {
+        if ImportMode.copyOnly && folderOnly {
+            content.onChange(of: isPresented) { _, on in
+                guard on else { return }
+                isPresented = false
+                TopPresenter.alert(title: String(localized: "Dossier indisponible"),
+                                   message: String(localized: "Avec cette signature, iOS refuse d'ouvrir un dossier sur place."),
+                                   actions: [.init(title: "OK", kind: .cancel)], id: "folder-unavailable-alert")
+            }
+        } else if ImportMode.copyOnly {
             content.onChange(of: isPresented) { _, on in
                 guard on else { return }
                 CopyPicker.shared.present(types: types, multiple: multiple) { urls in
@@ -126,9 +132,7 @@ final class CopyPicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentati
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish(nil) }
 
     private static func top() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController
+        var vc = TopPresenter.appScene()?.windows.first { $0.isKeyWindow }?.rootViewController
         while let p = vc?.presentedViewController { vc = p }
         return vc
     }

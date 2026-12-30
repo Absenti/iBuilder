@@ -1,0 +1,18 @@
+#version 450
+// two shared arrays, 34 KiB together, in a shader that reads neither gl_WorkGroupID nor gl_NumWorkGroups: the second starts where the first ends
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 2) in;
+layout(set = 0, binding = 0, std430) buffer Out { vec4 data[]; } cp_s0;
+shared vec4 a[2048];
+shared uint b[512];
+void main()
+{
+    uint t = gl_LocalInvocationIndex, at = gl_GlobalInvocationID.z * 4096u + gl_GlobalInvocationID.y * 256u + gl_GlobalInvocationID.x;
+    for (uint i = 0u; i < 32u; i++) a[i * 64u + t] = vec4(at, i, t, 1.0);
+    for (uint i = 0u; i < 8u; i++) b[i * 64u + t] = at * 8u + i;
+    barrier();
+    vec4 s = vec4(0.0);
+    for (uint i = 0u; i < 32u; i++) s += a[i * 64u + (63u - t)];
+    uint x = 0u;
+    for (uint i = 0u; i < 8u; i++) x ^= b[i * 64u + (63u - t)] * (i + 1u);
+    cp_s0.data[at] = s + vec4(float(x & 0xffffu));
+}

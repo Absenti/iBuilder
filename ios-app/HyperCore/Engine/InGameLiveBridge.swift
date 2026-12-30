@@ -35,7 +35,41 @@ enum InGameLiveBridge {
         return unsafeBitCast(sym, to: type)
     }
 
+    // MARK: - The steps before the first picture (`BootOverlay`)
+
+    /// Whether this engine can cut them short (engine 0995).
+    static var canSkipPreparation: Bool { hostSym("mtl_prepare_skip", as: (@convention(c) () -> Int32).self) != nil }
+
+    /// The game starts within a few seconds, what is left is built behind it. false: no step was under way any more.
+    static func skipPreparation() -> Bool {
+        guard ibuilder_host_torn_down() == 0, let skip = hostSym("mtl_prepare_skip", as: (@convention(c) () -> Int32).self) else { return false }
+        return skip() == 1
+    }
+
     // MARK: - Counter mode (Off | FPS | HUD)
+
+    /// Single shared reader for the global "show FPS" toggle, falling back to legacy `UserDefaults["DMShowFPS"]` when `play_show_fps` is absent.
+    static func effectiveGlobalShowFps(globalVal: Bool?, legacyUserDefault: Bool?) -> Bool {
+        globalVal ?? legacyUserDefault ?? true
+    }
+
+    static func effectiveGlobalShowFps() -> Bool {
+        let defaults = UserDefaults.standard
+        let legacy: Bool? = defaults.object(forKey: "DMShowFPS") != nil ? defaults.bool(forKey: "DMShowFPS") : nil
+        return effectiveGlobalShowFps(
+            globalVal: GlobalPlayPrefsLogic.showFps(global: AppSettings.string),
+            legacyUserDefault: legacy
+        )
+    }
+
+    /// Resolves `DM_SHOW_FPS` over global `play_show_fps` and legacy `UserDefaults["DMShowFPS"]`.
+    static func resolveCounterMode(envVal: String?, globalVal: Bool?, legacyUserDefault: Bool?) -> ScreenCounterMode {
+        if let envVal {
+            if envVal == "0" { return .off }
+            if envVal == "1" { return .fps }
+        }
+        return effectiveGlobalShowFps(globalVal: globalVal, legacyUserDefault: legacyUserDefault) ? .fps : .off
+    }
 
     static func currentCounterMode(gameID: String?) -> ScreenCounterMode {
         stateLock.lock()
@@ -48,14 +82,14 @@ enum InGameLiveBridge {
         if let gid = gameID, !gid.isEmpty, let v = GameSettingsFile.value(gid, "show_fps") {
             return v == "1" ? .fps : .off
         }
-        if let env = getenv("DM_SHOW_FPS"), String(cString: env) == "0" {
-            return .off
-        }
+        let envVal = getenv("DM_SHOW_FPS").map { String(cString: $0) }
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: "DMShowFPS") != nil {
-            return defaults.bool(forKey: "DMShowFPS") ? .fps : .off
-        }
-        return .fps
+        let legacy: Bool? = defaults.object(forKey: "DMShowFPS") != nil ? defaults.bool(forKey: "DMShowFPS") : nil
+        return resolveCounterMode(
+            envVal: envVal,
+            globalVal: GlobalPlayPrefsLogic.showFps(global: AppSettings.string),
+            legacyUserDefault: legacy
+        )
     }
 
     static func setCounterMode(_ mode: ScreenCounterMode, gameID: String?) {
@@ -175,6 +209,16 @@ enum InGameLiveBridge {
         return CGFloat(a)
     }
 
+    /// « Format large »: the shape of the screen that shows the game now (0: 16:9), for a game built to draw a wider picture; false: this one is not, or not started yet.
+    static func setWideAspect(_ aspect: Double) -> Bool {
+        (hostSym("dm_wide_aspect_set", as: (@convention(c) (Double) -> Int32).self)?(aspect) ?? 0) > 0
+    }
+
+    /// Where that picture goes across the phone's screen (`ScreenShapeLogic.wideShift`), for the touches and the layer alike; NaN: no place of the app's own.
+    static func setWideFrame(_ x: Double) {
+        hostSym("dm_wide_frame_set", as: (@convention(c) (Double) -> Void).self)?(x)
+    }
+
     /// How a setting changes with the engine running now (or the one last examined): the label of the in-game menu and of the game's sheet.
     static func availability(_ setting: HostCapabilities.Setting) -> HostCapabilities.Availability {
         HostCapabilities.availability(setting, exported: HostSurfaceProbe.exportedForLabels())
@@ -188,6 +232,7 @@ enum InGameLiveBridge {
         hostSym("dm_front_set_picture_fit", as: (@convention(c) (Int32) -> Void).self)?(mode == .fill ? 1 : 0)
         if let gid = gameID, !gid.isEmpty {
             _ = GameSettingsFile.set(gid, "picture", mode.row)
+            GameSettingsFile.notePictureChosen(gid, true)
         }
         NotificationCenter.default.post(name: Notification.Name("DmFrontPictureShape"), object: nil)
     }
@@ -356,6 +401,9 @@ enum InGameLiveBridge {
         if let override { return override }
         if let env = getenv("DM_TOUCH_HAPTICS") {
             return (Int(String(cString: env)) ?? 1) != 0
+        }
+        if let globalHaptics = GlobalPlayPrefsLogic.touchHaptics(global: AppSettings.string) {
+            return globalHaptics
         }
         return true
     }

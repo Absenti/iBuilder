@@ -1,12 +1,12 @@
 //! Unreal Engine paks (`uepak.rs`): the synthetic paks of tests/data/games/ue-* damaged in 490 ways, against what the engine's `uepak.py` / `shader_split.py` answered for each
 //! (tests/data/vectors-uepak.jsonl.gz, tools/gen_uepak_vectors.py), and the refusals the Python has no counterpart for (an encrypted index). No game data.
 
+use crate::common::{copy_dir, norm_v, sha16, shaders, zmsg};
 use ibuilder_shadersplit::ctl::St;
 use ibuilder_shadersplit::source::MemSource;
 use ibuilder_shadersplit::uepak::{self, UeErr};
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitOptions, split};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -19,11 +19,6 @@ fn text(e: &UeErr) -> String {
         UeErr::Value(s) => format!("ValueError: {s}"),
         UeErr::Red(s) | UeErr::Unsupported(s) | UeErr::Other(s) => s.clone(),
     }
-}
-
-fn sha16(b: &[u8]) -> String {
-    let h = Sha256::digest(b);
-    h.iter().map(|x| format!("{x:02x}")).collect::<String>()[..16].to_string()
 }
 
 /// what the vector generator records for one (damaged) pak
@@ -64,10 +59,7 @@ fn outcome(b: &[u8]) -> Value {
             Ok(d) => {
                 let mut found = Vec::new();
                 let sh = match uepak::inline_shaders(&d, &format!("/x#{name}"), &mut found, None) {
-                    Ok(()) => json!({"ok": found
-                        .iter()
-                        .map(|s| json!([s.label, s.st.short(), sha16(&[s.ctl.clone(), s.code.clone()].concat())]))
-                        .collect::<Vec<_>>()}),
+                    Ok(()) => json!({"ok": shaders(&found)}),
                     Err(e) => json!({"err": text(&e)}),
                 };
                 files.push(json!([name, {"ok": sha16(&d), "shaders": sh}]));
@@ -81,10 +73,7 @@ fn outcome(b: &[u8]) -> Value {
 /// The decoders' own words for a damaged stream are not the port's to copy: the zlib the Python links (its fast path: "invalid literal/length/distance code") words a bad code
 /// otherwise than zlib's slow path, which `zlibx` models; lz4's error codes and libzstd's messages are their own. Everything else of an error is compared.
 fn norm(s: &str) -> String {
-    let mut s = s
-        .replace("invalid literal/length/distance code", "invalid code")
-        .replace("invalid literal/length code", "invalid code")
-        .replace("invalid distance code", "invalid code");
+    let mut s = zmsg(s);
     let m = "Decompression failed: corrupt input or insufficient space in destination buffer";
     while let Some(i) = s.find(m) {
         let j = s[i..].find(')').map(|k| i + k).unwrap_or(s.len());
@@ -100,19 +89,6 @@ fn norm(s: &str) -> String {
         s.replace_range(i + d.len()..j, "zstd refused");
     }
     s
-}
-
-fn norm_v(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(norm(s)),
-        Value::Array(a) => Value::Array(a.iter().map(norm_v).collect()),
-        Value::Object(o) => {
-            let mut m: Vec<(&String, &Value)> = o.iter().collect();
-            m.sort_by(|a, b| a.0.cmp(b.0));
-            Value::Array(m.into_iter().map(|(k, v)| json!([k, norm_v(v)])).collect())
-        }
-        v => v.clone(),
-    }
 }
 
 #[test]
@@ -137,7 +113,7 @@ fn damaged_paks_read_as_the_python_reads_them() {
         }
         let got = outcome(&b);
         n += 1;
-        if norm_v(&got) != norm_v(&r["out"]) {
+        if norm_v(&got, norm) != norm_v(&r["out"], norm) {
             bad.push(format!(
                 "{} {:?} cut {:?}:\n  python {}\n  rust   {}",
                 r["base"], r["muts"], r["cut"], r["out"], got
@@ -210,19 +186,6 @@ fn records_and_paths() {
     assert_eq!(uepak::ue_tag("SP"), Some(St::Ps));
     assert!(uepak::lslg(b"LSLGSV").is_none());
     assert!(uepak::sage_record(&[0; 64]).is_none());
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let t = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
-            copy_dir(&e.path(), &t);
-        } else {
-            std::fs::copy(e.path(), &t).unwrap();
-        }
-    }
 }
 
 /// An encrypted index whose key main does not hold: the pak is left out with the Python's red line (`ue_legacy_jobs`: "the pak cannot be read"), the split goes on

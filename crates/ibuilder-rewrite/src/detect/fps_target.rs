@@ -2003,6 +2003,286 @@ pub fn find_criterion_timing(
     )
 }
 
+const SLEEP_THREAD: &str = "_ZN2nn2os11SleepThreadENS_8TimeSpanE";
+const RET: u32 = 0xd65f_03c0;
+const RETAA: u32 = 0xd65f_0fff;
+
+fn is_br(u: u32) -> bool {
+    u & 0xffff_fc1f == 0xd61f_0000
+}
+fn is_blr(u: u32) -> bool {
+    u & 0xffff_fc1f == 0xd63f_0000
+}
+fn is_bl(u: u32) -> bool {
+    u >> 26 == 0x25
+}
+/// `b` or `bl`
+fn is_b_or_bl(u: u32) -> bool {
+    u & 0x7c00_0000 == 0x1400_0000
+}
+/// `add xD, xN, #imm{, lsl #12}`: the immediate
+fn add_imm(u: u32) -> i64 {
+    (((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))) as i64
+}
+/// The word offsets before `pc`, nearest first, down to `lo`
+fn before(pc: i64, lo: i64) -> impl Iterator<Item = i64> {
+    (lo..=pc - 4).rev().step_by(4)
+}
+
+/// The address `adrp xR` (+ one `add xR, xR, #lo`) gives in the words before `k`, plus `extra`
+fn adrp_add_before(
+    img: &[u8],
+    lo: i64,
+    k: i64,
+    reg: u32,
+    extra: i64,
+    allow_bl: bool,
+) -> Option<i64> {
+    let (mut off, mut r) = (extra, reg);
+    for j in before(k, lo) {
+        let u = word(img, j);
+        if u == RET || u == RETAA || is_br(u) || (!allow_bl && (is_bl(u) || is_blr(u))) {
+            return None;
+        }
+        if is_adrp(u) && u & 31 == r {
+            return Some(adrp_page(u, j) + off);
+        }
+        if u & 0xff80_0000 == 0x9100_0000 && u & 31 == r && off == extra {
+            off += add_imm(u);
+            r = (u >> 5) & 31;
+            continue;
+        }
+        if writes(u) == Some(r) {
+            return None;
+        }
+    }
+    None
+}
+
+/// CryEngine's `sys_MaxFPS` (the int32 its console variable keeps in main's data) and the shortest frame of Saber's render thread (a float, in seconds): `(Some((max_fps, period)), reason)`
+/// (`find_cryengine_fps`, nxnative 34487b96: Kingdom Come: Deliverance)
+///
+/// The first is anchored on `IConsole::Register("sys_MaxFPS", &var, default, ...)`, the second on the wait `SleepThread((int64)((period - elapsed) * 1e6f) * 1000)`.
+pub fn find_cryengine_fps(
+    img: &[u8],
+    text_end: i64,
+    ro_off: i64,
+    data_off: i64,
+    data_end: i64,
+) -> (Option<(i64, Option<i64>)>, String) {
+    let mut module = None;
+    cryengine_fps(img, text_end, ro_off, data_off, data_end, &mut |target| {
+        module
+            .get_or_insert_with(|| crate::matching::Image::new(img, text_end).ok())
+            .as_mut()
+            .is_some_and(|m| m.plt_import(target).as_deref() == Some(SLEEP_THREAD))
+    })
+}
+
+/// [`find_cryengine_fps`], `is_sleep` telling whether a `bl` target is `SleepThread`'s PLT entry
+fn cryengine_fps(
+    img: &[u8],
+    text_end: i64,
+    ro_off: i64,
+    data_off: i64,
+    data_end: i64,
+    is_sleep: &mut dyn FnMut(i64) -> bool,
+) -> (Option<(i64, Option<i64>)>, String) {
+    const NAME: &[u8] = b"sys_MaxFPS\0";
+    let mut names = Vec::new();
+    let mut at = super::find(img, NAME, ro_off, data_off);
+    while let Some(a) = at {
+        if a as i64 == ro_off || img[a - 1] == 0 {
+            names.push(a as i64);
+        }
+        at = super::find(img, NAME, a as i64 + 1, data_off);
+    }
+    if names.is_empty() {
+        return (None, String::new());
+    }
+    let in_data = |va: i64| data_off <= va && va <= data_end - 4 && va & 3 == 0;
+
+    // global → where its name is loaded
+    let mut found = std::collections::BTreeMap::new();
+    for pc in (0..text_end).step_by(4) {
+        let u = word(img, pc);
+        // add x1, xN, #lo
+        if u & 0xffc0_001f != 0x9100_0001 || (u >> 5) & 31 == 31 {
+            continue;
+        }
+        let lo = add_imm(u);
+        if !names.iter().any(|n| n & 0xfff == lo) {
+            continue;
+        }
+        let name = adrp_add_before(img, 0.max(pc - 32), pc, (u >> 5) & 31, lo, false);
+        if name.is_some_and(|n| names.contains(&n))
+            && let Some(var) = registered_int(img, pc, text_end, &in_data)
+        {
+            found.insert(var, pc);
+        }
+    }
+    let Some((&max_fps, site)) = found.first_key_value() else {
+        return (None, String::new());
+    };
+    if found.len() > 1 {
+        return (
+            None,
+            "[RED] multiple CryEngine sys_MaxFPS globals qualify".into(),
+        );
+    }
+
+    let mut periods = std::collections::BTreeMap::new();
+    if memchr::memmem::find(img, format!("{SLEEP_THREAD}\0").as_bytes()).is_some() {
+        for pc in (0..text_end).step_by(4) {
+            // fcvtzs xD, sN
+            if word(img, pc) & 0xffff_fc00 == 0x9e38_0000
+                && let Some((va, k)) =
+                    render_period(img, pc, text_end, (ro_off, data_off), &in_data, is_sleep)
+            {
+                periods.insert(va, k);
+            }
+        }
+    }
+    if periods.len() > 1 {
+        return (
+            None,
+            "[RED] multiple CryEngine render-period globals qualify".into(),
+        );
+    }
+    let mut why = format!("CryEngine sys_MaxFPS at main+{max_fps:#x} (reg {site:#x})");
+    let period = periods.first_key_value();
+    if let Some((va, k)) = period {
+        why.push_str(&format!(", render period at main+{va:#x} (sleep {k:#x})"));
+    }
+    (Some((max_fps, period.map(|p| *p.0))), why)
+}
+
+/// The variable of the `IConsole::Register(name, &var, default, ...)` whose name is loaded into x1 at `pc`: a virtual call through [x0], an immediate in w3, a global of main's data in x2
+fn registered_int(
+    img: &[u8],
+    pc: i64,
+    text_end: i64,
+    in_data: &dyn Fn(i64) -> bool,
+) -> Option<i64> {
+    let ends = |u: u32| u == RET || u == RETAA || is_b_or_bl(u) || is_br(u);
+    let call = (pc + 4..text_end.min(pc + 64))
+        .step_by(4)
+        .take_while(|&k| !ends(word(img, k)))
+        .find(|&k| is_blr(word(img, k)))?;
+    let table = (word(img, call) >> 5) & 31;
+    // the start of the call's own straight line of code
+    let lo = 0.max(pc - 40);
+    let lo = before(pc, lo)
+        .find(|&k| {
+            let u = word(img, k);
+            ends(u)
+                || is_blr(u)
+                || u & 0x7e00_0000 == 0x3400_0000 // cbz, cbnz
+                || u & 0x7e00_0000 == 0x3600_0000 // tbz, tbnz
+                || u & 0xff00_0010 == 0x5400_0000 // b.cond
+        })
+        .map_or(lo, |k| k + 4);
+    let (mut base, mut through_x0, mut default, mut var) = (None, false, false, None);
+    for k in before(call, lo) {
+        let u = word(img, k);
+        match base {
+            None if u & 0xffc0_001f == 0xf940_0000 | table => base = Some((u >> 5) & 31),
+            Some(b) => through_x0 |= u == 0xf940_0000 | b, // ldr xB, [x0]
+            None => {}
+        }
+        // mov w3, wzr; movz / movn w3, #imm
+        default |= u == 0x2a1f_03e3 || matches!(u & 0xff80_001f, 0x5280_0003 | 0x1280_0003);
+        if var.is_none() && u & 0xff80_001f == 0x9100_0002 {
+            var = adrp_add_before(img, lo, k, (u >> 5) & 31, add_imm(u), false)
+                .filter(|&va| in_data(va));
+        }
+    }
+    var.filter(|_| through_x0 && default)
+}
+
+/// The global of the wait `if (period > elapsed) SleepThread((int64)((period - elapsed) * 1e6f) * 1000)` whose conversion is at `pc`, and where it is loaded
+fn render_period(
+    img: &[u8],
+    pc: i64,
+    text_end: i64,
+    (ro_off, data_off): (i64, i64),
+    in_data: &dyn Fn(i64) -> bool,
+    is_sleep: &mut dyn FnMut(i64) -> bool,
+) -> Option<(i64, i64)> {
+    const MILLION: u32 = 0x4974_2400; // 1e6f
+    let w = |k: i64| word(img, k);
+    let (xd, sn) = (w(pc) & 31, (w(pc) >> 5) & 31);
+    // mul x0, xD, xM; bl SleepThread
+    let (mut thousand, mut sleep) = (None, None);
+    for k in (pc + 4..text_end.min(pc + 24)).step_by(4) {
+        let u = w(k);
+        if u & 0xffe0_fc1f == 0x9b00_7c00 {
+            let (a, b) = ((u >> 5) & 31, (u >> 16) & 31);
+            if a == xd {
+                thousand = Some(b);
+            } else if b == xd {
+                thousand = Some(a);
+            }
+        } else if is_bl(u) {
+            let imm = (u & 0x3ff_ffff) as i64 - (((u & 0x200_0000) as i64) << 1);
+            sleep = is_sleep(k + imm * 4).then_some(k);
+            break;
+        } else if u == RET || u == RETAA || is_b_or_bl(u) || is_br(u) {
+            break;
+        }
+    }
+    let (thousand, sleep) = (thousand?, sleep?);
+    (0.max(pc - 24)..sleep)
+        .step_by(4)
+        .find(|&k| w(k) == 0x5280_0000 | (1000 << 5) | thousand)?;
+    // fmul sN, sDiff, sScale, one of them 1e6f
+    let mul = before(pc, 0.max(pc - 64)).find(|&k| w(k) & 0xffe0_fc1f == 0x1e20_0800 | sn)?;
+    let (a, b) = ((w(mul) >> 5) & 31, (w(mul) >> 16) & 31);
+    let is_million = |s: u32| {
+        // where sS is last written: fmov sS, wT or ldr sS, [xR, #imm]
+        let from_w = |u: u32| u & 0xffff_fc1f == 0x1e27_0000 | s;
+        let from_mem = |u: u32| u & 0xffc0_001f == 0xbd40_0000 | s;
+        let Some(m) = before(mul, 0.max(mul - 36)).find(|&m| from_w(w(m)) || from_mem(w(m))) else {
+            return false;
+        };
+        let r = (w(m) >> 5) & 31;
+        if from_mem(w(m)) {
+            let imm = (((w(m) >> 10) & 0xfff) * 4) as i64;
+            return adrp_add_before(img, 0.max(m - 24), m, r, imm, false)
+                .is_some_and(|va| ro_off <= va && va <= data_off - 4 && w(va) == MILLION);
+        }
+        let half = |movw: u32| {
+            before(m, 0.max(m - 24))
+                .map(w)
+                .filter(|u| u & 0xffe0_001f == movw | r)
+                .last()
+                .map(|u| (u >> 5) & 0xffff)
+        };
+        half(0x72a0_0000) == Some(MILLION >> 16) && half(0x5280_0000) == Some(MILLION & 0xffff)
+    };
+    let diff = [(b, a), (a, b)]
+        .into_iter()
+        .find_map(|(scale, diff)| is_million(scale).then_some(diff))?;
+    // fsub sDiff, sPeriod, sElapsed
+    let sub = before(mul, 0.max(mul - 24)).find(|&k| w(k) & 0xffe0_fc1f == 0x1e20_3800 | diff)?;
+    let (period, elapsed) = ((w(sub) >> 5) & 31, (w(sub) >> 16) & 31);
+    // b.le over the sleep
+    let skip = before(sub, 0.max(sub - 24)).find(|&k| w(k) & 0xff00_001f == 0x5400_000d)?;
+    let imm = ((w(skip) >> 5) & 0x7_ffff) as i64;
+    let to = skip + (imm - ((imm & 0x4_0000) << 1)) * 4;
+    if !(sleep + 4..=sleep + 16).contains(&to) {
+        return None;
+    }
+    // fcmp sPeriod, sElapsed; ldr sPeriod, [xB, #imm]
+    let cmp = before(skip, 0.max(skip - 16))
+        .find(|&k| w(k) == 0x1e20_2000 | (elapsed << 16) | (period << 5))?;
+    let load =
+        before(cmp, 0.max(cmp - 20)).find(|&k| w(k) & 0xffc0_001f == 0xbd40_0000 | period)?;
+    let (xb, imm) = ((w(load) >> 5) & 31, (((w(load) >> 10) & 0xfff) * 4) as i64);
+    let va = adrp_add_before(img, 0.max(load - 96), load, xb, imm, xb >= 19)?;
+    in_data(va).then_some((va, load))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2021,5 +2301,43 @@ mod tests {
         assert_eq!(fromsoft_flipper_table(&img, 0x100, 0x100, 0x180).0, None);
         assert_eq!(find_nlg_limiter(&img, 0x100, 0x100, 0x180).0, None);
         assert_eq!(find_criterion_timing(&img, 0x100, 0x180, 0x200).0, None);
+        assert_eq!(find_cryengine_fps(&img, 0x100, 0x100, 0x180, 0x200).0, None);
+    }
+    /// tools/gen_cryengine_fps.py: the engine's own tests of the detector, and changes of one or two instructions of their modules, against what its Python says of each
+    #[test]
+    fn cryengine_fps_answers_as_the_python_does() {
+        const SLEEP: i64 = 0x7000;
+        let hex = |s: &str| i64::from_str_radix(s, 16).unwrap();
+        let (mut modules, mut cases, mut both) = (Vec::new(), 0, 0);
+        for line in include_str!("../../tests/fixtures/cryengine_fps.tsv").lines() {
+            let c: Vec<&str> = line.split('\t').collect();
+            let pairs = |t: &'static str| t.split(' ').filter_map(|p| p.split_once(':'));
+            if c[0] == "module" {
+                let mut d = vec![0u8; 0xc000];
+                for (at, bytes) in pairs(c[1]) {
+                    for i in (0..bytes.len()).step_by(2) {
+                        d[hex(at) as usize + i / 2] = hex(&bytes[i..i + 2]) as u8;
+                    }
+                }
+                modules.push(d);
+                continue;
+            }
+            let mut d = modules[c[1].parse::<usize>().unwrap()].clone();
+            for (at, w) in pairs(c[2]) {
+                d[hex(at) as usize..][..4].copy_from_slice(&(hex(w) as u32).to_le_bytes());
+            }
+            let cell = |s: &str| (s != "-").then(|| hex(s));
+            let want = (cell(c[3]).map(|m| (m, cell(c[4]))), c[5].to_string());
+            let got = cryengine_fps(&d, 0x8000, 0x8000, 0xa000, 0xc000, &mut |t| t == SLEEP);
+            assert_eq!(got, want, "{line}");
+            cases += 1;
+            both += i32::from(want.0.is_some_and(|w| w.1.is_some()));
+        }
+        assert!(cases > 600 && both > 100, "{cases} cases, {both} with both");
+        // cut anywhere, a module is no reason to panic
+        for n in (0..modules[0].len()).step_by(61) {
+            let d = &modules[0][..n];
+            cryengine_fps(d, 0x8000, 0x8000, 0xa000, 0xc000, &mut |t| t == SLEEP);
+        }
     }
 }

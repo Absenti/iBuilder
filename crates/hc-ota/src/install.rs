@@ -1,24 +1,18 @@
-//! Installation d'un manifeste vérifié dans `games_dir` (`<games_dir>/<TitleID>/game.tsv`; pour l'app, `Documents/profile-packs`, [`crate::trusted::profiles_dir`]).
+//! Installation d'un manifeste vérifié dans `games_dir` (`<games_dir>/<TitleID>/game.tsv`; pour l'app, `Documents/profile-packs`,
+//! [`crate::trusted::profiles_dir`]).
 //!
-//! Règles:
-//! * l'ensemble est **validé avant la première écriture** — manifeste, chemins, octets chargés,
-//!   versions installées. Un refus (profil posé par une révision plus récente du même pack, même
-//!   révision au contenu différent) est rendu sans avoir touché au disque; l'installation est donc
-//!   tout-ou-rien à l'échelle du pack;
-//! * la révision comparée est celle du PACK, signée dans son manifeste, et notée à côté du profil
-//!   ([`ORIGIN_FILE`]). Le `build vN` d'un `game.tsv` est la version du jeu: comparé, il refusait
-//!   toute correction d'un profil. Un profil venu d'un autre pack (un autre titre) est remplacé:
-//!   leurs révisions ne se comparent pas;
-//! * chaque fichier est écrit en temporaire (`.<nom>.tmp.<pid>.<n>`) puis `rename` — jamais de
-//!   `game.tsv` à moitié écrit, et un échec en cours de route laisse les anciens profils
-//!   intacts;
+//! * tout est **validé avant la première écriture**: un refus n'a pas touché au disque, l'installation est tout-ou-rien à l'échelle du pack;
+//! * la révision comparée est celle du PACK, signée dans son manifeste et notée à côté du profil ([`ORIGIN_FILE`]), pas le `build vN` d'un `game.tsv`, qui est
+//!   la version du jeu. Un profil venu d'un autre pack (un autre titre) est remplacé: leurs révisions ne se comparent pas;
+//! * chaque fichier est écrit en temporaire puis renommé;
 //! * un profil déjà installé et **identique** est « inchangé », pas réécrit;
-//! * `dry_run` construit exactement le même plan et ne fait aucune écriture, pas même un
-//!   `create_dir_all`.
+//! * `dry_run` construit le même plan et n'écrit rien, pas même un `create_dir_all`.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub use hc_core::util::{stray_temps, write_atomic};
 
 use crate::error::{Error, Result};
 use crate::format::install_relative_path;
@@ -278,70 +272,4 @@ pub fn install(manifest: &Manifest, games_dir: &Path, dry_run: bool) -> Result<R
         games_dir: games_dir.to_path_buf(),
         entries,
     })
-}
-
-/// Écriture atomique: temporaire unique dans le même dossier, `sync_all`, `rename`, puis fsync du
-/// dossier (best effort). Un échec avant le `rename` retire le temporaire.
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent)
-        .map_err(|e| Error::io(format!("création de {}", parent.display()), e))?;
-    let tmp = temp_path(path);
-    let written = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io(format!("écriture de {}", tmp.display()), e));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io(format!("rename vers {}", path.display()), e));
-    }
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-/// `.<nom>.tmp.<pid>.<compteur>` dans le dossier de `path`. Un nom fixe serait partagé par deux
-/// écrivains; le pid et le compteur l'évitent.
-fn temp_path(path: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "sans-nom".into());
-    parent.join(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
-/// Les temporaires `.<nom>.tmp.*` restants dans `dir` — diagnostic et tests: après une
-/// installation réussie ou refusée, il ne doit jamais en rester.
-pub fn stray_temps(dir: &Path, name: &str) -> Vec<PathBuf> {
-    let prefix = format!(".{name}.tmp.");
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
-                out.push(e.path());
-            }
-        }
-    }
-    out
 }

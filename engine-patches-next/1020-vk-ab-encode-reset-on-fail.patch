@@ -1,0 +1,98 @@
+# 1020-vk-ab-encode-reset-on-fail
+#
+# Upstream: seedds/nxnative c4ad2827e (MIT), minimal failure-path fix in ab_encode only.
+#
+# When ab_encode fails (buffer allocation failure or argument-buffer sampler creation failure),
+# reset a->s, a->gen, a->buf, a->nro, a->nrw, a->keep and a->enc_id to zero/nil so a later bind
+# of the previously cached descriptor set never skips re-encoding and submits a partially written
+# buffer with stale useResources tracking.
+#
+# Local differences: omits c4ad2827e's arena/dirty-tracking refactor and GL/deswizzle changes.
+#
+# Tests BEFORE -> AFTER: t_vk_cmds 132 checks / 1 failed -> 132 checks / 0 failed;
+# t_vk_argbuf (MTL_SHADER_VALIDATION=1) 369 checks / 0 failed.
+
+diff --git a/dm/gfx/tests/t_vk_cmds.m b/dm/gfx/tests/t_vk_cmds.m
+index 01db513..81751fb 100644
+--- a/dm/gfx/tests/t_vk_cmds.m
++++ b/dm/gfx/tests/t_vk_cmds.m
+@@ -1160,6 +1160,51 @@ int main(void) {
+         CHECK(g_ev.signaledValue == v_err, "older failed value does not lower g_ev.signaledValue (%llu == %llu)",
+               (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
+     }
++    // ---- Failed ab_encode resets the cached argument buffer state so a later bind of the previous set re-encodes ----
++    @autoreleasepool {
++        VkDescriptorSetLayoutBinding b = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
++        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
++        VkDescriptorSetLayout layout = NULL;
++        CHECK(h_vkCreateDescriptorSetLayout(dev, &li, NULL, &layout) == VK_SUCCESS && layout, "ab_encode test descriptor layout");
++        VkDescriptorPoolSize ps = {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 2};
++        VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &ps};
++        VkDescriptorPool dp = NULL;
++        CHECK(h_vkCreateDescriptorPool(dev, &dpi, NULL, &dp) == VK_SUCCESS && dp, "ab_encode test descriptor pool");
++        VkDescriptorSetLayout layouts[2] = {layout, layout};
++        VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp, .descriptorSetCount = 2, .pSetLayouts = layouts};
++        VkDescriptorSet sets[2] = {NULL, NULL};
++        CHECK(h_vkAllocateDescriptorSets(dev, &dsai, sets) == VK_SUCCESS && sets[0] && sets[1], "ab_encode test descriptor sets");
++        VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .maxLod = 1.0f};
++        VkSampler s0 = NULL, s1 = NULL;
++        CHECK(h_vkCreateSampler(dev, &sci, NULL, &s0) == VK_SUCCESS && h_vkCreateSampler(dev, &sci, NULL, &s1) == VK_SUCCESS, "ab_encode test samplers");
++        VkDescriptorImageInfo di0 = {.sampler = s0}, di1 = {.sampler = s1};
++        VkWriteDescriptorSet writes[2] = {
++            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &di0},
++            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &di1},
++        };
++        h_vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
++        MTLArgumentDescriptor *ad = [MTLArgumentDescriptor argumentDescriptor];
++        ad.dataType = MTLDataTypeSampler; ad.index = 0; ad.access = MTLBindingAccessReadOnly;
++        id<MTLArgumentEncoder> enc = [g_dev newArgumentEncoderWithArguments:@[ad]];
++        shres res = {.kind = 'S', .set = 0, .slot = 0, .count = 1, .binding = 0, .arg_id = 0};
++        shinfo si = {.key = "000000000000ab01", .nres = 1, .res = &res};
++        abuf_t a = {.slot = 0, .set = 0, .enc = enc};
++        uint64_t gen0 = sets[0]->gen, gen1 = sets[1]->gen;
++        CHECK(ab_encode(&a, sets[0], &si, gen0) == 1 && a.s == sets[0] && a.gen == gen0 && a.buf != nil && a.keep.count == 1,
++              "ab_encode caches ds0 on success");
++        a.enc_id = 42;
++        NSUInteger saved_limit = g_ab_sampler_limit;
++        g_ab_sampler_limit = g_ab_sampler_count;
++        int ok1 = ab_encode(&a, sets[1], &si, gen1);
++        g_ab_sampler_limit = saved_limit;
++        CHECK(ok1 == 0, "ab_encode fails when sampler limit is reached");
++        CHECK(a.s == NULL && a.gen == 0 && a.buf == nil && a.nro == 0 && a.nrw == 0 && a.keep == nil && a.enc_id == 0,
++              "failed ab_encode resets cached descriptor set state (s=%p gen=%llu buf=%p enc_id=%llu)",
++              (void *)a.s, (unsigned long long)a.gen, (__bridge void *)a.buf, (unsigned long long)a.enc_id);
++        free(a.ro); free(a.rw);
++        h_vkDestroySampler(dev, s0, NULL); h_vkDestroySampler(dev, s1, NULL);
++        h_vkDestroyDescriptorPool(dev, dp, NULL); h_vkDestroyDescriptorSetLayout(dev, layout, NULL);
++    }
+     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
+     return fails != 0;
+ }
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index fe68c5e..a0ac355 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -2755,9 +2755,13 @@ static void bind_push(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // th
+         else [s->re setVertexBytes:s->pc[st] length:n atIndex:slot];
+     }
+ }
++static int ab_encode_reset(abuf_t *a) {
++    a->s = NULL; a->gen = 0; a->buf = nil; a->nro = a->nrw = 0; a->keep = nil; a->enc_id = 0;
++    return 0;
++}
+ static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t gen) {
+     a->buf = [g_dev newBufferWithLength:umax(16, (uint32_t)a->enc.encodedLength) options:MTLResourceStorageModeShared];
+-    if (!a->buf) { RED1("cannot allocate an argument buffer for shader %s", si->key); return 0; }
++    if (!a->buf) { RED1("cannot allocate an argument buffer for shader %s", si->key); return ab_encode_reset(a); }
+     [a->enc setArgumentBuffer:a->buf offset:0];
+     NSMutableOrderedSet *ro = [NSMutableOrderedSet orderedSet], *rw = [NSMutableOrderedSet orderedSet], *samplers = [NSMutableOrderedSet orderedSet];
+     const struct VkDescriptorSetLayout_T *L = ds->L;
+@@ -2771,7 +2775,7 @@ static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t g
+             switch (r->kind) {
+                 case 'T': [a->enc setTexture:e->tex atIndex:aid]; if (e->tex) [(e->tex.usage & MTLTextureUsageShaderWrite ? rw : ro) addObject:e->tex]; break;
+                 case 'S': {
+-                    id<MTLSamplerState> state = e->smp ? [e->smp argumentSampler] : nil; if (e->smp && !state) return 0;
++                    id<MTLSamplerState> state = e->smp ? [e->smp argumentSampler] : nil; if (e->smp && !state) return ab_encode_reset(a);
+                     [a->enc setSamplerState:state atIndex:aid]; if (e->smp) [samplers addObject:e->smp]; break;
+                 }
+                 default: [a->enc setBuffer:e->buf offset:e->off atIndex:aid]; if (e->buf) [(r->kind == 'B' ? rw : ro) addObject:e->buf]; break;   // U, B: the dynamic offset is added in the shader

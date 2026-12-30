@@ -1,16 +1,13 @@
-//! Quality of service of the BUILD's worker threads.
+//! Quality of service of the BUILD's worker threads. The chain's pools compete with the app's UI thread for the same cores, so on Apple targets a build worker
+//! lowers its own QoS to `QOS_CLASS_UTILITY` at thread start. Timing only, never a result.
 //!
-//! The chain runs in the app's process: the stages' rayon pools and scoped threads compete with the UI thread for the same cores. On Apple targets a build worker therefore
-//! lowers its own QoS to `QOS_CLASS_UTILITY` at thread start, so the scheduler keeps the main thread's priority. This changes timing only, never a result.
+//! Only build workers call [`lower_worker_qos`], on their own thread: the thread that calls `ibuilder_run_chain` and every thread of the boot path are never
+//! touched, so the game does not inherit a lowered class. `DM_BUILD_QOS=off` turns it off.
 //!
-//! Only build workers call [`lower_worker_qos`], and only on their own thread (`pthread_set_qos_class_self_np`): the thread that calls `ibuilder_run_chain` and every thread
-//! of the boot path (stage 5, the game's own threads) are never touched, so the game does not inherit a lowered class. `DM_BUILD_QOS=off` in the process environment turns it off.
-//!
-//! **Build mode** (the build screen's "Mode": Cool / Fast; `fast_build` in the app settings, default off = Cool). Fast leaves the workers at the class of the thread that runs the chain, as
-//! before this module existed: the build runs on the performance cores again, faster and hotter, and the UI may lag. The FFI sets the mode from the setting at each run
-//! ([`set_fast_build`], [`record_caller_class`]) and again when the player changes it during a build. A worker that started under one mode moves to the other at its next [`follow`]: the app's
-//! translator and SPIRV-Cross callbacks call it before every call, so the shader translation (most of a build) follows within a shader; the other stages' workers keep the mode they
-//! started with until the next build. [`follow`] never touches a thread that did not start as a build worker (the boot path, the game's threads, a live translation).
+//! **Build mode** (the build screen's "Mode": Cool / Fast; `fast_build` in the app settings, default off = Cool). Fast leaves the workers at the class of the
+//! thread that runs the chain: the performance cores, faster and hotter. The FFI sets the mode at each run ([`set_fast_build`], [`record_caller_class`]) and
+//! when the player changes it during a build. A worker moves to the other mode at its next [`follow`], which the app's translator callbacks call before every
+//! shader; the other stages' workers keep theirs until the next build. [`follow`] never touches a thread that did not start as a build worker.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -270,9 +267,15 @@ pub fn log_line(stage: u32) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) static GENTLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn lowering_the_class_never_panics_and_is_repeatable() {
+        let _guard = super::GENTLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         super::lower_worker_qos();
         super::lower_worker_qos();
         assert_eq!(
@@ -284,6 +287,7 @@ mod tests {
     #[test]
     fn a_worker_follows_the_mode_and_other_threads_are_left_alone() {
         use super::*;
+        let _guard = GENTLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // a thread that never started as a build worker: follow() leaves it (the boot path, a live translation)
         std::thread::spawn(|| {
             set_fast_build(true);

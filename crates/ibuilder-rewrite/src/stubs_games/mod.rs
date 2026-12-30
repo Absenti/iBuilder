@@ -39,13 +39,16 @@ mod rsaga3;
 mod rtk14;
 mod ruina;
 mod skyrim;
+mod smo;
 mod sports;
 mod starfield;
 mod storm4;
 mod stormconn;
+pub(crate) mod swsh;
 mod tomodachi;
 mod torna;
 mod totk;
+mod totk_pick;
 mod ttyd;
 mod vc4;
 mod xc3;
@@ -72,6 +75,7 @@ pub struct GamePort {
 
 /// every ported game, in profile order (then the shared patch files)
 pub static PORTS: &[&GamePort] = &[
+    &smo::PORT_S1,
     &grime2::PORT,
     &skyrim::PORT,
     &cybersleuth::PORT,
@@ -81,6 +85,7 @@ pub static PORTS: &[&GamePort] = &[
     &storm4::PORT_EU,
     &xenox::PORT,
     &darksouls::PORT,
+    &swsh::PORT_SHIELD,
     &vc4::PORT,
     &tomodachi::PORT,
     &fe3h::PORT,
@@ -94,6 +99,7 @@ pub static PORTS: &[&GamePort] = &[
     &origami::PORT,
     &ff7::PORT,
     &mcd2::PORT,
+    &swsh::PORT,
     &pikmin4::PORT,
     &peacewalker::PORT_JP,
     &torna::PORT,
@@ -108,7 +114,9 @@ pub static PORTS: &[&GamePort] = &[
     &rtk14::PORT,
     &f0e0::PORT,
     &totk::PORT,
+    &totk::PORT_S2,
     &ocarina::PORT,
+    &smo::PORT_S2,
     &fefw::PORT,
     &starfield::PORT,
     &pokopia::PORT,
@@ -174,6 +182,13 @@ pub fn f32_bits(value: f64) -> u32 {
 /// `int.from_bytes(bytes.fromhex(hex), 'little')` of a word's 8 hex digits
 pub fn orig_word(hex: &str) -> u32 {
     u32::from_le_bytes(crate::matching::unhex(hex).try_into().unwrap())
+}
+
+/// the instruction word at `off`, or None outside the image
+pub(crate) fn u32_at(img: &[u8], off: i64) -> Option<u32> {
+    let o = usize::try_from(off).ok()?;
+    let bytes = img.get(o..o.checked_add(4)?)?;
+    Some(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 /// `struct.pack('<I', w).hex()`: the instruction word as the bytes of the module, in hex

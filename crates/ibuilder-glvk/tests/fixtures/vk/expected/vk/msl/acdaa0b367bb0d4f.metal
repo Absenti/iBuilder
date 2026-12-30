@@ -37,11 +37,11 @@ fragment vk_acdaa0b367bb0d4f_out vk_acdaa0b367bb0d4f(vk_acdaa0b367bb0d4f_in in [
     const device auto& e = *(const device Extra* )((const device char* )spvDescriptorSet0.e + spvDynamicOffsets[1]);
     vk_acdaa0b367bb0d4f_out out = {};
     float4 acc = float4(0.0);
-    for (int i = 0; i < 25; i++)
+    for (int i = 0; i < 25; i = int(uint(i) + uint(1)))
     {
         acc += spvDescriptorSet0.a[i].sample(s, in.uv);
     }
-    for (int i_1 = 0; i_1 < 10; i_1++)
+    for (int i_1 = 0; i_1 < 10; i_1 = int(uint(i_1) + uint(1)))
     {
         acc += b[i_1].sample(s, in.uv);
     }

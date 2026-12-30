@@ -1,0 +1,118 @@
+# iBuilderNX (Claude) 2026-12-24: a game shown at 40 fps by presentation alone (DM_FPS40_GENERIC) goes to 30 on a hot device and in Low Power Mode, not to its own one frame per vsync (60)
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3828,6 +3828,7 @@ static int display_mode(void) {   // present_cfg's choice, also before its first
+     if (g_hz >= 0) return g_display_mode;
+     const char *m = getenv("DM_PRESENT_INTERVAL"); return m ? !strcmp(m, "display") : dm_prof()->present_display;
+ }
++static int fps40_cap(void);
+ static int fps_present_cap(void) {
+     if (dm_fps_state || fps_high()) return fps_step_cap();
+     if (g_present_cap < 0) {
+@@ -3843,12 +3844,12 @@ static int fps_present_cap(void) {
+             g_present_cap=0;
+         }
+     }
+-    return g_present_cap;
++    return g_present_cap ? g_present_cap : fps40_cap();
+ }
+ // 0607: DM_FPS40_GENERIC=1 with DM_FPS_TARGET=40: 40 fps by presentation alone for a game that steps by the time that passed (nvn_fps40.h says which, and why not the others).
+ // Paced as a VRR rate of 40 (nvn_vrr_fps below): 25 ms a frame, three ticks of the 120 Hz link. The answer is re-read at most every 250 ms, so one frame's calls agree
+ static _Atomic int g_fps40_game = -1;   // -1 not decided, 0 never, 1 this game can take it
+-static _Atomic int g_fps40_rate; static _Atomic uint64_t g_fps40_at;
++static _Atomic int g_fps40_rate, g_fps40_cap; static _Atomic uint64_t g_fps40_at;
+ static int fps40_game(void) {   // whether this game can take it at all (decided once)
+     int g = atomic_load_explicit(&g_fps40_game, memory_order_relaxed);
+     if (__builtin_expect(g >= 0, 1)) return g;
+@@ -3878,15 +3879,16 @@ static int fps40_generic(void) {   // 40 while this game can take it and the scr
+     int hz = front_screen_capable_fps(); if (hz <= 0) hz = mtl_display_hz();
+     nvn_fps40_now n = { .window = mtl_has_window(), .link_pinned_60 = link_pin, .low_power = dm_low_power_now(), .screen_hz = hz,
+                         .movie = dm_movie_hz() != 0, .thermal = thermal_capped() };
+-    const char *why = nvn_fps40_now_refused(&n); int rate = why ? 0 : 40;
+-    atomic_store(&g_fps40_rate, rate); atomic_store(&g_fps40_at, now);
++    const char *why = nvn_fps40_now_refused(&n); int rate = why ? 0 : 40, cap = why ? nvn_fps40_refused_cap(&n) : 0;
++    atomic_store(&g_fps40_cap, cap); atomic_store(&g_fps40_rate, rate); atomic_store(&g_fps40_at, now);
+     static _Atomic(const char *) why_was = "";
+     if (atomic_exchange(&why_was, why) != why) {
+-        if (why) LOG("[nvn] DM_FPS40_GENERIC: %s, so the game's own present interval runs", why);
++        if (why) LOG("[nvn] DM_FPS40_GENERIC: %s, so %s", why, cap ? "30 fps by the present interval" : "the game's own present interval runs");
+         else LOG("[nvn] DM_FPS40_GENERIC: 40 fps, 25 ms a frame (%s)", n.window ? "three ticks of the 120 Hz display link" : "no window: the pacer's clock");
+     }
+     return rate;
+ }
++static int fps40_cap(void) { if (!fps40_game()) return 0; fps40_generic(); return atomic_load_explicit(&g_fps40_cap, memory_order_relaxed); }   // 0820: 30 while the device is hot or saves power, else 0
+ // The gearbox once a present, on the game's present thread (NVN's here, Vulkan's in hle_vk.m) with no lock of the graphics held: it makes the dock changes a sample decided, measures the GPU's share of the time, and says
+ // what a change gave: one line when it is made and one HEAT_AFTER_NS later, with what the GPU, the frame rate, the picture and the attachment traffic were before and are now
+ #define HEAT_AFTER_NS 10000000000ull
+diff --git a/dm/gfx/nvn/nvn_fps40.h b/dm/gfx/nvn/nvn_fps40.h
+--- a/dm/gfx/nvn/nvn_fps40.h
++++ b/dm/gfx/nvn/nvn_fps40.h
+@@ -11,8 +11,9 @@
+ // 25 ms (presentAfterMinimumDuration) and three ticks of the 120 Hz display link (nvn_mtl.m link_sync takes the 120 Hz link for it). Not for a game with a frame step
+ // state page (its stubs step it in whole vsyncs: 40 there is the 30 the loader already writes), an engine limit the host writes (it would keep its own 30 / 60 while the
+ // presents run at 40), a runtime frame-rate patch, 120 fps mode, or a game in present_interval game mode (fixed step: it would slow down). While the screen cannot show
+-// 40 evenly (below 120 Hz or not a multiple of it, Low Power Mode, DM_PRESENT_LINK=1), a movie plays (its pictures are paced for 30 / 60), or the thermal cap is on,
+-// the game's own present interval runs, as without the switch.
++// 40 evenly (below 120 Hz or not a multiple of it, DM_PRESENT_LINK=1) or a movie plays (its pictures are paced for 30 / 60), the game's own present interval runs, as
++// without the switch. On a hot device (the thermal cap) and in Low Power Mode it is 30 (0820): the game's own interval is one vsync there, so a player who had chosen 40
++// got 60 exactly when the device had to do less.
+ #ifndef NVN_FPS40_H
+ #define NVN_FPS40_H
+ #include <stddef.h>
+@@ -61,6 +62,9 @@ static inline const char *nvn_fps40_now_refused(const nvn_fps40_now *n) {
+     return NULL;
+ }
+ 
++// The cap presentation takes while 40 is refused: 30 where less was asked of the device than 40, 0 = the game's own present interval
++static inline int nvn_fps40_refused_cap(const nvn_fps40_now *n) { return !n->movie && (n->thermal || n->low_power) ? 30 : 0; }
++
+ // The rate presentation follows: 40, or 0 = the game's own present interval
+ static inline int nvn_fps40_generic_rate(const nvn_fps40_game *g, const nvn_fps40_now *n) {
+     return !nvn_fps40_generic_refused(g) && !nvn_fps40_now_refused(n) ? 40 : 0;
+diff --git a/dm/gfx/tests/t_fps40_generic.c b/dm/gfx/tests/t_fps40_generic.c
+--- a/dm/gfx/tests/t_fps40_generic.c
++++ b/dm/gfx/tests/t_fps40_generic.c
+@@ -36,6 +36,12 @@ int main(void) {
+     n = promo; n.link_pinned_60 = 1; CHECK("DM_PRESENT_LINK=1: refused", nvn_fps40_now_refused(&n));
+     n = promo; n.movie = 1; CHECK("a movie plays: refused", nvn_fps40_now_refused(&n));
+     n = promo; n.thermal = 1; CHECK("thermal cap: refused", nvn_fps40_now_refused(&n));
++    // 0820: what a refused 40 becomes. The game's own interval is 60 there, more than was asked for
++    n = promo; CHECK("40 shown: no cap", !nvn_fps40_refused_cap(&n));
++    n = promo; n.thermal = 1; CHECK("thermal cap: 30, not 60", nvn_fps40_refused_cap(&n) == 30);
++    n = promo; n.low_power = 1; CHECK("Low Power Mode: 30, not 60", nvn_fps40_refused_cap(&n) == 30);
++    n = promo; n.thermal = 1; n.movie = 1; CHECK("a movie on a hot device: its own rate", !nvn_fps40_refused_cap(&n));
++    n = promo; n.screen_hz = 60; CHECK("60 Hz screen: the game's own interval", !nvn_fps40_refused_cap(&n));
+     n = (nvn_fps40_now){0}; CHECK("headless: the pacer's clock holds 25 ms", nvn_fps40_generic_rate(&ok, &n) == 40);
+     n = (nvn_fps40_now){.movie = 1}; CHECK("headless with a movie: refused", !nvn_fps40_generic_rate(&ok, &n));
+     printf("t_fps40_generic: %d/%d checks passed\n", checks - fails, checks);
+diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
+--- a/dm/gfx/tests/t_nvn.c
++++ b/dm/gfx/tests/t_nvn.c
+@@ -558,6 +558,14 @@ int main(void) {
+       w.interval=0;
+       EXPECT("generic 40 with interval 0: still paced",0,present_unpaced(&w));
+       w.interval=2;
++      EXPECT("generic 40: no cap beside it",0,fps_present_cap());
++      { int was=g_heat.cap;g_heat.cap=1;g_fps40_at=0;   // 0820: hot, the player's 40 becomes 30, not the game's one frame per vsync (60)
++        EXPECT("generic 40 under the thermal cap: 30 fps",30,fps_present_cap());
++        EXPECT("... by the present interval: two vsyncs",2,present_itv(&w));
++        EXPECT("... and no 40 any more",0,nvn_vrr_fps());
++        g_heat.cap=was;g_fps40_at=0;
++        EXPECT("cooled: 40 again",40,nvn_vrr_fps());
++        EXPECT("... and no cap",0,fps_present_cap()); }
+       nvn_present_config(60,0);g_fps40_game=-1;g_fps40_at=0;
+       EXPECT("game mode (the game counts frames): no 40",0,nvn_vrr_fps());
+       EXPECT("game mode: the game's interval 2 stays",2,present_itv(&w));
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -491,7 +491,7 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ 
+ - **Symptom:** a game the frame step holds at 60 that cannot keep 60 drops to 30 (33.3 ms), though a 120 Hz screen could show 40 evenly (25 ms, three refreshes). `DM_FPS_TARGET=40` was refused (`must be 0, 30 or 60`).
+ - **Cause:** the frame step handed the game whole vsyncs of 1/60 s (state `+0x20`), and the host counted its holds in them; 25 ms is 1.5 vsyncs. A game that steps by a float ratio can take any step, but its stub divided by 60.
+-- **Fix:** a frame-step stub that accepts ticks of 1/120 s divides by the step's unit at state `+0x38` (`120` = ticks of 1/120 s; `0`, as every other page has it, = 60) and declares the `FRAME_STEP_120` capability. The loader writes `120` at `+0x38` at every start (fixed for the run, so a step and its unit never come from two decisions) and accepts `DM_FPS_TARGET=40` (else 40 holds 30 with a red line); `settings.tsv` offers 40 only with `fixups:FRAME_STEP_120`, and iOS `LauncherSettings.swift` (`offeredOptions`) hides 40 on `< 120 Hz` screens and in Low Power Mode just as it hides 120. The host (`hle_nvn.c` `fstep_t120`) counts steps and holds in 1/120 s ticks at every cap (`2 / 3 / 4` at `60 / 40 / 30`), and `nvn_fstep.t120` scales all vsync-based margins and limits (`FSTEP_LATE`, `FSTEP_SHORT_MAX`, `FSTEP_DEBT_MAX`, `FSTEP_GPU_IDLE`, `smax`, `ceil` slack) to keep the same real time, moving holds by whole vsyncs (2 ticks) at 60 and 30 and by 1 tick at 40 (`3` or `4`, never `5`). 40 requires a screen capable of a multiple of 120 Hz (`front_screen_capable_fps`, preserving the native rate across Mac fullscreen `front_screen_match` switches during movies), no Low Power Mode, and no explicit `DM_PRESENT_LINK=1` (`fps40_refused`): elsewhere, and under the thermal cap, the cap holds 30 with a log line; movies still decide by their picture rate (`nvn_fstep_cap`). When the cap is 40 (`mtl_fps_target() == 40`), `nvn_mtl.m` `link_sync` automatically runs the display link at 120 Hz (`want = 2`, calling `front_screen_match(120)`), the acquire waits 3 ticks (rounded up on a 60 Hz link while switching, never 1), and the display-link callback holds each 25 ms present for its 3 ticks ([Queued frames wait for the frame's display-link ticks](#queued-frames-wait-for-the-frames-display-link-ticks)).
++- **Fix:** a frame-step stub that accepts ticks of 1/120 s divides by the step's unit at state `+0x38` (`120` = ticks of 1/120 s; `0`, as every other page has it, = 60) and declares the `FRAME_STEP_120` capability. The loader writes `120` at `+0x38` at every start (fixed for the run, so a step and its unit never come from two decisions) and accepts `DM_FPS_TARGET=40` (else 40 holds 30 with a red line); `settings.tsv` offers 40 only with `fixups:FRAME_STEP_120` (a game in `present_interval display` without a frame step can take 40 by presentation alone with `DM_FPS40_GENERIC=1`, `nvn_fps40.h`; hot or in Low Power Mode it is shown at 30, as the frame step's 40 is), and iOS `LauncherSettings.swift` (`offeredOptions`) hides 40 on `< 120 Hz` screens and in Low Power Mode just as it hides 120. The host (`hle_nvn.c` `fstep_t120`) counts steps and holds in 1/120 s ticks at every cap (`2 / 3 / 4` at `60 / 40 / 30`), and `nvn_fstep.t120` scales all vsync-based margins and limits (`FSTEP_LATE`, `FSTEP_SHORT_MAX`, `FSTEP_DEBT_MAX`, `FSTEP_GPU_IDLE`, `smax`, `ceil` slack) to keep the same real time, moving holds by whole vsyncs (2 ticks) at 60 and 30 and by 1 tick at 40 (`3` or `4`, never `5`). 40 requires a screen capable of a multiple of 120 Hz (`front_screen_capable_fps`, preserving the native rate across Mac fullscreen `front_screen_match` switches during movies), no Low Power Mode, and no explicit `DM_PRESENT_LINK=1` (`fps40_refused`): elsewhere, and under the thermal cap, the cap holds 30 with a log line; movies still decide by their picture rate (`nvn_fstep_cap`). When the cap is 40 (`mtl_fps_target() == 40`), `nvn_mtl.m` `link_sync` automatically runs the display link at 120 Hz (`want = 2`, calling `front_screen_match(120)`), the acquire waits 3 ticks (rounded up on a 60 Hz link while switching, never 1), and the display-link callback holds each 25 ms present for its 3 ticks ([Queued frames wait for the frame's display-link ticks](#queued-frames-wait-for-the-frames-display-link-ticks)).
+ - **Check:** `test_frame_ratio_stub.py` (stub run natively at 2 / 3 / 4 ticks, without a unit, at target 0 and undecided step), `t_fstep` (40 holds 3, falls back to 4 and returns, hitch payback, 60/30 even holds, idle GPU / unpaced probe / fine mode in ticks, cap transitions, `nvn_fgpu` slots), `t_link_ticks` (acquire at 40 on 120/60 Hz links, screen / ProMotion capable / Low Power Mode / `DM_PRESENT_LINK=1` checks), `t_present_rescue` (`link_sync` auto-120 Hz at 40 and movie return), `t_nvn`, `t_nro`, `test_settings.py`.
+ - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate) ([PR #2840](https://github.com/seedds/nxnative/pull/2840)): game speed 0.995–1.001 at 40 headless on an M3 Max, steady audio, matching camera turn distance; on an iPhone (A20 Pro, 120 Hz, handheld, render scale 0.33, earlier fork base, single 10-min run per target), 39.4 fps on screen (96 % at 25 ms, game time 1.000, thermal fair) vs 34.5 fps at 60 (72 % at 33.3 ms, thermal serious at 444 s). Open: 120 Hz Mac window/fullscreen run, iPhone run on current `main`, and the truncating ratio reader at `main+0xa682ec`.
+ 

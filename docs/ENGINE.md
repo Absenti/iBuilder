@@ -138,7 +138,7 @@ The host reads `DM_*` environment variables. On the phone they go in a game's `D
 
 | variable | default | meaning |
 |---|---|---|
-| `DM_PSO_PREPARE_PERCENT=<1..100>` | 100 | share of the prewarm lists built before the first frame (0412) |
+| `DM_PSO_PREPARE_PERCENT=<1..100>` | 100 | share of the prewarm lists built before the first frame (0412); the app sets it from « Préparation des pipelines »: Base (default) = about the first 500 lines and no shader pair, Rien = `DM_PSO_PREPARE=0`, Tout = 100 and `DM_PSO_PREBUILD_HEAD=all` when the hybrids are on |
 | `DM_PSO_PREPARE_TAIL=0\|user` | on | with a percentage below 100: `0` leaves the rest to on-demand builds, `user` builds this device's rows only |
 | `DM_PSO_USER_FIRST=0` | on | old list order instead of the learned list first (0413) |
 | `DM_PSO_TAIL_THREADS=<1..8>` | 2 | workers of the prewarm tail (0545); `1` with `DM_PSO_TAIL_QOS=utility` is the serial tail of 0412 / 0415 |
@@ -150,7 +150,7 @@ The host reads `DM_*` environment variables. On the phone they go in a game's `D
 | `DM_MTL_OPT_SIZE=0` | on | compile libraries from source at the Default level, as before 0535 (also the GL / Vulkan layers' source mode, 0538; A/B only: the app's warm-up compiles for size, so its cache entries are then not used) |
 | `DM_PSO_MTL4=0` | per game | use the MTLDevice path instead of Metal 4 pipelines |
 | `DM_PROF_TEX_BC_CPU=1` | set by the chain on a GPU without BC textures | accepted, no longer needed since 0510: the no-BC path turns itself on on such a GPU |
-| `DM_NO_BC_ASTC=all\|bc1\|0` | `all` | without BC: BC1, BC2 and BC3 stored as ASTC 4x4; `bc1` BC1 only; `0` every BC format decompressed (0511) |
+| `DM_NO_BC_ASTC=all\|bc123\|bc1\|0` | `all` | without BC: BC1, BC2, BC3 and BC7 stored as ASTC 4x4; `bc123` BC1-3 only (BC7 decompressed); `bc1` BC1 only; `0` every BC format decompressed (0511, 0899) |
 | `DM_NO_BC_GPU=0` | on | without BC: deswizzle and decode / transcode every BC texture on the CPU, as before 0510 (the reference) |
 | `DM_TEST_NO_BC=1` | off | test switch: take the no-BC path on a GPU that has BC (the Mac), the only way to run it without an A14-A16 device |
 | `DM_MEM_PRESSURE=0` | on | no memory-pressure trim (0512); `DM_MEM_TRIM=<frame>:<tier>,...` and `DM_MEM_HEADROOM=<MB>` are its test switches |
@@ -177,18 +177,22 @@ key `tex_bc_cpu`):
 
 - the path turns itself on when `supportsBCTextureCompression` is false (0510). `tex_bc_cpu` and the app's
   `DM_PROF_TEX_BC_CPU=1` are accepted and no longer needed;
-- BC1, BC2 and BC3 2D textures are stored as ASTC 4x4, a quarter of the memory of RGBA8 (0511): the GPU deswizzles the
-  blocks and the kernel `bca` transcodes each BC block into one ASTC block at upload (byte-identical to the C
-  reference `nvn_bc2astc.c`, which the CPU paths use). A block with varying alpha keeps four alpha levels; the fork
-  measured 39.7 dB alpha PSNR over Metroid Dread's BC3 textures;
+- BC1, BC2, BC3 and BC7 2D textures are stored as ASTC 4x4, a quarter of the memory of RGBA8 (0511, 0899): the GPU
+  deswizzles the blocks and the kernel `bca` transcodes each BC block into one ASTC block at upload (byte-identical to
+  the C reference `nvn_bc2astc.c`, which the CPU paths use). A BC2/BC3 block with varying alpha keeps four alpha levels
+  (the fork measured 39.7 dB alpha PSNR over Metroid Dread's BC3 textures); BC7 keeps its own endpoints and weights in
+  modes 4–6 and in the 30 matching two-subset shapes of modes 1, 3 and 7, and refits the rest (~41 dB on Pokémon
+  Legends: Z-A blocks);
 - BC4 / BC5 (and BC1-3 with `DM_NO_BC_ASTC=bc1` or `0`) are decompressed on the GPU at upload by the kernel `bcd`
-  (0510); BC6H / BC7, 3D, sparse-pool and linear textures and buffer-to-texture copies on the CPU (0410 / 0411);
+  (0510); BC6H (and BC7 with `DM_NO_BC_ASTC=bc123` / `bc1` / `0`), 3D, sparse-pool and linear textures and
+  buffer-to-texture copies on the CPU (0410 / 0411);
 - the upload batch then runs zero fills, the GPU jobs and the copies in that order, with encoder barriers;
 - 0512 trims caches when memory runs short (on every device, not only these).
 
 On a GPU with BC none of this code is reached (the `t_bc_astc` test runs it with the path off). Nothing of it has run
 on an A14-A16 device yet: the tests run it on the Mac with `DM_TEST_NO_BC=1`. To compare on a device, set
-`DM_NO_BC_ASTC=0` (decompressed) or `DM_NO_BC_GPU=0` (all on the CPU, the old path) in the game's `env.txt`.
+`DM_NO_BC_ASTC=bc123` (BC7 decompressed only), `DM_NO_BC_ASTC=0` (all decompressed) or `DM_NO_BC_GPU=0` (all on the CPU,
+the old path) in the game's `env.txt`.
 The fork's per-game BC3 keep table, its Vulkan-layer BC storage and its benchmark on game data were not ported.
 
 ## Suspend and resume

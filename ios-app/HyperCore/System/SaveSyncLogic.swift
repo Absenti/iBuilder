@@ -96,11 +96,18 @@ enum SaveSyncLogic {
         return id.isEmpty ? nil : id
     }
 
-    /// At most `manifestsPerTitle` sidecars of the title, newest first (the file name starts with the date).
-    static func newestManifests<T>(_ items: [T], titleID: String, relOf: (T) -> String) -> [T] {
-        let mine = items.filter { isManifestFile(relOf($0), titleID: titleID) }
-        let name: (T) -> String = { ((relOf($0) as NSString).lastPathComponent) }
-        return Array(AutoSaveSyncLogic.newestBackupFirst(mine, nameOf: name).prefix(manifestsPerTitle))
+    /// The newest sidecars of the title (the file name starts with the date), at least the last of every device: each names them after its own clock, and three
+    /// older ones of a device further east hid the newest.  Not those a device sent while its date was ahead (players move it for some games): they would stay
+    /// the newest for months.  A day more than now, for the time zones.
+    static func newestManifests<T>(_ items: [T], titleID: String, now: Date = Date(), relOf: (T) -> String) -> [T] {
+        let ahead = now.addingTimeInterval(2 * 86_400).formatted(.iso8601.year().month().day())
+        let mine = items.filter { isManifestFile(relOf($0), titleID: titleID) && (relOf($0) as NSString).lastPathComponent < ahead }
+        func name(_ item: T) -> String { (relOf(item) as NSString).lastPathComponent }
+        var devices = Set<String>(), lasts: [T] = [], others: [T] = []
+        for item in AutoSaveSyncLogic.newestBackupFirst(mine, nameOf: name) {
+            if devices.insert(name(item).components(separatedBy: "(").last ?? "").inserted { lasts.append(item) } else { others.append(item) }
+        }
+        return lasts + others.prefix(max(0, manifestsPerTitle - lasts.count))
     }
 
     // MARK: Verdict
@@ -123,10 +130,10 @@ enum SaveSyncLogic {
         return .unknown
     }
 
-    /// The newest sidecar, from another install, that is `.newer` than the device's save; nil when none is.
-    static func newestNewer(_ manifests: [Manifest], local: [String: String], localChangedAt: Date?, ownDeviceID: String) -> Manifest? {
+    /// The newest sidecar, from another install, that is `.newer` than the device's save; nil when none is.  A save dated in the future says nothing of its age.
+    static func newestNewer(_ manifests: [Manifest], local: [String: String], localChangedAt: Date?, ownDeviceID: String, now: Date = Date()) -> Manifest? {
         manifests
-            .filter { $0.deviceID != ownDeviceID && verdict(local: local, localChangedAt: localChangedAt, remote: $0) == .newer }
+            .filter { $0.deviceID != ownDeviceID && $0.savedAt <= now.timeIntervalSince1970 + SaveVault.clockSlack && verdict(local: local, localChangedAt: localChangedAt, remote: $0) == .newer }
             .max { $0.savedAt < $1.savedAt }
     }
 

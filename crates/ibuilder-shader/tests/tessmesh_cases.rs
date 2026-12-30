@@ -226,3 +226,37 @@ fn to_stage_over_a_real_build_matches_the_python() {
         &bad[..bad.len().min(10)]
     );
 }
+
+/// A build with the minifier composes from minified sources: every pair that composes plain composes minified too, into the same program
+#[test]
+fn a_mesh_library_composes_from_minified_sources_as_from_plain_ones() {
+    use ibuilder_shader::finish::mesh::compose;
+    use ibuilder_shader::minify::minify_msl;
+    let Some(cases) = cases() else { return };
+    let mut composed = 0;
+    for (n, c) in cases.iter().enumerate() {
+        if c["step"] != "mesh_compose" {
+            continue;
+        }
+        let (vs, gs) = (c["in"].as_str().unwrap(), c["args"]["gs"].as_str().unwrap());
+        let reads: Vec<i64> = c["args"]["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap())
+            .collect();
+        // a mutated case with a blank line in a struct gets no wide lines (the Python's rule, not one the translator's sources meet); the minifier takes the line away
+        if vs.contains("\n\n};") {
+            continue;
+        }
+        let Ok(plain) = compose(vs, gs, &reads) else {
+            continue;
+        };
+        let small = compose(&minify_msl(vs), &minify_msl(gs), &reads)
+            .unwrap_or_else(|e| panic!("case #{n}: {e}"));
+        assert_eq!(minify_msl(&small), minify_msl(&plain), "case #{n}");
+        composed += 1;
+    }
+    eprintln!("{composed} mesh libraries composed from minified sources");
+    assert!(composed > 0);
+}

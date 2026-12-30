@@ -36,17 +36,24 @@ fn decl_line<'a>(c: &mut Cur<'a>, ty: &str, pieces: &[&str]) -> Option<&'a str> 
     Some(n)
 }
 
-/// `int (\w+) = as_type<int>\(<src_name>\) << (\d+);\s*` -> (name, digits)
+/// `int (\w+) = as_type<int>\(<src_name>\) << (\d+);\s*` -> (name, digits), the shift plain or wrapped (`int(uint(..) << uint(..))`)
 fn shift_line<'a>(c: &mut Cur<'a>, src_name: &str) -> Option<(&'a str, &'a str)> {
     if !c.lit("int ") {
         return None;
     }
     let n = c.word()?;
-    if !(c.lit(" = as_type<int>(") && c.lit(src_name) && c.lit(") << ")) {
+    if !c.lit(" = ") {
+        return None;
+    }
+    let wrapped = c.lit("int(uint(");
+    if !(c.lit("as_type<int>(") && c.lit(src_name)) {
+        return None;
+    }
+    if !c.lit(if wrapped { ")) << uint(" } else { ") << " }) {
         return None;
     }
     let d = c.digits()?;
-    if !c.lit(";") {
+    if !c.lit(if wrapped { "));" } else { ";" }) {
         return None;
     }
     c.ws0();
@@ -59,6 +66,16 @@ fn shl_value(digits: &str) -> Option<i64> {
     if n >= 63 { None } else { Some(1i64 << n) }
 }
 
+/// `int (\w+) = <name> + 1;\s*`, the sum plain or wrapped -> name
+fn plus_one_line<'a>(c: &mut Cur<'a>, name: &str) -> Option<&'a str> {
+    let mut plain = *c;
+    if let Some(n) = decl_line(&mut plain, "int", &[name, " + 1;"]) {
+        *c = plain;
+        return Some(n);
+    }
+    decl_line(c, "int", &["int(uint(", name, ") + uint(1));"])
+}
+
 /// FIRST_STORE at `p` (the start of its first `float`) -> (end of the match, the shift's digits, the guard variable)
 fn first_store_1d(src: &str, p: usize) -> Option<(usize, &str, &str)> {
     let mut c = Cur::at(src, p);
@@ -66,7 +83,7 @@ fn first_store_1d(src: &str, p: usize) -> Option<(usize, &str, &str)> {
     let g2 = float_line(&mut c, "gl_LocalInvocationID.x")?;
     let (g3, d4) = shift_line(&mut c, g1)?;
     let g5 = decl_line(&mut c, "int", &["~as_type<int>(", g2, ");"])?;
-    let g6 = decl_line(&mut c, "int", &[g5, " + 1;"])?;
+    let g6 = plus_one_line(&mut c, g5)?;
     let g7 = decl_line(&mut c, "bool", &[g6, " != ", g3, ";"])?;
     Some((c.i, d4, g7))
 }
@@ -81,11 +98,11 @@ fn first_store_2d(src: &str, p: usize) -> Option<(usize, &str, &str, String)> {
     let g5 = float_line(&mut c, "gl_WorkGroupID.z")?;
     let (g6, d7) = shift_line(&mut c, g1)?;
     let g8 = decl_line(&mut c, "int", &["~as_type<int>(", g2, ");"])?;
-    let g9 = decl_line(&mut c, "int", &[g8, " + 1;"])?;
+    let g9 = plus_one_line(&mut c, g8)?;
     let g10 = decl_line(&mut c, "bool", &[g9, " != ", g6, ";"])?;
     let (g11, d12) = shift_line(&mut c, g4)?;
     let g13 = decl_line(&mut c, "int", &["~as_type<int>(", g3, ");"])?;
-    let g14 = decl_line(&mut c, "int", &[g13, " + 1;"])?;
+    let g14 = plus_one_line(&mut c, g13)?;
     let g15 = decl_line(&mut c, "bool", &[g14, " == ", g11, ";"])?;
     let g16 = decl_line(&mut c, "bool", &["!", g10, ";"])?;
     let g17 = decl_line(&mut c, "bool", &[g15, " && ", g16, ";"])?;

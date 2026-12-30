@@ -1,8 +1,6 @@
-//! Everything the chain decides about a game's runtime profile and address space around the stage workers: the modules the profile loads, the first-boot heap
-//! sizing (`presize_heap`, trap 46), the engine's heap check done by the phone's own last boot (`apply_heap_check`, GAME-APP.md §8.9, with the engine's
-//! `heap_signals` / `depth_signal`), the alias region sized from the address space (trap 47), the address-space check (trap 44), the save and temp folders the
-//! engine aborts without (trap 32), the share of the pipeline prewarm built before the first frame (about 500 lines, `DM_PSO_PREPARE_PERCENT`), the previous build's
-//! leftovers (trap 39) and the per-game icon.
+//! A game's runtime profile and address space around the stage workers: the modules the profile loads, the first-boot heap (`presize_heap`), the heap check
+//! done by the last boot (`apply_heap_check`), the alias region (`set_alias_size`), the save, temp and font folders, the pipeline prewarm's share before the
+//! first frame, the previous build's leftovers and the game's name and icon.
 
 use crate::ctx::Ctx;
 use crate::tsv::{Game, game_table_dir, last_guest_run, profile_hex, table_int};
@@ -68,11 +66,51 @@ pub fn profile_modules(ctx: &Ctx) -> Option<String> {
 /// all of them: Mario Kart 8 Deluxe 1.0.0 has subsdk1 to subsdk4, its updates do not. When `dir` holds exactly the modules of one `build` row, they are the list (in the
 /// `modules` row's order, like the engine's `build_modules`); anything else keeps the whole row, so a module that is really missing is still reported.
 pub fn profile_modules_in(ctx: &Ctx, dir: &Path) -> Option<String> {
+    // a list made for a version the table was not brought up on stands as it is, one of its modules missing from `dir` included
+    if let Some(fitted) = ctx
+        .cfg
+        .get("profile")
+        .zip(ctx.title_id())
+        .and_then(|(p, tid)| fitted_modules(Path::new(p), &tid))
+    {
+        return Some(fitted);
+    }
     let all = profile_modules(ctx)?;
     let text = read_text(&table_dir(ctx, &ctx.title_id()?)?.join("game.tsv")).ok()?;
     Some(version_modules(&text, &all, |m| {
         is_file(&dir.join(m)) || is_file(&dir.join(format!("{m}.fixups.tsv")))
     }))
+}
+
+/// The note a profile.tsv carries above its `modules` row when stage 0 made that list for the version it read, one the game's table was not brought up on
+/// (`ibuilder_profile::derive`).  The boot and a re-assembly read it there: the table's own row still lists what this version does not ship.
+pub const FITTED_MODULES_NOTE: &str = "# the modules of this version, not the table's list:";
+
+/// The `modules` row of `profile` when it is title `tid`'s and carries [`FITTED_MODULES_NOTE`].
+fn fitted_modules(profile: &Path, tid: &str) -> Option<String> {
+    let text = read_text(profile).ok()?;
+    let row = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('\t'))
+            .map(str::trim)
+    };
+    (text.lines().any(|l| l == FITTED_MODULES_NOTE) && row("title_id")?.eq_ignore_ascii_case(tid))
+        .then(|| row("modules").map(str::to_string))?
+}
+
+/// `profile` (a rendered profile.tsv) with `modules` as its `modules` row, under [`FITTED_MODULES_NOTE`].
+pub fn with_fitted_modules(profile: &str, modules: &str) -> String {
+    profile
+        .lines()
+        .filter(|l| *l != FITTED_MODULES_NOTE)
+        .map(|l| {
+            if l.starts_with("modules\t") {
+                format!("{FITTED_MODULES_NOTE}\nmodules\t{modules}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect()
 }
 
 fn version_modules(game_tsv: &str, all: &str, present: impl Fn(&str) -> bool) -> String {
@@ -162,9 +200,8 @@ pub fn heap_signals(log: &str, g: &Game) -> Result<BTreeMap<String, (String, Str
     Ok(out)
 }
 
-/// The largest heap a run's log shows refused for want of room. Not one above the game's memory `pool` (0: not known): the console refuses it too, whatever the heap region. Donkey Kong
-/// Country: Tropical Freeze and Metroid Prime Remastered find their heap by a binary search up to 6 GB. Nor one the game got over, with a later heap of half of it at least; what is left
-/// after a game went down to the few MB of a heap region too small is no such answer.
+/// The largest heap a run's log shows refused for want of room. Not one above the game's memory `pool` (0: not known): the console refuses it too (Tropical
+/// Freeze and Metroid Prime Remastered search their heap up to 6 GB). Nor one the game got over, with a later heap of half of it at least.
 fn refused_heap(log: &str, pool: i128) -> Option<i128> {
     let mut refused: Vec<i128> = Vec::new();
     for line in log.lines() {
@@ -187,10 +224,9 @@ const PRESIZED_ALIAS: &str = "# first boot heap (this device): mem_alias ";
 /// The heap region of a provisional profile with virtual address memory (guess.rs): what a game that sets no heap is left.
 const SMALLEST_HEAP: i128 = 0x800_0000;
 
-/// The way back from [`presize_heap`]: with little address space it gives the heap region the whole pool, out of the alias region, to a game whose `main` only MAY set a heap.
-/// Dying Light sets none: it reserves 8 GB in the alias region, stopped in its static constructors on the 1.25 GB left, at every boot, with a 3.25 GB heap region nobody used.
-/// `(mem_alias, why)` when such a boot crashed or ran past its alias region with room to spare in the heap region. Once: after a `heap check` note on the alias region the
-/// split follows what the game asked for (`SetHeapSize OOM`), and does not swing back.
+/// The way back from [`presize_heap`]: a game whose `main` only MAY set a heap got the whole pool as heap region, out of the alias region; Dying Light sets
+/// none and died at every boot on the alias region left. `(mem_alias, why)` when such a boot crashed or ran past its alias region with room to spare in the
+/// heap region. Once only: after a `heap check` note the split follows what the game asked for.
 fn spare_heap(run: &str, table: &str) -> Option<(String, String)> {
     let checked = "# heap check (this device): mem_alias ";
     if !table.lines().any(|l| l.starts_with(PRESIZED_ALIAS))
@@ -346,9 +382,9 @@ fn cap_note_sizes(note: &str) -> Option<(f64, f64)> {
     Some((top.parse().ok()?, region.parse().ok()?))
 }
 
-/// Takes back a 1 GB `stdalloc_cap` the heap check set by comparing a run's alias region with the profile's size instead of the one the run had (versions up to 0.2.4): its
-/// note says more was used than the region holds, or the last boot had a larger region than the one compared, where that cap has no use. Only the value the heap check itself wrote goes, with its note: a cap from
-/// the game's table or set by hand stays. A cap still needed comes back with the next run that fills its region. True when it went.
+/// Takes back a 1 GB `stdalloc_cap` that the heap check of versions up to 0.2.4 set by comparing a run with the wrong alias region. Only the value the heap
+/// check itself wrote goes, with its note: a cap from the game's table or set by hand stays, and one still needed comes back with the next run that fills its
+/// region. True when it went.
 fn drop_mistaken_stdalloc_cap(ctx: &Ctx, tid: &str, run: &str) -> bool {
     let pdir = ctx.docs.derived_dir(tid);
     let gtsv = pdir.join("game.tsv");
@@ -417,9 +453,9 @@ fn put_table(ctx: &Ctx, pdir: &Path, tid: &str, before: &str, lines: &[&str], wh
     true
 }
 
-/// Takes back a heap region the heap check made for a request above the game's memory pool (versions up to 0.2.6, see [`refused_heap`]): Tropical Freeze and Metroid Prime Remastered
-/// reserved about 6 GB of addresses instead of 4 from their second boot on, more than an iPhone without the memory entitlements has. The row takes the value it had: an earlier note's, else the table's
-/// it was copied from. A region still needed comes back with the next run. True when something went.
+/// Takes back a heap region the heap check made for a request above the game's memory pool (versions up to 0.2.6, see [`refused_heap`]): it reserved about 6 GB
+/// of addresses instead of 4, more than an iPhone without the memory entitlements has. The row takes the value it had: an earlier note's, else the table's it
+/// was copied from. True when something went.
 fn drop_mistaken_heap_region(ctx: &Ctx, tid: &str) -> bool {
     let pdir = ctx.docs.derived_dir(tid);
     let mut done = false;
@@ -505,18 +541,25 @@ pub(crate) fn render_profile(ctx: &Ctx, pdir: &Path, tid: &str) -> Result<(), St
         .get("profile")
         .map(PathBuf::from)
         .ok_or("no profile in the config")?;
+    // the list made for this version goes with it through a corrected table (the heap check's), not into a pack's, which is its publisher's
+    let fitted = fitted_modules(&profile, tid).filter(|_| !crate::profilepack::placed_in(pdir));
     ctx.adapters
         .profile
         .render(&ctx.view(), tid, &profile)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(modules) = fitted {
+        let text = read_text(&profile).map_err(|e| e.to_string())?;
+        write_atomic(&profile, with_fitted_modules(&text, &modules).as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
-/// `presize_heap`: before a game's FIRST boot on this device, its heap region is sized for the largest heap ANY game can ask for: its application pool (a heap
-/// comes out of the pool, so no SetHeapSize can be larger). The provisional profile's layout gave the heap 128 MB and a large alias region; a game that sets a big
-/// heap (South Park: 3.14 GB) stopped on `SetHeapSize OOM` at its first boot and played only after the heap check fixed the profile at the next launch. With room in
-/// the address space (an iPhone on iOS 27 leaves ~64 GB in one hole) the block grows around the alias region the profile has, so a game that maps its memory instead
-/// (Unity) keeps every byte it had; without that room, only a game whose survey found `main sets a heap` gets the heap region out of the alias region (`spare_heap` gives it back when the boot shows no use for it). Only for a
-/// provisional profile, only when no boot of the game has been seen and no heap check ran (trap 46). Returns {key: value} set.
+/// Before a game's FIRST boot on this device, its heap region is sized for the largest heap it can ask for: its application pool. With the provisional 128 MB,
+/// a game that sets a big heap (South Park: 3.14 GB) stops on `SetHeapSize OOM`. With room in the address space the block grows around the alias region (a game
+/// that maps its memory, Unity, keeps all of it); without, only a game whose survey found `main sets a heap` gets the heap region out of the alias region
+/// (`spare_heap` gives it back when unused).
+/// Only for a provisional profile, with no boot of the game seen and no heap check run (trap 46). Returns {key: value} set.
 pub fn presize_heap(ctx: &Ctx) -> BTreeMap<String, i128> {
     let none = BTreeMap::new();
     let Some(tid) = ctx.title_id() else {
@@ -608,9 +651,8 @@ pub fn presize_heap(ctx: &Ctx) -> BTreeMap<String, i128> {
         .collect()
 }
 
-/// Removes an orphan `Documents/profile-derived/<tid>/game.tsv` left by an older build that copied the bundled table on a clean boot without any
-/// heap-check signal. Only deletes the copy when it is byte-for-byte identical to `dm/games/<tid>/game.tsv` in the bundle and carries no `# heap check`
-/// note, leaving any table with real signals, user edits, unknown games, or sibling files (such as `shader_map.tsv`) untouched.
+/// Removes a `Documents/profile-derived/<tid>/game.tsv` that an older build copied from the bundle without any heap-check signal: only when it is
+/// byte-for-byte the bundled table and carries no `# heap check` note.
 pub fn prune_orphan_derived_table(ctx: &Ctx) -> bool {
     let Some(tid) = ctx.title_id() else {
         return false;
@@ -645,11 +687,9 @@ pub fn prune_orphan_derived_table(ctx: &Ctx) -> bool {
     true
 }
 
-/// `apply_heap_check`: the engine's heap check, done by the boots themselves (docs/GAME-APP.md §8.9). The NSP script on a Mac boots a game with a provisional profile
-/// until its first heap request and turns what the host logs into profile keys (mem_alias / mem_reserve when the heap did not fit, app_pool for a Unity game with no
-/// heap, depth_mode). Here the phone's own last boot of the game is that run: if its guest log has a signal the profile does not already follow, the derived profile
-/// (`Documents/profile-derived/<id>/game.tsv`) takes the keys, under a `# heap check` note, and profile.tsv is rendered again, so the next boot has the layout the game
-/// asked for. Returns the keys it changed ({} for none).
+/// The engine's heap check, done by the boots themselves (docs/GAME-APP.md §8.9): if the last boot's guest log has a signal the profile does not follow yet
+/// (the heap did not fit, a Unity game with no heap, the depth mode), the derived profile (`Documents/profile-derived/<id>/game.tsv`) takes the keys under a `#
+/// heap check` note and profile.tsv is rendered again. Returns the keys it changed ({} for none).
 pub fn apply_heap_check(ctx: &Ctx) -> BTreeMap<String, String> {
     let none = BTreeMap::new();
     let Some(tid) = ctx.title_id() else {
@@ -780,13 +820,12 @@ pub fn apply_heap_check(ctx: &Ctx) -> BTreeMap<String, String> {
 
 // ---- the address space -----------------------------------------------------------------------------------------------------------------
 
-/// `set_alias_size`: the alias region sized from the address space this launch has, not only from the profile (trap 47). On a Switch it is 64 GB and games lay their
-/// own regions out for that much; an iPhone used to leave an app ~4 GB of addresses, so the engine gives it the profile's (4.375 GB for a provisional one), and a
-/// game that reserves more address space than that gets nothing back and writes through the failure (South Park: The Fractured but Whole: an 8 GB region in its static
-/// constructors, `CRASH sig=11 addr=0x20000ffff`). On iOS 27 an app has ~64 GB in one hole below 2^39: DM_ALIAS_SIZE (hle_svc.c, an engine switch) makes the alias
-/// region up to 48 GB of it, keeping 12 GB beside the block. Addresses only: the memory pool still bounds what is mapped. Not when the block was taken at launch
-/// (DM_AS_AT: its size is fixed) or the switch is set, nor for a game without virtual address memory, which maps nothing there: it would only cost the stack region the room the engine
-/// grows it into (GRID Autosport's 256 MB were full). A region the hole cannot hold whole is made smaller: the engine tells such a game the console's size whatever it backs.
+/// The alias region sized from the address space this launch has, not only from the profile (trap 47): it is 64 GB on a Switch, and a game that reserves more
+/// than the profile's gets nothing back and writes through the failure (South Park: The Fractured but Whole). On iOS 27 an app has ~64 GB in one hole:
+/// DM_ALIAS_SIZE takes up to 48 GB of it, keeping 12 GB beside the block. Addresses only: the memory pool still bounds what is mapped. A region the hole cannot
+/// hold whole is made smaller.
+/// Not when the block was taken at launch (DM_AS_AT: fixed size) or the switch is set, nor for a game without virtual address memory: it maps nothing there,
+/// and its stack region would lose the room it grows into (GRID Autosport).
 pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
     if ctx.env.truthy("DM_AS_AT") || ctx.env.truthy("DM_ALIAS_SIZE") {
         return None;
@@ -863,10 +902,9 @@ fn boots_arm32(ctx: &Ctx) -> bool {
     crate::sys::vm::flat_is_arm32(&active_flat(ctx))
 }
 
-/// Titles whose alias region `set_alias_size` leaves at the profile's size from their first boot. Mario Kart World (0400C3F00006E000) uses ~2.5 GB of its alias region
-/// but makes placement-sparse textures of several GB each: with a 43 GB alias region the process ran out of addresses after ~30 s (`FATAL sparse upload staging`, an
-/// 8 MB Metal buffer refused with 1.6 MB left in one piece); with the profile's 4 GB it played for minutes. Any other game that does the same is found by its own crash
-/// ([`ran_out_of_addresses`]) and remembered in `Documents/games/<id>/alias-keep`.
+/// Titles whose alias region stays at the profile's size from their first boot. Mario Kart World (0400C3F00006E000) uses ~2.5 GB of it but makes
+/// placement-sparse textures of several GB each: with a 43 GB region the process runs out of addresses after ~30 s. Any other such game is found by its own
+/// crash ([`RunEnd`]) and remembered in `Documents/games/<id>/alias-keep`.
 pub const KEEP_PROFILE_ALIAS: &[&str] = &["0400C3F00006E000"];
 
 /// The per-game file that keeps a game at a smaller alias region (`Documents/games/<id>/alias-keep`): [`ALIAS_SIZE_KEY`] and the size, or the profile's for any other text.
@@ -1038,12 +1076,6 @@ struct RunEnd {
     gone: bool,
 }
 
-/// The last boot's guest log `run` (`last_guest_run`) ended out of addresses with an alias region larger than the profile's `profile_alias` bytes.
-pub fn ran_out_of_addresses(run: &str, profile_alias: i128) -> bool {
-    let e = run_end(run);
-    e.alias > profile_alias && e.crashed && e.gone
-}
-
 fn run_end(run: &str) -> RunEnd {
     let mut alias = 0i128;
     let mut crashed = false;
@@ -1082,10 +1114,10 @@ fn run_end(run: &str) -> RunEnd {
     }
 }
 
-/// `set_alias_size`'s arithmetic, pure: the alias region a launch gets from a `largest`-byte hole for a profile of `reserve` / `alias` bytes (up to `ALIAS_TARGET`, keeping
-/// `ALIAS_MARGIN` beside the block, whole GB), or `None` for the profile's: no more fits, or the game has no virtual address memory (`vam`: `sys_resource` is not 0). Less than the profile's when
-/// the block does not fit whole: no hole of an iPhone is over 64 GB, and Super Mario Party Jamboree TV, HITMAN and Atelier Yumia ask for 64.6. Not a region with an alignment (`align`, `mem_alias_align`): Spelunky 2 needs all of it.
-/// The memory advisory (`memfit`) predicts the next boot's region with it.
+/// `set_alias_size`'s arithmetic, pure (`memfit` predicts the next boot with it): the alias region a launch gets from a `largest`-byte hole for a profile of
+/// `reserve` / `alias` bytes (whole GB, up to `ALIAS_TARGET`, keeping `ALIAS_MARGIN` beside the block). `None` keeps the profile's: no more fits, or no virtual
+/// address memory (`vam`: `sys_resource` is not 0). Less than the profile's when the block does not fit whole (some games ask for 64.6 GB, no hole of an iPhone
+/// is over 64), but never for a region with an alignment (`align`, `mem_alias_align`): Spelunky 2 needs all of it.
 pub fn alias_for_hole(
     reserve: i128,
     alias: i128,
@@ -1183,10 +1215,9 @@ pub(crate) fn has_vk_capture(ctx: &Ctx, tid: Option<&str>, profile: Option<&Path
         .any(|d| is_file(&d.join("vk_capture.tsv")))
 }
 
-/// `set_game_env`: the folders the engine's own iOS front makes and names before the guest runs (dm/ios/Sources/main.m set_data_env): DM_SAVE and DM_TEMP, under
-/// `Documents/games/<title id>/` (Documents/ itself when the profile names no title). Without DM_SAVE the host does not answer "no save data": h_fs_MountSave calls
-/// die() the moment the game mounts its save (device runs of 2026-11-17, pids 8546 and 8549). The folders are created here: the engine mkdirs a missing save only for
-/// the read-only mount. A value already in the environment wins (a harness may point somewhere else).
+/// The folders the engine's own iOS front makes before the guest runs: DM_SAVE and DM_TEMP, under `Documents/games/<title id>/` (Documents/ itself when the
+/// profile names no title). Without DM_SAVE the host dies the moment the game mounts its save; the engine makes a missing save folder only for the read-only
+/// mount, so they are created here. A value already in the environment wins.
 pub fn set_game_env(ctx: &Ctx) {
     let profile = ctx.cfg.get_or("profile", "");
     let tid = if profile.is_empty() {
@@ -1213,9 +1244,8 @@ pub fn set_game_env(ctx: &Ctx) {
             ));
         }
     }
-    // The shared-font stand-ins (dm/font/: standard.ttf, the Chinese/Korean cuts, nintendo_ext.ttf): the engine's note "Shared fonts on iOS" (docs/reference/services.md, found on every game on iOS):
-    // without them `GetSharedFontLoadState` says "not loaded" and a game that waits for the font never gets past its boot (device log, 2026-11-19: Mario Kart 8 Deluxe, black screen,
-    // "[RED] cannot open the standard shared font"). The app's bundle carries them in dm/font/ (scripts/build-app.sh); a DM_FONT_DIR already set (a harness, env.txt) wins.
+    // The shared-font stand-ins, carried in the bundle's dm/font/ (scripts/build-app.sh): without them a game that waits for the shared font never gets past
+    // its boot (Mario Kart 8 Deluxe: black screen). A DM_FONT_DIR already set wins.
     let fonts = ctx.bundle.join("dm").join("font");
     if !ctx.env.truthy("DM_FONT_DIR") && is_dir(&fonts) && is_file(&fonts.join("standard.ttf")) {
         ctx.env.set("DM_FONT_DIR", &fonts.to_string_lossy());
@@ -1225,11 +1255,11 @@ pub fn set_game_env(ctx: &Ctx) {
         ));
     }
     crate::diag::host_env(ctx);
-    // Libraries and pipelines the game needs and the machine has not compiled yet: by default the host builds them in the background and SKIPS the draws that need them ("its draws skipped meanwhile"),
-    // which on a first visit of a track leaves the whole 3D scene black while the HUD draws (device log, 2026-11-19, Mario Kart 8 Deluxe: 112 libraries compiled from source in 15.6 s at the start of a race).
-    // A game that is visible and hitches for a few seconds is better than one that cannot be seen: DM_PSO_NOWAIT=0 makes the draw WAIT for its pipeline. `pso_nowait=1` in the config, or a DM_PSO_NOWAIT
-    // already set (a harness, env.txt), keeps the host's own choice; once "Prepare the shaders" has compiled the game's libraries nothing is waited for either way.
+    // By default the host SKIPS the draws whose library or pipeline is still being built, which leaves a whole 3D scene black on a first visit (Mario Kart 8
+    // Deluxe). A game that hitches for a few seconds is better than one that cannot be seen: DM_PSO_NOWAIT=0 makes the draw wait. `pso_nowait=1` in the config,
+    // or a DM_PSO_NOWAIT already set, keeps the host's own choice.
     set_pso_nowait(ctx);
+    apply_pso_mtl4_auto(ctx);
     set_pso_prepare_percent(ctx);
     for (var, leaf) in [("DM_SAVE", "save"), ("DM_TEMP", "temp")] {
         if let Some(have) = ctx.env.get(var).filter(|s| !s.is_empty()) {
@@ -1301,12 +1331,10 @@ pub fn set_game_env(ctx: &Ctx) {
         ctx.env
             .set("DM_RESTART_OUT", &restart_out.to_string_lossy());
     }
-    // Runtime GLSLC capture (hle_glslc.c DM_GLSLC_CAPTURE): the folder is made now when the profile declares
-    // glslc_capture_route or the game folder already has one. Every other game gets the switch too, without the
-    // folder: only a game that compiles GLSL itself at run time (KTGL: FE Three Houses, DOA Xtreme 3 Scarlet, whose
-    // outputs are in no game file) ever writes there, and the hook makes the folder on its first capture, so an
-    // empty folder never changes the split's inputs. The next shader preparation then reads them
-    // (`captures_fingerprint`), where a play without the switch lost them for good.
+    // Runtime GLSLC capture (DM_GLSLC_CAPTURE): the folder is made now when the profile declares
+    // glslc_capture_route or it already exists. Every other game gets the switch without the folder: only a game
+    // that compiles GLSL at run time (KTGL) writes there, and the hook makes the folder on its first capture, so an
+    // empty folder never changes the split's inputs (`captures_fingerprint`).
     if !ctx.env.truthy("DM_GLSLC_CAPTURE") {
         let cap_dir = base.join("glslc_capture");
         let wants_cap = is_dir(&cap_dir)
@@ -1581,16 +1609,14 @@ fn trim_trailing_slashes(s: &str) -> &str {
     &s[..end]
 }
 
-/// A seed list longer than this is only partly built before the first frame ([`PSO_PREPARE_HEAD_LINES`]) and leaves thousands of pipelines and libraries to the game itself: there a draw
-/// that WAITS for its pipeline froze the game for minutes (device log 2026-11-20, Ocarina of Time, 25,163 seed lines: frame 4342 waited 161 s for 262 libraries, 942 s of host-blocked frames in a
-/// 44 min session). So for such a game the host keeps its own policy (`DM_PSO_NOWAIT=1`, the engine's default on iOS: a frame's draws wait at most `DM_PSO_NOWAIT_MS`, 50 ms, in all, and a draw
-/// whose pipeline is still building is skipped until it is built in the background). Among the 177 seed lists of the engine tree only Ocarina's is longer; Mario Kart 8 Deluxe (1,516) kept the wait (its list has grown since: [`PSO_NOWAIT_WAIT_TITLES`]).
+/// A start whose pipelines are not all built (the player skipped the prepare step, or chose a share of the lists) builds the rest at the draws: draws that WAIT for thousands of them
+/// froze the game for minutes (Ocarina of Time, 25,163 lines: one frame waited 161 s). Such a game keeps the host's own policy (`DM_PSO_NOWAIT=1`: a frame's
+/// draws wait at most `DM_PSO_NOWAIT_MS`, 50 ms, in all, then are skipped until built), but for [`PSO_NOWAIT_WAIT_TITLES`].
 pub const PSO_NOWAIT_BIG_LIST_LINES: u64 = 10_000;
 
-/// Games whose draws always wait for their pipeline by default, whatever the length of their seed list: skipping a draw leaves their 3D scene black, as passes drawn once (the race's
-/// environment cube map, its lighting) are never drawn again. Mario Kart 8 Deluxe: black at the start of a race (device log 2026-11-19), and again once its seed list grew past
-/// [`PSO_NOWAIT_BIG_LIST_LINES`] (device logs 2026-12-06: 20,233 and 36,307 lines left `DM_PSO_NOWAIT` to the host, the race was black; with `DM_PSO_NOWAIT=0` it rendered).
-/// Its Switch 2 edition is the same game. The player's row and `pso_nowait=1` in the config still choose.
+/// Games whose draws always wait for their pipeline by default, whatever the length of their seed list: passes drawn once (the race's environment cube map, its
+/// lighting) are never drawn again when skipped, and the 3D scene stays black. Mario Kart 8 Deluxe and its Switch 2 edition. The player's row and
+/// `pso_nowait=1` in the config still choose.
 pub const PSO_NOWAIT_WAIT_TITLES: &[&str] = &["0100152000022000", "0400152000022000"];
 
 pub(crate) fn pso_nowait_wait_title(tid: &str) -> bool {
@@ -1629,11 +1655,10 @@ fn set_pso_nowait(ctx: &Ctx) {
     }
 }
 
-/// What [`set_pso_nowait`] will choose for game `tid` when neither the player's row nor `env.txt` nor the environment chose: `"1"` (the host's policy: a draw waits at most 50 ms a frame,
-/// then is skipped) for `pso_nowait=1` in the config or a seed list over [`PSO_NOWAIT_BIG_LIST_LINES`] (not for a game of [`PSO_NOWAIT_WAIT_TITLES`]), else `"0"` (a draw waits). The settings sheet's row shows this as its default
-/// (`settings::write_launcher_settings`), so the sheet says what the game does and a player can choose the other value (the app writes only a value that differs from the default;
-/// review r4 follow-up B3). The seed list is the one the host will read at the next boot: `shaderpack::predicted_seed_lines` runs the boot's own steps dry (the pack's top-up and
-/// refresh with every one of their conditions, the map the host is pointed at, `DM_PSO_MANIFEST`), so the sheet and the boot cannot disagree (tests/contract_equivalence.rs).
+/// What [`set_pso_nowait`] will choose for game `tid` when neither the player's row, `env.txt` nor the environment chose: `"1"` (the host's policy) for
+/// `pso_nowait=1` in the config or a seed list over [`PSO_NOWAIT_BIG_LIST_LINES`] (not for [`PSO_NOWAIT_WAIT_TITLES`]), else `"0"` (a draw waits). The settings
+/// sheet shows it as the row's default, so the seed list is the one the next boot will read (`shaderpack::predicted_seed_lines`): the sheet and the boot cannot
+/// disagree (tests/contract_equivalence.rs).
 pub fn pso_nowait_default(ctx: &Ctx, tid: &str) -> &'static str {
     if let Some(v) = pso_nowait_config(ctx) {
         return v;
@@ -1660,15 +1685,13 @@ fn pso_nowait_config(ctx: &Ctx) -> Option<&'static str> {
 
 // ---- the pipeline prewarm's share before the first frame -------------------------------------------------------------------------------------
 
-/// The number of prewarm lines the host builds BEFORE the first frame when the seed list is longer: the owner's decision of 2026-11-20 ("limit it to 500 shaders"). Field log behind it
-/// (iPhone 15 Pro, Ocarina of Time, 25,163 seed lines): with 50% before the first frame every Play compiled 13,066 lines (9,124 libraries) in 1,061-1,708 s, and the system's Metal compile cache
-/// kept only about 5,500-5,800 of them between sessions, so that wait came back at every Play. The rest of the lists is built by the host's background pass while the game runs (engine patch 0412's
-/// tail), and a draw that needs a pipeline not built yet waits for it (`DM_PSO_NOWAIT=0`; for a list over [`PSO_NOWAIT_BIG_LIST_LINES`] at most 50 ms a frame, see [`set_pso_nowait`]).
+/// The lines of the boot head the app's own library work counts when the seed list is longer (`prepare::boot_head_names`: the libraries checked again before a
+/// game starts, and the order of « Préparer les shaders »). The engine's own prepare step builds every line by default ([`set_pso_prepare_percent`]).
 pub const PSO_PREPARE_HEAD_LINES: u64 = 500;
 
-/// The share the host takes for a seed list of `lines` data lines so that about [`PSO_PREPARE_HEAD_LINES`] of them are built before the first frame: `None` when the list is not longer than that
-/// (all of it, the host's default), else `ceil(500 * 100 / lines)` within 1..=99. The host's knob is a whole percent of its TASKS (a render task stands for one or two lines), so the head is about
-/// 500 lines, not exactly: 25,163 lines give 2 (about 500 lines), 1,516 give 33 (about 500), and a list above 50,000 lines cannot go under 1% (about 1% of it).
+/// The share of a seed list of `lines` data lines that makes its boot head: about [`PSO_PREPARE_HEAD_LINES`] lines. `None`
+/// (all of it) when the list is not longer than that, else `ceil(500 * 100 / lines)` within 1..=99. A whole percent, so a list above 50,000
+/// lines cannot go under 1%.
 pub fn pso_head_percent(lines: u64) -> Option<u32> {
     if lines <= PSO_PREPARE_HEAD_LINES {
         return None;
@@ -1677,10 +1700,9 @@ pub fn pso_head_percent(lines: u64) -> Option<u32> {
     Some(p.clamp(1, 99) as u32)
 }
 
-/// The data lines of a prewarm list, counted the way the host counts them (nvn_mtl.m `warm_parse`: `pipeline prewarm list <path>: N lines`): a line is what ends in `\n` (or the file's last
-/// piece), and it counts unless it is empty or starts with `#`. Streamed through a fixed 32 KiB buffer and compared byte by byte, so nothing grows with the file, a line of any length or any bytes
-/// (the file is not required to be UTF-8, which the host's own reader is) costs the same, and a damaged file is at worst a long read, never an allocation. A gzip list (`pso_manifest.tsv.gz`,
-/// [`crate::seedlist`]) is counted inflated. `Err` for a file that cannot be opened or read (a damaged gzip stream included), and for a path that is not a file.
+/// The data lines of a prewarm list, counted as the host does (nvn_mtl.m `warm_parse`): a line ends in `\n` (or is the file's last piece) and counts unless it
+/// is empty or starts with `#`. Streamed through a fixed 32 KiB buffer, as bytes, so nothing grows with the file and it need not be UTF-8. A gzip list
+/// ([`crate::seedlist`]) is counted inflated. `Err` for a file that cannot be read (a damaged gzip stream included) and for a path that is not a file.
 pub fn seed_list_lines(path: &Path) -> std::io::Result<u64> {
     if !fs::metadata(path)?.is_file() {
         return Err(std::io::Error::new(
@@ -1703,9 +1725,9 @@ pub(crate) fn pso_manifest_override(ctx: &Ctx) -> Option<Result<PathBuf, String>
     }
 }
 
-/// The seed list the host reads, by its own rule (`warm_paths`): `DM_PSO_MANIFEST=<file>` alone, else `pso_manifest.tsv.gz` / `pso_manifest.tsv` BESIDE THE SHADER MAP (`DM_NVN_SHMAP`, which `set_shader_pack` /
-/// `set_shader_map` have set by now: the game's pack folder `Documents/shaders/<id>/`, or the folder of the derived map when there is no pack). Without a shader map in the environment, the
-/// game's pack folder. `Err` carries the reason there is nothing to count (`DM_PSO_MANIFEST=off`: no list is read at all; no title).
+/// The seed list the host reads, by its own rule (`warm_paths`): `DM_PSO_MANIFEST=<file>` alone, else `pso_manifest.tsv.gz` / `pso_manifest.tsv` BESIDE THE
+/// SHADER MAP (`DM_NVN_SHMAP`, set by now), or in the game's pack folder without a map in the environment. `Err` carries the reason there is nothing to count
+/// (`DM_PSO_MANIFEST=off`; no title).
 fn pso_seed_list_path(ctx: &Ctx) -> Result<PathBuf, String> {
     if let Some(r) = pso_manifest_override(ctx) {
         return r;
@@ -1728,29 +1750,173 @@ fn share_words(percent: u32) -> String {
     }
 }
 
-/// `DM_PSO_PREPARE_PERCENT` (engine patch 0412): how much of the prewarm lists (this device's own `pso_user.tsv` first, then the profile's seed list: engine patch 0413) the host builds BEFORE the first frame; the rest goes
-/// to a background pass while the game runs. The app aims at about [`PSO_PREPARE_HEAD_LINES`] lines before the first frame (see [`pso_head_percent`]), whatever the game: the first Play starts in
-/// seconds to a couple of minutes instead of half an hour for Ocarina of Time (25,163 seed lines, 13,066 of them built before the first frame at 50%: 1,061-1,708 s on an iPhone 15 Pro).
+/// Key in `Documents/gameapp.settings.tsv` for the app-wide « Préparation des pipelines » setting.
+pub const PIPELINE_PREPARE_MODE_KEY: &str = "pipeline_prepare_mode";
+
+/// App-wide « Préparation des pipelines » choice (`none` = Rien, `base` = Base, `all` = Tout).
+/// Default is `Base` (including for missing/unknown values and upgrades from 0.2.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelinePrepareMode {
+    None,
+    Base,
+    All,
+}
+
+impl PipelinePrepareMode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("none") => Self::None,
+            Some("all") => Self::All,
+            _ => Self::Base,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Base => "base",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Reads the app-wide `pipeline_prepare_mode` from `Documents/gameapp.settings.tsv` (default `Base`).
+pub fn pipeline_prepare_mode(ctx: &Ctx) -> PipelinePrepareMode {
+    PipelinePrepareMode::parse(
+        crate::shaders::app_setting(ctx, PIPELINE_PREPARE_MODE_KEY).as_deref(),
+    )
+}
+
+/// Whether Metal 4 hybrid pipelines are active in the resolved launch environment.
+/// False when Metal 4 is off (`DM_PSO_MTL4=0`) or hybrids are off (`DM_PSO_HYBRID=0`).
+pub fn pso_hybrids_active(ctx: &Ctx) -> bool {
+    let mtl4_off = ctx.env.get("DM_PSO_MTL4").is_some_and(|v| v.trim() == "0");
+    let hybrid_off = ctx
+        .env
+        .get("DM_PSO_HYBRID")
+        .is_some_and(|v| v.trim() == "0");
+    !mtl4_off && !hybrid_off
+}
+
+/// When `pso_mtl4` is on « Auto » (neither `DM_PSO_MTL4` nor `DM_PSO_HYBRID` explicitly chosen,
+/// and `DM_PSO_PREBUILD` not explicitly forced to `1`) and the game's shader pack holds any text
+/// pulling library (`*_bp.metal`), behave exactly like « Bases » (`DM_PSO_MTL4=1`,
+/// `DM_PSO_HYBRID=0`, `DM_PSO_PREBUILD=0`): Metal 4 bases and archive stay on, hybrid pipelines
+/// and speculative `pull_load` are disabled to avoid runtime Metal compiler freezes/OOM.
 ///
-/// The choice, in this order (each outcome is one log line):
-///   1. a `DM_PSO_PREPARE_PERCENT` already in the environment wins (an env.txt line, the settings, a harness): left alone, as `DM_PSO_NOWAIT` and `DM_FONT_DIR`;
-///   2. `pso_prepare_percent=<n>` in the config, a whole number 1..=100: `100` leaves the host's default, any other `n` is set (whatever the length of the list: it is the player's or the harness's word);
-///      a value that is not such a number is said and ignored;
-///   3. otherwise the seed list decides: more than [`PSO_PREPARE_HEAD_LINES`] data lines (see [`seed_list_lines`]) sets [`pso_head_percent`]; not more leaves the host's default (all of it). A list
-///      that is absent, is not a file or cannot be read sets nothing and says why: never fatal, the boot goes on with the host's own default. `pso_user.tsv` is not counted (the host applies the
-///      percent to both lists, so a long learned list makes the head somewhat longer than 500 lines).
+/// General rule deduced solely from the shader pack, never from a title ID.
+/// Returns `true` when Auto switched to Bases.
+pub fn apply_pso_mtl4_auto(ctx: &Ctx) -> bool {
+    if ctx
+        .env
+        .get("DM_PSO_MTL4")
+        .is_some_and(|v| !v.trim().is_empty())
+        || ctx
+            .env
+            .get("DM_PSO_HYBRID")
+            .is_some_and(|v| !v.trim().is_empty())
+        || ctx
+            .env
+            .get("DM_PSO_PREBUILD")
+            .is_some_and(|v| v.trim() == "1")
+    {
+        return false;
+    }
+    let pack = ctx
+        .env
+        .get("DM_MSL_DIR")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| ctx.title_id().map(|t| ctx.shader_packs.join(t)));
+    let Some(pack) = pack else {
+        return false;
+    };
+    let chain = ctx.cfg.get_or("shader_chain", "");
+    if !crate::shaderpack::pack_has_text_bp(&pack, chain) {
+        return false;
+    }
+    ctx.env.set("DM_PSO_MTL4", "1");
+    ctx.env.set("DM_PSO_HYBRID", "0");
+    if ctx
+        .env
+        .get("DM_PSO_PREBUILD")
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        ctx.env.set("DM_PSO_PREBUILD", "0");
+    }
+    ctx.log(&format!(
+        "game env: DM_PSO_MTL4=1 DM_PSO_HYBRID=0 DM_PSO_PREBUILD=0 (pso_mtl4=auto with text _bp.metal libraries in {}: using Bases mode to avoid runtime Metal compiler freezes)",
+        pack.display()
+    ));
+    true
+}
+
+/// What the host prepares before the first frame, honoring priorities:
+///   1. explicit environment (`env.txt`, per-game settings like `pso_head`, armed GPU archive
+///      pre-compile, or harness): `DM_PSO_PREPARE` / `DM_PSO_PREPARE_PERCENT` already set;
+///   2. `pso_prepare_percent=<n>` in the config (1..=100);
+///   3. app-wide « Préparation des pipelines » (`pipeline_prepare_mode` in `gameapp.settings.tsv`,
+///      default `base`):
+///      - `none` (Rien): `DM_PSO_PREPARE=0` (game does not wait before frame 0);
+///      - `base` (Base): head of the prewarm lists (~[`PSO_PREPARE_HEAD_LINES`] lines via
+///        [`pso_head_percent`]) and no shader pairs before the first frame
+///        (`DM_PSO_PREBUILD_HEAD=0` unless already set; remaining pairs still build behind the
+///        game when hybrids are active and `DM_PSO_PREBUILD != 0`);
+///      - `all` (Tout): all prewarm lists (`DM_PSO_PREPARE_PERCENT` unset) and all shader pairs
+///        (`DM_PSO_PREBUILD_HEAD=all`) ONLY when Metal 4 hybrids are active and `DM_PSO_PREBUILD`
+///        is not `0`. Never re-enables heavy text `_bp.metal` shaders.
 ///
-/// `DM_PSO_PREPARE_TAIL` is not set: the host's default (the background pass builds the rest) stays. Returns the percent it set.
+/// Returns the percent it set.
 pub fn set_pso_prepare_percent(ctx: &Ctx) -> Option<u32> {
+    const PREPARE: &str = "DM_PSO_PREPARE";
     const VAR: &str = "DM_PSO_PREPARE_PERCENT";
-    if let Some(have) = ctx.env.get(VAR).filter(|s| !s.is_empty()) {
-        ctx.log(&format!("game env: {VAR} left alone: it is already {have} (an env.txt line, the settings or a harness chose it)"));
+    const HEAD: &str = "DM_PSO_PREBUILD_HEAD";
+    const PREBUILD: &str = "DM_PSO_PREBUILD";
+
+    let maybe_set_all_pairs = |ctx: &Ctx, reason: &str| {
+        if !pso_hybrids_active(ctx)
+            || ctx.env.get(PREBUILD).is_some_and(|v| v.trim() == "0")
+            || ctx.env.get(HEAD).is_some_and(|v| !v.trim().is_empty())
+        {
+            return;
+        }
+        ctx.env.set(HEAD, "all");
+        ctx.log(&format!("game env: {HEAD}=all ({reason})"));
+    };
+
+    let prepare_env = ctx
+        .env
+        .get(PREPARE)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if prepare_env.as_deref() == Some("0") {
+        ctx.log(&format!(
+            "game env: {PREPARE} left alone: it is already 0 (an env.txt line or harness chose it)"
+        ));
         return None;
     }
+
+    if let Some(have) = ctx.env.get(VAR).filter(|s| !s.trim().is_empty()) {
+        ctx.log(&format!("game env: {VAR} left alone: it is already {have} (an env.txt line, the settings or a harness chose it)"));
+        let short = have
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|p| (1..100).contains(&p));
+        if !short {
+            maybe_set_all_pairs(ctx, "every shader pair is prepared before the first frame");
+        }
+        return None;
+    }
+
     if let Some(raw) = ctx.cfg.get_nonempty("pso_prepare_percent") {
         match raw.trim().parse::<u32>() {
             Ok(100) => {
-                ctx.log(&format!("game env: {VAR} left alone: pso_prepare_percent=100 in the config (all of the prewarm lists is built before the first frame, as before)"));
+                ctx.log(&format!("game env: {VAR} left alone: pso_prepare_percent=100 in the config (all of the prewarm lists is built before the first frame)"));
+                maybe_set_all_pairs(
+                    ctx,
+                    "pso_prepare_percent=100: every shader pair is prepared before the first frame",
+                );
                 return None;
             }
             Ok(n) if (1..100).contains(&n) => {
@@ -1761,47 +1927,85 @@ pub fn set_pso_prepare_percent(ctx: &Ctx) -> Option<u32> {
                 ));
                 return Some(n);
             }
-            _ => ctx.log(&format!("game env: pso_prepare_percent={raw} in the config is not a whole number from 1 to 100: ignored, the seed list decides")),
+            _ => ctx.log(&format!("game env: pso_prepare_percent={raw} in the config is not a whole number from 1 to 100: ignored")),
         }
     }
-    let path = match pso_seed_list_path(ctx) {
-        Ok(p) => p,
-        Err(why) => {
-            ctx.log(&format!("game env: {VAR} left alone: {why}"));
-            return None;
+
+    match pipeline_prepare_mode(ctx) {
+        PipelinePrepareMode::None => {
+            if prepare_env.is_some() {
+                ctx.log(&format!(
+                    "game env: {PREPARE} left alone: it is already {} (overrides pipeline_prepare_mode=none)",
+                    prepare_env.as_deref().unwrap_or("")
+                ));
+                return None;
+            }
+            ctx.env.set(PREPARE, "0");
+            ctx.log(&format!(
+                "game env: {PREPARE}=0 (pipeline_prepare_mode=none: the game does not wait before the first frame; the rest is prepared in the background)"
+            ));
+            None
         }
-    };
-    let lines = match seed_list_lines(&path) {
-        Ok(n) => n,
-        Err(e) => {
-            let what = if e.kind() == std::io::ErrorKind::NotFound {
-                "does not exist".to_string()
-            } else {
-                format!("could not be read ({e})")
+        PipelinePrepareMode::All => {
+            ctx.log(&format!(
+                "game env: {VAR} left alone: pipeline_prepare_mode=all (all of the prewarm lists is built before the first frame)"
+            ));
+            maybe_set_all_pairs(
+                ctx,
+                "pipeline_prepare_mode=all: every shader pair is prepared before the first frame",
+            );
+            None
+        }
+        PipelinePrepareMode::Base => {
+            if pso_hybrids_active(ctx)
+                && ctx.env.get(PREBUILD).is_none_or(|v| v.trim() != "0")
+                && ctx.env.get(HEAD).is_none_or(|v| v.trim().is_empty())
+            {
+                ctx.env.set(HEAD, "0");
+                ctx.log(&format!(
+                    "game env: {HEAD}=0 (pipeline_prepare_mode=base: no shader pairs before the first frame; built behind the game if hybrids are active)"
+                ));
+            }
+            let path = match pso_seed_list_path(ctx) {
+                Ok(p) => p,
+                Err(why) => {
+                    ctx.log(&format!("game env: {VAR} left alone: {why}"));
+                    return None;
+                }
             };
-            ctx.log(&format!("game env: {VAR} left alone: the seed list {} {what}, so there is nothing to count and the host's default stays", path.display()));
-            return None;
+            let lines = match seed_list_lines(&path) {
+                Ok(n) => n,
+                Err(e) => {
+                    let what = if e.kind() == std::io::ErrorKind::NotFound {
+                        "does not exist".to_string()
+                    } else {
+                        format!("could not be read ({e})")
+                    };
+                    ctx.log(&format!("game env: {VAR} left alone: the seed list {} {what}, so there is nothing to count and the host's default stays", path.display()));
+                    return None;
+                }
+            };
+            let Some(pct) = pso_head_percent(lines) else {
+                ctx.log(&format!(
+                    "game env: {VAR} left alone (pipeline_prepare_mode=base; the seed list holds {lines} lines, not more than {PSO_PREPARE_HEAD_LINES}: all of it is built before the first frame)"
+                ));
+                return None;
+            };
+            ctx.env.set(VAR, &pct.to_string());
+            ctx.log(&format!(
+                "game env: {VAR}={pct} (pipeline_prepare_mode=base; the seed list holds {lines} lines: about the first {PSO_PREPARE_HEAD_LINES} ({}) are built before the first frame, the rest in the background while the game runs)",
+                share_words(pct)
+            ));
+            Some(pct)
         }
-    };
-    let Some(pct) = pso_head_percent(lines) else {
-        ctx.log(&format!(
-            "game env: {VAR} left alone (the seed list holds {lines} lines, not more than {PSO_PREPARE_HEAD_LINES}: all of it is built before the first frame)"
-        ));
-        return None;
-    };
-    ctx.env.set(VAR, &pct.to_string());
-    ctx.log(&format!(
-        "game env: {VAR}={pct} (the seed list holds {lines} lines: about the first {PSO_PREPARE_HEAD_LINES} ({}) are built before the first frame, the rest in the background while the game runs)",
-        share_words(pct)
-    ));
-    Some(pct)
+    }
 }
 
 // ---- leftovers -----------------------------------------------------------------------------------------------------------------------------
 
-/// `invalidate_previous_build`: a new chain starts: nothing the previous one built may survive into this one (DECISIONS trap 39). The framework stamp goes first, so a
-/// chain that fails half-way can never leave the screen offering to boot the OLD game's framework over the NEW game's files; the rewritten modules, flat folders and
-/// multi-program / sibling RomFS artifacts go too, so a module or sibling RomFS this game lacks cannot be taken from the last one; NSZ conversions a killed launch left behind are swept.
+/// A new chain starts: nothing the previous one built may survive into this one (DECISIONS trap 39). The framework stamp goes first, so a chain that fails
+/// half-way never offers to boot the OLD game's framework over the NEW game's files; then the rewritten modules, the flat folders, the multi-program / sibling
+/// RomFS artifacts and the NSZ conversions a killed launch left.
 pub fn invalidate_previous_build(ctx: &Ctx) {
     invalidate_previous_build_impl(ctx, false);
 }
@@ -1897,22 +2101,88 @@ pub fn save_game_icon(ctx: &Ctx) -> Option<PathBuf> {
     }
 }
 
-/// The game's display name from a `control.nacp`: the 16 language entries of 0x300 bytes each begin with a 0x200-byte NUL-padded UTF-8 title; American English (entry 0) wins, else the first
-/// entry that has one. `None` for a file that is missing, too short, or has no title. Control characters are dropped, so the name is one clean line.
-pub fn nacp_title(path: &Path) -> Option<String> {
-    let b = fs::read(path).ok()?;
-    let one = |i: usize| -> Option<String> {
-        let at = i * 0x300;
-        let raw = b.get(at..at + 0x200)?;
-        let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-        let s: String = String::from_utf8_lossy(&raw[..end])
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        let s = s.trim().to_string();
-        (!s.is_empty()).then_some(s)
+/// The title the app wrote in `name.txt`, on the first line, then the game's titles in the other languages. While both files say the same name, the name follows the app's language; once
+/// they differ, somebody chose the name and it stays. The other titles are what the app finds the game by when a file is only known by its name (`GameEntry.otherNames`).
+pub const AUTO_NAME_FILE: &str = "name.auto";
+
+/// `title_langs` of the config, and what the app gives [`refresh_game_name`]: BCP-47 codes, the preferred one first, between commas.
+fn languages(list: &str) -> Vec<&str> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Whether the app wrote the name `now` (trimmed), and not somebody. `auto`: the name `name.auto` says it wrote; without that file (0.2.7 made none) it is the title it would write today, or
+/// the one 0.2.7 read. Another title of the game is then somebody's choice. `own`: this `control.nacp` is surely this game's (it was just built, or it is its slot's); otherwise a name that is
+/// none of its titles is left alone.
+fn is_ours(now: &str, auto: Option<&str>, title: &str, nacp: &[u8], own: bool) -> bool {
+    let before = || hc_core::nacp::title_before_0_2_8(nacp).as_deref() == Some(now);
+    if now.is_empty() || hc_core::nacp::looks_corrupt_title(now) {
+        return own || before();
+    }
+    match auto {
+        Some(a) => a == now && (own || hc_core::nacp::display_titles(nacp).iter().any(|t| t == a)),
+        None => now == title || before(),
+    }
+}
+
+/// The text of `name.txt`: empty without the file, `None` when it is not UTF-8. The app only ever wrote UTF-8, so somebody made that one (saved by a PC in its own encoding).
+fn name_text(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read(path) {
+        Ok(b) => Ok(String::from_utf8(b).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(String::new())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes the game's title in the app's language in `dir` (`Documents/games/<id>`), with its other titles in `name.auto`, when `name.txt` is one the app wrote ([`is_ours`], `own` too).
+/// Returns the new name, `None` when it stays: it says it already, somebody chose it, or this `control.nacp` has no title.
+pub fn refresh_game_name(
+    dir: &Path,
+    nacp: &Path,
+    langs: &str,
+    own: bool,
+) -> std::io::Result<Option<String>> {
+    let Ok(nacp) = fs::read(nacp) else {
+        return Ok(None);
     };
-    (0..16).find_map(one)
+    let Some(title) = hc_core::nacp::display_title_for_languages(&nacp, &languages(langs)) else {
+        return Ok(None);
+    };
+    let (name_path, auto_path) = (dir.join("name.txt"), dir.join(AUTO_NAME_FILE));
+    let Some(now) = name_text(&name_path)? else {
+        return Ok(None);
+    };
+    let auto_text = read_text(&auto_path).ok();
+    let auto = auto_text
+        .as_deref()
+        .and_then(|t| t.lines().next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if !is_ours(now.trim(), auto, &title, &nacp, own) {
+        return Ok(None);
+    }
+    let renamed = title != now.trim();
+    if renamed {
+        // killed in between, no `name.auto` is left: the new name is then still known as the app's, and the file is made by the next look
+        match fs::remove_file(&auto_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        write_atomic(&name_path, title.as_bytes())?;
+    }
+    let mut lines = vec![title.clone()];
+    for t in hc_core::nacp::display_titles(&nacp) {
+        if !lines.contains(&t) {
+            lines.push(t);
+        }
+    }
+    let lines = lines.join("\n") + "\n";
+    if renamed || auto_text.as_deref() != Some(lines.as_str()) {
+        write_atomic(&auto_path, lines.as_bytes())?;
+    }
+    Ok(renamed.then_some(title))
 }
 
 /// The profile's `name` row (second column; a trailing `# comment` column is not part of it), or `None`.
@@ -1920,13 +2190,14 @@ fn profile_name(profile: &Path) -> Option<String> {
     let text = read_text(profile).ok()?;
     text.lines().find_map(|l| {
         let v = l.strip_prefix("name\t")?.split('\t').next()?.trim();
-        (!v.is_empty() && !v.starts_with('#')).then(|| v.to_string())
+        (!v.is_empty() && !v.starts_with('#') && !hc_core::nacp::looks_corrupt_title(v))
+            .then(|| v.to_string())
     })
 }
 
-/// `save_game_identity`: at the end of a successful build, `Documents/games/<id>/name.txt` (the game's display name: the control data's title, else the profile's `name` row) and
-/// `source.txt` (the base name of the container that was built: the config's `game`, else its `nup` / `nsp`), each written atomically, so the library can show the game by its name and
-/// attach the container file to it. A `name.txt` that is already there and not empty (a user's or a pack's) is never overwritten. Returns what was written, `(name.txt, source.txt)`.
+/// At the end of a successful build, `Documents/games/<id>/name.txt` (the control data's title in the app's language, else the profile's `name` row) and
+/// `source.txt` (the base name of the container that was built: the config's `game`, else its `nup` / `nsp`), for the library. A `name.txt` somebody chose is
+/// never overwritten ([`refresh_game_name`]). Returns what was written, `(name.txt, source.txt)`.
 pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(tid) = ctx.title_id() else {
         return (None, None);
@@ -1945,19 +2216,33 @@ pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     };
     let mut name_written = None;
     let name_path = dir.join("name.txt");
-    let has_name = read_text(&name_path).is_ok_and(|t| !t.trim().is_empty());
-    if has_name {
-        ctx.log("game identity: name.txt is already there, kept");
-    } else {
-        let name = nacp_title(&Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp"))
-            .or_else(|| profile_name(Path::new(ctx.cfg.get_or("profile", ""))));
-        if let Some(n) = name.map(|n| one_line(&n)).filter(|n| !n.is_empty()) {
-            match write_atomic(&name_path, n.as_bytes()) {
-                Ok(()) => {
-                    ctx.log(&format!("game identity: name.txt = {n}"));
-                    name_written = Some(name_path);
+    let nacp = Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp");
+    match refresh_game_name(&dir, &nacp, ctx.cfg.get_or("title_langs", ""), true) {
+        Ok(Some(n)) => {
+            ctx.log(&format!("game identity: name.txt = {n}"));
+            name_written = Some(name_path);
+        }
+        Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+        Ok(None) => {
+            let kept = match name_text(&name_path) {
+                Ok(Some(now)) => {
+                    !now.trim().is_empty() && !hc_core::nacp::looks_corrupt_title(&now)
                 }
-                Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+                Ok(None) | Err(_) => true, // not UTF-8, or it cannot be read: somebody's file
+            };
+            if kept {
+                ctx.log("game identity: name.txt is already there, kept");
+            } else if let Some(n) = profile_name(Path::new(ctx.cfg.get_or("profile", "")))
+                .map(|n| one_line(&n))
+                .filter(|n| !n.is_empty())
+            {
+                match write_atomic(&name_path, n.as_bytes()) {
+                    Ok(()) => {
+                        ctx.log(&format!("game identity: name.txt = {n}"));
+                        name_written = Some(name_path);
+                    }
+                    Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+                }
             }
         }
     }
@@ -1983,9 +2268,8 @@ pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     (name_written, source_written)
 }
 
-/// `drop_exefs`: extract/ExeFS (the game's code as extracted: 80 MB for Grizzy, more for a large game) is read by stage 2 and by stage 3's shader split only. Once the
-/// framework is signed and the game has its shader library, nothing reads it: the boot takes flat/, the framework and RomFS.img, and a rebuild extracts it again. Kept
-/// when the shaders are not there (the boot builds them from it) and with `keep_exefs=1` (the harness's chain-only runs reuse it). Returns the bytes freed.
+/// Removes extract/ExeFS (80 MB for Grizzy, more for a large game): only stage 2 and stage 3's split read it. Kept when the shaders are not there (the boot
+/// builds them from it) and with `keep_exefs=1` (the harness's chain-only runs reuse it). Returns the bytes freed.
 pub fn drop_exefs(ctx: &Ctx) -> u64 {
     let exe = ctx.cfg.get_or("exe_dir", "");
     if ctx.cfg.get_or("keep_exefs", "0") == "1" || exe.is_empty() || !is_dir(Path::new(exe)) {
@@ -2217,5 +2501,88 @@ mod account_users_tests {
             ctx3.env.get("DM_PSO_BUNDLE").as_deref(),
             Some(pso_dir.to_string_lossy().as_ref())
         );
+    }
+}
+
+#[cfg(test)]
+mod fitted_modules_tests {
+    use super::*;
+
+    /// Renders the table's own row, as the real one does.
+    struct Renders;
+    impl crate::adapters::ProfileDeriver for Renders {
+        fn derive(&self, _: &crate::ctx::View<'_>) -> crate::error::Result<PathBuf> {
+            unreachable!()
+        }
+        fn render(
+            &self,
+            _: &crate::ctx::View<'_>,
+            tid: &str,
+            profile: &Path,
+        ) -> crate::error::Result<()> {
+            fs::write(
+                profile,
+                format!("title_id\t{tid}\nmodules\tmain subsdk2 sdk\nmem_alias\t0x2\n"),
+            )?;
+            Ok(())
+        }
+    }
+
+    /// The list of modules made for this version goes with profile.tsv through a table corrected on the device, is read by the boot, and never goes into another
+    /// title's profile or a pack's.
+    #[test]
+    fn a_rendered_again_profile_keeps_the_version_s_modules() {
+        const TID: &str = "0100CCCC00000000";
+        let d = std::env::temp_dir().join(format!("ibuilder-fitted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let profile = d.join("profile.tsv");
+        let rendered = format!("title_id\t{TID}\nmodules\tmain subsdk2 sdk\nmem_alias\t0x1\n");
+        let fitted = with_fitted_modules(&rendered, "main subsdk0 sdk");
+        assert_eq!(
+            fitted,
+            format!(
+                "title_id\t{TID}\n{FITTED_MODULES_NOTE}\nmodules\tmain subsdk0 sdk\nmem_alias\t0x1\n"
+            )
+        );
+        // made again from the same text, it stands once
+        assert_eq!(with_fitted_modules(&fitted, "main subsdk0 sdk"), fitted);
+        fs::write(&profile, &fitted).unwrap();
+        assert_eq!(
+            fitted_modules(&profile, TID).as_deref(),
+            Some("main subsdk0 sdk")
+        );
+        assert_eq!(fitted_modules(&profile, "0100DDDD00000000"), None);
+
+        let mut ctx = Ctx::builder(&d).build();
+        ctx.cfg.set("profile", profile.to_string_lossy());
+        ctx.adapters.profile = std::sync::Arc::new(Renders);
+        let flat = d.join("flat");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join("main.fixups.tsv"), "").unwrap();
+        // the boot's list, `flat/` missing one of them included (it is then reported)
+        assert_eq!(
+            profile_modules_in(&ctx, &flat).as_deref(),
+            Some("main subsdk0 sdk")
+        );
+        let derived = d.join("profile-derived").join(TID);
+        render_profile(&ctx, &derived, TID).unwrap();
+        let text = fs::read_to_string(&profile).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "title_id\t{TID}\n{FITTED_MODULES_NOTE}\nmodules\tmain subsdk0 sdk\nmem_alias\t0x2\n"
+            )
+        );
+        // a pack's table takes over with its own list
+        fs::create_dir_all(&derived).unwrap();
+        fs::write(derived.join("from-pack.txt"), "").unwrap();
+        render_profile(&ctx, &derived, TID).unwrap();
+        let text = fs::read_to_string(&profile).unwrap();
+        assert!(
+            text.contains("\nmodules\tmain subsdk2 sdk\n") && !text.contains(FITTED_MODULES_NOTE),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 }

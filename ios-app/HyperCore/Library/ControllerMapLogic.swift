@@ -129,6 +129,4 @@ enum ControllerMapLogic {
     static let touchStickKey = "touch_stick"
     static let touchSizePortraitKey = "touch_size_portrait"
     static let touchStickPortraitKey = "touch_stick_portrait"
-    static let touchSizes = ["small", "medium", "large"]
-    static let touchSticks = ["corner", "higher", "inward"]
 }

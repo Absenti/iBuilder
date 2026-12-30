@@ -321,14 +321,7 @@ struct CompatibleGamesView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                        .strokeBorder(g.bundled ? Theme.line : Theme.warn.opacity(0.28), lineWidth: 1)
-                )
-        )
+        .cardSurface(border: g.bundled ? Theme.line : Theme.warn.opacity(0.28))
     }
 
     private func profileNote(_ p: CompatibleGame.ProfileState) -> Text {

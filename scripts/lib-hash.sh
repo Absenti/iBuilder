@@ -40,7 +40,7 @@ rust_tree_hashes() {
 # The inputs, one line each, in this order (a missing file or folder hashes as "-", so a moved input changes the id rather than vanishing from it):
 #   framework-epoch      FRAMEWORK_EPOCH below: raise it by hand when something NOT listed here changes what a build makes or how a built game boots (a config key the C# app hands the
 #                        chain at the build, say): every game then rebuilds once
-#   host                 sha256 of the prebuilt loadable host the bundle carries (dist/host/host-prebuilt-loadable-{ios,sim}.dylib, pinned in app/inputs.tsv): the game is grafted onto it
+#   host                 sha256 of the prebuilt loadable host the bundle carries (dist/host*/host-prebuilt-loadable-{ios,sim}.dylib): the game is grafted onto it
 #   shader-chain         the host's translation chain (dmsh_chain.h); the shader library has its own versioning besides (chain + split version), this is the host's contract
 #   cargo-features       the ibuilder-ffi features of the build (real-stages, ibuilder-cli/nup)
 #   crate:<name>         crate_tree_hash of each stage crate that makes framework bytes or reads the game: ibuilder-nso ibuilder-a64 ibuilder-rewrite ibuilder-macho ibuilder-sign

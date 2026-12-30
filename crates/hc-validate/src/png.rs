@@ -1,18 +1,12 @@
-//! Lecture PNG — ce que le moteur écrit (`ab_shot_<frame>.png`, ImageIO), sans dépendance.
+//! Lecture PNG, écrite ici d'après la RFC 1951 et `puff.c` de zlib: ce que le moteur écrit
+//! (`ab_shot_<frame>.png`, ImageIO), et rien d'autre:
 //!
-//! Le moteur (`engine-patches/0544`, `DM_NVN_MEMLESS_AB`) encode ses captures comme `DM_NVN_SHOT` :
-//! ImageIO, 8 bits par canal, RGB (alpha ignoré), non entrelacé, avec des blocs annexes (`sRGB`,
-//! `eXIf`). Ce module lit exactement cette famille, et refuse explicitement le reste :
+//! * profondeur 8 bits; types de couleur 0 (gris), 2 (RGB), 4 (gris + alpha), 6 (RGBA); une palette
+//!   (type 3), du 16 bits ou un entrelacement Adam7 est refusé, jamais deviné;
+//! * chaque bloc vérifié par son CRC-32, le flux zlib par son Adler-32: un fichier abîmé en transit
+//!   est une erreur de lecture, pas une image différente.
 //!
-//! * profondeur 8 bits seulement ; types de couleur 0 (gris), 2 (RGB), 4 (gris + alpha),
-//!   6 (RGBA) — une palette (type 3) ou du 16 bits est refusé, jamais deviné ;
-//! * non entrelacé (Adam7 refusé) ;
-//! * chaque bloc vérifié par son CRC-32, le flux zlib par son Adler-32 : un fichier abîmé en
-//!   transit (partage, AirDrop) est une erreur de lecture, pas une image différente ;
-//! * inflate complet (RFC 1951 : blocs stockés, Huffman fixe et dynamique), filtres PNG 0-4,
-//!   écrits ici d'après la RFC et `puff.c` de zlib — le crate reste sans dépendance.
-//!
-//! L'alpha est ignoré, comme pour [`Image::from_rgba8`] : la cible du protocole est RGB8.
+//! L'alpha est ignoré, comme pour [`Image::from_rgba8`].
 
 use crate::image::{Image, ImageError};
 use core::fmt;

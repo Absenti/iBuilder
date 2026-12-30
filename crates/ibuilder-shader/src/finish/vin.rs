@@ -11,9 +11,10 @@ macro_rules! re {
 }
 
 re!(RE_MAIN0_IN, r"(?s)\nstruct main0_in\n\{\n(.*?)\n\};");
+// any indentation: a mesh library is composed from the vertex shader's `.metal` as it was written out, minified when the build asks for it
 re!(
     RE_IN_MEMBER,
-    r"^    (float4|uint4|int4) (m_\d+(?:_\d+)*) \[\[attribute\((\d+)\)\]\];$"
+    r"^\s*(float4|uint4|int4) (m_\d+(?:_\d+)*) \[\[attribute\((\d+)\)\]\];$"
 );
 
 fn members(body: &str) -> Result<Vec<(String, String, i64)>, String> {
@@ -72,7 +73,9 @@ fn float_int_uses<'a>(
     members: &'a [(String, String, i64)],
     body: &str,
 ) -> Result<Vec<&'a (String, String, i64)>, String> {
-    let scan = without_fmnmx(body);
+    // the FMIN / FMAX idiom shifts a signed integer: read it without the wrap
+    let plain = crate::text::plain_signed(body);
+    let scan = without_fmnmx(&plain);
     let mut out = Vec::new();
     for m in members {
         if m.0 != "float4" {
@@ -265,7 +268,7 @@ re!(
 );
 re!(
     RE_WL_MEMBER,
-    r"^    (\w+) (\w+)(?: \[\[([^\]]*)\]\])?(?: \[(\d+)\])?;$"
+    r"^\s*(\w+) (\w+)(?: \[\[([^\]]*)\]\])?(?: \[(\d+)\])?;$"
 );
 
 fn pull_params(rest: &str) -> Vec<String> {
@@ -381,19 +384,31 @@ fn wide_line(
     Some(s)
 }
 
+/// The index of the line that closes the function `lines` are in (`open` braces of it are open before the first one): the first `}` alone with no block left open. A minified source has no
+/// indentation, so an inner block's `}` stands alone too: the braces are counted. When they never balance, the first `}` line.
+fn closing_line(lines: &[&str], open: i64) -> Option<usize> {
+    let (mut depth, mut first) = (open, None);
+    for (i, l) in lines.iter().enumerate() {
+        depth += l.matches('{').count() as i64 - l.matches('}').count() as i64;
+        if *l == "}" {
+            if depth <= 0 {
+                return Some(i);
+            }
+            first.get_or_insert(i);
+        }
+    }
+    first
+}
+
 /// `_drop_entries(msl, keep)`
-fn drop_entries(msl: &str, keep: &[&str]) -> String {
+pub(crate) fn drop_entries(msl: &str, keep: &[&str]) -> String {
     let lines: Vec<&str> = msl.split('\n').collect();
     let (mut out, mut i) = (Vec::new(), 0usize);
     while i < lines.len() {
         if let Some(m) = RE_VERTEX_LINE.captures(lines[i])
             && !keep.contains(&&m[1])
         {
-            let mut j = i;
-            while j < lines.len() && lines[j] != "}" {
-                j += 1;
-            }
-            i = j + 1;
+            i = closing_line(&lines[i..], 0).map_or(lines.len(), |j| i + j + 1);
             continue;
         }
         out.push(lines[i]);
@@ -471,10 +486,12 @@ pub fn pull_variant(msl: &str) -> Result<(String, J), String> {
                 "    in.{n} = as_type<{t}>(dm_fetch(dm_lay, {l}u, {vn}, {inn}, {bn}));\n"
             ));
         }
-        let Some(fn_end) = body[w.end()..].find("\n}\n").map(|p| p + w.end()) else {
+        // `fbody`: the function's lines and its closing `}` with their newlines
+        let lines: Vec<&str> = body[w.end()..].split('\n').collect();
+        let Some(close) = closing_line(&lines, 1).filter(|&c| c > 0 && c + 1 < lines.len()) else {
             return Err(format!("end of {entry} not found"));
         };
-        let fbody = body[w.end()..fn_end + 3].to_string();
+        let fbody: String = lines[..=close].iter().flat_map(|l| [*l, "\n"]).collect();
         body = format!(
             "{}\nvertex main0_out {entry}({})\n{{\n{pro}{}",
             &body[..w.start()],
@@ -601,6 +618,56 @@ mod tests {
             "    return out;\n}\n",
         );
         assert_eq!(vin_variant(msl).unwrap_err(), "no integer input");
+        // the same idiom once its shift wraps (`finish::spv::wrap_signed_integers`)
+        let wrapped = msl.replace(
+            "as_type<int>(in.m_0.x) << 1;",
+            "int(uint(as_type<int>(in.m_0.x)) << uint(1));",
+        );
+        assert_ne!(wrapped, msl);
+        assert_eq!(vin_variant(&wrapped).unwrap_err(), "no integer input");
+    }
+
+    /// What the minifier writes (no indentation: every `}` at column 0) gives the same pulling variant as the source it was made from
+    #[test]
+    fn pull_variant_reads_a_minified_vertex_shader_like_the_plain_one() {
+        use crate::minify::minify_msl;
+        let msl = concat!(
+            "#include <metal_stdlib>\nusing namespace metal;\n\n",
+            "struct main0_in\n{\n",
+            "    float4 m_0 [[attribute(0)]];\n",
+            "    uint4 m_1 [[attribute(1)]];\n",
+            "};\n\n",
+            "struct main0_out\n{\n    float4 m_2 [[user(locn0)]];\n    float4 gl_Position [[position]];\n};\n\n",
+            "vertex main0_out main0(main0_in in [[stage_in]])\n{\n",
+            "    main0_out out = {};\n",
+            "    if (in.m_1.x != 0u)\n    {\n        out.gl_Position = in.m_0;\n    }\n",
+            "    out.m_2 = in.m_0;\n",
+            "    return out;\n}\n\n",
+            "vertex main0_out main0_t(main0_in in [[stage_in]])\n{\n",
+            "    main0_out out = {};\n",
+            "    for (int i = 0; i < 4; i++)\n    {\n        out.gl_Position[i] = 1.0;\n    }\n",
+            "    return out;\n}\n",
+        );
+        let small = minify_msl(msl);
+        assert!(small.contains("\n}\nout.m_2 = in.m_0;\n"), "{small}");
+        let (plain, plain_info) = pull_variant(msl).expect("plain");
+        let (min, info) = pull_variant(&small).expect("minified");
+        assert_eq!(info, plain_info);
+        assert_eq!(
+            info.get("entry_wl").and_then(|e| e.as_str()),
+            Some("main0_wl")
+        );
+        assert_eq!(minify_msl(&min), minify_msl(&plain));
+        // the whole function went into the wide line's copy, and the dropped entry went whole
+        assert!(
+            min.contains("\n}\nout.m_2 = in.m_0;\nreturn out;\n}\n\nvertex main0_out main0_wl("),
+            "{min}"
+        );
+        assert!(
+            !min.contains("main0_t") && !min.contains("out.gl_Position[i]"),
+            "{min}"
+        );
+        assert!(min.contains("r.m_2 = mix(a.m_2, b.m_2, t);"), "{min}");
     }
 
     /// The line-by-line removal is the whole-text one, for each form of the idiom, their near misses and what follows them directly

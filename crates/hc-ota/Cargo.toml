@@ -6,8 +6,10 @@ license.workspace = true
 description = "Packs OTA signés Ed25519: profils de jeu (IBOTA001) et moteur hôte (IBHOST02: clé de l'éditeur portée par le pack, éditeurs de confiance choisis par l'utilisateur, emplacements A/B, historique, retour arrière). Vérification hors-ligne, installation atomique."
 
 [dependencies]
-# le CRC-32 IEEE, la même somme que `zlib.crc32` et que le CRC de `seed.ibseed`
+# le CRC-32 IEEE, la même somme que `zlib.crc32`
 hc-core = { path = "../hc-core" }
+# a pack of format readers is only accepted when each of them compiles
+ibuilder-readers = { path = "../ibuilder-readers" }
 sha2 = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

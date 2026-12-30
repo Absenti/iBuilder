@@ -315,6 +315,9 @@ struct Decoded {
     records: Vec<ThumbRecord>,
     targets: Vec<usize>,
     is_uncond_term: bool,
+    /// `ldr.w pc` and `add pc, rm` outside an `IT` block: nothing falls through, but what follows is read all the same (a table of branches, or
+    /// code that only an address reaches, can be there)
+    jumps_away: bool,
     is_tbb_tbh: Option<(u8, u8, bool)>, // (base, idx, is_tbh)
     addw_pc: Option<(u8, u32)>,
     cmp_imm: Option<(u8, u32)>,
@@ -322,15 +325,35 @@ struct Decoded {
 }
 
 impl Decoded {
-    /// A call record. The record format has no condition for a call, so one inside an `IT` block (`it ne; blxne r3`) is preceded, at the
-    /// same pc, by a branch on the opposite condition to the next instruction: the call is skipped when its condition is false.
     fn call(width: u8, cond: u32, rec: ThumbRecord) -> Self {
         let mut d = Self::single(width, rec);
-        if cond != 14 {
-            let next = (rec[0] + u32::from(width)) | 1;
-            d.records.insert(0, [rec[0], 1, cond ^ 1, next]);
-        }
+        d.skip_unless(cond);
         d
+    }
+
+    /// For a record with no condition of its own (a call, a table branch, a trap, a NEON word): inside an `IT` block (`it ne; blxne r3`) it is
+    /// preceded, at the same pc, by a branch on the opposite condition to the next instruction, so that it is skipped when its condition is false.
+    fn skip_unless(&mut self, cond: u32) {
+        if cond != 14 {
+            let pc = self.records[0][0];
+            let next = (pc + u32::from(self.width)) | 1;
+            self.records.insert(0, [pc, 1, cond ^ 1, next]);
+        }
+    }
+
+    /// Whether every branch of these records lands in a text of `len` bytes, as the translator requires
+    fn branches_inside(&self, len: usize) -> bool {
+        self.records
+            .iter()
+            .all(|r| !matches!(r[1], 1 | 2 | 4) || (r[3] as usize) < len)
+    }
+
+    /// Where the branches of these records go, each of which the translator looks up
+    fn branches(&self) -> impl Iterator<Item = usize> {
+        self.records
+            .iter()
+            .filter(|r| matches!(r[1], 1 | 2 | 4))
+            .map(|r| r[3] as usize & !1)
     }
 
     fn single(width: u8, rec: ThumbRecord) -> Self {
@@ -339,6 +362,7 @@ impl Decoded {
             records: vec![rec],
             targets: Vec::new(),
             is_uncond_term: false,
+            jumps_away: false,
             is_tbb_tbh: None,
             addw_pc: None,
             cmp_imm: None,
@@ -445,7 +469,9 @@ fn decode_thumb16(pc: usize, hw: u16, cond: u32, in_it: bool) -> Result<Decoded,
                 // ADD high regs
                 // PC read as a register is PC+4 as it is: only literal accesses (LDR, ADR) align it down
                 let w = arm_dp_reg(cond, 0b0100, 0, rdn, rdn, rm, 0, 0);
-                return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+                let mut d = Decoded::single(2, [pc as u32, 0, 0, w]);
+                d.jumps_away = rdn == 15 && !in_it;
+                return Ok(d);
             }
             1 => {
                 // CMP high regs
@@ -658,6 +684,7 @@ fn decode_thumb16(pc: usize, hw: u16, cond: u32, in_it: bool) -> Result<Decoded,
         }
         // UDF #imm8 (`__builtin_trap`): the ARM UDF, which the translator leaves to its fallback, so the guest still traps there
         let mut d = Decoded::single(2, [pc as u32, 0, 0, arm_udf(u & 0xFF)]);
+        d.skip_unless(cond);
         d.is_uncond_term = !in_it;
         return Ok(d);
     }
@@ -675,6 +702,13 @@ fn decode_thumb16(pc: usize, hw: u16, cond: u32, in_it: bool) -> Result<Decoded,
     }
 
     Err(format!("unsupported Thumb16 {u:#06x} at {pc:#x}"))
+}
+
+/// A Thumb-2 single load or store: a load of the PC (`ldr.w pc`, in all its forms) jumps away
+fn load_single(rec: ThumbRecord, l: u32, rt: u32, in_it: bool) -> Decoded {
+    let mut d = Decoded::single(4, rec);
+    d.jumps_away = l == 1 && rt == 15 && !in_it;
+    d
 }
 
 fn decode_thumb32(
@@ -712,6 +746,7 @@ fn decode_thumb32(
             4,
             [pc as u32, 0, 0, arm_udf(((h1 & 0xF) << 12) | (h2 & 0xFFF))],
         );
+        d.skip_unless(cond);
         d.is_uncond_term = !in_it;
         return Ok(d);
     }
@@ -763,7 +798,12 @@ fn decode_thumb32(
                     (rm as u32) | (u32::from(is_tbh) << 4),
                 ],
             );
-            d.is_uncond_term = true;
+            // as the last instruction of an `IT` block it goes on to the next one when its condition is false. With the PC as its base the next
+            // bytes are its own table: nothing can go on there
+            if rn != 15 {
+                d.skip_unless(cond);
+            }
+            d.is_uncond_term = cond == 14 || rn == 15;
             d.is_tbb_tbh = Some((rn, rm, is_tbh));
             return Ok(d);
         }
@@ -821,6 +861,7 @@ fn decode_thumb32(
                 records,
                 targets: Vec::new(),
                 is_uncond_term: false,
+                jumps_away: false,
                 is_tbb_tbh: None,
                 addw_pc: None,
                 cmp_imm: None,
@@ -1211,7 +1252,7 @@ fn decode_thumb32(
                     (1, 1) => return split_extra_load(pc, cond, u, 15, rt, imm12, 1, 1),
                     _ => return Err(format!("unsupported Thumb32 literal load at {pc:#x}")),
                 };
-                return Ok(Decoded::single(4, [pc as u32, 0, 1, w]));
+                return Ok(load_single([pc as u32, 0, 1, w], l, rt, in_it));
             }
 
             if u_imm12 == 1 {
@@ -1232,7 +1273,7 @@ fn decode_thumb32(
                         ));
                     }
                 };
-                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+                return Ok(load_single([pc as u32, 0, 0, w], l, rt, in_it));
             } else if (h2 & 0x0800) != 0 {
                 // 8-bit imm with P/U/W
                 let p = (h2 >> 10) & 1;
@@ -1252,7 +1293,7 @@ fn decode_thumb32(
                         ));
                     }
                 };
-                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+                return Ok(load_single([pc as u32, 0, 0, w], l, rt, in_it));
             } else if (h2 & 0x0FC0) == 0x0000 {
                 // Register offset (shifted by imm2)
                 let imm2 = (h2 >> 4) & 3;
@@ -1269,7 +1310,7 @@ fn decode_thumb32(
                         ));
                     }
                 };
-                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+                return Ok(load_single([pc as u32, 0, 0, w], l, rt, in_it));
             }
         }
 
@@ -1384,16 +1425,53 @@ fn decode_thumb32(
     ))
 }
 
+/// Whether `arm32_xlate` takes these records: every branch inside a text of `len` bytes, every Thumb destination a record
+fn accepted(records: &[u8], len: usize) -> bool {
+    let records = records.as_chunks::<16>().0;
+    let word = |r: &[u8; 16], i: usize| u32::from_le_bytes(r.as_chunks::<4>().0[i]);
+    let pcs: BTreeSet<u32> = records.iter().map(|r| word(r, 0) | 1).collect();
+    records.iter().all(|r| {
+        let to = word(r, 3);
+        !matches!(word(r, 1), 1 | 2 | 4)
+            || (to as usize) < len && (to & 1 == 0 || pcs.contains(&to))
+    })
+}
+
 /// Discover reachable Thumb blocks from ARM `BLX <imm>` roots in `text` and lower them to
 /// sorted 16-byte `(pc, kind, arg, word)` records for `arm32_xlate`.
 pub fn lower_thumb_records(text: &[u8]) -> Result<Vec<u8>, String> {
+    // A table branch that ends an `IT` block is read past, for when its condition is false. Data read as code can look like one and lead into
+    // more data: a text that would then be refused keeps such a branch as a plain jump
+    let obeyed = lower(text, true);
+    if obeyed.as_ref().is_ok_and(|r| accepted(r, text.len())) {
+        return obeyed;
+    }
+    match lower(text, false) {
+        Ok(records) if accepted(&records, text.len()) => Ok(records),
+        _ => obeyed,
+    }
+}
+
+fn lower(text: &[u8], obey_it_before_tables: bool) -> Result<Vec<u8>, String> {
     let mut todo: BTreeSet<usize> = find_roots(text).into_iter().collect();
     if todo.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut seen: BTreeMap<usize, Decoded> = BTreeMap::new();
-    while let Some(start) = todo.pop_first() {
+    // Read after a jump that nothing falls through: a literal pool may be there, so nothing proves it is code. Read once all that is proven to run has been, one
+    // straight run at a time, and what it leads to is no better proven: an error there never stops the translation, it drops the run
+    let mut guesses: BTreeSet<usize> = BTreeSet::new();
+    // of each run kept: its instructions, and where it must be able to go on
+    let mut runs: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    loop {
+        let (start, guess) = match (todo.pop_first(), &mut guesses) {
+            (Some(s), _) => (s, false),
+            (None, g) => match g.pop_first() {
+                Some(s) => (s, true),
+                None => break,
+            },
+        };
         if seen.contains_key(&start) || start >= text.len() {
             continue;
         }
@@ -1401,9 +1479,14 @@ pub fn lower_thumb_records(text: &[u8]) -> Result<Vec<u8>, String> {
         let mut pc = start;
         let mut it_cond: u8 = 0;
         let mut it_mask: u8 = 0;
+        // of a guess: what it read, the branch targets it found, and where it goes on
+        let mut read: Vec<usize> = Vec::new();
+        let mut found: Vec<usize> = Vec::new();
+        let mut leads: Vec<usize> = Vec::new();
 
         while pc + 2 <= limit {
             if seen.contains_key(&pc) {
+                leads.push(pc);
                 break;
             }
             let in_it = it_mask != 0;
@@ -1427,20 +1510,34 @@ pub fn lower_thumb_records(text: &[u8]) -> Result<Vec<u8>, String> {
                     break;
                 }
                 let hw2 = u16::from_le_bytes([text[pc + 2], text[pc + 3]]);
-                decode_thumb32(pc, hw1, hw2, cond, in_it)?
+                decode_thumb32(pc, hw1, hw2, cond, in_it)
             } else {
-                decode_thumb16(pc, hw1, cond, in_it)?
+                decode_thumb16(pc, hw1, cond, in_it)
             };
+            let mut dec = match dec {
+                Ok(d) if !guess || d.branches_inside(text.len()) => d,
+                Err(e) if !guess => return Err(e),
+                // data: drop the run
+                _ => {
+                    for p in read.drain(..) {
+                        seen.remove(&p);
+                    }
+                    found.clear();
+                    break;
+                }
+            };
+
+            if !obey_it_before_tables && dec.is_tbb_tbh.is_some() {
+                // the table branch's own record, without the skip before it
+                dec.records.drain(..dec.records.len() - 1);
+                dec.is_uncond_term = true;
+            }
 
             if let Some((c, m)) = dec.sets_it {
                 it_cond = c;
                 it_mask = m;
             }
-            for &t in &dec.targets {
-                if !seen.contains_key(&t) && t < text.len() {
-                    todo.insert(t);
-                }
-            }
+            let mut targets = dec.targets.clone();
 
             if let Some((base, idx, is_tbh)) = dec.is_tbb_tbh {
                 // Match arm32_thumb.py:45-61: discover jump table base & bound from preceding ADDW + CMP.
@@ -1472,32 +1569,75 @@ pub fn lower_thumb_records(text: &[u8]) -> Result<Vec<u8>, String> {
                                 } else {
                                     text[tbl + i] as usize
                                 };
-                                let tgt = pc + 4 + 2 * v;
-                                if !seen.contains_key(&tgt) && tgt < text.len() {
-                                    todo.insert(tgt);
-                                }
+                                targets.push(pc + 4 + 2 * v);
                             }
                         }
                         break;
                     }
                 }
-                seen.insert(pc, dec);
-                break;
+            }
+            for t in targets {
+                if seen.contains_key(&t) || t >= text.len() {
+                    continue;
+                }
+                if guess {
+                    found.push(t);
+                } else {
+                    todo.insert(t);
+                }
             }
 
             let width = dec.width as usize;
             let stop = dec.is_uncond_term;
+            let jumps_away = dec.jumps_away;
+            if guess {
+                read.push(pc);
+                leads.extend(dec.branches());
+            }
             seen.insert(pc, dec);
             if stop {
                 break;
             }
             pc += width;
+            if jumps_away {
+                guesses.insert(pc);
+                break;
+            }
+            if pc + 2 > limit && limit < text.len() {
+                found.push(pc);
+                leads.push(pc);
+            }
+        }
+        if !read.is_empty() {
+            guesses.extend(found);
+            runs.push((read, leads));
+        }
+    }
+    // a guess that leads into what was dropped was no code either
+    loop {
+        let before = runs.len();
+        runs.retain(|(read, leads)| {
+            let whole = leads.iter().all(|t| seen.contains_key(t));
+            if !whole {
+                for pc in read {
+                    seen.remove(pc);
+                }
+            }
+            whole
+        });
+        if runs.len() == before {
+            break;
         }
     }
 
-    // Completeness check matching arm32_thumb.py:65-67.
+    // Completeness check matching arm32_thumb.py:65-67, for what is proven to run.
+    let guessed: BTreeSet<usize> = runs.iter().flat_map(|r| &r.0).copied().collect();
     for (&pc, dec) in &seen {
-        if !seen.contains_key(&(pc + dec.width as usize)) && !dec.is_uncond_term {
+        if !seen.contains_key(&(pc + dec.width as usize))
+            && !dec.is_uncond_term
+            && !dec.jumps_away
+            && !guessed.contains(&pc)
+        {
             return Err(format!("incomplete Thumb block after {pc:#x}"));
         }
     }
@@ -1667,5 +1807,73 @@ mod tests {
             records_of(&[0xB500, 0xF7F1, 0xA234])[1],
             [0x12, 0, 0, 0xE7F1_23F4]
         );
+    }
+
+    /// After `ldr.w pc` (in all its forms) and `add pc, rm` nothing falls through: what follows may be a literal pool, which must not make the module
+    /// fail to translate. `b700` is no instruction, `d07f` a branch out of the text.
+    #[test]
+    fn data_after_a_jump_does_not_stop_the_translation() {
+        let jumps: [&[u16]; 5] = [
+            &[0xF85D, 0xFB04], // ldr.w pc, [sp], #4
+            &[0xF8DF, 0xF000], // ldr.w pc, [pc]
+            &[0xF851, 0xF020], // ldr.w pc, [r1, r0, lsl #2]
+            &[0xF8D1, 0xF004], // ldr.w pc, [r1, #4]
+            &[0x4487],         // add pc, r0
+        ];
+        for jump in jumps {
+            let read = |data: &[u16]| {
+                let halves: Vec<u16> = [0xB500].iter().chain(jump).chain(data).copied().collect();
+                records_of(&halves).len()
+            };
+            for data in [&[0xB700u16][..], &[0x0012, 0xB700], &[0xD07F]] {
+                assert_eq!(read(data), 2, "{jump:x?} {data:x?}");
+            }
+            // words that happen to read as code up to the end of the text are kept: nothing says they are not code
+            assert_eq!(read(&[0x0012, 0x0012]), 4, "{jump:x?}");
+            // ... nor do branches there prove what they lead to: `b.n` (the high half of most ARM words) into words that are no code, straight or through another
+            // branch, and an `it eq` whose skip would land past the end, before the first half of a 32-bit instruction
+            assert_eq!(read(&[0xE000, 0xBF00, 0xB700]), 2, "{jump:x?}");
+            assert_eq!(
+                read(&[0xE000, 0xB700, 0xE000, 0xBF00, 0xB700]),
+                2,
+                "{jump:x?}"
+            );
+            assert_eq!(read(&[0xBF08, 0x4798, 0xF000]), 2, "{jump:x?}");
+        }
+        // a jump inside an `IT` block falls through: what follows is code, and an error there is one
+        let mut text = 0xFA00_0002u32.to_le_bytes().to_vec();
+        text.resize(0x10, 0);
+        for h in [0xB500u16, 0xBF08, 0x4487, 0xB700] {
+            text.extend_from_slice(&h.to_le_bytes());
+        }
+        assert!(lower_thumb_records(&text).is_err());
+    }
+
+    /// A table branch that ends an `IT` block is read past; where that leads into data that is no code, the branch is kept as a plain jump
+    /// rather than stop a translation that works.
+    #[test]
+    fn a_table_branch_in_an_it_block_never_stops_a_translation() {
+        // push {lr}; it eq; tbbeq [r1, r0]; pop {pc}
+        assert_eq!(
+            records_of(&[0xB500, 0xBF08, 0xE8D1, 0xF000, 0xBD00]).len(),
+            5
+        );
+        // the same with no instruction after it
+        let recs = records_of(&[0xB500, 0xBF08, 0xE8D1, 0xF000, 0xB700]);
+        assert_eq!(recs.len(), 3, "{recs:x?}");
+        assert_eq!(recs[2], [0x14, 5, 1, 0]);
+    }
+
+    /// What can be read after such a jump still is: a table of branches, or code that nothing but an address reaches.
+    #[test]
+    fn code_after_a_jump_is_still_read() {
+        // push {lr}; add pc, r0; nop; b.n 0x1a; nop; movs r0, #1 (0x1a); pop {pc}
+        let recs = records_of(&[0xB500, 0x4487, 0xBF00, 0xE000, 0xBF00, 0x2001, 0xBD00]);
+        let pcs: Vec<u32> = recs.iter().map(|r| r[0]).collect();
+        assert_eq!(pcs, [0x10, 0x12, 0x14, 0x16, 0x1A, 0x1C]);
+        // push {lr}; pop.w {pc} (the one-register form); push {lr}; pop {pc}
+        let recs = records_of(&[0xB500, 0xF85D, 0xFB04, 0xB500, 0xBD00]);
+        let pcs: Vec<u32> = recs.iter().map(|r| r[0]).collect();
+        assert_eq!(pcs, [0x10, 0x12, 0x16, 0x18]);
     }
 }

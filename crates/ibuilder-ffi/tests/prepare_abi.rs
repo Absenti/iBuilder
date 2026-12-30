@@ -564,3 +564,85 @@ fn the_boot_head_through_the_c_abi() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A `DMROMFS1` image that holds one file, `stored` (its entry's flags: `flags`).
+fn image(name: &str, stored: &[u8], flags: u8) -> Vec<u8> {
+    let mut b = b"DMROMFS1".to_vec();
+    let index_at = 32 + stored.len() as u64;
+    let index_len = 48 + name.len() as u64;
+    for v in [index_at, index_len, 2] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(stored);
+    // the root: its children are entry 1, one of them
+    for v in [1u64, 1, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(32u64.to_le_bytes());
+    b.extend((stored.len() as u64).to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend((name.len() as u16).to_le_bytes());
+    b.extend([1, flags]);
+    b.extend(name.as_bytes());
+    b
+}
+
+/// The sources of a compressed library: the boot head gives where the record is and how long it lies there, `ibuilder_prepare_source` the source Metal is to get.
+#[test]
+fn a_compressed_library_gives_the_boot_head_its_sources() {
+    let root = std::env::temp_dir().join(format!("ibuilder-boot-head-z-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = "kernel void main0() { }\n".repeat(20);
+    // a record: its header, then an LZ4 block of literals alone (token 15, the rest of the length in bytes of 255)
+    let mut rec = b"DMLZ4\0\0\x01".to_vec();
+    rec.extend((src.len() as u32).to_le_bytes());
+    rec.extend([0; 4]);
+    rec.push(0xf0);
+    let rest = src.len() - 15;
+    rec.extend(std::iter::repeat_n(255u8, rest / 255));
+    rec.push((rest % 255) as u8);
+    rec.extend(src.as_bytes());
+    let pack = root.join("shaders/0100AAAA00000000");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::create_dir_all(root.join("games/0100AAAA00000000")).unwrap();
+    let img = pack.join("b-ce42b3f44d72.img");
+    std::fs::write(&img, image("0001_b.metal", &rec, 4)).unwrap();
+    std::fs::write(pack.join("pso_manifest.tsv"), "S\t0001_b\t0\n").unwrap();
+    let mut buf = vec![0 as c_char; 8192];
+    let n = unsafe {
+        ibuilder_prepare_boot_head(
+            c(root.to_str().unwrap()).as_ptr(),
+            c(root.join("shaders").to_str().unwrap()).as_ptr(),
+            c("0100AAAA00000000").as_ptr(),
+            c("ce42b3f44d72").as_ptr(),
+            buf.as_mut_ptr(),
+            8192,
+        )
+    };
+    assert!(n > 0);
+    let v: serde_json::Value =
+        serde_json::from_str(&unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy()).unwrap();
+    let it = &v["items"][0];
+    assert_eq!(
+        (it["o"].as_u64(), it["s"].as_u64(), it["z"].as_u64()),
+        (Some(32), Some(src.len() as u64), Some(rec.len() as u64)),
+        "{v}"
+    );
+    let stored = &std::fs::read(&img).unwrap()[32..32 + rec.len()];
+    let mut out = vec![0u8; src.len()];
+    let ask = |b: &[u8], out: &mut [u8]| unsafe {
+        ibuilder_prepare_source(b.as_ptr(), b.len(), out.as_mut_ptr(), out.len())
+    };
+    assert_eq!(ask(stored, &mut out), src.len() as i64);
+    assert_eq!(out, src.as_bytes());
+    assert_eq!(
+        ask(stored, &mut out[..10]),
+        -1,
+        "no room: nothing is written past it"
+    );
+    assert!(
+        ask(&stored[..stored.len() - 3], &mut vec![0; src.len()]) < 0,
+        "a cut record"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -13,6 +13,14 @@ sparse, and an update superposes it on its base (CTR-Ex + an indirect tree). All
 proven on real files, by `hc-vfs` for the full extraction. So a read goes through `hc-vfs`, not `pread`, and the
 host never sees a key.
 
+A `.nup` can also store a file as a zstd frame or as LZ4B blocks, which a `pread` cannot serve. One such file made the
+app copy the whole game: 28 GB for a text file of 23 KB (Resident Evil Requiem), 76 GB for 348 LZ4B files (The Witcher 3).
+Since 2026-12-26 such an image takes the way below too: a `DMSRC002` sidecar with the flag `0x10`
+(`crates/ibuilder-nup/src/romfs_nup.rs`), read by the app with no key. LZ4B files are decoded block by block; zstd files
+whole, at their first read, when all of them together are at most 16 MB (else the game is unpacked as before). Measured on
+The Witcher 3 (54 GB, 5,674 files, 81.5 GB of data): image and sidecar 0.4 MB, written in 0.07 s, mounted in 3 ms, every
+file read through the engine's own `romfs_image.h` with the SHA-256 the container gives, at 790 MB/s on one thread.
+
 ## How it is built
 
 ```
@@ -159,6 +167,22 @@ bytes)` either way, so its outputs cannot differ by construction. The cost is th
 unlisted) left in the data region. Converting the profile and the split to read a Nintendo RomFS instead was the other option:
 two more readers, and the host would still need a `DMROMFS1` to boot.
 
+A `.nsz` whose programme is **one zstd stream** is always refused by DirectArchive, so stage 1 writes its image in full (the
+app first re-cuts such a file in blocks when it sits in its games folder, `hc_vfs::repack`: this is what is left, a file opened
+in place, or built before the re-cut). The stream only reads forward, the RomFS keeps its tables at its end and the ExeFS sits
+behind it: two readers decoded it four times and copied the game twice to a temporary file (`ncz::Spill`) before the image.
+`romfs_nca::write_image_in_order` writes the data first, in the stream's order and at its final place, reads the tables back
+from the image's `.part`, and leaves the container open for the ExeFS (`extract::extract_opened_with`), whose few MB are the
+only thing kept on the side (`Ncz::keep_except`). Same bytes, measured on an M1 Pro (2026-12-23), stage 1 without the profile:
+
+| `.nsz` (one stream) | before | after | written besides the image, before / after |
+|---|---|---|---|
+| Plants vs Zombies, 5.35 GB | 48.2 s | 10.8 s | 13.5 GB / 90 MB |
+| Mario Kart 8 Deluxe, 4.91 GB | 38.0 s | 9.7 s | 14.5 GB / 30 MB |
+| Mortal Kombat 11, 5.95 GB | 26.0 s | 6.2 s | 14.0 GB / 84 MB |
+
+A base merged with an update, a sparse or an LZ4-stored RomFS keep the readers of before: their image is not a run of the stream.
+
 ### Measured: the whole CLI chain, three ways (2026-11-28, M1 Pro, machine shared with another build)
 
 `ibuilder --nsp grizzy.nsp --keys prod.keys --shaders --shader-chain 6c53446391cc` (the container an APFS clone under
@@ -183,8 +207,8 @@ two more readers, and the host would still need a `DMROMFS1` to boot.
   mount on a loaded machine), build 634 s, rc 0, library 2 677 932 034 B, framework assembled, signed, stamped; peak
   footprint 846 MB, in the split. Not compared with a full MK8D run (12 GB more on disk); the hardware AES of the
   "Where the time goes" note is what that split time is waiting on.
-* A real `.nup` (Fast Fusion, 3.6 GB) has zstd-stored files, so `IBUILDER_ROMFS_SOURCE=1` falls back to the full pack
-  there (`DirectArchive: a file is stored compressed in the container`), chain rc 0; DMSRC001 is covered by (c) and by
+* A real `.nup` (Fast Fusion, 3.6 GB) has zstd-stored files, so `IBUILDER_ROMFS_SOURCE=1` fell back to the full pack
+  there, chain rc 0 (since 2026-12-26 only when they are more than 16 MB together); DMSRC001 is covered by (c) and by
   `image_data::tests`.
 
 ## The guest write under the graphics write tracker (2026-11-28)

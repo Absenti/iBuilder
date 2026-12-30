@@ -807,6 +807,8 @@ pub struct UnityFps {
     pub nvn: Option<(i64, i64)>,
     /// the NVN device's wait also waits for a fresh vblank stamp (UNITY_NVN_SINGLE_VBLANK)
     pub nvn_single_vblank: bool,
+    /// the calls « Qualité du jeu » needs (`game_quality`): the rewriter keeps them beside Unreal's
+    pub quality: super::game_quality::Quality,
 }
 
 impl UnityFps {
@@ -814,6 +816,28 @@ impl UnityFps {
     pub fn any(&self) -> bool {
         self.target.is_some() || self.qs.is_some() || self.nvn.is_some()
     }
+}
+
+/// Unity's internal calls by name, from whichever table this version has; a version that registers them from code gives only the names the rewriter looks for
+pub fn internal_calls(
+    img: &[u8],
+    rel: &Rel,
+    text_end: i64,
+    ro_off: i64,
+    data_off: i64,
+) -> Vec<(String, i64)> {
+    let mut calls = icall_table(img, rel, ro_off, data_off);
+    if calls.is_empty() {
+        calls = icall_offset_table(img, rel, text_end, ro_off, data_off, &[TFR, VSYNC]);
+    }
+    if calls.is_empty() {
+        let names: Vec<&str> = [TFR, VSYNC]
+            .into_iter()
+            .chain(super::game_quality::unity_names())
+            .collect();
+        calls = icall_code(img, rel, text_end, ro_off, data_off, &names);
+    }
+    calls
 }
 
 /// ({target, qs} with what was found, reason); (empty, why) when main has no table. The reason has "[RED] " when the
@@ -828,14 +852,9 @@ pub fn find_fps(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> (Unity
             );
         }
     };
-    let mut calls = icall_table(img, &rel, ro_off, data_off);
-    if calls.is_empty() {
-        calls = icall_offset_table(img, &rel, text_end, ro_off, data_off, &[TFR, VSYNC]);
-    }
-    if calls.is_empty() {
-        calls = icall_code(img, &rel, text_end, ro_off, data_off, &[TFR, VSYNC]);
-    }
+    let calls = internal_calls(img, &rel, text_end, ro_off, data_off);
     let (mut out, mut why) = (UnityFps::default(), Vec::new());
+    out.quality = super::game_quality::from_unity(&calls);
     let get = |n: &str| calls.iter().find(|(k, _)| k == n).map(|x| x.1);
     if let Some(f) = get(TFR) {
         match target_fps(img, f, text_end) {

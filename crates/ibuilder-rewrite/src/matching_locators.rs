@@ -55,7 +55,7 @@ fn find_bytes(img: &[u8], needle: &[u8], start: usize, end: usize) -> Option<usi
         .map(|p| start + p)
 }
 
-fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
+pub(crate) fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
     let mut needle = Vec::with_capacity(pat.len() * 4);
     for &w in pat {
         needle.extend_from_slice(&w.to_le_bytes());
@@ -74,7 +74,7 @@ fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
     out
 }
 
-fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
+pub(crate) fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
     if at < 0 || (at as usize) + 8 > img.len() {
         return None;
     }
@@ -571,8 +571,8 @@ pub(super) fn locate_redengine_va_reserve(module: &mut Image) -> Res<Vec<(i64, V
             vec![(
                 (k48 * 4) as i64,
                 le_hex(fws[k48]),
-                "0100b6d2".into(),
-                "REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)"
+                "0180b6d2".into(),
+                "REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb4000000 (2.8125 GiB)"
                     .into(),
             )],
         ));
@@ -667,214 +667,187 @@ pub(super) fn locate_unity_2018_threaded_stream_buffer(
     module: &mut Image,
 ) -> Res<Vec<(i64, Vec<RawCut>)>> {
     let img = module.image;
+    let text_end = (module.text_end as usize).min(img.len());
     let starts = sorted_starts(module);
 
-    // 1. reader going to sleep
-    let fn1_hits = scan_words(
-        img,
-        module.text_end,
-        &[0x9104_6268, 0x889f_fd19, 0x9102_0268, 0xb940_0108],
-    );
-    let fn1_fn = if fn1_hits.len() == 1 {
-        fn_bounds(&starts, &module.functions, fn1_hits[0])
-    } else {
-        None
-    };
-    let Some((fn1_s, _)) = fn1_fn else {
-        return Err(MatchError(format!(
-            "expected 1 Unity 2018 ThreadedStreamBuffer reader sleep site, found {}",
-            fn1_hits.len()
-        )));
-    };
-    let fn1_at = fn1_hits[0] + 12;
-    let mut has_spin1 = false;
-    let mut q = fn1_s.max(fn1_hits[0] - 0x40);
-    while q < fn1_hits[0] {
-        if (rd32(img, q as usize) & 0xffff_fc1f) == 0x710f_9c1f {
-            has_spin1 = true;
-            break;
+    let word_at = |at: usize| -> u32 { if at + 4 <= text_end { rd32(img, at) } else { 0 } };
+    let store_release = |at: usize| -> Option<(u32, u32)> {
+        if at + 8 > text_end {
+            return None;
         }
-        q += 4;
-    }
-    if !has_spin1 {
-        return Err(MatchError(
-            "ThreadedStreamBuffer reader sleep missing spin limit check".into(),
-        ));
-    }
+        let add = rd32(img, at);
+        let stlr = rd32(img, at + 4);
+        if (add & 0xffc0_0000) == 0x9100_0000
+            && (stlr & 0xffff_fc00) == 0x889f_fc00
+            && ((stlr >> 5) & 31) == (add & 31)
+        {
+            Some(((add >> 5) & 31, (add >> 10) & 0xfff))
+        } else {
+            None
+        }
+    };
 
-    // 2. reader
-    let mut fn2_by_fn: BTreeMap<(i64, i64), Vec<i64>> = BTreeMap::new();
-    for p in scan_words(
-        img,
-        module.text_end,
-        &[0x9101_0269, 0x889f_fd28, 0x9103_6268, 0xb940_0108],
-    ) {
-        if let Some(b) = fn_bounds(&starts, &module.functions, p) {
-            fn2_by_fn.entry(b).or_default().push(p + 12);
-        }
-    }
-    let mut fn2_cands = Vec::new();
-    for ((s2, e2), pair_sites) in fn2_by_fn {
-        if pair_sites.len() != 2 {
+    // Each site by (word stored, word loaded): "add; stlr" followed at once by "add xC, xB, #off; ldr wD, [xC]" (direct),
+    // or by "cmp wN, #1; b.eq; ldr xC, [sp, #slot]; ldr wD, [xC]; cbz wD" (tail: flag's address comes from the stack).
+    let mut direct: HashMap<(u32, u32), Vec<i64>> = HashMap::new();
+    let mut tail: HashMap<u32, Vec<i64>> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes(img, &[0x9f, 0x88], pos, text_end) {
+        pos = rel + 1;
+        if rel < 6 || (rel - 6) % 4 != 0 {
             continue;
         }
-        let mut tail_sites = Vec::new();
-        let mut q = s2;
-        while q < e2 - 24 {
-            let qu = q as usize;
-            if rd32(img, qu) == 0x9101_0269
-                && rd32(img, qu + 4) == 0x889f_fd28
-                && rd32(img, qu + 8) == 0x7100_069f
-                && (rd32(img, qu + 12) & 0xff00_001f) == 0x5400_0000
-                && rd32(img, qu + 16) == 0xf940_0fe8
-                && rd32(img, qu + 20) == 0xb940_0108
-                && (rd32(img, qu + 24) & 0xff00_001f) == 0x3400_0008
-            {
-                tail_sites.push(q + 20);
+        let p = rel - 6;
+        let Some((base, off)) = store_release(p) else {
+            continue;
+        };
+        if !matches!(off, 0x40 | 0x80 | 0xd8 | 0x118) {
+            continue;
+        }
+        let (w2, w3, w4, w5, w6) = if p + 28 <= text_end {
+            (
+                rd32(img, p + 8),
+                rd32(img, p + 12),
+                rd32(img, p + 16),
+                rd32(img, p + 20),
+                rd32(img, p + 24),
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        if (w2 & 0xffc0_03e0) == (0x9100_0000 | (base << 5))
+            && (w3 & 0xffff_fc00) == 0xb940_0000
+            && ((w3 >> 5) & 31) == (w2 & 31)
+        {
+            direct
+                .entry((off, (w2 >> 10) & 0xfff))
+                .or_default()
+                .push((p + 12) as i64);
+        } else if (w2 & 0xffff_fc1f) == 0x7100_041f
+            && (w3 & 0xff00_001f) == 0x5400_0000
+            && (w4 & 0xffc0_03e0) == 0xf940_03e0
+            && (w5 & 0xffff_fc00) == 0xb940_0000
+            && ((w5 >> 5) & 31) == (w4 & 31)
+            && (w6 & 0xff00_001f) == (0x3400_0000 | (w5 & 31))
+        {
+            tail.entry(off).or_default().push((p + 20) as i64);
+        }
+    }
+
+    let sleep = |name: &str, stored: u32, loaded: u32| -> Res<(i64, Vec<i64>)> {
+        let hits = direct.get(&(stored, loaded)).cloned().unwrap_or_default();
+        let fn_ = if hits.len() == 1 {
+            fn_bounds(&starts, &module.functions, hits[0])
+        } else {
+            None
+        };
+        let Some((s, _)) = fn_ else {
+            return Err(MatchError(format!(
+                "expected 1 Unity 2018 ThreadedStreamBuffer {name} sleep site, found {}",
+                hits.len()
+            )));
+        };
+        let mut has_spin = false;
+        let mut q = s;
+        while q < hits[0] {
+            if matches!(word_at(q as usize) & 0xffff_fc1f, 0x710f_9c1f | 0x710f_a01f) {
+                has_spin = true;
+                break;
             }
             q += 4;
         }
-        if tail_sites.len() == 1 {
-            let mut sites = pair_sites;
-            sites.extend(tail_sites);
-            sites.sort_unstable();
-            fn2_cands.push((s2, sites));
+        if !has_spin {
+            return Err(MatchError(format!(
+                "ThreadedStreamBuffer {name} sleep missing spin limit check"
+            )));
         }
-    }
-    if fn2_cands.len() != 1 {
-        return Err(MatchError(format!(
-            "expected 1 Unity 2018 ThreadedStreamBuffer reader, found {}",
-            fn2_cands.len()
-        )));
-    }
-    let (fn2_s, fn2_sites) = fn2_cands.remove(0);
+        Ok((s, hits))
+    };
 
-    // 3. writer
-    let mut fn3_by_fn: BTreeMap<(i64, i64), Vec<i64>> = BTreeMap::new();
-    for p in scan_words(
-        img,
-        module.text_end,
-        &[0x9102_0269, 0x889f_fd28, 0x9104_6268, 0xb940_0108],
-    ) {
-        if let Some(b) = fn_bounds(&starts, &module.functions, p) {
-            fn3_by_fn.entry(b).or_default().push(p + 12);
-        }
-    }
-    let mut fn3_cands = Vec::new();
-    for ((s3, e3), pair_sites) in fn3_by_fn {
-        if pair_sites.len() != 2 {
-            continue;
-        }
-        let mut tail_sites = Vec::new();
-        let mut q = s3;
-        while q < e3 - 24 {
-            let qu = q as usize;
-            if rd32(img, qu) == 0x9102_0269
-                && rd32(img, qu + 4) == 0x889f_fd28
-                && rd32(img, qu + 8) == 0x7100_069f
-                && (rd32(img, qu + 12) & 0xff00_001f) == 0x5400_0000
-                && rd32(img, qu + 16) == 0xf940_0be8
-                && rd32(img, qu + 20) == 0xb940_0108
-                && (rd32(img, qu + 24) & 0xff00_001f) == 0x3400_0008
-            {
-                tail_sites.push(q + 20);
+    let wake = |name: &str, stored: u32, loaded: u32| -> Res<(i64, Vec<i64>)> {
+        let mut by_fn: BTreeMap<(i64, i64), Vec<i64>> = BTreeMap::new();
+        if let Some(list) = direct.get(&(stored, loaded)) {
+            for &at in list {
+                if let Some(b) = fn_bounds(&starts, &module.functions, at) {
+                    by_fn.entry(b).or_default().push(at);
+                }
             }
-            q += 4;
         }
-        if tail_sites.len() == 1 {
-            let mut sites = pair_sites;
-            sites.extend(tail_sites);
-            sites.sort_unstable();
-            fn3_cands.push((s3, sites));
+        let tail_list = tail.get(&stored);
+        let mut cands = Vec::new();
+        for ((s, e), mut sites) in by_fn {
+            if sites.len() != 2 {
+                continue;
+            }
+            let tails: Vec<i64> = tail_list
+                .map(|ts| ts.iter().copied().filter(|&at| s <= at && at < e).collect())
+                .unwrap_or_default();
+            if tails.len() == 1 {
+                sites.extend(tails);
+                sites.sort_unstable();
+                cands.push((s, sites));
+            }
         }
-    }
-    if fn3_cands.len() != 1 {
-        return Err(MatchError(format!(
-            "expected 1 Unity 2018 ThreadedStreamBuffer writer, found {}",
-            fn3_cands.len()
-        )));
-    }
-    let (fn3_s, fn3_sites) = fn3_cands.remove(0);
+        if cands.len() != 1 {
+            return Err(MatchError(format!(
+                "expected 1 Unity 2018 ThreadedStreamBuffer {name}, found {}",
+                cands.len()
+            )));
+        }
+        Ok(cands.remove(0))
+    };
 
-    // 4. writer going to sleep
-    let fn4_hits = scan_words(
-        img,
-        module.text_end,
-        &[0x9103_6289, 0x889f_fd39, 0x9101_0289, 0xb940_0129],
-    );
-    let fn4_fn = if fn4_hits.len() == 1 {
-        fn_bounds(&starts, &module.functions, fn4_hits[0])
-    } else {
-        None
+    let cuts = |(start, sites): (i64, Vec<i64>), why: (&str, &str)| -> (i64, Vec<RawCut>) {
+        let out = sites
+            .into_iter()
+            .map(|at| {
+                let ldr = word_at(at as usize);
+                let ldar = 0x88df_fc00 | (ldr & 0x3ff);
+                (
+                    at - start,
+                    le_hex(ldr),
+                    le_hex(ldar),
+                    format!(
+                        "{}: ldr w{},[x{}] → ldar ({})",
+                        why.0,
+                        ldr & 31,
+                        (ldr >> 5) & 31,
+                        why.1
+                    ),
+                )
+            })
+            .collect();
+        (start, out)
     };
-    let Some((fn4_s, _)) = fn4_fn else {
-        return Err(MatchError(format!(
-            "expected 1 Unity 2018 ThreadedStreamBuffer writer sleep site, found {}",
-            fn4_hits.len()
-        )));
-    };
-    let fn4_at = fn4_hits[0] + 12;
-    let mut has_spin4 = false;
-    let mut q = fn4_s.max(fn4_hits[0] - 0x40);
-    while q < fn4_hits[0] {
-        if (rd32(img, q as usize) & 0xffff_fc1f) == 0x710f_9c1f {
-            has_spin4 = true;
-            break;
-        }
-        q += 4;
-    }
-    if !has_spin4 {
-        return Err(MatchError(
-            "ThreadedStreamBuffer writer sleep missing spin limit check".into(),
-        ));
-    }
 
     Ok(vec![
-        (
-            fn1_s,
-            vec![(
-                fn1_at - fn1_s,
-                "080140b9".into(),
-                "08fddf88".into(),
-                "stream reader going to sleep: ldr w8,[x8] → ldar (write position after the store-release of \"reader sleeping\")".into(),
-            )],
+        cuts(
+            sleep("reader", 0x118, 0x80)?,
+            (
+                "stream reader going to sleep",
+                "write position after the store-release of \"reader sleeping\"",
+            ),
         ),
-        (
-            fn2_s,
-            fn2_sites
-                .into_iter()
-                .map(|at| {
-                    (
-                        at - fn2_s,
-                        "080140b9".into(),
-                        "08fddf88".into(),
-                        "stream reader: ldr w8,[x8] → ldar (\"writer sleeping\" after the store-release of the read position)".into(),
-                    )
-                })
-                .collect(),
+        cuts(
+            wake("reader", 0x40, 0xd8)?,
+            (
+                "stream reader",
+                "\"writer sleeping\" after the store-release of the read position",
+            ),
         ),
-        (
-            fn3_s,
-            fn3_sites
-                .into_iter()
-                .map(|at| {
-                    (
-                        at - fn3_s,
-                        "080140b9".into(),
-                        "08fddf88".into(),
-                        "stream writer: ldr w8,[x8] → ldar (\"reader sleeping\" after the store-release of the write position)".into(),
-                    )
-                })
-                .collect(),
+        cuts(
+            wake("writer", 0x80, 0x118)?,
+            (
+                "stream writer",
+                "\"reader sleeping\" after the store-release of the write position",
+            ),
         ),
-        (
-            fn4_s,
-            vec![(
-                fn4_at - fn4_s,
-                "290140b9".into(),
-                "29fddf88".into(),
-                "stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of \"writer sleeping\")".into(),
-            )],
+        cuts(
+            sleep("writer", 0xd8, 0x40)?,
+            (
+                "stream writer going to sleep",
+                "read position after the store-release of \"writer sleeping\"",
+            ),
         ),
     ])
 }
@@ -4333,13 +4306,29 @@ pub(super) fn locate_physx_dispatchers(module: &mut Image) -> Res<Vec<(i64, Vec<
 /// constructor by its `nvnDeviceGetInteger(MEMORY_POOL_PAGE_SIZE = 0x3a)` query followed by the
 /// three `mov w*, #0x80000000` loads (`w1` for `AllocateAddressRegion`, callee-saved `wR` for the
 /// NVN virtual pool descriptor, and `w2` for the range tracker) and shrink them to 512 MiB
-/// (`0x20000000`, `alias_only` so 64 GiB Mac hosts keep 2 GiB).
+/// (`0x20000000`, `alias_only` so 64 GiB Mac hosts keep 2 GiB). Clang writes that `mov` as an ORR, later versions as a MOVZ, and one
+/// function may hold both: each load is taken in either form and rewritten in the same one.
 pub(super) fn locate_frostbite_2g_arenas(module: &mut Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
     let img = module.image;
     let starts = sorted_starts(module);
     let n = (module.text_end as usize) / 4;
     let mut hits: Vec<(i64, Vec<RawCut>)> = Vec::new();
     let mut seen_fns: HashSet<i64> = HashSet::new();
+
+    // `orr wN, wzr, #imm` and `movz wN, #imm16, lsl #16`, without the register: 2 GiB as it is found, 512 MiB as it is written
+    const ORR_2G: u32 = 0x3201_03e0;
+    const ORR_512M: u32 = 0x3203_03e0;
+    const MOVZ_2G: u32 = 0x52b0_0000;
+    const MOVZ_512M: u32 = 0x52a4_0000;
+    let is_2g = |u: u32| matches!(u & !31, ORR_2G | MOVZ_2G);
+    let to_512m = |u: u32| {
+        let form = if u & !31 == ORR_2G {
+            ORR_512M
+        } else {
+            MOVZ_512M
+        };
+        form | (u & 31)
+    };
 
     for i in 0..n.saturating_sub(32) {
         // mov w1, #0x3a (NVN_DEVICE_INFO_MEMORY_POOL_PAGE_SIZE)
@@ -4355,14 +4344,15 @@ pub(super) fn locate_frostbite_2g_arenas(module: &mut Image) -> Res<Vec<(i64, Ve
         let mut w2_idx: Option<usize> = None;
         for j in (i + 1)..end_i {
             let u = rd32(img, j * 4);
-            if u == 0x3201_03e1 && w1_idx.is_none() {
+            if !is_2g(u) {
+                continue;
+            }
+            let rd = u & 31;
+            if rd == 1 && w1_idx.is_none() {
                 w1_idx = Some(j);
-            } else if (u & 0xffff_ffe0) == 0x3201_03e0
-                && (19..=28).contains(&(u & 31))
-                && wr_idx.is_none()
-            {
-                wr_idx = Some((j, u & 31));
-            } else if u == 0x3201_03e2 && w1_idx.is_some() && w2_idx.is_none() {
+            } else if (19..=28).contains(&rd) && wr_idx.is_none() {
+                wr_idx = Some((j, rd));
+            } else if rd == 2 && w1_idx.is_some() && w2_idx.is_none() {
                 w2_idx = Some(j);
             }
         }
@@ -4375,25 +4365,26 @@ pub(super) fn locate_frostbite_2g_arenas(module: &mut Image) -> Res<Vec<(i64, Ve
         if !has_bl1 || !has_bl2 || !seen_fns.insert(fn_s) {
             continue;
         }
+        let (u1, ur, u2) = (rd32(img, i1 * 4), rd32(img, ir * 4), rd32(img, i2 * 4));
         hits.push((
             fn_s,
             vec![
                 (
                     (i1 * 4) as i64 - fn_s,
-                    le_hex(0x3201_03e1),
-                    le_hex(0x3203_03e1),
+                    le_hex(u1),
+                    le_hex(to_512m(u1)),
                     "Frostbite virtual arena AllocateAddressRegion size: 2 GiB → 512 MiB".into(),
                 ),
                 (
                     (ir * 4) as i64 - fn_s,
-                    le_hex(0x3201_03e0 | reg),
-                    le_hex(0x3203_03e0 | reg),
+                    le_hex(ur),
+                    le_hex(to_512m(ur)),
                     format!("Frostbite virtual NVN pool descriptor size (w{reg}): 2 GiB → 512 MiB"),
                 ),
                 (
                     (i2 * 4) as i64 - fn_s,
-                    le_hex(0x3201_03e2),
-                    le_hex(0x3203_03e2),
+                    le_hex(u2),
+                    le_hex(to_512m(u2)),
                     "Frostbite virtual arena range tracker size: 2 GiB → 512 MiB".into(),
                 ),
             ],
@@ -4406,4 +4397,155 @@ pub(super) fn locate_frostbite_2g_arenas(module: &mut Image) -> Res<Vec<(i64, Ve
         )));
     }
     Ok(hits)
+}
+
+#[cfg(test)]
+mod unity_2018_tests {
+    use super::*;
+
+    /// The image, the functions' bounds in order, and the same by start.
+    type Built = (Vec<u8>, Vec<(i64, i64)>, HashMap<i64, i64>);
+
+    fn build_image(fns: &[(i64, Vec<u32>)]) -> Built {
+        let mut img = vec![0u8; 0x2000];
+        let mut function_list = Vec::new();
+        let mut functions = HashMap::new();
+        for (start, words) in fns {
+            let end = *start + (words.len() as i64) * 4;
+            for (i, &w) in words.iter().enumerate() {
+                let off = (*start as usize) + i * 4;
+                img[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            function_list.push((*start, end));
+            functions.insert(*start, end);
+        }
+        (img, function_list, functions)
+    }
+
+    fn run_2018_1(override_word: Option<(i64, usize, u32)>) -> Res<Vec<(i64, String, String)>> {
+        let mut fn200 = vec![NOP, 0x710f_a33f];
+        fn200.extend(std::iter::repeat_n(NOP, 22));
+        fn200.extend_from_slice(&[
+            0x9104_6288,
+            0x889f_fd17,
+            0x9102_0288,
+            0xb940_0108,
+            0xd65f_03c0,
+        ]);
+        let fn300 = vec![
+            NOP,
+            0x9101_0269,
+            0x889f_fd28,
+            0x9103_6268,
+            0xb940_0108,
+            NOP,
+            0x9101_0269,
+            0x889f_fd28,
+            0x9103_6268,
+            0xb940_0108,
+            NOP,
+            0x9101_0269,
+            0x889f_fd28,
+            0x7100_069f,
+            0x5400_0080,
+            0xf940_0be8,
+            0xb940_0108,
+            0x3400_0048,
+            0xd65f_03c0,
+        ];
+        let fn500 = vec![
+            NOP,
+            0x9102_0269,
+            0x889f_fd28,
+            0x9104_6268,
+            0xb940_0108,
+            NOP,
+            0x9102_0269,
+            0x889f_fd28,
+            0x9104_6268,
+            0xb940_0108,
+            NOP,
+            0x9102_0269,
+            0x889f_fd28,
+            0x7100_069f,
+            0x5400_0080,
+            0xf940_0fe8,
+            0xb940_0108,
+            0x3400_0048,
+            0xd65f_03c0,
+        ];
+        let mut fn700 = vec![NOP, 0x710f_a13f];
+        fn700.extend(std::iter::repeat_n(NOP, 22));
+        fn700.extend_from_slice(&[
+            0x9103_6269,
+            0x889f_fd37,
+            0x9101_0269,
+            0xb940_0129,
+            0xd65f_03c0,
+        ]);
+        let mut fns = vec![
+            (0x200, fn200),
+            (0x300, fn300),
+            (0x500, fn500),
+            (0x700, fn700),
+        ];
+        if let Some((start, idx, word)) = override_word {
+            for (s, ws) in &mut fns {
+                if *s == start {
+                    ws[idx] = word;
+                }
+            }
+        }
+        let (img, function_list, functions) = build_image(&fns);
+        let mut m = Image {
+            image: &img,
+            text_end: 0x2000,
+            function_list,
+            functions,
+            bodies: HashMap::new(),
+            fingerprints: HashMap::new(),
+            imports: None,
+        };
+        let got = locate_unity_2018_threaded_stream_buffer(&mut m)?;
+        let mut flat = Vec::new();
+        for (s, cuts) in got {
+            for (off, orig, repl, _) in cuts {
+                flat.push((s + off, orig, repl));
+            }
+        }
+        Ok(flat)
+    }
+
+    #[test]
+    fn unity_2018_1_threaded_stream_buffer_matches_and_rejects_mismatches() {
+        let cuts = run_2018_1(None).expect("Unity 2018.1 ThreadedStreamBuffer must match");
+        assert_eq!(
+            cuts,
+            vec![
+                (0x26c, "080140b9".into(), "08fddf88".into()),
+                (0x310, "080140b9".into(), "08fddf88".into()),
+                (0x324, "080140b9".into(), "08fddf88".into()),
+                (0x340, "080140b9".into(), "08fddf88".into()),
+                (0x510, "080140b9".into(), "08fddf88".into()),
+                (0x524, "080140b9".into(), "08fddf88".into()),
+                (0x540, "080140b9".into(), "08fddf88".into()),
+                (0x76c, "290140b9".into(), "29fddf88".into()),
+            ]
+        );
+        for (name, bad) in [
+            ("store goes to another address", (0x200, 25, 0x889f_fd37)),
+            (
+                "second address off another register",
+                (0x200, 26, 0x9102_0268),
+            ),
+            ("load reads another address", (0x700, 27, 0xb940_0109)),
+            ("no spin limit", (0x700, 1, NOP)),
+            ("tail tests another register", (0x300, 17, 0x3400_0049)),
+        ] {
+            assert!(
+                run_2018_1(Some(bad)).is_err(),
+                "must reject mismatch: {name}"
+            );
+        }
+    }
 }

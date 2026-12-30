@@ -1,32 +1,19 @@
 #!/usr/bin/env bash
-# gate-manual-pbxproj.sh [<root>] -- blueprint §3.1 #2: ios-app/project.yml is the only project
-# definition; ios-app/HyperCore.xcodeproj must never be a maintained file.
+# gate-manual-pbxproj.sh [<root>] -- ios-app/project.yml is the only project definition;
+# ios-app/HyperCore.xcodeproj, generated and gitignored, must never be a maintained file.
 #
-#   scripts/gate-manual-pbxproj.sh            # checks the repository this script lives in
-#   scripts/gate-manual-pbxproj.sh <root>     # checks another checkout
+# Two ways it can go wrong, both refused:
+#   1. it is in the index: the next `xcodegen generate` silently reverts whatever a human fixed in
+#      it;
+#   2. it was edited by hand: it differs from what `xcodegen generate` writes in a scratch copy AND
+#      is newer than the spec and the sources (one that is simply older than a new source file is
+#      stale, not maintained: reported as a note, and passes).
 #
-# The project is generated (scripts/package-ipa.sh deletes it, then runs `xcodegen generate`) and it
-# is gitignored (.gitignore: "ios-app/HyperCore.xcodeproj/"). Two ways it can go wrong, both refused:
+# Without xcodegen only the dates are compared: a .pbxproj *older* than the spec means the project
+# was not regenerated (a healthy one is always newer: XcodeGen writes it after reading the spec).
 #
-#   1. it is in the index -- a committed .pbxproj is a second source of truth, and the next
-#      `xcodegen generate` silently reverts whatever a human fixed in it;
-#   2. it is on disk, matches nothing XcodeGen would write from project.yml, and was written after
-#      every input it is built from -- a hand edit. That is the real test: regenerate the project
-#      from the spec in a scratch copy and compare byte for byte, then ask whether the project is
-#      newer than the spec and the sources (a project that is simply older than a newly added
-#      source file is stale, not maintained: every build regenerates it, so it is reported as a
-#      note and passes).
-#
-# Note on the blueprint's proxy ("project.pbxproj newer than project.yml => hand-edited"): for a
-# generated project it points the wrong way. XcodeGen writes the .pbxproj *after* reading the spec,
-# so a healthy project is always newer -- on this tree project.yml is 16:25 and the .pbxproj 21:58,
-# written by package-ipa.sh. The mtime rule is therefore kept, in the only direction that means
-# something, as the fallback when xcodegen is not installed: a .pbxproj *older* than the spec means
-# the spec changed and the project was not regenerated (what you would build is not what the spec
-# says). With xcodegen present the comparison is exact and the mtime is not consulted.
-#
-# Exit status: 0 clean, 1 violation (explained, with the diff), 2 bad argument or a missing tool.
-# The tree is never written: the regenerated project lives in mktemp under $TMPDIR.
+# Exit status: 0 clean, 1 violation (explained, with the diff), 2 bad argument or a missing tool. The
+# tree is never written.
 set -uo pipefail
 
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -107,9 +94,8 @@ if command -v xcodegen >/dev/null 2>&1; then
       exit 0
     fi
     # A difference is a hand edit only if it was written into the project *after* every input it is
-    # built from: XcodeGen's inputs are the spec and the sources under ios-app/HyperCore. If one of
-    # them is newer, the project is simply stale (a file was added since the last generation), and
-    # every build regenerates it -- that is not a maintained project, so it is reported, not refused.
+    # built from (the spec and the sources under ios-app/HyperCore); else the project is stale, and
+    # every build regenerates it.
     NEWER="$(find "$SRC" "$SPEC" -type f -newer "$PBX" 2>/dev/null | head -5)"
     if [ -n "$NEWER" ]; then
       echo "PASS manual-pbxproj: untracked; the on-disk project is stale, not hand-maintained"

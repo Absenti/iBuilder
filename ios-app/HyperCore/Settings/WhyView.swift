@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Réglages › Diagnostics › Pourquoi ?: the last decisions the core took (which engine, what a launch did, how the previous game ended), from
+/// Réglages › Diagnostics › Pourquoi ?: the last decisions the core took (which engine, how the previous run ended), from
 /// `Documents/gameapp.decisions.tsv`, in words (`DecisionJournalLogic`).  The same file goes, scrubbed, into « Partager les journaux ».
 struct WhyView: View {
     @State private var entries: [DecisionJournalLogic.Entry]?
@@ -10,7 +10,7 @@ struct WhyView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Pourquoi ?").font(Theme.display(28, .bold)).foregroundStyle(Theme.text)
-                Text("Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.")
+                Text("Les dernières décisions de l'app : quel moteur, comment s'est fini le run précédent.")
                     .font(Theme.body(12)).foregroundStyle(Theme.dim)
                 if let entries {
                     if entries.isEmpty {

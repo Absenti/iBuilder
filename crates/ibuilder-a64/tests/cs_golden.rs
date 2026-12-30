@@ -1,13 +1,11 @@
-//! Review r5 P10: an automatic gate on the Capstone text the rewriter reads (mnemonic, `op_str`, operands, groups, writeback, `regs_access()`).
+//! A gate on the Capstone text the rewriter reads (mnemonic, `op_str`, operands, groups, writeback, `regs_access()`), against dumps written by the PYTHON
+//! `capstone` 5.0.7 the oracle used (`crates/ibuilder-rewrite/tools/cs_dump.py`). The inputs (`*.words`: little-endian (address, word) pairs) are
+//!   * `synth.words`: every distinct text word of the synthetic fixtures `crates/ibuilder-rewrite/tests/fixtures/synth/*.nso` (`cs_probe uniq`);
+//!   * `fuzz.words`: `cs_probe fuzz 4000 12345 .../synth/tmpl_21.nso`: half random words, half bit flips of the fixture's words (the refusals are compared
+//!     too).
 //!
-//! The expected dumps in `tests/fixtures/cs/*.capstone507.tsv` were written by the PYTHON `capstone` 5.0.7 the oracle used (`crates/ibuilder-rewrite/tools/cs_dump.py`, 2026-11-22), not by
-//! this crate: the test is a parity check against the oracle, not only a regression guard. The inputs (`*.words`: little-endian (address, word) pairs, the `cs_probe uniq` / `fuzz` format) are
-//!   * `synth.words`: every distinct text word of the synthetic fixtures `crates/ibuilder-rewrite/tests/fixtures/synth/*.nso` (`cs_probe uniq`, 951 words);
-//!   * `fuzz.words`: `cs_probe fuzz 4000 12345 .../synth/tmpl_21.nso`: half uniform random words at random addresses, half one/two-bit flips of the fixture's words (4000 words, 1716 of
-//!     them undecodable: the refusals are compared too).
-//!
-//! To replay against the Python: `python3 -I -B crates/ibuilder-rewrite/tools/cs_dump.py tests/fixtures/cs/<x>.words out.tsv && cmp out.tsv tests/fixtures/cs/<x>.capstone507.tsv`
-//! (needs `pip install capstone==5.0.7`). The files hold no game code: synthetic fixtures and random words only.
+//! To replay against the Python: `python3 -I -B crates/ibuilder-rewrite/tools/cs_dump.py tests/fixtures/cs/<x>.words out.tsv && cmp out.tsv
+//! tests/fixtures/cs/<x>.capstone507.tsv` (needs `pip install capstone==5.0.7`).
 use ibuilder_a64::cs::Decoder;
 use std::path::Path;
 

@@ -6505,10 +6505,6 @@ fn run_atomics_subgroups_case(seed: u64, include_cas: bool) -> ExtendedOutcome {
     out
 }
 
-pub fn run_extended_case(suite: Suite, seed: u64) -> ExtendedOutcome {
-    run_extended_case_opts(suite, seed, true)
-}
-
 pub fn run_extended_case_opts(suite: Suite, seed: u64, include_cas: bool) -> ExtendedOutcome {
     match suite {
         Suite::ArgbufTex => run_argbuf_tex_case(seed),
@@ -6572,16 +6568,6 @@ pub fn save_extended_failure(dir: &Path, o: &ExtendedOutcome) -> std::io::Result
         std::fs::write(d.join("ours.metallib"), &o.lib)?;
     }
     Ok(d)
-}
-
-pub fn campaign_extended(
-    suite: Suite,
-    seeds: std::ops::Range<u64>,
-    jobs: usize,
-    out_dir: Option<&Path>,
-    verbose: bool,
-) -> ExtendedSummary {
-    campaign_extended_opts(suite, seeds, jobs, out_dir, verbose, true)
 }
 
 pub fn campaign_extended_opts(
@@ -6706,7 +6692,7 @@ struct spvDescriptorSetBuffer0
             return;
         }
         for seed in 0..4u64 {
-            let o = run_extended_case(Suite::ArgbufTex, seed);
+            let o = run_extended_case_opts(Suite::ArgbufTex, seed, true);
             assert!(
                 !o.failed() && matches!(o.status, Status::Ok),
                 "argbuf-tex seed {seed} failed: status={:?}, mismatches={:?}",

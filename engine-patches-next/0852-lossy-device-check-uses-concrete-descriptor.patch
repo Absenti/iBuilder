@@ -1,0 +1,45 @@
+# iBuilderNX (Gemini) 2026-12-26: on top of 0612: lossy_device_ok checks a concrete [MTLTextureDescriptor new] instance for setCompressionType: instead of the abstract class cluster MTLTextureDescriptor, which returned NO on every iOS/macOS device and kept DM_TEX_LOSSY permanently off.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index bda8d11..7de3570 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -12075,7 +12075,8 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
+ static _Atomic uint64_t g_lossy_n, g_lossy_bytes, g_lossy_fail;
+ static int lossy_device_ok(void) {
+     if (@available(iOS 15.0, macOS 12.5, *)) {
+-        return g_dev && [g_dev supportsFamily:MTLGPUFamilyApple8] && [MTLTextureDescriptor instancesRespondToSelector:@selector(setCompressionType:)];
++        // MTLTextureDescriptor is an abstract class cluster: only a concrete instance responds to setCompressionType:, not the base class itself.
++        return g_dev && [g_dev supportsFamily:MTLGPUFamilyApple8] && [[MTLTextureDescriptor new] respondsToSelector:@selector(setCompressionType:)];
+     }
+     return 0;
+ }
+diff --git a/dm/gfx/tests/t_tex_lossy.m b/dm/gfx/tests/t_tex_lossy.m
+index d18131f..ee9dd47 100644
+--- a/dm/gfx/tests/t_tex_lossy.m
++++ b/dm/gfx/tests/t_tex_lossy.m
+@@ -27,12 +27,25 @@ static int is_lossy(id<MTLTexture> mt) {
+     if (@available(macOS 12.5, iOS 15.0, *)) return mt && mt.compressionType == MTLTextureCompressionTypeLossy;
+     return 0;
+ }
++@interface LossyFakeApple8Dev : NSObject
++- (BOOL)supportsFamily:(MTLGPUFamily)family;
++@end
++@implementation LossyFakeApple8Dev
++- (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyApple8; }
++@end
+ int main(void) { @autoreleasepool {
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1);
+     setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
+     unsetenv("DM_TEX_LOSSY");
+     mtl_init();
+     int apple8 = lossy_device_ok();
++    CHECK(apple8 == ([g_dev supportsFamily:MTLGPUFamilyApple8] ? 1 : 0), "0. lossy_device_ok matches device Apple8 capability");
++    {
++        id<MTLDevice> saved = g_dev;
++        g_dev = (id)[LossyFakeApple8Dev new];
++        CHECK(lossy_device_ok() == 1, "0. Apple8 device passes lossy_device_ok (concrete MTLTextureDescriptor responds to setCompressionType:)");
++        g_dev = saved;
++    }
+     printf("device %s: lossy texture compression %s\n", g_dev.name.UTF8String, apple8 ? "supported (Apple8)" : "not supported");
+     // ---- 0. the switch
+     g_lossy_mode = -1; CHECK(lossy_on() == 0, "0. unset: off");

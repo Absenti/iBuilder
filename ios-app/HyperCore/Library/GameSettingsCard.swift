@@ -20,7 +20,7 @@ enum GameSettingsFile {
         "upscaler": ["off", "metalfx_quality", "metalfx_balanced", "metalfx_performance", "metalfx_auto", "metalfx_game", "metalfx_temporal"],
         // 1.25 / 1.5 / 2.0: above the game's size (experimental), with DM_RENDER_SCALE_MAX_SUPER=1 (settings.rs); offered for `supersampleGames` only
         "render_scale": ["auto", "1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33", "1.25", "1.5", "2.0"],
-        "framegen": ["off", "on", "perf", "ultra", "eco"],
+        "framegen": ["off", "on", "perf", "ultra", "eco", "camera"],
         "pso_nowait": ["0", "1"],
         "pso_nowait_ms": ["auto", "0", "16", "33", "50", "100"],
         "res_trickle": ["auto", "0", "1", "2", "4"],
@@ -35,6 +35,7 @@ enum GameSettingsFile {
         "pso_head": ["auto", "5", "8"],
         "pso_mtl4": ["auto", "bases", "full", "off"],
         "skip_retired": ["0", "1"],
+        "present_direct": ["0", "1"],
         "skip_shadows": ["0", "rate2", "rate3", "1"],
         "no_trilinear": ["0", "1"],
         "aniso_cap": ["auto", "2", "1"],
@@ -55,6 +56,9 @@ enum GameSettingsFile {
         "ue_view_distance": ["auto", "0.4", "0.6", "0.8", "1.0"],
         "ue_lod_bias": ["auto", "0", "1", "2"],
         "low_memory": ["auto", "1", "0"],
+        // the game's own memory in files (DM_GUEST_FILE), and uploaded textures idle for 30 s freed (DM_NVN_TEX_EVICT_IDLE): `auto` leaves the engine's rule
+        "guest_file": ["auto", "1", "0"],
+        "tex_evict": ["auto", "1", "0"],
         "pso_warm_max": ["auto", "3000", "6000", "12000", "20000", "30000", "0"],
         "thermal_cap": ["auto", "1", "0"],
         "heat_gears": ["auto", "1", "0"],
@@ -98,10 +102,10 @@ enum GameSettingsFile {
         "phone_motion": ["auto", "1", "0"],
         "metal_hud": ["0", "1"],
         "virtual_nmouse": ["1", "0"],
-        "no_bc_astc": ["auto", "all", "bc1", "0"],
+        "no_bc_astc": ["auto", "all", "bc123", "bc1", "0"],
         "mem_purge_mb": ["0", "2048", "4096"],
-        // HDR output (DM_HDR, passed through as a switch the game's launcher.json offers): 0 off, 1 SDR shown as HDR (BT.2446), 2 the game's own HDR
-        "DM_HDR": ["0", "1", "2"],
+        // HDR output (DM_HDR, passed through as a switch the game's launcher.json offers): 0 off, 1 SDR shown as HDR (BT.2446), 2 the game's own HDR, 3 the light the game's tone map hid
+        "DM_HDR": ["0", "1", "2", "3"],
         // engine switches passed through when the game's launcher.json offers them (apply_game_settings): the « Commandes » and display rows
         "DM_RUMBLE": ["1", "0"],
         "DM_RUMBLE_GAIN": ["0.5", "1.0", "1.5", "2.0", "3.0"],
@@ -114,6 +118,8 @@ enum GameSettingsFile {
         "DM_DISPLAY_RES": ["auto", "720", "1080", "1440", "2160"],
         "DM_SCREEN_ASPECT": ["auto", "portrait-full", "1.43", "0"],
         "DM_VARIABLE_STEP": ["1", "0"],
+        // the quality settings an Unreal or Unity game turned down for the Switch (engine 0780): offered only when the build found them (`fixups:GAME_QUALITY`)
+        "DM_GAME_QUALITY": ["0", "1", "2"],
         // the Switch 2 controllers' back buttons GL/GR (DM_PAD_MAP source-only, nxnative 12809b7): what they press, `auto` nothing
         "pad_back": ["auto", "zlzr", "lr", "l3r3"],
         // the present's filters (engine 0606-0608): FXAA 3.11 (DM_PRESENT_AA), the SDR colour look (DM_PRESENT_COLOR; `neutral` expands limited 16-235 to full range),
@@ -144,12 +150,12 @@ enum GameSettingsFile {
 
     /// The games whose engine build has its own 40 (a `FRAME_STEP_120` build: Ocarina of Time; `FPS40_STEP_GAMES` of settings.rs).
     static let fps40Games: Set<String> = ["0400486024DEC000"]
-    /// The screen goes to 120 Hz (ProMotion): 40 images/s are one image every 3 refreshes there.
-    static var screenIs120Hz: Bool { UIScreen.main.maximumFramesPerSecond >= 120 }
+    /// The screen showing the game effectively goes to 120 Hz (ProMotion, not Low Power Mode, not on a 60 Hz external display).
+    static var screenIs120Hz: Bool { DynamicScaleGovernor.screenMaxHzForGame >= 120 }
     /// Whether « 40 » is offered for this game: its build has the 1/120 s step, or the screen is 120 Hz and the core asks for the engine's generic 40
     /// (`DM_FPS40_GENERIC=1` beside `DM_FPS_TARGET=40`, settings.rs `apply_preset`). The generic 40 is honoured only by the NVN games that present at the display's rate
     /// without an engine limiter; any other game keeps its own rate (the engine says so in its log), which the sheet says (`fps40IsGeneric`).
-    static func supports40(_ id: String) -> Bool { natively40(id) || screenIs120Hz }
+    static func supports40(_ id: String) -> Bool { screenIs120Hz }
     /// The build's own 40 (`fps40Games`): sure to apply.
     static func natively40(_ id: String) -> Bool { fps40Games.contains(id.uppercased()) }
     /// « 40 » is the engine's generic one here: it works on some games only.
@@ -161,20 +167,23 @@ enum GameSettingsFile {
         return UnrealGameDetector.fixupsRenderScaleMax(header) != nil
     }
 
-    /// The game's table lets the host pace at the display's rate (`present_interval display`): the engine's generic 40 can apply.
-    static func presentsAtDisplayRate(_ id: String) -> Bool {
-        UnrealGameDetector.gameTsvText(titleID: id, documentsDir: Engine.documents, bundleDir: Bundle.main.bundleURL)
-            .map(UnrealGameDetector.gameTsvPresentsAtDisplayRate) ?? false
-    }
-
     /// « 120 » is offered on a 120 Hz screen to a game checked at that speed (its table says `fps_max 120`); the engine runs any other at 60.
     static func supports120(_ id: String) -> Bool {
         screenIs120Hz && (UnrealGameDetector.gameTsvText(titleID: id, documentsDir: Engine.documents, bundleDir: Bundle.main.bundleURL)
             .map(UnrealGameDetector.gameTsvChecked120) ?? false)
     }
 
-    /// « Auto » may choose 40: the build's own 40, or a 120 Hz screen and a game that presents at the display's rate (the generic 40's condition).
-    static func autoTuneAllows40(_ id: String) -> Bool { natively40(id) || (screenIs120Hz && presentsAtDisplayRate(id)) }
+    /// « Auto » may choose 40: the build's own 40, or a 120 Hz screen and a game the engine's generic 40 holds (not one its table unlocks to 60: it stays at 60).
+    static func autoTuneAllows40(_ id: String) -> Bool { screenIs120Hz && (natively40(id) || QualityAdvisor.allows40Advice(for: id)) }
+
+    /// The chosen images per second when this game really gets them from the screen's 120 Hz: 40 (three refreshes an image) or 120; nil for 30, 60 and the game's own.
+    static func rateOn120HzLink(_ id: String) -> String? {
+        switch effective(id, "fps")?.value {
+        case "120" where supports120(id): return "120"
+        case "40" where screenIs120Hz && autoTuneAllows40(id): return "40"
+        default: return nil
+        }
+    }
 
     /// « Auto »: the cap chosen from the first ~60 s, written for the next launch (the engine has no live cap switch).
     static func autoTuneWriteCap(_ id: String, _ cap: Int) {
@@ -193,6 +202,8 @@ enum GameSettingsFile {
                                                      nominalSeconds: session.nominalSeconds, honoured: honoured) else { return }
         let v = AutoTuneLogic.scaleRowValue(next)
         if v == "auto" { remove(id, keys: ["render_scale"]) } else { set(id, "render_scale", v) }
+        // without a row, a profile or a fixed MetalFX mode brings its smaller size back: the steps up started again, session after session
+        if v == "auto", let size = effectiveRenderScale(id), size < next { set(id, "render_scale", "1.0") }
         RunJournal.app("auto : taille 3D \(v) au prochain lancement (pic thermique \(session.thermalPeak), \(session.nominalSeconds) s au frais)")
     }
 
@@ -292,10 +303,7 @@ enum GameSettingsFile {
     }
 
     static func value(_ id: String, _ key: String) -> String? {
-        let all = rows(id)
-        if let v = all.first(where: { $0.0 == key })?.1 { return v }
-        if let old = legacyKeys[key] { return all.first(where: { $0.0 == old })?.1 }
-        return nil
+        SettingsRowLogic.value(rows(id), key: key, older: legacyKeys[key])
     }
 
     /// The profile a game runs under: the row if the player chose one, else the game's default.
@@ -334,11 +342,11 @@ enum GameSettingsFile {
     static let dynamicResolutionGames: Set<String> = ["0100B8E016F76000", "010056B015FE8000", "0400486024DEC000"]
     static func supportsDynamicResolution(_ id: String) -> Bool { dynamicResolutionGames.contains(id.uppercased()) }
 
-    /// MetalFX is on with no `upscaler` row and no profile value for it: frame generation 2× « Perf. » / « Ultra » turns the present's MetalFX scaler on as part of what it is
-    /// (`game_setting_extras("framegen", …)`: `DM_PRESENT_UPSCALE=metalfx`).  The row used to read « Aucun » there while the engine logged MetalFX on.
+    /// MetalFX is forced on at present when frame generation 2× « Perf. » / « Ultra » is selected (`DM_FRAMEGEN_SCALE < 1` turns MetalFX back on even for `off` / `metalfx_game`).
     static func metalFXImpliedByFramegen(_ id: String) -> Bool {
-        guard effective(id, "upscaler") == nil, let fg = effective(id, "framegen")?.value else { return false }
-        return fg == "perf" || fg == "ultra"
+        guard let fg = effective(id, "framegen")?.value, fg == "perf" || fg == "ultra" else { return false }
+        guard let up = effective(id, "upscaler")?.value else { return true }
+        return up == "off" || up == "metalfx_game" || up == "metalfx_temporal"
     }
 
     /// The render scale the game will ask for, as a number: a `render_scale` row or profile value first (it wins over a mode in the core), else the mode's.
@@ -422,14 +430,14 @@ enum GameSettingsFile {
         Engine.readCappedData(at: Engine.gameDir(id).appendingPathComponent("launcher.json"), maxBytes: 4 * 1024 * 1024)
     }
 
+    /// How a setting of the NVN renderer alone stands for this game (`LauncherRowLogic.nvnOnly`).
+    static func nvnOnly(_ id: String, _ key: String) -> LauncherRowLogic.NVNOnly {
+        LauncherRowLogic.nvnOnly(launcherJSON: launcherJSON(id), chosen: value(id, key))
+    }
+
     /// The rows of the game's launcher.json by switch (`LauncherRowLogic`): the engine settings this game offers on this device; none before the first build.
     static func launcherRows(_ id: String) -> [String: LauncherRow] {
         LauncherRowLogic.rows(launcherJSON: launcherJSON(id))
-    }
-
-    /// The game's `DM_LANG` row of its launcher.json (the languages it lists), or nil.
-    static func languageRow(_ id: String) -> GameLanguageLogic.Row? {
-        GameLanguageLogic.row(launcherJSON: launcherJSON(id))
     }
 
     /// Whether the game's language can be chosen yet, and why not.
@@ -442,15 +450,76 @@ enum GameSettingsFile {
         GameHDRLogic.modes(launcherJSON: launcherJSON(id))
     }
 
-    /// The HDR mode and the picture's shape this game boots with, as the engine's switches: the player's rows, else what the sheet shows as the default (HDR on, the screen's
-    /// shape).  The caller drops those `env.txt` names.
-    static func playDefaults(_ id: String, window: CGSize) -> [(String, String)] {
+    /// Removes retired keys and migrates retired presets from a game's `settings.tsv` so an old saved value never keeps acting silently.
+    /// Idempotent: touches disk only when a retired key or preset is actually present.
+    @discardableResult
+    static func cleanRetiredSettings(_ id: String) -> Bool {
+        guard !id.isEmpty, let all = readRows(id) else { return false }
+        let cleaned = RetiredGameSettingsLogic.clean(rows: all)
+        guard cleaned.changed else { return false }
+        do {
+            try FileManager.default.createDirectory(at: Engine.gameDir(id), withIntermediateDirectories: true)
+            let text = cleaned.rows.map { "\($0.0)\t\($0.1)" }.joined(separator: "\n") + (cleaned.rows.isEmpty ? "" : "\n")
+            try text.write(to: url(id), atomically: true, encoding: .utf8)
+            invalidateRowsCache(id)
+            var parts: [String] = []
+            if let from = cleaned.migratedFrom, let to = cleaned.migratedTo {
+                parts.append("profil \(from) → \(to)")
+            }
+            if !cleaned.removedKeys.isEmpty {
+                parts.append("remis en Auto : \(cleaned.removedKeys.joined(separator: ", "))")
+            }
+            RunJournal.app("réglages (\(id)) : \(parts.joined(separator: " ; "))")
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Clears a single key from every game's `settings.tsv` when the user updates its device-wide default in `SettingsHome`.
+    static func clearRowAcrossGames(key: String) {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(at: Engine.gamesDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return
+        }
+        for dir in dirs {
+            let tid = dir.lastPathComponent
+            guard !tid.isEmpty, fm.fileExists(atPath: url(tid).path) else { continue }
+            remove(tid, keys: [key])
+        }
+    }
+
+    /// The HDR mode, picture shape and device-wide play preferences this game boots with, as the engine's switches:
+    /// cleans any retired rows first, then combines per-game choices with global `GlobalPlayPrefsLogic` defaults.
+    /// The caller drops those `env.txt` names. `inset`: the window's safe area where the island or the notch is.
+    static func playDefaults(_ id: String, window: CGSize, inset: CGFloat = 0) -> [(String, String)] {
+        cleanRetiredSettings(id)
         var out = [(GameHDRLogic.key, effective(id, GameHDRLogic.key)?.value ?? GameHDRLogic.defaultMode(modes: hdrModes(id)))]
         let row = LauncherRowLogic.rows(launcherJSON: launcherJSON(id))[ScreenShapeLogic.key]
         if let shape = ScreenShapeLogic.engineValue(chosen: effective(id, ScreenShapeLogic.key)?.value, row: row, window: window) {
             out.append((ScreenShapeLogic.key, shape))
         }
+        out += ScreenShapeLogic.wideSwitches(chosen: effective(id, "widescreen_aspect")?.value, picture: effective(id, "picture")?.value, pictureChosen: pictureChosen(id),
+                                             header: UnrealGameDetector.fixupsHeader(titleID: id, documentsDir: Engine.documents), window: window, inset: inset)
+        out += GlobalPlayPrefsLogic.engineEnv(global: AppSettings.string, perGame: { value(id, $0) })
         return out
+    }
+
+    /// « Cadrage de l'image » was picked by the player, not by « Format large » (which sets « Étirée » for the games that need it).
+    static func pictureChosen(_ id: String) -> Bool { UserDefaults.standard.bool(forKey: "pictureChosen.\(id)") }
+    static func notePictureChosen(_ id: String, _ on: Bool) {
+        if on { UserDefaults.standard.set(true, forKey: "pictureChosen.\(id)") } else { UserDefaults.standard.removeObject(forKey: "pictureChosen.\(id)") }
+    }
+
+    /// The row says what the game does: « Étirée » goes once the build showed that « Format large » has no use for it.
+    static func tidyPicture(_ id: String) {
+        guard !pictureChosen(id), ScreenShapeLogic.needlessStretch(chosen: value(id, "widescreen_aspect"), picture: value(id, "picture"), build: wideBuild(id)) else { return }
+        remove(id, keys: ["picture"])
+    }
+
+    /// What the last build did about « Format large ».
+    static func wideBuild(_ id: String) -> ScreenShapeLogic.WideBuild {
+        ScreenShapeLogic.wideBuild(header: UnrealGameDetector.fixupsHeader(titleID: id, documentsDir: Engine.documents))
     }
 
     /// The screen shows HDR (EDR headroom above 1): elsewhere the engine keeps the SDR present, so the row is not offered.
@@ -477,13 +546,19 @@ enum GameSettingsFile {
         return out
     }
 
+    /// `ScreenShapeLogic.stretchGoesWithWide` for the rows this game has now.
+    private static func stretchGoes(_ id: String, wideAfter: String?) -> Bool {
+        ScreenShapeLogic.stretchGoesWithWide(before: value(id, "widescreen_aspect"), after: wideAfter, picture: value(id, "picture"), pictureChosen: pictureChosen(id))
+    }
+
     @discardableResult
     static func replaceAll(_ id: String, basePreset: String, rows: [String: String]) -> Bool {
         guard readRows(id) != nil else { return false }  // the rows kept across profiles would be lost
         var lines = ["DM_PRESET\t\(basePreset)"]
         var rows = rows
         // the game's language and its touch controls are the player's, not a profile's: a profile applied keeps them
-        for k in keptAcrossProfiles where rows[k] == nil {
+        let leftStretched = stretchGoes(id, wideAfter: rows["widescreen_aspect"])   // a picture the profile sets itself is applied
+        for k in keptAcrossProfiles where rows[k] == nil && !(k == "picture" && leftStretched) {
             if let v = value(id, k) { rows[k] = v }
         }
         for k in rows.keys.sorted() where k != "DM_PRESET" {
@@ -515,7 +590,8 @@ enum GameSettingsFile {
             accepted: accepted,
             accepts: accepts(key:value:)
         )
-        return replaceAll(id, basePreset: profile.basePreset, rows: filtered)
+        let base = RetiredGameSettingsLogic.migratePreset(profile.basePreset) ?? profile.basePreset
+        return replaceAll(id, basePreset: base, rows: filtered)
     }
 
     @discardableResult
@@ -525,18 +601,18 @@ enum GameSettingsFile {
             .union(presetRows(preset, for: id).keys)
         // « Standard » is the game's settings as they are, and sets no row of its own: the ones a custom profile or a hand left would stay behind « appliqué »
         if preset == "standard" { clearKeys.formUnion(allExplicitRows(id).keys) }
+        if clearKeys.contains("widescreen_aspect"), stretchGoes(id, wideAfter: nil) { clearKeys.insert("picture") }
         _ = remove(id, keys: Array(clearKeys))
         return set(id, "DM_PRESET", preset)
     }
 
     static func presetDisplayName(_ key: String) -> String {
         switch key {
-        case "memory": return String(localized: "Mémoire")
-        case "performance_8gb": return String(localized: "Éco 8 Go")
+        case "memory", "performance_8gb": return String(localized: "Éco / Mémoire")
         case "quality_40": return String(localized: "Fluide 40")
         case "coolboost": return "CoolBoost"
-        case "turbo_fps": return "Turbo FPS"
-        default: return "Standard"
+        case "turbo_fps": return String(localized: "Turbo FPS")
+        default: return String(localized: "Standard")
         }
     }
 }
@@ -612,8 +688,8 @@ struct Segmented: View {
                     Button {
                         value = opt.0
                         fromProfile = false
-                        isImplied = false
                         write(opt.0)
+                        isImplied = implied?() == true
                         after?()
                     } label: {
                         Text(opt.1).font(Theme.body(12, .semibold))
@@ -629,7 +705,7 @@ struct Segmented: View {
             .background(Theme.ground)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .onAppear { (value, fromProfile) = read(); isImplied = value.isEmpty && implied?() == true }
+        .onAppear { (value, fromProfile) = read(); isImplied = implied?() == true }
     }
 }
 
@@ -726,6 +802,8 @@ struct UserNicknameField: View {
     let slot: Int
     @State private var text = ""
     @State private var invalid = false
+    /// `save.users` refused the last name: the field shows the one that is really there
+    @State private var unsaved = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -750,7 +828,7 @@ struct UserNicknameField: View {
                     Button {
                         text = ""
                         invalid = false
-                        _ = AccountUsersLogic.setNickname(nil, for: slot, in: Engine.gameDir(id))
+                        write(nil)
                     } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(Theme.dim)
                             .frame(width: 28, height: 28).contentShape(Rectangle())
@@ -769,6 +847,10 @@ struct UserNicknameField: View {
                 Text("Nom invalide (32 octets UTF-8 max, sans espace au début ou à la fin).")
                     .font(Theme.body(11)).foregroundStyle(Theme.warn)
             }
+            if unsaved {
+                Text("Nom non enregistré : save.users est abîmé ou ne peut pas être écrit.")
+                    .font(Theme.body(11)).foregroundStyle(Theme.warn)
+            }
         }
         .onAppear { reload() }
         .onChange(of: slot) { _, _ in reload() }
@@ -778,6 +860,16 @@ struct UserNicknameField: View {
         let reg = AccountUsersLogic.readRegistry(gameDir: Engine.gameDir(id)) ?? .defaultSingle
         text = reg.nicknames[slot] ?? ""
         invalid = false
+        unsaved = false
+    }
+
+    private func write(_ name: String?) {
+        if AccountUsersLogic.setNickname(name, for: slot, in: Engine.gameDir(id)) {
+            unsaved = false
+        } else {
+            reload()
+            unsaved = true
+        }
     }
 
     private func commit() {
@@ -785,7 +877,7 @@ struct UserNicknameField: View {
         if trimmed.isEmpty {
             invalid = false
             text = ""
-            _ = AccountUsersLogic.setNickname(nil, for: slot, in: Engine.gameDir(id))
+            write(nil)
             return
         }
         guard AccountUsersLogic.isValidNickname(trimmed) else {
@@ -794,7 +886,7 @@ struct UserNicknameField: View {
         }
         invalid = false
         text = trimmed
-        _ = AccountUsersLogic.setNickname(trimmed, for: slot, in: Engine.gameDir(id))
+        write(trimmed)
     }
 }
 
@@ -887,20 +979,22 @@ struct ProfilePicker: View {
     fileprivate struct Profile { let key: String; let title: LocalizedStringKey; let line: LocalizedStringKey }
     private static let coreProfiles: [Profile] = [
         .init(key: "standard", title: "Standard", line: "Les réglages du jeu tels quels"),
-        .init(key: "memory", title: "Mémoire", line: "30 images/s, 3D à moitié taille, préparation des shaders douce"),
-        .init(key: "performance_8gb", title: "Éco 8 Go", line: "30 images/s, 3D réduite, MetalFX équilibré, préparation des shaders douce"),
+        .init(key: "memory", title: "Éco / Mémoire", line: "30 images/s, 3D à moitié taille (si gérée), textures et shaders allégés"),
         .init(key: "quality_40", title: "Fluide 40", line: "40 images/s, MetalFX qualité"),
     ]
-    fileprivate static let experimentalProfiles: [Profile] = [
-        .init(key: "turbo_fps", title: "Turbo ×2", line: "FrameGen 2×, MetalFX 50 % (expérimental, gain non mesuré)"),
-        .init(key: "coolboost", title: "CoolBoost Éco", line: "Sans FrameGen, 3D à moitié taille, attente réduite, anti-chauffe (expérimental)"),
-    ]
 
-    private var profiles: [Profile] { Self.coreProfiles.filter { GameSettingsFile.accepts(key: "DM_PRESET", value: $0.key) } }
+    private var profiles: [Profile] {
+        Self.coreProfiles.filter { p in
+            guard GameSettingsFile.accepts(key: "DM_PRESET", value: p.key) else { return false }
+            if p.key == "quality_40" { return GameSettingsFile.supports40(id) || value == "quality_40" }
+            return true
+        }
+    }
 
     private var activeCustomID: String? {
         guard !customProfiles.isEmpty, let support, support.id == id else { return nil }
         let base = GameSettingsFile.preset(id)
+        let baseRows = GameSettingsFile.presetRows(base, for: id)
         let eff = GameSettingsFile.allEffectiveRows(id)
         let s40 = GameSettingsFile.supports40(id)
         let s2 = GameSettingsFile.supportsSwitch2(id)
@@ -909,6 +1003,7 @@ struct ProfilePicker: View {
             CustomProfilesStore.matches(
                 profile: $0,
                 basePreset: base,
+                basePresetRows: baseRows,
                 effectiveRows: eff,
                 supports40: s40,
                 supportsSwitch2: s2,
@@ -929,11 +1024,6 @@ struct ProfilePicker: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Profil rapide").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
-                if matchedCustom == nil && (value == "turbo_fps" || value == "coolboost") {
-                    Text("expérimental actif").font(Theme.body(10, .semibold)).foregroundStyle(Theme.warn)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Capsule().fill(Theme.warn.opacity(0.16)))
-                }
             }
             LazyVGrid(columns: cols, spacing: 8) {
                 ForEach(profiles, id: \.key) { p in
@@ -1052,7 +1142,7 @@ struct ProfilePicker: View {
         .contentShape(Rectangle())
         .onTapGesture {
             _ = GameSettingsFile.applyCustomProfile(cp, to: id)
-            value = cp.basePreset
+            value = RetiredGameSettingsLogic.migratePreset(cp.basePreset) ?? cp.basePreset
             refresh += 1
         }
     }
@@ -1072,6 +1162,8 @@ struct ProfilePicker: View {
 @MainActor
 private final class GameSettingsViewModel: ObservableObject {
     @Published var supportsUnreal = false
+    /// `GameSettingsFile.honoursRenderScale`, which reads files: nil before a build
+    @Published var honoursScale: Bool?
     @Published var gfxFeatures = GameGfxFeatures(
         hasRuntimeFile: false,
         shadows: true, trilinear: true, aniso: true,
@@ -1082,15 +1174,109 @@ private final class GameSettingsViewModel: ObservableObject {
     func loadIfNeeded(id: String) {
         guard loadedID != id else { return }
         loadedID = id
+        honoursScale = nil
         let docs = Engine.documents
         let bundle = Bundle.main.bundleURL
         Task.detached(priority: .userInitiated) {
             let ue = UnrealGameDetector.isUnreal(titleID: id, documentsDir: docs, bundleDir: bundle)
             let gfx = GameGfxFeatureDetector.detect(titleID: id, documentsDir: docs, bundleDir: bundle)
+            let scale = UnrealGameDetector.fixupsHeader(titleID: id, documentsDir: docs).map { UnrealGameDetector.fixupsRenderScaleMax($0) != nil }
             await MainActor.run {
+                // a slow detection of the game shown before must not overwrite this one's
+                guard self.loadedID == id else { return }
                 self.supportsUnreal = ue
                 self.gfxFeatures = gfx
+                self.honoursScale = scale
             }
+        }
+    }
+}
+
+/// The file work of the card's three imports, run off the main actor (a `pso/` folder may weigh hundreds of MB).  Each takes and gives back the picked
+/// item's security scope itself, copies beside the file before it takes its place (`DLCImportStaging`), and answers with what to say under its row and
+/// whether the game's folder changed.
+enum GameShaderImports {
+    /// `glslc_play.json` is a list of paths: anything bigger is not one.
+    static let maxPlayListBytes = 16 << 20
+
+    typealias Answer = (note: String, changed: Bool)
+
+    /// One file, copied aside and then put in place (never loaded in memory): nil, or why not.
+    nonisolated private static func copy(_ src: URL, to dst: URL) -> String? {
+        let fm = FileManager.default
+        let r: (found: [Bool], refusal: String?) = DLCImportStaging.importFile(src, to: dst,
+            place: { try fm.copyItem(at: $0, to: $1) }, check: { _ in ([true], nil) })
+        return r.refusal
+    }
+
+    nonisolated static func playList(_ url: URL, to playURL: URL) -> Answer {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let src = url.resolvingSymlinksInPath()
+        do {
+            guard let size = try src.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxPlayListBytes else {
+                return (String(localized: "Import glslc_play.json impossible : \(String(localized: "fichier trop gros ou illisible"))"), false)
+            }
+            try FileManager.default.createDirectory(at: playURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            return (String(localized: "Import glslc_play.json impossible : \(error.localizedDescription)"), false)
+        }
+        if let why = copy(src, to: playURL) { return (String(localized: "Import glslc_play.json impossible : \(why)"), false) }
+        return (String(localized: "glslc_play.json importé. Reconstruis les shaders pour l'utiliser."), true)
+    }
+
+    nonisolated static func vkCapture(_ folder: URL, into capDir: URL) -> Answer {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+        do {
+            let entries = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            let spvs = entries.filter { $0.pathExtension.lowercased() == "spv" }
+            guard !spvs.isEmpty else { return (String(localized: "Aucun fichier .spv trouvé dans ce dossier."), false) }
+            try fm.createDirectory(at: capDir, withIntermediateDirectories: true)
+            for (done, src) in spvs.enumerated() {
+                if let why = copy(src, to: capDir.appendingPathComponent(src.lastPathComponent)) {
+                    return (String(localized: "Import vk_capture impossible : \(why)"), done > 0)
+                }
+            }
+            return (String(localized: "\(spvs.count) shader(s) .spv importés. Reconstruis les shaders pour les compiler."), true)
+        } catch {
+            return (String(localized: "Import vk_capture impossible : \(error.localizedDescription)"), false)
+        }
+    }
+
+    nonisolated static func psoBundle(_ folder: URL, into psoDir: URL) -> Answer {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+        do {
+            let entries = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+            // checked before anything is copied: empty files and a prebuilt.tsv that is not the host's stamp are left out
+            let described = entries.map { url -> ShaderPrepPolicy.PsoImportEntry in
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let text = url.lastPathComponent.lowercased() == "prebuilt.tsv" ? (try? String(contentsOf: url, encoding: .utf8)) : nil
+                return ShaderPrepPolicy.PsoImportEntry(name: url.lastPathComponent, size: size, text: text)
+            }
+            let selection = ShaderPrepPolicy.psoImportSelection(described)
+            guard !selection.names.isEmpty else { return (String(localized: "Aucun fichier .mtl4a ou prebuilt.tsv trouvé dans ce dossier."), false) }
+            guard selection.active else {
+                return (String(localized: "Aucune archive .mtl4a ni prebuilt.tsv valide dans ce dossier : rien n'a été importé."), false)
+            }
+            try fm.createDirectory(at: psoDir, withIntermediateDirectories: true)
+            var failures: [String] = []
+            for name in selection.names {
+                let src = folder.appendingPathComponent(name)
+                let dst = psoDir.appendingPathComponent(name)
+                if src.resolvingSymlinksInPath().standardizedFileURL == dst.resolvingSymlinksInPath().standardizedFileURL {
+                    continue
+                }
+                // copied next to it first, then put in place: a failed copy leaves the file that was there
+                if let why = copy(src, to: dst) { failures.append(why) }
+            }
+            if !failures.isEmpty { return (String(localized: "Import pso_offline impossible : \(failures.joined(separator: ", "))"), true) }
+            return (String(localized: "\(selection.names.count) fichier(s) pso_offline importés (DM_PSO_BUNDLE actif au prochain lancement)."), true)
+        } catch {
+            return (String(localized: "Import pso_offline impossible : \(error.localizedDescription)"), false)
         }
     }
 }
@@ -1100,16 +1286,7 @@ struct GameSettingsCard: View {
     let id: String
     @StateObject private var vm = GameSettingsViewModel()
     @State private var advancedOpen = false
-    @State private var controlsOpen = false
     @State private var experimentalOpen = false
-    @State private var pickingGlslcPlay = false
-    @State private var glslcNote = ""
-    @State private var pickingVkCapture = false
-    @State private var vkCaptureNote = ""
-    @State private var pickingPsoBundle = false
-    @State private var psoBundleNote = ""
-    @State private var prewarmShareNote = ""
-    @State private var prewarmUploading = false
     /// what is typed in the search field: the rows of every section that match, in one list
     @State private var query = ""
     @State private var matchCount = 0
@@ -1134,14 +1311,24 @@ struct GameSettingsCard: View {
         })
     }
 
+    /// A row of a setting the engine reads in its NVN renderer only: an OpenGL or Vulkan game is not offered what would do nothing.
+    private func nvnRow(_ label: LocalizedStringKey, caption: LocalizedStringKey, key: String, fallback: String, _ options: [(String, LocalizedStringKey)]) -> AnyView {
+        switch GameSettingsFile.nvnOnly(id, key) {
+        case .offered: return row(label, caption: caption, key: key, fallback: fallback, options)
+        case .inert: return row(label, caption: "Sans effet sur ce jeu, qui dessine en OpenGL ou Vulkan.", key: key, fallback: fallback, options)
+        case .hidden: return AnyView(EmptyView())
+        }
+    }
+
     private var searching: Bool { !SettingsSearchLogic.words(query).isEmpty }
 
-    /// A setting of the card: always there without a search, else only when its title, its explanation, its choices or its key match.
+    /// A setting of the card: always there without a search, else only when its title, its explanation, its choices or its keys match.
     @ViewBuilder private func found<V: View>(_ label: LocalizedStringKey, _ caption: LocalizedStringKey? = nil,
-                                             options: [(String, LocalizedStringKey)] = [], key: String = "", @ViewBuilder _ content: () -> V) -> some View {
+                                             options: [(String, LocalizedStringKey)] = [], key: String = "",
+                                             aliases: [String] = [], @ViewBuilder _ content: () -> V) -> some View {
         if !searching {
             content()
-        } else if SettingsSearchLogic.matches(query, texts: label.searchTexts + (caption?.searchTexts ?? []) + [key]
+        } else if SettingsSearchLogic.matches(query, texts: label.searchTexts + (caption?.searchTexts ?? []) + [key] + aliases
             // « Oui », « Non » and « Auto » are on nearly every row: they would find everything
             + options.filter { !["0", "1", "on", "off", "auto"].contains($0.0) }.flatMap { $0.1.searchTexts }) {
             content().preference(key: SettingsMatchCount.self, value: 1)
@@ -1149,8 +1336,25 @@ struct GameSettingsCard: View {
     }
 
     /// A « Segmented » bound to several rows at once, searchable like the others.
-    private func boundRow(_ label: LocalizedStringKey, caption: LocalizedStringKey, options: [(String, LocalizedStringKey)], selection: Binding<String>) -> some View {
-        found(label, caption, options: options) { Segmented(label: label, caption: caption, options: options, selection: selection) }
+    private func boundRow(_ label: LocalizedStringKey, caption: LocalizedStringKey, aliases: [String] = [],
+                          options: [(String, LocalizedStringKey)], selection: Binding<String>) -> some View {
+        found(label, caption, options: options, aliases: aliases) { Segmented(label: label, caption: caption, options: options, selection: selection) }
+    }
+
+    /// A merged control whose primary path is NVN-only: hidden on OpenGL/Vulkan unless Unreal or explicitly chosen.
+    private func nvnBoundRow(_ label: LocalizedStringKey, caption: LocalizedStringKey, key: String, allowNonNVN: Bool = false,
+                             aliases: [String] = [], options: [(String, LocalizedStringKey)], selection: Binding<String>) -> AnyView {
+        if allowNonNVN {
+            return AnyView(boundRow(label, caption: caption, aliases: aliases, options: options, selection: selection))
+        }
+        switch GameSettingsFile.nvnOnly(id, key) {
+        case .offered:
+            return AnyView(boundRow(label, caption: caption, aliases: aliases, options: options, selection: selection))
+        case .inert:
+            return AnyView(boundRow(label, caption: "Sans effet sur ce jeu, qui dessine en OpenGL ou Vulkan.", aliases: aliases, options: options, selection: selection))
+        case .hidden:
+            return AnyView(EmptyView())
+        }
     }
 
     /// A row on one of the engine's own switches: shown only when the game's launcher.json offers it on this device (the engine keeps the row for the
@@ -1163,71 +1367,10 @@ struct GameSettingsCard: View {
         return row(label, caption: caption, key: env, fallback: fallback ?? rows[env]?.defaultValue ?? usable.first?.0 ?? "", usable)
     }
 
-    /// « Commandes » : the game's rumble, the touch controls' feedback and menu button, the controllers joining, the letters and the Switch 2 back buttons.
-    @ViewBuilder private func controlsRows(_ lr: [String: LauncherRow]) -> some View {
-        // CoolBoost « Max Éco » turns the touch feedback off and raises the rumble cutoff unless a row says otherwise: the rows show that
-        let coolMax = GameSettingsFile.effective(id, "coolboost")?.value == "max"
-        let rumble = lr["DM_RUMBLE"]
-        let rumbleOn = rumble != nil && (GameSettingsFile.effective(id, "DM_RUMBLE")?.value ?? rumble?.defaultValue) != rumble?.values.last
-        if lr.isEmpty, !searching {
-            Text("Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés.")
-                .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
-        }
-        engineRow("Vibrations du jeu", caption: "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone.",
-                  env: "DM_RUMBLE", rows: lr, [("1", "Activées"), ("0", "Coupées")])
-        if rumbleOn {
-            engineRow("Force des vibrations", caption: "×1 : la force voulue par le jeu.",
-                      env: "DM_RUMBLE_GAIN", rows: lr, [("0.5", "×0,5"), ("1.0", "×1"), ("1.5", "×1,5"), ("2.0", "×2"), ("3.0", "×3")])
-            engineRow("Seuil des vibrations", caption: "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone.",
-                      env: "DM_RUMBLE_MIN", rows: lr, fallback: coolMax ? "0.35" : nil,
-                      [("0", "Aucun"), ("0.2", "0,2"), ("0.35", "0,35"), ("0.45", "0,45"), ("0.6", "0,6")])
-        }
-        engineRow("Retour tactile", caption: "Un léger tap quand tu appuies sur un bouton à l'écran.",
-                  env: "DM_TOUCH_HAPTICS", rows: lr, fallback: coolMax ? "0" : nil, [("1", "Activé"), ("0", "Coupé")])
-        engineRow("Appuyer pour rejoindre", caption: "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion.",
-                  env: "DM_PAD_PRESS_TO_JOIN", rows: lr, [("0", "Non"), ("1", "Oui")])
-        engineRow("Boutons par lettre", caption: "Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B).",
-                  env: "DM_PAD_LETTERS", rows: lr, [("0", "Non"), ("1", "Oui")])
-        // the back buttons need an engine that knows GL/GR: the same build offers « Buttons by letter »
-        if lr["DM_PAD_LETTERS"] != nil {
-            row("Boutons arrière GL / GR", caption: "Manettes Switch 2 : ce que font les deux boutons à l'arrière.",
-                key: "pad_back", fallback: "auto",
-                [("auto", "Aucun"), ("zlzr", "ZL / ZR"), ("lr", "L / R"), ("l3r3", "L3 / R3")])
-        }
-        row("Manettes Switch 2", caption: "Active les Joy-Con 2 et la Pro Controller 2 en Bluetooth (DM_SW2). Maintiens Sync pendant le jeu pour jumeler.",
-            key: "sw2_controllers", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Mouvement Switch 2", caption: "Transmet le gyroscope des manettes Switch 2 (DM_SW2_MOTION).",
-            key: "sw2_motion", fallback: "1", [("1", "Oui"), ("0", "Non")])
-        row("Côté mouvement Joy-Con 2", caption: "Joy-Con 2 utilisé pour le capteur de mouvement d'une paire (DM_SW2_MOTION_SIDE).",
-            key: "sw2_motion_side", fallback: "R", [("R", "Droit"), ("L", "Gauche")])
-        row("Fusionner les manettes en J1", caption: "Toutes les manettes contrôlent le joueur 1 (DM_PAD_MERGE).",
-            key: "pad_merge", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Mouvement au stick droit", caption: "Utilise le stick droit du joueur 1 pour piloter le gyroscope virtuel (DM_STICK_MOTION).",
-            key: "stick_motion", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Sensibilité secousse", caption: "Seuil d'accélération pour secouer le capteur 6 axes en secouant le téléphone (DM_SHAKE_G).",
-            key: "shake_g", fallback: "1.5", [("1.0", "1,0 G"), ("1.5", "1,5 G"), ("2.5", "2,5 G")])
-        row("Disposition tactile", caption: "Au lancement de ce jeu. « Manette » : les boutons à l'écran. « Tactile » : pas de boutons, tu touches l'image du jeu (mode portable seulement). « Auto » : ce qui est prévu pour ce jeu. Le menu en jeu la change aussi, pour ce jeu seulement.",
-            key: "pad_layout_preset", fallback: "auto", [("auto", "Auto"), ("2d", "Manette"), ("tap", "Tactile")])
-        let motionOn = GameSettingsFile.effective(id, "motion")?.value != "0"
-        row("Capteurs de mouvement", caption: "Active le gyroscope et l'accéléromètre de la manette et du téléphone (DM_MOTION).",
-            key: "motion", fallback: "1", after: { refresh += 1 }, [("1", "Activé"), ("0", "Coupé")])
-        if searching || motionOn {
-            row("Gyroscope du téléphone", caption: "Auto : utilise le gyroscope du téléphone quand aucune manette n'envoie de données de mouvement. Toujours : force le téléphone. Coupé : manette uniquement (DM_PHONE_MOTION).",
-                key: "phone_motion", fallback: "auto", [("auto", "Auto"), ("1", "Toujours"), ("0", "Coupé")])
-        }
-        row("Zone morte stick gauche", caption: "Remplace la zone morte du stick gauche sur manette physique (DM_STICK_DEADZONE_L).",
-            key: "stick_deadzone_l", fallback: "default",
-            [("default", "Auto"), ("0", "0 %"), ("5", "5 %"), ("10", "10 %"), ("15", "15 %"), ("20", "20 %"), ("25", "25 %"), ("30", "30 %"), ("40", "40 %"), ("50", "50 %")])
-        row("Zone morte stick droit", caption: "Remplace la zone morte du stick droit sur manette physique (DM_STICK_DEADZONE_R).",
-            key: "stick_deadzone_r", fallback: "default",
-            [("default", "Auto"), ("0", "0 %"), ("5", "5 %"), ("10", "10 %"), ("15", "15 %"), ("20", "20 %"), ("25", "25 %"), ("30", "30 %"), ("40", "40 %"), ("50", "50 %")])
-        engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
-                  env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
-    }
-
-    /// « HDR »'s choices: « Du jeu » only for a game that renders HDR itself (its launcher.json lists `2`).
+    /// « HDR »'s choices: « Lumières » and « Du jeu » only for a game whose launcher.json lists them (`3`, `2`).
     private var hdrOptions: [(String, LocalizedStringKey)] {
         var out: [(String, LocalizedStringKey)] = [(GameHDRLogic.off, "Non"), (GameHDRLogic.toneMap, "Auto")]
+        if GameSettingsFile.hdrModes(id).contains(GameHDRLogic.scene) { out.append((GameHDRLogic.scene, "Lumières")) }
         if GameSettingsFile.hdrModes(id).contains(GameHDRLogic.game) { out.append((GameHDRLogic.game, "Du jeu")) }
         return out
     }
@@ -1239,19 +1382,66 @@ struct GameSettingsCard: View {
         func pct(_ d: Double) -> Int { Int((d * 100).rounded()) }
         var lines: [String] = []
         if GameSettingsFile.metalFXImpliedByFramegen(id) {
-            lines.append(String(localized: "MetalFX est actif parce que la frame generation 2× l'allume ; choisis un mode pour fixer la taille de la 3D."))
+            lines.append(String(localized: "2× Perf. et 2× Ultra activent MetalFX en présentation même sur « Aucun » ou « Du jeu »."))
         } else if mode == "metalfx_auto" {
             lines.append(String(localized: "Auto : la résolution suit la charge, dans les bornes du jeu. Seuls Ocarina of Time et NieR:Automata savent le faire ; ailleurs, MetalFX agrandit sans changer la taille de la 3D."))
         } else if mode == "metalfx_game" {
             lines.append(String(localized: "« Du jeu » remplace l'upscaler interne du jeu par MetalFX en une seule passe et coupe la seconde passe de présentation (~3 ms GPU gagnés)."))
+            lines.append(String(localized: "2× Perf. et 2× Ultra activent MetalFX en présentation même sur « Aucun » ou « Du jeu »."))
         } else {
-            lines.append(String(localized: "Dessine en plus petit puis agrandit : plus fluide, un peu moins net."))
+            lines.append(String(localized: "Dessine en plus petit puis agrandit (jeux compatibles) : plus fluide, un peu moins net."))
+            if mode == nil || mode == "off" {
+                lines.append(String(localized: "2× Perf. et 2× Ultra activent MetalFX en présentation même sur « Aucun » ou « Du jeu »."))
+            }
         }
         if mode == "metalfx_auto", scale == nil {
             // no fixed size: nothing to print
-        } else if let scale, mode != nil, mode != "off" {
+        } else if let scale, mode != nil, mode != "off", !UnrealGameDetector.scaleIsIgnored(honoured: vm.honoursScale, scale: scale) {
             let size = pct(scale)
             lines.append(String(localized: "3D rendue à \(size) % de la taille du jeu, pour les jeux qui acceptent une taille de rendu."))
+        }
+        return LocalizedStringKey(lines.joined(separator: "\n"))
+    }
+
+    /// Under a setting that asks for a 3D size this build does not take: the choice did nothing and nothing said so (a DARK SOULS player at 1080p on a phone too hot, 28/12/2026).
+    @ViewBuilder private func ignoredScaleNotice(_ scale: Double?) -> some View {
+        if !searching, UnrealGameDetector.scaleIsIgnored(honoured: vm.honoursScale, scale: scale) {
+            let tip = GameSettingsFile.effective(id, "mode")?.value == "handheld" ? "" : " " + String(localized: "Pour l'alléger, essaie le mode de la console « Portable ».")
+            Label {
+                Text(verbatim: String(localized: "Ce jeu garde sa propre taille d'image : ce réglage ne réduit pas la 3D et n'allège pas le GPU.") + tip)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            .font(Theme.body(11, .medium))
+            .foregroundStyle(Theme.warn)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The size the MetalFX row asks for: none on « Aucun », where the size row speaks for itself.
+    private var upscalerScale: Double? {
+        guard let mode = GameSettingsFile.effective(id, "upscaler")?.value, mode != "off" else { return nil }
+        return GameSettingsFile.effectiveRenderScale(id)
+    }
+
+    /// « Affichage direct »: what it does, then the player's own settings beside which it does nothing.
+    private func directPresentCaption() -> LocalizedStringKey {
+        var lines = [String(localized: "Le jeu dessine directement dans l'image de l'écran, sans la dernière copie : jusqu'à 1,5 ms de GPU en moins par image, donc un peu moins de chaleur. Nouveau, pas encore mesuré sur iPhone : coupe-le si l'image saccade.")]
+        let hdr = GameSettingsFile.screenSupportsHDR
+            ? GameSettingsFile.effective(id, GameHDRLogic.key)?.value ?? GameHDRLogic.defaultMode(modes: GameSettingsFile.hdrModes(id)) : nil
+        let blockers = DirectPresentLogic.blockers(hdr: hdr, rate: GameSettingsFile.rateOn120HzLink(id)) { GameSettingsFile.effective(id, $0)?.value }
+        if !blockers.isEmpty {
+            let names = blockers.map { b -> String in
+                switch b {
+                case .hdr: return String(localized: "HDR")
+                case .framegen: return String(localized: "Frame generation")
+                case .metalFX: return String(localized: "Upscaling MetalFX")
+                case .latency: return String(localized: "Présentation & latence")
+                case .picture: return String(localized: "Netteté, couleurs, filtre, lissage ou cadrage")
+                case .rate(let fps): return String(localized: "\(fps) i/s")
+                }
+            }.joined(separator: ", ")
+            lines.append(String(localized: "Sans effet tant que ces réglages sont actifs : \(names)."))
         }
         return LocalizedStringKey(lines.joined(separator: "\n"))
     }
@@ -1266,25 +1456,49 @@ struct GameSettingsCard: View {
         refresh += 1
     }
 
-    /// « Format large »: the listed formats and, on an iPad, the screen's own, unless the game follows the screen by itself (« Forme de l'image »).
+    /// « Format large »: the listed formats and, on an iPad or an iPhone wider than 16:9, the screen's own, unless the game follows the screen by itself (« Forme de l'image »).
     private var widescreenOptions: [(String, LocalizedStringKey)] {
         var out: [(String, LocalizedStringKey)] = [("off", "Non")]
         if GameSettingsFile.launcherRows(id)[ScreenShapeLogic.key] == nil,
            let ratio = ScreenShapeLogic.widescreenValue(screen: UIScreen.main.nativeBounds.size) {
-            out.append((ratio, "Écran"))
+            out.append((ScreenShapeLogic.screenChoice(stored: GameSettingsFile.value(id, "widescreen_aspect"), here: ratio), "Écran"))
         }
         out += [("16:10", "16:10"), ("19.5:9", "19.5:9"), ("21:9", "21:9")]
         return out
     }
 
     /// The game still draws in a 16:9 image: its proportions are right once that image is stretched to the screen; without the wider format the stretch goes.
+    /// A game known to draw the sides itself needs none (`ScreenShapeLogic.wideSwitches` sees to it for one the first build finds).
     private func widescreenChosen() {
-        if let v = GameSettingsFile.value(id, "widescreen_aspect"), v != "off" {
+        var draws = false
+        if case .drawn = GameSettingsFile.wideBuild(id) { draws = true }
+        GameSettingsFile.notePictureChosen(id, false)
+        if let v = GameSettingsFile.value(id, "widescreen_aspect"), v != "off", !draws {
             GameSettingsFile.set(id, "picture", "stretch")
         } else if GameSettingsFile.value(id, "picture") == "stretch" {
             GameSettingsFile.remove(id, keys: ["picture"])
         }
         refresh += 1
+    }
+
+    /// The line under « Format large »: what it does, then what the last build found in this game.
+    private func widescreenCaption() -> LocalizedStringKey {
+        let chosen = GameSettingsFile.value(id, "widescreen_aspect")
+        let build = GameSettingsFile.wideBuild(id)
+        if ScreenShapeLogic.widescreenIsStretched(chosen: chosen, build: build) {
+            return LocalizedStringKey(String(localized: "Dans ce jeu, l'image 16:9 est étirée à la forme choisie (Cadrage : « Étirée »). Cette forme est fixée au build pour tous les écrans, télé comprise."))
+        }
+        var lines = [String(localized: "Le jeu montre plus de décor sur les côtés, à la forme de l'écran où il s'affiche, au lieu des bandes noires (expérimental, selon le jeu). Une télé 16:9 garde le 16:9. L'image a jusqu'à 22 % de pixels en plus : plus de travail pour le GPU, plus de chaleur. Nécessite de reconstruire le jeu (étape 2).")]
+        if let v = chosen, v != "off" {
+            switch build {
+            case .drawn where (ScreenShapeLogic.ratio(v) ?? 0) <= ScreenShapeLogic.wideFrom: lines.append(String(localized: "À cette forme, l'image de ce jeu reste en 16:9."))
+            case .drawn: lines.append(String(localized: "Ce jeu dessine lui-même les côtés. L'image évite l'encoche et les coins arrondis ; « Remplie » (Cadrage de l'image) va jusqu'aux bords. S'il refuse, il revient tout seul en 16:9."))
+            case .stretched: break
+            case .nothing: lines.append(String(localized: "Rien n'a pu être élargi dans ce jeu : son image reste en 16:9."))
+            case .unknown: break
+            }
+        }
+        return LocalizedStringKey(lines.joined(separator: "\n"))
     }
 
     /// The rows shown first, without opening anything.
@@ -1304,6 +1518,9 @@ struct GameSettingsCard: View {
             implied: { GameSettingsFile.metalFXImpliedByFramegen(id) }, after: modeChosen,
             [("off", "Aucun"), ("metalfx_quality", "Qualité"), ("metalfx_balanced", "Équil."), ("metalfx_performance", "Perf."), ("metalfx_game", "Du jeu")]
                 + (GameSettingsFile.supportsDynamicResolution(id) ? [("metalfx_auto", "Auto")] : []))
+        ignoredScaleNotice(upscalerScale)
+        engineRow("Qualité du jeu", caption: "Remonte les réglages que le jeu a baissés pour la Switch : objets lointains, distance d'affichage, ombres, bords lissés. Plus de travail pour le GPU, plus de chaleur, un peu plus de mémoire. Si le jeu ralentit, chauffe ou manque de mémoire, ses réglages d'origine reviennent tout seuls.",
+                  env: "DM_GAME_QUALITY", rows: lr, [("0", "Switch"), ("1", "Élevée"), ("2", "Maximale")])
         row("Mode de la console", caption: inGame(.consoleMode), key: "mode", fallback: "auto", [("auto", "Auto"), ("handheld", "Portable"), ("docked", "Dock")])
         // DM_DISPLAY_RES needs DM_OPMODE=1: the TV resolution counts only docked
         if LauncherRowLogic.docked(mode: GameSettingsFile.effective(id, "mode")?.value, rows: lr) {
@@ -1311,21 +1528,20 @@ struct GameSettingsCard: View {
                       env: "DM_DISPLAY_RES", rows: lr, [("auto", "Auto"), ("720", "720p"), ("1080", "1080p"), ("1440", "1440p"), ("2160", "4K")])
         }
         if GameSettingsFile.screenSupportsHDR {
-            row("HDR", caption: "Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
+            row("HDR", caption: "Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » éclaircit toute l'image, menus compris. « Lumières » (nouveau, à essayer) n'éclaircit que les vraies lumières du jeu, comme le soleil, le feu ou les reflets : les menus et les textes gardent leur blanc normal. Si le jeu n'a pas de lumière plus forte que le blanc, l'image reste normale. Si le moteur ne les trouve pas, ou avec la frame generation, « Auto » prend le relais. « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
                 key: GameHDRLogic.key, fallback: GameHDRLogic.defaultMode(modes: GameSettingsFile.hdrModes(id)),
                 hdrOptions)
         }
         row("Cadrage de l'image", caption: "« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.",
-            key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie"), ("stretch", "Étirée")])
-        row("Orientation de l'écran", caption: "Verrouille l'orientation du jeu en paysage ou en portrait, ou suit l'appareil (DM_ROTATION).",
-            key: "rotation", fallback: "auto", [("auto", "Auto"), ("landscape", "Paysage"), ("portrait", "Portrait")])
+            key: "picture", fallback: "fit", after: { GameSettingsFile.notePictureChosen(id, true) }, [("fit", "Ajustée"), ("fill", "Remplie"), ("stretch", "Étirée")])
+        // iPadOS lets no app that can share the screen choose its orientation (`GameOrientation.mask`)
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            row("Orientation de l'écran", caption: "Verrouille l'orientation du jeu en paysage ou en portrait, ou suit l'appareil (DM_ROTATION).",
+                key: "rotation", fallback: "auto", [("auto", "Auto"), ("landscape", "Paysage"), ("portrait", "Portrait")])
+        }
         engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
                   env: "DM_SCREEN_ASPECT", rows: lr,
                   [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
-        row("Afficher les images par seconde", key: "show_fps", fallback: "1", [("0", "Non"), ("1", "Oui")])
-        row("Vibrations (Haptics)", caption: inGame(.rumble),
-            key: "phone_haptics", fallback: "1",
-            [("1", "Activées"), ("0", "Coupées")])
         row("Profil utilisateur", caption: "Emplacement de compte local (1 à 8) présélectionné au lancement du jeu. Chaque profil garde ses propres sauvegardes.",
             key: "user", fallback: "1", after: {
                 let chosen = Int(GameSettingsFile.effective(id, "user")?.value ?? "1") ?? 1
@@ -1339,7 +1555,7 @@ struct GameSettingsCard: View {
         found("Nom du profil", "Nom enregistré dans save.users pour ce profil (32 octets UTF-8 max). Laisse vide pour le nom par défaut.", key: "user") {
             UserNicknameField(id: id, slot: activeUserSlot)
         }
-        row("Multijoueur local", caption: "Joue avec d'autres appareils sur le même Wi-Fi (modes LAN et sans fil local du jeu). iOS demande l'accès au réseau local au lancement du jeu.",
+        row("Multijoueur local", caption: "Joue avec d'autres appareils sur le même Wi-Fi (modes LAN et sans fil local du jeu). iOS demande l'accès au réseau local au lancement ; si tu l'as refusé, réactive Réseau local dans les Réglages iOS de l'app.",
             key: "lan_play", fallback: "0", after: { refresh += 1 },
             [("0", "Non"), ("1", "Oui")])
         if searching || GameSettingsFile.effective(id, "lan_play")?.value == "1" {
@@ -1357,58 +1573,18 @@ struct GameSettingsCard: View {
         }
         .padding(16)
         Hairline()
-        Button { withAnimation(.easeInOut(duration: 0.2)) { controlsOpen.toggle() } } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Commandes").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
-                    Text("Vibrations, retour tactile, bouton menu, manettes").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: controlsOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("game-settings-controls")
-        if controlsOpen {
-            Hairline()
-            VStack(alignment: .leading, spacing: 16) { controlsRows(lr) }.padding(16)
-        }
-        Hairline()
-        Button { withAnimation(.easeInOut(duration: 0.2)) { advancedOpen.toggle() } } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Avancé").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
-                    Text("Qualité 3D, shaders, mémoire et cadence").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: advancedOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("game-settings-advanced")
+        DisclosureHeader(title: "Avancé", subtitle: "Qualité 3D, shaders, mémoire et chaleur", open: $advancedOpen)
+            .accessibilityIdentifier("game-settings-advanced")
         if advancedOpen {
             Hairline()
             VStack(alignment: .leading, spacing: 16) { advancedRows }.padding(16)
         }
         Hairline()
-        Button { withAnimation(.easeInOut(duration: 0.2)) { experimentalOpen.toggle() } } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Expérimental").font(Theme.display(16, .medium)).foregroundStyle(Theme.warn)
-                    Text(ExportedGame.isPlayer ? "Profils Turbo/CoolBoost, FrameGen, Metal 4" : "Profils Turbo/CoolBoost, FrameGen, Metal 4, format large").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: experimentalOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("game-settings-experimental")
+        DisclosureHeader(title: "Expérimental", subtitle: ExportedGame.isPlayer ? "FrameGen, Metal 4, effets GPU" : "FrameGen, Metal 4, format large, effets GPU", tint: Theme.warn, open: $experimentalOpen)
+            .accessibilityIdentifier("game-settings-experimental")
         if experimentalOpen {
             Hairline()
-            VStack(alignment: .leading, spacing: 16) { experimentalRows }.padding(16)
+            VStack(alignment: .leading, spacing: 16) { experimentalRows(lr) }.padding(16)
         }
     }
 
@@ -1425,9 +1601,8 @@ struct GameSettingsCard: View {
                         VStack(alignment: .leading, spacing: 16) {
                             found("Profil rapide") { ProfilePicker(id: id, refresh: $refresh) }
                             essentialRows(lr)
-                            controlsRows(lr)
                             advancedRows
-                            experimentalRows
+                            experimentalRows(lr)
                             if matchCount == 0 {
                                 Text("Aucun réglage trouvé.").font(Theme.body(13)).foregroundStyle(Theme.muted)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1444,17 +1619,33 @@ struct GameSettingsCard: View {
                 .id(refresh)
                 comparisonBlock
                 adviceBlock
-                Text("Les réglages s'appliquent au prochain lancement du jeu.").font(Theme.body(11)).foregroundStyle(Theme.dim)
+                Text("Les réglages s'appliquent au prochain lancement du jeu. Les commandes par jeu sont dans « Commandes », et l'audio ou les manettes globales dans Réglages.").font(Theme.body(11)).foregroundStyle(Theme.dim)
             }
         }
         .onAppear {
+            GameSettingsFile.cleanRetiredSettings(id)
+            GameSettingsFile.tidyPicture(id)
+            refresh += 1
             vm.loadIfNeeded(id: id)
             advice = QualityAdvisor.recommend(for: id)
             // which engine entry points exist: the captions say « en direct », « au prochain lancement » or « non exporté par ce moteur »
             HostSurfaceProbe.refresh { _, _ in capsProbe += 1 }
             loadHistory()
         }
+        .onChange(of: id) { _, newID in
+            GameSettingsFile.cleanRetiredSettings(newID)
+            GameSettingsFile.tidyPicture(newID)
+            vm.loadIfNeeded(id: newID)
+            advice = QualityAdvisor.recommend(for: newID)
+            loadHistory()
+        }
         .onChange(of: refresh) { _, _ in advice = QualityAdvisor.recommend(for: id) }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            refresh += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).receive(on: DispatchQueue.main)) { _ in
+            refresh += 1
+        }
     }
 
     /// How the setting changes during a game with the engine examined (`HostCapabilities`): never « ça marche », only what is known.
@@ -1486,7 +1677,7 @@ struct GameSettingsCard: View {
         }
     }
 
-    private static func signed(_ v: Double) -> String { (v >= 0 ? "+" : "−") + String(format: "%.1f", abs(v)) }
+    private static func signed(_ v: Double) -> String { (v >= 0 ? "+" : "−") + String(format: "%.1f", locale: .current, abs(v)) }
 
     /// « Garder / Revenir »: the last session against the one before the change, measured, refused when the comparison would not be the
     /// settings' (`SessionHistory.compare`); and the battery drain measured per frame cap.  Nothing is written without a tap.
@@ -1501,10 +1692,10 @@ struct GameSettingsCard: View {
                 ForEach(c.changes, id: \.key) { ch in
                     Text(verbatim: "\(ch.key) : \(Self.settingText(ch.from)) → \(Self.settingText(ch.to))").font(Theme.body(12, .medium)).foregroundStyle(Theme.muted)
                 }
-                Text(String(localized: "Images par seconde : \(String(format: "%.1f", c.before.avgFps)) → \(String(format: "%.1f", c.after.avgFps)) (\(Self.signed(c.fpsDelta)))"))
+                Text(String(localized: "Images par seconde : \(String(format: "%.1f", locale: .current, c.before.avgFps)) → \(String(format: "%.1f", locale: .current, c.after.avgFps)) (\(Self.signed(c.fpsDelta)))"))
                     .font(Theme.body(12)).foregroundStyle(Theme.muted)
                 if let g = c.gpuDelta, let b = c.before.avgGpuMs, let a = c.after.avgGpuMs {
-                    Text(String(localized: "GPU : \(String(format: "%.1f", b)) → \(String(format: "%.1f", a)) ms (\(Self.signed(g)))")).font(Theme.body(12)).foregroundStyle(Theme.muted)
+                    Text(String(localized: "GPU : \(String(format: "%.1f", locale: .current, b)) → \(String(format: "%.1f", locale: .current, a)) ms (\(Self.signed(g)))")).font(Theme.body(12)).foregroundStyle(Theme.muted)
                 }
                 Text(String(localized: "Chaleur max : \(Self.thermalText(c.before.peakThermalRaw)) → \(Self.thermalText(c.after.peakThermalRaw))"))
                     .font(Theme.body(12)).foregroundStyle(Theme.muted)
@@ -1542,6 +1733,8 @@ struct GameSettingsCard: View {
             // the « before » session's configuration as it was, profile included; the rows kept across profiles (cosmetic ones included) stay as they are now
             var rows = SessionHistory.comparableSettings(c.before.settings)
             for k in GameSettingsFile.keptAcrossProfiles { rows[k] = nil }
+            let cleaned = RetiredGameSettingsLogic.clean(rows: rows.map { ($0.key, $0.value) })
+            rows = Dictionary(cleaned.rows, uniquingKeysWith: { _, last in last })
             let ok = GameSettingsFile.replaceAll(id, basePreset: rows["DM_PRESET"] ?? GameSettingsFile.preset(id), rows: rows)
             feedback = ok ? (String(localized: "Réglages d'avant remis : ils s'appliquent au prochain lancement."), true)
                           : (String(localized: "Les réglages d'avant n'ont pas pu être écrits."), false)
@@ -1567,20 +1760,76 @@ struct GameSettingsCard: View {
         }
     }
 
-    private var psoNoWaitSelection: Binding<String> {
+    private func applyMergedPlan(_ plan: (set: [(String, String)], remove: [String])) {
+        if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
+        for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
+        refresh += 1
+    }
+
+    private var textureQualitySelection: Binding<String> {
         Binding(
             get: {
-                MergedSettings.PsoNoWaitMode.read(
-                    psoNoWait: GameSettingsFile.effective(id, "pso_nowait")?.value,
-                    psoNoWaitMs: GameSettingsFile.effective(id, "pso_nowait_ms")?.value
+                MergedSettings.TextureQualityMode.read(
+                    mipSkip: GameSettingsFile.effective(id, "mip_skip")?.value,
+                    lodBias: GameSettingsFile.effective(id, "lod_bias")?.value,
+                    lodBiasAuto: GameSettingsFile.effective(id, "lod_bias_auto")?.value,
+                    ueLodBias: GameSettingsFile.effective(id, "ue_lod_bias")?.value
                 ).rawValue
             },
             set: { raw in
-                guard let mode = MergedSettings.PsoNoWaitMode(rawValue: raw) else { return }
-                let plan = MergedSettings.PsoNoWaitMode.write(mode)
-                if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
-                for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
-                refresh += 1
+                guard let mode = MergedSettings.TextureQualityMode(rawValue: raw) else { return }
+                let forces = GameSettingsFile.presetRows(GameSettingsFile.preset(id), for: id)["mip_skip"] != nil
+                applyMergedPlan(MergedSettings.TextureQualityMode.write(mode, isUnreal: vm.supportsUnreal, profileForcesMipSkip: forces))
+            }
+        )
+    }
+
+    private var anisoSelection: Binding<String> {
+        Binding(
+            get: {
+                MergedSettings.AnisoMode.read(
+                    aniso: GameSettingsFile.effective(id, "aniso")?.value,
+                    anisoCap: GameSettingsFile.effective(id, "aniso_cap")?.value
+                ).rawValue
+            },
+            set: { raw in
+                guard let mode = MergedSettings.AnisoMode(rawValue: raw) else { return }
+                applyMergedPlan(MergedSettings.AnisoMode.write(mode))
+            }
+        )
+    }
+
+    private var imageFilterSelection: Binding<String> {
+        Binding(
+            get: {
+                MergedSettings.ImageFilterMode.read(
+                    presentAA: GameSettingsFile.effective(id, "present_aa")?.value,
+                    presentSharp: GameSettingsFile.effective(id, "present_sharp")?.value
+                ).rawValue
+            },
+            set: { raw in
+                guard let mode = MergedSettings.ImageFilterMode(rawValue: raw) else { return }
+                applyMergedPlan(MergedSettings.ImageFilterMode.write(mode))
+            }
+        )
+    }
+
+    private var shaderPrepSelection: Binding<String> {
+        Binding(
+            get: {
+                MergedSettings.ShaderPrepMode.read(
+                    prewarm: GameSettingsFile.effective(id, "prewarm")?.value,
+                    prefetch: GameSettingsFile.effective(id, "shader_prefetch")?.value,
+                    psoHead: GameSettingsFile.effective(id, "pso_head")?.value,
+                    psoNoWait: GameSettingsFile.effective(id, "pso_nowait")?.value,
+                    psoNoWaitMs: GameSettingsFile.effective(id, "pso_nowait_ms")?.value,
+                    psoWarmMax: GameSettingsFile.effective(id, "pso_warm_max")?.value
+                ).rawValue
+            },
+            set: { raw in
+                guard let mode = MergedSettings.ShaderPrepMode(rawValue: raw) else { return }
+                let forces = GameSettingsFile.presetRows(GameSettingsFile.preset(id), for: id)["prewarm"] != nil
+                applyMergedPlan(MergedSettings.ShaderPrepMode.write(mode, profileForcesPrewarm: forces))
             }
         )
     }
@@ -1595,30 +1844,50 @@ struct GameSettingsCard: View {
             },
             set: { raw in
                 guard let mode = MergedSettings.PresentLatencyMode(rawValue: raw) else { return }
-                let plan = MergedSettings.PresentLatencyMode.write(mode)
-                if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
-                for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
-                refresh += 1
+                applyMergedPlan(MergedSettings.PresentLatencyMode.write(mode))
             }
         )
     }
 
-    private var coolBoostSelection: Binding<String> {
+    private var thermalSelection: Binding<String> {
         Binding(
             get: {
-                MergedSettings.CoolBoostMode.read(
-                    coolboost: GameSettingsFile.effective(id, "coolboost")?.value,
-                    qosMap: GameSettingsFile.effective(id, "qos_map")?.value
+                MergedSettings.ThermalMode.read(
+                    thermalCap: GameSettingsFile.effective(id, "thermal_cap")?.value,
+                    heatGears: GameSettingsFile.effective(id, "heat_gears")?.value
                 ).rawValue
             },
             set: { raw in
-                guard let mode = MergedSettings.CoolBoostMode(rawValue: raw) else { return }
-                let plan = MergedSettings.CoolBoostMode.write(mode)
-                if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
-                for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
-                refresh += 1
+                guard let mode = MergedSettings.ThermalMode(rawValue: raw) else { return }
+                applyMergedPlan(MergedSettings.ThermalMode.write(mode))
             }
         )
+    }
+
+    private var gpuReliefSelection: Binding<String> {
+        Binding(
+            get: {
+                MergedSettings.GpuEffectsReliefMode.read(
+                    skipShadows: GameSettingsFile.effective(id, "skip_shadows")?.value,
+                    noTrilinear: GameSettingsFile.effective(id, "no_trilinear")?.value,
+                    skipTess: GameSettingsFile.effective(id, "skip_tess")?.value,
+                    skipGeo: GameSettingsFile.effective(id, "skip_geo")?.value,
+                    skipBloom: GameSettingsFile.effective(id, "skip_bloom")?.value,
+                    skipCubemap: GameSettingsFile.effective(id, "skip_cubemap")?.value
+                ).rawValue
+            },
+            set: { raw in
+                guard let mode = MergedSettings.GpuEffectsReliefMode(rawValue: raw) else { return }
+                applyMergedPlan(MergedSettings.GpuEffectsReliefMode.write(mode))
+            }
+        )
+    }
+
+    /// True when SDR color profiles can actually take effect (HDR is off or unavailable on this screen).
+    private var sdrColorAvailable: Bool {
+        guard GameSettingsFile.screenSupportsHDR else { return true }
+        let hdr = GameSettingsFile.effective(id, GameHDRLogic.key)?.value ?? GameHDRLogic.defaultMode(modes: GameSettingsFile.hdrModes(id))
+        return hdr == GameHDRLogic.off
     }
 
     /// The frame rate row's caption: with a generic 40 on offer, say it works on some games only.
@@ -1628,239 +1897,213 @@ struct GameSettingsCard: View {
     }
 
     @ViewBuilder private var advancedRows: some View {
+        let rows = GameSettingsFile.allEffectiveRows(id)
+        let superOn = GameSettingsFile.supportsSupersample(id) || ["1.25", "1.5", "2.0"].contains(rows["render_scale"] ?? "")
         subHeader("Qualité & 3D")
-        row("Taille de la 3D", caption: "Fixe la taille du rendu 3D, avec ou sans MetalFX (un mode MetalFX la fixe déjà, et ce réglage l'emporte s'il est posé après). Pour les jeux qui acceptent une taille de rendu.",
+        row("Taille de la 3D",
+            caption: superOn
+                ? "Fixe la taille du rendu 3D, avec ou sans MetalFX. Au-delà de 100 % (suréchantillonnage) : image plus fine mais beaucoup plus de GPU, de chaleur et de mémoire."
+                : "Fixe la taille du rendu 3D, avec ou sans MetalFX (un mode MetalFX la fixe déjà, et ce réglage l'emporte s'il est posé après). Pour les jeux qui acceptent une taille de rendu.",
             key: "render_scale", fallback: "auto", after: { refresh += 1 },
-            [("auto", "Auto"), ("1.0", "100 %"), ("0.75", "75 %"), ("0.67", "67 %"), ("0.5", "50 %"), ("0.4", "40 %"), ("0.33", "33 %")])
+            [("auto", "Auto"), ("1.0", "100 %"), ("0.75", "75 %"), ("0.67", "67 %"), ("0.5", "50 %"), ("0.4", "40 %"), ("0.33", "33 %")]
+                + (superOn ? [("1.25", "125 %"), ("1.5", "150 %"), ("2.0", "200 %")] : []))
+        ignoredScaleNotice(GameSettingsFile.effective(id, "render_scale").flatMap { Double($0.value) })
         if GameSettingsFile.supportsSwitch2(id) {
             row("Échelle graphique Switch 2", caption: "Réduit le budget GPU natif des jeux Switch 2 (80 % ou Éco) : moins de bande passante mémoire et de chauffe.",
                 key: "gfx_scale", fallback: "0", [("0", "100 %"), ("1", "80 %"), ("2", "Éco")])
         }
-        row("Textures réduites", caption: "Saute les plus grandes versions des textures (un à trois niveaux) : moins de mémoire, moins de netteté.",
-            key: "mip_skip", fallback: "off", [("off", "Non"), ("1", "1 niveau"), ("2", "2 niveaux"), ("3", "3 niveaux")])
-        row("Détail des textures (LOD)", caption: "Décale les textures 3D vers des niveaux plus légers : moins de bande passante GPU et de chauffe.",
-            key: "lod_bias", fallback: "auto", [("auto", "Auto"), ("0", "Normal"), ("0.5", "+0,5"), ("1.0", "+1"), ("2.0", "+2")])
-        row("Filtrage anisotrope", caption: "Rend les sols et textures en angle rasant beaucoup plus nets pour un coût GPU quasi nul sur Apple Silicon (ignore le pixel art et les ombres).",
-            key: "aniso", fallback: "auto", after: {
-                if let v = GameSettingsFile.value(id, "aniso"), v != "auto" {
-                    GameSettingsFile.remove(id, keys: ["aniso_cap"])
-                }
-                refresh += 1
-            }, [("auto", "Auto"), ("4", "4×"), ("8", "8×"), ("16", "16×")])
-        row("Lissage des bords (FXAA)", caption: "Adoucit les bords en escalier de l'image finale (FXAA), pour un petit coût GPU ; l'image peut être un peu plus douce.",
-            key: "present_aa", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Couleurs", caption: "« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Sans effet en HDR, qui est activé par défaut : mets d'abord « HDR » sur « Non ».",
-            key: "present_color", fallback: "off", [("off", "Non"), ("neutral", "Plage complète (jeux délavés)"), ("vivid", "Vif (OLED)"), ("cinema", "Cinéma (doux)")])
-        row("Filtre 2D", caption: "Pour jeux 2D/rétro : pixels nets (agrandissement entier, souvent 1× pour un jeu 720p sur iPhone), grille LCD ou écran CRT. Coupe MetalFX, le lissage et la netteté tant qu'il est actif.",
+        nvnBoundRow(
+            "Qualité des textures",
+            caption: "Auto : réglages du jeu. Haute : garde les textures nettes même en échelle réduite. Normale ou Basse : allège les textures (mipmaps et LOD) pour économiser RAM et GPU.",
+            key: "mip_skip",
+            allowNonNVN: vm.supportsUnreal,
+            aliases: ["mip_skip", "lod_bias", "lod_bias_auto", "ue_lod_bias", "textures réduites", "lod"],
+            options: [("auto", "Auto"), ("high", "Haute"), ("normal", "Normale"), ("low", "Basse")],
+            selection: textureQualitySelection
+        )
+        nvnBoundRow(
+            "Filtrage anisotrope",
+            caption: "Auto : choix du jeu. 4× à 16× rend les sols et textures en angle rasant plus nets. 1× ou 2× plafonne le filtrage pour économiser de la bande passante mémoire.",
+            key: "aniso",
+            aliases: ["aniso", "aniso_cap", "anisotropie"],
+            options: [("auto", "Auto"), ("1", "1×"), ("2", "2×"), ("4", "4×"), ("8", "8×"), ("16", "16×")],
+            selection: anisoSelection
+        )
+        boundRow(
+            "Netteté & lissage",
+            caption: LocalizedStringKey(String(localized: "Lissage (FXAA) adoucit les bords en escalier ; Netteté (RCAS) accentue les détails fins de l'image.") + "\n" + inGameText(.sharpness)),
+            aliases: ["present_aa", "present_sharp", "fxaa", "rcas"],
+            options: [("auto", "Auto"), ("smooth", "Lissage"), ("sharp_soft", "Netteté douce"), ("sharp_strong", "Netteté forte"), ("both", "Les deux")],
+            selection: imageFilterSelection
+        )
+        if searching || sdrColorAvailable {
+            row("Couleurs", caption: "« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Disponible uniquement quand le HDR est désactivé.",
+                key: "present_color", fallback: "off", [("off", "Non"), ("neutral", "Plage complète"), ("vivid", "Vif (OLED)"), ("cinema", "Cinéma (doux)")])
+        }
+        row("Style 2D rétro", caption: "Pour jeux 2D/rétro : pixels nets (agrandissement entier), grille LCD ou écran CRT. Coupe MetalFX, le lissage et la netteté tant qu'il est actif.",
             key: "present_filter", fallback: "off", [("off", "Non"), ("integer", "Pixels nets"), ("lcd", "LCD"), ("crt", "CRT")])
-        row("Netteté (RCAS)", caption: LocalizedStringKey(String(localized: "Accentue les détails de l'image finale (filtre RCAS 5 taps, compatible MetalFX) sans flou sur les zones plates.") + "\n" + inGameText(.sharpness)),
-            key: "present_sharp", fallback: "0", [("0", "Non"), ("0.25", "Légère"), ("0.5", "Moyenne"), ("0.75", "Forte"), ("1.0", "Max")])
         if vm.supportsUnreal {
             row("Pool textures Unreal Engine", caption: "Uniquement pour les jeux Unreal Engine (sans effet ailleurs) : agrandit r.Streaming.PoolSize pour éviter les textures floues. Prudence au-delà de 512–768 Mo sur iPhone 8 Go.",
                 key: "ue_tex_pool", fallback: "auto", [("auto", "Auto"), ("0", "Jeu"), ("512", "512 Mo"), ("768", "768 Mo"), ("1024", "1 Go")])
             row("Distance d'affichage (Unreal)", caption: "Uniquement pour les jeux Unreal Engine : réduit la distance de vue, le feuillage et les ombres (sans effet ailleurs).",
                 key: "ue_view_distance", fallback: "auto", [("auto", "Auto"), ("0.4", "40 %"), ("0.6", "60 %"), ("0.8", "80 %"), ("1.0", "100 %")])
-            row("Textures distantes (Unreal)", caption: "Uniquement pour les jeux Unreal Engine : règle r.MipMapLODBias pour alléger les textures.",
-                key: "ue_lod_bias", fallback: "auto", [("auto", "Auto"), ("0", "Jeu"), ("1", "+1"), ("2", "+2")])
         }
 
-        subHeader("Shaders & Mémoire")
+        subHeader("Shaders")
         if ExportedGame.translates {
-            row("Shaders manquants en partie", caption: "Quand un shader n'a pas été préparé : attendre sa traduction, continuer sans lui, ou ne rien traduire.",
+            nvnRow("Shaders manquants en partie", caption: "Quand un shader n'a pas été préparé : attendre sa traduction, continuer sans lui, ou ne rien traduire.",
                 key: "DM_LIVE_SHADERS", fallback: "pause", [("pause", "Attendre"), ("skip", "Continuer"), ("off", "Aucun")])
         }
-        row("Préparation pendant la partie", caption: "Prépare en arrière-plan les shaders qui vont servir. « Vus » ne prépare que ceux de cet \(DeviceCompat.deviceWord).",
-            key: "prewarm", fallback: "auto", [("auto", "Auto"), ("off", "Aucune"), ("user", "Vus"), ("low", "Douce"), ("fast", "Rapide")])
-        row("Pré-chargement des shaders", caption: "Activé : charge les bibliothèques en arrière-plan dès qu'une scène se crée. Coupé : économise CPU et RAM au lancement (utile sur les gros jeux).",
-            key: "shader_prefetch", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
-        row("Pré-compilation au lancement", caption: "Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time.",
-            key: "pso_head", fallback: "auto", [("auto", "Auto"), ("5", "5 %"), ("8", "8 %")])
-        boundRow(
-            "Compilation sans blocage",
-            caption: "Auto : l'app choisit pour ce jeu (elle attend les pipelines, sauf pour les très grosses listes de shaders). 16 / 33 / 50 ms : l'image continue sans figer pendant qu'un pipeline compile, avec ce budget par image ; un dessin peut manquer le temps de la compilation.",
-            options: [("off", "Non"), ("auto", "Auto"), ("16", "16 ms"), ("33", "33 ms"), ("50", "50 ms")],
-            selection: psoNoWaitSelection
+        nvnBoundRow(
+            "Préparation des shaders",
+            caption: "Auto : l'app choisit pour ce jeu. Rapide : pré-charge et prépare vite en arrière-plan. Légère : économise CPU et RAM pendant la partie. Sans blocage : l'image ne fige pas pendant qu'un pipeline compile (un dessin peut manquer brièvement). Aucune : coupe la préparation en arrière-plan.",
+            key: "prewarm",
+            aliases: ["prewarm", "shader_prefetch", "pso_head", "pso_nowait", "pso_nowait_ms", "pso_warm_max", "stutter"],
+            options: [("auto", "Auto"), ("fast", "Rapide"), ("light", "Légère"), ("nowait", "Sans blocage"), ("off", "Aucune")],
+            selection: shaderPrepSelection
         )
-        row("Mode mémoire GPU basse (anti-Jetsam)", caption: "Réduit les buffers d'upload (8/16 Mo), libère les cibles inutilisées au bout d'1 s et limite à 2 allocators. Très recommandé si tu actives Metal 4 ou si un gros jeu ferme par manque de RAM.",
-            key: "low_memory", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Non")])
-        row("Limite de préchauffage des pipelines", caption: "Plafonne le nombre de pipelines préparés au lancement (DM_PSO_WARM_MAX). Une limite basse économise la RAM GPU et accélère le démarrage, au prix de quelques compilations pendant la partie. N'agit que si « Pipelines Metal 4 » est sur « Non ».",
-            key: "pso_warm_max", fallback: "auto", [("auto", "Auto"), ("3000", "3 000"), ("6000", "6 000"), ("12000", "12 000"), ("20000", "20 000"), ("30000", "30 000"), ("0", "Illimité")])
-        row("Mémoire GPU par petits lots", caption: "Confie les nouvelles textures au GPU par lots de cette taille au plus, au lieu de toutes en une fois. Peut éviter un à-coup quand le jeu charge beaucoup ; gain non mesuré (DM_NVN_RES_TRICKLE_MB).",
-            key: "res_trickle", fallback: "auto", [("auto", "Non"), ("4", "4 Mo"), ("2", "2 Mo"), ("1", "1 Mo")])
 
-        subHeader("Cadence & Latence")
+        subHeader("Mémoire")
+        row("Mémoire du jeu sur le stockage", caption: "Met la mémoire du jeu dans des fichiers : iOS en compte beaucoup moins et ferme moins les gros jeux. Auto : seulement si le jeu est trop gros pour cet \(DeviceCompat.deviceWord). En échange, beaucoup d'écritures, des à-coups possibles, et le jeu s'arrête s'il reste moins de 2 Go libres. « Non » garde tout en RAM : iOS peut fermer un gros jeu.",
+            key: "guest_file", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Non")])
+        nvnRow("Textures inutilisées libérées", caption: "Libère les textures dont le jeu ne s'est pas servi depuis 30 s. Auto : sur les appareils de 8 Go ou moins. Un petit à-coup est possible en revenant dans une zone.",
+            key: "tex_evict", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Non")])
+        nvnRow("Mode mémoire GPU basse (anti-Jetsam)", caption: "Garde moins de mémoire GPU en réserve. Auto : coupé. À activer si iOS ferme le jeu par manque de RAM ; le jeu peut ralentir si le GPU est déjà à fond.",
+            key: "low_memory", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Non")])
+
+        subHeader("Cadence & Chaleur")
         row("Rattrapage de cadence (Payback)", caption: "Coupé : après une frame lente, le jeu n'accélère pas brutalement pour rattraper le retard (supprime les micro-saccades à 30 images/s sur Ocarina of Time).",
             key: "fps_payback", fallback: "on", [("on", "Activé"), ("off", "Coupé")])
         boundRow(
             "Présentation & latence",
             caption: "Fluide (3×) lisse les mouvements (+1 frame de latence). Basse / Min 1f réduit le délai commandes → écran (~16 ms à 60 i/s) ; Min 1f est la basse latence à 2 images.",
+            aliases: ["present_snap", "low_latency", "latence"],
             options: [("auto", "Auto"), ("smooth", "Fluide (3×)"), ("low", "Basse"), ("min", "Min 1f")],
             selection: presentLatencySelection
         )
-        row("Bridage thermique 30 FPS", caption: "Quand l'\(DeviceCompat.deviceWord) chauffe, le moteur allège d'abord l'image si le jeu le permet, puis limite à 30 FPS une minute après. « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.",
-            key: "thermal_cap", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
-        row("Image allégée quand ça chauffe", caption: "Quand l'\(DeviceCompat.deviceWord) chauffe (état sérieux), le jeu en mode Dock passe seul en image portable (souvent 720p au lieu de 1080p) avant toute limite d'images par seconde, puis revient quand c'est refroidi. Se change aussi en jeu. Sans effet sur une TV ou en mode Portable.",
-            key: "heat_gears", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
+        boundRow(
+            "Gestion de la chaleur",
+            caption: "Auto : passe l'image en mode portable puis limite à 30 FPS les jeux qui le permettent si l'appareil reste chaud. Image seule : baisse l'image sans brider les FPS. Aucune : garde l'image et la cadence.",
+            aliases: ["thermal_cap", "heat_gears", "chauffe", "bridage"],
+            options: [("auto", "Auto"), ("picture", "Image seule"), ("off", "Coupée")],
+            selection: thermalSelection
+        )
     }
 
-    @ViewBuilder private var experimentalRows: some View {
-        let currentPreset = GameSettingsFile.value(id, "DM_PRESET") ?? GameSettingsFile.defaultPreset(for: id)
-        let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+    @ViewBuilder private func experimentalRows(_ lr: [String: LauncherRow]) -> some View {
         if !searching {
-        Label("Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.",
-              systemImage: "exclamationmark.triangle.fill")
-            .font(Theme.body(11, .medium))
-            .foregroundStyle(Theme.warn)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.warn.opacity(0.12)))
-
-        LazyVGrid(columns: cols, spacing: 8) {
-            ForEach(ProfilePicker.experimentalProfiles, id: \.key) { p in
-                let on = currentPreset == p.key
-                Button {
-                    let clearKeys = Set(GameSettingsFile.presetRows(currentPreset, for: id).keys)
-                        .union(GameSettingsFile.presetRows(p.key, for: id).keys)
-                    GameSettingsFile.remove(id, keys: Array(clearKeys))
-                    GameSettingsFile.set(id, "DM_PRESET", p.key)
-                    refresh += 1
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(p.title).font(Theme.body(13, .semibold)).foregroundStyle(on ? Theme.warn : Theme.text)
-                        Text(p.line).font(Theme.body(10)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(on ? Theme.warn.opacity(0.14) : Theme.ground))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Theme.warn.opacity(0.7) : Theme.line))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("profile-\(p.key)")
-            }
-        }
+            Label("Options expérimentales : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.",
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(Theme.body(11, .medium))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.warn.opacity(0.12)))
         }
 
-        // « Éco » only where the device can find the motion off its GPU (FrameGenSupport), or when it is already chosen (an imported profile)
-        if FrameGenSupport.offGPU || GameSettingsFile.effective(id, "framegen")?.value == "eco" {
-            row("Frame generation", caption: "Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60. « Éco » cherche le mouvement avec le moteur vidéo ou le Neural Engine : beaucoup moins de travail pour le GPU, un peu plus de délai (expérimental).",
-                key: "framegen", fallback: "off", [("off", "Aucune"), ("eco", "2× Éco"), ("on", "2× Qualité"), ("perf", "2× Perf."), ("ultra", "2× Ultra")])
+        // « Éco » and « Caméra » only where the device can find the motion off its GPU (FrameGenSupport), or when one is already chosen (an imported profile).
+        if FrameGenSupport.offered(FrameGenSupport.offGPU, chosen: GameSettingsFile.effective(id, "framegen")?.value) {
+            nvnRow("Frame generation", caption: "Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60. « Éco » cherche le mouvement avec le moteur vidéo ou le Neural Engine : beaucoup moins de travail pour le GPU, un peu plus de délai (expérimental). « Caméra » (nouveau, à essayer) suit en plus la vraie caméra du jeu : le décor reste plus net quand on tourne ou qu'on roule vite. Si la caméra du jeu n'est pas trouvée, l'image est la même qu'avec « Éco ». Sans effet à 40, 60 ou 120 images/s.",
+                key: "framegen", fallback: "off", [("off", "Aucune"), ("eco", "2× Éco"), ("camera", "2× Caméra"), ("on", "2× Qualité"), ("perf", "2× Perf."), ("ultra", "2× Ultra")])
         } else {
-            row("Frame generation", caption: "Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60.",
+            nvnRow("Frame generation", caption: "Ajoute une image entre deux quand le jeu tourne à 30 images/s : l'écran en montre 60. Sans effet à 40, 60 ou 120 images/s.",
                 key: "framegen", fallback: "off", [("off", "Aucune"), ("on", "2× Qualité"), ("perf", "2× Perf."), ("ultra", "2× Ultra")])
         }
-        if !ExportedGame.isPlayer {
+        if !ExportedGame.isPlayer && (lr[ScreenShapeLogic.key] == nil || GameSettingsFile.value(id, "widescreen_aspect") != nil) {
             row("Format large (Widescreen)",
-                caption: "Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).",
+                caption: widescreenCaption(),
                 key: "widescreen_aspect", fallback: "off", after: widescreenChosen,
                 widescreenOptions)
         }
-        row("Pipelines Metal 4 (expérimental)", caption: "« Auto » et « Complet » : pipelines Metal 4 avec shaders hybrides anti-stutter. « Bases » : sans les hybrides. « Non » : l'ancien système. Empreinte RAM plus élevée avec Metal 4 : risque d'arrêt Jetsam sur les gros jeux.",
+        nvnRow("Affichage direct (expérimental)", caption: directPresentCaption(),
+            key: DirectPresentLogic.key, fallback: "0", [("0", "Non"), ("1", "Oui")])
+        nvnRow("Pipelines Metal 4 (expérimental)", caption: "« Auto » : pipelines Metal 4 en mode « Bases » si les shaders hybrides sont en texte (évite les gels), sinon « Complet ». « Bases » : sans les hybrides. « Complet » : force les hybrides anti-stutter. « Non » : l'ancien système. Empreinte RAM plus élevée avec Metal 4 : risque d'arrêt Jetsam sur les gros jeux.",
             key: "pso_mtl4", fallback: "auto", [("auto", "Auto"), ("bases", "Bases"), ("full", "Complet"), ("off", "Non")])
-        row("Mémoire GPU économisée (expérimental)", caption: "Garde certaines cibles de rendu hors de la mémoire. Peut abîmer l'image : à n'essayer qu'en cas de manque de mémoire.",
-            key: "memless", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        boundRow(
-            "CoolBoost & cœurs éco",
-            caption: "Réduit l'attente active des threads. « Cœurs éco » (DM_QOS_MAP) peut ralentir le jeu à chaud (mesuré : 0,58× à l'état thermique sérieux).",
-            options: [("off", "Non"), ("balanced", "Équilibré"), ("max", "Max Éco"), ("qos", "Cœurs éco")],
-            selection: coolBoostSelection
+        nvnBoundRow(
+            "Allègement effets GPU (expérimental)",
+            caption: "Léger : ombres à demi-cadence et filtrage bilinéaire. Fort : coupe ombres, bloom, cubemaps, tessellation et geometry shaders pour soulager le GPU au maximum.",
+            key: "skip_shadows",
+            aliases: ["skip_shadows", "no_trilinear", "skip_tess", "skip_geo", "skip_bloom", "skip_cubemap", "ombres", "bloom"],
+            options: [("off", "Non"), ("light", "Léger"), ("strong", "Fort")],
+            selection: gpuReliefSelection
         )
-        row("Ignorer textures libérées (expérimental)", caption: "Expérimental, gain non mesuré : évite de recréer les textures libérées par le jeu. Peut causer des artefacts.",
-            key: "skip_retired", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        let rows = GameSettingsFile.allEffectiveRows(id)
-        let feats = vm.gfxFeatures
-        if feats.shadows || (rows["skip_shadows"] ?? "0") != "0" {
-            row("Ombres dynamiques (expérimental)", caption: "Réduit la fréquence (1/2, 1/3) ou coupe les passes d'ombres profondeur carrées (≥ 512×512) pour alléger le GPU.",
-                key: "skip_shadows", fallback: "0", [("0", "Auto"), ("rate2", "1/2"), ("rate3", "1/3"), ("1", "Off")])
-        }
-        if feats.trilinear || (rows["no_trilinear"] ?? "0") != "0" {
-            row("Filtrage bilinéaire (sans trilinéaire)", caption: "Expérimental : force le filtrage mipmap Nearest sur les surfaces 3D pour diviser par 2 les lectures de textures.",
-                key: "no_trilinear", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        }
-        if feats.aniso || (rows["aniso_cap"] ?? "auto") != "auto" {
-            row("Plafond d'anisotropie (expérimental)", caption: "Expérimental : limite l'anisotropie maximale des textures 3D pour réduire la bande passante mémoire.",
-                key: "aniso_cap", fallback: "auto", after: {
-                    if let v = GameSettingsFile.value(id, "aniso_cap"), v != "auto" {
-                        GameSettingsFile.remove(id, keys: ["aniso"])
+    }
+
+    @ViewBuilder private var adviceBlock: some View {
+        if let advice {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "sparkles").font(.system(size: 15, weight: .medium)).foregroundStyle(gameAccent).frame(width: 22)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(advice.title).font(Theme.body(15, .semibold)).foregroundStyle(Theme.text)
+                        Text(advice.detail).font(Theme.body(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     }
+                    Spacer(minLength: 0)
+                }
+                Text("C'est un essai : après une partie d'au moins 90 s, l'app compare avec la précédente et te propose de garder ou de revenir.")
+                    .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+                CapsuleButton(title: "Essayer ce conseil", symbol: "checkmark", kind: .secondary, height: 40, font: 14) {
+                    let line = QualityAdvisor.apply(advice, to: id)
+                    let wrote = advice.rows.allSatisfy { GameSettingsFile.value(id, $0.key) == $0.value }
+                    if wrote {
+                        SessionHistory.setTrial(advice.rows.map { "\($0.key)=\($0.value)" }.joined(separator: " "), titleID: id, documents: Engine.documents)
+                    }
+                    feedback = (wrote ? line : String(localized: "Le conseil n'a pas pu être écrit : le dossier du jeu est inaccessible."), wrote)
                     refresh += 1
-                }, [("auto", "Jeu"), ("2", "2×"), ("1", "1×")])
+                }
+                .accessibilityIdentifier("advice-apply")
+            }
+            .padding(16)
+            .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface))
         }
-        if feats.tess || (rows["skip_tess"] ?? "0") != "0" {
-            row("Ignorer la tessellation (expérimental)", caption: "Expérimental : ignore les passes de tessellation (herbe, neige, déformation) pour éviter les pics GPU.",
-                key: "skip_tess", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        }
-        if feats.geo || (rows["skip_geo"] ?? "0") != "0" {
-            row("Ignorer les geometry shaders (expérimental)", caption: "Expérimental : ignore les geometry shaders émulés sur Metal (particules, fourrure, géométrie procédurale).",
-                key: "skip_geo", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        }
-        if feats.bloom || (rows["skip_bloom"] ?? "0") != "0" {
-            row("Couper le Bloom / Glow HDR (expérimental)", caption: "Expérimental : saute les passes HDR flottantes basse résolution (bloom, lueur) tout en protégeant l'auto-exposition.",
-                key: "skip_bloom", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        }
-        if feats.cubemap || (rows["skip_cubemap"] ?? "0") != "0" {
-            row("Ignorer les réflexions cubemap (expérimental)", caption: "Expérimental : ignore la mise à jour des sondes cubemap dynamiques chaque image.",
-                key: "skip_cubemap", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        }
-        row("Maintien de cadence (FPS Hold)", caption: "Expérimental, gain non mesuré : tente de lisser les chutes sous le plafond de cadence.",
-            key: "fps_hold", fallback: "1", [("1", "Oui"), ("0", "Non")])
-        if GameSettingsFile.supportsSupersample(id) || ["1.25", "1.5", "2.0"].contains(rows["render_scale"] ?? "") {
-            row("Suréchantillonnage (expérimental)", caption: "Rend la 3D plus grande que l'écran du jeu pour une image plus fine : bien plus de GPU, de chaleur et de mémoire. Seulement Tears of the Kingdom, Breath of the Wild 1.9.0 et Hades II.",
-                key: "render_scale", fallback: "auto", after: { refresh += 1 },
-                [("auto", "Auto"), ("1.25", "125 %"), ("1.5", "150 %"), ("2.0", "200 %")])
-        }
-        row("MetalFX temporel (expérimental)", caption: "Avec un mode MetalFX : remplace l'agrandissement par sa version temporelle. Les jeux Switch ne donnent pas leurs mouvements : traînées possibles quand ça bouge.",
-            key: "mfx_temporal", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Interpolation MetalFX (expérimental)", caption: "Test seulement : vérifie si l'appareil saurait interpoler et l'écrit dans le log ; aucune image n'est ajoutée.",
-            key: "mfx_interp", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Passes de rendu inutiles (expérimental)", caption: "« Audit » note seulement dans le log les passes qui semblent sans effet ; « Oui » les saute : un effet peut disparaître.",
-            key: "pass_trim", fallback: "0", [("0", "Non"), ("audit", "Audit"), ("1", "Oui")])
-        row("Textures compressées avec perte (expérimental)", caption: "Compresse les textures pour gagner de la mémoire, au prix d'un peu de finesse ; gain non mesuré.",
-            key: "tex_lossy", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Textures adaptatives (expérimental)", caption: "Baisse la qualité des textures quand la mémoire manque ; gain non mesuré.",
-            key: "tex_adaptive", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Textures nettes en échelle réduite", caption: "Quand l'échelle de rendu est réduite, garde les textures nettes (LOD bias négatif, filtrage anisotrope 8×). Sans effet en pleine échelle.",
-            key: "lod_bias_auto", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Dithering anti-banding (SDR)", caption: "Ajoute un grain imperceptible pour supprimer les escaliers de dégradé dans les ciels et ombres. Sans effet en HDR, qui est activé par défaut : mets d'abord « HDR » sur « Non ».",
-            key: "present_dither", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Couper le son du jeu", caption: "Lance le jeu en mode muet (DM_AUDIO_MUTE).",
-            key: "audio_mute", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Mixer avec les autres apps", caption: "Laisse jouer la musique ou les podcasts en fond avec le son du jeu (DM_AUDIO_MIX).",
-            key: "audio_mix", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Audio surround 5.1", caption: "Politique de canaux iOS : Stéréo (2.0) par défaut, ou 5.1 (6 canaux) sur sortie HDMI/AirPlay compatible (DM_AUDIO_CHANNELS).",
-            key: "audio_channels", fallback: "2", [("2", "Stéréo"), ("auto", "5.1 auto")])
-        let vpOn = GameSettingsFile.effective(id, "viewport_custom")?.value == "1"
-        row("Cadrage paysage personnalisé", caption: "Active une taille et position personnalisées de l'image en paysage (DM_VIEWPORT_CUSTOM).",
-            key: "viewport_custom", fallback: "0", after: { refresh += 1 }, [("0", "Non"), ("1", "Oui")])
-        if searching || vpOn {
-            row("Échelle du cadrage", caption: "Taille de l'image en paysage entre 60 % et 100 % (DM_VIEWPORT_SCALE).",
-                key: "viewport_scale", fallback: "1.00", [("0.60", "60 %"), ("0.75", "75 %"), ("0.85", "85 %"), ("0.95", "95 %"), ("1.00", "100 %")])
-            row("Position horizontale", caption: "Décalage horizontal de l'image en paysage (DM_VIEWPORT_X).",
-                key: "viewport_x", fallback: "0", [("-1.00", "Gauche"), ("-0.50", "-50 %"), ("0", "Centre"), ("0.50", "+50 %"), ("1.00", "Droite")])
-            row("Position verticale", caption: "Décalage vertical de l'image en paysage (DM_VIEWPORT_Y).",
-                key: "viewport_y", fallback: "0", [("-1.00", "Haut"), ("-0.50", "-50 %"), ("0", "Centre"), ("0.50", "+50 %"), ("1.00", "Bas")])
-        }
-        row("HUD de performance Metal", caption: "Affiche l'overlay Metal d'Apple par-dessus le jeu : fps, temps GPU et mémoire (DM_METAL_HUD).",
-            key: "metal_hud", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        row("Souris virtuelle Switch 2", caption: "Émule la souris Joy-Con 2 via le tactile ou un pointeur quand le jeu la demande.",
-            key: "virtual_nmouse", fallback: "1", [("1", "Oui"), ("0", "Non")])
-        row("Compression GPU BC → ASTC", caption: "Sur iPhone sans BC matériel (avant A17 Pro) : « Tout » convertit BC1–BC3 en ASTC 4×4, « BC1 » seulement BC1, « Non » décompresse tout en RGBA.",
-            key: "no_bc_astc", fallback: "auto", [("auto", "Auto"), ("all", "Tout"), ("bc1", "BC1"), ("0", "Non")])
-        row("Purge mémoire avant lancement", caption: "Libère la RAM physique avant de charger un gros jeu (garde 1,2 Go de marge) pour réduire les arrêts iOS Jetsam.",
-            key: "mem_purge_mb", fallback: "0", [("0", "Non"), ("2048", "2 Go"), ("4096", "4 Go")])
-        // an exported app builds no shader, and nobody reads the list it would write in its own folder
-        if !ExportedGame.isPlayer {
-            glslcCaptureRow
-            vkCaptureRow
-        }
-        psoBundleRow
-        if !ExportedGame.isPlayer { prewarmShareRow }
-        if !feats.hasRuntimeFile, !searching {
-            Text("Lance le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…).")
-                .font(Theme.body(11))
-                .foregroundStyle(Theme.muted)
+        if let feedback {
+            Label(feedback.text, systemImage: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(Theme.body(12, .medium)).foregroundStyle(feedback.ok ? Theme.ok : Theme.error)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 4)
+        }
+    }
+}
+
+/// Developer shader & pipeline file tools for one game (`glslc_capture`, `vk_capture`, `pso_offline`, `pso_user.tsv`),
+/// shown collapsed in `GameSheet` › « Mods & Fichiers » rather than cluttering `GameSettingsCard`.
+struct GameShaderDevToolsView: View {
+    let id: String
+    @Binding var refresh: Int
+    @State private var open = false
+    @State private var pickingGlslcPlay = false
+    @State private var glslcNote = ""
+    @State private var pickingVkCapture = false
+    @State private var vkCaptureNote = ""
+    @State private var pickingPsoBundle = false
+    @State private var psoBundleNote = ""
+    @State private var glslcImporting = false
+    @State private var vkImporting = false
+    @State private var psoImporting = false
+    @State private var confirmingPsoDelete = false
+    @State private var prewarmShareNote = ""
+    @State private var prewarmUploading = false
+
+    var body: some View {
+        GroupCard {
+            DisclosureHeader(
+                title: "Outils développeur (shaders)",
+                subtitle: "GLSLC, Vulkan, archives Metal 4, prewarm",
+                open: $open
+            )
+            .accessibilityIdentifier("game-shader-dev-tools")
+            if open {
+                Hairline()
+                VStack(alignment: .leading, spacing: 12) {
+                    if !ExportedGame.isPlayer {
+                        glslcCaptureRow
+                        vkCaptureRow
+                    }
+                    psoBundleRow
+                    if !ExportedGame.isPlayer { prewarmShareRow }
+                }
+                .padding(16)
+            }
         }
     }
 
@@ -1879,12 +2122,13 @@ struct GameSettingsCard: View {
                 }
                 Spacer()
                 Button { pickingGlslcPlay = true } label: {
-                    Text("Importer JSON").font(Theme.body(11, .semibold))
+                    Text(glslcImporting ? "Copie en cours…" : "Importer JSON").font(Theme.body(11, .semibold))
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(Capsule().fill(Color.white.opacity(0.08)))
                         .foregroundStyle(Theme.text)
                 }
                 .buttonStyle(.plain)
+                .disabled(glslcImporting)
             }
             if !glslcNote.isEmpty {
                 Text(glslcNote).font(Theme.body(11)).foregroundStyle(Theme.dim)
@@ -1895,16 +2139,13 @@ struct GameSettingsCard: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let data = try Data(contentsOf: url)
-                    try FileManager.default.createDirectory(at: gdir, withIntermediateDirectories: true)
-                    try data.write(to: playURL, options: .atomic)
-                    glslcNote = String(localized: "glslc_play.json importé. Reconstruis les shaders pour l'utiliser.")
-                    refresh += 1
-                } catch {
-                    glslcNote = String(localized: "Import glslc_play.json impossible : \(error.localizedDescription)")
+                glslcImporting = true
+                glslcNote = ""
+                Task {
+                    let r = await Task.detached(priority: .userInitiated) { GameShaderImports.playList(url, to: playURL) }.value
+                    glslcImporting = false
+                    glslcNote = r.note
+                    if r.changed { refresh += 1 }
                 }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled {
@@ -1928,12 +2169,13 @@ struct GameSettingsCard: View {
                 }
                 Spacer()
                 Button { pickingVkCapture = true } label: {
-                    Text("Importer dossier").font(Theme.body(11, .semibold))
+                    Text(vkImporting ? "Copie en cours…" : "Importer dossier").font(Theme.body(11, .semibold))
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(Capsule().fill(Color.white.opacity(0.08)))
                         .foregroundStyle(Theme.text)
                 }
                 .buttonStyle(.plain)
+                .disabled(vkImporting)
             }
             if !vkCaptureNote.isEmpty {
                 Text(vkCaptureNote).font(Theme.body(11)).foregroundStyle(Theme.dim)
@@ -1944,25 +2186,15 @@ struct GameSettingsCard: View {
             switch result {
             case .success(let urls):
                 guard let folder = urls.first else { return }
-                let scoped = folder.startAccessingSecurityScopedResource()
-                defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
-                let fm = FileManager.default
-                do {
-                    let entries = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-                    let spvs = entries.filter { $0.pathExtension.lowercased() == "spv" }
-                    guard !spvs.isEmpty else {
-                        vkCaptureNote = String(localized: "Aucun fichier .spv trouvé dans ce dossier.")
-                        return
-                    }
-                    try fm.createDirectory(at: capDir, withIntermediateDirectories: true)
-                    for src in spvs {
-                        let data = try Data(contentsOf: src)
-                        try data.write(to: capDir.appendingPathComponent(src.lastPathComponent), options: .atomic)
-                    }
-                    vkCaptureNote = String(localized: "\(spvs.count) shader(s) .spv importés. Reconstruis les shaders pour les compiler.")
-                    refresh += 1
-                } catch {
-                    vkCaptureNote = String(localized: "Import vk_capture impossible : \(error.localizedDescription)")
+                vkImporting = true
+                vkCaptureNote = ""
+                let job = LongJob("vk-capture-import")
+                Task {
+                    let r = await Task.detached(priority: .userInitiated) { GameShaderImports.vkCapture(folder, into: capDir) }.value
+                    job.end()
+                    vkImporting = false
+                    vkCaptureNote = r.note
+                    if r.changed { refresh += 1 }
                 }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled {
@@ -1989,24 +2221,23 @@ struct GameSettingsCard: View {
                 Spacer()
                 HStack(spacing: 6) {
                     Button { pickingPsoBundle = true } label: {
-                        Text("Importer pso/").font(Theme.body(11, .semibold))
+                        Text(psoImporting ? "Copie en cours…" : "Importer pso/").font(Theme.body(11, .semibold))
                             .padding(.horizontal, 10).padding(.vertical, 6)
                             .background(Capsule().fill(Color.white.opacity(0.08)))
                             .foregroundStyle(Theme.text)
                     }
                     .buttonStyle(.plain)
+                    .disabled(psoImporting)
                     if mtl4aCount > 0 || hasPrebuilt {
-                        Button {
-                            try? fm.removeItem(at: psoDir)
-                            psoBundleNote = String(localized: "Archives Metal 4 supprimées pour ce jeu.")
-                            refresh += 1
-                        } label: {
+                        Button { confirmingPsoDelete = true } label: {
                             Image(systemName: "trash").font(.system(size: 11, weight: .semibold))
                                 .padding(7)
                                 .background(Capsule().fill(Color.white.opacity(0.08)))
                                 .foregroundStyle(Theme.warn)
                         }
                         .buttonStyle(.plain)
+                        .disabled(psoImporting)
+                        .accessibilityLabel(Text("Supprimer"))
                     }
                 }
             }
@@ -2015,50 +2246,33 @@ struct GameSettingsCard: View {
             }
         }
         .padding(.vertical, 4)
+        .alert("Supprimer les archives Metal 4 ?", isPresented: $confirmingPsoDelete) {
+            Button("Supprimer", role: .destructive) {
+                do {
+                    try fm.removeItem(at: psoDir)
+                    psoBundleNote = String(localized: "Archives Metal 4 supprimées pour ce jeu.")
+                } catch {
+                    psoBundleNote = String(localized: "Suppression impossible : \(error.localizedDescription)")
+                }
+                refresh += 1
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: {
+            Text("Le dossier pso/ de ce jeu sera effacé. Cela ne peut pas être annulé.")
+        }
         .safeFileImporter(isPresented: $pickingPsoBundle, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
                 guard let folder = urls.first else { return }
-                let scoped = folder.startAccessingSecurityScopedResource()
-                defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
-                do {
-                    let entries = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
-                    // checked before anything is copied: empty files and a prebuilt.tsv that is not the host's stamp are left out
-                    let described = entries.map { url -> ShaderPrepPolicy.PsoImportEntry in
-                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                        let text = url.lastPathComponent.lowercased() == "prebuilt.tsv" ? (try? String(contentsOf: url, encoding: .utf8)) : nil
-                        return ShaderPrepPolicy.PsoImportEntry(name: url.lastPathComponent, size: size, text: text)
-                    }
-                    let selection = ShaderPrepPolicy.psoImportSelection(described)
-                    guard !selection.names.isEmpty else {
-                        psoBundleNote = String(localized: "Aucun fichier .mtl4a ou prebuilt.tsv trouvé dans ce dossier.")
-                        return
-                    }
-                    guard selection.active else {
-                        psoBundleNote = String(localized: "Aucune archive .mtl4a ni prebuilt.tsv valide dans ce dossier : rien n'a été importé.")
-                        return
-                    }
-                    try fm.createDirectory(at: psoDir, withIntermediateDirectories: true)
-                    var failures: [String] = []
-                    for name in selection.names {
-                        let src = folder.appendingPathComponent(name)
-                        let dst = psoDir.appendingPathComponent(name)
-                        if src.resolvingSymlinksInPath().standardizedFileURL == dst.resolvingSymlinksInPath().standardizedFileURL {
-                            continue
-                        }
-                        // copied next to it first, then put in place: a failed copy leaves the file that was there
-                        let r: (found: [Bool], refusal: String?) = DLCImportStaging.importFile(src, to: dst,
-                            place: { try fm.copyItem(at: $0, to: $1) }, check: { _ in ([true], nil) })
-                        if let why = r.refusal { failures.append(why) }
-                    }
-                    if !failures.isEmpty {
-                        psoBundleNote = String(localized: "Import pso_offline impossible : \(failures.joined(separator: ", "))")
-                    } else {
-                        psoBundleNote = String(localized: "\(selection.names.count) fichier(s) pso_offline importés (DM_PSO_BUNDLE actif au prochain lancement).")
-                    }
-                    refresh += 1
-                } catch {
-                    psoBundleNote = String(localized: "Import pso_offline impossible : \(error.localizedDescription)")
+                psoImporting = true
+                psoBundleNote = ""
+                let job = LongJob("pso-import")
+                Task {
+                    let r = await Task.detached(priority: .userInitiated) { GameShaderImports.psoBundle(folder, into: psoDir) }.value
+                    job.end()
+                    psoImporting = false
+                    psoBundleNote = r.note
+                    if r.changed { refresh += 1 }
                 }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled {
@@ -2082,7 +2296,6 @@ struct GameSettingsCard: View {
                         Button {
                             let tid = id
                             Task {
-                                // the read, the filter and the write of the list: off the main thread
                                 let out = await Task.detached(priority: .userInitiated) { PrewarmShare.exportLocal(titleID: tid) }.value
                                 switch out {
                                 case .success(let r):
@@ -2138,40 +2351,6 @@ struct GameSettingsCard: View {
                 }
             }
             .padding(.vertical, 4)
-        }
-    }
-
-    @ViewBuilder private var adviceBlock: some View {
-        if let advice {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "sparkles").font(.system(size: 15, weight: .medium)).foregroundStyle(gameAccent).frame(width: 22)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(advice.title).font(Theme.body(15, .semibold)).foregroundStyle(Theme.text)
-                        Text(advice.detail).font(Theme.body(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }
-                Text("C'est un essai : après une partie d'au moins 90 s, l'app compare avec la précédente et te propose de garder ou de revenir.")
-                    .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
-                CapsuleButton(title: "Essayer ce conseil", symbol: "checkmark", kind: .secondary, height: 40, font: 14) {
-                    let line = QualityAdvisor.apply(advice, to: id)
-                    let wrote = advice.rows.allSatisfy { GameSettingsFile.value(id, $0.key) == $0.value }
-                    if wrote {
-                        SessionHistory.setTrial(advice.rows.map { "\($0.key)=\($0.value)" }.joined(separator: " "), titleID: id, documents: Engine.documents)
-                    }
-                    feedback = (wrote ? line : String(localized: "Le conseil n'a pas pu être écrit : le dossier du jeu est inaccessible."), wrote)
-                    refresh += 1
-                }
-                .accessibilityIdentifier("advice-apply")
-            }
-            .padding(16)
-            .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface))
-        }
-        if let feedback {
-            Label(feedback.text, systemImage: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .font(Theme.body(12, .medium)).foregroundStyle(feedback.ok ? Theme.ok : Theme.error)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

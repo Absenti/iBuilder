@@ -1,0 +1,112 @@
+# iBuilderNX (Claude) 2026-12-26: on top of 0837 (2x Camera): the draw that brings the HUD is made once too when its own shader reads the window, and the HUD stays hidden when that draw's pass has to be opened again.
+diff --git a/dm/gfx/nvn/nvn_fgcam.inc b/dm/gfx/nvn/nvn_fgcam.inc
+index 589ba85..ce86434 100644
+--- a/dm/gfx/nvn/nvn_fgcam.inc
++++ b/dm/gfx/nvn/nvn_fgcam.inc
+@@ -151,9 +151,16 @@ static void fgc_hide(void) {   // draw_body, for the draw that brings the HUD: i
+     g_fb_seq = g_draw_seq; args_dirty_all(); g_fb_rebind = 1;
+ }
+ static void fgc_hidden(void) { if (g_fgc.hid == 1 && R.rt.color[0]) fgc_keep(R.rt.color[0]); }   // the draw without its HUD is made: its picture, then the draw as the game wants it goes over all of it
+-// Whether the draw's result takes something of what its target holds: made twice, it is there twice
+-static int fgc_mixes(void) {
+-    if (S.color.logic_op != NVN_LOGIC_OP_COPY) return 1;
++static int fgc_reads(__unsafe_unretained NvProg *pr, const tex_t *c0) {   // whether the draw's pixel shader samples its own target
++    __unsafe_unretained NvShader *fs = pr ? pr->sh[1] : nil; int is = 0; if (!fs) return 0;
++    os_unfair_lock_lock(&g_rmu);
++    for (int i = 0; i < fs->rf.nb && !is; i++) { const nvn_rbind *b = &fs->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
++        int tid = bound_tex_id(bound_tex(1, b->reg)); is = tid >= 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone && g_treg[tid].t.pool == c0->pool && g_treg[tid].t.off == c0->off; }
++    os_unfair_lock_unlock(&g_rmu); return is;
++}
++// Whether the draw's result takes something of what its target holds, by its blending or by its own shader: made twice, it is there twice
++static int fgc_mixes(__unsafe_unretained NvProg *pr, const tex_t *c0) {
++    if (S.color.logic_op != NVN_LOGIC_OP_COPY || fgc_reads(pr, c0)) return 1;
+     if (!(S.color.blend_en & 1)) return 0;
+     const blend_st b = adv_blend(S.blend[0]); const int src[2] = {(int)b.src_rgb, (int)b.src_a};
+     for (int i = 0; i < 2; i++) if (src[i] == NVN_BLEND_FUNC_DST_ALPHA || src[i] == NVN_BLEND_FUNC_ONE_MINUS_DST_ALPHA || src[i] == NVN_BLEND_FUNC_DST_COLOR || src[i] == NVN_BLEND_FUNC_ONE_MINUS_DST_COLOR || src[i] == NVN_BLEND_FUNC_SRC_ALPHA_SATURATE) return 1;
+@@ -181,7 +188,7 @@ static int fgc_draw(const p_draw *dw, const p_draw_idx *di) {
+     if (cp->on == 2) { int ok = 0; for (int i = 0; i < k; i++) ok |= reg[i] == cp->reg && at[i]->pool == cp->pool && at[i]->off == cp->off && at[i]->hud.in && at[i]->hud.cut == at[i]->hud.runs; if (!ok || !g_fgc.kept_mix) return 0; }
+     else { int tid = bound_tex_id(bound_tex(1, cp->reg)), same = 0; os_unfair_lock_lock(&g_rmu); if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) same = g_treg[tid].t.d.width == (int)cp->w && g_treg[tid].t.d.height == (int)cp->h; os_unfair_lock_unlock(&g_rmu); if (!same) return 0; }
+     // A composite that goes over what the window holds would be blended twice in the game's own picture: it is made once, and the frame has no picture without its HUD
+-    if (fgc_mixes()) { g_fgc.hid = -1; return 0; }
++    if (fgc_mixes(S.prog ? PROG_GET(S.prog) : nil, c0)) { g_fgc.hid = -1; return 0; }
+     g_fgc.hid = 1; return 1;
+ }
+ 
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index deb152c..6ca7e5c 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -35041,6 +35041,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+                drop_note(DR_NOPASS, "vertex %s fragment %s", pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
+     if ((g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) && !fb_early_after()) {   // planned a tile read for another pass than the one that opened: its snapshot, then the pass again
+         rp_end(); g_fb_noearly = 1; fb_prepare(pr); g_fb_noearly = 0;
++        if (__builtin_expect(g_fgc_hide, 0)) fgc_hide();   // fb_prepare starts the draw's list again
+         g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out; g_dual_c0 = dual_c0;
+         if (di && !trst_prepared(tr)) tr = trst_prepare(di);
+         if (g_geo_mesh.on) vbuf_prepare_slow(vertex, dw, di, 1, 0);
+diff --git a/dm/gfx/tests/t_fgcam_mtl.m b/dm/gfx/tests/t_fgcam_mtl.m
+index da3e64d..e122e18 100644
+--- a/dm/gfx/tests/t_fgcam_mtl.m
++++ b/dm/gfx/tests/t_fgcam_mtl.m
+@@ -205,30 +205,31 @@ static int world(void) {
+ static uint8_t *t_ops; static size_t t_opn;
+ static void emit(unsigned op, const void *p, size_t n) { size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size}; memcpy(t_ops + t_opn, &h, 8); if (n) memcpy(t_ops + t_opn + 8, p, n); t_opn += size; }
+ static void composite(void) {
+-    enum { W = 320, H = 180, P_SCENE = 0, P_HUD, P_OVER };
++    enum { W = 320, H = 180, P_SCENE = 0, P_HUD, P_OVER, P_SELF, PROGS };
+     setenv("DM_PSO_ARCHIVE", "off", 1); g_fg_engine = FG_ENGINE_CAMERA; g_fgc = (typeof(g_fgc)){0}; g_fgc_watch = 0; atomic_store(&g_fgc_lock, 0);
+     void *mem = NULL, *pm = NULL; if (posix_memalign(&mem, getpagesize(), 1 << 20) || posix_memalign(&pm, 16384, 8 << 20)) abort(); memset(mem, 0, 1 << 20); memset(pm, 0, 8 << 20); mtl_pool_add(mem, 1 << 20); t_ops = mem;
+     static pool_t pool; pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 8 << 20};
+     static tex_t t[3]; for (int i = 0; i < 3; i++) { t[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = 993001 + (uint64_t)i, .pool = &pool, .off = (int64_t)i << 20};
+         t[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = W, .height = H, .depth = 1, .levels = 1, .samples = 1}; nvn_tex_layout(&t[i].d, &t[i].L); t[i].mem = pool.mem + t[i].off; mtl_tex_init(&t[i]); }
+-    tex_t *win = &t[0], *scn = &t[1], *hud = &t[2]; const int tid_scn = 901, tid_hud = 902; mtl_reg_tex(tid_scn, scn, NULL); mtl_reg_tex(tid_hud, hud, NULL);
++    tex_t *win = &t[0], *scn = &t[1], *hud = &t[2]; const int tid_scn = 901, tid_hud = 902, tid_win = 903; mtl_reg_tex(tid_scn, scn, NULL); mtl_reg_tex(tid_hud, hud, NULL); mtl_reg_tex(tid_win, win, NULL);
+     NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+         "vertex float4 v(uint n [[vertex_id]]) { return float4(float2((n << 1) & 2, n & 2) * float2(2, -2) + float2(-1, 1), 0.5, 1); }\n"
+         "fragment float4 f_scene() { return float4(0.2, 0.2, 0.2, 1); }\n"
+         "fragment float4 f_hud() { return float4(0.5, 0, 0, 0.5); }\n"
+         "fragment float4 f_over() { return float4(0, 0.25, 0, 0.25); }\n" options:nil error:&e];
+     CHECK("the fixture's shaders compile", lib != nil); if (!lib) return;
+-    static prog_t prog[3]; static NSString *const fn[3] = {@"f_scene", @"f_hud", @"f_over"};
+-    for (int i = 0; i < 3; i++) { prog[i].serial = 993101 + (uint64_t)i; NvProg *pr = [NvProg new]; pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
++    static prog_t prog[PROGS]; static NSString *const fn[PROGS] = {@"f_scene", @"f_hud", @"f_over", @"f_over"};   // P_SELF: also binds the window it draws into
++    for (int i = 0; i < PROGS; i++) { prog[i].serial = 993101 + (uint64_t)i; NvProg *pr = [NvProg new]; pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
+         pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1; pr->sh[1]->fn = fn4_note([lib newFunctionWithName:fn[i]], lib, fn[i], nil); pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 1;
+-        if (i == P_OVER) { pr->sh[1]->rf.nb = 2; for (int k = 0; k < 2; k++) pr->sh[1]->rf.b[k] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = k, .aid = k, .dtt = MTLTextureType2D}; }
++        if (i >= P_OVER) { pr->sh[1]->rf.nb = i == P_SELF ? 3 : 2; for (int k = 0; k < pr->sh[1]->rf.nb; k++) pr->sh[1]->rf.b[k] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = k, .aid = k, .dtt = MTLTextureType2D}; }
+         serial_put(prog[i].serial, pr); }   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
+-    static const struct { const char *name; int blend, src, dst, twice; } c[] = {   // twice: the engine may make the draw without its HUD first
++    static const struct { const char *name; int blend, src, dst, twice, self; } c[] = {   // twice: the engine may make the draw without its HUD first
+         {"over all of the window", 0, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, 1},
+         {"blending that keeps nothing of the window", 1, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, 1},
+         {"added to the window", 1, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE, 0},
+         {"mixed with the window by its alpha", 1, NVN_BLEND_FUNC_SRC_ALPHA, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, 0},
+-        {"multiplied by the window", 1, NVN_BLEND_FUNC_DST_COLOR, NVN_BLEND_FUNC_ZERO, 0}};
++        {"multiplied by the window", 1, NVN_BLEND_FUNC_DST_COLOR, NVN_BLEND_FUNC_ZERO, 0},
++        {"whose shader reads the window", 0, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, 0, 1}};
+     static uint64_t frame_no = 100;
+     for (unsigned n = 0; n < sizeof c / sizeof *c; n++) {
+         g_fgc = (typeof(g_fgc)){0}; g_fgc_watch = 0; uint8_t first[4] = {0}; int same = 1, pics = 0, kept = 0;
+@@ -240,11 +241,11 @@ static void composite(void) {
+ #define DRAW(i) do { emit(OP_VIEWPORTS, &vp, sizeof vp); p_bind_program bp = {&prog[i], 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp); p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr); } while (0)
+ #define CLEAR() do { p_clear_color cl = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 0}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl); } while (0)
+ #define BLEND(e, s, d) do { p_bind_state bc = {.kind = 1}; memcpy(bc.bytes, &(e), sizeof(color_st)); emit(OP_BIND_STATE, &bc, 8 + sizeof(color_st)); blend_st b = keep; b.src_rgb = b.src_a = s; b.dst_rgb = b.dst_a = d; p_bind_state bb = {.kind = 0}; memcpy(bb.bytes, &b, sizeof b); emit(OP_BIND_STATE, &bb, 8 + sizeof b); } while (0)
+-            { p_bind_tex1 a = {.stage = 1, .slot = 0, .h = (uint64_t)tid_scn}, b = {.stage = 1, .slot = 1, .h = (uint64_t)tid_hud}; emit(OP_BIND_TEX1, &a, sizeof a); emit(OP_BIND_TEX1, &b, sizeof b); }
++            { p_bind_tex1 a = {.stage = 1, .slot = 0, .h = (uint64_t)tid_scn}, b = {.stage = 1, .slot = 1, .h = (uint64_t)tid_hud}, w = {.stage = 1, .slot = 2, .h = (uint64_t)tid_win}; emit(OP_BIND_TEX1, &a, sizeof a); emit(OP_BIND_TEX1, &b, sizeof b); emit(OP_BIND_TEX1, &w, sizeof w); }
+             TARGET(scn); CLEAR(); DRAW(P_SCENE);
+             TARGET(hud); CLEAR(); BLEND(on, NVN_BLEND_FUNC_SRC_ALPHA, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA); DRAW(P_HUD);
+             TARGET(win); BLEND(off, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO); DRAW(P_SCENE);
+-            if (c[n].blend) BLEND(on, c[n].src, c[n].dst); DRAW(P_OVER);
++            if (c[n].blend) BLEND(on, c[n].src, c[n].dst); DRAW(c[n].self ? P_SELF : P_OVER);
+             emit(OP_END, NULL, 0); mtl_sub_begin(); mtl_exec(t_ops); rp_end(); mtl_sub_commit(); mtl_finish_gpu();
+             uint8_t *px = pixels(tex_made(win)); if (f == 0) memcpy(first, px, 4); same &= !memcmp(first, px, 4); free(px);
+             g_fgc.next = (fgc_rec){0}; fgc_frame(win); pics += f >= 2 && g_fgc.next.pic == FGC_HUD_KEPT; kept += f >= 2 && g_fgc.next.pic == FGC_HUD_NONE; g_fgc.live = 1;   // as mtl_present, and fgc_slot at two ticks a frame
+@@ -258,7 +259,7 @@ static void composite(void) {
+ #undef DRAW
+ #undef CLEAR
+ #undef BLEND
+-    mtl_reg_tex_gone(tid_scn); mtl_reg_tex_gone(tid_hud);
++    mtl_reg_tex_gone(tid_scn); mtl_reg_tex_gone(tid_hud); mtl_reg_tex_gone(tid_win);
+ }
+ int main(int ac, char **av) { @autoreleasepool {
+     if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;

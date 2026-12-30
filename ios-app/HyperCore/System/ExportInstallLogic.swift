@@ -25,7 +25,7 @@ enum ExportInstallLogic {
         guard c.count >= 3, c[0] == "games" else { return .once }
         let name = String(c[2])
         if name == "mods.tsv" || name == "mods" { return .mods }
-        if name == "learned_shaders", c.last.map(String.init) == learnedMap { return .player }
+        if name == "learned_shaders", let file = c.last.map(String.init), file == learnedMap || isRefusedList(file) { return .player }
         if name == "aoc" || buildFiles.contains(name) { return .build }
         if playerFiles.contains(name) || name == "save" || name.hasPrefix("save_") || name.hasPrefix("save.") { return .player }
         return .once
@@ -34,6 +34,8 @@ enum ExportInstallLogic {
     static let profilesFile = "custom-profiles.json"
     /// Which shaders were translated in play (`learned_shaders/b-<chain>/`, crates/ibuilder-pipeline shaders.rs).
     static let learnedMap = "learned_map.tsv"
+    /// The shaders whose converted library Metal refused, one list an AIR compiler (`learned_shaders/air_refused-<compiler>.txt`, shaders.rs `air_refused_path`).
+    static func isRefusedList(_ file: String) -> Bool { file.hasPrefix("air_refused-") && file.hasSuffix(".txt") }
     private static let buildFiles: Set<String> = ["name.txt", "icon.jpg", "cover.jpg", "launcher.json", "build_ids.txt", "hyperflags.tsv", "mods.applied",
                                                   "source.txt", "update.used", "env.txt"]
     /// `alias-keep`: what this device measured when the game ran out of addresses.
@@ -55,6 +57,68 @@ enum ExportInstallLogic {
     static func leftBehind(installed: [String], carried: Set<String>, sparse: String?) -> [String] {
         let rebuilt = Set((sparse ?? "").split(separator: ";").compactMap { $0.split(separator: ":").first.map(String.init) })
         return installed.filter { !carried.contains($0) && !rebuilt.contains($0) }
+    }
+
+    // MARK: What a new export removes
+
+    /// The preparation of the shaders (`games/<id>/prepare.*`) says what one app's Metal cache holds, for one export's library. The exports of before carried
+    /// iBuilderNX's, and the exported app then said « Shaders prêts » with an empty cache: gone at every new export, the player's own with it.
+    static func forgetPreparation(gameDir: URL) {
+        for name in BuiltStateLogic.preparationFiles { try? FileManager.default.removeItem(at: gameDir.appendingPathComponent(name)) }
+    }
+
+    /// The files a new export asks the player for, from its manifest; nil when it reads files (`romfs` `reference`, sparse images) and names none: not known.
+    static func namedContainers(listed: [String], romfs: String?, sparse: String?) -> [String]? {
+        listed.isEmpty && (romfs == "reference" || !(sparse ?? "").isEmpty) ? nil : listed
+    }
+
+    /// The only kinds of files ever deleted as an old container.
+    private static let containerKinds: Set<String> = ["nsp", "xci", "nsz", "xcz", "nup"]
+
+    /// The files of `previous` (what the export of before asked for) that can be deleted: not asked for by this one (`named`), not read by a description in
+    /// place (`read`), and a game file of its own inside `docs`: no link, no folder, no way out of `docs`. `named` or `read` nil: not known, and none goes.
+    static func droppedContainers(previous: [String], named: [String]?, read: [String]?, docs: URL) -> [String] {
+        guard let named, let read else { return [] }
+        let fm = FileManager.default
+        func identity(_ path: String) -> [UInt64]? {
+            let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : docs.appendingPathComponent(path)
+            guard let a = try? fm.attributesOfItem(atPath: url.resolvingSymlinksInPath().path),
+                  let volume = a[.systemNumber] as? NSNumber, let file = a[.systemFileNumber] as? NSNumber else { return nil }
+            return [volume.uint64Value, file.uint64Value]
+        }
+        let kept = named + read
+        // the same file under another spelling (the case of a name, an absolute path) is kept too
+        let keptFiles = Set(kept.compactMap(identity))
+        let base = docs.resolvingSymlinksInPath().standardizedFileURL.path
+        return previous.filter { rel in
+            let parts = rel.split(separator: "/", omittingEmptySubsequences: false)
+            guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+                  containerKinds.contains((rel as NSString).pathExtension.lowercased()),
+                  !kept.contains(where: { $0.caseInsensitiveCompare(rel) == .orderedSame }) else { return false }
+            let url = docs.appendingPathComponent(rel)
+            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+            guard folder == base || folder.hasPrefix(base + "/"),
+                  (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular,
+                  let file = identity(rel) else { return false }
+            return !keptFiles.contains(file)
+        }
+    }
+
+    /// The end of an export's installation. `installed`: all of its files are in place; else nothing is touched. The containers the export of before named and this
+    /// one dropped are deleted (several GB nothing else can remove: the exported app's folder is not in Fichiers), and this one's are noted for the next in
+    /// `.exported-containers-<id>`. Without that note (a first install, an app of before) nothing is deleted. Returns what was.
+    static func settleContainers(titleId: String, installed: Bool, named: [String]?, read: [String]?, docs: URL) -> [String] {
+        guard installed else { return [] }
+        let fm = FileManager.default
+        let record = docs.appendingPathComponent(".exported-containers-\(titleId)")
+        let previous = ((try? String(contentsOf: record, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        let gone = droppedContainers(previous: previous, named: named, read: read, docs: docs).filter {
+            (try? fm.removeItem(at: docs.appendingPathComponent($0))) != nil
+        }
+        // removed first: a note that cannot be written again must not leave an older export's
+        try? fm.removeItem(at: record)
+        if let named, !named.isEmpty { try? Data(named.map { $0 + "\n" }.joined().utf8).write(to: record, options: .atomic) }
+        return gone
     }
 
     // MARK: Mods
@@ -86,6 +150,15 @@ enum ExportInstallLogic {
         return out.map { $0 + "\n" }.joined()
     }
 
+    /// The player's list of refused shaders with those the export knows of: the engine only adds to it, a key a line.
+    static func mergeRefusedList(player: String, export: String) -> String {
+        let keys = { (list: String) in list.split(whereSeparator: \.isNewline).map(String.init).filter { $0.count == 16 && $0.allSatisfy(\.isHexDigit) } }
+        let own = Set(keys(player).map { $0.lowercased() })
+        let new = keys(export).filter { !own.contains($0.lowercased()) }
+        guard !new.isEmpty else { return player }
+        return player + (player.isEmpty || player.hasSuffix("\n") ? "" : "\n") + new.joined(separator: "\n") + "\n"
+    }
+
     /// The list of the shaders translated in play after a new export: the player's rows, then the export's for the shaders it has none of (`learned<TAB>0<TAB>stage<TAB>key<TAB>…`).
     static func mergeLearnedMap(player: String, export: String) -> String {
         func key(_ line: Substring) -> Substring? {
@@ -109,6 +182,10 @@ enum ExportInstallLogic {
         /// it was taken, and is not this export's either
         case otherVersion
     }
+
+    /// « Jouer » of an exported game. Not while a pack is copied or installed, even over a library that plays: the boot installs a waiting pack itself, on the same
+    /// files, and two installations of one pack spoil it (it is then set aside as damaged).
+    static func mayPlay(shadersReady: Bool, packBusy: Bool) -> Bool { shadersReady && !packBusy }
 
     /// What to say after an import that ended with a library. The core answers « there » as soon as one is, the earlier export's included.
     /// `replaced`: the library changed during the import; `outdated`: the one in place is not this export's.

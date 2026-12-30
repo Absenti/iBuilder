@@ -1,0 +1,100 @@
+# iBuilderNX (Claude) 2026-12-26: dm_gfx_teardown lets go of the textures of the pool depth snapshots (up to four of the screen's size) and of the table of texture sizes: static inside their functions, they stayed in memory while the player was back in the library.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index dcf47b1..c73103e 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -26526,12 +26526,12 @@ static void tex_query_row(const treg_t *r, uint32_t row[DMSH_TEX_QUERY_WORDS]) {
+ 
+ // Caller holds g_rmu. A different pool or registration generation gets its own snapshot so
+ // commands already encoded keep the descriptor metadata they were bound with.
++static id<MTLBuffer> g_texq_table;   // let go by dm_gfx_teardown
+ static id<MTLBuffer> tex_query_table(int base) {
+-    static id<MTLBuffer> table;
+     static uint64_t generation;
+     static int table_base;
+     uint64_t gen = atomic_load(&g_reg_gen);
+-    if (table && gen == generation && base == table_base) return table;
++    if (g_texq_table && gen == generation && base == table_base) return g_texq_table;
+     unsigned n = (unsigned)MIN(MAX(g_ntreg - base, 0), 1 << 20);
+     size_t bytes = sizeof(uint32_t) * (1 + (size_t)(n + 1) * DMSH_TEX_QUERY_WORDS);
+     id<MTLBuffer> next = pool_table_take(bytes);
+@@ -26540,9 +26540,9 @@ static void tex_query_row(const treg_t *r, uint32_t row[DMSH_TEX_QUERY_WORDS]) {
+     memset(words, 0, bytes);
+     words[0] = n;
+     for (unsigned i = 0; i < n; i++) tex_query_row(&g_treg[base + (int)i], words + 1 + (size_t)i * DMSH_TEX_QUERY_WORDS);
+-    pool_table_give(table, -1, 0);
+-    table = next; generation = gen; table_base = base;
+-    return table;
++    pool_table_give(g_texq_table, -1, 0);
++    g_texq_table = next; generation = gen; table_base = base;
++    return g_texq_table;
+ }
+ 
+ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretained id<MTLBuffer> *out);
+@@ -31204,16 +31204,16 @@ static int fb_pool_copy_table(const nvn_rbind *b, const tex_t *depth, id<MTLText
+     *out = copy;
+     return 1;
+ }
++static __strong id<MTLTexture> g_fb_pool_spares[4];   // let go by dm_gfx_teardown
+ static id<MTLTexture> fb_pool_depth_texture(id<MTLTexture> root) {
+     // The next copy is ordered after draws that read the previous one. Keep the last few shapes so
+     // alternating between the main depth target and a smaller pass can reuse the allocations.
+-    static __strong id<MTLTexture> spares[4];
+     static uint64_t used[4], sequence;
+     NSUInteger w = root.width, h = root.height;
+     MTLPixelFormat pf = root.pixelFormat;
+     int slot = 0;
+     for (int i = 0; i < 4; i++) {
+-        id<MTLTexture> t = spares[i];
++        id<MTLTexture> t = g_fb_pool_spares[i];
+         if (t && t.width == w && t.height == h && t.pixelFormat == pf) {
+             used[i] = ++sequence;
+             return t;
+@@ -31226,8 +31226,8 @@ static int fb_pool_copy_table(const nvn_rbind *b, const tex_t *depth, id<MTLText
+     id<MTLTexture> texture = rh_place(desc);
+     if (!texture) texture = [g_dev newTextureWithDescriptor:desc];
+     if (!texture) return nil;
+-    if (spares[slot]) defer_obj_release(spares[slot]);
+-    spares[slot] = texture;
++    if (g_fb_pool_spares[slot]) defer_obj_release(g_fb_pool_spares[slot]);
++    g_fb_pool_spares[slot] = texture;
+     used[slot] = ++sequence;
+     res_add(texture);
+     return texture;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index b73ff5a..6640013 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -853,6 +853,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     free(g_ipool_img_in); g_ipool_img_in = NULL; g_ipool_img_incap = 0;
+     for (int i = 0; i < FB_POOL_TABLES; i++) { g_fb_pool_table[i].buf = nil; g_fb_pool_table[i].dtt = g_fb_pool_table[i].dpf = 0; }
+     g_fb_pool_snapshot = nil; g_fb_pool_root = nil; g_fb_pool_views = nil;
++    for (int i = 0; i < 4; i++) g_fb_pool_spares[i] = nil;   // the snapshots' textures: they stayed in memory while the player was back in the library
++    g_texq_table = nil;
+     g_fb_pool_nt = 0; g_fb_pool_seq = 0; g_fb_pool_ser = g_fb_pool_bar = g_fb_pool_sub = g_fb_pool_reg = g_fb_pool_storage = g_fb_pool_gen = 0;
+     g_fb_pool_dw_seq = 1; g_fb_pool_snap_dw_seq = 0;
+     g_fb_pool_base = g_fb_pool_copied = 0;
+diff --git a/dm/gfx/tests/t_mtl_teardown.m b/dm/gfx/tests/t_mtl_teardown.m
+index 8570093..abd661d 100644
+--- a/dm/gfx/tests/t_mtl_teardown.m
++++ b/dm/gfx/tests/t_mtl_teardown.m
+@@ -180,6 +180,19 @@ int main(void) {
+             for (int i = 0; i < 4; i++) assert(held[i] == nil);
+         }
+ 
++        // So do the depth copies a pass samples its own depth from through a texture pool, and the table of texture sizes
++        {
++            __weak id<MTLTexture> copy = nil; __weak id<MTLBuffer> sizes = nil; g_dev = MTLCreateSystemDefaultDevice();
++            @autoreleasepool {
++                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:64 height:64 mipmapped:NO];
++                d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++                copy = fb_pool_depth_texture([g_dev newTextureWithDescriptor:d]); sizes = tex_query_table(0);
++            }
++            assert(copy != nil && sizes != nil);
++            dm_gfx_teardown();
++            assert(copy == nil && sizes == nil);
++        }
++
+         // Case 6: a game thread's unbounded wait for a fence the GPU never reaches comes back within the teardown's half second, on the GPU's signal (g_ev) and on the feedback handler (g_cv);
+         // a wait of the host's own, or one on a thread that is not the game's, goes on until the fence is done
+         for (int ev = 0; ev < 2; ev++) {

@@ -1,0 +1,29 @@
+ibr 1
+# Jade Engine's shader archive: an index at the end, one LZ4 block per shader
+reader bpak 1 "Jade Engine BPAK (Beyond Good & Evil 20th)"
+match magic 0 "BPAK\x01\0\0\0\x02\0\0\0\x01\0\0\0"
+
+let count = u32(file, 16)
+let end = len(file) - u32(file, 20)
+need end >= 24 && count > 0 && count <= (len(file) - end) / 30, "invalid header or index"
+let index = load(file[end..])
+let pos = 0
+for i in 0..count {
+    let size = u32(index, pos + 1)
+    need index[pos] == 0 && size > 0, f"invalid member name at {pos:#x}"
+    let name = index[pos + 5..+size]
+    pos = pos + 5 + size
+    let raw = u32(index, pos)
+    let stored = u32(index, pos + 4)
+    let at = u64(index, pos + 16) + 24
+    pos = pos + 24
+    need stored > 0 && raw >= 16 && at + stored <= end, f"{name}: invalid range"
+
+    # u32 stage, u32 control size, u32 code size, u32, the code, the control section
+    let d = unpack("lz4", file[at..+stored], raw)
+    let split = 16 + u32(d, 8)
+    need split + u32(d, 4) == raw, f"{name}: invalid length"
+    need stage(d[split..], d[16..split]) == u32(d, 0) + 1, f"{name}: not the stage it says"
+    shader d[split..], d[16..split] as f"#BPAK@{name}"
+}
+need pos == len(index), "the index goes on after its last member"

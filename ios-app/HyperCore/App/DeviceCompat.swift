@@ -22,6 +22,8 @@ enum DeviceCompat {
         var metal4: Bool?
         /// nil: unknown (no Metal device)
         var bcTextures: Bool?
+        /// nil: unknown (no Metal device)
+        var apple9: Bool?
         var memoryBytes: UInt64
         var gpuName: String
         var model: String
@@ -40,22 +42,24 @@ enum DeviceCompat {
     static let report: Report = {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         var r = Report(osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                       osMajor: v.majorVersion, metal4: nil, bcTextures: nil,
+                       osMajor: v.majorVersion, metal4: nil, bcTextures: nil, apple9: nil,
                        memoryBytes: ProcessInfo.processInfo.physicalMemory, gpuName: "inconnu", model: hardwareModel())
         if let device = MTLCreateSystemDefaultDevice() {
             r.gpuName = device.name
             r.bcTextures = device.supportsBCTextureCompression
+            r.apple9 = device.supportsFamily(.apple9)
             // MTLGPUFamilyMetal4 = 5002 (the Swift overlay of this SDK does not name it)
             if #available(iOS 26.0, *), let metal4 = MTLGPUFamily(rawValue: 5002) { r.metal4 = device.supportsFamily(metal4) }
         }
         if let s = simulated {
             // a made-up device that is fine, then the one defect asked for
-            r.osMajor = 26; r.metal4 = true; r.bcTextures = true; r.memoryBytes = 8_000_000_000
+            r.osMajor = 26; r.metal4 = true; r.bcTextures = true; r.apple9 = true; r.memoryBytes = 8_000_000_000
             switch s {
             case "old": r.osMajor = 18; r.osVersion = "18.5 (simulé)"; r.metal4 = nil
             case "nometal4": r.metal4 = false
             case "nobc": r.bcTextures = false
             case "lowram": r.memoryBytes = 4_000_000_000
+            case "noapple9": r.apple9 = false
             default: break   // "ok"
             }
         }
@@ -104,6 +108,12 @@ enum DeviceCompat {
     }
 
     static var canRun: Bool { blockReason == nil }
+
+    /// Whether the GPU supports the Apple9 family (A17 Pro / M3 or newer). Nil when unknown (no Metal device or simulator without `-simulateCompat`).
+    static var supportsApple9: Bool? {
+        if isSimulator && simulated == nil { return nil }
+        return report.apple9
+    }
 
     /// The softer notes for a device that can run games.
     static var notes: [String] {

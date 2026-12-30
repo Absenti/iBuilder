@@ -1,0 +1,104 @@
+# 1050-nvn-the-metal4-sparse-fallback-is-not-retried-first
+#
+# Ours (Gemini audit 2).
+# arch_capture_sparse_try and arch_capture_cs_sparse_try did not set t_pso_no_retry around their first try (1029), unlike the four other sparse
+# fallbacks: three more compiler deaths and 350 ms before the fallback.
+# Test: t_sparse_die
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index e55750f..d1f723f 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -23532,7 +23532,9 @@ static void arch_pkg_drop_superseded(MTL4PipelineDescriptor *d) {
+         return ps;
+     }
+     NSError *e1 = nil;
++    int no_retry = t_pso_no_retry; if (fb) t_pso_no_retry = 1;   // there is a fallback: a death here is the shader's own
+     id<MTLRenderPipelineState> ps = arch_capture_try(d, &e1, vd, captured, wait_ms, busy);
++    t_pso_no_retry = no_retry;
+     if (!ps && (!busy || !*busy) && fb && err_compiler_died(e1)) {
+         arch_pkg_drop_superseded(d);
+         NSError *e2 = nil;
+@@ -23561,7 +23563,9 @@ static void arch_pkg_drop_superseded(MTL4PipelineDescriptor *d) {
+         return ps;
+     }
+     NSError *e1 = nil;
++    int no_retry = t_pso_no_retry; if (fb) t_pso_no_retry = 1;   // there is a fallback: a death here is the shader's own
+     id<MTLComputePipelineState> ps = arch_capture_cs_try(d, &e1, captured, wait_ms, busy);
++    t_pso_no_retry = no_retry;
+     if (!ps && (!busy || !*busy) && fb && err_compiler_died(e1)) {
+         arch_pkg_drop_superseded(d);
+         NSError *e2 = nil;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index c14bc9a..04ead5f 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1921,3 +1921,10 @@ t_vpool_far: t_vpool_far.c t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../hos
+ .PHONY: check_t_vpool_far
+ check_t_vpool_far: t_vpool_far
+ 	./t_vpool_far
++
++# Gemini audit 2 (1050)
++t_sparse_die: t_sparse_die.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(GFX_H)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_sparse_die.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_sparse_die
++check_t_sparse_die: t_sparse_die
++	./t_sparse_die
+diff --git a/dm/gfx/tests/t_sparse_die.m b/dm/gfx/tests/t_sparse_die.m
+new file mode 100644
+index 0000000..c367a19
+--- /dev/null
++++ b/dm/gfx/tests/t_sparse_die.m
+@@ -0,0 +1,52 @@
++// 1050: a pipeline that ends the compiler with dm_sparse_off=true has a fallback, so its first try is not repeated (the death is the shader's own). The service is played; no frame is drawn
++#include "../nvn/nvn_mtl.m"
++#import <objc/runtime.h>
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++static int g_bad, g_good, fails;
++#define CHECK(n, want, got) do { long w_ = (want), g_ = (got); printf("%-52s expected %ld got %ld %s\n", n, w_, g_, w_ == g_ ? "ok" : "FAIL"); fails += w_ != g_; } while (0)
++static NSError *lost(void) { return [NSError errorWithDomain:@"AGXMetalG16X" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries."}]; }
++static IMP was_r, was_c;
++static id s_r(id self, SEL s, MTL4RenderPipelineDescriptor *d, id o, NSError **e) __attribute__((ns_returns_retained));
++static id s_r(id self, SEL s, MTL4RenderPipelineDescriptor *d, id o, NSError **e) {
++    if (fd_sparse_off_true(d.fragmentFunctionDescriptor)) { g_bad++; if (e) *e = lost(); return nil; }
++    g_good++; return ((id (*)(id, SEL, id, id, NSError **))was_r)(self, s, d, o, e);
++}
++static id s_c(id self, SEL s, MTL4ComputePipelineDescriptor *d, id o, NSError **e) __attribute__((ns_returns_retained));
++static id s_c(id self, SEL s, MTL4ComputePipelineDescriptor *d, id o, NSError **e) {
++    if (fd_sparse_off_true(d.computeFunctionDescriptor)) { g_bad++; if (e) *e = lost(); return nil; }
++    g_good++; return ((id (*)(id, SEL, id, id, NSError **))was_c)(self, s, d, o, e);
++}
++static MTL4FunctionDescriptor *sparse_on(id<MTLLibrary> lib, NSString *name) {
++    MTL4FunctionDescriptor *d = fn4_of(fn_load(lib, name, NULL));
++    if ([d isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) d = ((MTL4SpecializedFunctionDescriptor *)d).functionDescriptor;
++    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
++    return fn4_spec_desc((MTL4LibraryFunctionDescriptor *)d, cv);
++}
++int main(void) {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1);
++    mtl_init(); if (!g_dev) return 2;
++    pso4_init(); if (!g_comp4) { printf("no Metal 4 compiler, not run\n"); return 0; }
++    NSError *e = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:[NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_sparse_off [[function_constant(%u)]];\n"
++        "vertex float4 v0(uint i [[vertex_id]]) { return float4(i, 0, 0, 1); }\nfragment float4 f0() { return is_function_constant_defined(dm_sparse_off) && dm_sparse_off ? float4(1) : float4(0); }\n"
++        "kernel void k0(device int *o [[buffer(0)]]) { o[0] = is_function_constant_defined(dm_sparse_off) && dm_sparse_off ? 1 : 2; }\n", (unsigned)DMSH_SPARSE_OFF_FC] options:nil error:&e];
++    if (!lib) { printf("%s\n", e.localizedDescription.UTF8String); return 2; }
++    was_r = method_setImplementation(class_getInstanceMethod([(id)g_comp4 class], @selector(newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:)), (IMP)s_r);
++    was_c = method_setImplementation(class_getInstanceMethod([(id)g_comp4 class], @selector(newComputePipelineStateWithDescriptor:compilerTaskOptions:error:)), (IMP)s_c);
++    MTL4RenderPipelineDescriptor *r = [MTL4RenderPipelineDescriptor new];
++    r.vertexFunctionDescriptor = fn4_of(fn_load(lib, @"v0", NULL)); r.fragmentFunctionDescriptor = sparse_on(lib, @"f0"); r.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    int cap = 0; NSError *re = nil; id ps = arch_capture_sparse(r, &re, 0, &cap);
++    CHECK("render: built by the fallback", 1, ps != nil);
++    CHECK("render: tries of the pipeline that ends the compiler", 1, g_bad);
++    g_bad = g_good = 0;
++    MTL4ComputePipelineDescriptor *c = [MTL4ComputePipelineDescriptor new]; c.computeFunctionDescriptor = sparse_on(lib, @"k0");
++    NSError *ce = nil; id cs = arch_capture_cs_sparse_try(c, &ce, &cap, 0, NULL, NULL);
++    CHECK("compute: built by the fallback", 1, cs != nil);
++    CHECK("compute: tries of the pipeline that ends the compiler", 1, g_bad);
++    CHECK("the flag is given back", 0, t_pso_no_retry);
++    printf("t_sparse_die: %d failed\n", fails); return fails != 0;
++}

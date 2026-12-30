@@ -1,8 +1,8 @@
 //! A small, read-only .zip reader for the mods importer: the central directory, stored (0) and deflate (8) members, CRC-32 verified.
 //!
 //! What a mod archive is: a few hundred files written by Windows or macOS tools. Not supported, and said instead of guessed: ZIP64 (a member or an archive
-//! over 4 GiB), encrypted members, other compression methods. A member's name is taken as it is stored (UTF-8 when its flag says so, else the ASCII range as
-//! it is and `_` beyond: mod trees are ASCII); the caller refuses paths that leave the archive.
+//! over 4 GiB), encrypted members, other compression methods. A member's name is read as UTF-8 whatever its flag says (macOS writes such names without it), with
+//! U+FFFD where it is not; the caller refuses paths that leave the archive.
 
 use flate2::read::DeflateDecoder;
 use std::fs::File;
@@ -92,14 +92,7 @@ impl Zip {
                     "archive zip64 : non prise en charge, utilise un dossier",
                 ));
             }
-            let raw = &cd[p + 46..p + 46 + nl];
-            let name = if flags & 0x800 != 0 {
-                String::from_utf8_lossy(raw).into_owned()
-            } else {
-                raw.iter()
-                    .map(|&b| if b < 0x80 { b as char } else { '_' })
-                    .collect()
-            };
+            let name = String::from_utf8_lossy(&cd[p + 46..p + 46 + nl]).into_owned();
             members.push(Member {
                 name,
                 size,

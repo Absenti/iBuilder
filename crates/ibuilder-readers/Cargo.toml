@@ -1,0 +1,13 @@
+[package]
+name = "ibuilder-readers"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Format readers that are data: a small typed language, compiled to a tree and interpreted, that finds the members and the shaders of a container the app has no built-in reader for (docs/OTA-READERS.md)"
+
+[lib]
+doctest = false
+
+[dependencies]
+memchr = "2"
+sha2 = { workspace = true }

@@ -6,6 +6,7 @@ use crate::matching::{Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::GamePort;
 use ibuilder_a64::asm::{self, b};
+use ibuilder_a64::bits::branch_target;
 
 pub static PORT: GamePort = GamePort {
     profile: "0400C3F00006E000",
@@ -25,27 +26,6 @@ pub static PORT: GamePort = GamePort {
 
 const HDR_STATUS_SYM: &str =
     "_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE";
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn relative_disp(w: u32) -> Option<i64> {
-    if w & 0x7c000000 == 0x14000000 {
-        return Some(signed((w & 0x3ffffff) as i64, 26) * 4);
-    }
-    if w & 0xff000010 == 0x54000000 || w & 0x7e000000 == 0x34000000 {
-        return Some(signed(((w >> 5) & 0x7ffff) as i64, 19) * 4);
-    }
-    if w & 0x7e000000 == 0x36000000 {
-        return Some(signed(((w >> 5) & 0x3fff) as i64, 14) * 4);
-    }
-    None
-}
 
 fn rd_u32(img: &[u8], off: i64) -> u32 {
     let o = off as usize;
@@ -81,11 +61,10 @@ fn locate_mkw_frame_interval(module: &mut Image) -> Result<(i64, Found), MatchEr
                 site += 4;
                 continue; // cbnz w8, fixed_mode
             }
-            let Some(disp_cbnz) = relative_disp(w_cbnz) else {
+            let Some(fixed) = branch_target(w_cbnz, site + 4) else {
                 site += 4;
                 continue;
             };
-            let fixed = site + 4 + disp_cbnz;
             if !(fn_start <= fixed
                 && fixed <= fn_end - 12
                 && img[fixed as usize..fixed as usize + 8] == fixed_check)
@@ -94,7 +73,7 @@ fn locate_mkw_frame_interval(module: &mut Image) -> Result<(i64, Found), MatchEr
                 continue;
             }
             let w_blo = rd_u32(img, fixed + 8);
-            let Some(disp_blo) = relative_disp(w_blo) else {
+            let Some(interval) = branch_target(w_blo, fixed + 8) else {
                 site += 4;
                 continue;
             };
@@ -102,7 +81,6 @@ fn locate_mkw_frame_interval(module: &mut Image) -> Result<(i64, Found), MatchEr
                 site += 4;
                 continue; // b.lo
             }
-            let interval = fixed + 8 + disp_blo;
             if !(site < interval
                 && interval <= fn_end - 4
                 && img[(interval - 4) as usize..interval as usize] == mov_w8_1

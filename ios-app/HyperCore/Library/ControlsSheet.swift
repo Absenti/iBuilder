@@ -20,6 +20,7 @@ struct ControlsSheet: View {
     @State private var error: String?
     @State private var confirmClearModels = false
     @State private var editLayout = false
+    @State private var settingsTick = 0
 
     private typealias L = ControllerMapLogic
     private var fileURL: URL { L.url(gameDir: Engine.gameDir(titleId)) }
@@ -46,6 +47,7 @@ struct ControlsSheet: View {
                     note
                     controllerCard
                     touchCard
+                    behaviorCard
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
@@ -161,6 +163,12 @@ struct ControlsSheet: View {
             GroupCard {
                 VStack(alignment: .leading, spacing: 14) {
                     Segmented(
+                        label: "Disposition tactile",
+                        caption: "« Manette » : les boutons à l'écran. « Tactile » : pas de boutons, tu touches l'image du jeu (mode portable seulement). « Auto » : ce qui est prévu pour ce jeu.",
+                        options: [("auto", "Auto"), ("2d", "Manette"), ("tap", "Tactile")],
+                        id: titleId, key: "pad_layout_preset", fallback: "auto", after: { settingsTick += 1 }
+                    )
+                    Segmented(
                         label: "Taille",
                         caption: "La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne ».",
                         options: [("auto", "Auto"), ("small", "Petite"), ("medium", "Moyenne"), ("large", "Grande")],
@@ -205,6 +213,78 @@ struct ControlsSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("controls-edit-touch-layout")
+            }
+        }
+    }
+
+    private var vibrationSelection: Binding<String> {
+        let _ = settingsTick
+        return Binding(
+            get: {
+                MergedSettings.VibrationMode.read(
+                    phoneHaptics: GameSettingsFile.effective(titleId, "phone_haptics")?.value,
+                    rumble: GameSettingsFile.effective(titleId, "DM_RUMBLE")?.value,
+                    gain: GameSettingsFile.effective(titleId, "DM_RUMBLE_GAIN")?.value,
+                    min: GameSettingsFile.effective(titleId, "DM_RUMBLE_MIN")?.value
+                ).rawValue
+            },
+            set: { raw in
+                guard let mode = MergedSettings.VibrationMode(rawValue: raw) else { return }
+                let plan = MergedSettings.VibrationMode.write(mode)
+                if !plan.remove.isEmpty { GameSettingsFile.remove(titleId, keys: plan.remove) }
+                for (k, v) in plan.set { GameSettingsFile.set(titleId, k, v) }
+                settingsTick += 1
+            }
+        )
+    }
+
+    private var behaviorCard: some View {
+        let _ = settingsTick
+        let motionOn = GameSettingsFile.effective(titleId, "motion")?.value != "0"
+        return VStack(alignment: .leading, spacing: 8) {
+            SectionLabel(title: "Vibrations & mouvement")
+            GroupCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    Segmented(
+                        label: "Vibrations",
+                        caption: "Règle les vibrations de ce jeu sur manette et téléphone. « Douces » baisse la force et coupe le léger bourdonnement continu de certains jeux.",
+                        options: [("auto", "Auto"), ("soft", "Douces"), ("strong", "Fortes"), ("off", "Coupées")],
+                        selection: vibrationSelection
+                    )
+                    Segmented(
+                        label: "Capteurs de mouvement",
+                        caption: "Active le gyroscope et l'accéléromètre de la manette et du téléphone pour ce jeu.",
+                        options: [("1", "Activé"), ("0", "Coupé")],
+                        id: titleId, key: "motion", fallback: "1", after: { settingsTick += 1 }
+                    )
+                    if motionOn {
+                        Segmented(
+                            label: "Gyroscope du téléphone",
+                            caption: "Auto : utilise le téléphone quand aucune manette n'envoie de mouvement. Toujours : force le téléphone. Coupé : manette uniquement.",
+                            options: [("auto", "Auto"), ("1", "Toujours"), ("0", "Coupé")],
+                            id: titleId, key: "phone_motion", fallback: "auto", after: { settingsTick += 1 }
+                        )
+                        Segmented(
+                            label: "Mouvement au stick droit",
+                            caption: "Utilise le stick droit du joueur 1 pour piloter le gyroscope virtuel.",
+                            options: [("0", "Non"), ("1", "Oui")],
+                            id: titleId, key: "stick_motion", fallback: "0", after: { settingsTick += 1 }
+                        )
+                        Segmented(
+                            label: "Sensibilité secousse",
+                            caption: "Seuil pour secouer le capteur de mouvement en secouant le téléphone.",
+                            options: [("1.0", "1,0 G"), ("1.5", "1,5 G"), ("2.5", "2,5 G")],
+                            id: titleId, key: "shake_g", fallback: "1.5", after: { settingsTick += 1 }
+                        )
+                    }
+                    Segmented(
+                        label: "Fusionner les manettes en J1",
+                        caption: "Toutes les manettes connectées contrôlent le joueur 1.",
+                        options: [("0", "Non"), ("1", "Oui")],
+                        id: titleId, key: "pad_merge", fallback: "0", after: { settingsTick += 1 }
+                    )
+                }
+                .padding(16)
             }
         }
     }

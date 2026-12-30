@@ -117,7 +117,11 @@ def build(functions, pokes, text_size, build_id, bss=0x1000, imports=(), rodata=
     mod0 = b'MOD0' + struct.pack('<i', ro_off - 8) + struct.pack('<ii', bss_off - 8, bss_off + bss - 8) + struct.pack('<ii', hdr_start - 8, hdr_start + len(hdr) - 8) + struct.pack('<i', 0)
     text[8:8 + len(mod0)] = mod0
     text = bytes(text)
-    data = b'\0' * data_size
+    return pack(text, ro, b'\0' * data_size, ro_off, data_off, bss, build_id), info
+
+
+def pack(text, ro, data, ro_off, data_off, bss, build_id):
+    """the NSO file of the three segments (not compressed)"""
     h = bytearray(0x100)
     h[0:4] = b'NSO0'
     file_text = 0x100
@@ -129,4 +133,4 @@ def build(functions, pokes, text_size, build_id, bss=0x1000, imports=(), rodata=
     struct.pack_into('<I', h, 0x3c, bss)
     h[0x40:0x60] = build_id + bytes(16) if len(build_id) == 16 else build_id
     struct.pack_into('<III', h, 0x60, len(text), len(ro), len(data))
-    return bytes(h) + text + ro + data, info
+    return bytes(h) + text + ro + data

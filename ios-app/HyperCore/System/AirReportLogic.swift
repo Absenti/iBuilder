@@ -120,6 +120,22 @@ enum AirReportLogic {
         return sawHeader ? rows : nil
     }
 
+    /// The shaders whose converted library Metal refused on this device while a game ran, from the list the engine keeps (`refusedListName`: a 16-digit key a line): they are drawn from
+    /// their Metal text, and the next build keeps them so (then also counted in `air_fallback.tsv`, `core metal:refused`). Nil when there is none.
+    static func refusedRow(_ list: String) -> AirFallbackRow? {
+        let keys = Set(list.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter(isTitleID)) // a shader's key has a title ID's form
+        guard let first = keys.min() else { return nil }
+        return AirFallbackRow(kind: "device", reason: "metal:refused", count: keys.count, exampleKey: first)
+    }
+
+    /// The list of the AIR compiler `fp` in a game's `learned_shaders/` (crates/ibuilder-pipeline shaders.rs `air_refused_path`); nil for a pack that names no compiler, which has none
+    static func refusedListName(compilerFP fp: String?) -> String? {
+        let name = (fp ?? "").filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        return name.isEmpty ? nil : "air_refused-\(name).txt"
+    }
+
     /// Parses `pack.txt` (`key\tvalue` rows), keeping `shaders`, `made`, and every `air_*` row.
     static func parsePackAirSummary(_ packTxt: String) -> PackAirSummary {
         let normalized = packTxt.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
@@ -461,11 +477,6 @@ enum LogExcerptLogic {
     static let maxCriticalBytes = 16 * 1024
     static let maxCriticalLineBytes = 1024
 
-    /// True when `line` contains any critical diagnostic marker.
-    static func isCriticalLine(_ line: String) -> Bool {
-        criticalTokens.contains { line.contains($0) }
-    }
-
     /// Streaming scanner for extracting critical diagnostic lines from the skipped middle chunk in O(1) memory.
     struct CriticalLineScanner {
         private static let tokenBytes: [[UInt8]] = criticalTokens.map { Array($0.utf8) }
@@ -583,14 +594,6 @@ enum LogExcerptLogic {
         }
     }
 
-    /// Scans an in-memory middle chunk and returns preserved critical lines (capped at `maxCriticalLines` / `maxCriticalBytes`).
-    static func extractCriticalLines(from data: Data) -> (lines: [String], omitted: Int) {
-        var scanner = CriticalLineScanner()
-        scanner.feed(data)
-        scanner.finish()
-        return (scanner.lines, scanner.omittedCount)
-    }
-
     /// Exact byte range skipped by `join(head:tail:size:)` (aligned to line boundaries so lines straddling `head` or `tailFrom` are scanned whole).
     static func skippedRange(head: Data, tail: Data, tailFrom: UInt64, size: UInt64) -> Range<UInt64> {
         let start = head.lastIndex(of: 0x0A).map { UInt64($0 - head.startIndex) + 1 } ?? 0
@@ -614,6 +617,209 @@ enum LogExcerptLogic {
         }
         block += "[iBuilderNX] --- end of preserved critical lines ---\n"
         return block
+    }
+
+    /// Prefix marking each game boot appended to `gameapp.guest.log` (`redirect.rs`).
+    static let guestRunBanner = "==== guest output, pid "
+    /// Number of most recent launches kept when `gameapp.guest.log` exceeds the share budget.
+    static let guestRunsKept = 2
+
+    struct RunBudget: Equatable {
+        let range: Range<UInt64>
+        let budget: UInt64
+    }
+
+    /// Marker prepended when older sessions before the kept recent launches were omitted.
+    static func omittedPrefixMarker(skippedBytes: UInt64, keptRuns: Int) -> String {
+        "[iBuilderNX] … \(skippedBytes / 1024) KB of earlier session(s) omitted before the last \(keptRuns) launch(es) …\n"
+    }
+
+    /// Splits a multi-boot log into at most the last `keepLast` session slices and distributes `budget` across them:
+    /// when 2 launches exceed the budget, the older launch gets up to 1/3 and the latest launch gets the rest (with any
+    /// unused share handed to the other launch so neither is truncated unnecessarily).
+    static func sessionRanges(
+        bannerOffsets: [UInt64],
+        size: UInt64,
+        keepLast: Int = guestRunsKept,
+        budget: UInt64
+    ) -> (omittedPrefixBytes: UInt64, runs: [RunBudget]) {
+        guard size > 0 else { return (0, []) }
+        let valid = bannerOffsets.filter { $0 < size }
+        guard !valid.isEmpty, keepLast > 0 else {
+            return (0, [RunBudget(range: 0..<size, budget: budget)])
+        }
+        let kept = Array(valid.suffix(keepLast))
+        let omitted = kept[0]
+        if kept.count == 1 {
+            return (omitted, [RunBudget(range: kept[0]..<size, budget: budget)])
+        }
+        let r0 = kept[0]..<kept[1]
+        let r1 = kept[1]..<size
+        let len0 = r0.upperBound - r0.lowerBound
+        let len1 = r1.upperBound - r1.lowerBound
+        if len0 + len1 <= budget {
+            return (omitted, [RunBudget(range: r0, budget: len0), RunBudget(range: r1, budget: len1)])
+        }
+        let wantPrev = budget / 3
+        let wantLast = budget - wantPrev
+        let prevBudget: UInt64
+        let lastBudget: UInt64
+        if len0 <= wantPrev {
+            prevBudget = len0
+            lastBudget = budget - len0
+        } else if len1 <= wantLast {
+            lastBudget = len1
+            prevBudget = budget - len1
+        } else {
+            prevBudget = wantPrev
+            lastBudget = wantLast
+        }
+        return (omitted, [RunBudget(range: r0, budget: prevBudget), RunBudget(range: r1, budget: lastBudget)])
+    }
+
+    /// Scans the tail of `handle` (up to `maxScanBytes`) in streaming 64 KB chunks to find the line-start byte offsets
+    /// of the last `maxCount` occurrences of `banner`.
+    static func findLastBannerOffsets(
+        in handle: FileHandle,
+        size: UInt64,
+        banner: String,
+        maxCount: Int = guestRunsKept,
+        maxScanBytes: UInt64 = 16 * 1024 * 1024
+    ) -> [UInt64] {
+        let needle = Array(banner.utf8)
+        guard size > 0, !needle.isEmpty, maxCount > 0 else { return [] }
+        let startOffset = size > maxScanBytes ? size - maxScanBytes : 0
+        let chunkSize = 64 * 1024
+        let overlap = needle.count + 1 // enough to cover '\n' + banner straddling a chunk boundary
+        var offsets: [UInt64] = []
+        var pos = startOffset
+        var carry = Data()
+        while pos < size {
+            let toRead = Int(min(UInt64(chunkSize), size - pos))
+            let chunk: Data = autoreleasepool {
+                try? handle.seek(toOffset: pos)
+                return (try? handle.read(upToCount: toRead)) ?? Data()
+            }
+            if chunk.isEmpty { break }
+            let bufBase = pos - UInt64(carry.count)
+            var buf = carry
+            buf.append(chunk)
+            let scanLimit = buf.count >= needle.count ? buf.count - needle.count + 1 : 0
+            let minMatchIndex = carry.isEmpty ? 0 : max(0, carry.count - needle.count + 1)
+            if scanLimit > minMatchIndex {
+                buf.withUnsafeBytes { raw in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    let firstByte = needle[0]
+                    var i = minMatchIndex
+                    while i < scanLimit {
+                        if base[i] == firstByte {
+                            let fileOff = bufBase + UInt64(i)
+                            let atLineStart = fileOff == 0 || (i > 0 && base[i - 1] == 0x0A)
+                            if atLineStart {
+                                var matched = true
+                                var j = 1
+                                while j < needle.count {
+                                    if base[i + j] != needle[j] { matched = false; break }
+                                    j += 1
+                                }
+                                if matched {
+                                    offsets.append(fileOff)
+                                    if offsets.count > maxCount { offsets.removeFirst() }
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+            pos += UInt64(chunk.count)
+            carry = buf.count > overlap ? Data(buf.suffix(overlap)) : buf
+        }
+        return offsets
+    }
+
+    /// Reads and excerpts a file within `budget` bytes. When `sessionBanner` is provided (for `gameapp.guest.log`) and
+    /// the file exceeds `budget`, focuses the excerpt on the last `keepLast` launches so an older session cannot push
+    /// the latest run(s) into the skipped middle.
+    static func excerptFile(
+        at url: URL,
+        budget: Int,
+        sessionBanner: String? = nil,
+        keepLast: Int = guestRunsKept
+    ) -> Data? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let budgetU64 = UInt64(max(0, budget))
+        if size <= budgetU64 {
+            try? h.seek(toOffset: 0)
+            return (try? h.read(upToCount: budget)) ?? Data()
+        }
+        if let banner = sessionBanner, !banner.isEmpty {
+            let banners = findLastBannerOffsets(in: h, size: size, banner: banner, maxCount: keepLast)
+            if !banners.isEmpty {
+                let (omitted, runs) = sessionRanges(bannerOffsets: banners, size: size, keepLast: keepLast, budget: budgetU64)
+                var out = Data()
+                if omitted > 0 {
+                    out.append(Data(omittedPrefixMarker(skippedBytes: omitted, keptRuns: runs.count).utf8))
+                }
+                for run in runs {
+                    out.append(excerptSlice(from: h, range: run.range, budget: run.budget))
+                }
+                return out
+            }
+        }
+        return excerptSlice(from: h, range: 0..<size, budget: budgetU64)
+    }
+
+    /// Excerpts `range` of `handle` within `budget` bytes, preserving its head, critical middle lines, and tail.
+    private static func excerptSlice(from h: FileHandle, range: Range<UInt64>, budget: UInt64) -> Data {
+        let sliceSize = range.upperBound - range.lowerBound
+        guard sliceSize > 0 else { return Data() }
+        let plan = plan(size: sliceSize, budget: budget)
+        if plan.whole {
+            try? h.seek(toOffset: range.lowerBound)
+            return (try? h.read(upToCount: Int(sliceSize))) ?? Data()
+        }
+        try? h.seek(toOffset: range.lowerBound)
+        let head = (try? h.read(upToCount: Int(plan.head))) ?? Data()
+        let absTailFrom = range.lowerBound + plan.tailFrom
+        try? h.seek(toOffset: absTailFrom)
+        let tailCount = Int(min(range.upperBound - absTailFrom, budget))
+        let tail = (try? h.read(upToCount: tailCount)) ?? Data()
+        let relMiddle = skippedRange(head: head, tail: tail, tailFrom: plan.tailFrom, size: sliceSize)
+        var scanner = CriticalLineScanner()
+        if !relMiddle.isEmpty {
+            let absMiddle = (range.lowerBound + relMiddle.lowerBound)..<(range.lowerBound + relMiddle.upperBound)
+            let chunkSize = 64 * 1024
+            let maxScan: UInt64 = 16 * 1024 * 1024
+            let headCap: UInt64 = 2 * 1024 * 1024
+            let span = absMiddle.upperBound - absMiddle.lowerBound
+            let ranges: [Range<UInt64>] = span <= maxScan
+                ? [absMiddle]
+                : [
+                    absMiddle.lowerBound..<(absMiddle.lowerBound + headCap),
+                    (absMiddle.upperBound - (maxScan - headCap))..<absMiddle.upperBound,
+                ]
+            for (idx, r) in ranges.enumerated() {
+                if idx > 0 { scanner.feed(Data([0x0A])) }
+                try? h.seek(toOffset: r.lowerBound)
+                var remaining = r.upperBound - r.lowerBound
+                while remaining > 0 {
+                    let toRead = Int(min(UInt64(chunkSize), remaining))
+                    let readBytes: Int = autoreleasepool {
+                        guard let chunk = try? h.read(upToCount: toRead), !chunk.isEmpty else { return 0 }
+                        scanner.feed(chunk)
+                        return chunk.count
+                    }
+                    if readBytes == 0 { break }
+                    remaining -= UInt64(readBytes)
+                }
+            }
+            scanner.finish()
+        }
+        return join(head: head, tail: tail, size: sliceSize,
+                    criticalLines: scanner.lines, omittedCritical: scanner.omittedCount)
     }
 
     /// A file of `size` bytes within `budget`: whole; above it, a quarter of the budget from the head and the rest from the tail.

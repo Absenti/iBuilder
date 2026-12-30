@@ -118,6 +118,19 @@ enum Mods {
         return Engine.documents.path.withCString { d in titleId.withCString { ibuilder_mods_rebuild_needed(d, $0) } } == 1
     }
 
+    /// Enabled mods whose `romfs/` or `aoc/` trees replace the same relative path (the first enabled mod wins).
+    static func fileConflicts(titleId: String) -> [String: [ModsReportLogic.FileConflict]] {
+        guard valid(titleId) else { return [:] }
+        var rc: Int32 = 0
+        let raw = Engine.text { buf, cap in
+            Engine.documents.path.withCString { d in
+                titleId.withCString { rc = ibuilder_mods_file_conflicts(d, $0, buf, cap); return rc }
+            }
+        }
+        guard rc >= 0 else { return [:] }
+        return ModsReportLogic.parseFileConflicts(tsv: raw)
+    }
+
     /// A .zip file or a folder, read where it is (the caller holds its security scope).  Blocking: off the main thread.
     static func importFrom(path: String, titleId: String) -> Result<Report, ImportError> {
         var buf = [CChar](repeating: 0, count: 16 * 1024)

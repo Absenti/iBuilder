@@ -1,0 +1,53 @@
+# iBuilderNX (Claude) 2026-12-25: when the iPhone runs low on memory, the game no longer throws away textures it used a moment ago, which could leave a wrong picture for a frame or more.
+diff --git a/dm/gfx/nvn/nvn_owner.m b/dm/gfx/nvn/nvn_owner.m
+index a1267cf..04a96df 100644
+--- a/dm/gfx/nvn/nvn_owner.m
++++ b/dm/gfx/nvn/nvn_owner.m
+@@ -982,8 +982,8 @@ uint32_t own_alias_evict_idle_locked(uint64_t idle_subs, uint64_t *bytes) {
+         void *v = g_alias.vals[i];
+         if (!v || CFSetContainsValue(held, v) || entry_holds(v) || tex_object_pinned((__bridge id)v)) continue;
+         alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
+-        uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, &k);
+-        if (seen && now >= seen && now - seen < idle_subs) continue;
++        uintptr_t seen = (uintptr_t)nvn_hm_get(&g_alias_seen, &k);
++        if (seen && (uint32_t)now - alias_seen_sub(seen) < idle_subs) continue;   // seen packs a flag and the frame above the submission (alias_seen_pack)
+         id ot = (__bridge id)v;
+         if ([ot conformsToProtocol:@protocol(MTLTexture)] && ((id<MTLTexture>)ot).buffer) continue;   // over a pool buffer: no memory of its own
+         alias_key *nk = realloc(ks, (n + 1) * sizeof *ks); if (!nk) break;
+diff --git a/dm/gfx/tests/t_serial_owner.m b/dm/gfx/tests/t_serial_owner.m
+index fb7ff4d..72daa58 100644
+--- a/dm/gfx/tests/t_serial_owner.m
++++ b/dm/gfx/tests/t_serial_owner.m
+@@ -636,6 +636,32 @@ int main(void) { @autoreleasepool {
+         }
+     }
+ 
++    {   // The memory-pressure trim (nvn_rt_recycle.inc) retires what only the sharing table keeps once it has gone idle_subs submissions without a lookup, and keeps what was looked up
++        // since: the next frame may draw into the same storage again, and what the GPU wrote into a texture is not in the pool. Across the counter's 32-bit wrap too
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (dev) {
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
++            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++            uint64_t was = g_sub;
++            const uint64_t starts[] = {was, 0xfffffff0ull};
++            for (int i = 0; i < 2; i++) {
++                uint64_t t0 = starts[i], bytes = 0;
++                id<MTLTexture> old = [dev newTextureWithDescriptor:d], recent = [dev newTextureWithDescriptor:d];
++                alias_key ko = akey(0x7100, 0, NVN_FORMAT_RGBA8), kr = akey(0x7100, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
++                pthread_mutex_lock(&g_smu); own_alias_put_locked(&ko, old, t0); own_alias_put_locked(&kr, recent, t0 + 30); pthread_mutex_unlock(&g_smu);
++                g_sub = t0 + 31;
++                pthread_mutex_lock(&g_smu); uint32_t n = own_alias_evict_idle_locked(64, &bytes); pthread_mutex_unlock(&g_smu);
++                CHECK(n == 0 && bytes == 0 && has(&ko) && has(&kr), "a memory warning keeps the textures looked up in the last 64 submissions");
++                g_sub = t0 + 40;
++                pthread_mutex_lock(&g_smu); n = own_alias_evict_idle_locked(16, &bytes); pthread_mutex_unlock(&g_smu);
++                CHECK(n == 1 && bytes == old.allocatedSize && !has(&ko) && has(&kr), "a critical one retires the texture idle for 40 submissions and keeps the one looked up 10 ago");
++                pthread_mutex_lock(&g_smu); own_alias_del_locked(&kr); pthread_mutex_unlock(&g_smu);
++            }
++            g_sub = was;
++            step("idle eviction");
++        }
++    }
++
+     {   // Buffer-backed textures and views count their backing MTLBuffer too (issue #3229): a replaced sparse-pool run buffer waits in g_retire_wait until every live/ghost/pinned
+         // texture or view over it is upgraded or dropped, then retire_resume hands the buffer back to own_hook_drop
+         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

@@ -30,12 +30,6 @@ enum RelaunchGuardLogic {
         case invalid
     }
 
-    static func isValidTitleID(_ s: String) -> Bool {
-        s.utf8.count == 16 && s.utf8.allSatisfy {
-            ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102)
-        }
-    }
-
     /// The run ended because the game asked to be started again: the guest log's exit cause names the call (`[dm] received oe::RestartProgram: graceful exit`).
     /// DELTARUNE restarts at each chapter, Super Smash Bros. Ultimate after a change of language.  `oe::ExecuteProgram` leaves `program.bin` instead (`ProgramSwitch`).
     static func restartedItself(exitCause: String) -> Bool {
@@ -71,7 +65,7 @@ enum RelaunchGuardLogic {
     ) -> Decision {
         guard let markerData, let m = decode(markerData) else { return .invalid }
         let tid = m.titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard isValidTitleID(tid) else { return .invalid }
+        guard ShaderPackNames.isTitleID(tid) else { return .invalid }
         if m.attempts > maxAttempts || m.attempts < 1 {
             return .refusedLoop(reason: "tentatives dépassées")
         }
@@ -109,7 +103,7 @@ enum RelaunchGuardStore {
     @discardableResult
     static func arm(titleID: String, reason: String = "reglages", documentsDir: URL, now: Date = Date()) -> Bool {
         let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard RelaunchGuardLogic.isValidTitleID(tid) else { return false }
+        guard ShaderPackNames.isTitleID(tid) else { return false }
         let m = RelaunchGuardLogic.Marker(titleID: tid, armedAt: now.timeIntervalSince1970, reason: reason, attempts: 1)
         guard let data = RelaunchGuardLogic.encode(m) else { return false }
         do {
@@ -143,7 +137,7 @@ enum RelaunchGuardStore {
             now: now.timeIntervalSince1970,
             previousRunAbnormal: previousRunAbnormal,
             buildRunning: buildRunning,
-            isPlayable: RelaunchGuardLogic.isValidTitleID(tid) && isPlayable(tid)
+            isPlayable: ShaderPackNames.isTitleID(tid) && isPlayable(tid)
         )
     }
 }

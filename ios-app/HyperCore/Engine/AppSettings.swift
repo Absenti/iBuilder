@@ -200,10 +200,6 @@ enum UIPrefs {
     static func lastPlayedSnapshot() -> [String: Double] {
         (d.dictionary(forKey: "library_last_played") as? [String: Double]) ?? [:]
     }
-    static func lastPlayedTimestamp(for titleID: String?) -> Double {
-        guard let tid = titleID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !tid.isEmpty else { return 0 }
-        return lastPlayedSnapshot()[tid] ?? 0
-    }
     /// Games hidden from the library (their cloud copy stays on the Sources page).
     static var hidden: Set<String> {
         get { Set(d.stringArray(forKey: "library_hidden") ?? []) }

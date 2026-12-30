@@ -34,11 +34,13 @@ enum AutoSaveSyncLogic {
         return n
     }
 
-    /// Returns true when the latest local snapshot is newer than the last synced timestamp (with 1s tolerance).
-    static func needsSync(titleID: String, latestSnapDate: Date?, lastSyncedStamp: TimeInterval?) -> Bool {
+    /// Returns true when the latest local snapshot is newer than the last synced timestamp (with 1s tolerance).  A timestamp in the future was written while the device's date was ahead: it
+    /// says nothing about the copies made since, and is replaced by the one of the copy sent now.
+    static func needsSync(titleID: String, latestSnapDate: Date?, lastSyncedStamp: TimeInterval?, now: Date = Date()) -> Bool {
         guard !titleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let snapDate = latestSnapDate else { return false }
         guard let last = lastSyncedStamp else { return true }
+        if last > now.timeIntervalSince1970 + 300, abs(snapDate.timeIntervalSince1970 - last) > 1 { return true }
         return snapDate.timeIntervalSince1970 > last + 1.0
     }
 
@@ -115,13 +117,6 @@ final class UpstreamETagCache: @unchecked Sendable {
         index[key] = entry
         saveIndex(index)
         return true
-    }
-
-    func cachedBodyURL(for url: String, accept: String = "*/*", maxBytes: Int64) -> URL? {
-        lock.lock()
-        defer { lock.unlock() }
-        let body = bodyURL(forKey: cacheKey(url: url, accept: accept))
-        return isValidBody(body, maxBytes: maxBytes) ? body : nil
     }
 
     func store(url: String, accept: String = "*/*", etag: String?, bodyFile: URL) {
@@ -283,6 +278,13 @@ enum ExportStaleness {
 }
 
 enum BatchReassemblePlanner {
+    /// Among the names of a game's shader pack: libraries (`b-<chain>.img`, or the folder), and none of `chain`.  An unknown chain or a pack with no library says nothing.
+    static func otherChainOnly(names: [String], chain: String) -> Bool {
+        guard !chain.isEmpty else { return false }
+        let chains = names.filter { $0.hasPrefix("b-") && !$0.hasSuffix(".part") }.map { $0.hasSuffix(".img") ? String($0.dropLast(4)) : $0 }
+        return !chains.isEmpty && !chains.contains("b-" + chain)
+    }
+
     /// Filters to built games, normalizes title IDs to uppercase, deduplicates preserving first match,
     /// and sorts case-insensitively by game name.
     static func plan(games: [BatchReassembleTarget]) -> [BatchReassembleTarget] {

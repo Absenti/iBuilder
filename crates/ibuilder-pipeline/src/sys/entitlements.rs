@@ -1,9 +1,6 @@
-//! This app's own signature, read out of its own Mach-O: the CodeDirectory identifier (the framework is signed *as this app*, docs/SIGN-IN-APP.md §2) and the entitlements
-//! blob (is Extended Virtual Addressing on? the increased-memory-limit entitlement? `get-task-allow`?). Port of `read_code_directory`, `self_identifier`, `extended_va_init`
-//! of `gameapp_shim.c`. An entitlement cannot be switched on from inside the app: it is part of the signature the installer wrote, and iOS starts the app only if the
-//! provisioning profile allows it, so the app READS it (DECISIONS trap 44).
-//!
-//! The parser is plain safe Rust over bytes (it lives in `sys` only because it reads the process's own executable path).
+//! This app's own signature, read out of its own Mach-O: the CodeDirectory identifier (the framework is signed *as this app*, docs/SIGN-IN-APP.md §2) and the
+//! entitlements (Extended Virtual Addressing, the increased memory limit, `get-task-allow`). An entitlement is part of the signature the installer wrote: the
+//! app can only READ it (DECISIONS trap 44). The parser is plain safe Rust over bytes.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

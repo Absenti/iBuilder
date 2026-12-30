@@ -1,11 +1,8 @@
 //! The files the chain writes to talk to the next launch: the framework stamp, the boot-only request, the killed note, the continue request, the load-blocked
-//! record (see `state` for the table and the launch-side readers).
+//! record (see `state` for the table and the readers).
 //!
-//! The boot-only request is consumed when it is HONOURED -- when the boot has come back -- and not when it is read: a request removed before its effect exists
-//! is a request that evaporates (docs/DECISIONS.md trap 28; the boot died in its first second, the file was already gone, and the next launch re-ran the whole
-//! 2.5-minute chain). Two states, told apart by the first word of the file: ARMED (anything else: nobody has tried it, a launch starts it by itself) and ATTEMPTED
-//! (`attempted ...`: a boot began from it and never came back; a launch does NOT start it again -- that would be a retry loop -- but the file stays, so a tap
-//! boots once more for the price of a dlopen instead of a rebuild).
+//! The boot-only request is consumed when the boot has come back, not when it is read (docs/DECISIONS.md trap 28). Two states, told apart by the first word of
+//! the file: ARMED (nobody has tried it: a launch starts it by itself) and ATTEMPTED (a boot began from it and never came back: only a tap starts it again).
 
 use crate::assemble::{EXPORT_ONLY_SIGNATURE, RELAXED_JIT_SIGNATURE};
 use crate::ctx::Ctx;
@@ -20,9 +17,9 @@ pub fn read_framework_stamp(ctx: &Ctx) -> crate::config::Config {
     crate::config::Config::read(&ctx.docs.framework_stamp())
 }
 
-/// `write_framework_stamp`: record that THIS build of the app built and signed the framework, for which game. `app_build` is the build script's id (handed over in the
-/// config): a framework another build made would run an older host and rewrite, which is what an app update must not boot by accident. `framework_id` (also from the
-/// config, `GameAppBuild.FrameworkId`) is stamped beside it: an app update whose framework id is the same boots this framework without a rebuild (`state::framework_matches`).
+/// Records that THIS build of the app built and signed the framework, for which game. `app_build` is the build script's id; `framework_id`
+/// (`GameAppBuild.FrameworkId`) is stamped beside it: an app update whose framework id is the same boots this framework without a rebuild
+/// (`state::framework_matches`).
 pub fn write_framework_stamp(ctx: &Ctx) {
     let build = ctx.cfg.get_or("app_build", "");
     if build.is_empty() {
@@ -49,6 +46,9 @@ pub fn write_framework_stamp(ctx: &Ctx) {
         ctx.cfg.get_or("shader_chain", ""),
         crate::previous_engine::HYPER_ABI_VERSION,
     );
+    if ctx.cfg.get_or("shader_lib_pack", "") == "1" {
+        text.push_str("shader_lib_pack=1\n"); // the app's word on the engine of this build (`shaderpack::lib_pack_asked`)
+    }
     if ctx.export_only {
         text.push_str(&format!("signature={EXPORT_ONLY_SIGNATURE}\n"));
     } else if ctx.relaxed_jit {
@@ -160,10 +160,9 @@ pub fn boot_only_consume(ctx: &Ctx, why: &str) {
     }
 }
 
-/// `note_boot_result`: after a boot: a dlopen the sandbox refused ("file system sandbox blocked mmap()") means this install may not run code from Documents at all --
-/// a distribution certificate (no get-task-allow; FlareStore's, 2026-11-18). That is not a boot to try again: `Documents/gameapp.load-blocked` records it (the app's
-/// screen then offers Export as .ipa instead of Play) and the boot request is withdrawn, which ends the "GameApp starts again" loop. A boot that ran removes a marker
-/// left by an earlier install. Returns true when the load was refused that way.
+/// After a boot: a dlopen the sandbox refused ("file system sandbox blocked mmap()") means this install may not run code from Documents at all (a distribution
+/// certificate). `Documents/gameapp.load-blocked` records it (the app then offers Export instead of Play) and the boot request is withdrawn, or the app would
+/// start again in a loop. A boot that ran removes the marker. True when the load was refused that way.
 pub fn note_boot_result(ctx: &Ctx, rc: i32) -> bool {
     if rc == 0 {
         let _ = fs::remove_file(ctx.docs.load_blocked());
@@ -195,9 +194,9 @@ pub const GUEST_RUN_BANNER: &str = "==== guest output, pid ";
 /// What dyld says when the sandbox refuses to map the framework from Documents (a distribution certificate).
 pub const SANDBOX_REFUSAL: &str = "sandbox blocked mmap";
 
-/// Whether the LAST boot's section of the guest log (from its last `GUEST_RUN_BANNER` line to the end; the whole file when it has none) says the sandbox refused the dlopen. The log is opened
-/// `O_APPEND` and holds every boot of every game: it is read from its end (`util::rfind_line`), line by line, until the banner, so a refusal is seen however far from the end it is (review r5
-/// P1: a 16 KiB tail missed one written earlier in the run), and a refusal of an EARLIER boot is not this one's. False when the log cannot be read.
+/// Whether the LAST boot's section of the guest log (from its last `GUEST_RUN_BANNER` line; the whole file when it has none) says the sandbox refused the
+/// dlopen. The log holds every boot of every game and is read from its end to the banner (`util::rfind_line`): a refusal of an EARLIER boot is not this one's.
+/// False when the log cannot be read.
 pub fn last_guest_run_refused(guest_log: &std::path::Path) -> bool {
     let found = crate::util::rfind_line(guest_log, |l| {
         if l.contains(SANDBOX_REFUSAL) {
@@ -218,10 +217,24 @@ pub fn note_killed_run(ctx: &Ctx) -> BTreeMap<String, String> {
     if note.is_empty() {
         return note;
     }
-    ctx.log(&format!(
-        "the previous build{} was ended by iOS (the app was killed: no signal, nothing logged -- a memory kill)",
-        note.get("game").filter(|g| !g.is_empty()).map(|g| format!(" of {g}")).unwrap_or_default()
-    ));
+    let game = note
+        .get("game")
+        .filter(|g| !g.is_empty())
+        .map(|g| format!(" of {g}"))
+        .unwrap_or_default();
+    let sig = note
+        .get("sig")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("SIGKILL"));
+    if let Some(sig) = sig {
+        ctx.log(&format!(
+            "the previous build{game} was ended by signal {sig}"
+        ));
+    } else {
+        ctx.log(&format!(
+            "the previous build{game} was ended by iOS (the app was killed: no signal, nothing logged -- a memory kill)"
+        ));
+    }
     ctx.log(&format!(
         "  last stage reached: {}",
         note.get("stage")
@@ -276,14 +289,12 @@ pub fn content_identity(ctx: &Ctx) -> String {
 /// was then built from the old one's extraction.
 pub const CONTAINER_STAMP: &str = "container.stamp";
 
-/// Name, size and time of each container file this build reads (the game, its update, its DLC), and the program and version asked of a `.nup`. `None` when the game's file cannot be
-/// looked at or is empty (« Optimiser le stockage » empties it once read): nothing to compare.
+/// Name, size and time of each container file this build reads (the game, its update, its DLC), of the player's own DLC images (`aoc_dir`), and the program and version asked of a
+/// `.nup`. `None` when the game's file cannot be looked at or is empty (« Optimiser le stockage » empties it once read): nothing to compare.
+///
+/// A stamp written before the images, and a dump's attached DLC, were in it differs once: that only makes a paused build read its files again.
 fn container_stamp(ctx: &Ctx) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let base = ctx
-        .cfg
-        .get_nonempty("nsp")
-        .or_else(|| ctx.cfg.get_nonempty("nup"))?;
     let line = |p: &str| {
         let m = fs::metadata(p)
             .ok()
@@ -291,20 +302,71 @@ fn container_stamp(ctx: &Ctx) -> Option<String> {
         let name = std::path::Path::new(p).file_name()?.to_string_lossy();
         Some(format!("{name}\t{}\t{}\n", m.len(), m.mtime()))
     };
-    let mut out = line(base)?;
-    let mut others: Vec<String> = ctx
+    let dlcs = ctx.cfg.get_or("nsp_dlc", "").split('|');
+    let base = ctx
         .cfg
-        .get_nonempty("nsp_update")
-        .into_iter()
-        .chain(ctx.cfg.get_or("nsp_dlc", "").split('|'))
-        .filter_map(|p| line(p.trim()))
-        .collect();
-    others.sort();
-    out.extend(others);
-    for k in ["nup_program", "nup_version"] {
-        out.push_str(&format!("{k}\t{}\n", ctx.cfg.get_or(k, "")));
+        .get_nonempty("nsp")
+        .or_else(|| ctx.cfg.get_nonempty("nup"));
+    let mut out = match base {
+        Some(base) => {
+            let mut out = line(base)?;
+            let mut others: Vec<String> = ctx
+                .cfg
+                .get_nonempty("nsp_update")
+                .into_iter()
+                .chain(dlcs)
+                .filter_map(|p| line(p.trim()))
+                .collect();
+            others.sort();
+            out.extend(others);
+            for k in ["nup_program", "nup_version"] {
+                out.push_str(&format!("{k}\t{}\n", ctx.cfg.get_or(k, "")));
+            }
+            out
+        }
+        // an unpacked dump: its folder, and the DLC containers attached beside it
+        None => {
+            let mut out = dump_stamp(std::path::Path::new(ctx.cfg.get_nonempty("dump")?))?;
+            let mut others: Vec<String> = dlcs.filter_map(|p| line(p.trim())).collect();
+            others.sort();
+            out.extend(others);
+            out
+        }
+    };
+    if let Some(dir) = ctx.cfg.get_nonempty("aoc_dir") {
+        let mut images: Vec<String> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.path().into_os_string().into_string().ok())
+            .filter(|p| p.ends_with(".img"))
+            .filter_map(|p| line(&p))
+            .map(|l| format!("aoc_dir/{l}"))
+            .collect();
+        images.sort();
+        out.extend(images);
     }
     Some(out)
+}
+
+/// The same of an unpacked dump folder, whose update and DLC are files put in it: each file's path in it, size and time. `None` when it cannot be listed or holds nothing.
+fn dump_stamp(dump: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut dirs = vec![dump.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d).ok()? {
+            let e = e.ok()?;
+            let (p, m) = (e.path(), e.metadata().ok()?); // of a link itself: never followed
+            if m.is_dir() {
+                dirs.push(p);
+            } else if e.file_name() != ".DS_Store" {
+                let rel = p.strip_prefix(dump).unwrap_or(&p).to_string_lossy();
+                out.push(format!("{rel}\t{}\t{}\n", m.len(), m.mtime()));
+            }
+        }
+    }
+    out.sort();
+    (!out.is_empty()).then(|| out.concat())
 }
 
 /// Stage 1 is about to read a container into `extract/`: what was there is no longer the file the stamp names.
@@ -385,13 +447,11 @@ pub const SHADER_RESTART_MIB: i64 = 2400;
 /// `why=` of the note `restart_for_shaders` leaves.
 pub const RESTART_WHY: &str = "memory between the rewrite and the shaders";
 
-/// `restart_for_shaders`: gives the rewrite's memory back before stage 3, when stage 3 would not fit in what is left. An allocator that keeps what the rewrite's threads
-/// freed (the CPython runtime did: ~3 GB, trap 71) cannot hand it back inside a process; here the same decision stays, because the rewrite's peak is still the number the
-/// ceiling is measured against: only a new process has it back. iOS cannot start the app again by itself, so the chain ends on purpose (`RESTART_RC`) after leaving
-/// `Documents/gameapp.continue`; the app notifies "Tap to continue the build", closes, and the next launch runs the same game's chain from stage 3 (the rewrite is in the
-/// cache, so it costs seconds). Only when ALL of these hold: the rewrite ran in this process, a device ceiling exists, less than `shader_restart_mib` is left, a new launch
-/// would have that much (the launch's available memory), the whole rewrite is cached (no loop: the next run rewrites nothing, so it never asks again) and stage 3 would
-/// really translate shaders. Returns true when the chain should end now.
+/// Gives the rewrite's memory back before stage 3, when stage 3 would not fit in what is left: only a new process has the rewrite's peak back (trap 71). iOS
+/// cannot start the app again by itself, so the chain ends on purpose (`RESTART_RC`) after leaving `Documents/gameapp.continue`; the app notifies "Tap to
+/// continue the build", and the next launch goes on from stage 3.
+/// Only when ALL of these hold: the rewrite ran in this process, a device ceiling exists, less than `shader_restart_mib` is left, a new launch would have that
+/// much, the whole rewrite is cached (or it would loop) and stage 3 would really translate shaders. Returns true when the chain should end now.
 pub fn restart_for_shaders(ctx: &Ctx, rewrote_here: bool, launch_available: u64) -> bool {
     if ctx.cfg.get_or("shader_restart", "1") == "0"
         || !rewrote_here
@@ -472,5 +532,37 @@ pub fn write_pipeline_boot(
             "stage 5: could not write {}: {e}",
             ctx.docs.pipeline_boot().display()
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note_killed_run;
+    use crate::ctx::Ctx;
+    use crate::log::MemLog;
+    use crate::testutil::{TempDir, write};
+    use std::sync::Arc;
+
+    #[test]
+    fn note_killed_run_reports_signal_instead_of_memory_kill() {
+        let d = TempDir::new("killed-sig");
+        let log = Arc::new(MemLog::default());
+        let ctx = Ctx::builder(d.path()).log(log.clone()).build();
+        write(
+            ctx.docs.killed(),
+            "game=ELDEN RING\nstage=stage 3\nsig=SIGBUS\n",
+        );
+        let note = note_killed_run(&ctx);
+        assert_eq!(note.get("sig").map(String::as_str), Some("SIGBUS"));
+        assert!(log.contains("SIGBUS"), "{:?}", log.lines());
+        assert!(!log.contains("memory kill"), "{:?}", log.lines());
+        assert!(!log.contains("no signal"), "{:?}", log.lines());
+
+        // Without sig=, the existing memory-kill wording stays.
+        let log2 = Arc::new(MemLog::default());
+        let ctx2 = Ctx::builder(d.path()).log(log2.clone()).build();
+        write(ctx2.docs.killed(), "game=ELDEN RING\nstage=stage 3\n");
+        note_killed_run(&ctx2);
+        assert!(log2.contains("memory kill"), "{:?}", log2.lines());
     }
 }

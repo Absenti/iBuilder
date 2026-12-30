@@ -1,17 +1,14 @@
 //! Paths that follow the app's containers.
 //!
 //! iOS gives the app a new data container (`/var/mobile/Containers/Data/Application/<UUID>/`) and a new bundle
-//! (`/var/containers/Bundle/Application/<UUID>/<Name>.app`) when the IPA is reinstalled or updated, and moves the contents of the data container along. A file the app wrote earlier with
-//! ABSOLUTE paths (`Documents/gameapp.config`: `framework_out`, `profile`, `romfs`, `extract_out`, `exe_dir`, `patched_dir`, `nup`, `shader_manifest`, `shader_packs` ...) then names a container
-//! that no longer exists, although every file it names is in the new one (device log: « boot-only: no built framework at '.../CA06A73C-.../Documents/DmGameProbe.framework/DmGameProbe' »).
+//! (`/var/containers/Bundle/Application/<UUID>/<Name>.app`) when the IPA is reinstalled or updated, and moves the data along. A file with ABSOLUTE paths
+//! (`Documents/gameapp.config`) then names a container that no longer exists.
 //!
-//! Two different rules, because the two roots are different things:
 //! * a path in the DATA container is rebased onto the CURRENT container: the files moved with it;
-//! * a path in the BUNDLE (`host_dylib`, an exported game's `framework_out`) is replaced by the CURRENT bundle's: the old bundle is gone, and its files are not data that moved, they are
-//!   whatever this install of the app ships.
+//! * a path in the BUNDLE (`host_dylib`, an exported game's `framework_out`) is replaced by the CURRENT bundle's.
 //!
-//! The current roots are derived from the directories the app hands the library (`documents_dir`, `bundle_dir`), never from the stale values. Only the container's own UUID differs between
-//! installs: `/var/...` and `/private/var/...` name the same place (iOS reports either), so two paths that differ only by that prefix are the same root and nothing is rewritten.
+//! The current roots come from the directories the app hands the library (`documents_dir`, `bundle_dir`), never from the stale values. `/var/...` and
+//! `/private/var/...` name the same place (iOS reports either): two paths that differ only by that prefix are the same root and nothing is rewritten.
 
 use crate::config::Config;
 use std::path::Path;

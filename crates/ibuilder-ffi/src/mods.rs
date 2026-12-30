@@ -1,13 +1,6 @@
-//! Mods and cheats, for the game sheet: `ibuilder-mods`' app side (list, switch, delete, import a .zip or a folder) behind five entry points. Nothing here applies a mod:
-//! exefs patches are applied by stage 2 of the chain, RomFS files and cheats at each boot, both reading the store these calls write
-//! (`Documents/games/<title id>/mods/<mod>/...` and `mods.tsv`).
-//!
-//! * [`ibuilder_mods_list`]          `mod TAB name TAB on TAB romfs files TAB code patch files TAB cheat files TAB bytes LF`, each followed by its
-//!   `patch TAB mod TAB block TAB on LF` and `cheat TAB mod TAB section TAB on LF` rows. Returns the length the whole text needs.
-//! * [`ibuilder_mods_set`]           `kind` is `mod`, `patch` or `cheat`; `name` is the block or section (NULL for a mod).
-//! * [`ibuilder_mods_delete`]        the mod's files and its rows of `mods.tsv`.
-//! * [`ibuilder_mods_import`]        a .zip file or a folder: 0 and `mod TAB name` / `kept TAB n` / `note TAB text` lines in `report`, or `IBUILDER_E_IO` and the reason.
-//! * [`ibuilder_mods_rebuild_needed`] 1 when the enabled mods' code patches differ from what the last build applied (`mods.applied`), else 0.
+//! Mods and cheats, for the game sheet: `ibuilder-mods`' app side (list, switch, delete, import a .zip or a folder; contract: `ibuilder.h`). Nothing here
+//! applies a mod: stage 2 applies the exefs patches, each boot the RomFS files and cheats, both reading the store these calls write (`Documents/games/<title
+//! id>/mods/<mod>/...` and `mods.tsv`).
 
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
@@ -203,4 +196,133 @@ pub unsafe extern "C" fn ibuilder_mods_build_ids(
         // SAFETY: `buf` is valid for `cap` bytes by contract.
         unsafe { fill(buf, cap, &ids) }
     })
+}
+
+fn format_file_conflicts(list: &[ibuilder_mods::FileConflict]) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let mut text = String::new();
+    for c in list {
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            clean(&c.winner),
+            clean(&c.loser),
+            c.count,
+            clean(&c.sample)
+        ));
+    }
+    text
+}
+
+/// Returns TSV lines `winner TAB loser TAB count TAB sample LF` for overlapping `romfs/` and `aoc/` files
+/// across enabled mods (first enabled mod wins). Uses the usual buf/cap protocol.
+///
+/// # Safety
+/// `docs` and `title_id` are NUL-terminated; `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_mods_file_conflicts(
+    docs: *const c_char,
+    title_id: *const c_char,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let (Some(docs), Some(tid)) = (unsafe { cstr(docs) }, unsafe { cstr(title_id) }) else {
+            return E_BAD_ARG;
+        };
+        if cap < 0 || (buf.is_null() && cap > 0) || !valid_tid(&tid) {
+            return E_BAD_ARG;
+        }
+        match ibuilder_mods::file_conflicts(Path::new(&docs), &tid) {
+            Ok(list) => {
+                let text = format_file_conflicts(&list);
+                // SAFETY: `buf` is valid for `cap` bytes by contract.
+                unsafe { fill(buf, cap, &text) }
+            }
+            Err(e) => {
+                set_error(format!("mods : {e}"));
+                E_IO
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+
+    #[test]
+    fn format_file_conflicts_emits_tsv_and_cleans_whitespace() {
+        let list = vec![
+            ibuilder_mods::FileConflict {
+                winner: "30fps".into(),
+                loser: "60fps\tmod".into(),
+                count: 3,
+                sample: "romfs/a\nb\rc.bin".into(),
+            },
+            ibuilder_mods::FileConflict {
+                winner: "alpha".into(),
+                loser: "beta".into(),
+                count: 1,
+                sample: "aoc/1/x.dat".into(),
+            },
+        ];
+        assert_eq!(
+            format_file_conflicts(&list),
+            "30fps\t60fps mod\t3\tromfs/a b c.bin\nalpha\tbeta\t1\taoc/1/x.dat\n"
+        );
+        assert_eq!(format_file_conflicts(&[]), "");
+    }
+
+    #[test]
+    fn ffi_file_conflicts_validates_args_and_uses_buf_cap() {
+        let docs = CString::new("/nonexistent-ibnx-b8-docs").unwrap();
+        let tid = CString::new("0100000000000001").unwrap();
+        let bad_tid = CString::new("bad").unwrap();
+        let mut buf = [0u8; 64];
+
+        // SAFETY: valid C strings and buffer pointers.
+        unsafe {
+            assert_eq!(
+                ibuilder_mods_file_conflicts(
+                    std::ptr::null(),
+                    tid.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as c_int,
+                ),
+                E_BAD_ARG
+            );
+            assert_eq!(
+                ibuilder_mods_file_conflicts(
+                    docs.as_ptr(),
+                    bad_tid.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as c_int,
+                ),
+                E_BAD_ARG
+            );
+            assert_eq!(
+                ibuilder_mods_file_conflicts(docs.as_ptr(), tid.as_ptr(), std::ptr::null_mut(), 4,),
+                E_BAD_ARG
+            );
+            assert_eq!(
+                ibuilder_mods_file_conflicts(
+                    docs.as_ptr(),
+                    tid.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    -1
+                ),
+                E_BAD_ARG
+            );
+            let n = ibuilder_mods_file_conflicts(
+                docs.as_ptr(),
+                tid.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len() as c_int,
+            );
+            assert_eq!(n, 0);
+            assert_eq!(CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(), "");
+        }
+    }
 }

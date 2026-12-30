@@ -32,9 +32,9 @@ struct ScheduleShaderWarmupIntent: AppIntent {
         guard ShaderPrep.shared.scheduleOvernightWarmup() else {
             return .result(dialog: "iOS n'a pas accepté la planification (voir Réglages › Général › Actualiser en arrière-plan).")
         }
-        return .result(dialog: ShaderPrep.shared.queue.isEmpty
-            ? "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page."
-            : "Préparation des shaders planifiée pendant la charge (iOS décide du moment).")
+        return .result(dialog: ShaderPrep.shared.hasGamesWaiting
+            ? "Préparation des shaders planifiée pendant la charge (iOS décide du moment)."
+            : "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page.")
     }
 }
 
@@ -49,8 +49,7 @@ struct ExportActiveGameIntent: AppIntent {
         let name: String? = await Task.detached(priority: .utility) { () -> String? in
             guard let id = IPAExport.exportableGameId() else { return nil }
             let text = try? String(contentsOf: Engine.gameDir(id).appendingPathComponent("name.txt"), encoding: .utf8)
-            let n = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return n.isEmpty ? id : n
+            return GameTitleFormatter.validCachedTitle(text) ?? id
         }.value
         if let name {
             return .result(dialog: "« \(name) » est prêt à être exporté en IPA dans iBuilderNX.")

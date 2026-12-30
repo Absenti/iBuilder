@@ -6,15 +6,8 @@ import Foundation
 struct CloudSaveSyncReport: Equatable, Codable, Sendable {
     static let waitMs: Int32 = 60_000
 
-    /// Whether a resolved cloud-saves folder turns sync on (`nil`, empty, or `"0"` is off).
-    static func syncEnabled(_ folder: String?) -> Bool {
-        guard let folder, !folder.isEmpty, folder != "0" else { return false }
-        return true
-    }
-
     var sync = false
     var conflict = false
-    var sameTitle = true
     /// `1` read, `0` no save there, `-1` not read in time / unavailable.
     var cloud = 0
     var localHash = ""
@@ -38,7 +31,6 @@ struct CloudSaveSyncReport: Equatable, Codable, Sendable {
         func date(_ k: String) -> Date { Date(timeIntervalSince1970: Double(f[k] ?? "0") ?? 0) }
         sync = s == "1"
         conflict = c == "1"
-        sameTitle = f["sametitle"] != "0"
         cloud = cl
         localHash = text("local")
         cloudHash = text("chash")
@@ -66,6 +58,9 @@ struct CloudSaveSyncReport: Equatable, Codable, Sendable {
         if r.conflict { return r.cloud == 0 ? .missing : .choose }
         return .play("ask")
     }
+
+    /// The save was erased on this device (in the game, or by a new blank profile) and the cloud still has the one last synced: there is no local date or size to show.
+    var localErased: Bool { conflict && cloud > 0 && localSize == 0 && localSaved.timeIntervalSince1970 == 0 }
 
     var localChoice: String { "local:" + (cloudHash.isEmpty ? "none" : cloudHash) }
     var cloudChoice: String { "cloud:" + cloudHash }
@@ -296,15 +291,6 @@ enum CloudSavesBookmark {
         postStateDidChange()
     }
 
-    static func hasBlankStart(titleID: String, user: Int = 1) -> Bool {
-        let tid = CloudSaveAccountLogic.key(titleID: titleID, user: user)
-        guard !tid.isEmpty else { return false }
-        lock.lock()
-        let present = readBlankStartsLocked().contains(tid)
-        lock.unlock()
-        return present
-    }
-
     /// The player put another save on this device (a restore, an import): it is the one the next launch plays. The blank start is over, and a
     /// « Garder iCloud » picked before is withdrawn: applied now, it would replace the save just put back.  `user`: the account that got the save.
     static func clearBlankStart(titleID: String, user: Int = 1) {
@@ -334,6 +320,23 @@ enum CloudSavesBookmark {
         let conflict = readPendingConflictsLocked()[tid]
         lock.unlock()
         return conflict
+    }
+
+    /// Returns unresolved iCloud sync conflicts across accounts `1...AccountUsersLogic.maxUsers`, ordered by account slot.
+    static func pendingConflicts(for titleID: String, excludingUser: Int? = nil) -> [(user: Int, conflict: PendingConflict)] {
+        let base = CloudSaveAccountLogic.key(titleID: titleID, user: 1)
+        guard !base.isEmpty else { return [] }
+        lock.lock()
+        let conflicts = readPendingConflictsLocked()
+        lock.unlock()
+        var out: [(user: Int, conflict: PendingConflict)] = []
+        for slot in 1...AccountUsersLogic.maxUsers where slot != excludingUser {
+            let key = CloudSaveAccountLogic.key(titleID: base, user: slot)
+            if let conflict = conflicts[key] {
+                out.append((user: slot, conflict: conflict))
+            }
+        }
+        return out
     }
 
     /// Persists an unresolved conflict from a `CloudSaveSyncReport`, or clears any stale conflict when the report
@@ -416,17 +419,6 @@ enum CloudSavesBookmark {
         return value
     }
 
-    static func clearPendingChoice(for titleID: String, user: Int? = nil) {
-        let tid = recordKey(titleID, user: user)
-        guard !tid.isEmpty else { return }
-        lock.lock()
-        var choices = readPendingChoicesLocked()
-        let changed = choices.removeValue(forKey: tid) != nil
-        if changed { writePendingChoicesLocked(choices) }
-        lock.unlock()
-        if changed { postStateDidChange() }
-    }
-
     /// Probes the loaded host (`save_sync_report_user`) for `titleID` against the configured iCloud folder
     /// and updates the stored conflict state. Blocking: call off main thread.
     @discardableResult
@@ -447,14 +439,12 @@ enum CloudSavesBookmark {
 
     /// Computes `(name, value)` pairs for `DM_SAVE_SYNC` and `DM_SAVE_SYNC_CHOICE` to be applied by
     /// `ChainRunner` before booting a game (`nil` value means unset). Respects an explicit external `DM_SAVE_SYNC`.
-    /// When `titleID` is provided, also applies any per-title one-shot conflict choice (`setOneShotChoice`, consumed when
-    /// `consumeOneShot` is true) or blank-start offline marker (`markBlankStart`). The marker holds until the new game has a save of its own:
+    /// When `titleID` is provided, also applies any per-title one-shot conflict choice (`setOneShotChoice`, consumed later by
+    /// `consumeChoice(for:)` once the launch actually boots) or blank-start offline marker (`markBlankStart`). The marker holds until the new game has a save of its own:
     /// a first session quit before its first save would otherwise get the old one back from iCloud at the second launch.
     static func launchEnvironment(
         externalSaveSyncPresent: Bool,
-        choiceOverride: String? = nil,
-        titleID: String? = nil,
-        consumeOneShot: Bool = true
+        titleID: String? = nil
     ) -> [(String, String?)] {
         var ops: [(String, String?)] = []
         lock.lock()
@@ -479,24 +469,17 @@ enum CloudSavesBookmark {
                 }
             }
         }
-        let explicit = (choiceOverride?.isEmpty == false) ? choiceOverride : nil
         var perTitleChoice: String?
         var blankStart = false
-        var consumedChoice = false
-        if explicit == nil, let rawTitleID = titleID {
+        if let rawTitleID = titleID {
             let user = playedUser(rawTitleID)
             let tid = CloudSaveAccountLogic.key(titleID: rawTitleID, user: user)
             if !tid.isEmpty {
                 var checkBlank = false
                 lock.lock()
-                var choices = readPendingChoicesLocked()
+                let choices = readPendingChoicesLocked()
                 if let queued = choices[tid], !queued.isEmpty {
                     perTitleChoice = queued
-                    if consumeOneShot {
-                        choices.removeValue(forKey: tid)
-                        writePendingChoicesLocked(choices)
-                        consumedChoice = true
-                    }
                 } else if readBlankStartsLocked().contains(tid) {
                     checkBlank = true
                 }
@@ -518,15 +501,12 @@ enum CloudSavesBookmark {
                     }
                     lock.unlock()
                 }
-                if consumedChoice, let c = perTitleChoice {
-                    let kind = c.split(separator: ":", maxSplits: 1).first.map(String.init) ?? c
-                    RunJournal.app("sync iCloud (DMSYNC1) : choix unique appliqué pour \(tid) (\(kind))")
-                } else if blankStart {
+                if blankStart {
                     RunJournal.app("sync iCloud (DMSYNC1) : lancement hors-ligne pour \(tid) (nouvelle sauvegarde vide)")
                 }
             }
         }
-        let choice = explicit ?? perTitleChoice ?? (choiceMode.isEmpty ? nil : choiceMode)
+        let choice = perTitleChoice ?? (choiceMode.isEmpty ? nil : choiceMode)
         ops.append(("DM_SAVE_SYNC_CHOICE", (choice?.isEmpty == false) ? choice : nil))
         return ops
     }
@@ -561,13 +541,33 @@ enum CloudSavesBookmark {
         return choice
     }
 
-    /// The player's Quit, before the host goes: the only moment its report can be asked for (no host is loaded before a boot, and a torn down one
-    /// answers nothing), and the game's own save mount is long over. Only when the sync asks instead of choosing. Blocking: off the main thread.
+    /// The player's Quit (or background flush before swipe-close), before the host goes: the only moment its report can be asked for
+    /// (no host is loaded before a boot, and a torn down one answers nothing), and the game's own save mount is long over.
+    /// Probes the booted account first and then every other account slot that has a save folder or `.sync` sidecar, within `waitMs` total.
+    /// Only when the sync asks instead of choosing. Blocking: off the main thread.
     static func recordConflictBeforeTeardown(waitMs: Int32 = 3_000) {
-        guard let titleID = titleToProbe else { return }
-        // the account the game runs with, not the one a setting changed since would give it
-        lock.lock(); let slot = bootedUser; lock.unlock()
-        _ = probeAndRecordConflict(saveDir: Saves.liveSave(titleID, user: slot).path, titleID: titleID, userSlot: Int32(slot - 1), waitMs: waitMs)
+        guard waitMs > 0, ibuilder_host_torn_down() == 0, let titleID = titleToProbe else { return }
+        // the account the game runs with first, not the one a setting changed since would give it
+        lock.lock(); let primary = bootedUser; lock.unlock()
+        let fm = FileManager.default
+        var slots: [Int] = []
+        if (1...AccountUsersLogic.maxUsers).contains(primary) {
+            slots.append(primary)
+        }
+        for slot in 1...AccountUsersLogic.maxUsers where slot != primary {
+            let savePath = Saves.liveSave(titleID, user: slot).path
+            if fm.fileExists(atPath: savePath) || fm.fileExists(atPath: savePath + ".sync") {
+                slots.append(slot)
+            }
+        }
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(waitMs) &* 1_000_000
+        for slot in slots {
+            guard ibuilder_host_torn_down() == 0 else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard nowNs < deadlineNs else { return }
+            let remainingMs = Int32(min(Int64(waitMs), max(1, Int64((deadlineNs - nowNs) / 1_000_000))))
+            _ = probeAndRecordConflict(saveDir: Saves.liveSave(titleID, user: slot).path, titleID: titleID, userSlot: Int32(slot - 1), waitMs: remainingMs)
+        }
     }
 
     /// The booted game, when its sync asks instead of choosing: only then can a conflict be left without an answer.

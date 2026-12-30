@@ -34,7 +34,7 @@ fragment vk_014251df2ae73ef9_out vk_014251df2ae73ef9(vk_014251df2ae73ef9_in in [
 {
     vk_014251df2ae73ef9_out out = {};
     float4 acc = float4(0.0);
-    for (int i = 0; i < 20; i++)
+    for (int i = 0; i < 20; i = int(uint(i) + uint(1)))
     {
         acc += (spvDescriptorSet0.a[i].sample(spvDescriptorSet0.s, in.uv) + b[i].sample(spvDescriptorSet0.s, in.uv));
     }

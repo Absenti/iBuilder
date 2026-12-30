@@ -162,13 +162,16 @@ fn split_cheat_sections(text: &str) -> Vec<String> {
     sections
 }
 
-fn load_main_image(bytes: Vec<u8>) -> Vec<u8> {
+/// The module image and where its `.text` ends (a file that is no NSO is taken as text only).
+fn load_main_image(bytes: Vec<u8>) -> (Vec<u8>, usize) {
     if bytes.starts_with(b"NSO0")
         && let Ok(m) = ibuilder_nso::load(&bytes, "main")
     {
-        return m.image;
+        let text_end = m.text_end() as usize;
+        return (m.image, text_end);
     }
-    bytes
+    let text_end = bytes.len();
+    (bytes, text_end)
 }
 
 fn normalize_bid16(raw: &str) -> Option<String> {
@@ -193,6 +196,18 @@ fn read_current_main_bid(docs: &Path, tid: &str) -> Option<String> {
     None
 }
 
+/// The `main` build ids of a collection's other programs (`chain::record_build_ids`): their cheat files are for this game as it is, the engine picking
+/// the file by the build id of the program that runs.
+fn read_program_main_bids(docs: &Path, tid: &str) -> Vec<String> {
+    let text =
+        fs::read_to_string(game_dir(docs, tid).join(crate::BUILD_IDS_NAME)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(module, _)| module.starts_with("program/") && module.ends_with("/main"))
+        .filter_map(|(_, bid)| normalize_bid16(bid))
+        .collect()
+}
+
 fn nso_bid16_matches(bytes: &[u8], cur_bid: &str) -> bool {
     let Some(bid) = crate::nso::nso_build_id(bytes) else {
         return false;
@@ -200,7 +215,7 @@ fn nso_bid16_matches(bytes: &[u8], cur_bid: &str) -> bool {
     normalize_bid16(&pyfmt::hex_upper(bid)).as_deref() == Some(cur_bid)
 }
 
-fn find_current_main_image(docs: &Path, tid: &str, cur_bid: &str) -> Option<Vec<u8>> {
+fn find_current_main_image(docs: &Path, tid: &str, cur_bid: &str) -> Option<(Vec<u8>, usize)> {
     let gdir = game_dir(docs, tid);
     let candidates = [
         gdir.join("ExeFS/main"),
@@ -235,42 +250,18 @@ fn os(e: std::io::Error, p: &Path) -> ModsError {
 /// `<id>.origin.tsv` (name in the joined file, mod, name in the mod's file, for the in-game menu to write a toggle back to `mods.tsv`). Returns the folder, or
 /// `None` when there is nothing to run.
 pub fn write_cheats_folder(docs: &Path, tid: &str, log: Log) -> Result<Option<PathBuf>> {
-    write_cheats_folder_with_relocation(docs, tid, None, None, None, log)
-}
-
-/// Like [`write_cheats_folder`], but when `current_main_bid`, `ref_main_img`, and `cur_main_img` are all `Some`, relocates mismatched `Main`-relative cheat
-/// files from enabled mods that do not already provide an exact `<current_main_bid>.txt`.
-pub fn write_cheats_folder_with_relocation(
-    docs: &Path,
-    tid: &str,
-    current_main_bid: Option<&str>,
-    ref_main_img: Option<&[u8]>,
-    cur_main_img: Option<&[u8]>,
-    log: Log,
-) -> Result<Option<PathBuf>> {
-    write_cheats_folder_inner(
-        docs,
-        tid,
-        current_main_bid,
-        ref_main_img,
-        cur_main_img,
-        false,
-        log,
-    )
+    write_cheats_folder_inner(docs, tid, None, log)
 }
 
 fn write_cheats_folder_inner(
     docs: &Path,
     tid: &str,
     current_main_bid: Option<&str>,
-    ref_main_img: Option<&[u8]>,
-    cur_main_img: Option<&[u8]>,
-    lazy_load_cur_img: bool,
     log: Log,
 ) -> Result<Option<PathBuf>> {
     let state = read_state(&game_dir(docs, tid).join(STATE_NAME))?;
     let cur_bid = current_main_bid.and_then(normalize_bid16);
-    let mut lazy_cur_img: Option<Option<Vec<u8>>> = None;
+    let mut lazy_cur_img: Option<Option<(Vec<u8>, usize)>> = None;
     let mut by_bid: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let push_part = |by_bid: &mut Vec<(String, Vec<(String, String)>)>,
                      bid: String,
@@ -283,6 +274,7 @@ fn write_cheats_folder_inner(
     };
     // what became of each cheat file (the mods sheet's badges): mod, file, its build id, status, sections kept, sections set aside
     let mut report: Vec<String> = Vec::new();
+    let programs = read_program_main_bids(docs, tid);
     for m in enabled_mods(docs, tid)? {
         let base = mods_dir(docs, tid).join(&m).join("cheats");
         let rels = if base.is_dir() { files(&base) } else { vec![] };
@@ -300,9 +292,10 @@ fn write_cheats_folder_inner(
             let path = base.join(&rel);
             let raw = fs::read(&path).map_err(|e| os(e, &path))?;
             let text = normalize_cheat_text(&String::from_utf8_lossy(&raw));
+            let of_program = programs.contains(&bid);
             let mut status = match cur_bid.as_deref() {
                 None => "unknown-build",
-                Some(cb) if cb == bid => "exact",
+                Some(cb) if cb == bid || of_program => "exact",
                 Some(_) if has_exact_cur_bid => "other-build",
                 Some(_) => "no-reference",
             };
@@ -314,89 +307,93 @@ fn write_cheats_folder_inner(
             if let Some(cb) = cur_bid.as_deref()
                 && bid != cb
                 && !has_exact_cur_bid
+                && !of_program
             {
                 let per_bid_ref = game_dir(docs, tid)
                     .join(crate::MODS_REF_DIR)
                     .join(format!("{bid}.bin"));
-                let loaded_ref = fs::read(&per_bid_ref).ok().map(load_main_image);
-                let ref_img = loaded_ref.as_deref().or(ref_main_img);
-                if let Some(ref_img) = ref_img {
-                    let resolved_cur_img = if let Some(img) = cur_main_img {
-                        Some(img)
-                    } else if lazy_load_cur_img {
-                        lazy_cur_img
-                            .get_or_insert_with(|| find_current_main_image(docs, tid, cb))
-                            .as_deref()
-                    } else {
-                        None
-                    };
-                    if let Some(cur_img) = resolved_cur_img {
-                        let mut relocated = 0usize;
-                        let mut ambiguous = 0usize;
-                        let mut missing = 0usize;
-                        let mut emitted_sections = Vec::new();
-                        let reports = crate::cheat_anchor::relocate_cheat_sections(
-                            &sections, ref_img, cur_img, cb,
-                        );
-                        for (sec, rep) in sections.iter().zip(reports) {
-                            let mut sec_reloc = 0usize;
-                            let mut sec_ambig = 0usize;
-                            let mut sec_miss = 0usize;
-                            for o in &rep.outcomes {
-                                match o {
-                                    crate::cheat_anchor::SiteOutcome::Relocated { .. } => {
-                                        sec_reloc += 1
-                                    }
-                                    crate::cheat_anchor::SiteOutcome::Ambiguous { .. } => {
-                                        sec_ambig += 1
-                                    }
-                                    crate::cheat_anchor::SiteOutcome::NotFound { .. } => {
-                                        sec_miss += 1
-                                    }
-                                    crate::cheat_anchor::SiteOutcome::SkippedNonAddressForm => {}
+                if let Some((ref_img, ref_end)) = fs::read(&per_bid_ref).ok().map(load_main_image)
+                    && let Some((cur_img, cur_end)) = lazy_cur_img
+                        .get_or_insert_with(|| find_current_main_image(docs, tid, cb))
+                        .as_ref()
+                {
+                    let mut relocated = 0usize;
+                    let mut ambiguous = 0usize;
+                    let mut missing = 0usize;
+                    let mut emitted_sections = Vec::new();
+                    // every other section of a file may count on its {Master} code
+                    let mut master_failed = false;
+                    let reports = crate::cheat_anchor::relocate_cheat_sections(
+                        &sections,
+                        &ref_img,
+                        cur_img,
+                        cb,
+                        (ref_end, *cur_end),
+                    );
+                    for (sec, rep) in sections.iter().zip(reports) {
+                        let mut sec_reloc = 0usize;
+                        let mut sec_ambig = 0usize;
+                        let mut sec_miss = 0usize;
+                        for o in &rep.outcomes {
+                            match o {
+                                crate::cheat_anchor::SiteOutcome::Relocated { .. } => {
+                                    sec_reloc += 1
                                 }
-                            }
-                            sec_miss += rep.unrelocatable_main;
-                            relocated += sec_reloc;
-                            ambiguous += sec_ambig;
-                            missing += sec_miss;
-                            let is_master = sec
-                                .split('\n')
-                                .next()
-                                .is_some_and(|l| master_line(l).is_some());
-                            // Never emit a section with any Ambiguous, NotFound, or unrelocatable
-                            // Main-relative opcode into `<cur_bid>.txt` to prevent stale old-build
-                            // offsets from corrupting guest memory.
-                            // A `{Master}` block with only non-Main opcodes (register/heap setup) or
-                            // relocated sites is emitted whenever it has no failed site.
-                            if (sec_reloc > 0 || is_master) && sec_ambig == 0 && sec_miss == 0 {
-                                emitted_sections
-                                    .push(rep.relocated_text.trim_end_matches('\n').to_string());
-                            } else if sec_ambig > 0
-                                || sec_miss > 0
-                                || (!is_master && crate::cheat_anchor::section_has_code(sec))
-                            {
-                                // C2-G-1.17: count every non-emitted section that holds real cheat
-                                // code (ignoring header-only / separator sections) as set aside so
-                                // the user is informed instead of silently losing cheats.
-                                set_aside += 1;
+                                crate::cheat_anchor::SiteOutcome::Ambiguous { .. } => {
+                                    sec_ambig += 1
+                                }
+                                crate::cheat_anchor::SiteOutcome::NotFound { .. } => sec_miss += 1,
+                                crate::cheat_anchor::SiteOutcome::SkippedNonAddressForm => {}
                             }
                         }
-                        status = "relocated";
-                        kept = emitted_sections.len();
-                        if !emitted_sections.is_empty() {
-                            push_part(
-                                &mut by_bid,
-                                cb.to_string(),
-                                m.clone(),
-                                emitted_sections.join("\n"),
-                            );
+                        sec_miss += rep.unrelocatable_main;
+                        relocated += sec_reloc;
+                        ambiguous += sec_ambig;
+                        missing += sec_miss;
+                        let is_master = sec
+                            .split('\n')
+                            .next()
+                            .is_some_and(|l| master_line(l).is_some());
+                        master_failed |= is_master && (sec_ambig > 0 || sec_miss > 0);
+                        // Never emit a section with any Ambiguous, NotFound, or unrelocatable
+                        // Main-relative opcode into `<cur_bid>.txt` to prevent stale old-build
+                        // offsets from corrupting guest memory.
+                        // A `{Master}` block with only non-Main opcodes (register/heap setup) or
+                        // relocated sites is emitted whenever it has no failed site.
+                        if (sec_reloc > 0 || is_master) && sec_ambig == 0 && sec_miss == 0 {
+                            emitted_sections
+                                .push(rep.relocated_text.trim_end_matches('\n').to_string());
+                        } else if sec_ambig > 0
+                            || sec_miss > 0
+                            || (!is_master && crate::cheat_anchor::section_has_code(sec))
+                        {
+                            // C2-G-1.17: count every non-emitted section that holds real cheat
+                            // code (ignoring header-only / separator sections) as set aside so
+                            // the user is informed instead of silently losing cheats.
+                            set_aside += 1;
                         }
-                        if relocated > 0 || ambiguous > 0 || missing > 0 {
-                            log(&format!(
-                                "mods: relocated {relocated} cheat site(s) from {bid} -> {cb} ({ambiguous} ambiguous, {missing} missing)"
-                            ));
-                        }
+                    }
+                    if master_failed {
+                        emitted_sections.clear();
+                        set_aside = sections
+                            .iter()
+                            .filter(|s| crate::cheat_anchor::section_has_code(s))
+                            .count();
+                    }
+                    status = "relocated";
+                    kept = emitted_sections.len();
+                    if !emitted_sections.is_empty() {
+                        push_part(
+                            &mut by_bid,
+                            cb.to_string(),
+                            m.clone(),
+                            emitted_sections.join("\n"),
+                        );
+                    }
+                    if relocated > 0 || ambiguous > 0 || missing > 0 {
+                        log(&format!(
+                            "mods: relocated {relocated} cheat site(s) from {bid} -> {cb} ({ambiguous} ambiguous, {missing} missing)"
+                        ));
                     }
                 }
             }
@@ -557,7 +554,7 @@ pub fn apply_boot(
                     .collect::<Vec<_>>()
                     .join(":");
                 env.set(&var, &v);
-                out.push((var.clone(), v));
+                out.push((var, v));
                 log(&format!(
                     "mods: AOC overlay {idx}: {} mod(s) read before DLC #{idx}",
                     aoc_dirs.len()
@@ -565,8 +562,7 @@ pub fn apply_boot(
             }
         }
         let cur_bid = read_current_main_bid(docs, tid);
-        if let Some(folder) =
-            write_cheats_folder_inner(docs, tid, cur_bid.as_deref(), None, None, true, log)?
+        if let Some(folder) = write_cheats_folder_inner(docs, tid, cur_bid.as_deref(), log)?
             && env.get("DM_CHEATS").is_none()
         {
             let v = folder.to_string_lossy().into_owned();
@@ -670,17 +666,20 @@ mod tests {
         cur_img.extend_from_slice(&enc_words(&new_fn));
         cur_img.resize(0x100, 0);
 
-        let mut logs = Vec::new();
-        let out = write_cheats_folder_with_relocation(
-            &root,
-            tid,
-            Some(cur_bid),
-            Some(&ref_img),
-            Some(&cur_img),
-            &mut |l| logs.push(l.to_string()),
+        let ref_dir = gdir.join(crate::MODS_REF_DIR);
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join(format!("{old_bid}.bin")), &ref_img).unwrap();
+        fs::write(
+            ref_dir.join(format!("{cur_bid}.bin")),
+            build_test_nso(&cur_img, cur_bid),
         )
-        .unwrap()
-        .expect("cheats-run folder should be created");
+        .unwrap();
+
+        let mut logs = Vec::new();
+        let out =
+            write_cheats_folder_inner(&root, tid, Some(cur_bid), &mut |l| logs.push(l.to_string()))
+                .unwrap()
+                .expect("cheats-run folder should be created");
 
         let relocated_txt = fs::read_to_string(out.join(format!("{cur_bid}.txt"))).unwrap();
         assert_eq!(
@@ -907,16 +906,18 @@ mod tests {
         cur_img.extend_from_slice(&enc_words(&new_fn));
         cur_img.resize(0x100, 0);
 
-        let out = write_cheats_folder_with_relocation(
-            &root,
-            tid,
-            Some(full_bid),
-            Some(&ref_img),
-            Some(&cur_img),
-            &mut |_| {},
+        let ref_dir = gdir.join(crate::MODS_REF_DIR);
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join(format!("{old_bid}.bin")), &ref_img).unwrap();
+        fs::write(
+            ref_dir.join(format!("{short_bid}.bin")),
+            build_test_nso(&cur_img, short_bid),
         )
-        .unwrap()
-        .expect("cheats-run folder should be created");
+        .unwrap();
+
+        let out = write_cheats_folder_inner(&root, tid, Some(full_bid), &mut |_| {})
+            .unwrap()
+            .expect("cheats-run folder should be created");
         assert!(
             out.join(format!("{short_bid}.txt")).is_file(),
             "relocated cheat file must be named with 16 uppercase hex digits"
@@ -969,7 +970,7 @@ mod tests {
 
         let old_bid = "1111222233334444";
         let cur_bid = "AAAABBBBCCCCDDDD";
-        // Case 1: leading non-address {Master Code} + relocatable [60 FPS] + trailing broken {Broken Master}
+        // Case 1: leading non-address {Master Code} + relocatable [60 FPS] + trailing broken [Broken]
         fs::write(
             cheat_dir.join(format!("{old_bid}.txt")),
             concat!(
@@ -979,7 +980,7 @@ mod tests {
                 "04000000 00000030 52800780\n",
                 "[60 FPS]\n",
                 "04000000 00000030 52800780\n",
-                "{Broken Master}\n",
+                "[Broken]\n",
                 "04000000 00000090 52800780\n",
             ),
         )
@@ -1024,16 +1025,18 @@ mod tests {
         cur_img.extend_from_slice(&enc_words(&new_fn));
         cur_img.resize(0x100, 0);
 
-        let out = write_cheats_folder_with_relocation(
-            &root,
-            tid,
-            Some(cur_bid),
-            Some(&ref_img),
-            Some(&cur_img),
-            &mut |_| {},
+        let ref_dir = gdir.join(crate::MODS_REF_DIR);
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join(format!("{old_bid}.bin")), &ref_img).unwrap();
+        fs::write(
+            ref_dir.join(format!("{cur_bid}.bin")),
+            build_test_nso(&cur_img, cur_bid),
         )
-        .unwrap()
-        .expect("cheats-run folder should be created");
+        .unwrap();
+
+        let out = write_cheats_folder_inner(&root, tid, Some(cur_bid), &mut |_| {})
+            .unwrap()
+            .expect("cheats-run folder should be created");
 
         let relocated_txt = fs::read_to_string(out.join(format!("{cur_bid}.txt"))).unwrap();
         assert_eq!(
@@ -1048,8 +1051,8 @@ mod tests {
             )
         );
         assert!(
-            !relocated_txt.contains("Broken Master") && !relocated_txt.contains("00000090"),
-            "failed {{Master}} block must be set aside without poisoning [60 FPS]: {relocated_txt}"
+            !relocated_txt.contains("[Broken]") && !relocated_txt.contains("00000090"),
+            "failed block must be set aside without poisoning [60 FPS]: {relocated_txt}"
         );
         let enabled = fs::read_to_string(out.join(format!("{cur_bid}.enabled"))).unwrap();
         assert_eq!(enabled, "60 FPS\n");
@@ -1060,7 +1063,7 @@ mod tests {
         assert_eq!(
             (row[3], row[4], row[5]),
             ("relocated", "3", "1"),
-            "3 kept (2 master + 1 toggle), 1 broken master set aside: {report}"
+            "3 kept (2 master + 1 toggle), 1 broken section set aside: {report}"
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -1088,7 +1091,7 @@ mod tests {
         fs::write(
             cheat_dir.join(format!("{old_bid}.txt")),
             concat!(
-                "{Master Ptr}\n",
+                "[Ptr]\n",
                 "580F0000 00000030\n",
                 "640F0000 00000000 00000001\n",
                 "{Master Heap}\n",
@@ -1131,15 +1134,19 @@ mod tests {
         cur_img.extend_from_slice(&enc_words(&new_fn));
         cur_img.resize(0x100, 0);
 
-        let mut logs = Vec::new();
-        let out = write_cheats_folder_with_relocation(
-            &root,
-            tid,
-            Some(cur_bid),
-            Some(&ref_img),
-            Some(&cur_img),
-            &mut |line| logs.push(line.to_string()),
+        let ref_dir = gdir.join(crate::MODS_REF_DIR);
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join(format!("{old_bid}.bin")), &ref_img).unwrap();
+        fs::write(
+            ref_dir.join(format!("{cur_bid}.bin")),
+            build_test_nso(&cur_img, cur_bid),
         )
+        .unwrap();
+
+        let mut logs = Vec::new();
+        let out = write_cheats_folder_inner(&root, tid, Some(cur_bid), &mut |line| {
+            logs.push(line.to_string())
+        })
         .unwrap()
         .expect("cheats-run folder should be created");
 
@@ -1156,7 +1163,7 @@ mod tests {
         );
         assert!(
             !relocated_txt.contains("580F0000")
-                && !relocated_txt.contains("Master Ptr")
+                && !relocated_txt.contains("[Ptr]")
                 && !relocated_txt.contains("Mixed Toggle"),
             "sections with unrelocatable Main opcodes must not be emitted: {relocated_txt}"
         );
@@ -1165,7 +1172,7 @@ mod tests {
         assert_eq!(
             (row[3], row[4], row[5]),
             ("relocated", "2", "2"),
-            "2 kept (Master Heap + 60 FPS), 2 set aside (Master Ptr + Mixed Toggle): {report}"
+            "2 kept (Master Heap + 60 FPS), 2 set aside (Ptr + Mixed Toggle): {report}"
         );
         assert!(
             logs.iter().any(|l| l.contains("2 missing")),
@@ -1208,12 +1215,12 @@ mod tests {
         )
         .unwrap();
         let img = find_current_main_image(&root, tid, cur_bid).unwrap();
-        assert_eq!(&img[..0x40], &global_img[..]);
+        assert_eq!(&img.0[..0x40], &global_img[..]);
 
         // gdir/ExeFS/main with matching build ID wins over global extract/ExeFS/main.
         fs::write(gdir.join("ExeFS/main"), build_test_nso(&gdir_img, cur_bid)).unwrap();
         let img = find_current_main_image(&root, tid, cur_bid).unwrap();
-        assert_eq!(&img[..0x40], &gdir_img[..]);
+        assert_eq!(&img.0[..0x40], &gdir_img[..]);
 
         // gdir/ExeFS/main with mismatched build ID is skipped and falls back to matching global.
         fs::write(
@@ -1222,7 +1229,7 @@ mod tests {
         )
         .unwrap();
         let img = find_current_main_image(&root, tid, cur_bid).unwrap();
-        assert_eq!(&img[..0x40], &global_img[..]);
+        assert_eq!(&img.0[..0x40], &global_img[..]);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1293,7 +1300,7 @@ mod tests {
         )
         .unwrap();
         let img = find_current_main_image(&root, tid, cur_bid).unwrap();
-        assert_eq!(&img[..0x40], &ref_img[..]);
+        assert_eq!(&img.0[..0x40], &ref_img[..]);
 
         let _ = fs::remove_dir_all(&root);
     }

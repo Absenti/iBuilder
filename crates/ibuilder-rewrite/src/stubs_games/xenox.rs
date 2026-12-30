@@ -2,14 +2,13 @@
 //! speed once per update; the stub multiplies the loaded gain by the game's own 30 Hz elapsed-time ratio. (Its `CUTS` / `MATCH_CUTS` are data, in `tables.rs`.)
 //! The rule has `fps_required`: native engine frame targets stay off unless the stub installs every correction (`ctx.fps_ready`).
 
-use crate::fde::{Rel, try_got_values};
-use crate::matching::{Image, MatchError};
+use crate::detect::monolith::locate_interval_setter;
+use crate::matching::{Image, MatchError, adrp_of, scan_words};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{self, b, ldrx};
-use ibuilder_a64::bits::{adrp_page, rd32, sx};
-use std::collections::HashMap;
+use ibuilder_a64::bits::{rd32, sx};
 
 pub static PORT: GamePort = GamePort {
     profile: "0100453019AA8000",
@@ -27,29 +26,11 @@ pub static PORT: GamePort = GamePort {
     )],
 };
 
-const RET: u32 = 0xd65f03c0;
-
 fn bl_target(w: u32, pc: i64) -> Option<i64> {
     if (w & 0xfc00_0000) != 0x9400_0000 {
         return None;
     }
     Some(pc + (sx(w & 0x03ff_ffff, 26) << 2))
-}
-
-fn adrp(w: u32, pc: i64) -> Option<(u32, i64)> {
-    if (w & 0x9f00_0000) != 0x9000_0000 {
-        None
-    } else {
-        Some((w & 31, adrp_page(w, pc)))
-    }
-}
-
-fn ldr64(w: u32) -> Option<(u32, u32, i64)> {
-    if (w & 0xffc0_0000) == 0xf940_0000 {
-        Some((w & 31, (w >> 5) & 31, (((w >> 10) & 0xfff) * 8) as i64))
-    } else {
-        None
-    }
 }
 
 fn adrp_add(img: &[u8], pc: i64) -> Option<i64> {
@@ -58,7 +39,7 @@ fn adrp_add(img: &[u8], pc: i64) -> Option<i64> {
     }
     let w0 = rd32(img, pc as usize);
     let w1 = rd32(img, pc as usize + 4);
-    let (rd0, page) = adrp(w0, pc)?;
+    let (rd0, page) = adrp_of(w0, pc)?;
     if (w1 & 0xffc0_0000) != 0x9100_0000 {
         return None;
     }
@@ -70,185 +51,8 @@ fn adrp_add(img: &[u8], pc: i64) -> Option<i64> {
     Some(page + ((w1 >> 10) & 0xfff) as i64)
 }
 
-#[derive(Clone, PartialEq)]
-enum Val {
-    Page(i64),
-    Address(i64),
-    Read(i64),
-    Input,
-}
-
-fn setter_fields(module: &Image, start: i64, relocations: &Rel) -> Result<(i64, i64), MatchError> {
-    let mut values: HashMap<u32, Val> = HashMap::new();
-    let mut writes: Vec<(i64, Option<Val>)> = Vec::new();
-    let end = module.functions[&start];
-    let mut at = start;
-    while at < end {
-        let word = rd32(module.image, at as usize);
-        let here = at;
-        at += 4;
-        if let Some((d, p)) = adrp(word, here) {
-            values.insert(d, Val::Page(p));
-            continue;
-        }
-        if let Some((d, n, imm)) = ldr64(word) {
-            match values.get(&n) {
-                Some(Val::Page(p)) => {
-                    let Some(t) = relocations.get(p + imm) else {
-                        return Err(MatchError(
-                            "setter GOT slot has no relative relocation".into(),
-                        ));
-                    };
-                    values.insert(d, Val::Address(t));
-                }
-                _ => return Err(MatchError("setter has no GOT address".into())),
-            }
-            continue;
-        }
-        if (word & 0xffc0_0000) == 0xb940_0000 {
-            match values.get(&((word >> 5) & 31)) {
-                Some(Val::Address(a)) if ((word >> 10) & 0xfff) == 0 => {
-                    let a = *a;
-                    values.insert(word & 31, Val::Read(a));
-                }
-                _ => {
-                    return Err(MatchError(
-                        "setter does not read the interval directly".into(),
-                    ));
-                }
-            }
-            continue;
-        }
-        if (word & 0xffc0_0000) == 0xb900_0000 {
-            let base = match values.get(&((word >> 5) & 31)) {
-                Some(Val::Address(a)) if ((word >> 10) & 0xfff) == 0 => *a,
-                _ => {
-                    return Err(MatchError(
-                        "setter does not write the interval directly".into(),
-                    ));
-                }
-            };
-            let source = if (word & 31) == 0 {
-                Some(Val::Input)
-            } else {
-                values.get(&(word & 31)).cloned()
-            };
-            writes.push((base, source));
-            continue;
-        }
-        if word == RET && here == end - 4 {
-            continue;
-        }
-        return Err(MatchError("setter contains an unreviewed operation".into()));
-    }
-    if writes.len() != 2
-        || writes[0].1 != Some(Val::Input)
-        || writes[1].1 != Some(Val::Read(writes[0].0))
-    {
-        return Err(MatchError("setter does not save the old interval".into()));
-    }
-    let (current, previous) = (writes[0].0, writes[1].0);
-    if previous != current + 4 {
-        return Err(MatchError(
-            "previous interval is not beside the current one".into(),
-        ));
-    }
-    Ok((current, previous))
-}
-
-fn locate_interval_setter(
-    module: &Image,
-    expected_current: Option<i64>,
-) -> Result<i64, MatchError> {
-    let img = module.image;
-    let mut fns: Vec<(i64, i64)> = module.function_list.clone();
-    fns.sort_unstable_by_key(|&(s, _)| s);
-    let mut cands = Vec::new();
-    for (s, e) in fns {
-        if e - s != 32 {
-            continue;
-        }
-        let base = s as usize;
-        if rd32(img, base + 28) == RET
-            && (rd32(img, base + 16) & 0xffc0_0000) == 0xb940_0000
-            && (rd32(img, base + 20) & 0xffc0_001f) == 0xb900_0000
-            && (rd32(img, base + 24) & 0xffc0_0000) == 0xb900_0000
-        {
-            let mut adrps = 0;
-            let mut ldrs = 0;
-            for k in 0..4 {
-                let w = rd32(img, base + k * 4);
-                if adrp(w, s + (k * 4) as i64).is_some() {
-                    adrps += 1;
-                }
-                if ldr64(w).is_some() {
-                    ldrs += 1;
-                }
-            }
-            if adrps == 2 && ldrs == 2 {
-                cands.push(s);
-            }
-        }
-    }
-    let relocs = if cands.is_empty() {
-        Rel::default()
-    } else {
-        try_got_values(img).map_err(MatchError)?
-    };
-    let mut hits = Vec::new();
-    for s in cands {
-        if let Ok((current, _)) = setter_fields(module, s, &relocs)
-            && expected_current.is_none_or(|ec| current == ec)
-        {
-            hits.push(s);
-        }
-    }
-    if hits.len() != 1 {
-        return Err(MatchError(format!(
-            "expected 1 Monolith interval setter, found {}",
-            hits.len()
-        )));
-    }
-    Ok(hits[0])
-}
-
-fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
-    let mut needle = Vec::with_capacity(pat.len() * 4);
-    for &w in pat {
-        needle.extend_from_slice(&w.to_le_bytes());
-    }
-    let hi = (text_end as usize).min(img.len());
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + needle.len() <= hi {
-        if let Some(rel) = img[pos..hi].windows(needle.len()).position(|w| w == needle) {
-            let at = pos + rel;
-            if at.is_multiple_of(4) {
-                out.push(at as i64);
-                pos = at + 4;
-            } else {
-                pos = at + (4 - (at % 4));
-            }
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 fn locate_camera_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
-    let fn_of = |addr: i64| -> Option<(i64, i64)> {
-        let i = starts.partition_point(|&s| s <= addr);
-        if i == 0 {
-            return None;
-        }
-        let s = starts[i - 1];
-        let e = *module.functions.get(&s)?;
-        (s <= addr && addr < e).then_some((s, e))
-    };
 
     // 1. clamped task step: unique 60 / interval -> scvtf -> fdiv s9 -> bl elapsed_sec -> fadd s1, s9, s9 -> fmov s2, #30.
     let cs_sig = [
@@ -260,7 +64,10 @@ fn locate_camera_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
         0xbd00_13e9,
     ];
     let cs_hits = scan_words(img, module.text_end, &cs_sig);
-    let Some((cs_s, _)) = (cs_hits.len() == 1).then(|| fn_of(cs_hits[0])).flatten() else {
+    let Some((cs_s, _)) = (cs_hits.len() == 1)
+        .then(|| module.fn_of(cs_hits[0]))
+        .flatten()
+    else {
         return Err(MatchError(format!(
             "expected 1 XCX clamped task step anchor, found {}",
             cs_hits.len()
@@ -328,7 +135,10 @@ fn locate_camera_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
         module.text_end,
         &[0xbd40_b6a8, 0x5286_f7a8, 0x72a6_b0c8],
     );
-    let Some((orb_s, _)) = (orb_hits.len() == 1).then(|| fn_of(orb_hits[0])).flatten() else {
+    let Some((orb_s, _)) = (orb_hits.len() == 1)
+        .then(|| module.fn_of(orb_hits[0]))
+        .flatten()
+    else {
         return Err(MatchError(format!(
             "expected 1 camera orbit controller site, found {}",
             orb_hits.len()

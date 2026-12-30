@@ -42,7 +42,6 @@ pub const BUILD_TIMES_COLUMNS: [&str; 21] = [
 pub enum Stat {
     Int(i64),
     Float(f64),
-    Text(String),
 }
 
 impl Stat {
@@ -50,7 +49,6 @@ impl Stat {
         match self {
             Stat::Int(i) => i.to_string(),
             Stat::Float(f) => format!("{f:.1}"),
-            Stat::Text(s) => s.clone(),
         }
     }
 }
@@ -71,9 +69,6 @@ impl BuildStats {
     }
     pub fn set_float(&mut self, k: &str, v: f64) {
         self.0.insert(k.to_string(), Stat::Float(v));
-    }
-    pub fn get(&self, k: &str) -> Option<&Stat> {
-        self.0.get(k)
     }
     pub fn get_int(&self, k: &str) -> Option<i64> {
         match self.0.get(k) {
@@ -115,7 +110,6 @@ pub struct Timings {
     /// `os_proc_available_memory` at launch, bytes
     pub launch_available: u64,
     pub device: String,
-    t0: Instant,
 }
 
 impl Timings {
@@ -135,12 +129,7 @@ impl Timings {
             result: "stopped".into(),
             launch_available: 0,
             device: device.to_string(),
-            t0: Instant::now(),
         }
-    }
-
-    pub fn elapsed(&self) -> f64 {
-        self.t0.elapsed().as_secs_f64()
     }
 
     /// `merge_partial`: a build that continues another of the same game adds the stages the other had finished. Any other leftover is dropped.

@@ -1,0 +1,138 @@
+# 0909-nvn-fill-pattern-in-frame-arena
+#
+# Port upstream commit 3eb5105d0 (seedds/nxnative, MIT):
+# "nvn/fill: stop keeping a buffer for every new fill value"
+#
+# Summary:
+# - Replace the persistent 64 KiB fill-pattern MTLBuffer in sub_fill_buffer()
+#   with a frame-arena allocation (arena_alloc + memset_pattern4, capped at
+#   MIN(n, 64 KiB)). Previously every change of a non-uniform 32-bit fill value
+#   allocated a new 64 KiB buffer added to the residency set and never removed,
+#   leaking 64 KiB and one resident allocation per value change.
+# - Remove the now-obsolete hoisted globals g_fill_pat, g_fill_pat_v, and
+#   g_fill_pat_ok from nvn_teardown_decl.inc and nvn_teardown.inc (the frame
+#   arena is already torn down in dm_gfx_teardown).
+# - Port fill_values() regression test in t_copy_alias.m.
+#
+# Tests (GAME=0100000000010000 CHAIN_ANY=1):
+# - BEFORE (with fill_values added to t_copy_alias):
+#   DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 ./t_copy_alias:
+#   512 fills with alternating values: GPU allocated +32768 KB, residency set +512 allocations
+#   t_copy_alias: 1155 checks, 2 failed
+# - AFTER:
+#   t_copy_alias (MTL_DEBUG_LAYER=1 DM_RES_CHECK=1):
+#     ENC=0: round 2 +0 KB / +0 allocs -> 1155 checks, 0 failed
+#     ENC=1: round 2 +0 KB / +0 allocs -> 1155 checks, 0 failed
+#     ENC=0 DM_NVN_ARENA_SHARE=0: +0 KB / +0 allocs -> 1155 checks, 0 failed
+#     ENC=1 DM_NVN_ARENA_SHARE=0: +0 KB / +0 allocs -> 1155 checks, 0 failed
+#   t_storage_bounds (MTL_DEBUG_LAYER=1): 40 checks, 0 failed
+#   t_mtl_teardown: passed
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -6431,7 +6431,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
+     g_ubs_off += need;
+ }
+ 
+-// In-order buffer fill within the submission: all four bytes equal → fillBuffer; otherwise copied in chunks from a 64 KiB pattern buffer
++// In-order buffer fill within the submission: all four bytes equal → fillBuffer; otherwise copied in chunks from up to 64 KiB of the value
+ static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db, uint64_t dof) {
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_hits_range(dst, dst + n)) rt_mirror_drain();
+     rc_write(dst,n,&value,4);
+@@ -6439,10 +6439,11 @@ static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db,
+     pend_add(dst, n, 3); g_mdx_epoch++;
+     uint8_t b0 = (uint8_t)value;
+     if (value == (uint32_t)b0 * 0x01010101u) { [blit_buf(0, 0, dst, dst + n) fillBuffer:(__bridge id<MTLBuffer>)db range:NSMakeRange(dof, n) value:b0]; return; }
+-    enum { PAT = 64 << 10 };
+-    if (!g_fill_pat_ok || g_fill_pat_v != value) { uint32_t *tmp = malloc(PAT); for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
+-        g_fill_pat = [g_dev newBufferWithBytes:tmp length:PAT options:MTLResourceStorageModeShared]; free(tmp); g_fill_pat_v = value; g_fill_pat_ok = 1; res_add(g_fill_pat); }
+-    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), g_fill_pat, 0, (__bridge id<MTLBuffer>)db, dof + off, k); }
++    // The pattern lives in the frame arena, resident already and kept until the submission completes. A buffer of its own per value was never taken out of the residency set again:
++    // 64 KiB more GPU memory for each change of the value, for the rest of the run
++    enum { PAT = 64 << 10 }; size_t len = (size_t)MIN(n, (uint64_t)PAT);
++    id<MTLBuffer> pat; size_t po = arena_alloc(len, &pat); memset_pattern4((uint8_t *)pat.contents + po, &value, len);
++    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, po, (__bridge id<MTLBuffer>)db, dof + off, k); }
+ }
+ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
+     if (!n) return;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -818,7 +818,6 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_fb_pass = UINT64_MAX; g_fb_wmask = g_fb_rmask = g_fb_dread = g_fb_dwrote = 0; g_fb_dread_pool = 0;
+     for (int i = 0; i < 8; i++) { g_bcrt[i] = (bcrt_t){0}; g_bcrt_sh[i] = nil; g_bcrt_buf[i] = nil; }
+     g_nbcrt = 0;
+-    g_fill_pat = nil; g_fill_pat_v = 0; g_fill_pat_ok = 0;
+     g_copy_t2t_pso = nil; g_copy_t2t_vf = nil; g_copy_t2t_ff = nil; g_copy_t2t_fq = nil; g_copy_t2t_fd = nil; g_copy_t2t_fds = nil;
+     g_copy_t2t_samp[0] = nil; g_copy_t2t_samp[1] = nil; g_copy_t2t_at = nil; g_copy_t2t_dss = nil; g_copy_t2t_dss_s = nil; g_copy_t2t_failed = 0;
+     g_draw_tex_pso = nil; g_draw_tex_vf = nil; g_draw_tex_ff = nil; g_draw_tex_at = nil; g_draw_tex_failed = 0;
+diff --git a/dm/gfx/nvn/nvn_teardown_decl.inc b/dm/gfx/nvn/nvn_teardown_decl.inc
+--- a/dm/gfx/nvn/nvn_teardown_decl.inc
++++ b/dm/gfx/nvn/nvn_teardown_decl.inc
+@@ -5,9 +5,6 @@ static int g_arch_retire_init;
+ static os_unfair_lock g_pso4_lk = OS_UNFAIR_LOCK_INIT;
+ static int g_pso4_done;
+ static int g_arch_lock_fd = -1;
+-static __strong id<MTLBuffer> g_fill_pat;
+-static uint32_t g_fill_pat_v;
+-static int g_fill_pat_ok;
+ static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *g_copy_t2t_pso;
+ static id<MTLFunction> g_copy_t2t_vf, g_copy_t2t_ff, g_copy_t2t_fq, g_copy_t2t_fd, g_copy_t2t_fds;
+ static id<MTLSamplerState> g_copy_t2t_samp[2];
+diff --git a/dm/gfx/tests/t_copy_alias.m b/dm/gfx/tests/t_copy_alias.m
+--- a/dm/gfx/tests/t_copy_alias.m
++++ b/dm/gfx/tests/t_copy_alias.m
+@@ -115,7 +115,51 @@ static void shader_alias(void) {
+     }
+     atomic_fetch_sub(&g_big_n, 1); res_remove(a); res_remove(b); res_remove(io); res_remove(seed); a = b = nil; munmap(mem, pg);
+ }
++// Fills with a value whose four bytes differ, which Metal's byte fill cannot write (mtl_sub_fill: nvnCommandBufferClearBuffer, a shader's hoisted first store). Several values in one
++// submission, with the GPU held until the last is encoded, each leave their own bytes; and a game that changes the value from fill to fill keeps nothing of the earlier ones allocated.
++static void settle(void) {
++    mtl_drain();
++    for (int i = 0; i < 400; i++) { @autoreleasepool {
++        defer_drain(); res_commit();
++        pthread_mutex_lock(&g_deferred_mu); unsigned long n = g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
++        if (!n) return;
++    } usleep(5000); }
++}
++static void fill_values(void) {
++    enum { KB = 1 << 10, LEN = 1 << 20, FRAMES = 256 };
++    uint8_t *mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), *want = malloc(LEN);
++    CHECK(mem != MAP_FAILED && want, "fill test storage allocated"); if (mem == MAP_FAILED || !want) abort();
++    mtl_pool_add(mem, LEN); memset(mem, 0xee, LEN); memset(want, 0xee, LEN);
++    // Below, at and above the 64 KB one copy covers; the last ones overwrite parts of the first, and the first value comes back after others
++    const struct { uint32_t off, n, value; } f[] = {
++        {0, 200 * KB, 0x3f800000}, {256 * KB, 4, 0x01020304}, {256 * KB + 4, 4, 0x05060708}, {256 * KB + 64, 256, 0x01020304}, {320 * KB, 64 * KB, 0xbf800000},
++        {448 * KB, 64 * KB + 4, 0x7f7fffff}, {576 * KB, 64, 0x6d6d6d6d}, {640 * KB, 300 * KB, 0x3f800000}, {100 * KB, 12, 0xdeadbeef}, {640 * KB + 60 * KB, 8 * KB, 0x12345678} };
++    id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
++    rec_drain(); [g_q4 waitForEvent:gate value:1];
++    @autoreleasepool {
++        mtl_sub_begin();
++        for (unsigned i = 0; i < sizeof f / sizeof *f; i++) { mtl_sub_fill((uint64_t)mem + f[i].off, f[i].n, f[i].value); memset_pattern4(want + f[i].off, &f[i].value, f[i].n); }
++        uint64_t fence = mtl_sub_commit(); gate.signaledValue = 1;
++        CHECK(mtl_wait(fence, 5000000000ull) && !mtl_last_commit_error(), "the fills complete");
++    }
++    bytes(mem, want, LEN, "fills with several values in one submission each write their own");
++    // Two values a frame, taking turns: nothing may stay behind once the frames are done
++    for (int round = 0; round < 2; round++) {   // the first round lets the frame arena and the allocators settle
++        settle();
++        uint64_t gpu0 = g_dev.currentAllocatedSize; unsigned long set0 = (unsigned long)g_res.allocationCount;
++        for (int i = 0; i < FRAMES; i++) { @autoreleasepool {
++            mtl_sub_begin();
++            mtl_sub_fill((uint64_t)mem, 64, 0x3f800000); mtl_sub_fill((uint64_t)mem + 128 * KB, 128 * KB, 0xbf800000);
++            finish();
++        } }
++        settle();
++        long grown = (long)((int64_t)g_dev.currentAllocatedSize - (int64_t)gpu0) / KB, more = (long)g_res.allocationCount - (long)set0;
++        printf("%d fills with alternating values: GPU allocated %+ld KB, residency set %+ld allocations\n", 2 * FRAMES, grown, more);
++        if (round) { CHECK(grown < 4 * KB, "alternating fill values leave no GPU memory allocated"); CHECK(more < 8, "alternating fill values leave nothing in the residency set"); }
++    }
++    mtl_pool_del(mem); defer_drain(); munmap(mem, LEN); free(want);
++}
+ int main(void) { @autoreleasepool {
+-    mtl_init(); separate_buffers(); sparse_copies(); shader_alias();
++    mtl_init(); separate_buffers(); sparse_copies(); shader_alias(); fill_values();
+     printf("t_copy_alias: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }

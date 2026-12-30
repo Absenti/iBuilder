@@ -23,9 +23,12 @@ library lacks (`sessionTool`): some games compile shaders themselves (DEAD OR AL
 its menu texts), and no build can have those. NativeAOT has no `dlclose`, so a game that lacks nothing
 never opens it. An exported game carries the bridge too (10 MB, 4 in the IPA) and uses it the same way.
 
-What it takes of a game (.NET 9.0.23, measured 2026-12-22): 512 MB of addresses in one piece with the
-runtime's own settings, 69 MB with `DOTNET_GCSegmentSize` at 32 MB, which `prepareForGame` sets before the
-engine starts; 6 MB of memory, 1 to 10 more for a few shaders. The runtime ends the process when it does
+For a build it runs with a heap a core, six at most (`ServerGarbageCollection`, `ShaderBridgeLogic.buildStart`):
+faster with several threads, 555 MB of addresses with `DOTNET_GCSegmentSize` at 32 MB (20 GB without).
+
+What it takes of a game (.NET 9.0.23, measured 2026-12-22): one heap (`DOTNET_gcServer=0`), 69 MB of
+addresses with the same segment size, both of which `prepareForGame` sets before the engine starts; 6 MB of
+memory, 1 to 10 more for a few shaders. A game played after a build in the same session keeps the build's. The runtime ends the process when it does
 not get its addresses, so `ShaderBridgeLogic` asks for a free block of 256 MB first. With no such block the
 shader waits (`LiveQueue::postpone`), is tried again for three minutes, and is translated before the next
 start of the game. Where addresses are short (LiveContainer: one hole of 6 GB) the translator is never
@@ -42,10 +45,17 @@ the Library on iPad and the Build tab on iPhone.
   long press or the « ··· » menu (`ItemMenu`); a tap on a built game opens `GameSheet`.  `Shelf.items` merges what is built
   (`Documents/games/<id>/`), what is on the phone as a file and what a source holds into one list of six states.
 * **Build**: « + » menu, the build that runs (five stages, Pause / Reprendre / Annuler), the queue, « Prêts à construire »,
-  « Dans le cloud ».  The previous tab (chain launcher, shader bridge, logs) is « Outils de build ».
+  « Dans le cloud ».
 * **Réglages**: four tiles, storage bar, BUILD switches (written to `gameapp.settings.tsv`, read by the chain:
   `parallel_shaders`, `low_performance`, `fast_build`, `xlate_optimized`), SOURCES, DIAGNOSTICS.  The previous Réglages is
   « Avancé » (signature, `.p12`, profils en ligne, Memoryless, storage, saves).
+
+* **First launch** (`App/WelcomeView.swift`, rules in `WelcomeLogic.swift`): four short steps, prod.keys, the `.p12`, memory, the first game; each shows what is already there and uses the imports of Réglages
+  (`Settings/IdentityImports.swift`). It shows by itself once, to somebody with neither keys nor games, never over a build or a game nor in an exported app; Réglages › « Assistant de démarrage » opens it again.
+* **The images-per-second counter** (`Build/CounterPlace.swift`, rules in `CounterPlaceLogic.swift`): the app draws it, not the engine. On the picture, a finger that rests on it 0.6 s and then pulls moves it. Over a
+  control of the pad (its own place is above ZL) a touch is the control's to its end, whatever it does; there, « Déplacer » under « Compteur à l'écran » arms the counter for 10 s: the next touch on it takes it at once and
+  never reaches the game. A touch elsewhere, the menu or the end of the game disarms it. « Remettre à sa place » is beside it. One place for every game (`UserDefaults` `counterPlace`, a share of the safe area); during TV play
+  it stays on the phone.
 
 ## Sources
 
@@ -86,7 +96,7 @@ An update file (`…800`) in `games/` is paired by title id and passed as `nsp_u
 
 ## The flags the Build screen writes
 
-`Engine.flagsCatalogue` reads the list from the Rust core (`ibuilder_flags_catalogue`), the toggles
+`Engine.flagsStatuses` reads the list and verdicts from the Rust core (`ibuilder_flags_statuses`), the toggles
 write through `ibuilder_flags_save` into `Documents/games/<title id>/hyperflags.tsv`, and the cache
 sub-directory shown on screen comes from `ibuilder_flags_cache_dir` (`classic_v1` / `bindless_v1`).
 No flag has a Swift-side default of its own: the contract is `contracts/hyper_abi.h`, and
@@ -119,7 +129,7 @@ The player says so instead of letting it look like a crash.
 
 The rule is **zero copy**: a 30 GB dump is never duplicated.
 
-* `GameDocumentPicker` uses `UIDocumentPickerViewController(forOpeningContentTypes:asCopy: false)`
+* `PickerPresenter` presents `UIDocumentPickerViewController(forOpeningContentTypes:asCopy: copy)`
   with a **retained** delegate and both callbacks logged (`PickerLog`, shown in Réglages).
 * `IncomingFileRouter` takes the security scope for the inspection only, probes the file with POSIX
   `open`/`fstat`/`pread` (size + magic, no memory), then stores a bookmark
@@ -130,7 +140,7 @@ The rule is **zero copy**: a 30 GB dump is never duplicated.
 * `Documents/games/` is both the drop folder and the built-probes folder: a dump at its root and a
   `<TitleID>/` built next to it, one place in the Files app.  It is created at launch (with a
   placeholder, so it shows up) and scanned at launch, on `.scenePhase == .active`, on
-  pull-to-refresh and by a `DispatchSource` on the folder, so a drop appears while the app runs.
+  pull-to-refresh and by a 2 s foreground poll timer (`GamesFolder`), so a drop appears while the app runs.
   Réglages and the library banner open it with `shareddocuments://<path>`.  A file there is ours:
   no security scope, no bookmark, no copy.  Do **not** add a second folder differing only by case:
   on a case-sensitive volume the sandbox cannot even read the case-variant path (measured), and the
@@ -142,8 +152,6 @@ The rule is **zero copy**: a 30 GB dump is never duplicated.
 * `SigningInspector` reads the kernel's `application-identifier` (`csops`) and shows whether it
   disagrees with `CFBundleIdentifier` (an explicit profile re-signs as `TEAM.<bundle id>`; the
   picker's remote service then refuses the sandbox extension and closes without a delegate call).
-* `DocumentPickerHostFix` rewrites `DOCConfiguration.hostIdentifier` (private class) **only** when
-  that mismatch is measured, and only if the user turns it on: Réglages › Signature.
 
 ## Importing a dump
 
@@ -152,8 +160,8 @@ Three paths, in this order of reliability:
 1. **Files app → Documents** (« Sur mon iPhone › iBuilderNX ») : the file appears in *Imports*
    because the scan reads `Documents/` as well as `Documents/imports/`.
 2. **+ → sélecteur** : copies the file into `Documents/imports/`.
-3. **Ouvrir avec / partager vers iBuilderNX** : the app declares the four types
-   (`dev.ibuildernx.nup/.nsp/.xci/.nsz`), which is also what makes them selectable on an install
+3. **Ouvrir avec / partager vers iBuilderNX** : the app declares the type
+   `dev.ibuildernx.switch-archive` (`.nup`, `.nsp`, `.xci`, `.nsz`, `.xcz`, `.ncz`, `.nca`), which is also what makes them selectable on an install
    whose picker refuses an unknown extension.
 
 ## Files on disk
@@ -163,6 +171,7 @@ Three paths, in this order of reliability:
 | `Documents/prod.keys` | the user's keys (dropped through the Files app; `UIFileSharingEnabled`) |
 | `Documents/imports/` | the dumps as imported, untouched — nothing is extracted yet |
 | `Documents/games/<title id>/` | per game: `icon.jpg`, `name.txt`, `hyperflags.tsv` |
+| `Documents/seed-lists/<title id>/` | the seed lists downloaded for the games ([UPSTREAM-PROFILES.md](UPSTREAM-PROFILES.md)); can be deleted, the app gets them again |
 | `Documents/DmGameProbe.framework/` | the built game (written by the chain, not by the app) |
 
 Protection: `Documents` is set to `NSFileProtectionCompleteUntilFirstUserAuthentication` at launch so
@@ -180,7 +189,7 @@ The translator callback is `ShaderBridge.toolPointer` (the NativeAOT entry, same
 `ibuilder_tool_fn`). SPIRV-Cross, glslang and zsign come from the C shim
 (`app/gameapp_shim_rust.c`, built by `scripts/build-app.sh`, shipped as
 `build/shim/<kind>/`): `gameapp_spirv_cross`, `gameapp_glslang`, `gameapp_sign` /
-`gameapp_sign_adhoc`. Signing needs the user's `.p12` in the Keychain (Réglages › Certificat); without
+`gameapp_sign_identity` (an exported IPA) / `gameapp_sign_adhoc`. Signing needs the user's `.p12` in the Keychain (Réglages › Certificat); without
 it the chain signs ad hoc, for export only.
 
 ## Play
@@ -215,5 +224,6 @@ carrying `increased-memory-limit` does not launch). `scripts/verify-ipa.sh` read
 |---|---|
 | `-startTab Build` | opens a tab directly (`Bibliothèque`, `Build`, `Réglages`) |
 | `-sourcesSelftest <folder>` | lists a folder under Documents like a folder source and clones/copies its files into `games/`; trace in `Documents/.diag/selftest.txt` |
-| `-bridgeTest` | dlopens the bridge, prints its version and one translator call to stdout |
+| `-showWelcome <0…3>` | opens the first-launch assistant on that step |
+| `-seedListsURL <http://127.0.0.1:port/file>` | simulator only: downloads the seed lists from there |
 | `-runChain` | starts the chain at launch (same as the Build tab's button) |

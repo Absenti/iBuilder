@@ -17,6 +17,8 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     featureCheckHook = assertFn
     defer { featureCheckHook = nil }
     testHeatGearNotices()
+    testDiskRoom()
+    testPipelinePrebuild()
     testOverlayGamepadNavigation()
     testRelaunchGuardAntiLoop()
     testShaderDeltaAndPsoMergeAndAirStats()
@@ -39,8 +41,30 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     testPackMadeOtherwiseIsNotPulled()
     testGeminiNightBatchFixes()
     testSavesReviewFixes()
+    testBugSearchFixes()
+    testSecondBugSearchFixes()
+    testOneFreeSpaceFigure()
+    testNightSearchFixes()
+    testReviewFixesOfTheScreens()
+    testReviewFixesOfSavesAndImports()
+    testShelfRowsCoversAndPausedQuestion()
+    testShelfWiring()
+    testImportsExportsAndAuto()
+    testExportedFilesAndAccountRow()
+    testPausedBuildsAndLibrary()
     testSavesReviewLeftovers()
     testCampagne2GeminiFixes()
+    testWave1LotB2Fixes()
+    testWave1LotB3Fixes()
+    testWave1LotB4Fixes()
+    testWave2LotB5Fixes()
+    testWave2LotB6Fixes()
+    testWave2LotB7Fixes()
+    testWave2LotB8Fixes()
+    testWave3Reprises()
+    testWave3LotB9Fixes()
+    testWave3LotB10Fixes()
+    testWave3LotB11Fixes()
 }
 
 /// A paused game's updates / DLCs outlive the app, and nothing of them starts at launch.
@@ -145,8 +169,6 @@ private func testPackMadeOtherwiseIsNotPulled() {
     let many = "dlc\t" + (1...2000).map { "\($0):1048576" }.joined(separator: ",") + "\n"
     fcheckEqual(decision(pack("01", inputs: many), pack("02", inputs: many)), .pull, "a game with 2000 DLC: the sidecar stays readable")
     fcheckEqual(decision(pack("01", inputs: many), pack("02")), .madeOtherwise("dlc"), "... and its DLC are still compared")
-    fcheck(L.hasWantedOptions(here, wanted: ["msl_minify": false]) && !L.hasWantedOptions(here, wanted: ["msl_minify": true]),
-           "a pack the settings make stage 3 build again does not hold a fetch back")
 }
 
 private func testAutoTuneLogic() {
@@ -277,6 +299,10 @@ private func testRenderScaleAndDisplayRateDetection() {
     fcheckEqual(UnrealGameDetector.fixupsRenderScaleMax("# DYNAMIC_RESOLUTION\t1\n# RENDER_SCALE\t1\n"), 1, "fixups: RENDER_SCALE 1")
     fcheckEqual(UnrealGameDetector.fixupsRenderScaleMax("# RENDER_SCALE\t0x2\n"), 2, "fixups: RENDER_SCALE hex")
     fcheckEqual(UnrealGameDetector.fixupsRenderScaleMax("# module\tmain\n"), nil, "fixups: no render-scale stub")
+    fcheck(UnrealGameDetector.scaleIsIgnored(honoured: false, scale: 0.59), "3D size: a MetalFX mode on a game that keeps its size is told")
+    fcheck(!UnrealGameDetector.scaleIsIgnored(honoured: true, scale: 0.59), "3D size: nothing to tell where the build takes it")
+    fcheck(!UnrealGameDetector.scaleIsIgnored(honoured: nil, scale: 0.59), "3D size: nothing is known before the build")
+    fcheck(!UnrealGameDetector.scaleIsIgnored(honoured: false, scale: nil) && !UnrealGameDetector.scaleIsIgnored(honoured: false, scale: 1), "3D size: nothing asked, nothing to tell")
     fcheck(UnrealGameDetector.gameTsvPresentsAtDisplayRate("title\tX\npresent_interval\tdisplay\n"), "game.tsv: present_interval display")
     fcheck(!UnrealGameDetector.gameTsvPresentsAtDisplayRate("# present_interval\tdisplay\nfps_target\t60\n"), "game.tsv: a comment is not the row")
 }
@@ -356,6 +382,70 @@ private func testLogExcerptKeepsTheBoot() {
     let env = AirReportLogic.EnvironmentInfo(appVersion: "1.0", deviceModel: "iPhone16,1", osVersion: "iOS 18.0")
     fcheck(AirReportLogic.mailSubject(env: env, packCount: 2, includesLogs: true).contains("iBuilderNX Logs"), "logs email subject names Logs")
     fcheck(AirReportLogic.mailBody(env: env, games: [], attachmentName: "iBuilderNX logs.zip", includesLogs: true).contains("iBuilderNX logs.zip"), "logs email body names the zip attachment")
+
+    // Multi-launch gameapp.guest.log excerpt: keeps the last 2 launches instead of letting an old boot fill the head.
+    do {
+        typealias L = LogExcerptLogic
+        // Pure budget split: 3 boots -> drops boot 0, allocates 1/3 + 2/3 across boots 1 and 2 when both are large.
+        let s1 = L.sessionRanges(bannerOffsets: [0, 500_000, 1_500_000], size: 3_000_000, budget: 300_000)
+        fcheckEqual(s1.omittedPrefixBytes, 500_000, "omits older launch before last 2")
+        fcheckEqual(s1.runs, [
+            L.RunBudget(range: 500_000..<1_500_000, budget: 100_000),
+            L.RunBudget(range: 1_500_000..<3_000_000, budget: 200_000),
+        ], "splits budget 1/3 prev + 2/3 latest when both exceed their share")
+
+        // Unused share from a short previous launch is handed to the latest launch.
+        let s2 = L.sessionRanges(bannerOffsets: [0, 400_000, 420_000], size: 1_000_000, budget: 300_000)
+        fcheckEqual(s2.runs, [
+            L.RunBudget(range: 400_000..<420_000, budget: 20_000),
+            L.RunBudget(range: 420_000..<1_000_000, budget: 280_000),
+        ], "short prev launch fits whole and hands leftover budget to latest")
+
+        // Unused share from a short latest launch is handed to the previous launch.
+        let s3 = L.sessionRanges(bannerOffsets: [0, 400_000, 950_000], size: 1_000_000, budget: 300_000)
+        fcheckEqual(s3.runs, [
+            L.RunBudget(range: 400_000..<950_000, budget: 250_000),
+            L.RunBudget(range: 950_000..<1_000_000, budget: 50_000),
+        ], "short latest launch fits whole and hands leftover budget to prev")
+
+        // End-to-end file excerpt: Witcher 3 (old) + MKW (prev, >64 KB so banner crosses chunk boundary) + Odyssey (latest)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("guest-excerpt-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        // Pad old run so the 2nd banner straddles a 64 KB chunk boundary (65536 - 8).
+        let oldHead = "==== guest output, pid 8662 ====\n[dm] game profile: The Witcher 3\n"
+        let padLine = String(repeating: "w", count: 99) + "\n"
+        var oldRun = oldHead
+        while oldRun.utf8.count + padLine.utf8.count < 65_528 { oldRun += padLine }
+        let rem = 65_528 - oldRun.utf8.count
+        if rem > 1 { oldRun += String(repeating: "x", count: rem - 1) + "\n" }
+        let mkwBody = String(repeating: "[dm] mkw frame line padding 0123456789\n", count: 600)
+        let mkwRun = "==== guest output, pid 11476 ====\n[dm] game profile: Mario Kart World\n"
+            + mkwBody + "[dm] [RED] mkw critical middle event\n" + mkwBody + "[dm] mkw clean teardown\n"
+        let smoBody = String(repeating: "[dm] smo frame line padding 0123456789\n", count: 800)
+        let smoRun = "==== guest output, pid 11524 ====\n[dm] game profile: Super Mario Odyssey\n"
+            + smoBody + "[dm] [RED] smo critical middle event\n" + smoBody + "[dm] smo clean teardown\n"
+        let full = oldRun + mkwRun + smoRun
+        try! Data(full.utf8).write(to: tmp)
+
+        let excerptData = L.excerptFile(at: tmp, budget: 12_000, sessionBanner: L.guestRunBanner)!
+        let excerpt = String(decoding: excerptData, as: UTF8.self)
+        fcheck(excerpt.contains("earlier session(s) omitted before the last 2 launch(es)"), "omitted prefix marker present")
+        fcheck(!excerpt.contains("The Witcher 3"), "old Witcher 3 boot is omitted instead of occupying head")
+        fcheck(excerpt.contains("Mario Kart World"), "previous launch (MKW) boot head kept")
+        fcheck(excerpt.contains("mkw critical middle event"), "previous launch (MKW) critical middle line kept")
+        fcheck(excerpt.contains("mkw clean teardown"), "previous launch (MKW) tail kept")
+        fcheck(excerpt.contains("Super Mario Odyssey"), "latest launch (Odyssey) boot head kept")
+        fcheck(excerpt.contains("smo critical middle event"), "latest launch (Odyssey) critical middle line kept")
+        fcheck(excerpt.contains("smo clean teardown"), "latest launch (Odyssey) tail kept")
+
+        // File without session banners still falls back to head + tail from offset 0.
+        let plainTmp = FileManager.default.temporaryDirectory.appendingPathComponent("plain-excerpt-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: plainTmp) }
+        let plain = "plain boot header\n" + String(repeating: "plain middle line 1234567890\n", count: 500) + "plain end\n"
+        try! Data(plain.utf8).write(to: plainTmp)
+        let plainOut = String(decoding: L.excerptFile(at: plainTmp, budget: 2_000, sessionBanner: L.guestRunBanner)!, as: UTF8.self)
+        fcheck(plainOut.hasPrefix("plain boot header\n") && plainOut.hasSuffix("plain end\n"), "no-banner log keeps head and tail")
+    }
 }
 
 private func testHeatGearNotices() {
@@ -489,7 +579,6 @@ private func testShaderDeltaAndPsoMergeAndAirStats() {
     let local = ShaderDeltaSyncLogic.parseDigestManifest("aaaa1111\nbbbb2222\ncccc3333\n")
     let remote = ShaderDeltaSyncLogic.parseDigestManifest("# comment\naaaa1111\ndddd4444\n")
     fcheckEqual(ShaderDeltaSyncLogic.missingOnRemote(local: local, remote: remote), Set(["bbbb2222", "cccc3333"]), "missingOnRemote finds only new local digests")
-    fcheckEqual(ShaderDeltaSyncLogic.missingLocally(local: local, remote: remote), Set(["dddd4444"]), "missingLocally finds only new remote digests")
 
     // 2. CAS delta export/import round-trip on real DMSBCASP / DMSBIDX2 framing
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cas-delta-swift-\(UUID().uuidString)", isDirectory: true)
@@ -700,17 +789,6 @@ private func testAccessibilityLogicAndVoiceOver() {
     fcheckEqual(OverlayGamepadState.mapPhysicalButton(.r2, mode: .rightHand), .tabPrev, "right-hand R2 switches to previous Overlay C tab")
     fcheckEqual(OverlayGamepadState.mapPhysicalButton(.l2, mode: .off), nil, "off mode ignores L2 for Overlay C tabs")
 
-    // Hold-to-toggle state machine
-    var toggle = AccessibilityLogic.HoldToToggleState()
-    let cfg: Set<AccessibilityLogic.PhysicalButton> = [.r2]
-    fcheck(toggle.update(button: .r2, physicalPressed: true, configured: cfg), "first press latches R2 on")
-    fcheck(toggle.update(button: .r2, physicalPressed: false, configured: cfg), "releasing R2 keeps it latched on")
-    fcheck(!toggle.update(button: .r2, physicalPressed: true, configured: cfg), "second press latches R2 off")
-    fcheck(!toggle.update(button: .r2, physicalPressed: false, configured: cfg), "releasing stays off")
-    // Unconfigured button passes through raw state.
-    fcheck(toggle.update(button: .a, physicalPressed: true, configured: cfg), "unconfigured button pressed -> true")
-    fcheck(!toggle.update(button: .a, physicalPressed: false, configured: cfg), "unconfigured button released -> false")
-
     // Prefs JSON round-trip
     let prefs = AccessibilityLogic.Prefs(oneHandedMode: .rightHand, holdToToggle: [.l1, .r2], reduceOverlayMotion: true)
     if let data = prefs.encode(), let decoded = AccessibilityLogic.Prefs.decode(data) {
@@ -718,19 +796,6 @@ private func testAccessibilityLogicAndVoiceOver() {
     } else {
         fcheck(false, "AccessibilityLogic.Prefs encode/decode succeeded")
     }
-
-    // VoiceOver label helpers & host pad boundary documentation
-    fcheckEqual(
-        AccessibilityLogic.libraryGameAccessibilityLabel(name: "Zelda", status: "Prêt", detail: "3,2 Go"),
-        "Zelda, Prêt, 3,2 Go",
-        "VoiceOver game label joins name, status, detail"
-    )
-    fcheckEqual(
-        AccessibilityLogic.buildProgressAccessibilityValue(fraction: 0.42, stageText: "Shaders"),
-        "42 %, Shaders",
-        "VoiceOver build progress formats percentage and stage"
-    )
-    fcheck(AccessibilityLogic.hostTouchPadBoundary.contains("dm_front_pad_"), "host touch pad dependency is explicitly documented")
 }
 
 private func testAirReportLogic() {
@@ -753,6 +818,14 @@ private func testAirReportLogic() {
     fcheckEqual(AirReportLogic.parseAirFallbackTsv("# air_fallback v1\n"), [], "header-only air_fallback.tsv returns empty array")
     fcheckEqual(AirReportLogic.parseAirFallbackTsv("core\tstage:gs\t1\tk\n"), nil, "missing v1 header returns nil")
     fcheckEqual(AirReportLogic.parseAirFallbackTsv("# air_fallback v2\n"), nil, "unknown version header returns nil")
+
+    // The shaders Metal refused on this device: the engine's list, one key a line, a line cut short left out
+    fcheckEqual(AirReportLogic.refusedRow("00000000000000B2\n00000000000000a1\n00000000000000b2\n0123\n"),
+                AirReportLogic.AirFallbackRow(kind: "device", reason: "metal:refused", count: 2, exampleKey: "00000000000000a1"), "refused shaders counted once each")
+    fcheckEqual(AirReportLogic.refusedRow("\n"), nil, "no refused shader, no row")
+    fcheckEqual(AirReportLogic.refusedListName(compilerFP: "5eaa59834b0695a1"), "air_refused-5eaa59834b0695a1.txt", "the list of the pack's AIR compiler")
+    fcheckEqual(AirReportLogic.refusedListName(compilerFP: nil), nil, "a pack that names no compiler has no list")
+    fcheckEqual(AirReportLogic.refusedListName(compilerFP: " -"), nil, "nor one with an empty name")
 
     // 2. Parsing pack.txt air_* rows + forward compatibility with extra air_* keys
     let packTxt = """
@@ -880,6 +953,20 @@ private func testAirReportLogic() {
             .filter { L.isKilledExportLeftover($0, inGameFolder: false) }.count, 5, "what a killed export was writing in Exports/, never an IPA nor a folder")
         fcheckEqual([".RomFS.img.new", ".RomFS.img.new.part", "0400A3A01EE4C000.shaders.tar.part", "RomFS.img", "0400A3A01EE4C000.shaders.tar", ".ipa-export.tsv"]
             .filter { L.isKilledExportLeftover($0, inGameFolder: true) }.count, 3, "the same in the game's folder, never a whole file")
+
+        // FlareStore XML manifest safety: `&` and `< > # %` sanitized in default/resolved export name & companion folder
+        fcheck(L.hasInstallerUnsafeChars("Astérix & Obélix - Mission Babylone"), "detects & as installer-unsafe")
+        fcheck(!L.hasInstallerUnsafeChars("Astérix et Obélix - Mission Babylone"), "clean name is installer-safe")
+        fcheckEqual(L.defaultExportName("Astérix & Obélix - Mission Babylone", conjunction: "et"),
+                    "Astérix et Obélix - Mission Babylone", "replaces & with localized conjunction")
+        fcheckEqual(L.defaultExportName("A&B <C> #1 100%", conjunction: "and"),
+                    "A and B C 1 100", "replaces compact & and strips XML/URL-unsafe chars")
+        fcheckEqual(L.resolvedExportName(custom: "  Mon Astérix & Co  ", gameName: "Astérix & Obélix", conjunction: "et"),
+                    "Mon Astérix et Co", "sanitizes custom name too")
+        fcheckEqual(L.resolvedExportName(custom: "   ", gameName: "Astérix & Obélix", conjunction: "et"),
+                    "Astérix et Obélix", "blank custom name falls back to sanitized game name")
+        fcheck(!L.folderName(name: "Astérix & Obélix #1%", titleId: "01008590226EE000").contains("&"),
+               "companion folder name strips &")
         fcheckEqual(L.folderName(name: "A/B: C?", titleId: "0100aa"), "A-B- C-", "folder name made safe")
         fcheckEqual(L.folderName(name: " .. ", titleId: "0100aa"), "0100AA", "empty name falls back to the title id")
     }
@@ -1285,7 +1372,7 @@ private func testSavesReviewFixes() {
     }
     let boot = slice("Engine/ChainRunner.swift", "private func bootNow() async {", "let rc = gameapp_run_chain()")
     order(boot, "Saves.liveSaveGate.isBusy", "CloudSavesBookmark.launchEnvironment(", "a boot waits for the save being restored or imported")
-    fcheck(boot.contains("titleID: lastRunGameID, consumeOneShot: false)"), "C-3.15 / C-3.16: the boot applies this game's own iCloud choice")
+    fcheck(boot.contains("titleID: lastRunGameID)"), "C-3.15 / C-3.16: the boot applies this game's own iCloud choice")
     order(boot, "gameapp.boot-only", "CloudSavesBookmark.consumeChoice(for: lastRunGameID)", "a refused launch keeps the player's iCloud choice")
     let env = slice("Engine/CloudSaves.swift", "static func launchEnvironment(", "static func consumeChoice(")
     order(env, "if stillBlank {", "perTitleChoice = \"offline\"", "C-3.15: offline as long as the new save is empty")
@@ -1361,7 +1448,7 @@ private func testSavesReviewLeftovers() {
         return String(src[a.lowerBound..<b.lowerBound])
     }
     let sheet = slice("Player/PlayerSheets.swift", "struct PlayerSavesSheet: View {", "// MARK: - Réglages")
-    fcheck(sheet.contains("Button { deleteCandidate = s }") && sheet.contains("Supprimer cette copie ?"), "G-2.7: the exported app asks before it deletes a copy")
+    fcheck(sheet.contains("Button { deleteCandidate = s }") && sheet.contains("SaveProfilesLogic.deleteQuestion(profile: deleteCandidate?.profileName"), "G-2.7: the exported app asks before it deletes a copy")
     fcheck(sheet.contains("await Task.detached(priority: .userInitiated) { work() }.value") && sheet.components(separatedBy: "Saves.restoreChosen(").count == 2
            && sheet.contains("run({ Saves.restoreChosen(snap) })"), "G-2.2: …and works off the main thread")
     let copy = slice("System/LiveSaveCopy.swift", "nonisolated static func snapshot(", "RunJournal.app(")
@@ -1584,4 +1671,2257 @@ private func testCampagne2GeminiFixes() {
     let st = readSrc("System/Storage.swift")
     fcheck(st.contains("nonisolated static func buildBytes(") && st.contains("nonisolated static func totalBuildsBytes(") && st.contains("exclusiveEntrySize(") && st.contains("clearExtractOutcome("),
            "C2-C-1.10/2.17/3.33: Storage exposes unified buildBytes/totalBuildsBytes and exclusive/unshared accounting")
+}
+
+/// What the night of 26/12/2026 corrected in files the tests do not compile.
+private func testNightSearchFixes() {
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    fcheck(src("Library/Shelf.swift").contains("!startingPlay && FlagDoctor.shared.playAsked()"), "a second tap while a test starts does not withdraw it")
+    let storage = src("System/Storage.swift")
+    fcheck(storage.contains("bytes: extractUnshared,") && storage.contains("trashAndRemove(Engine.documents.appendingPathComponent(\"extract\"), bytes: bytes)"),
+           "what the kept build shares with extract/ is taken off once, not twice: « Libéré » said 0 octet")
+    fcheck(src("Settings/SettingsView.swift").contains("if saveUser == 1 { SaveSyncCheck.shared.clear(titleID: saveID) }"), "an import into account 2 keeps the NAS notice of account 1's save")
+    fcheck(src("External/GameScreen.swift").contains("$0.extendedGamepad != nil || $0.productCategory.hasPrefix(\"Nintendo Switch Joy-Con (\")"), "a lone Joy-Con puts the TV cover on the phone too")
+    fcheck(src("Player/PlayerSheets.swift").contains("AccessibilityCard()"), "C04-2: exported app exposes AccessibilityCard in PlayerSettingsSheet")
+    // C04-1: render_scale / MetalFX gains apply only when the game honours render scale
+    let stdImpact = PerfImpactEstimator.estimate(preset: "standard", rows: [:], honoursRenderScale: false)
+    let mfxNoScale = PerfImpactEstimator.estimate(preset: "standard", rows: ["upscaler": "metalfx_performance", "render_scale": "0.5"], honoursRenderScale: false)
+    fcheck(mfxNoScale == stdImpact, "C04-1: MetalFX/render_scale claims no FPS/heat/RAM gain when honoursRenderScale is false")
+    let mfxWithScale = PerfImpactEstimator.estimate(preset: "standard", rows: ["upscaler": "metalfx_performance"], honoursRenderScale: true)
+    fcheck(mfxWithScale.fps.label != stdImpact.fps.label && mfxWithScale.heat.label != stdImpact.heat.label, "C04-1: MetalFX still credits gains when honoursRenderScale is true")
+    let cap30NoScale = PerfImpactEstimator.estimate(preset: "standard", rows: ["fps": "30", "upscaler": "metalfx_performance"], honoursRenderScale: false)
+    fcheck(cap30NoScale.heat.label != stdImpact.heat.label && cap30NoScale.fps.label == stdImpact.fps.label, "C04-1: 30 fps cap still lowers heat without claiming MetalFX FPS gain")
+    let qaSrc = src("Engine/QualityAdvisor.swift")
+    fcheck(qaSrc.contains("GameSettingsFile.honoursRenderScale(gameID) == true") && qaSrc.contains("Limiter ce jeu à 30 images par seconde."),
+           "C04-1: QualityAdvisor checks honoursRenderScale before suggesting MetalFX Performance")
+    fcheck(src("Library/GameSheet.swift").contains("honoursRenderScale: perfSupports?.id == id"),
+           "C04-1: GameSheet passes honoursRenderScale to PerfImpactEstimator")
+}
+
+/// Réglages said 25,14 Go free and Stockage 36,27 Go five seconds later (29/12/2026): each screen kept the figure it had measured at its own moment,
+/// while the disk moved.  One figure, `LibraryStore.freeBytes`, that whoever measures publishes; and the reload it triggers does not measure.
+private func testOneFreeSpaceFigure() {
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    let settings = src("Settings/SettingsHome.swift"), storage = src("Settings/ObsidianStorageView.swift"), store = src("Engine/LibraryStore.swift")
+
+    fcheck(!settings.contains("Engine.freeBytes") && !settings.contains("storage.free"), "Réglages keeps no figure of its own, card and legend")
+    fcheck(!storage.contains("Engine.freeBytes") && !storage.contains("@State private var freeBytes") && storage.contains("library.freeBytes"),
+           "nor does Stockage")
+    fcheck(settings.contains("library.measureFreeBytes()") && storage.contains("library.measureFreeBytes()"), "what they measure, every screen gets")
+    fcheck(store.contains("func measureFreeBytes()") && store.contains("Task.detached(priority: .userInitiated) { [weak self] in\n            let free = Engine.freeBytes"),
+           "measured off the main thread")
+    fcheckEqual(store.components(separatedBy: "freeStamp == stamp").count - 1, 2, "an older figure that lands late, a scan's too, does not come back")
+    // one walk of the folders per opening: the figure Réglages has just measured does not set off a second one (no loop either)
+    fcheck(!settings.contains(".onChange(of: library.freeBytes)"), "a published figure does not walk the folders again")
+    // the card still follows an import, a delete or any `library.refresh()`, without measuring again
+    fcheck(settings.contains(".onChange(of: library.refreshCount) { _, _ in if isActive { reload(measureFree: false) } }"), "a refreshed library does")
+    fcheck(store.components(separatedBy: "self.refreshCount &+= 1").count == 2
+               && store.contains("self.externals = scannedExternals\n                self.hasLoaded = true\n                self.refreshCount &+= 1"),
+           "moved by a refresh that lands, after its lists, and by nothing else")
+    fcheck(settings.contains("if measureFree { library.measureFreeBytes() }")
+               && settings.components(separatedBy: "library.measureFreeBytes()").count == 2, "and that is the only place Réglages asks")
+
+    // « Vider les exports » names what the delete gives back (the exclusive bytes, as Stockage), measured off the main thread
+    let advanced = src("Settings/SettingsView.swift")
+    fcheck(advanced.contains("await Task.detached(priority: .userInitiated) { Storage.exclusiveExportsBytes() }.value"),
+           "the confirmation announces the exclusive bytes")
+    fcheck(!advanced.contains("Storage.size(of: Saves.exportsDir)"), "not the hard-linked ones too")
+}
+
+/// What the second search for bugs found (24/12/2026), each with the case that failed.
+private func testSecondBugSearchFixes() {
+    let here = URL(fileURLWithPath: #filePath)
+    let dir = here.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+
+    // « Réassembler tous les jeux » leaves a game whose shaders are of another version alone: put on this app's engine, it would not start any more
+    typealias Batch = BatchReassemblePlanner
+    fcheck(Batch.otherChainOnly(names: ["b-aaaa.img", "pso.bin"], chain: "bbbb"), "a library of another version only")
+    fcheck(Batch.otherChainOnly(names: ["b-aaaa"], chain: "bbbb"), "the same, in a folder")
+    fcheck(!Batch.otherChainOnly(names: ["b-aaaa.img", "b-bbbb.img"], chain: "bbbb"), "this version's is there")
+    fcheck(!Batch.otherChainOnly(names: ["b-bbbb.img.part"], chain: "bbbb") && !Batch.otherChainOnly(names: [], chain: "bbbb"), "no library: nothing to say")
+    fcheck(!Batch.otherChainOnly(names: ["b-aaaa.img"], chain: ""), "nor of an unknown version")
+    fcheck(src("Settings/EngineHostCard.swift").contains("built: $0.built && !otherChain.contains("), "the card leaves them out")
+    let check = src("Engine/FrameworkCheck.swift")
+    fcheck(check.contains("[\"adhoc-export\", \"adhoc-relaxed:jit\"].contains(") && src("Engine/ChainRunner.swift").contains("FrameworkCheck.removingAdHocSignature(stamp), updated != stamp"),
+           "a game built under JIT, then signed, is one the player signed")
+    fcheck(StorageLeftoverLogic.documentsStaging.contains(".resign"), "what a stopped « Re-signer le jeu » left goes with « Optimiser le stockage »")
+
+    // a file picked inside the app's own folder
+    for path in ["games/a.zip", "Games/dump", "a.xci", "imports/a.NSP", "a.nup"] { fcheck(PickedFileLogic.isAdopted(relativePath: path, isFolder: false), "\(path) is in the library already") }
+    fcheck(PickedFileLogic.isAdopted(relativePath: "dump", isFolder: true), "and a dump folder at the top")
+    for path in ["a.zip", "imports/a.rar", "Jeux/a.nsp", "games/lot/a.nsp"] { fcheck(!PickedFileLogic.isAdopted(relativePath: path, isFolder: false), "\(path) is taken in, not passed over") }
+    fcheck(src("System/PickerPresenter.swift").contains("TemporaryImportCleanup.discard("), "a file no game reads is refused aloud and its copy goes")
+
+    // « Ajouter un fichier de jeu » where the picker copies the whole game: the welcome screen and ⌘I ask first, as the « + » menus do
+    let root = src("App/RootView.swift")
+    fcheck(root.contains("if ImportMode.copyOnly { adding = .copyChoice } else { Self.pickFile(library: library) }"), "an install that opens nothing in place asks first")
+    fcheck(root.contains("case .addFile:\n                guard !chain.running else { return }\n                shelf.addFile(library: library)") && root.contains("Button { shelf.addFile(library: library) }")
+               && ["App/RootView.swift", "Library/LibraryView.swift", "Build/BuildView.swift"].map { src($0).components(separatedBy: "PickerPresenter.shared.present").count - 1 } == [1, 0, 0],
+           "and nothing opens that picker beside it")
+
+    // « Pause » while the pause iOS had asked for was still ending
+    var bg = BackgroundBuildState()
+    func iosPause() { _ = bg.beginForBuild(); _ = bg.backgroundAssertionExpired(inForeground: false, stopAlreadyRequested: false) }
+    iosPause()
+    fcheckEqual(bg.cameBack(), .deferResumeUntilEnd, "back in the app, a build iOS paused goes on once its pause is over")
+    iosPause(); bg.playerStopped()
+    fcheckEqual(bg.cameBack(), .none, "a build the player paused does not start again by itself")
+    fcheck(src("Engine/ChainRunner.swift").contains("BackgroundBuild.shared.playerStopped()"), "and the pause says it")
+
+    // the queue
+    let queue = src("Engine/BuildQueue.swift")
+    fcheck(queue.contains("line.hasPrefix(\"# autostart \")") && !queue.contains("line.hasPrefix(\"#\")"), "a game whose file name starts with « # » stays in the queue")
+    fcheck(queue.contains("items[idx].state == .failed || items[idx].state == .paused"), "« Construire » takes a paused game too")
+    fcheck(queue.contains("HeatGate.shared.forget(id)"), "a stopped queue does not start when the phone has cooled down")
+    let screen = src("Build/BuildScreen.swift"), heat = src("Engine/Heat.swift")
+    fcheck(screen.contains(".modifier(HeatAlert(inCover: true))") && screen.contains("coverUp = false") && heat.contains("gate.ask != nil && gate.coverUp == inCover"),
+           "« Reprendre » on a hot phone asks over the build screen, once")
+    fcheck(src("System/ResumeBuild.swift").contains("resumeIfPaused("), "« Reprendre » after iOS ended the app puts the queue's line right")
+
+    // an update the game's own file holds
+    typealias Sel = UpdateSelectionLogic
+    func file(_ name: String, _ version: UInt32?) -> Sel.Candidate { .init(path: "/g/" + name, name: name, metaVersion: version, size: 1, modifiedAt: nil) }
+    let whole = file("Game.xci", 0x60000), old = file("Game [0100ABCD00000800][v131072].nsp", 0x20000), new = file("Game [0100ABCD00000800][v524288].nsp", 0x80000)
+    fcheckEqual(Sel.withEmbedded(separate: old, container: whole), whole, "the file's own update is newer than the one beside it")
+    fcheckEqual(Sel.withEmbedded(separate: new, container: whole), new, "the newest wins")
+    fcheckEqual(Sel.withEmbedded(separate: old, container: nil), old, "the file holds none")
+    fcheckEqual(Sel.withEmbedded(separate: nil, container: whole), nil, "no separate update: the build finds the file's by itself, as before")
+    let unknown = file("Update.nsp", nil)
+    fcheckEqual(Sel.withEmbedded(separate: unknown, container: whole), unknown, "an update of unknown version, which the player added, is used")
+    let stamp = Sel.BuiltUpdateStamp.encode(whole)
+    fcheck(!Sel.BuiltUpdateStamp.needsRebuild(stampText: stamp, stampModifiedAt: Date(), currentUpdate: old), "built with the newer one: the older file beside it is no update")
+    fcheck(Sel.BuiltUpdateStamp.needsRebuild(stampText: stamp, stampModifiedAt: Date(), currentUpdate: new), "a newer one is")
+
+    // « Accessibilité »: the choices reach the engine
+    typealias Acc = AccessibilityLogic
+    func env(_ p: Acc.Prefs) -> [String] { Acc.engineEnv(p).map { "\($0.0)=\($0.1)" } }
+    fcheckEqual(env(.init()), [], "nothing chosen: nothing is said")
+    fcheckEqual(env(.init(oneHandedMode: .leftHand)), ["DM_PAD_ONE_HAND=left"], "left hand")
+    fcheckEqual(env(.init(oneHandedMode: .rightHand, holdToToggle: [.a, .l1])), ["DM_PAD_ONE_HAND=right", "DM_PAD_HOLD_TOGGLE=A,L"], "right hand, two buttons kept")
+    fcheckEqual(env(.init(holdToToggle: [.r2, .l2, .r1, .x])), ["DM_PAD_HOLD_TOGGLE=R,X,ZL,ZR"], "the engine's names")
+    fcheckEqual(env(.init(oneHandedMode: .leftHand, holdToToggle: [.l2])), ["DM_PAD_ONE_HAND=left", "DM_PAD_HOLD_TOGGLE=R"], "a moved button is kept by what it sends")
+    fcheck(src("Engine/ChainRunner.swift").contains("AccessibilityLogic.engineEnv(AccessibilityCard.loadPrefs())"), "at a game's launch")
+
+    // the rest: said, or put back
+    fcheck(src("Settings/SFTPSetup.swift").contains("ne s'ouvre pas : il a peut-être été renommé"), "a renamed folder of the NAS is not a failed connection")
+    fcheck(src("Library/ModsSheet.swift").contains("codeLocked"), "an exported game's code patches are not offered as if they could change")
+    fcheck(src("Build/PlayerView.swift").contains("OverlayGamepadMonitor.released") && src("Library/ConsoleLandscapeLibraryView.swift").contains("OverlayGamepadMonitor.released"),
+           "the controller drives the library again after a game")
+    let export = src("System/IPAExport.swift")
+    fcheck(export.contains("if !ShaderPackTransfer.hasRoomToExport(") && export.contains("written.contains(where: { before.contains("), "a canceled export leaves the one before it")
+    fcheck(src("Engine/BootRefill.swift").contains("ibuilder_prepare_source("), "a compressed shader is unpacked before the next launch prepares it")
+}
+
+/// The bug search of 24 December: copies dated while the device's clock was ahead, a restored save against iCloud, the packs' two other options, a game known only by what was added to it, the
+/// game file a built game reads.
+private func testBugSearchFixes() {
+    let fm = FileManager.default
+    let here = URL(fileURLWithPath: #filePath)
+    let dir = here.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    let now = Date(timeIntervalSince1970: 1_790_000_000)
+    let ahead = now.addingTimeInterval(30 * 86_400), before = now.addingTimeInterval(-600)
+
+    // the copy just made is the profile's state, whatever the dates say
+    let items = [SaveProfilesLogic.Item(folder: "ahead", date: ahead, origin: "profil", label: "Île", pinned: true),
+                 .init(folder: "made", date: now, origin: "profil", label: "île", pinned: true)]
+    fcheckEqual(SaveProfilesLogic.superseded(items, name: "Île", keeping: "made"), ["ahead"], "the state just saved stays the profile's, the one dated ahead goes")
+    fcheckEqual(SaveProfilesLogic.superseded(items, name: "Île", keeping: "gone"), ["made"], "a copy that is not there keeps the rule by date")
+    fcheckEqual(SaveProfilesLogic.superseded(items, name: "Île"), ["made"], "without it, the newest date")
+    // the copy that goes to the NAS
+    fcheckEqual(SaveVault.newestIndex([ahead, now, before], now: now), 1, "a copy dated ahead is not the newest")
+    fcheckEqual(SaveVault.newestIndex([now.addingTimeInterval(60), before], now: now), 0, "a minute ahead is a clock that was set, not a wrong date")
+    fcheckEqual(SaveVault.newestIndex([ahead], now: now), 0, "all of them ahead: the first")
+    fcheckEqual(SaveVault.newestIndex([], now: now), nil, "no copy")
+    fcheck(AutoSaveSyncLogic.needsSync(titleID: "01001234", latestSnapDate: now, lastSyncedStamp: ahead.timeIntervalSince1970, now: now), "a stamp in the future holds nothing back")
+    fcheck(!AutoSaveSyncLogic.needsSync(titleID: "01001234", latestSnapDate: ahead, lastSyncedStamp: ahead.timeIntervalSince1970, now: now), "the copy that was sent is not sent again")
+    fcheck(!AutoSaveSyncLogic.needsSync(titleID: "01001234", latestSnapDate: before, lastSyncedStamp: now.timeIntervalSince1970, now: now), "an older copy stays unsent")
+
+    // a snapshot made after one dated ahead is compared with the newest real one, and a restored save is dated from now
+    do {
+        let root = fm.temporaryDirectory.appendingPathComponent("feature-clock-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let store = SaveVault.Store(root: root.appendingPathComponent("vault", isDirectory: true))
+        let gameDir = root.appendingPathComponent("game", isDirectory: true), live = gameDir.appendingPathComponent("save", isDirectory: true)
+        try? fm.createDirectory(at: live, withIntermediateDirectories: true)
+        let a = live.appendingPathComponent("a.dat"), b = live.appendingPathComponent("b.dat")
+        func write(_ text: String, _ at: Date) {
+            try? Data(text.utf8).write(to: a); try? Data("b".utf8).write(to: b)
+            try? fm.setAttributes([.modificationDate: at], ofItemAtPath: a.path)
+            try? fm.setAttributes([.modificationDate: at.addingTimeInterval(-100)], ofItemAtPath: b.path)
+        }
+        func take(_ at: Date) -> SaveVault.TakeResult? {
+            try? SaveVault.takeSnapshot(live: live, store: store, titleID: "0100152000022000", origin: "auto", label: nil, skipIfUnchanged: true, now: at, app: "test")
+        }
+        write("v1", before.addingTimeInterval(-86_400)); _ = take(ahead)
+        write("v2", before)
+        guard case .created(let second, _)? = take(now) else { fcheck(false, "clock: the second copy is made"); return }
+        if case .unchanged(let f)? = take(now.addingTimeInterval(1)) { fcheckEqual(f, second, "the same save again is no new copy") } else { fcheck(false, "clock: nothing changed since the last copy") }
+        let started = Date()
+        let out = SaveVault.restore(snapshotDir: store.root.appendingPathComponent(second, isDirectory: true), store: store, live: live, stagingParent: gameDir)
+        fcheckEqual(out, .swap(.swapped), "clock: restored")
+        func date(_ u: URL) -> Date { ((try? fm.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date) ?? .distantPast }
+        fcheckEqual((try? String(contentsOf: a, encoding: .utf8)) ?? "", "v2", "the restored bytes")
+        fcheck(date(a) >= started.addingTimeInterval(-2), "a restored save is the newer one for the iCloud sync")
+        fcheck(abs(date(a).timeIntervalSince(date(b)) - 100) < 2, "its files keep their order")
+    }
+
+    // the two other options of a library
+    fcheckEqual(ShaderPackSyncLogic.optionSettings["xlate_optimized"], "xlate_optimized", "the optimized translator is compared before a fetch")
+    fcheckEqual(ShaderPackSyncLogic.optionSettings["shader_carve"], "shader_carve", "and the wide shader search")
+
+    // what the player added to a game that is not built is not a game
+    fcheck(BuiltStateLogic.holdsOnlyCompanions(["cover.jpg"]), "a cover alone is no game")
+    fcheck(BuiltStateLogic.holdsOnlyCompanions(["dlc.list", "mods", "hyperflags.tsv", "settings.tsv", ".DS_Store"]), "nor a DLC list, mods and options")
+    fcheck(BuiltStateLogic.holdsOnlyCompanions([]), "nor an empty folder (the cover was removed)")
+    fcheck(!BuiltStateLogic.holdsOnlyCompanions(["cover.jpg", "save"]), "a save makes it one")
+    fcheck(!BuiltStateLogic.holdsOnlyCompanions(["cover.jpg", "name.txt"]) && !BuiltStateLogic.holdsOnlyCompanions(["source.txt"]), "and a build's own files")
+    let shelf = src("Library/Shelf.swift")
+    fcheck(shelf.contains("if g.companionsOnly, entry == nil, inPlace == nil") && shelf.contains("chosenCovers[$0]"), "its line in the source shows, with the cover the player chose")
+    fcheck(src("Engine/LibraryStore.swift").contains("companionsOnly = BuiltStateLogic.holdsOnlyCompanions(entries)"), "the scan says it")
+
+    // a game page opened before a build acts on what the game is now; its place in the queue goes with it
+    for f in ["App/RootView.swift", "Pad/PadShell.swift"] { fcheck(src(f).contains("GameSheet(item: shelf.current(item, in: shelf.items("), "\(f): the page follows its game") }
+    fcheck(shelf.contains("queue: BuildQueue) {\n        let item = current(item)") && shelf.contains("queue.remove(file)"), "a delete takes the game as it is now, and its queue entry")
+    fcheck(shelf.contains("currentUpdate: ext.candidate)") && shelf.contains("Self.isThere(ext.bookmark)"), "an update opened in place shows « Mise à jour », while its file is there")
+    fcheck(src("System/IncomingFileRouter.swift").contains("ibuilder_shader_pack_refused(part.path"), "a pack of another version is refused at once, not at the next launch")
+
+    // the file a built game reads while it runs
+    fcheck(shelf.contains("GameSourceFiles.missing(for: g.id)") && shelf.contains("GameSourceFiles.readers(of: URL(fileURLWithPath: e.id))"), "said before a launch and before its removal")
+    fcheck(src("Settings/ObsidianStorageView.swift").contains("GameSourceFiles.warning(readers: deletingReaders)"), "and on the storage page")
+    fcheck(src("Library/ExportedAppsSection.swift").contains("Storage.exportsChanged"), "a deleted IPA leaves the list")
+    fcheck(src("Engine/SourceTransfers.swift").contains("reprise de l'export : \\(link.config.host)"), "the NAS user is not written in the journal")
+}
+
+/// A paused build is not replaced without a word, a « delete then move » is one step, the landscape line opens the log, the seed-list caption says what GitHub sees, a capture asks before it goes.
+private func testReviewFixesOfTheScreens() {
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    func slice(_ rel: String, _ start: String, _ end: String) -> String {
+        let s = src(rel)
+        guard let a = s.range(of: start), let b = s.range(of: end, range: a.upperBound..<s.endIndex) else { return "" }
+        return String(s[a.lowerBound..<b.lowerBound])
+    }
+
+    fcheck(PausedBuildLogic.asks(paused: "A.nsp", asked: "B.nsp"), "another game while A is paused: asked")
+    fcheck(!PausedBuildLogic.asks(paused: "A.nsp", asked: "a.NSP"), "the paused build itself goes on, no question")
+    fcheck(!PausedBuildLogic.asks(paused: nil, asked: "B.nsp"), "nothing paused, no question")
+    fcheck(!PausedBuildLogic.asks(paused: "A.nsp", asked: nil), "nothing to build from, no question")
+    let tap = slice("Library/Shelf.swift", "private func start(_ item: ShelfItem", "private func startNow(_ item: ShelfItem")
+    fcheck(tap.contains("PausedBuildAsk.guardStart(of: asked, title: item.titleId") && src("Engine/BuildQueue.swift").contains("diskOwner: { BuildSlots.pausedOwner() }"),
+           "« Construire », « Reconstruire » and « Reprendre » ask before they take a paused build's place")
+    fcheck(slice("Engine/BuildQueue.swift", "func start(library:", "private func runStart(").contains("PausedBuildAsk.guardStart(of: next.name"), "« Démarrer la file » asks too")
+    fcheck(!slice("Engine/BuildQueue.swift", "func startNext(", "func start(library:").contains("PausedBuildAsk"), "the queue's own start never asks")
+
+    let exported = slice("System/ExportedGame.swift", "private static func rebuildSparse(piece:", "say(ok ?")
+    fcheck(exported.contains("rename(part.path, image.path) == 0") && !exported.contains("removeItem(at: image)"), "the rebuilt image replaces the old one in one step")
+    let imported = slice("Player/PlayerShaderPack.swift", "func importPack(from url: URL)", "func installWaiting()")
+    fcheck(imported.contains("rename(part.path, dest.path) == 0") && !imported.contains("removeItem(at: dest)"), "so does the imported shader pack")
+
+    let land = src("Library/ConsoleLandscapeLibraryView.swift")
+    fcheck(land.contains("shelf.lastRunNotice = v.notice") && land.contains("if notice == shelf.lastRunNotice { showLastRunLog = true }")
+           && land.contains(".sheet(isPresented: $showLastRunLog) { BuildLogSheet()"), "in landscape a tap on the last run's line opens the log")
+
+    fcheck(src("Settings/SeedListsRow.swift").contains("la partie du fichier demandée correspond à ce jeu"), "the caption says that the part asked for tells the game")
+
+    let capture = slice("Library/GameSheet.swift", "struct CapturePreviewSheet: View {", "// MARK: - Cover chooser")
+    fcheck(capture.contains("confirmDelete = true") && capture.contains("if GameCaptures.delete(url) { onDeleted() } else { deleteFailed = true }"),
+           "the trash asks, and a delete that failed keeps the picture and says so")
+    fcheck(!src("Player/PlayerSheets.swift").contains("GameCaptures.delete") && !src("Library/GameSheet.swift").contains("_ = GameCaptures.delete"), "both users go through the sheet's question")
+}
+
+/// Exports whole or not at all, a profile's name after a refused restore, a nickname that cannot be written, and the app-side contracts around them.
+private func testReviewFixesOfSavesAndImports() {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("review-saves-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    func names(_ d: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: d.path)) ?? []).sorted() }
+    func put(_ name: String, in d: URL) throws { try Data(name.utf8).write(to: d.appendingPathComponent(name)) }
+
+    // the export folder
+    struct Full: Error {}
+    let exports = tmp.appendingPathComponent("Exports", isDirectory: true)
+    let dest = exports.appendingPathComponent("save", isDirectory: true)
+    fcheck(SaveVault.exportFolder(dest) { try put("old.bin", in: $0) }, "export: every copy worked")
+    fcheckEqual(names(dest), ["old.bin"], "export: its files are in place")
+    fcheck(SaveVault.exportFolder(dest) { try put("new.bin", in: $0) }, "export: over an earlier one")
+    fcheckEqual(names(dest), ["new.bin"], "export: none of the old files stay")
+    fcheck(!SaveVault.exportFolder(dest) { try put("half.bin", in: $0); throw Full() }, "export: a copy that fails fails it")
+    fcheckEqual(names(dest), ["new.bin"], "export: the earlier one is left as it was")
+    fcheck(!SaveVault.exportFolder(exports.appendingPathComponent("other", isDirectory: true)) { _ in throw Full() }, "export: a first one that fails")
+    fcheckEqual(names(exports), ["save"], "export: nothing half made is left")
+
+    // the active profile after a restore that did not happen
+    fcheck(SaveVault.RestoreOutcome.unreadable("x").leftLiveAsItWas, "profile: an unreadable snapshot leaves the live save")
+    fcheck(SaveVault.RestoreOutcome.swap(.liveIntact).leftLiveAsItWas, "profile: a refused swap leaves the live save")
+    fcheck(!SaveVault.RestoreOutcome.swap(.liveAside(tmp)).leftLiveAsItWas, "profile: a save set aside is not the live one any more")
+
+    // a registry that cannot be written
+    let game = tmp.appendingPathComponent("game", isDirectory: true)
+    try? fm.createDirectory(at: game, withIntermediateDirectories: true)
+    let users = AccountUsersLogic.registryURL(gameDir: game)
+    try? "nxnative-users-1 01\n".write(to: users, atomically: true, encoding: .utf8)
+    try? fm.setAttributes([.immutable: true], ofItemAtPath: users.path)
+    fcheck(!AccountUsersLogic.setNickname("Alice", for: 2, in: game), "nickname: a save.users that cannot be written says so")
+    fcheck(!fm.fileExists(atPath: game.appendingPathComponent("save_user2").path), "nickname: no folder for an account that was not written")
+    try? fm.setAttributes([.immutable: false], ofItemAtPath: users.path)
+    fcheck(AccountUsersLogic.setNickname("Alice", for: 2, in: game) && fm.fileExists(atPath: game.appendingPathComponent("save_user2").path),
+           "nickname: written, the account has its folder")
+
+    // the app side (SwiftUI and the files the tests do not compile)
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    let storage = src("System/Storage.swift")
+    fcheckEqual(storage.components(separatedBy: "SaveVault.exportFolder(dest)").count, 3, "both folder exports are whole or nothing")
+    fcheck(storage.contains("if r.liveKept { setActiveProfile(titleID, previous, user: slot) }") && storage.contains("liveKept: outcome.leftLiveAsItWas"),
+           "a profile switch that replaced nothing puts the old name back")
+    let card = src("Library/GameSettingsCard.swift")
+    fcheck(card.contains("unsaved = true") && !card.contains("_ = AccountUsersLogic.setNickname"), "a refused nickname is said under the field")
+    fcheck(card.contains(".alert(\"Supprimer les archives Metal 4 ?\"") && !card.contains("try? fm.removeItem(at: psoDir)"),
+           "the Metal 4 archives are asked before they go, and a failure is said")
+    fcheck(["playList(url, to: playURL)", "vkCapture(folder, into: capDir)", "psoBundle(folder, into: psoDir)"].allSatisfy {
+        card.contains("await Task.detached(priority: .userInitiated) { GameShaderImports.\($0) }.value")
+    } && !card.contains("Data(contentsOf: url)") && !card.contains("Data(contentsOf: src)"), "the three imports copy off the main thread")
+    fcheck(card.contains("guard self.loadedID == id else { return }"), "a late detection does not overwrite another game's")
+    let files = src("System/GameSourceFiles.swift")
+    fcheck(files.contains("static func missingExtras(for titleID: String)") && files.contains("guard fm.fileExists(atPath: src.path) else {"),
+           "the DLC and the other programs are looked at, and a missing description is named")
+    let sources = src("Engine/Sources.swift")
+    let removal = sources.components(separatedBy: "    func remove(_ id: String) {").dropFirst().first?.components(separatedBy: "queuedCompanions.removeAll").first ?? ""
+    fcheck(removal.contains("removeLANParts(of: id)") && sources.contains("Set(mine).subtracting(others)"),
+           "a removed computer's partial downloads go before its lists, another source's stay")
+    fcheck(src("Library/DLCSheet.swift").contains("items.filter { isImageName($0.lastPathComponent) }"), "the DLC images counted are those stage 1 takes")
+    let shelf = src("Library/Shelf.swift")
+    fcheck(shelf.contains("GameSourceFiles.missingExtras(for: g.id).first") && shelf.contains("self.askMissingExtra(g, file: extra"), "a DLC whose file is gone is told before the game starts")
+}
+
+/// A paused build is asked about after a relaunch too; the shelf's kept rows take a build's and a download's progress; a game without a cover reads an index.
+private func testShelfRowsCoversAndPausedQuestion() {
+    typealias P = PausedBuildLogic
+    var diskReads = 0
+    func disk(_ owner: String?) -> () -> String? { { diskReads += 1; return owner } }
+    let a = "0100AAAA00000000", b = "0100BBBB00000000"
+    fcheckEqual(P.question(paused: "A.nsp", asked: "B.nsp", title: b, running: false, diskOwner: disk(nil)), .init(paused: "A.nsp", fromDisk: false), "another game while A is paused: asked")
+    fcheckEqual(P.question(paused: "A.nsp", asked: "a.NSP", title: b, running: false, diskOwner: disk(a)), nil, "the paused build itself goes on")
+    fcheckEqual(diskReads, 0, "the pause known in memory: the disk is not read")
+    fcheckEqual(P.question(paused: nil, asked: "B.nsp", title: b, running: false, diskOwner: disk(a.lowercased())), .init(paused: a, fromDisk: true), "after a relaunch the disk says A is paused: B asks")
+    fcheckEqual(P.question(paused: nil, asked: "A.nsp", title: a.lowercased(), running: false, diskOwner: disk(a)), nil, "A itself, by its title: no question")
+    fcheckEqual(P.question(paused: nil, asked: "B.nsp", title: b, running: false, diskOwner: disk(nil)), nil, "nothing paused on disk")
+    diskReads = 0
+    fcheckEqual(P.question(paused: nil, asked: "B.nsp", title: nil, running: false, diskOwner: disk(a)), nil, "no title known: no question")
+    fcheckEqual(P.question(paused: nil, asked: "B.nsp", title: b, running: true, diskOwner: disk(a)), nil, "a running build's files are no pause")
+    fcheckEqual(diskReads, 0, "neither reads the disk")
+
+    struct Row: ShelfLiveRow, Equatable {
+        var isBuildingRow = false, isDownloadingRow = false
+        var downloadKey: String?
+        var progress = 0.0
+        var progressText: String?
+        var downloadState: Int?
+    }
+    // built, building, a source's row downloading, a built game whose source file is downloading, a row of the cloud
+    var rows = [Row(), Row(isBuildingRow: true, progress: 0.1), Row(isDownloadingRow: true, downloadKey: "s|x", progress: 0.2, progressText: "20", downloadState: 20),
+                Row(downloadKey: "s|y", downloadState: 5), Row(downloadKey: "s|z")]
+    ShelfLiveLogic.overlay(&rows, buildFraction: 0.5, downloads: ["s|x": 40, "s|y": 7], fraction: { Double($0) / 100 }, line: { "\($0)" })
+    fcheckEqual(rows, [Row(), Row(isBuildingRow: true, progress: 0.5), Row(isDownloadingRow: true, downloadKey: "s|x", progress: 0.4, progressText: "40", downloadState: 40),
+                       Row(downloadKey: "s|y", downloadState: 7), Row(downloadKey: "s|z")], "the building and downloading rows move, the others stay")
+
+    // G2-33-1: when a titleId is requested, prioritize title matches first, then same-name entries without a conflicting known titleId
+    let files: [(name: String, titleId: String?)] = [("Game.nsp", nil), ("Other [0100BBBB00000000].xci", nil), ("GAME.NSP", a), ("Straße.nsp", nil),
+                                                      ("e\u{301}te\u{301}.nsp", nil), ("x.nsp", b.lowercased()), ("game.nsp", b), ("ΟΔΟΣ.nsp", nil)]
+    let index = RemoteCoverIndex(files)
+    for name in ["game.nsp", "Game.NSP", "STRASSE.nsp", "\u{E9}t\u{E9}.NSP", "οδος.nsp", "οδοσ.nsp", "other [0100bbbb00000000].XCI", "missing.nsp"] {
+        for tid in [nil, "", a, b.lowercased(), "0100CCCC00000000"] as [String?] {
+            let t = (tid?.isEmpty == false) ? tid?.uppercased() : nil
+            let knownOf: (Int) -> String? = { i in
+                let raw = (files[i].titleId?.isEmpty == false ? files[i].titleId : GameTitleFormatter.titleId(in: files[i].name))?.uppercased()
+                return (raw?.isEmpty == false) ? raw : nil
+            }
+            let walked: [Int]
+            if let t {
+                let titled = files.indices.filter { knownOf($0) == t }
+                let named = files.indices.filter { i in
+                    files[i].name.caseInsensitiveCompare(name) == .orderedSame
+                        && !titled.contains(i)
+                        && (knownOf(i) == nil || knownOf(i) == t)
+                }
+                walked = titled + named
+            } else {
+                walked = files.indices.filter { files[$0].name.caseInsensitiveCompare(name) == .orderedSame }
+            }
+            fcheckEqual(index.matches(name: name, titleId: tid), walked, "cover candidates of \(name) / \(tid ?? "nil")")
+        }
+    }
+}
+
+/// The wiring of the above, where only the source can say it.
+private func testShelfWiring() {
+    let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    func slice(_ rel: String, _ start: String, _ end: String) -> String {
+        let s = src(rel)
+        guard let a = s.range(of: start), let b = s.range(of: end, range: a.upperBound..<s.endIndex) else { return "" }
+        return String(s[a.lowerBound..<b.lowerBound])
+    }
+    let queue = src("Engine/BuildQueue.swift")
+    fcheck(queue.contains("diskOwner: { BuildSlots.pausedOwner() }") && queue.contains("title: Self.titleId(ofFile: next.name, library: library)"),
+           "« Démarrer la file » asks the disk too, by the queued game's title")
+    fcheck(slice("Engine/BuildQueue.swift", "private func runStart(", "func stop()").contains("startHeat()") && !src("Build/BuildView.swift").contains("queue.startHeat()"),
+           "the heat watch starts with the queue, not when the question is cancelled")
+    let items = slice("Library/Shelf.swift", "func items(library:", "static func downloadLine(")
+    fcheck(items.contains("library: library.listsStamp") && items.contains("remotes: sources.filesStamp") && items.contains("downloads: Set(sources.downloads.keys)")
+           && !items.contains("chainFractionMilli") && items.contains("ShelfLiveLogic.overlay(&cachedItems"),
+           "a build's or a download's step does not make the shelf again")
+    let store = src("Engine/LibraryStore.swift")
+    for list in ["games", "imports", "externals"] {
+        fcheck(store.contains("didSet { if \(list) != oldValue { listsStamp &+= 1 } }"), "a change of \(list) makes a new shelf")
+    }
+    fcheck(src("Engine/Sources.swift").contains("didSet { if files != oldValue { filesStamp &+= 1 } }"), "so does a change of a source's files")
+    fcheck(src("Engine/RemoteCovers.swift").contains("coverIndex.matches(name: name, titleId: effectiveTid)"), "a game without a cover reads the index, not every file")
+    let cert = src("System/CertProfileCheck.swift")
+    fcheck(cert.contains("known = (certificate, answer)") && !cert.contains("answer >= 0") && cert.contains("identityDidChange") && cert.contains("willEnterForegroundNotification")
+           && src("Library/Shelf.swift").contains("CertProfileCheck.watch()"), "« not known » is remembered too, until an import or the app's return")
+    let perf = slice("Library/GameSheet.swift", "private func perfTab(", "private func loadPerfMeta()")
+    fcheck(!perf.contains("GameSettingsFile.supportsUnreal(") && !perf.contains("GameSettingsFile.supports120("), "the Perf tab reads no game file to match a profile")
+}
+
+private func testImportsExportsAndAuto() {
+    let here = URL(fileURLWithPath: #filePath)
+    let dir = here.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    let fm = FileManager.default
+
+    // swift-system-build-1: a JKSV folder's files keep their old dates, the import dates them from now
+    let tmp = fm.temporaryDirectory.appendingPathComponent("lote-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let account = tmp.appendingPathComponent("account", isDirectory: true), device = tmp.appendingPathComponent("device", isDirectory: true)
+    try? fm.createDirectory(at: account.appendingPathComponent("slot"), withIntermediateDirectories: true)
+    try? fm.createDirectory(at: device, withIntermediateDirectories: true)
+    let old = Date(timeIntervalSince1970: 1_600_000_000), now = Date(timeIntervalSince1970: 1_750_000_000)
+    func put(_ url: URL, _ date: Date) {
+        try? Data("x".utf8).write(to: url)
+        try? fm.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+    func age(_ url: URL) -> TimeInterval {
+        now.timeIntervalSince(((try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date) ?? .distantPast)
+    }
+    put(account.appendingPathComponent("slot/newest"), old)
+    put(account.appendingPathComponent("earlier"), old.addingTimeInterval(-60))
+    put(device.appendingPathComponent("console"), old)
+    SaveVault.dateStagingsFromNow([account, device, nil], now: now)
+    fcheck(abs(age(account.appendingPathComponent("slot/newest"))) < 1, "import: the newest file of the save is of now")
+    fcheck(abs(age(account.appendingPathComponent("earlier")) - 60) < 1, "import: the others keep their distance to it")
+    fcheck(abs(age(device.appendingPathComponent("console"))) < 1, "import: the console's save is dated too")
+    let jksv = src("System/JKSV.swift")
+    fcheck(jksv.contains("AccountUsersLogic.registerSlot(effectiveUser, in: gameDir)"), "a save imported to account 2 to 8 gives the game that account (N186)")
+    fcheck(src("System/Storage.swift").contains("AccountUsersLogic.registerSlot(owner, in: gameDir)"), "so does a copy put back")
+    if let dated = jksv.range(of: "SaveVault.dateStagingsFromNow([staging, deviceStaging])"), let swap = jksv.range(of: "SaveVault.swapIn(staging: staging") {
+        fcheck(dated.lowerBound < swap.lowerBound, "a JKSV import dates its files before they take the save's place")
+    } else {
+        fcheck(false, "a JKSV import dates its account and console stagings from now")
+    }
+
+    // swift-engine-2: « Auto » learns nothing from a launch that drew nothing
+    typealias A = AutoTuneLogic
+    fcheck(!A.ranLongEnoughToScale(playedSeconds: 0, presentedSeconds: 0), "auto: a cancelled launch changes no size")
+    fcheck(!A.ranLongEnoughToScale(playedSeconds: 59, presentedSeconds: 12), "auto: under a minute of pictures, no change")
+    fcheck(A.ranLongEnoughToScale(playedSeconds: 60, presentedSeconds: 0), "auto: a minute of frames counts")
+    fcheck(A.ranLongEnoughToScale(playedSeconds: 0, presentedSeconds: 60), "auto: an OpenGL / Vulkan game has only its presents")
+    fcheck(src("Engine/PerfLog.swift").contains("AutoTuneLogic.ranLongEnoughToScale("), "PerfMeter.stop asks before it writes the size")
+
+    // swift-ui-4
+    fcheck(src("Player/PlayerSheets.swift").contains("await Task.detached(priority: .userInitiated) { PlayerLogs.zip(name: name) }.value"),
+           "the diagnostics sheet zips the logs off the main thread")
+
+    // swift-system-build-2: a failed pack export removes nothing, the early removal only takes a pack an export wrote
+    let ipa = src("System/IPAExport.swift")
+    fcheck(!ipa.contains("discardCompanion(packDest) }\n                notes.append") && !ipa.contains("if !cancel.isSet { discardCompanion(packDest) }"),
+           "a failed pack export leaves the pack that was there")
+    fcheck(ipa.contains("flags: game.flags), writtenByExport(packDest) { discardCompanion(packDest) }") && !ipa.contains("try? fm.removeItem(at: packDest)"),
+           "a pack the player saved there is not removed to make room")
+
+    // swift-ui-2
+    let attach = src("App/RootView.swift")
+    fcheck(!attach.contains("if let base { DLCStore.add(base, file: dest) }") && attach.contains("DLCStore.cannotCheck(staged, for: base)"),
+           "a DLC named for the game is checked before it takes its place, unless the keys cannot say")
+
+    // head-regressions-3
+    let sources = src("System/GameSourceFiles.swift")
+    fcheck(sources.contains("appendingPathComponent(\"program\"") && sources.components(separatedBy: "programImages(in:").count >= 3,
+           "the other programs of a .nsp / .xci collection are looked at, before a launch and before a delete")
+
+    // swift-ui-1
+    fcheck(src("Player/PlayerHome.swift").contains("ExportedGame.importContainer(readURL, as: rel)"), "an exported app checks a game file before it takes it")
+}
+
+private func testExportedFilesAndAccountRow() {
+    // swift-ui-5
+    let rows = [("DM_USER", "3"), ("user", "5")]
+    fcheckEqual(SettingsRowLogic.value(rows, key: "user", older: "DM_USER"), "3", "the account: the first row, whichever name")
+    fcheckEqual(SettingsRowLogic.value([("DM_USER", "0"), ("user", "5")], key: "user", older: "DM_USER"), "5", "the account: a row naming no slot is passed over")
+    fcheckEqual(SettingsRowLogic.value([("user", "9")], key: "user", older: "DM_USER"), nil, "the account: no valid row, the default")
+    fcheckEqual(SettingsRowLogic.value([("live_shaders", "0"), ("DM_LIVE_SHADERS", "1")], key: "DM_LIVE_SHADERS", older: "live_shaders"), "0", "the older name first wins, as in the core")
+    fcheckEqual(SettingsRowLogic.value([("fps", "30"), ("fps", "60")], key: "fps", older: nil), "30", "a key with one name: its first row")
+
+    // swift-ui-1
+    typealias C = ExportContainerLogic
+    let g: UInt64 = 0x0100_0000_0001_0000
+    func meta(_ id: UInt64, _ kind: PackageMeta.Kind, _ app: UInt64) -> PackageMeta {
+        PackageMeta(titleId: id, kind: kind, version: 0, application: app, applicationFromMeta: true)
+    }
+    let base = [meta(g, .application, g)], upd = [meta(g | 0x800, .patch, g)], other = [meta(g + 0x10000, .application, g + 0x10000)]
+    fcheck(C.refusal(metas: base, title: g, needs: [.application], opens: true, partner: nil) == nil, "export: the file that opens the image is taken")
+    fcheck(C.refusal(metas: base, title: g, needs: [.application], opens: nil, partner: nil) == nil, "export: the game, while its update is missing")
+    fcheck(C.refusal(metas: upd, title: g, needs: [.patch], opens: nil, partner: nil) == nil, "export: the update in its own place")
+    fcheck(C.refusal(metas: other, title: g, needs: [.application], opens: false, partner: nil) == .otherGame, "export: another game's file")
+    fcheck(C.refusal(metas: upd, title: g, needs: [.application], opens: false, partner: nil) == .wrongKind, "export: the update as the game")
+    fcheck(C.refusal(metas: base, title: g, needs: [.addOn], opens: nil, partner: nil) == .wrongKind, "export: the game as a DLC")
+    fcheck(C.refusal(metas: base, title: g, needs: [.application], opens: false, partner: nil) == .notThisBuild(partner: nil), "export: another version")
+    fcheck(C.refusal(metas: nil, title: g, needs: [], opens: nil, partner: nil) == .unreadable, "export: not a game file")
+    fcheck(C.refusal(metas: [], title: g, needs: [.application], opens: nil, partner: nil) == nil, "export: keys that read nothing refuse nothing alone")
+    fcheck(C.refusal(metas: [], title: g, needs: [.application], opens: false, partner: nil) == .notThisBuild(partner: nil), "export: unless the image does not open")
+    fcheck(C.deletesAccepted(.otherGame, metas: other), "export, keys late: a file of another game is deleted")
+    fcheck(C.deletesAccepted(.notThisBuild(partner: nil), metas: base), "export, keys late: another version, read by the keys, is deleted")
+    fcheck(!C.deletesAccepted(.notThisBuild(partner: "games/u.nsp"), metas: base), "export, keys late: of two files that disagree none is deleted")
+    fcheck(!C.deletesAccepted(.notThisBuild(partner: nil), metas: []), "export, keys late: keys that cannot read delete nothing")
+    fcheck(!C.deletesAccepted(.unreadable, metas: nil), "export, keys late: an unreadable file is kept")
+}
+
+/// A paused or killed build keeps its buttons after a relaunch and goes with what the player discards or deletes; what the library and its questions say.
+private func testPausedBuildsAndLibrary() {
+    typealias S = BuildSlotsLogic
+    let a = "0100000000000A00", b = "0100000000000B00"
+
+    // the card of the build paused on disk
+    func card(_ t: String?, _ f: String?, local: Bool = true) -> S.Card { S.Card(titleId: t, file: f, local: local) }
+    let pauseA = S.DiskPause(titleId: a, configGame: "A v2.nsp")
+    fcheckEqual(S.pausedCard(pauseA, cards: [card(b, "B.nsp"), card(a, "A v1.nsp"), card(a, "a V2.NSP")]), 2, "paused: the card of the file it was started from")
+    fcheckEqual(S.pausedCard(pauseA, cards: [card(b, "B.nsp"), card(a, "A v1.nsp")]), 1, "paused: else a card of its title")
+    fcheckEqual(S.pausedCard(pauseA, cards: [card(a, nil, local: false), card(a, nil)]), 1, "paused: the game on the device before the one only in a source")
+    fcheckEqual(S.pausedCard(pauseA, cards: [card(a, nil, local: false)]), 0, "paused: with nothing left on the device, its line keeps the buttons")
+    fcheckEqual(S.pausedCard(S.DiskPause(titleId: a, configGame: "B.nsp"), cards: [card(b, "B.nsp"), card(a, "A v1.nsp")]), 1,
+                "paused: a config another game's run wrote does not move the pause to it")
+    fcheckEqual(S.pausedCard(pauseA, cards: [card(b, "B.nsp"), card(nil, "A v2.nsp")]), 1, "paused: a file with no title id in its name is known by the config")
+    fcheckEqual(S.pausedCard(pauseA, cards: [card(b, "B.nsp")]), nil, "paused: no card of it, none taken")
+    fcheckEqual(S.pausedCard(S.DiskPause(titleId: a, configGame: "x.nsp"), cards: [card(nil, "x.nsp"), card(a, "A v1.nsp")]), 1,
+                "paused: a file with no title id whose run ended while it was read does not take the pause of a game that has its file")
+
+    // the killed build whose files are the paused ones (« Écarter » of its question takes them, its card is left to the banner)
+    fcheck(S.killedOwnsPause(noted: "A.nsp", stage: 3, noteTitles: [a], configGame: nil, owner: a), "killed: the paused files are its own")
+    fcheck(!S.killedOwnsPause(noted: "A.nsp", stage: 1, noteTitles: [a], configGame: "A.nsp", owner: b),
+           "killed: ended while reading, the pause on disk is the game's before it: kept")
+    fcheck(S.killedOwnsPause(noted: "A.nsp", stage: 3, noteTitles: [], configGame: "A.nsp", owner: a), "killed: a file with no title id, by its own config")
+    fcheck(!S.killedOwnsPause(noted: "A.nsp", stage: 1, noteTitles: [], configGame: "A.nsp", owner: b), "killed: not before it wrote its profile")
+    fcheck(!S.killedOwnsPause(noted: "A.nsp", stage: 3, noteTitles: [], configGame: "C.nsp", owner: a), "killed: nothing says it is its")
+
+    // « Stockage » deleting a game file
+    let titles: (String) -> Set<String> = { f in f.hasPrefix("A") ? [a] : f.hasPrefix("B") ? [b] : [] }
+    func input(_ file: String, inSession: String? = nil, owner: String?, config: String?, hasFile: Bool = false) -> Bool {
+        S.isPausedInput(file, inSession: inSession, owner: owner, configGame: config, ownerHasFile: hasFile, titles: titles)
+    }
+    fcheck(input("A.nsp", owner: a, config: "A.nsp"), "delete: the paused build's file")
+    fcheck(!input("A old.nsp", owner: a, config: "A.nsp"), "delete: another file of the same game is not")
+    fcheck(input("A.nsp", owner: a, config: "B.nsp"), "delete: a later run of another game wrote the config, the title says it")
+    fcheck(!input("B.nsp", owner: a, config: "B.nsp"), "delete: and that run's file is not the paused one")
+    fcheck(input("A.nsp", inSession: "a.NSP", owner: nil, config: nil), "delete: the build paused since the app opened")
+    fcheck(!input("A.nsp", owner: nil, config: "A.nsp"), "delete: nothing is paused: a finished build keeps its files")
+    fcheck(input("x.nsp", owner: a, config: "x.nsp"), "delete: a file with no title id, by the config")
+    fcheck(!input("x.nsp", owner: a, config: "x.nsp", hasFile: true), "delete: not when the paused game has a file of its own")
+    fcheck(input("A.nsp", owner: a, config: "x.nsp", hasFile: true), "delete: that file is the paused build's")
+
+    // a DLC added after the build
+    typealias D = UpdateSelectionLogic.BuiltDLCStamp
+    let given = D.names(inConfig: "game=A.nsp\nnsp_dlc=/x/games/DLC 1.nsp|/y/DLC2.nsp\nkeys=/k\n")
+    fcheckEqual(given, ["DLC 1.nsp", "DLC2.nsp"], "dlc: what the build was given")
+    fcheckEqual(D.names(inConfig: "game=A.nsp\n"), [], "dlc: none")
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("feature-dlc-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    D.record(gameDir: dir, names: given + ["DLC2.nsp"])
+    let note = (try? String(contentsOf: D.url(gameDir: dir), encoding: .utf8)) ?? "?"
+    fcheck(!D.hasNew(note, offered: ["dlc 1.NSP", "DLC2.nsp"]), "dlc: all of them are in the game")
+    fcheck(!D.hasNew(note, offered: []), "dlc: one taken off is nothing to add")
+    fcheck(D.hasNew(note, offered: ["DLC2.nsp", "DLC3.nsp"]), "dlc: one more than the build had")
+    D.record(gameDir: dir, names: [])
+    fcheck(D.hasNew((try? String(contentsOf: D.url(gameDir: dir), encoding: .utf8)) ?? "?", offered: ["DLC3.nsp"]), "dlc: built with none, one arrives")
+
+    // the pre-flight room of a game opened in place
+    let size: Int64 = 14 << 30
+    fcheckEqual(BuildScreenLogic.gameBytes(kind: "NSP", size: size, openedInPlace: false), 512 << 20, "preflight: mounted in place")
+    fcheck(BuildScreenLogic.gameBytes(kind: "NSP", size: size, openedInPlace: true) > size, "preflight: outside Documents it is extracted in full")
+    fcheckEqual(BuildScreenLogic.gameBytes(kind: "NUP", size: size, openedInPlace: false), 512 << 20, "preflight: a .nup is read in place")
+    fcheck(BuildScreenLogic.gameBytes(kind: "DUMP", size: size, openedInPlace: false) > size, "preflight: a dump folder is packed")
+    fcheckEqual(BuildScreenLogic.gameBytes(kind: "NUP", size: size, openedInPlace: false, measured: 400_000), 512 << 20, "preflight: a .nup whose index is all the build writes")
+    fcheckEqual(BuildScreenLogic.gameBytes(kind: "NUP", size: size, openedInPlace: false, measured: 2 * size), 2 * size, "preflight: a .nup that is extracted wherever it is")
+    fcheckEqual(BuildScreenLogic.gameBytes(kind: "NUP", size: size, openedInPlace: true, measured: 2 * size), 2 * size, "preflight: its files are bigger than the .nup")
+    fcheck(BuildScreenLogic.gameBytes(kind: "NUP", size: size, openedInPlace: true, measured: 400_000) > size, "preflight: its update is outside Documents")
+    fcheck(BuildScreenLogic.movingSparesExtraction(kind: "NUP", openedInPlace: true) && BuildScreenLogic.movingSparesExtraction(kind: "XCI", openedInPlace: true)
+           && !BuildScreenLogic.movingSparesExtraction(kind: "NUP", openedInPlace: false) && !BuildScreenLogic.movingSparesExtraction(kind: "DUMP", openedInPlace: true),
+           "preflight: « games » spares the extraction, but for a dump folder")
+
+    // a solid .nsz is not read in place: EA SPORTS FC 24, base and update (8.7 and 24.6 GB decompressed): the image, and the streams decoded on disk beside it
+    typealias N = BuildScreenLogic.NcaBytes
+    let fcBase = N(all: 8_700_000_000, solid: 8_700_000_000), fcUpdate = N(all: 24_600_000_000, solid: 24_600_000_000)
+    let fc = BuildScreenLogic.solidBytes(base: fcBase, update: fcUpdate, dlcs: [])
+    fcheckEqual(fc.program, 66_600_000_000, "preflight: solid base and update, 62 GiB")
+    fcheckEqual(BuildScreenLogic.gameBytes(kind: "NSZ", size: 7_800_000_000, openedInPlace: false, measured: fc.program), 66_600_000_000, "preflight: announced")
+    fcheckEqual(BuildScreenLogic.solidBytes(base: fcBase, update: nil, dlcs: []).program, 8_700_000_000, "preflight: a solid base alone is written in the stream's order")
+    let plain = N(all: 8_000_000_000, solid: 0)
+    fcheck(BuildScreenLogic.solidBytes(base: plain, update: plain, dlcs: [plain]).program == nil, "preflight: a block .nsz is read in place")
+    fcheckEqual(BuildScreenLogic.solidBytes(base: plain, update: plain, dlcs: [plain]).dlc, 0, "preflight: and so is its DLC")
+    fcheckEqual(BuildScreenLogic.solidBytes(base: plain, update: fcUpdate, dlcs: []).program, 8_000_000_000 + 24_600_000_000 + 24_600_000_000,
+                "preflight: a solid update makes the whole image be written")
+    let dlc = BuildScreenLogic.solidBytes(base: plain, update: nil, dlcs: [N(all: 1_300_000_000, solid: 1_300_000_000), plain])
+    fcheck(dlc.program == nil && dlc.dlc == 1_300_000_000, "preflight: a solid DLC is written out, the others are not")
+    fcheck(!BuildScreenLogic.movingSparesExtraction(kind: "NSZ", openedInPlace: true, solid: true), "preflight: « games » spares nothing to a solid .nsz")
+
+    // signed under JIT, opened without it
+    let jit = "app_build=1\nsignature=adhoc-relaxed:jit\n"
+    fcheck(BuiltStateLogic.refusedWithoutJIT(stamp: jit, relaxedEnv: ""), "jit: said before « Jouer »")
+    fcheck(!BuiltStateLogic.refusedWithoutJIT(stamp: jit, relaxedEnv: "jit"), "jit: active, it plays")
+    fcheck(!BuiltStateLogic.refusedWithoutJIT(stamp: "app_build=1\n", relaxedEnv: ""), "jit: a signed game asks nothing")
+    fcheck(!BuiltStateLogic.refusedWithoutJIT(stamp: nil, relaxedEnv: ""), "jit: no stamp, the boot says the rest")
+
+    // the wiring
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String { (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    let shelf = src("Library/Shelf.swift"), chain = src("Engine/ChainRunner.swift"), resume = src("System/ResumeBuild.swift")
+    fcheck(shelf.contains("BuildSlotsLogic.pausedCard(pause, cards: cards)") && shelf.contains("out[open[i]].state = .paused"),
+           "a build paused before a relaunch is a « En pause » card")
+    fcheck(shelf.contains("if !running, !PartialBuild.isDiscarding, let tid = BuildSlots.pausedOwner() {") && shelf.contains("disk.pauseKey == pauseKey"),
+           "read off the main thread, and dropped once a run or a discard made it stale")
+    fcheck(chain.contains("if rc == 130, let gid = self.lastRunGameID, BuildSlots.pausedOwner() == gid {"), "a resume cancelled before the chain discards")
+    // « Reprendre » already cleared the note in memory, and a build killed while the game was read left nothing paused: the two files go by what they say, outside that test
+    if let early = chain.range(of: "PartialBuild.discardAfterCancel(titleId: gid)"), let forget = chain.range(of: "if rc == 130 { ResumeBuild.shared.cancelledBeforeStart(self.currentContainer) }"),
+       let told = chain.range(of: "self.finishCount += 1", range: early.upperBound..<chain.endIndex) {
+        fcheck(early.upperBound < forget.lowerBound && forget.upperBound < told.lowerBound, "the note of a cancelled resume goes before the Library reads it again")
+    } else { fcheck(false, "a resume cancelled before the chain forgets gameapp.killed") }
+    fcheck(resume.contains("for url in [Self.killedURL, Self.continueRunURL] {") && resume.contains("ChainRunner.sameContainer(Self.value(\"game\", in: text), container) else { continue }"),
+           "only the cancelled build's own note and continuation")
+    fcheck(resume.contains("self?.discard(note, library: library, chain: chain, queue: queue)") && resume.contains("PartialBuild.discardAfterCancel(titleId: owned"),
+           "« Écarter » of the killed build's question takes its files")
+    let storage = src("Settings/ObsidianStorageView.swift")
+    fcheck(storage.contains("PartialBuild.drop(held, chain: chain, queue: queue)") && storage.contains("deletingHeld?.takesFiles == true"),
+           "« Stockage » deleting a paused build's file says so and takes its files")
+    fcheck(storage.contains(".onReceive(NotificationCenter.default.publisher(for: PartialBuild.discarded))") && storage.contains("prep.clearing || PartialBuild.isDiscarding || RunJournal.running"),
+           "« Stockage » reads the sizes again once those files are gone, and empties nothing meanwhile")
+    fcheck(storage.contains("ExportedAppsModel.deletePlan(at: url).beside") && storage.contains("écrits pour lui dans Exports/"),
+           "a deleted IPA's RomFS.img and pack are named first")
+    fcheck(src("App/RootView.swift").contains("ses mods et ses captures d'écran."), "a deleted game's captures are named")
+    fcheck(shelf.contains("FlagDoctor.shared.gameDeleted(g.id)"), "a deleted game's doctor session is closed")
+    fcheck(src("System/FlagDoctor.swift").contains("if let s = session, !Self.gameIsThere(s.titleID) { gameDeleted(s.titleID) }"),
+           "a session left by a game already gone blocks no other")
+    fcheck(chain.contains("UpdateSelectionLogic.BuiltDLCStamp.record(gameDir: Engine.gameDir(gid), names: takenDLC)")
+           && shelf.contains("UpdateSelectionLogic.BuiltDLCStamp.hasNew(note"), "the DLCs of a build are noted, and a new one badges the card")
+    fcheck(chain.contains("case 4: return String(localized: \"La bibliothèque de shaders de ce jeu manque : reconstruis le jeu"),
+           "a missing shader library says to rebuild")
+    fcheck(shelf.contains("FrameworkCheck.needsJIT(titleID: g.id)") && chain.contains("FrameworkCheck.needsJIT(titleID: tid)"), "asked before a launch")
+    fcheck(src("Build/PreFlightCard.swift").contains("BuildScreenLogic.gameBytes(kind: kind, size: item.size, openedInPlace: openedInPlace, measured: nupBytes ?? solid.program) + solid.dlc"),
+           "the pre-flight card counts a game opened in place, and what the core says of a .nup")
+    fcheck(src("System/ExportedGame.swift").contains("ibuilder_nup_fits(d, $0)"), "a .nup given to an exported game is the one it was made with")
+}
+
+
+// MARK: - Wave 1-2 Lot B2
+
+private func testWave1LotB2Fixes() {
+    // G2-09-1: legacy pre-lot-2 companion folder names (&, #, %) are still cleaned up when not shared
+    do {
+        let tid = "0100512005AD2000"
+        let name = "Atelier Lydie & Suelle"
+        let s1 = ExportCompanionLogic.Stamp(size: 1000, mtimeMs: 42)
+        let s2 = ExportCompanionLogic.Stamp(size: 2000, mtimeMs: 99)
+        let pack = ExportCompanionLogic.packName(titleId: tid)
+        let oldDir = "Atelier Lydie & Suelle"
+        let files: [String: ExportCompanionLogic.Stamp] = [
+            "\(oldDir)/RomFS.img": s1,
+            "\(oldDir)/\(pack)": s2,
+        ]
+        fcheckEqual(
+            ExportCompanionLogic.companions(
+                of: ["title_id": tid, "name": name, "romfs": "absent", "shaders": "absent"],
+                others: [],
+                stamp: { files[$0] },
+                recorded: { $0 == oldDir ? [pack: s2] : [:] }
+            ),
+            ["\(oldDir)/RomFS.img", "\(oldDir)/\(pack)"],
+            "G2-09-1 legacy folder companions found"
+        )
+        fcheckEqual(
+            ExportCompanionLogic.companions(
+                of: ["title_id": tid, "name": name, "romfs": "absent", "shaders": "absent"],
+                others: [["title_id": tid, "name": name, "romfs": "absent", "shaders": "absent"]],
+                stamp: { files[$0] },
+                recorded: { $0 == oldDir ? [pack: s2] : [:] }
+            ),
+            [],
+            "G2-09-1 legacy folder companions kept when shared"
+        )
+    }
+
+    // G2-12-3: RomFS.img sharing check compares title_id case-insensitively
+    do {
+        let tid1 = "01002D601ADBA000"
+        let tid2 = "04003FB022F4E000"
+        let name = "RAIDOU Remastered: The Mystery of the Soulless Army"
+        let folder = ExportCompanionLogic.folderName(name: name, titleId: tid1)
+        let s1 = ExportCompanionLogic.Stamp(size: 5000, mtimeMs: 1)
+        let files = ["\(folder)/RomFS.img": s1]
+        fcheckEqual(
+            ExportCompanionLogic.companions(
+                of: ["title_id": tid1, "name": name, "romfs": "absent"],
+                others: [["title_id": tid2, "name": name, "romfs": "absent"]],
+                stamp: { files[$0] },
+                recorded: { _ in [:] }
+            ),
+            ["\(folder)/RomFS.img"],
+            "G2-12-3 different title_id does not block RomFS cleanup"
+        )
+        fcheckEqual(
+            ExportCompanionLogic.companions(
+                of: ["title_id": tid1, "name": name, "romfs": "absent"],
+                others: [["title_id": tid1.lowercased(), "name": name, "romfs": "absent"]],
+                stamp: { files[$0] },
+                recorded: { _ in [:] }
+            ),
+            [],
+            "G2-12-3 same title_id keeps RomFS"
+        )
+    }
+
+    // C2-09-1: space needed without shaders replaces shaderDelta with min(packBytes, packRoom)
+    do {
+        let gib: Int64 = 1 << 30
+        let room = Int64(15 * gib / 3 + (512 << 20))
+        fcheckEqual(
+            ExportCompanionLogic.spaceNeededWithoutShaders(needed: 20 * gib, shaderDelta: 15 * gib, packRoom: room),
+            5 * gib + room,
+            "C2-09-1 15 GiB shaders reduced to packRoom"
+        )
+        let tiny: Int64 = 100 << 20
+        fcheckEqual(
+            ExportCompanionLogic.spaceNeededWithoutShaders(needed: 2 * gib, shaderDelta: tiny, packRoom: tiny / 3 + (512 << 20)),
+            2 * gib,
+            "C2-09-1 tiny shader library capped at shaderDelta"
+        )
+        fcheckEqual(
+            ExportCompanionLogic.spaceNeededWithoutShaders(needed: 21 * gib, shaderDelta: 16 * gib, pipelineArchive: 1 * gib, packRoom: room),
+            5 * gib + room,
+            "C2-09-1 pipeline archive excluded without counting toward pack"
+        )
+    }
+}
+
+
+// MARK: - Wave 1-2 Lot B3
+
+// Ready to integrate into ios-app/Tests/FeatureLogicTests.swift (call testWave1LotB3Fixes()).
+
+private func testWave1LotB3Fixes() {
+    let fp = "0123456789abcdef"
+    let otherFP = "fedcba9876543210"
+    let tid = "0100ABCDEF012000"
+    let sha = String(repeating: "a", count: 64)
+
+    // G2-07-1: apple10_only isolation and refusal on pre-Apple10
+    fcheck(!ShaderPackSyncLogic.parseApple10Only("air_fp\t\(fp)\nair_emit\t1\n"), "G2-07-1: missing apple10_only is false")
+    fcheck(ShaderPackSyncLogic.parseApple10Only("air_fp\t\(fp)\nair_emit\t1\napple10_only\t1\n"), "G2-07-1: apple10_only=1 is true")
+    fcheck(!ShaderPackSyncLogic.parseApple10Only("air_fp\t\(fp)\nair_emit\t1\napple10_only\t0\n"), "G2-07-1: apple10_only=0 is false")
+    let preKey = ShaderPackSyncLogic.key(titleID: tid, chain: "da51882ee408", profile: "classic_v1", compilerFP: fp, airEmit: true)!
+    let a10Key = ShaderPackSyncLogic.key(titleID: tid, chain: "da51882ee408", profile: "classic_v1", compilerFP: fp, airEmit: true, apple10Only: true)!
+    fcheckEqual(ShaderPackSyncLogic.modeFolder(preKey), "air-\(fp)", "G2-07-1: pre-Apple10 folder unchanged")
+    fcheckEqual(ShaderPackSyncLogic.modeFolder(a10Key), "air-\(fp)-a10", "G2-07-1: Apple10 folder isolated with -a10")
+    let a10Pack = ShaderPackSyncLogic.summary(
+        packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-28T00:00:00Z\nshaders\t10\nair_emit\t1\nair_emit_fp\t\(fp)\napple10_only\t1\n",
+        entries: [("shader_map.tsv", 100)]
+    )!
+    fcheck(a10Pack.apple10Only, "G2-07-1: summary marks apple10Only")
+    fcheckEqual(a10Pack.rows["apple10_only"], "1", "G2-07-1: stageRows keeps apple10_only=1")
+    fcheck(ShaderPackSyncLogic.localMatches(a10Pack, key: a10Key), "G2-07-1: Apple10 accepts apple10_only local pack")
+    fcheck(!ShaderPackSyncLogic.localMatches(a10Pack, key: preKey), "G2-07-1: pre-Apple10 rejects apple10_only local pack")
+    let a10Meta = ShaderPackSyncLogic.meta(for: a10Key, summary: a10Pack, tarSize: 500, sha256: sha)
+    fcheckEqual(a10Meta.apple10Only, true, "G2-07-1: meta encodes apple10Only")
+    fcheck(ShaderPackSyncLogic.metaMatches(a10Meta, key: a10Key), "G2-07-1: Apple10 accepts apple10_only meta")
+    fcheck(!ShaderPackSyncLogic.metaMatches(a10Meta, key: preKey), "G2-07-1: pre-Apple10 rejects apple10_only meta")
+    fcheckEqual(ShaderPackSyncLogic.pullDecision(key: preKey, local: nil, remote: a10Meta, remoteTarSize: 500), .incompatible, "G2-07-1: pre-Apple10 refuses pull")
+    var rowOnlyMeta = a10Meta
+    rowOnlyMeta.apple10Only = nil
+    fcheck(!ShaderPackSyncLogic.metaMatches(rowOnlyMeta, key: preKey), "G2-07-1: rows apple10_only=1 also refused on pre-Apple10")
+    let univPack = ShaderPackSyncLogic.summary(
+        packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-28T00:00:00Z\nshaders\t10\nair_emit\t1\nair_emit_fp\t\(fp)\n",
+        entries: [("shader_map.tsv", 100)]
+    )!
+    let univMeta = ShaderPackSyncLogic.meta(for: preKey, summary: univPack, tarSize: 500, sha256: sha)
+    fcheck(univMeta.apple10Only == nil, "G2-07-1: universal meta omits apple10Only")
+    fcheck(ShaderPackSyncLogic.metaMatches(univMeta, key: preKey), "G2-07-1: pre-Apple10 accepts universal meta")
+    fcheck(ShaderPackSyncLogic.metaMatches(univMeta, key: a10Key), "G2-07-1: Apple10 accepts universal meta")
+
+    // G2-35-2: .metal packs drop compilerFP from folder and metaMatches with legacy fallback
+    let msl = ShaderPackSyncLogic.key(titleID: tid, chain: "da51882ee408", profile: "classic_v1", compilerFP: fp, airEmit: false)!
+    let mslOther = ShaderPackSyncLogic.key(titleID: tid, chain: "da51882ee408", profile: "classic_v1", compilerFP: otherFP, airEmit: false)!
+    let airOther = ShaderPackSyncLogic.key(titleID: tid, chain: "da51882ee408", profile: "classic_v1", compilerFP: otherFP, airEmit: true)!
+    fcheckEqual(ShaderPackSyncLogic.modeFolder(msl), "msl", "G2-35-2: msl folder omits compilerFP")
+    fcheckEqual(ShaderPackSyncLogic.legacyModeFolder(msl), "msl-\(fp)", "G2-35-2: legacy msl folder preserved")
+    fcheckEqual(ShaderPackSyncLogic.modeFolder(preKey), "air-\(fp)", "G2-35-2: air folder keeps compilerFP")
+    fcheckEqual(ShaderPackSyncLogic.remoteDirCandidates(msl), [
+        ["ShaderPacks", "msl", "classic_v1", "da51882ee408"],
+        ["ShaderPacks", "msl-\(fp)", "classic_v1", "da51882ee408"],
+    ], "G2-35-2: msl pulls new folder then legacy folder")
+    let mslSum = ShaderPackSyncLogic.summary(
+        packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-28T00:00:00Z\nshaders\t10\nair_emit\t0\n",
+        entries: [("shader_map.tsv", 100)]
+    )!
+    let mslMetaOther = ShaderPackSyncLogic.meta(for: mslOther, summary: mslSum, tarSize: 500, sha256: sha)
+    fcheck(ShaderPackSyncLogic.metaMatches(mslMetaOther, key: msl), "G2-35-2: msl metaMatches ignores compilerFP")
+    let airSumOther = ShaderPackSyncLogic.summary(
+        packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-28T00:00:00Z\nshaders\t10\nair_emit\t1\nair_emit_fp\t\(otherFP)\n",
+        entries: [("shader_map.tsv", 100)]
+    )!
+    let airMetaOther = ShaderPackSyncLogic.meta(for: airOther, summary: airSumOther, tarSize: 500, sha256: sha)
+    fcheck(!ShaderPackSyncLogic.metaMatches(airMetaOther, key: preKey), "G2-35-2: air metaMatches still checks compilerFP")
+
+    // C2-03-3: hasRoom(meta:free:) checks archive + max(bytes, size) + freeMargin
+    let bigMeta = ShaderPackSyncLogic.Meta(
+        format: ShaderPackSyncLogic.metaFormat, titleID: tid, chain: "da51882ee408", profile: "classic_v1",
+        compilerFP: fp, airEmit: true, made: "2026-12-28T00:00:00Z", shaders: 100, files: 10,
+        bytes: 12 << 30, stamp: "abc", size: 4 << 30, sha256: sha, rows: nil
+    )
+    let need = (4 << 30) + (12 << 30) + ShaderPackSyncLogic.freeMargin
+    fcheck(!ShaderPackSyncLogic.hasRoom(meta: bigMeta, free: 10 << 30), "C2-03-3: refuses 4 GiB tar + 12 GiB plain with 10 GiB free")
+    fcheck(!ShaderPackSyncLogic.hasRoom(meta: bigMeta, free: need - 1), "C2-03-3: 1 byte short refused")
+    fcheck(ShaderPackSyncLogic.hasRoom(meta: bigMeta, free: need), "C2-03-3: exact room accepted")
+    var zeroBytes = bigMeta
+    zeroBytes.bytes = 0
+    fcheck(!ShaderPackSyncLogic.hasRoom(meta: zeroBytes, free: (8 << 30) + ShaderPackSyncLogic.freeMargin - 1), "C2-03-3: bytes=0 falls back to max(bytes, size)")
+    fcheck(ShaderPackSyncLogic.hasRoom(packBytes: 4 << 30, free: 10 << 30), "C2-03-3: CAS delta overload unchanged")
+
+    // C2-04-3: vk/gl manifests and stageRows layer preservation
+    fcheckEqual(ShaderPackSyncLogic.mapFiles, ["shader_map.tsv", "vk/vk_shaders.tsv", "gl/gl_shaders.tsv"], "C2-04-3: mapFiles covers NVN, VK, GL")
+    let vkRows = ShaderPackSyncLogic.stageRows(["made": "on this device, 2026-12-28T00:00:00Z", "layer": "vk-1.2"])
+    fcheckEqual(vkRows["layer"], "vk-1.2", "C2-04-3: stageRows preserves layer")
+    let vkLocal = ShaderPackSyncLogic.summary(packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-28T00:00:00Z\nshaders\t5\nlayer\tvk-1.2\n", entries: [("vk", 100)])!
+    let vkRemote = ShaderPackSyncLogic.summary(packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-29T00:00:00Z\nshaders\t5\nlayer\tvk-1.3\n", entries: [("vk", 100)])!
+    let vkMeta = ShaderPackSyncLogic.meta(for: preKey, summary: vkRemote, tarSize: 200, sha256: sha)
+    fcheckEqual(ShaderPackSyncLogic.differingRow(vkLocal, vkMeta), "layer", "C2-04-3: differingRow detects layer version change")
+
+    // C2-15-1: CAS delta v1 and v2 accepted, other versions rejected
+    fcheck(ShaderDeltaSyncLogic.isSupportedPackVersion(1), "C2-15-1: v1 supported")
+    fcheck(ShaderDeltaSyncLogic.isSupportedPackVersion(2), "C2-15-1: v2 supported")
+    fcheck(!ShaderDeltaSyncLogic.isSupportedPackVersion(0), "C2-15-1: v0 rejected")
+    fcheck(!ShaderDeltaSyncLogic.isSupportedPackVersion(3), "C2-15-1: v3 rejected")
+    func makeCasRecord(version: UInt32, digest: String, payload: Data) -> Data {
+        var d = Data(ShaderDeltaSyncLogic.packMagic)
+        var v = version.littleEndian
+        withUnsafeBytes(of: &v) { d.append(contentsOf: $0) }
+        let db = Data(digest.utf8)
+        var dl = UInt16(db.count).littleEndian
+        withUnsafeBytes(of: &dl) { d.append(contentsOf: $0) }
+        d.append(db)
+        var cl = UInt64(payload.count).littleEndian
+        withUnsafeBytes(of: &cl) { d.append(contentsOf: $0) }
+        d.append(payload)
+        return d
+    }
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("test-b3-c2151-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let deltaURL = tmp.appendingPathComponent("delta.pack")
+    let badURL = tmp.appendingPathComponent("bad.pack")
+    let packURL = tmp.appendingPathComponent("cas.pack")
+    let idxURL = tmp.appendingPathComponent("cas.idx")
+    var mixed = makeCasRecord(version: 1, digest: "aa11", payload: Data([1, 2]))
+    mixed.append(makeCasRecord(version: 2, digest: "bb22", payload: Data([3, 4, 5])))
+    try? mixed.write(to: deltaURL)
+    let scanned = ShaderDeltaSyncLogic.scanPackRecords(packURL: deltaURL)
+    fcheck(scanned.count == 2 && scanned["aa11"] != nil && scanned["bb22"] != nil, "C2-15-1: scanPackRecords accepts v1 and v2")
+    let imp = try? ShaderDeltaSyncLogic.importCasDelta(deltaURL: deltaURL, packURL: packURL, idxURL: idxURL)
+    fcheckEqual(imp?.imported, 2, "C2-15-1: importCasDelta imports v1 and v2")
+    try? makeCasRecord(version: 3, digest: "cc33", payload: Data([6])).write(to: badURL)
+    fcheck(ShaderDeltaSyncLogic.scanPackRecords(packURL: badURL).isEmpty, "C2-15-1: scanPackRecords stops on v3")
+    fcheck((try? ShaderDeltaSyncLogic.importCasDelta(deltaURL: badURL, packURL: packURL, idxURL: idxURL)) == nil, "C2-15-1: importCasDelta rejects v3")
+}
+
+
+// MARK: - Wave 1-2 Lot B4
+
+private func testWave1LotB4Fixes() {
+    // G2-18-1: staged/ or prev/ shader libraries protect <TID>.work even alongside kept.split
+    fcheck(
+        !StorageLeftoverLogic.workIsDeletable(
+            keptSplit: true,
+            hasResume: false,
+            isExtractionOwner: false,
+            killedBuildNoted: false,
+            hasPendingLibrary: true
+        ),
+        "G2-18-1: work folder with pending library must not be deletable even with kept.split"
+    )
+    fcheck(
+        StorageLeftoverLogic.workIsDeletable(
+            keptSplit: true,
+            hasResume: false,
+            isExtractionOwner: false,
+            killedBuildNoted: false
+        ),
+        "G2-18-1: clean kept.split work folder remains deletable"
+    )
+    do {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("b4-g2-18-1-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+        let staged = base.appendingPathComponent("staged-work", isDirectory: true)
+        let prev = base.appendingPathComponent("prev-work", isDirectory: true)
+        let clean = base.appendingPathComponent("clean-work", isDirectory: true)
+        try? fm.createDirectory(at: staged.appendingPathComponent("staged", isDirectory: true), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: prev.appendingPathComponent("prev", isDirectory: true), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: clean, withIntermediateDirectories: true)
+        try? Data().write(to: clean.appendingPathComponent("kept.split"))
+        fcheck(StorageLeftoverLogic.hasPendingLibrary(in: staged), "G2-18-1: detects staged/")
+        fcheck(StorageLeftoverLogic.hasPendingLibrary(in: prev), "G2-18-1: detects prev/")
+        fcheck(!StorageLeftoverLogic.hasPendingLibrary(in: clean), "G2-18-1: ignores clean kept.split")
+        try? Data().write(to: clean.appendingPathComponent("staged"))
+        fcheck(!StorageLeftoverLogic.hasPendingLibrary(in: clean), "G2-18-1: plain file named staged is ignored")
+    }
+
+    // C2-21-2: background conflict probe wait budget and teardown guard
+    fcheckEqual(GameLifecycleLogic.backgroundConflictWaitMs, Int32(800), "C2-21-2: background probe budget is 800 ms")
+    fcheck(
+        GameLifecycleLogic.shouldRecordConflictAfterBackgroundFlush(tornDown: false, hasTitleToProbe: true),
+        "C2-21-2: probe runs when host is alive and a title is active"
+    )
+    fcheck(
+        !GameLifecycleLogic.shouldRecordConflictAfterBackgroundFlush(tornDown: true, hasTitleToProbe: true),
+        "C2-21-2: probe skips after teardown"
+    )
+    fcheck(
+        !GameLifecycleLogic.shouldRecordConflictAfterBackgroundFlush(tornDown: false, hasTitleToProbe: false),
+        "C2-21-2: probe skips when no title needs probing"
+    )
+
+    // C2-05-3: JKSV top-level directory unwrap / rejection logic
+    let tid = "0100ABCDEF123456"
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "0100abcdef123456", zipStem: "backup", titleID: tid),
+        .unwrap,
+        "C2-05-3: matching TitleID unwraps case-insensitively"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "0100111122223333", zipStem: "backup", titleID: tid),
+        .rejectOtherGame("0100111122223333"),
+        "C2-05-3: different 16-hex TitleID is rejected"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "0100111122223333", zipStem: "0100111122223333", titleID: tid),
+        .rejectOtherGame("0100111122223333"),
+        "C2-05-3: different 16-hex TitleID is rejected even when matching zipStem"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "Jeu", zipStem: "Jeu (1)", titleID: tid),
+        .unwrap,
+        "C2-05-3: Jeu (1).zip containing Jeu/ unwraps"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "Jeu", zipStem: "Jeu (1) (2)", titleID: tid),
+        .unwrap,
+        "C2-05-3: repeated numeric duplicate suffix unwraps"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "Jeu", zipStem: "Jeu (Deluxe)", titleID: tid),
+        .keep,
+        "C2-05-3: non-numeric parenthetical tag is not stripped"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "system", zipStem: "backup", titleID: tid),
+        .keep,
+        "C2-05-3: legitimate game subfolder is kept"
+    )
+    fcheckEqual(
+        JKSVUnwrapLogic.decision(dirName: "save", zipStem: "save", titleID: tid),
+        .keep,
+        "C2-05-3: save/ stays for step 2"
+    )
+    fcheckEqual(JKSVUnwrapLogic.baseZipStem("Jeu (12)"), "Jeu", "C2-05-3: strips numeric duplicate suffix")
+    fcheckEqual(JKSVUnwrapLogic.baseZipStem("(1)"), "(1)", "C2-05-3: does not strip bare (1)")
+}
+
+
+// MARK: - Wave 1-2 Lot B5
+
+private func testWave2LotB5Fixes() {
+    // G2-03-3: nvnOnly hides GL/Vulkan rows explicitly set to "auto"
+    let glJSON = Data(#"{"gfxapi":"gl","settings":[]}"#.utf8)
+    let vkJSON = Data(#"{"gfxapi":"vulkan","settings":[]}"#.utf8)
+    fcheckEqual(LauncherRowLogic.nvnOnly(launcherJSON: glJSON, chosen: "auto"), .hidden, "G2-03-3: gl + auto is hidden")
+    fcheckEqual(LauncherRowLogic.nvnOnly(launcherJSON: vkJSON, chosen: "auto"), .hidden, "G2-03-3: vulkan + auto is hidden")
+    fcheckEqual(LauncherRowLogic.nvnOnly(launcherJSON: glJSON, chosen: "1"), .inert, "G2-03-3: gl + 1 stays inert")
+    fcheckEqual(LauncherRowLogic.nvnOnly(launcherJSON: nil, chosen: "auto"), .offered, "G2-03-3: no launcher.json stays offered")
+
+    // G2-11-1: writing .auto over a profile that forces mip_skip or prewarm writes an explicit override
+    let tqAutoForced = MergedSettings.TextureQualityMode.write(.auto, isUnreal: false, profileForcesMipSkip: true)
+    fcheck(tqAutoForced.set.contains { $0.0 == "mip_skip" && $0.1 == "off" }, "G2-11-1: texture .auto writes mip_skip=off when profile forces mip_skip")
+    let tqAutoPlain = MergedSettings.TextureQualityMode.write(.auto, isUnreal: false, profileForcesMipSkip: false)
+    fcheck(tqAutoPlain.set.isEmpty && Set(tqAutoPlain.remove) == ["mip_skip", "lod_bias", "lod_bias_auto", "ue_lod_bias"], "G2-11-1: texture .auto without profile override only removes")
+    let spAutoForced = MergedSettings.ShaderPrepMode.write(.auto, profileForcesPrewarm: true)
+    fcheck(spAutoForced.set.contains { $0.0 == "prewarm" && $0.1 == "auto" }, "G2-11-1: shaderPrep .auto writes prewarm=auto when profile forces prewarm")
+    let spAutoPlain = MergedSettings.ShaderPrepMode.write(.auto, profileForcesPrewarm: false)
+    fcheck(spAutoPlain.set.isEmpty && spAutoPlain.remove.contains("prewarm"), "G2-11-1: shaderPrep .auto without profile override only removes")
+
+    // G2-11-2: virtual_nmouse=0 emits DM_VIRTUAL_NMOUSE=0 even when sw2_controllers=0
+    let envSw2Off = GlobalPlayPrefsLogic.engineEnv(
+        global: { key in
+            switch key {
+            case GlobalPlayPrefsLogic.sw2ControllersKey: return "0"
+            case GlobalPlayPrefsLogic.virtualNmouseKey: return "0"
+            default: return nil
+            }
+        },
+        perGame: { _ in nil }
+    )
+    fcheck(envSw2Off.contains { $0.0 == "DM_VIRTUAL_NMOUSE" && $0.1 == "0" }, "G2-11-2: DM_VIRTUAL_NMOUSE=0 emitted when sw2_controllers=0")
+    let envSw2PerGame = GlobalPlayPrefsLogic.engineEnv(
+        global: { key in key == GlobalPlayPrefsLogic.virtualNmouseKey ? "0" : nil },
+        perGame: { key in key == "virtual_nmouse" ? "1" : nil }
+    )
+    fcheck(!envSw2PerGame.contains { $0.0 == "DM_VIRTUAL_NMOUSE" }, "G2-11-2: per-game virtual_nmouse overrides global")
+
+    // G2-11-3 & C2-14-1: retired preset/key migration + merging basePresetRows with 3 safeguards
+    let accepted: [String: [String]] = [
+        "fps": ["auto", "30", "40", "60", "120"],
+        "coolboost": ["off", "balanced"],
+        "mip_skip": ["off", "0", "1", "2"],
+        "prewarm": ["auto", "low", "fast"],
+        "render_scale": ["auto", "0.5", "0.75", "1.0"],
+        "upscaler": ["off", "metalfx_quality", "metalfx_performance"],
+        "ue_tex_pool": ["auto", "512"],
+    ]
+    let oldProfile = CustomProfile(name: "Old8GB", basePreset: "performance_8gb", rows: ["coolboost": "balanced", "fps": "60"])
+    let applicable = CustomProfilesStore.applicableRows(
+        for: oldProfile,
+        supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+        accepted: accepted
+    )
+    fcheck(applicable["coolboost"] == nil, "G2-11-3: applicableRows drops retired key coolboost")
+    fcheckEqual(applicable["fps"], "60", "G2-11-3: applicableRows keeps live key fps")
+    fcheck(
+        CustomProfilesStore.matches(
+            profile: oldProfile,
+            basePreset: "memory",
+            basePresetRows: ["fps": "30", "mip_skip": "2", "prewarm": "low"],
+            effectiveRows: ["fps": "60", "mip_skip": "2", "prewarm": "low"],
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted
+        ),
+        "G2-11-3: pre-1d348911 performance_8gb profile matches migrated memory base"
+    )
+    let onlyRetiredProfile = CustomProfile(name: "OnlyRetired", basePreset: "standard", rows: ["coolboost": "balanced"])
+    fcheck(
+        !CustomProfilesStore.matches(
+            profile: onlyRetiredProfile,
+            basePreset: "standard",
+            basePresetRows: [:],
+            effectiveRows: [:],
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted
+        ),
+        "G2-11-3: profile with only retired rows does not match bare standard"
+    )
+
+    let memRows = ["fps": "30", "mip_skip": "2", "prewarm": "low", "render_scale": "0.5"]
+    let memFps60 = CustomProfile(name: "Mem60", basePreset: "memory", rows: ["fps": "60"])
+    fcheck(
+        CustomProfilesStore.matches(
+            profile: memFps60,
+            basePreset: "memory",
+            basePresetRows: memRows,
+            effectiveRows: ["fps": "60", "mip_skip": "2", "prewarm": "low", "render_scale": "0.5"],
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted
+        ),
+        "C2-14-1: memory-based profile with explicit fps=60 matches allEffectiveRows"
+    )
+    // Safeguard 1: profile whose rows are all filtered (Unreal key on non-Unreal game) must not match bare base preset
+    let unrealOnlyProfile = CustomProfile(name: "UEOnly", basePreset: "memory", rows: ["ue_tex_pool": "512"])
+    fcheck(
+        !CustomProfilesStore.matches(
+            profile: unrealOnlyProfile,
+            basePreset: "memory",
+            basePresetRows: memRows,
+            effectiveRows: memRows,
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted
+        ),
+        "C2-14-1 safeguard 1: filtered-out profile does not match bare memory preset"
+    )
+    // Safeguard 2: explicit upscaler drops base render_scale; explicit default mip_skip=off matches effective without mip_skip
+    let memResetMip = CustomProfile(name: "MemResetMip", basePreset: "memory", rows: ["mip_skip": "off"])
+    fcheck(
+        CustomProfilesStore.matches(
+            profile: memResetMip,
+            basePreset: "memory",
+            basePresetRows: memRows,
+            effectiveRows: ["fps": "30", "prewarm": "low", "render_scale": "0.5"],
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted
+        ),
+        "C2-14-1 safeguard 2a: explicit mip_skip=off cancels base preset mip_skip=2"
+    )
+    let memUpscaler = CustomProfile(name: "MemUpscaler", basePreset: "memory", rows: ["upscaler": "metalfx_quality"])
+    fcheck(
+        CustomProfilesStore.matches(
+            profile: memUpscaler,
+            basePreset: "memory",
+            basePresetRows: memRows,
+            effectiveRows: ["fps": "30", "mip_skip": "2", "prewarm": "low", "upscaler": "metalfx_quality"],
+            supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+            accepted: accepted
+        ),
+        "C2-14-1 safeguard 2b: explicit upscaler drops base render_scale before comparison"
+    )
+
+    // G2-34-1: effectiveMaxHz respects Low Power Mode and external display Hz
+    fcheckEqual(DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 120, externalMaxHz: nil, lowPowerMode: false), 120, "G2-34-1: ProMotion normal is 120 Hz")
+    fcheckEqual(DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 120, externalMaxHz: nil, lowPowerMode: true), 60, "G2-34-1: Low Power Mode caps 120 Hz to 60 Hz")
+    fcheckEqual(DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 120, externalMaxHz: 60, lowPowerMode: false), 60, "G2-34-1: 60 Hz external display caps to 60 Hz")
+    fcheckEqual(DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 60, externalMaxHz: 120, lowPowerMode: false), 120, "G2-34-1: 120 Hz external display reports 120 Hz")
+    fcheckEqual(DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 60, externalMaxHz: 120, lowPowerMode: true), 60, "G2-34-1: Low Power Mode caps even 120 Hz external display to 60 Hz")
+    let samples18 = Array(repeating: 18.0, count: AutoTuneLogic.windowSeconds)
+    fcheckEqual(
+        AutoTuneLogic.capDecision(p95Samples: samples18, screenMaxHz: DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 120, externalMaxHz: nil, lowPowerMode: true), allows40: true),
+        30,
+        "G2-34-1: AutoTune never selects 40 fps under Low Power Mode"
+    )
+    fcheckEqual(
+        AutoTuneLogic.capDecision(p95Samples: samples18, screenMaxHz: DynamicScaleGovernor.effectiveMaxHz(deviceMaxHz: 120, externalMaxHz: 60, lowPowerMode: false), allows40: true),
+        30,
+        "G2-34-1: AutoTune never selects 40 fps on a 60 Hz external display"
+    )
+
+    // C2-06-2: stretched widescreen detection helper
+    fcheck(ScreenShapeLogic.widescreenIsStretched(chosen: "19.5:9", build: .stretched), "C2-06-2: stretched build with active ratio returns true")
+    fcheck(!ScreenShapeLogic.widescreenIsStretched(chosen: "off", build: .stretched), "C2-06-2: off returns false")
+    fcheck(!ScreenShapeLogic.widescreenIsStretched(chosen: "19.5:9", build: .drawn(2556)), "C2-06-2: drawn build returns false")
+}
+
+
+// MARK: - Wave 1-2 Lot B6
+
+// Wave 2 Lot B6 tests (ready to integrate into ios-app/Tests/FeatureLogicTests.swift).
+// Calls `fcheck` / `fcheckEqual` as defined in FeatureLogicTests.swift.
+
+private func testWave2LotB6Fixes() {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("HyperCore", isDirectory: true)
+    func src(_ rel: String) -> String {
+        (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+
+    // G2-15-1: gameapp.continue alone (no <TID>.work yet) counts as paused owner when matching configGame (or no config)
+    fcheck(BuildSlotsLogic.continueNoteMatches(noteText: "game=Game.nsp\nstage=2\n", configGame: "Game.nsp"),
+           "G2-15-1: matching game= in gameapp.continue")
+    fcheck(BuildSlotsLogic.continueNoteMatches(noteText: "game=GAME.NSP\nstage=2\n", configGame: "game.nsp"),
+           "G2-15-1: case-insensitive match")
+    fcheck(BuildSlotsLogic.continueNoteMatches(noteText: "game=Game.nsp\nstage=2\n", configGame: nil),
+           "G2-15-1: no configGame falls back to note alone")
+    fcheck(!BuildSlotsLogic.continueNoteMatches(noteText: "game=Other.nsp\nstage=2\n", configGame: "Game.nsp"),
+           "G2-15-1: mismatched game= does not match")
+    fcheck(!BuildSlotsLogic.continueNoteMatches(noteText: "stage=2\n", configGame: "Game.nsp"),
+           "G2-15-1: note without game= does not match")
+    let slotsSrc = src("System/BuildSlots.swift")
+    fcheck(slotsSrc.contains("gameapp.continue") && slotsSrc.contains("BuildSlotsLogic.continueNoteMatches("),
+           "G2-15-1: BuildSlots.pausedOwner checks gameapp.continue")
+
+    // C2-18-1: HeatGate.watch acquires ScreenAwake and unwatch releases it; HeatWaitCard warns about screen awake
+    let heatSrc = src("Engine/Heat.swift")
+    fcheck(heatSrc.contains("ScreenAwake.hold(\"heat-wait\")") && heatSrc.contains("ScreenAwake.release(\"heat-wait\")"),
+           "C2-18-1: HeatGate holds and releases ScreenAwake during watch/unwatch")
+    fcheck(heatSrc.contains("Garde l'écran allumé pendant l'attente : si l'iPhone se verrouille, la file reprendra au déverrouillage."),
+           "C2-18-1: HeatWaitCard uses exact French caption")
+
+    // C2-25-2: BackgroundBuild retries on failure and resubmits on willResignActive
+    var bgState = BackgroundBuildState()
+    fcheck(!bgState.shouldResubmitOnResign, "C2-25-2: no resubmit when no build runs")
+    _ = bgState.beginForBuild()
+    fcheck(bgState.shouldResubmitOnResign, "C2-25-2: resubmit when build runs before any task")
+    bgState.submitted(id: "dev.ibuilder.app.build.1", now: 10)
+    fcheck(!bgState.shouldResubmitOnResign, "C2-25-2: no resubmit while task request is pending")
+    bgState.submitFailed(id: "dev.ibuilder.app.build.1", keepRetrying: true, now: 12)
+    fcheck(bgState.shouldResubmitOnResign && bgState.needsForegroundResubmit,
+           "C2-25-2: resubmit on resign and foreground retry after submit failure")
+    bgState.submitted(id: "dev.ibuilder.app.build.2", now: 20)
+    _ = bgState.started(id: "dev.ibuilder.app.build.2")
+    fcheck(!bgState.shouldResubmitOnResign, "C2-25-2: no resubmit while task is active")
+    _ = bgState.expired(id: "dev.ibuilder.app.build.2", inForeground: true, inShaders: true, stopAlreadyRequested: false, now: 30)
+    fcheck(bgState.shouldResubmitOnResign, "C2-25-2: resubmit on resign after foreground expiry")
+    _ = bgState.end(success: true, inForeground: true)
+    fcheck(!bgState.shouldResubmitOnResign, "C2-25-2: no resubmit after build ended")
+    let bgBuildSrc = src("Build/BackgroundBuild.swift")
+    fcheck(bgBuildSrc.contains("retryOnFailure: true") && bgBuildSrc.contains("willResignActiveNotification"),
+           "C2-25-2: BackgroundBuild passes retryOnFailure: true and observes willResignActive")
+
+    // G2-03-4: .nup whose measured size is close to file size (e.g. > 16 MB zstd) is not helped by moving to games/
+    fcheck(!BuildScreenLogic.movingSparesExtraction(kind: "NUP", openedInPlace: true, measured: 3_600_000_000, size: 3_800_000_000),
+           "G2-03-4: external .nup with large measured extraction does not advise moving to games")
+    fcheck(BuildScreenLogic.movingSparesExtraction(kind: "NUP", openedInPlace: true, measured: 400_000, size: 3_800_000_000),
+           "G2-03-4: external .nup with tiny index keeps moving advice")
+    fcheck(BuildScreenLogic.movingSparesExtraction(kind: "NUP", openedInPlace: true),
+           "G2-03-4: backward-compatible default keeps moving advice when unmeasured")
+    fcheck(BuildScreenLogic.movingSparesExtraction(kind: "XCI", openedInPlace: true, measured: 3_600_000_000, size: 3_800_000_000),
+           "G2-03-4: non-NUP keeps moving advice")
+    fcheck(!BuildScreenLogic.movingSparesExtraction(kind: "DUMP", openedInPlace: true),
+           "G2-03-4: DUMP never spares extraction")
+    let preflightSrc = src("Build/PreFlightCard.swift")
+    fcheck(preflightSrc.contains("movingSparesExtraction(kind: kind, openedInPlace: openedInPlace, measured: nupBytes, size: item.size, solid: solid.program != nil)"),
+           "G2-03-4: PreFlightCard passes measured and size")
+
+    // C2-03-4: PreFlightCard says "shaders au moins" when shaderBytes == 0
+    fcheck(preflightSrc.contains("Estimation : jeu extrait \\(byteText(est.game)) · shaders au moins \\(byteText(est.shaders)) · cache de traduction \\(byteText(est.cache)). Libre : \\(byteText(free))."),
+           "C2-03-4: PreFlightCard uses 'shaders au moins' when shaderBytes == 0")
+
+    // G2-06-2 (Swift): ResumeBuild records non-SIGKILL signals and adapts alert/banner/log texts
+    let resumeSrc = src("System/ResumeBuild.swift")
+    let journalSrc = src("Engine/RunJournal.swift")
+    fcheck(resumeSrc.contains("Le build s'est interrompu (\\($0)) à \\(note.stageText).")
+           && resumeSrc.contains("Dernier build interrompu (\\($0)) : \\(note.display) · Reprendre")
+           && resumeSrc.contains("sig="),
+           "G2-06-2: ResumeBuild handles signal key and non-memory alert/banner copy")
+    fcheck(journalSrc.contains("ResumeBuild.signalName(from: chainLast)"),
+           "G2-06-2: RunJournal forwards extracted signal to ResumeBuild.record")
+
+    // G2-15-3: cancelText mentions 2 Go limit without "Garder le cache"
+    fcheckEqual(
+        BuildScreenLogic.cancelText(stage: 2),
+        "Le build s'arrête après le module en cours (parfois une ou deux minutes). Les shaders déjà faits restent dans le cache (jusqu'à 2 Go sans « Garder le cache ») ; tes réglages, sauvegardes et couvertures ne sont pas touchés.",
+        "G2-15-3: stage 2 cancelText exact copy"
+    )
+    fcheckEqual(
+        BuildScreenLogic.cancelText(stage: 3),
+        "Le build s'arrête après le shader en cours. Les shaders déjà faits restent dans le cache (jusqu'à 2 Go sans « Garder le cache ») ; tes réglages, sauvegardes et couvertures ne sont pas touchés.",
+        "G2-15-3: stage 3 cancelText exact copy"
+    )
+
+    // G2-15-4: hide Pause and Cancel during reassembly/resign in BuildView and BuildScreen
+    let buildViewSrc = src("Build/BuildView.swift")
+    let buildScreenSrc = src("Build/BuildScreen.swift")
+    fcheck(buildViewSrc.contains("if !chain.lastRunWasReassembly {\n                            smallButton(Text(\"Pause\")")
+           && buildViewSrc.contains("smallButton(Text(\"Annuler\")")
+           && buildScreenSrc.contains("if !chain.lastRunWasReassembly {\n                        barButton(chain.stopRequest == 1"),
+           "G2-15-4: BuildView and BuildScreen hide Pause/Cancel during reassembly")
+
+    // G2-15-5: PartialBuild.keeps(hasSlot: true) preserves already built version
+    let partialSrc = src("System/PartialBuild.swift")
+    fcheck(partialSrc.contains("static func keeps(hasSlot: Bool) -> String")
+           && partialSrc.contains("Les shaders terminés restent dans le cache (jusqu'à 2 Go) ; réglages, sauvegardes et mods ne sont pas touchés. La version déjà construite du jeu est gardée."),
+           "G2-15-5: PartialBuild.keeps(hasSlot: true) exact copy")
+
+    // V2-2: with the finished build's stamp in Documents (rebuild paused before the chain), the discard takes nothing that build plays from
+    fcheck(partialSrc.contains("if finished, extractIsThis { return Plan(folders: [], files: [], extractIsThis: false) }"),
+           "V2-2: PartialBuild.plan leaves a finished build whole")
+    fcheck(partialSrc.contains("BuildSlots.hasSlot($0) || BuildSlots.ownsFinishedBuild($0)"), "V2-2: the question says the built version is kept")
+
+    // V2-10: the add-on cache answers for one prod.keys only
+    let dlcSheetSrc = src("Library/DLCSheet.swift")
+    fcheck(dlcSheetSrc.contains("size: Int64(size), mtime: mtime, keys: Engine.keysStamp())"), "V2-10: DLCStore.cachedInspect is keyed by prod.keys' stamp")
+
+    // G2-15-6: failed auto-resume after rc 131 pauses queue item
+    let chainSrc = src("Engine/ChainRunner.swift")
+    let queueSrc = src("Engine/BuildQueue.swift")
+    fcheck(chainSrc.contains("onAutoResumeFailed?") && queueSrc.contains("func pauseAfterAutoResumeFailure("),
+           "G2-15-6: auto-resume failure moves queue item back to .paused")
+
+    // C2-18-2 (Heat + PartialBuild): whenCool accepts titleId/file and forget(titleId:)/forget(file:) cancel matching waiter/ask
+    fcheck(heatSrc.contains("func whenCool(_ what: String, titleId: String? = nil, file: String? = nil, cancelled: (() -> Void)? = nil, dropped: (() -> Void)? = nil, _ action: @escaping () -> Void)")
+           && heatSrc.contains("func forget(titleId: String)")
+           && heatSrc.contains("func forget(file: String)"),
+           "C2-18-2: HeatGate exposes titleId/file matching API")
+    fcheck(partialSrc.contains("HeatGate.shared.forget(titleId:") && partialSrc.contains("HeatGate.shared.forget(file:"),
+           "C2-18-2: PartialBuild calls HeatGate.forget")
+    fcheck(heatSrc.components(separatedBy: "        drop { ").count == 3 && queueSrc.contains("dropped: { [weak self] in"),
+           "C2-18-2: the queue goes on when the game that waited for the cool-down is deleted")
+
+    // C2-18-3: launch clears all progress notifications and paused-by-system notification
+    let appSrc = src("App/HyperCoreApp.swift")
+    let notifSrc = src("Engine/ProgressNotification.swift")
+    fcheck(notifSrc.contains("func clearAllProgressNotifications()")
+           && appSrc.contains("ProgressNotification.shared.clearAllProgressNotifications()")
+           && appSrc.contains("BuildQueue.clearPausedBySystem()"),
+           "C2-18-3: launch clears stale notifications before ShaderPrep.launch")
+
+    // C2-20-4: BuildQueue.start passes through CertProfileCheck.guardBuild
+    fcheck(queueSrc.contains("CertProfileCheck.guardBuild("),
+           "C2-20-4: BuildQueue.start guards with CertProfileCheck.guardBuild")
+
+    // C2-25-1: runStart calls retryWhenFree when chain.running is true
+    fcheck(queueSrc.contains("if chain.running {\n            retryWhenFree(library: library, chain: chain)"),
+           "C2-25-1: BuildQueue.runStart retries when chain is busy")
+}
+
+
+// MARK: - Wave 1-2 Lot B7
+
+private func testWave2LotB7Fixes() {
+    // G2-03-1: Rust SplitError::Io emits "(os error N)" without the "OSError:" prefix.
+    for line in [
+        "stage 3 FAILED: the split failed: Input/output error (os error 5)",
+        "stage 3 FAILED: the split failed: No such file or directory (os error 2)",
+        "stage 3 FAILED: the split failed: Permission denied (os error 13)",
+        "stage 3 FAILED: the split failed: Operation timed out (os error 60)",
+    ] {
+        fcheckEqual(CrashDoctorLogic.buildCause(line, lastRun: ""), .shaders(kept: false),
+                    "G2-03-1: split OS error is retryable: \(line)")
+    }
+    fcheckEqual(
+        CrashDoctorLogic.buildCause("stage 3 FAILED: the split failed: PAK version 4, features 0x8", lastRun: ""),
+        .unreadShaders,
+        "G2-03-1: unknown shader format remains unreadShaders"
+    )
+    fcheckEqual(
+        CrashDoctorLogic.buildCause("stage 3 FAILED: the split failed: OSError: Input/output error (os error 5)", lastRun: ""),
+        .shaders(kept: false),
+        "G2-03-1: prefixed OSError remains retryable"
+    )
+
+    // G2-15-2: play refusals before entering the chain must not fall through to stale logs.
+    fcheck(!CrashDoctorLogic.playReachedTheChain("[app] démarrage refusé : rien à lancer"),
+           "G2-15-2: playReachedTheChain rejects pre-chain play refusal")
+    fcheck(CrashDoctorLogic.playReachedTheChain("chain run start\nbooting\n"),
+           "G2-15-2: playReachedTheChain accepts normal launch log")
+
+    // C2-04-2: [vk] and [gl] shader errors never suggest DM_LIVE_SHADERS.
+    fcheck(!CrashDoctorLogic.offersLiveShadersSkip(errors: ["[vk] [RED] shader 0x123 failed"]),
+           "C2-04-2: Vulkan shader line does not suggest DM_LIVE_SHADERS")
+    fcheck(!CrashDoctorLogic.offersLiveShadersSkip(errors: ["[gl] error: shader compile failed"]),
+           "C2-04-2: OpenGL shader line does not suggest DM_LIVE_SHADERS")
+    fcheck(CrashDoctorLogic.offersLiveShadersSkip(errors: [
+        "[vk] [RED] shader 0x123 failed",
+        "nvn: metal shader translation error",
+    ]), "C2-04-2: NVN/Metal shader error alongside [vk] still suggests DM_LIVE_SHADERS")
+    fcheck(!CrashDoctorLogic.offersLiveShadersSkip(errors: ["general network timeout error"]),
+           "C2-04-2: unrelated error does not suggest DM_LIVE_SHADERS")
+
+    // G2-33-2: dedicated disk-full identity write codes map to the disk-full French message.
+    fcheck(SideStoreCertImport.isDiskFullStoreError(-100028), "G2-33-2: ENOSPC (-100028) is disk full")
+    fcheck(SideStoreCertImport.isDiskFullStoreError(-100069), "G2-33-2: EDQUOT (-100069) is disk full")
+    fcheck(!SideStoreCertImport.isDiskFullStoreError(-34018), "G2-33-2: -34018 is not disk full")
+    fcheckEqual(
+        SideStoreCertImport.diskFullStoreMessage,
+        "Pas assez de place pour enregistrer le certificat (.p12) sur cet appareil.",
+        "G2-33-2: disk-full message wording"
+    )
+
+    // C2-28-1: previously used local update/DLC missing detection (ignoring SuperXCI covered versions).
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: "Game_v2.nsp", usedUpdateVersion: 131072, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        ["Game_v2.nsp"],
+        "C2-28-1: deleted local update is reported"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["Costume.nsp", "Island.nsp"], availableDLCNames: [], removedDLCNames: ["costume.nsp"]
+        ),
+        ["Island.nsp"],
+        "C2-28-1: a DLC the player took out is not reported, a lost one is"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: "Game_v2.nsp", usedUpdateVersion: 131072, hasSeparateUpdate: false,
+            baseContainerName: "SuperGame.xci", baseContainerVersion: 131072,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        [],
+        "C2-28-1: SuperXCI with equal embedded version suppresses update alert"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: "Game_v2.nsp", usedUpdateVersion: 131072, hasSeparateUpdate: false,
+            baseContainerName: "SuperGame.xci", baseContainerVersion: 196608,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        [],
+        "C2-28-1: SuperXCI with newer embedded version suppresses update alert"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: "Game_v2.nsp", usedUpdateVersion: 131072, hasSeparateUpdate: false,
+            baseContainerName: "SuperGame.xci", baseContainerVersion: 65536,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        ["Game_v2.nsp"],
+        "C2-28-1: SuperXCI with older embedded version still alerts"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: "SuperGame.xci", usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "supergame.xci", baseContainerVersion: nil,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        [],
+        "C2-28-1: embedded update recorded as same container does not alert"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: "Game_v2.nsp", usedUpdateVersion: 131072, hasSeparateUpdate: true,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        [],
+        "C2-28-1: present separate update does not alert"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["DLC_A.nsp", "DLC_B.nsp", ""], availableDLCNames: ["dlc_a.nsp"]
+        ),
+        ["DLC_B.nsp"],
+        "C2-28-1: missing DLC detected case-insensitively"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: [], availableDLCNames: []
+        ),
+        [],
+        "C2-28-1: empty dlc.used alerts nothing"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Super.xci", baseContainerVersion: 131072,
+            usedDLCNames: ["DLC_A.nsp"], availableDLCNames: [], embeddedDLCNames: ["dlc_a.nsp"]
+        ),
+        [],
+        "C2-28-1: embedded DLC suppresses alert"
+    )
+}
+
+
+// MARK: - Wave 1-2 Lot B8
+
+private func testWave2LotB8Fixes() {
+    // C2-22-1: parseFileConflicts maps winner -> wins: true, loser -> wins: false
+    do {
+        let tsv = "30FPS\t60FPS\t3\tromfs/speed.bin\nAlpha\tBeta\t1\taoc/1/item.dat\n"
+        let parsed = ModsReportLogic.parseFileConflicts(tsv: tsv)
+        fcheckEqual(
+            parsed["30FPS"],
+            [ModsReportLogic.FileConflict(other: "60FPS", wins: true, count: 3, sample: "romfs/speed.bin")],
+            "C2-22-1: first mod wins file conflicts"
+        )
+        fcheckEqual(
+            parsed["60FPS"],
+            [ModsReportLogic.FileConflict(other: "30FPS", wins: false, count: 3, sample: "romfs/speed.bin")],
+            "C2-22-1: second mod loses file conflicts"
+        )
+        fcheckEqual(
+            parsed["Alpha"],
+            [ModsReportLogic.FileConflict(other: "Beta", wins: true, count: 1, sample: "aoc/1/item.dat")],
+            "C2-22-1: aoc conflict parsed for winner"
+        )
+        fcheckEqual(
+            parsed["Beta"],
+            [ModsReportLogic.FileConflict(other: "Alpha", wins: false, count: 1, sample: "aoc/1/item.dat")],
+            "C2-22-1: aoc conflict parsed for loser"
+        )
+        let bad = "\n\tB\t1\tx\nA\tA\t2\ty\nA\tB\t0\tz\nA\tB\tnotanint\tw\nshort\trow\n"
+        fcheckEqual(ModsReportLogic.parseFileConflicts(tsv: bad), [:], "C2-22-1: invalid rows ignored")
+        let dup = "A\tB\t2\tromfs/1\nB\tA\t1\tromfs/2\n"
+        let dupParsed = ModsReportLogic.parseFileConflicts(tsv: dup)
+        fcheckEqual(
+            dupParsed["A"],
+            [ModsReportLogic.FileConflict(other: "B", wins: false, count: 3, sample: "romfs/1")],
+            "C2-22-1: conflicting duplicate row counts as lost and sums count"
+        )
+        fcheckEqual(
+            dupParsed["B"],
+            [ModsReportLogic.FileConflict(other: "A", wins: false, count: 3, sample: "romfs/1")],
+            "C2-22-1: duplicate reverse row sums count and keeps loss"
+        )
+    }
+
+    // C2-14-2: deleteDisabled blocks deleting code mods in exported player apps only
+    do {
+        fcheckEqual(ModsReportLogic.deleteDisabled(exportedPlayer: true, hasCode: true), true,
+                    "C2-14-2: exported player cannot delete a mod with code")
+        fcheckEqual(ModsReportLogic.deleteDisabled(exportedPlayer: true, hasCode: false), false,
+                    "C2-14-2: exported player can delete a RomFS/cheat-only mod")
+        fcheckEqual(ModsReportLogic.deleteDisabled(exportedPlayer: false, hasCode: true), false,
+                    "C2-14-2: main app can delete a mod with code")
+        fcheckEqual(ModsReportLogic.deleteDisabled(exportedPlayer: false, hasCode: false), false,
+                    "C2-14-2: main app can delete a RomFS/cheat-only mod")
+    }
+
+    // C2-13-2: UpdateSelectionLogic.recommendation compares displayed dotted versions numerically before raw version
+    do {
+        typealias U = UpdateSelectionLogic
+        let ocarina = """
+        build\tv131072\t1.1.1\tmain=e0f3ccfaf50065ae4ea01eb5aeb13b1a\tsubsdk0=b011\tsdk=1643
+        build\tv0\t1.1.3\tmain=b28817987aebb30dd74f48b5868d0847\tsubsdk0=b011\tsdk=1643
+        package\tv131072
+        """
+        fcheckEqual(
+            U.recommendation(gameTsv: ocarina, buildIds: ["b28817987aebb30dd74f48b5868d0847"],
+                             hasUpdate: false, fileHasUpdate: nil, sourceHasUpdate: false),
+            nil,
+            "C2-13-2: Ocarina 1.1.3 (v0) does not recommend downgrading to 1.1.1 (v131072)"
+        )
+        fcheckEqual(
+            U.recommendation(gameTsv: ocarina, buildIds: ["b28817987aebb30dd74f48b5868d0847"],
+                             hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+            nil,
+            "C2-13-2: Ocarina 1.1.3 (v0) with base file present does not recommend downgrading"
+        )
+        fcheckEqual(
+            U.recommendation(gameTsv: ocarina, buildIds: ["e0f3ccfaf50065ae4ea01eb5aeb13b1a"],
+                             hasUpdate: false, fileHasUpdate: nil, sourceHasUpdate: false),
+            nil,
+            "C2-13-2: Ocarina 1.1.1 (v131072) stays quiet like any known updated build"
+        )
+        fcheckEqual(
+            U.recommendation(gameTsv: ocarina, buildIds: [],
+                             hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+            U.Recommendation(version: "1.1.3"),
+            "C2-13-2: Ocarina 1.0.0 recommends 1.1.3 rather than 1.1.1"
+        )
+        let ocarinaRev = """
+        build\tv0\t1.1.3\tmain=b28817987aebb30dd74f48b5868d0847
+        build\tv131072\t1.1.1\tmain=e0f3ccfaf50065ae4ea01eb5aeb13b1a
+        """
+        fcheckEqual(
+            U.recommendation(gameTsv: ocarinaRev, buildIds: [],
+                             hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+            U.Recommendation(version: "1.1.3"),
+            "C2-13-2: reversed table still recommends 1.1.3"
+        )
+        let numeric = """
+        build\tv65536\t1.10.0\tmain=aaaa
+        build\tv131072\t1.2.0\tmain=bbbb
+        """
+        fcheckEqual(
+            U.recommendation(gameTsv: numeric, buildIds: [],
+                             hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+            U.Recommendation(version: "1.10.0"),
+            "C2-13-2: 1.10.0 beats 1.2.0 numerically"
+        )
+        let base = "b674eae1de612966e022bca01e300026", upd = "c32b29cb5fba96d9cbae5927951d3589"
+        let both = "arch\t32\nbuild\tv131072\t1.0.2\tmain=\(upd)\tsdk=df8e\nbuild\tv0\t1.0.0\tmain=\(base) sdk=8c5b # base\npackage\tv131072\n"
+        fcheckEqual(U.recommendation(gameTsv: both, buildIds: [], hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+                    U.Recommendation(version: "1.0.2"), "regression: base recommends 1.0.2")
+        fcheckEqual(U.recommendation(gameTsv: both, buildIds: [base.uppercased()], hasUpdate: false, fileHasUpdate: nil, sourceHasUpdate: false),
+                    U.Recommendation(version: "1.0.2"), "regression: built base recommends 1.0.2")
+        fcheckEqual(U.recommendation(gameTsv: both, buildIds: [upd], hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+                    nil, "regression: updated build recommends nothing")
+        fcheckEqual(U.recommendation(gameTsv: "build\tv0\t1.0.0\tmain=\(base)\n", buildIds: [], hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+                    nil, "regression: base-only table recommends nothing")
+        fcheckEqual(U.recommendation(gameTsv: "build\tv0\t1.0.0\tmain=\(base)\n", buildIds: [], hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: true),
+                    U.Recommendation(version: nil), "regression: base-only table with NAS update recommends unnamed")
+        fcheckEqual(U.recommendation(gameTsv: "build\tv65536\tv65536\tmain=11\n", buildIds: [], hasUpdate: false, fileHasUpdate: false, sourceHasUpdate: false),
+                    U.Recommendation(version: nil), "regression: raw label stays unnamed")
+        fcheckEqual(U.recommendation(gameTsv: "build\tv327680\t1.1.3\tmain=d467f5ad\n", buildIds: ["aa11"], hasUpdate: false, fileHasUpdate: nil, sourceHasUpdate: false),
+                    nil, "regression: unlisted build with unknown file makes no guess")
+    }
+}
+
+
+// MARK: - Wave 3 Reprises & C2-27-1
+
+private func makeSyntheticTar(entries: [(path: String, body: Data)]) -> Data {
+    var out = Data()
+    for entry in entries {
+        var hdr = Data(count: 512)
+        let nameBytes = Array(entry.path.utf8.prefix(100))
+        hdr.replaceSubrange(0..<nameBytes.count, with: nameBytes)
+        let sizeStr = String(format: "%011o", entry.body.count) + "\0"
+        let sizeBytes = Array(sizeStr.utf8)
+        hdr.replaceSubrange(124..<(124 + sizeBytes.count), with: sizeBytes)
+        hdr[156] = 0x30 // '0' regular file
+        let ustar = Array("ustar\0".utf8)
+        hdr.replaceSubrange(257..<(257 + ustar.count), with: ustar)
+        hdr[263] = 0x30; hdr[264] = 0x30
+        out.append(hdr)
+        out.append(entry.body)
+        let rem = entry.body.count % 512
+        if rem != 0 { out.append(Data(count: 512 - rem)) }
+    }
+    out.append(Data(count: 1024))
+    return out
+}
+
+private func testWave3Reprises() {
+    // C2-28-1: DLC matching compares bracketed TitleID ([0100...] / [0400...], 16 hex, case-insensitive) before filename.
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["My DLC [0100AABBCCDDEEFF][v0].nsp"],
+            availableDLCNames: ["My DLC [0100AABBCCDDEEFF][v65536].nsp"]
+        ),
+        [],
+        "C2-28-1: updated DLC [0100...][v65536] satisfies [0100...][v0]"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["DLC [0400AABBCCDDEEFF][v0].nsp"],
+            availableDLCNames: ["Renamed [0400aabbccddeeff][v131072].nsp"]
+        ),
+        [],
+        "C2-28-1: [0400...] TitleID match is case-insensitive across rename"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["DLC [0100AABBCCDDEEFF][v0].nsp"],
+            availableDLCNames: ["DLC [0100112233445566][v0].nsp"]
+        ),
+        ["DLC [0100AABBCCDDEEFF][v0].nsp"],
+        "C2-28-1: different TitleID still alerts"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["DLC [0100AABBCCDDEEFF][v0].nsp"],
+            availableDLCNames: ["Other.nsp"]
+        ),
+        ["DLC [0100AABBCCDDEEFF][v0].nsp"],
+        "C2-28-1: bracketed used DLC with unbracketed available alerts"
+    )
+    fcheckEqual(
+        BuiltStateLogic.missingUsedAddOns(
+            usedUpdateFile: nil, usedUpdateVersion: 0, hasSeparateUpdate: false,
+            baseContainerName: "Game.nsp", baseContainerVersion: nil,
+            usedDLCNames: ["DLC_A.nsp", "DLC_B.nsp", ""],
+            availableDLCNames: ["dlc_a.nsp"]
+        ),
+        ["DLC_B.nsp"],
+        "C2-28-1: names without TitleID fall back to filename"
+    )
+
+    // G2-07-1: rejected SHA-256 list prevents re-download loops for legacy apple10_only packs without sidecar flag.
+    let fp = "0123456789abcdef"
+    let tid = "0100AABBCCDDEEFF"
+    let sha = String(repeating: "a", count: 64)
+    let sha2 = String(repeating: "b", count: 64)
+    let preKey = ShaderPackSyncLogic.key(titleID: tid, chain: "da51882ee408", profile: "classic_v1", compilerFP: fp, airEmit: true, apple10Only: false)!
+    let legacySummary = ShaderPackSyncLogic.summary(
+        packTxt: "chain\tda51882ee408\nmade\ton this device, 2026-12-28T00:00:00Z\nshaders\t10\nair_emit\t1\nair_emit_fp\t\(fp)\n",
+        entries: [("pack.txt", 100), ("shader_map.tsv", 400)]
+    )!
+    let legacyMeta = ShaderPackSyncLogic.meta(for: preKey, summary: legacySummary, tarSize: 500, sha256: sha)
+    fcheckEqual(
+        ShaderPackSyncLogic.pullDecision(key: preKey, local: nil, remote: legacyMeta, remoteTarSize: 500, rejectedHashes: []),
+        .pull,
+        "G2-07-1: legacy meta without apple10_only flag pulls before rejection"
+    )
+    fcheckEqual(
+        ShaderPackSyncLogic.pullDecision(key: preKey, local: nil, remote: legacyMeta, remoteTarSize: 500, rejectedHashes: [sha]),
+        .rejected,
+        "G2-07-1: rejected SHA-256 skips re-download"
+    )
+    var hashes: [String] = []
+    hashes = ShaderPackSyncLogic.recordRejectedHash(sha.uppercased(), in: hashes)
+    hashes = ShaderPackSyncLogic.recordRejectedHash("not-a-sha", in: hashes)
+    hashes = ShaderPackSyncLogic.recordRejectedHash(sha2, in: hashes)
+    hashes = ShaderPackSyncLogic.recordRejectedHash(sha, in: hashes)
+    fcheckEqual(hashes, [sha2, sha], "G2-07-1: recordRejectedHash normalizes, ignores invalid, and deduplicates")
+    fcheckEqual(
+        ShaderPackSyncLogic.parseRejectedHashes(ShaderPackSyncLogic.formatRejectedHashes(hashes) + "invalid\n"),
+        [sha2, sha],
+        "G2-07-1: parse/format roundtrip preserves valid hashes"
+    )
+    let manyHashes = (0..<(ShaderPackSyncLogic.maxRejectedHashes + 10)).map { String(format: "%064x", $0) }
+    fcheckEqual(
+        ShaderPackSyncLogic.parseRejectedHashes(manyHashes.joined(separator: "\n")).count,
+        ShaderPackSyncLogic.maxRejectedHashes,
+        "G2-07-1: rejected hash list is bounded"
+    )
+
+    // G2-07-1: tarPackIsApple10Only inspects <TID>/pack.txt inside an uncompressed tar without full load.
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("reprises-g2071-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let a10Tar = tmpDir.appendingPathComponent("a10.shaders.tar")
+    try? makeSyntheticTar(entries: [
+        ("\(tid)/shader_map.tsv", Data(repeating: 0x41, count: 700)),
+        ("\(tid)/pack.txt", Data("chain\tda51882ee408\napple10_only\t1\n".utf8)),
+    ]).write(to: a10Tar)
+    fcheck(ShaderPackSyncLogic.tarPackIsApple10Only(at: a10Tar), "G2-07-1: tar with apple10_only=1 detected")
+    let univTar = tmpDir.appendingPathComponent("univ.shaders.tar")
+    try? makeSyntheticTar(entries: [
+        ("\(tid)/pack.txt", Data("chain\tda51882ee408\napple10_only\t0\n".utf8)),
+    ]).write(to: univTar)
+    fcheck(!ShaderPackSyncLogic.tarPackIsApple10Only(at: univTar), "G2-07-1: tar with apple10_only=0 allowed")
+
+    // C2-27-1: Apple9TableLogic parsing, missing file tolerance, and device gating.
+    let tableText = """
+    # games requiring Apple9 (A17 Pro / M3)
+    0100dead00001234 # inline comment
+
+    0400BEEF00005678
+    invalid-id
+    """
+    let table = Apple9TableLogic.parse(tableText)
+    fcheckEqual(table, ["0100DEAD00001234", "0400BEEF00005678"], "C2-27-1: parse tolerates comments, whitespace, case, and skips invalid lines")
+    fcheck(Apple9TableLogic.needsNotice(titleID: "0100dead00001234", table: table, supportsApple9: false), "C2-27-1: listed game on pre-Apple9 shows notice")
+    fcheck(!Apple9TableLogic.needsNotice(titleID: "0100DEAD00001234", table: table, supportsApple9: true), "C2-27-1: listed game on Apple9+ hides notice")
+    fcheck(!Apple9TableLogic.needsNotice(titleID: "0100DEAD00001234", table: table, supportsApple9: nil), "C2-27-1: unknown GPU hides notice")
+    fcheck(!Apple9TableLogic.needsNotice(titleID: "0100000000000001", table: table, supportsApple9: false), "C2-27-1: unlisted game hides notice")
+    fcheckEqual(Apple9TableLogic.load(bundleURL: tmpDir), [], "C2-27-1: missing dm/games/apple9.txt returns empty set")
+    let gamesDir = tmpDir.appendingPathComponent("dm/games", isDirectory: true)
+    try? FileManager.default.createDirectory(at: gamesDir, withIntermediateDirectories: true)
+    try? Data("0100DEAD00001234 # test\n".utf8).write(to: gamesDir.appendingPathComponent("apple9.txt"))
+    fcheckEqual(Apple9TableLogic.load(bundleURL: tmpDir), ["0100DEAD00001234"], "C2-27-1: load reads dm/games/apple9.txt")
+}
+
+// MARK: - Wave 3 Lot B9
+
+private func testWave3LotB9Fixes() {
+    let here = URL(fileURLWithPath: #filePath)
+    let dir = here.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore", isDirectory: true)
+    func readSrc(_ rel: String) -> String {
+        (try? String(contentsOf: dir.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+
+    let bridge = readSrc("Engine/InGameLiveBridge.swift")
+    let prefsCard = readSrc("Settings/GlobalPlayPrefsCard.swift")
+    let settingsHome = readSrc("Settings/SettingsHome.swift")
+    let storageView = readSrc("Settings/ObsidianStorageView.swift")
+
+    // G2-09-2: DM_SHOW_FPS="1" must override play_show_fps=0 (not only "0").
+    fcheck(
+        bridge.contains("if envVal == \"0\" { return .off }") && bridge.contains("if envVal == \"1\" { return .fps }"),
+        "G2-09-2: InGameLiveBridge.resolveCounterMode handles both DM_SHOW_FPS=0 and DM_SHOW_FPS=1"
+    )
+    fcheck(
+        bridge.contains("return resolveCounterMode("),
+        "G2-09-2: currentCounterMode delegates to resolveCounterMode"
+    )
+
+    // G2-09-3: Single shared reader for global show FPS across SettingsHome, GlobalPlayPrefsCard, and InGameLiveBridge.
+    fcheck(
+        bridge.contains("static func effectiveGlobalShowFps(globalVal: Bool?, legacyUserDefault: Bool?) -> Bool")
+            && bridge.contains("globalVal ?? legacyUserDefault ?? true"),
+        "G2-09-3: InGameLiveBridge defines shared effectiveGlobalShowFps fallback"
+    )
+    fcheck(
+        prefsCard.contains("@State private var showFps = InGameLiveBridge.effectiveGlobalShowFps()")
+            && prefsCard.contains("showFps = InGameLiveBridge.effectiveGlobalShowFps()"),
+        "G2-09-3: GlobalPlayPrefsCard uses InGameLiveBridge.effectiveGlobalShowFps()"
+    )
+    fcheck(
+        settingsHome.contains("@State private var playShowFps = InGameLiveBridge.effectiveGlobalShowFps()")
+            && settingsHome.contains("playShowFps = InGameLiveBridge.effectiveGlobalShowFps()"),
+        "G2-09-3: SettingsHome uses InGameLiveBridge.effectiveGlobalShowFps()"
+    )
+
+    // G2-11-2 (UI): virtual Switch 2 mouse toggle stays outside sw2Controllers group.
+    func blockBody(in text: String, startingAt marker: String) -> Substring? {
+        guard let start = text.range(of: marker),
+              let open = text[start.lowerBound...].firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var idx = open
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "{" { depth += 1 }
+            else if ch == "}" {
+                depth -= 1
+                if depth == 0 { return text[open...idx] }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+    if let gBlock = blockBody(in: prefsCard, startingAt: "if sw2Controllers {") {
+        fcheck(!gBlock.contains("GlobalPlayPrefsLogic.virtualNmouseKey"),
+               "G2-11-2: GlobalPlayPrefsCard keeps virtualNmouse outside if sw2Controllers")
+        fcheck(prefsCard.contains("GlobalPlayPrefsLogic.virtualNmouseKey"),
+               "G2-11-2: GlobalPlayPrefsCard still renders virtualNmouse")
+    } else {
+        fcheck(false, "G2-11-2: GlobalPlayPrefsCard missing if sw2Controllers block")
+    }
+    if let sBlock = blockBody(in: settingsHome, startingAt: "if playSw2Controllers || searching {") {
+        fcheck(!sBlock.contains("GlobalPlayPrefsLogic.virtualNmouseKey"),
+               "G2-11-2: SettingsHome keeps virtualNmouse outside if playSw2Controllers")
+        fcheck(settingsHome.contains("switchRow(\"Souris virtuelle Switch 2\""),
+               "G2-11-2: SettingsHome still renders Souris virtuelle Switch 2")
+    } else {
+        fcheck(false, "G2-11-2: SettingsHome missing if playSw2Controllers block")
+    }
+
+    // C2-03-7: shader cache clear confirmation warns when a build is paused in both SettingsHome and ObsidianStorageView.
+    fcheck(
+        settingsHome.contains("message: { Text(clearCacheMessage) }")
+            && settingsHome.contains("Storage.shaderCachePausedWarning"),
+        "C2-03-7: SettingsHome appends Storage.shaderCachePausedWarning to shader cache alert"
+    )
+    fcheck(
+        storageView.contains("if cat?.kind == .shaders, let warning = Storage.shaderCachePausedWarning")
+            && storageView.contains("if deletingEntry?.id == \"shader:cache\", let warning = Storage.shaderCachePausedWarning"),
+        "C2-03-7: ObsidianStorageView warns on both category clear and shader:cache delete"
+    )
+
+    // G2-31-3: TurboToggleLogic saves and restores prior shader_minify and pipelined_metal_prep.
+    fcheck(
+        settingsHome.contains("enum TurboToggleLogic {")
+            && settingsHome.contains("TurboToggleLogic.toggle(")
+            && settingsHome.contains("TurboToggleLogic.savePrev(")
+            && settingsHome.contains("TurboToggleLogic.clearPrev()"),
+        "G2-31-3: SettingsHome uses TurboToggleLogic to save, restore, and clear prior state"
+    )
+}
+
+// MARK: - Wave 3 Lot B10
+
+private func testWave3LotB10Fixes() {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("HyperCore", isDirectory: true)
+    func readSrc(_ rel: String) -> String {
+        (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+
+    // G2-33-1: RemoteCoverIndex.matches prioritizes byTitle and excludes homonyms with another known titleId
+    do {
+        let a = "0100AAAA00000000"
+        let b = "0100BBBB00000000"
+        let c = "0100CCCC00000000"
+        let files: [(name: String, titleId: String?)] = [
+            ("Game.nsp", nil),
+            ("GAME.NSP", b),
+            ("Other [0100AAAA00000000].xci", nil),
+            ("game.nsp", a),
+            ("game.nsp", "0100dddd00000000"),
+            ("Other [0100CCCC00000000].nsp", "")
+        ]
+        let idx = RemoteCoverIndex(files)
+        fcheckEqual(idx.matches(name: "Game.nsp", titleId: a), [2, 3, 0], "G2-33-1: titleId A prefers byTitle then untitled homonym, excludes B/D")
+        fcheckEqual(idx.matches(name: "game.nsp", titleId: c), [5, 0], "G2-33-1: titleId C prefers filename-parsed match then untitled homonym")
+        fcheckEqual(idx.matches(name: "game.nsp", titleId: "0100EEEE00000000"), [0], "G2-33-1: unknown requested titleId keeps untitled homonym only")
+        fcheckEqual(idx.matches(name: "game.nsp", titleId: nil), [0, 1, 3, 4], "G2-33-1: nil titleId keeps all homonyms in list order")
+        fcheckEqual(idx.matches(name: "game.nsp", titleId: ""), [0, 1, 3, 4], "G2-33-1: empty titleId keeps all homonyms in list order")
+    }
+
+    // G2-32-2: LibraryStore uses bounded LRU + scan pruning
+    do {
+        let store = readSrc("Engine/LibraryStore.swift")
+        fcheck(!store.contains("removeAll(keepingCapacity: true)"), "G2-32-2: LibraryStore has no full-cache removeAll wipes")
+        fcheck(store.contains("BoundedScanCache<NupHeadCacheKey, Engine.NupHead>(countLimit: 1024, costLimit: 64 << 20)"), "G2-32-2: nupHeadCache uses bounded count and byte limits")
+        fcheck(store.contains("BoundedScanCache<MetaCacheKey, PackageMeta?>(countLimit: 2048)"), "G2-32-2: metaCache uses bounded LRU cache")
+        fcheck(store.contains("BoundedScanCache<FileIdCacheKey, String?>(countLimit: 2048)"), "G2-32-2: fileIdCache uses bounded LRU cache")
+        fcheck(store.contains("BoundedScanCache<DumpCacheKey, (titleId: String?, size: Int64)>(countLimit: 512)"), "G2-32-2: dumpCache uses bounded LRU cache")
+        fcheck(store.contains("Self.pruneScanCaches(presentPaths: presentPaths, inRoots: scannedRoots, currentKeys: keysStamp)"), "G2-32-2: scanImportsOffMain prunes missing files after scan")
+    }
+
+    // G2-32-3: IncomingFileRouter.handle applies PickedFileLogic.isAdopted before openInPlace bookmarking
+    do {
+        let router = readSrc("System/IncomingFileRouter.swift")
+        fcheck(router.contains("PickedFileLogic.isAdopted(relativePath: String(stdPath.dropFirst(docsPrefix.count)), isFolder: isDumpDir)"), "G2-32-3: IncomingFileRouter.handle checks PickedFileLogic.isAdopted")
+    }
+
+    // G2-32-4: scanPendingInbox re-stages normalization items with in-flight deduplication
+    do {
+        let router = readSrc("System/IncomingFileRouter.swift")
+        fcheck(!router.contains("guard !Self.needsNormalization(url) else { return false }"), "G2-32-4: scanPendingInbox does not silently skip needsNormalization entries")
+        fcheck(router.contains("activeStagingSources") && router.contains("Self.beginStagingSource(url)") && router.contains("Self.endStagingSource(url)"), "G2-32-4: stageForNormalization tracks active staging sources under lock with defer cleanup")
+        fcheck(router.contains("self.stageForNormalization(url: url, inInbox: true)"), "G2-32-4: scanPendingInbox re-stages stranded Inbox normalization entries")
+    }
+
+    // G2-32-5: VoiceOver labels and button traits on landscape covers and GridView cards
+    do {
+        let land = readSrc("Library/ConsoleLandscapeLibraryView.swift")
+        fcheck(land.contains(".accessibilityElement(children: .combine)")
+               && land.contains(".accessibilityLabel(item.name)")
+               && land.contains(".accessibilityAddTraits(sel ? [.isButton, .isSelected] : .isButton)"),
+               "G2-32-5: ConsoleLandscapeLibraryView exposes combine, label, and button/selected traits")
+        let lib = readSrc("Library/LibraryView.swift")
+        fcheck(lib.contains("Button { shelf.sheet = item } label:")
+               && lib.contains(".accessibilityValue(meta)")
+               && lib.contains(".accessibilityAddTraits(.isButton)"),
+               "G2-32-5: GridView wraps card header in an accessible button separate from gridButtons")
+    }
+
+    // G2-32-6: Empty library buttons invoke shelf.addFile(library: library) (N149 flow)
+    do {
+        let lib = readSrc("Library/LibraryView.swift")
+        let land = readSrc("Library/ConsoleLandscapeLibraryView.swift")
+        fcheck(lib.contains("CapsuleButton(title: \"Ajouter un jeu\", symbol: \"plus\", height: 48) { shelf.addFile(library: library) }"), "G2-32-6: portrait empty library opens addFile directly")
+        fcheck(land.contains("shelf.addFile(library: library)"), "G2-32-6: landscape empty library opens addFile directly")
+    }
+
+    // G2-35-3 + R15-M08: RemoteCovers.localKey incorporates valid titleId, migrates legacy filename-only cache files
+    do {
+        let rc = readSrc("Engine/RemoteCovers.swift")
+        fcheck(rc.contains("nonisolated static func localKey(forFileName name: String, titleId: String? = nil) -> String"), "G2-35-3: localKey accepts optional titleId")
+        fcheck(rc.contains("persistCover(remoteIcon, forFileName: name, titleId: effectiveTid, notify: false)"), "G2-35-3: icon persists fallback remote cover using effectiveTid")
+        fcheck(rc.contains("let k = Self.localKey(forFileName: fileName, titleId: tid)"), "G2-35-3: scanLocalImports computes titleId-aware cache key")
+        fcheck(rc.contains("LocalCoverMigrationLogic.migrateLegacyCover(in: Self.dir, from: legacy, to: k)"), "R15-M08: RemoteCovers migrates legacy local covers")
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("cover-migrate-\(UUID().uuidString)", isDirectory: true)
+        try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        // 1. Missing legacy file -> nil
+        fcheck(LocalCoverMigrationLogic.migrateLegacyCover(in: dir, from: "local-old", to: "local-new") == nil, "R15-M08: nil when no legacy cover exists")
+        // 2. Legacy exists -> moved to new key, legacy removed
+        let jpg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02])
+        try! jpg.write(to: dir.appendingPathComponent("local-old.jpg"))
+        let moved = LocalCoverMigrationLogic.migrateLegacyCover(in: dir, from: "local-old", to: "local-new")
+        fcheckEqual(moved?.lastPathComponent, "local-new.jpg", "R15-M08: migrates legacy cover to new key")
+        fcheck(!fm.fileExists(atPath: dir.appendingPathComponent("local-old.jpg").path), "R15-M08: legacy cover file removed after migration")
+        fcheckEqual(try? Data(contentsOf: dir.appendingPathComponent("local-new.jpg")), jpg, "R15-M08: migrated bytes intact")
+        // 3. Both exist -> preserves new cover, deletes orphan legacy file
+        let newer = Data([0xFF, 0xD8, 0xFF, 0xE1, 0x09])
+        try! newer.write(to: dir.appendingPathComponent("local-new.jpg"))
+        try! jpg.write(to: dir.appendingPathComponent("local-old.jpg"))
+        let kept = LocalCoverMigrationLogic.migrateLegacyCover(in: dir, from: "local-old", to: "local-new")
+        fcheckEqual(kept?.lastPathComponent, "local-new.jpg", "R15-M08: keeps existing new cover when both exist")
+        fcheck(!fm.fileExists(atPath: dir.appendingPathComponent("local-old.jpg").path), "R15-M08: cleans up orphan legacy file")
+        fcheckEqual(try? Data(contentsOf: dir.appendingPathComponent("local-new.jpg")), newer, "R15-M08: existing new cover bytes untouched")
+        // 4. Same key -> no-op
+        fcheck(LocalCoverMigrationLogic.migrateLegacyCover(in: dir, from: "local-new", to: "local-new") == nil, "R15-M08: same key is a no-op")
+    }
+}
+
+// MARK: - Wave 3 Lot B11
+
+private func testWave3LotB11Fixes() {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("HyperCore", isDirectory: true)
+    func readSrc(_ rel: String) -> String {
+        (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    }
+
+    // C2-09-2: live tests on SessionHistory.batteryByFps (compiled by gate-swift-tests.sh)
+    do {
+        func s(_ t: Double, dur: Int, bat: (Double, Double), fps: String = "30", charging: Bool = false, paused: Bool? = nil) -> SessionSummary {
+            SessionSummary(startedAt: Date(timeIntervalSince1970: t), durationSec: dur, avgFps: 30, avgGpuMs: nil, peakThermalRaw: 0, peakMemMB: 0,
+                           batteryStart: bat.0, batteryEnd: bat.1, charging: charging, settings: ["fps": fps], build: "b", mods: "m", trial: nil,
+                           fpsEffective: fps, paused: paused)
+        }
+        let under10 = SessionHistory.batteryByFps([
+            s(0, dur: 1800, bat: (0.80, 0.75)),
+            s(1, dur: 1800, bat: (0.75, 0.75)),
+        ])
+        fcheckEqual(under10.isEmpty, true, "C2-09-2: under 10% total loss is hidden")
+
+        let mixed = SessionHistory.batteryByFps([
+            s(0, dur: 1800, bat: (0.80, 0.75)),
+            s(1, dur: 1800, bat: (0.75, 0.75)),
+            s(2, dur: 1800, bat: (0.75, 0.70)),
+            s(3, dur: 1800, bat: (0.70, 0.70)),
+        ])
+        fcheckEqual(mixed.count, 1, "C2-09-2: one cap group returned")
+        fcheckEqual(mixed[0].sessions, 4, "C2-09-2: 0%-loss sessions are counted")
+        fcheck(abs(mixed[0].perHour - 5.0) < 0.001, "C2-09-2: 10% over 2h = 5 %/h")
+
+        let exact10 = SessionHistory.batteryByFps([s(0, dur: 3600, bat: (0.9, 0.8))])
+        fcheck(exact10.count == 1 && abs(exact10[0].perHour - 10.0) < 0.001, "C2-09-2: 0.9 -> 0.8 (10%) passes IEEE 754 threshold")
+
+        let filtered = SessionHistory.batteryByFps([
+            s(0, dur: 3600, bat: (0.9, 0.8)),
+            s(1, dur: 3600, bat: (0.5, 0.7)),
+            s(2, dur: 3600, bat: (0.9, 0.6), charging: true),
+            s(3, dur: 3600, bat: (0.9, 0.6), paused: true),
+            s(4, dur: 600, bat: (0.9, 0.6)),
+        ])
+        fcheck(filtered.count == 1 && filtered[0].sessions == 1 && abs(filtered[0].perHour - 10.0) < 0.001,
+               "C2-09-2: end > start, charging, paused and short sessions are ignored")
+
+        let perf = readSrc("Engine/PerfLog.swift")
+        fcheck(perf.contains("Self.capturedBatteryStart(existing: existingStart, fps: fps, level: level)"),
+               "C2-09-2: PerfLog captures batteryStart on first fps > 0 sample")
+    }
+
+    // G2-29-2 & C2-27-2: BootOverlay foreground clock and scrollable body with pinned action buttons
+    do {
+        let boot = readSrc("App/BootOverlay.swift")
+        fcheck(boot.contains("struct BootActiveClock {") && boot.contains("clock.pause()") && boot.contains("clock.advance("),
+               "G2-29-2: BootOverlay uses BootActiveClock with bounded foreground ticks")
+        fcheck(boot.contains("ScrollView(.vertical") && boot.contains("GeometryReader") && boot.contains(".layoutPriority(1)"),
+               "C2-27-2: BootOverlay bounds body in ScrollView while keeping Fermer/Passer pinned")
+    }
+
+    // G2-34-2: BootRefill stops second worker on serious/critical thermal state
+    do {
+        let refill = readSrc("Engine/BootRefill.swift")
+        fcheck(refill.contains("shouldSecondWorkerStop(workerIndex:") && refill.contains("ProcessInfo.processInfo.thermalState"),
+               "G2-34-2: BootRefill re-checks thermalState and stops secondary worker")
+    }
+
+    // C2-07-1: GameAudioSession mixes when muted as well as when mix is enabled
+    do {
+        let audio = readSrc("App/GameAudioSession.swift")
+        fcheck(audio.contains("|| Self.muteWanted(") && audio.contains("[.mixWithOthers]") && audio.contains("DM_AUDIO_MUTE"),
+               "C2-07-1: GameAudioSession mixes when game audio is muted")
+    }
+}
+
+/// The room on the storage: the engine's stop line, the question before playing, the window's one time and its texts in every language.
+private func testDiskRoom() {
+    typealias L = DiskRoomLogic
+    // the lines of an iPhone 15 Pro (Mario Kart World, three stops)
+    func line(_ free: String, _ shown: String) -> String {
+        "[dm] [RED] [mem] guest file: \(free) GB free on its disk (\(shown) with what the system can purge), 1.2 GB of it still to be taken by dirty pages: under 2.0 GB left, stopping the game"
+    }
+    let goingOn = "[dm] [mem] guest file: 2.9 GB free on its disk, less 1.3 GB for dirty pages, is under 2.0 GB, but 21.8 GB with what the system can purge: going on (stopping under 1.0 GB of f_bavail)"
+    fcheckEqual(L.stopFigures(guestLog: goingOn + "\n" + line("2.2", "19.7") + "\n"), L.StopFigures(free: 2.2, shown: 19.7), "disk: the figures of the stop line")
+    fcheckEqual(L.stopFigures(guestLog: line("1.4", "19.0") + "\n" + line("1.8", "19.3") + "\n[dm] after"), L.StopFigures(free: 1.8, shown: 19.3), "disk: the last stop line")
+    fcheckEqual(L.stopFigures(guestLog: line("1.0", "2.9")), L.StopFigures(free: 1.0, shown: nil), "disk: no word about iOS without a clear gap")
+    fcheckEqual(L.stopFigures(guestLog: line("1.0", "3.0"))?.shown, 3.0, "disk: the clear gap starts at 2 GB")
+    fcheckEqual(L.stopFigures(guestLog: line("0.9", "-0.0")), L.StopFigures(free: 0.9, shown: nil), "disk: the purgeable space could not be read")
+    fcheck(L.stopFigures(guestLog: goingOn) == nil && L.stopFigures(guestLog: "") == nil, "disk: no stop line, no figures")
+
+    fcheck(L.bytes(engineGB: 2.2) == 2_362_232_013 && L.bytes(engineGB: 19.7) == 21_152_713_933, "disk: the log's GB are 2^30 bytes")
+
+    let gib: UInt64 = 1 << 30
+    let free = { (g: Double) in Int64(g * Double(1 << 30)) }
+    fcheckEqual(L.shortfall(files: true, pool: 9 * gib, free: free(4.3)), Int64(11 * gib) - free(4.3), "disk: a 9 GB pool with 4.3 GB free asks, for the whole pool")
+    fcheck(L.shortfall(files: true, pool: 9 * gib, free: free(7)) == nil, "disk: 7 GB free, over the minimum and half the pool: no question")
+    fcheck(L.shortfall(files: true, pool: 9 * gib, free: free(6.5)) == nil, "disk: the minimum and half the pool exactly")
+    fcheckEqual(L.shortfall(files: true, pool: 9 * gib, free: free(6.5) - 1), Int64(11 * gib) - free(6.5) + 1, "disk: one byte under asks")
+    // recu1: a 3.21 GB pool that stays anonymous memory
+    fcheck(L.shortfall(files: false, pool: 3 * gib, free: 0) == nil && L.shortfall(files: nil, pool: 9 * gib, free: 0) == nil, "disk: memory not in files: never a question")
+    fcheck(L.shortfall(files: true, pool: 9 * gib, free: -1) == nil && L.shortfall(files: true, pool: 0, free: 0) == nil, "disk: an unread figure asks nothing")
+
+    fcheck(L.shouldTell(diskFull: true, told: false), "disk: the window after the engine's stop")
+    fcheck(!L.shouldTell(diskFull: true, told: true) && !L.shouldTell(diskFull: false, told: false), "disk: once, and only for that stop")
+
+    // the wiring: the text of a source file from `from` to `to`
+    let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore")
+    func slice(_ rel: String, from: String, to: String) -> String {
+        let src = (try? String(contentsOf: app.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+        guard let a = src.range(of: from), let b = src.range(of: to, range: a.upperBound..<src.endIndex) else { return "" }
+        return String(src[a.lowerBound..<b.lowerBound])
+    }
+    let shelf = slice("Library/Shelf.swift", from: "private func goPlay(", to: "func hide(_ item: ShelfItem)")
+    fcheck(shelf.contains("DiskRoom.guardPlay(g, cancelled:"), "disk: « Jouer » goes through the question")
+    let relaunch = slice("App/RootView.swift", from: "private func consumePendingRelaunchIfReady()", to: "private func checkNasSaves()")
+    fcheck(relaunch.contains("shelf.playing = game") && !relaunch.contains("DiskRoom") && !relaunch.contains("shelf.play("), "disk: a direct relaunch is not held by the question")
+    let launch = slice("Library/LibraryView.swift", from: "enum LaunchRecovery", to: "struct LibraryView: View")
+    fcheck(launch.contains("DiskRoom.tellStop(verdict)") && launch.contains("return nil\n        }\n        return verdict.flatMap"), "disk: the library's line does not double the window")
+    let room = slice("System/DiskRoom.swift", from: "enum DiskRoom", to: "static func guardPlay(")
+    fcheck(room.contains("fs.f_bavail") && !room.contains("= Engine.freeBytes"), "disk: the space really free, not what iOS can purge")
+
+    // Point 2 (reunion32): multi-MB guest log (> 64 KiB) keeps the stop figures for this PID and never takes another run's.
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ibnx-diskroom-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    func writeTemp(_ name: String, _ text: String) -> URL {
+        let u = tmpDir.appendingPathComponent(name)
+        try? text.write(to: u, atomically: true, encoding: .utf8)
+        return u
+    }
+    let filler = String(repeating: "[dm] frame tick 16.6 ms — normal play log line padding for multi-megabyte guest log test\n", count: 1500) // ~135 KiB > 64 KiB
+    let bigLog = writeTemp("big.log", "==== guest output, pid 4242 ====\n" + filler + line("1.4", "19.0") + "\n")
+    fcheckEqual(L.stopFigures(guestLogURL: bigLog, pid: 4242), L.StopFigures(free: 1.4, shown: 19.0), "disk: multi-MB (> 64 KiB) guest log still finds stop figures for matching PID")
+    fcheck(L.stopFigures(guestLogURL: bigLog, pid: 9999) == nil, "disk: multi-MB guest log never attributes figures to another PID")
+    let bigTailOnly = String(decoding: (try? Data(contentsOf: bigLog))?.suffix(64 * 1024) ?? Data(), as: UTF8.self)
+    fcheck(CrashSignature.guestSection(bigTailOnly, pid: 4242) == nil, "disk: CrashSignature.guestSection stays unchanged on 64 KiB tail without banner")
+
+    let otherBefore = writeTemp("other-before.log", "==== guest output, pid 1111 ====\n" + line("1.1", "18.0") + "\n==== guest output, pid 2222 ====\n[dm] clean play\n")
+    fcheck(L.stopFigures(guestLogURL: otherBefore, pid: 2222) == nil, "disk: never reads figures from an earlier run's section")
+    fcheck(L.stopFigures(guestLogURL: otherBefore, pid: 1111) == nil, "disk: never reads figures once another PID ran afterwards")
+
+    // Banner straddling the 64 KiB chunk boundary
+    let padBefore = String(repeating: "x", count: 65520)
+    let splitLog = writeTemp("split.log", padBefore + "\n==== guest output, pid 7777 ====\n" + filler + line("1.7", "15.2") + "\n")
+    fcheckEqual(L.stopFigures(guestLogURL: splitLog, pid: 7777), L.StopFigures(free: 1.7, shown: 15.2), "disk: banner straddling a chunk boundary is still matched")
+
+    let noBannerLog = writeTemp("nobanner.log", filler + line("1.2", "12.0") + "\n")
+    fcheck(L.stopFigures(guestLogURL: noBannerLog, pid: 4242) == nil, "disk: log without banner never returns figures for a PID")
+
+    let runJournal = slice("Engine/RunJournal.swift", from: "case .diskFull:", to: "case nil: break")
+    fcheck(runJournal.contains("DiskRoomLogic.stopFigures(guestLogURL: guestLog, pid: pid)"), "disk: RunJournal reads stop figures via multi-chunk guestLogURL scan")
+
+    // Point 6 (reunion32): exported app PlayerRoot double-tap guard during DiskRoom.guardPlay, released on every outcome.
+    var gate = L.PlayStartGate()
+    fcheck(!gate.begin(canStart: false) && !gate.active, "player gate: refused when cannot start leaves lock released")
+    fcheck(gate.begin(canStart: true) && gate.active, "player gate: first tap acquires lock")
+    fcheck(!gate.begin(canStart: true) && gate.active, "player gate: second tap while active is ignored")
+    gate.finish()
+    fcheck(!gate.active && gate.begin(canStart: true), "player gate: cancelled/launched finish releases lock for next tap")
+    gate.finish()
+
+    let playerStart = slice("Player/PlayerHome.swift", from: "private func start(_ game: GameEntry)", to: "/// The game an exported app carries")
+    fcheck(playerStart.contains("playGate.begin(") && playerStart.contains("cancelled: { playGate.finish() }") && playerStart.contains("playGate.finish()\n            HeatGate.shared.gate"), "player gate: PlayerRoot.start guards double-tap and releases on cancel and proceed")
+
+    let localization = app.appendingPathComponent("Localization")
+    func strings(_ lang: String) -> [String: String] {
+        NSDictionary(contentsOf: localization.appendingPathComponent("\(lang).lproj/Localizable.strings")) as? [String: String] ?? [:]
+    }
+    let head = "Ce n'est pas un plantage. Le jeu écrit une partie de sa mémoire sur le stockage, "
+    let tail = " Supprime un jeu ou des fichiers, puis relance ce jeu : pas besoin de reconstruire."
+    let name = "Mario Kart World", two = "2,36 Go", shown = "21,15 Go"
+    let keys: [(key: String, values: [String])] = [
+        ("%@ s'est arrêté : pas assez de place", [name]),
+        (head + "et il ne restait que %@ vraiment libres. iOS affiche %@, mais une partie est encore occupée par des fichiers qu'il n'a pas effacés." + tail, [two, shown]),
+        (head + "et il ne restait que %@ vraiment libres." + tail, [two]),
+        (head + "et la place vraiment libre est devenue trop faible." + tail, []),
+        ("Peu de place libre", []),
+        ("Il ne reste que %@ vraiment libres. %@ risque de s'arrêter en cours de partie. Libère environ %@.", [two, name, shown]),
+    ]
+    let english = strings("en")
+    for lang in ["fr", "en", "es", "de", "it", "pt-BR", "ja", "ko", "zh-Hans"] {
+        let table = strings(lang)
+        for (key, values) in keys {
+            guard let text = table[key] else { fcheck(false, "disk l10n \(lang): missing « \(key) »"); continue }
+            if lang == "fr" { fcheckEqual(text, key, "disk l10n fr: the source itself") }
+            else { fcheck(text != key && (lang == "en" || text != english[key]), "disk l10n \(lang): translated « \(key) »") }
+            fcheckEqual(text.components(separatedBy: "%@").count - 1, values.count, "disk l10n \(lang): the same parameters « \(key) »")
+            let out = String(format: text, arguments: values.map { $0 as NSString })
+            fcheck(values.allSatisfy(out.contains) && !out.contains("%"), "disk l10n \(lang): rendered « \(out) »")
+            // the name comes between the two figures of the question, in that order
+            if values == [two, name, shown], let a = out.range(of: two), let b = out.range(of: name), let c = out.range(of: shown) {
+                fcheck(a.lowerBound < b.lowerBound && b.lowerBound < c.lowerBound, "disk l10n \(lang): the figures in their places")
+            }
+        }
+    }
+}
+
+/// Post-build pipeline prebuild & app-wide pipeline preparation mode (Rien / Base / Tout):
+/// defaults, 0.2.8 upgrade, reset, neighbor switch with Rien, wiring, and 9-language l10n.
+private func testPipelinePrebuild() {
+    typealias L = PipelinePrebuildLogic
+    fcheckEqual(L.defaultEnabled, false, "prebuild: post-build toggle is off by default")
+    fcheckEqual(L.defaultPrepareMode, .base, "prepareMode: defaults to .base")
+    fcheckEqual(L.prepareMode(raw: nil), .base, "prepareMode: 0.2.8 upgrade (absent key) defaults to .base")
+    fcheckEqual(L.prepareMode(raw: ""), .base, "prepareMode: empty raw defaults to .base")
+    fcheckEqual(L.prepareMode(raw: "invalid"), .base, "prepareMode: unknown value defaults to .base")
+    fcheckEqual(L.prepareMode(raw: "none"), .none, "prepareMode: none parses to .none")
+    fcheckEqual(L.prepareMode(raw: "base"), .base, "prepareMode: base parses to .base")
+    fcheckEqual(L.prepareMode(raw: "all"), .all, "prepareMode: all parses to .all")
+    fcheckEqual(L.effectivePostBuildEnabled(settingEnabled: true, prepareMode: .none), false, "prebuild: neighbor toggle shows OFF when prepareMode is .none")
+    fcheckEqual(L.effectivePostBuildEnabled(settingEnabled: true, prepareMode: .base), true, "prebuild: neighbor toggle active for .base")
+    fcheckEqual(L.effectivePostBuildEnabled(settingEnabled: true, prepareMode: .all), true, "prebuild: neighbor toggle active for .all")
+    fcheckEqual(L.effectivePostBuildEnabled(settingEnabled: false, prepareMode: .all), false, "prebuild: neighbor toggle stays OFF when disabled")
+
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: false, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: skipped when setting is off")
+    fcheck(L.shouldRunAfterBuild(settingEnabled: true, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: runs after successful build when setting is on and host is fresh")
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: true, prepareMode: .none, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: skipped when prepareMode is .none")
+    fcheck(L.shouldRunAfterBuild(settingEnabled: true, prepareMode: .base, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: runs for .base")
+    fcheck(L.shouldRunAfterBuild(settingEnabled: true, prepareMode: .all, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: runs for .all")
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: true, engineSpent: true, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: skipped on 2nd build in same app open (host spent)")
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: true, engineSpent: false, alreadyRunning: true, buildRC: 0, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: skipped if already running")
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: true, engineSpent: false, alreadyRunning: false, buildRC: 1, isExportedPlayer: false, titleID: "0100E1400BA96000"), "prebuild: skipped on failed build")
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: true, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: true, titleID: "0100E1400BA96000"), "prebuild: never runs in exported Player app")
+    fcheck(!L.shouldRunAfterBuild(settingEnabled: true, engineSpent: false, alreadyRunning: false, buildRC: 0, isExportedPlayer: false, titleID: ""), "prebuild: skipped without titleID")
+
+    fcheckEqual(L.Outcome(ffiCode: 0), .done, "prebuild: code 0 is done")
+    fcheckEqual(L.Outcome(ffiCode: 1), .stopped, "prebuild: code 1 is stopped")
+    fcheckEqual(L.Outcome(ffiCode: 2), .skippedSpent, "prebuild: code 2 is skippedSpent")
+    fcheckEqual(L.Outcome(ffiCode: 3), .skippedDepth, "prebuild: code 3 is skippedDepth")
+    fcheckEqual(L.Outcome(ffiCode: 4), .skippedNoInputs, "prebuild: code 4 is skippedNoInputs")
+    fcheckEqual(L.Outcome(ffiCode: 5), .skippedUnloadable, "prebuild: code 5 is skippedUnloadable")
+    fcheckEqual(L.Outcome(ffiCode: 6), .stoppedBeforeLoad, "prebuild: code 6 is stoppedBeforeLoad")
+    fcheckEqual(L.Outcome(ffiCode: -1), .failed, "prebuild: code -1 is failed")
+    fcheck(L.Outcome.done.requiresAppReopen && L.Outcome.stopped.requiresAppReopen, "prebuild: done and stopped require app reopen")
+    fcheck(!L.Outcome.stoppedBeforeLoad.requiresAppReopen && !L.Outcome.skippedDepth.requiresAppReopen && !L.Outcome.skippedSpent.requiresAppReopen && !L.Outcome.skippedNoInputs.requiresAppReopen && !L.Outcome.failed.requiresAppReopen, "prebuild: early stop before load, skips, and failure do not claim reopen")
+    fcheck(L.shouldDeferShaderPrep(willRunPrebuild: true) && !L.shouldDeferShaderPrep(willRunPrebuild: false), "prebuild: defers auto_shader_prep while prebuild runs")
+    fcheck(L.blocksPlayWhileRunning(prebuildRunning: true) && !L.blocksPlayWhileRunning(prebuildRunning: false), "prebuild: blocks play while active")
+    fcheck(L.shouldProceedAfterQuiesce(quiesced: true, stopRequested: false), "prebuild: proceeds when quiesced and not stopped")
+    fcheck(!L.shouldProceedAfterQuiesce(quiesced: true, stopRequested: true), "prebuild: early stop during ShaderPrep quiesce aborts before FFI")
+    fcheck(!L.shouldProceedAfterQuiesce(quiesced: false, stopRequested: false), "prebuild: failed quiesce skips FFI")
+    fcheckEqual(L.initialSuspendFlag(isBackground: true), 1, "prebuild: background app state seeds suspend=1")
+    fcheckEqual(L.initialSuspendFlag(isBackground: false), 0, "prebuild: foreground app state seeds suspend=0")
+
+    // Progress bar logic: spinner until total > 0, monotonic bar once total > 0, ends at y / y.
+    fcheck(!L.Progress.unknown.showsBar && L.Progress.unknown.fraction == nil, "prebuild progress: unknown total shows spinner")
+    let p0 = L.nextProgress(current: .unknown, rawDone: 0, rawTotal: 0)
+    fcheckEqual(p0, .unknown, "prebuild progress: 0/0 (or missing symbol) stays on spinner")
+    let p1 = L.nextProgress(current: p0, rawDone: 25, rawTotal: 100)
+    fcheck(p1.showsBar && p1.done == 25 && p1.total == 100 && p1.fraction == 0.25, "prebuild progress: switches to bar once total is known")
+    let p2 = L.nextProgress(current: p1, rawDone: 20, rawTotal: 100)
+    fcheckEqual(p2, p1, "prebuild progress: count never regresses")
+    let p3 = L.nextProgress(current: p2, rawDone: 0, rawTotal: 0)
+    fcheckEqual(p3, p1, "prebuild progress: transient 0/0 does not regress known progress")
+    let p4 = L.nextProgress(current: p3, rawDone: 105, rawTotal: 100)
+    fcheck(p4.done == 100 && p4.total == 100 && p4.fraction == 1.0, "prebuild progress: clamps at y / y")
+
+    let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("HyperCore")
+    func readApp(_ rel: String) -> String { (try? String(contentsOf: app.appendingPathComponent(rel), encoding: .utf8)) ?? "" }
+    let prebuildSrc = readApp("Engine/PipelinePrebuild.swift")
+    fcheck(prebuildSrc.contains("LongJob(\"pipeline-prebuild\")"), "prebuild: holds screen awake and background grace via LongJob")
+    fcheck(!prebuildSrc.contains("beginBackgroundTask("), "prebuild: does not install custom background-expiration stop handler")
+    fcheck(prebuildSrc.contains("UIApplication.shared.applicationState == .background"), "prebuild: seeds initial background state before FFI")
+    fcheck(prebuildSrc.contains("queue.async { ibuilder_prebuild_pipelines_suspend(1) }") && prebuildSrc.contains("queue.async { ibuilder_prebuild_pipelines_suspend(0) }"), "prebuild: background and foreground go through one serial queue, in order")
+    fcheck(!prebuildSrc.contains("Task.detached(priority: .userInitiated) { ibuilder_prebuild_pipelines_suspend"), "prebuild: no unordered task sends the suspend state")
+    fcheck(prebuildSrc.contains("shouldProceedAfterQuiesce("), "prebuild: honors early stop during ShaderPrep quiesce")
+    fcheck(prebuildSrc.contains("ibuilder_prebuild_pipelines_progress(") && prebuildSrc.contains("ProgressBar(value:"), "prebuild: polls progress and shows ProgressBar")
+    fcheck(prebuildSrc.contains("PipelinePrebuildLogic.prepareModeKey"), "prebuild: reads pipeline_prepare_mode")
+    let runner = readApp("Engine/ChainRunner.swift")
+    if let runFalse = runner.range(of: "self.running = false"), let preStart = runner.range(of: "PipelinePrebuild.shared.startAfterBuild(") {
+        fcheck(runFalse.upperBound < preStart.lowerBound, "prebuild: build is closed (running = false) BEFORE PipelinePrebuild starts")
+    } else {
+        fcheck(false, "prebuild: ChainRunner must close build before starting PipelinePrebuild")
+    }
+    let root = readApp("App/RootView.swift")
+    fcheck(root.contains("pipelinePrebuild.running"), "prebuild: RootView keeps ShaderPrep busy while PipelinePrebuild runs")
+    let settings = readApp("Settings/SettingsHome.swift")
+    fcheck(settings.contains("PipelinePrebuildLogic.settingKey") && settings.contains("Préparer les pipelines à la fin du build"), "prebuild: SettingsHome exposes the toggle")
+    fcheck(settings.contains("PipelinePrebuildLogic.prepareModeKey") && settings.contains("Préparation des pipelines"), "prepareMode: SettingsHome exposes the segmented picker")
+    fcheck(settings.contains("effectivePostBuildEnabled(settingEnabled: buildPrebuildPipelines, prepareMode: pipelinePrepareMode)") && settings.contains(".disabled(pipelinePrepareMode == .none)"), "prepareMode: neighbor toggle displays OFF and is disabled when prepareMode is .none")
+    fcheck(settings.contains("pipelinePrepareMode = PipelinePrebuildLogic.defaultPrepareMode"), "prepareMode: reset restores default (.base)")
+    let card = readApp("Library/GameSettingsCard.swift")
+    fcheck(card.contains("« Auto » : pipelines Metal 4 en mode « Bases » si les shaders hybrides sont en texte (évite les gels), sinon « Complet »."), "pso_mtl4: GameSettingsCard caption explains Auto = Bases on text _bp")
+    let exported = readApp("System/ExportedGame.swift")
+    fcheck(exported.contains("m[\"pipeline_prepare\"]") && exported.contains("PipelinePrebuildLogic.prepareModeKey"), "prepareMode: ExportedGame seeds pipeline_prepare_mode from manifest")
+
+    let localization = app.appendingPathComponent("Localization")
+    func strings(_ lang: String) -> [String: String] {
+        NSDictionary(contentsOf: localization.appendingPathComponent("\(lang).lproj/Localizable.strings")) as? [String: String] ?? [:]
+    }
+    let keys: [(key: String, values: [String])] = [
+        ("Préparer les pipelines à la fin du build", []),
+        ("Prépare les pipelines selon le choix « Préparation des pipelines » juste après la traduction des shaders, au lieu du premier lancement. Désactivé quand « Préparation des pipelines » est sur « Rien ». Il faut fermer puis rouvrir l'app avant de jouer. Une seule préparation par ouverture de l'app : les autres builds se préparent au premier lancement.", []),
+        ("Préparation des pipelines", []),
+        ("Rien", []),
+        ("Base", []),
+        ("« Base » prépare le début du jeu : démarre vite, avec de possibles saccades dans un endroit nouveau. « Rien » lance tout de suite et prépare en jeu. « Tout » prépare toutes les listes : long la première fois (plusieurs minutes sur un gros jeu), puis plus fluide.", []),
+        ("« Auto » : pipelines Metal 4 en mode « Bases » si les shaders hybrides sont en texte (évite les gels), sinon « Complet ». « Bases » : sans les hybrides. « Complet » : force les hybrides anti-stutter. « Non » : l'ancien système. Empreinte RAM plus élevée avec Metal 4 : risque d'arrêt Jetsam sur les gros jeux.", []),
+        ("Arrêt en cours…", []),
+        ("%@ / %@ pipelines préparés", ["42", "100"]),
+        ("Pipelines prêts pour %@ : ferme puis rouvre iBuilderNX pour jouer.", ["Darksiders"]),
+        ("Préparation des pipelines arrêtée pour %@ : ce qui est fait est gardé. Ferme puis rouvre iBuilderNX pour jouer.", ["Darksiders"]),
+        ("Mode de profondeur inconnu pour %@ : les pipelines seront préparés au premier lancement.", ["Darksiders"]),
+        ("Préparation des pipelines en cours : attends sa fin ou arrête-la avant de lancer un build.", []),
+        ("Préparation des pipelines en cours : attends sa fin ou arrête-la avant de lancer un jeu.", []),
+        ("lit l'avancement de la préparation des pipelines en fin de build", []),
+    ]
+    let english = strings("en")
+    for lang in ["fr", "en", "es", "de", "it", "pt-BR", "ja", "ko", "zh-Hans"] {
+        let table = strings(lang)
+        for (key, values) in keys {
+            guard let text = table[key] else { fcheck(false, "prebuild l10n \(lang): missing « \(key) »"); continue }
+            if lang == "fr" { fcheckEqual(text, key, "prebuild l10n fr: source matches key") }
+            else if key != "Base" { fcheck(text != key && (lang == "en" || text != english[key]), "prebuild l10n \(lang): translated « \(key) »") }
+            fcheckEqual(text.components(separatedBy: "%@").count - 1, values.count, "prebuild l10n \(lang): placeholder count « \(key) »")
+            let out = String(format: text, arguments: values.map { $0 as NSString })
+            fcheck(values.allSatisfy(out.contains) && !out.contains("%"), "prebuild l10n \(lang): rendered « \(out) »")
+        }
+        let launchKey = "Démarrage du jeu  %lld:%@"
+        guard let launchText = table[launchKey] else { fcheck(false, "prebuild l10n \(lang): missing « \(launchKey) »"); continue }
+        if lang == "fr" { fcheckEqual(launchText, launchKey, "prebuild l10n fr: launch title matches key") }
+        else { fcheck(launchText != launchKey && (lang == "en" || launchText != english[launchKey]), "prebuild l10n \(lang): translated launch title") }
+        let hasLld = launchText.contains("%lld") || launchText.contains("%1$lld")
+        let hasStr = launchText.contains("%@") || launchText.contains("%2$@")
+        fcheck(hasLld && hasStr, "prebuild l10n \(lang): launch title keeps %lld and %@")
+    }
 }

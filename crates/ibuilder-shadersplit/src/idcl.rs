@@ -265,29 +265,7 @@ pub fn jobs(files: &[FileRef]) -> Vec<IdclJob> {
 
 /// Run one planned IDCL job.
 pub fn run(cx: &Ctx<'_>, job: &IdclJob) -> Result<FileResult, String> {
-    match run_inner(cx, job) {
-        Ok(r) => Ok(r),
-        Err(Failure::Unsupported(m)) => Err(m),
-        Err(e) => {
-            let msg = e.to_string();
-            let name = job.file.rel.as_str();
-            let why = if msg
-                .trim_start_matches('/')
-                .starts_with(name.trim_start_matches('/'))
-            {
-                msg
-            } else {
-                format!("{name}: {msg}")
-            };
-            cx.print(&format!("[RED] {why} (its shaders are left out)"));
-            Ok(FileResult {
-                rel: job.file.rel.clone(),
-                uniq: vec![],
-                pairs: vec![],
-                extra: crate::scan_types::Extra::Unreadable { why, count: 1 },
-            })
-        }
-    }
+    crate::falcom::left_out(cx, &job.file.rel, run_inner(cx, job))
 }
 
 fn run_inner(cx: &Ctx<'_>, job: &IdclJob) -> Res<FileResult> {

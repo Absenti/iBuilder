@@ -374,7 +374,50 @@ pub fn bahs_variations(
 
 // ---- sead / NDSR / NDVE / MSHD ----------------------------------------------------------------------------------------------
 
+/// The start of sead's NVN1 primitive drawer and font programs: four offsets, the first control section (an NVN1 one) right behind them
+pub fn sead_prim_nvn1_head(d: &[u8]) -> bool {
+    sl(d, 0, 4) == [0x10, 0, 0, 0] && sl(d, 0x10, 0x14) == CTL_MAGIC && !nvn2_ctl(sl(d, 0x10, 0x58))
+}
+
+/// `sead_prim_nvn1(d, label)`: the four-offset header over NVN1 sections (Ring Fit Adventure): both controls precede the code areas
+pub fn sead_prim_nvn1(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    if !sead_prim_nvn1_head(d) {
+        return Ok(vec![]);
+    }
+    let offs = [
+        u32le(d, 0)? as usize,
+        u32le(d, 4)? as usize,
+        u32le(d, 8)? as usize,
+        u32le(d, 12)? as usize,
+    ];
+    let [vc, pc, vk, pk] = offs;
+    if !(vc < pc && pc < vk && vk < pk && pk < d.len()) {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::new();
+    for (st, c, cend, k, kend) in [(St::Vs, vc, pc, vk, pk), (St::Ps, pc, vk, pk, d.len())] {
+        if cend - c < 0x760 || !eq_at(d, c, &CTL_MAGIC) || nvn2_ctl(at(d, c, 0x48)) {
+            return Ok(vec![]);
+        }
+        let nc = u32le(d, c + 0x20)? as usize;
+        let nk = u32le(d, c + 0x704)? as usize;
+        if !((0x760..=cend - c).contains(&nc) && (0x80..=kend - k).contains(&nk)) {
+            return Ok(vec![]);
+        }
+        let (ctl, code) = (at(d, c, nc), at(d, k, nk));
+        if sph_stage(code) != Some(st) || check(st, ctl, code)?.is_some() {
+            return Ok(vec![]);
+        }
+        out.push(sh(format!("{label}#SEADPRIM#var0"), st, ctl, code));
+    }
+    Ok(out)
+}
+
 pub fn sead_prim_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    let nvn1 = sead_prim_nvn1(d, label)?;
+    if !nvn1.is_empty() {
+        return Ok(nvn1);
+    }
     if d.len() < 0x10 {
         return Ok(vec![]);
     }
@@ -473,9 +516,19 @@ pub fn ndve_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
     if d.len() < 0x18 {
         return Ok(vec![]);
     }
-    let pack = 0x18 + 8 * u32le(d, 0x14)? as usize;
-    let nets = pack + u32le(d, 0xc)? as usize;
-    let mut out = ndsr_shaders(cx, sl(d, pack, nets), label)?;
+    // +0x08 and +0x0c: the lengths of two NDSR packs, each 0 when absent (Mario Kart 8 Deluxe's Switch 2 movie file has both), then the networks
+    let (sz0, sz1) = (u32le(d, 8)? as usize, u32le(d, 0xc)? as usize);
+    let p0 = 0x18 + 8 * u32le(d, 0x14)? as usize;
+    let (p1, nets) = (p0 + sz0, p0 + sz0 + sz1);
+    if p0 > d.len() {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::new();
+    for (size, a, b) in [(sz0, p0, p1), (sz1, p1, nets)] {
+        if size != 0 {
+            out.extend(ndsr_shaders(cx, sl(d, a, b), label)?);
+        }
+    }
     out.extend(roulibr_networks(d, nets, label, "NDVE")?);
     Ok(out)
 }
@@ -1329,6 +1382,23 @@ impl<'a> RdNet<'a> {
     }
 }
 
+/// `XNB_EXTENSIONS`: an XNB, as it is or deflated ([`deflated_xnb_effect`])
+fn is_xnb(label: &str) -> bool {
+    let l = label.to_lowercase();
+    [".xnb", ".zxnb", ".xnz"].iter().any(|e| l.ends_with(e))
+}
+
+/// `count()`: i32 in version 10, u8 before
+fn count(r: &mut RdNet<'_>, v10: bool) -> Res<i64> {
+    if v10 {
+        let v = i32le(r.d, r.p)? as i64;
+        r.p += 4;
+        Ok(v)
+    } else {
+        Ok(r.u8()? as i64)
+    }
+}
+
 /// `mgfx_effect(d, p, label)`: a MonoGame effect at d[p:]; None when the header is not version 5's, 8's or 10's (3bcf8213: MonoGame 3.8+, i32 counts and indices, a trailing `MGFX`) or
 /// its first shader is not an NVN one. A read past the data inside the effect is its red line (`effect is truncated`)
 pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> {
@@ -1343,24 +1413,11 @@ pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> 
         Some(10) => (false, true),
         _ => return Ok(None),
     };
-    let xnb = {
-        let l = label.to_lowercase();
-        l.ends_with(".xnb") || l.ends_with(".zxnb")
-    };
+    let xnb = is_xnb(label);
     let mut r = RdNet {
         d,
         p: p + if v5 { 6 } else { 10 },
     };
-    // `count()`: i32 in version 10, u8 before
-    fn count(r: &mut RdNet<'_>, v10: bool) -> Res<i64> {
-        if v10 {
-            let v = i32le(r.d, r.p)? as i64;
-            r.p += 4;
-            Ok(v)
-        } else {
-            Ok(r.u8()? as i64)
-        }
-    }
     let head = (|| -> Res<Option<i64>> {
         let ncb = count(&mut r, v10)?;
         if !(0..0x1000).contains(&ncb) {
@@ -1432,15 +1489,6 @@ fn mgfx_body(
     nsh: i64,
     out: &mut Vec<Shader>,
 ) -> Res<bool> {
-    fn count(r: &mut RdNet<'_>, v10: bool) -> Res<i64> {
-        if v10 {
-            let v = i32le(r.d, r.p)? as i64;
-            r.p += 4;
-            Ok(v)
-        } else {
-            Ok(r.u8()? as i64)
-        }
-    }
     fn no_annotations(r: &mut RdNet<'_>, v10: bool, label: &str, p: usize) -> Res<()> {
         if count(r, v10)? != 0 {
             red!("{label} MGFX @{p:#x}: annotations (MonoGame writes none)");
@@ -1670,8 +1718,7 @@ pub fn mgfx_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
     for m in find_all(d, MGFX) {
         out.extend(mgfx_effect(d, m, label)?.unwrap_or_default());
     }
-    let l = label.to_lowercase();
-    if (l.ends_with(".xnb") || l.ends_with(".zxnb"))
+    if is_xnb(label)
         && (xnb_has_effect_reader(d) || contains(at(d, 0, 0x200), b".EffectReader"))
         && out.is_empty()
     {
@@ -1680,16 +1727,42 @@ pub fn mgfx_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
     Ok(out)
 }
 
-/// `zxnb_effect(path, label)` (3bcf8213, 551228c9): a raw-DEFLATE `.zxnb` (Tribute Games' ParisEngine: TMNT: Shredder's Revenge has 1,547, 13 of them effects): the whole decompressed XNB
-/// when its type reader table names an `.EffectReader` (or the XNB is itself LZX / LZ4-compressed), `Some(empty)` for any other asset, `None` when the file is not raw DEFLATE. Only the
-/// head is inflated for the others (as the Python's incremental reads: the zlib model stops where the output it asks for is out, so a damage past the head goes unseen as there)
-pub fn zxnb_effect(data: &[u8], label: &str) -> Res<Option<Vec<u8>>> {
+/// `deflated_xnb_effect(path, label)` (3bcf8213, 551228c9, 98ef88f5): a raw-DEFLATE `.zxnb` (Tribute Games' ParisEngine: TMNT: Shredder's Revenge has 1,547, 13 of them effects), or an
+/// `.xnz` (Owlboy: the XNB's u32 length, then a zlib stream): the whole decompressed XNB when its type reader table names an `.EffectReader` (or the XNB is itself LZX / LZ4-compressed),
+/// `Some(empty)` for any other asset, `None` when the file is not what its extension says. Only the head is inflated for the others (as the Python's incremental reads: the zlib model
+/// stops where the output it asks for is out, so a damage past the head goes unseen as there)
+pub fn deflated_xnb_effect(data: &[u8], label: &str) -> Res<Option<Vec<u8>>> {
     use crate::inflate::{Wrap, run_as_zlib};
-    let limit = (crate::archive::GZIP_FLOOR as u64)
+    let budget = (crate::archive::GZIP_FLOOR as u64)
         .max(crate::archive::NEST as u64 * data.len() as u64) as usize;
+    let xnz = label.to_lowercase().ends_with(".xnz");
+    if xnz && !crate::archive::zlib_header_at(data, 4) {
+        return Ok(None);
+    }
+    // an .xnz is never inflated past the length it declares (or 1 KiB: a length that is wrong is said once the XNB is known to be an effect)
+    let (data, wrap, limit, declared, kind) = if xnz {
+        let n = u32le(data, 0)? as usize;
+        (
+            &data[4..],
+            Wrap::Zlib,
+            budget.min(n.max(1 << 10)),
+            Some(n),
+            "DEFLATE",
+        )
+    } else {
+        (data, Wrap::Raw, budget, None, "raw-DEFLATE")
+    };
+    let too_long = || {
+        Failure::Red(match declared {
+            Some(n) if n <= budget => {
+                format!("{label}: XNZ declares {n} bytes, its stream holds more")
+            }
+            _ => format!("{label}: {kind} stream expands beyond its {budget:#x} byte budget"),
+        })
+    };
     // the first `need` bytes of the stream (fewer when it ends or the file does): (bytes, eof)
     let pull = |need: usize| -> Result<(Vec<u8>, bool), String> {
-        let z = run_as_zlib(data, Wrap::Raw, Some(need.min(limit + 1)))?;
+        let z = run_as_zlib(data, wrap, Some(need.min(limit + 1)))?;
         Ok((z.out, z.eof))
     };
     let Ok((mut head, mut eof)) = pull(10) else {
@@ -1698,13 +1771,17 @@ pub fn zxnb_effect(data: &[u8], label: &str) -> Res<Option<Vec<u8>>> {
     if head.len() < 10 || &head[..3] != b"XNB" {
         return Ok(Some(Vec::new()));
     }
-    let bad = |e: String| Failure::Red(format!("{label}: invalid raw-DEFLATE stream ({e})"));
+    let bad = |e: String| Failure::Red(format!("{label}: invalid {kind} stream ({e})"));
     let mut is_effect = head[4] == 5 && head[5] & 0xc0 != 0;
     if !is_effect {
         // the reader table, pulled as far as each read needs
         let have = |need: usize, head: &mut Vec<u8>, eof: &mut bool| -> Res<()> {
             if head.len() < need && !*eof && head.len() <= limit {
-                let (h, e) = pull(need).map_err(bad)?;
+                // twice what is there, so that a long table costs a few passes; a damage past what is asked for is not this read's
+                let (h, e) = match pull(need.max((2 * head.len()).min(limit))) {
+                    Ok(r) => r,
+                    Err(_) => pull(need).map_err(bad)?,
+                };
                 *head = h;
                 *eof = e;
             }
@@ -1741,11 +1818,11 @@ pub fn zxnb_effect(data: &[u8], label: &str) -> Res<Option<Vec<u8>>> {
                 let ln = ln as usize;
                 have(pos + ln + 4, &mut head, &mut eof)?;
                 if head.len() > limit {
-                    red!("{label}: raw-DEFLATE stream expands beyond its {limit:#x} byte budget");
+                    return Err(too_long());
                 }
                 if pos + ln > head.len() {
                     if !eof {
-                        red!("{label}: truncated raw-DEFLATE stream");
+                        red!("{label}: truncated {kind} stream");
                     }
                     break;
                 }
@@ -1760,12 +1837,15 @@ pub fn zxnb_effect(data: &[u8], label: &str) -> Res<Option<Vec<u8>>> {
     if !is_effect {
         return Ok(Some(Vec::new()));
     }
-    let z = run_as_zlib(data, Wrap::Raw, Some(limit + 1)).map_err(bad)?;
+    let z = run_as_zlib(data, wrap, Some(limit + 1)).map_err(bad)?;
     if z.out.len() > limit {
-        red!("{label}: raw-DEFLATE stream expands beyond its {limit:#x} byte budget");
+        return Err(too_long());
     }
     if !z.eof {
-        red!("{label}: truncated raw-DEFLATE stream");
+        red!("{label}: truncated {kind} stream");
+    }
+    if let Some(n) = declared.filter(|&n| n != z.out.len()) {
+        red!("{label}: XNZ declares {n} bytes, decoded {}", z.out.len());
     }
     Ok(Some(z.out))
 }

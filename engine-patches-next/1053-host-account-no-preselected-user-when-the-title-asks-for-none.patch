@@ -1,0 +1,141 @@
+# 1053-host-account-no-preselected-user-when-the-title-asks-for-none
+#
+# Ours (iBuilderNX: EA SPORTS FC 24 boot hang).
+#
+# Defect. nn::account::TryOpenPreselectedUser always returned true and opened a session for the launch user, even when control.nacp sets StartupUserAccount (0x3025) to 0 (None). On Horizon, a title with StartupUserAccount == None has no preselected user at launch and receives false without touching *out (SDK 15.3.2: sdk+0x194180). Opening a user early deadlocks EA SPORTS FC 24 on its boot logo because DeviceServiceImpl has not yet subscribed to sign-in events when NXUserManager opens the user, and later RequestSignIn skips ShowUserSelector and emits no event.
+#
+# Change. h_acc_TryOpenPre (dm/host/hle_account.c) reads control.nacp byte 0x3025 once per session via dm_control_read (cached under g_account_lock, reset in dm_account_teardown) and returns 0 without opening a session or touching *h when the byte is 0. Missing or truncated control.nacp and non-zero values keep the existing preselected-user behavior.
+#
+# Test. t_account (plain, ASan, TSan) and t_account_save: StartupUserAccount == 0 returns 0, leaves *h untouched, opens 0 sessions, stays cached until teardown, and allows OpenUser afterwards; values 1, 2, truncated, and missing files still return 1. Fails on the 0 assertion without the change.
+
+diff --git a/dm/host/hle_account.c b/dm/host/hle_account.c
+index 838dace..5c7e8d7 100644
+--- a/dm/host/hle_account.c
++++ b/dm/host/hle_account.c
+@@ -22,6 +22,18 @@ static uint64_t g_account_token = UINT64_C(0x5553455200000000);
+ static int g_last_user = -1;
+ static unsigned g_pushed_users;   // bitmask snapshotted by PushOpenUsers for the next program (oe::ExecuteProgram)
+ static int g_open_popped;         // incoming DM_OPEN_USERS handoff is consumed at most once per process
++static int g_preselect_allowed = -1; // -1 = unread; 0 = control.nacp StartupUserAccount (0x3025) == 0 (None); 1 = allowed
++static int preselected_user_allowed(void) {
++    pthread_mutex_lock(&g_account_lock);
++    int allowed = g_preselect_allowed;
++    if (allowed < 0) {
++        uint8_t sua = 1;
++        allowed = (dm_control_read(0x3025, &sua, 1, NULL, 0) == 0 && sua == 0) ? 0 : 1;
++        g_preselect_allowed = allowed;
++    }
++    pthread_mutex_unlock(&g_account_lock);
++    return allowed;
++}
+ static unsigned opened_users(void) {   // g_account_lock held
+     unsigned mask = 0;
+     for (account_session *s = g_account_sessions; s; s = s->next) mask |= 1u << s->user;
+@@ -138,7 +150,8 @@ HLE_FORCE("_ZN2nn7account13PushOpenUsersEv", "snapshot current open users for th
+     g_pushed_users = opened_users();
+     pthread_mutex_unlock(&g_account_lock);
+ }
+-HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) {
++HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user when StartupUserAccount is not None (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) {
++    if (!preselected_user_allowed()) return 0;
+     Uid uid = user_uid(dm_account_preselected_user());
+     return open_user(h, &uid) == RES_OK;
+ }
+@@ -269,5 +282,6 @@ void dm_account_teardown(void) {
+     g_last_user = -1;
+     g_pushed_users = 0;
+     g_open_popped = 0;
++    g_preselect_allowed = -1;
+     pthread_mutex_unlock(&g_account_lock);
+ }
+diff --git a/dm/host/tests/t_account.c b/dm/host/tests/t_account.c
+index ce79c4a..89b34c8 100644
+--- a/dm/host/tests/t_account.c
++++ b/dm/host/tests/t_account.c
+@@ -302,6 +302,55 @@ int main(int argc, char **argv) {
+     assert(dm_account_set_nickname(0, NULL) == 0 && dm_account_set_nickname(1, "") == 0 && dm_account_set_nickname(3, NULL) == 0);
+     assert(h_acc_GetNick(nick, &k_uid) == RES_OK && !strcmp(nick, "Player"));
+     assert(h_acc_GetNick(nick, &u2) == RES_OK && !strcmp(nick, "Player 2"));
++    // TryOpenPreselectedUser honors control.nacp StartupUserAccount (0x3025):
++    // 0 (None) returns false without opening a session or touching *h, cached until teardown;
++    // 1 / 2, missing, or truncated files still open the preselected user.
++    {
++        char nacp_path[1100];
++        snprintf(nacp_path, sizeof nacp_path, "%s/control.nacp", root);
++        uint8_t nacp[0x4000];
++        memset(nacp, 0, sizeof nacp);
++        FILE *nf = fopen(nacp_path, "wb"); assert(nf && fwrite(nacp, 1, sizeof nacp, nf) == sizeof nacp); fclose(nf);
++        setenv("DM_CONTROL_NACP", nacp_path, 1);
++        dm_account_teardown();
++        const UserHandle sentinel = {{UINT64_C(0x1122334455667788), UINT64_C(0x99aabbccddeeff00), UINT64_C(0xdeadbeefcafebabe)}};
++        UserHandle th = sentinel;
++        assert(h_acc_TryOpenPre(&th) == 0);
++        assert(!memcmp(&th, &sentinel, sizeof th));
++        assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 0);
++        // Cached: overwriting control.nacp to 1 without teardown still answers false
++        nacp[0x3025] = 1;
++        nf = fopen(nacp_path, "wb"); assert(nf && fwrite(nacp, 1, sizeof nacp, nf) == sizeof nacp); fclose(nf);
++        assert(h_acc_TryOpenPre(&th) == 0 && !memcmp(&th, &sentinel, sizeof th));
++        assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 0);
++        // OpenUser after TryOpenPreselectedUser returned false opens a live session normally
++        assert(h_acc_OpenUser(&th, &k_uid) == RES_OK && dm_uid_user(&th) == 0);
++        assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 1);
++        h_acc_CloseUser(&th);
++        assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 0);
++        // After teardown, StartupUserAccount == 1 and 2 both allow preselection
++        dm_account_teardown();
++        assert(h_acc_TryOpenPre(&th) == 1 && dm_uid_user(&th) == 0);
++        assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 1);
++        h_acc_CloseUser(&th);
++        nacp[0x3025] = 2;
++        nf = fopen(nacp_path, "wb"); assert(nf && fwrite(nacp, 1, sizeof nacp, nf) == sizeof nacp); fclose(nf);
++        dm_account_teardown();
++        assert(h_acc_TryOpenPre(&th) == 1 && dm_uid_user(&th) == 0);
++        h_acc_CloseUser(&th);
++        // Truncated control.nacp falls back to preselected user
++        nf = fopen(nacp_path, "wb"); assert(nf && fwrite(nacp, 1, 16, nf) == 16); fclose(nf);
++        dm_account_teardown();
++        assert(h_acc_TryOpenPre(&th) == 1 && dm_uid_user(&th) == 0);
++        h_acc_CloseUser(&th);
++        // Missing control.nacp falls back to preselected user
++        unlink(nacp_path);
++        dm_account_teardown();
++        assert(h_acc_TryOpenPre(&th) == 1 && dm_uid_user(&th) == 0);
++        h_acc_CloseUser(&th);
++        unsetenv("DM_CONTROL_NACP");
++        dm_account_teardown();
++    }
+     snprintf(path, sizeof path, "%s.users", save);
+     {
+         FILE *rf = fopen(path, "r"); char hdr[64] = ""; assert(rf && fgets(hdr, sizeof hdr, rf)); fclose(rf);
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+index 2ac2758..b2a2593 100644
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -651,6 +651,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - a null read at `sdk+0x2a4fc0` during startup in the `pdm::QueryApplicationPlayStatistics` overload without a `Uid`. → [Play statistics without a user ID](../reference/services.md#play-statistics-without-a-user-id)
+ - a second controller ends the game with `FATAL account::GetUserId: the handle was not issued by the host (0x2)`, at boot with both connected or when the second joins during play (EA SPORTS FC 27 1.8d.6523; the FC 26 patch reports `(0x8)`). → [`account::GetUserId` copies the Uid of any handle](../reference/services.md#accountgetuserid-copies-the-uid-of-any-handle)
+ - Minecraft Dungeons II's second local player repeatedly receives player 1's user, cannot join, and opens the user-selector/error applets on every attempt (PR #2846). → [Local account selection, sessions and separate saves](../reference/services.md#local-account-selection-sessions-and-separate-saves)
++- the boot logo and spinner stay for ever at 30 fps with no crash and no `[RED]` line (EA SPORTS FC 24); `DM_HLECOUNT` shows `account::TryOpenPreselectedUser` once, `ShowUserSelector` and `fs::MountSaveData` never, and `control.nacp` byte `0x3025` (`StartupUserAccount`) is `0`. → [`TryOpenPreselectedUser` returns false when `StartupUserAccount` is None](../reference/services.md#tryopenpreselecteduser-returns-false-when-startupuseraccount-is-none)
+ - `CRASH sig=11` at `main+0x5b64f8`, `lr=main+0x3f1b8cc` (`nn.account.AsyncContext$$Finalize`), on an IL2CPP thread-pool worker a few seconds after the player confirms a name and birthday (Pokémon Friends 1.1.5). The object's first word, its vtable, holds stray bytes (`0xffffd256` in one run, `0x15600000128` in another). The game had started `account::EnsureNetworkServiceAccountIdTokenCacheAsync`. → [An account AsyncContext needs its SDK constructor](../reference/services.md#an-account-asynccontext-needs-its-sdk-constructor)
+ - the loading screen stays at 22% for ever while the music plays (Twelve Minutes). No red line, no crash. `DM_FS=1` shows `level0` and the FMOD master bank read, then no other scene and no save mount; `DM_HLECOUNT` shows `account::TryOpenPreselectedUser`, `GetUserId`, `GetNickname` and `friends::UserPresence::Initialize` once each, and `fs::MountSaveData` never. → [Friends presence is accepted offline](../reference/services.md#friends-presence-is-accepted-offline)
+ - the game quits by itself right after its first textures, with no `[RED]` line and no crash: the last lines are `ngc: ProfanityFilter host vtable of 9 slots (3 matched to the class's methods)`, then `SVC 0x7 … (placeholder returns success)` and an abort under `nn::os::detail::ThreadManagerImplByHorizon::ExitProcessImpl` on the Mac (`__nnmusl_ProcessExit` → `nnosExitProcess`), `svcExitProcess` / `graceful exit` on an iPhone (Beach Buggy Racing 2). → [The friends notification queue opens offline](../reference/services.md#the-friends-notification-queue-opens-offline)
+diff --git a/docs/reference/services.md b/docs/reference/services.md
+index 2c1c9a0..94a0228 100644
+--- a/docs/reference/services.md
++++ b/docs/reference/services.md
+@@ -1687,6 +1687,14 @@ Most service calls can be found before they crash, before the first boot or the
+ - **Checked:** `t_account` covers choices, exclusions (including uncreated UIDs), skip/cancel, registration failure, two sessions for one UID, stale closes, concurrent opens/closes, and fresh-process registry loading. `t_account_save` chooses and opens two users, mounts distinct saves with identical filenames, commits independently (including an alias and read-only views), injects a failure in each direction, and starts two fresh processes to verify registered identities and committed bytes survive while pending writes do not. Native Mac picker selection and Mac/iOS source builds were checked; actual Minecraft co-op/progress across boots and iOS device interaction remain untested on this implementation.
+ - **Found on:** [Minecraft Dungeons II](../../dm/games/0100A7C01B792000/README.md), reported by papertradooor in PR #2846; save/session contracts reproduced with synthetic inputs. [Borderlands: Game of the Year Edition](../../dm/games/010064800F66A000/README.md#saves) also needs an empty open-user list at first gamepad mapping to take its synchronous preselected-user fallback.
+ 
++### `TryOpenPreselectedUser` returns false when `StartupUserAccount` is None
++
++- **Symptom:** the boot logo and loading spinner stay for ever at 30 fps with no crash and no `[RED]` line (EA SPORTS FC 24, `0100BDB01A0E6000`). `DM_HLECOUNT` shows `account::TryOpenPreselectedUser` called once, `ShowUserSelector` and `fs::MountSaveData` never.
++- **Cause:** `control.nacp` byte `0x3025` (`StartupUserAccount`) is `0` (`None`), so Horizon launches the title without preselecting a user and `nn::account::TryOpenPreselectedUser` returns `false` without touching `*out` (SDK 15.3.2: `sdk+0x194180`). The host always returned `true` and opened a session early in boot, before the game's `DeviceServiceImpl` registered for sign-in events; when the boot flow later called `RequestSignIn`, the user manager saw the user was already signed in, skipped `ShowUserSelector` and emitted no sign-in event, deadlocking before save mount.
++- **Fix:** `h_acc_TryOpenPre` (`hle_account.c`) reads `control.nacp` byte `0x3025` once per session via `dm_control_read` (cached under `g_account_lock`, reset in `dm_account_teardown`) and returns `0` without opening a session or writing `*h` when the byte is `0`. Missing or truncated `control.nacp` and non-zero values keep the existing preselected-user behavior.
++- **Check:** `make -C dm/host/tests GAME=<id> run` runs `t_account` (covers `StartupUserAccount` 0, 1, 2, caching across calls, missing/short files, and `OpenUser` after a false return).
++- **Found on:** EA SPORTS FC 24 (`0100BDB01A0E6000`, v1572864 / 1.5a.9115, Frostbite, SDK 15.3.2).
++
+ ### An account AsyncContext needs its SDK constructor
+ 
+ - **Symptom:** `CRASH sig=11` at `main+0x5b64f8`, `lr=main+0x3f1b8cc` (`nn.account.AsyncContext$$Finalize`), on an IL2CPP thread-pool worker a few seconds after the player confirms a name and birthday (Pokémon Friends 1.1.5). The object's first word, its vtable, holds stray bytes (`0xffffd256` in one run, `0x15600000128` in another). The game had started `account::EnsureNetworkServiceAccountIdTokenCacheAsync`.

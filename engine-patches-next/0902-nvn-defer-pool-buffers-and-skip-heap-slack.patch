@@ -1,0 +1,336 @@
+# 0902-nvn-defer-pool-buffers-and-skip-heap-slack
+#
+# Upstream: seedds/nxnative 06f41bcc8 (MIT)
+# (nvn/memory: defer ordinary-pool buffers and skip heap slack on small devices)
+#
+# Changes:
+# - Defer pool_buf_made in pool_new_prep, pool_new_put, and mtl_pool_replace
+#   until first residency (pool_res / gmem_map -> pool_materialize), with
+#   underflow guards on g_pool_buf_bytes in pool_new_put and big_new.
+# - Extract rh_new_heap_size() and skip creation-time slack when
+#   small_working_set(working_set) is true, while preserving iBuilderNX
+#   adaptive rh_policy (nvn_rt_recycle.h p.exact_alloc / rh_alloc_size) and
+#   0552 oom_trim_retry("rh_heap").
+# - Add gmem_map-only pools breakdown in mem_census.
+# - Port upstream unit tests in t_mem_census, t_pool_chunks, t_pool_retire,
+#   t_rt_recycle, and t_sparse_seg.
+#
+# Later upstream commits checked (git -C r log --oneline 06f41bcc8..):
+# no follow-up bugfix to deferred ordinary pool buffers or rh_new_heap_size.
+#
+# Verification:
+# - BEFORE: t_mem_census 37 checks, 4 failed; t_pool_retire (MTL_DEBUG_LAYER=1)
+#   20 checks, 1 failed.
+# - AFTER: t_mem_census 37/37, t_pool_chunks 289/289, t_pool_retire
+#   (MTL_DEBUG_LAYER=1) 20/20, t_rt_recycle 74/74, t_sparse_seg
+#   (MTL_DEBUG_LAYER=1) 192/192, t_gpu_only_addr 16/16, t_addr_known 29/29,
+#   t_upload_src 94/94, t_mtl_teardown passed.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -1462,7 +1462,12 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+     if (o) fam_set_valid(o, wh);
+ }
+ static int oom_trim_retry(const char *what);
+-// A waiting heap can cover a nearby dynamic-resolution size. For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse (RH_SLACK in nvn_rt_recycle.h).
++// A waiting heap can cover a nearby dynamic-resolution size (up to 1.5x larger). For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse (RH_SLACK in nvn_rt_recycle.h);
++// on < 6 GB working-set devices (8 GB iPads/iPhones/Macs), skip creation-time slack so hundreds of live heaps do not wire ~100+ MB of unused padding (issue #4212).
++static uint64_t rh_new_heap_size(uint64_t size, int on, uint64_t working_set) {
++    if (!on || small_working_set(working_set)) return size;
++    return rh_alloc_size(size, 0);
++}
+ static id<MTLHeap> rh_heap(uint64_t size, MTLStorageMode sm, MTLCPUCacheMode cm, MTLHazardTrackingMode hm, int *reused) {
+     *reused = 0;
+     if (!size) return nil;
+@@ -1484,7 +1489,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+         os_unfair_lock_unlock(&g_rh_lk);
+     }
+     if (got) { *reused = 1; atomic_fetch_add(&g_rh_reused, 1); return CFBridgingRelease(got); }
+-    MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = on ? rh_alloc_size(size, p.exact_alloc) : size;
++    MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = on ? (p.exact_alloc ? size : rh_new_heap_size(size, 1, g_dev ? g_dev.recommendedMaxWorkingSetSize : 0)) : size;
+     hd.storageMode = sm; hd.cpuCacheMode = cm; hd.hazardTrackingMode = hm;
+     id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
+     if (!h && oom_trim_retry("rh_heap")) h = [g_dev newHeapWithDescriptor:hd];
+@@ -3066,9 +3071,9 @@ static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n) {
+     pthread_mutex_unlock(&g_mu);
+     return found;
+ }
+-// Ordinary pools prepare their zero-copy buffer outside g_mu. Sparse runs publish the range
+-// first and make the buffer on demand, since the next map can replace it before a GPU lookup.
+-typedef struct { const void *mem; uint64_t size; uintptr_t lo, hi, a, b; __strong id<MTLBuffer> buf; int sparse_run; uint32_t flags; } pool_new;
++// Every pool (ordinary, physical, and sparse virtual runs) publishes its range first and materializes its zero-copy MTLBuffer on first residency (pool_res / gmem_map -> pool_materialize).
++// Ordinary pools that never enter the residency set (e.g., SHADER_CODE, unused, or texture-only pools) otherwise inflate currentAllocatedSize past recommendedMaxWorkingSetSize on 8 GB devices (issue #4212).
++typedef struct { const void *mem; uint64_t size; uintptr_t lo, hi, a, b; int sparse_run; uint32_t flags; } pool_new;
+ static int pool_chunks(void) { static int c = -1; if (c < 0) { const char *e = getenv("DM_NVN_POOL_CHUNKS"); c = !e || atoi(e); } return c; }
+ static id<MTLBuffer> pool_buf_made(const void *mem, uint64_t size, uintptr_t a, uintptr_t b) {
+     id<MTLBuffer> buf = pool_buf(a, b);
+@@ -3107,25 +3112,21 @@ static void pool_res(int i) {
+ }
+ static void pool_new_prep(pool_new *n, const void *mem, uint64_t size, int sparse_run, uint32_t flags) {
+     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
+-    *n = (pool_new){mem, size, lo, hi, lo & ~(pg - 1), (hi + pg - 1) & ~(pg - 1), nil, sparse_run, flags};
+-    if (sparse_run || (flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return;   // Physical pools back sparse virtual mappings via vm_remap; defer zero-copy MTLBuffer until a direct lookup needs one (GitHub issue #3940)
+-    if (size >= BIG_MIN && pool_chunks()) { pthread_mutex_lock(&g_mu); int room = g_nbig < BIG_MAX; pthread_mutex_unlock(&g_mu); if (room) return; }
+-    n->buf = pool_buf_made(mem, size, n->a, n->b);
++    *n = (pool_new){mem, size, lo, hi, lo & ~(pg - 1), (hi + pg - 1) & ~(pg - 1), sparse_run, flags};
+ }
+ static void pool_new_put(pool_new *n) {   // caller holds g_mu
+-    if (!n->buf && n->size >= BIG_MIN && pool_chunks() && g_nbig < BIG_MAX) {
++    if (!n->sparse_run && n->size >= BIG_MIN && pool_chunks() && g_nbig < BIG_MAX) {
+         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
+         g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, 0, n->flags};
+         g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
+         static int nl; if (nl++ < 8) MLOG("memory pool %p+%llu MB: in chunks, wired as far as lookups reach", n->mem, (unsigned long long)(n->size >> 20));
+         return;
+     }
+-    if (!n->buf && !n->sparse_run && !(n->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) n->buf = pool_buf_made(n->mem, n->size, n->a, n->b);   // the chunk table filled since pool_new_prep looked
+-    if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "the memory pool table"); }
++    if (g_npool < 0) MDIE("memory pool table underflow");
++    if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
+     g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the address index and the per-thread caches are invalid (pool_find, pc_get)
+-    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, n->buf, n->buf.gpuAddress, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, n->buf ? n->buf.length : 0, n->flags, 0};   // not in the residency set yet: put in the first time it is addressed (pool_res)
++    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0};   // buffer materialized on first residency (pool_res / gmem_map)
+     g_pool_adds++;
+-    if (n->buf) [g_keep addObject:n->buf];
+ }
+ void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags) {
+     mtl_init();   // the change is recorded once the pool can be found (reg_bump below): a reader that sees the new generation sees the pool
+@@ -3269,7 +3270,6 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add,
+     pool_gone_release(gone);
+     pthread_mutex_unlock(&g_mu);
+     }
+-    for (int i = 0; i < nadd; i++) n[i].buf = nil;   // release the references before the memory goes (a strong member of a calloc'd array)
+     free(n);
+     reg_bump(-1, REG_POOL);
+ }
+@@ -3279,7 +3279,8 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add,
+ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {   // caller holds g_mu: a new entry for [lo, end) of the pool, looked up for addresses in [lo, hi)
+     id<MTLBuffer> buf = pool_buf(lo, end);
+     if (!buf) { MLOG("[RED] memory pool %p: the zero-copy buffer over %#lx..%#lx was refused", b->mem, (unsigned long)lo, (unsigned long)end); return -1; }
+-    if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "the memory pool table"); }
++    if (g_npool < 0) MDIE("memory pool table underflow");
++    if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
+     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
+     g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0};
+     [g_keep addObject:buf];
+@@ -43703,6 +43704,9 @@ void mem_census(const char *why) { @autoreleasepool {
+          (unsigned long long)small_n[1][1], (unsigned long long)(small_b[1][1] >> 10), (unsigned long long)small_n[1][0], (unsigned long long)(small_b[1][0] >> 10));
+     { uint64_t nb[4] = {0}, bb[4] = {0};   // 0: only texture uploads looked it up, 1: anything else did, 2: nothing did, 3: both
+       uint64_t r_dir_n = 0, r_dir_b = 0, r_gm_n = 0, r_gm_b = 0, r_oth_n = 0, r_oth_b = 0, nr_n = 0, nr_b = 0;
++      uint64_t gm_v_n = 0, gm_v_b = 0, gm_o_n = 0, gm_o_b = 0;
++      uint64_t gm_vbuf_n = 0, gm_vbuf_b = 0, gm_vtouch_n = 0, gm_vtouch_b = 0, gm_vtex_n = 0, gm_vtex_b = 0, gm_empty_n = 0, gm_empty_b = 0;
++      uint64_t gm_cna_n = 0, gm_cna_b = 0, gm_comp_n = 0, gm_comp_b = 0;
+       pthread_mutex_lock(&g_mu);
+       for (int i = 0; i < g_npool; i++) {
+           pool_ent *p = &g_pools[i];
+@@ -43712,7 +43716,16 @@ void mem_census(const char *why) { @autoreleasepool {
+           if (!p->res) { nr_n++; nr_b += span; continue; }
+           uint64_t rb = p->blen ? p->blen : span;
+           if (p->n_other) { r_dir_n++; r_dir_b += rb; }
+-          else if (pool_in_gmem(p)) { r_gm_n++; r_gm_b += rb; }
++          else if (pool_in_gmem(p)) {
++              r_gm_n++; r_gm_b += rb;
++              if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) { gm_v_n++; gm_v_b += rb; } else { gm_o_n++; gm_o_b += rb; }
++              if (vrange_overlaps(&g_vbuf, p->lo, p->hi)) { gm_vbuf_n++; gm_vbuf_b += rb; }
++              else if (vtouch_overlaps(p->lo, p->hi)) { gm_vtouch_n++; gm_vtouch_b += rb; }
++              else if (vrange_overlaps(&g_vtex, p->lo, p->hi)) { gm_vtex_n++; gm_vtex_b += rb; }
++              else { gm_empty_n++; gm_empty_b += rb; }
++              if (p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) { gm_cna_n++; gm_cna_b += rb; }
++              if (p->flags & NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE) { gm_comp_n++; gm_comp_b += rb; }
++          }
+           else { r_oth_n++; r_oth_b += rb; }
+       }
+       pthread_mutex_unlock(&g_mu);
+@@ -43720,7 +43733,14 @@ void mem_census(const char *why) { @autoreleasepool {
+            (unsigned long long)nb[0], (unsigned long long)(bb[0] >> 20), (unsigned long long)nb[1], (unsigned long long)(bb[1] >> 20), (unsigned long long)nb[3], (unsigned long long)(bb[3] >> 20), (unsigned long long)nb[2], (unsigned long long)(bb[2] >> 20));
+       MLOG("%s census: resident memory pools: direct %llu (%llu MB); gmem_map-only %llu (%llu MB); other %llu (%llu MB); non-resident %llu (%llu MB)", why,
+            (unsigned long long)r_dir_n, (unsigned long long)(r_dir_b >> 20), (unsigned long long)r_gm_n, (unsigned long long)(r_gm_b >> 20),
+-           (unsigned long long)r_oth_n, (unsigned long long)(r_oth_b >> 20), (unsigned long long)nr_n, (unsigned long long)(nr_b >> 20)); }
++           (unsigned long long)r_oth_n, (unsigned long long)(r_oth_b >> 20), (unsigned long long)nr_n, (unsigned long long)(nr_b >> 20));
++      if (r_gm_n) {
++          MLOG("%s census: gmem_map-only pools: virtual %llu (%llu MB), ordinary %llu (%llu MB); by reason: vbuf %llu (%llu MB), vtouch %llu (%llu MB), partial-vtex %llu (%llu MB), no-vtex %llu (%llu MB); flags: CPU_NO_ACCESS %llu (%llu MB), COMPRESSIBLE %llu (%llu MB)", why,
++               (unsigned long long)gm_v_n, (unsigned long long)(gm_v_b >> 20), (unsigned long long)gm_o_n, (unsigned long long)(gm_o_b >> 20),
++               (unsigned long long)gm_vbuf_n, (unsigned long long)(gm_vbuf_b >> 20), (unsigned long long)gm_vtouch_n, (unsigned long long)(gm_vtouch_b >> 20),
++               (unsigned long long)gm_vtex_n, (unsigned long long)(gm_vtex_b >> 20), (unsigned long long)gm_empty_n, (unsigned long long)(gm_empty_b >> 20),
++               (unsigned long long)gm_cna_n, (unsigned long long)(gm_cna_b >> 20), (unsigned long long)gm_comp_n, (unsigned long long)(gm_comp_b >> 20));
++      } }
+     const double M = 1048576.0;
+     MLOG("%s census: double-held textures (guest + Metal): CPU_NO_ACCESS %llu (Metal %.1f MB, guest %.1f MB, wired %.1f MB; init-fill %llu, %.1f MB); CPU-visible %llu (Metal %.1f MB, guest %.1f MB, wired %.1f MB; init-fill %llu, %.1f MB); virtual/sparse whole %llu (Metal %.1f MB, guest %.1f MB); total %llu (Metal %.1f MB, guest %.1f MB, wired %.1f MB)",
+          why, (unsigned long long)dh_n[0], dh_mtl[0] / M, dh_guest[0] / M, dh_wired[0] / M, (unsigned long long)dh_if_n[0], dh_if_mtl[0] / M,
+diff --git a/dm/gfx/tests/t_mem_census.m b/dm/gfx/tests/t_mem_census.m
+--- a/dm/gfx/tests/t_mem_census.m
++++ b/dm/gfx/tests/t_mem_census.m
+@@ -11,9 +11,9 @@ void svc_thread_dump(void) {}
+ static int checks, failed;
+ #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+ 
+-static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_census_rp[1024], g_restop_line[1024], g_restop_bufs[4096];
++static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_census_rp[1024], g_census_gm[1024], g_restop_line[1024], g_restop_bufs[4096];
+ static int census_capture(const char *why, void (^action)(void)) {
+-    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_census_rp[0] = g_restop_line[0] = g_restop_bufs[0] = 0;
++    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_census_rp[0] = g_census_gm[0] = g_restop_line[0] = g_restop_bufs[0] = 0;
+     if (fflush(stderr)) return -1;
+     int saved = dup(2); if (saved < 0) return -1;
+     FILE *tmp = tmpfile(); if (!tmp) { close(saved); return -1; }
+@@ -39,6 +39,7 @@ static int census_capture(const char *why, void (^action)(void)) {
+         const char *ss = strstr(at, "single-stored textures: "); if (ss) snprintf(g_census_ss, sizeof g_census_ss, "%s", ss + strlen("single-stored textures: "));
+         const char *he = strstr(at, "host extras: "); if (he) snprintf(g_census_he, sizeof g_census_he, "%s", he + strlen("host extras: "));
+         const char *rp = strstr(at, "resident memory pools: "); if (rp) snprintf(g_census_rp, sizeof g_census_rp, "%s", rp + strlen("resident memory pools: "));
++        const char *gm = strstr(at, "gmem_map-only pools: "); if (gm) snprintf(g_census_gm, sizeof g_census_gm, "%s", gm + strlen("gmem_map-only pools: "));
+     }
+     if (ferror(tmp)) n = -1;
+     if (fclose(tmp)) n = -1;
+@@ -264,30 +265,50 @@ int main(void) { @autoreleasepool {
+     settle();
+     rh_trim_n(1, NULL); settle();
+ 
+-    // 6. Per-pool residency breakdown: direct vs gmem_map-only vs non-resident pools and res_top buffer annotations
++    // 6. Per-pool residency breakdown: lazy ordinary-pool materialization, direct vs gmem_map-only vs non-resident pools, gmem_map-only breakdown, and res_top annotations
+     void *p_dir = NULL, *p_gm = NULL, *p_nr = NULL;
+     if (posix_memalign(&p_dir, 16384, 8 << 20) || posix_memalign(&p_gm, 16384, 12 << 20) || posix_memalign(&p_nr, 16384, 4 << 20)) abort();
+     memset(p_dir, 0, 8 << 20); memset(p_gm, 0, 12 << 20); memset(p_nr, 0, 4 << 20);
+     mtl_pool_add_flags(p_dir, 8 << 20, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+     mtl_pool_add_flags(p_gm, 12 << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+     mtl_pool_add_flags(p_nr, 4 << 20, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
++    {
++        pthread_mutex_lock(&g_mu);
++        int idir = pool_held_base((uint64_t)(uintptr_t)p_dir, 1), igm = pool_held_base((uint64_t)(uintptr_t)p_gm, 1), inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
++        int all_lazy = idir >= 0 && !g_pools[idir].buf && igm >= 0 && !g_pools[igm].buf && inr >= 0 && !g_pools[inr].buf;
++        pthread_mutex_unlock(&g_mu);
++        CHECK(all_lazy, "ordinary pools defer zero-copy MTLBuffer allocation until first residency");
++    }
+     CHECK(mtl_addr((uint64_t)(uintptr_t)p_dir, 4096, &mb, &mo), "direct pool wires on mtl_addr");
+     mtl_pool_addressed(p_gm, 12 << 20);
+     CHECK(gmem_map() != nil, "gmem_map wires addressed pool without direct lookup");
++    {
++        pthread_mutex_lock(&g_mu);
++        int inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
++        int nr_lazy = inr >= 0 && !g_pools[inr].buf && !g_pools[inr].res;
++        pthread_mutex_unlock(&g_mu);
++        CHECK(nr_lazy, "non-resident ordinary pool stays unmaterialized after gmem_map");
++    }
+ 
+     nlines = census_capture("t_pool_use", ^{ res_top("t_pool_use"); mem_census("t_pool_use"); });
+     unsigned long long rp_dn = 0, rp_db = 0, rp_gn = 0, rp_gb = 0, rp_on = 0, rp_ob = 0, rp_nn = 0, rp_nb = 0;
+     int parsed_rp = sscanf(g_census_rp,
+         "direct %llu (%llu MB); gmem_map-only %llu (%llu MB); other %llu (%llu MB); non-resident %llu (%llu MB)",
+         &rp_dn, &rp_db, &rp_gn, &rp_gb, &rp_on, &rp_ob, &rp_nn, &rp_nb);
+-    CHECK(nlines >= 8 && parsed_rp == 8, "resident memory pools census line parses cleanly");
++    CHECK(nlines >= 9 && parsed_rp == 8, "resident memory pools census line parses cleanly");
+     CHECK(rp_dn == 1 && rp_db == 8 && rp_gn == 1 && rp_gb == 12 && rp_on == 0 && rp_nn == 1 && rp_nb == 4,
+           "resident memory pools census separates direct, gmem_map-only, and non-resident pools");
++    unsigned long long gmv_n = 0, gmv_b = 0, gmo_n = 0, gmo_b = 0, gmb_n = 0, gmb_b = 0, gmt_n = 0, gmt_b = 0, gmx_n = 0, gmx_b = 0, gme_n = 0, gme_b = 0, gmc_n = 0, gmc_b = 0, gmp_n = 0, gmp_b = 0;
++    int parsed_gm = sscanf(g_census_gm,
++        "virtual %llu (%llu MB), ordinary %llu (%llu MB); by reason: vbuf %llu (%llu MB), vtouch %llu (%llu MB), partial-vtex %llu (%llu MB), no-vtex %llu (%llu MB); flags: CPU_NO_ACCESS %llu (%llu MB), COMPRESSIBLE %llu (%llu MB)",
++        &gmv_n, &gmv_b, &gmo_n, &gmo_b, &gmb_n, &gmb_b, &gmt_n, &gmt_b, &gmx_n, &gmx_b, &gme_n, &gme_b, &gmc_n, &gmc_b, &gmp_n, &gmp_b);
++    CHECK(parsed_gm == 16 && gmv_n == 0 && gmo_n == 1 && gmo_b == 12 && gme_n == 1 && gme_b == 12 && gmc_n == 0 && gmp_n == 0,
++          "gmem_map-only breakdown classifies ordinary no-vtex pool cleanly");
+     CHECK(strstr(g_restop_bufs, "[pool flags 0x24, direct, other 1, tex 0]") != NULL,
+           "res_top annotates directly looked-up shared pool with flags and counts");
+     CHECK(strstr(g_restop_bufs, "[pool flags 0x22, gmem_map-only, other 0, tex 0]") != NULL,
+           "res_top annotates gmem_map-only shared pool with flags and zero direct lookups");
+-    if (failed) { fprintf(stderr, "  rp: %s", g_census_rp); fprintf(stderr, "  bufs:\n%s", g_restop_bufs); }
++    if (failed) { fprintf(stderr, "  rp: %s", g_census_rp); fprintf(stderr, "  gm: %s", g_census_gm); fprintf(stderr, "  bufs:\n%s", g_restop_bufs); }
+ 
+     mtl_pool_del(p_dir); mtl_pool_del(p_gm); mtl_pool_del(p_nr);
+     settle();
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -139,6 +139,7 @@ int main(void) { @autoreleasepool {
+         pthread_mutex_lock(&g_mu);
+         if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
+         int li = pool_peek((uint64_t)(uintptr_t)lone);
++        pool_materialize(&g_pools[li]);
+         g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
+         s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
+         pthread_mutex_unlock(&g_mu);
+diff --git a/dm/gfx/tests/t_pool_retire.m b/dm/gfx/tests/t_pool_retire.m
+--- a/dm/gfx/tests/t_pool_retire.m
++++ b/dm/gfx/tests/t_pool_retire.m
+@@ -28,9 +28,12 @@ int main(void) { @autoreleasepool {
+     mtl_init();
+     uint8_t *m = pages();
+ 
+-    // Between submissions: the buffer goes without another submission
++    // Between submissions: ordinary pools start unmaterialized until looked up; once materialized, the buffer goes without another submission
+     settle();
+     mtl_pool_add(m, LEN); hold(m);
++    CHECK(!alive(), "an ordinary pool starts with no eager Metal buffer before first lookup");
++    { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "first lookup materializes the pool's buffer"); }
++    hold(m);
+     CHECK(alive(), "the pool has its buffer");
+     uint64_t f0 = g_fence;
+     mtl_pool_del(m);
+@@ -39,9 +42,10 @@ int main(void) { @autoreleasepool {
+ 
+     // A submission open when the pool goes: the buffer stays until that submission completes
+     settle();
+-    mtl_pool_add(m, LEN); hold(m);
++    mtl_pool_add(m, LEN);
+     mtl_sub_begin();
+     { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
++    hold(m);
+     mtl_pool_del(m);
+     usleep(50000);
+     CHECK(alive(), "with a submission open the buffer stays");
+@@ -51,9 +55,10 @@ int main(void) { @autoreleasepool {
+ 
+     // A commit that lands between the open flag's read and g_fence's: the buffer waits for exactly that submission's fence, and goes with no submission after it
+     settle();
+-    mtl_pool_add(m, LEN); hold(m);
++    mtl_pool_add(m, LEN);
+     mtl_sub_begin();
+     { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
++    hold(m);
+     uint64_t fo = g_fence + 1;   // the open submission's fence
+     CHECK(atomic_load(&g_sub_open) == fo, "the open flag holds the open submission's fence");
+     g_pool_gone_between = commit_lands;
+@@ -71,9 +76,10 @@ int main(void) { @autoreleasepool {
+ 
+     // A submission in flight, none open: the buffer waits for its feedback
+     settle();
+-    mtl_pool_add(m, LEN); hold(m);
++    mtl_pool_add(m, LEN);
+     mtl_sub_begin();
+     { void *mb = NULL; uint64_t mo = 0, gpu = 0; mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu); }
++    hold(m);
+     f = mtl_sub_commit();
+     mtl_pool_del(m);
+     pthread_mutex_lock(&g_deferred_mu); uint64_t waits = 0; for (NvDeferredRelease *d in g_deferred) if (d->object == g_w) waits = d->fence; pthread_mutex_unlock(&g_deferred_mu);
+diff --git a/dm/gfx/tests/t_rt_recycle.m b/dm/gfx/tests/t_rt_recycle.m
+--- a/dm/gfx/tests/t_rt_recycle.m
++++ b/dm/gfx/tests/t_rt_recycle.m
+@@ -66,6 +66,11 @@ int main(void) { @autoreleasepool {
+     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
+     CHECK(rh_cap_bytes(5ull << 30) == RH_CAP_SMALL && rh_cap_bytes(6ull << 30) == RH_CAP && rh_cap_bytes(0) == RH_CAP,
+           "recycled heap cap uses 64 MiB under 6 GiB working set and 256 MiB otherwise");
++    CHECK(rh_new_heap_size(8u << 20, 1, 5ull << 30) == (8u << 20) &&
++          rh_new_heap_size(8u << 20, 1, 6ull << 30) == (9u << 20) &&
++          rh_new_heap_size(64u << 20, 1, 6ull << 30) == (68u << 20) &&
++          rh_new_heap_size(8u << 20, 0, 6ull << 30) == (8u << 20),
++          "new recycled heap size skips slack under 6 GiB working set and caps slack at RH_SLACK otherwise");
+     pool_t pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = mem, .size = 64 << 20};
+     mtl_sub_begin();
+     {   // the census with no texture of its own in the residency set: its formats line says so (it printed the unwritten buffer)
+@@ -88,7 +93,7 @@ int main(void) { @autoreleasepool {
+         CHECK(resident(ta.heap) && resident(ta), "both the placed texture and its heap are resident");
+         CHECK(g_rh_made == 1 && g_rh_reused == 0, "a new heap is counted as made");
+         MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:tex_desc(&a, 0)];
+-        CHECK(ta.heap.size >= need.size + need.size / 8, "the heap is made an eighth larger than its first target");
++        CHECK(ta.heap.size >= rh_new_heap_size(need.size, 1, g_dev.recommendedMaxWorkingSetSize), "the heap meets the working-set-appropriate size");
+         fill(ta, 0x5a);
+         first_heap = ta.heap; first_tex = ta;
+         ta = nil; mtl_tex_release(&a); mtl_alias_drop_pool(&pool);   // the pool goes: the sharing table lets its texture go (deferred)
+diff --git a/dm/gfx/tests/t_sparse_seg.m b/dm/gfx/tests/t_sparse_seg.m
+--- a/dm/gfx/tests/t_sparse_seg.m
++++ b/dm/gfx/tests/t_sparse_seg.m
+@@ -323,6 +323,7 @@ int main(void) { @autoreleasepool {
+         uint64_t saved_res = atomic_load(&g_res_alloc_bytes);
+         g_tu_now = 2400;
+         g_treg[501].used = 2000; { NvPkg *pk = tex_get(tx.serial); if (pk) pk->used_tu = 2000; }
++        dispatch_sync(g_feedback_q, ^{}); defer_drain(); res_commit();
+         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+         uint64_t ev0 = g_evict_n;
+         mtl_sub_begin(); finish();

@@ -1,10 +1,9 @@
-//! Live shaders (paches/0008): the queue between the host and the translation thread. Port of the `live_*` half of `gameapp_shim.c`.
+//! Live shaders: the queue between the host and the translation thread.
 //!
-//! The host (the engine's NVN layer, C, on the game's submit thread) asks `handler(key, ctl, code)` for a shader its library lacks. The
+//! The host (the engine's NVN layer, on the game's submit thread) asks `handler(key, ctl, code)` for a shader its library lacks. The
 //! first ask queues it; in `pause` mode the submit thread then waits (up to `DM_LIVE_SHADERS_WAIT_MS`, default 8 s) for the answer, so
-//! the picture stops a moment and the object is drawn from its first frame; in `skip` mode it returns at once and the shader appears a
-//! moment later. The live thread (`live_next` / `live_done`) takes the batch, translates it (the pipeline's `learn_shaders`) and answers.
-//! A "GameAppLiveShader" notification (busy 1, then 0) lets the game view say so: `set_notify`.
+//! the object is drawn from its first frame; in `skip` mode it returns at once. The live thread (`live_next` / `live_done`) translates
+//! the batch (`learn_shaders`) and answers. A "GameAppLiveShader" notification (busy 1, then 0) lets the game view say so: `set_notify`.
 
 use crate::env::Env;
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +16,16 @@ pub const LIVE_MODE_OFF: u8 = 0;
 pub const LIVE_MODE_SKIP: u8 = 1;
 pub const LIVE_MODE_PAUSE: u8 = 2;
 pub const LIVE_MODE_ENV: u8 = 0xFF;
+
+/// What the host writes in the answer's stage buffer to ask for the Metal text of a shader it has as a converted library that Metal refused (engine-patches-next/host/0017)
+pub const TEXT_STAGE: &str = "text";
+/// The queue's name for such a question: the shader's key, then this. The same shader may have been asked for before, when the library lacked it
+pub const TEXT_ASK: &str = ".text";
+
+/// The shader's key of a [`LiveQueue::handler_text`] question
+pub fn text_ask(name: &str) -> Option<&str> {
+    name.strip_suffix(TEXT_ASK)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -42,7 +51,6 @@ struct Inner {
     stop: bool,
     queued: usize,
     waiting: usize,
-    generation: u64,
 }
 
 /// A shader the host queued: key, control block, code.
@@ -114,26 +122,6 @@ impl LiveQueue {
         *self.ready.lock().unwrap() = Some(f);
     }
 
-    /// Forget everything and accept shaders again (a second boot in the same process).
-    pub fn reset(&self) {
-        self.mode_override.store(LIVE_MODE_ENV, Ordering::SeqCst);
-        let had_waiting = {
-            let mut g = self.inner.lock().unwrap();
-            let next_gen = g.generation.wrapping_add(1);
-            let had_waiting = g.waiting > 0;
-            *g = Inner {
-                generation: next_gen,
-                ..Inner::default()
-            };
-            had_waiting
-        };
-        self.work.notify_all();
-        self.answer.notify_all();
-        if had_waiting {
-            self.do_notify(false);
-        }
-    }
-
     fn do_notify(&self, busy: bool) {
         let f = self.notify.lock().unwrap().clone();
         if let Some(f) = f {
@@ -147,6 +135,18 @@ impl LiveQueue {
         if key.len() != 16 {
             return (-1, None);
         }
+        self.ask(key, ctl, code, true)
+    }
+
+    /// The same for a shader whose converted library Metal refused: its Metal text is asked for. The game goes on meanwhile, in `pause` mode too: the picture was already drawn without it.
+    pub fn handler_text(&self, key: &str, ctl: &[u8], code: &[u8]) -> (i32, Option<String>) {
+        if key.len() != 16 {
+            return (-1, None);
+        }
+        self.ask(&format!("{key}{TEXT_ASK}"), ctl, code, false)
+    }
+
+    fn ask(&self, key: &str, ctl: &[u8], code: &[u8], may_wait: bool) -> (i32, Option<String>) {
         let mut g = self.inner.lock().unwrap();
         let mut first = false;
         let mut mode = 0u8;
@@ -176,7 +176,7 @@ impl LiveQueue {
             .get(key)
             .map(|it| matches!(it.state, State::Queued | State::Taken))
             .unwrap_or(false);
-        if first && mode == 2 && is_pending {
+        if first && may_wait && mode == 2 && is_pending {
             let ms = self
                 .env
                 .get("DM_LIVE_SHADERS_WAIT_MS")
@@ -184,7 +184,6 @@ impl LiveQueue {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(8000);
             let until = Instant::now() + Duration::from_millis(ms);
-            let my_gen = g.generation;
             let was_idle = g.waiting == 0;
             g.waiting += 1;
             if was_idle {
@@ -193,9 +192,6 @@ impl LiveQueue {
                 g = self.inner.lock().unwrap();
             }
             loop {
-                if g.generation != my_gen {
-                    break;
-                }
                 let done = g
                     .items
                     .get(key)
@@ -214,13 +210,11 @@ impl LiveQueue {
                     break;
                 }
             }
-            if g.generation == my_gen {
-                g.waiting = g.waiting.saturating_sub(1);
-                if g.waiting == 0 {
-                    drop(g);
-                    self.do_notify(false);
-                    g = self.inner.lock().unwrap();
-                }
+            g.waiting -= 1;
+            if g.waiting == 0 {
+                drop(g);
+                self.do_notify(false);
+                g = self.inner.lock().unwrap();
             }
         }
         match g.items.get(key) {
@@ -442,8 +436,6 @@ mod tests {
             -1,
             "no new shader after stop"
         );
-        q.reset();
-        assert!(!q.is_stopped());
     }
 
     #[test]
@@ -514,11 +506,46 @@ mod tests {
         q.set_mode_override(Some(LIVE_MODE_SKIP));
         assert_eq!(q.handler(K, b"c", b"d").0, 0);
 
-        // Reset clears the override back to env.
+        // None: back to env.
         q.set_mode_override(Some(LIVE_MODE_PAUSE));
         assert_eq!(q.effective_mode(), LIVE_MODE_PAUSE);
-        q.reset();
+        q.set_mode_override(None);
         assert_eq!(q.effective_mode(), LIVE_MODE_SKIP);
+    }
+
+    #[test]
+    fn a_text_is_asked_apart_from_the_shader_and_never_waited_for() {
+        let env = Arc::new(MapEnv::with(&[
+            ("DM_LIVE_SHADERS", "pause"),
+            ("DM_LIVE_SHADERS_WAIT_MS", "60000"),
+        ]));
+        let q = LiveQueue::new(env);
+        // the shader was translated in play; Metal then refuses its library
+        q.set_mode_override(Some(LIVE_MODE_SKIP));
+        q.handler(K, b"c", b"d");
+        q.next(100).unwrap();
+        q.done(K, Some("ps"));
+        q.set_mode_override(None);
+        let t0 = Instant::now();
+        assert_eq!(q.handler_text(K, b"c", b"d"), (0, None));
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the game does not stand still for it, in pause mode either"
+        );
+        let batch = q.next(1000).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(text_ask(&batch[0].0), Some(K));
+        assert_eq!((&batch[0].1[..], &batch[0].2[..]), (&b"c"[..], &b"d"[..]));
+        q.done(&batch[0].0, Some("pixel"));
+        assert_eq!(q.handler_text(K, b"c", b"d"), (2, Some("pixel".into())));
+        assert_eq!(q.handler(K, b"c", b"d"), (2, Some("ps".into())));
+        assert_eq!(q.handler_text("short", b"c", b"d").0, -1);
+        q.set_mode_override(Some(LIVE_MODE_OFF));
+        assert_eq!(
+            q.handler_text("fedcba9876543210", b"c", b"d").0,
+            -1,
+            "off is off"
+        );
     }
 
     #[test]
@@ -531,35 +558,5 @@ mod tests {
         assert_eq!(q.inner.lock().unwrap().queued, 0);
         assert!(q.next(10).unwrap().is_empty());
         assert_eq!(q.handler(K, b"ctl", b"code"), (2, Some("vs".into())));
-    }
-
-    #[test]
-    fn reset_while_pause_waiting_does_not_underflow_waiting() {
-        let env = Arc::new(MapEnv::with(&[
-            ("DM_LIVE_SHADERS", "pause"),
-            ("DM_LIVE_SHADERS_WAIT_MS", "2000"),
-        ]));
-        let q = LiveQueue::new(env);
-        let events = Arc::new(Mutex::new(Vec::<bool>::new()));
-        let ev = events.clone();
-        q.set_notify(Arc::new(move |busy| ev.lock().unwrap().push(busy)));
-
-        let q2 = q.clone();
-        let t = std::thread::spawn(move || q2.handler(K, b"ctl", b"code"));
-        // Wait until the handler thread is actively waiting in pause mode.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while q.inner.lock().unwrap().waiting == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(q.inner.lock().unwrap().waiting, 1);
-
-        // Resetting while a waiter is blocked must wake it cleanly without underflowing `waiting`.
-        q.reset();
-        let (rc, stage) = t.join().unwrap();
-        assert_eq!(rc, 0);
-        assert!(stage.is_none());
-        assert_eq!(q.inner.lock().unwrap().waiting, 0);
-        let evs = events.lock().unwrap();
-        assert_eq!(evs.as_slice(), &[true, false]);
     }
 }

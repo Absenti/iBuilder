@@ -1,0 +1,109 @@
+# iBuilderNX (Claude) 2026-12-26: upstream seedds/nxnative 33b4e8c9e: a touch that lands beside the picture on no control and slides onto it starts a game touch there, where it was dropped until the finger left (portrait, custom viewport); and the lift is reported where the finger left the glass. Our gameBegin tests the picture's slot (gameClip), kept; a key and the right stick's half (0843, 0846) keep their touches.
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 39fa731..898385c 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -44,7 +44,7 @@
+ #import "DmGameMenu.h"
+ 
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+-enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
++enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_OUTSIDE };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8); C_OUTSIDE: none, it landed beside the picture and goes to the game once it slides in
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t g_touch_btn, g_shake_btn;
+@@ -1034,7 +1034,7 @@ - (void)pushGame {
+ }
+ - (BOOL)gameBegin:(UITouch *)t {
+     CGPoint p = [t locationInView:self];
+-    if (CGRectIsEmpty(_layout.game) || (_layout.separated && !CGRectContainsPoint(_layout.gameClip, p)) || (_layout.customPicture && !CGRectContainsPoint(_layout.game, p))) return NO;
++    if (CGRectIsEmpty(_layout.game) || (_layout.separated && !CGRectContainsPoint(_layout.gameClip, p)) || (_layout.customPicture && !CGRectContainsPoint(_layout.game, p))) { [_owner setObject:@(C_OUTSIDE) forKey:t]; return NO; }
+     for (int i = 0; i < 16; i++) if (!_game[i]) { _game[i] = t; [_owner setObject:@(C_GAME | (uint64_t)i << 8) forKey:t]; return YES; }
+     return NO;
+ }
+@@ -1105,12 +1105,14 @@ - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
+                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
+         else if (c == C_GAME) game = YES;
++        else if (c == C_OUTSIDE && dm_game_touch_enters(_layout, p)) game |= [self gameBegin:t];   // from beside the picture onto it: a press at the edge, as a finger sliding from a console's bezel onto its screen
+     }
+     if (game) [self pushGame];
+     [self recompute];
+ }
+ - (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {
+     BOOL game = NO;
++    if (ended) for (UITouch *t in ts) if (([_owner objectForKey:t].unsignedLongLongValue & 0xff) == C_GAME) { [self pushGame]; break; }   // where the finger left the glass can be past its last move: the game reads the lift there
+     for (UITouch *t in ts) {
+         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
+         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
+diff --git a/dm/ios/Sources/DmLayout.h b/dm/ios/Sources/DmLayout.h
+index 580d72e..f76cb0c 100644
+--- a/dm/ios/Sources/DmLayout.h
++++ b/dm/ios/Sources/DmLayout.h
+@@ -103,6 +103,9 @@ static inline BOOL dm_game_touch_begins(DmLayout l, CGPoint p) {
+     return !CGRectIsEmpty(l.game) && (!(l.separated || l.customPicture) || CGRectContainsPoint(l.game, p));
+ }
+ 
++// Whether a touch that landed beside the picture and is now at p has slid onto it
++static inline BOOL dm_game_touch_enters(DmLayout l, CGPoint p) { return !CGRectIsEmpty(l.game) && CGRectContainsPoint(l.game, p); }
++
+ // A point in the view as the game's touch screen sees it: normalized on the game rectangle. Clamped to [0, 0.999].
+ static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
+     CGFloat w = game.size.width, h = game.size.height;
+diff --git a/dm/ios/tests/duo/Tests/DuoHarnessTests.m b/dm/ios/tests/duo/Tests/DuoHarnessTests.m
+index 5d25314..feb3313 100644
+--- a/dm/ios/tests/duo/Tests/DuoHarnessTests.m
++++ b/dm/ios/tests/duo/Tests/DuoHarnessTests.m
+@@ -1736,6 +1736,52 @@ - (void)testVideoCoordinatesClampAtCornersAndIgnoreFoldAndControlArea {
+     [self endTouches:@[rightThirdVideo] onPad:pad cancelled:NO];
+ }
+ 
++- (void)testTouchSlidingOntoThePictureStartsThere {
++    CGRect bounds = CGRectMake(0, 0, 390, 844);
++    DmLayout layout = [self separatedLayout:bounds];
++    UIView *pad = [self padForLayout:layout bounds:bounds];
++    CGFloat midX = CGRectGetMidX(layout.game), below = CGRectGetMaxY(layout.game) + 6;
++    DuoFakeTouch *slide = [self touchAt:CGPointMake(midX, below) time:1];
++    [self beginTouches:@[slide] onPad:pad];
++    XCTAssertEqual(duo_harness_input().touch_count, 0);
++    [self moveTouch:slide to:CGPointMake(midX + 20, below) onPad:pad];
++    XCTAssertEqual(duo_harness_input().touch_count, 0, @"Still beside the picture");
++    [self moveTouch:slide to:CGPointMake(midX, CGRectGetMaxY(layout.game) - 1) onPad:pad];
++    DuoHarnessInput input = duo_harness_input();
++    XCTAssertEqual(input.touch_count, 1);
++    XCTAssertEqualWithAccuracy(input.touches[0].x, 0.5, 0.001);
++    XCTAssertGreaterThan(input.touches[0].y, 0.98);
++    [self moveTouch:slide to:CGPointMake(midX, CGRectGetMidY(layout.game)) onPad:pad];
++    XCTAssertEqualWithAccuracy(duo_harness_input().touches[0].y, 0.5, 0.001);
++    [self endTouches:@[slide] onPad:pad cancelled:NO];
++    XCTAssertEqual(duo_harness_input().touch_count, 0);
++
++    // A finger a layout change released does not come back by moving
++    DuoFakeTouch *released = [self touchAt:CGPointMake(midX, below) time:2];
++    [self beginTouches:@[released] onPad:pad];
++    dm_gamepad_arrange(pad, dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9));
++    dm_gamepad_arrange(pad, layout);
++    [self moveTouch:released to:CGPointMake(midX, CGRectGetMidY(layout.game)) onPad:pad];
++    XCTAssertEqual(duo_harness_input().touch_count, 0);
++    [self endTouches:@[released] onPad:pad cancelled:NO];
++}
++
++- (void)testLiftReportsWhereTheFingerLeft {
++    CGRect bounds = CGRectMake(0, 0, 390, 844);
++    DmLayout layout = [self separatedLayout:bounds];
++    UIView *pad = [self padForLayout:layout bounds:bounds];
++    CGFloat midY = CGRectGetMidY(layout.game);
++    DuoFakeTouch *flick = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), midY) time:1];
++    [self beginTouches:@[flick] onPad:pad];
++    [self moveTouch:flick to:CGPointMake(CGRectGetMinX(layout.game) + layout.game.size.width * 0.8, midY) onPad:pad];
++    flick.point = CGPointMake(CGRectGetMaxX(layout.game) - 1, midY);   // the lift is past the last move
++    [self endTouches:@[flick] onPad:pad cancelled:NO];
++    DuoHarnessInput input = duo_harness_input();
++    XCTAssertEqual(input.touch_count, 0);
++    XCTAssertEqual(input.last_touch_count, 1);
++    XCTAssertGreaterThan(input.last_touches[0].x, 0.99);
++}
++
+ - (void)testNoOpArrangePreservesHeldInputs {
+     CGRect bounds = CGRectMake(0, 0, 390, 844);
+     DmLayout separated = [self separatedLayout:bounds];

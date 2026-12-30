@@ -1,12 +1,8 @@
-//! AES-128-XTS (IEEE 1619), the mode the Switch NCA header and its sections use.
-//!
-//! The AES core is `ibuilder-shadersplit`'s (the ARMv8 AES instructions on the Apple targets, its
-//! table implementation elsewhere); this module adds only the tweak walk, a sector's 32 blocks
-//! decrypted as one batch.  The Switch convention: the tweak block is the sector index as a
-//! **big-endian** 128-bit integer (IEEE 1619 writes the data unit number little-endian; the two
-//! agree for sector 0, and the NCA header decrypts with the big-endian form, measured).  Alpha is
-//! `x` in GF(2^128) with the polynomial x^128 + x^7 + x^2 + x + 1, multiplied in IEEE 1619's
-//! little-endian bit order.
+//! AES-128-XTS (IEEE 1619), the mode the Switch NCA header and its sections use, over
+//! `ibuilder-shadersplit`'s AES core. The Switch convention: the tweak block is the sector index as
+//! a **big-endian** 128-bit integer (IEEE 1619 writes it little-endian). Alpha is `x` in GF(2^128)
+//! with the polynomial x^128 + x^7 + x^2 + x + 1, multiplied in IEEE 1619's little-endian bit
+//! order.
 
 use ibuilder_shadersplit::aes::Aes128;
 

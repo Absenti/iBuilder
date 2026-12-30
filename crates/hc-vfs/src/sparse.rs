@@ -1,21 +1,17 @@
 //! Sparse NCA sections: `SparseInfo` (`FsHeader + 0x148`), the virtual→physical table it points at,
 //! and a reader that presents the section as one continuous logical stream.
 //!
-//! A sparse section does not store its whole payload.  It stores a *table* — a `BKTR` bucket tree
-//! whose entries are the same 0x14 packed bytes as a `PatchInfo` indirect entry —
+//! A sparse section stores a `BKTR` bucket tree whose entries are the same 0x14 packed bytes as a
+//! `PatchInfo` indirect entry; a range ends where the next one starts, the last at the tree's own end
+//! offset (the virtual size):
 //!
 //! ```text
 //! 0x00  virtual offset u64      where the range starts in the section's virtual stream
 //! 0x08  physical offset u64     where its bytes are, from the section's physical base (storage 0)
-//! 0x10  is_zero u32             0 = stored in this NCA's section, 1 = zero-filled, nothing stored
+//! 0x10  is_zero u32             0 = stored in this NCA's section, 1 = zeros, in the clear, nothing stored
 //! ```
 //!
-//! and a range ends where the next entry's virtual offset starts; the last one ends at the tree's
-//! own end offset (`BucketTreeOffsetNode.header.offset`, i.e. the virtual size).  `is_zero == 1`
-//! means the range reads as **zeros**, in the clear, with no cipher applied; it does not mean "read
-//! it from somewhere else".
-//!
-//! # `SparseInfo`, exactly as the FS header carries it
+//! `SparseInfo`, as the FS header carries it:
 //!
 //! ```text
 //! FsHeader+0x148  table_offset u64        the table's offset, from `physical_offset`
@@ -26,115 +22,47 @@
 //! FsHeader+0x172  reserved [u8; 6]
 //! ```
 //!
-//! The table sits at `physical_offset + table_offset` — **not** inside the section's virtual
-//! stream.  A stored entry's bytes sit at `physical_offset + physical_offset(entry) + (rel - virt)`.
-//! [`ctr_ex::SparseInfo`] parses the layout and [`SparseInfo::parse_sparse_layer`] reads it without
-//! refusing `entry_count == 0` (see below); [`SparseMap::from_sparse_info`] reads and decrypts the
-//! table itself.
-//!
 //! # `physical_offset` (P) is the physical base; `Section::offset()` (S) is not
 //!
-//! `S = start_block * 0x200` is the section's **virtual** base — the number the CTR counter counts
-//! from, and, on a sparse section, the start of an extent that may run past the end of the file.
-//! `P = SparseInfo.physical_offset` is where the table and the stored buckets actually are.  On the
-//! two samples where they agree (`P == S == 0x1c000`) either would read the same bytes, which is
-//! exactly why this needs pinning: on Last Stop's programme NCA (`0100FBF014064000`) they do **not**:
+//! `S = start_block * 0x200` is the section's **virtual** base: what the CTR counter counts from, and
+//! an extent that may run past the end of the file. `P` is where the table (`P + table_offset`) and
+//! the stored buckets (`P + entry.physical_offset + (rel - entry.virtual_offset)`) are. The two agree
+//! on some titles, not on Last Stop (`0100FBF014064000`):
+//! `a_sparse_section_is_read_at_its_physical_offset_not_at_its_section_start` fails if either origin
+//! slips back to S.
 //!
-//! ```text
-//! section 0: P = 0xbebcc000 (= the NCA's own size)   S = 0x154870000 (2.5 GB past EOF)
-//! ```
+//! # Three shapes
 //!
-//! So every physical read is built from P — the table at `P + table_offset`, the storage at `P`,
-//! the buckets at `P + entry.physical_offset + (rel - entry.virtual_offset)` ([`SparseImage`]) — and
-//! S appears once, as the CTR media offset (`ctr_ex::xor_keystream(.., section_offset + virt, ..)`).
-//! `extract`'s `open_sparse` carries the same rule, and
-//! `a_sparse_section_is_read_at_its_physical_offset_not_at_its_section_start` is the test that
-//! fails if either origin slips back to S.
+//! * `generation == 0`: no sparse layer ([`Error::NoSparseLayer`]).
+//! * `entry_count == 0`: the **whole section reads as zeros**, the format's own short form
+//!   ([`SparseMap::all_zero`], [`SparseImage::with_len`]).
+//! * `entry_count > 0`: the table is encrypted with AES-128-CTR under the section key with the low 32
+//!   bits of the upper counter replaced by `generation << 16` ([`ctr_ex::SparseInfo::table_upper`],
+//!   [`ctr_ex::decrypt_sparse_table`]).
 //!
-//! # Three shapes of a section with `generation != 0`
+//! A stored bucket is decrypted as if it sat at its **virtual** position (`section_offset +
+//! virtual_offset`); `is_zero` buckets are never decrypted.
 //!
-//! * `entry_count == 0`: the **whole section reads as zeros**, in the clear.  There is no table to
-//!   read and nothing to decrypt — [`SparseMap::all_zero`] and [`SparseImage::with_len`] present it
-//!   as `len` zero bytes.  This is the format's own short form, not a corrupt table.
-//! * `entry_count > 0`: the table is `table_size` bytes at `physical_offset + table_offset`, and is
-//!   encrypted with AES-128-CTR under the section key with the **low 32 bits of the upper counter
-//!   replaced by `(generation as u32) << 16`**, the counter starting at that absolute table offset
-//!   ([`ctr_ex::SparseInfo::table_upper`], [`ctr_ex::decrypt_sparse_table`]).
-//! * `generation == 0`: no sparse layer at all ([`Error::NoSparseLayer`]).
-//!
-//! # The counter of the payload is the *virtual* offset
-//!
-//! A stored bucket is decrypted with the section's own CTR as if it sat at its **virtual** position:
-//! the counter block's low half is `section_offset + virtual_offset`, not
-//! `section_offset + physical_offset`.  That is what makes padding between buckets free and moving a
-//! bucket cost no re-encryption.  `is_zero` buckets are never decrypted: they are zeros.
-//!
-//! # Reading: two sources, one stream
+//! # Reading
 //!
 //! [`SparseImage`] turns the map into a positioned stream over its own storage ([`SectionSource`] or
-//! any [`ReadAt`]) plus an optional base image.  Every read is split at bucket edges, so a range that
-//! starts in a stored bucket and ends in a `is_zero` one is answered by two sources and comes back as
-//! one buffer.  [`SparseImage::source`] says which source answers a given virtual offset.
+//! any [`ReadAt`]), every read split at bucket edges. An `is_zero` bucket reads as zeros.
 //!
-//! The base is an **opt-in fallback** ([`SparseImage::with_base`]), for the sprint's model of a
-//! sparse update laid over its base NCA.  The **default** — and the format's meaning — is that an
-//! `is_zero` bucket reads as zeros.  Nothing in the format says an absent bucket comes from a base.
+//! A table that breaks an invariant (strictly ascending virtual offsets, `is_zero` ∈ {0, 1}, spans
+//! inside the tree's end, stored bytes inside the section) is refused as
+//! [`Error::UnsupportedSparseNca`].
 //!
-//! # Invariants and the dedicated error
+//! # Refused by default
 //!
-//! The table has two levels: L1 is the offset node (node index, entry-set count, end offset, one
-//! start per set) and the entry nodes' own headers; L2 is the entries themselves (strictly
-//! ascending virtual offsets, `is_zero` ∈ {0, 1}, spans inside the tree's end, stored bytes inside
-//! the section).  A table that breaks any of them is refused as [`Error::UnsupportedSparseNca`] —
-//! never a panic, and never a silent read of whatever follows the buckets.
+//! A lone sparse **base** writes zeros over its `is_zero` spans, which are exactly what the update
+//! supplies, the RomFS header included. So [`gate`] refuses `generation != 0` unless the caller opts
+//! in: [`crate::extract::Options::allow_unproven_sparse`] or `HC_VFS_ALLOW_UNPROVEN_SPARSE=1`
+//! ([`env_allows_unproven_sparse`]). [`crate::extract::extract_with_update`] does for the base it
+//! merges, and IVFC verifies the merge.
 //!
-//! # Refused by default: `generation != 0` is not decoded unless asked for
-//!
-//! The decode is measured now (see the last section), but reading a sparse **base** alone still
-//! writes zeros over its `is_zero` spans — and on the measured sample those spans are exactly what
-//! the update supplies, the RomFS header included.  So opening an `NcaFsHeader` whose
-//! `SparseInfo.generation` (u16 at `+0x170`) is non-zero is refused as
-//! [`Error::UnsupportedSparseNca`], naming the NCA and the generation, unless the caller opts in:
-//!
-//! * [`crate::extract::Options::allow_unproven_sparse`] (a field, so a library call says it), or
-//! * the environment variable `HC_VFS_ALLOW_UNPROVEN_SPARSE=1` ([`env_allows_unproven_sparse`]).
-//!
-//! [`crate::extract::extract_with_update`] opts in for the base it merges: the update's
-//! `PatchInfo.indirect` tree is what fills the `is_zero` spans, and the merge is verified by IVFC.
-//!
-//! [`gate`] is the one place that decision is made; both readers call it before touching a table.
-//!
-//! # Measured: Jack Move base + update (`010098F0172D4000`, v1.0.3)
-//!
-//! The first real sparse section this crate decodes, and the numbers every claim above is pinned
-//! to (`sparseinfo` prints them; `extract-with-update` verifies the result):
-//!
-//! * Base programme NCA `7989166a…nca` (59,260,928 bytes), section 1 (RomFS): `generation = 1`,
-//!   `entry_count = 140`, table at `physical_offset + table_offset = 0x1c000 + 0x3860000 =
-//!   `0x387c000`, `table_size = 0x8000`, `physical_offset = 0x1c000` — **equal to the section's own
-//!   start** (`0xe0 * 0x200`), which is why the two candidate table bases agree on this section.
-//!   (Section 0 of the same NCA does *not*: `P = 0x3884000` against `S = 0x59f8c000`.)
-//! * 140 entries, virtual `0x0..0x59a00000`, end `0x59f70000`: 0x3860000 stored (59,113,472 bytes,
-//!   the NCA's whole payload, packed at physical 0), 0x56710000 zero (1,449,769,984 bytes).
-//! * The table counter: `ctr[0..4] = SecureValue` (0x2), `ctr[4..8] = generation << 16`
-//!   (0x00010000), `ctr[8..16] = (physical_offset + table_offset) >> 4`.  Measured: this counter
-//!   gives `BKTR`; the section's unrewritten `UpperCounter` gives noise (`nœud 1740719682`).
-//! * The base's RomFS data level is at `0x2e0000` and falls inside entry #0
-//!   (`virt 0x0..0x8a0000, is_zero = 1`) — the base alone therefore has **no RomFS header**, which
-//!   is exactly why the update is required.
-//! * Update programme NCA `37ee6495…nca`, section 1: `EncryptionType = 4` (CTR-Ex), no sparse
-//!   layer, `PatchInfo.indirect` = 612 entries covering the same image, 0x326cb70 bytes from the
-//!   base and 0x4e9fd290 from the update.  **All 299 `IndirectSource::Base` ranges land entirely
-//!   inside stored (`is_zero = 0`) spans of the base's table**, and their offsets are base
-//!   **section-virtual** — so reading the base through this module's map is what makes the merge
-//!   correct.  `extract_with_update` refuses a pair where a base range would hit an `is_zero` span.
-//! * Proof: the merged 1,369,218,168-byte image recomputes the update's full IVFC chain — 6 levels,
-//!   83,738 blocks — and its master hash (`6459e8f5…f14d1`) equals the fs-header's.  A wrong sparse
-//!   offset, `is_zero` meaning or CTR counter would fail at the first base-supplied block.
-//!
-//! What remains taken from the reference implementations, not measured: the entry-node geometry
-//! above 818 entries (the sample's 140 fit one node) and the `entry_count == 0` all-zero short
-//! form.  Both are still covered by synthetic tables only.
+//! Measured on Jack Move's base + update (`010098F0172D4000`, v1.0.3: 140 entries, the merged image
+//! recomputes the update's whole IVFC chain). Covered by synthetic tables only: the entry-node
+//! geometry above 818 entries and the `entry_count == 0` form.
 
 #![deny(unsafe_code)]
 
@@ -202,13 +130,9 @@ impl Error {
         }
     }
 
-    /// The **default** answer to a section with `SparseInfo.generation != 0`: the decode is
-    /// measured (Jack Move's base, 140 entries, IVFC-verified), but a lone sparse **base** leaves
-    /// its `is_zero` spans as zeros — measured, those are the spans its update supplies, RomFS
-    /// header included.  So a standalone read is refused by name unless the caller opts in;
-    /// `extract-with-update` does, because the update's indirect tree fills those spans.  The
-    /// message names the NCA and the generation — the two things a bug report needs — and the two
-    /// ways to opt in.
+    /// The **default** answer to a section with `SparseInfo.generation != 0`: a lone sparse base
+    /// leaves the spans its update supplies as zeros, RomFS header included. The message names the
+    /// NCA, the generation and the two ways to opt in.
     pub fn unproven(title: impl Into<String>, generation: u16) -> Error {
         Error::UnsupportedSparseNca {
             generation,
@@ -299,17 +223,11 @@ pub fn env_allows_unproven_sparse() -> bool {
     std::env::var(ALLOW_UNPROVEN_SPARSE_ENV).is_ok_and(|v| env_flag(&v))
 }
 
-/// The decision every `NcaFsHeader` with `SparseInfo.generation != 0` goes through.
-///
-/// `title` is the NCA's name (and title id, when the caller has it) — it is what makes the refusal
-/// actionable.  `allow` is the caller's explicit opt-in (`Options::allow_unproven_sparse`); the
-/// environment variable is read by the caller, not here, so a refusal test cannot be flipped by the
-/// shell it runs in.
-///
-/// * `generation == 0`: `Ok(())`, there is no sparse layer and nothing to decide.
-/// * `generation != 0`, `!allow`: [`Error::unproven`], naming the title and the generation.
-/// * `generation != 0`, `allow`: `Ok(())` — the caller may decode, and the module's docs say what
-///   that costs.
+/// The decision every `NcaFsHeader` with `SparseInfo.generation != 0` goes through: `Ok(())`
+/// without a sparse layer or with `allow` (`Options::allow_unproven_sparse`), else
+/// [`Error::unproven`], naming `title` (the NCA's name, and title id when the caller has it) and
+/// the generation. The environment variable is read by the caller, not here, so a refusal test
+/// cannot be flipped by the shell it runs in.
 pub fn gate(title: &str, generation: u16, allow: bool) -> Result<(), Error> {
     if generation != 0 && !allow {
         return Err(Error::unproven(title, generation));
@@ -338,13 +256,6 @@ pub struct SparseEntry {
     /// The table's `is_zero` word: `true` (word 1) means the range reads as zeros and no byte of
     /// the file backs it; `false` (word 0) means the bytes are stored in this NCA's section.
     pub is_zero: bool,
-}
-
-impl SparseEntry {
-    /// `true` when the range's bytes are in the section (`is_zero == 0`).
-    pub fn is_stored(&self) -> bool {
-        !self.is_zero
-    }
 }
 
 /// A parsed sparse table: the virtual ranges of one section, ascending, each naming its storage —
@@ -457,15 +368,11 @@ impl SparseMap {
         self.all_zero
     }
 
-    /// Reads the sparse table out of `raw_table` (the NCA bytes at [`SparseInfo::table_offset`]),
-    /// decrypts it with the generation-rewritten upper counter, and parses it.
-    ///
-    /// `raw_table` is the table's own bytes; anything longer is ignored.  `key` is the section key
-    /// (key-area slot 2, or the ticket's title key for a rights-id NCA) and `upper` the section's
-    /// `UpperCounter` as stored in the FS header — **not** the rewritten one, [`SparseInfo`] applies
-    /// it.  A `generation` of 0 is refused as [`Error::NoSparseLayer`]; `generation != 0` with
-    /// `entry_count == 0` returns [`SparseMap::all_zero`] **before touching `raw_table`**: the
-    /// section has no table and nothing is decrypted.
+    /// Decrypts the sparse table `raw_table` (the NCA bytes at [`SparseInfo::table_offset`];
+    /// anything longer is ignored) and parses it. `key` is the section key and `upper` the section's
+    /// `UpperCounter` as stored in the FS header, **not** the rewritten one. A `generation` of 0 is
+    /// refused as [`Error::NoSparseLayer`]; `entry_count == 0` returns [`SparseMap::all_zero`]
+    /// **before touching `raw_table`**: there is no table.
     pub fn from_sparse_info(
         key: &[u8; 16],
         upper: u64,
@@ -505,16 +412,6 @@ impl SparseMap {
         self.end
     }
 
-    /// The first virtual offset the table covers.  `0` for a well-formed table; nxdumptool takes it
-    /// as the storage's start, which is why [`SparseImage`] refuses reads below it.
-    pub fn start(&self) -> u64 {
-        self.entries.first().map_or(0, |e| e.virtual_offset)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// The virtual half-open span `[start, end)` of entry `index`.
     pub fn span(&self, index: usize) -> (u64, u64) {
         let start = self.entries[index].virtual_offset;
@@ -540,23 +437,6 @@ impl SparseMap {
         } else {
             None
         }
-    }
-
-    /// Where the bytes of `virtual_offset` are, **relative to the section's physical base** — or
-    /// `None` when no bucket covers it or the covering bucket is `is_zero` (zeros, no bytes).
-    pub fn physical_offset(&self, virtual_offset: u64) -> Option<u64> {
-        let (i, start, _) = self.cover(virtual_offset)?;
-        let entry = self.entries[i];
-        if entry.is_zero {
-            return None;
-        }
-        entry.physical_offset.checked_add(virtual_offset - start)
-    }
-
-    /// `Some(true)` for an `is_zero` bucket, `Some(false)` for a stored one, `None` when uncovered.
-    pub fn is_zero(&self, virtual_offset: u64) -> Option<bool> {
-        self.cover(virtual_offset)
-            .map(|(i, _, _)| self.entries[i].is_zero)
     }
 
     /// Bytes the sparse section really stores.
@@ -683,10 +563,6 @@ impl<'a> SectionSource<'a> {
     pub fn new(file: &'a File, start: u64, size: u64) -> SectionSource<'a> {
         SectionSource { file, start, size }
     }
-
-    pub fn start(&self) -> u64 {
-        self.start
-    }
 }
 
 impl ReadAt for SectionSource<'_> {
@@ -709,18 +585,6 @@ impl ReadAt for SectionSource<'_> {
 }
 
 // ---- the reader ----------------------------------------------------------------------------------------------
-
-/// Which storage answers one virtual range, once the image has been opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SparseSource {
-    /// A bucket this NCA stores (`is_zero == 0`).
-    Stored,
-    /// An `is_zero == 1` bucket, read from the base attached with [`SparseImage::with_base`].
-    /// This is the sprint's explicit fallback, **not** the format's meaning.
-    Base,
-    /// An `is_zero == 1` bucket with no base attached: zeros, the default and what the format says.
-    Zero,
-}
 
 /// How a sparse section's stored bytes are encrypted, if at all.
 enum Cipher {
@@ -758,12 +622,12 @@ impl ReadAt for UpdateSource<'_> {
     }
 }
 
-/// A sparse section as one logical stream over its own storage (and an optional base).
+/// A sparse section as one logical stream over its own storage.
 ///
 /// ```
 /// # use hc_vfs::sparse::{SparseImage, SparseMap};
-/// # fn demo(map: SparseMap, update: Vec<u8>, base: Vec<u8>) {
-/// let image = SparseImage::open(&update, map).unwrap().with_base(&base);
+/// # fn demo(map: SparseMap, update: Vec<u8>) {
+/// let image = SparseImage::open(&update, map).unwrap();
 /// let mut buf = [0u8; 0x10];
 /// image.read_at(0x1000, &mut buf).unwrap();
 /// # }
@@ -773,7 +637,6 @@ impl ReadAt for UpdateSource<'_> {
 /// section costs what is read, not what is mapped.
 pub struct SparseImage<'a> {
     update: UpdateSource<'a>,
-    base: Option<&'a dyn ReadAt>,
     map: SparseMap,
     /// The logical length: the table's end, unless clipped by [`SparseImage::with_len`].
     len: u64,
@@ -808,7 +671,6 @@ impl<'a> SparseImage<'a> {
         let len = map.end();
         Ok(SparseImage {
             update,
-            base: None,
             map,
             len,
             section_offset: 0,
@@ -836,16 +698,6 @@ impl<'a> SparseImage<'a> {
         self
     }
 
-    /// Reads `is_zero` buckets from `base` at the same virtual offset instead of returning zeros.
-    ///
-    /// This is an **explicit fallback** for the sprint's sparse-update-over-base model.  The
-    /// default, and the format's meaning, is [`SparseSource::Zero`]: call this only when a base is
-    /// really known to stand behind the section.
-    pub fn with_base(mut self, base: &'a dyn ReadAt) -> SparseImage<'a> {
-        self.base = Some(base);
-        self
-    }
-
     /// Gives the logical length.  For a table it cannot exceed the tree's end; for the all-zero
     /// short form (`entry_count == 0`) it is the only source of length, so it is free.
     pub fn with_len(mut self, len: u64) -> Result<SparseImage<'a>, Error> {
@@ -869,28 +721,6 @@ impl<'a> SparseImage<'a> {
 
     pub fn map(&self) -> &SparseMap {
         &self.map
-    }
-
-    /// Which source answers `virtual_offset`: `Stored`, `Base` (`is_zero`, a base is attached) or
-    /// `Zero` (`is_zero`, no base).  `None` when the offset is outside `0..len` or no bucket covers
-    /// it.  An all-zero section answers `Zero` everywhere.
-    pub fn source(&self, virtual_offset: u64) -> Option<SparseSource> {
-        if virtual_offset >= self.len {
-            return None;
-        }
-        if self.map.is_all_zero() {
-            return Some(SparseSource::Zero);
-        }
-        let (i, _, _) = self.map.cover(virtual_offset)?;
-        Some(if self.map.entries()[i].is_zero {
-            if self.base.is_some() {
-                SparseSource::Base
-            } else {
-                SparseSource::Zero
-            }
-        } else {
-            SparseSource::Stored
-        })
     }
 
     /// Decrypts `buf`, which starts at `virt` — the media offset the counter uses.
@@ -940,12 +770,8 @@ impl<'a> SparseImage<'a> {
             let entry = self.map.entries()[i];
             let chunk = &mut buf[done..done + n];
             if entry.is_zero {
-                // The format's zero storage: no AES-CTR, no source read.  The opt-in base, when
-                // one was attached, is the only thing that can answer instead.
-                match self.base {
-                    Some(base) => base.read_at(at, chunk)?,
-                    None => chunk.fill(0),
-                }
+                // The format's zero storage: no AES-CTR, no source read.
+                chunk.fill(0);
             } else {
                 let physical = entry.physical_offset.checked_add(at - start).ok_or(
                     Error::StorageOutOfRange {
@@ -987,6 +813,7 @@ impl<'a> SparseImage<'a> {
 mod tests {
     use super::*;
     use crate::ctr::Ctr;
+    use crate::testgen::indirect_table;
 
     fn header(entry_count: u32) -> BucketTreeHeader {
         BucketTreeHeader {
@@ -996,46 +823,12 @@ mod tests {
         }
     }
 
-    /// A decrypted sparse table the way an NCA stores it: offset node, then entry nodes of
-    /// 0x14-byte `{ virtual, physical, is_zero }` entries.
-    fn build_table(end: u64, entries: &[(u64, u64, u32)]) -> Vec<u8> {
-        let sets = entries.len().div_ceil(ENTRIES_PER_NODE);
-        let mut table = vec![0u8; ctr_ex::NODE_LEN * (1 + sets)];
-        table[0..4].copy_from_slice(&0u32.to_le_bytes());
-        table[4..8].copy_from_slice(&(sets as u32).to_le_bytes());
-        table[8..16].copy_from_slice(&end.to_le_bytes());
-        for k in 0..sets {
-            let start = entries[k * ENTRIES_PER_NODE].0;
-            table[0x10 + 8 * k..0x18 + 8 * k].copy_from_slice(&start.to_le_bytes());
-        }
-        for k in 0..sets {
-            let base = ctr_ex::NODE_LEN * (1 + k);
-            let n = (entries.len() - k * ENTRIES_PER_NODE).min(ENTRIES_PER_NODE);
-            let node_end = if k + 1 < sets {
-                entries[(k + 1) * ENTRIES_PER_NODE].0
-            } else {
-                end
-            };
-            table[base..base + 4].copy_from_slice(&(k as u32).to_le_bytes());
-            table[base + 4..base + 8].copy_from_slice(&(n as u32).to_le_bytes());
-            table[base + 8..base + 16].copy_from_slice(&node_end.to_le_bytes());
-            for i in 0..n {
-                let (virtual_offset, physical_offset, is_zero) = entries[k * ENTRIES_PER_NODE + i];
-                let at = base + ctr_ex::NODE_HEADER_LEN + i * SPARSE_ENTRY_LEN;
-                table[at..at + 8].copy_from_slice(&virtual_offset.to_le_bytes());
-                table[at + 8..at + 16].copy_from_slice(&physical_offset.to_le_bytes());
-                table[at + 0x10..at + 0x14].copy_from_slice(&is_zero.to_le_bytes());
-            }
-        }
-        table
-    }
-
     /// The three-bucket table every test below reads through:
     /// `[0, 0x4000)` stored at 0x1000, `[0x4000, 0x8000)` `is_zero`, `[0x8000, 0xC000)` at 0x5000.
     /// The two stored ranges tile the storage (`0x1000..0x9000`) without overlapping, as a real
     /// table does.
     fn three_buckets() -> (SparseMap, u64) {
-        let table = build_table(
+        let table = indirect_table(
             0xC000,
             &[(0, 0x1000, 0), (0x4000, 0, 1), (0x8000, 0x5000, 0)],
         );
@@ -1103,7 +896,6 @@ mod tests {
         assert_eq!(info.table.header.entry_count, 7, "FsHeader + 0x160");
         assert_eq!(info.physical_offset, 0x40_0000, "FsHeader + 0x168");
         assert_eq!(info.generation, 0x0102, "FsHeader + 0x170, u16");
-        assert!(info.has_sparse_layer());
         assert_eq!(info.table_offset(), 0x40_0000 + 0x1234);
         assert_eq!(ctr_ex::sparse_generation(&fs).unwrap(), 0x0102);
 
@@ -1145,8 +937,6 @@ mod tests {
             got.iter().all(|b| *b == 0),
             "la section doit être entièrement zéro"
         );
-        assert_eq!(image.source(0), Some(SparseSource::Zero));
-        assert_eq!(image.source(0x1234), None);
         assert!(matches!(
             image.read_at(0x1234, &mut [0u8; 1]),
             Err(Error::OutOfRange { .. })
@@ -1157,7 +947,6 @@ mod tests {
     fn three_buckets_map_virtual_to_physical() {
         let (map, _) = three_buckets();
         assert_eq!(map.end(), 0xC000);
-        assert_eq!(map.start(), 0);
         assert_eq!(map.entries().len(), 3);
         assert_eq!(map.span(0), (0, 0x4000));
         assert_eq!(map.span(1), (0x4000, 0x8000));
@@ -1165,63 +954,33 @@ mod tests {
 
         assert!(!map.entries()[0].is_zero);
         assert!(map.entries()[1].is_zero, "le bucket du milieu est is_zero");
-        assert!(map.entries()[2].is_stored());
+        assert!(!map.entries()[2].is_zero);
 
-        // Stored buckets translate one-to-one; `is_zero` has no physical side at all.
-        assert_eq!(map.physical_offset(0), Some(0x1000));
-        assert_eq!(map.physical_offset(0x2345), Some(0x1000 + 0x2345));
-        assert_eq!(map.physical_offset(0x4000), None);
-        assert_eq!(map.physical_offset(0x7FFF), None);
-        assert_eq!(map.physical_offset(0x8000), Some(0x5000));
-        assert_eq!(map.physical_offset(0xBFFF), Some(0x5000 + 0x3FFF));
-        assert_eq!(map.physical_offset(0xC000), None, "au-delà de la table");
-
-        assert_eq!(map.is_zero(0x3FFF), Some(false));
-        assert_eq!(map.is_zero(0x4000), Some(true));
-        assert_eq!(map.is_zero(0xC000), None);
+        assert_eq!(map.entries()[0].physical_offset, 0x1000);
+        assert_eq!(map.entries()[2].physical_offset, 0x5000);
         assert_eq!(map.stored_bytes(), 0x8000);
         assert_eq!(map.zero_bytes(), 0x4000);
 
         // A cover at an edge belongs to the entry that starts there.
         assert_eq!(map.cover(0x3FFF), Some((0, 0, 0x4000)));
         assert_eq!(map.cover(0x4000), Some((1, 0x4000, 0x8000)));
+        assert_eq!(map.cover(0xC000), None, "au-delà de la table");
     }
 
-    /// Point 4, with the explicit fallback: a stored bucket is read at its physical offset; an
-    /// `is_zero` bucket is zeros by default, or the base at the same virtual offset when
-    /// [`SparseImage::with_base`] was asked for.
+    /// A stored bucket is read at its physical offset; an `is_zero` bucket is zeros.
     #[test]
-    fn is_zero_buckets_are_zeros_or_the_opt_in_base() {
+    fn is_zero_buckets_are_zeros() {
         let (map, storage) = three_buckets();
         let update = pattern(0x10, storage as usize);
-        let base = pattern(0xA0, 0xC000);
-
-        // Default: zeros.  No byte of the base is consulted.
-        let zeros = SparseImage::open(&update, map.clone()).unwrap();
-        let mut buf = [0xFFu8; 0x40];
-        zeros.read_at(0x4000, &mut buf).unwrap();
-        assert!(buf.iter().all(|b| *b == 0), "le stockage zéro doit être lu");
-        assert_eq!(zeros.source(0x4000), Some(SparseSource::Zero));
-        assert_eq!(zeros.read_bytes(0, 0x10).unwrap(), &update[0x1000..0x1010]);
-        assert_eq!(
-            zeros.read_bytes(0, 0xC000).unwrap()[0x4000..0x8000],
-            vec![0u8; 0x4000][..]
-        );
-
-        // Explicit fallback: the base answers the absent buckets.
-        let image = SparseImage::open(&update, map).unwrap().with_base(&base);
+        let image = SparseImage::open(&update, map).unwrap();
         assert_eq!(image.len(), 0xC000);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&update[0x1000..0x5000]);
-        expected.extend_from_slice(&base[0x4000..0x8000]);
+        let mut buf = [0xFFu8; 0x40];
+        image.read_at(0x4000, &mut buf).unwrap();
+        assert!(buf.iter().all(|b| *b == 0), "le stockage zéro doit être lu");
+        let mut expected = update[0x1000..0x5000].to_vec();
+        expected.extend_from_slice(&[0u8; 0x4000]);
         expected.extend_from_slice(&update[0x5000..0x9000]);
         assert_eq!(image.read_bytes(0, 0xC000).unwrap(), expected);
-
-        assert_eq!(image.source(0x3FFF), Some(SparseSource::Stored));
-        assert_eq!(image.source(0x4000), Some(SparseSource::Base));
-        assert_eq!(image.source(0x7FFF), Some(SparseSource::Base));
-        assert_eq!(image.source(0x8000), Some(SparseSource::Stored));
-        assert_eq!(image.source(0xC000), None);
     }
 
     /// One read that starts in a stored bucket and ends in an `is_zero` one: two sources, one buffer.
@@ -1229,27 +988,20 @@ mod tests {
     fn a_read_across_a_bucket_edge_splits_between_sources() {
         let (map, storage) = three_buckets();
         let update = pattern(0x10, storage as usize);
-        let base = pattern(0xA0, 0xC000);
-        let image = SparseImage::open(&update, map).unwrap().with_base(&base);
+        let image = SparseImage::open(&update, map).unwrap();
 
         let across = image.read_bytes(0x3FF0, 0x20).unwrap();
         assert_eq!(&across[..0x10], &update[0x4FF0..0x5000]);
-        assert_eq!(&across[0x10..], &base[0x4000..0x4010]);
+        assert_eq!(&across[0x10..], &[0u8; 0x10][..]);
 
         // And back out of the `is_zero` bucket into the stored one.
         let across = image.read_bytes(0x7FF8, 0x10).unwrap();
-        assert_eq!(&across[..0x8], &base[0x7FF8..0x8000]);
+        assert_eq!(&across[..0x8], &[0u8; 0x8][..]);
         assert_eq!(&across[0x8..], &update[0x5000..0x5008]);
 
         // A read that starts inside a bucket does not read the bucket's head.
         let tail = image.read_bytes(0xBFF0, 0x10).unwrap();
         assert_eq!(tail, &update[0x8FF0..0x9000]);
-
-        // Without a base the same window is stored bytes then zeros, with no decrypt on the zeros.
-        let image = SparseImage::open(&update, three_buckets().0).unwrap();
-        let across = image.read_bytes(0x3FF0, 0x20).unwrap();
-        assert_eq!(&across[..0x10], &update[0x4FF0..0x5000]);
-        assert_eq!(&across[0x10..], &[0u8; 0x10][..]);
     }
 
     /// The counter's low half is `section_offset + virtual offset`: the bytes a bucket stores at
@@ -1408,9 +1160,9 @@ mod tests {
     #[test]
     fn a_hole_in_the_table_is_refused() {
         // The table starts at 0x1000: nothing maps below it, even though the read is inside `len`.
-        let table = build_table(0x3000, &[(0x1000, 0, 0), (0x2000, 0, 1)]);
+        let table = indirect_table(0x3000, &[(0x1000, 0, 0), (0x2000, 0, 1)]);
         let map = SparseMap::parse(&header(2), &table).unwrap();
-        assert_eq!(map.start(), 0x1000);
+        assert_eq!(map.entries()[0].virtual_offset, 0x1000);
         let update = vec![0u8; 0x3000];
         let image = SparseImage::open(&update, map).unwrap();
         assert!(matches!(
@@ -1425,20 +1177,20 @@ mod tests {
     #[test]
     fn broken_invariants_are_unsupported_sparse_nca() {
         // L2: is_zero is 0 or 1, nothing else.
-        let bad = build_table(0x4000, &[(0, 0, 2), (0x2000, 0, 1)]);
+        let bad = indirect_table(0x4000, &[(0, 0, 2), (0x2000, 0, 1)]);
         assert!(matches!(
             SparseMap::parse(&header(2), &bad),
             Err(Error::UnsupportedSparseNca { .. })
         ));
 
         // L2: entries must strictly ascend.
-        let bad = build_table(0x4000, &[(0x2000, 0, 0), (0, 0, 1)]);
+        let bad = indirect_table(0x4000, &[(0x2000, 0, 0), (0, 0, 1)]);
         assert!(matches!(
             SparseMap::parse(&header(2), &bad),
             Err(Error::UnsupportedSparseNca { .. })
         ));
 
-        let good = build_table(0x4000, &[(0, 0, 0), (0x2000, 0, 1)]);
+        let good = indirect_table(0x4000, &[(0, 0, 0), (0x2000, 0, 1)]);
         // L1: the announced entry count must match the nodes.
         assert!(matches!(
             SparseMap::parse(&header(3), &good),
@@ -1450,7 +1202,7 @@ mod tests {
             Err(Error::UnsupportedSparseNca { .. })
         ));
         // L1: the tree's end cannot be below the last entry's start.
-        let bad = build_table(0x1000, &[(0, 0, 0), (0x2000, 0, 1)]);
+        let bad = indirect_table(0x1000, &[(0, 0, 0), (0x2000, 0, 1)]);
         assert!(matches!(
             SparseMap::parse(&header(2), &bad),
             Err(Error::UnsupportedSparseNca { .. })
@@ -1478,14 +1230,14 @@ mod tests {
             .map(|i| (i * 0x200, i * 0x200, (i & 1) as u32))
             .collect();
         let end = 819 * 0x200;
-        let table = build_table(end, &entries);
+        let table = indirect_table(end, &entries);
         let map = SparseMap::parse(&header(819), &table).unwrap();
         assert_eq!(map.entries().len(), 819);
         assert_eq!(map.entries()[818].virtual_offset, 818 * 0x200);
         assert_eq!(map.span(818), (818 * 0x200, end));
         assert_eq!(map.cover(818 * 0x200 + 1), Some((818, 818 * 0x200, end)));
         assert!(map.entries()[1].is_zero);
-        assert!(map.entries()[2].is_stored());
+        assert!(!map.entries()[2].is_zero);
     }
 
     /// A bucket pointing past the section is refused when the image is opened, not mid-copy.
@@ -1568,7 +1320,6 @@ mod tests {
         let fs = sparse_fs(0, 0x8000, 1, 0, 0, 0);
         let info = ctr_ex::SparseInfo::parse(&fs).unwrap();
         assert_eq!(info.generation, 0);
-        assert!(!info.has_sparse_layer());
         assert!(matches!(
             SparseMap::from_sparse_info(&[0u8; 16], 0, &info, &[]),
             Err(Error::NoSparseLayer)
@@ -1580,7 +1331,7 @@ mod tests {
     /// `decrypt_sparse_table` once (CTR is its own inverse); the wrong counter must not parse.
     #[test]
     fn the_table_counter_replaces_the_low_32_bits_with_the_generation() {
-        let plain = build_table(0x6000, &[(0, 0x800, 0), (0x3000, 0, 1)]);
+        let plain = indirect_table(0x6000, &[(0, 0x800, 0), (0x3000, 0, 1)]);
         let table_offset = 0x9000u64;
         let physical_offset = 0x4000u64;
         let upper = 0x0000_0004_0000_0015u64;
@@ -1630,8 +1381,8 @@ mod tests {
         let map = SparseMap::from_sparse_info(&key, upper, &info, &sealed).unwrap();
         assert_eq!(map.end(), 0x6000);
         assert_eq!(map.entries().len(), 2);
-        assert_eq!(map.physical_offset(0x100), Some(0x900));
-        assert_eq!(map.physical_offset(0x3000), None);
+        assert_eq!(map.entries()[0].physical_offset, 0x800);
+        assert!(map.entries()[1].is_zero);
 
         // With the raw (unrewritten) upper counter the bytes are noise: the BKTR walk fails.
         assert!(matches!(
@@ -1673,7 +1424,7 @@ mod tests {
             std::env::temp_dir().join(format!("hc-vfs-sparse-owned-{}.bin", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let file = File::open(&path).unwrap();
-        let table = build_table(0x4000, &[(0, 0x0, 0), (0x2000, 0x2000, 0)]);
+        let table = indirect_table(0x4000, &[(0, 0x0, 0), (0x2000, 0x2000, 0)]);
         let map = SparseMap::parse(&header(2), &table).unwrap();
         let image =
             SparseImage::open_owned(Box::new(SectionSource::new(&file, 0, 0x4000)), map).unwrap();
@@ -1687,8 +1438,7 @@ mod tests {
     fn copy_range_streams_the_same_bytes() {
         let (map, storage) = three_buckets();
         let update = pattern(0x10, storage as usize);
-        let base = pattern(0xA0, 0xC000);
-        let image = SparseImage::open(&update, map).unwrap().with_base(&base);
+        let image = SparseImage::open(&update, map).unwrap();
         let mut out = Vec::new();
         assert_eq!(image.copy_range(0x100, 0x8000, &mut out).unwrap(), 0x8000);
         assert_eq!(out, image.read_bytes(0x100, 0x8000).unwrap());
@@ -1778,9 +1528,8 @@ mod tests {
     }
 
     /// The measurement the rule rests on, re-run on the file itself: on Last Stop's programme NCA,
-    /// section 0 carries `SparseInfo.physical_offset` (P) **different** from its own start (S), and
-    /// its section-table blocks are a *virtual* extent that runs past EOF.  Any physical read built
-    /// from S is therefore impossible, which is why P is the only physical origin.
+    /// section 0's `SparseInfo.physical_offset` (P) differs from its own start (S), whose blocks
+    /// are a *virtual* extent that runs past EOF.
     ///
     /// ```text
     /// HC_VFS_LASTOP_NSP=…/Last\ Stop…nsp HC_VFS_LASTOP_KEYS=…/prod.keys \

@@ -25,6 +25,9 @@ struct ModsSheet: View {
     @State private var buildIDs: [String] = []
     @State private var cheatNotes: [String: ModsReportLogic.Cheats] = [:]
     @State private var conflictNotes: [String: [ModsReportLogic.Conflict]] = [:]
+    @State private var fileConflictNotes: [String: [ModsReportLogic.FileConflict]] = [:]
+    @State private var fileConflictTurn = 0
+    @State private var unappliedNotes: [String: ModsReportLogic.Unapplied] = [:]
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -135,7 +138,7 @@ struct ModsSheet: View {
                         .foregroundStyle(Theme.warn)
                     // an exported app cannot rebuild: its code patches are the ones built into it, only RomFS files and cheats change here
                     Text(ExportedGame.isPlayer
-                         ? "Les patchs de code (exefs) ne s'appliquent pas dans une app exportée : seuls les fichiers RomFS et les cheats sont pris en compte. Ajoute-les dans iBuilderNX puis réexporte."
+                         ? "Les patchs de code sont ceux choisis à l'export : ces interrupteurs ne les changent pas. Remets-les comme ils étaient, ou change-les dans iBuilderNX puis réexporte."
                          : (built ? "Patchs de code modifiés : reconstruction requise" : "Appliqués au prochain build"))
                         .font(Theme.body(12, .medium))
                         .foregroundStyle(Theme.warn)
@@ -154,7 +157,13 @@ struct ModsSheet: View {
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warn.opacity(0.12)))
                 .accessibilityIdentifier("mods-note")
-            } else if !ExportedGame.isPlayer {
+            } else if codeLocked, mods.contains(where: hasCode) {
+                Text("Les patchs de code sont ceux choisis à l'export : ils se changent dans iBuilderNX, puis en réexportant. Les fichiers RomFS et les cheats se changent ici.")
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("mods-note")
+            } else if !ExportedGame.isPlayer, !mods.contains(where: { $0.enabled && unappliedNotes[$0.name] != nil }) {
                 Text("Rien à reconstruire : les patchs actifs sont à jour.")
                     .font(Theme.body(12))
                     .foregroundStyle(Theme.dim)
@@ -162,12 +171,14 @@ struct ModsSheet: View {
             }
         }
         .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
+
+    /// In an exported app the code patches are baked into the game: a switch that says « off » would not turn them off, and a mod with files too would be left half on.  Free again while the
+    /// choices differ from what is baked, so that they can be put back.
+    private var codeLocked: Bool { ExportedGame.isPlayer && !changed }
+
+    private func hasCode(_ mod: Mods.Mod) -> Bool { mod.exefsFiles > 0 || !mod.patches.isEmpty }
 
     private var bottomAddBar: some View {
         CapsuleButton(title: importing ? "Lecture en cours…" : "Ajouter un mod…", symbol: "plus.square.on.square", height: 50,
@@ -187,7 +198,7 @@ struct ModsSheet: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(mod.name).font(Theme.body(15, .semibold)).foregroundStyle(Theme.text)
-                            if mod.exefsFiles > 0 || !mod.patches.isEmpty { typePill("Code", tint: gameAccent) }
+                            if hasCode(mod) { typePill("Code", tint: gameAccent) }
                             if mod.cheatFiles > 0 || !mod.cheats.isEmpty { typePill("Cheat", tint: Theme.warn) }
                             if mod.romfsFiles > 0 { typePill("RomFS", tint: Theme.ok) }
                         }
@@ -198,12 +209,13 @@ struct ModsSheet: View {
                     }
                 }
                 .toggleStyle(SwitchToggleStyle(tint: gameAccent))
+                .disabled(codeLocked && hasCode(mod))
                 .accessibilityIdentifier("mod-switch-\(index)")
             }
             ForEach(Array(mod.patches.enumerated()), id: \.element.id) { j, p in
                 switchRow(String(localized: "Patch : \(p.name)"), subtitle: nil, on: p.on, id: "patch-switch-\(index)-\(j)") { on in
                     apply("patch", mod, p.name, on, label: "\(mod.name), patch « \(p.name) » \(on ? "activé" : "désactivé")")
-                }.padding(.leading, 12)
+                }.padding(.leading, 12).disabled(codeLocked)
             }
             ForEach(Array(mod.cheats.enumerated()), id: \.element.id) { j, c in
                 switchRow(String(localized: "Cheat : \(c.name)"), subtitle: nil, on: c.on, id: "cheat-switch-\(index)-\(j)") { on in
@@ -213,39 +225,50 @@ struct ModsSheet: View {
             Divider().overlay(Theme.line)
             HStack {
                 Spacer()
+                let cannotDelete = ModsReportLogic.deleteDisabled(exportedPlayer: ExportedGame.isPlayer, hasCode: hasCode(mod))
                 Button { deleting = mod } label: {
-                    Label("Supprimer", systemImage: "trash").font(Theme.body(12, .semibold)).foregroundStyle(Theme.error)
+                    Label("Supprimer", systemImage: "trash")
+                        .font(Theme.body(12, .semibold))
+                        .foregroundStyle(cannotDelete ? Theme.dim : Theme.error)
                 }
-                .buttonStyle(.plain).accessibilityIdentifier("mod-delete-\(index)")
+                .buttonStyle(.plain)
+                .disabled(cannotDelete)
+                .accessibilityIdentifier("mod-delete-\(index)")
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
 
-    /// What the last build (patch conflicts) and the last start (cheats moved onto this build) said about this mod.
+    /// What the last build (patches left out, patch conflicts) and the last start (cheats moved onto this build) said about this mod.
     @ViewBuilder private func reportNotes(_ mod: Mods.Mod) -> some View {
+        switch unappliedNotes[mod.name] {
+        case .otherBuild:
+            note("exclamationmark.triangle", tint: Theme.warn,
+                 String(localized: "Patch de code fait pour une autre version du jeu : non appliqué"))
+        case .otherProgram:
+            note("exclamationmark.triangle", tint: Theme.warn,
+                 String(localized: "Patch d'un des jeux de la collection : pas encore pris en charge"))
+        case nil:
+            EmptyView()
+        }
         if let c = cheatNotes[mod.name] {
             if c.relocatedFiles > 0 {
                 note("arrow.triangle.2.circlepath", tint: Theme.ok,
-                     String(localized: "Cheats adaptés à ta version du jeu (\(c.relocatedFiles) fichier(s))"))
+                     c.relocatedFiles == 1 ? String(localized: "Cheats adaptés à ta version du jeu (1 fichier)") : String(localized: "Cheats adaptés à ta version du jeu (\(c.relocatedFiles) fichiers)"))
             }
             if c.setAside > 0 {
                 note("exclamationmark.triangle", tint: Theme.warn,
-                     String(localized: "\(c.setAside) cheat(s) mis de côté : leur code n'a pas été retrouvé dans ta version"))
+                     c.setAside == 1 ? String(localized: "1 cheat mis de côté : son code n'a pas été retrouvé dans ta version") : String(localized: "\(c.setAside) cheats mis de côté : leur code n'a pas été retrouvé dans ta version"))
             }
             if c.otherBuild > 0 {
                 note("info.circle", tint: Theme.muted,
-                     String(localized: "\(c.otherBuild) fichier(s) pour une autre version ignoré(s) : celui de ta version est utilisé"))
+                     c.otherBuild == 1 ? String(localized: "1 fichier pour une autre version ignoré : celui de ta version est utilisé") : String(localized: "\(c.otherBuild) fichiers pour une autre version ignorés : celui de ta version est utilisé"))
             }
             if c.noReference > 0 {
                 note("exclamationmark.triangle", tint: Theme.warn,
-                     String(localized: "\(c.noReference) fichier(s) de cheats pour une autre version, inutilisable(s) ici"))
+                     c.noReference == 1 ? String(localized: "1 fichier de cheats pour une autre version, inutilisable ici") : String(localized: "\(c.noReference) fichiers de cheats pour une autre version, inutilisables ici"))
             }
         }
         // the report is from the last build: a mod disabled or deleted since then collides with nothing
@@ -257,6 +280,15 @@ struct ModsSheet: View {
             } else {
                 note("arrow.left.arrow.right", tint: Theme.error,
                      String(localized: "Conflit avec « \(c.other) » : ses patchs écrasent une partie de ce mod"))
+            }
+        }
+        ForEach((fileConflictNotes[mod.name] ?? []).filter { live.contains($0.other) }, id: \.other) { c in
+            if c.wins {
+                note("arrow.left.arrow.right", tint: Theme.warn,
+                     String(localized: "Conflit de fichiers avec « \(c.other) » (\(c.count)) : ce mod l'emporte (ex. \(c.sample))."))
+            } else {
+                note("arrow.left.arrow.right", tint: Theme.error,
+                     String(localized: "Conflit de fichiers avec « \(c.other) » (\(c.count)) : l'autre mod l'emporte sur ces fichiers (ex. \(c.sample))."))
             }
         }
     }
@@ -300,6 +332,16 @@ struct ModsSheet: View {
         let read = { (name: String) in (try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)) ?? "" }
         cheatNotes = ModsReportLogic.cheats(tsv: read("cheats-report.tsv"))
         conflictNotes = ModsReportLogic.conflicts(tsv: read("mods-conflicts.tsv"))
+        // the report is the last build's: while another one is due, a mod may have been replaced since
+        unappliedNotes = changed ? [:] : ModsReportLogic.unapplied(tsv: read("mods-unapplied.tsv"))
+        // RomFS/AOC overlays apply without rebuild, so compute file collisions live off the main thread
+        fileConflictTurn += 1
+        let turn = fileConflictTurn, tid = titleId
+        Task {
+            let live = await Task.detached(priority: .userInitiated) { Mods.fileConflicts(titleId: tid) }.value
+            guard turn == fileConflictTurn else { return }
+            fileConflictNotes = live
+        }
     }
 
     private func apply(_ kind: String, _ mod: Mods.Mod, _ name: String?, _ on: Bool, label: String) {

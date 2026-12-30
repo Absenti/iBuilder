@@ -1,8 +1,16 @@
 # Third-party notices
 
-iBuilderNX's own code is under the MIT license (see [LICENSE](LICENSE)). This file lists what else the project uses or
+iBuilderNX is free software: copyright (C) 2026 Absenti and contributors, under the GNU General Public License, version 3 or
+(at your option) any later version (see [LICENSE](LICENSE)). It comes with no warranty. The source of every published app is at
+<https://github.com/Absenti/iBuilder>, under the tag of its version. Up to 0.2.7 the project's own code was offered under the MIT
+license: what was contributed then keeps that notice (`licenses/ibuildernx-mit.txt`). The license changed because of the built-in
+Oodle decoder (section 4). Every other component below keeps its own license, all of them compatible with this one. This file lists what else the project uses or
 embeds, what for, and under which license. It is not legal advice: each upstream's own license text is authoritative.
 Where this repository cannot verify a license, the line says **check upstream** instead of guessing.
+
+The texts themselves are in [`licenses/`](licenses/) (`components.tsv` is the list; `scripts/licenses.py collect` copies them from the sources
+the app is built from). They travel in the app with this file (`Licenses/`, shown in Réglages › Licences) and in every game it exports;
+`scripts/verify-ipa.sh` and `scripts/verify-export-ipa.sh` fail when one is missing.
 
 ## What is NOT in this repository, and never will be
 
@@ -17,22 +25,23 @@ Where this repository cannot verify a license, the line says **check upstream** 
 
 The engine is third-party. Its source is **not** in this repository: the app embeds a prebuilt, loadable build of it (the
 "host", `host-prebuilt.dylib` in the IPA) to which the user's game is attached on the phone.
-`scripts/build-host.sh` (and `scripts/build-host-next.sh` for the next engine base) rebuilds that host from an engine
+`scripts/build-host.sh` rebuilds that host from an engine
 checkout given as an input.
 
 | Component | Author | License | What it is used for here |
 |---|---|---|---|
 | nxnative (<https://github.com/seedds/nxnative>) | seedds | MIT, Copyright (c) 2026 seedds | The engine: ARM64 host, HLE services and the Metal graphics layer. Verified from the LICENSE file of the pinned engine tree. |
 | NX2Apple (<https://github.com/LNPANDY/NX2Apple>) | LNPANDY and contributors | MIT (its license names seedds, jhaizhou, LNPANDY and NX2Apple contributors) | The pinned engine tree is nxnative plus NX2Apple's patch queue. |
-| `engine-patches/*.patch` | upstream authors where a header names an upstream commit; this project otherwise | MIT; each header names its origin (`Upstream:` / `Source:` / `Origin:`), the author and the license | Patches applied to the engine tree by `scripts/build-host.sh` (the frozen, shipped series). The attribution lines of every upstream patch are kept as the license asks. |
-| `engine-patches-next/` (`*.patch`, `base/`, `host/`, `load/`) | as `engine-patches/`: each re-cut patch keeps the header of the shipped patch it comes from | MIT, as `engine-patches/` | The same series re-cut for the next engine base (`IBUILDER_ENGINE_NEXT=1`, `scripts/build-host-next.sh`, `scripts/make-next-base.sh`). |
+| `engine-patches/*.patch` | upstream authors where a header names an upstream commit; this project otherwise | MIT; each header names its origin (`Upstream:` / `Source:` / `Origin:`), the author and the license | Patches applied to the previous engine base (`IBUILDER_ENGINE_NEXT=0`, frozen series). The attribution lines of every upstream patch are kept as the license asks. |
+| `engine-patches-next/` (`*.patch`, `base/`, `host/`, `load/`) | as `engine-patches/`: each re-cut patch keeps the header of the shipped patch it comes from | MIT, as `engine-patches/` | The default shipped patch series (`IBUILDER_ENGINE_NEXT=1`, `scripts/build-host.sh`, `scripts/make-next-base.sh`). |
 | mianmuhammadse/nxnative, branch `no-bc` (<https://github.com/mianmuhammadse/nxnative/tree/no-bc>), a community fork of nxnative | Mian Muhammad | MIT, Copyright (c) 2026 seedds (the fork keeps nxnative's LICENSE) | Ported in `engine-patches/0510` (GPU decode of BC textures at upload, the no-BC path on by itself), `0511` (BC1-3 stored as ASTC 4x4: the transcoder `bc2astc_body.inc` / `bc2astc_core.h` / `bc2astc_msl.h` / `nvn_bc2astc.c`, the Metal kernel and the fork's tests, copied unchanged) and `0512` (memory-pressure response, adapted). Each header names the fork's commits. |
 | cheemu21/kid-with-sword-remake, branch `L` (<https://github.com/cheemu21/kid-with-sword-remake>), a community fork of nxnative | cheemu21, patpat, David Lepe | MIT, Copyright (c) 2026 seedds and contributors (nxnative's LICENSE; the fork is MIT too) | Ported in `engine-patches/0500` to `0505`, their re-cuts in `engine-patches-next/` (`0500`, `0502` to `0505`), and in `engine-patches-next/base/0203` (reached through dsi-hub/nxnative's HookLink). Each header names the fork's commits and their authors. |
 
 Parts of the engine tree that the engine's own documentation (`dm/third_party/README.md` of the pinned tree) lists as used
-by the host: dav1d (BSD-2-Clause), libvpx (BSD-3-Clause, with its patent grant), stb_vorbis (MIT or public domain),
-bcdec (MIT or Unlicense), Vulkan-Headers (Apache-2.0 or MIT), code adapted from MacNativeGames (MIT), a texture layout
-algorithm ported from deko3d (zlib license). Which of them end up in the host binary you use: **check upstream**.
+by the host: dav1d (BSD-2-Clause), libvpx (BSD-3-Clause, with its patent grant), Opus (BSD-3-Clause), stb_vorbis (MIT or public domain),
+bcdec (MIT or Unlicense), SPIRV-Cross (Apache-2.0), Vulkan-Headers (Apache-2.0 or MIT), code adapted from MacNativeGames (MIT), a texture layout
+algorithm ported from deko3d (zlib license), the NVN names of `nvn.h` (MIT, h1k421) and the Steam controller's messages adapted from SDL (zlib
+license). Which of them end up in the host binary you use: **check upstream**.
 
 ## 2. The app and what remains of `app/`
 
@@ -44,14 +53,13 @@ LibHac or SSH.NET is bundled.
 | Component | License | What it is used for here |
 |---|---|---|
 | Ryujinx 1.3.2 (`Ryujinx.Graphics.Shader`, `Spv.Generator`), Ryujinx Team and Contributors | MIT (the LICENSE file of the engine's `dm/third_party/ryujinx`) | The Switch-to-SPIR-V shader translator `dmsh_xlate`, copied from the engine tree (with the engine's local changes listed in that folder's README) by `scripts/build-shader-bridge.sh` and published as `RyujinxShaderBridge.framework` (`shader-bridge/`). `shader-bridge/src/*.cs`, including `XlateCommonShim.cs` (a small stand-in for one `Ryujinx.Common` class), is written in this project |
-| .NET NativeAOT runtime pack (Microsoft) | MIT. The runtime pack carries its own third-party notices: **check upstream** for the exact file of your SDK version | The ahead-of-time runtime linked into `RyujinxShaderBridge.framework` |
+| .NET NativeAOT runtime pack (Microsoft) | MIT. The runtime pack (9.0.23) carries its own third-party notices, copied with its license | The ahead-of-time runtime linked into `RyujinxShaderBridge.framework` |
 | DM Sans and Outfit (`ios-app/HyperCore/Fonts/`) | SIL Open Font License 1.1 (`OFL-DMSans.txt`, `OFL-Outfit.txt`, next to the fonts) | The app's interface typefaces |
 
-What remains of `app/` is this project's own code and data, under the repository's MIT license (Copyright (c) 2026
-Absenti, see [LICENSE](LICENSE)):
+What remains of `app/` is this project's own code and data, under the repository's license (see [LICENSE](LICENSE)):
 
-* `app/gameapp_shim_rust.c` and `app/c/` (`inapp_shim.cpp`, `spvc_cli.c`, `glslang_cli.cpp`, `nsz_decompress.c`,
-  `stdzstd.c`): the C/C++ shim that `scripts/build-app.sh` compiles with the native libraries of section 3 into
+* `app/gameapp_shim_rust.c` and `app/c/` (`inapp_shim.cpp`, `spvc_cli.c`, `glslang_cli.cpp`):
+  the C/C++ shim that `scripts/build-app.sh` compiles with the native libraries of section 3 into
   `libgameappshim_rust.a`, which the app links; `app/c/test/` holds its tests (CI job `c-tests`);
 * `app/inputs.tsv`: the pins of those native build inputs;
 * `app/game-tables/`: per-game tables that `scripts/bundle-data.sh` copies into the app;
@@ -62,19 +70,15 @@ Absenti, see [LICENSE](LICENSE)):
 | Component | License | What it is used for here |
 |---|---|---|
 | zsign (zhlynn), a locally patched copy | MIT (the LICENSE file of the pinned copy) | Signs what the app builds, in process (`app/c/inapp_shim.cpp` is this project's adapter) |
-| OpenSSL, as the OpenSSL-Universal xcframework | Apache-2.0 for OpenSSL 3.x (older versions: the OpenSSL and SSLeay licenses); the version inside the pinned xcframework: **check upstream** | Cryptography for zsign, embedded as `OpenSSL.framework` |
-| zlib / minizip | zlib license: **check upstream** for the copy the build uses | Dependencies of zsign |
-| SPIRV-Cross (Khronos), pinned `f11ba9f` | Apache-2.0 (the LICENSE file of the pinned copy; its `LICENSES` folder also lists the Khronos free-use license, MIT and CC-BY-4.0 for some files) | SPIR-V to Metal Shading Language; static library driven in process by `app/c/spvc_cli.c` |
-| zstd (Meta) | BSD-3-Clause option (zstd is dual-licensed BSD / GPL-2.0; the BSD option is the one used) | Standard zstd decoder (`app/c/stdzstd.c`) for Switch 2 packages |
+| OpenSSL, as the OpenSSL-Universal xcframework | Apache-2.0 for OpenSSL 3.x (older versions: the OpenSSL and SSLeay licenses); the pinned xcframework holds 3.6.5 (`opensslv.h`) | Cryptography for zsign, embedded as `OpenSSL.framework` |
+| zlib 1.3.1 / minizip 1.1 | zlib license (the headers of the copies in zsign's `third-party/`) | Dependencies of zsign |
+| SPIRV-Cross (Khronos), pinned `41c2648c` | Apache-2.0 (the LICENSE file of the pinned copy; its `LICENSES` folder also lists the Khronos free-use license, MIT and CC-BY-4.0 for some files) | SPIR-V to Metal Shading Language; static library driven in process by `app/c/spvc_cli.c` |
 | glslang (Khronos), release 16.6.0, commit `e1b562a8` (`scripts/build-glslang.sh` fetches the release tarball, sha256 pinned there, into `target/`) | Read from the pinned copy's `LICENSE.txt`, `REUSE.toml` and `LICENSES/`: BSD-3-Clause (most of glslang proper), BSD-2-Clause, MIT, MIT-Khronos-old (`gl_types.h`, the SPIR-V headers), Apache-2.0 (`SPIRV/bitutils.h`, `SPIRV/hex_float.h`); the preprocessor (`MachineIndependent/preprocessor/Pp*.cpp`) also carries NVIDIA's 2002 notice (`AML-glslang`: use and redistribution allowed with the notice kept); the generated grammar `MachineIndependent/glslang_tab.cpp` is GNU Bison 3.8.2 output, GPL-3.0-or-later WITH Bison-exception-2.2, whose exception allows distributing it in a larger work under other terms (it is not a parser generator). Built without HLSL, SPIRV-Tools and the external folder | Compiles an OpenGL game's GLSL to SPIR-V (`glslangValidator`'s subset); static library driven in process by `app/c/glslang_cli.cpp` (no process is started) |
-
-`app/c/nsz_decompress.c` is this project's own converter from NSZ back to NSP, written from the NCZ layout that the
-`nsz` tool defines (as its header says).
 
 ## 4. Rust dependencies
 
-The 31 workspace crates are this project's own code, except the two vendored decoders below. 27 are MIT
-(`license.workspace = true`); `hc-keys` is `MIT OR Apache-2.0`; `crates/ibuilder-lzham` is `Unlicense` and vendors
+The 33 workspace crates are this project's own code, except the two vendored decoders below. They are
+GPL-3.0-or-later (`license.workspace = true`); `hc-keys` is `MIT OR Apache-2.0`; `crates/ibuilder-lzham` is `Unlicense` and vendors
 LZHAM's decompressor (`crates/ibuilder-lzham/vendor/`, Rich Geldreich, released to the public domain: see `vendor/LICENSE`).
 
 The built-in Oodle / LZ5 decoder of stage 3 (`crates/ibuilder-shadersplit/src/builtin_oodle.rs`, tried before the game's
@@ -83,10 +87,12 @@ own decoder) uses two vendored decoders:
 * `crates/ibuilder-lz5`: LZ5 2.0.1 (<https://github.com/inikep/lz5>, branch `lz5_v2.0`), Przemyslaw Skibinski and
   Yann Collet, BSD-2-Clause (`vendor/LICENSE`; its FSE / Huff0 entropy coder is BSD-2-Clause too). Files unchanged, symbols
   renamed through a prefix header (`vendor/README.md`).
-* `crates/ibuilder-ooz`: oozextract 0.5.7 (<https://github.com/lvlvllvlvllvlvl/oozextract>), published on crates.io under
-  MIT, with its panics turned into errors (`README.md`). **Check upstream:** oozextract describes itself as a port of
-  powzix/ooz (<https://github.com/powzix/ooz>), whose sources are GPL-3.0-or-later; whether the port is a derived work
-  under that license is not settled by this repository.
+* `crates/ibuilder-ooz`: oozextract 0.5.7 (<https://github.com/lvlvllvlvllvlvl/oozextract>), with its panics turned into
+  errors (`README.md`). Its package declares MIT without a license text, but it describes itself as a port of powzix/ooz
+  (<https://github.com/powzix/ooz>, Copyright (C) 2016 Powzix), whose sources are GPL-3.0-or-later: it is used under that
+  license, and the app as a whole is released under it.
+
+`crates/ibuilder-glvk/src/smolv.rs` is a Rust port of SMOL-V's decoder (<https://github.com/aras-p/smol-v>, Aras Pranckevičius, MIT or public domain).
 
 The other compression wrappers (`crates/ibuilder-shadersplit/src/codecs.rs`) are this project's own code, except Brotli
 (`brotli-decompressor`) and XZ (`lzma-rs`), in the table below. The LZ2K decoder is written from the specification of
@@ -118,17 +124,17 @@ for UEFI or `wasi`). Run the same command again to regenerate it; a dependency u
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 1 | wasi (WASI targets only) |
 | `BSD-3-Clause AND BSD-2-Clause` | 1 | zstd-sys (bundles the zstd C library) |
 
-**Copyleft check.** No expression is GPL, AGPL or MPL (see the oozextract caveat above for `crates/ibuilder-ooz`). The only LGPL mention is `r-efi`'s third option; it is
+**Copyleft check.** No crates.io dependency is GPL, AGPL or MPL; the vendored `crates/ibuilder-ooz` is GPL-3.0-or-later (above). The only LGPL mention is `r-efi`'s third option; it is
 offered next to MIT and Apache-2.0, and `r-efi` is not in the dependency graph of `aarch64-apple-darwin` or
 `aarch64-apple-ios` anyway. Every expression offers a permissive option.
 
 `capstone-sys` (MIT, the Rust binding) compiles the bundled Capstone C library (BSD-3-Clause; its LLVM-derived files
 carry the University of Illinois/NCSA license, see `LICENSE.TXT` and `LICENSE_LLVM.TXT` in the crate). `zstd-sys`
-compiles the zstd C library (BSD).
+compiles the zstd C library (Meta; dual-licensed BSD / GPL-2.0, the BSD option is the one used).
 
 ### 4b. The SFTP client (`crates/ibuilder-sftp`, Réglages › Sources › NAS)
 
-`ibuilder-sftp` is MIT like the other workspace crates. It depends on **russh 0.66** (with `russh-cryptovec`, `russh-util`) and
+`ibuilder-sftp` is GPL-3.0-or-later like the other workspace crates. It depends on **russh 0.66** (with `russh-cryptovec`, `russh-util`) and
 **russh-sftp 4** (Apache-2.0, <https://github.com/warp-tech/russh>, <https://github.com/AspectUnk/russh-sftp>), pure Rust,
 built with the `ring` backend (`default-features = false`, features `ring`, `flate2` and the optional algorithms listed in its `Cargo.toml`: the default `aws-lc-rs` backend
 needs cmake and a C++ toolchain). No system SSH library is linked. Apache-2.0 asks that its license text and notices travel
@@ -166,8 +172,7 @@ Consequences:
 1. A **private build** whose stand-ins come from the engine's defaults embeds fonts derived from proprietary ones. It is
    for the person who built it, on their own phone. It must **never be redistributed**, and neither must an IPA exported
    from it.
-2. No release IPA has been published yet. A **published release IPA** must take its stand-ins from
-   `FONT_STANDINS_DIR` filled by `scripts/make-free-fonts.py` from a freely licensed font, and `LICENSE-FONTS.txt`
+2. A **published release IPA** must take its stand-ins from `FONT_STANDINS_DIR` filled by `scripts/make-free-fonts.py` from a freely licensed font, and `LICENSE-FONTS.txt`
    travels with them.
 
 ## 6. AIR Bitcode & Metallib Writer (`crates/ibuilder-air/vendor/spirv2air/`)

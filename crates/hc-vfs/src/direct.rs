@@ -1,12 +1,9 @@
 //! DirectArchive for `.nsp` / `.xci` (and `.nsz` / `.xcz` when random access is possible): the
 //! programme's RomFS **read in place**, at any offset, never extracted.
 //!
-//! A `.nup` stores its files raw, so a guest read can be a `pread` on the container
-//! (`ibuilder-nup`'s `DMSRC001`).  An NCA cannot: its RomFS is AES-128-CTR, often LZ4-stored
-//! (`CompressionInfo`), may be sparse, and an update superposes it on its base through CTR-Ex and
-//! an indirect tree.  All of that is already decoded by [`crate::extract`] for the full extraction;
-//! [`DirectRomFs`] serves the **same logical byte stream** ([`crate::extract::LogicalRomFs`], built
-//! by the same chooser and the same readers) to concurrent random reads:
+//! An NCA's RomFS is AES-128-CTR, often LZ4-stored, may be sparse, and an update superposes it on
+//! its base. [`DirectRomFs`] serves the **same logical byte stream** as the full extraction
+//! ([`crate::extract::LogicalRomFs`], the same chooser and readers) to concurrent random reads:
 //!
 //! ```text
 //!   read_at(off, len) ──► blocks of `Config::block` bytes ──► cache hit?  copy
@@ -15,29 +12,20 @@
 //!                                                              block, inserts it, wakes readers
 //! ```
 //!
-//! # Why worker threads
+//! Why worker threads: the decoders borrow their `File` (`Image<'a>`) and some are not `Sync`, so
+//! each worker opens the container itself and keeps its file and its stream on its own stack. A
+//! solid `.ncz` (a backward seek restarts decompression from the start) gets one worker, and is
+//! refused outright unless [`Config::allow_solid_ncz`].
 //!
-//! The decoders borrow their `File` (`Image<'a>`) and some are not `Sync` (a sparse section reads
-//! through a `Box<dyn ReadAt>`).  Rather than change them, each worker opens the container itself
-//! and keeps its file and its stream on its own stack for its whole life; the mount only exchanges
-//! block numbers and decoded blocks with them.  `Config::workers` workers decode in parallel; a
-//! solid `.ncz` (one zstd stream: a backward seek restarts decompression from the start) gets one,
-//! and is refused outright unless [`Config::allow_solid_ncz`] says otherwise — a game's random
-//! reads would each cost seconds.
+//! The cache is an LRU of `Config::cache_blocks` decoded blocks, shared by all readers; a block
+//! being decoded is marked in flight, so two readers that miss it wait for one decode. The
+//! decompressed blocks of an `NCZBLOCK` `.ncz` are shared too ([`crate::ncz::SharedBlocks`]). A
+//! sequential read asks for the next [`Config::readahead`] blocks ahead of time. The caller's
+//! buffer is filled by `memcpy`, never by a system call (the 64 KiB bounce rule of
+//! `contracts/hyper_abi.h`, seam 1).
 //!
-//! # The cache
-//!
-//! An LRU of `Config::cache_blocks` decoded blocks, shared by all readers.  A block being decoded
-//! is marked in flight, so two readers that miss the same block wait for one decode.  A read that
-//! continues the previous one asks for the next [`Config::readahead`] blocks ahead of time.  The
-//! caller's buffer is filled by `memcpy` from decoded blocks, never by a system call: the guest
-//! buffer is never handed to `pread` (the 64 KiB bounce rule of `contracts/hyper_abi.h`, seam 1).
-//!
-//! # Keys
-//!
-//! The caller passes the parsed `prod.keys` once ([`DirectRomFs::open`]); they stay in this
-//! process's Rust heap and are never logged, never written to a descriptor, never handed to the
-//! engine.
+//! The keys passed to [`DirectRomFs::open`] stay in this process's Rust heap: never logged, never
+//! written to a descriptor, never handed to the engine.
 
 #![deny(unsafe_code)]
 
@@ -51,6 +39,7 @@ use std::thread::JoinHandle;
 use hc_keys::Keys;
 
 use crate::extract::{self, LogicalRomFs, LogicalSource, Opened, Options};
+use crate::ncz::SharedBlocks;
 
 /// What to mount: the container, and the one holding the update when the image is a base + update
 /// merge (the same path for a SuperXCI that carries both).
@@ -104,11 +93,9 @@ pub struct Config {
     pub readahead: usize,
     /// Mount a `.ncz` whose body is one solid zstd stream anyway (tests, measurements).
     pub allow_solid_ncz: bool,
-    /// Mount an `NCZBLOCK` `.ncz` that sits in an envelope no real file has exercised: the
-    /// XCI/HFS0 of an `.xcz` ([`crate::ncz::Error::UntestedNczBlockEnvelope`]).  A `.nsz`
-    /// (PFS0) mounts without it, the block stream being proven on a real `nsz -C -B` file.  Off by
-    /// default, like [`extract::Options::allow_untested_ncz_envelope`];
-    /// `HC_VFS_ALLOW_UNTESTED_NCZBLOCK=1` also opens it, read by the extractor's own gate.
+    /// Mount an `NCZBLOCK` `.ncz` in the envelope no real file has exercised, the XCI/HFS0 of an
+    /// `.xcz` ([`crate::ncz::Error::UntestedNczBlockEnvelope`]). Off by default, as
+    /// [`extract::Options::allow_untested_ncz_envelope`], whose environment switch opens it too.
     pub allow_untested_ncz_envelope: bool,
 }
 
@@ -199,7 +186,7 @@ struct State {
     small: VecDeque<u64>,
     main: VecDeque<u64>,
     cap: usize,
-    /// a ceiling a memory warning ([`DirectRomFs::trim_cache`]) set: `set_cache_cap` may lower the cap under it but never raise it over it, until the hold expires or [`DirectRomFs::lift_cache_ceiling`]
+    /// a ceiling a memory warning ([`DirectRomFs::trim_cache`]) set: `set_cache_cap` may lower the cap under it but never raise it over it, until the hold expires
     ceiling: Option<(usize, std::time::Instant)>,
     inflight: HashSet<u64>,
     failed: HashMap<u64, String>,
@@ -304,6 +291,8 @@ struct Shared {
     cap: std::sync::atomic::AtomicUsize,
     ready: Condvar,
     counters: Counters,
+    /// The `NCZBLOCK` blocks the workers decompressed, when there is more than one worker.
+    ncz_blocks: Arc<SharedBlocks>,
 }
 
 impl Shared {
@@ -449,6 +438,10 @@ fn worker(
         },
         _ => None,
     };
+    base.share_ncz_blocks(&shared.ncz_blocks, 0);
+    if let Some(o) = &other {
+        o.share_ncz_blocks(&shared.ncz_blocks, 1);
+    }
     let stream: Result<LogicalRomFs<'_>, extract::Error> = match &spec.update {
         None if spec.aoc.is_some() => {
             extract::logical_aoc_romfs(&base, &keys, &opts, spec.aoc.unwrap_or_default())
@@ -542,6 +535,7 @@ impl DirectRomFs {
             cap: std::sync::atomic::AtomicUsize::new(cfg.cache_blocks),
             ready: Condvar::new(),
             counters: Counters::default(),
+            ncz_blocks: Arc::default(),
         });
         let (tx, rx) = mpsc::channel::<u64>();
         let rx = Arc::new(Mutex::new(rx));
@@ -608,6 +602,11 @@ impl DirectRomFs {
         } else {
             cfg.workers.max(1)
         };
+        // One worker has nobody to share with and keeps its private caches (a solid stream's case).
+        // No job has been sent yet, so every decode sees this.
+        if count > 1 {
+            shared.ncz_blocks.set_readers(count);
+        }
         let mut pending = Vec::new();
         for k in 1..count {
             match spawn(&mut handles, k) {
@@ -678,7 +677,7 @@ impl DirectRomFs {
     }
 
     /// Adjusts the maximum cached block count dynamically (for memory-pressure adaptation). A ceiling a [`trim_cache`](Self::trim_cache) set holds it: the cap goes no higher than that
-    /// until the hold ([`CACHE_CEILING_HOLD`]) has passed or the ceiling is lifted.
+    /// until the hold ([`CACHE_CEILING_HOLD`]) has passed.
     pub fn set_cache_cap(&self, blocks: usize) {
         self.set_cache_cap_at(blocks, std::time::Instant::now());
     }
@@ -704,12 +703,6 @@ impl DirectRomFs {
         self.shared.cap.load(Ordering::Relaxed)
     }
 
-    /// Lifts the ceiling a memory warning set (the pressure is over): the next `set_cache_cap` may raise the cap again.
-    pub fn lift_cache_ceiling(&self) {
-        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.ceiling = None;
-    }
-
     /// Evicts cold blocks down to `target_blocks` immediately (e.g. on iOS memory warning) and
     /// clamps `cap` so the next reads do not immediately refill past it. The clamp is a ceiling that
     /// stays: the adaptive `set_cache_cap` that runs every few reads cannot undo it until the hold has passed.
@@ -720,7 +713,8 @@ impl DirectRomFs {
         st.ceiling = Some((cap, std::time::Instant::now()));
         self.shared.cap.store(cap, Ordering::Relaxed);
         let freed = st.evict_to(target_blocks);
-        freed as u64 * self.block
+        drop(st); // the workers' lock is not held while the other cache's is taken
+        freed as u64 * self.block + self.shared.ncz_blocks.clear()
     }
 
     fn send(&self, block: u64) -> Result<(), Error> {
@@ -1468,18 +1462,10 @@ mod tests {
         );
         m.set_cache_cap(2);
         assert_eq!(m.cache_cap(), 4, "and the floor is 4");
-        // ... until the hold has passed ...
+        // ... until the hold has passed
         let later = std::time::Instant::now() + CACHE_CEILING_HOLD;
         m.set_cache_cap_at(256, later);
         assert_eq!(m.cache_cap(), 256);
-        // ... or the pressure is cleared
-        m.trim_cache(6);
-        assert_eq!(m.cache_cap(), 6);
-        m.set_cache_cap(64);
-        assert_eq!(m.cache_cap(), 6);
-        m.lift_cache_ceiling();
-        m.set_cache_cap(64);
-        assert_eq!(m.cache_cap(), 64);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1507,6 +1493,182 @@ mod tests {
         )
         .unwrap();
         (m, image, dir)
+    }
+
+    /// A `.nsz` in `NCZBLOCK` blocks of 64 KiB, its big file compressible so that blocks are real
+    /// zstd frames; `damage` makes that block of the stream one that does not decode.
+    fn block_nsz(tag: &str, damage: Option<usize>) -> (Spec, Vec<u8>, PathBuf) {
+        let dir = tmpdir(tag);
+        let data: Vec<u8> = g::pattern(9, 3 << 20).iter().map(|b| b & 15).collect();
+        let image = g::romfs(&[("big.bin", data)], &[]);
+        let nca = g::program_nca_for_ncz(g::exefs(b"MAIN"), &image);
+        let mut ncz = g::ncz(&nca, Some(16));
+        if let Some(k) = damage {
+            let at = ncz.windows(8).position(|w| w == b"NCZBLOCK").unwrap();
+            let n = u32::from_le_bytes(ncz[at + 12..at + 16].try_into().unwrap()) as usize;
+            let size = |i: usize| {
+                let p = at + 24 + 4 * i;
+                u32::from_le_bytes(ncz[p..p + 4].try_into().unwrap()) as usize
+            };
+            assert!(size(k) < 1 << 16, "a compressed block");
+            let data_at = at + 24 + 4 * n + (0..k).map(size).sum::<usize>();
+            ncz[data_at..data_at + 4].fill(0); // the frame's magic
+        }
+        let nsz = dir.join("g.nsz");
+        fs::write(&nsz, g::pfs0(&[("prog.ncz", ncz)])).unwrap();
+        let spec = Spec {
+            container: nsz,
+            update: None,
+            aoc: None,
+            title: None,
+        };
+        (spec, image, dir)
+    }
+
+    fn four_workers() -> Config {
+        Config {
+            workers: 4,
+            block: 16 << 10,
+            cache_blocks: 32,
+            readahead: 4,
+            ..Config::default()
+        }
+    }
+
+    /// Four jobs under one `NCZBLOCK` block go to four workers: the block is inflated once, and the
+    /// bytes are the image's, read in order, at random from several threads, and when the mount is
+    /// dropped with blocks still asked ahead.
+    #[test]
+    fn the_workers_of_a_mount_inflate_an_ncz_block_once() {
+        let (spec, image, dir) = block_nsz("once", None);
+        let m = DirectRomFs::open_with(&spec, keys(), four_workers(), None).unwrap();
+        let mut buf = vec![0u8; 16 << 10];
+        let mut at = 0usize;
+        while at < image.len() {
+            let n = m.read_at(at as u64, &mut buf).unwrap();
+            assert_eq!(&buf[..n], &image[at..at + n]);
+            at += n;
+        }
+        let inflated = m.shared.ncz_blocks.inflated.load(Ordering::Relaxed);
+        let blocks = (image.len() as u64).div_ceil(1 << 16) + 2;
+        assert!(
+            inflated > 0 && inflated <= blocks,
+            "{inflated} inflated for {blocks} blocks"
+        );
+        drop(m);
+
+        let want = dir.join("image.img");
+        fs::write(&want, &image).unwrap();
+        drop(check_against_extraction(&spec, &want, four_workers()));
+
+        let m = DirectRomFs::open_with(&spec, keys(), four_workers(), None).unwrap();
+        for i in 0..4u64 {
+            m.read_at(i * 4096, &mut buf[..4096]).unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(m);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the drop joins every worker");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A memory warning lets go of the decompressed `NCZBLOCK` blocks too, and counts them; the reads that follow inflate them again and give the same bytes, also
+    /// while other threads are reading.
+    #[test]
+    fn a_trim_lets_go_of_the_shared_ncz_blocks_under_readers() {
+        let (spec, image, dir) = block_nsz("trim", None);
+        let m = Arc::new(DirectRomFs::open_with(&spec, keys(), four_workers(), None).unwrap());
+        let image = Arc::new(image);
+        let read = |at: usize| {
+            let mut b = vec![0u8; 16 << 10];
+            let n = m.read_at(at as u64, &mut b).unwrap();
+            assert!(b[..n] == image[at..at + n], "{at}");
+        };
+        let inflated = || m.shared.ncz_blocks.inflated.load(Ordering::Relaxed);
+        for at in (0..image.len()).step_by(16 << 10) {
+            read(at);
+        }
+        // more than the mount's own cache holds (32 blocks of 16 KiB): the blocks of 64 KiB are counted
+        let freed = m.trim_cache(0);
+        assert!(freed > 32 * (16 << 10), "{freed}");
+        assert_eq!(m.trim_cache(0), 0, "nothing is left to give back");
+        let before = inflated();
+        read(image.len() - (16 << 10));
+        assert!(inflated() > before, "the block was still held");
+
+        let (tx, rx) = mpsc::channel();
+        for t in 0..4usize {
+            let (m, image, tx) = (m.clone(), image.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let mut b = vec![0u8; 16 << 10];
+                let reads = image.len().div_ceil(b.len());
+                for i in 0..4 * reads {
+                    let at = ((i + t * 7) % reads) * b.len();
+                    let n = m.read_at(at as u64, &mut b).unwrap();
+                    assert!(b[..n] == image[at..at + n], "{at}");
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        drop(tx);
+        let mut done = 0;
+        while done < 4 {
+            m.trim_cache(0);
+            match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(()) => done += 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("a reader failed: {e}"),
+            }
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One block that does not decode: every reader that asks for it gets an error (none is left
+    /// waiting for the worker that failed), and the blocks around it still read.
+    #[test]
+    fn a_damaged_ncz_block_fails_every_reader_of_it_and_no_other() {
+        let (spec, image, dir) = block_nsz("damaged", Some(20));
+        let m = Arc::new(DirectRomFs::open_with(&spec, keys(), four_workers(), None).unwrap());
+        let image = Arc::new(image);
+        let (tx, rx) = mpsc::channel();
+        let reads = image.len().div_ceil(16 << 10) as u64;
+        for t in 0..8u64 {
+            let (m, image, tx) = (m.clone(), image.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let (mut good, mut bad) = (0u64, 0u64);
+                let mut b = vec![0u8; 16 << 10];
+                // the stream's block 20 holds bytes of the image around 20 * 64 KiB
+                for i in 0..reads {
+                    let at = ((i + t * 3) % reads) * (16 << 10);
+                    match m.read_at(at, &mut b) {
+                        Ok(n) => {
+                            assert!(b[..n] == image[at as usize..at as usize + n]);
+                            good += 1;
+                        }
+                        Err(e) => {
+                            assert!(e.to_string().contains("zstd"), "{e}");
+                            bad += 1;
+                        }
+                    }
+                }
+                tx.send((good, bad)).unwrap();
+            });
+        }
+        drop(tx);
+        for _ in 0..8 {
+            let (good, bad) = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("no reader is left waiting");
+            assert!(
+                (1..=8).contains(&bad) && good == reads - bad,
+                "{good} {bad}"
+            );
+        }
+        drop(m);
+        fs::remove_dir_all(&dir).ok();
     }
 
     fn slot(freq: u8) -> Slot {

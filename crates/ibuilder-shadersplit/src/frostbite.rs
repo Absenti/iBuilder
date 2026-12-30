@@ -964,16 +964,7 @@ fn run(cx: &Ctx<'_>, job: &FbJob) -> Res<FileResult> {
 
 /// `scan_file((cas, rel, (FB_CAS, entries)))`: an NXSD magic at the file's start is read as NXSD first, as `scan_file_in` does; an item that cannot be read leaves the job's shaders out
 pub fn scan(cx: &Ctx<'_>, job: &FbJob) -> Result<FileResult, String> {
-    if job
-        .file
-        .loc
-        .open()
-        .and_then(|s| s.read(0, 4))
-        .is_ok_and(|h| h == crate::nxsd::MAGIC)
-    {
-        return crate::scan::scan_file(cx, &job.file);
-    }
-    crate::falcom::left_out(cx, &job.file.rel, run(cx, job))
+    crate::falcom::left_out_or_nxsd(cx, &job.file, || run(cx, job))
 }
 
 #[cfg(test)]

@@ -2,9 +2,7 @@
 //! `exefs/` with `main` and `main.npdm`, a meta block), the buffer protocol (fits / too small / length only), no icon, a damaged or truncated head, NULL arguments.
 //! The container writer is a small one; the nup crate's own tests (`crates/ibuilder-nup/tests/synthetic.rs`) cover the reader against containers of every shape.
 
-use ibuilder_ffi::{
-    E_BAD_ARG, E_NUP, ibuilder_last_error, ibuilder_nup_icon, ibuilder_nup_icon_read,
-};
+use ibuilder_ffi::{E_BAD_ARG, E_NUP, ibuilder_last_error, ibuilder_nup_icon};
 use sha2::{Digest, Sha256};
 use std::ffi::{CString, c_char, c_int};
 use std::path::{Path, PathBuf};
@@ -163,6 +161,11 @@ fn the_icon_and_the_title_come_through_the_c_abi_and_the_buffer_protocol_is_the_
         buf[3000..].iter().all(|b| *b == 0xEE),
         "bytes written past the icon"
     );
+    // the room its build needs: there is no such build, and the reason is said
+    // SAFETY: NUL-terminated.
+    let room = unsafe { ibuilder_ffi::ibuilder_nup_game_bytes(path.as_ptr()) };
+    assert_eq!(room, E_NUP as i64);
+    assert!(last_error().contains("no romfs/"), "{}", last_error());
     // exactly its size
     let (r, buf, _) = call(&path, 3000);
     assert_eq!((r, &buf[..]), (3000, &icon[..]));
@@ -240,6 +243,10 @@ fn a_damaged_truncated_or_missing_file_is_an_error_code_with_a_message_never_a_c
     assert_eq!(call(&write(&d, "text.nup", b"this is not a switch 2 package, only text of a certain length........................................................................................................."), 16).0, E_NUP);
     let missing = CString::new(d.join("missing.nup").to_str().unwrap()).unwrap();
     assert_eq!(call(&missing, 16).0, E_NUP);
+    // SAFETY: NUL-terminated, or NULL as documented.
+    let room = |p: *const c_char| unsafe { ibuilder_ffi::ibuilder_nup_game_bytes(p) };
+    assert_eq!(room(missing.as_ptr()), E_NUP as i64);
+    assert_eq!(room(std::ptr::null()), E_BAD_ARG as i64);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -266,148 +273,4 @@ fn bad_arguments_are_refused_before_anything_is_read() {
         );
     }
     let _ = std::fs::remove_dir_all(&d);
-}
-
-// ---- ibuilder_nup_icon_read (app patch 0084: a .nup on the NAS, read through the caller's callback) ----------------------------------------------------------------------------------
-
-struct Remote {
-    bytes: Vec<u8>,
-    reads: std::cell::Cell<u64>,
-    fail_after: Option<u64>,
-}
-
-unsafe extern "C" fn remote_read(
-    ctx: *mut std::ffi::c_void,
-    offset: u64,
-    buf: *mut u8,
-    len: c_int,
-) -> i64 {
-    // SAFETY: the test passes a live `Remote` as ctx and the library a buffer of `len` bytes.
-    let r = unsafe { &*(ctx as *const Remote) };
-    r.reads.set(r.reads.get() + 1);
-    if r.fail_after.is_some_and(|n| r.reads.get() > n) {
-        return -5;
-    }
-    let off = offset as usize;
-    if off >= r.bytes.len() {
-        return 0;
-    }
-    let n = (len as usize).min(r.bytes.len() - off);
-    // SAFETY: `n <= len` bytes into the caller's buffer.
-    unsafe { std::ptr::copy_nonoverlapping(r.bytes[off..].as_ptr(), buf, n) };
-    n as i64
-}
-
-fn call_read(r: &Remote, size: u64, cap: usize) -> (c_int, Vec<u8>, u64) {
-    let mut buf = vec![0xEEu8; cap];
-    let mut title = 0xDEAD_BEEFu64;
-    // SAFETY: a live Remote, a buffer of cap bytes, one u64.
-    let rc = unsafe {
-        ibuilder_nup_icon_read(
-            Some(remote_read),
-            r as *const Remote as *mut std::ffi::c_void,
-            size,
-            buf.as_mut_ptr(),
-            cap as c_int,
-            &mut title,
-        )
-    };
-    (rc, buf, title)
-}
-
-#[test]
-fn a_remote_package_read_through_the_callback_gives_the_same_icon_and_title_as_the_file() {
-    let icon: Vec<u8> = (0..3000u32).map(|i| (i * 7 + 3) as u8).collect();
-    let bytes = nup(&[(2, vec![0; 0x4000]), (3, icon.clone())]);
-    let r = Remote {
-        bytes: bytes.clone(),
-        reads: 0.into(),
-        fail_after: None,
-    };
-    let (rc, buf, title) = call_read(&r, bytes.len() as u64, 4096);
-    assert_eq!((rc, &buf[..3000], title), (3000, &icon[..], APP));
-    assert!(r.reads.get() > 0);
-    // the same through the file: one answer
-    let d = tmp("remote");
-    let path = write(&d, "same.nup", &bytes);
-    let (rf, bf, tf) = call(&path, 4096);
-    assert_eq!((rf, &bf[..3000], tf), (rc, &buf[..3000], title));
-    // too small a buffer: the length, nothing written
-    let (rc, buf, _) = call_read(&r, bytes.len() as u64, 10);
-    assert_eq!(rc, 3000);
-    assert!(buf.iter().all(|b| *b == 0xEE));
-    // no icon (Ocarina's case): 0 and the title
-    let none = nup(&[(2, vec![0; 64])]);
-    let r = Remote {
-        bytes: none.clone(),
-        reads: 0.into(),
-        fail_after: None,
-    };
-    let (rc, _, title) = call_read(&r, none.len() as u64, 64);
-    assert_eq!((rc, title), (0, APP));
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn a_failing_or_short_reader_is_an_error_never_a_crash() {
-    let bytes = nup(&[(3, vec![1, 2, 3])]);
-    // the reader fails after its first read
-    let r = Remote {
-        bytes: bytes.clone(),
-        reads: 0.into(),
-        fail_after: Some(1),
-    };
-    let (rc, _, title) = call_read(&r, bytes.len() as u64, 64);
-    assert_eq!((rc, title), (E_NUP, 0));
-    assert!(!last_error().is_empty());
-    // a size that claims more than the reader has (a truncated remote file)
-    let r = Remote {
-        bytes: bytes[..200].to_vec(),
-        reads: 0.into(),
-        fail_after: None,
-    };
-    let (rc, _, _) = call_read(&r, bytes.len() as u64, 64);
-    assert_eq!(rc, E_NUP);
-    // not a package
-    let r = Remote {
-        bytes: vec![0u8; 4096],
-        reads: 0.into(),
-        fail_after: None,
-    };
-    assert_eq!(call_read(&r, 4096, 64).0, E_NUP);
-    // no reader, a negative cap
-    let mut b = [0u8; 8];
-    // SAFETY: a NULL reader is a documented bad argument.
-    assert_eq!(
-        unsafe {
-            ibuilder_nup_icon_read(
-                None,
-                std::ptr::null_mut(),
-                10,
-                b.as_mut_ptr(),
-                8,
-                std::ptr::null_mut(),
-            )
-        },
-        E_BAD_ARG
-    );
-    let r = Remote {
-        bytes: bytes.clone(),
-        reads: 0.into(),
-        fail_after: None,
-    };
-    // SAFETY: a negative cap is a documented bad argument.
-    assert_eq!(
-        unsafe {
-            ibuilder_nup_icon_read(
-                Some(remote_read),
-                &r as *const Remote as *mut std::ffi::c_void,
-                bytes.len() as u64,
-                b.as_mut_ptr(),
-                -1,
-                std::ptr::null_mut(),
-            )
-        },
-        E_BAD_ARG
-    );
 }

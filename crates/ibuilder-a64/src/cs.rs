@@ -16,7 +16,6 @@ pub const GRP_JUMP: u8 = 1;
 pub const GRP_CALL: u8 = 2;
 pub const GRP_RET: u8 = 3;
 pub const GRP_INT: u8 = 4;
-pub const GRP_IRET: u8 = 5;
 
 pub const REG_SP: u16 = sys::arm64_reg::ARM64_REG_SP as u16;
 
@@ -61,7 +60,7 @@ pub fn disasm(code: &[u8], address: i64) -> Vec<Ins> {
 pub fn disasm_into(out: &mut Vec<Ins>, code: &[u8], address: i64) -> usize {
     DETAIL.with(|d| d.borrow_mut().disasm_into(out, code, address))
 }
-/// Whether a word decodes at all (no detail needed).
+/// Whether a word decodes at all (no detail needed).  The address only shows in the text of a branch or an `adr`: the answer is the word's alone.
 pub fn decodes(word: u32, address: i64) -> bool {
     LITE.with(|d| d.borrow_mut().decode_lite(word, address, |_, _| {}))
 }
@@ -633,6 +632,25 @@ mod tests {
             }
         }
         assert!(named > 1000, "sample too small: {named}");
+    }
+
+    /// `ibuilder-rewrite` asks once for a word that stands at many addresses (`fde::undecodable_words`). Every class of word: the top 16 bits all taken, the low ones drawn.
+    #[test]
+    fn decodes_ignores_the_address() {
+        let mut x: u32 = 0x9E37_79B9;
+        let mut yes = 0;
+        for hi in 0..=0xFFFFu32 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let w = hi << 16 | (x & 0xFFFF);
+            let at = decodes(w, 0);
+            yes += at as u32;
+            for a in [4, 0x07FF_FFFC, i64::from(x) << 2, -4] {
+                assert_eq!(decodes(w, a), at, "{w:#010x} at {a:#x}");
+            }
+        }
+        assert!((10_000..60_000).contains(&yes), "{yes}");
     }
 
     #[test]

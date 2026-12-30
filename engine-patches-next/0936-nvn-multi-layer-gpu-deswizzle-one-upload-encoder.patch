@@ -1,0 +1,567 @@
+# 0936-nvn-multi-layer-gpu-deswizzle-one-upload-encoder
+#
+# Upstream: seedds/nxnative c4ad2827efbe1dc9b8ff17c5f5528600ba35096a (MIT license),
+# the NVN and texture half; its later test fix e1b788c4a (t_upload_budget)
+#
+# - The layers of a 2D array or cube that an upload needs, when they follow each
+#   other, are deswizzled in one dispatch per level
+#   (nvn_deswz_gpu_encode_layers_m4), also for sparse pools.
+# - up_flush adds its work to the deswizzles' own encoder instead of opening a
+#   second one.
+# - deswz.metal copies the 4-byte aligned tail of a row by words, and
+#   nvn_deswizzle_pick computes the column offsets once.
+#
+# Our no-BC kernels (bcd, bca, 0899) read what the deswizzles of the same encoder
+# wrote. Order in the encoder, each step behind a barrier that covers
+# MTLStageDispatch when kernels follow: deswizzles, zero fills, kernels, copies.
+#
+# Deviations from upstream:
+# - gsb_copy_blocks (texture copies into BC storage without BC hardware) is ours
+#   and runs the same deswz kernel with its own copy of the parameters. The kernel's
+#   new fields broke it, so the struct (deswz_params_t) is now in
+#   nvn_deswizzle_gpu.h and shared.
+# - The Vulkan and OpenGL halves are left out: 3 of 18 hunks and 1 of 6 do not
+#   apply to our files (they need earlier upstream changes to those layers).
+# - g_up_dispatched is reset by the teardown.
+#
+# Later upstream fixes: e1b788c4a (taken); 11d758ea and f3476ae1 touch the halves
+# left out.
+#
+# Verification (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - t_up_order has two new cases, swizzled BC3 (bca) and BC4 (bcd) arrays of 3
+#   levels and 4 layers uploaded with a zero fill queued after them, without BC:
+#   every block and texel equals the CPU's, and 3 barriers are counted. BEFORE:
+#   the count is 2 (two encoders); without the new barrier: 2, FAILED.
+# - With DM_TEST_NO_BC=1: t_compressed_copy 2383/0 four times (104 failures before
+#   gsb_copy_blocks was fixed), t_bc2astc_gpu 40/0, t_astc_hw ok, t_cpu_tex 30/0.
+# - With BC: t_compressed_copy 2523/0 four times; t_deswz_gpu all 50 cases (12 new
+#   Metal 4 ones); t_tex 7486/7486; t_direct_upload 13202/0, 13206/0;
+#   t_partial_upload 2811/0; t_upload_src 94/0; t_upload_budget 261/0 twice;
+#   t_upload_slots 305/0 twice; t_upload_idle 28/0, 47/0; t_res_commit 20/0;
+#   t_sparse_copy ok; t_sparse_tiles 4387/0; t_bc_cpu 571/0, 596/0;
+#   t_pool_standin 51/0; t_pool_standin_sparse 52/0; t_tex_lossy 22/0;
+#   t_read_owner PASS.
+# - Red before this patch too (0926): t_mip_skip 1 of 154 ("parse 1/2/clamp"),
+#   t_cpu_tex 1 of 340 in one of its modes ("retire: handed back, it stays
+#   resident ...").
+
+diff --git a/dm/gfx/msl/deswz.metal b/dm/gfx/msl/deswz.metal
+--- a/dm/gfx/msl/deswz.metal
++++ b/dm/gfx/msl/deswz.metal
+@@ -1,19 +1,25 @@
+ // Block-linear textures deswizzled on the GPU (nvn_deswizzle_gpu.m)
+ #include <metal_stdlib>
+ using namespace metal;
+-struct P { ulong src_off, dst_off, base, pitch; uint row_bytes, rows, slices, th, td, gobs_x, gob2; };   // gob2: the Switch 2's order inside a GOB (the texture's captured GOB order)
++struct P { ulong src_off, dst_off, base, pitch, layer_stride, dst_img_stride; uint row_bytes, rows, slices, th, td, gobs_x, gob2, layers; };   // gob2: the Switch 2's order inside a GOB (the texture's captured GOB order); layers > 1 batches 2D-array / cube faces into one dispatch (slices == 1)
+ template<bool Sparse>
+ static inline void deswz_block(device const uchar *src, device const ulong *pt, device uchar *dst, constant P& p, uint3 id) {
+  uint bh = 1u << p.th, bd = 1u << p.td, gobs_x = p.gobs_x, blocks_y = (p.rows + (8u * bh) - 1u) >> (3u + p.th);
+- uint tid = id.x & 31u, gob_x = id.x >> 5, gob_y = id.y, z = id.z; uint xseg = p.gob2 ? ((tid >> 4) << 1) | ((tid >> 2) & 1u) : ((tid >> 4) << 1) | ((tid >> 1) & 1u), y = (gob_y << 3) | (p.gob2 ? (((tid >> 3) & 1u) << 2) | (tid & 3u) : (((tid >> 2) & 3u) << 1) | (tid & 1u)), x = (gob_x << 6) | (xseg << 4);
+- if (x >= p.row_bytes || y >= p.rows || z >= p.slices) return;
+- uint n = min(16u, p.row_bytes - x); ulong block = 512ul * bh * bd; ulong gob_in_block = ((ulong)(z & (bd - 1u)) << p.th) + (gob_y & (bh - 1u)); ulong so = p.src_off + p.base + ((ulong)(z >> p.td) * gobs_x * blocks_y + (gob_y >> p.th) * gobs_x + gob_x) * block + gob_in_block * 512ul + (ulong)tid * 16ul; ulong doff = p.dst_off + ((ulong)z * p.rows + y) * p.pitch + x;
++ uint tid = id.x & 31u, gob_x = id.x >> 5, gob_y = id.y;
++ uint layer = p.layers > 1u ? id.z : 0u;
++ uint z = p.layers > 1u ? 0u : id.z;
++ uint xseg = p.gob2 ? ((tid >> 4) << 1) | ((tid >> 2) & 1u) : ((tid >> 4) << 1) | ((tid >> 1) & 1u), y = (gob_y << 3) | (p.gob2 ? (((tid >> 3) & 1u) << 2) | (tid & 3u) : (((tid >> 2) & 3u) << 1) | (tid & 1u)), x = (gob_x << 6) | (xseg << 4);
++ if (x >= p.row_bytes || y >= p.rows || (p.layers > 1u ? layer >= p.layers : z >= p.slices)) return;
++ uint n = min(16u, p.row_bytes - x); ulong block = 512ul * bh * bd; ulong gob_in_block = ((ulong)(z & (bd - 1u)) << p.th) + (gob_y & (bh - 1u));
++ ulong so = p.src_off + p.base + (ulong)layer * p.layer_stride + ((ulong)(z >> p.td) * gobs_x * blocks_y + (gob_y >> p.th) * gobs_x + gob_x) * block + gob_in_block * 512ul + (ulong)tid * 16ul;
++ ulong doff = p.dst_off + (ulong)layer * p.dst_img_stride + ((ulong)z * p.rows + y) * p.pitch + x;
+  if (Sparse) {
+   // The host keeps the storage base 16-byte aligned. Each segment is in
+   // one guest page, and unmapped pages read as zero.
+   ulong a = pt[(so >> 12) - (p.src_off >> 12)];
+   if (!a) {
+    if (n == 16u && (doff & 15ul) == 0ul) *(device uint4 *)(dst + doff) = uint4(0);
++   else if ((n & 3u) == 0u && (doff & 3ul) == 0ul) { for (uint i = 0; i < n; i += 4u) *(device uint *)(dst + doff + i) = 0u; }
+    else for (uint i = 0; i < n; i++) dst[doff + i] = 0;
+    return;
+   }
+@@ -21,6 +27,7 @@ static inline void deswz_block(device const uchar *src, device const ulong *pt,
+   so = 0;
+  }
+  if (n == 16u && ((so | doff) & 15ul) == 0ul) *(device uint4 *)(dst + doff) = *(device const uint4 *)(src + so);
++ else if ((n & 3u) == 0u && ((so | doff) & 3ul) == 0ul) { for (uint i = 0; i < n; i += 4u) *(device uint *)(dst + doff + i) = *(device const uint *)(src + so + i); }
+  else for (uint i = 0; i < n; i++) dst[doff + i] = src[so + i];
+ }
+ kernel void deswz(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant P& p [[buffer(2)]], uint3 id [[thread_position_in_grid]]) {
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -8539,6 +8539,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
+ static _Atomic uint64_t g_upload_gpu_ns;
+ static id<MTL4CommandBuffer> g_up_cb;
+ static id<MTL4ComputeCommandEncoder> g_up_ce;
++static int g_up_dispatched;   // g_up_ce has deswizzle dispatches: what up_flush adds to the encoder waits for them
+ static _Atomic int g_up_alloc_busy[3];
+ // Waiting for upload batches to finish (g_up_pending, g_up_alloc_busy): up_complete broadcasts after updating them, so waiters sleep until then (they used to poll every 0.2–1 ms;
+ // Three Houses' loader calls QueueFinish after each resource, each one waited up to a millisecond late). The 10 ms timeout is only a safety net
+@@ -8777,13 +8778,18 @@ static int up_lost_take(id tex) {   // This texture's upload was dropped: take i
+ static void up_flush(void) {
+     up_owner_check("up_flush");
+     if (!g_up_cb) return;
+-    if (g_up_ce) {
+-        m4_end_up(g_up_ce); g_up_ce = nil;
++    // One encoder for the whole batch, the deswizzles' own. Order in it, each step behind an intra-encoder barrier: the deswizzles (encoded as the textures came), zero fills, GPU bcd/bca dispatches
++    // (they read the blocks the deswizzles wrote), content copies.
++    id<MTL4ComputeCommandEncoder> b = g_up_ce;
++    if (!b && (g_nup_blits || g_nup_decs || g_nup_asts)) {
++        b = g_up_ce = [g_up_cb computeCommandEncoder];
++        [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+     }
+-    id<MTL4ComputeCommandEncoder> b = (g_nup_blits || g_nup_decs || g_nup_asts) ? g_up_ce = [g_up_cb computeCommandEncoder] : nil;
+-    // Order within the upload encoder: zero fills, intra-encoder barrier, GPU bcd/bca dispatches, intra-encoder barrier, content copies.
+     int nfill = 0; for (int i = 0; i < g_nup_blits; i++) nfill += g_up_blits[i].fill;
+-    if (b) [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
++    if (b && g_up_dispatched && (g_nup_blits || g_nup_decs || g_nup_asts)) {
++        [b barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:g_nup_decs || g_nup_asts ? MTLStageDispatch | MTLStageBlit : MTLStageBlit visibilityOptions:resource_vis()];
++        g_up_ebar++;
++    }
+     id<MTLTexture> from = nil;
+     for (int i = 0; b && i < g_nup_blits; i++) {
+         up_blit *x = &g_up_blits[i]; if (!x->fill) continue;
+@@ -8827,6 +8833,7 @@ static void up_flush(void) {
+         enc_b_copy_texture(b, x->tsrc, x->slice, x->level, MTLOriginMake(0, 0, 0), x->size, x->dst, x->slice, x->level, MTLOriginMake(0, 0, 0));
+     }
+     if (b) { m4_end_up(b); g_up_ce = nil; }
++    g_up_dispatched = 0;
+     id<MTL4CommandBuffer> cb = g_up_cb;
+     unsigned slot = (g_up_seq - 1) % 3;
+     // Only this upload batch uses its overflow staging. Retire it on upload
+@@ -9152,7 +9159,7 @@ static int oom_trim_retry(const char *what) {
+     *off = g_up_pblock_off; g_up_pblock_off += need;
+     return g_up_pblock;
+ }
+-static id<MTLBuffer> up_param_alloc(size_t *off) { return up_shared_alloc(64, off); }
++static id<MTLBuffer> up_param_alloc(size_t *off) { _Static_assert(sizeof(deswz_params_t) <= 128, "the deswizzle parameters fit a block"); return up_shared_alloc(128, off); }
+ static void up_blit_add_at(id<MTLBuffer> src, size_t off, size_t row, size_t image, MTLSize size,
+                            id<MTLTexture> dst, NSUInteger slice, NSUInteger level, MTLOrigin at) {
+     if (g_nup_blits == g_up_blitcap) {
+@@ -9586,6 +9593,7 @@ static unsigned tex_mip_skip_for(const tex_t *t) {
+                 for(unsigned l=0;l<d.mipmapLevelCount;l++) {
+                     size_t poff;id<MTLBuffer> params=up_param_alloc(&poff);
+                     if(nvn_deswz_gpu_direct_m4(g_up_ce,g_up_ct,params,poff,(__bridge id<MTLBuffer>)mb,mo,&t->d,l,view)){ok=0;break;}
++                    g_up_dispatched = 1;
+                     g_direct_dispatches++;
+                 }
+                 if(ok){fbd_written(mt);[g_up_texs addObject:mt];g_direct_uploads++;if(!g_cb)up_flush();return mt;}
+@@ -9619,10 +9627,15 @@ static unsigned tex_mip_skip_for(const tex_t *t) {
+             unsigned sl = l + skip;
+             uint32_t w, h, z; tex_lsize(t, sl, &w, &h, &z);
+             size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+-            for (unsigned y = 0; y < layers; y++) {
++            for (unsigned y = 0, run = 0; y < layers; y++) {   // run: layers from y on that the last deswizzle covers
+                 if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
+-                size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);   // Metal 4 has no setBytes: the parameter block of each deswizzle is cut from a shared block (no new GPU buffer each time)
+-                if (nvn_deswz_gpu_encode_m4(g_up_ce, g_up_ct, params, poff, (__bridge id<MTLBuffer>)mb, src_buf_off, mo, sparse, &t->d, sl, y, stg, stg_off + off, pitch)) { enc_ok = 0; break; }
++                if (!run) {   // the layers in a row that need it, one image after the other in the staging, in one dispatch
++                    run = 1; if (z == 1) while (y + run < layers && (!need || need[l * layers + y + run])) run++;
++                    size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);   // Metal 4 has no setBytes: the parameter block of each deswizzle is cut from a shared block (no new GPU buffer each time)
++                    if (nvn_deswz_gpu_encode_layers_m4(g_up_ce, g_up_ct, params, poff, (__bridge id<MTLBuffer>)mb, src_buf_off, mo, sparse, &t->d, sl, y, run, stg, stg_off + off, pitch, pitch * rows)) { enc_ok = 0; break; }
++                    g_up_dispatched = 1;
++                }
++                run--;
+                 if (gast) {
+                     uint32_t nbx = (w + 3) / 4, nby = (h + 3) / 4;
+                     size_t qoff; id<MTLBuffer> q = up_param_alloc(&qoff); if (!q) { enc_ok = 0; break; }
+@@ -10609,7 +10622,7 @@ static void tex_zero_fill(id<MTLTexture> mt, int bc_astc_tex) {
+     }
+     if (depth || stencil || multisample) {
+         up_begin();
+-        if (g_up_ce) { m4_end_up(g_up_ce); g_up_ce = nil; }
++        if (g_up_ce) { m4_end_up(g_up_ce); g_up_ce = nil; g_up_dispatched = 0; }   // the next encoder begins behind a queue barrier
+         NSUInteger slices = mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
+         for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) for (NSUInteger y = 0; y < slices; y++) {
+             MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
+@@ -40726,10 +40739,9 @@ static int gsb_copy_blocks(const p_copy_t2t *c, id<MTLTexture> d, unsigned dl, u
+     id<MTL4ComputeCommandEncoder> e = dispatch_enc(); enc_c_pso(e, ps);
+     for (unsigned z = 0; z < (s3 ? 1 : n); z++) {
+         if (nvn_deswizzle_geom(&s->d, sl, s3 ? 0 : z0 + z, &row, &rows, &slices, &base, &th, &td, &gbpb)) return 0;
+-        id<MTLBuffer> qb; size_t qo = arena_alloc(64, &qb);
+-        struct { uint64_t src_off, dst_off, base, pitch; uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2; } *p = (void *)((uint8_t *)qb.contents + qo);   // deswz.metal's P
+-        _Static_assert(sizeof *p <= 64, "the deswz parameters fit their arena slot");
+-        *p = (typeof(*p)){0, 0, base, pitch, row, rows, slices, th, td, MAX(nvn_tex_level_gobs(&s->d, sl), (row + 63u) >> 6), (uint32_t)nvn_gob_order(&s->d)};
++        id<MTLBuffer> qb; size_t qo = arena_alloc(sizeof(deswz_params_t), &qb);
++        *(deswz_params_t *)(void *)((uint8_t *)qb.contents + qo) = (deswz_params_t){.base = base, .pitch = pitch, .row_bytes = row, .rows = rows, .slices = slices, .th = th, .td = td,
++            .gobs_x = MAX(nvn_tex_level_gobs(&s->d, sl), (row + 63u) >> 6), .gob2 = (uint32_t)nvn_gob_order(&s->d), .layers = 1};
+         enc_c_args(e, pg, 0); enc_c_args(e, g_gsb_st.gpuAddress + 16 + z * img, 1); enc_c_args(e, qb.gpuAddress + qo, 2);
+         enc_c_dispatch(e, MTLSizeMake((row + 63u) >> 6, (rows + 7u) >> 3, slices), MTLSizeMake(32, 1, 1));
+     }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -838,7 +838,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     os_unfair_lock_unlock(&g_arch_compat_lock);
+     pthread_mutex_unlock(&g_arch_compat_io_lock);
+     g_vt = nil; g_ft = nil; g_ct = nil; g_up_ct = nil; g_ot = nil; g_present_args = nil;
+-    g_cb = nil; g_enc = nil; g_enc_pso = nil; g_enc_dss = nil; g_blit = nil; g_up_cb = nil; g_up_ce = nil;
++    g_cb = nil; g_enc = nil; g_enc_pso = nil; g_enc_dss = nil; g_blit = nil; g_up_cb = nil; g_up_ce = nil; g_up_dispatched = 0;
+     memset(&g_pass, 0, sizeof g_pass);
+     g_commit_blocks = nil; g_prefetched_drawable = nil;
+     g_ts_heap = nil; g_ts_pend = -1; g_ts_state = 0; g_ts_next = 0; g_ts_s0 = 0; g_ts_begin = 0;
+diff --git a/dm/gfx/tests/t_deswz_gpu.m b/dm/gfx/tests/t_deswz_gpu.m
+--- a/dm/gfx/tests/t_deswz_gpu.m
++++ b/dm/gfx/tests/t_deswz_gpu.m
+@@ -3,6 +3,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ #include "../nvn/include/nvn.h"
+ #include "../nvn/nvn_tex.h"
+ #include "../tex/nvn_deswizzle.h"
+@@ -126,6 +127,118 @@ int main(void) {
+         id<MTLBuffer> pdst = [dev newBufferWithLength:perf_size options:MTLResourceStorageModeShared];
+         c0 = now_ns(); id<MTLCommandBuffer> pcb = [queue commandBuffer]; id<MTLComputeCommandEncoder> pe = [pcb computeCommandEncoder]; perf_cursor = 0; for (unsigned l = 0; l < perf.d.levels; l++) { uint32_t pr, py, pz, pb; uint64_t pbase; unsigned pth, ptd; nvn_deswizzle_geom(&perf.d, l, 0, &pr, &py, &pz, &pbase, &pth, &ptd, &pb); nvn_deswz_gpu_encode(pe, psrc, 0, &perf.d, l, 0, pdst, perf_cursor, pr); perf_cursor += (size_t)pr * py; } [pe endEncoding]; uint64_t encode_ns = now_ns() - c0; [pcb commit]; [pcb waitUntilCompleted]; uint64_t gpu_ns = now_ns() - c0;
+         printf("performance reference: 2048x2048 RGBA8 with mips (about 22 MB), CPU nvn_deswizzle %.3f ms; GPU encode %.3f ms + waitUntilCompleted, total %.3f ms\n", cpu_ns / 1e6, encode_ns / 1e6, gpu_ns / 1e6); free(ps); free(pd);
++
++        // Metal 4 multi-layer batching (nvn_deswz_gpu_encode_layers_m4): 2D array & cubemap in one dispatch per mip (both GOB orders, contiguous + sparse page table)
++        id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
++        id<MTL4CommandAllocator> alloc4 = [dev newCommandAllocator];
++        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
++        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
++        atd.maxBufferBindCount = 8;
++        NSError *err4 = nil;
++        id<MTL4ArgumentTable> tbl4 = [dev newArgumentTableWithDescriptor:atd error:&err4];
++        id<MTLSharedEvent> ev4 = [dev newSharedEvent];
++        id<MTLBuffer> params4 = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
++        MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
++        rsd.initialCapacity = 16;
++        id<MTLResidencySet> rset4 = [dev newResidencySetWithDescriptor:rsd error:&err4];
++        if (!q4 || !alloc4 || !cb4 || !tbl4 || !ev4 || !params4 || !rset4) { printf("BAD: Metal 4 setup failed\n"); return 1; }
++        [rset4 addAllocation:params4];
++        [rset4 commit];
++        [q4 addResidencySet:rset4];
++        uint64_t ev4_val = 0;
++
++        test_case m4_layers[] = {
++            {"M4 2D array 5 RGBA8", {4, NVN_FORMAT_RGBA8, 0, 0, 17, 9, 5, 2, 0}},
++            {"M4 cube BC7", {8, NVN_FORMAT_BPTC_UNORM, 0, 0, 30, 18, 1, 3, 0}},
++            {"M4 2D array R8 odd pitch", {4, NVN_FORMAT_R8, 0, 0, 19, 11, 4, 2, 0}},
++        };
++        for (int order = 0; order < 2; order++) {
++            for (int sparse = 0; sparse < 2; sparse++) {
++                if (sparse && !nvn_deswz_gpu_sparse_supported()) continue;
++                for (unsigned ci = 0; ci < sizeof(m4_layers) / sizeof(*m4_layers); ci++) {
++                    test_case tc = m4_layers[ci]; tc.d.gob_order = (uint16_t)order;
++                    nvn_texlayout lyt; nvn_tex_layout(&tc.d, &lyt);
++                    unsigned levels = tc.d.levels ? tc.d.levels : 1;
++                    unsigned char *src_raw = calloc(1, lyt.size + 4096);
++                    size_t total_dst = 0;
++                    for (unsigned l = 0; l < levels; l++) {
++                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
++                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
++                        size_t pitch = (rb + 3u) & ~3ull;
++                        size_t img = (size_t)rows * pitch;
++                        total_dst += img * lyt.layers;
++                    }
++                    unsigned char *exp_buf = calloc(1, total_dst + 64);
++                    size_t cur = 0;
++                    for (unsigned l = 0; l < levels; l++) {
++                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
++                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
++                        size_t pitch = (rb + 3u) & ~3ull;
++                        size_t img = (size_t)rows * pitch;
++                        for (unsigned layer = 0; layer < lyt.layers; layer++) {
++                            fill_bytes(exp_buf + cur + layer * img, img, 101u + l * 31u + layer * 13u + (unsigned)order * 7u);
++                            if (nvn_swizzle(&tc.d, l, layer, exp_buf + cur + layer * img, pitch, src_raw)) { fail = 1; }
++                        }
++                        cur += img * lyt.layers;
++                    }
++                    id<MTLBuffer> sbuf = nil, shuf = nil;
++                    size_t npages = (lyt.size + 4095u) >> 12;
++                    if (sparse) {
++                        shuf = [dev newBufferWithLength:npages * 4096 options:MTLResourceStorageModeShared];
++                        sbuf = [dev newBufferWithLength:npages * sizeof(uint64_t) options:MTLResourceStorageModeShared];
++                        uint64_t *pt = (uint64_t *)sbuf.contents;
++                        for (size_t p = 0; p < npages; p++) {
++                            size_t dst_p = npages - 1 - p;
++                            memcpy((unsigned char *)shuf.contents + dst_p * 4096, src_raw + p * 4096, 4096);
++                            pt[p] = shuf.gpuAddress + dst_p * 4096;
++                        }
++                    } else {
++                        sbuf = [dev newBufferWithBytes:src_raw length:lyt.size + 64 options:MTLResourceStorageModeShared];
++                    }
++                    id<MTLBuffer> dbuf = [dev newBufferWithLength:total_dst + 64 options:MTLResourceStorageModeShared];
++                    memset(dbuf.contents, 0xCC, dbuf.length);
++                    [rset4 addAllocation:sbuf];
++                    [rset4 addAllocation:dbuf];
++                    if (shuf) [rset4 addAllocation:shuf];
++                    [rset4 commit];
++
++                    [alloc4 reset];
++                    [cb4 beginCommandBufferWithAllocator:alloc4];
++                    id<MTL4ComputeCommandEncoder> ce4 = [cb4 computeCommandEncoder];
++                    size_t poff = 0; cur = 0;
++                    for (unsigned l = 0; l < levels; l++) {
++                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
++                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
++                        size_t pitch = (rb + 3u) & ~3ull;
++                        size_t img = (size_t)rows * pitch;
++                        int rc = nvn_deswz_gpu_encode_layers_m4(ce4, tbl4, params4, poff, sbuf, 0, 0, sparse, &tc.d, l, 0, lyt.layers, dbuf, cur, pitch, img);
++                        if (rc) { printf("BAD: %s ord=%d sp=%d L%u rc=%d\n", tc.name, order, sparse, l, rc); fail = 1; }
++                        poff += 128; cur += img * lyt.layers;
++                    }
++                    [ce4 endEncoding];
++                    [cb4 endCommandBuffer];
++                    [q4 commit:&cb4 count:1];
++                    [q4 signalEvent:ev4 value:++ev4_val];
++                    while (ev4.signaledValue < ev4_val) { usleep(100); }
++
++                    cur = 0; int ok = 1;
++                    for (unsigned l = 0; l < levels; l++) {
++                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
++                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
++                        size_t pitch = (rb + 3u) & ~3ull;
++                        size_t img = (size_t)rows * pitch;
++                        for (unsigned layer = 0; layer < lyt.layers; layer++)
++                            for (unsigned y = 0; y < rows; y++)
++                                ok &= !memcmp((unsigned char *)dbuf.contents + cur + layer * img + (size_t)y * pitch,
++                                              exp_buf + cur + layer * img + (size_t)y * pitch, rb);
++                        cur += img * lyt.layers;
++                    }
++                    printf("%s ord=%d sparse=%d: %s\n", tc.name, order, sparse, ok ? "OK" : "BAD");
++                    fail |= !ok; n++;
++                    free(src_raw); free(exp_buf);
++                }
++            }
++        }
+         printf("== all %u cases pass / negative control flagged ==\n", n);
+         return fail != 0;
+     }
+diff --git a/dm/gfx/tests/t_up_order.m b/dm/gfx/tests/t_up_order.m
+--- a/dm/gfx/tests/t_up_order.m
++++ b/dm/gfx/tests/t_up_order.m
+@@ -3,7 +3,9 @@
+ //   A  content copy queued, then zero fill, same batch  → the content
+ //   B  zero fill alone                                  → the constant (0,0,0,0) ASTC block (an all-zero block would be invalid)
+ //   C  a large `bca` transcoding job + the copy of its output, then zero fill, same batch → the transcoded blocks (kernel finished before the copy starts, copy after the fill)
+-// Besides the data, the test counts the intra-encoder barriers up_flush encodes (g_up_ebar) and asserts the exact number: A 1, B 0, C 2. Whether an unordered copy overtakes its kernel depends on what else the GPU runs
++//   D  a swizzled BC3 array through pkg_upload (deswizzled on the GPU, transcoded by `bca`), then zero fill, same batch → every level and layer transcoded
++//   E  the same with a BC4 array (deswizzled on the GPU, decoded by `bcd` straight into the texture)                    → every level and layer decoded
++// Besides the data, the test counts the intra-encoder barriers up_flush encodes (g_up_ebar) and asserts the exact number: A 1, B 0, C 2, D and E 3 (the deswizzles are in the same encoder). Whether an unordered copy overtakes its kernel depends on what else the GPU runs
+ // (an idle GPU often runs them in order anyway, and the bug seen in Metroid Dread needed a busy one), so the data check alone cannot be trusted to fail without the barriers.
+ // Usage: t_up_order
+ #include "../nvn/nvn_mtl.m"
+@@ -34,6 +36,45 @@ static void read_back(id<MTLTexture> t, uint8_t out[64]) {   // 2x2 ASTC blocks
+     mtl_sub_begin();
+ }
+ 
++// A block-linear BC array uploaded as a game's textures are: the kernels read what the deswizzles of the same encoder wrote, and the zero fill queued after them must not win
++static void swizzled_case(char name, int fmt, int kind) {
++    enum { W = 1024, LAYERS = 4, LEVELS = 3 };
++    const uint32_t bpb = kind ? 16 : 8;
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = nvn_new_serial()};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = fmt, .width = W, .height = W, .depth = LAYERS, .levels = LEVELS, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L);
++    size_t len = (t.L.size + 0x3fff) & ~(size_t)0x3fff; uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (mem == MAP_FAILED) abort();
++    mtl_pool_add(mem, len); t.mem = mem;
++    uint8_t *lin[LEVELS][LAYERS]; uint32_t s3 = 4242;
++    for (unsigned l = 0; l < LEVELS; l++) for (unsigned y = 0; y < LAYERS; y++) {
++        uint32_t nb = W >> l >> 2; size_t n = (size_t)nb * nb * bpb; lin[l][y] = malloc(n);
++        for (size_t i = 0; i < n; i++) { s3 = s3 * 1664525u + 1013904223u; lin[l][y][i] = (uint8_t)(s3 >> 24); }
++        CHECK(!nvn_swizzle(&t.d, l, y, lin[l][y], (size_t)nb * bpb, mem), "%c: swizzle of level %u layer %u", name, l, y);
++    }
++    uint64_t stamp = 0; id<MTLTexture> mt = pkg_upload(&t, &stamp, nil, 0, nil, NULL, 0, NULL, NULL);
++    CHECK(mt && (kind ? is_astc4(mt.pixelFormat) && g_nup_asts == LEVELS * LAYERS : mt.pixelFormat == MTLPixelFormatR8Unorm && g_nup_decs == LEVELS * LAYERS), "%c: the kernels do not take this texture (format %lu, jobs %d / %d)", name, (unsigned long)mt.pixelFormat, g_nup_asts, g_nup_decs);
++    if (!mt) return;
++    tex_zero_fill(mt, kind != 0);
++    uint64_t eb0 = g_up_ebar; up_flush(); wait_uploads();
++    CHECK(g_up_ebar - eb0 == 3, "%c: %llu intra-encoder barriers, expected 3 (deswizzle → zero fill → kernel → copy)", name, (unsigned long long)(g_up_ebar - eb0));
++    id<MTLBuffer> dst[LEVELS][LAYERS]; id read = blit();
++    for (unsigned l = 0; l < LEVELS; l++) for (unsigned y = 0; y < LAYERS; y++) {
++        uint32_t w = W >> l, row = kind ? w / 4 * 16 : w, rows = kind ? w / 4 : w;
++        dst[l][y] = [g_dev newBufferWithLength:(size_t)row * rows options:MTLResourceStorageModeShared]; res_add(dst[l][y]);
++        [read copyFromTexture:mt sourceSlice:y sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, w, 1) toBuffer:dst[l][y] destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:(size_t)row * rows];
++    }
++    enc_b_end(g_blit); g_blit = nil; mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
++    for (unsigned l = 0; l < LEVELS; l++) for (unsigned y = 0; y < LAYERS; y++) {
++        uint32_t w = W >> l, nb = w / 4; size_t bad = 0; const uint8_t *got = dst[l][y].contents;
++        if (kind) { uint8_t want[16]; for (uint32_t i = 0; i < nb * nb; i++) { nvn_bc2astc_block(kind, lin[l][y] + (size_t)i * 16, want); bad += memcmp(got + (size_t)i * 16, want, 16) != 0; } }
++        else { uint8_t *want = malloc((size_t)w * w); CHECK(!nvn_bc_decode((uint32_t)fmt, lin[l][y], (size_t)nb * bpb, w, w, want, w), "%c: CPU decode", name);
++               for (size_t i = 0; i < (size_t)w * w; i++) bad += abs((int)got[i] - (int)want[i]) > 1; free(want); }
++        CHECK(!bad, "%c: level %u layer %u: %zu blocks or texels differ from the CPU's", name, l, y, bad);
++        free(lin[l][y]);
++    }
++    mtl_pool_del(mem); mtl_drain(); munmap(mem, len);
++}
++
+ int main(void) {
+     setenv("DM_TEST_NO_BC", "1", 1);
+     mtl_init(); mtl_sub_begin();
+@@ -91,6 +132,7 @@ int main(void) {
+         CHECK(bad == 0, "C: %zu of %u transcoded blocks do not end up in the texture (the copy ran before the kernel finished, or fill and copy out of order)", bad, N);
+         free(stage); free(wantbig);
+     }
++    swizzled_case('D', NVN_FORMAT_RGBA_DXT5, 3); swizzled_case('E', NVN_FORMAT_RGTC1_UNORM, 0);
+     printf("up_flush order: %s\n", failed ? "FAILED" : "ok (content queued before the zero fill still wins; kernel output copied after the dispatch)");
+     return failed != 0;
+ }
+diff --git a/dm/gfx/tests/t_upload_budget.m b/dm/gfx/tests/t_upload_budget.m
+--- a/dm/gfx/tests/t_upload_budget.m
++++ b/dm/gfx/tests/t_upload_budget.m
+@@ -22,6 +22,9 @@ static void upload_one(id<MTLTexture> dst, NSHashTable *buffers, uint8_t value)
+     id<MTLBuffer> b = up_alloc(32u << 20, &off);
+     @autoreleasepool { [buffers addObject:b]; }
+     [g_up_ce fillBuffer:b range:NSMakeRange(off, 256) value:value];
++    // The host writes staging with dispatches, and up_flush orders only those before its copies, in this same encoder.
++    // A fill is blit work: without a barrier of its own the copy may read the staging before it.
++    [g_up_ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+     up_blit_add(b, off, 256, 256, MTLSizeMake(1, 1, 1), dst, 0, 0);
+     [g_up_texs addObject:dst];
+ }
+diff --git a/dm/gfx/tex/nvn_deswizzle.c b/dm/gfx/tex/nvn_deswizzle.c
+--- a/dm/gfx/tex/nvn_deswizzle.c
++++ b/dm/gfx/tex/nvn_deswizzle.c
+@@ -95,12 +95,33 @@ int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void
+ int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint32_t step, void *dst, uint32_t nx, uint32_t ny) {
+     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+     if (!step || nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || slices != 1 || bpb > 16 || (bpb & (bpb - 1))) return -1;
++    if (!nx || !ny) return 0;
+     uint32_t lb = nvn_tex_level_gobs(d, level) * 64, bx = row_bytes / bpb;   // lb: the row as laid out (move)
+     if (lb < row_bytes) lb = row_bytes;
+-    const uint8_t *bl = (const uint8_t *)src + base; uint8_t *o = dst;
+-    for (uint32_t j = 0; j < ny; j++) {
+-        uint32_t y = j * step + step / 2; if (y >= rows) y = rows - 1;
+-        for (uint32_t i = 0; i < nx; i++, o += bpb) { uint32_t x = i * step + step / 2; if (x >= bx) x = bx - 1; memcpy(o, bl + nvn_bl_offset(x * bpb, y, 0, lb, rows, th, td, nvn_gob_order(d)), bpb); }
++    const uint8_t *bl = (const uint8_t *)src + base;
++    const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
++    uint32_t bh = 1u << th, bd = 1u << td, y_shift = 3 + th, y_mask = (8u * bh) - 1u, half = step >> 1;
++    uint64_t block = 512ull * bh * bd, gobs_x = ((uint64_t)lb + 63) >> 6, row_stride = gobs_x * block;
++    uint64_t xoff[256];
++    for (uint32_t i0 = 0; i0 < nx; i0 += 256) {
++        uint32_t n = nx - i0 < 256 ? nx - i0 : 256;
++        for (uint32_t k = 0; k < n; k++) {
++            uint32_t x = (i0 + k) * step + half; if (x >= bx) x = bx - 1;
++            uint32_t xb = x * bpb;
++            xoff[k] = (uint64_t)(xb >> 6) * block + gob->x[(xb >> 4) & 3] + (xb & 15);
++        }
++        for (uint32_t j = 0; j < ny; j++) {
++            uint32_t y = j * step + half; if (y >= rows) y = rows - 1;
++            const uint8_t *row = bl + (uint64_t)(y >> y_shift) * row_stride + (uint64_t)((y & y_mask) >> 3) * 512ull + gob->y[y & 7];
++            uint8_t *o = (uint8_t *)dst + ((size_t)j * nx + i0) * bpb;
++            switch (bpb) {
++            case 16: for (uint32_t k = 0; k < n; k++, o += 16) memcpy(o, row + xoff[k], 16); break;
++            case 8:  for (uint32_t k = 0; k < n; k++, o += 8)  memcpy(o, row + xoff[k], 8);  break;
++            case 4:  for (uint32_t k = 0; k < n; k++, o += 4)  memcpy(o, row + xoff[k], 4);  break;
++            case 2:  for (uint32_t k = 0; k < n; k++, o += 2)  memcpy(o, row + xoff[k], 2);  break;
++            case 1:  for (uint32_t k = 0; k < n; k++)          o[k] = row[xoff[k]];          break;
++            }
++        }
+     }
+     return 0;
+ }
+diff --git a/dm/gfx/tex/nvn_deswizzle_gpu.h b/dm/gfx/tex/nvn_deswizzle_gpu.h
+--- a/dm/gfx/tex/nvn_deswizzle_gpu.h
++++ b/dm/gfx/tex/nvn_deswizzle_gpu.h
+@@ -4,6 +4,11 @@
+ #import <Metal/Metal.h>
+ #include "nvn_deswizzle.h"
+ 
++// The parameters of the kernels deswz and deswz_sparse (struct P in dm/gfx/msl/deswz.metal). layers > 1: that many layers from base on, layer_stride apart in the storage and dst_img_stride in dst
++typedef struct {
++    uint64_t src_off, dst_off, base, pitch, layer_stride, dst_img_stride;
++    uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2, layers;
++} deswz_params_t;
+ int nvn_deswz_gpu_init(id<MTLDevice> dev);
+ int nvn_deswz_gpu_sparse_supported(void);
+ // Small RGBA16F arrays: write raw component bits through an integer texture
+@@ -19,3 +24,7 @@ int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTa
+                             id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, size_t src_buf_off, uint64_t src_off, int sparse,
+                             const nvn_texdesc *d, unsigned level, unsigned layer,
+                             id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch);
++int nvn_deswz_gpu_encode_layers_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
++                                   id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, size_t src_buf_off, uint64_t src_off, int sparse,
++                                   const nvn_texdesc *d, unsigned level, unsigned first_layer, unsigned layer_count,
++                                   id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, size_t dst_img_stride);
+diff --git a/dm/gfx/tex/nvn_deswizzle_gpu.m b/dm/gfx/tex/nvn_deswizzle_gpu.m
+--- a/dm/gfx/tex/nvn_deswizzle_gpu.m
++++ b/dm/gfx/tex/nvn_deswizzle_gpu.m
+@@ -3,7 +3,7 @@
+ 
+ static id<MTLComputePipelineState> g_nvn_deswz_pipeline, g_nvn_deswz_direct, g_nvn_deswz_sparse;
+ 
+-// The kernels deswz and deswz_direct: dm/gfx/msl/deswz.metal
++// The kernels deswz, deswz_sparse and deswz_direct: dm/gfx/msl/deswz.metal
+ 
+ int nvn_deswz_gpu_init(id<MTLDevice> dev) {
+     if (g_nvn_deswz_pipeline) return 0;
+@@ -56,8 +56,9 @@ int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, ui
+     uint64_t base;
+     unsigned th, td;
+     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || dst_pitch < row_bytes) return -1;
+-    struct { uint64_t src_off, dst_off, base, pitch; uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2; } p = {
+-        src_off, dst_off, base, dst_pitch, row_bytes, rows, slices, th, td, MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6), (uint32_t)nvn_gob_order(d)   // GOB columns as laid out (nvn_tex_level_gobs)
++    deswz_params_t p = {
++        src_off, dst_off, base, dst_pitch, 0, 0, row_bytes, rows, slices, th, td,
++        MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6), (uint32_t)nvn_gob_order(d), 1u   // GOB columns as laid out (nvn_tex_level_gobs)
+     };
+     [enc setComputePipelineState:g_nvn_deswz_pipeline];
+     [enc setBuffer:src offset:0 atIndex:0];
+@@ -69,19 +70,28 @@ int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, ui
+     return 0;
+ }
+ 
+-int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
+-                            id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, size_t src_buf_off, uint64_t src_off, int sparse,
+-                            const nvn_texdesc *d, unsigned level, unsigned layer,
+-                            id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch) {
++int nvn_deswz_gpu_encode_layers_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
++                                   id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, size_t src_buf_off, uint64_t src_off, int sparse,
++                                   const nvn_texdesc *d, unsigned level, unsigned first_layer, unsigned layer_count,
++                                   id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, size_t dst_img_stride) {
+     id<MTLComputePipelineState> pipeline = sparse ? g_nvn_deswz_sparse : g_nvn_deswz_pipeline;
+-    if (!pipeline || !enc || !table || !params || !src || !dst || !d) return -1;
++    if (!pipeline || !enc || !table || !params || !src || !dst || !d || !layer_count || params_off + sizeof(deswz_params_t) > params.length) return -1;
+     uint32_t row_bytes, rows, slices, bpb;
+     uint64_t base;
+     unsigned th, td;
+-    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || dst_pitch < row_bytes) return -1;
++    if (nvn_deswizzle_geom(d, level, first_layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || dst_pitch < row_bytes) return -1;
++    if (layer_count > 1 && slices != 1) return -1;
++    uint64_t layer_stride = 0;
++    if (layer_count > 1) {
++        nvn_texlayout layout; nvn_tex_layout(d, &layout);
++        layer_stride = layout.layer_size;
++        if (sparse && (layer_stride & 15)) return -1;
++    }
+     if (sparse && ((src_off | base) & 15)) return -1;
+-    struct { uint64_t src_off, dst_off, base, pitch; uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2; } p = {
+-        src_off, dst_off, base, dst_pitch, row_bytes, rows, slices, th, td, MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6), (uint32_t)nvn_gob_order(d)   // GOB columns as laid out (nvn_tex_level_gobs)
++    deswz_params_t p = {
++        src_off, dst_off, base, dst_pitch, layer_stride, dst_img_stride,
++        row_bytes, rows, slices, th, td, MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6),
++        (uint32_t)nvn_gob_order(d), layer_count
+     };
+     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
+     [enc setArgumentTable:table];
+@@ -91,6 +101,14 @@ int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTa
+     [table setAddress:params.gpuAddress + params_off atIndex:2];
+     NSUInteger gobs_x = (row_bytes + 63u) >> 6;
+     NSUInteger gobs_y = (rows + 7u) >> 3;
+-    [enc dispatchThreadgroups:MTLSizeMake(gobs_x, gobs_y, slices) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++    [enc dispatchThreadgroups:MTLSizeMake(gobs_x, gobs_y, layer_count > 1 ? layer_count : slices) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+     return 0;
+ }
++
++int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
++                            id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, size_t src_buf_off, uint64_t src_off, int sparse,
++                            const nvn_texdesc *d, unsigned level, unsigned layer,
++                            id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch) {
++    return nvn_deswz_gpu_encode_layers_m4(enc, table, params, params_off, src, src_buf_off, src_off, sparse,
++                                          d, level, layer, 1u, dst, dst_off, dst_pitch, 0);
++}
+diff --git a/dm/gfx/tex/tests/t_tex.c b/dm/gfx/tex/tests/t_tex.c
+--- a/dm/gfx/tex/tests/t_tex.c
++++ b/dm/gfx/tex/tests/t_tex.c
+@@ -302,7 +302,8 @@ int main(void) {
+     printf("P pick (every step-th block, against the whole level)\n");
+     for (int sw2 = 0; sw2 < 2; sw2++) {
+         static const struct { int target, fmt; uint32_t w, h, depth, levels; unsigned level, layer; uint32_t step; } c[] = {
+-            {1, 0x4D, 1048, 1088, 1, 1, 0, 0, 17}, {4, 0x50, 524, 544, 3, 1, 0, 2, 9}, {1, 0x42, 256, 256, 1, 9, 1, 0, 4}, {1, 0x25, 64, 40, 1, 1, 0, 0, 2}, {1, 0x25, 200, 320, 1, 3, 2, 0, 3}, {4, 0x4B, 2448, 3056, 2, 1, 0, 1, 48}};
++            {1, 0x4D, 1048, 1088, 1, 1, 0, 0, 17}, {4, 0x50, 524, 544, 3, 1, 0, 2, 9}, {1, 0x42, 256, 256, 1, 9, 1, 0, 4}, {1, 0x25, 64, 40, 1, 1, 0, 0, 2}, {1, 0x25, 200, 320, 1, 3, 2, 0, 3}, {4, 0x4B, 2448, 3056, 2, 1, 0, 1, 48},
++            {1, 0x01, 530, 18, 1, 1, 0, 0, 1}, {1, 0x0A, 540, 12, 1, 1, 0, 0, 2}};   // covers bpb = 1, 2, 4, 8, 16 and nx > 256 (multi-strip)
+         for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
+             nvn_texdesc d = {c[k].target, c[k].fmt, 0, 0, c[k].w, c[k].h, c[k].depth, c[k].levels, 0, 0, (uint16_t)sw2};
+             nvn_texlayout L; nvn_tex_layout(&d, &L);

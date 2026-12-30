@@ -31,11 +31,11 @@ fn output_ext(name: &str) -> Option<&'static str> {
 }
 
 /// The tables are made from the library folder the build's **Mac side** writes (`<key>_b.metal`, `<key>_b.json` and the geometry variants), which in source mode holds none of the
-/// iOS-only files (`<key>_bx` / `_bf` / `_bv` / `_bp` / `_bd`, the side libraries the host compiles from source): the final image holds those too, so they are left out here.
+/// iOS-only files (`<key>_bx` / `_bf` / `_bv` / `_bp` / `_bd` / `_bpv` / `_bm`, the side libraries the host compiles from source): the final image holds those too, so they are left out here.
 fn mac_side(name: &str) -> bool {
-    // `<16 hex>_b<stem>.<ext>`: stem x / f / v / p / d is a side library (`_bd`: the bias-clamp depth library, vsunit.rs), not a shader of its own
+    // `<16 hex>_b<stem>.<ext>`: stem x / f / v / p / d / pv / m is a side library (`_bd`: the bias-clamp depth library, vsunit.rs; `_bpv`, `_bm`: per-vertex attributes, pvm.rs), not a shader of its own
     let stem = &name[18..name.rfind('.').unwrap_or(name.len())];
-    !matches!(stem, "x" | "f" | "v" | "p" | "d")
+    !matches!(stem, "x" | "f" | "v" | "p" | "d" | "pv" | "m")
 }
 
 /// text_of: UTF-8, universal newlines
@@ -116,11 +116,11 @@ pub fn definitions_of(src: &str) -> HashMap<String, (String, String)> {
         }
         i += 1;
     }
-    // DEFINITION: \b(u?int|u?short|u?long|bool)\s+(_\d+)\s*=\s*([^;]+);
+    // DEFINITION: \b(u?int|u?short|u?long|u?char|bool)\s+(_\d+)\s*=\s*([^;]+);
     let mut decls: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     let mut counts: HashMap<&str, u32> = HashMap::new();
     let mut found: Vec<(usize, usize, &str, &str, &str)> = Vec::new();
-    for kw in ["int", "short", "long", "bool"] {
+    for kw in ["int", "short", "long", "char", "bool"] {
         let mut from = 0;
         while let Some(p) = find_b(b, kw.as_bytes(), from) {
             from = p + 1;
@@ -247,6 +247,8 @@ fn c1_span_of(reflection: Option<&[u8]>) -> Option<i64> {
 
 /// whether one of the shader's c1 reads is not proven bounded
 pub fn unproven_in(src: &str, reflection: Option<&[u8]>) -> bool {
+    // the indices are bounded on the arithmetic without the wrap, as they were before it
+    let src = &*crate::text::plain_signed(src);
     let acc = c1_accesses(src);
     if acc.is_empty() {
         return false;
@@ -543,6 +545,8 @@ pub fn cb_tokens(reflection: Option<&[u8]>, metal: Option<&[u8]>) -> String {
     let Some(src) = text_of(metal) else {
         return String::new();
     };
+    // the indices are bounded on the arithmetic without the wrap, as they were before it
+    let src = crate::text::plain_signed(&src);
     let mut parts: Vec<String> = extents(&src, &bindings)
         .into_iter()
         .map(|(r, n)| format!("{r}:{n}"))
@@ -587,7 +591,7 @@ mod tests {
     #[test]
     fn side_libraries_are_not_mac_side_shaders() {
         // R9-M12: `<key>_bd.metal` is the bias-clamp depth library of `<key>_b`, not a shader whose reflection is `<key>_bd_b.json`
-        for stem in ["x", "f", "v", "p", "d"] {
+        for stem in ["x", "f", "v", "p", "d", "pv", "m"] {
             assert!(
                 !mac_side(&format!("0123456789abcdef_b{stem}.metal")),
                 "{stem}"
@@ -618,5 +622,155 @@ mod tests {
         assert!(extents(&src, &[b("cb")]).is_empty());
         let src = "constant X* cb [[id(0)]];\nfloat4 v = (*spvDescriptorSet0.cb)._m0[3];\n";
         assert_eq!(extents(src, &[b("cb")]), vec![(0, 64)]);
+    }
+
+    #[test]
+    fn interval_overflow_and_narrowing_rejected_and_safe_cases_proven() {
+        let tmpl = |setup: &str| {
+            format!(
+                "#include <metal_stdlib>\nusing namespace metal;\nstruct _cb {{ float4 _m0[4096]; }};\nstruct spvDescriptorSetBuffer0 {{ constant _cb* cp_c1 [[id(0)]]; constant _cb* cp_c4 [[id(1)]]; }};\nkernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint tid [[thread_position_in_grid]])\n{{\n{setup}\n    float4 v = (*spvDescriptorSet0.cp_c1)._m0[_12] + (*spvDescriptorSet0.cp_c4)._m0[_12];\n}}\n"
+            )
+        };
+        let b4 = [Binding {
+            kind: "cbuf".into(),
+            reg: Some(4),
+            msl_name: "cp_c4".into(),
+        }];
+        for (name, setup) in [
+            (
+                "mul_overflow_min",
+                "    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 15);",
+            ),
+            (
+                "short_narrow_min",
+                "    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 15);",
+            ),
+            (
+                "uint_to_int_min",
+                "    uint _10 = tid;\n    int _11 = int(_10);\n    int _12 = min(_11, 15);",
+            ),
+            (
+                "uint_sub_underflow",
+                "    uint _10 = tid & 15u;\n    uint _12 = ((_10 - 1u) >> 1u) + 1u;",
+            ),
+        ] {
+            let src = tmpl(setup);
+            assert!(unproven_in(&src, Some(br#"{"c1": ""}"#)), "{name}");
+            assert!(extents(&src, &b4).is_empty(), "{name}");
+        }
+
+        // All 13 overflow/narrowing cases from upstream 1e8feb895 test_dmsh_bounded_uniform.py
+        for (name, setup, idx) in [
+            (
+                "mul_overflow_min",
+                "int _10 = int(tid) & 65535; int _11 = _10 * 65536; int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "short_cast_min",
+                "int _10 = int(tid) & 65535; int _11 = int(short(_10)); int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "short_decl_min",
+                "int _10 = int(tid) & 65535; short _11 = _10; int _12 = min(int(_11), 255);",
+                "_12",
+            ),
+            (
+                "char_decl_min",
+                "int _10 = int(tid) & 255; char _11 = _10; int _12 = min(int(_11), 255);",
+                "_12",
+            ),
+            (
+                "uint_to_int_min",
+                "uint _10 = tid; int _11 = int(_10); int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "as_type_uint_to_int_min",
+                "uint _10 = as_type<uint>(out[tid]); int _11 = int(_10); int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "max_add_overflow_min",
+                "int _10 = max(int(tid), 0); int _11 = _10 + 1; int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "unary_neg_int_min",
+                "int _10 = min(int(tid), 0); int _11 = -_10; int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "lshift_overflow_min",
+                "int _10 = int(tid) & 65535; int _11 = _10 << 16; int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "lshift_uint_count_overflow_min",
+                "int _10 = int(tid) & 65535; int _11 = _10 << 16u; int _12 = min(_11, 255);",
+                "_12",
+            ),
+            (
+                "rshift_ge_width",
+                "int _10 = (int(tid) & 1000) >> 32;",
+                "_10",
+            ),
+            (
+                "uint_sub_underflow_rshift",
+                "uint _10 = tid & 15u; uint _11 = ((_10 - 1u) >> 1u) + 1u;",
+                "_11",
+            ),
+            (
+                "ternary_signed_to_uint",
+                "int _10 = (int(tid) & 15) - 1; uint _11 = ((tid != 0u ? _10 : 0u) >> 1u) + 1u;",
+                "_11",
+            ),
+            ("inverted_clamp", "int _10 = clamp(int(tid), 10, 5);", "_10"),
+        ] {
+            let defs = definitions_of(setup);
+            let (lo, hi) = Interval::new(&defs).expression(idx);
+            assert!(
+                !(lo.is_some_and(|l| l >= 0) && hi.is_some_and(|h| h < 4096)),
+                "{name}: got ({lo:?}, {hi:?})"
+            );
+        }
+
+        // Safe cases still proven
+        for (name, setup, idx, want) in [
+            (
+                "signed_clamp",
+                "int _10 = clamp(int(tid), 0, 255);",
+                "_10",
+                (Some(0), Some(255)),
+            ),
+            (
+                "signed_max_min",
+                "int _10 = min(max(int(tid), 0), 255);",
+                "_10",
+                (Some(0), Some(255)),
+            ),
+            (
+                "unsigned_min",
+                "uint _10 = min(tid, 255u);",
+                "_10",
+                (Some(0), Some(255)),
+            ),
+            (
+                "short_in_range",
+                "int _10 = int(tid) & 255; int _11 = int(short(_10));",
+                "_11",
+                (Some(0), Some(255)),
+            ),
+            (
+                "uchar_in_range",
+                "uchar _10 = as_type<uchar>(x);",
+                "_10",
+                (Some(0), Some(255)),
+            ),
+        ] {
+            let defs = definitions_of(setup);
+            assert_eq!(Interval::new(&defs).expression(idx), want, "{name}");
+        }
     }
 }

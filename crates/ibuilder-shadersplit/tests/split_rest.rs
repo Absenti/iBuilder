@@ -2,12 +2,12 @@
 //! raw LZMA1 decoder on damaged input: the containers of tests/data/games/rest-* (tools/gen_split_rest.py) damaged in ~2,800 ways and ~1,300 LZMA streams, against what the engine's own
 //! shader_split.py / vbf.py / lzma answered for each (tests/data/vectors-split-rest.jsonl.gz, tools/gen_split_rest_vectors.py). No game data.
 
+use crate::common::{damaged, norm_v, sha16, shaders, zmsg};
 use ibuilder_shadersplit::Ruzstd;
-use ibuilder_shadersplit::scan_types::{Ctx, Shader};
+use ibuilder_shadersplit::scan_types::Ctx;
 use ibuilder_shadersplit::source::MemSource;
 use ibuilder_shadersplit::{archive, lzma1, nvn, nxcx, rage_wad, redengine, sharc, telltale, vbf};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -15,34 +15,9 @@ fn games() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/games")
 }
 
-fn h16(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<String>()[..16]
-        .to_string()
-}
-
-fn shaders(v: &[Shader]) -> Value {
-    Value::Array(
-        v.iter()
-            .map(|s| {
-                json!([
-                    s.label,
-                    s.st.short(),
-                    h16(&[s.ctl.clone(), s.code.clone()].concat())
-                ])
-            })
-            .collect(),
-    )
-}
-
 /// The decoders' own words are not the port's to copy (as tests/sync5.rs): zlib's codes, lz4's error codes, libzstd's messages
 fn norm(s: &str) -> String {
-    let mut s = s
-        .replace("invalid literal/length/distance code", "invalid code")
-        .replace("invalid literal/length code", "invalid code")
-        .replace("invalid distance code", "invalid code");
+    let mut s = zmsg(s);
     for m in [
         "Decompression failed: corrupt input or insufficient space in destination buffer",
         "invalid zstd frame (",
@@ -56,31 +31,11 @@ fn norm(s: &str) -> String {
     s
 }
 
-fn norm_v(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(norm(s)),
-        Value::Array(a) => Value::Array(a.iter().map(norm_v).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), norm_v(v))).collect()),
-        v => v.clone(),
-    }
-}
-
 fn res<T>(r: Result<T, ibuilder_shadersplit::Failure>, f: impl FnOnce(T) -> Value) -> Value {
     match r {
         Ok(v) => json!({"ok": f(v)}),
         Err(e) => json!({"err": e.to_string()}),
     }
-}
-
-fn damaged(base: &[u8], r: &Value) -> Vec<u8> {
-    let mut b = base.to_vec();
-    for m in r["muts"].as_array().unwrap() {
-        b[m[0].as_u64().unwrap() as usize] = m[1].as_u64().unwrap() as u8;
-    }
-    if let Some(c) = r["cut"].as_u64() {
-        b.truncate(c as usize);
-    }
-    b
 }
 
 const FILES: &[(&str, &[&str])] = &[
@@ -178,14 +133,14 @@ fn outcome(kind: &str, d: &[u8], cx: &Ctx<'_>) -> Value {
         "pacx" => res(archive::pacx4_parts(d, "/x.pac"), |v| {
             json!(
                 v.iter()
-                    .map(|(n, p)| json!([n, h16(p)]))
+                    .map(|(n, p)| json!([n, sha16(p)]))
                     .collect::<Vec<_>>()
             )
         }),
         "vbf" => match vbf::entries(&src) {
             Err(e) => json!({"err": e}),
             Ok(es) => json!({"ok": es.iter().map(|e| {
-                let m = match vbf::read(&src, e) { Ok(b) => json!({"ok": h16(&b)}), Err(x) => json!({"err": x}) };
+                let m = match vbf::read(&src, e) { Ok(b) => json!({"ok": sha16(&b)}), Err(x) => json!({"err": x}) };
                 json!([e.0, e.1, e.2, e.3, m])
             }).collect::<Vec<_>>()}),
         },
@@ -242,7 +197,7 @@ fn damaged_rest_readers_read_as_the_python_reads_them() {
                 u("ds") as u32,
                 u("max") as usize,
             ) {
-                Ok(x) => json!({"ok": [x.out.len(), h16(&x.out), x.eof]}),
+                Ok(x) => json!({"ok": [x.out.len(), sha16(&x.out), x.eof]}),
                 Err(e) => json!({"err": e}),
             }
         } else {
@@ -250,7 +205,7 @@ fn damaged_rest_readers_read_as_the_python_reads_them() {
             outcome(kind, &damaged(b, &r), &cx)
         };
         n += 1;
-        if norm_v(&got) != norm_v(&r["want"]) {
+        if norm_v(&got, norm) != norm_v(&r["want"], norm) {
             bad.push(format!(
                 "{kind} {} {}:\n  python {}\n  rust   {}",
                 r["muts"], r["cut"], r["want"], got

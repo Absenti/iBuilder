@@ -1,0 +1,61 @@
+# iBuilderNX (Gemini) 2026-12-26: stand_make_ skips BC-compressed formats when no_bc() is true (iPhones without hardware BC, A14-A16), because stand-ins use the raw NVN format without CPU/ASTC unpack and Metal rejects BC texture descriptors there.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 7de3570..77d4e93 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -26049,6 +26049,7 @@ static int stand_make_(int id_) {
+     r->stand_no = STAND_NO;   // looked at: not again while this registration stands
+     if (!t->mem || t->d.samples > 1 || t->d.width > 16384 || t->d.height > 16384 || fmt_depth(t->d.format) || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format)
+         || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return 0;
++    if (no_bc() && nvn_fmt_bc(t->d.format)) return 0;   // iPhones without hardware BC (A14-A16): stand-ins use the raw NVN format without CPU/ASTC unpack; Metal rejects BC descriptors
+     int sp = t->pool && nvn_sparse_pool(t->pool);   // a sparse pool's: read through its page table (stand_fill)
+     if ((t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && !sp) return 0;
+     unsigned s0, ns; MTLTextureType tt; stand_shape sh;
+diff --git a/dm/gfx/tests/t_pool_standin.m b/dm/gfx/tests/t_pool_standin.m
+index a63313f..22e0830 100644
+--- a/dm/gfx/tests/t_pool_standin.m
++++ b/dm/gfx/tests/t_pool_standin.m
+@@ -113,9 +113,13 @@ int main(void) { @autoreleasepool {
+         CHECK(s.width == 16 && s.height == 16 && s.mipmapLevelCount == 5 && s.pixelFormat == MTLPixelFormatRGBA8Unorm && s.textureType == MTLTextureType2D, "the stand-in is the texture from its 16x16 level on");
+         CHECK(level_is(s, 0, 16 * 16 * 4, 64, 0x12) && level_is(s, 1, 8 * 8 * 4, 32, 0x13) && level_is(s, 4, 4, 4, 0x16), "and holds those levels' bytes");
+         id<MTLTexture> c = stand(12);
+-        CHECK(c && entry(b1, 12) == g_treg[12].stand_rid, "a compressed texture has one");
+-        CHECK(c.width == 32 && c.height == 32 && c.mipmapLevelCount == 6 && c.pixelFormat == MTLPixelFormatBC1_RGBA, "from its 32x32 level on");
+-        CHECK(level_is(c, 0, 8 * 8 * 8, 64, 0x41) && level_is(c, 5, 8, 8, 0x46), "with those levels' blocks");
++        if (no_bc()) {
++            CHECK(!c && entry(b1, 12) == dummy(b1), "without hardware BC, a BC1 texture holds the dummy instead of creating a BC stand-in");
++        } else {
++            CHECK(c && entry(b1, 12) == g_treg[12].stand_rid, "a compressed texture has one");
++            CHECK(c.width == 32 && c.height == 32 && c.mipmapLevelCount == 6 && c.pixelFormat == MTLPixelFormatBC1_RGBA, "from its 32x32 level on");
++            CHECK(level_is(c, 0, 8 * 8 * 8, 64, 0x41) && level_is(c, 5, 8, 8, 0x46), "with those levels' blocks");
++        }
+         id<MTLTexture> v = stand(15); MTLTextureSwizzleChannels sw = v.swizzle;
+         CHECK(v && entry(b1, 15) == g_treg[15].stand_rid && v.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB, "a registration through an sRGB view has one of the view's format");
+         CHECK(sw.red == MTLTextureSwizzleBlue && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleRed && sw.alpha == MTLTextureSwizzleAlpha, "and the view's swizzle");
+@@ -123,8 +127,12 @@ int main(void) { @autoreleasepool {
+         CHECK(k && entry(b1, 11) == g_treg[11].stand_rid && k.width == 32 && k.height == 32 && k.mipmapLevelCount == 1, "a texture with no level small enough has its last level cut down: 32x32 of 64x64");
+         CHECK(picked_is(k, 32, 32, 4, 2), "every 2nd texel of every 2nd row, from the middle of each cell");
+         id<MTLTexture> k7 = stand(18);
+-        CHECK(k7 && entry(b1, 18) == g_treg[18].stand_rid && k7.width == 64 && k7.height == 64 && k7.pixelFormat == MTLPixelFormatBC7_RGBAUnorm, "a compressed one keeps its format: 16x16 blocks of 64x64");
+-        CHECK(picked_is(k7, 16, 16, 16, 4), "every 4th block of every 4th block row");
++        if (no_bc()) {
++            CHECK(!k7 && entry(b1, 18) == dummy(b1), "without hardware BC, a BC7 texture holds the dummy instead of creating a BC stand-in");
++        } else {
++            CHECK(k7 && entry(b1, 18) == g_treg[18].stand_rid && k7.width == 64 && k7.height == 64 && k7.pixelFormat == MTLPixelFormatBC7_RGBAUnorm, "a compressed one keeps its format: 16x16 blocks of 64x64");
++            CHECK(picked_is(k7, 16, 16, 16, 4), "every 4th block of every 4th block row");
++        }
+         id<MTLTexture> a = stand(13), a1 = stand(16);
+         CHECK(a && a.textureType == MTLTextureType2DArray && a.arrayLength == 2 && layer_is(a, 0, 1, 16 * 16 * 4, 64, 0x5a), "a 2D array has a stand-in of its layers");
+         CHECK(entry(b1, 13) == dummy(b1), "which a table of 2D textures does not take");
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index d9b3a00..4d307c4 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1555,6 +1555,7 @@ check_t_pool_standin: t_pool_standin
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_pool_standin
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_pool_standin
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_POOL_STANDIN=0 ./t_pool_standin
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_TEST_NO_BC=1 ./t_pool_standin
+ 
+ # A virtual pool's first whole mapping aliases it only while no address of its own range has left the host; sampler IDs past the pool are empty slots (issue #2513, PR #2519)
+ t_vpool_first_map: $(OBJ_DIR)/t/t_vpool_first_map.m.o $(MTL_T_NOHLE_OBJ)

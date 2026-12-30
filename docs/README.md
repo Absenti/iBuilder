@@ -20,6 +20,7 @@ French (marked FR); they are the working notes of the part they describe.
 * [ENGINE-ACCEL.md](ENGINE-ACCEL.md) (FR): what the engine actually offers for the acceleration flags.
 * [ENGINE-LOOKAHEAD.md](ENGINE-LOOKAHEAD.md) (FR): the MSAA resolve fusion look-ahead, checked against the engine.
 * [HOST-OTA.md](HOST-OTA.md) (FR): signed profile packs and engine host updates (`hc-ota`).
+* [OTA-READERS.md](OTA-READERS.md) (FR): format readers installed over the air (`ibuilder-readers`): the language, the tool, the signed pack.
 * [UPSTREAM-PROFILES.md](UPSTREAM-PROFILES.md): profiling a game the app does not bundle from the engine repository's tables.
 * [PERFORMANCE-TUNING.md](PERFORMANCE-TUNING.md) (FR): the per-game performance options and presets.
 * [MEMORYLESS-PROOF.md](MEMORYLESS-PROOF.md) (FR): the on-device protocol that checks the memoryless render path.

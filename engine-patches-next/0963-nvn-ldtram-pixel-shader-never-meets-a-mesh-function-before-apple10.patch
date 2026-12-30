@@ -1,0 +1,224 @@
+# 0963-nvn-ldtram-pixel-shader-never-meets-a-mesh-function-before-apple10
+#
+# Ours (no upstream commit). Upstream logs a [RED] for a native mesh shader paired with an
+# LDTRAM pixel shader before Apple10 and builds the pipeline all the same. Apple's compiler
+# service crashes on such a pair (SIGSEGV in AGCLLVMUserMeshShaderSW::getBasePointer; Dragon's
+# Dogma 2 on an M1 Pro: 14 pairs of 14, and 38 of 38 without vertex_value build), which also
+# ends the other compilations in flight.
+#
+# - mtk_pso skips the draw with the [RED]; mtk_build refuses the pair with an error; the
+#   prewarm passes over its row without counting a failure.
+# - Passthrough geometry drawn as a mesh (_m3) with such a pixel shader takes the compute path,
+#   with a reason of its own in the "geometry compute path" line.
+# - The test is the GPU's family, not pv_hw(): DM_NVN_PV_MESH=0 does not let the pair through.
+# - An Apple10 GPU builds the pair as before. The prebuild tool's descriptor export
+#   (pre_export_task) builds no pipeline and is unchanged.
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1, M1 Pro):
+# - t_pv_pair (new; the device's mesh pipeline calls are counted and never made): BEFORE the
+#   pair reaches the device in mtk_build and mtk_pso; AFTER 20 checks, 0 failed with
+#   DM_PSO_MTL4=1/0 and DM_NVN_PV_MESH=1/0, and with the GPU said to be an Apple10 it does.
+# - t_mesh_first_use 65/0, t_geometry_mesh 113, t_pv_draw 71/0 and 69/0: unchanged.
+
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -410,9 +410,9 @@ static uint32_t geo_mesh_prims(id<MTLFunction> f) {
+ }
+ static struct { NvShader *vs, *lean; id<MTLFunction> f; } g_geo_mesh_last;
+ // Why a geometry draw took the compute path (geo_mesh_fn, geo_mesh_draw, geo_draw_), counted per pair for the log's "geometry compute path" line (mtl_geocomp_stats)
+-enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
++enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_PV, GCP_N };
+ static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "instanced", "indirect", "restart or index type", "rasterizer discard or transform feedback",
+-    "vertex shader without a pulling entry", "tessellation or mesh stages", "no lean kernel", "no mesh library (recorded as a G row)", "index buffer outside a Metal buffer", "mesh pipeline being built", "depth split"};
++    "vertex shader without a pulling entry", "tessellation or mesh stages", "no lean kernel", "no mesh library (recorded as a G row)", "index buffer outside a Metal buffer", "mesh pipeline being built", "depth split", "per-vertex (LDTRAM) pixel shader before Apple10"};
+ static int g_geo_why;   // the reason of the last geo_mesh_fn / geo_mesh_draw that gave the compute path
+ static uint64_t g_gcp[GCP_N];
+ enum { GCP_PAIRS = 64 };
+@@ -449,7 +449,7 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
+     NvShader *vs = pr->sh[0];
+     int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (di->itype < 0 || di->itype > 2) ? GCP_INDEX :
+               S.rast_discard || S.tf_on || (!pr->sh[1] && (!R.has_rt || !R.rt.depth)) ? GCP_RAST :
+-              !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
++              !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : pv_mesh_refused(pr->sh[1]) ? GCP_PV : -1;
+     if (why >= 0) { g_geo_why = why; return nil; }
+     NvShader *lean = geo_lean_pick(pr, NULL, 3, instances); if (!lean) { g_geo_why = GCP_LEAN; return nil; }
+     if (di && S.restart.on && !geo_mesh_restart_free(di, S.restart.index)) { g_geo_why = GCP_INDEX; return nil; }
+@@ -486,7 +486,7 @@ static pso_key g_geo_mesh_pso_last_k; static __unsafe_unretained id<MTLRenderPip
+ static __unsafe_unretained id<MTLFunction> g_geo_mesh_take_last_fn; static __unsafe_unretained id g_geo_mesh_take_last_f; static uint64_t g_geo_mesh_take_last_gen;
+ // The draw's mesh pipeline for mesh function fn (the draw's own, or its run twin), or nil while it is built in the background (or when it failed)
+ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> fn, int run) {
+-    NvShader *vs = pr->sh[0], *fs = pr->sh[1];
++    NvShader *vs = pr->sh[0], *fs = pr->sh[1]; if (pv_mesh_refused(fs)) return nil;   // geo_mesh_fn gave no function
+     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);   // the pipeline pulls its streams: no vertex layout in it
+     k.fsfn = (__bridge void *)fn;
+@@ -721,6 +721,10 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
+ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
+     if (archived) *archived = 0;
+     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
++    if (pv_mesh_refused(fs)) {
++        if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:4 userInfo:@{NSLocalizedDescriptionKey: @"a mesh shader with a per-vertex (LDTRAM) pixel shader needs an Apple10 GPU"}];
++        return nil;
++    }
+     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
+     if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
+     if (pso_desc_has_src1_mrt(d)) {
+@@ -797,9 +801,10 @@ static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<M
+ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
+     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
+     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
+-    if (fs && fs->rf.pv_mask && pv_on()) {
++    if (pv_mesh_refused(fs)) {   // such a pair must not reach Metal's compiler
+         static int pv_mtk_red;
+-        if (pv_mtk_red++ < 4) MLOG("[RED] native mesh shader %s paired with LDTRAM pixel shader %s on pre-Apple10 GPU (vertex_value<T> requires Apple10+)", ms->key, fs->key);
++        if (pv_mtk_red++ < 4) MLOG("[RED] native mesh shader %s paired with LDTRAM pixel shader %s on pre-Apple10 GPU (vertex_value<T> requires Apple10+): its draws are skipped", ms->key, fs->key);
++        return nil;
+     }
+     pso_key k; pso_key_fill(&k, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+     k.border |= border_need(ts, 3);
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -16531,7 +16531,7 @@ static int cs_fn_lazy(NvShader *cs) {
+     return 1;
+ }
+ // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
+-static void pv_note(void); static int pv_on(void);   // nvn_pv_mesh.inc
++static void pv_note(void); static int pv_on(void); static int pv_mesh_refused(const NvShader *fs);   // nvn_pv_mesh.inc
+ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
+     NSError *e = nil;
+     uint8_t lib_idx = msl_lib_index(pc);
+@@ -25956,6 +25956,7 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+         if (t->kind == 3) {
+             NvShader *ts = t->tkey ? warm_shader_z(t->tkey, 3, zero, gen) : nil;
+             if (warm_task_abort_mid(st)) return;
++            if (pv_mesh_refused(fs)) { g_warm_done++; return; }   // no pipeline this GPU can have, and none the prewarm failed to make (mtk_pso says it at the draw)
+             if (vs && vs->stage == 4 && vs->mesh_kind == 2 && vs->fn &&
+                 (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
+                 (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -44,6 +44,17 @@ static int pv_hw(void) {
+     atomic_store(&g_pv_hw, v);
+     return v;
+ }
++// A mesh function and a pixel shader with vertex_value<T> in one pipeline, on a GPU before Apple10: Apple's compiler service crashes on it (SIGSEGV in AGCLLVMUserMeshShaderSW::getBasePointer;
++// Dragon's Dogma 2 on an M1 Pro, 14 pairs of 14), which also ends every other compilation in flight, so such a pair never reaches it. By the GPU itself and not pv_hw: DM_NVN_PV_MESH=0 draws the
++// other LDTRAM draws with vertex_value on such a GPU, and there it only draws wrong
++#define PV_PAIR_GUARD 1
++static _Atomic int g_pv_gpu10 = -1;   // the GPU is of MTLGPUFamilyApple10 (-1: not asked yet); a fact of the machine, so it outlives a game
++static int pv_gpu10(void) {
++    int v = atomic_load_explicit(&g_pv_gpu10, memory_order_relaxed);
++    if (__builtin_expect(v < 0, 0) && g_dev) atomic_store(&g_pv_gpu10, v = [g_dev supportsFamily:MTLGPUFamilyApple10] ? 1 : 0);
++    return v != 0;
++}
++static int pv_mesh_refused(const NvShader *fs) { return fs && fs->rf.pv_mask && !pv_gpu10(); }
+ static void pv_note(void) { if (!pv_hw()) atomic_store_explicit(&g_pv_any, 1, memory_order_relaxed); }
+ static int pv_on(void) { return __builtin_expect(atomic_load_explicit(&g_pv_any, memory_order_relaxed) != 0, 0); }
+ 
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1768,6 +1768,12 @@ check_t_pv_draw: t_pv_draw
+ 	@set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; python3 test_dmsh_pvm.py --fixture "$$work"; MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; \
+ 	  for m in 1 0; do for t in 1 0; do DM_NVN_PV_MESH=1 DM_PSO_MTL4=$$m DM_NVN_ENC_THREAD=$$t MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; done; done; DM_NVN_PV_MESH=0 MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"
+ 
++t_pv_pair: $(OBJ_DIR)/t/t_pv_pair.m.o $(MTL_T_NOHLE_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_pv_pair
++check_t_pv_pair: t_pv_pair
++	@set -e; for m in 1 0; do for p in 1 0; do DM_PSO_MTL4=$$m DM_NVN_PV_MESH=$$p MTL_DEBUG_LAYER=1 ./t_pv_pair; done; done
++
+ # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
+ t_yaz0: t_yaz0.c ../tools/yaz0.c
+ 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c
+diff --git a/dm/gfx/tests/t_pv_pair.m b/dm/gfx/tests/t_pv_pair.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_pv_pair.m
+@@ -0,0 +1,83 @@
++// A mesh function never meets MSL 4.0's vertex_value in one pipeline on a GPU before Apple10: Apple's compiler service crashes on such a pair (SIGSEGV in AGCLLVMUserMeshShaderSW::getBasePointer,
++// Dragon's Dogma 2, M1 Pro: 14 pairs of 14), and takes with it the other compilations in flight. A native task / mesh draw, its prewarm and a passthrough geometry shader drawn as a mesh, with an
++// LDTRAM pixel shader (reflection per_vertex), against the same with a plain one and with the GPU said to be an Apple10. The device's mesh pipeline calls are counted and answered with an error
++// here: the pair is never given to the real compiler, by an engine that would do it either
++// make GAME=<id> check_t_pv_pair
++#define nvn_game_fps nvn_game_fps_mtl_default
++#include "../nvn/nvn_mtl.m"
++#undef nvn_game_fps
++#define g_ft g_ft_hle
++#include "../nvn/hle_nvn.c"
++#undef g_ft
++#include <objc/runtime.h>
++uint64_t g_t0_ns;
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed; static _Atomic int g_calls;
++#define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++static id no_build(id self, SEL s, id d, MTLPipelineOption o, void *r, NSError **e) {
++    (void)self; (void)s; (void)d; (void)o; (void)r; atomic_fetch_add(&g_calls, 1);
++    if (e) *e = [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey: @"counted, not built"}];
++    return nil;
++}
++static int calls(void) { return atomic_exchange(&g_calls, 0); }
++static const char SRC[] = "#include <metal_stdlib>\nusing namespace metal;\n"
++    "struct V { float4 p [[position]]; }; struct Pay { uint n; };\n"
++    "[[object]] void main0_o(object_data Pay &y [[payload]], mesh_grid_properties g) { y.n = 1; g.set_threadgroups_per_grid(uint3(1)); }\n"
++    "[[mesh]] void main0(metal::mesh<V, void, 3, 1, topology::triangle> m, uint t [[thread_index_in_threadgroup]]) { V v; v.p = float4(float(t & 1u), float(t >> 1), 0, 1); m.set_vertex(t, v); m.set_index(t, t); if (!t) m.set_primitive_count(1); }\n"
++    "vertex V vs() { V v; v.p = float4(0, 0, 0, 1); return v; } fragment float4 plain() { return float4(1); }\n";
++static NvShader *sh_of(int stage, const char *key, id<MTLFunction> f) { NvShader *s = [NvShader new]; s->stage = stage; s->fn = f; snprintf(s->key, sizeof s->key, "%s", key); return s; }
++static pso_key key_of(NvShader *ms, NvShader *fs) { pso_key k; pso_key_fill(&k, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0); mtk_bind_key(&k, nil, ms, fs); return k; }
++
++int main(void) { @autoreleasepool {
++    mtl_init(); state_reset();
++    CHECK("device", g_dev);
++    SEL sel = @selector(newRenderPipelineStateWithMeshDescriptor:options:reflection:error:);
++    Method m = class_getInstanceMethod(object_getClass(g_dev), sel); CHECK("the device's mesh pipeline method", m);
++    method_setImplementation(m, (IMP)no_build);
++    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(SRC) options:nil error:&e];
++    if (!lib) { fprintf(stderr, "FAIL: %s\n", e.localizedDescription.UTF8String); return 1; }
++    NvShader *ms = sh_of(4, "4e00000000000001_b", fn_load(lib, @"main0", NULL)); ms->mesh_kind = 2; ms->mesh_notask = 1; ms->mesh_threads = 3; ms->mesh_obj = fn_load(lib, @"main0_o", NULL);
++    // the pixel shaders are one plain function: what the engine goes by is the reflection
++    NvShader *plain = sh_of(1, "4e00000000000002_b", fn_load(lib, @"plain", NULL)), *pv = sh_of(1, "4e00000000000003_b", fn_load(lib, @"plain", NULL)); pv->rf.pv_mask = 1u << 3; pv_note();
++    memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.samples = 1; S.chmask.mask = 0xffff;
++    int apple10 = [g_dev supportsFamily:MTLGPUFamilyApple10]; NSError *err = nil; pso_key k;
++
++    k = key_of(ms, plain); CHECK("a mesh shader with a plain pixel shader has no pipeline here", !mtk_build(&k, nil, ms, plain, &err, NULL)); int n = calls();
++    CHECK("... after one call of the device at least", n >= 1);
++    k = key_of(ms, pv); err = nil; id ps = mtk_build(&k, nil, ms, pv, &err, NULL); n = calls();
++    if (apple10) CHECK("Apple10: the pair is built as any other", n >= 1);
++    else {
++        CHECK("before Apple10 the LDTRAM pair never reaches the device (mtk_build)", !ps && n == 0);
++        CHECK("... and the error says why", err && [err.localizedDescription containsString:@"per-vertex"]);
++    }
++    NvProg *pr = [NvProg new]; pr->sh[1] = pv; g_mtk.on = 1; g_mtk.ms = ms; g_mtk.ts = nil;
++    for (int i = 0; i < 3; i++) CHECK("a draw of the pair gets no pipeline", !mtk_pso(pr));
++    n = calls(); CHECK("... and none is asked for", apple10 ? n >= 1 : n == 0);
++    pr->sh[1] = plain; CHECK("a draw with the plain pixel shader", !mtk_pso(pr)); CHECK("... asks for one", calls() >= 1);
++    g_mtk.on = 0; g_mtk.ms = nil;
++
++    // passthrough geometry drawn as a mesh (geo_mesh_pso_for builds in the background)
++    NvShader *vs = sh_of(0, "4e00000000000004_b", fn_load(lib, @"vs", NULL)), *lean = sh_of(2, "4e00000000000005_bl3", nil); g_geo_mesh.lean = lean; vs->geo_mesh = [NSMutableDictionary dictionary];
++    pr->sh[0] = vs; pr->sh[1] = plain; CHECK("geometry as mesh: built in the background", !geo_mesh_pso_for(pr, ms->fn, 0));
++    dispatch_sync(pp_bg_queue(), ^{}); for (int i = 0; i < 2000 && !atomic_load(&g_calls); i++) usleep(1000);
++    CHECK("... with a plain pixel shader", calls() >= 1);
++    pr->sh[1] = pv; for (int i = 0; i < 2; i++) CHECK("geometry as mesh with an LDTRAM pixel shader has no pipeline", !geo_mesh_pso_for(pr, ms->fn, 0));
++    dispatch_sync(pp_bg_queue(), ^{}); usleep(200000);
++    n = calls(); CHECK("... and none is asked for before Apple10", apple10 ? n >= 1 : n == 0);
++    p_draw dw = {.prim = 4, .count = 3, .instances = 1}; vs->has_pull = 1; g_geo_why = -1;
++    CHECK("so its draws take the compute path", !geo_mesh_fn(pr, &dw, NULL)); if (!apple10) CHECK("... for that reason", g_geo_why >= 0 && strstr(g_gcp_name[g_geo_why], "per-vertex"));
++
++#ifdef PV_PAIR_GUARD   // nvn_pv_mesh.inc: the answer pv_gpu10 keeps
++    int was = atomic_load(&g_pv_gpu10); atomic_store(&g_pv_gpu10, 1);   // the GPU said to be an Apple10: nothing is refused
++    k = key_of(ms, pv); (void)mtk_build(&k, nil, ms, pv, &err, NULL); CHECK("on an Apple10 the pair goes to the device", calls() >= 1);
++    atomic_store(&g_pv_gpu10, was);
++#else
++    CHECK("this engine keeps the pair from the device", 0);
++#endif
++    printf("t_pv_pair on %s: %d checks, %d failed\n", g_dev.name.UTF8String, checks, failed);
++    return failed != 0;
++} }

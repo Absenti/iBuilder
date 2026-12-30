@@ -187,3 +187,37 @@ fn a_shaders_tar_of_another_chain_is_not_ready_and_a_refused_one_stays_in_place(
     assert_eq!(rc, RC_NO_SHADER_LIBRARY, "{:?}", fx.log.lines());
     assert_eq!(boot.calls(), 0);
 }
+
+/// A pack made by another version of the app, opened by hand while the library is good: installed, it left the game without shaders.
+#[test]
+fn a_tar_of_another_chain_does_not_take_the_place_of_the_right_library() {
+    let (fx, _boot) = player();
+    let chain = fx.ctx.cfg.get_or("shader_chain", "").to_string();
+    assert!(!chain.is_empty());
+    let pack = fx.p(&format!("shaders/classic_v1/{TID}"));
+    write(pack.join("shader_map.tsv"), rows(2));
+    write(pack.join(format!("b-{chain}.img")), "OURS");
+    let tar = fx.p(&format!("{TID}.shaders.tar"));
+    make_pack(
+        &tar,
+        TID,
+        &[("shader_map.tsv", "x\n"), ("b-aaaaaaaaaaaa.img", "OTHER")],
+    );
+    // the import asks the same question, to say it at once
+    let refused = |c: &str| ibuilder_pipeline::shaderpack::replaces_library_of(c, &tar, &pack);
+    assert!(refused(&chain).is_some_and(|w| w.contains("b-aaaaaaaaaaaa.img")));
+    assert!(refused("aaaaaaaaaaaa").is_none());
+    assert!(install_shader_packs(&fx.ctx).is_empty());
+    assert_eq!(
+        fs::read_to_string(pack.join(format!("b-{chain}.img"))).unwrap(),
+        "OURS"
+    );
+    assert!(!tar.exists(), "it does not wait for the next start");
+    assert!(fx.p(&format!("{TID}.shaders.tar.bad")).exists());
+    assert_eq!(library_state(&fx.ctx, TID), LibraryState::Ready);
+    // one of this app's chain still replaces it
+    let ours = format!("b-{chain}.img");
+    make_pack(&tar, TID, &[("shader_map.tsv", "x\n"), (&ours, "NEW")]);
+    assert_eq!(install_shader_packs(&fx.ctx), vec![TID.to_string()]);
+    assert_eq!(fs::read_to_string(pack.join(&ours)).unwrap(), "NEW");
+}

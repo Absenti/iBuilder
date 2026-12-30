@@ -1,0 +1,3 @@
+# scripts/test-real-games.sh: what the build of a real game must find. No game data here: a title id, the fewest shaders a good split finds (any version of the game), and why the game is in the list.
+0100623017A58000	2200	Alan Wake Remastered: Remedy's RFX effects. 0.2.6 found 23 shaders and the game drew nothing (2,273 in 1.0.0)
+01001F5010DFA000	12000	Pokemon Legends Arceus: its framework did not load on iOS 26 up to 0.2.7 (12,851 shaders in 1.1.1)

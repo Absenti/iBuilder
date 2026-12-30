@@ -1,13 +1,9 @@
-//! The hand-made Mach-O writer: port of `tools/macho_write.py`.
+//! The hand-made Mach-O writer: port of `tools/macho_write.py`. Emits a real `MH_DYLIB` for arm64 with no
+//! linker: a stand-in `__TEXT,__text` entry point, the engine-shaped `__dm<name>x0` / `__DMPROBEW,__img` /
+//! `__dm<name>x1` sections (16 KiB aligned), and the load commands a clang-built framework carries.
 //!
-//! Emits a real `MH_DYLIB` for arm64 (iOS simulator or device) with no linker: a stand-in `__TEXT,__text`
-//! entry point, the engine-shaped `__dm<name>x0` / `__DMPROBEW,__img` / `__dm<name>x1` sections (16 KiB
-//! aligned), and the load commands a clang-built framework carries (`LC_SEGMENT_64`, `LC_ID_DYLIB`,
-//! `LC_BUILD_VERSION`, `LC_LOAD_DYLIB`, `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`,
-//! `LC_DYSYMTAB`, `LC_UUID`, `LC_FUNCTION_STARTS`, `LC_SOURCE_VERSION`).
-//!
-//! The only non-deterministic input is `LC_UUID` (Python: `uuid4()`); here it is a parameter so a test can
-//! pin it ([`ProbeParams::uuid`]) and the default draws it from `/dev/urandom` with the v4 bit pattern.
+//! The only non-deterministic input is `LC_UUID`: a parameter, so a test can pin it
+//! ([`ProbeParams::uuid`]); the default draws it from `/dev/urandom` with the v4 bit pattern.
 
 use crate::error::{Error, Result};
 use crate::macho::*;
@@ -34,9 +30,6 @@ pub fn encode_version(v: &str) -> Result<u32> {
 }
 
 // ---- arm64 encoders for the four instructions the stand-in entry point uses ----------------------------
-pub fn enc_movz_w0(imm16: u32) -> u32 {
-    0x5280_0000 | ((imm16 & 0xFFFF) << 5)
-}
 
 pub fn enc_ret() -> u32 {
     0xD65F_03C0
@@ -645,7 +638,6 @@ mod tests {
         assert_eq!(enc_add_x(0, 0, 0).unwrap(), 0x9100_0000);
         assert_eq!(enc_ldr_w(0, 0, 0).unwrap(), 0xB940_0000);
         assert_eq!(enc_ret(), 0xD65F_03C0);
-        assert_eq!(enc_movz_w0(0x1234), 0x5280_0000 | (0x1234 << 5));
         // backwards reference: negative page delta (two's complement in immhi/immlo)
         let w = enc_adrp(3, 0x10_000, 0x1000).unwrap();
         assert_eq!(w & 0x1f, 3);

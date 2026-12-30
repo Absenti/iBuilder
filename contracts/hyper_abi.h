@@ -77,7 +77,8 @@ const char *hyper_shader_bridge_version(void);
  *       *out_size, the end of the image range the sidecar maps; or a HYPER_E_* (< 0).
  *   romfs_read_safe_bounce: `len` bytes at IMAGE offset `offset` into `guest_buf` (memcpy from a
  *       64 KiB bounce buffer, never a system call on guest memory).  Returns the bytes copied
- *       (fewer only at the end of the mapped range) or a HYPER_E_* (< 0).  Thread-safe.
+ *       (fewer only at the end of the mapped range or, for a .nup read in place, of the file `offset`
+ *       is in: the caller asks again for the rest) or a HYPER_E_* (< 0).  Thread-safe.
  *       The write into guest_buf: the host prepared the whole range (dm_guest_write_prepare), and the
  *       graphics layer may protect a page of it again at any moment, so the copy may fault; the host's
  *       handler unprotects and records that page and the store runs again.  So an implementation holds

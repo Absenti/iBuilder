@@ -1,0 +1,24 @@
+OK
+{"locs":[6],"none":false}
+#include <metal_stdlib>
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_0 [[color(0)]];
+};
+
+struct main0_in
+{
+    float4 m_9 [[user(locn31)]];
+    float4 dm_pv6_0 [[user(locn82), flat]];
+    float4 dm_pv6_1 [[user(locn83), flat]];
+    float4 dm_pv6_2 [[user(locn84), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    out.m_0 += in.dm_pv6_2.w;
+    return out;
+}

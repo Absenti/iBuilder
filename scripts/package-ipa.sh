@@ -5,23 +5,16 @@
 #   scripts/package-ipa.sh device light                          (sans RyujinxShaderBridge)
 #   scripts/package-ipa.sh device slot <dossier-ou-liste>        (un ou plusieurs jeux construits)
 #
-# `slot` embeds already-built games in the bundle under `SlotGames/<TitleID>/` (game.tsv, name.txt,
-# icon.jpg when present, and the DmGameProbe.framework the chain produced).  At launch the app copies
-# them into Documents/games/ -- only where that title id is absent, so a game already installed and
-# its saves are never overwritten -- and writes one line per install to the run journal.  The bundle
-# id does not change, so Documents/ survives a reinstall and a second IPA cannot replace what the
-# user already has.
+# `slot` embeds already-built games in the bundle under `SlotGames/<TitleID>/`. At launch the app copies them into Documents/games/, only where that title id is
+# absent, so a game already installed and its saves are never overwritten.
 #
-# IBUILDER_ENGINE_NEXT=1 (scripts/lib-engine-next.sh, docs/BUILDING.md): the IPA carries the NEXT engine host (dist/host-next, built by `IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device`) and the data
-# of the patched next tree (bundle-data.sh). It stops, before the build, when the Rust shader stage does not implement that host's chain (scripts/rust-shader-chain.txt): see below.
+# IBUILDER_ENGINE_NEXT=1 (scripts/lib-engine-next.sh, docs/BUILDING.md): the IPA carries the NEXT engine host (dist/host-next) and the data of the patched next
+# tree. It stops, before the build, when the Rust shader stage does not implement that host's chain: see below.
 #
-# There is no .pbxproj in this repository: ios-app/project.yml is the only project definition and
-# XcodeGen generates the project here, in build/, every time (blueprint lock #1).
+# There is no .pbxproj in this repository: XcodeGen generates the project from ios-app/project.yml, every time.
 #
-# Signing: xcodebuild runs with CODE_SIGNING_ALLOWED=NO, so the entitlements would be lost; this
-# script signs every Mach-O itself (`ldid -S<entitlements>` when ldid is installed, ad-hoc
-# codesign with the same entitlements otherwise) and then checks the result -- the app's
-# increased-memory-limit must be in the signature, or the Jetsam ceiling is not raised.
+# Signing: xcodebuild runs with CODE_SIGNING_ALLOWED=NO, so this script signs every Mach-O itself (`ldid -S<entitlements>` when installed, ad-hoc codesign
+# otherwise) and then checks that the app's increased-memory-limit is in the signature, or the Jetsam ceiling is not raised.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,14 +64,15 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   if [ -z "${IBUILDER_ENGINE_NEXT_DM:-}" ] && [ ! -f "$(dirname "$NEXT_ENGINE_TREE")/.complete" ]; then
     echo "package-ipa.sh: $NEXT_ENGINE_TREE is not from a finished scripts/build-host.sh run (no $(dirname "$NEXT_ENGINE_TREE")/.complete): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
   fi
-  # ... and built from the patches in this checkout: every engine-patches-next/0[4567]*, host/*, load/*, and base/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
+  # ... and built from the patches in this checkout: every engine-patches-next/0[456789]* and 1[0-9][0-9][0-9]-*, host/*, load/*, and base/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
   NEXT_MANIFEST="$HOSTDIR/HOST-MANIFEST.txt"
   [ -f "$NEXT_MANIFEST" ] || { echo "package-ipa.sh: no $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2; }
   if grep -qE "^  ${KIND}[[:space:]].*NOT built by this run" "$NEXT_MANIFEST"; then
     echo "package-ipa.sh: $HOSTSRC is marked 'NOT built by this run' in $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
   fi
   STALE=""
-  for p in "${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"/0[4567]*.patch; do
+  NEXT_PATCHES="${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"
+  for p in "$NEXT_PATCHES"/0[456789]*.patch "$NEXT_PATCHES"/1[0-9][0-9][0-9]-*.patch; do
     [ -f "$p" ] || continue
     grep -qF "  engine-patches/$(basename "$p")  $(shasum -a 256 "$p" | cut -d' ' -f1)" "$NEXT_MANIFEST" || STALE="$STALE $(basename "$p")"
   done
@@ -100,10 +94,9 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   if [ -n "$STALE" ]; then
     echo "package-ipa.sh: the next host was not built from this checkout's patches (new or changed since:$STALE): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
   fi
-  # The Rust stage 3 names its libraries and stamps their json with the chain it is GIVEN (the host's, from HyperBuild.plist): if it implements another chain than this host's, every library it
-  # builds would carry the host's id with the other chain's contents, and the host would accept it and read it wrong, instead of refusing it by name. So the next host goes in an IPA only
-  # when scripts/rust-shader-chain.txt (what crates/ibuilder-shader* implement) is the host's chain. IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1: package anyway, to verify the artifact; do not install it
-  # to build games.
+  # Stage 3 stamps its libraries with the chain it is GIVEN (the host's, from HyperBuild.plist): if it implements another one, the host would accept libraries
+  # it reads wrong. So the next host goes in an IPA only when scripts/rust-shader-chain.txt is its chain. IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1: package anyway, to
+  # verify the artifact; do not install it to build games.
   if [ -n "$NEXT_RUST_CHAIN" ] && { strings -a "$HOSTSRC" 2>/dev/null || true; } | grep -qxF "$NEXT_RUST_CHAIN"; then
     NEXT_HOST_CHAIN="$NEXT_RUST_CHAIN"
   else
@@ -160,7 +153,6 @@ shim_sources_hash() {
       "$ROOT/scripts/build-app.sh" \
       "${ZSIGN_SRC:-${DEPS_DIR:-$ROOT/target/deps}/zsign}/.patched" \
       "${DEPS_DIR:-$ROOT/target/deps}/OpenSSL.xcframework/.version" \
-      "${DEPS_DIR:-$ROOT/target/deps}/zstd/.version" \
       "$spvc_lib"; do
       if [ -f "$f" ]; then shasum -a 256 "$f"; else printf 'missing %s\n' "$f"; fi
     done
@@ -168,7 +160,6 @@ shim_sources_hash() {
       "$ROOT/app/c" \
       "$spvc_dir/include" \
       "${ZSIGN_SRC:-${DEPS_DIR:-$ROOT/target/deps}/zsign}/src" \
-      "${ZSTD_SRC:-$ROOT/target/deps/zstd/lib}" \
       "${GLSLANG_OUT:-$ROOT/target/glslang}"; do
       if [ -d "$d" ]; then
         find "$d" -maxdepth 2 -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
@@ -203,11 +194,9 @@ say "3. xcodegen (no .pbxproj in the tree)"
 (cd "$ROOT/ios-app" && xcodegen generate --quiet)
 
 # ---- CFBundleVersion: strictly monotonic on this machine ------------------------------------
-# installd refuses an install whose CFBundleVersion is lower than the installed one (BundleVersion-
-# Downgrade), and SideStore/FlareStore reinstall the same bundle id to keep Documents/.  The value is
-# UTC build time YYYYMMDDHHMM (a plain integer), max'ed with last+1 where `last` is the highest value
-# ever packaged here for this KIND (device and simulator installs are distinct) (dist/.last-bundle-version-<kind>, gitignored): a clock that steps back, or two builds
-# in the same minute, still go up.  Recorded only once the build has succeeded.
+# installd refuses an install whose CFBundleVersion is lower than the installed one (BundleVersionDowngrade), and SideStore/FlareStore reinstall the same bundle
+# id to keep Documents/. The value is the UTC build time YYYYMMDDHHMM, max'ed with last+1 where `last` is the highest value ever packaged here for this KIND
+# (dist/.last-bundle-version-<kind>, gitignored). Recorded only once the build has succeeded.
 LASTFILE="$ROOT/dist/.last-bundle-version-$KIND"
 mkdir -p "$ROOT/dist"
 LAST="0"
@@ -265,7 +254,7 @@ slot_dirs() {
   local src="$1" sub found=1
   if [ -f "$src" ]; then
     local base; base="$(cd "$(dirname "$src")" && pwd)"
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       line="${line%%#*}"
       line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
       [ -n "$line" ] || continue
@@ -341,10 +330,9 @@ done
 [ -f "$APP/host-prebuilt.dylib" ] && codesign -f -s - --timestamp=none "$APP/host-prebuilt.dylib" >/dev/null 2>&1 || true
 
 # ---- 4e. the build machine's home directory, blanked out of the bundle ----------------------
-# Compilers write absolute paths into what they produce (the executable's __FILE__ strings, the host's object paths): an IPA
-# that is shared must not tell who built it. Every `/Users/<this user>` in every file of the bundle becomes `/Users/xxxx` of
-# the same length (scripts/scrub-build-paths.py: in place, no size or offset changes). Here, once everything is in the
-# bundle and before step 5, so every Mach-O it changes is signed again below; step 7 (verify-ipa.sh) fails if one is left.
+# Compilers write absolute paths into what they produce, and an IPA that is shared must not tell who built it: every
+# `/Users/<this user>` becomes `/Users/xxxx` of the same length (scripts/scrub-build-paths.py). Before step 5, so every
+# Mach-O it changes is signed again; step 7 (verify-ipa.sh) fails if one is left.
 say "4e. blank the build machine's home directory (scrub-build-paths.py)"
 SCRUBBED="$BUILD/scrubbed-$PLATFORM.txt"
 python3 -I "$ROOT/scripts/scrub-build-paths.py" --changed-list "$SCRUBBED" "$APP" | sed 's/^scrub-build-paths: /   /' >&2 \
@@ -419,6 +407,7 @@ if [ "$KIND" = simulator ]; then
   codesign -f -s - --timestamp=none "$APP" >/dev/null 2>&1 || true
   sign_one "$APP/$APPNAME" no
 fi
+say "   signed with $SIGNER"
 
 # ---- 6. the artifact ------------------------------------------------------------------------
 say "6. package"

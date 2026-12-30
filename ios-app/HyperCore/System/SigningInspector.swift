@@ -114,7 +114,8 @@ enum SigningInspector {
             teamIdentifier: team,
             codeDirectoryIdentity: identityString(),
             hasIncreasedMemoryLimit: increasedMemory,
-            provisioningExpiration: prov.expiration,
+            // a LiveContainer guest may keep the profile of another account, which iOS does not look at
+            provisioningExpiration: team == nil || prov.teamID == nil || prov.teamID == team ? prov.expiration : nil,
             provisioningTeamID: prov.teamID,
             hasExtendedAddressing: extendedAddressing
         )
@@ -224,6 +225,8 @@ enum CertTeamCheck {
         let teamID: String?
         let commonName: String?
         let notAfter: Date?
+        /// first bytes of the SHA-256 of the public certificate: two certificates of one team differ by nothing else here (nil: imported by an older app)
+        var print: String? = nil
 
         /// Distribution certificates lack `get-task-allow` and cannot run code `dlopen`'d from Documents.
         var isDistribution: Bool {
@@ -237,6 +240,9 @@ enum CertTeamCheck {
         case missing
         case valid(team: String)
         case wrongTeam(cert: String, app: String)
+        /// of the right team, but not the certificate this app was installed with: its profile does not list it, so iOS refuses every game signed with it
+        /// (an iPad Pro M5, December 24, 2026: 8 launches refused before the player found the right .p12)
+        case notInProfile
         case expired
         case distribution
         case presentUnknown
@@ -248,7 +254,7 @@ enum CertTeamCheck {
 
         var isProblem: Bool {
             switch self {
-            case .wrongTeam, .expired, .distribution: return true
+            case .wrongTeam, .notInProfile, .expired, .distribution: return true
             case .missing, .valid, .presentUnknown: return false
             }
         }
@@ -362,40 +368,42 @@ enum CertTeamCheck {
     /// successful import so Settings can show a clear status badge. Clears stale metadata when
     /// iOS cannot read the newly imported `.p12`.
     static func saveMetadata(forPKCS12 data: Data, passphrase: String, defaults: UserDefaults = .standard) {
-        if let details = certificateDetails(fromPKCS12: data, passphrase: passphrase),
-           let encoded = try? JSONEncoder().encode(details) {
-            defaults.set(encoded, forKey: metadataDefaultsKey)
-        } else {
-            defaults.removeObject(forKey: metadataDefaultsKey)
-        }
+        defaults.removeObject(forKey: metadataDefaultsKey)
+        guard case .ok(let der) = inspectPKCS12(data, passphrase: passphrase), var details = certificateDetails(fromCertificateDER: der) else { return }
+        details.print = fingerprint(der)
+        if let encoded = try? JSONEncoder().encode(details) { defaults.set(encoded, forKey: metadataDefaultsKey) }
     }
 
     /// The certificate in one log line: team, the app's team, expiry, first bytes of the public certificate's SHA-256. Nothing secret, no name.
     static func logFacts(forPKCS12 data: Data, passphrase: String, appTeamID: String? = SigningInspector.current.teamIdentifier) -> String {
         guard case .ok(let der) = inspectPKCS12(data, passphrase: passphrase) else { return "certificat non vérifiable" }
         let details = certificateDetails(fromCertificateDER: der)
-        let print = SHA256.hash(data: der).prefix(4).map { String(format: "%02x", $0) }.joined()
+        let print = fingerprint(der)
         let expiry = details?.notAfter.map { ISO8601DateFormatter().string(from: $0) } ?? "?"
         return "équipe \(details?.teamID ?? "?") (app : \(appTeamID ?? "?")), expire \(expiry), empreinte \(print)"
     }
+
+    private static func fingerprint(_ der: Data) -> String { SHA256.hash(data: der).prefix(4).map { String(format: "%02x", $0) }.joined() }
 
     static func loadMetadata(defaults: UserDefaults = .standard) -> CertDetails? {
         guard let raw = defaults.data(forKey: metadataDefaultsKey) else { return nil }
         return try? JSONDecoder().decode(CertDetails.self, from: raw)
     }
 
-    /// Evaluates the certificate status for display in Settings.
+    /// Evaluates the certificate status for display in Settings. `inProfile`: `gameapp_certificate_in_profile()` (`CertProfileCheck.current`), only a certain « no » says anything.
     static func evaluate(
         identityPresent: Bool,
         metadata: CertDetails?,
+        inProfile: Int32 = -1,
         appTeamID: String? = SigningInspector.current.teamIdentifier,
         now: Date = Date()
     ) -> (health: CertHealth, label: String) {
         guard identityPresent else {
             return (.missing, String(localized: "non importé (export seulement)"))
         }
+        let other = (health: CertHealth.notInProfile, label: String(localized: "pas celui de l'app (absent de son profil)"))
         guard let meta = metadata else {
-            return (.presentUnknown, String(localized: "présent (équipe non vérifiable)"))
+            return inProfile == 0 ? other : (.presentUnknown, String(localized: "présent (équipe non vérifiable)"))
         }
         if let exp = meta.notAfter, exp <= now {
             return (.expired, String(localized: "expiré (à renouveler)"))
@@ -408,6 +416,7 @@ enum CertTeamCheck {
         if meta.isDistribution {
             return (.distribution, String(localized: "certificat Distribution (export uniquement)"))
         }
+        if inProfile == 0 { return other }
         if !certTeam.isEmpty && !appTeam.isEmpty {
             return (.valid(team: certTeam), String(localized: "valide (équipe \(certTeam))"))
         }
@@ -430,7 +439,7 @@ enum CertTeamCheck {
         case .valid: return (true, String(localized: "oui"))
         case .missing: return (false, String(localized: "non : aucun certificat importé"))
         case .expired: return (false, String(localized: "non : certificat expiré"))
-        case .wrongTeam: return (false, String(localized: "non : pas le certificat qui a signé l'app"))
+        case .wrongTeam, .notInProfile: return (false, String(localized: "non : pas le certificat qui a signé l'app"))
         case .distribution: return (false, String(localized: "non : certificat Distribution"))
         case .presentUnknown: return (nil, String(localized: "à confirmer en lançant un jeu"))
         }
@@ -542,6 +551,22 @@ enum CertTeamCheck {
             certTeamID: teamID(fromPKCS12: data, passphrase: passphrase),
             appTeamID: appTeamID
         )
+    }
+
+    /// Said after an import whose team is right (`mismatchWarning` has nothing to say) when the certificate still is not the one iOS accepts here.
+    static func profileWarning(inProfile: Int32) -> String? {
+        inProfile == 0
+            ? String(localized: "Attention : ce certificat est de la bonne équipe, mais ce n'est pas celui avec lequel l'app est installée. iOS refusera de lancer tes jeux. Importe le .p12 qui a servi à installer l'app.")
+            : nil
+    }
+
+    /// Whether a build asks first: games signed with this certificate cannot start in this app (an export is signed again by its installer). `relaxedEnv`: `gameapp_relaxed_signing_env()`.
+    static func asksBeforeBuild(health: CertHealth, relaxedEnv: String) -> Bool {
+        guard relaxedEnv.isEmpty else { return false }
+        switch health {
+        case .wrongTeam, .notInProfile: return true
+        default: return false
+        }
     }
 
     // MARK: - Minimal DER TLV Reader

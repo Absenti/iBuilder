@@ -1,9 +1,9 @@
 //! The RomFS file listing `profile_guess.romfs_files` reads: `(path, size, first 32 bytes)` of every file, from
 //! * nx_extract's `romfs_manifest.tsv` (`path<TAB>size<TAB>hex of the first 32 bytes`),
-//! * a `DMROMFS1` image (`dm/tools/romfs.py`: read in place, validated like the Python),
-//! * a DirectArchive image (`DMROMFS2`: the same index, the data in the game's container): its files' first bytes are read through the data the chain
-//!   registered for it (`ibuilder_shadersplit::image::register_image_data`, the one reader every stage shares); an image nobody registered is refused, or
-//! * a RomFS folder (entries sorted by name; the Python's `os.walk` order is the file system's).
+//! * a `DMROMFS1` image (read in place, validated like the Python),
+//! * a DirectArchive image (`DMROMFS2`), whose data the chain registered (`ibuilder_shadersplit::image::register_image_data`; an image nobody registered
+//!   is refused), or
+//! * a RomFS folder (entries sorted by name).
 //!
 //! `.listing` (a dump tool's file, `romfs_image.ARTIFACTS`) is not a game file and is left out.
 use crate::error::{Error, Result, fmt_err};

@@ -14,6 +14,7 @@ use crate::cache::{Meta, read_header, write_atomic};
 use ibuilder_shader::romfs;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -94,6 +95,7 @@ fn parse_line(line: &str) -> Option<(&str, Line<'_>)> {
 /// A previous library and its digests table, checked against each other: every shader of the table can be served from the image (`lookup`).
 pub struct Previous {
     pub image: PathBuf,
+    file: File,
     text: String,
     /// digest -> its line's range in `text` (the lines are parsed again when a shader is looked up: 22,000 parsed entries would be ~15 MB held for the whole build)
     lines: HashMap<String, std::ops::Range<usize>>,
@@ -130,6 +132,7 @@ impl Previous {
         }
         Ok(Previous {
             image: image.to_path_buf(),
+            file: File::open(image).map_err(|e| format!("{}: {e}", image.display()))?,
             text,
             lines,
         })
@@ -143,10 +146,13 @@ impl Previous {
         self.lines.is_empty()
     }
 
-    /// A shader of the old image as a cache entry: its files are the old image's ranges
+    /// A shader of the old image as a cache entry: its files are the old image's ranges. None too when one of them is a damaged record: the shader is made again
     pub fn lookup(&self, digest: &str) -> Option<crate::cache::Stored> {
         let r = self.lines.get(digest)?;
         let (_, (meta, files)) = parse_line(&self.text[r.clone()])?;
+        if !files.iter().all(|&(n, off, len)| self.sound(n, off, len)) {
+            return None;
+        }
         Some(crate::cache::Stored {
             path: self.image.clone(),
             meta: Meta::from_json(meta.as_bytes())?,
@@ -158,6 +164,23 @@ impl Previous {
             pack_cas: None,
             cacheable: true,
         })
+    }
+
+    /// Whether a file of the image is what it was when it is stored compressed (a plain one says nothing of itself)
+    fn sound(&self, name: &str, off: u64, len: u64) -> bool {
+        let mut head = [0u8; ibuilder_libpack::HEAD];
+        if !ibuilder_libpack::is_text(name) || len < head.len() as u64 {
+            return true;
+        }
+        if self.file.read_exact_at(&mut head, off).is_err() {
+            return false;
+        }
+        if !ibuilder_libpack::is_record(&head) {
+            return true;
+        }
+        let mut record = vec![0u8; len as usize];
+        self.file.read_exact_at(&mut record, off).is_ok()
+            && ibuilder_libpack::unpack(&record).is_ok()
     }
 
     /// `name` -> (digest, meta json, the shader's file names): what `write_image` needs to give a file of this image its line in the new table
@@ -253,6 +276,9 @@ impl Source {
     }
 }
 
+/// Where a file of the image lies: its offset, the size it is stored in, its index entry's flags
+type Placement = (u64, u64, u8);
+
 const HEAD: u64 = 32;
 const COPY: usize = 8 << 20;
 
@@ -328,13 +354,15 @@ fn tail_sha_of(idx: &[u8], pool: &[u8]) -> String {
 /// Writes the image (`<dst>.part`, then a rename: an image is whole or absent). Returns `(size, file count)`. A failed write, or a failed rename, removes its `.part`, so a
 /// full drive gets its space back (nxnative e3f2d21f, `shader_lib.write`); only a killed one leaves the `.part`.
 pub fn write_image(files: Vec<(String, Source)>, dst: &Path) -> std::io::Result<(u64, usize)> {
-    write_image_with_origins(files, dst, None)
+    write_image_with_origins(files, dst, None, false)
 }
 
+/// `pack`: the library's text files are written compressed (`ibuilder_libpack`), else as they are (those an earlier library holds compressed included)
 pub fn write_image_with_origins(
     mut files: Vec<(String, Source)>,
     dst: &Path,
     precomputed: Option<&PrecomputedOrigins>,
+    pack: bool,
 ) -> std::io::Result<(u64, usize)> {
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     if let Some(w) = files.windows(2).find(|w| w[0].0 == w[1].0) {
@@ -360,7 +388,7 @@ pub fn write_image_with_origins(
         let mut w = std::io::BufWriter::with_capacity(COPY, f);
         let mut off = HEAD;
         w.write_all(&[0u8; HEAD as usize])?;
-        let mut ents: Vec<(u64, u64)> = Vec::with_capacity(files.len());
+        let mut ents: Vec<Placement> = Vec::with_capacity(files.len());
         let mut buf = vec![0u8; COPY];
         let mut open: Option<(PathBuf, File)> = None;
         // the unpacked bytes of the packed entry the last file came from (an entry's files follow each other in name order)
@@ -401,8 +429,15 @@ pub fn write_image_with_origins(
                     w.write_all(&ZERO_PAD[..pad as usize])?;
                     off += pad;
                 }
+                // what this file is stored as: its size, and its entry's flags
+                let mut kept = (src.len(), 0u8);
+                let mut put = |w: &mut std::io::BufWriter<File>, b: &[u8]| {
+                    let b = ibuilder_libpack::stored(name, b, pack)?;
+                    kept = (b.len() as u64, ibuilder_libpack::entry_flags(&b));
+                    w.write_all(&b)
+                };
                 match src {
-                    Source::Bytes(b) => w.write_all(b)?,
+                    Source::Bytes(b) => put(&mut w, b)?,
                     Source::PackCas {
                         pack,
                         digest,
@@ -419,7 +454,7 @@ pub fn write_image_with_origins(
                                     format!("file missing in pack entry for {name}"),
                                 )
                             })?;
-                        w.write_all(bytes)?;
+                        put(&mut w, bytes)?;
                     }
                     Source::Packed { path, off: at, len } => {
                         if unpacked.as_ref().map(|u| &u.0 != path).unwrap_or(true) {
@@ -436,7 +471,7 @@ pub fn write_image_with_origins(
                                 path.display()
                             ))
                         })?;
-                        w.write_all(bytes)?;
+                        put(&mut w, bytes)?;
                     }
                     Source::Range { path, off: at, len } => {
                         if open.as_ref().map(|o| &o.0 != path).unwrap_or(true) {
@@ -451,7 +486,21 @@ pub fn write_image_with_origins(
                             ));
                         }
                         let fh = &open.as_ref().unwrap().1;
-                        let mut done = 0u64;
+                        if ibuilder_libpack::is_text(name) {
+                            let mut text = vec![0u8; *len as usize];
+                            fh.read_exact_at(&mut text, *at).map_err(|e| {
+                                std::io::Error::new(
+                                    e.kind(),
+                                    format!("{}: {e} (the file of {name})", path.display()),
+                                )
+                            })?;
+                            put(&mut w, &text)?;
+                        }
+                        let mut done = if ibuilder_libpack::is_text(name) {
+                            *len
+                        } else {
+                            0
+                        };
                         while done < *len {
                             let n = ((*len - done) as usize).min(COPY);
                             fh.read_exact_at(&mut buf[..n], at + done).map_err(|e| {
@@ -472,10 +521,10 @@ pub fn write_image_with_origins(
                         .entry(d)
                         .or_insert_with(|| (meta, names, Vec::new()))
                         .2
-                        .push((name.clone(), off, src.len()));
+                        .push((name.clone(), off, kept.0));
                 }
-                ents.push((off, src.len()));
-                off += src.len();
+                ents.push((off, kept.0, kept.1));
+                off += kept.0;
             }
         }
         let mut pool: Vec<u8> = Vec::new();
@@ -483,13 +532,13 @@ pub fn write_image_with_origins(
         idx.extend_from_slice(&1u64.to_le_bytes());
         idx.extend_from_slice(&(files.len() as u64).to_le_bytes());
         idx.extend_from_slice(&[0u8; 8]);
-        for ((name, _), (a, b)) in files.iter().zip(&ents) {
+        for ((name, _), (a, b, flags)) in files.iter().zip(&ents) {
             idx.extend_from_slice(&a.to_le_bytes());
             idx.extend_from_slice(&b.to_le_bytes());
             idx.extend_from_slice(&(pool.len() as u32).to_le_bytes());
             idx.extend_from_slice(&(name.len() as u16).to_le_bytes());
             idx.push(1);
-            idx.push(0);
+            idx.push(*flags);
             pool.extend_from_slice(name.as_bytes());
         }
         w.write_all(&idx)?;
@@ -520,19 +569,23 @@ pub fn write_image_with_origins(
     }
 }
 
-/// Streams a `DMROMFS1` library image while deduplicating identical file payloads by SHA-256.
-/// Returns `(image_bytes, file_count, saved_bytes)`.
-pub fn write_image_dedup(
+/// [`write_image_dedup_with_origins`] with no precomputed origins and no packing
+#[cfg(test)]
+fn write_image_dedup(
     files: Vec<(String, Source)>,
     dst: &Path,
 ) -> std::io::Result<(u64, usize, u64)> {
-    write_image_dedup_with_origins(files, dst, None)
+    write_image_dedup_with_origins(files, dst, None, false)
 }
 
+/// Streams a `DMROMFS1` library image while deduplicating identical file payloads by SHA-256.
+/// Returns `(image_bytes, file_count, saved_bytes)`.
+/// `pack` as for [`write_image_with_origins`]
 pub fn write_image_dedup_with_origins(
     mut files: Vec<(String, Source)>,
     dst: &Path,
     precomputed: Option<&PrecomputedOrigins>,
+    pack: bool,
 ) -> std::io::Result<(u64, usize, u64)> {
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     if let Some(w) = files.windows(2).find(|w| w[0].0 == w[1].0) {
@@ -559,8 +612,8 @@ pub fn write_image_dedup_with_origins(
         let mut w = std::io::BufWriter::with_capacity(COPY, f);
         let mut off = HEAD;
         w.write_all(&[0u8; HEAD as usize])?;
-        let mut ents: Vec<(u64, u64)> = Vec::with_capacity(files.len());
-        let mut seen_hashes: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
+        let mut ents: Vec<Placement> = Vec::with_capacity(files.len());
+        let mut seen_hashes: HashMap<[u8; 32], Placement> = HashMap::new();
         let mut saved_bytes = 0u64;
         const ZERO_PAD: [u8; 16] = [0u8; 16];
 
@@ -633,6 +686,15 @@ pub fn write_image_dedup_with_origins(
                 .collect::<std::io::Result<Vec<_>>>()?;
 
             type Prepared = (Option<Vec<u8>>, [u8; 32]);
+            // the bytes a file is stored as when they are not its source's, and the sha256 of what is stored
+            let prepare = |name: &str, b: &[u8]| -> std::io::Result<Prepared> {
+                let b = ibuilder_libpack::stored(name, b, pack)?;
+                let hash = Sha256::digest(&b).into();
+                Ok(match b {
+                    Cow::Borrowed(_) => (None, hash),
+                    Cow::Owned(b) => (Some(b), hash),
+                })
+            };
             let prepared: Vec<std::io::Result<Prepared>> = chunk
                 .par_iter()
                 .map(|(name, src)| match src {
@@ -652,7 +714,7 @@ pub fn write_image_dedup_with_origins(
                                     format!("file missing in pack entry for {name}"),
                                 )
                             })?;
-                        Ok((None, Sha256::digest(slice).into()))
+                        prepare(name, slice)
                     }
                     Source::Packed { path, off: at, len } => {
                         let idx = seen_packed[path];
@@ -660,9 +722,9 @@ pub fn write_image_dedup_with_origins(
                         let slice = raw
                             .get(*at as usize..(*at + *len) as usize)
                             .ok_or_else(|| std::io::Error::other(format!("short packed {name}")))?;
-                        Ok((None, Sha256::digest(slice).into()))
+                        prepare(name, slice)
                     }
-                    Source::Bytes(b) => Ok((None, Sha256::digest(b).into())),
+                    Source::Bytes(b) => prepare(name, b),
                     Source::Range { path, off: at, len } => {
                         let f = &range_files[seen_range[path]];
                         let mut buf = vec![0u8; *len as usize];
@@ -677,16 +739,16 @@ pub fn write_image_dedup_with_origins(
                             f2.seek(SeekFrom::Start(*at))?;
                             f2.read_exact(&mut buf)?;
                         }
-                        let hash: [u8; 32] = Sha256::digest(&buf).into();
-                        Ok((Some(buf), hash))
+                        let (packed, hash) = prepare(name, &buf)?;
+                        Ok((Some(packed.unwrap_or(buf)), hash))
                     }
                 })
                 .collect();
             for ((name, src), item) in chunk.iter().zip(prepared) {
                 let (owned_data, hash) = item?;
-                if let Some(&(prev_off, prev_len)) = seen_hashes.get(&hash) {
+                if let Some(&(prev_off, prev_len, flags)) = seen_hashes.get(&hash) {
                     saved_bytes += prev_len;
-                    ents.push((prev_off, prev_len));
+                    ents.push((prev_off, prev_len, flags));
                     if let Some((d, meta, names)) =
                         shader_of(&origins, &by_name, precomputed, src, name)
                     {
@@ -726,7 +788,8 @@ pub fn write_image_dedup_with_origins(
                 }
                 w.write_all(slice)?;
                 let len = slice.len() as u64;
-                seen_hashes.insert(hash, (off, len));
+                let flags = ibuilder_libpack::entry_flags(slice);
+                seen_hashes.insert(hash, (off, len, flags));
                 if let Some((d, meta, names)) =
                     shader_of(&origins, &by_name, precomputed, src, name)
                 {
@@ -736,7 +799,7 @@ pub fn write_image_dedup_with_origins(
                         .2
                         .push((name.clone(), off, len));
                 }
-                ents.push((off, len));
+                ents.push((off, len, flags));
                 off += len;
             }
         }
@@ -750,13 +813,13 @@ pub fn write_image_dedup_with_origins(
         idx.extend_from_slice(&1u64.to_le_bytes());
         idx.extend_from_slice(&(files.len() as u64).to_le_bytes());
         idx.extend_from_slice(&[0u8; 8]);
-        for ((name, _), (a, b)) in files.iter().zip(&ents) {
+        for ((name, _), (a, b, flags)) in files.iter().zip(&ents) {
             idx.extend_from_slice(&a.to_le_bytes());
             idx.extend_from_slice(&b.to_le_bytes());
             idx.extend_from_slice(&(pool.len() as u32).to_le_bytes());
             idx.extend_from_slice(&(name.len() as u16).to_le_bytes());
             idx.push(1);
-            idx.push(0);
+            idx.push(*flags);
             pool.extend_from_slice(name.as_bytes());
         }
         w.write_all(&idx)?;
@@ -789,31 +852,6 @@ pub fn write_image_dedup_with_origins(
             Err(e)
         }
     }
-}
-
-/// Streams `src` into a zstd level-1 compressed archive `dst`, returning compressed byte count.
-pub fn compress_image_zstd(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    let mut input = std::io::BufReader::with_capacity(COPY, File::open(src)?);
-    let tmp = dst.with_extension("zst.part");
-    let out_file = File::create(&tmp)?;
-    let mut enc = zstd::stream::Encoder::new(out_file, 1).map_err(std::io::Error::other)?;
-    std::io::copy(&mut input, &mut enc)?;
-    let out_file = enc.finish()?;
-    let len = out_file.metadata()?.len();
-    std::fs::rename(&tmp, dst)?;
-    Ok(len)
-}
-
-/// Decompresses a zstd-compressed image `src` into `dst`, returning plain byte count.
-pub fn decompress_image_zstd(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    let input = std::io::BufReader::with_capacity(COPY, File::open(src)?);
-    let mut dec = zstd::stream::Decoder::new(input).map_err(std::io::Error::other)?;
-    let tmp = dst.with_extension("img.part");
-    let mut out = std::io::BufWriter::with_capacity(COPY, File::create(&tmp)?);
-    let n = std::io::copy(&mut dec, &mut out)?;
-    out.flush()?;
-    std::fs::rename(&tmp, dst)?;
-    Ok(n)
 }
 
 /// The digests table of an image just written: a line for every shader whose files are ALL in the image (a name with a tab or a line break in it cannot be written, and its shader
@@ -1045,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn dedup_image_shares_identical_extents_and_zstd_roundtrips() {
+    fn dedup_image_shares_identical_extents() {
         let dir = std::env::temp_dir().join(format!("ibsb-dedup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1068,15 +1106,6 @@ mod tests {
         assert_eq!(img.bytes(img.find("aaaa_b.metal").unwrap()), &body[..]);
         assert_eq!(img.bytes(img.find("aaaa_bx.metal").unwrap()), &body[..]);
 
-        let zst_path = dir.join("b-dedup.img.zst");
-        let zlen = compress_image_zstd(&img_path, &zst_path).unwrap();
-        assert!(zlen < size);
-        let restored = dir.join("restored.img");
-        decompress_image_zstd(&zst_path, &restored).unwrap();
-        assert_eq!(
-            std::fs::read(&img_path).unwrap(),
-            std::fs::read(&restored).unwrap()
-        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1148,5 +1177,193 @@ mod tests {
         let tp = std::fs::read_to_string(digests_path(&plain)).unwrap();
         assert_eq!(tp.lines().count(), table.lines().count());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A compressed library (`ibuilder_libpack`) is the plain one to every reader: the same files, the same table, a rebuild that takes its unchanged shaders from it, compressed or not. Turning the
+    /// compression off gives back the plain image byte for byte.
+    #[test]
+    fn a_compressed_library_is_the_plain_one_to_its_readers() {
+        use crate::cache::{Meta, encode};
+        use std::io::Read;
+        let dir = ibuilder_testkit::temp_dir().join("lib-pack");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut srcs = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..150usize {
+            // more files than a chunk of the writer, a source shared by every third shader, a compiled library, a small file
+            let k = format!("{:016x}", i * 0x1234_5678_9abc);
+            let body = format!(
+                "fragment float4 main{}() {{ return float4(0.25); }}\n",
+                i % 3
+            );
+            let files = vec![
+                (
+                    format!("{k}_b.json"),
+                    format!("{{\"k\": [{}{i}]}}", "1, 2, 3, 4, ".repeat(60)).into_bytes(),
+                ),
+                (
+                    format!("{k}_b.metallib"),
+                    [b"MTLB".to_vec(), vec![i as u8; 900]].concat(),
+                ),
+                (format!("{k}_bd.metal"), body.repeat(40).into_bytes()),
+                (format!("{k}_bf.metal"), b"small".to_vec()),
+            ];
+            let path = dir.join(format!("{i:064x}"));
+            std::fs::write(
+                &path,
+                encode(
+                    &Meta {
+                        tables: true,
+                        ..Default::default()
+                    },
+                    &files,
+                ),
+            )
+            .unwrap();
+            for (n, off, len) in crate::cache::read_header(&path).unwrap().files {
+                srcs.push((
+                    n,
+                    Source::Range {
+                        path: path.clone(),
+                        off,
+                        len,
+                    },
+                ));
+            }
+            want.push((format!("{i:064x}"), files));
+        }
+        srcs.push(("cb_extent.tsv".into(), Source::Bytes(b"a\tb\n".repeat(400))));
+        let write = |name: &str, srcs: Vec<(String, Source)>, dedup: bool, pack: bool| {
+            let img = dir.join(name);
+            if dedup {
+                write_image_dedup_with_origins(srcs, &img, None, pack).unwrap();
+            } else {
+                write_image_with_origins(srcs, &img, None, pack).unwrap();
+            }
+            img
+        };
+        // what a rebuild takes from an earlier library
+        let again = |img: &Path| {
+            let prev = Previous::open(img).unwrap();
+            assert_eq!(prev.len(), want.len());
+            let mut srcs = Vec::new();
+            for (digest, files) in &want {
+                let st = prev.lookup(digest).unwrap();
+                assert_eq!(&st.read_all().unwrap(), files);
+                for (n, bytes) in files {
+                    assert_eq!(&st.read(n).unwrap().unwrap(), bytes);
+                }
+                for (n, off, len) in st.files {
+                    srcs.push((
+                        n,
+                        Source::Range {
+                            path: img.to_path_buf(),
+                            off,
+                            len,
+                        },
+                    ));
+                }
+            }
+            srcs.push(("cb_extent.tsv".into(), Source::Bytes(b"a\tb\n".repeat(400))));
+            srcs
+        };
+        for dedup in [true, false] {
+            let name = |n: &str| format!("{n}-{dedup}.img");
+            let plain = write(&name("plain"), srcs.clone(), dedup, false);
+            let packed = write(&name("packed"), srcs.clone(), dedup, true);
+            let (p, q) = (
+                std::fs::read(&plain).unwrap(),
+                std::fs::read(&packed).unwrap(),
+            );
+            assert!(q.len() < p.len() * 2 / 3, "{} {}", q.len(), p.len());
+            let (a, b) = (
+                romfs::Image::open(&p).unwrap(),
+                romfs::Image::open(&q).unwrap(),
+            );
+            for (x, y) in a.files.iter().zip(&b.files) {
+                assert_eq!(x.name, y.name);
+                let stored = b.bytes(y);
+                assert_eq!(
+                    ibuilder_libpack::plain(stored.to_vec()).unwrap(),
+                    a.bytes(x)
+                );
+                let text = x.name.ends_with("_b.json") || x.name.ends_with("_bd.metal");
+                assert_eq!(ibuilder_libpack::is_record(stored), text, "{}", x.name);
+            }
+            // compressed -> compressed, compressed -> plain, plain -> compressed
+            assert_eq!(
+                std::fs::read(write(&name("q2"), again(&packed), dedup, true)).unwrap(),
+                q
+            );
+            assert_eq!(
+                std::fs::read(write(&name("p2"), again(&packed), dedup, false)).unwrap(),
+                p
+            );
+            assert_eq!(
+                std::fs::read(write(&name("q3"), again(&plain), dedup, true)).unwrap(),
+                q
+            );
+            // as an export reads it: the same plain image when identical files share their place, the same files when not
+            let mut x = ibuilder_libpack::expanded(File::open(&packed).unwrap())
+                .unwrap()
+                .unwrap();
+            let (size, mut out) = (x.size(), Vec::new());
+            x.read_to_end(&mut out).unwrap();
+            assert_eq!(size, out.len() as u64);
+            if dedup {
+                assert_eq!(out, p);
+            }
+            let x = romfs::Image::open(&out).unwrap();
+            for (f, g) in a.files.iter().zip(&x.files) {
+                assert_eq!((&f.name, a.bytes(f)), (&g.name, x.bytes(g)));
+            }
+            assert!(
+                ibuilder_libpack::expanded(File::open(&plain).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // a damaged record is not taken from the old library: its shader is made again
+        let prev = dir.join("q2-true.img");
+        let mut b = std::fs::read(&prev).unwrap();
+        let hurt = &want[7];
+        let name = &hurt.1[0].0;
+        let at = {
+            let img = romfs::Image::open(&b).unwrap();
+            img.find(name).unwrap().off as usize
+        };
+        b[at + 8] ^= 1;
+        let when = std::fs::metadata(&prev).unwrap().modified().unwrap();
+        std::fs::write(&prev, b).unwrap();
+        let f = File::options().write(true).open(&prev).unwrap();
+        f.set_modified(when).unwrap(); // the damage of a storage cell, which no date tells
+        let old = Previous::open(&prev).unwrap();
+        for w in &want {
+            assert_eq!(old.lookup(&w.0).is_some(), w.0 != hurt.0);
+        }
+        // and one read by nothing before stops the build that would copy it out, with its reason, and leaves nothing behind
+        let bad = dir.join("packed-true.img");
+        let mut b = std::fs::read(&bad).unwrap();
+        let at = b
+            .windows(8)
+            .position(|w| w == ibuilder_libpack::MAGIC)
+            .unwrap();
+        b[at + 8] ^= 1;
+        std::fs::write(&bad, b).unwrap();
+        let files = vec![(
+            "x_b.json".to_string(),
+            Source::Range {
+                path: bad,
+                off: at as u64,
+                len: 200,
+            },
+        )];
+        let e =
+            write_image_dedup_with_origins(files, &dir.join("no.img"), None, false).unwrap_err();
+        assert!(
+            e.to_string().starts_with("compressed library file: "),
+            "{e}"
+        );
+        assert!(!dir.join("no.img").exists() && !dir.join("no.img.part").exists());
     }
 }

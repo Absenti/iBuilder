@@ -1,30 +1,25 @@
 #!/usr/bin/env bash
-# scripts/build-host.sh [device] [simulator] -- the engine HOST dylibs (device + simulator) from the patched engine plus engine-patches/04NN.
+# scripts/build-host.sh [device] [simulator] -- the engine HOST dylibs (device + simulator) from the patched engine plus engine-patches/.
 #
 #   scripts/build-host.sh                 -> dist/host/host-prebuilt-loadable-ios.dylib, host-prebuilt-loadable-sim.dylib, HOST-MANIFEST.txt
 #   HOST_WORK=<dir> HOST_OUT=<dir> scripts/build-host.sh device
 #
 # What it does (docs/ENGINE.md has the why):
-#   1. APFS-clones the patched engine tree the app ships ($W/out-stage/out-engine/engine = nxnative a3663659 + 54 NX2Apple patches + base engine patches) into $HOST_WORK/engine,
-#      applies engine-patches/0[4567]*.patch in name order (04NN: upstream and our own; 05NN: adapted from other MIT ports; 06NN and 07NN: per-game engine data such as dm/games profiles, and iBuilderNX's own; a patch kept for a decision lives in engine-patches/optional/, never applied) with `patch -p1 --forward` (the first that does not apply stops the build and is named), then paches/0006 (hle_svc.c:
-#      DM_AS_AT; tools/build_host_ios.sh applies it to the tree itself with git for the length of its compile, which a copy does not need).
-#   2. checks the shader chain id of that tree (dm/gfx/nvn/dmsh_chain.h, and dmsh_chain.py --header regenerated) equals EXPECT_CHAIN: if it moved, every game's shader library would have to be
-#      rebuilt, so the build STOPS (CHAIN_ANY=1 only prints it).
-#   3. makes a mirror "repo" under $HOST_WORK/repo from COPIES of the worktree's tools/, load/ and paches/ (without 0006, see above) and of out-stage/out-video's decoder archives, and runs the
-#      worktree's own load/prebuild_loadable.sh (-> tools/build_host_ios.sh, tools/fix_tlv.py, the engine's DmGameMarker.m / ShellGlue.m, load/front_*.m) from that copy, with
-#      NXPOCKET_ENGINE and IBUILDER_OUT pointing into $HOST_WORK. The mirror's tools/build_video_ios.sh is a stub that fails: the decoder archives are inputs, never rebuilt here.
-#   4. verifies each dylib (platform and minos, every symbol the old prebuilt exported still exported, every symbol the app's shim and boot.rs resolve, the chain id and the patch markers as
-#      strings) and only then writes dist/host/: the two dylibs and HOST-MANIFEST.txt (what the tree is made of, sha256 of every patch, toolchain, chain id, sha256 of the dylibs).
+#   1. APFS-clones the patched engine tree the app ships ($W/out-stage/out-engine/engine) into $HOST_WORK/engine and applies engine-patches/0[456789]*.patch, then
+#      1[0-9][0-9][0-9]-*.patch (the numbers after 0999), in name order with `patch -p1 --forward` (the first that does not apply stops the build and is named; engine-patches/optional/ is never applied), then
+#      paches/0006 (DM_AS_AT).
+#   2. checks that the shader chain id of that tree equals EXPECT_CHAIN: if it moved, every game's shader library would have to be rebuilt, so the build STOPS
+#      (CHAIN_ANY=1 only prints it).
+#   3. makes a mirror "repo" under $HOST_WORK/repo from COPIES of the worktree's tools/, load/, paches/ and decoder archives, and runs the worktree's own
+#      load/prebuild_loadable.sh there. The mirror's tools/build_video_ios.sh is a stub that fails: the decoder archives are inputs, never rebuilt here.
+#   4. verifies each dylib (platform and minos, exported symbols, chain id, patch markers, segment layout) and only then writes dist/host/: the dylibs and
+#      HOST-MANIFEST.txt (what the tree is made of, sha256 of every patch and dylib, toolchain, chain id).
 #
-# Reads (never written): the host build worktree ($IBUILDER_HOST_WORKTREE: its out-stage engine, tools/, load/, paches/, out-load-ui/ prebuilt for the export
-# comparison, out-stage/out-video/) and engine-patches/. Writes only $HOST_WORK (default <repo>/target/host-work) and $HOST_OUT (default <repo>/dist/host). No git anywhere; nothing of the app is built.
-# No machine path is built in: IBUILDER_HOST_WORKTREE comes from the environment or from the optional gitignored scripts/local.env, which this script sources first
-# (scripts/local.env.example documents it); when neither is set the script stops and names the variable.
-# IBUILDER_ENGINE_NEXT=1 (scripts/lib-engine-next.sh, docs/BUILDING.md, docs/ENGINE-UPSTREAM-SYNC.md): the same script on the NEXT engine base (nxnative 34a7b06 + NX2Apple v1.5.2, `scripts/make-next-base.sh`)
-# with engine-patches-next/ and the re-cut host-level patches, into target/host-work-next and dist/host-next (dist/host is never written). Without it every line below is the shipped build.
-# Two checks run in both modes and read only: the segment layout of each dylib (step 5: the gap the assembler needs, __DATA_CONST below __DATA with room to spare), and with the switch
-# the next series against the shipped one (scripts/check-next-series.sh: a patch shipped since the cut stops the build) and the DM_* switches the app sets (HOST_ENV_CHECK).
-# scripts/package-ipa.sh device|simulator copies the new host from dist/host/host-prebuilt-loadable-{ios,sim}.dylib into the app (dist/host-next with IBUILDER_ENGINE_NEXT=1).
+# Reads (never written): the host build worktree $IBUILDER_HOST_WORKTREE (environment or the gitignored scripts/local.env; the script stops without it) and
+# engine-patches/. Writes only $HOST_WORK (default <repo>/target/host-work) and $HOST_OUT (default <repo>/dist/host).
+# IBUILDER_ENGINE_NEXT=1 (scripts/lib-engine-next.sh, docs/ENGINE-UPSTREAM-SYNC.md): the same script on the NEXT engine base with engine-patches-next/, into
+# target/host-work-next and dist/host-next. The next series is then checked against the shipped one (scripts/check-next-series.sh) and the DM_* switches the app
+# sets against the host (HOST_ENV_CHECK).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
@@ -50,15 +45,14 @@ die() { printf '\033[31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
 sha()  { shasum -a 256 "$1" | cut -d' ' -f1; }
 tree_fingerprint() { ( cd "$1" && find . -type f ! -name .DS_Store ! -name '*.pyc' -print0 | xargs -0 stat -f '%m %z %N' | LC_ALL=C sort | shasum -a 256 | cut -d' ' -f1 ); }
 
-# The host's segment layout, the contract with the framework assembler (crates/ibuilder-macho assemble.rs, `Plan::new`): the assembler never moves a host segment, it grows __TEXT into the vm range
-# between __TEXT's end and the first of the host's high segments (__DATA_CONST, __DATA: placed high by load/prebuild_loadable.sh, -Wl,-segaddr, DM_DATA_CONST_ADDR / DM_DATA_ADDR) and puts the
-# game's x0 / x1 sections and one rw segment per module there. Nothing else reads these addresses: the engine's loader finds the game's pieces by section name (getsectiondata), the guest's
-# address space is a block the app reserves at launch (DM_AS_AT), outside the image. So a host is acceptable when, from `otool -l`:
-#   - __DATA_CONST and __DATA sit high (>= 0x10000000) on a 16 KiB page, and no two segments overlap (the linker checks only the custom ones against each other);
-#   - the gap [__TEXT end, lowest high segment) is at least HOST_GAP_MIN (default 0x40000000, 1 GiB: the largest framework built so far is 195 MB, the next host sets 640 MiB; the assembler checks the real game against the real gap);
-#   - that gap is at most HOST_GAP_MAX (default 2 GiB; the next host: 800 MiB, scripts/lib-engine-next.sh): dyld takes the whole span, the empty part included;
-#   - __DATA_CONST ends at least HOST_DC_MARGIN (default 0) below __DATA when it is the lower of the two: the next host's __DATA_CONST grew from 0x10000 to 0x14000 bytes and no longer fit the 64 KiB the
-#     shipped address left, so a layout with no margin stops here before the next growth does (the switch sets 0x10000: scripts/lib-engine-next.sh).
+# The host's segment layout, the contract with the framework assembler (crates/ibuilder-macho assemble.rs, `Plan::new`): the assembler never moves a host
+# segment, it grows __TEXT into the vm range between __TEXT's end and the first of the host's high segments (__DATA_CONST, __DATA: placed high by
+# load/prebuild_loadable.sh) and puts the game's x0 / x1 sections and one rw segment per module there. A host is acceptable when, from `otool -l`:
+#   - __DATA_CONST and __DATA sit high (>= 0x10000000) on a 16 KiB page, and no two segments overlap (the linker checks only the custom ones against each
+#     other);
+#   - the gap [__TEXT end, lowest high segment) is at least HOST_GAP_MIN (default 0x40000000, 1 GiB; the assembler checks the real game against the real gap);
+#   - that gap is at most HOST_GAP_MAX (default 2 GiB): dyld takes the whole span, the empty part included;
+#   - __DATA_CONST ends at least HOST_DC_MARGIN (default 0) below __DATA when it is the lower of the two, so its next growth does not reach __DATA unseen.
 check_layout() {   # <dylib> <kind>
   local dyl="$1" kind="$2" rows name vm sz a
   rows="$(otool -l "$dyl" | awk '$1=="segname" {n=$2} $1=="vmaddr" && n!="" {a=$2} $1=="vmsize" && n!="" {print n, a, $2; n=""}')"
@@ -112,12 +106,12 @@ if [ "$ENGINE_NEXT" = 1 ] && [ "$PATCH_DIR" = "$ROOT/engine-patches-next" ]; the
   fi
 fi
 [ -f "$W/load/prebuild_loadable.sh" ] || die "no worktree at $W"
-ls "$PATCH_DIR"/0[4567]*.patch >/dev/null 2>&1 || die "no engine-patches/04*.patch in $PATCH_DIR"
+[ -n "$(ls "$PATCH_DIR"/0[456789]*.patch "$PATCH_DIR"/1[0-9][0-9][0-9]-*.patch 2>/dev/null)" ] || die "no engine patch (0[456789]*.patch, 1000-*.patch and up) in $PATCH_DIR"
 xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 || die "no iphoneos SDK (xcrun)"
 T0=$SECONDS
 
 # ---------------------------------------------------------------- 1. the engine tree: a clone of the shipped patched tree + engine-patches
-say "1. the engine tree: clone of $BASE_ENGINE, engine-patches/04*, paches/0006"
+say "1. the engine tree: clone of $BASE_ENGINE, engine-patches/, paches/0006"
 BASE_BEFORE="$(tree_fingerprint "$BASE_ENGINE")"
 rm -f "${HOST_WORK:?}/.complete"   # written last: package-ipa.sh packages the tree and the host only from a finished run
 rm -rf "${HOST_WORK:?}/engine" "${HOST_WORK:?}/repo" "${HOST_WORK:?}/logs"
@@ -127,7 +121,8 @@ ENGINE="$HOST_WORK/engine"
 cp -cR "$BASE_ENGINE" "$ENGINE" 2>/dev/null || { rm -rf "${ENGINE:?}"; cp -R "$BASE_ENGINE" "$ENGINE" || die "cannot copy the engine tree"; }
 rm -rf "$ENGINE/.git"; find "$ENGINE" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null
 APPLIED="$HOST_WORK/applied-patches.tsv"; : > "$APPLIED"
-for p in "$PATCH_DIR"/0[4567]*.patch; do
+for p in "$PATCH_DIR"/0[456789]*.patch "$PATCH_DIR"/1[0-9][0-9][0-9]-*.patch; do
+  [ -f "$p" ] || continue
   n="$(basename "$p")"
   if ( cd "$ENGINE" && patch -p1 --batch --forward --no-backup-if-mismatch < "$p" ) > "$HOST_WORK/logs/apply-$n.log" 2>&1; then
     printf '%s\t%s\t%s files\n' "$n" "$(sha "$p")" "$(grep -c '^patching file' "$HOST_WORK/logs/apply-$n.log")" >> "$APPLIED"
@@ -295,8 +290,8 @@ for KIND in "${KINDS[@]}"; do
         say "   host-level patch $n applied to the compiled copy of nvn_mtl.m"
       done
     fi
-    # engine-patches-next/0548: dm_prep_compile (the app's "Préparer les shaders" oracle) repeats src_compile's options, line for line. The copy that is compiled must say each of the three lines twice
-    # (src_compile's and prep_options'), or the preparation fills a cache key the game never asks for. The app's own compile (ios-app ShaderPrep.swift) is checked against this one by tools/prepare/.
+    # engine-patches-next/0548: dm_prep_compile (the app's "Préparer les shaders" oracle) repeats src_compile's options, line for line. The copy that is
+    # compiled must say each of the three lines twice, or the preparation fills a cache key the game never asks for.
     if grep -q 'dm_prep_compile' "$P7SRC"; then
       NORM="$(sed -e 's@//.*$@@' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$P7SRC")"
       for L in 'o.mathMode = MTLMathModeRelaxed;' 'o.preserveInvariance = YES;' 'if ([text rangeOfString:@"vertex_value<"].location != NSNotFound) { if (@available(iOS 26.0, macOS 26.0, *)) o.languageVersion = MTLLanguageVersion4_0; }'; do
@@ -353,7 +348,7 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
   echo "engine source HEAD (NX2Apple wrapper rebase): $(head -1 "$STAMP" 2>/dev/null || echo unknown)"
   echo "shipped patched tree: $BASE_ENGINE  (key $STAMP)"
   echo "base tree metadata fingerprint (find|stat|sha256, unchanged by this build): $BASE_AFTER"
-  echo "built tree: a clone of it + engine-patches/0[4567]* + paches/0006; shader chain id $CHAIN (dmsh_chain.h = dmsh_chain.py --header = expected $EXPECT_CHAIN)"
+  echo "built tree: a clone of it + engine-patches/0[456789]* and 1[0-9][0-9][0-9]-* + paches/0006; shader chain id $CHAIN (dmsh_chain.h = dmsh_chain.py --header = expected $EXPECT_CHAIN)"
   echo
   echo "== patches in the shipped tree (base engine patches, name \\t sha256 prefix; from its stamp)"
   tail -n +3 "$STAMP" 2>/dev/null | sed 's/^/  /'

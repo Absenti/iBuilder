@@ -173,9 +173,8 @@ impl JobMemo {
     }
 }
 
-/// Writes `path` whole or not at all (review r2, N7): what `fill` writes goes to `<path>.part` in the same folder, and that is renamed over `path` once it is complete and flushed. On any failure the
-/// `.part` is removed and the old `path` is as it was, so a file a later step reads is never half written (a kill leaves a `.part`, which the next write replaces). A `.part` that cannot be created or
-/// a `path` that cannot be replaced (a directory in the way) is the `Err`.
+/// Writes `path` whole or not at all: what `fill` writes goes to `<path>.part` in the same folder, renamed over `path` once it is complete and flushed. On any
+/// failure the `.part` is removed and the old `path` is as it was (a kill leaves a `.part`, which the next write replaces).
 pub(crate) fn write_atomic(
     path: &Path,
     fill: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> std::io::Result<()>,

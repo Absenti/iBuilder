@@ -236,6 +236,13 @@ enum UnrealGameDetector {
         return nil
     }
 
+    /// The player asked for another 3D size (a MetalFX mode's, a profile's or the size row's) and this build has no stub that takes it: the game draws at its own size, and
+    /// nothing is lighter for it.  `honoured` nil: not built yet, nothing is known.
+    static func scaleIsIgnored(honoured: Bool?, scale: Double?) -> Bool {
+        guard honoured == false, let scale else { return false }
+        return scale != 1
+    }
+
     /// The game's table lets the host pace the present at the display's rate (`present_interval<TAB>display`): the condition of the engine's generic 40 (with no engine limiter).
     static func gameTsvPresentsAtDisplayRate(_ text: String) -> Bool {
         for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {

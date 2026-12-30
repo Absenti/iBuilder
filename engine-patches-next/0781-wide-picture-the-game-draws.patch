@@ -1,0 +1,415 @@
+# iBuilderNX (Claude) 2026-12-24: a Unity game built for it draws a picture wider than 16:9 itself (DM_WIDE_ASPECT, dm_wide_aspect_set), asked for the shape of the screen that shows it; back to 16:9 by itself when it does not take it; nothing in any other build
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3678,6 +3678,7 @@ __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine
+ static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
+ __attribute__((weak)) int dm_fps_lock_engine(void) { return g_engine_stub; }   // hle_fpslock.c: the host writes fps_target into an engine limiter of this main
+ __attribute__((weak)) int dm_fps_cut_active(void) { return 0; }   // loader.c: runtime-switched 60 fps MATCH_CUTS on TIMING_PAGE (the game sets its own present interval)
++__attribute__((weak)) int dm_wide_on; __attribute__((weak)) void dm_wide_present(int w, int h) { (void)w; (void)h; }   // hle_widescreen.c: DM_WIDE_ASPECT
+ __attribute__((weak)) int dm_game_quality_on; __attribute__((weak)) void dm_game_quality_present(double gpu_ms, double period_ms) { (void)gpu_ms; (void)period_ms; }   // hle_gamequality.c: DM_GAME_QUALITY
+ __attribute__((weak)) void dm_ue_cvar_tick(void) {}   // hle_uecvar.c: Unreal's texture streaming pool (profile ue_texture_pool)
+ int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing, 0 when none; graphics unit tests have no movie decoder
+@@ -4338,6 +4339,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+     win_t *o = (win_t *)w; o->presents++;
+     if (o->offscreen) return;   // dropped (nvnWindowInitialize)
+     dm_ue_cvar_tick();
++    if (dm_wide_on) dm_wide_present(o->crop[2], o->crop[3]);
+     dm_movie_present(++g_movie_presents, dm_fps_state ? (int)nvn_fstep_target(dm_fps_state) : fps_high() ? 120 : 0);
+     if (fps_high()) high_cap_tick();
+     int movie = dm_movie_hz();
+diff --git a/dm/host/hle_gamequality.c b/dm/host/hle_gamequality.c
+--- a/dm/host/hle_gamequality.c
++++ b/dm/host/hle_gamequality.c
+@@ -138,7 +138,9 @@ static int game_thread(void) {
+     if (ue || g_unity) is = 1;
+     return is > 0 || !atomic_load(&named);
+ }
++__attribute__((weak)) void dm_wide_poll(void) {}   // hle_widescreen.c, on the same thread
+ void dm_game_quality_poll(void) {
++    dm_wide_poll();
+     if (atomic_load_explicit(&g_st, memory_order_relaxed) <= 0) return;
+     static _Atomic int busy;
+     int g = atomic_load(&g_gen); if (!g) return;   // no second of play measured yet
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -111,6 +111,7 @@ __attribute__((weak)) void dm_fs_teardown(void) {}
+ __attribute__((weak)) void dm_ue_malloc_teardown(void) {}
+ __attribute__((weak)) void dm_ue_cvar_teardown(void) {}
+ __attribute__((weak)) void dm_game_quality_teardown(void) {}
++__attribute__((weak)) void dm_wide_teardown(void) {}
+ __attribute__((weak)) void dm_guest_clock_wake_teardown(void) {}
+ __attribute__((weak)) void dm_sf_stop_all(void) {}
+ __attribute__((weak)) void dm_sf_teardown(void) {}
+@@ -171,6 +172,7 @@ void dm_host_teardown_for_shell(void) {
+     dm_ue_malloc_teardown();
+     dm_ue_cvar_teardown();
+     dm_game_quality_teardown();
++    dm_wide_teardown();
+     dm_exl_teardown();
+     dm_jit_teardown();   // before the loader, which unmaps the plugin and the layout the image lies in
+     dm_modules_teardown();
+diff --git a/dm/host/hle_widescreen.c b/dm/host/hle_widescreen.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/hle_widescreen.c
+@@ -0,0 +1,129 @@
++// A wide picture the game draws itself (« Format large » of the app): Unity games whose build was rewritten for it (crates/ibuilder-rewrite unity_wide.rs: WIDE_SCREEN and the UNITY_W
++// rows of main's fixups; without them nothing here runs). Such a game starts with the shape chosen at the build; here it is asked, on its own main thread, for the shape of the screen
++// it is shown on (DM_WIDE_ASPECT, width / height; unset: 16:9) with Unity's own Screen.SetResolution: the game draws the sides, culls for them and places its interface.
++// The shape may change while the game runs (dm_wide_aspect_set: a television plugged in or out). widescreen.h decides; docs/reference/rendering.md tells the whole
++//  - Unity holds a requested size to the largest its player was made for (1920x1080 docked, 1280x720 handheld): two pairs of numbers just before its current size, found from
++//    Screen.width's getter, raised to what the window textures hold
++//  - its CanvasScaler sizes the interface with Canvas.renderingDisplaySize: the host answers the 16:9 part of the picture there (the entry of that call in Unity's table is data, set before
++//    the game runs), so the interface keeps its size and its anchors go to the real sides
++//  - what the present shows: the Switch stretches a window's crop over the whole 16:9 screen; here the wide crop keeps its own shape (mtl_present_layer)
++#include "hle.h"
++#include "widescreen.h"
++#include <mach/mach.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++int dm_wide_on;                       // hle_nvn.c calls dm_wide_present only when set
++static _Atomic double g_ws_aspect;    // what the screen has now; the app changes it
++static struct { const char *key; uint64_t off; } g_ws_row[] = { {"set_resolution", 0}, {"set_resolution_hz", 0}, {"get_width", 0}, {"main_camera", 0}, {"main_camera_handle", 0}, {"projection", 0}, {"canvas_size_entry", 0} };
++enum { R_SET, R_SET_HZ, R_WIDTH, R_CAMERA, R_CAMERA_HANDLE, R_PROJECTION, R_CANVAS, R_N };
++static uint8_t *g_ws_base; static int g_ws_max;
++static ws_state g_ws; static _Atomic int g_ws_lost; static uint64_t g_ws_next; static int g_ws_nlog, g_ws_shown;   // lost: Unity's sizes are not where they are looked for
++static int g_ws_frame;                // the picture's place on the phone is ours (dm_wide_frame_set), not a frame the player chose
++static void (*g_canvas_size)(void *, float *);
++void mtl_present_layer(uint32_t w, uint32_t h);
++
++static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
++static void *fn(int r) { return g_ws_row[r].off ? (void *)(g_ws_base + g_ws_row[r].off) : NULL; }
++
++// Canvas.renderingDisplaySize, for the interface's scale only: the 16:9 part of a wider picture
++static void canvas_size(void *canvas, float *size) {
++    g_canvas_size(canvas, size);
++    if (size[1] > 0 && size[0] > size[1] * 16 / 9) size[0] = size[1] * 16 / 9;
++}
++
++static int ws_read_rows(void) {
++    const module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
++    if (!m || !m->dir) return 0;
++    char path[1100], line[256], key[48]; unsigned long long v; snprintf(path, sizeof path, "%s/main.fixups.tsv", m->dir);
++    FILE *f = fopen(path, "r"); if (!f) return 0;
++    g_ws_base = m->base; g_ws_max = 0;
++    while (fgets(line, sizeof line, f) && line[0] == '#') {
++        if (sscanf(line, "# %47s %llx", key, &v) != 2) continue;
++        if (!strcmp(key, "WIDE_SCREEN")) g_ws_max = (int)v;
++        for (int i = 0; i < R_N; i++) if (!strncmp(key, "UNITY_W:", 8) && !strcmp(key + 8, g_ws_row[i].key) && v < m->size) g_ws_row[i].off = v;
++    }
++    fclose(f);
++    return g_ws_max > 1920 && (g_ws_row[R_SET].off || g_ws_row[R_SET_HZ].off) && g_ws_row[R_WIDTH].off && g_ws_row[R_CANVAS].off;
++}
++// Before the game runs (main.c), once its modules are relocated
++void dm_wide_arm(void) {
++    const char *e = getenv("DM_WIDE_ASPECT"); double a = e ? atof(e) : 0;
++    if (g_is_arm32 || !ws_read_rows()) { if (a > 0) LOG("[wide] DM_WIDE_ASPECT=%s: this build has no wide picture (not a Unity game it knows how to widen, or « Format large » was off when it was made)", e); return; }
++    void **p = (void **)(g_ws_base + g_ws_row[R_CANVAS].off); g_canvas_size = (void (*)(void *, float *))*p; *p = (void *)canvas_size;
++    const char *own = getenv("DM_VIEWPORT_CUSTOM"); g_ws_frame = !own || strcmp(own, "1");
++    if (g_ws_frame) { setenv("DM_VIEWPORT_CUSTOM", "0", 1); setenv("DM_VIEWPORT_SCALE", "1", 1); setenv("DM_VIEWPORT_X", "+0.0000", 1); setenv("DM_VIEWPORT_Y", "0", 1); }   // made before the game's threads
++    atomic_store(&g_ws_aspect, a); g_ws.aspect = a; g_ws.ours = 1; dm_wide_on = 1;
++    LOG("[wide] a Unity game built for a picture up to %dx1080; the screen's shape is %.3f:1", g_ws_max, a);
++}
++// The app: the shape of the screen that shows the game now (0: the game's own 16:9). The widest picture this build can draw, 0 when it draws none
++int dm_wide_aspect_set(double aspect) {
++    if (!dm_wide_on) return 0;
++    if (aspect >= 0 && aspect < 10 && atomic_exchange(&g_ws_aspect, aspect) != aspect) LOG("[wide] the screen's shape is now %.3f:1", aspect);
++    return g_ws_max;
++}
++
++// The app, on the main thread: where the picture goes across a phone held in landscape (-1 left, 0 centre, 1 right: beside the island, clear of the rounded corners); NAN: no place of ours.
++// Told through DM_VIEWPORT_*, which the touch pad reads at each of its layouts, on this thread too: the touches follow the picture. The names exist since dm_wide_arm and the values keep
++// their length, so nothing moves in the environment under another thread's getenv
++void dm_wide_frame_set(double x) {
++    if (!dm_wide_on || !g_ws_frame) return;
++    char v[16]; snprintf(v, sizeof v, "%+.4f", x >= -1 && x <= 1 ? x : 0);
++    setenv("DM_VIEWPORT_X", v, 1); setenv("DM_VIEWPORT_CUSTOM", x == x ? "1" : "0", 1);
++}
++
++// Unity's object of the screen's sizes: get_width is adrp x8; ldr x8, [x8, #lo]; ldr w0, [x8, #off]; ret. In it, {handheld w, h, docked w, h, w, h}
++static int32_t *screen_size(void) {
++    const uint32_t *c = fn(R_WIDTH); uint64_t o; int32_t v[6];
++    if ((c[0] & 0x9F000000) != 0x90000000 || (c[1] & 0xFFC00000) != 0xF9400000 || (c[2] & 0xFFC0001F) != 0xB9400000 || c[3] != 0xD65F03C0) return NULL;
++    if ((c[0] & 31) != (c[1] >> 5 & 31) || (c[1] & 31) != (c[2] >> 5 & 31)) return NULL;
++    int64_t pages = (int64_t)((uint64_t)((c[0] >> 5 & 0x7FFFF) << 2 | (c[0] >> 29 & 3)) << 43) >> 43;
++    uint64_t at = (((uint64_t)(uintptr_t)c & ~0xFFFull) + ((uint64_t)pages << 12)) + (c[1] >> 10 & 0xFFF) * 8, off = (c[2] >> 10 & 0xFFF) * 4;
++    if (off < 16 || !rd(at, &o, 8) || !rd(o + off - 16, v, sizeof v) || v[1] < 360 || v[3] < 360 || v[5] < 360) return NULL;
++    if (v[0] < ws_base(v[1]) || v[2] < ws_base(v[3]) || v[0] > 8192 || v[2] > 8192) return NULL;   // not the two sizes
++    return (int32_t *)(uintptr_t)(o + off - 16);
++}
++static void raise_limits(int32_t *v) {
++    for (int i = 0; i < 4; i += 2) { int w = (int)((int64_t)v[i + 1] * g_ws_max / 1080); if (w > g_ws_max) w = g_ws_max; if (v[i] < w) { dm_guest_write_prepare(&v[i], 4); __atomic_store_n(&v[i], w, __ATOMIC_RELAXED); } }
++}
++// Width / height of what the main camera shows, from its projection; 0 without a camera
++static double camera_shape(void) {
++    uint64_t o = 0; float m[16] = {0};
++    if (fn(R_CAMERA_HANDLE)) {   // Unity 6: a handle on the managed object, whose first field is the engine's own
++        uint64_t h = ((uint64_t (*)(void))fn(R_CAMERA_HANDLE))(), k; if (!h || !rd(h & ~7ull, &k, 8) || !k || !rd(k + 0x10, &o, 8)) return 0;
++    } else if (fn(R_CAMERA)) o = ((uint64_t (*)(void))fn(R_CAMERA))();
++    if (!o || !fn(R_PROJECTION)) return 0;
++    ((void (*)(uint64_t, float *))fn(R_PROJECTION))(o, m);
++    return m[0] > 0 && m[5] > 0 ? (double)m[5] / m[0] : 0;
++}
++static int ws_main_thread(void) { static __thread int8_t is; if (!is) { char n[64] = ""; pthread_getname_np(pthread_self(), n, sizeof n); is = strstr(n, "main thread") ? 1 : -1; } return is > 0; }
++// The game's main thread, once a second (hle_gamequality.c dm_game_quality_poll, which its controller and message reads call every frame)
++void dm_wide_poll(void) {
++    if (!dm_wide_on || atomic_load_explicit(&g_ws_lost, memory_order_relaxed) || !ws_main_thread()) return;
++    uint64_t now = now_ns(); if (now < g_ws_next) return; g_ws_next = now + WS_SEC;
++    int32_t *v = screen_size();
++    if (!v) { if (g_ws_nlog++ < 1) LOG("[RED] [wide] Unity's screen sizes are not where they were expected: the picture keeps the shape chosen at the build"); atomic_store(&g_ws_lost, 1); return; }
++    double aspect = atomic_load(&g_ws_aspect); raise_limits(v);
++    ws_in in = { .now = now, .w = v[4], .h = v[5], .max_w = (int)((int64_t)v[5] * g_ws_max / 1080), .camera = camera_shape() };
++    if (in.max_w > g_ws_max) in.max_w = g_ws_max;
++    int was = g_ws.refused, w = ws_step(&g_ws, aspect, &in);
++    if (g_ws.refused && !was) LOG("[wide] back to 16:9 for this session: %s", g_ws.refused == WS_CAMERA ? "the game's camera goes on showing a 16:9 view, which would be stretched" : "the game does not take the wider size");
++    if (!w) return;
++    if (g_ws_nlog++ < 40) LOG("[wide] the game is asked for %dx%d instead of %dx%d (%+d %% of pixels)", w, in.h, in.w, in.h, (w - in.w) * 100 / in.w);
++    uint32_t rate[2] = {60, 1};
++    if (fn(R_SET)) ((void (*)(int, int, int, uint32_t *))fn(R_SET))(w, in.h, 1, rate); else ((void (*)(int, int, int, int))fn(R_SET_HZ))(w, in.h, 1, 0);
++}
++// Every present, with the window's crop: a wide picture is shown in its own shape, from that very frame
++void dm_wide_present(int w, int h) {
++    int wide = w > ws_base(h) + 8 ? w : 0; if (wide == g_ws_shown) return;
++    g_ws_shown = wide; mtl_present_layer(wide ? (uint32_t)w : 0, wide ? (uint32_t)h : 0);
++    LOG("[wide] the game now draws %dx%d", w, h);
++}
++void dm_wide_teardown(void) {
++    if (g_ws_shown) mtl_present_layer(0, 0);
++    if (g_ws_frame) { unsetenv("DM_VIEWPORT_CUSTOM"); unsetenv("DM_VIEWPORT_SCALE"); unsetenv("DM_VIEWPORT_X"); unsetenv("DM_VIEWPORT_Y"); }   // the next game has its own
++    dm_wide_on = g_ws_frame = 0; atomic_store(&g_ws_aspect, 0); atomic_store(&g_ws_lost, 0); g_ws_base = NULL; g_ws_max = g_ws_nlog = g_ws_shown = 0; g_ws_next = 0; memset(&g_ws, 0, sizeof g_ws); g_canvas_size = NULL;
++    for (int i = 0; i < R_N; i++) g_ws_row[i].off = 0;
++}
+diff --git a/dm/host/main.c b/dm/host/main.c
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -210,6 +210,7 @@ int main(int argc, char **argv) {
+         LOG("host loading already finished early in the background (dm_host_preload_start)");
+     } else host_preload(argc, argv);
+     { void dm_game_quality_arm(void); dm_game_quality_arm(); }   // DM_GAME_QUALITY (hle_gamequality.c)
++    { void dm_wide_arm(void); dm_wide_arm(); }   // DM_WIDE_ASPECT (hle_widescreen.c)
+     { void dm_fps_state_apply(void); dm_fps_state_apply(); }   // frame rate and render scale into the frame step state page (loader.c): the iOS launcher sets them after the loading began
+     dm_mods_report();   // the mods this run starts with (hle_mods.c): after preload joins so iOS launcher setenv calls have finished and environ can be walked safely
+     dm_session_events_start();
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -36,6 +36,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
+ 	$(B)/t_fpslock
+ 	$(B)/t_uecvar
+ 	$(B)/t_gamequality
++	$(B)/t_widescreen
+ 	$(B)/t_oodle
+ 	$(B)/t_ue_heap_span
+ 	$(B)/t_audren_work
+@@ -332,6 +333,9 @@ $(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_
+ run: $(B)/t_gamequality
+ $(B)/t_gamequality: t_gamequality.c ../hle_gamequality.c ../game_quality.h ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_gamequality.c ../hle_profile.c
++run: $(B)/t_widescreen
++$(B)/t_widescreen: t_widescreen.c ../hle_widescreen.c ../widescreen.h ../hle.h ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_widescreen.c ../hle_profile.c
+ run: $(B)/t_uecvar
+ $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c ../hle_profile.c
+diff --git a/dm/host/tests/t_widescreen.c b/dm/host/tests/t_widescreen.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_widescreen.c
+@@ -0,0 +1,101 @@
++// A wide picture the game draws itself (hle_widescreen.c, widescreen.h): the width for every kind of screen, when 16:9 comes back, and the module on a small stand-in for a Unity game
++#include "../hle_widescreen.c"
++#include <assert.h>
++#include <math.h>
++#include <mach-o/ldsyms.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static module_t mods[1]; module_t *g_mod = mods; int g_nmod = 1; int g_is_arm32;
++static uint64_t t_now = 5 * WS_SEC; uint64_t now_ns(void) { return t_now; }
++static int writes; void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4); writes++; }
++static int shown_w, shown_h, shows; void mtl_present_layer(uint32_t w, uint32_t h) { shown_w = (int)w; shown_h = (int)h; shows++; }
++
++static void widths(void) {
++    static const struct { const char *screen; double aspect; int w; } k[] = {
++        {"iPhone with an island, edge to edge", 2556.0 / 1179, 2340}, {"the same, clear of the island and the corners", 2.004, 2164}, {"iPhone SE", 1334.0 / 750, 1920},
++        {"iPad 4:3", 4.0 / 3, 1920}, {"iPad 3:2", 3.0 / 2, 1920}, {"iPad 1.43", 1.43, 1920}, {"television", 16.0 / 9, 1920}, {"monitor 16:10", 1.6, 1920}, {"monitor 21:9", 3440.0 / 1440, 2340},
++        {"held upright", 1179.0 / 2556, 1920}, {"none known", 0, 1920}, {"not a number", NAN, 1920}};
++    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (ws_width(k[i].aspect, 1080, 2340) != k[i].w) { printf("%s: %d\n", k[i].screen, ws_width(k[i].aspect, 1080, 2340)); assert(0); }
++    assert(ws_width(3440.0 / 1440, 1080, 2560) == 2560 && ws_width(2.1678, 720, 1560) == 1560 && ws_width(2.004, 720, 1560) == 1444 && ws_base(720) == 1280 && ws_base(1080) == 1920);
++    for (double a = 1; a < 3; a += 0.001) { int w = ws_width(a, 1080, 2560); assert(w >= 1920 && w <= 2560 && w % 4 == 0); }
++}
++// A game that takes what it is asked for (takes), with a camera that follows its size (follows)
++typedef struct { ws_state s; ws_in in; int takes, follows, asked; } player;
++static void run(player *p, double aspect, int seconds) {
++    for (int i = 0; i < seconds; i++) {
++        p->in.now += WS_SEC; p->in.camera = p->follows ? (double)p->in.w / p->in.h : 16.0 / 9; int w = ws_step(&p->s, aspect, &p->in);
++        if (w) { p->asked++; if (p->takes) p->in.w = w; }
++    }
++}
++static player start(double aspect, int w, int takes, int follows) { return (player){ .s = {.aspect = aspect, .ours = 1}, .in = {.now = 100 * WS_SEC, .w = w, .h = 1080, .max_w = 2340}, .takes = takes, .follows = follows }; }
++static void decisions(void) {
++    player p = start(2.1678, 2340, 1, 1); run(&p, 2.1678, 600); assert(!p.asked && p.in.w == 2340 && !p.s.refused);        // built for this very screen: nothing to ask
++    run(&p, 16.0 / 9, 3); assert(p.asked == 1 && p.in.w == 1920); run(&p, 16.0 / 9, 600); assert(p.asked == 1);             // a television plugged in: once
++    run(&p, 2.004, 3); assert(p.asked == 2 && p.in.w == 2164); run(&p, 2.1678, 3); assert(p.asked == 3 && p.in.w == 2340);  // unplugged; another choice
++    p = start(4.0 / 3, 2340, 1, 1); run(&p, 4.0 / 3, 10); assert(p.asked == 1 && p.in.w == 1920);                          // shown on an iPad: 16:9 as ever
++    p.in.w = 1600; run(&p, 4.0 / 3, 60); assert(p.asked == 1 && p.in.w == 1600);                                           // in 16:9 the game's own sizes are its own business
++    p = start(2.1678, 1920, 1, 1); run(&p, 2.1678, 3); assert(p.asked == 1 && p.in.w == 2340);                             // a game that set 16:9 at its start
++    p.in.w = 1920; run(&p, 2.1678, 3); assert(p.asked == 2 && p.in.w == 2340);                                             // or later
++    p = start(2.1678, 1920, 0, 1); run(&p, 2.1678, 60); assert(p.s.refused == WS_NOT_TAKEN && p.asked == WS_TRIES && p.in.w == 1920);
++    run(&p, 2.004, 60); assert(p.asked == WS_TRIES);                                                                       // it does not take a size: not asked again
++    p = start(2.1678, 2340, 1, 0); run(&p, 2.1678, WS_FLAT_S - 1); assert(p.in.w == 2340);                                  // its camera stays 16:9: the picture is stretched
++    run(&p, 2.1678, 2); assert(p.s.refused == WS_CAMERA && p.in.w == 1920); run(&p, 2.1678, 60); assert(p.asked == 1);
++    p = start(2.1678, 2340, 1, 1); for (int i = 0; i < 50; i++) { p.follows = 0; run(&p, 2.1678, WS_FLAT_S - 2); p.follows = 1; run(&p, 2.1678, 1); } assert(!p.s.refused && !p.asked);   // short views of 16:9
++    p = start(2.1678, 2340, 1, 1); ws_in none = p.in; none.camera = 0; for (int i = 0; i < 60; i++) { none.now += WS_SEC; assert(!ws_step(&p.s, 2.1678, &none)); } assert(!p.s.refused);     // no camera: a loading screen
++}
++
++// ---------- the game's side: Unity's object of the screen's sizes, its getter as the compiler makes it, its camera ----------
++static struct { int32_t pad[8], v[6]; } scr = {{0}, {1280, 720, 1920, 1080, 2340, 1080}}; __attribute__((used)) void *t_scr = &scr;
++__asm__(".text\n.p2align 2\n.globl _t_get_width\n_t_get_width:\n adrp x8, _t_scr@PAGE\n ldr x8, [x8, _t_scr@PAGEOFF]\n ldr w0, [x8, #48]\n ret\n .globl _t_other\n_t_other:\n mov w0, #1920\n ret\n nop\n nop\n");
++int t_get_width(void), t_other(void);
++static int flat; static struct { void *klass, *monitor, *native; } camera = {0, 0, &flat}; static void *slot = &camera; static void *main_camera(void) { return &slot; }
++static void projection(void *cam, float *m) { assert(cam == &flat); m[5] = 1.7f; m[0] = flat ? 1.7f * 9 / 16 : 1.7f * scr.v[5] / scr.v[4]; }
++static int sets, set_mode; static void set_resolution(int w, int h, int mode, uint32_t *rate) { assert(rate[0] == 60 && rate[1] == 1); set_mode = mode; sets++; if (w <= scr.v[2]) { scr.v[4] = w; scr.v[5] = h; } }
++static void canvas(void *c, float *s) { (void)c; s[0] = scr.v[4]; s[1] = scr.v[5]; } static void *entry = (void *)canvas;
++#define OFF(p) ((unsigned long long)((uint8_t *)(p) - (uint8_t *)&_mh_execute_header))
++static void fixups(const char *dir, const char *rows) {
++    char p[600]; snprintf(p, sizeof p, "%s/main.fixups.tsv", dir); FILE *f = fopen(p, "w"); assert(f); fprintf(f, "# PATCH_OFF\t-0x1000\n%smain_row\t0\n", rows); fclose(f);
++    strcpy(g_mod[0].name, "main"); g_mod[0].dir = dir; g_mod[0].base = (uint8_t *)&_mh_execute_header; g_mod[0].size = 1u << 30;
++}
++static void play(int s) { for (int i = 0; i < 60 * s; i++) { t_now += WS_SEC / 60 + 1; if (dm_wide_on) dm_wide_present(scr.v[4], scr.v[5]); dm_wide_poll(); } }
++static float canvas_w(void) { float s[2]; ((void (*)(void *, float *))entry)(NULL, s); return s[0]; }
++static int env_is(const char *k, const char *v) { const char *e = getenv(k); return v ? e && !strcmp(e, v) : !e; }
++static void game(int which, const char *dir) {
++    char rows[1200]; snprintf(rows, sizeof rows, "# WIDE_SCREEN\t0x924\n# UNITY_W:set_resolution\t%#llx\n# UNITY_W:get_width\t%#llx\n# UNITY_W:main_camera_handle\t%#llx\n# UNITY_W:projection\t%#llx\n# UNITY_W:canvas_size_entry\t%#llx\n",
++                              OFF(set_resolution), which == 3 ? OFF(t_other) : OFF(t_get_width), OFF(main_camera), OFF(projection), OFF(&entry));
++    if (which == 0) {   // a build without a wide picture, whatever the app asks
++        fixups(dir, "# UNITY_TARGET_FPS\t0x10\n"); setenv("DM_WIDE_ASPECT", "2.1678", 1); pthread_setname_np("0x1001 main thread"); dm_wide_arm(); play(9);
++        dm_wide_frame_set(0.5); assert(env_is("DM_VIEWPORT_CUSTOM", NULL) && !dm_wide_aspect_set(2) && !dm_wide_on && !writes && !sets && !shows && entry == (void *)canvas); return;
++    }
++    fixups(dir, rows); if (which != 2) setenv("DM_WIDE_ASPECT", "2.1678", 1); else { setenv("DM_VIEWPORT_CUSTOM", "1", 1); setenv("DM_VIEWPORT_X", "0.2", 1); }
++    dm_wide_arm(); assert(dm_wide_on && canvas_w() == 1920);
++    pthread_setname_np("0x1003 Job.Worker 1"); play(9); assert(!writes && !sets && shown_w == 2340 && shown_h == 1080 && shows == 1);   // not the game's thread; the shape of its picture is told all the same
++}
++static void *main_thread(void *a) {
++    int which = *(int *)a; pthread_setname_np("0x1001 main thread"); play(3);
++    if (which == 3) { assert(!sets && !writes && dm_wide_on); return NULL; }                                 // sizes not found: the game keeps what it has
++    if (which == 2) { dm_wide_frame_set(0.5); assert(env_is("DM_VIEWPORT_CUSTOM", "1") && env_is("DM_VIEWPORT_X", "0.2"));   // a frame of the player's own is not touched
++        assert(sets == 1 && set_mode == 1 && scr.v[4] == 1920 && !shown_w && canvas_w() == 1920); return NULL; }   // no screen told: 16:9
++    assert(!sets && scr.v[0] == 1560 && scr.v[2] == 2340);
++    assert(env_is("DM_VIEWPORT_CUSTOM", "0")); dm_wide_frame_set(0.48671); assert(env_is("DM_VIEWPORT_CUSTOM", "1") && env_is("DM_VIEWPORT_X", "+0.4867") && env_is("DM_VIEWPORT_SCALE", "1"));
++    dm_wide_frame_set(-0.48671); assert(env_is("DM_VIEWPORT_X", "-0.4867")); dm_wide_frame_set(NAN); assert(env_is("DM_VIEWPORT_CUSTOM", "0") && env_is("DM_VIEWPORT_X", "+0.0000"));
++    assert(dm_wide_aspect_set(16.0 / 9) == 2340); play(3); assert(sets == 1 && scr.v[4] == 1920 && !shown_w); int w = writes;
++    dm_wide_aspect_set(2.37); play(3); assert(sets == 2 && scr.v[4] == 2340 && shown_w == 2340 && canvas_w() == 1920 && writes == w);
++    scr.v[4] = 1560; scr.v[5] = 720; play(3); assert(sets == 2 && canvas_w() == 1280);                         // handheld: the same shape
++    scr.v[4] = 1280; play(3); assert(sets == 3 && scr.v[4] == 1560 && shown_h == 720);
++    flat = 1; play(9); assert(scr.v[4] == 1280 && !shown_w && g_ws.refused == WS_CAMERA);
++    dm_wide_teardown(); assert(!dm_wide_on && !g_ws_max && !dm_wide_aspect_set(2) && env_is("DM_VIEWPORT_CUSTOM", NULL)); return NULL;
++}
++
++int main(void) {
++    widths(); decisions();
++    char dir[] = "/tmp/t_widescreen.XXXXXX"; assert(mkdtemp(dir));
++    for (int i = 0; i < 4; i++) {
++        pid_t p = fork(); assert(p >= 0);
++        if (!p) { game(i, dir); if (i) { pthread_t t; assert(!pthread_create(&t, NULL, main_thread, &i)); pthread_join(t, NULL); } _exit(0); }
++        int st; assert(waitpid(p, &st, 0) == p); assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
++    }
++    char f[64]; snprintf(f, sizeof f, "%s/main.fixups.tsv", dir); unlink(f); rmdir(dir);
++    puts("wide picture: every kind of screen, another screen while it runs, a game that refuses, a camera that stays 16:9; a build without it, nothing written");
++}
+diff --git a/dm/host/widescreen.h b/dm/host/widescreen.h
+new file mode 100644
+--- /dev/null
++++ b/dm/host/widescreen.h
+@@ -0,0 +1,40 @@
++// The shape asked of a game that can draw a wider picture (hle_widescreen.c): pure functions, unit test tests/t_widescreen.c.
++// ws_width: the width for a screen's shape, never narrower than the game's 16:9 (an iPad, an iPhone SE and a 16:10 or 16:9 television keep the picture they have). ws_step, once a second on
++// the game's main thread: which width to ask for now. A game that does not take the width, or whose camera goes on drawing a 16:9 view into the wider picture (it would be stretched),
++// gets its 16:9 back for the rest of the session; a width the game sets itself later (its own settings screen) is asked again a few times, then left alone
++#pragma once
++#include <stdint.h>
++static inline int ws_base(int h) { return (h * 16 + 4) / 9; }
++static inline int ws_width(double aspect, int h, int max_w) {
++    int base = ws_base(h); if (!(aspect > 16.0 / 9 + 0.01) || h < 360) return base;
++    int w = (int)(h * aspect / 4 + 0.5) * 4;   // whole for the half and quarter size passes of the game
++    if (w > max_w) w = max_w / 4 * 4;
++    return w > base ? w : base;
++}
++enum { WS_FINE = 0, WS_NOT_TAKEN, WS_CAMERA };   // refused: why the picture stays 16:9
++typedef struct { uint64_t now; int w, h, max_w; double camera; } ws_in;   // the size the game says it has; camera: width / height of the main camera's view, 0 none or unknown
++typedef struct { double aspect; int refused, tries, flat, ours; uint64_t at; } ws_state;    // ours: the picture is wide because of the host (the build starts it so)
++#define WS_SEC 1000000000ull
++#define WS_WAIT_S 2      // the game applies a new size at its next frame; its textures follow
++#define WS_TRIES 4
++#define WS_FLAT_S 5      // seconds a camera may show a 16:9 view: a cutscene's camera, a change of scene
++static inline int ws_step(ws_state *s, double aspect, const ws_in *in) {   // the width to ask for, 0 nothing to ask
++    if (aspect != s->aspect) { s->aspect = aspect; s->tries = 0; s->at = 0; }   // another screen
++    int base = ws_base(in->h), want = s->refused ? base : ws_width(aspect, in->h, in->max_w);
++    if (want == base && !s->ours) return 0;   // 16:9 is asked only to undo: a game keeps the size it chose
++    if (in->w == want) {
++        s->tries = 0;
++        if (want == base) { s->flat = s->ours = 0; return 0; }
++        s->flat = in->camera > 0 && in->camera < 0.97 * want / in->h ? s->flat + 1 : in->camera > 0 ? 0 : s->flat;
++        if (s->flat < WS_FLAT_S) return 0;
++        s->refused = WS_CAMERA; s->at = in->now; return base;
++    }
++    if (s->at && in->now - s->at < WS_WAIT_S * WS_SEC) return 0;
++    if (s->tries >= WS_TRIES) {
++        if (s->refused) return 0;   // nor does it go back: its own choice
++        s->refused = WS_NOT_TAKEN; s->tries = 0;
++        if (in->w == base) { s->ours = 0; return 0; }
++        s->at = in->now; return base;
++    }
++    s->tries++; s->ours = 1; s->at = in->now; return want;
++}
+diff --git a/dm/ios/Sources/player_env.h b/dm/ios/Sources/player_env.h
+--- a/dm/ios/Sources/player_env.h
++++ b/dm/ios/Sources/player_env.h
+@@ -57,7 +57,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
+         "DM_TOUCH_MENU_TEXT", "DM_TOUCH_SIZE", "DM_TOUCH_SIZE_PORTRAIT", "DM_TOUCH_STICK",
+         "DM_TOUCH_STICK_PORTRAIT", "DM_UE_TEXTURE_POOL", "DM_UPSCALER", "DM_USER",
+         "DM_VIEWPORT_CUSTOM", "DM_VIEWPORT_SCALE", "DM_VIEWPORT_X", "DM_VIEWPORT_Y",
+-        "DM_VIRTUAL_NMOUSE", "DM_VRR", "DM_VSYNC_HZ", "DM_WINDOW",
++        "DM_VIRTUAL_NMOUSE", "DM_VRR", "DM_VSYNC_HZ", "DM_WIDE_ASPECT", "DM_WINDOW",
+         "DM_WINDOWLESS_ROLE", "DM_WINDOW_TOP", "DM_XUSB", "DM_YIELD_BACKOFF",
+     };
+     size_t lo = 0, hi = sizeof allowed / sizeof *allowed;
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -576,6 +576,7 @@ DM_WATCH	diagnostic	`=<s>` dumps all threads after that many seconds (SIGALRM) a
+ DM_WATCH_SAMPLE	diagnostic	`=<path>` (Mac): when the stall watchdog fires, samples the process for 1 s with `/usr/bin/sample` and writes the thread stacks to that path
+ DM_WATCH_STALL	diagnostic	`=<s>`: when the frame loop makes no progress for that long (default 15 with `DM_WATCH`), logs a red line, dumps the threads and exits
+ DM_WEB_LOG	diagnostic	`1` logs each key an offline HTML page is given and where the focus is after it
++DM_WIDE_ASPECT	player	Width / height of the screen the game is shown on (`2.0036`): a Unity game rewritten with a wide picture (`WIDE_SCREEN` in main's fixups, « Format large » of the app) is asked for that shape and draws the sides itself (`hle_widescreen.c`; docs/reference/rendering.md); unset, `0` or 16:9 and less: its own 16:9. Any other build ignores it. The app changes it while the game runs with `dm_wide_aspect_set` (engine-patches-next/0781)
+ DM_WINDOW	switch	When set (to any value, `0` included) opens a Mac window with keyboard and controller input; unset runs headless with the guest on the current thread; the Mac launcher sets it
+ DM_WINDOWLESS_ROLE	switch	`0` keeps the existing task role for a windowless Mac run. By default the host requests the [default application task role](reference/audio.md#underruns-in-a-run-without-a-window) to enable interactive QoS
+ DM_WINDOW_TOP	player	`1` (Mac, with `DM_WINDOW`) orders the game window in front without activating it and keeps it above other apps' windows (`NSFloatingWindowLevel`) on its own Space while keeping `FullScreenPrimary` so startup `DM_FULLSCREEN`, the green button and ⌃⌘F still work (toggled live for the session from **Window › Keep on Top**); `spaces` (`regress.py`) also joins every Space (`CanJoinAllSpaces | FullScreenAuxiliary`, ignoring startup `DM_FULLSCREEN` and disabling fullscreen), so a covered or off-Space window does not slow the run ([frame-rate](reference/frame-rate.md#a-floating-window-on-another-space-is-measured-as-covered))
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -496,6 +496,19 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+ - **Not raised:** the material quality level and the number of cascades (their shader variants may have been stripped from the release), Unreal's SSR and ambient occlusion (nothing appeared), foliage density and Unity's texture mip limit (no visible change).
+ - **Check:** `t_gamequality`; the detector's tests in `game_quality.rs`. On a Mac run, `DM_CTL` `env DM_GAME_QUALITY=0` / `=2` changes the level of a game started with it on.
+ 
++### A picture wider than 16:9 that the game draws itself
++
++- **Symptom:** on a phone (19.5:9) a game has black bars on both sides, and stretching its picture distorts it. Changing the 16:9 constants of its code (`aspect_ratio.rs`) only helps a game that has them: neither Asterix (Unity) nor Horizon Chase 2 (Unreal) does.
++- **Cause:** a Unity player on the Switch has a 1920x1080 screen made of constants in its graphics device: the size of the window textures and the size of the screen, docked and handheld. `Screen.SetResolution` is held to that size, so asking for more while the game runs does nothing.
++- **Fix (an improvement over the Switch):** the rewriter (`unity_wide.rs`, only with « Format large » on) changes the width in those pairs of constants (six places in Asterix, Unity 6000.1.16f1) and names the engine's functions, found by name, in main's fixups (`WIDE_SCREEN`, `UNITY_W:`). The game then starts with that screen, and `hle_widescreen.c` asks it, on its own main thread, for the shape of the screen that really shows it (`DM_WIDE_ASPECT`, `dm_wide_aspect_set`): 1920 on a television, 2164 on an iPhone 15 clear of the island and the corners, 2340 edge to edge. Its cameras follow, it culls for the wider view, and the parts of its interface anchored to a side go to that side.
++- **The interface's size:** Unity's `CanvasScaler` sizes the interface with `Canvas.renderingDisplaySize`; matched on the width it grew by 22% and lost its bottom (the second line of the subtitles). The host answers the 16:9 part of the picture there, through the function's entry in Unity's table of internal calls: the interface keeps its size.
++- **The present** shows a window's crop over the whole 16:9 screen, as the console does; a crop wider than 16:9 is shown in its own shape instead (`mtl_present_layer`), which the front end reads as the picture's shape, so the layer, the touches and the captures do too.
++- **Back to 16:9:** by itself for the rest of the session when the game does not take the size, or when the main camera's projection goes on showing a 16:9 view for five seconds (it would be stretched). `[wide]` lines in the log say what was asked and what the game draws.
++- **Cost** (M1 Pro at its high clock, Asterix, level 1, docked): 1920x1080 2.94 ms, 2164x1080 3.11, 2340x1080 3.25 (+22% of pixels, +11% of GPU time); 215, 227 and 241 draws. The window textures and the game's own targets take 22% more memory.
++- **Known flaw:** a menu drawn for 16:9 shows what it kept outside the frame: in Asterix's main menu a strip of the scene to the right of the panel, and part of the next panel's button.
++- **Not done:** Unreal. Its window size, the axis its field of view keeps and its interface's scale are set in three other places; nothing was tried beyond the constants above.
++- **Check:** `t_widescreen`; the detector's tests in `unity_wide.rs`. On a Mac run, `DM_WIDE_ASPECT=2.1678` with a module rewritten with `ibuilder-rewrite --aspect 2.1678`.
++
+ ### Models black for one frame when a streaming step replaces their textures
+ 
+ - **Symptom:** large static and mesh-shader models (Ocarina of Time's castle town wall, rocks, trees, Lon Lon Ranch's barn) draw black for exactly one frame, with the fog in front and the terrain untouched, in pairs four or five frames apart; a few times a minute in play, at fixed places of a route.

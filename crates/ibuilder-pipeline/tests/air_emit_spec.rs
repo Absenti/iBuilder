@@ -1,9 +1,9 @@
 //! AIR (`.metallib`) or `.metal`: one decision per library, carried explicitly.
 //!
-//! * stage 3 asks `shaderpack::air_emit_wanted` (per-game `settings.tsv` `air_emit` > `IBUILDER_AIR_EMIT` > the app's `shader_air_emit` > `AIR_EMIT_DEFAULT`), hands the
-//!   answer to the backend in `BuildRequest::air_emit` and records the same value in pack.txt (`air_emit 1`): the matrix below compares the predictor with what the build
-//!   was actually asked for and with what the pack says, for every combination of the three sources;
-//! * a live translation (`learn_shaders`, also `relearn_shaders`) follows the pack it extends (`pack_air_emit`), never the settings of now nor an earlier build's choice.
+//! * stage 3 asks `shaderpack::air_emit_wanted` (per-game `settings.tsv` `air_emit` > `IBUILDER_AIR_EMIT` > the app's `shader_air_emit` > `AIR_EMIT_DEFAULT`),
+//!   hands the answer to the backend and records it in pack.txt (`air_emit 1`): the matrix below compares the three for every combination of the sources;
+//! * a live translation (`learn_shaders`, also `relearn_shaders`) follows the pack it extends (`pack_air_emit`), never the settings of now nor an earlier
+//!   build's choice.
 
 mod common;
 
@@ -26,7 +26,13 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 struct Recorder {
     builds: Mutex<Vec<bool>>,
+    /// the shaders the last build was told to keep as text
+    kept: Mutex<Vec<String>>,
+    /// the shaders whose Metal text was asked for, one entry a call
+    texts: Mutex<Vec<String>>,
     lives: Mutex<Vec<bool>>,
+    /// the shaders of both, as they were taken
+    order: Mutex<Vec<String>>,
     /// keys this translator refuses
     refuse: Mutex<Vec<String>>,
     /// the reason given for a refusal (None: "refused")
@@ -35,6 +41,8 @@ struct Recorder {
     fp: Mutex<Option<String>>,
     /// held by a test: a live translation, once noted, waits for it
     hold: Mutex<()>,
+    /// the shader map its split writes (None: ten rows)
+    map: Mutex<Option<String>>,
     /// the shader chain it says it translates for (None: it does not say)
     chain: Mutex<Option<String>>,
 }
@@ -68,7 +76,11 @@ impl ShaderBackend for Recorder {
         fs::create_dir_all(req.pkg_dir)?;
         fs::create_dir_all(req.tables_dir)?;
         fs::write(req.pkg_dir.join("ps_a.bin"), b"x")?;
-        fs::write(req.tables_dir.join("shader_map.tsv"), rows(10))?;
+        let map = self.map.lock().unwrap().clone();
+        fs::write(
+            req.tables_dir.join("shader_map.tsv"),
+            map.unwrap_or_else(|| rows(10)),
+        )?;
         for t in ["shader_facts.tsv", "shader_pairs.tsv", "pso_pairs.tsv"] {
             fs::write(req.tables_dir.join(t), "#\n")?;
         }
@@ -84,6 +96,7 @@ impl ShaderBackend for Recorder {
         _p: &mut dyn FnMut(&str),
     ) -> ibuilder_pipeline::Result<PathBuf> {
         self.builds.lock().unwrap().push(req.air_emit);
+        *self.kept.lock().unwrap() = req.air_refused.iter().cloned().collect();
         fs::create_dir_all(req.out_dir.join("_work/profile").join(req.game_id))?;
         let img = req.out_dir.join(format!("b-{}.img", req.chain));
         fs::write(&img, b"image")?;
@@ -94,7 +107,19 @@ impl ShaderBackend for Recorder {
         req: &LiveRequest<'_>,
         _l: &dyn ibuilder_pipeline::log::Log,
     ) -> ibuilder_pipeline::Result<LiveResult> {
-        self.lives.lock().unwrap().push(req.air_emit);
+        let taken = req.entries.iter().map(|e| e.key.clone());
+        self.order.lock().unwrap().extend(taken);
+        match req.refused {
+            None => self.lives.lock().unwrap().push(req.air_emit),
+            Some(learned) => {
+                assert!(
+                    learned.is_dir(),
+                    "the reflections of learned shaders are there"
+                );
+                let keys: Vec<&str> = req.entries.iter().map(|e| e.key.as_str()).collect();
+                self.texts.lock().unwrap().push(keys.join(" "));
+            }
+        }
         drop(self.hold.lock().unwrap());
         // C-1.6: the shaders of this call are named on disk while it runs, in case one ends the process
         let marked = fs::read_to_string(req.work.with_file_name("translating.txt")).unwrap();
@@ -110,6 +135,11 @@ impl ShaderBackend for Recorder {
                 continue;
             }
             r.ok.insert(e.key.clone(), "vs".into());
+            if req.refused.is_some() {
+                r.files
+                    .insert(format!("{}_b.metal", e.key), b"text".to_vec());
+                continue;
+            }
             r.files.insert(format!("{}_b.json", e.key), e.code.clone());
         }
         Ok(r)
@@ -117,24 +147,7 @@ impl ShaderBackend for Recorder {
 }
 
 fn fixture() -> (Fx, Arc<Recorder>) {
-    let mut fx = Fx::new();
-    write(
-        fx.p(&format!("profile-derived/{STID}/game.tsv")),
-        format!("title_id\t{STID}\n"),
-    );
-    fx.profile(&format!("title_id\t{STID}\n"));
-    write(fx.p("extract/RomFS.img"), "rom");
-    write(fx.p("extract/ExeFS/main"), "main");
-    for (k, v) in [
-        ("shader_chain", CHAIN),
-        ("shader_free_gib", "0"),
-        ("shader_tables", "0"),
-    ] {
-        fx.set_cfg(k, v);
-    }
-    fx.set_cfg("romfs", &fx.p("extract/RomFS.img").to_string_lossy());
-    fx.set_cfg("exe_dir", &fx.p("extract/ExeFS").to_string_lossy());
-    fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
+    let mut fx = Fx::stage3(STID, CHAIN);
     let rec = Arc::new(Recorder::default());
     fx.ctx.adapters.shaders = Some(rec.clone());
     (fx, rec)
@@ -753,4 +766,272 @@ fn a_shader_waits_for_a_translator_that_opens_late() {
         "an empty folder is not another compiler's work: {log}"
     );
     assert!(log.contains("live shaders: 1 wait for the translator"));
+}
+
+/// The texts come after what the game stands still for, one at a time, and stop at their room: a system that refused every library would write a second one there.
+#[test]
+fn texts_wait_behind_missing_shaders_and_have_a_room() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (fx, rec) = fixture();
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n",
+    );
+    write(pack.join("shader_map.tsv"), rows(1));
+    fx.ctx.env.set("DM_LIVE_SHADERS", "skip");
+    let mut live = LiveShaders::start(&fx.ctx);
+    let q = fx.ctx.live.clone();
+    let key = |i: usize| format!("{i:016x}");
+    let hold = rec.hold.lock().unwrap();
+    q.handler_text(&key(1), &[1; 4], &[2; 4]);
+    wait_for("the first text under way", &|| {
+        rec.texts.lock().unwrap().len() == 1
+    });
+    q.handler_text(&key(2), &[1; 4], &[2; 4]);
+    q.handler_text(&key(3), &[1; 4], &[2; 4]);
+    q.handler(&key(9), &[1; 4], &[2; 4]); // the library lacks this one
+    drop(hold);
+    let answered = |i: usize| q.handler_text(&key(i), &[1; 4], &[2; 4]).0 == 2;
+    wait_for("all of them", &|| answered(2) && answered(3));
+    let order = rec.order.lock().unwrap().clone();
+    assert_eq!(order[..2], [key(1), key(9)], "{order:?}");
+    assert_eq!(order.len(), 4, "one at a time: {order:?}");
+
+    // their room is taken: no more, and the shader is not held against for it
+    let big = learned_dir(&fx.ctx.docs, STID, CHAIN).join("0000000000000001_bx.metal");
+    fs::File::create(&big).unwrap().set_len(256 << 20).unwrap();
+    q.handler_text(&key(4), &[1; 4], &[2; 4]);
+    wait_for("the answer", &|| {
+        q.handler_text(&key(4), &[1; 4], &[2; 4]) == (-1, None)
+    });
+    assert!(fx.log.contains("take all their room"));
+    live.stop();
+    fs::remove_file(big).unwrap();
+    let lc = LiveCtx::from_ctx(&fx.ctx).unwrap();
+    let e = LiveEntry {
+        key: key(4),
+        ctl: vec![1; 4],
+        code: vec![2; 4],
+    };
+    assert_eq!(
+        learn_text(&lc, &e, STID, CHAIN, &pack, &*fx.log),
+        Ok("vs".into())
+    );
+}
+
+fn wait_for(what: &str, done: &dyn Fn() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !done() {
+        assert!(t0.elapsed().as_secs() < 30, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Metal refused converted libraries in play: the host's list is the one of the AIR compiler that made them, the texts asked for are laid for the host and kept, and none of it is taken for a
+/// shader the library lacks. One that cannot be translated is not tried at every start.
+#[test]
+fn the_text_of_a_refused_library_is_made_in_play_and_kept() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    *rec.fp.lock().unwrap() = Some("fp1".into());
+    fx.set_cfg("app_build", "B1");
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n",
+    );
+    write(pack.join("shader_map.tsv"), rows(1));
+    let list = air_refused_path(&fx.ctx.docs, STID, "fp1");
+    let old = air_refused_path(&fx.ctx.docs, STID, "fp0");
+    write(&list, "00000000000000a1\n");
+    write(&old, "00000000000000a1\n00000000000000a2\n");
+    let (a, b) = ("00000000000000a1", "00000000000000a2");
+    let learned = learned_dir(&fx.ctx.docs, STID, CHAIN);
+    let text = |k: &str| learned.join(format!("{k}_b.metal"));
+    let texts = || rec.texts.lock().unwrap().clone();
+
+    let mut live = LiveShaders::start(&fx.ctx);
+    assert_eq!(
+        fx.env.get("DM_NVN_AIR_REFUSED").as_deref(),
+        Some(list.to_string_lossy().as_ref())
+    );
+    assert!(
+        list.is_file() && !old.is_file(),
+        "another compiler's list goes"
+    );
+    let q = fx.ctx.live.clone();
+    *rec.refuse.lock().unwrap() = vec![b.to_string()];
+    let ask = |k: &str| q.handler_text(k, &[1; 4], &[2; 4]);
+    assert_eq!(ask(a), (0, None), "never waited for");
+    wait_for("its text", &|| ask(a) == (2, Some("vs".into())));
+    assert_eq!(fs::read(text(a)).unwrap(), b"text");
+    ask(b);
+    wait_for("the refusal", &|| ask(b) == (-1, None));
+    assert_eq!(texts(), [a, b], "each once");
+    assert!(rec.lives.lock().unwrap().is_empty());
+    live.stop();
+    assert!(
+        !learned_raw(&fx.ctx.docs, STID).exists()
+            && learned_keys(&fx.ctx.docs, STID, CHAIN).is_empty(),
+        "the library has these shaders: nothing to translate again before a start"
+    );
+
+    // the next start: the text is still there, and the one no translator took is not tried again by the same app
+    fx.ctx.live = ibuilder_pipeline::live::LiveQueue::new(fx.ctx.env.clone());
+    let mut live = LiveShaders::start(&fx.ctx);
+    let q = fx.ctx.live.clone();
+    assert!(text(a).is_file());
+    q.handler_text(b, &[1; 4], &[2; 4]);
+    wait_for("the same refusal", &|| {
+        q.handler_text(b, &[1; 4], &[2; 4]) == (-1, None)
+    });
+    assert_eq!(texts().len(), 2);
+    live.stop();
+
+    // the app ended while it made one: that one is not tried again either
+    let c = "00000000000000a3";
+    write(list.with_file_name("translating.txt"), format!("{c}\n"));
+    fx.ctx.live = ibuilder_pipeline::live::LiveQueue::new(fx.ctx.env.clone());
+    let mut live = LiveShaders::start(&fx.ctx);
+    let q = fx.ctx.live.clone();
+    q.handler_text(c, &[1; 4], &[2; 4]);
+    wait_for("no text of what ended the app", &|| {
+        q.handler_text(c, &[1; 4], &[2; 4]) == (-1, None)
+    });
+    assert_eq!(texts().len(), 2);
+    live.stop();
+
+    // a library of Metal text has nothing converted in it, a later AIR compiler starts with a list of its own
+    for (rows_, want) in [
+        ("made\ton this device\n", None),
+        (
+            "made\ton this device\nair_emit\t1\nair_emit_fp\tfp2\n",
+            Some("fp2"),
+        ),
+    ] {
+        write(&list, format!("{a}\n"));
+        write(pack.join("pack.txt"), rows_);
+        fx.ctx.live = ibuilder_pipeline::live::LiveQueue::new(fx.ctx.env.clone());
+        let mut live = LiveShaders::start(&fx.ctx);
+        live.stop();
+        let want = want.map(|fp| air_refused_path(&fx.ctx.docs, STID, fp));
+        assert_eq!(
+            fx.env.get("DM_NVN_AIR_REFUSED"),
+            want.map(|p| p.to_string_lossy().into_owned())
+        );
+        assert!(!list.exists());
+    }
+}
+
+/// « Graphismes manquants : Désactivé », and an app without a translator: the texts already there still serve the host, and nothing else changes: nothing is translated, no thread is started, the
+/// shaders learned in play stay unmapped. A library that does not say which AIR compiler made it has no list.
+#[test]
+fn texts_already_made_serve_a_game_that_translates_nothing() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    for translator in [true, false] {
+        for (rows_, fp) in [
+            (
+                "made\ton this device\nair_emit\t1\nair_emit_fp\tfp1\n",
+                Some("fp1"),
+            ),
+            ("made\ton a Mac\nair_emit\t1\n", None),
+            ("made\ton this device\n", None),
+        ] {
+            let (mut fx, rec) = fixture();
+            *rec.fp.lock().unwrap() = Some("fp1".into());
+            let pack = fx.p(&format!("shaders/{STID}"));
+            write(pack.join("pack.txt"), rows_);
+            write(pack.join("shader_map.tsv"), rows(1));
+            let raw = learned_raw(&fx.ctx.docs, STID);
+            write(raw.join("0000000000000002.ctl"), "c"); // `relearn_shaders` would translate it
+            write(raw.join("0000000000000002.code"), "d");
+            if translator {
+                fx.ctx.env.set("DM_LIVE_SHADERS", "off");
+            } else {
+                fx.ctx.adapters.shaders = None;
+            }
+            let mut live = LiveShaders::start(&fx.ctx);
+            live.stop();
+            let case = format!("translator {translator}, {rows_:?}");
+            let env = |k: &str| fx.env.get(k);
+            assert_eq!(
+                env("DM_MSL_LEARNED"),
+                Some(
+                    learned_dir(&fx.ctx.docs, STID, CHAIN)
+                        .to_string_lossy()
+                        .into_owned()
+                ),
+                "{case}"
+            );
+            let list = fp.map(|fp| air_refused_path(&fx.ctx.docs, STID, fp));
+            assert_eq!(
+                env("DM_NVN_AIR_REFUSED"),
+                list.map(|p| p.to_string_lossy().into_owned()),
+                "{case}"
+            );
+            assert_eq!(env("DM_NVN_SHMAP_LEARNED"), None, "{case}");
+            assert_eq!(env("GAMEAPP_LIVE_THREAD"), None, "{case}");
+            assert!(rec.lives.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+    // no library: nothing to serve
+    let (fx, _) = fixture();
+    LiveShaders::start(&fx.ctx).stop();
+    assert_eq!(fx.env.get("DM_MSL_LEARNED"), None);
+}
+
+/// The next build keeps those shaders as text, says so in the pack, and the texts made in play go once the library has them. The list of another AIR compiler says nothing of this one's libraries.
+#[test]
+fn a_build_keeps_the_shaders_metal_refused_as_text() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut fx, rec) = fixture();
+    *rec.fp.lock().unwrap() = Some("fp1".into());
+    write(fx.ctx.docs.app_settings(), "shader_air_emit\t1\n");
+    let mine: Vec<String> = (1..=10).map(|i| format!("{i:015x}c")).collect();
+    let map: String = mine.iter().map(|k| format!("p\t0\tv\t{k}\ts\n")).collect();
+    *rec.map.lock().unwrap() = Some(map);
+    let (k, other) = (mine[3].as_str(), "00000000000000ff");
+    write(
+        air_refused_path(&fx.ctx.docs, STID, "fp0"),
+        format!("{}\n", mine[4]),
+    );
+    // a line cut short by a full disk is no key; the shader of another library of this game is told to the build, and not said to be in this pack
+    write(
+        air_refused_path(&fx.ctx.docs, STID, "fp1"),
+        format!("{}\n0123\n{other}\n", k.to_uppercase()),
+    );
+    let pack = build_shaders_on_device(&mut fx.ctx).expect("a library");
+    let mut told = [k, other];
+    told.sort();
+    assert_eq!(*rec.kept.lock().unwrap(), told);
+    assert_eq!(
+        fs::read_to_string(pack.join(AIR_REFUSED_KEPT)).unwrap(),
+        format!("{k}\n")
+    );
+    assert!(
+        fx.log
+            .contains("2 shader(s) whose converted library Metal refused")
+    );
+
+    let learned = learned_dir(&fx.ctx.docs, STID, CHAIN);
+    write(learned.join("air_emit.txt"), "1\n");
+    write(learned.join("air_emit_fp.txt"), "fp1");
+    for n in [
+        format!("{k}_b.metal"),
+        format!("{k}_bx.metal"),
+        format!("{other}_b.metal"),
+    ] {
+        write(learned.join(n), "text");
+    }
+    let mut live = LiveShaders::start(&fx.ctx);
+    live.stop();
+    assert!(!learned.join(format!("{k}_b.metal")).exists());
+    assert!(!learned.join(format!("{k}_bx.metal")).exists());
+    assert!(learned.join(format!("{other}_b.metal")).is_file());
+
+    // .metal wanted: every shader is text, and nothing is said of a refusal
+    write(fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
+    let pack = build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert!(rec.kept.lock().unwrap().is_empty() && !pack.join(AIR_REFUSED_KEPT).exists());
 }

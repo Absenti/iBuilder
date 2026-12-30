@@ -82,7 +82,10 @@ impl ShaderBackend for Stub {
             )?;
         }
         let img = req.out_dir.join(format!("b-{}.img", req.chain));
-        fs::write(&img, b"image")?;
+        fs::write(
+            &img,
+            library_image(ibuilder_pipeline::shaderpack::lib_pack()),
+        )?;
         Ok(img)
     }
     fn live_translate(
@@ -92,28 +95,6 @@ impl ShaderBackend for Stub {
     ) -> ibuilder_pipeline::Result<LiveResult> {
         Ok(LiveResult::default())
     }
-}
-
-fn fixture() -> Fx {
-    let mut fx = Fx::new();
-    write(
-        fx.p(&format!("profile-derived/{STID}/game.tsv")),
-        format!("title_id\t{STID}\n"),
-    );
-    fx.profile(&format!("title_id\t{STID}\n"));
-    write(fx.p("extract/RomFS.img"), "rom");
-    write(fx.p("extract/ExeFS/main"), "main");
-    for (k, v) in [
-        ("shader_chain", CHAIN),
-        ("shader_free_gib", "0"),
-        ("shader_tables", "0"),
-    ] {
-        fx.set_cfg(k, v);
-    }
-    fx.set_cfg("romfs", &fx.p("extract/RomFS.img").to_string_lossy());
-    fx.set_cfg("exe_dir", &fx.p("extract/ExeFS").to_string_lossy());
-    fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
-    fx
 }
 
 fn with_stub(fx: &mut Fx, partial: bool) -> Arc<Stub> {
@@ -129,10 +110,39 @@ fn pack_txt(fx: &Fx) -> String {
     fs::read_to_string(fx.p(&format!("shaders/{STID}/pack.txt"))).unwrap()
 }
 
+/// Alan Wake Remastered built by 0.2.6: 23 shaders found, 444 in the list of what the game draws with, and nothing said it before the black screen.
+#[test]
+fn a_build_far_below_what_the_game_is_known_to_use_says_so() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut fx = Fx::stage3(STID, CHAIN);
+    let list = |fx: &Fx, n: usize| {
+        let rows: String = (0..n).map(|i| format!("S\t{i:016x}_b\t0\n")).collect();
+        write(
+            fx.p(&format!("profile-derived/{STID}/pso_manifest.tsv")),
+            rows,
+        );
+    };
+    list(&fx, 201); // the stub finds 100
+    with_stub(&mut fx, false);
+    build_shaders_on_device(&mut fx.ctx).expect("a library, all the same");
+    assert!(pack_txt(&fx).contains("too_few_shaders\t100 201\n"));
+    assert!(
+        fx.log
+            .contains("only 100 shaders found, and the game is known to use at least 201"),
+        "{:?}",
+        fx.log.lines()
+    );
+    // a build that finds enough leaves the row out
+    fs::remove_dir_all(fx.p(&format!("shaders/{STID}"))).unwrap();
+    list(&fx, 200);
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert!(!pack_txt(&fx).contains("too_few_shaders"));
+}
+
 #[test]
 fn a_fast_boot_build_is_partial_by_its_own_word_and_the_next_build_completes_it() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
     // first build: fast boot. The cache is kept although `shader_cache_keep` is off (the completion needs it)
     let first = with_stub(&mut fx, true);
@@ -161,6 +171,17 @@ fn a_fast_boot_build_is_partial_by_its_own_word_and_the_next_build_completes_it(
         partial_pack(&pack),
         Some(("40".to_string(), "100".to_string()))
     );
+
+    // that build paused before its framework: the one that goes on takes the partial library as it is, and does not translate the whole game
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    fs::rename(work.join("kept.split"), work.join("paused.after.library")).unwrap();
+    write(work.join("paused.after.library"), "kept\n");
+    write(work.join("stopped.by.user"), "pause\n");
+    let resumed = with_stub(&mut fx, false);
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert_eq!(resumed.builds.load(Ordering::SeqCst), 0);
+    assert!(partial_pack(&pack).is_some());
+    assert!(work.join("kept.split").is_file() && !work.join("paused.after.library").exists());
 
     // second build: the pack is partial, so it is not "already built": it completes it, with fast boot off
     fx.log.clear();
@@ -218,7 +239,7 @@ fn a_fast_boot_build_is_partial_by_its_own_word_and_the_next_build_completes_it(
 fn partial_comes_from_the_builds_word_not_from_the_size_of_the_maps() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     // a build whose map is smaller than the profile's full one, with no marker (the profile's table is bigger for another reason): not partial
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let stub = with_stub(&mut fx, false);
     struct Smaller(Arc<Stub>);
     impl ShaderBackend for Smaller {
@@ -263,7 +284,7 @@ fn partial_comes_from_the_builds_word_not_from_the_size_of_the_maps() {
 #[test]
 fn pack_txt_records_the_options_the_library_was_made_with() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     with_stub(&mut fx, false);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
     let t = pack_txt(&fx);
@@ -275,7 +296,7 @@ fn pack_txt_records_the_options_the_library_was_made_with() {
     }
     assert!(fx.log.lines().iter().all(|l| !l.contains("PARTIAL")));
 
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     write(
         fx.ctx.docs.app_settings(),
         "shader_minify\t1\nshader_single_file_cas\t0\n",
@@ -296,7 +317,7 @@ fn pack_txt_records_the_options_the_library_was_made_with() {
 #[test]
 fn a_library_without_shared_ranges_is_not_built_again() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     fx.set_cfg("shader_dedup", "0");
     with_stub(&mut fx, false);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
@@ -311,11 +332,125 @@ fn a_library_without_shared_ranges_is_not_built_again() {
     assert_eq!(again.builds.load(Ordering::SeqCst), 0);
 }
 
+/// The text of the library is compressed only for an engine that reads it (the app's `shader_lib_pack` row): a plain library is kept, a compressed one is written plain again, once, when an
+/// older engine is put back
+#[test]
+fn a_compressed_library_is_built_again_only_for_an_engine_that_cannot_read_it() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    // what the run's config says of it ("": no row), whether that run builds, whether the library is then a compressed one
+    for rows in [
+        &[("", 1, false), ("1", 0, false), ("0", 0, false)][..],
+        &[
+            ("1", 1, true),
+            ("1", 0, true),
+            ("0", 1, false),
+            ("0", 0, false),
+        ],
+    ] {
+        let mut fx = Fx::stage3(STID, CHAIN);
+        for (cfg, builds, packed) in rows {
+            if !cfg.is_empty() {
+                fx.set_cfg("shader_lib_pack", cfg);
+            }
+            relaunch();
+            assert_eq!(shaders_will_build(&fx.ctx), *builds == 1, "{cfg:?}");
+            let stub = with_stub(&mut fx, false);
+            build_shaders_on_device(&mut fx.ctx).expect("a library");
+            assert_eq!(stub.builds.load(Ordering::SeqCst), *builds, "{cfg:?}");
+            assert_eq!(pack_txt(&fx).contains("lib_pack\t1\n"), *packed, "{cfg:?}");
+        }
+    }
+}
+
+/// A compressed library goes to another device as the plain one, its `pack.txt` untouched: the row says the size it has there, and an engine from before the compression put back on that
+/// device finds nothing to do again.
+#[test]
+fn a_library_that_travelled_says_its_plain_size_and_is_not_built_again() {
+    use ibuilder_pipeline::packtar::{WriteOpts, write_pack};
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut a = Fx::stage3(STID, CHAIN);
+    a.set_cfg("shader_lib_pack", "1");
+    relaunch();
+    with_stub(&mut a, false);
+    let pack = build_shaders_on_device(&mut a.ctx).expect("a library");
+    let img = format!("b-{CHAIN}.img");
+    let size = |p: PathBuf| fs::metadata(p).unwrap().len();
+    let plain = library_image(false).len() as u64;
+    assert!(size(pack.join(&img)) < plain);
+    let txt = pack_txt(&a);
+    assert!(
+        txt.contains(&format!("\nlib_plain_bytes\t{plain}\n")),
+        "{txt}"
+    );
+
+    let mut b = Fx::stage3(STID, CHAIN);
+    let opts = WriteOpts {
+        compress: true,
+        cancelled: &|| false,
+        progress: &|_, _| {},
+    };
+    write_pack(&pack, STID, &b.p(&format!("{STID}.shaders.tar")), &opts).unwrap();
+    // the same game files as on the first device: `pack.txt` holds their fingerprints
+    for f in ["extract/RomFS.img", "extract/ExeFS/main"] {
+        let when = fs::metadata(a.p(f)).unwrap().modified().unwrap();
+        let file = fs::File::options().write(true).open(b.p(f)).unwrap();
+        file.set_modified(when).unwrap();
+    }
+    b.set_cfg("shader_lib_pack", "0");
+    relaunch();
+    assert!(!shaders_will_build(&b.ctx));
+    let stub = with_stub(&mut b, false);
+    let there = build_shaders_on_device(&mut b.ctx).expect("the library that came");
+    assert_eq!(stub.builds.load(Ordering::SeqCst), 0, "{:?}", b.log.lines());
+    assert_eq!((pack_txt(&b), size(there.join(&img))), (txt, plain));
+    // a plain library has no such row
+    fs::remove_dir_all(&there).unwrap();
+    build_shaders_on_device(&mut b.ctx).expect("a library");
+    assert!(!pack_txt(&b).contains("lib_p"), "{}", pack_txt(&b));
+}
+
+/// Plants vs. Zombies (engine-patches-next/0771): its profile got `shader_first_sample_kill drop`. A library made on this device without it is made again, once; no other row does that,
+/// and neither does it for a library made elsewhere.
+#[test]
+fn the_row_that_drops_the_first_sample_discard_makes_a_library_again_once() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let table = |fx: &Fx, rows: &str| {
+        write(
+            fx.p(&format!("profile-derived/{STID}/game.tsv")),
+            format!("title_id\t{STID}\n{rows}"),
+        );
+    };
+    let mut fx = Fx::stage3(STID, CHAIN);
+    let run = |fx: &mut Fx, builds: usize, what: &str| {
+        relaunch();
+        assert_eq!(shaders_will_build(&fx.ctx), builds == 1, "{what}");
+        let stub = with_stub(fx, false);
+        build_shaders_on_device(&mut fx.ctx).expect("a library");
+        assert_eq!(stub.builds.load(Ordering::SeqCst), builds, "{what}");
+    };
+    run(&mut fx, 1, "the library of 0.2.7");
+    table(&fx, "nvn_other\t1\nshader_note\tx\n");
+    run(&mut fx, 0, "another row of the profile");
+    table(&fx, "shader_first_sample_kill\tkeep\n");
+    run(&mut fx, 0, "the default, written");
+    table(&fx, "shader_first_sample_kill\tdrop\n");
+    run(&mut fx, 1, "the new row");
+    assert!(
+        fx.log
+            .contains("shader_first_sample_kill changed (keep -> drop)")
+    );
+    run(&mut fx, 0, "made with it");
+    table(&fx, "");
+    let txt = pack_txt(&fx).replace("made\ton this device", "made\ton a Mac");
+    write(fx.p(&format!("shaders/{STID}/pack.txt")), txt);
+    run(&mut fx, 0, "a library made on a Mac");
+}
+
 /// The build that would complete a partial library refuses for lack of space: the partial one stays playable, the split stays, and the next run with room completes it
 #[test]
 fn a_build_refused_for_lack_of_space_keeps_the_partial_library_and_the_split() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
     with_stub(&mut fx, true);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
@@ -364,7 +499,7 @@ fn a_build_refused_for_lack_of_space_keeps_the_partial_library_and_the_split() {
 #[test]
 fn a_partial_pack_is_left_alone_where_nothing_can_complete_it() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
     with_stub(&mut fx, true);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
@@ -397,7 +532,7 @@ fn boot_only_boots_playable_packs_without_exefs_across_partial_and_stale_variant
         Case::StaleDlc,
         Case::StaleSplit,
     ] {
-        let mut fx = fixture();
+        let mut fx = Fx::stage3(STID, CHAIN);
         write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
         let stub = with_stub(&mut fx, matches!(case, Case::Partial));
         build_shaders_on_device(&mut fx.ctx).expect("initial library");
@@ -407,7 +542,6 @@ fn boot_only_boots_playable_packs_without_exefs_across_partial_and_stale_variant
         write(&fw, "fw");
         write(fx.p("extract/flat/main"), "flat");
         fx.set_cfg("framework_out", &fw.to_string_lossy());
-        fx.set_cfg("boot_after_build", "0");
         write(fx.p("gameapp.boot-only"), "boot\n");
         let boot = FakeBoot::new(fx.p("gameapp.boot-only"), "ok");
         fx.ctx.adapters.boot = Some(boot.clone());
@@ -456,7 +590,7 @@ fn boot_only_boots_playable_packs_without_exefs_across_partial_and_stale_variant
     }
 
     // Without any library and without ExeFS/main, boot_only still refuses with RC_NO_SHADER_LIBRARY.
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     fs::remove_dir_all(fx.p("extract/ExeFS")).unwrap();
     let fw = fx.p("DmGameProbe.framework/DmGameProbe");
     write(&fw, "fw");
@@ -473,7 +607,7 @@ fn boot_only_boots_playable_packs_without_exefs_across_partial_and_stale_variant
 #[test]
 fn will_build_shaders_predicts_completion_for_partial_pack_when_inputs_exist() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
     with_stub(&mut fx, true);
     build_shaders_on_device(&mut fx.ctx).expect("partial");
@@ -491,7 +625,7 @@ fn will_build_shaders_predicts_completion_for_partial_pack_when_inputs_exist() {
 
 #[test]
 fn ios_seen_shaders_profile_flag_enables_fast_boot_unless_explicitly_off() {
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     assert_eq!(ibuilder_pipeline::shaderpack::fast_boot_wanted(&fx.ctx), 0);
     fx.set_cfg("ios_seen_shaders", "1");
     assert_eq!(
@@ -512,6 +646,7 @@ fn relaunch() {
     use ibuilder_pipeline::shaderpack::*;
     set_msl_minify(false);
     set_lib_dedup(false);
+    set_lib_pack(false);
     set_fp16_relax(false);
     set_struct_dedup(false);
     ibuilder_pipeline::sys::qos::set_xlate_optimized(false);
@@ -527,7 +662,7 @@ fn a_pack_built_with_shader_options_is_not_stale_after_a_relaunch() {
         "shader_single_file_cas\t0\n",
         "xlate_optimized\t1\nshader_carve\t1\n",
     ] {
-        let mut fx = fixture();
+        let mut fx = Fx::stage3(STID, CHAIN);
         write(fx.ctx.docs.app_settings(), settings);
         with_stub(&mut fx, false);
         build_shaders_on_device(&mut fx.ctx).expect("a library");
@@ -556,7 +691,7 @@ fn a_shader_option_turned_on_or_off_builds_the_pack_again_once() {
         ("xlate_optimized", "xlate_optimized"),
         ("shader_carve", "shader_carve"),
     ] {
-        let mut fx = fixture();
+        let mut fx = Fx::stage3(STID, CHAIN);
         with_stub(&mut fx, false);
         build_shaders_on_device(&mut fx.ctx).expect("a library");
         for on in [true, false] {
@@ -586,7 +721,7 @@ fn a_shader_option_turned_on_or_off_builds_the_pack_again_once() {
 #[test]
 fn a_layer_pack_is_not_stale_for_the_shader_options() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    let mut fx = fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     write(
         fx.ctx.docs.app_settings(),
         "shader_minify\t1\nshader_fp16_relax\t1\n",

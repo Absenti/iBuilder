@@ -127,6 +127,20 @@ mod tests {
         }
     }
 
+    /// LZB16, a restarted block: a stored first quantum, then a compressed one whose match reaches into it
+    #[test]
+    fn a_match_reaches_into_a_stored_quantum() {
+        let first: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
+        let mut input = vec![0x8C, 0x02, 0xBF, 0xFF];
+        input.extend_from_slice(&first);
+        // 3 bytes: no literal, a match of 8 bytes at distance 16
+        input.extend_from_slice(&[0x00, 0x02, 0x40, 0x10, 0x00]);
+        let mut out = vec![0u8; 0x4008];
+        Extractor::new().read_from_slice(&input, &mut out).unwrap();
+        assert_eq!(out[..0x4000], first);
+        assert_eq!(out[0x4000..], first[0x3FF0..0x3FF8]);
+    }
+
     #[test]
     fn rejects_checksums_empty_output_and_deep_recursion() {
         // G-8.4.5: empty output buffer must fail rather than return Ok(0) without reading input.

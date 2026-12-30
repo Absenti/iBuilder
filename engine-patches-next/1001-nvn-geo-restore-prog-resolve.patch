@@ -1,0 +1,162 @@
+# 1001-nvn-geo-restore-prog-resolve
+#
+# Upstream: seedds/nxnative cc2f8af48 (MIT license). Point G2-23-7.
+#
+# Defect. A combined program (stages bound from several programs) lives in a slot of a ring, and S.prog points at the slot. geo_run_walk and geo_draw_compute replay the binds up to the
+# last draw of a geometry run, then copy S back: when those binds made more combinations than the ring holds (1,024 here, 64 upstream), the slot belongs to another combination and the
+# next draw runs with that program. The seven other places that copy S back all call prog_resolve() after it; these two did not.
+#
+# Change. prog_resolve() after both.
+#
+# Tests, one for each place: t_pso_pending (99 checks) and t_geometry_hazards (123 checks); one fails in each without this. Both fill our ring of 1,024 (the upstream test fills 64). In
+# the second the pipelines are built once before, as the pipeline prediction resolves the program itself and hid the defect.
+# t_pso_pending did not run since 0990: its stand-in for a Metal function had no functionConstantsDictionary (fn_unspecialized) and the test ended in an exception. It has one now.
+
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -1479,7 +1479,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
+         geo_capture_one(re, &g_geo_run[n]);
+         n++;
+     }
+-    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches();
++    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve();
+     return n;
+ }
+ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
+@@ -1777,7 +1777,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
+         geo_gs_one(ce, &g_geo_run[i]);
+         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
+     }
+-    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); }
++    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve(); }
+     int small = 0;
+     for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
+     if (small) {
+diff --git a/dm/gfx/tests/t_geometry_hazards.m b/dm/gfx/tests/t_geometry_hazards.m
+--- a/dm/gfx/tests/t_geometry_hazards.m
++++ b/dm/gfx/tests/t_geometry_hazards.m
+@@ -323,6 +323,49 @@ static void gpu_setup_case(int mode) {
+     res_remove(rb);
+     mtl_tex_release(&target); mtl_pool_del(cmd); mtl_drain(); free(cmd);
+ }
++// The replay state after a run's first draw: the binds up to the run's last draw were replayed twice more, with more combinations of separately bound programs than the ring holds
++static void run_evicts_program(void) {
++    id<MTLLibrary> l = library(@"#include <metal_stdlib>\nusing namespace metal;\n"
++      "struct C{device uint*dst;uint4 info;uint stride;short slot[144];};\n"
++      "vertex float4 unused(){return float4(0,0,0,1);}\nvertex void capture(uint v[[vertex_id]],constant C&c[[buffer(13)]]){c.dst[(v-c.info.x)*c.stride]=as_type<uint>(float(v));}\n"
++      "struct G{device uint*in[[id(0)]];device float4*out[[id(1)]];device uint*ix[[id(2)]];constant uint4*info[[id(3)]];device uint*map[[id(4)]];};\n"
++      "kernel void geometry(constant G&g[[buffer(0)]],uint3 t[[thread_position_in_grid]]){if(t.x||t.y||t.z)return;float x=-0.875f+as_type<float>(g.in[0])*0.25f;g.out[0]=float4(x-0.1f,-0.1f,0,1);g.out[1]=float4(x+0.1f,-0.1f,0,1);g.out[2]=float4(x,0.1f,0,1);g.ix[0]=0;g.ix[1]=1;g.ix[2]=2;g.ix[3]=0xffffffffu;}\n"
++      "struct V{device float4*p[[id(0)]];};vertex float4 reader(uint v[[vertex_id]],constant V&a[[buffer(0)]]){return a.p[v];}\nfragment float4 red(){return float4(1,0,0,1);}\nfragment float4 green(){return float4(0,1,0,1);}\n");
++    int gh[] = {0, 1, 2, 3, 4}, rh[] = {1}; enum { EXTRA = CMP_MAX + 6, MEM = 131072 };
++    NvProg *pr = [NvProg new], *fr = [NvProg new]; pr->sh[0] = shader(l, @"unused", 0, NULL, 0); pr->sh[0]->geo_fn = [l newFunctionWithName:@"capture"];
++    pr->sh[2] = shader(l, @"geometry", 2, gh, 5); fr->sh[1] = shader(l, @"red", 1, NULL, 0); NvShader *gs = pr->sh[2], *other = shader(l, @"green", 1, NULL, 0);
++    snprintf(gs->key, sizeof gs->key, "2233445566778800"); gs->geo_vertices = 3; gs->geo_invocations = 1; gs->geo_output = 7; gs->geo_stride = 4; gs->geo_index_stride = 4;
++    g_shcache = [NSMutableDictionary dictionary]; g_shcache[@"2233445566778800_bg0"] = gs; g_shcache[@"2233445566778800_bgv"] = shader(l, @"reader", 0, rh, 1);
++    prog_t pc = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 0x7f030001}, fc = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 0x7f030002}; serial_put(pc.serial, pr); serial_put(fc.serial, fr);
++    static prog_t extra[EXTRA];
++    for (int i = 0; i < EXTRA; i++) { NvProg *e = [NvProg new]; e->sh[1] = other; extra[i] = (prog_t){.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 0x7f030100u + (uint64_t)i}; serial_put(extra[i].serial, e); }
++    uint8_t *cmd; posix_memalign((void **)&cmd, getpagesize(), MEM); memset(cmd, 0, MEM); mtl_pool_add(cmd, MEM); size_t used = 0;
++    #define EMIT(OP, X) do { size_t z = (8 + sizeof(X) + 7) & ~7ull; op_hdr h = {OP, (uint32_t)z}; memcpy(cmd + used, &h, 8); memcpy(cmd + used + 8, &(X), sizeof(X)); used += z; } while (0)
++    tex_t target = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 0x7f030003, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}};
++    p_set_rt rt = {.n = 1}; rt.color[0] = &target; EMIT(OP_SET_RT, rt); p_viewports vp = {.n = 1}; vp.v[0][2] = vp.v[0][3] = 64; EMIT(OP_VIEWPORTS, vp);
++    p_clear_color cl = {.mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cl);
++    p_bind_program bp = {&pc, 5}, bf = {&fc, 2}; EMIT(OP_BIND_PROGRAM, bp); EMIT(OP_BIND_PROGRAM, bf);
++    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8); used += 8;
++    p_draw d = {.prim = 0, .first = 1, .count = 1, .instances = 1}; uint8_t *first = cmd + used; EMIT(OP_DRAW, d);
++    uint8_t *rest = cmd + used; for (int i = 0; i < EXTRA; i++) { p_bind_program be = {&extra[i], 2}; EMIT(OP_BIND_PROGRAM, be); }
++    EMIT(OP_BIND_PROGRAM, bf); d.first = 5; EMIT(OP_DRAW, d); memcpy(cmd + used, &end, 8);
++    #undef EMIT
++    if (used + 8 > MEM) abort();
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared]; if (!rb) abort(); res_add(rb); d.first = 1;
++    // the pipelines are built once before: at a submission's first miss the prediction (pso_predict_rest) takes the program again itself
++    state_reset(); memset(&R, 0, sizeof R); mtl_set_frame(299); mtl_sub_begin(); mtl_exec(cmd); g_exec_cur = first; g_exec_next = rest; g_ret_n = 0; draw(&d, NULL); mtl_exec(rest); finish();
++    state_reset(); memset(&R, 0, sizeof R); mtl_set_frame(300); mtl_sub_begin(); mtl_exec(cmd);
++    g_exec_cur = first; g_exec_next = rest; g_ret_n = 0; draw(&d, NULL);
++    EXPECT("both draws are in the run", 2, g_geo_nrun);
++    NvProg *now = S.prog ? prog_get(S.prog) : nil;
++    EXPECT("the run's first draw leaves its own combined program bound", 1, now && now->sh[0] == pr->sh[0] && now->sh[1] == fr->sh[1] && now->sh[2] == pr->sh[2]);
++    mtl_exec(rest);
++    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 * 64];
++    finish();
++    const uint8_t *px = rb.contents; EXPECT("both draws of the run are drawn with their own pixel shader", 1, px[(32 * 64 + 12) * 4] == 255 && px[(32 * 64 + 44) * 4] == 255 && !px[(32 * 64 + 44) * 4 + 1]);
++    state_reset(); for (int i = 0; i < EXTRA; i++) serial_del(extra[i].serial); serial_del(pc.serial); serial_del(fc.serial);
++    res_remove(rb); mtl_tex_release(&target); mtl_pool_del(cmd); mtl_drain(); free(cmd);
++}
+ static void geo_big_fits_contract(void) {
+     mtl_sub_begin();
+     uint64_t g0 = geo_big_take(40ull << 20);   // allocates one 64 MiB private block
+@@ -340,6 +383,7 @@ int main(int argc,char **argv){@autoreleasepool{
+     if(argc>1&&!strcmp(argv[1],"--access-bench"))return access_benchmark();
+     access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
+     for(int m=GGPU_IND_ARRAYS;m<=GGPU_OFF;m++)gpu_setup_case(m);
++    run_evicts_program();
+     geo_big_fits_contract();
+     printf("t_geometry_hazards: %d checks, %d failed\n",checks,failed);return failed!=0;
+ }}
+diff --git a/dm/gfx/tests/t_pso_pending.m b/dm/gfx/tests/t_pso_pending.m
+--- a/dm/gfx/tests/t_pso_pending.m
++++ b/dm/gfx/tests/t_pso_pending.m
+@@ -44,6 +44,7 @@ @implementation TestPipelineState @end
+ // Metal's descriptor checks the function type before GateDevice gets a build.
+ @interface TestFunction : NSObject
+ @property(nonatomic) MTLFunctionType functionType;
++@property(nonatomic) NSDictionary *functionConstantsDictionary;   // none: the build asks whether the function still has constants to specialize (fn_unspecialized)
+ @end
+ @implementation TestFunction @end
+ 
+@@ -503,6 +504,46 @@ static void test_prediction_restores_scissor(void) {
+     g_exec_next = NULL;
+ }
+ 
++// A run of geometry draws replays the binds up to its last draw (geo_run_walk): more combinations of separately bound programs than the ring holds give the saved S.prog's slot away
++static void test_geo_run_walk_resolves_evicted_combined_program(void) {
++    state_reset();
++    enum { EXTRA = CMP_MAX + 6 };
++    NvProg *vs_o = [NvProg new]; vs_o->sh[0] = test_vs;
++    NvProg *fs_o = [NvProg new]; fs_o->sh[1] = test_fs;
++    prog_t vs_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = 0x7f020001};
++    prog_t fs_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = 0x7f020002};
++    serial_put(vs_p.serial, vs_o); serial_put(fs_p.serial, fs_o);
++    static prog_t extra_p[EXTRA];
++    NvShader *other_fs = fixture_shader("geo-wrap-fs", MTLFunctionTypeFragment);
++    for (int i = 0; i < EXTRA; i++) {
++        NvProg *ep = [NvProg new]; ep->sh[1] = other_fs;
++        extra_p[i] = (prog_t){.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = 0x7f020100u + (uint64_t)i};
++        serial_put(extra_p[i].serial, ep);
++    }
++    state_op(OP_BIND_PROGRAM, &(p_bind_program){&vs_p, 1});
++    state_op(OP_BIND_PROGRAM, &(p_bind_program){&fs_p, 2});
++    NvProg *before = S.prog ? prog_get(S.prog) : nil;
++    EXPECT_TRUE("separate VS+FS bind builds original combined program", before && before->sh[0] == test_vs && before->sh[1] == test_fs);
++
++    static uint8_t stream[(EXTRA + 1) * 32]; size_t used = 0;
++    for (int i = 0; i < EXTRA; i++) {
++        p_bind_program bp = {&extra_p[i], 2};
++        append_op(stream, &used, OP_BIND_PROGRAM, &bp, sizeof bp);
++    }
++    append_op(stream, &used, OP_END, NULL, 0);
++    memset(&g_geo_run[0].access, 0, sizeof g_geo_run[0].access);
++    g_exec_next = stream; g_ret_n = 0;
++    int walked = geo_run_walk(nil);
++    g_exec_next = NULL;
++
++    NvProg *after = S.prog ? prog_get(S.prog) : nil;
++    EXPECT_EQ("geo_run_walk without draws returns 1", 1, walked);
++    EXPECT_TRUE("geo_run_walk resolves S.prog after its ring slot was reused", after && after->sh[0] == test_vs && after->sh[1] == test_fs);
++    for (int i = 0; i < EXTRA; i++) serial_del(extra_p[i].serial);
++    serial_del(vs_p.serial); serial_del(fs_p.serial);
++    state_reset();
++}
++
+ static void test_prediction_only_reads_existing_targets(void) {
+     reset_queue(); reset_pso_cache(); state_reset();
+     GateDevice *dev = [[GateDevice alloc] initBlockingThrough:0 nilCall:0]; g_dev = (id<MTLDevice>)(id)dev;
+@@ -558,6 +599,7 @@ int main(void) {
+         test_completed_slot_kept_for_waiting_draw();
+         test_nil_prediction_falls_back_then_predicts();
+         test_prediction_restores_scissor();
++        test_geo_run_walk_resolves_evicted_combined_program();
+         test_prediction_only_reads_existing_targets();
+         test_prediction_at_first_new_miss();
+         test_inflight_counter_snapshot();

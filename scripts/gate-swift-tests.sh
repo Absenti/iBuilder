@@ -1,34 +1,6 @@
 #!/usr/bin/env bash
-# gate-swift-tests.sh [<root>] -- compile and run fast native Swift unit tests for HyperCore logic.
-#
-# Tests the real production Swift sources directly on macOS with lightweight C/Settings mocks:
-#   - ios-app/HyperCore/System/SigningInspector.swift
-#   - ios-app/HyperCore/System/SideStoreCertImport.swift
-#   - ios-app/HyperCore/Engine/AmiiboBridge.swift
-#   - ios-app/HyperCore/Engine/DynamicScaleGovernor.swift
-#   - ios-app/HyperCore/Engine/ShaderPrepPolicy.swift
-#   - ios-app/HyperCore/Engine/UnrealGameDetector.swift
-#   - ios-app/HyperCore/Engine/CustomProfiles.swift
-#   - ios-app/HyperCore/System/SaveArchiveNaming.swift
-#   - ios-app/HyperCore/System/SaveVault.swift (save snapshots: content-addressed store, retention, GC, migration, safe swap)
-#   - ios-app/HyperCore/System/FlagDoctorLogic.swift (« Médecin automatique »: ddmin, crash signatures, known fixes)
-#   - ios-app/HyperCore/Settings/SettingsSearchLogic.swift (search field of the settings)
-#   - ios-app/HyperCore/System/SaveSyncLogic.swift (NAS save newer than the device's: sidecar manifest, verdict, names, throttle)
-#   - ios-app/HyperCore/Engine/GameLifecycleLogic.swift (what a running game is told when the app leaves or comes back)
-#   - ios-app/HyperCore/Engine/HeatGearLogic.swift (the notices of the engine's heat gearbox)
-#   - ios-app/HyperCore/System/ShaderPackSyncLogic.swift (shader packs over the NAS: remote layout, sidecar, pull / push decisions)
-#   - ios-app/HyperCore/Engine/MemoryFitLogic.swift (the game page's memory advisory: ibuilder_memory_fit's text, verdict wording)
-#   - ios-app/HyperCore/Engine/ShaderBridgeLogic.swift (when a running game may open the shader translator, and its heap there)
-#   - ios-app/HyperCore/System/StorageLeftoverLogic.swift (« Optimiser le stockage »: what an interrupted copy, import or build left behind)
-#   - ios-app/HyperCore/Library/DLCImportStaging.swift (a DLC picked in Files: staged and checked before it replaces a file of the same name)
-#   - ios-app/HyperCore/Engine/CompanionChoiceLogic.swift (« Mises à jour et DLC »: which updates / DLCs of a source go with a base game)
-#   - ios-app/HyperCore/Engine/PlayConfigLogic.swift (« Jouer »: the last build's config brought to this app and to the played game)
-#   - ios-app/HyperCore/Library/DLCListLogic.swift (dlc.list: new DLC arrivals vs manually removed DLCs)
-#   - ios-app/HyperCore/Library/UpdateSelectionLogic.swift (newest update selection, content signature, built update stamp)
-#   - ios-app/HyperCore/Library/BuiltStateLogic.swift (why a game folder is shown « à construire », a deleted game's preparation leftover)
-#   - ios-app/HyperCore/Library/EngineRebuildBannerLogic.swift (the game page's « Ancien moteur » banner: must rebuild vs still plays)
-#   - ios-app/HyperCore/Library/LanguageChoiceLogic.swift (« Langue du jeu » from the launcher's DM_LANG row; « Langue » of the app)
-#   - ios-app/HyperCore/Library/ExportCompanionLogic.swift (a deleted exported IPA: which RomFS.img / shader pack of Exports/<game>/ go with it)
+# gate-swift-tests.sh [<root>] -- compile and run fast native Swift unit tests for HyperCore logic: the real production sources (the list is in the swiftc call
+# below), directly on macOS with lightweight C/Settings mocks.
 #
 # Exit status: 0 all checks pass, 1 compile/test failure, 2 bad argument or missing tool.
 set -uo pipefail
@@ -88,12 +60,20 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/Engine/AmiiboBridge.swift" \
   "$ROOT/ios-app/HyperCore/Engine/DynamicScaleGovernor.swift" \
   "$ROOT/ios-app/HyperCore/Engine/ShaderPrepPolicy.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/PipelinePrebuildLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/UnrealGameDetector.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/SeedListsLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/FormatReadersLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Engine/SeedListStore.swift" \
+  "$ROOT/ios-app/HyperCore/Settings/LicensesLogic.swift" \
+  "$ROOT/ios-app/HyperCore/App/WelcomeLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Build/CounterPlaceLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/GameGfxFeatureDetector.swift" \
   "$ROOT/ios-app/HyperCore/Engine/SessionTelemetry.swift" \
   "$ROOT/ios-app/HyperCore/Engine/SessionHistory.swift" \
   "$ROOT/ios-app/HyperCore/Engine/HostCapabilities.swift" \
   "$ROOT/ios-app/HyperCore/System/DecisionJournalLogic.swift" \
+  "$ROOT/ios-app/HyperCore/System/DiskRoomLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/CompatCardLogic.swift" \
   "$ROOT/ios-app/HyperCore/Engine/PerfImpactEstimator.swift" \
   "$ROOT/ios-app/HyperCore/Engine/CustomProfiles.swift" \
@@ -145,6 +125,8 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/System/ExportInstallLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/ExplicitRowsLogic.swift" \
   "$ROOT/ios-app/Tests/FeatureLogicTests.swift" \
+  "$ROOT/ios-app/Tests/SeedListTests.swift" \
+  "$ROOT/ios-app/Tests/WelcomeCounterTests.swift" \
   "$ROOT/ios-app/Tests/HyperCoreLogicTests.swift" || {
     echo "FAIL swift-tests: swiftc compilation failed" >&2
     exit 1

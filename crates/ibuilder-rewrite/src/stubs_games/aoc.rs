@@ -230,22 +230,12 @@ fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
 
 fn locate_aoc_frame_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let (img, text_end) = (module.image, module.text_end);
-    let mut fns: Vec<(i64, i64)> = module.function_list.clone();
-    fns.sort_unstable_by_key(|&(s, _)| s);
-    let fn_of = |addr: i64| -> Option<(i64, i64)> {
-        let idx = fns.partition_point(|&(s, _)| s <= addr);
-        if idx == 0 {
-            return None;
-        }
-        let (s, e) = fns[idx - 1];
-        (s <= addr && addr < e).then_some((s, e))
-    };
 
     // 1. KIDS frame task: unique frame-rate wait check (`ldrb w8,[x27,#0xdc]; ldr w20,[x27,#0xc8]; str w8,[sp,#0xc]`)
     // paired with step scaling (`ldr w8,[x23,#0x34]; str w8,[x19,#0x18]; ldr s0,[x23,#0x44]`) and KTGL device read.
     let task_hits = scan_words(img, text_end, &[0x3943_7368, 0xb940_cb74, 0xb900_0fe8]);
     let Some((kids_s, kids_e)) = (task_hits.len() == 1)
-        .then(|| fn_of(task_hits[0]))
+        .then(|| module.fn_of(task_hits[0]))
         .flatten()
     else {
         return Err(MatchError(format!(
@@ -313,7 +303,10 @@ fn locate_aoc_frame_step(module: &mut Image) -> Result<(i64, Found), MatchError>
             0xa915_a7e8,
         ],
     );
-    let Some((nn_s, _)) = (nn_hits.len() == 1).then(|| fn_of(nn_hits[0])).flatten() else {
+    let Some((nn_s, _)) = (nn_hits.len() == 1)
+        .then(|| module.fn_of(nn_hits[0]))
+        .flatten()
+    else {
         return Err(MatchError(format!(
             "expected 1 nnMain KTGL device config site, found {}",
             nn_hits.len()
@@ -331,7 +324,10 @@ fn locate_aoc_frame_step(module: &mut Image) -> Result<(i64, Found), MatchError>
                     == [0x3940_0d2b, 0x5100_054a, 0x3730_004b]
         })
         .collect();
-    let Some((sc_s, _)) = (sc_hits.len() == 1).then(|| fn_of(sc_hits[0])).flatten() else {
+    let Some((sc_s, _)) = (sc_hits.len() == 1)
+        .then(|| module.fn_of(sc_hits[0]))
+        .flatten()
+    else {
         return Err(MatchError(format!(
             "expected 1 AoC scene update event counter pair, found {}",
             sc_hits.len()
@@ -353,7 +349,10 @@ fn locate_aoc_frame_step(module: &mut Image) -> Result<(i64, Found), MatchError>
             && (rd32(img, u + 20) & 0xffc0_03ff) == 0xb900_016a
     })
     .collect();
-    let Some((bw_s, _)) = (bw_hits.len() == 1).then(|| fn_of(bw_hits[0])).flatten() else {
+    let Some((bw_s, _)) = (bw_hits.len() == 1)
+        .then(|| module.fn_of(bw_hits[0]))
+        .flatten()
+    else {
         return Err(MatchError(format!(
             "expected 1 AoC frame-rate block writer, found {}",
             bw_hits.len()

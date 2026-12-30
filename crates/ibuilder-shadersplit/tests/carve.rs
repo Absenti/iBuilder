@@ -1,123 +1,13 @@
 //! The carving fallback (`src/carve.rs`) on synthetic containers: shaders in a stream inside a wrapper no reader knows, hostile input, zip bombs, and the split end to end.
 //! (The fixtures of `tests/games.rs` are the other half: `the_carving_fallback_changes_only_the_games_that_show_a_refusal`.)
 
+use crate::common::{bnsh, glslc, lcg, nso, with_cx};
 use ibuilder_shadersplit::carve::{CarveLimits, carve_bytes, is_media};
 use ibuilder_shadersplit::ctl::*;
-use ibuilder_shadersplit::scan_types::Ctx;
-use ibuilder_shadersplit::split::FileIndex;
-use ibuilder_shadersplit::unity::Trees;
 use ibuilder_shadersplit::{Carve, NoGate, Ruzstd, SplitOptions, split};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-// ---- the synthetic bytes (the generators of tests/synthetic.rs) ---------------------------------------------------------------------
-
-fn lcg(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
-fn shader(seed: u64, st: St) -> (Vec<u8>, Vec<u8>) {
-    let (n, ncode) = (0x850usize, 0x100usize);
-    let mut code = lcg(seed, ncode);
-    let mut ctl = lcg(seed + 1, n);
-    ctl[..4].copy_from_slice(&CTL_MAGIC);
-    ctl[0x20..0x24].copy_from_slice(&(n as u32).to_le_bytes());
-    ctl[0x704..0x708].copy_from_slice(&(ncode as u32).to_le_bytes());
-    for buf in [&mut ctl[4..], &mut code[..]] {
-        let mut i = 0;
-        while let Some(p) = buf[i..].windows(4).position(|w| w == CTL_MAGIC) {
-            buf[i + p] ^= 0x55;
-            i += p + 1;
-        }
-    }
-    if st == St::Cs {
-        code[..4].copy_from_slice(&CS_MAGIC);
-        ctl[0x748..0x758].copy_from_slice(&[64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-    } else {
-        code[..4].copy_from_slice(&GFX_MAGIC);
-        let w: u32 = if st == St::Vs { 0x461 } else { 1 | (5 << 10) };
-        code[0x30..0x34].copy_from_slice(&w.to_le_bytes());
-    }
-    (ctl, code)
-}
-
-fn bnsh(seed: u64) -> Vec<u8> {
-    let mut d = vec![0u8; 0x100];
-    d[..8].copy_from_slice(b"BNSH\0\0\0\0");
-    d[0x60..0x64].copy_from_slice(b"grsc");
-    d[0x7c..0x80].copy_from_slice(&1u32.to_le_bytes());
-    d[0x80..0x88].copy_from_slice(&0x100u64.to_le_bytes());
-    d.extend_from_slice(&[0u8; 0x40]);
-    let prog = d.len();
-    d.extend_from_slice(&[0u8; 0x50]);
-    d[0x110..0x118].copy_from_slice(&(prog as u64).to_le_bytes());
-    for (si, st) in [(0usize, St::Vs), (4, St::Ps)] {
-        let (ctl, code) = shader(seed + si as u64, st);
-        let sc = d.len();
-        d.extend_from_slice(&[0u8; 0x20]);
-        let pctl = d.len();
-        d.extend_from_slice(&ctl);
-        let pcode = d.len();
-        d.extend_from_slice(&code);
-        d[sc + 8..sc + 16].copy_from_slice(&(pctl as u64).to_le_bytes());
-        d[sc + 16..sc + 24].copy_from_slice(&(pcode as u64).to_le_bytes());
-        d[sc + 24..sc + 28].copy_from_slice(&(code.len() as u32).to_le_bytes());
-        d[sc + 28..sc + 32].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-        d[prog + 8 + 8 * si..prog + 16 + 8 * si].copy_from_slice(&(sc as u64).to_le_bytes());
-    }
-    let n = d.len() as u32;
-    d[0x1c..0x20].copy_from_slice(&n.to_le_bytes());
-    d
-}
-
-fn glslc(seed: u64, st: St) -> Vec<u8> {
-    let (ctl, code) = shader(seed, st);
-    let hdr = 0x90 + 0x90;
-    let total = hdr + ctl.len() + code.len();
-    let mut d = vec![0u8; total];
-    d[..4].copy_from_slice(&GLSLC_MAGIC);
-    d[0x44..0x48].copy_from_slice(&(total as u32).to_le_bytes());
-    d[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
-    d[0x90..0x94].copy_from_slice(&((ctl.len() + code.len()) as u32).to_le_bytes());
-    d[0x94..0x98].copy_from_slice(&(hdr as u32).to_le_bytes());
-    d[0x90 + 0x34..0x90 + 0x38].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-    d[0x90 + 0x38..0x90 + 0x3c].copy_from_slice(&(code.len() as u32).to_le_bytes());
-    d[0x90 + 0x3c..0x90 + 0x40].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-    d[hdr..hdr + ctl.len()].copy_from_slice(&ctl);
-    d[hdr + ctl.len()..].copy_from_slice(&code);
-    d
-}
-
-fn nso(text: &[u8]) -> Vec<u8> {
-    let mut h = vec![0u8; 0x100];
-    h[..4].copy_from_slice(b"NSO0");
-    let end = ((text.len() + 0xfff) & !0xfff) as u32;
-    for (i, (fo, mo, sz)) in [
-        (0x100u32, 0u32, text.len() as u32),
-        (0x100 + text.len() as u32, end, 0),
-        (0x100 + text.len() as u32, end, 0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        h[0x10 + i * 0x10..0x14 + i * 0x10].copy_from_slice(&fo.to_le_bytes());
-        h[0x14 + i * 0x10..0x18 + i * 0x10].copy_from_slice(&mo.to_le_bytes());
-        h[0x18 + i * 0x10..0x1c + i * 0x10].copy_from_slice(&sz.to_le_bytes());
-    }
-    h.extend_from_slice(text);
-    h
-}
 
 // ---- the encoders of the streams ----------------------------------------------------------------------------------------------------
 
@@ -189,27 +79,6 @@ fn wrap(stream: &[u8]) -> Vec<u8> {
 }
 
 // ---- carving directly ---------------------------------------------------------------------------------------------------------------------
-
-fn with_cx<R>(f: impl FnOnce(&Ctx<'_>) -> R) -> R {
-    let rules = KeyRules::default();
-    let trees = Trees::new();
-    let zd = HashMap::new();
-    let files = FileIndex::empty();
-    let log = |_: &str| {};
-    let cx = Ctx {
-        rules: &rules,
-        zstd: &Ruzstd,
-        common: None,
-        borrowed: &trees,
-        zdicts: &zd,
-        log: &log,
-        files: &files,
-        oodle: None,
-        bahs_var: RefCell::new(HashMap::new()),
-        target_nvn2: None,
-    };
-    f(&cx)
-}
 
 fn carve(d: &[u8], lim: &CarveLimits) -> ibuilder_shadersplit::carve::FileCarve {
     with_cx(|cx| carve_bytes(cx, d, "Data/w.q7z", lim))

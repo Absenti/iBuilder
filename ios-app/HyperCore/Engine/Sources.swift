@@ -50,7 +50,6 @@ struct DownloadState: Equatable {
     var rate: Double = 0
     var etaSeconds: Double? = nil
     var phase = String(localized: "Préparation")
-    var cancellable = true
     /// what is being transferred, as the player knows it (the game's displayed name): the title of the system's progress (`BackgroundTransfer`)
     var name: String? = nil
     var fraction: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
@@ -59,8 +58,21 @@ struct DownloadState: Equatable {
 final class CancelFlag {
     private let lock = NSLock()
     private var flag = false
+    private var waiting: NSFileCoordinator?
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return flag }
-    func set() { lock.lock(); flag = true; lock.unlock() }
+    func set() { lock.lock(); flag = true; let c = waiting; lock.unlock(); c?.cancel() }
+
+    /// A coordinated read: the provider first brings an iCloud / network file down whole, a wait that only `set` ends.
+    func coordinatedRead<T>(_ url: URL, _ read: (URL) throws -> T) throws -> T {
+        let coordinator = NSFileCoordinator()
+        lock.lock(); waiting = coordinator; lock.unlock()
+        defer { lock.lock(); waiting = nil; lock.unlock() }
+        var result: Result<T, Error>?
+        var error: NSError?
+        if !isSet { coordinator.coordinate(readingItemAt: url, options: [], error: &error) { u in result = Result { try read(u) } } }
+        if let result { return try result.get() }
+        throw isSet ? SourceError(text: SourceError.cancelledText) : (error as Error?) ?? SourceError(text: String(localized: "lecture refusée"))
+    }
 
     /// Runs a blocking core call that takes an `int *cancel` (SFTP, LAN): a watcher thread copies this flag into the C flag and reports the
     /// growing size of `partPath` twice a second.  The C flag outlives the call (the watcher is joined before it is freed).  One helper for
@@ -213,6 +225,19 @@ enum FolderScan {
     static let maxSubfolders = 400
     static let maxDepth = 2
 
+    /// Reads the logical size recorded inside a `.name.icloud` plist without triggering an iCloud download.
+    static func icloudPlaceholderSize(at url: URL) -> Int64 {
+        guard let dict = NSDictionary(contentsOf: url),
+              let num = dict["NSURLFileSizeKey"] as? NSNumber else { return 0 }
+        return max(0, num.int64Value)
+    }
+
+    /// Evicted iCloud Drive files (`SF_DATALESS`) keep their real name without `.icloud` suffix; opening them downloads the whole file.
+    static func isDataless(path: String) -> Bool {
+        var st = stat()
+        return stat(path, &st) == 0 && (st.st_flags & UInt32(SF_DATALESS)) != 0
+    }
+
     /// The folder's own game files and those of its subfolders down to `maxDepth` levels (at most
     /// `maxSubfolders` subfolders in all, by name, the first level first; folder links not entered).
     /// Directory entries only: no file is opened, no iCloud file is downloaded.  A name is listed once,
@@ -241,16 +266,32 @@ enum FolderScan {
         func take(_ url: URL, rel: String) {
             var name = url.lastPathComponent
             var placeholder = false
+            var isDotICloud = false
             if name.hasPrefix("."), name.hasSuffix(".icloud") {
                 name = String(name.dropFirst().dropLast(7))
                 placeholder = true
+                isDotICloud = true
             } else if name.hasPrefix(".") { return }
             guard GameImport.isGameFile(name), !name.hasSuffix(".part") else { return }
             let v = try? url.resourceValues(forKeys: Set(keys))
             if v?.isSymbolicLink == true { return }
+            if !placeholder && isDataless(path: url.path) {
+                placeholder = true
+            }
             let key = name.lowercased()
             guard seen.insert(key).inserted else { skippedDuplicates += 1; return }
-            let size = placeholder ? 0 : Int64(v?.fileSize ?? 0)
+            let size: Int64
+            if isDotICloud {
+                size = icloudPlaceholderSize(at: url)
+            } else {
+                let resourceSize = Int64(v?.fileSize ?? 0)
+                if resourceSize > 0 {
+                    size = resourceSize
+                } else {
+                    var st = stat()
+                    size = stat(url.path, &st) == 0 ? max(0, Int64(st.st_size)) : 0
+                }
+            }
             let relName = (rel as NSString).deletingLastPathComponent
             let remote = relName.isEmpty ? name : relName + "/" + name
             out.append(RemoteFile(sourceId: sourceId, name: name, display: (name as NSString).deletingPathExtension,
@@ -308,20 +349,6 @@ enum FolderScan {
     static func titleId(in name: String) -> String? {
         GameTitleFormatter.titleId(in: name)
     }
-
-    /// Companion `.update` and `.dlc` files on the same source for a base game.
-    static func companionFiles(for base: RemoteFile, in all: [RemoteFile]) -> [RemoteFile] {
-        guard let baseTid = (base.titleId ?? titleId(in: base.name))?.uppercased(),
-              case .base = ContentKind.of(titleId: baseTid) else { return [] }
-        return all.filter { other in
-            guard other.sourceId == base.sourceId, other.id != base.id else { return false }
-            let otherTid = other.titleId ?? titleId(in: other.name)
-            switch ContentKind.of(titleId: otherTid) {
-            case .update(let of), .dlc(let of): return of == baseTid
-            case .base: return false
-            }
-        }
-    }
 }
 
 // MARK: - The store
@@ -367,13 +394,17 @@ final class SourceStore: ObservableObject {
     }
 
     @Published private(set) var sources: [GameSource] = []
-    @Published private(set) var files: [RemoteFile] = []
+    /// Moves when `files` changes: what the shelf compares at each call, instead of the list itself.
+    private(set) var filesStamp = 0
+    @Published private(set) var files: [RemoteFile] = [] { didSet { if files != oldValue { filesStamp &+= 1 } } }
     @Published private(set) var downloads: [String: DownloadState] = [:]
     /// Saved with the sources: a pause survives a relaunch of the app (its `.part` is resumed, not offered again as « Télécharger »).
     @Published private(set) var pausedDownloads: [String: PausedDownload] = [:] {
         didSet { if pausedDownloads != oldValue { save() } }
     }
     @Published private(set) var pausingIds: Set<String> = []
+    /// Downloads explicitly cancelled by the player (never set on Pause, backgrounding, or network errors) so `.part` is removed once the worker stops.
+    private var cancelledByUser: Set<String> = []
     /// Saved as the pauses are: a paused game's updates / DLCs still wait behind it after a relaunch.
     @Published private(set) var queuedCompanions: [QueuedCompanion] = [] {
         didSet { if queuedCompanions != oldValue { save() } }
@@ -399,7 +430,6 @@ final class SourceStore: ObservableObject {
         let message: String
     }
 
-    @Published var lastNotice: String?
     @Published var lastFailure: String?
     @Published var lastFailedFile: RemoteFile?
     @Published var showFailureAlert = false
@@ -407,6 +437,8 @@ final class SourceStore: ObservableObject {
     @Published var pendingArm32Confirmation: Arm32Confirmation?
 
     private var cancels: [String: CancelFlag] = [:]
+    /// The player stopped the folder import himself: nothing to tell him about it.
+    private var importCancelledByPlayer = false
     private var speedTrackers: [String: DownloadSpeedTracker] = [:]
     private var activeBaseIds: [String: String] = [:]
     /// The cancel flag of the listing in flight (`cancelRefresh`).
@@ -535,7 +567,9 @@ final class SourceStore: ObservableObject {
             guard StoreGuard.keepAside(Self.storeURL) else { return }
             storeUnread = false
         }
-        if let data = try? JSONEncoder().encode(Persisted(sources: sources, files: files, paused: Array(pausedDownloads.values), queued: queuedCompanions)) {
+        // one under way is kept as a pause: an app killed meanwhile forgot the game, and showed the updates that waited behind it alone
+        let running = files.filter(canPause).map { PausedDownload(file: $0, baseId: activeBaseIds[$0.id] ?? $0.id, done: 0, total: $0.size) }
+        if let data = try? JSONEncoder().encode(Persisted(sources: sources, files: files, paused: pausedDownloads.values + running, queued: queuedCompanions)) {
             try? data.write(to: Self.storeURL, options: .atomic)
         }
     }
@@ -603,15 +637,26 @@ final class SourceStore: ObservableObject {
     /// A NAS over SFTP.  The secret (password, or private key text) and its passphrase go to the Keychain, never to the sources file.
     @discardableResult
     /// `listNow` false: no listing of its games (the exported app keeps a NAS only to send its saves to).
+    private func alertPassphraseKeychainFailure(_ status: OSStatus) {
+        lastFailedFile = nil
+        lastFailure = String(localized: "Impossible d'enregistrer la phrase secrète de la clé SSH dans le Trousseau : elle sera redemandée au prochain lancement.")
+        showFailureAlert = true
+        RunJournal.app("NAS : Trousseau refusé pour la phrase secrète (code \(status))")
+    }
+
     func addSFTP(_ cfg: SFTPConfig, secret: String, passphrase: String, name: String, listNow: Bool = true) -> String {
         let id = "sftp" + String(Int(Date().timeIntervalSince1970))
         let stored = SFTPSecrets.set(secret, source: id, field: "secret")
-        SFTPSecrets.set(passphrase, source: id, field: "passphrase")
+        let passStored = SFTPSecrets.set(passphrase, source: id, field: "passphrase")
         if stored != errSecSuccess {
             lastFailedFile = nil
             lastFailure = String(localized: "Le Trousseau a refusé le mot de passe ou la clé (code \(stored)) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement.")
             showFailureAlert = true
             RunJournal.app("NAS : Trousseau refusé (code \(stored))")
+        }
+        if passStored != errSecSuccess {
+            if stored == errSecSuccess { alertPassphraseKeychainFailure(passStored) }
+            else { RunJournal.app("NAS : Trousseau refusé pour la phrase secrète (code \(passStored))") }
         }
         sources.append(GameSource(id: id, kind: .sftp, name: name.isEmpty ? cfg.host : name, location: cfg.label, sftp: cfg))
         save()
@@ -624,16 +669,21 @@ final class SourceStore: ObservableObject {
     func updateSFTP(_ id: String, _ cfg: SFTPConfig, secret: String, passphrase: String, name: String, listNow: Bool = true) {
         guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
         if secret.isEmpty, cfg.auth == "key", !passphrase.isEmpty {
-            SFTPSecrets.set(passphrase, source: id, field: "passphrase")
+            let passStored = SFTPSecrets.set(passphrase, source: id, field: "passphrase")
+            if passStored != errSecSuccess { alertPassphraseKeychainFailure(passStored) }
         }
         if !secret.isEmpty {
             let stored = SFTPSecrets.set(secret, source: id, field: "secret")
-            SFTPSecrets.set(passphrase, source: id, field: "passphrase")
+            let passStored = SFTPSecrets.set(passphrase, source: id, field: "passphrase")
             if stored != errSecSuccess {
                 lastFailedFile = nil
                 lastFailure = String(localized: "Le Trousseau a refusé le mot de passe ou la clé (code \(stored)) : il reste en mémoire jusqu'à la fermeture de l'app, et n'est écrit nulle part ; saisis-le à nouveau au prochain lancement.")
                 showFailureAlert = true
                 RunJournal.app("NAS : Trousseau refusé (code \(stored))")
+            }
+            if passStored != errSecSuccess {
+                if stored == errSecSuccess { alertPassphraseKeychainFailure(passStored) }
+                else { RunJournal.app("NAS : Trousseau refusé pour la phrase secrète (code \(passStored))") }
             }
         }
         sources[i].name = name.isEmpty ? cfg.host : name
@@ -667,6 +717,8 @@ final class SourceStore: ObservableObject {
         for jobId in UploadStore.shared.jobs.keys where jobId.hasSuffix(uploadSuffix) {
             UploadStore.shared.cancel(jobId: jobId)
         }
+        // before the lists are emptied: they say which files were this source's
+        removeLANParts(of: id)
         queuedCompanions.removeAll { $0.file.sourceId == id }
         pausedDownloads = pausedDownloads.filter { $0.value.file.sourceId != id }
         pausingIds = pausingIds.filter { !$0.hasPrefix(prefix) }
@@ -683,6 +735,44 @@ final class SourceStore: ObservableObject {
         resolveTitleIds()
         save()
         updateDownloadKeepAlive()
+    }
+
+    /// What « Retirer » says, with what it erases (`remove`).
+    func removalMessage(_ src: GameSource) -> String {
+        let bytes = unfinishedBytes(of: src.id)
+        let uploadSuffix = "|" + src.id
+        return SourceRemovalLogic.message(name: src.name, sftp: src.kind == .sftp, lost: bytes > 0 ? byteText(bytes) : nil,
+                                          sending: UploadStore.shared.jobs.keys.contains { $0.hasSuffix(uploadSuffix) })
+    }
+
+    /// The bytes already received of this source's unfinished downloads, which `remove` erases: the `.part` files of a NAS or a computer, and the
+    /// copies under way from a folder.
+    private func unfinishedBytes(of id: String) -> Int64 {
+        guard let src = source(id) else { return 0 }
+        switch src.kind {
+        case .folder:
+            return files.filter { $0.sourceId == id }.reduce(0) { $0 + (downloads[$1.id]?.done ?? 0) }
+        case .sftp:
+            let dir = Engine.documents.appendingPathComponent("tmp/sftp/\(id)", isDirectory: true).path
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+            return names.reduce(0) { $0 + Self.liveFileSize(atPath: dir + "/" + $1) }
+        case .lan:
+            return lanParts(of: id).reduce(0) { $0 + Self.liveFileSize(atPath: $1) }
+        }
+    }
+
+    /// The `.part` files of a computer of the local network are kept by title, not by source (`tmp/lan/<title id>/`): those of this source's files and
+    /// pauses go with it, but not one another source is downloading, or holds paused or queued.
+    private func removeLANParts(of id: String) {
+        for path in lanParts(of: id) { try? FileManager.default.removeItem(atPath: path) }
+    }
+
+    private func lanParts(of id: String) -> Set<String> {
+        guard let src = source(id), src.kind == .lan else { return [] }
+        let held = pausedDownloads.values.map(\.file) + queuedCompanions.map(\.file) + files.filter { downloads[$0.id] != nil }
+        let mine = (files + held).filter { $0.sourceId == id }.compactMap { partFilePath(for: $0, src: src) }
+        let others = held.filter { $0.sourceId != id }.compactMap { file in source(file.sourceId).flatMap { partFilePath(for: file, src: $0) } }
+        return Set(mine).subtracting(others)
     }
 
     // MARK: Listing
@@ -725,7 +815,7 @@ final class SourceStore: ObservableObject {
                 }
                 self.sources[i].error = failure
                 self.sources[i].notice = failure == nil ? note : nil
-                if let note { self.lastNotice = note }
+                self.putFailingSourcesLast()
                 self.save()
                 // the covers of the games that are only here, as `refresh(id)` does
                 if failure == nil { RemoteCovers.shared.scan(sourceId: src.id) }
@@ -771,14 +861,18 @@ final class SourceStore: ObservableObject {
                     }
                     self.sources[i].error = failure
                     self.sources[i].notice = failure == nil ? note : nil
+                    self.putFailingSourcesLast()
                 }
-                self.lastNotice = note
                 self.refreshing = false
                 self.save()
                 // the covers of the games that are only here, read from the head of their files (never the whole file)
                 if failure == nil { RemoteCovers.shared.scan(sourceId: id) }
             }
         }
+    }
+
+    private func putFailingSourcesLast() {
+        files = RemoteBaseShelfLogic.failingLast(files, failing: Set(sources.filter { $0.error != nil }.map(\.id)), sourceId: \.sourceId)
     }
 
     /// The next source waiting for `refresh` (called when a listing ends; on the next turn, so the ending listing has finished its own updates).
@@ -797,7 +891,7 @@ final class SourceStore: ObservableObject {
         guard let bookmark = src.bookmark else { return ([], String(localized: "son signet est perdu : retire ce dossier et ajoute-le à nouveau"), nil) }
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-            return ([], String(localized: "son signet est introuvable : retire ce dossier et ajoute-le à nouveau"), nil)
+            return ([], String(localized: "dossier inaccessible : rebranche le disque ou vérifie le partage, sinon retire ce dossier et ajoute-le à nouveau"), nil)
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -899,7 +993,7 @@ final class SourceStore: ObservableObject {
     func isPaused(_ file: RemoteFile) -> Bool { pausedDownloads[file.id] != nil }
     func isPausing(_ file: RemoteFile) -> Bool { pausingIds.contains(file.id) }
     func canPause(_ file: RemoteFile) -> Bool {
-        guard let st = downloads[file.id], st.cancellable, let src = source(file.sourceId) else { return false }
+        guard downloads[file.id] != nil, let src = source(file.sourceId) else { return false }
         return partFilePath(for: file, src: src) != nil
     }
 
@@ -907,6 +1001,7 @@ final class SourceStore: ObservableObject {
     func pause(_ file: RemoteFile) {
         guard canPause(file), var st = downloads[file.id], !pausingIds.contains(file.id) else { return }
         pausingIds.insert(file.id)
+        cancelledByUser.remove(file.id)
         st.phase = String(localized: "Mise en pause…")
         downloads[file.id] = st
         RunJournal.app("download pause requested: \(file.name)")
@@ -927,8 +1022,12 @@ final class SourceStore: ObservableObject {
 
     func cancel(_ file: RemoteFile) {
         if let paused = pausedDownloads.removeValue(forKey: file.id) {
+            removePartFile(for: paused.file, src: source(paused.file.sourceId))
             if CompanionDownloadScheduler.shouldDropQueuedCompanionsOnCancel(isBase: Self.isBase(paused.file)) {
                 queuedCompanions.removeAll { $0.baseId == paused.baseId || $0.file.id == paused.file.id }
+                for (_, comp) in pausedDownloads where comp.baseId == paused.baseId {
+                    removePartFile(for: comp.file, src: source(comp.file.sourceId))
+                }
                 pausedDownloads = pausedDownloads.filter { $0.value.baseId != paused.baseId }
                 cancelRunningCompanions(ofBase: paused.baseId, except: file.id)
             }
@@ -938,10 +1037,14 @@ final class SourceStore: ObservableObject {
             return
         }
         pausingIds.remove(file.id)
+        cancelledByUser.insert(file.id)
         cancels[file.id]?.set()
         let baseId = activeBaseIds[file.id] ?? file.id
         if CompanionDownloadScheduler.shouldDropQueuedCompanionsOnCancel(isBase: Self.isBase(file)) {
             queuedCompanions.removeAll { $0.baseId == baseId || $0.file.id == file.id }
+            for (_, comp) in pausedDownloads where comp.baseId == baseId {
+                removePartFile(for: comp.file, src: source(comp.file.sourceId))
+            }
             pausedDownloads = pausedDownloads.filter { $0.value.baseId != baseId }
             // its updates / DLCs already running beside it (up to 3 in parallel) stop too: they would land without their game
             cancelRunningCompanions(ofBase: baseId, except: file.id)
@@ -954,8 +1057,14 @@ final class SourceStore: ObservableObject {
     private func cancelRunningCompanions(ofBase baseId: String, except: String) {
         for (id, base) in activeBaseIds where base == baseId && id != except {
             pausingIds.remove(id)
+            cancelledByUser.insert(id)
             cancels[id]?.set()
         }
+    }
+
+    private func removePartFile(for file: RemoteFile, src: GameSource?) {
+        guard let src, let path = partFilePath(for: file, src: src) else { return }
+        try? FileManager.default.removeItem(atPath: path)
     }
 
     /// The bytes the downloads under way and the paused ones still have to write (`id` left out): the free space a new one may count on is
@@ -1005,13 +1114,9 @@ final class SourceStore: ObservableObject {
             )
             guard let idx = nextIndices.first else { return }
             let entry = queuedCompanions.remove(at: idx)
-            let dest = Engine.gamesDir.appendingPathComponent(entry.file.name)
-            if FileManager.default.fileExists(atPath: dest.path) { continue }
-            // one that cannot start (its source gone, no room) is out of the queue: the next ones still get their turn, else they wait
-            // « En attente » for good when nothing else runs to drain again
-            if !startDownload(entry.file, companions: nil, parentBaseId: entry.baseId) {
-                continue
-            }
+            // one already here, or that cannot start (its source gone, no room), is out of the queue: the next ones still get their turn, else
+            // they wait « En attente » for good when nothing else runs to drain again
+            if stillMissing(entry.file) { _ = startDownload(entry.file, companions: nil, parentBaseId: entry.baseId) }
         }
     }
 
@@ -1091,11 +1196,10 @@ final class SourceStore: ObservableObject {
     /// (selected, local on the iPhone, downloading, or queued). Never blocks unconditionally.
     private func arm32Confirmation(for file: RemoteFile, companions: [RemoteFile]?, selectedUpdates: [RemoteFile]) -> Arm32Confirmation? {
         let baseTid = (file.titleId ?? FolderScan.titleId(in: file.name))?.uppercased()
-        let local = Set(Self.localFileDirs.flatMap { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] })
         let activeIds = Set(downloads.keys).union(pausedDownloads.keys)
         var activeTitleIds: [String?] = files.filter { activeIds.contains($0.id) }.map { $0.titleId ?? FolderScan.titleId(in: $0.name) }
         activeTitleIds.append(contentsOf: queuedCompanions.map { $0.file.titleId ?? FolderScan.titleId(in: $0.file.name) })
-        let hasLocalOrActive = CompanionChoiceLogic.hasLocalOrActiveUpdate(baseTitleId: baseTid, localNames: local, activeTitleIds: activeTitleIds)
+        let hasLocalOrActive = CompanionChoiceLogic.hasLocalOrActiveUpdate(baseTitleId: baseTid, localNames: Self.localNames(), activeTitleIds: activeTitleIds)
         let hasOtherSourceUpdate: Bool = {
             guard let baseTid, !baseTid.isEmpty, case .base = ContentKind.of(titleId: baseTid) else { return false }
             return files.contains { f in
@@ -1116,7 +1220,7 @@ final class SourceStore: ObservableObject {
         return Arm32Confirmation(
             file: file,
             companions: companions,
-            message: "\(file.display) : \(RemoteCovers.arm32WarningMessage(for: reason))"
+            message: String(localized: "\(file.display) : \(RemoteCovers.arm32WarningMessage(for: reason))")
         )
     }
 
@@ -1184,13 +1288,17 @@ final class SourceStore: ObservableObject {
     /// through Files (Documents/) used to be offered, and downloaded, again.
     nonisolated static var localFileDirs: [URL] { [Engine.gamesDir, Engine.importsDir, Engine.documents] }
 
+    /// The names a source's file is « already here » under.
+    nonisolated static func localNames() -> Set<String> {
+        CompanionChoiceLogic.withOriginalNames(localFileDirs.flatMap { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] })
+    }
+
     private func choice(base: RemoteFile?, titleId: String, title: String, sourceId: String?) -> CompanionChoice? {
-        let local = Set(Self.localFileDirs.flatMap { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] })
         let busy = Set(downloads.keys).union(pausedDownloads.keys).union(queuedCompanions.map(\.file.id))
         let candidates = files.map { f in
             CompanionChoiceLogic.Candidate(id: f.id, sourceId: f.sourceId, name: f.name, display: f.display, titleId: f.titleId, size: f.size)
         }
-        let entries = CompanionChoiceLogic.offerable(baseTitleId: titleId, candidates: candidates, localNames: local, busyIds: busy, sourceId: sourceId)
+        let entries = CompanionChoiceLogic.offerable(baseTitleId: titleId, candidates: candidates, localNames: Self.localNames(), busyIds: busy, sourceId: sourceId)
         let byId = Dictionary(files.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let companions = entries.compactMap { byId[$0.id] }
         guard !companions.isEmpty else { return nil }
@@ -1204,10 +1312,17 @@ final class SourceStore: ObservableObject {
 
     /// Not in games/, not downloading, not paused, not queued: a chosen update / DLC that still has to be fetched (the choice may have waited).
     private func stillMissing(_ f: RemoteFile) -> Bool {
-        !Self.localFileDirs.contains(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent(f.name).path) })
+        !Self.localNames().contains(f.name)
             && downloads[f.id] == nil
             && pausedDownloads[f.id] == nil
             && !queuedCompanions.contains(where: { $0.file.id == f.id })
+    }
+
+    nonisolated private static func lowSpaceMessage(needed: Int64, rawFree: Int64, reserved: Int64) -> String {
+        if reserved > 0 {
+            return String(localized: "Pas assez de place : \(byteText(needed)) nécessaires, \(byteText(rawFree)) libres (dont \(byteText(reserved)) réservés par des téléchargements en cours ou en pause).")
+        }
+        return String(localized: "Pas assez de place : \(byteText(needed)) à télécharger, \(byteText(rawFree)) libres. Libère de la place d'abord.")
     }
 
     /// `companions`: nil for a file fetched by itself (a queued companion); otherwise the updates / DLCs chosen with this file, queued after it
@@ -1216,15 +1331,16 @@ final class SourceStore: ObservableObject {
     private func startDownload(_ file: RemoteFile, companions chosen: [RemoteFile]?, parentBaseId: String?) -> Bool {
         guard downloads[file.id] == nil, let src = source(file.sourceId) else { return false }
         let rawFree = Engine.freeBytes
+        let reserved = bytesStillComing(excluding: file.id)
         // what the other downloads still write is not free for this one
-        let free = rawFree >= 0 ? max(0, rawFree - bytesStillComing(excluding: file.id)) : rawFree
+        let free = rawFree >= 0 ? max(0, rawFree - reserved) : rawFree
         if let chosen {
             let companions = chosen.filter { $0.id != file.id && stillMissing($0) }
             let totalNeeded = remainingBytes(for: file, src: src)
                 + companions.reduce(0) { $0 + remainingBytes(for: $1, src: source($1.sourceId) ?? src) }
-            if free >= 0, totalNeeded > 0, src.kind != .folder, free < totalNeeded + (1 << 30) {
-                let msg = String(localized: "Pas assez de place : \(byteText(totalNeeded)) à télécharger, \(byteText(free)) libres. Libère de la place d'abord.")
-                RunJournal.app("download blocked (low space): \(file.name) need=\(totalNeeded) free=\(free)")
+            if free >= 0, totalNeeded > 0, (src.kind != .folder || file.placeholder || companions.contains(where: \.placeholder)), free < totalNeeded + (1 << 30) {
+                let msg = Self.lowSpaceMessage(needed: totalNeeded, rawFree: rawFree, reserved: reserved)
+                RunJournal.app("download blocked (low space): \(file.name) need=\(totalNeeded) free=\(free) rawFree=\(rawFree) reserved=\(reserved)")
                 lastFailedFile = file
                 lastFailure = msg
                 // an update / DLC keeps its « Réessayer » (with the ones chosen with it), as on a failed download
@@ -1242,9 +1358,9 @@ final class SourceStore: ObservableObject {
             }
         } else {
             let remaining = remainingBytes(for: file, src: src)
-            if free >= 0, remaining > 0, src.kind != .folder, free < remaining + (1 << 30) {
-                let msg = String(localized: "Pas assez de place : \(byteText(remaining)) à télécharger, \(byteText(free)) libres. Libère de la place d'abord.")
-                RunJournal.app("download blocked (low space): \(file.name) need=\(remaining) free=\(free)")
+            if free >= 0, remaining > 0, (src.kind != .folder || file.placeholder), free < remaining + (1 << 30) {
+                let msg = Self.lowSpaceMessage(needed: remaining, rawFree: rawFree, reserved: reserved)
+                RunJournal.app("download blocked (low space): \(file.name) need=\(remaining) free=\(free) rawFree=\(rawFree) reserved=\(reserved)")
                 lastFailedFile = file
                 lastFailure = msg
                 // a queued update / DLC: it and the ones waiting behind it go to « Réessayer », as on a failed download
@@ -1270,7 +1386,8 @@ final class SourceStore: ObservableObject {
         speedTrackers[file.id] = DownloadSpeedTracker(windowSeconds: 4.0)
         // what its part already holds is not still to come (`bytesStillComing`): a resumed game counted whole, and its updates were refused for lack of room
         let held = max(0, file.size - remainingBytes(for: file, src: src))
-        downloads[file.id] = DownloadState(done: held, total: file.size, rate: 0, etaSeconds: nil, phase: String(localized: "Connexion…"), cancellable: true, name: file.display)
+        downloads[file.id] = DownloadState(done: held, total: file.size, rate: 0, etaSeconds: nil, phase: String(localized: "Connexion…"), name: file.display)
+        save()
         if let chosen, !chosen.isEmpty {
             drainNextCompanion()
         }
@@ -1317,11 +1434,13 @@ final class SourceStore: ObservableObject {
             }
             await MainActor.run {
                 let wasPausing = self.pausingIds.remove(id) != nil
+                let userCancelled = self.cancelledByUser.remove(id) != nil
                 let lastDone = self.downloads[id]?.done ?? 0
                 let baseId = self.activeBaseIds.removeValue(forKey: id) ?? id
                 self.downloads[id] = nil
                 self.cancels[id] = nil
                 self.speedTrackers[id] = nil; self.progressPublishedAt[id] = nil
+                self.save()
                 if wasPausing && failure != nil {
                     BackgroundTransfer.shared.noteOutcome(ok: false, cancelled: true)
                     BackgroundTransfer.shared.notePaused()
@@ -1329,7 +1448,8 @@ final class SourceStore: ObservableObject {
                     let actualDone = max(lastDone, partDone)
                     self.pausedDownloads[id] = PausedDownload(file: file, baseId: baseId, done: actualDone, total: file.size)
                     RunJournal.app("download paused: \(file.name) (\(byteText(actualDone)) / \(byteText(file.size)))")
-                } else if cancelled {
+                } else if cancelled || (userCancelled && failure != nil) {
+                    if userCancelled { self.removePartFile(for: file, src: src) }
                     BackgroundTransfer.shared.noteOutcome(ok: false, cancelled: true)
                     RunJournal.app("download cancelled: \(file.name)")
                     if CompanionDownloadScheduler.shouldDropQueuedCompanionsOnCancel(isBase: Self.isBase(file)) {
@@ -1387,16 +1507,7 @@ final class SourceStore: ObservableObject {
         defer { if scoped { root.stopAccessingSecurityScopedResource() } }
         let from = root.appendingPathComponent(file.remote)
         let dest = Engine.gamesDir.appendingPathComponent(file.name)
-        // A coordinated read makes the provider bring an iCloud / network file down before it is read.
-        var coordError: NSError?
-        var result: Result<String, Error> = .failure(SourceError(text: String(localized: "lecture refusée")))
-        NSFileCoordinator().coordinate(readingItemAt: from, options: [], error: &coordError) { readable in
-            do {
-                result = .success(try GameImport.place(src: readable, dest: dest, expected: file.size, cancel: cancel, progress: progress))
-            } catch { result = .failure(error) }
-        }
-        if let coordError { throw coordError }
-        _ = try result.get()
+        _ = try cancel.coordinatedRead(from) { try GameImport.place(src: $0, dest: dest, expected: file.size, cancel: cancel, progress: progress) }
     }
 
     nonisolated private static func downloadFromLAN(_ file: RemoteFile, src: GameSource, cancel: CancelFlag,
@@ -1458,7 +1569,10 @@ final class SourceStore: ObservableObject {
         }
         if let line = SFTP.lastDownloadStats().line(beside: "au début \(before), à la fin \(lineUse())") { RunJournal.app("download speed: \(file.name) \(line)") }
         if rc == SFTP.cancelled { throw SourceError(text: SourceError.cancelledText) }
-        if rc != 0 { throw SourceError(text: String(localized: "\(Engine.lastError()) (la reprise est possible : relance le téléchargement)")) }
+        if rc != 0 {
+            let core = Engine.lastError()
+            throw SourceError(text: rc == SFTP.cutShort ? String(localized: "\(core) (la reprise est possible : relance le téléchargement)") : core)
+        }
         let dest = Engine.gamesDir.appendingPathComponent(file.name)
         let fm = FileManager.default
         try? fm.createDirectory(at: Engine.gamesDir, withIntermediateDirectories: true)
@@ -1493,23 +1607,27 @@ final class SourceStore: ObservableObject {
         guard downloads[key] == nil else { return }
         let flag = CancelFlag()
         cancels[key] = flag
-        downloads[key] = DownloadState(done: 0, total: total, rate: 0, phase: String(localized: "Lecture du dossier"), cancellable: true)
+        importCancelledByPlayer = false
+        downloads[key] = DownloadState(done: 0, total: total, rate: 0, phase: String(localized: "Lecture du dossier"))
         updateDownloadKeepAlive()
         let scoped = folder.startAccessingSecurityScopedResource()
         Task.detached(priority: .userInitiated) {
             defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
             var landed: [String] = []
             var failed: [String] = []
+            /// one of them failed by itself, not by being cancelled
+            var broke = false
+            var tried = 0
             var base: Int64 = 0
             let started = Date()
             for (i, f) in chosen.enumerated() {
                 if flag.isSet { break }
+                tried = i + 1
                 let from = folder.appendingPathComponent(f.remote)
                 let dest = Engine.gamesDir.appendingPathComponent(f.name)
-                var coordError: NSError?
-                NSFileCoordinator().coordinate(readingItemAt: from, options: [], error: &coordError) { readable in
-                    do {
-                        let how = try GameImport.place(src: readable, dest: dest, expected: f.size, cancel: flag) { done, _ in
+                do {
+                    let how = try flag.coordinatedRead(from) { readable in
+                        try GameImport.place(src: readable, dest: dest, expected: f.size, cancel: flag) { done, _ in
                             let sofar = base + done
                             Task { @MainActor in
                                 guard var s = SourceStore.shared.downloads[key] else { return }
@@ -1519,27 +1637,39 @@ final class SourceStore: ObservableObject {
                                 SourceStore.shared.downloads[key] = s
                             }
                         }
-                        // the files of this import were ticked by the player: a DLC among them is attached to its game
-                        if SourceStore.arrivedDLCNeedsReading(f) {
-                            DLCStore.registerArrivedDLC(file: dest, explicitChoice: true)
-                        } else {
-                            SourceStore.registerArrivedDLCIfNamed(f, at: dest)
-                        }
-                        landed.append("\(f.name) (\(GameImport.howText(how)))")
-                    } catch { failed.append("\(f.name) : \(error.localizedDescription)") }
+                    }
+                    // the files of this import were ticked by the player: a DLC among them is attached to its game
+                    if SourceStore.arrivedDLCNeedsReading(f) {
+                        DLCStore.registerArrivedDLC(file: dest, explicitChoice: true)
+                    } else {
+                        SourceStore.registerArrivedDLCIfNamed(f, at: dest)
+                    }
+                    landed.append("\(f.name) (\(GameImport.howText(how)))")
+                } catch {
+                    failed.append(String(localized: "\(f.name) : \(error.localizedDescription)"))
+                    if (error as? SourceError)?.isCancelled != true { broke = true }
                 }
-                if let coordError { failed.append("\(f.name) : \(coordError.localizedDescription)") }
                 base += f.size
             }
+            // those a cancel left untouched are not added either
+            failed += chosen.dropFirst(tried).map { String(localized: "\($0.name) : \(String(localized: "annulé"))") }
             let added = landed.isEmpty ? "" : String(localized: "Ajouté : \(landed.joined(separator: ", ")).")
             let notAdded = failed.isEmpty ? "" : String(localized: "Pas ajouté : \(failed.joined(separator: " ; "))")
             let text = [added, notAdded].filter { !$0.isEmpty }.joined(separator: " ")
             let message = text.isEmpty ? String(localized: "Rien n'a été ajouté.") : text
             let importFailed = !failed.isEmpty
+            let stoppedByItself = broke
             await MainActor.run {
                 BackgroundTransfer.shared.noteOutcome(ok: !importFailed)
                 self.downloads[key] = nil
                 self.cancels[key] = nil
+                // the sheet that started the import is closed: this alert is all that says what was not added, and why (not after the player's own cancel)
+                if importFailed, stoppedByItself || !self.importCancelledByPlayer {
+                    RunJournal.app("import d'un dossier : \(message)")
+                    self.lastFailedFile = nil
+                    self.lastFailure = message
+                    self.showFailureAlert = true
+                }
                 self.updateDownloadKeepAlive()
                 NotificationCenter.default.post(name: Self.landed, object: nil)
                 onDone(message)
@@ -1547,7 +1677,10 @@ final class SourceStore: ObservableObject {
         }
     }
 
-    func cancelImport() { cancels["import|folder"]?.set() }
+    func cancelImport() {
+        importCancelledByPlayer = true
+        cancels["import|folder"]?.set()
+    }
     var importState: DownloadState? { downloads["import|folder"] }
 }
 

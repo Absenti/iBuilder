@@ -1,0 +1,287 @@
+# iBuilderNX (Claude) 2026-12-25: The diagnostic counters of each batch sent to the graphics cost less (about 2 ms a frame in games that send 1,850 of them); with DM_NVN_SUB_AHEAD=1, off by default, the game no longer waits for earlier batches to be translated before it sends the next one.
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index 3ef2813..a35b0cc 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -2514,16 +2514,9 @@ static _Atomic uint64_t g_sub_wall_ns, g_sub_cpu_ns, g_sub_instr;   // Wall cloc
+ static _Atomic uint64_t g_cum_sub_instr, g_cum_sub_cpu_ns;   // Cumulative versions of the above (the "translation" summary row every 300 frames takes the difference; on a real device read through the log port: instructions per draw / submit CPU per frame)
+ extern int thread_selfcounts(int type, void *buf, size_t nbytes);   // This thread's cumulative {instructions, cycles} (libSystem private interface, present on both Mac and iOS)
+ // Supplementary readings for the submit path (on a real device Metal 4 instruction count is -18% while submit CPU time is +49%; need to tell apart kernel mode, execution efficiency, or frequency throttling):
+-// this thread's cycle count (the second item of the same interface), kernel-mode CPU time (THREAD_BASIC_INFO), wall clock
++// this thread's cycle count (the second item of the same interface) and wall clock. Not its kernel-mode time: that takes a thread_info call, twice a submission, for one word of a log line
+ static void thr_counts(uint64_t *instr, uint64_t *cyc) { uint64_t c[2] = {0, 0}; thread_selfcounts(1, c, sizeof c); *instr = c[0]; *cyc = c[1]; }
+-// The thread's own port from pthread: mach_thread_self took a port reference and mach_port_deallocate dropped it, two more kernel calls each time (780 → 445 ns a call on an
+-// M3 Max, dev/tools/thrsys.c); the replay reads this twice per job (nq_cost_begin / nq_cost_end), about 6,000 times a second in Mario Kart World at its 60 fps cap
+-static uint64_t thr_sys_ns(void) {
+-    thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT; uint64_t r = 0;
+-    if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, (thread_info_t)&bi, &n) == KERN_SUCCESS) r = (uint64_t)bi.system_time.seconds * 1000000000ull + (uint64_t)bi.system_time.microseconds * 1000ull;
+-    return r;
+-}
+-static _Atomic uint64_t g_cum_sub_cyc, g_cum_sub_sys_ns, g_cum_sub_wall_ns;
++static _Atomic uint64_t g_cum_sub_cyc, g_cum_sub_wall_ns;
+ static int frame_rec(void);
+ static _Atomic uint64_t g_nvn_ns;   // Host time spent in submit / present this frame (replay encoding + present), used by the timing instrumentation
+ 
+@@ -3398,16 +3391,16 @@ static void tsummary(uint64_t frame) {
+     { static uint64_t pi, pc, pd, pf; uint64_t ci = atomic_load(&g_cum_sub_instr), cc = atomic_load(&g_cum_sub_cpu_ns), ps_, dr_; mtl_stats(&ps_, &dr_);   // translation layer
+       if (pf && frame > pf && dr_ > pd) LOG("[nvn] translation up to frame %llu: %.0f instructions per draw, submit per frame %.2f M instructions / CPU %.3f ms, %.0f draws per frame", frame,
+           (double)(ci - pi) / (double)(dr_ - pd), (ci - pi) / 1e6 / (double)(frame - pf), (cc - pc) / 1e6 / (double)(frame - pf), (double)(dr_ - pd) / (double)(frame - pf));
+-      { static uint64_t py, pk, pw; uint64_t cy = atomic_load(&g_cum_sub_cyc), ck = atomic_load(&g_cum_sub_sys_ns), cw = atomic_load(&g_cum_sub_wall_ns);
++      { static uint64_t py, pw; uint64_t cy = atomic_load(&g_cum_sub_cyc), cw = atomic_load(&g_cum_sub_wall_ns);
+         if (pf && frame > pf && ci > pi && cy > py) { double nf = (double)(frame - pf), cyc = (double)(cy - py), cpu = (double)(cc - pc);
+           qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0; pthread_get_qos_class_np(pthread_self(), &qc, &rp);
+           uint64_t aw = 0, ag = 0; int an = 0; void mtl_alloc_stats(uint64_t *, uint64_t *, int *); mtl_alloc_stats(&aw, &ag, &an);
+           static uint64_t pyn, pyns; uint64_t yn = 0, yns = 0; dm_main_yield_stats(&yn, &yns);
+-          LOG("[nvn] translation detail up to frame %llu: submit per frame %.2f M cycles (%.2f cycles per instruction), CPU %.3f ms of which kernel %.3f ms, wall clock %.3f ms; mean clock %.2f GHz (cycles / CPU time); this thread's QoS %#x; allocator pools %d, GPU waits so far %llu; real-time declared computation %.2f ms; main thread yields per frame %.0f / %.3f ms", frame,
+-              cyc / 1e6 / nf, cyc / (double)(ci - pi), cpu / 1e6 / nf, (double)(ck - pk) / 1e6 / nf, (double)(cw - pw) / 1e6 / nf, cpu > 0 ? cyc / cpu : 0, (unsigned)qc, an, (unsigned long long)aw, g_rt_comp_ms, (double)(yn - pyn) / nf, (double)(yns - pyns) / 1e6 / nf); pyn = yn; pyns = yns; }
++          LOG("[nvn] translation detail up to frame %llu: submit per frame %.2f M cycles (%.2f cycles per instruction), CPU %.3f ms, wall clock %.3f ms; mean clock %.2f GHz (cycles / CPU time); this thread's QoS %#x; allocator pools %d, GPU waits so far %llu; real-time declared computation %.2f ms; main thread yields per frame %.0f / %.3f ms", frame,
++              cyc / 1e6 / nf, cyc / (double)(ci - pi), cpu / 1e6 / nf, (double)(cw - pw) / 1e6 / nf, cpu > 0 ? cyc / cpu : 0, (unsigned)qc, an, (unsigned long long)aw, g_rt_comp_ms, (double)(yn - pyn) / nf, (double)(yns - pyns) / 1e6 / nf); pyn = yn; pyns = yns; }
+         if (frame % 300 == 0) { unsigned wn = 0; uint32_t wq = dm_guest_work_qos(&wn); char rl[1024]; rt_line(rl, sizeof rl);   // the declaring threads themselves, not the thread presenting (the game may present from another)
+             LOG("[nvn] thread policy: %s; %u guest worker threads QoS %#x; present QoS %#x", rl, wn, wq, mtl_present_qos()); }
+-        py = cy; pk = ck; pw = cw; }
++        py = cy; pw = cw; }
+       { static uint64_t pwr[6]; uint64_t wr[6]; nq_wait_range_stats(wr);   // InvalidateMappedRange's wait for queued GPU writes (nvn_queue.inc)
+         if (pf && frame > pf && wr[0] > pwr[0]) { double nf = (double)(frame - pf);
+             LOG("[nvn] readback waits up to frame %llu (InvalidateMappedRange), per frame: %.1f calls, %.2f waited for a writer's translation (%.3f ms), %.2f for the GPU to run it (%.3f ms); longest call %.3f ms", frame,
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 501ef41..941de09 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -15359,7 +15359,7 @@ static uint8_t prog_stage_mask(const prog_t *p) {
+     if (ser) smc[h] = (smc_ent){ser, gen, m};
+     return m;
+ }
+-// The submit thread reads the switch under g_sub_mu and latches it for the job.
++// The submit thread reads the switch once a submission and latches it for the job; the first read is under g_sub_mu (nvn_queue_submit).
+ int mtl_sub_stream_on(void) {
+     static int mode = -1;
+     if (mode < 0) mode = getenv("DM_NVN_CAPTURE") ? 0 : sw_mode("DM_NVN_SUB_STREAM", 1);
+diff --git a/dm/gfx/nvn/nvn_queue.inc b/dm/gfx/nvn/nvn_queue.inc
+index 346d386..cf0f7a0 100644
+--- a/dm/gfx/nvn/nvn_queue.inc
++++ b/dm/gfx/nvn/nvn_queue.inc
+@@ -27,7 +27,7 @@ typedef struct nq_write { uint64_t lo, hi; nq_receipt *receipt; } nq_write;
+ typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
+ // An empty open job stays at the head of its queue until more nodes arrive.
+ typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted;
+-    nq_node *staged_first, *staged_last; int open, waits; nq_cs *cs; nq_range *writes; unsigned nwrites, cwrites; } nq_job;
++    nq_node *staged_first, *staged_last; int open, waits; nq_cs *cs; nq_range *writes; unsigned nwrites, cwrites; uint64_t seq; } nq_job;   // seq: its place among all registrations (nq_enqueue)
+ static void nq_job_free(nq_job *j) {
+     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
+     free(j->writes); free(j->objects.keys); free(j->objects.vals); free(j);
+@@ -70,6 +70,11 @@ static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
+ static pthread_t nq_th;
+ static _Atomic int nq_started;
+ static _Atomic int nq_stop;
++static _Atomic int nq_prepared;   // set once a submission has run the prepare step and read the stream switch, both under g_sub_mu
++static uint64_t nq_seq;   // under nq_mu: jobs registered so far
++// Off by default: the wait it saves was seen in a bench of 30 to 1,850 submissions a frame, not in the one game measured (one submission a frame), and nothing but the game's own fences then
++// bounds how far it runs ahead of the replay.
++static int nq_ahead_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_SUB_AHEAD"); on = e && *e == '1'; } return on; }
+ static nq_queue *nq_queues;
+ static _Atomic unsigned nq_pending_events;   // published NQ_EVENT or NVN_SYNC_GL waits not yet completed: while > 0, CPU/GL may still write uniforms for later submits before signaling
+ enum { NQ_BPOOL_N = 8, NQ_BPOOL_MAX = 8u << 20 };
+@@ -214,9 +219,9 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
+         if(nx) { n->next_receipt=(nq_receipt *)(uintptr_t)nx; n->next_receipt->refs++; }
+     }
+ }
+-typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
++typedef struct { uint64_t wall, cpu, instr, cycles; } nq_cost;
+ static nq_cost nq_cost_begin(void) {
+-    nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),.sys=thr_sys_ns()};
++    nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)};
+     thr_counts(&c.instr,&c.cycles); return c;
+ }
+ static void nq_cost_end(nq_cost c) {
+@@ -224,7 +229,7 @@ static void nq_cost_end(nq_cost c) {
+     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
+     atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
+     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
+-    atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
++    atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles);
+ }
+ static void *nq_worker(void *unused) {
+     (void)unused; pthread_setname_np("NVN queue replay"); { void mtl_pc_claim(void); mtl_pc_claim(); }   // its address-to-pool cache needs no thread-local lookup (nvn_mtl.m pc_tab)
+@@ -322,6 +327,9 @@ static void *nq_worker(void *unused) {
+                 static int cap_on = -1;
+                 if (cap_on < 0) { const char *e = getenv("DM_NVN_CAPTURE"); cap_on = e && *e; }
+                 uint64_t handle=(uintptr_t)n->bytes;
++                // Only jobs registered before this submission starts may join it: it looks at a texture or converts a vertex buffer once, which holds what the game had written
++                // before each of those submits, not what it wrote before a later one.
++                pthread_mutex_lock(&nq_mu); uint64_t registered=nq_seq; pthread_mutex_unlock(&nq_mu);
+                 nvn_cap_submit(1,&handle);
+                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
+                 mtl_exec_rest(NULL,0);
+@@ -340,7 +348,7 @@ static void *nq_worker(void *unused) {
+                     }
+                     int other_ready = 0;
+                     for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
+-                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
++                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->seq <= registered && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
+                         nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
+                         nx->next = NULL; b_tail->next = nx; b_tail = nx;
+                     }
+@@ -701,7 +709,7 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
+         if(v&CTL_LAST) return;
+     }
+ }
+-static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); }
++static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=++nq_seq; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); }
+ // Publish the job before copying so the worker can replay closed nodes while
+ // the game thread still owns the recording and copies its remaining commands.
+ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
+@@ -712,20 +720,33 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
+     nq_start(); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
+     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
+     if (atomic_load_explicit(&nq_pending_events, memory_order_acquire)) j->waits = 1;   // an unresolved WaitEvent / GL sync ahead lets CPU/GL write uniforms before signaling
++    // DM_NVN_SUB_AHEAD=1: once a submission has prepared, a streamed one only registers its job, which nq_mu guards: it does not wait for g_sub_mu, which the replay holds for a whole batch.
+     // No scheduler lock while copying descriptors or resolving shader libraries.
+-    dm_host_mutex_lock(&g_sub_mu);
+-    if(atomic_load(&nq_stop) || dm_teardown_is_parking()) {
+-        pthread_mutex_unlock(&g_sub_mu);
+-        nq_put(j->receipt); nq_job_free(j);
+-        dm_teardown_check_current_thread();
+-        return;
++    int ready=nq_ahead_on() && atomic_load_explicit(&nq_prepared,memory_order_acquire), stream=ready && mtl_sub_stream_on(), locked=!stream;
++    if(locked) {
++        dm_host_mutex_lock(&g_sub_mu);
++        if(atomic_load(&nq_stop) || dm_teardown_is_parking()) {
++            pthread_mutex_unlock(&g_sub_mu);
++            nq_put(j->receipt); nq_job_free(j);
++            dm_teardown_check_current_thread();
++            return;
++        }
+     }
+-    void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
+-    int stream=mtl_sub_stream_on();
++    void *pool=objc_autoreleasePoolPush();
++    if(!ready) { dm_host_work++; mtl_prepare(); dm_host_work--; stream=mtl_sub_stream_on(); atomic_store_explicit(&nq_prepared,1,memory_order_release); }
++    nq_cost cost=nq_cost_begin();
+     if(stream) {
+         j->open=1;
+-        pthread_mutex_lock(&nq_mu); nq_queue *nq=nq_get(q); j->cs=&nq->cs; nq_enqueue(nq,j); pthread_mutex_unlock(&nq_mu);
+-        pthread_mutex_unlock(&g_sub_mu);
++        pthread_mutex_lock(&nq_mu);
++        // Teardown sets nq_stop before it takes nq_mu to free the queues: clear here, the job is registered before that.
++        if(atomic_load(&nq_stop) || dm_teardown_is_parking()) {
++            pthread_mutex_unlock(&nq_mu); if(locked) pthread_mutex_unlock(&g_sub_mu);
++            objc_autoreleasePoolPop(pool); nq_put(j->receipt); nq_job_free(j);
++            dm_teardown_check_current_thread();
++            return;
++        }
++        nq_queue *nq=nq_get(q); j->cs=&nq->cs; nq_enqueue(nq,j); pthread_mutex_unlock(&nq_mu);
++        if(locked) pthread_mutex_unlock(&g_sub_mu);
+     } else {
+         pthread_mutex_lock(&nq_mu); j->cs=&nq_get(q)->cs; pthread_mutex_unlock(&nq_mu);
+     }
+@@ -1009,6 +1030,7 @@ static void nq_teardown(void) {
+     free(nq_writes); nq_writes=NULL; nq_writes_len=0; nq_writes_cap=0;
+     atomic_store(&nq_writes_n,0);
+     nq_parked_cpu=0;
++    atomic_store(&nq_prepared,0);
+     atomic_store(&nq_stop,0);
+     pthread_mutex_unlock(&nq_mu);
+ }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1ac1061..c66de5d 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1039,6 +1039,10 @@ t_dispatch_zero: $(OBJ_DIR)/t/t_dispatch_zero.m.o $(MTL_T_OBJ)
+ .PHONY: check_t_dispatch_zero
+ check_t_dispatch_zero: t_dispatch_zero
+ 	MTL_DEBUG_LAYER=1 ./t_dispatch_zero
++.PHONY: check_t_gfx_suspend
++check_t_gfx_suspend: t_gfx_suspend
++	./t_gfx_suspend
++	DM_NVN_SUB_AHEAD=1 ./t_gfx_suspend
+ 
+ t_compressed_copy: $(OBJ_DIR)/t/t_compressed_copy.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_gfx_suspend.c b/dm/gfx/tests/t_gfx_suspend.c
+index 5c1bbe5..63fe1cb 100644
+--- a/dm/gfx/tests/t_gfx_suspend.c
++++ b/dm/gfx/tests/t_gfx_suspend.c
+@@ -41,6 +41,8 @@ uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // t
+ static dispatch_semaphore_t preparing, second_waiting, finish_prepare, prepared, suspended, returned, committed;
+ static __thread int second_submit;
+ static _Atomic int prepares, commits, drains;
++static _Atomic int hold_exec;
++static dispatch_semaphore_t exec_held, exec_release;
+ static _Atomic int hold_suspend;
+ static dispatch_semaphore_t drain_started, drain_release, archive_started, archive_release;
+ static int inflight_in_prepare, host_work_in_prepare, inflight_at_serial_wait, host_work_at_serial_wait;
+@@ -67,7 +69,12 @@ uint64_t test_sub_commit(void) { atomic_fetch_add(&commits, 1); dispatch_semapho
+ void test_queue_activate(uint64_t serial) { (void)serial; }
+ void test_queue_origin(int on) { (void)on; }
+ void test_exec_rest(const uint64_t *handles, int count) { (void)handles; (void)count; }
+-void test_exec(const uint8_t *commands) { (void)commands; }
++void test_exec(const uint8_t *commands) {
++    (void)commands;
++    if (!atomic_exchange(&hold_exec, 0)) return;
++    dispatch_semaphore_signal(exec_held);
++    dispatch_semaphore_wait(exec_release, DISPATCH_TIME_FOREVER);
++}
+ void test_set_frame(uint64_t frame) { (void)frame; }
+ void test_drain(void) {
+     atomic_fetch_add(&drains, 1);
+@@ -104,6 +111,7 @@ static int reached(dispatch_semaphore_t semaphore, const char *name) {
+ }
+ 
+ int main(void) {
++    const char *mode = getenv("DM_NVN_SUB_AHEAD"); int ahead = mode && *mode == '1';   // both ways: check_t_gfx_suspend
+     preparing = dispatch_semaphore_create(0); second_waiting = dispatch_semaphore_create(0);
+     finish_prepare = dispatch_semaphore_create(0); prepared = dispatch_semaphore_create(0);
+     suspended = dispatch_semaphore_create(0); returned = dispatch_semaphore_create(0);
+@@ -197,6 +205,27 @@ int main(void) {
+     if (!reached(committed, "the drain worker resumes work for the pending foreground request")) return 1;
+     dispatch_semaphore_signal(archive_release);
+     h_nvnQueueFinish(&queues[0]);
++
++    // A batch in replay holds the submit lock: a later submission must not wait for it, and must not join it either (the batch looks at the game's memory once).
++    exec_held = dispatch_semaphore_create(0); exec_release = dispatch_semaphore_create(0);
++    int before = atomic_load(&commits);
++    nvn_queue_test_hold(1);
++    NVNcommandHandle handle = (uintptr_t)&work_list;
++    h_nvnQueueSubmitCommands(&queues[0], 1, &handle); h_nvnQueueSubmitCommands(&queues[0], 1, &handle);
++    nvn_queue_test_hold(0);
++    h_nvnQueueFinish(&queues[0]);
++    CHECK("submissions queued before the replay starts share one batch", atomic_load(&commits) == before + 1);
++    while (!dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW)) {}
++    atomic_store(&hold_exec, 1);
++    h_nvnQueueSubmitCommands(&queues[0], 1, &handle);
++    if (!reached(exec_held, "a batch is being replayed")) return 1;
++    pthread_create(&second, NULL, submit, NULL);
++    if (ahead) { if (!reached(returned, "a submission returns while the replay holds the submit lock")) return 1; }
++    else CHECK("a submission waits for the batch being replayed", dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0);
++    dispatch_semaphore_signal(exec_release);
++    pthread_join(second, NULL);
++    h_nvnQueueFinish(&queues[0]);
++    CHECK("a submission registered during a batch is not replayed in it", atomic_load(&commits) == before + 3);
+     h_nvnQueueFinalize(&queues[0]); h_nvnQueueFinalize(&queues[1]);
+     printf("graphics suspend: %d checks, %d failed\n", checks, failures);
+     return failures != 0;
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+index dc97f8a..dfba5ff 100644
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -319,6 +319,7 @@ DM_NVN_SLICE_MRT	switch	`0` slice-merges only passes into one colour target of a
+ DM_NVN_SNAPRAW	diagnostic	`=1` makes `DM_NVN_TEXDUMP` also save each target's raw bytes, with a text header line, since converting an HDR target to an 8-bit image truncates
+ DM_NVN_SPARSE_TILES	switch	`0` makes a sparse texture of 64 MB or more whole, as before; by default it is a Metal placement sparse texture with only the mapped tiles backed
+ DM_NVN_STALE_FLOAT	switch	`1` fills a new floating-point texture in a `CPU_NO_ACCESS` pool from its storage as it is, NaN and infinity included; by default storage with any non-finite float element starts the texture from zeros (`storage_has_nonfinite` in `nvn_mtl.m`)
++DM_NVN_SUB_AHEAD	switch	`1` lets a streamed submission register its job without waiting for the batch the replay is working on (`nvn_queue.inc`); a batch then takes only the submissions registered before it started. By default a submission waits for that batch, which also keeps the game from running far ahead of the replay. For games that submit many times a frame.
+ DM_NVN_SUB_IDLE_FB	diagnostic	`1` holds submissions while the commit feedback's count of command buffers still running is above zero, as the first version did (with `DM_NVN_ENC_THREAD` and `DM_NVN_SUB_MERGE` on; by default the encode thread reads whether the GPU has run out of its work from an event it signals after each of its commits, which the GPU writes as it gets there, before the feedback runs); `ab` alternates with the `DM_AB` phases, to measure it
+ DM_NVN_SUB_MERGE	switch	`0` commits every submission in a command buffer of its own again (with `DM_NVN_ENC_THREAD`; by default a submission that ends while the GPU still runs an earlier command buffer is held, and the held ones are committed together when the GPU or the recorded work runs out, or before anything else goes to the queue); `ab` alternates with the `DM_AB` phases, to measure it
+ DM_NVN_SUB_STREAM	switch	By default replay can start at the first completed wait or fence boundary while the submit thread copies the remaining commands. `0` copies the whole submission first. `ab` alternates with `DM_AB`. Frame capture uses the whole-submission path.
+diff --git a/docs/reference/nvn-objects.md b/docs/reference/nvn-objects.md
+index b46b764..2f28d9a 100644
+--- a/docs/reference/nvn-objects.md
++++ b/docs/reference/nvn-objects.md
+@@ -728,7 +728,7 @@ Games read this count as a position in their own command memory and size their h
+ 
+ - **Symptom:** `FATAL submit re-entered` in the first frames.
+ - **Cause:** the game initializes two NVN queues and submits on both from two threads, while the Metal replay keeps one command buffer for the submission in progress.
+-- **Fix:** ready queue continuations replay under one lock (`g_sub_mu` in `hle_nvn.c`); submission copies its command stream and descriptors under the same lock. Queue dependencies determine which continuation can run ([GPU event waits](#gpu-event-waits-order-work-across-queues)). Replay takes the lock before the graphics gate ([Going to the background during the prepare step](#going-to-the-background-during-the-prepare-step)).
++- **Fix:** ready queue continuations replay under one lock (`g_sub_mu` in `hle_nvn.c`); submission registers its job under the same lock (`DM_NVN_SUB_AHEAD=1`: under the queue's own lock only, once the first one has prepared). Queue dependencies determine which continuation can run ([GPU event waits](#gpu-event-waits-order-work-across-queues)). Replay takes the lock before the graphics gate ([Going to the background during the prepare step](#going-to-the-background-during-the-prepare-step)).
+ - **Found on:** [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md).
+ 
+ ### Going to the background during the prepare step

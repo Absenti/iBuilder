@@ -1,0 +1,12 @@
+# iBuilderNX (Claude) 2026-12-24: Plants vs. Zombies: hidden surfaces are no longer coloured (shader_first_sample_kill drop); its shaders are redone once
+diff --git a/dm/games/0100C56010FD8000/game.tsv b/dm/games/0100C56010FD8000/game.tsv
+--- a/dm/games/0100C56010FD8000/game.tsv
++++ b/dm/games/0100C56010FD8000/game.tsv
+@@ -26,4 +26,7 @@
+ 
+ depth_mode	zero
+ shader_groups	/Data/=data /Patch/=patch
++# iBuilderNX: 85 % of this game's pixel shaders start with "if sample 0 is not covered, discard". The GPU must then keep the depth test of the whole pass for after the shader, and what is
++# hidden is coloured all the same. Without that line 8 to 9 % of a frame's GPU time is saved in a heavy scene (Mac); about 1 % of the pixels, on triangle edges, change slightly.
++shader_first_sample_kill	drop
+ shader_note	Plants vs. Zombies: Battle for Neighborville shaders

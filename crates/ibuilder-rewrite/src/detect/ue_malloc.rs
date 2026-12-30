@@ -32,6 +32,11 @@ fn alloc_slots(slot: i64) -> Option<(i64, i64)> {
 }
 const TLS_SET_ALLOC: &str = "_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE";
 const RET: u32 = 0xD65F03C0;
+/// `ret`, `retaa`, `retab` (pointer authentication; `ue_malloc.py::RETS`).
+#[inline]
+fn is_ret(w: u32) -> bool {
+    matches!(w, RET | 0xD65F0BFF | 0xD65F0FFF)
+}
 const TYPE_NAME: &[u8] = b"14FMallocBinned3\0";
 
 pub struct Found {
@@ -74,7 +79,7 @@ fn publication(
     let w = |a: i64| word(img, a);
     let end = (ctor..text_end.min(ctor + 0x1000))
         .step_by(4)
-        .find(|&p| w(p) == RET)?;
+        .find(|&p| is_ret(w(p)))?;
     // The object is copied from x0 to a callee-saved register in the prologue.
     let saved: BTreeSet<u32> = (ctor..end.min(ctor + 64))
         .step_by(4)
@@ -325,11 +330,15 @@ pub fn find_malloc(
             if (w >> 10) & 0xFFF == lo {
                 let (n, d) = ((w >> 5) & 31, w & 31);
                 let ai = a as i64;
+                // the str of the vtable's address comes within 128 bytes of its add, before any return (ret, retaa, retab)
+                let str_vt = 0xF9000000 | d;
                 if (((ai - 32).max(0))..ai).step_by(4).any(|p| {
                     is_adrp_rd(word(img, p), n) && adrp_page(word(img, p), p) == (vt & !0xFFF)
-                }) && (ai + 4..text_end.min(ai + 48))
+                }) && (ai + 4..text_end.min(ai + 128))
                     .step_by(4)
-                    .any(|q| word(img, q) & 0xFFFFFC1F == (0xF9000000 | d))
+                    .map(|q| word(img, q))
+                    .find(|&w| w & 0xFFFFFC1F == str_vt || is_ret(w))
+                    .is_some_and(|w| w & 0xFFFFFC1F == str_vt)
                 {
                     let start = bl
                         .keys()
@@ -339,7 +348,7 @@ pub fn find_malloc(
                         .max()
                         .copied();
                     match start {
-                        Some(start) if !(start..ai).step_by(4).any(|q| word(img, q) == RET) => {
+                        Some(start) if !(start..ai).step_by(4).any(|q| is_ret(word(img, q))) => {
                             if !dtors.contains(&start) {
                                 ctors.insert(start);
                             }
@@ -518,7 +527,7 @@ pub fn tls_virtual_calls(img: &[u8], text_end: i64, calls: &[i64], slot: i64) ->
                 }
                 break;
             }
-            if w == RET || (w & 0xFFFF_FC1F) == 0xD61F_0000 {
+            if is_ret(w) || (w & 0xFFFF_FC1F) == 0xD61F_0000 {
                 break;
             }
             track_addr(w, p, &mut post);
@@ -545,7 +554,7 @@ pub fn tls_virtual_calls(img: &[u8], text_end: i64, calls: &[i64], slot: i64) ->
                     }
                     break;
                 }
-                if w == RET || (w & 0xFFFF_FC1F) == 0xD61F_0000 || w == 0 {
+                if is_ret(w) || (w & 0xFFFF_FC1F) == 0xD61F_0000 || w == 0 {
                     break;
                 }
                 track_addr(w, p, &mut st);

@@ -1,0 +1,98 @@
+# 1052-host-audio-a-promoted-block-is-published-before-it-leaves-the-queue
+#
+# Ours (Gemini audit 2).
+# au_promote_pending replaced q[i] before publishing the block in rel[]: ContainsAudioOutBuffer could miss it for a moment.
+# Test: t_audio_promote
+#
+diff --git a/dm/host/hle_audio.c b/dm/host/hle_audio.c
+index d346d61..3e0289e 100644
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -209,6 +209,9 @@ static inline uint8_t *aout_buf_data(const aout_buf *b) {
+ 
+ // Copy any guest-owned blocks currently sitting in q[] into host-owned slots and return the guest descriptors
+ // so a 4 x 240-frame producer can refill up to target_bytes before the next large render callback.
++#ifdef DM_TEST_HOOKS
++void (*dm_test_au_promoted)(void);   // t_audio_promote: right after a queued block was replaced by the host's copy
++#endif
+ static void au_promote_pending(aout *a) {
+     int released = 0;
+     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
+@@ -225,13 +228,16 @@ static void au_promote_pending(aout *a) {
+         uint8_t *dst_pcm = a->owned_pcm + (size_t)slot * slot_cap;
+         if (rem) memcpy(dst_pcm, aout_buf_data(b) + off, (size_t)rem);
+         a->owned_buf[slot] = (aout_buf){.ptr = dst_pcm, .cap = slot_cap, .size = rem};
+-        a->q[i & (QMAX - 1)] = &a->owned_buf[slot];
+-        if (i == qh) a->pos = 0;
+         uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
+         uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);
+         if (rw - rr == RELMAX) die("AudioOut released queue overflow");
+         a->rel[rw & (RELMAX - 1)] = b;
+         atomic_store_explicit(&a->rel_tail, rw + 1, memory_order_release);
++        __atomic_store_n(&a->q[i & (QMAX - 1)], &a->owned_buf[slot], __ATOMIC_RELEASE);   // after rel: h_au_Contains finds the block in one of the two
++#ifdef DM_TEST_HOOKS
++        if (dm_test_au_promoted) dm_test_au_promoted();
++#endif
++        if (i == qh) a->pos = 0;
+         atomic_fetch_sub_explicit(&a->guest_in_q, 1, memory_order_release);
+         released = 1;
+     }
+@@ -1316,7 +1322,7 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
+ // The SDK queries its audout session: the output has a descriptor until the game reclaims it. Here it is pending, played, or given back early (au_append). The pending queue is searched
+ // first: a block played meanwhile is published in rel before it leaves q
+ static bool au_ring_has(aout_buf *const *ring, uint32_t i, uint32_t end, const aout_buf *b) {
+-    while (i != end && ring[i & (QMAX - 1)] != b) i++;
++    while (i != end && __atomic_load_n(&ring[i & (QMAX - 1)], __ATOMIC_ACQUIRE) != b) i++;
+     return i != end;
+ }
+ HLE_FORCE("_ZN2nn5audio22ContainsAudioOutBufferEPKNS0_8AudioOutEPKNS0_14AudioOutBufferE", "whether the output still owns this descriptor", bool, h_au_Contains, const void *g, const aout_buf *b) {
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 2ce16af..46edf81 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -845,3 +845,10 @@ check_t_wfet_wg: $(B)/t_wfet_wg $(B)/t_wfet_wg_arc
+ 	DM_WFET=0 DM_FRAME_WG=0 $(B)/t_wfet_wg
+ 	DM_WFET=1 DM_FRAME_WG=1 $(B)/t_wfet_wg_arc
+ 	DM_WFET=0 DM_FRAME_WG=0 $(B)/t_wfet_wg_arc
++
++# Gemini audit 2 (1052)
++$(B)/t_audio_promote: t_audio_promote.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -Wno-unused-function -DDM_TEST_HOOKS -I.. $(GINC) -o $@ t_audio_promote.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
++run: $(B)/t_audio_promote
++run-audio-promote: $(B)/t_audio_promote
++	$(B)/t_audio_promote
+diff --git a/dm/host/tests/t_audio_promote.c b/dm/host/tests/t_audio_promote.c
+new file mode 100644
+index 0000000..e262e51
+--- /dev/null
++++ b/dm/host/tests/t_audio_promote.c
+@@ -0,0 +1,29 @@
++// 1052: while au_promote_pending swaps a guest block for the host's copy, the block stays visible: in q[] or already published in rel[] (ContainsAudioOutBuffer reads q then rel)
++#include "../hle_audio.c"
++__thread _Atomic int dm_host_work;
++uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++void *objmap_get(const void *k) { (void)k; return NULL; }
++void objmap_put(const void *k, void *v) { (void)k; (void)v; }
++void *objmap_del(const void *k) { (void)k; return NULL; }
++void hle_signal_system_event(void *g) { (void)g; }
++int hle_signal_bound_system_event(void *g) { (void)g; return 1; }
++void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
++void hle_destroy_system_event(void *g) { (void)g; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
++void dm_host_helper_qos(qos_class_t q) { (void)q; }
++void dm_audio_device_changed(void) {}
++static aout g_a; static aout_buf g_b; static int g_seen = -1;
++static void look(void) {
++    g_seen = au_ring_has(g_a.q, atomic_load(&g_a.q_head), atomic_load(&g_a.q_tail), &g_b) || au_ring_has(g_a.rel, atomic_load(&g_a.rel_head), atomic_load(&g_a.rel_tail), &g_b);
++}
++int main(void) {
++    static uint8_t pcm[64];
++    g_a.ch = 2; g_a.owned_pcm = calloc(OWNED_N, (size_t)OWNED_MAX_FRAMES * 4);
++    g_b = (aout_buf){.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
++    g_a.q[0] = &g_b; atomic_store(&g_a.q_tail, 1); atomic_store(&g_a.guest_in_q, 1);
++    dm_test_au_promoted = look;
++    au_promote_pending(&g_a);
++    int ok = g_seen == 1 && g_a.q[0] != &g_b && g_a.rel[0] == &g_b && atomic_load(&g_a.rel_tail) == 1;
++    printf("t_audio_promote: %s (the block was %s during the swap)\n", ok ? "passed" : "FAILED", g_seen == 1 ? "visible" : "not found"); return !ok;
++}

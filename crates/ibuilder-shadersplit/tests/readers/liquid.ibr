@@ -1,0 +1,36 @@
+ibr 1
+# three files: rows in .idx, names in .str, members in .dat
+reader liquid 1 "Liquid Engine (Frostpunk)"
+match ext ".idx" and magic 0 "\x00\x05\x02"
+beside names ".str"
+beside data ".dat"
+
+let count = u32(file, 3)
+need u32(file, 7) == 0 && len(file) == 11 + 29 * count, "not such an index"
+need names[..11] == file[..11], "the names are not this index's"
+for i in 0..count {
+    let row = file[11 + 29 * i..+29]
+    let stored = u64(row, 4)
+    let size = u64(row, 12)
+    let packed = row[28]
+    need packed <= 1 && (packed || stored == size), "invalid row"
+    let d = data[u64(row, 20)..+stored]
+    if size < 36 { continue }
+    let head = clip(d, 0, 4)
+    if packed { head = unpack_head("zstd", clip(d, 0, 0x21000), 4) }
+    if head != "\x60\x56\xbe\xcd" { continue }
+    if packed { d = unpack("zstd", d, size) }
+    let code = u32(d, 28)
+    let ctl = u32(d, 32)
+    need u32(d, 4) == 4 && u32(d, 24) == code + ctl + 8, "a version this reader does not know"
+    shader d[36 + code..+ctl], d[36..+code] as f"/{name(u32(row, 0))}#LIQUID@0x24"
+}
+
+fn name(key: int) -> bytes {
+    let p = 11
+    for i in 0..u32(names, 3) {
+        if u32(names, p) == key { return names[p + 8..+u32(names, p + 4)] }
+        p = p + 8 + u32(names, p + 4)
+    }
+    return f"{key:08x}"
+}

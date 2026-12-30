@@ -1,6 +1,5 @@
-//! The kernel's memory numbers: `task_info` (MACH_TASK_BASIC_INFO: resident and its high-water mark; TASK_VM_INFO: `phys_footprint`), `getrusage` (peak RSS),
-//! `os_proc_available_memory()` (iOS only) and `malloc_zone_pressure_relief`. All three numbers are the kernel's own, not ours (docs/MEMORY.md).
-//! Port of `mem_now`, `gameapp_available`, `gameapp_memline`, `py_mem`, `py_trim`, `py_address_space` of `gameapp_shim.c`.
+//! The kernel's memory numbers: `task_info` (resident and its high-water mark, `phys_footprint`), `getrusage` (peak RSS), `os_proc_available_memory()` (iOS
+//! only) and `malloc_zone_pressure_relief` (docs/MEMORY.md). Port of the memory functions of `gameapp_shim.c`.
 
 use crate::memory::{AddressSpace, MemInfo, MemSource};
 use crate::util::MIB;

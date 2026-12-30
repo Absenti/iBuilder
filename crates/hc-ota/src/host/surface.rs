@@ -1,11 +1,6 @@
-//! Ce que l'app demande au moteur, confronté à ce qu'un moteur précis exporte vraiment.
-//!
-//! Le contrat est `contracts/host-surface.tsv` (vérifié contre le dépôt par `scripts/gate-host-surface.sh`), embarqué ici à la
-//! compilation : l'app n'a pas besoin du fichier. [`report`] prend les exports d'une dylib (lus par [`super::macho::inspect`], sans
-//! `dlopen`, donc avant même de lancer un jeu) et rend, symbole par symbole, s'il est exporté.
-//!
-//! « Exporté » ne veut pas dire « marche » : un moteur peut exporter un symbole dont le corps ne fait rien (`dm_opmode` est un
-//! `return 1` dans un des patchs). Le rapport ne dit donc que ce qu'il sait : présent ou absent dans l'arbre d'exports.
+//! Ce que l'app demande au moteur (`contracts/host-surface.tsv`, vérifié par `scripts/gate-host-surface.sh` et embarqué ici à la
+//! compilation), confronté aux exports d'une dylib ([`super::macho::inspect`], sans `dlopen`). « Exporté » ne veut pas dire «
+//! marche »: un symbole peut avoir un corps qui ne fait rien.
 
 use std::collections::BTreeSet;
 

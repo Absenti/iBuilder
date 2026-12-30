@@ -91,6 +91,19 @@ int main(void)
         free(o); free(e);
     }
 
+    puts("8. the tessellation flags of vk_shaders.py are taken (a flag that is not known is refused with exit code 2)");
+    {
+        const char *argv_tess[] = { "spirv-cross", "in.spv", "--msl", "--msl-multi-patch-workgroup", "--msl-raw-buffer-tese-input", "--msl-vertex-for-tessellation" };
+        args_t a; sbuf se = { 0 };
+        rc = 0;
+        int stop = spvc_parse_args(6, argv_tess, &a, &se, &rc);
+        CHECK(!stop && a.msl_multi_patch && a.msl_raw_tese && a.msl_vertex_tess, "rc %d: %s", rc, se.p ? se.p : "");
+        const char *argv_bad[] = { "spirv-cross", "in.spv", "--msl-multi-patch" };
+        stop = spvc_parse_args(3, argv_bad, &a, &se, &rc);
+        CHECK(stop && rc == 2, "an unknown flag: rc %d", rc);
+        free(se.p);
+    }
+
     printf("%s (%d failures)\n", g_bad ? "FAILED" : "ALL OK", g_bad);
     return g_bad != 0;
 }

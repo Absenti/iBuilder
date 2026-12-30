@@ -110,6 +110,69 @@ fn ops() -> &'static HyperFsOps {
     unsafe { &*(ibuilder_ffi::direct::ibuilder_hyper_fs_ops() as *const HyperFsOps) }
 }
 
+/// The smallest `.nup`: one package with one RomFS file, `a.bin`, stored as an LZ4B file of one block that was not worth compressing.
+fn nup_with_a_compressed_file(data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let names = b"exefsromfsmaina.bin";
+    // (name's place and length, first child slot, children): the root, exefs, romfs; then the slots: folders by number, files after them
+    let folders = [[0u32, 0, 0, 2], [0, 5, 2, 1], [5, 5, 3, 1]];
+    let slots = [1u32, 2, 3, 4];
+    let pool = 0x30 + 0x40 + 0x18 * 3 + 0x50 * 2 + 4 * slots.len();
+    let blob = (0x80 + pool + names.len()).next_multiple_of(16);
+    let mut stored = b"LZ4B".to_vec();
+    for n in [12u32, 1, 0] {
+        stored.extend(n.to_le_bytes());
+    }
+    for n in [32, 32 + data.len() as u64] {
+        stored.extend(n.to_le_bytes());
+    }
+    stored.extend_from_slice(data);
+    let mut toc = b"TOC\x01".to_vec();
+    toc.extend(1u32.to_le_bytes());
+    for n in [3, 2, pool as u64, names.len() as u64, 0] {
+        toc.extend(n.to_le_bytes());
+    }
+    toc.extend(0x0400_0000_0000_4000u64.to_le_bytes());
+    for n in [0u32, 1, 2, 0, 0] {
+        toc.extend(n.to_le_bytes());
+    }
+    toc.resize(0x30 + 0x40, 0);
+    for f in folders {
+        toc.extend(f.iter().flat_map(|n| n.to_le_bytes()));
+        toc.extend([0; 8]);
+    }
+    let a = blob as u64 + 16;
+    for (name, len, content, at, size, codec) in [
+        (10u32, 4u32, &b"m"[..], blob as u64, 1u64, 0u8),
+        (14, 5, data, a, stored.len() as u64, 2),
+    ] {
+        toc.extend(name.to_le_bytes());
+        toc.extend(len.to_le_bytes());
+        for n in [content.len() as u64, at, size] {
+            toc.extend(n.to_le_bytes());
+        }
+        toc.extend_from_slice(&Sha256::digest(content));
+        toc.push(codec);
+        toc.resize(toc.len() + 0x50 - 65, 0);
+    }
+    toc.extend(slots.iter().flat_map(|n| n.to_le_bytes()));
+    toc.extend_from_slice(names);
+    let mut out = b"NUP\x01\x80\0\0\0".to_vec();
+    out.extend(0x80u64.to_le_bytes());
+    out.extend((toc.len() as u64).to_le_bytes());
+    out.extend_from_slice(&Sha256::digest(&toc));
+    out.extend((blob as u64).to_le_bytes());
+    out.extend((a + stored.len() as u64).to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.resize(0x80, 0);
+    out.extend(toc);
+    out.resize(blob, 0);
+    out.push(b'm');
+    out.resize(a as usize, 0);
+    out.extend(stored);
+    out
+}
+
 /// The patched host's sequence, on a synthetic container: write the descriptor through the C ABI,
 /// open the sidecar, read every file of the RomFS through the bounce, close; and the refusals.
 #[test]
@@ -142,7 +205,54 @@ fn the_seam_serves_a_synthetic_nsp_like_its_extraction() {
         o.romfs_close.unwrap(),
     );
 
-    // no keys yet: the writer and the seam both refuse, by name
+    // no keys yet: a .nup that stores a file compressed needs none, and its image is read through the same table
+    let data: Vec<u8> = (0..3000u32).map(|i| (i * 7 / 3) as u8).collect();
+    let nup = root.join("games/game.nup");
+    std::fs::write(&nup, nup_with_a_compressed_file(&data)).unwrap();
+    let container = ibuilder_nup::Nup::open(&nup).unwrap();
+    let options = ibuilder_nup::Options {
+        romfs_source: true,
+        ..Default::default()
+    };
+    let img = root.join("extract/nup.img");
+    ibuilder_nup::extract::pack(&container, 2, &img, &options).unwrap();
+    let src = c(&root.join("extract/nup.img.src").to_string_lossy());
+    let mut size = 0u64;
+    let h: c_int = unsafe { open(std::ptr::null(), src.as_ptr(), &mut size) };
+    assert!(h >= 1, "{h}");
+    assert_eq!(size, 32 + data.len() as u64);
+    let mut got = vec![0u8; data.len() + 9];
+    let r = unsafe { read(h, 32, got.as_mut_ptr() as *mut c_void, got.len()) };
+    assert_eq!((r, &got[..data.len()]), (data.len() as isize, &data[..]));
+    assert_eq!(
+        ibuilder_ffi::direct::ibuilder_direct_trim_cache(0),
+        data.len() as u64
+    );
+    unsafe { close(h) };
+    // the export names its container, as any other .nup's
+    let mut names = vec![0 as c_char; 256];
+    let docs = c(&root.to_string_lossy());
+    let n = unsafe {
+        ibuilder_ffi::export::ibuilder_image_containers(
+            docs.as_ptr(),
+            src.as_ptr(),
+            names.as_mut_ptr(),
+            256,
+        )
+    };
+    let text = unsafe { std::ffi::CStr::from_ptr(names.as_ptr()) };
+    assert_eq!((n, text.to_str()), (15, Ok("games/game.nup\n")));
+    // and whether the file there is the one the image was written for
+    let fits =
+        |src: *const c_char| unsafe { ibuilder_ffi::export::ibuilder_nup_fits(docs.as_ptr(), src) };
+    assert_eq!(fits(src.as_ptr()), 0);
+    std::fs::write(&nup, nup_with_a_compressed_file(&data[1..])).unwrap();
+    assert_eq!(fits(src.as_ptr()), ibuilder_ffi::E_NUP);
+    std::fs::remove_file(&nup).unwrap();
+    assert_eq!(fits(src.as_ptr()), ibuilder_ffi::E_NUP);
+    assert_eq!(fits(std::ptr::null()), ibuilder_ffi::E_BAD_ARG);
+
+    // the writer and the seam both refuse a .nsp, by name
     let mut msg = vec![0 as c_char; 1024];
     let rc = unsafe {
         ibuilder_ffi::direct::ibuilder_direct_write(

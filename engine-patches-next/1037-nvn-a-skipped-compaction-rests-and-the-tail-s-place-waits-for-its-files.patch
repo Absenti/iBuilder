@@ -1,0 +1,200 @@
+# 1037-nvn-a-skipped-compaction-rests-and-the-tail-s-place-waits-for-its-files
+#
+# Ours. Points C2-24-1 and C2-24-3.
+#
+# C2-24-1. Defect. A start that compacts the archive builds every line of the lists before the first frame. A player who skipped it kept the old files, and only a stalled compile counted as a cut, so the
+# next start compacted again, behind the same long bar, for as long as it was skipped. And a skip that fell between two lists (warm_keys.bin's walk) did not mark the compaction as cut at all: the
+# second list's bases had not been captured again, and the old files that held them were removed.
+# Change. The player's skip counts as a cut (compact-cuts): one alone changes nothing, two in a row leave the files alone for eight starts. Between two lists it also keeps the old files.
+#
+# C2-24-3. Defect. The prewarm tail wrote its place in the seed list as soon as it had built the lines, and at its end whatever had become of their files: after the app was ended by iOS, or with a full
+# disk, those lines were taken for done and compiled at the draw until the next compaction.
+# Change. The rule of the pairs' position (pre_behind_done): a place is written once every period that may hold what it covers is finished and none was dropped. The check is made as each period ends
+# (arch_finish_epoch), so no thread waits for a write. The MTLDevice path has no periods: as before.
+#
+# C2-24-2 (the lines a skip leaves, built behind the game) is not in this patch.
+#
+# Tests: t_pso_behind, part 5b (9 of its checks fail without this), t_pso_tail_resume.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -21642,6 +21642,7 @@ static int pso4_on(void) {
+ static NSString *arch_compact_stamp(void) { return [arch_os_build() stringByAppendingString:@"capture\toriginal-functions-v1\n"]; }
+ // A pipeline Metal always takes longer over than the stall limit cuts every compaction short: the old files stay, so each start would compact again, and a compacting start builds the
+ // whole list before the first frame. After PSO_COMPACT_CUTS in a row the files are left as they are for PSO_COMPACT_REST starts, then one start tries again (a phone that was only hot).
++// 1037: a player who skips it cuts it too: else each start compacted again, behind the same long bar, for as long as it was skipped
+ // `compact-cuts` holds the count for this system build: the cuts, then the starts that rested; a compaction that ends removes it. A process that ends is no cut (warm_prepare_run)
+ enum { PSO_COMPACT_CUTS = 2, PSO_COMPACT_REST = 8 };
+ static int g_compact_cuts;   // the count as this start found it (arch_compact_allowed): a start of several lists cut short counts once
+@@ -21655,7 +21656,7 @@ static int arch_compact_rests(void) {
+     g_compact_cuts = [s hasPrefix:head] ? [s substringFromIndex:head.length].intValue : 0;
+     if (g_compact_cuts < PSO_COMPACT_CUTS || g_compact_cuts >= PSO_COMPACT_CUTS + PSO_COMPACT_REST) return 0;
+     arch_compact_cuts_save(g_compact_cuts + 1);
+-    MLOG("pipeline archive: %d compactions in a row were cut short by a stalled compile: the files are left as they are for %d more starts", PSO_COMPACT_CUTS, PSO_COMPACT_CUTS + PSO_COMPACT_REST - g_compact_cuts - 1);
++    MLOG("pipeline archive: %d compactions in a row were cut short: the files are left as they are for %d more starts", PSO_COMPACT_CUTS, PSO_COMPACT_CUTS + PSO_COMPACT_REST - g_compact_cuts - 1);
+     return 1;
+ }
+ static int arch_compact_allowed(void) {
+@@ -23693,8 +23694,9 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
+ // Writes one or a wave of completed flush periods as the next archive file(s), on g_arch_q once every compile in each period has returned
+ static void arch_compact_finish(void); static void arch_adopt_files(int prebuilt_only);
+ static _Atomic uint64_t g_arch_handed, g_arch_finished;   // periods handed over, and those of them written or dropped since: equal, everything captured before the last hand-over is on the disk or was dropped (0995)
++static void warm_tail_keep(long at, int whole);
+ static void arch_finish_epoch(ArchEpoch *ep) {
+-    atomic_fetch_add(&g_arch_finished, 1);
++    atomic_fetch_add(&g_arch_finished, 1); warm_tail_keep(0, 0);
+     if (ep->compacting && atomic_fetch_sub(&g_compact_periods, 1) == 1 && atomic_load(&g_compact_closed)) arch_compact_finish();   // the compaction's last period to be written
+     dispatch_group_leave(g_arch_pending);
+ }
+@@ -26742,7 +26744,7 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+     }
+     if (g_compact_enabled && (atomic_load(&st->detached) || prog->cut || warm_task_abort(NULL))) {
+         atomic_store(&g_compact_bad, 1);
+-        if (stalled && !warm_task_abort(NULL)) arch_compact_cut();   // by a stalled compile; 0995: the player's skip is none
++        if ((stalled || atomic_load(&g_prepare_skip)) && !warm_task_abort(NULL)) arch_compact_cut();   // by a stalled compile, or by the player
+     }
+     atomic_store(&g_warm_defer_on, 0);
+     warm_later_reset();
+@@ -27703,6 +27705,24 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+     NSString *tmp = [p stringByAppendingString:@".tmp"];
+     if ([t writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) rename(tmp.fileSystemRepresentation, p.fileSystemRepresentation);
+ }
++// 1037: the tail's place is kept only over pipelines that are in files written to the end, as the pairs' position is (pre_behind_done): it was written as soon as the tail had built them, so an app
++// that iOS ended, or a full disk, left lines taken for done that were compiled at the draw. at: where the walk is; cand: where it was with cand_h periods handed over: what it had captured is in
++// those or in the one under way then, so once a later one is handed over and all are finished it is written. Called again as each period ends (arch_finish_epoch, before anyone waiting for the
++// write goes on): no thread waits for one. After a dropped period the place stays: the next start walks from it and finds what is written. whole: the walk is over, only its end counts
++static struct { os_unfair_lock lock; int on; long cand, saved; uint64_t cand_h, disc0; } g_tail_at = {.lock = OS_UNFAIR_LOCK_INIT};
++static void warm_tail_keep_begin(long saved) {   // saved: the place in the file; < 0: no tail any more (the teardown)
++    os_unfair_lock_lock(&g_tail_at.lock); g_tail_at.on = saved >= 0; g_tail_at.cand = 0; g_tail_at.saved = saved; g_tail_at.cand_h = atomic_load(&g_arch_handed); g_tail_at.disc0 = atomic_load(&g_arch_discarded); os_unfair_lock_unlock(&g_tail_at.lock);
++}
++static void warm_tail_keep(long at, int whole) {
++    os_unfair_lock_lock(&g_tail_at.lock);
++    if (g_tail_at.on && !atomic_load(&g_gfx_teardown)) @autoreleasepool {
++        uint64_t f = atomic_load(&g_arch_finished), h = atomic_load(&g_arch_handed); long to = 0;   // finished first, both after at was read
++        if (f == h && atomic_load(&g_arch_discarded) == g_tail_at.disc0 && !atomic_load(&g_arch_cap_off)) to = !atomic_load(&g_arch_new) ? at ?: g_tail_at.cand : h > g_tail_at.cand_h ? g_tail_at.cand : 0;
++        if (at && (whole || h == g_tail_at.cand_h || f == h)) { g_tail_at.cand = at; g_tail_at.cand_h = h; }
++        if (to > g_tail_at.saved) { g_tail_at.saved = to; warm_tail_save(to); }
++    }
++    os_unfair_lock_unlock(&g_tail_at.lock);
++}
+ // The load boost: the game says that it shows a loading screen (nn::oe::SetCpuBoostMode FastLoad, hle_sdk16.c) and the tail gets more workers until it says that it is over. On the
+ // console that mode raises the CPU clock and drops the GPU's to a tenth, so no game stays in it while it draws a scene. What the tail builds then, the first frames after the load do
+ // not wait for: Plants vs. Zombies: Battle for Neighborville compiled for 24.6 s on its submit thread in its first 300 frames while two background workers did 123 of 1,845 tasks in 55 s.
+@@ -27772,6 +27792,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     if (bad_r || bad_h) MLOG("pipeline prewarm tail: %s=%s is not on / off: the default is used", bad_r ? "DM_PSO_TAIL_RESUME" : "DM_PSO_TAIL_HOT", getenv(bad_r ? "DM_PSO_TAIL_RESUME" : "DM_PSO_TAIL_HOT"));
+     int user_only = seed >= 0 && dm_flag_is(getenv("DM_PSO_PREPARE_TAIL"), "user");   // DM_PSO_PREPARE_TAIL=user: this device's rows only, none of the seed's (a memory-saving tail)
+     long skip_line = seed >= 0 && !user_only ? warm_tail_resume_line() : 0, skipping = 0, seed_end = 0, seed_tasks = 0;
++    warm_tail_keep_begin(skip_line);
+     if (user_only) { resume = 1; skip_line = LONG_MAX; }
+     for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src != seed) continue; seed_tasks++; if (t->line >= seed_end) seed_end = t->line + 1; if (resume && t->line < skip_line) skipping++; }
+     g_warm_tail_skipped = skipping > 0;
+@@ -27821,7 +27842,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             uint64_t now = bp_now(), last = atomic_load(&r->last);
+             if (now - last >= 60 * NSEC_PER_SEC && atomic_compare_exchange_strong(&r->last, &last, now)) {
+                 long at = warm_tail_position(r, tasks, seed, seed_end);
+-                if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
++                if (seed >= 0 && !user_only && at > skip_line) warm_tail_keep(at, 0);
+                 char per[160] = ""; size_t o = 0;
+                 for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }
+                 MLOG("pipeline prewarm tail: %ld of %ld tasks done, %ld of %ld lines, after %.0f s;%s", (long)atomic_load(&r->ran), n - from - skipping, (long)atomic_load(&g_warm_done) - head_lines, tail_lines, (now - t0) / 1e9, per);
+@@ -27847,18 +27868,18 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+         int mem_stop = atomic_load(&g_warm_budget_stop);
+         if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && mem_stop) {
+             // engine-patches-next/0584: stopped on memory: the position is where the walk got to (not the seed's end), so the next start builds what this one left out
+-            if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
++            if (seed >= 0 && !user_only && at > skip_line) warm_tail_keep(at, 1);
+             MLOG("pipeline prewarm tail: stopped on memory (%s) after %ld of %ld tasks, %.1f s: the rest is built at the next start or on demand", mem_stop == 1 ? "the OS's memory pressure" : "under the headroom floor",
+                  ran, n - from - skipping, (bp_now() - t0) / 1e9);
+             if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             warm_finish_ex(0, 0);   // not walked whole: no sweep of the archive
+         } else if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) {
+-            if (seed >= 0 && seed_end && !user_only) warm_tail_save(seed_end > at ? seed_end : at);   // the seed list walked to its end
++            if (seed >= 0 && seed_end && !user_only) warm_tail_keep(seed_end > at ? seed_end : at, 1);   // the seed list walked to its end: kept once warm_finish's flush is written
+             MLOG("pipeline prewarm tail: finished, %ld tasks (%ld lines) in %.1f s%s", ran, tail_lines, (bp_now() - t0) / 1e9, left_out ? " (the seed tasks earlier sessions walked left out)" : "");
+             if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             if (left_out) warm_finish_ex(0, 0); else warm_finish();
+         } else {
+-            if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
++            if (seed >= 0 && !user_only && at > skip_line) warm_tail_keep(at, 0);
+             MLOG("pipeline prewarm tail: stopped after %ld of %ld tasks, %.1f s (the process or the graphics are ending): the rest is built at the next start or on demand", ran, n - from - skipping, (bp_now() - t0) / 1e9);
+             if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             warm_dict_clear(); atomic_store(&g_warm_running, 0);
+@@ -28143,7 +28164,10 @@ static void warm_start_steps(void) {
+                 if (na_lines > 0) { warm_prepare_run(na_tasks, &prog); na_tasks = nil; }
+                 for (NSUInteger pi = 0; pi < scan_files.count; pi++) {
+                     if (atomic_load(&g_warm_stop)) break;
+-                    if (atomic_load(&g_prepare_skip)) { prog.cut = 1; atomic_store(&g_warm_prepare_cut, 1); break; }   // 0995: the lists left were not walked
++                    if (atomic_load(&g_prepare_skip)) {   // 0995: the lists left were not walked; 1037: nor their bases captured again: the old files stay
++                        prog.cut = 1; atomic_store(&g_warm_prepare_cut, 1); if (g_compact_enabled) { atomic_store(&g_compact_bad, 1); arch_compact_cut(); }
++                        break;
++                    }
+                     WarmScanFile *sf = scan_files[pi];
+                     uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz;
+                     uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -106,6 +106,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     dispatch_sync(res_commit_q(), ^{});
+     arch_flush_wait();
+     if (g_arch_q) dispatch_sync(g_arch_q, ^{});
++    warm_tail_keep_begin(-1);
+     g_arch_batch = nil; g_arch_ser_batch = ARCH_SER_BATCH;
+     atomic_store(&g_arch_batching, 0); atomic_store(&g_arch_flush_gen, 0);
+ 
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+--- a/dm/gfx/tests/t_pso_behind.m
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -9,7 +9,8 @@
+ //  - the player's skip (mtl_prepare_skip): during the pairs, and during the head of the lists with a compile that does not return, the start goes on within g_prepare_cut_ms;
+ //  - thermal state serious, a paused prewarm, a low memory floor: no pair is built until it is over; the system's memory warning ends the walk;
+ //  - a skip while the lists' compiles are sound (0.2 s each): the workers take no other line, those compiles are waited for, no write runs beside one, no period is dropped, and a compaction
+-//    it cuts short does not count as one a stalled compile cut; a write the first frame did not wait for is opened for this session's draws all the same;
++//    it cuts short, also between two lists, leaves the old files and counts as one a stalled compile cut: after two in a row the next starts leave the files alone (1037); a write the first frame did not wait for is opened for this session's draws all the same;
++//  - the prewarm tail's place in the seed list is written once its pipelines are in files, not before, and not over a period that was dropped (1037);
+ //  - a vertex shader another capture keeps: the pairs of the others are built, its own wait behind them, and the walk ends if it never comes free;
+ //  - an archive that is not this shader chain's (another's name, or none) is emptied by the first start and kept by the next, also where chain.tsv cannot be written; this chain's is left whole;
+ //  - a game that never stops asking: one of its compiles waits for one write, never for two;
+@@ -48,7 +49,7 @@ void svc_thread_dump(void) {}
+ static int until(int (^cond)(void), double seconds) { uint64_t t0 = bp_now(); while (!cond()) { if (bp_now() - t0 > seconds * 1e9) return 0; usleep(2000); } return 1; }
+ 
+ // the captures' compilers, made through the device: how many captures, how many side by side, each slowed, and held while hold is set
+-static _Atomic int g_caps, g_in, g_in_max, g_hold, g_held; static _Atomic useconds_t g_slow;
++static _Atomic int g_caps, g_in, g_in_max, g_hold, g_held; static _Atomic useconds_t g_slow; static _Atomic int g_skip_after;   // g_skip_after: the player skips as that capture returns
+ // the pixel shader "bad": both compilers refuse its pairs
+ static int is_bad(MTL4PipelineDescriptor *d) { MTL4FunctionDescriptor *f = [d isKindOfClass:MTL4RenderPipelineDescriptor.class] ? ((MTL4RenderPipelineDescriptor *)d).fragmentFunctionDescriptor : nil; return [f isKindOfClass:MTL4LibraryFunctionDescriptor.class] && [((MTL4LibraryFunctionDescriptor *)f).name isEqualToString:@"bad"]; }
+ static id refuse(NSError **e) { if (e) *e = [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey: @"refused"}]; return nil; }
+@@ -60,7 +61,7 @@ - (id)forwardingTargetForSelector:(SEL)s { return c; }
+     if (atomic_load(&g_slow)) usleep(atomic_load(&g_slow));
+     if (is_bad(d)) { atomic_fetch_sub(&g_in, 1); return refuse(e); }
+     if (atomic_load(&g_hold)) { atomic_fetch_add(&g_held, 1); while (atomic_load(&g_hold)) usleep(1000); atomic_fetch_sub(&g_held, 1); }
+-    id ps = [c newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; atomic_fetch_sub(&g_in, 1); return ps;
++    id ps = [c newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; atomic_fetch_sub(&g_in, 1); if (atomic_load(&g_skip_after) && atomic_load(&g_caps) == atomic_load(&g_skip_after)) (void)mtl_prepare_skip(); return ps;
+ }
+ @end
+ @interface PlainCompiler : NSObject { @public id<MTL4Compiler> c; } @end
+@@ -297,8 +298,22 @@ static void restart(int fresh) {
+         // the same during a compaction (10 files or more of a line or two): cut short, and not by a stalled compile
+         g_arch_period_max = ARCH_PERIOD_MAX; restart(0); NSSet *twelve = [NSSet setWithArray:files(@".mtl4a")]; atomic_store(&g_slow, 200000);
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&took, mtl_prepare_skip()); });
+-        (void)boot(); atomic_store(&g_slow, 0); EXPECT("skip, compaction: one was under way", 1, g_compact_enabled); EXPECT_TRUE("skip, compaction: cut short", atomic_load(&g_caps) < 12); EXPECT_TRUE("skip, compaction: not counted as a stalled one", slurp(@"compact-cuts") == nil);
++        (void)boot(); atomic_store(&g_slow, 0); EXPECT("skip, compaction: one was under way", 1, g_compact_enabled); EXPECT_TRUE("skip, compaction: cut short", atomic_load(&g_caps) < 12); EXPECT("skip, compaction: counted, as a stalled one is", 1, [slurp(@"compact-cuts") hasSuffix:@"cuts\t1\n"]);
+         (void)idle(10); arch_flush_wait(); EXPECT_TRUE("skip, compaction: the old files stay", [twelve isSubsetOfSet:[NSSet setWithArray:files(@".mtl4a")]]);
++        // 1037: skipped as the first of two lists ends, every line of it built: the second one's bases were not captured again, so the old files stay; the second cut in a row, and the next starts rest
++        {   NSString *u = @(getenv("DM_PSO_USER")), *man = [g_tables stringByAppendingPathComponent:@"pso_manifest.tsv"], *was = @(getenv("DM_PSO_MANIFEST")); NSArray *ls = [l componentsSeparatedByString:@"\n"]; NSSet *all = [NSSet setWithArray:files(@".mtl4a")];
++            put(u, [[[ls subarrayWithRange:NSMakeRange(0, 6)] componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]); put(man, [[[ls subarrayWithRange:NSMakeRange(6, 6)] componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]); unsetenv("DM_PSO_MANIFEST"); setenv("DM_PSO_PREPARE_THREADS", "1", 1);
++            restart(0); atomic_store(&g_skip_after, 6); (void)boot(); atomic_store(&g_skip_after, 0); (void)idle(10); arch_flush_wait(); EXPECT("skip between two lists: a compaction, the first list captured again", 6, g_compact_enabled * atomic_load(&g_caps)); EXPECT("skip between two lists: the old files stay", 1, [all isSubsetOfSet:[NSSet setWithArray:files(@".mtl4a")]]);
++            EXPECT("skip between two lists: the second cut", 1, [slurp(@"compact-cuts") hasSuffix:@"cuts\t2\n"]); restart(0); (void)boot(); (void)idle(10); EXPECT("two cuts in a row: the next start rests", 0, g_compact_enabled); EXPECT_LOG("... said", log_since(), "2 compactions in a row were cut short: the files are left as they are for 7 more starts"); EXPECT("... and builds nothing again", 0, atomic_load(&g_caps));
++            // 1037: the tail's place, while its file waits for a compile of the game; then a period that is dropped
++            g_arch_play_period = 100; setenv("DM_PSO_TAIL_QOS", "utility", 1);
++            put(u, @""); put(man, l); setenv("DM_PSO_PREPARE_PERCENT", "10", 1); NSString *place = [g_root stringByAppendingPathComponent:@"pso_tail.tsv"]; NSString *(^at)(void) = ^{ return [NSString stringWithContentsOfFile:place encoding:NSUTF8StringEncoding error:nil]; };
++            [NSFileManager.defaultManager removeItemAtPath:place error:nil]; restart(1); (void)log_since(); (void)boot(); plain_compile_begin(); __block NSMutableString *said = [NSMutableString string]; int (^over)(void) = ^{ return until(^{ [said appendString:log_since()]; return (int)[said containsString:@"pipeline prewarm tail: finished"]; }, 20); };
++            EXPECT("tail: walked to its end", 1, over()); usleep(200000); EXPECT("tail: its pipelines wait for their file", 1, atomic_load(&g_arch_handed) > atomic_load(&g_arch_finished)); EXPECT("tail: no place is kept yet", 1, at() == nil); plain_compile_end();
++            EXPECT("tail: kept once they are written", 1, until(^{ return (int)[at() containsString:@"next\t13\n"]; }, 10)); int m13; EXPECT("tail: with every line's pipeline in a file", 12, indexed(&m13));
++            [NSFileManager.defaultManager removeItemAtPath:place error:nil]; restart(1); (void)log_since(); [said setString:@""]; (void)boot(); plain_compile_begin(); EXPECT("tail, a dropped period: walked", 1, over()); usleep(200000); atomic_fetch_add(&g_arch_deaths, 1); plain_compile_end();
++            (void)until(^{ return (int)(atomic_load(&g_arch_handed) == atomic_load(&g_arch_finished)); }, 10); usleep(100000); EXPECT("tail, a dropped period: no place is kept", 1, at() == nil); int in = indexed(&m13); restart(0); (void)boot(); (void)until(^{ return (int)(at() != nil); }, 10); EXPECT("tail, a dropped period: the next start builds what was lost", 12 - in, atomic_load(&g_caps)); EXPECT("... and keeps the end", 1, [at() containsString:@"next\t13\n"]);
++            g_arch_play_period = 5; unsetenv("DM_PSO_TAIL_QOS"); unsetenv("DM_PSO_PREPARE_PERCENT"); restart(1); for (NSString *f in @[u, man, place]) [NSFileManager.defaultManager removeItemAtPath:f error:nil]; setenv("DM_PSO_MANIFEST", was.UTF8String, 1); setenv("DM_PSO_PREPARE_THREADS", "2", 1); }
+         // skipped while the archive is written: the first frame comes before the end of the write, and this session's draws find what it held
+         g_prepare_cut_ms = 300; restart(1); atomic_store(&g_wslow, 1500000); dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ (void)until(^{ return (int)(g_arch_batch.count == 0 && atomic_load(&g_caps) == 12); }, 20); usleep(300000); atomic_store(&took, mtl_prepare_skip()); });
+         t = boot(); EXPECT("skip, write: it is still under way", 0, atomic_load(&g_writes)); EXPECT("skip, write: nothing to find yet", 0, g_arch_ix.n); EXPECT_TRUE("skip, write: then this session finds its pipelines", until(^{ pthread_rwlock_rdlock(&g_arch_ix_lk); int k = (int)g_arch_ix.n; pthread_rwlock_unlock(&g_arch_ix_lk); return (int)(k == 12); }, 10)); atomic_store(&g_wslow, 0); g_prepare_cut_ms = PREPARE_CUT_MS; unsetenv("DM_PSO_PREBUILD");

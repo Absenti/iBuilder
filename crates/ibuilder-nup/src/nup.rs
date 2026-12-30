@@ -2,7 +2,8 @@
 //! content is checked against its size and SHA-256 as it is read.
 //!
 //! Layout (little-endian): superblock 0x80 bytes (`NUP` + format version byte, header size, TOC offset/size/SHA-256, data blob offset,
-//! file size, package count, flags, uuid); the TOC (`TOC\x01`, counts, name pool, then the package records of 0x40 bytes, the folder
+//! file size, package count, flags, uuid). The TOC follows the header and the data follows the TOC, or the TOC was written last and ends
+//! the file. A file is stored raw, as one zstd frame, or as LZ4B blocks. The TOC (`TOC\x01`, counts, name pool, then the package records of 0x40 bytes, the folder
 //! records of 0x18, the file records of 0x50, the u32 child-slot array, the name pool); file data in the blob, every extent 16-aligned.
 
 use crate::error::{Error, Result, bail};
@@ -21,6 +22,17 @@ pub const SYSTEM: u8 = 4;
 pub const KINDS: [&str; 5] = ["base", "update", "addon", "addon_update", "system"];
 /// package flags bit 0: an update in a container without a base
 pub const STANDALONE: u8 = 1;
+/// meta record types (SPEC section 5), and every NACP's size: a record of another size is something else
+pub(crate) const T_NACP: u16 = 2;
+pub(crate) const T_ICON: u16 = 3;
+const T_BUILD_ID: u16 = 7;
+const NACP_SIZE: usize = 0x4000;
+/// codec 2, the LZ4B framing (a55uka/nup#43): `LZ4B`, the block size's log2, the block count, flags (0), count + 1 offsets into the extent, then
+/// the blocks, each an LZ4 block or, when that would not be smaller, the bytes themselves
+pub(crate) const LZ4B: u8 = 2;
+/// codec 1: one zstd frame
+pub(crate) const ZSTD: u8 = 1;
+const LZ4B_HEADER: u64 = 16;
 /// dump-tool files a producer may have kept (SPEC section 6.3): not game files (`romfs_image.ARTIFACTS`)
 pub const ARTIFACTS: [&[u8]; 1] = [b".listing"];
 
@@ -31,6 +43,8 @@ const DIR_SIZE: usize = 0x18;
 const FILE_SIZE: usize = 0x50;
 /// a TOC this large is not a NUP's (Ocarina's, 186,587 files, is a few MB): refused before it is read into memory
 const TOC_MAX: u64 = 1 << 30;
+/// how many children all folders together may list when that is more than the index has slots (see the check)
+const LISTED_MAX: u64 = 4_000_000;
 /// bytes of one raw copy chunk (the Python's 8 MiB)
 const RAW_CHUNK: u64 = 8 << 20;
 
@@ -77,6 +91,12 @@ pub(crate) struct FileRec {
     pub esz: u64,
     pub sha: [u8; 32],
     pub codec: u8,
+}
+
+/// An LZ4B file: the size of its blocks, and where the first one starts in its extent
+pub(crate) struct Lz4bShape {
+    pub block: u64,
+    table: u64,
 }
 
 /// An entry of a folder: its name, whether it is a folder, and its index into the folders or the files
@@ -175,7 +195,7 @@ impl Nup {
         let mut toc_sha = [0u8; 32];
         toc_sha.copy_from_slice(&sb[24..56]);
         self.blob = u64le(&sb, 56);
-        let fsize = u64le(&sb, 64);
+        let mut fsize = u64le(&sb, 64);
         let npkg = u32le(&sb, 72) as u64;
         let flags = u32le(&sb, 76);
         self.uuid.copy_from_slice(&sb[80..96]);
@@ -190,22 +210,38 @@ impl Nup {
                 magic[3]
             );
         }
-        if hsize < SUPER_SIZE as u64 || toc_off != hsize || flags != 0 {
+        if hsize < SUPER_SIZE as u64 || toc_off < hsize || flags != 0 {
             bail!("{}: unsupported NUP header", self.p());
         }
-        if fsize != len {
-            bail!(
-                "{}: {} bytes, its header says {} (copied or downloaded partly?)",
-                self.p(),
-                thousands(len),
-                thousands(fsize)
-            );
-        }
-        if self.blob < toc_off.saturating_add(toc_size)
-            || !self.blob.is_multiple_of(16)
-            || self.blob > fsize
-        {
-            bail!("{}: TOC and data regions overlap", self.p());
+        if toc_off == hsize {
+            if fsize != len {
+                bail!(
+                    "{}: {} bytes, its header says {} (copied or downloaded partly?)",
+                    self.p(),
+                    thousands(len),
+                    thousands(fsize)
+                );
+            }
+            if self.blob < toc_off.saturating_add(toc_size)
+                || !self.blob.is_multiple_of(16)
+                || self.blob > fsize
+            {
+                bail!("{}: TOC and data regions overlap", self.p());
+            }
+        } else {
+            // The TOC written last: the data lies between the header and the TOC, and the TOC must end the file, which is what tells a cut
+            // copy. Such a packer's 0x38 and 0x40 are not the blob offset and the file size, so they are not read.
+            if toc_off.checked_add(toc_size) != Some(len) {
+                bail!(
+                    "{}: {} bytes, but its table of contents ends at {} (copied or downloaded partly?)",
+                    self.p(),
+                    thousands(len),
+                    thousands(toc_off.saturating_add(toc_size))
+                );
+            }
+            self.blob = hsize;
+            fsize = toc_off;
+            self.fsize = fsize;
         }
         if toc_size > TOC_MAX {
             bail!(
@@ -338,9 +374,9 @@ impl Nup {
             check_name(o, n, &sp)?;
             let nm = String::from_utf8_lossy(&self.pool[o as usize..(o + n) as usize]).into_owned();
             let shown = format!("{:?}", nm);
-            if (codec != 0 && codec != 1) || cflags != 0 {
+            if !matches!(codec, 0 | ZSTD | LZ4B) || cflags != 0 {
                 bail!(
-                    "{}: file {} uses codec {codec}; this reads raw and zstd",
+                    "{}: file {} uses codec {codec}; this reads raw, zstd and LZ4B",
                     sp,
                     shown
                 );
@@ -383,6 +419,19 @@ impl Nup {
                 );
             }
         }
+        // Folders may name the same range of file slots, so an index of 2 MB can stand for hundreds of millions of entries, and every walk
+        // of the tree would visit them all (`acyclic` first). A tree as a packer writes it gives each folder a range of its own, so its
+        // counts add up to no more than the slots it holds and pass whatever their number; the flat allowance (20 times a large
+        // game's 186,587 files) keeps an index that does share ranges, which stays cheap to walk at that size.
+        let listed = dirs
+            .iter()
+            .try_fold(0u64, |sum, d| sum.checked_add(d.count as u64));
+        if listed.is_none_or(|n| n > (slots.len() as u64).max(LISTED_MAX)) {
+            bail!(
+                "{}: the folders list far more entries than the index holds (damaged file)",
+                sp
+            );
+        }
         for &s in &slots {
             if s as u64 >= ndirs as u64 + nfiles as u64 {
                 bail!("{}: child {s} out of bounds", sp);
@@ -403,7 +452,35 @@ impl Nup {
                 bail!("{}: package {} out of bounds", sp, k.index);
             }
         }
+        let unindexed: Vec<(usize, u32)> = self
+            .packages
+            .iter()
+            .filter(|k| k.romfs == NO_DIR && k.exefs != NO_DIR)
+            .map(|k| (k.index, self.program_romfs(k)))
+            .collect();
+        for (i, d) in unindexed {
+            self.packages[i].romfs = d;
+        }
         Ok(())
+    }
+
+    /// `_program_romfs`: some packers index a package's ExeFS but leave out the RomFS of `program/<index>/romfs` beside it.
+    fn program_romfs(&self, k: &Package) -> u32 {
+        let dirs = |d: u32| self.children(d).into_iter().filter(|c| c.is_dir);
+        let mut found = vec![];
+        for root in dirs(k.root).filter(|c| c.name == b"program") {
+            for program in dirs(root.index as u32) {
+                let of = |name: &[u8]| {
+                    dirs(program.index as u32)
+                        .find(|c| c.name == name)
+                        .map(|c| c.index as u32)
+                };
+                if of(b"exefs") == Some(k.exefs) {
+                    found.push(of(b"romfs").unwrap_or(NO_DIR));
+                }
+            }
+        }
+        if let [d] = found[..] { d } else { NO_DIR }
     }
 
     /// Refuses a folder that contains itself, at any depth (the bounds checks pass it, and every walk of the tree would loop for ever), and
@@ -492,7 +569,7 @@ impl Nup {
         self.files[i].sha
     }
 
-    /// the stored (compressed) bytes of file `i` and its codec (0 raw, 1 zstd)
+    /// the stored (compressed) bytes of file `i` and its codec (0 raw, 1 zstd, 2 LZ4B)
     pub fn file_extent(&self, i: usize) -> (u64, u64, u8) {
         let f = &self.files[i];
         (f.eoff, f.esz, f.codec)
@@ -511,13 +588,16 @@ impl Nup {
         Ok(self.src.read_exact_at(buf, off)?)
     }
 
-    /// `{TLV type: payload}` of the package's meta block (first record of a type wins)
+    /// `{TLV type: payload}` of the package's meta block (first record of a type wins), in SPEC section 5 numbering. A `control.nacp` in the
+    /// package's root fills in a missing NACP.
     pub fn meta(&self, k: &Package) -> Result<Vec<(u16, Vec<u8>)>> {
+        Ok(self.meta_noted(k)?.0)
+    }
+
+    /// as [`Nup::meta`], with what was put right in the block, in words for the log
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn meta_noted(&self, k: &Package) -> Result<(Vec<(u16, Vec<u8>)>, Vec<String>)> {
         const MAX_META_BYTES: u32 = 32 << 20;
-        let mut out: Vec<(u16, Vec<u8>)> = vec![];
-        if k.meta_size == 0 {
-            return Ok(out);
-        }
         if k.meta_size > MAX_META_BYTES {
             bail!(
                 "{}: package {}: meta block too large ({} bytes)",
@@ -527,7 +607,10 @@ impl Nup {
             );
         }
         let mut b = vec![0u8; k.meta_size as usize];
-        self.src.read_exact_at(&mut b, k.meta_off)?;
+        if k.meta_size != 0 {
+            self.src.read_exact_at(&mut b, k.meta_off)?;
+        }
+        let mut out: Vec<(u16, Vec<u8>)> = vec![];
         let mut p = 0usize;
         while p + 8 <= b.len() {
             let t = u16le(&b, p);
@@ -545,7 +628,43 @@ impl Nup {
             }
             p += n;
         }
-        Ok(out)
+        let mut notes = vec![];
+        let (shifted, marked) = shifted_meta(&out);
+        if shifted {
+            for (t, _) in &mut out {
+                *t = t.saturating_add(1);
+            }
+            notes.push(format!(
+                "{}: its meta block uses type numbers one too low (upstream nup PR #20). Reading each record one type up",
+                k.name
+            ));
+        } else if marked {
+            notes.push(format!(
+                "{}: its meta block has a shift marker, but its NACP or icon uses SPEC section 5 numbering. The block is read as it is",
+                k.name
+            ));
+        }
+        if let Some(i) = out
+            .iter()
+            .position(|(t, v)| *t == T_NACP && v.len() != NACP_SIZE)
+        {
+            notes.push(format!(
+                "{}: its NACP record is {} bytes, not 16,384 (0x4000): it is not a NACP, left out",
+                k.name,
+                thousands(out.remove(i).1.len() as u64)
+            ));
+        }
+        // some packers store control.nacp beside exefs/ and romfs/
+        if !out.iter().any(|(t, _)| *t == T_NACP)
+            && let Some(i) = self.child(k.root, b"control.nacp")
+            && self.files[i].size == NACP_SIZE as u64
+        {
+            let data = self.read(i)?;
+            if nacp_like(&data) {
+                out.push((T_NACP, data));
+            }
+        }
+        Ok((out, notes))
     }
 
     /// `[(name, is dir, index into dirs or files)]` of folder `d`, sorted by name (bytes), artifacts left out
@@ -646,6 +765,17 @@ impl Nup {
                 tick(k as u64);
                 p += k as u64;
             }
+        } else if f.codec == LZ4B && f.size != 0 {
+            self.lz4b_blocks(i, f.size, &mut |block| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                h.update(block);
+                out(block)?;
+                n += block.len() as u64;
+                tick(block.len() as u64);
+                Ok(())
+            })?;
         } else if f.size != 0 {
             let mut src = Extent {
                 src: &*self.src,
@@ -697,6 +827,81 @@ impl Nup {
         Ok(n)
     }
 
+    /// `_lz4b_blocks`: the blocks of file `i` that hold its first `limit` bytes, to `out` in order
+    fn lz4b_blocks(
+        &self,
+        i: usize,
+        limit: u64,
+        out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let shape = self.lz4b_shape(i)?;
+        for block in 0..self.files[i].size.min(limit).div_ceil(shape.block) {
+            out(&self.lz4b_block(i, &shape, block)?)?;
+        }
+        Ok(())
+    }
+
+    fn lz4b_error(&self, i: usize, what: String) -> Error {
+        Error::Msg(format!(
+            "{}: {}: {what}",
+            self.p(),
+            String::from_utf8_lossy(self.file_name(i))
+        ))
+    }
+
+    /// The header of the LZ4B file `i`, checked against its size and its extent.
+    pub(crate) fn lz4b_shape(&self, i: usize) -> Result<Lz4bShape> {
+        let f = self.files[i];
+        let bad = |what: &str| self.lz4b_error(i, what.into());
+        if f.esz < LZ4B_HEADER {
+            return Err(bad("truncated LZ4B header"));
+        }
+        let mut head = [0u8; LZ4B_HEADER as usize];
+        self.src.read_exact_at(&mut head, f.eoff)?;
+        let (shift, count, flags) = (u32le(&head, 4), u32le(&head, 8) as u64, u32le(&head, 12));
+        if &head[..4] != b"LZ4B" || !(12..=16).contains(&shift) || flags != 0 {
+            return Err(bad("invalid LZ4B header"));
+        }
+        let block = 1u64 << shift;
+        if count != f.size.div_ceil(block) {
+            return Err(bad("invalid LZ4B block count"));
+        }
+        let table = LZ4B_HEADER + 8 * (count + 1);
+        if table > f.esz {
+            return Err(bad("truncated LZ4B offset table"));
+        }
+        if self.lz4b_offset(i, 0)? != table || self.lz4b_offset(i, count)? != f.esz {
+            return Err(bad("invalid LZ4B extent bounds"));
+        }
+        Ok(Lz4bShape { block, table })
+    }
+
+    fn lz4b_offset(&self, i: usize, block: u64) -> Result<u64> {
+        let mut b = [0u8; 8];
+        (self.src).read_exact_at(&mut b, self.files[i].eoff + LZ4B_HEADER + 8 * block)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// Block `block` of the LZ4B file `i`, decoded.
+    pub(crate) fn lz4b_block(&self, i: usize, shape: &Lz4bShape, block: u64) -> Result<Vec<u8>> {
+        let f = self.files[i];
+        let mut b = [0u8; 16];
+        (self.src).read_exact_at(&mut b, f.eoff + LZ4B_HEADER + 8 * block)?;
+        let (start, end) = (u64le(&b, 0), u64le(&b, 8));
+        let raw = shape.block.min(f.size - block * shape.block);
+        let len = end.saturating_sub(start);
+        if len == 0 || len > raw || end > f.esz || start < shape.table {
+            return Err(self.lz4b_error(i, format!("invalid LZ4B block {block} bounds")));
+        }
+        let mut stored = vec![0; len as usize];
+        self.src.read_exact_at(&mut stored, f.eoff + start)?;
+        if len == raw {
+            return Ok(stored);
+        }
+        hc_vfs::extract::lz4_block(&stored, raw as usize)
+            .map_err(|e| self.lz4b_error(i, format!("LZ4B block {block}: {e}")))
+    }
+
     /// file `i`, whole (small files: the NPDM, the control data)
     pub fn read(&self, i: usize) -> Result<Vec<u8>> {
         let mut v = Vec::with_capacity(self.files[i].size.min(1 << 30) as usize);
@@ -722,6 +927,15 @@ impl Nup {
             }
             return Ok(b);
         }
+        if f.codec == LZ4B {
+            let mut v: Vec<u8> = vec![];
+            self.lz4b_blocks(i, want as u64, &mut |b| {
+                v.extend_from_slice(b);
+                Ok(())
+            })?;
+            v.truncate(want);
+            return Ok(v);
+        }
         let mut src = Extent {
             src: &*self.src,
             pos: f.eoff,
@@ -739,6 +953,43 @@ impl Nup {
         v.truncate(want);
         Ok(v)
     }
+}
+
+/// a JPEG's start of image, PNG's signature, or WebP's RIFF / WEBP header
+fn is_image_data(v: &[u8]) -> bool {
+    v.starts_with(b"\xff\xd8")
+        || v.starts_with(b"\x89PNG")
+        || (v.starts_with(b"RIFF") && v.get(8..12) == Some(b"WEBP"))
+}
+
+fn nacp_like(v: &[u8]) -> bool {
+    // an uncompressed NACP title can start with META too: an NPDM is told by its ACI0
+    v.len() == NACP_SIZE
+        && !is_image_data(v)
+        && (!v.starts_with(b"META") || crate::scan::program_id(v, "NUP metadata").is_err())
+}
+
+/// `shifted_meta`: whether the block was written by nup PR #20, which numbered the types from 0 instead of 1, and whether its NACP or icon
+/// overruled a marker saying so. They are the evidence when there is one; else the markers of upstream PR #32: a type 0, or a type 7 that is
+/// not the 32-byte build ID.
+fn shifted_meta(recs: &[(u16, Vec<u8>)]) -> (bool, bool) {
+    let get = |t: u16| {
+        recs.iter()
+            .find(|(tt, _)| *tt == t)
+            .map(|(_, v)| v.as_slice())
+    };
+    let rule = get(0).is_some() || get(T_BUILD_ID).is_some_and(|v| v.len() != 32);
+    let tests = [
+        (nacp_like as fn(&[u8]) -> bool, T_NACP),
+        (is_image_data, T_ICON),
+    ];
+    for (test, at) in tests {
+        let (low, spec) = (get(at - 1).is_some_and(test), get(at).is_some_and(test));
+        if low != spec {
+            return (low, rule && !low);
+        }
+    }
+    (rule, false)
 }
 
 /// `f'{n:,}'`

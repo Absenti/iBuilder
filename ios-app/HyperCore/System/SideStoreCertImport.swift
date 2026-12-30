@@ -282,12 +282,13 @@ final class SideStoreCertImport: ObservableObject {
         }
         if rc == 0 || rc == 1 {
             CertTeamCheck.saveMetadata(forPKCS12: cert.p12, passphrase: cert.passphrase)
+            CertProfileCheck.forget()
             Self.onAutoImportLog?("LiveContainer \(automatic ? "auto" : "1 tap") : certificat importé (\(cert.p12.count) octets), \(CertTeamCheck.logFacts(forPKCS12: cert.p12, passphrase: cert.passphrase))")
             lastSuccess = true
             var msg = rc == 0
                 ? String(localized: "Certificat LiveContainer importé dans le Keychain (\(cert.p12.count) octets).")
                 : String(localized: "Certificat LiveContainer enregistré en stockage protégé (\(cert.p12.count) octets).")
-            if let warn = CertTeamCheck.mismatchWarning(forPKCS12: cert.p12, passphrase: cert.passphrase) {
+            if let warn = CertTeamCheck.mismatchWarning(forPKCS12: cert.p12, passphrase: cert.passphrase) ?? CertTeamCheck.profileWarning(inProfile: CertProfileCheck.current) {
                 msg += "\n" + warn
             }
             lastMessage = msg
@@ -296,7 +297,9 @@ final class SideStoreCertImport: ObservableObject {
             Self.onAutoImportLog?("LiveContainer \(automatic ? "auto" : "1 tap") : enregistrement refusé (code \(Int(rc)))")
             if !automatic {
                 lastSuccess = false
-                lastMessage = String(localized: "Import LiveContainer refusé (code \(Int(rc))).")
+                lastMessage = Self.isDiskFullStoreError(rc)
+                    ? Self.diskFullStoreMessage
+                    : String(localized: "Import LiveContainer refusé (code \(Int(rc))).")
             }
         }
     }
@@ -361,6 +364,7 @@ final class SideStoreCertImport: ObservableObject {
         }
         if rc == 0 || rc == 1 {
             CertTeamCheck.saveMetadata(forPKCS12: parsed.p12, passphrase: parsed.passphrase)
+            CertProfileCheck.forget()
             Self.onAutoImportLog?("\(store) 1 tap : \(CertTeamCheck.logFacts(forPKCS12: parsed.p12, passphrase: parsed.passphrase))")
             lastSuccess = true
             Self.onAutoImportLog?(
@@ -371,7 +375,7 @@ final class SideStoreCertImport: ObservableObject {
             var msg = rc == 0
                 ? String(localized: "Certificat \(store) importé dans le Keychain (\(parsed.p12.count) octets).")
                 : String(localized: "Certificat \(store) enregistré en stockage protégé (\(parsed.p12.count) octets).")
-            if let warn = CertTeamCheck.mismatchWarning(forPKCS12: parsed.p12, passphrase: parsed.passphrase) {
+            if let warn = CertTeamCheck.mismatchWarning(forPKCS12: parsed.p12, passphrase: parsed.passphrase) ?? CertTeamCheck.profileWarning(inProfile: CertProfileCheck.current) {
                 msg += "\n" + warn
             }
             lastMessage = msg
@@ -379,7 +383,9 @@ final class SideStoreCertImport: ObservableObject {
         } else {
             Self.onAutoImportLog?("\(store) 1 tap : enregistrement refusé (code \(Int(rc)))")
             lastSuccess = false
-            lastMessage = String(localized: "Import \(store) refusé (code \(Int(rc))).")
+            lastMessage = Self.isDiskFullStoreError(rc)
+                ? Self.diskFullStoreMessage
+                : String(localized: "Import \(store) refusé (code \(Int(rc))).")
         }
         return true
     }
@@ -403,6 +409,15 @@ final class SideStoreCertImport: ObservableObject {
         }.value
     }
 
+    /// Matches `IDENTITY_FILE_ERR_BASE - ENOSPC/EDQUOT` returned by `gameapp_identity_store_bytes` on Darwin.
+    nonisolated static func isDiskFullStoreError(_ rc: Int32) -> Bool {
+        rc == -100028 || rc == -100069
+    }
+
+    nonisolated static var diskFullStoreMessage: String {
+        String(localized: "Pas assez de place pour enregistrer le certificat (.p12) sur cet appareil.")
+    }
+
     /// Stores a manually picked `.p12` into the Keychain (rejecting only a wrong passphrase so
     /// MAC-less or legacy RC2 `.p12` files still work with zsign), persists non-secret metadata,
     /// and appends any non-blocking Team ID mismatch warning.
@@ -420,16 +435,20 @@ final class SideStoreCertImport: ObservableObject {
         }
         if rc == 0 || rc == 1 {
             CertTeamCheck.saveMetadata(forPKCS12: data, passphrase: passphrase)
+            CertProfileCheck.forget()
             onAutoImportLog?(".p12 importé à la main (\(data.count) octets), \(CertTeamCheck.logFacts(forPKCS12: data, passphrase: passphrase))")
             var note = rc == 0
                 ? String(localized: "certificat importé")
                 : String(localized: "certificat enregistré (stockage protégé)")
-            if let warn = CertTeamCheck.mismatchWarning(forPKCS12: data, passphrase: passphrase) {
+            if let warn = CertTeamCheck.mismatchWarning(forPKCS12: data, passphrase: passphrase) ?? CertTeamCheck.profileWarning(inProfile: CertProfileCheck.current) {
                 note += "\n" + warn
             }
             SideStoreCertImport.shared.lastMessage = ""
             NotificationCenter.default.post(name: .identityDidChange, object: nil)
             return (true, note)
+        }
+        if isDiskFullStoreError(rc) {
+            return (false, diskFullStoreMessage)
         }
         return (false, String(localized: "import refusé (code \(Int(rc)))"))
     }

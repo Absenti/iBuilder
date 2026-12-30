@@ -60,6 +60,27 @@ pub struct ArgSlot {
     pub n: u32,
 }
 
+/// What a pixel shader's typed-output entry point `main0_u` holds under function constants (the reflection's `entry_u_*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TypedEntry {
+    pub alpha: bool,
+    pub logic: bool,
+    pub dual: bool,
+    pub depth: bool,
+    /// It is an `[[early_fragment_tests]]` entry point in the text
+    pub early: bool,
+}
+
+impl TypedEntry {
+    /// `bx_mask`'s bits (spv_to_air.h)
+    fn mask(self) -> u8 {
+        0x04 | (u8::from(self.alpha) << 3)
+            | (u8::from(self.logic) << 4)
+            | (u8::from(self.dual) << 5)
+            | (u8::from(self.depth) << 6)
+    }
+}
+
 /// Options for SPIR-V -> `.metallib` translation.
 #[derive(Debug, Clone)]
 pub struct TranslateOptions {
@@ -102,10 +123,24 @@ pub struct TranslateOptions {
     pub emit_vs_discard: bool,
     /// When true on a Compute shader, emit `dm_loop [[buffer(28)]]` containment guards on loops.
     pub enable_loop_guard: bool,
+    /// The reflection's `tg_spill`: on a Compute shader, the bytes of shared memory each workgroup takes in the host's
+    /// `dm_tg [[buffer(30)]]`, past Metal's 32 KiB of threadgroup memory. 0: threadgroup memory. The translation fails
+    /// (fallback) when the shader's own count is another one.
+    pub tg_spill: u32,
     /// When true on a Fragment shader, snap `gl_FragCoord.z` against dominating texture depth reads (`dm_zsnap`).
     pub enable_zsnap: bool,
     /// When true, lower float-add `OpAtomicCompareExchange` CAS loops to `dm_atomic_add_f32` (`air.atomic.global.add.f32`).
     pub enable_atomic_fadd: bool,
+    /// A fragment shader `discard_late` rewrote: its discards set a flag, and its return discards once (`dm_late`).
+    pub discard_late: bool,
+    /// A fragment shader `discard_unify` rewrote (`dm_disc`): its shape in the text, [`discard_shape`]. The translator makes the same change of the
+    /// shader's flow from the SPIR-V, and fails (fallback) when it does not come to the same shape.
+    pub discard_unify: Option<String>,
+    /// A fragment shader whose flat `dm_pv<L>_<v>` inputs are Metal 4's `vertex_value<float4>` (`per_vertex` of the MSL). Needs `min_major` 26: the library is
+    /// AIR 2.8, which an older system refuses
+    pub per_vertex: bool,
+    /// On a Fragment shader, `main0_u` in the same library (`<key>_bpv`).
+    pub typed_entry: Option<TypedEntry>,
     /// When true on a Vertex shader, negate `gl_Position.y` (`--flip-vert-y` for Vulkan).
     pub flip_vert_y: bool,
     /// When true on a Vertex shader, rewrite `gl_Position.z = 0.5*z + 0.5*w` on `entry_name` without emitting `_z` (`--fixup-clipspace` for OpenGL).
@@ -136,8 +171,13 @@ impl Default for TranslateOptions {
             vs_layer_from: None,
             emit_vs_discard: false,
             enable_loop_guard: false,
+            tg_spill: 0,
             enable_zsnap: false,
             enable_atomic_fadd: false,
+            discard_late: false,
+            discard_unify: None,
+            per_vertex: false,
+            typed_entry: None,
             flip_vert_y: false,
             fixup_clipspace: false,
             use_opname_for_user_attr: false,
@@ -166,6 +206,19 @@ pub struct PsBxOptions {
     pub enable_metalwa: bool,
     pub enable_zsnap: bool,
     pub enable_atomic_fadd: bool,
+    /// A fragment shader `discard_late` rewrote: its discards set a flag, and its return discards once (`dm_late`).
+    pub discard_late: bool,
+    /// A fragment shader `discard_unify` rewrote (`dm_disc`): its shape in the text, [`discard_shape`]. The translator makes the same change of the
+    /// shader's flow from the SPIR-V, and fails (fallback) when it does not come to the same shape.
+    pub discard_unify: Option<String>,
+    /// A fragment shader whose flat `dm_pv<L>_<v>` inputs are Metal 4's `vertex_value<float4>` (`per_vertex` of the MSL). Needs `min_major` 26: the library is
+    /// AIR 2.8, which an older system refuses
+    pub per_vertex: bool,
+    /// `main0_l` carries `[[early_fragment_tests]]` in the shader's Metal source. The SPIR-V's own execution mode does not say so when the shader build put it there
+    /// (a pixel killer that writes memory of its own).
+    pub early_logic: bool,
+    /// The same of `main0_u`.
+    pub early_typed: bool,
 }
 
 impl Default for PsBxOptions {
@@ -188,6 +241,11 @@ impl Default for PsBxOptions {
             enable_metalwa: false,
             enable_zsnap: false,
             enable_atomic_fadd: false,
+            discard_late: false,
+            discard_unify: None,
+            per_vertex: false,
+            early_logic: false,
+            early_typed: false,
         }
     }
 }
@@ -225,6 +283,16 @@ pub struct PsBfOptions {
     pub enable_metalwa: bool,
     pub enable_zsnap: bool,
     pub enable_atomic_fadd: bool,
+    /// A fragment shader `discard_late` rewrote: its discards set a flag, and its return discards once (`dm_late`).
+    pub discard_late: bool,
+    /// A fragment shader `discard_unify` rewrote (`dm_disc`): its shape in the text, [`discard_shape`]. The translator makes the same change of the
+    /// shader's flow from the SPIR-V, and fails (fallback) when it does not come to the same shape.
+    pub discard_unify: Option<String>,
+    /// A fragment shader whose flat `dm_pv<L>_<v>` inputs are Metal 4's `vertex_value<float4>` (`per_vertex` of the MSL). Needs `min_major` 26: the library is
+    /// AIR 2.8, which an older system refuses
+    pub per_vertex: bool,
+    /// `main0_f` carries `[[early_fragment_tests]]` in the shader's Metal source (see [`PsBxOptions::early_logic`]).
+    pub early_fragment_tests: bool,
 }
 
 impl Default for PsBfOptions {
@@ -242,6 +310,10 @@ impl Default for PsBfOptions {
             enable_metalwa: false,
             enable_zsnap: false,
             enable_atomic_fadd: false,
+            discard_late: false,
+            discard_unify: None,
+            per_vertex: false,
+            early_fragment_tests: false,
         }
     }
 }
@@ -474,6 +546,9 @@ unsafe extern "C" {
         argbuf0_layout_count: i32,
         vs_pad_locs: *const u32,
         vs_pad_count: usize,
+        tg_spill: u32,
+        discard_shape: *const std::ffi::c_char,
+        typed_mask: u8,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
         err_buf: *mut std::ffi::c_char,
@@ -491,6 +566,7 @@ unsafe extern "C" {
         expected_argbuf0_slots: i32,
         argbuf0_layout: *const AirArgSlotC,
         argbuf0_layout_count: i32,
+        discard_shape: *const std::ffi::c_char,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
         err_buf: *mut std::ffi::c_char,
@@ -507,6 +583,7 @@ unsafe extern "C" {
         expected_argbuf0_slots: i32,
         argbuf0_layout: *const AirArgSlotC,
         argbuf0_layout_count: i32,
+        discard_shape: *const std::ffi::c_char,
         calls: *const AirFetchCallC,
         call_count: usize,
         fo_colors: *const u32,
@@ -589,6 +666,30 @@ unsafe extern "C" {
         err_buf: *mut std::ffi::c_char,
         err_cap: usize,
     ) -> i32;
+    #[cfg(target_os = "macos")]
+    fn ibuilder_air_oracle_apple_family(n: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn ibuilder_air_oracle_library_functions(
+        metallib: *const u8,
+        len: usize,
+        buf: *mut std::ffi::c_char,
+        cap: usize,
+    ) -> i32;
+
+    #[cfg(target_os = "macos")]
+    fn ibuilder_air_oracle_compare(
+        metallib: *const u8,
+        len: usize,
+        msl: *const std::ffi::c_char,
+        entry: *const std::ffi::c_char,
+        seeds: u32,
+        threads: *const u32,
+        groups: *const u32,
+        out: *mut OracleCompare,
+        err_buf: *mut std::ffi::c_char,
+        err_cap: usize,
+    ) -> i32;
+
     #[cfg(target_os = "macos")]
     fn ibuilder_air_oracle_run_compute_words(
         metallib: *const u8,
@@ -712,6 +813,15 @@ unsafe extern "C" {
         err_buf: *mut std::ffi::c_char,
         err_cap: usize,
     ) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn ibuilder_air_oracle_mtl4_msaa_waterfall(
+        ps_lib: *const u8,
+        ps_len: usize,
+        ps_entry: *const std::ffi::c_char,
+        out_written: *mut u32,
+        err_buf: *mut std::ffi::c_char,
+        err_cap: usize,
+    ) -> i32;
 }
 
 fn call_emitter(
@@ -825,7 +935,10 @@ pub fn translate_spirv_rc(
         | (u32::from(opts.enable_atomic_fadd) << 11)
         | (u32::from(opts.flip_vert_y) << 12)
         | (u32::from(opts.fixup_clipspace) << 13)
-        | (u32::from(opts.use_opname_for_user_attr) << 14);
+        | (u32::from(opts.use_opname_for_user_attr) << 14)
+        | (u32::from(opts.discard_late) << 15)
+        | (u32::from(opts.typed_entry.is_some_and(|t| t.early)) << 16)
+        | (u32::from(opts.per_vertex) << 17);
     let (layer_from_loc, layer_from_comp) = match opts.vs_layer_from {
         Some((loc, comp)) => (
             i32::try_from(loc).map_err(|_| (-1, "vs_layer_from loc overflow".to_string()))?,
@@ -838,6 +951,7 @@ pub fn translate_spirv_rc(
         .map(|n| n.min(i32::MAX as u32) as i32)
         .unwrap_or(-1);
     let layout = ArgLayoutC::new(opts.argbuf0_layout.as_deref()).map_err(|e| (-1, e))?;
+    let shape = shape_c(opts.discard_unify.as_deref(), opts.discard_late).map_err(|e| (-1, e))?;
     // SAFETY: `words`, `entry_c`, `layout`, `vs_pad_locs`, `ptr`, `len`, and `err` are valid for the duration of the FFI call.
     let rc = unsafe {
         air_ffi_translate_spirv_ex(
@@ -860,6 +974,9 @@ pub fn translate_spirv_rc(
                 opts.vs_pad_locs.as_ptr()
             },
             opts.vs_pad_locs.len(),
+            opts.tg_spill,
+            shape.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            opts.typed_entry.map_or(0, TypedEntry::mask),
             &mut ptr,
             &mut len,
             err.as_mut_ptr(),
@@ -883,6 +1000,17 @@ pub fn translate_spirv_rc(
     // SAFETY: `ptr` was allocated by `std::malloc`.
     unsafe { air_ffi_free(ptr) };
     Ok(out)
+}
+
+/// `discard_unify`'s shape as a C string: `None` without one; the two rewrites of a shader's discards never go together
+fn shape_c(shape: Option<&str>, discard_late: bool) -> Result<Option<CString>, String> {
+    let Some(s) = shape else { return Ok(None) };
+    if discard_late || s.is_empty() {
+        return Err("discard_unify: an empty shape, or discard_late as well".into());
+    }
+    CString::new(s)
+        .map(Some)
+        .map_err(|_| "discard_unify: NUL in the shape".into())
 }
 
 fn spv_bytes_to_words(spv_bytes: &[u8]) -> Result<Vec<u32>, String> {
@@ -961,12 +1089,16 @@ pub fn translate_ps_bx(spv_bytes: &[u8], opts: &PsBxOptions) -> Result<Vec<u8>, 
         opts.enable_metalwa,
         opts.enable_zsnap,
         opts.enable_atomic_fadd,
-    );
+    ) | (u32::from(opts.discard_late) << 15)
+        | (u32::from(opts.per_vertex) << 17)
+        | (u32::from(opts.early_logic) << 5)
+        | (u32::from(opts.early_typed) << 16);
     let expected_slots = opts
         .expected_argbuf0_slots
         .map(|n| n.min(i32::MAX as u32) as i32)
         .unwrap_or(-1);
     let layout = ArgLayoutC::new(opts.argbuf0_layout.as_deref())?;
+    let shape = shape_c(opts.discard_unify.as_deref(), opts.discard_late)?;
     let mut ptr: *mut u8 = std::ptr::null_mut();
     let mut len: usize = 0;
     let mut err = [0 as std::ffi::c_char; 512];
@@ -983,6 +1115,7 @@ pub fn translate_ps_bx(spv_bytes: &[u8], opts: &PsBxOptions) -> Result<Vec<u8>, 
             expected_slots,
             layout.ptr(),
             layout.count(),
+            shape.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             &mut ptr,
             &mut len,
             err.as_mut_ptr(),
@@ -1022,12 +1155,15 @@ pub fn translate_ps_bf(spv_bytes: &[u8], opts: &PsBfOptions) -> Result<Vec<u8>, 
         opts.enable_metalwa,
         opts.enable_zsnap,
         opts.enable_atomic_fadd,
-    );
+    ) | (u32::from(opts.discard_late) << 15)
+        | (u32::from(opts.per_vertex) << 17)
+        | (u32::from(opts.early_fragment_tests) << 5);
     let expected_slots = opts
         .expected_argbuf0_slots
         .map(|n| n.min(i32::MAX as u32) as i32)
         .unwrap_or(-1);
     let layout = ArgLayoutC::new(opts.argbuf0_layout.as_deref())?;
+    let shape = shape_c(opts.discard_unify.as_deref(), opts.discard_late)?;
     let mut ptr: *mut u8 = std::ptr::null_mut();
     let mut len: usize = 0;
     let mut err = [0 as std::ffi::c_char; 512];
@@ -1044,6 +1180,7 @@ pub fn translate_ps_bf(spv_bytes: &[u8], opts: &PsBfOptions) -> Result<Vec<u8>, 
             expected_slots,
             layout.ptr(),
             layout.count(),
+            shape.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             if c_calls.is_empty() {
                 std::ptr::null()
             } else {
@@ -1618,6 +1755,127 @@ pub fn oracle_run_tess(
     } else {
         Err(format!("run_tess rc={rc}: {}", cstr_lossy(&mut err)))
     }
+}
+
+/// What [`oracle_compare`] saw (`OracleCompareOutC` of gpu_compare.mm).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OracleCompare {
+    /// Seeds both versions ran with
+    pub runs: u32,
+    /// 32-bit words the reference changed in its writable buffers and textures
+    pub written: u64,
+    /// Pixels of the first render target the reference wrote
+    pub kept: u64,
+    /// Pixels it discarded
+    pub discarded: u64,
+    /// 32-bit words that differ between the two versions
+    pub differing: u64,
+    /// The largest relative difference of two floats; infinite for an integer, or a pixel only one version discards
+    pub worst: f64,
+}
+
+/// What `discard_unify` (blend.rs) made of a pixel shader's main in the MSL text, one letter for each discard and each exit in the order of the text: `D` a
+/// discard that raises `dm_disc`, `K` one left as it is, `E` `if (dm_disc) { discard_fragment(); return ..; }`, `X` the exit that goes on to the return,
+/// `W` `if (!simd_all(dm_disc))`, `L` `if (!dm_disc)`, `T` the discard at the end of these. `None`: the text has no `dm_disc`.
+pub fn discard_shape(msl: &str) -> Option<String> {
+    if !msl.contains("dm_disc") {
+        return None;
+    }
+    let at = msl
+        .find(" dm_body_main0(")
+        .or_else(|| msl.find(" main0("))?;
+    let body = &msl[at..at + msl[at..].find("\n}\n")?];
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let mut shape = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        match lines[i] {
+            "if (dm_disc)" => {
+                shape.push(if lines.get(i + 3)?.starts_with("return") {
+                    'E'
+                } else {
+                    'X'
+                });
+                i += 2; // its own discard
+            }
+            "if (!simd_all(dm_disc))" => shape.push('W'),
+            "if (!dm_disc)" => shape.push('L'),
+            "discard_fragment();" => shape.push('K'),
+            l if l.starts_with("dm_disc |= (") => shape.push('D'),
+            _ => {}
+        }
+        i += 1;
+    }
+    if shape.contains('W') && shape.ends_with('K') {
+        shape.pop();
+        shape.push('T');
+    }
+    Some(shape)
+}
+
+/// Whether this Mac's GPU is of Metal's Apple family `n` or later (64-bit texture atomics run from 9 on, `vertex_value` from 10 on).
+#[cfg(target_os = "macos")]
+pub fn oracle_apple_family(n: u32) -> bool {
+    // SAFETY: no pointer is passed
+    unsafe { ibuilder_air_oracle_apple_family(n) != 0 }
+}
+
+/// The functions of a library this Mac's Metal loads, each one taken, without a pipeline. `Err`: what Metal said.
+#[cfg(target_os = "macos")]
+pub fn oracle_library_functions(metallib: &[u8]) -> Result<Vec<String>, String> {
+    let mut buf = [0 as std::ffi::c_char; 512];
+    // SAFETY: `metallib` is read for its length; `buf` is a writable buffer of the length given, NUL-terminated by the call
+    let (rc, text) = unsafe {
+        let rc = ibuilder_air_oracle_library_functions(
+            metallib.as_ptr(),
+            metallib.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+        );
+        (rc, std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy())
+    };
+    match rc {
+        0 => Ok(text.split_whitespace().map(str::to_string).collect()),
+        _ => Err(text.into_owned()),
+    }
+}
+
+/// Runs entry `entry` of a translated `.metallib` and of its reference MSL (compiled as the engine does) on the GPU, with the same resources made from
+/// `seeds` seeds by the reference's reflection, and compares every byte they write. A kernel runs `groups` threadgroups of `threads`; a fragment shader
+/// draws over a 64x64 target, each varying of `main0_in` with a value of its own. `Err`: a version that did not load or run. The text of the first
+/// difference comes with the counts.
+#[cfg(target_os = "macos")]
+pub fn oracle_compare(
+    metallib: &[u8],
+    msl: &str,
+    entry: &str,
+    seeds: u32,
+    threads: [u32; 3],
+    groups: [u32; 3],
+) -> Result<(OracleCompare, String), String> {
+    let msl_c = CString::new(msl).map_err(|_| "msl contains NUL".to_string())?;
+    let entry_c = CString::new(entry).map_err(|_| "entry contains NUL".to_string())?;
+    let mut out = OracleCompare::default();
+    let mut err = [0 as std::ffi::c_char; 1024];
+    // SAFETY: every pointer is valid for the call, `threads` and `groups` for 3 words, `err` for its length
+    let rc = unsafe {
+        ibuilder_air_oracle_compare(
+            metallib.as_ptr(),
+            metallib.len(),
+            msl_c.as_ptr(),
+            entry_c.as_ptr(),
+            seeds,
+            threads.as_ptr(),
+            groups.as_ptr(),
+            &mut out,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    let text = cstr_lossy(&mut err);
+    if rc == 0 { Ok((out, text)) } else { Err(text) }
 }
 
 #[cfg(test)]
@@ -3516,10 +3774,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         }
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn ps_side_libraries_bx_and_bf_pass_metal_pso() {
-        // Minimal FS with float4 locn0 input, tex2d+sampler, float4 color0 output
+    /// Minimal FS with float4 locn0 input, tex2d+sampler, float4 color0 output
+    fn sampled_fs() -> Vec<u8> {
         let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 40, 0];
         w.extend(spv_ins(17, &[1])); // Shader
         w.extend(spv_ins(14, &[0, 1])); // Logical GLSL450
@@ -3562,7 +3818,58 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(62, &[4, 36])); // store out_col
         w.extend(spv_ins(253, &[])); // ret
         w.extend(spv_ins(56, &[])); // fn end
-        let fs_spv = spv_to_bytes(&w);
+        spv_to_bytes(&w)
+    }
+
+    /// Which side entry points carry `[[early_fragment_tests]]` is each one's own: `main0_l` and `main0_f` take it from the shader's `main0`, a `main0_u` with an alpha test
+    /// must not (the test would come after the depth write)
+    #[test]
+    fn side_entries_carry_early_fragment_tests_one_by_one() {
+        let fs = sampled_fs();
+        let marked = |lib: &[u8]| lib.windows(20).any(|w| w == b"early_fragment_tests");
+        let bx = |logic, typed, early_logic, early_typed| {
+            let opts = PsBxOptions {
+                emit_logic: logic,
+                emit_typed: typed,
+                early_logic,
+                early_typed,
+                ..Default::default()
+            };
+            marked(&translate_ps_bx(&fs, &opts).unwrap())
+        };
+        assert!(!bx(true, false, false, false));
+        assert!(bx(true, false, true, false));
+        assert!(
+            !bx(true, false, false, true),
+            "main0_u's mark went to main0_l"
+        );
+        assert!(!bx(false, true, false, false));
+        assert!(bx(false, true, false, true));
+        assert!(
+            !bx(false, true, true, false),
+            "main0_l's mark went to main0_u"
+        );
+        let bf = |early_fragment_tests| {
+            let opts = PsBfOptions {
+                calls: vec![FetchCall {
+                    fc: 0,
+                    tex_name: "tex".into(),
+                    kind: FetchCallKind::Varying { locn: 0 },
+                }],
+                fo_colors: vec![0],
+                early_fragment_tests,
+                ..Default::default()
+            };
+            marked(&translate_ps_bf(&fs, &opts).unwrap())
+        };
+        assert!(!bf(false));
+        assert!(bf(true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ps_side_libraries_bx_and_bf_pass_metal_pso() {
+        let fs_spv = sampled_fs();
 
         let bx_lib = translate_ps_bx(
             &fs_spv,
@@ -3921,6 +4228,43 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         assert_eq!(
             (rc, msg.as_str()),
             (2, "spec constants share SpecId 0 with different types")
+        );
+    }
+
+    /// An array sized by a spec constant would keep its default length whatever the host specializes, and the accesses the
+    /// shader bounds by the constant would leave it: such a shader keeps its `.metal`.
+    #[test]
+    fn an_array_sized_by_a_spec_constant_is_refused_with_status_2() {
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
+        // shared uint a[spec 4]; a[1] = 1;
+        let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 30, 0];
+        w.extend(spv_ins(17, &[1])); // Shader
+        w.extend(spv_ins(14, &[0, 1])); // Logical GLSL450
+        w.extend(spv_entry_point(5, 2, "main", &[]));
+        w.extend(spv_ins(16, &[2, 17, 1, 1, 1])); // LocalSize 1 1 1
+        w.extend(spv_ins(71, &[16, 1, 0])); // %16 SpecId 0
+        w.extend(spv_ins(19, &[10])); // void
+        w.extend(spv_ins(33, &[11, 10])); // fn()
+        w.extend(spv_ins(21, &[12, 32, 0])); // uint
+        w.extend(spv_ins(50, &[12, 16, 4])); // OpSpecConstant 4
+        w.extend(spv_ins(28, &[13, 12, 16])); // uint[%16]
+        w.extend(spv_ins(32, &[14, 4, 13])); // ptr Workgroup
+        w.extend(spv_ins(59, &[14, 15, 4])); // var Workgroup
+        w.extend(spv_ins(32, &[18, 4, 12])); // ptr Workgroup uint
+        w.extend(spv_ins(43, &[12, 19, 1])); // 1
+        w.extend(spv_ins(54, &[10, 2, 0, 11]));
+        w.extend(spv_ins(248, &[20]));
+        w.extend(spv_ins(65, &[18, 21, 15, 19]));
+        w.extend(spv_ins(62, &[21, 19]));
+        w.extend(spv_ins(253, &[]));
+        w.extend(spv_ins(56, &[]));
+        let (rc, msg) = translate_spirv_rc(&spv_to_bytes(&w), &opts).unwrap_err();
+        assert_eq!(
+            (rc, msg.as_str()),
+            (2, "array sized by a spec constant not supported")
         );
     }
 
@@ -6251,9 +6595,30 @@ fragment float4 main0(main0_in in [[stage_in]], texture2d<float> t [[texture(0)]
         let both = both_arms_kill([vec![spv_ins(252, &[])], vec![spv_ins(252, &[])]]);
         for head in [plain, nested, both] {
             let spv = kill_module(&[head, sample_and_return(70)].concat());
-            let ps = translate_spirv(&spv, &direct).unwrap();
-            oracle_verify_render_textured(&vs, &ps, ref_vs, ref_ps, false, None).unwrap();
+            let mut libs = Vec::new();
+            for discard_late in [false, true] {
+                let opts = TranslateOptions {
+                    discard_late,
+                    ..direct.clone()
+                };
+                let ps = translate_spirv(&spv, &opts).unwrap();
+                oracle_verify_render_textured(&vs, &ps, ref_vs, ref_ps, false, None).unwrap();
+                libs.push(ps);
+            }
+            assert_ne!(libs[0], libs[1], "discard_late changes the shader");
         }
+    }
+
+    /// `discard_late` is asked for by the MSL text, and a SPIR-V module without a discard is not that shader's.
+    #[test]
+    fn discard_late_wants_a_discard() {
+        let opts = TranslateOptions {
+            discard_late: true,
+            ..kill_options()
+        };
+        translate_spirv(&kill_module(&[spv_ins(252, &[])]), &opts).unwrap();
+        let e = translate_spirv(&kill_module(&sample_and_return(70)), &opts).unwrap_err();
+        assert!(e.contains("no discard"), "{e}");
     }
 
     /// What a discarded pixel goes on to has to exist: a merge block (its phi takes undef from the new edge), or the end
@@ -9815,6 +10180,17 @@ fragment float4 main0(main0_in in [[stage_in]], texture2d<float> t [[texture(0)]
                 }
             }
             assert!(translate_spirv(&spv_to_bytes(&w_no), &mac_fadd).is_err());
+
+            // The CAS result stored anywhere but a local is used for its value (the old one): the loop must stay a CAS loop.
+            // The rewrite answers with the comparator instead, so it must not match here
+            let cas_end = w
+                .windows(1)
+                .position(|x| x[0] == ((9 << 16) | 230))
+                .unwrap()
+                + 9;
+            let mut w_ssbo = w.clone();
+            w_ssbo.splice(cas_end..cas_end, spv_ins(62, &[43, 50])); // store old -> buf.x
+            assert!(translate_spirv(&spv_to_bytes(&w_ssbo), &mac_fadd).is_err());
         }
     }
 
@@ -14675,7 +15051,10 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             // Skip test-only / oracle-only files
-            if matches!(name.as_str(), "difffuzz.rs" | "gpu_oracle.mm") {
+            if matches!(
+                name.as_str(),
+                "difffuzz.rs" | "gpu_compare.mm" | "gpu_oracle.mm" | "gpu_wait.h"
+            ) {
                 continue;
             }
             if name.ends_with(".rs") || name.ends_with(".cpp") || name.ends_with(".h") {
@@ -14685,6 +15064,1081 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
                     "production source {needle} is missing from build.rs COMPILER_FP"
                 );
             }
+        }
+    }
+
+    // ---- what the translator writes, read back with Apple's own disassembler ---------------------------------------
+
+    /// The bitcode of a `.metallib` as LLVM text (`xcrun metal-objdump`); None, and the test says so, without the Metal toolchain
+    fn disassemble(lib: &[u8]) -> Option<String> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ibnx-air-{}-{n}.metallib", std::process::id()));
+        std::fs::write(&path, lib).unwrap();
+        let out = std::process::Command::new("xcrun")
+            .args(["metal-objdump", "--disassemble"])
+            .arg(&path)
+            .output();
+        let _ = std::fs::remove_file(&path);
+        match out {
+            Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+            _ => {
+                ibuilder_testkit::skip("no xcrun metal-objdump");
+                None
+            }
+        }
+    }
+
+    /// A module from its parts, in SPIR-V's section order: GLSL450, one entry point `main` of `model` (function %2), `modes`, `debug`, `annos`, the types (`%10` void,
+    /// `%11` fn() come first), then the functions
+    fn module_of(
+        model: u32,
+        interface: &[u32],
+        modes: &[Vec<u32>],
+        debug: &[Vec<u32>],
+        annos: &[Vec<u32>],
+        decls: &[Vec<u32>],
+        functions: &[Vec<u32>],
+    ) -> Vec<u8> {
+        let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 80, 0];
+        w.extend(spv_ins(17, &[1]));
+        w.extend(spv_ins(14, &[0, 1]));
+        w.extend(spv_entry_point(model, 2, "main", interface));
+        for part in [modes, debug, annos] {
+            w.extend(part.iter().flatten().copied());
+        }
+        w.extend(spv_ins(19, &[10]));
+        w.extend(spv_ins(33, &[11, 10]));
+        for part in [decls, functions] {
+            w.extend(part.iter().flatten().copied());
+        }
+        spv_to_bytes(&w)
+    }
+
+    /// The body of `main` (%2): one block, `body`, return
+    fn main_of(body: &[Vec<u32>]) -> Vec<Vec<u32>> {
+        let mut f = vec![spv_ins(54, &[10, 2, 0, 11]), spv_ins(248, &[40])];
+        f.extend(body.iter().cloned());
+        f.push(spv_ins(253, &[]));
+        f.push(spv_ins(56, &[]));
+        f
+    }
+
+    /// A compute shader on two `uimage2D`, %30 and %31, of `format` (33 r32ui, 35 rg32ui); `body` uses ids 41 and up, `%19` = ivec2(0), `%25` = uvec4(5), `%20` = 5u
+    fn image_module(format: u32, body: &[Vec<u32>]) -> Vec<u8> {
+        module_of(
+            5,
+            &[],
+            &[spv_ins(16, &[2, 17, 1, 1, 1])],
+            &[],
+            &[
+                spv_ins(71, &[30, 34, 0]),
+                spv_ins(71, &[30, 33, 0]),
+                spv_ins(71, &[31, 34, 0]),
+                spv_ins(71, &[31, 33, 1]),
+            ],
+            &[
+                spv_ins(21, &[12, 32, 0]),
+                spv_ins(25, &[13, 12, 1, 0, 0, 0, 2, format]),
+                spv_ins(32, &[14, 0, 13]),
+                spv_ins(59, &[14, 30, 0]),
+                spv_ins(59, &[14, 31, 0]),
+                spv_ins(21, &[16, 32, 1]),
+                spv_ins(23, &[17, 16, 2]),
+                spv_ins(43, &[16, 18, 0]),
+                spv_ins(44, &[17, 19, 18, 18]),
+                spv_ins(43, &[12, 20, 5]),
+                spv_ins(23, &[21, 12, 4]),
+                spv_ins(32, &[22, 11, 12]),
+                spv_ins(43, &[12, 23, 0]),
+                spv_ins(43, &[12, 24, 1]),
+                spv_ins(44, &[21, 25, 20, 20, 20, 20]),
+            ],
+            &main_of(body),
+        )
+    }
+
+    /// The translator's marker pair for a 64-bit image atomic (two 32-bit `max` on an rg32ui image) is refused, so the shader stays `.metal`; the same atomic on an
+    /// r32ui image is the image's own and translates
+    #[test]
+    fn a_64_bit_image_atomic_never_becomes_two_32_bit_ones() {
+        let atomic = [
+            spv_ins(60, &[22, 41, 30, 19, 23]),      // OpImageTexelPointer
+            spv_ins(239, &[12, 42, 41, 24, 23, 20]), // OpAtomicUMax
+        ];
+        // the translator writes the format as Ryujinx does, without the capability spirv-val asks for it
+        let opts = TranslateOptions::default();
+        let (rc, err) = super::translate_spirv_rc(&image_module(35, &atomic), &opts).unwrap_err();
+        assert!(
+            rc == 2 && err.contains("64-bit image atomic"),
+            "{rc}: {err}"
+        );
+        translate_spirv(&image_module(33, &atomic), &opts).expect("an r32ui atomic translates");
+    }
+
+    /// A storage image read after the shader wrote one has its texture fence before it (MSL: `texture::fence`, what SPIRV-Cross writes); a shader that
+    /// writes none, or that writes another image (a blur: one read many times, one written once), has none: a fence before each read costs two to three times the pass
+    #[test]
+    fn a_storage_image_read_after_a_write_is_fenced() {
+        let read = spv_ins(98, &[21, 41, 43, 19]); // OpImageRead
+        let load = spv_ins(61, &[13, 43, 30]);
+        let write = spv_ins(99, &[43, 19, 25]); // OpImageWrite
+        let both = image_module(33, &[load.clone(), write, read.clone()]);
+        let only_read = image_module(33, &[load.clone(), read.clone()]);
+        let other_load = spv_ins(61, &[13, 44, 31]);
+        let other_write = spv_ins(99, &[44, 19, 25]);
+        let other_written = image_module(33, &[load, other_load, other_write, read]);
+        let opts = TranslateOptions::default();
+        let text = |module: &[u8]| disassemble(&translate_spirv(module, &opts).unwrap());
+        let (Some(both), Some(only_read), Some(other_written)) =
+            (text(&both), text(&only_read), text(&other_written))
+        else {
+            return;
+        };
+        let at = |text: &str, needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no {needle} in\n{text}"))
+        };
+        let write = at(&both, "call void @air.write_texture_2d");
+        let fence = at(&both, "call void @air.fence_texture_2d(");
+        let read = at(&both, "@air.read_texture_2d.");
+        assert!(write < fence && fence < read, "{both}");
+        assert!(!only_read.contains("air.fence_texture"), "{only_read}");
+        at(&other_written, "call void @air.write_texture_2d");
+        assert!(
+            !other_written.contains("air.fence_texture"),
+            "{other_written}"
+        );
+    }
+
+    /// `dmsh_tg_fence` is the `.metal` path's `mem_device | mem_threadgroup` fence (flags 3): `mem_threadgroup` alone (2) is no instruction on the M1, M2 and A14 to A16
+    #[test]
+    fn the_shared_memory_fence_names_device_and_threadgroup_memory() {
+        let mut name = vec![50u32];
+        name.extend(spv_str_words("dmsh_tg_fence"));
+        let mut functions = main_of(&[spv_ins(57, &[10, 41, 50])]);
+        functions.extend([
+            spv_ins(54, &[10, 50, 0, 11]),
+            spv_ins(248, &[51]),
+            spv_ins(225, &[21, 22]), // OpMemoryBarrier Workgroup, AcquireRelease | WorkgroupMemory
+            spv_ins(253, &[]),
+            spv_ins(56, &[]),
+        ]);
+        let spv = module_of(
+            5,
+            &[],
+            &[spv_ins(16, &[2, 17, 1, 1, 1])],
+            &[spv_ins(5, &name)],
+            &[],
+            &[
+                spv_ins(21, &[12, 32, 0]),
+                spv_ins(43, &[12, 21, 2]),
+                spv_ins(43, &[12, 22, 0x108]),
+            ],
+            &functions,
+        );
+        let lib = translate_spirv(&spv, &TranslateOptions::default()).unwrap();
+        let Some(text) = disassemble(&lib) else {
+            return;
+        };
+        assert!(
+            text.contains("@air.atomic.fence(i32 3, i32 5, i32 4)"),
+            "{text}"
+        );
+    }
+
+    /// `Invariant` on `gl_Position` is `air.invariant`, what `[[position, invariant]]` compiles to
+    #[test]
+    fn an_invariant_position_keeps_its_mark() {
+        let vertex = |invariant: bool| {
+            let mut annos = vec![spv_ins(72, &[13, 0, 11, 0]), spv_ins(71, &[13, 2])];
+            if invariant {
+                annos.push(spv_ins(72, &[13, 0, 18]));
+            }
+            module_of(
+                0,
+                &[30],
+                &[],
+                &[],
+                &annos,
+                &[
+                    spv_ins(22, &[12, 32]),
+                    spv_ins(23, &[16, 12, 4]),
+                    spv_ins(30, &[13, 16]),
+                    spv_ins(32, &[14, 3, 13]),
+                    spv_ins(59, &[14, 30, 3]),
+                    spv_ins(21, &[17, 32, 1]),
+                    spv_ins(43, &[17, 18, 0]),
+                    spv_ins(43, &[12, 19, 1.0f32.to_bits()]),
+                    spv_ins(44, &[16, 20, 19, 19, 19, 19]),
+                    spv_ins(32, &[21, 3, 16]),
+                ],
+                &main_of(&[spv_ins(65, &[21, 41, 30, 18]), spv_ins(62, &[41, 20])]),
+            )
+        };
+        let opts = TranslateOptions::default();
+        let marked = translate_spirv(&vertex(true), &opts).unwrap();
+        let plain = translate_spirv(&vertex(false), &opts).unwrap();
+        let (Some(marked), Some(plain)) = (disassemble(&marked), disassemble(&plain)) else {
+            return;
+        };
+        assert!(
+            marked.contains(r#"!"air.position", !"air.invariant", !"air.arg_type_name""#),
+            "{marked}"
+        );
+        assert!(
+            plain.contains(r#"!"air.position", !"air.arg_type_name""#),
+            "{plain}"
+        );
+        assert!(!plain.contains("air.invariant"), "{plain}");
+    }
+
+    /// The `bit0_mask` shader: `x & 1` tested once, the test kept as `0 / -1` and branched on. The mask is `0 - (x & 1)`, so the compare has its branch alone
+    #[test]
+    fn a_bit_0_mask_is_written_from_the_bit() {
+        let mask = |bit: u32| {
+            module_of(
+                5,
+                &[],
+                &[spv_ins(16, &[2, 17, 1, 1, 1])],
+                &[],
+                &[
+                    spv_ins(71, &[13, 6, 4]),
+                    spv_ins(71, &[14, 3]),
+                    spv_ins(72, &[14, 0, 35, 0]),
+                    spv_ins(71, &[30, 34, 0]),
+                    spv_ins(71, &[30, 33, 0]),
+                ],
+                &[
+                    spv_ins(21, &[12, 32, 0]),
+                    spv_ins(29, &[13, 12]),
+                    spv_ins(30, &[14, 13]),
+                    spv_ins(32, &[15, 2, 14]),
+                    spv_ins(59, &[15, 30, 2]),
+                    spv_ins(32, &[16, 2, 12]),
+                    spv_ins(21, &[17, 32, 1]),
+                    spv_ins(20, &[18]),
+                    spv_ins(43, &[17, 19, 0]),
+                    spv_ins(43, &[17, 20, 1]),
+                    spv_ins(43, &[17, 21, 0xffff_ffff]),
+                    spv_ins(43, &[12, 22, 0]),
+                    spv_ins(43, &[12, 23, bit]),
+                    spv_ins(43, &[17, 24, 2]),
+                ],
+                &main_of(&[
+                    spv_ins(65, &[16, 41, 30, 19, 19]),
+                    spv_ins(61, &[12, 42, 41]),
+                    spv_ins(199, &[12, 43, 42, 23]),     // x & bit
+                    spv_ins(171, &[18, 44, 43, 22]),     // != 0
+                    spv_ins(169, &[17, 45, 44, 21, 19]), // ? -1 : 0
+                    spv_ins(247, &[47, 0]),
+                    spv_ins(250, &[44, 46, 47]),
+                    spv_ins(248, &[46]),
+                    spv_ins(65, &[16, 48, 30, 19, 20]),
+                    spv_ins(62, &[48, 42]),
+                    spv_ins(249, &[47]),
+                    spv_ins(248, &[47]),
+                    spv_ins(124, &[12, 49, 45]),
+                    spv_ins(65, &[16, 50, 30, 19, 24]),
+                    spv_ins(62, &[50, 49]),
+                ]),
+            )
+        };
+        let opts = TranslateOptions::default();
+        let one = translate_spirv(&mask(1), &opts).unwrap();
+        let two = translate_spirv(&mask(2), &opts).unwrap();
+        let (Some(one), Some(two)) = (disassemble(&one), disassemble(&two)) else {
+            return;
+        };
+        assert!(
+            !one.contains("select i1") && one.contains("sub i32 0,"),
+            "{one}"
+        );
+        // another bit is not its own mask: the select stays
+        assert!(two.contains("select i1"), "{two}");
+    }
+
+    // ---- the rules of the MSL chain that have their own lowering (`tests/fixtures/rules`) ---------------------------
+
+    /// A synthetic shader of `tests/fixtures/rules`: its SPIR-V (glslang) and the text the shader chain makes of it (spirv-cross with the chain's
+    /// arguments, then `ibuilder_shader::post::post_rewrites`), which the translation has to match
+    macro_rules! rule_shader {
+        ($name:literal) => {
+            (
+                include_bytes!(concat!("../tests/fixtures/rules/", $name, ".spv")).as_slice(),
+                include_str!(concat!("../tests/fixtures/rules/", $name, ".metal")),
+            )
+        };
+    }
+
+    /// What the shader build asks for: iOS 18, argument buffer 0 laid out as in the text (the reflection's `msl_name` and `arg_id`)
+    fn build_options(msl: &str) -> TranslateOptions {
+        let args = msl
+            .split_once("struct spvDescriptorSetBuffer0\n{\n")
+            .map_or("", |(_, t)| t.split_once("};").unwrap().0);
+        let layout = args.lines().map(|l| {
+            let (decl, id) = l.split_once(" [[id(").unwrap();
+            ArgSlot {
+                name: decl.rsplit([' ', '*']).next().unwrap().to_string(),
+                arg_id: id.split_once(')').unwrap().0.parse().unwrap(),
+                n: 0,
+            }
+        });
+        TranslateOptions {
+            argbuf0_layout: Some(layout.collect()),
+            enable_border_emu: msl.contains("dm_border_t"),
+            enable_blend_zero: msl.contains("dm_blend_state"),
+            discard_unify: discard_shape(msl),
+            ..TranslateOptions::default()
+        }
+    }
+
+    /// Apple's own check of a library; without the Metal toolchain the test says so and goes on
+    fn air_validate(lib: &[u8]) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ibnx-val-{}-{n}.metallib", std::process::id()));
+        std::fs::write(&path, lib).unwrap();
+        let out = std::process::Command::new("xcrun")
+            .arg("air-validate")
+            .arg(&path)
+            .output();
+        let _ = std::fs::remove_file(&path);
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) if String::from_utf8_lossy(&o.stderr).contains("unable to find utility") => {
+                ibuilder_testkit::skip("no xcrun air-validate")
+            }
+            Ok(o) => panic!("air-validate: {}", String::from_utf8_lossy(&o.stderr)),
+            Err(e) => ibuilder_testkit::skip(&format!("no xcrun: {e}")),
+        }
+    }
+
+    /// Both versions of `entry` give the same bytes over `seeds` seeds, and the reference does write
+    #[cfg(target_os = "macos")]
+    #[track_caller]
+    fn same_as_reference(
+        lib: &[u8],
+        msl: &str,
+        entry: &str,
+        seeds: u32,
+        threads: [u32; 3],
+        groups: [u32; 3],
+    ) -> OracleCompare {
+        let (r, first) = oracle_compare(lib, msl, entry, seeds, threads, groups).unwrap();
+        assert_eq!((r.runs, r.differing), (seeds, 0), "{first}");
+        assert!(r.written + r.kept > 0, "{entry} writes nothing: {r:?}");
+        r
+    }
+
+    /// `tg_spill`: shared memory past Metal's 32 KiB is the workgroup's slice of the host's `dm_tg`. 24 workgroups of a 3D dispatch keep out of each
+    /// other's, atomics and barriers act on device memory, a second array starts where the first ends, and a shader that reads neither its workgroup's
+    /// place nor the size of the dispatch gets them
+    #[test]
+    fn shared_memory_past_32_kib_is_a_slice_of_the_hosts_buffer() {
+        for ((spv, msl), bytes, threads) in [
+            (rule_shader!("tg_spill"), 48 << 10, [64, 1, 1]),
+            (
+                (
+                    include_bytes!("../tests/fixtures/rules/tg_spill_grid.spv"),
+                    rule_shader!("tg_spill").1,
+                ),
+                48 << 10,
+                [64, 1, 1],
+            ),
+            (rule_shader!("tg_spill_two"), 34 << 10, [8, 4, 2]),
+        ] {
+            let opts = TranslateOptions {
+                tg_spill: bytes,
+                enable_loop_guard: true,
+                ..build_options(msl)
+            };
+            let lib = translate_spirv(spv, &opts).unwrap();
+            air_validate(&lib);
+            assert!(msl.contains(&format!("* {bytes}ul;")));
+            #[cfg(target_os = "macos")]
+            same_as_reference(&lib, msl, "main0", 3, threads, [4, 3, 2]);
+            // the host's buffer holds what the reflection says: another count is another shader's
+            for other in [bytes - 16, bytes + 16] {
+                let e = translate_spirv(
+                    spv,
+                    &TranslateOptions {
+                        tg_spill: other,
+                        ..opts.clone()
+                    },
+                );
+                assert!(e.unwrap_err().contains("bytes of shared memory"));
+            }
+        }
+        // a slice is taken from an argument buffer shader's [[buffer(30)]]
+        let direct = TranslateOptions {
+            tg_spill: 48 << 10,
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
+        let e = translate_spirv(rule_shader!("tg_spill").0, &direct).unwrap_err();
+        assert!(e.contains("[[buffer(30)]] is not free"), "{e}");
+    }
+
+    /// `dmsh_tg_fence` is no execution barrier: the guard of a loop around it reads the abort word, and counts its turns with those of the function's other loops. With a counter
+    /// of its own, set back to zero at each entry, an inner loop had the whole limit again on every turn of the outer one, and nothing could stop it
+    #[test]
+    fn a_loop_around_a_shared_memory_fence_stops_as_in_the_text() {
+        let (spv, msl) = rule_shader!("loop_fence");
+        assert!(msl.contains("dm_lg_go(dm_lg, dm_loop, 1u)") && !msl.contains("dm_lg_cap(dm_lg_b"));
+        let opts = TranslateOptions {
+            enable_loop_guard: true,
+            ..build_options(msl)
+        };
+        let lib = translate_spirv(spv, &opts).unwrap();
+        air_validate(&lib);
+        if let Some(ir) = disassemble(&lib) {
+            let reads = |what: &str| {
+                ir.lines()
+                    .filter(|l| l.contains("call") && l.contains(what))
+                    .count()
+            };
+            assert_eq!(
+                reads("@air.atomic.global.min.u.i32("),
+                2,
+                "a guard for each loop"
+            );
+            assert_eq!(
+                reads("@air.atomic.global.load.i32("),
+                2,
+                "each reads the abort word"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        same_as_reference(&lib, msl, "main0", 2, [8, 1, 1], [1; 3]);
+    }
+
+    /// The `declare` lines of the `air.` functions named `what` in Apple's own compilation of `msl`; None without the Metal toolchain
+    fn apple_declares(msl: &str, std: &str, min: &str, what: &str) -> Option<Vec<String>> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let src = std::env::temp_dir().join(format!("ibnx-ref-{}-{n}.metal", std::process::id()));
+        std::fs::write(&src, msl).unwrap();
+        let out = std::process::Command::new("xcrun")
+            .args(["-sdk", "iphoneos", "metal", "-S", "-emit-llvm", "-w", "-Os"])
+            .args([
+                "-fmetal-math-mode=relaxed",
+                "-fpreserve-invariance",
+                "-o",
+                "-",
+            ])
+            .arg(format!("-std={std}"))
+            .arg(format!("-mios-version-min={min}"))
+            .arg(&src)
+            .output();
+        let _ = std::fs::remove_file(&src);
+        match out {
+            Ok(o) if o.status.success() => {
+                Some(declares(&String::from_utf8_lossy(&o.stdout), what))
+            }
+            Ok(o) if String::from_utf8_lossy(&o.stderr).contains("error:") => {
+                panic!("{}", String::from_utf8_lossy(&o.stderr))
+            }
+            _ => {
+                ibuilder_testkit::skip("no xcrun metal");
+                None
+            }
+        }
+    }
+
+    /// The `declare` lines of `ir` for the functions whose name holds `what`: return type, name and argument types, without the attributes
+    fn declares(ir: &str, what: &str) -> Vec<String> {
+        let mut v: Vec<String> = ir
+            .lines()
+            .filter(|l| l.starts_with("declare ") && l.contains(what))
+            .map(|l| {
+                let l = &l[..l.rfind(')').unwrap() + 1];
+                [
+                    "nocapture ",
+                    "nocapture",
+                    "readonly ",
+                    "readonly",
+                    " noundef",
+                ]
+                .iter()
+                .fold(l.to_string(), |s, a| s.replace(a, ""))
+                .replace(" ,", ",")
+                .replace(" )", ")")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A compare-exchange on a texel gives back what the texel held, replaced or not, and no increment of 256 threads on one texel is lost
+    #[test]
+    fn a_texel_compare_exchange_is_metals_weak_one_tried_again() {
+        let (spv, msl) = rule_shader!("tex_cas");
+        for enable_loop_guard in [true, false] {
+            let opts = TranslateOptions {
+                enable_loop_guard,
+                ..build_options(msl)
+            };
+            let lib = translate_spirv(spv, &opts).unwrap();
+            air_validate(&lib);
+            #[cfg(target_os = "macos")]
+            if enable_loop_guard {
+                same_as_reference(&lib, msl, "main0", 4, [8, 8, 1], [2, 2, 1]);
+            }
+            if let (Some(ours), Some(apple)) = (
+                disassemble(&lib),
+                apple_declares(msl, "metal3.2", "18.0", "atomic_compare_exchange"),
+            ) {
+                assert_eq!(declares(&ours, "atomic_compare_exchange"), apple);
+                assert_eq!(apple.len(), 2);
+            }
+        }
+    }
+
+    /// The translator's two 32-bit halves of a 64-bit texel atomic are one operation on a `texture<ulong>`, the first the low word. An M1 or M2 cannot run it:
+    /// there the calls and the argument's type are held against Apple's own compilation, and the results are compared from Apple9 on
+    #[test]
+    fn a_pair_of_texel_atomics_is_one_64_bit_atomic() {
+        let (spv, msl) = rule_shader!("tex_wide");
+        let lib = translate_spirv(spv, &build_options(msl)).unwrap();
+        air_validate(&lib);
+        #[cfg(target_os = "macos")]
+        if oracle_apple_family(9) {
+            same_as_reference(&lib, msl, "main0", 4, [8, 8, 1], [2, 2, 1]);
+        }
+        if let (Some(ours), Some(apple)) = (
+            disassemble(&lib),
+            apple_declares(msl, "metal3.2", "18.0", "air.atomic_"),
+        ) {
+            assert_eq!(declares(&ours, "air.atomic_"), apple);
+            assert_eq!(apple.len(), 3);
+            for ty in ["texture2d", "texture2d_array", "texture3d"] {
+                assert!(
+                    ours.contains(&format!("!\"{ty}<ulong, read_write>\"")),
+                    "{ty}"
+                );
+            }
+        }
+    }
+
+    /// A 64-bit pair that is not what the translator writes keeps the shader on its `.metal`: another texel, a lone half, a result or the image itself used elsewhere
+    #[test]
+    fn half_a_64_bit_texel_atomic_is_refused() {
+        let words = spv_bytes_to_words(rule_shader!("tex_wide").0).unwrap();
+        let mut ins: Vec<Vec<u32>> = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let n = (words[at] >> 16) as usize;
+            ins.push(words[at..at + n].to_vec());
+            at += n;
+        }
+        let module = |ins: &[Vec<u32>]| {
+            let mut w = words[..5].to_vec();
+            w[3] += 1; // one id more, for what a case adds
+            w.extend(ins.iter().flatten());
+            spv_to_bytes(&w)
+        };
+        let op = |i: &Vec<u32>| (i[0] & 0xffff) as u16;
+        let maxes: Vec<usize> = (0..ins.len())
+            .filter(|&k| op(&ins[k]) == spirv_grammar::op::OpAtomicUMax)
+            .collect();
+        assert_eq!(maxes.len(), 4);
+        let refused = |ins: &[Vec<u32>], why: &str| {
+            let e = translate_spirv(&module(ins), &build_options(rule_shader!("tex_wide").1))
+                .unwrap_err();
+            assert!(e.contains("64-bit image atomic") && e.contains(why), "{e}");
+        };
+        // the high half gone, or a minimum
+        let mut m = ins.clone();
+        m.remove(maxes[1]);
+        refused(&m, "without its high one");
+        let mut m = ins.clone();
+        m[maxes[1]][0] =
+            (m[maxes[1]][0] & 0xffff_0000) | u32::from(spirv_grammar::op::OpAtomicUMin);
+        refused(&m, "different texels");
+        // the high half's result stored
+        let mut m = ins.clone();
+        let (ty, res) = (m[maxes[3]][1], m[maxes[3]][2]);
+        let var = m
+            .iter()
+            .find(|i| op(i) == spirv_grammar::op::OpVariable && i[3] == 7)
+            .map(|i| i[2])
+            .unwrap();
+        m.insert(
+            maxes[3] + 1,
+            spv_ins(spirv_grammar::op::OpStore, &[var, res]),
+        );
+        refused(&m, "its result is used");
+        // or added to something, or the other half's value
+        let mut m = ins.clone();
+        m.insert(
+            maxes[3] + 1,
+            spv_ins(spirv_grammar::op::OpIAdd, &[ty, words[3], res, res]),
+        );
+        refused(&m, "its result is used");
+        let mut m = ins.clone();
+        m[maxes[1]][6] = m[maxes[0]][2];
+        refused(&m, "its result is used");
+    }
+
+    /// `discard_unify`: the discards of main's own level raise one flag and one exit comes after the last operation of the whole quad, as in the text; a pixel
+    /// shader and its typed variant give the text's bytes, the neighbours of a discarded pixel their mip levels and derivatives too
+    #[test]
+    fn discards_are_unified_as_in_the_text() {
+        for ((spv, msl), shape, discards) in [
+            (rule_shader!("disc_quad"), "DDE", 1),
+            (rule_shader!("disc_multi"), "DDE", 1),
+            (rule_shader!("disc_end"), "DDX", 1),
+            (rule_shader!("disc_loop"), "DWDLT", 1),
+        ] {
+            assert_eq!(discard_shape(msl).as_deref(), Some(shape));
+            let opts = build_options(msl);
+            let lib = translate_spirv(spv, &opts).unwrap();
+            air_validate(&lib);
+            if let Some(ir) = disassemble(&lib) {
+                assert_eq!(
+                    ir.matches("call void @air.discard_fragment").count(),
+                    discards
+                );
+                assert_eq!(ir.contains("call i1 @air.simd_all"), shape.contains('W'));
+            }
+            let bx = translate_ps_bx(
+                spv,
+                &PsBxOptions {
+                    argbuf0_layout: opts.argbuf0_layout.clone(),
+                    enable_border_emu: opts.enable_border_emu,
+                    enable_blend_zero: opts.enable_blend_zero,
+                    discard_unify: opts.discard_unify.clone(),
+                    emit_typed: true,
+                    typed_alpha: true,
+                    typed_logic: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            air_validate(&bx);
+            #[cfg(target_os = "macos")]
+            for (lib, entry) in [(&lib, "main0"), (&bx, "main0_u")] {
+                let r = same_as_reference(lib, msl, entry, 6, [1; 3], [1; 3]);
+                assert!(r.discarded > 300 && r.kept > 300, "{shape} {entry}: {r:?}");
+            }
+        }
+    }
+
+    /// The translator's plan has to come to the text's shape, letter for letter: a text of another shape, a shader without a discard to unify, or
+    /// `discard_late` as well, keeps the `.metal`
+    #[test]
+    fn a_discard_shape_the_module_does_not_give_is_refused() {
+        let (spv, msl) = rule_shader!("disc_multi");
+        for other in ["DDX", "DE", "DDDE", "KDE", "DDEK", "DWDLT"] {
+            let opts = TranslateOptions {
+                discard_unify: Some(other.into()),
+                ..build_options(msl)
+            };
+            let e = translate_spirv(spv, &opts).unwrap_err();
+            assert!(
+                e.contains("discard_unify: not the shape of the text"),
+                "{other}: {e}"
+            );
+        }
+        let both = TranslateOptions {
+            discard_late: true,
+            ..build_options(msl)
+        };
+        assert!(
+            translate_spirv(spv, &both)
+                .unwrap_err()
+                .contains("discard_late as well")
+        );
+        assert_eq!(
+            discard_shape("fragment main0_out main0()\n{\n    discard_fragment();\n}\n"),
+            None
+        );
+    }
+
+    fn per_vertex_bx(opts: &TranslateOptions) -> PsBxOptions {
+        PsBxOptions {
+            min_major: opts.min_major,
+            per_vertex: opts.per_vertex,
+            argbuf0_layout: opts.argbuf0_layout.clone(),
+            enable_border_emu: opts.enable_border_emu,
+            enable_blend_zero: opts.enable_blend_zero,
+            emit_typed: true,
+            typed_alpha: true,
+            typed_logic: true,
+            typed_dual: true,
+            ..Default::default()
+        }
+    }
+
+    /// `per_vertex`: the attributes read per vertex are Metal 4's `vertex_value<float4>`, in the calls and the inputs of Apple's own compilation, and the library is the one a system from
+    /// 26 on takes. No GPU before Apple10 reads the right values, so the picture is not compared here
+    #[test]
+    fn per_vertex_inputs_are_metal_4s_vertex_value() {
+        let (spv, msl) = rule_shader!("pervertex");
+        let opts = TranslateOptions {
+            per_vertex: true,
+            min_major: 26,
+            ..build_options(msl)
+        };
+        let main = translate_spirv(spv, &opts).unwrap();
+        let bx = translate_ps_bx(spv, &per_vertex_bx(&opts)).unwrap();
+        let bf = translate_ps_bf(
+            spv,
+            &PsBfOptions {
+                min_major: 26,
+                per_vertex: true,
+                argbuf0_layout: opts.argbuf0_layout.clone(),
+                enable_border_emu: opts.enable_border_emu,
+                enable_blend_zero: opts.enable_blend_zero,
+                fo_colors: vec![0, 1],
+                early_fragment_tests: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for lib in [&main, &bx, &bf] {
+            air_validate(lib);
+            let Some(ir) = disassemble(lib) else {
+                continue;
+            };
+            assert!(ir.contains("!{i32 2, i32 8, i32 0}"), "AIR 2.8");
+            assert!(ir.contains("!{!\"Metal\", i32 4, i32 0, i32 0}"), "{ir}");
+            // the five reads of the three vertices, each of the right attribute's argument
+            for (loc, vertices) in [(1, vec![0, 1, 2]), (3, vec![2])] {
+                let input = ir
+                    .lines()
+                    .find(|l| l.contains(&format!("!\"user(locn{loc})\", !\"air.vertex_value\"")))
+                    .unwrap();
+                let arg = input.split_once("!{i32 ").unwrap().1;
+                let arg = arg.split_once(',').unwrap().0;
+                let mut read: Vec<u32> = ir
+                    .lines()
+                    .filter(|l| l.contains("call") && l.contains("@air.get_vertex_value.v4f32("))
+                    .filter(|l| l.contains(&format!(" %{arg}, i32 ")))
+                    .map(|l| {
+                        let v = l.rsplit_once(", i32 ").unwrap().1;
+                        v.split_once(')').unwrap().0.parse().unwrap()
+                    })
+                    .collect();
+                read.sort_unstable();
+                assert_eq!(read, vertices, "attribute {loc}");
+            }
+            if let Some(apple) = apple_declares(msl, "metal4.0", "26.0", "vertex_value") {
+                assert_eq!(declares(&ir, "vertex_value"), apple);
+            }
+        }
+        // Metal takes the library, on any GPU; what it asks for is a system that knows AIR 2.8
+        #[cfg(target_os = "macos")]
+        for (lib, entry) in [(&main, "main0"), (&bx, "main0_u"), (&bf, "main0_f")] {
+            match oracle_library_functions(lib) {
+                Ok(f) => assert_eq!(f, [entry]),
+                Err(e) => assert!(e.contains("not supported on this OS"), "{e}"),
+            }
+        }
+    }
+
+    /// What a system before 26 would be given stays refused, and so does an input the text's rewrite would not take
+    #[test]
+    fn a_per_vertex_input_out_of_its_place_is_refused() {
+        let (spv, msl) = rule_shader!("pervertex");
+        let opts = TranslateOptions {
+            per_vertex: true,
+            min_major: 26,
+            ..build_options(msl)
+        };
+        let refused = |spv: &[u8], opts: &TranslateOptions, why: &str| {
+            let e = translate_spirv(spv, opts).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        };
+        let old = TranslateOptions {
+            min_major: 18,
+            ..opts.clone()
+        };
+        refused(spv, &old, "from iOS 26 and macOS 26 on");
+        let words = spv_bytes_to_words(spv).unwrap();
+        // the location of the input at `from` moved to `to`
+        let moved = |from: u32, to: u32| {
+            let mut w = words.clone();
+            let mut at = 5;
+            while at < w.len() {
+                let (n, op) = ((w[at] >> 16) as usize, (w[at] & 0xffff) as u16);
+                if op == spirv_grammar::op::OpDecorate && w[at + 2] == 30 && w[at + 3] == from {
+                    w[at + 3] = to;
+                }
+                at += n;
+            }
+            spv_to_bytes(&w)
+        };
+        refused(
+            &moved(68, 70),
+            &opts,
+            "per-vertex input dm_pv1_1 at location 70",
+        );
+        // v0 at the location of an attribute read per vertex (o1 is there too, an output)
+        refused(&moved(0, 3), &opts, "both per vertex and interpolated");
+        refused(
+            rule_shader!("disc_quad").0,
+            &opts,
+            "the shader has no per-vertex input",
+        );
+    }
+
+    /// `<key>_bpv`: the same module with its flat inputs, which a mesh function gives on a GPU before Apple10; both entry points in one library, for iOS 18
+    #[test]
+    fn a_per_vertex_shader_for_older_gpus_has_both_entry_points() {
+        let spv = rule_shader!("pervertex").0;
+        let msl = include_str!("../tests/fixtures/rules/pervertex_bpv.metal");
+        let opts = TranslateOptions {
+            typed_entry: Some(TypedEntry {
+                alpha: true,
+                logic: true,
+                dual: true,
+                ..Default::default()
+            }),
+            ..build_options(msl)
+        };
+        let lib = translate_spirv(spv, &opts).unwrap();
+        air_validate(&lib);
+        if let Some(ir) = disassemble(&lib) {
+            assert!(!ir.contains("vertex_value"));
+        }
+        #[cfg(target_os = "macos")]
+        for entry in ["main0", "main0_u"] {
+            let r = same_as_reference(&lib, msl, entry, 6, [1; 3], [1; 3]);
+            assert!(r.kept > 300, "{entry}: {r:?}");
+        }
+    }
+
+    /// Regression for Metal 4 unspecialized 4x MSAA specialization GPU Hang:
+    /// `kk9_target` emits a side-effect-free infinite self-loop (`kk9_dead: br label %kk9_dead`) on the
+    /// false edge of `air.simd_active_threads_mask() != 0`. Marking shader entries `willreturn` turns
+    /// that self-loop into LLVM UB, allowing Metal 4's specialization backend to delete the KK9 guard
+    /// and hang the GPU in divergent-SIMD waterfall loops. Entry points must be `convergent`, not `willreturn`.
+    #[test]
+    fn kk9_fragment_entry_omits_willreturn_and_runs_under_mtl4_msaa() {
+        use spirv_grammar::{
+            built_in, capability, decoration, execution_mode, execution_model, op, storage_class,
+        };
+
+        let mut w = vec![0x0723_0203u32, 0x0001_0300, 0, 100, 0];
+        w.extend(spv_ins(op::OpCapability, &[capability::Shader]));
+        w.extend(spv_ins(op::OpCapability, &[capability::GroupNonUniform]));
+        w.extend(spv_ins(
+            op::OpCapability,
+            &[capability::GroupNonUniformBallot],
+        ));
+        w.extend(spv_ins(
+            op::OpCapability,
+            &[capability::GroupNonUniformShuffle],
+        ));
+        w.extend(spv_ins(op::OpMemoryModel, &[0, 1]));
+        w.extend(spv_entry_point(
+            execution_model::Fragment,
+            2,
+            "main",
+            &[40, 41, 42],
+        ));
+        w.extend(spv_ins(
+            op::OpExecutionMode,
+            &[2, execution_mode::OriginUpperLeft],
+        ));
+        w.extend(spv_ins(
+            op::OpExecutionMode,
+            &[2, execution_mode::EarlyFragmentTests],
+        ));
+        let mut nm = vec![43];
+        nm.extend(spv_str_words("s0"));
+        w.extend(spv_ins(op::OpName, &nm));
+
+        // Decorations
+        w.extend(spv_ins(op::OpDecorate, &[40, decoration::Location, 0]));
+        w.extend(spv_ins(op::OpDecorate, &[40, decoration::Flat]));
+        w.extend(spv_ins(
+            op::OpDecorate,
+            &[41, decoration::BuiltIn, built_in::SubgroupLocalInvocationId],
+        ));
+        w.extend(spv_ins(op::OpDecorate, &[41, decoration::Flat]));
+        w.extend(spv_ins(
+            op::OpDecorate,
+            &[42, decoration::BuiltIn, built_in::HelperInvocation],
+        ));
+        w.extend(spv_ins(op::OpDecorate, &[20, decoration::ArrayStride, 4]));
+        w.extend(spv_ins(
+            op::OpMemberDecorate,
+            &[21, 0, decoration::Offset, 0],
+        ));
+        w.extend(spv_ins(op::OpDecorate, &[21, decoration::Block]));
+        w.extend(spv_ins(op::OpDecorate, &[43, decoration::DescriptorSet, 0]));
+        w.extend(spv_ins(op::OpDecorate, &[43, decoration::Binding, 0]));
+
+        // Types & constants
+        w.extend(spv_ins(op::OpTypeVoid, &[10]));
+        w.extend(spv_ins(op::OpTypeFunction, &[11, 10]));
+        w.extend(spv_ins(op::OpTypeBool, &[12]));
+        w.extend(spv_ins(op::OpTypeInt, &[13, 32, 0]));
+        w.extend(spv_ins(op::OpTypeFloat, &[14, 32]));
+        w.extend(spv_ins(op::OpTypeVector, &[15, 14, 4]));
+        w.extend(spv_ins(op::OpTypeVector, &[16, 13, 4]));
+        w.extend(spv_ins(op::OpTypePointer, &[17, storage_class::Input, 15]));
+        w.extend(spv_ins(op::OpTypePointer, &[18, storage_class::Input, 13]));
+        w.extend(spv_ins(op::OpTypePointer, &[19, storage_class::Input, 12]));
+        w.extend(spv_ins(op::OpTypeRuntimeArray, &[20, 13]));
+        w.extend(spv_ins(op::OpTypeStruct, &[21, 20]));
+        w.extend(spv_ins(
+            op::OpTypePointer,
+            &[22, storage_class::StorageBuffer, 21],
+        ));
+        w.extend(spv_ins(
+            op::OpTypePointer,
+            &[23, storage_class::StorageBuffer, 13],
+        ));
+        w.extend(spv_ins(
+            op::OpTypePointer,
+            &[24, storage_class::Function, 13],
+        ));
+        w.extend(spv_ins(op::OpConstantTrue, &[12, 30]));
+        w.extend(spv_ins(op::OpConstant, &[13, 31, 0]));
+        w.extend(spv_ins(op::OpConstant, &[13, 32, 1]));
+        w.extend(spv_ins(op::OpConstant, &[13, 33, 2]));
+        w.extend(spv_ins(op::OpConstant, &[13, 34, 3])); // Scope::Subgroup
+        w.extend(spv_ins(op::OpConstant, &[13, 35, 65535]));
+        w.extend(spv_ins(op::OpConstant, &[13, 36, 15]));
+
+        // Globals
+        w.extend(spv_ins(op::OpVariable, &[17, 40, storage_class::Input]));
+        w.extend(spv_ins(op::OpVariable, &[18, 41, storage_class::Input]));
+        w.extend(spv_ins(op::OpVariable, &[19, 42, storage_class::Input]));
+        w.extend(spv_ins(
+            op::OpVariable,
+            &[22, 43, storage_class::StorageBuffer],
+        ));
+
+        // main()
+        w.extend(spv_ins(op::OpFunction, &[10, 2, 0, 11]));
+        w.extend(spv_ins(op::OpLabel, &[50]));
+        w.extend(spv_ins(op::OpVariable, &[24, 51, storage_class::Function]));
+        w.extend(spv_ins(op::OpStore, &[51, 31]));
+        w.extend(spv_ins(op::OpLoad, &[15, 52, 40]));
+        w.extend(spv_ins(op::OpCompositeExtract, &[14, 53, 52, 0]));
+        w.extend(spv_ins(op::OpBitcast, &[13, 54, 53]));
+        w.extend(spv_ins(op::OpLoad, &[13, 55, 41]));
+        w.extend(spv_ins(op::OpShiftLeftLogical, &[13, 56, 32, 55]));
+        w.extend(spv_ins(op::OpISub, &[13, 57, 56, 32]));
+        w.extend(spv_ins(op::OpLoad, &[12, 58, 42]));
+        w.extend(spv_ins(op::OpLogicalNot, &[12, 59, 58]));
+        w.extend(spv_ins(op::OpBranch, &[60]));
+
+        // Loop header
+        w.extend(spv_ins(op::OpLabel, &[60]));
+        w.extend(spv_ins(op::OpLoopMerge, &[62, 61, 0]));
+        w.extend(spv_ins(op::OpBranch, &[63]));
+
+        // Loop body (waterfall)
+        w.extend(spv_ins(op::OpLabel, &[63]));
+        w.extend(spv_ins(op::OpGroupNonUniformBallot, &[16, 64, 34, 30]));
+        w.extend(spv_ins(
+            op::OpGroupNonUniformBallotFindLSB,
+            &[13, 65, 34, 64],
+        ));
+        w.extend(spv_ins(op::OpGroupNonUniformShuffle, &[14, 66, 34, 53, 65]));
+        w.extend(spv_ins(op::OpBitcast, &[13, 67, 66]));
+        w.extend(spv_ins(op::OpIEqual, &[12, 68, 67, 54]));
+        w.extend(spv_ins(op::OpLogicalAnd, &[12, 69, 68, 59]));
+        w.extend(spv_ins(op::OpGroupNonUniformBallot, &[16, 70, 34, 69]));
+        w.extend(spv_ins(op::OpCompositeExtract, &[13, 71, 70, 0]));
+        w.extend(spv_ins(op::OpStore, &[51, 71]));
+        w.extend(spv_ins(op::OpBranchConditional, &[68, 62, 61]));
+
+        // Loop continue
+        w.extend(spv_ins(op::OpLabel, &[61]));
+        w.extend(spv_ins(op::OpBranch, &[60]));
+
+        // Loop merge
+        w.extend(spv_ins(op::OpLabel, &[62]));
+        w.extend(spv_ins(op::OpLoad, &[13, 72, 51]));
+        w.extend(spv_ins(op::OpBitwiseAnd, &[13, 73, 72, 57]));
+        w.extend(spv_ins(op::OpIEqual, &[12, 74, 73, 31]));
+        w.extend(spv_ins(op::OpSelectionMerge, &[76, 0]));
+        w.extend(spv_ins(op::OpBranchConditional, &[74, 75, 76]));
+
+        // First active lane writes s0[idx] = 65535
+        w.extend(spv_ins(op::OpLabel, &[75]));
+        w.extend(spv_ins(op::OpShiftRightLogical, &[13, 77, 54, 33]));
+        w.extend(spv_ins(op::OpBitwiseAnd, &[13, 78, 77, 36]));
+        w.extend(spv_ins(op::OpAccessChain, &[23, 79, 43, 31, 78]));
+        w.extend(spv_ins(op::OpStore, &[79, 35]));
+        w.extend(spv_ins(op::OpBranch, &[76]));
+
+        w.extend(spv_ins(op::OpLabel, &[76]));
+        w.extend(spv_ins(op::OpReturn, &[]));
+        w.extend(spv_ins(op::OpFunctionEnd, &[]));
+
+        let lib = translate_spirv(
+            &spv_to_bytes(&w),
+            &TranslateOptions {
+                platform: TargetPlatform::IOS,
+                min_major: 18,
+                min_minor: 0,
+                binding_mode: BindingMode::ArgumentBuffer,
+                early_fragment_tests: true,
+                enable_metalwa: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        air_validate(&lib);
+
+        #[cfg(target_os = "macos")]
+        {
+            let entry_c = CString::new("main0").unwrap();
+            let mut written = 0u32;
+            let mut err = [0 as std::ffi::c_char; 512];
+            // SAFETY: all pointers are valid for the duration of the FFI call.
+            let rc = unsafe {
+                ibuilder_air_oracle_mtl4_msaa_waterfall(
+                    lib.as_ptr(),
+                    lib.len(),
+                    entry_c.as_ptr(),
+                    &mut written,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc == -1 {
+                ibuilder_testkit::skip(&cstr_lossy(&mut err));
+            } else {
+                assert_eq!(
+                    rc,
+                    0,
+                    "MTL4 4x MSAA unspec specialization failed (written={written}): {}",
+                    cstr_lossy(&mut err)
+                );
+                assert_eq!(written, 16, "expected all 16 divergent triangles to write");
+            }
+        }
+
+        if let Some(ir) = disassemble(&lib) {
+            assert!(ir.contains("kk9_dead:"), "expected KK9 guard in IR:\n{ir}");
+            let def_line = ir
+                .lines()
+                .find(|l| l.starts_with("define ") && l.contains("@main0("))
+                .expect("main0 definition in IR");
+            let attr_id = def_line
+                .rsplit_once('#')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .expect("attribute group on main0");
+            let attr_prefix = format!("attributes #{attr_id} =");
+            let attr_line = ir
+                .lines()
+                .find(|l| l.starts_with(&attr_prefix))
+                .expect("attributes line for main0");
+            assert!(
+                attr_line.contains("convergent") && !attr_line.contains("willreturn"),
+                "shader entry attributes must be convergent without willreturn: {attr_line}"
+            );
         }
     }
 }

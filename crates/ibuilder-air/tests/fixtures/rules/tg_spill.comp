@@ -1,0 +1,21 @@
+#version 450
+// 48 KiB of shared memory, past Metal's 32 KiB: each workgroup's in its own slice of dm_tg. The neighbour's words and an atomic counter are read back (a dispatch of 4 x 3 x 2 workgroups)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer In { uint data[]; } cp_s0;
+layout(set = 0, binding = 1, std430) buffer Out { uint data[]; } cp_s1;
+shared uint wg[12288];
+void main()
+{
+    uint t = gl_LocalInvocationIndex;
+    uint g = (gl_WorkGroupID.z * 3u + gl_WorkGroupID.y) * 4u + gl_WorkGroupID.x;
+    for (uint i = 0u; i < 192u; i++)
+        wg[i * 64u + t] = (g << 24u) ^ (i << 8u) ^ t ^ cp_s0.data[(i * 64u + t) & 4095u];
+    barrier();
+    uint n = atomicAdd(wg[7], t + 1u);
+    atomicMax(wg[12287], g << 27u | t);
+    barrier();
+    uint h = 2166136261u;
+    for (uint i = 0u; i < 192u; i++)
+        h = (h ^ wg[i * 64u + (t ^ 1u)]) * 16777619u;
+    cp_s1.data[g * 64u + t] = h ^ (n == 0xffffffffu ? 1u : 0u);
+}

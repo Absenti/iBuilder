@@ -5,15 +5,14 @@
 //! their program IDs agree above those bits.
 
 use crate::error::{Result, bail};
-use crate::nup::{ADDON, BASE, NO_DIR, Nup, Package, STANDALONE, UPDATE};
-use std::collections::BTreeMap;
+use crate::nup::{ADDON, BASE, NO_DIR, Nup, Package, STANDALONE, T_NACP, UPDATE};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per program index: (key, own base, the add-on bases by index).
 type Layout = BTreeMap<u32, (u64, Option<usize>, BTreeMap<u32, usize>)>;
 
 pub const NO_BASE: &str = "no base game in this NUP: its update is taken as the whole game (if the game then stops on missing files, the update holds only what changed: pack a NUP with the base game)";
 
-const T_NACP: u16 = 2;
 const NACP_AOC_BASE: usize = 0x3070;
 const NACP_SAVE_OWNER: usize = 0x3078;
 
@@ -38,6 +37,10 @@ pub struct Scan {
     pub dlc: BTreeMap<u64, usize>,
     /// the other programs {index: ...}, whose RomFS `pack_version` packs beside this one's
     pub siblings: BTreeMap<u32, Sibling>,
+    /// `multi_program`: a collection of programs of one family, each a program of its own: none lends its RomFS to another
+    pub multi_program: bool,
+    /// those of `siblings` packed as programs of their own instead, with their ExeFS: none unless the profiles say so (`extract_application`)
+    pub apart: BTreeSet<u32>,
 }
 
 /// the ACI0 program ID of an NPDM
@@ -214,8 +217,14 @@ pub fn scan(n: &Nup, program: Option<u32>) -> Result<Scan> {
             (*pid, own_bases.first().copied(), vers),
         );
     }
+    // programs of one family are a collection, which starts in its first program; a Switch 2 Edition's Switch 2 program (another family) is the last
+    let multi_program = layout.len() > 1
+        && owner
+            .iter()
+            .all(|(pid, application)| pid & !0xFFF == *application);
     let program = match program {
         Some(p) => p,
+        None if multi_program => *layout.keys().next().unwrap(),
         None => *layout.keys().next_back().unwrap(),
     };
     if !layout.contains_key(&program) {
@@ -248,7 +257,19 @@ pub fn scan(n: &Nup, program: Option<u32>) -> Result<Scan> {
             break;
         }
     }
-    let aoc_base = aoc_base.unwrap_or(application.wrapping_add(0x1000));
+    let aoc_base = aoc_base.unwrap_or_else(|| {
+        // no NACP: a Switch 2 Edition's upgrade add-on keeps the Switch 1 application's id (01xx...), which the Switch 2 program's (04xx...) does not give
+        let switch1 = (application & !(0xFF << 56) | 0x01 << 56) + 0x1000;
+        let mut addons = n.packages.iter().filter(|k| k.kind == ADDON).peekable();
+        if application >> 56 == 0x04
+            && addons.peek().is_some()
+            && addons.all(|k| k.title_id > switch1 && k.title_id - switch1 <= 2000)
+        {
+            switch1
+        } else {
+            application.wrapping_add(0x1000)
+        }
+    });
     let mut dlc: BTreeMap<u64, usize> = BTreeMap::new();
     for k in &n.packages {
         if k.kind != ADDON {
@@ -289,6 +310,8 @@ pub fn scan(n: &Nup, program: Option<u32>) -> Result<Scan> {
         versions: vers,
         dlc,
         siblings,
+        multi_program,
+        apart: BTreeSet::new(),
     })
 }
 

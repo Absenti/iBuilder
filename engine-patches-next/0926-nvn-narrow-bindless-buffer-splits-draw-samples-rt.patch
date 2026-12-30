@@ -1,0 +1,829 @@
+# 0926-nvn-narrow-bindless-buffer-splits-draw-samples-rt
+#
+# Upstream: seedds/nxnative 2d7e4d5e3cc643af1c64f9ec05c1991e0187161e (MIT license)
+#
+# Narrow bindless-buffer and TEXA/IMGU/TBUFU splits in draw_samples_rt()
+# under DM_NVN_RT_TEXU=0|1|ab (default 1):
+# - Prove SBUFP/SBUFU/SBUFQ guest ranges disjoint from open pass attachments
+#   via dsr_sbuf_hits_rt / dsr_range_hits_rt / dsr_pool_span (keeping GMEM,
+#   null/overflow, and pool/dyn shaders conservative).
+# - Resolve TEXA/IMGU/TBUFU handles and batch registry lookups under one
+#   g_rmu lock (dsr_check_tids).
+# - Add epoch-guarded pass-level memoization in draw_samples_rt().
+# - Add DM_NVN_RT_TEXU to docs/env_switches.tsv and t_rt_continue_texu.m
+#   (+ Makefile target).
+#
+# Deviations from upstream:
+# - Added minimal g_ubo_rc_gen counter (bumped in sbw_note_inner, pend_reset,
+#   pend_add, mtl_ubq_set; reset in mtl_bump_teardown) since upstream 8082699
+#   is not in our base tree.
+# - Hoisted dsr_pool_span and draw_samples_rt pass-memo static caches to file
+#   scope and reset them in mtl_bump_teardown() for session teardown safety.
+# - Adapted t_rt_continue_texu.m with rf_clear() so heap-allocated nvn_refl.b
+#   and nvn_refl.bf (from 0908 / 6d4bd4b) are preserved across clears.
+#
+# Verification (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_rt_continue_texu 84 checks, 10 failed.
+# - AFTER: t_rt_continue_texu 84/0 (ENC=0), 84/0 (ENC=1), 80/0 (DM_NVN_RT_TEXU=0);
+#   t_rt_unbind 480/0 (ENC=0), 480/0 (ENC=1), 480/0 (SUBSET=0);
+#   t_mtl_teardown passed.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4227,10 +4227,11 @@ static void sbw_record_range(uint64_t lo, uint64_t n, int src) {
+         }
+     }
+ }
++static uint64_t g_ubo_rc_gen = 1;
+ static void sbw_note_inner(uint64_t lo, uint64_t n, int src, int shadow) {
+     if (src==SBW_GPU) rc_gpu_write(lo,n);
+     if (src == SBW_GPU) {
+-        g_sbw_gen++; drw_note(lo, n); vk_gpu_write(lo, n); if (n && shadow) post_shadow_wb(lo, n);
++        g_sbw_gen++; g_ubo_rc_gen++; drw_note(lo, n); vk_gpu_write(lo, n); if (n && shadow) post_shadow_wb(lo, n);
+         if (mtl_ub_snap_mode()) ubd_dirty(n ? lo : 0, n ? (n > UINT64_MAX - lo ? UINT64_MAX : lo + n) : UINT64_MAX);
+     }
+     sbw_record_range(lo, n, src);
+@@ -4267,7 +4268,7 @@ static int sbw_hits_exact(uint64_t lo, uint64_t hi) {
+ static uint64_t sbw_len(uint64_t size, void *mb, uint64_t mo) { if (size) return size; uint64_t len = ((__bridge id<MTLBuffer>)mb).length; return len > mo ? len - mo : 0; }
+ static inline unsigned pend_bucket(uint64_t g, int lv) { return (unsigned)(((g * PEND_LV + (unsigned)lv) * 0x9E3779B97F4A7C15ull) >> (64 - PEND_HB_BITS)); }   // granule g of size lv
+ static void gml_sub_reset(void);
+-static void pend_reset(void) { g_nhw_sub = 0; g_npend =g_pend_over = g_nupd = g_npnode = g_nsbw = g_sbw_over = 0; gwi_clear(&g_sbw_w); g_pend_lv = 0; gml_sub_reset(); if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); if (g_sbwp) memset(g_sbwp, 0, (size_t)g_sbw_cap * sizeof *g_sbwp); g_pend_gen = 1; } }
++static void pend_reset(void) { g_nhw_sub = 0; g_npend =g_pend_over = g_nupd = g_npnode = g_nsbw = g_sbw_over = 0; gwi_clear(&g_sbw_w); g_pend_lv = 0; gml_sub_reset(); g_ubo_rc_gen++; if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); if (g_sbwp) memset(g_sbwp, 0, (size_t)g_sbw_cap * sizeof *g_sbwp); g_pend_gen = 1; } }
+ static void vc_gpu_write(uint64_t dst, uint64_t n);   // kept index ranges under the written range are not trusted again (ix_range)
+ static void trst_note_write(uint64_t dst, uint64_t n, int advance);
+ static int pend_put(uint64_t dst, uint64_t n, int kind) {   // the entry alone: pend_backing runs under the sparse pools' lock, which trst_note_write can take
+@@ -4284,7 +4285,7 @@ static int pend_put(uint64_t dst, uint64_t n, int kind) {   // the entry alone:
+     g_pend_lo[e] = dst; g_pend_hi[e] = dst + n; g_pend_kind[e] = (uint8_t)kind; g_pend_upd[e] = 0; return g_npend++;
+ }
+ static int pend_add(uint64_t dst, uint64_t n, int kind) {
+-    vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0);
++    vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0); g_ubo_rc_gen++;
+     return pend_put(dst, n, kind);
+ }
+ // The copy or fill queued last also writes the physical range [lo, lo + n). A write through a virtual mapping is queued under its virtual address, which a lookup by the ordinary address
+@@ -5713,7 +5714,7 @@ void mtl_ubq_seal(mtl_ubq *t) {
+     t->cur_slab = NULL;
+     pthread_mutex_unlock(&g_ubq_mu);
+ }
+-void mtl_ubq_set(mtl_ubq *t) { g_ubq_cur_tab = t; }
++void mtl_ubq_set(mtl_ubq *t) { g_ubq_cur_tab = t; g_ubo_rc_gen++; }
+ void mtl_ubq_release(mtl_ubq *t, uint64_t fence) {
+     if (!t) return;
+     int free_it = 0;
+@@ -32456,13 +32457,132 @@ static int tex_storage_overlap(const tex_t *a, const tex_t *b) {
+ }
+ static int g_samples_fb_left;   // draw_samples_rt: a fragment texture that is a colour attachment does not count: fb_prepare answers for it, as for any draw of a pass
+ static const char *g_dsr_why;   // what draw_samples_rt found (the pass dump's split line)
++static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep legacy bindless-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
++static inline int rt_texu_on(void) { return sw_on(rt_texu_mode()); }
++static uint64_t g_dsr_sp_lo[4], g_dsr_sp_hi[4], g_dsr_sp_pgen;
++static unsigned g_dsr_sp_n, g_dsr_sp_next;
++static int dsr_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
++    uint64_t pgen = pool_gen_cur();
++    if (pgen != g_dsr_sp_pgen) { g_dsr_sp_n = 0; g_dsr_sp_pgen = pgen; }
++    for (unsigned k = 0; k < g_dsr_sp_n; k++) {
++        if (addr >= g_dsr_sp_lo[k] && addr < g_dsr_sp_hi[k]) { *lo = g_dsr_sp_lo[k]; *hi = g_dsr_sp_hi[k]; return 1; }
++    }
++    if (!mtl_pool_span(addr, lo, hi) || *hi <= *lo) return 0;
++    unsigned slot = g_dsr_sp_n < 4 ? g_dsr_sp_n++ : (g_dsr_sp_next++ & 3u);
++    g_dsr_sp_lo[slot] = *lo; g_dsr_sp_hi[slot] = *hi;
++    return 1;
++}
++static int dsr_range_hits_rt(uint64_t lo, uint64_t hi, int rt_n, const uint64_t *rt_lo, const uint64_t *rt_hi,
++                             uint64_t min_lo, uint64_t max_hi, int has_mem, int any_bad, uint16_t rt_sa, uint16_t rt_sra) {
++    if (!lo || hi <= lo) return 1;
++    if (!any_bad && !rt_sa && !rt_sra && (!has_mem || hi <= min_lo || lo >= max_hi)) return 0;
++    for (int j = 0; j < rt_n; j++) if (rt_hi[j] && lo < rt_hi[j] && rt_lo[j] < hi) return 1;
++    if (rt_hi[8] && lo < rt_hi[8] && rt_lo[8] < hi) return 1;
++    if (rt_sra && nvn_sparse_alias(lo, hi)) return 1;
++    if (rt_sa && nvn_sparse_read_alias(lo, hi)) return 1;
++    return 0;
++}
++static int dsr_sbuf_hits_rt(int st, const nvn_rbind *b, int rt_n, const uint64_t *rt_lo, const uint64_t *rt_hi,
++                            uint64_t min_lo, uint64_t max_hi, int has_mem, int any_bad, uint16_t rt_sa, uint16_t rt_sra) {
++    uint64_t lo = 0, hi = 0;
++    if (b->kind == NVN_RB_SBUFP) {
++        if (b->reg >= 16) return 1;
++        const p_bind_buf *u = &S.ssbo[st][b->reg];
++        if (!u->addr) return 1;
++        if (u->size) {
++            if (u->size > UINT64_MAX - u->addr) return 1;
++            lo = u->addr; hi = u->addr + u->size;
++        } else {
++            if (!any_bad && !rt_sa && !rt_sra && (!has_mem || u->addr >= max_hi)) return 0;
++            uint64_t plo = 0, phi = 0;
++            if (!dsr_pool_span(u->addr, &plo, &phi) || phi <= u->addr) return 1;
++            lo = u->addr; hi = phi;
++        }
++    } else if (b->kind == NVN_RB_SBUFU) {
++        if (b->n || b->reg >= 16) return 1;
++        uint64_t addr = 0;
++        if (!ubo_read(st, b->reg, b->off, 8, &addr)) return 1;
++        addr = ucb_handle_addr(addr);
++        if (!addr) return 1;
++        if (!any_bad && !rt_sa && !rt_sra && (!has_mem || addr >= max_hi)) return 0;
++        uint64_t plo = 0, phi = 0;
++        if (!dsr_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
++        lo = addr; hi = phi;
++    } else if (b->kind == NVN_RB_SBUFQ) {
++        uint64_t addr = 0;
++        if (b->off + 8u > sizeof S.push[0]) return 1;
++        memcpy(&addr, S.push[st == 5 ? 1 : 0] + b->off, 8);
++        addr = ucb_handle_addr(addr);
++        if (!addr) return 1;
++        if (!any_bad && !rt_sa && !rt_sra && (!has_mem || addr >= max_hi)) return 0;
++        uint64_t plo = 0, phi = 0;
++        if (!dsr_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
++        lo = addr; hi = phi;
++    } else {
++        return 1;
++    }
++    return dsr_range_hits_rt(lo, hi, rt_n, rt_lo, rt_hi, min_lo, max_hi, has_mem, any_bad, rt_sa, rt_sra);
++}
++typedef struct { int tid; uint8_t fb_col; uint8_t fb_dep; } dsr_tid_ent;
++static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, const uint64_t *c_ser,
++                                  const uint64_t *c_lo, const uint64_t *c_hi, uint64_t c_min_lo, uint64_t c_max_hi,
++                                  int c_has_mem, int fast_disjoint, uint16_t rt_sa, uint16_t rt_sra) {
++    uint64_t t_ser[64], t_mem[64], t_sz[64];
++    os_unfair_lock_lock(&g_rmu);
++    for (int i = 0; i < n; i++) {
++        int tid = ents[i].tid;
++        if (tid < g_ntreg && g_treg[tid].ok) {
++            const tex_t *tp = &g_treg[tid].t;
++            t_ser[i] = tp->serial; t_mem[i] = (uint64_t)tp->mem; t_sz[i] = tp->L.size;
++        } else {
++            t_ser[i] = 0; t_mem[i] = 0; t_sz[i] = 0;
++        }
++    }
++    os_unfair_lock_unlock(&g_rmu);
++    for (int i = 0; i < n; i++) {
++        uint64_t ser = t_ser[i], mem = t_mem[i], sz = t_sz[i];
++        if (!ser) return "unreg";
++        int t_bad = mem && (!sz || sz > UINT64_MAX - mem);
++        uint64_t t_hi = mem && !t_bad ? mem + sz : 0;
++        int skip_mem = !mem || (!t_bad && fast_disjoint && (!c_has_mem || t_hi <= c_min_lo || mem >= c_max_hi));
++        int t_sa = -1, t_sra = -1;
++        int colour_slot = 0;
++        for (int j = 0; j < rt_n; j++) if (c_ser[j] || c_hi[j]) {
++            if (c_ser[j] == ser) {
++                if (ents[i].fb_col) colour_slot = 1;
++                else return "color-alias";
++            } else if (!skip_mem && c_hi[j]) {
++                if (t_bad || (mem < c_hi[j] && c_lo[j] < t_hi)) return "color-alias";
++                if ((rt_sra >> j) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias(mem, t_hi); if (t_sa) return "color-alias"; }
++                if ((rt_sa >> j) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias(mem, t_hi); if (t_sra) return "color-alias"; }
++            }
++        }
++        if (colour_slot) continue;
++        if (c_ser[8] || c_hi[8]) {
++            if (c_ser[8] == ser) {
++                if (ents[i].fb_dep) continue;   // fb_depth_rule orders only fragment reads
++                return "depth-alias";
++            }
++            if (!skip_mem && c_hi[8]) {
++                if (t_bad || (mem < c_hi[8] && c_lo[8] < t_hi)) return "depth-alias";
++                if ((rt_sra >> 8) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias(mem, t_hi); if (t_sa) return "depth-alias"; }
++                if ((rt_sa >> 8) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias(mem, t_hi); if (t_sra) return "depth-alias"; }
++            }
++        }
++    }
++    return NULL;
++}
+ #define DSR(w) do { g_dsr_why = (w); return 1; } while (0)
+-static uint64_t g_tso_sgen = UINT64_MAX, g_tso_ser[9], g_tso_mem[9], g_tso_sz[9]; static int g_tso_n = -1; static uint16_t g_tso_sa, g_tso_sra;
++static uint64_t g_tso_sgen = UINT64_MAX, g_tso_ser[9], g_tso_mem[9], g_tso_sz[9], g_tso_lo[9], g_tso_hi[9], g_tso_min_lo, g_tso_max_hi;
++static int g_tso_n = -1, g_tso_has_mem, g_tso_any_bad; static uint16_t g_tso_sa, g_tso_sra;
++static __unsafe_unretained NvProg *g_dsr_ok_pr;
++static uint64_t g_dsr_ok_pass = UINT64_MAX, g_dsr_ok_rg, g_dsr_ok_sg, g_dsr_ok_psg, g_dsr_ok_pgen, g_dsr_ok_rcg, g_dsr_ok_ubdv, g_dsr_ok_ag[5], g_dsr_ok_ug[5];
++static int g_dsr_ok_fb, g_dsr_ok_sn, g_dsr_ok_nr, g_dsr_ok_tb, g_dsr_ok_np, g_dsr_ok_nu;
+ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for resolved handles as well as ordinary slots
+     g_dsr_why = NULL;
+     if (!pr) DSR("noprog");
+-    // Cache sparse/backing-alias bits for the current render targets across draws in the same pass:
+-    // ordinary physical render targets never overlap or back virtual pools, so each bound texture needs only direct range compares.
++    // Cache sparse/backing-alias bits and attachment VA bounds for the current render targets across draws in the same pass:
++    // ordinary physical render targets never overlap or back virtual pools, so disjoint ranges reject in 2 compares.
+     uint64_t sgen = nvn_sparse_gen();
+     int rt_n = R.rt.n < 0 ? 0 : R.rt.n < 8 ? R.rt.n : 8;
+     const tex_t *dt = R.rt.depth;
+@@ -32472,21 +32592,39 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
+         if ((rt ? rt->serial : 0) != g_tso_ser[j] || (uint64_t)(rt ? rt->mem : NULL) != g_tso_mem[j] || (rt ? rt->L.size : 0) != g_tso_sz[j]) hit = 0;
+     }
+     if (!hit) {
+-        g_tso_sgen = sgen; g_tso_n = rt_n; g_tso_sa = g_tso_sra = 0;
++        g_tso_sgen = sgen; g_tso_n = rt_n; g_tso_sa = g_tso_sra = 0; g_tso_has_mem = 0; g_tso_any_bad = 0; g_tso_min_lo = UINT64_MAX; g_tso_max_hi = 0;
+         for (int j = 0; j < rt_n; j++) {
+             const tex_t *rt = R.rt.color[j];
+             g_tso_ser[j] = rt ? rt->serial : 0; g_tso_mem[j] = (uint64_t)(rt ? rt->mem : NULL); g_tso_sz[j] = rt ? rt->L.size : 0;
+-            if (rt && rt->mem && rt->L.size && rt->L.size <= UINT64_MAX - (uint64_t)rt->mem) {
+-                uint64_t y = (uint64_t)rt->mem, y1 = y + rt->L.size;
+-                if (nvn_sparse_alias(y, y1)) g_tso_sa |= (uint16_t)(1u << j);
+-                if (nvn_sparse_read_alias(y, y1)) g_tso_sra |= (uint16_t)(1u << j);
++            g_tso_lo[j] = 0; g_tso_hi[j] = 0;
++            if (rt && rt->mem) {
++                uint64_t y = (uint64_t)rt->mem;
++                if (rt->L.size && rt->L.size <= UINT64_MAX - y) {
++                    uint64_t y1 = y + rt->L.size;
++                    g_tso_lo[j] = y; g_tso_hi[j] = y1; g_tso_has_mem = 1;
++                    if (y < g_tso_min_lo) g_tso_min_lo = y;
++                    if (y1 > g_tso_max_hi) g_tso_max_hi = y1;
++                    if (nvn_sparse_alias(y, y1)) g_tso_sa |= (uint16_t)(1u << j);
++                    if (nvn_sparse_read_alias(y, y1)) g_tso_sra |= (uint16_t)(1u << j);
++                } else {
++                    g_tso_any_bad = 1; g_tso_hi[j] = UINT64_MAX;
++                }
+             }
+         }
+         g_tso_ser[8] = dt ? dt->serial : 0; g_tso_mem[8] = (uint64_t)(dt ? dt->mem : NULL); g_tso_sz[8] = dt ? dt->L.size : 0;
+-        if (dt && dt->mem && dt->L.size && dt->L.size <= UINT64_MAX - (uint64_t)dt->mem) {
+-            uint64_t y = (uint64_t)dt->mem, y1 = y + dt->L.size;
+-            if (nvn_sparse_alias(y, y1)) g_tso_sa |= (uint16_t)(1u << 8);
+-            if (nvn_sparse_read_alias(y, y1)) g_tso_sra |= (uint16_t)(1u << 8);
++        g_tso_lo[8] = 0; g_tso_hi[8] = 0;
++        if (dt && dt->mem) {
++            uint64_t y = (uint64_t)dt->mem;
++            if (dt->L.size && dt->L.size <= UINT64_MAX - y) {
++                uint64_t y1 = y + dt->L.size;
++                g_tso_lo[8] = y; g_tso_hi[8] = y1; g_tso_has_mem = 1;
++                if (y < g_tso_min_lo) g_tso_min_lo = y;
++                if (y1 > g_tso_max_hi) g_tso_max_hi = y1;
++                if (nvn_sparse_alias(y, y1)) g_tso_sa |= (uint16_t)(1u << 8);
++                if (nvn_sparse_read_alias(y, y1)) g_tso_sra |= (uint16_t)(1u << 8);
++            } else {
++                g_tso_any_bad = 1; g_tso_hi[8] = UINT64_MAX;
++            }
+         }
+     }
+     uint16_t rt_sa = g_tso_sa, rt_sra = g_tso_sra;
+@@ -32496,49 +32634,86 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
+     // barrier, while direct/uniform handles (and fb_prepare / fb_pool_depth) remain checked as usual.
+     int same_nobar = g_samples_fb_left && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
+         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
++    int narrow = rt_texu_on();
++    uint64_t cur_rg = 0, cur_sg = 0, cur_psg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
++    int cur_np = 0, cur_nu = 0;
++    int can_memo = g_enc && g_pass.serial && !g_pend_over && !g_sbw_over;
++    if (can_memo) {
++        cur_rg = atomic_load_explicit(&g_reg_gen, memory_order_acquire);
++        cur_sg = atomic_load_explicit(&g_ser_gen, memory_order_acquire);
++        cur_psg = atomic_load_explicit(&g_prog_ser_gen, memory_order_acquire);
++        cur_pgen = pool_gen_cur();
++        cur_rcg = g_ubo_rc_gen; cur_ubdv = g_ubd_ver; cur_np = g_npend; cur_nu = g_nubd;
++        if (hit && pr == g_dsr_ok_pr && g_dsr_ok_pass == g_pass.serial && g_dsr_ok_fb == g_samples_fb_left && g_dsr_ok_sn == same_nobar
++            && g_dsr_ok_nr == narrow && g_dsr_ok_tb == S.tex_base && g_dsr_ok_np == cur_np && g_dsr_ok_nu == cur_nu
++            && g_dsr_ok_rcg == cur_rcg && g_dsr_ok_ubdv == cur_ubdv
++            && g_dsr_ok_rg == cur_rg && g_dsr_ok_sg == cur_sg && g_dsr_ok_psg == cur_psg && g_dsr_ok_pgen == cur_pgen) {
++            int same_args = 1;
++            for (int st = 0; st < 5; st++) if (pr->sh[st] && (g_args_gen[st] != g_dsr_ok_ag[st] || g_args_ugen[st] != g_dsr_ok_ug[st])) { same_args = 0; break; }
++            if (same_args) return 0;
++        }
++    }
++    int fast_disjoint = !g_tso_any_bad && !rt_sa && !rt_sra;
++    dsr_tid_ent tids[64]; int ntids = 0;
+     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
+         int handles = st <= 1 && g_samples_fb_left && fb_mode();   // Resolve vertex and fragment uniform handles; slice merging keeps its conservative guard.
+         if (!same_nobar && (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !handles))) DSR("unknown-handles");
+         for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+-            // A raw/storage buffer can read an attachment's pool bytes, including a mirror written only at pass end. Preserve the old bindless fallback without a disjoint-range proof.
+-            if (!same_nobar && sh->rf.bindless && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) DSR("bindless-buffer");
+-            // Tables, pool reads and uniform image/buffer handles have no complete attachment proof here. Keep the original split; image pools/handles stay conservative even without a barrier.
+-            if (!same_nobar && (b->kind == NVN_RB_TEXD || b->kind == NVN_RB_TEXA || b->kind == NVN_RB_TEXH || b->kind == NVN_RB_TEXP || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_TBUFU)) DSR("unknown-binding");
+-            if (same_nobar && (b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP)) DSR("unknown-binding");
++            // A raw/storage buffer can read an attachment's pool bytes, including a mirror written only at pass end.
++            // Without pool/dyn reflection the shader cannot index texture pools, so a disjoint [lo, hi) range proves no attachment alias.
++            if (!same_nobar && sh->rf.bindless && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
++                if (!narrow || b->kind == NVN_RB_GMEM
++                    || dsr_sbuf_hits_rt(st, b, rt_n, g_tso_lo, g_tso_hi, g_tso_min_lo, g_tso_max_hi, g_tso_has_mem, g_tso_any_bad, rt_sa, rt_sra)) DSR("bindless-buffer");
++                continue;
++            }
++            // Tables, pool reads and dynamic/push image handles have no complete attachment proof here; TEXA/IMGU/TBUFU resolve when narrow is on.
++            int res_u = narrow && handles && (b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU);
++            int res_a = narrow && handles && b->kind == NVN_RB_TEXA;
++            if (!same_nobar && (b->kind == NVN_RB_TEXD || b->kind == NVN_RB_TEXH || b->kind == NVN_RB_TEXP || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP
++                || (!res_a && b->kind == NVN_RB_TEXA) || (!res_u && (b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU)))) DSR("unknown-binding");
++            if (same_nobar && (b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP || (!res_u && b->kind == NVN_RB_IMGU))) DSR("unknown-binding");
+             int texu = b->kind == NVN_RB_TEXU;
+             if (texu && !handles) DSR("texu");
+-            if (!texu && b->kind != NVN_RB_IMG && b->kind != NVN_RB_TEX && b->kind != NVN_RB_TBUF) continue;
+-            for (int k = 0, n = texu && b->n ? b->n : 1; k < n; k++) {
+-                uint64_t h = texu ? 0 : b->kind == NVN_RB_IMG ? (b->reg < 32 && sh->stage < 6 ? bound_img(sh->stage, b->reg) : 0) : (sh->stage < 6 ? bound_tex(sh->stage, b->reg) : 0);
+-                int tid = texu ? ubo_tex_id(b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b)) : bound_tex_id(h);
+-                if (tid < 0) continue;   // an unbound handle reads the dummy, as in encode_args
+-                os_unfair_lock_lock(&g_rmu); tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0}; os_unfair_lock_unlock(&g_rmu);
+-                if (!t.serial) DSR("unreg");
+-                int t_sa = -1, t_sra = -1;
+-                // Ordinary fragment slots' colour feedback uses fb_prepare. A uniform handle naming colour stays conservative.
+-                int colour_slot = 0;
+-                for (int j = 0; j < rt_n; j++) if (R.rt.color[j]) {
+-                    if (g_samples_fb_left && st == 1 && b->kind == NVN_RB_TEX && R.rt.color[j]->serial == t.serial) colour_slot = 1;
+-                    else {
+-                        if (tex_storage_overlap_direct(&t, R.rt.color[j])) DSR("color-alias");
+-                        if (t.mem && R.rt.color[j]->mem) {
+-                            if ((rt_sra >> j) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sa) DSR("color-alias"); }
+-                            if ((rt_sa >> j) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sra) DSR("color-alias"); }
+-                        }
+-                    }
++            if (!texu && !res_u && !res_a && b->kind != NVN_RB_IMG && b->kind != NVN_RB_TEX && b->kind != NVN_RB_TBUF) continue;
++            if ((texu || res_u) && b->n > 512) DSR("unknown-binding");
++            if (res_a && (!b->n || b->n > 512)) DSR("unknown-binding");
++            uint8_t fb_col = (uint8_t)(g_samples_fb_left && st == 1 && b->kind == NVN_RB_TEX);
++            uint8_t fb_dep = (uint8_t)(st == 1 && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX));
++            for (int k = 0, n = (texu || res_u || res_a) && b->n ? b->n : 1; k < n; k++) {
++                int tid;
++                if (texu) {
++                    tid = ubo_tex_id(b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b));
++                } else if (res_u) {
++                    tid = ubo_tex_id(b->kind == NVN_RB_TBUFU ? (b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b))
++                                                             : ubo_handle(st, b->reg, b->off + (b->n ? 8 * k : 0)));
++                } else if (res_a) {
++                    tid = bound_tex_id(c2_handle(st, b->off + 8u * (unsigned)k));
++                } else {
++                    uint64_t h = b->kind == NVN_RB_IMG ? (b->reg < 32 && sh->stage < 6 ? bound_img(sh->stage, b->reg) : 0) : (sh->stage < 6 ? bound_tex(sh->stage, b->reg) : 0);
++                    tid = bound_tex_id(h);
+                 }
+-                if (colour_slot) continue;
+-                if (st == 1 && R.rt.depth && R.rt.depth->serial == t.serial && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX)) continue;   // fb_depth_rule orders only fragment reads
+-                if (R.rt.depth) {
+-                    if (tex_storage_overlap_direct(&t, R.rt.depth)) DSR("depth-alias");
+-                    if (t.mem && R.rt.depth->mem) {
+-                        if ((rt_sra >> 8) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sa) DSR("depth-alias"); }
+-                        if ((rt_sa >> 8) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sra) DSR("depth-alias"); }
+-                    }
++                if (tid < 0) continue;   // an unbound handle reads the dummy, as in encode_args
++                if (ntids && tids[ntids - 1].tid == tid && tids[ntids - 1].fb_col == fb_col && tids[ntids - 1].fb_dep == fb_dep) continue;
++                tids[ntids++] = (dsr_tid_ent){tid, fb_col, fb_dep};
++                if (ntids == 64) {
++                    const char *why = dsr_check_tids(tids, ntids, rt_n, g_tso_ser, g_tso_lo, g_tso_hi, g_tso_min_lo, g_tso_max_hi, g_tso_has_mem, fast_disjoint, rt_sa, rt_sra);
++                    if (why) DSR(why);
++                    ntids = 0;
+                 }
+             }
+         }
+     }
++    if (ntids) {
++        const char *why = dsr_check_tids(tids, ntids, rt_n, g_tso_ser, g_tso_lo, g_tso_hi, g_tso_min_lo, g_tso_max_hi, g_tso_has_mem, fast_disjoint, rt_sa, rt_sra);
++        if (why) DSR(why);
++    }
++    if (can_memo && !g_pend_over && !g_sbw_over) {
++        g_dsr_ok_pr = pr; g_dsr_ok_pass = g_pass.serial; g_dsr_ok_fb = g_samples_fb_left; g_dsr_ok_sn = same_nobar;
++        g_dsr_ok_nr = narrow; g_dsr_ok_tb = S.tex_base; g_dsr_ok_np = cur_np; g_dsr_ok_nu = cur_nu;
++        g_dsr_ok_rcg = cur_rcg; g_dsr_ok_ubdv = cur_ubdv;
++        g_dsr_ok_rg = cur_rg; g_dsr_ok_sg = cur_sg; g_dsr_ok_psg = cur_psg; g_dsr_ok_pgen = cur_pgen;
++        for (int st = 0; st < 5; st++) if (pr->sh[st]) { g_dsr_ok_ag[st] = g_args_gen[st]; g_dsr_ok_ug[st] = g_args_ugen[st]; }
++    }
+     return 0;
+ }
+ #undef DSR
+@@ -45673,7 +45848,14 @@ static void mtl_bump_teardown(void) {
+     memset(g_tso_ser, 0, sizeof g_tso_ser);
+     memset(g_tso_mem, 0, sizeof g_tso_mem);
+     memset(g_tso_sz, 0, sizeof g_tso_sz);
++    memset(g_tso_lo, 0, sizeof g_tso_lo);
++    memset(g_tso_hi, 0, sizeof g_tso_hi);
++    g_tso_min_lo = 0; g_tso_max_hi = 0; g_tso_has_mem = 0; g_tso_any_bad = 0;
+     g_tso_n = -1; g_tso_sa = 0; g_tso_sra = 0;
++    memset(g_dsr_sp_lo, 0, sizeof g_dsr_sp_lo); memset(g_dsr_sp_hi, 0, sizeof g_dsr_sp_hi);
++    g_dsr_sp_pgen = 0; g_dsr_sp_n = 0; g_dsr_sp_next = 0;
++    g_dsr_ok_pr = nil; g_dsr_ok_pass = UINT64_MAX;
++    g_ubo_rc_gen = 1;
+     g_dlss_no_native_out_mv = 0;
+     atomic_store(&g_present_cap_fps, 0);
+     g_pre_tool = 0; g_pre_out = nil; atomic_store(&g_pre_warm_failed, 0);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -148,6 +148,13 @@ check_t_rt_unbind: t_rt_unbind
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_UNBIND_DEFER=0 ./t_rt_unbind
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_UNBIND_DEFER=0 ./t_rt_unbind
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUBSET=0 ./t_rt_unbind
++t_rt_continue_texu: $(OBJ_DIR)/t/t_rt_continue_texu.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_rt_continue_texu
++check_t_rt_continue_texu: t_rt_continue_texu
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_continue_texu
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_continue_texu
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_TEXU=0 ./t_rt_continue_texu
+ # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
+ # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
+ # runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),
+diff --git a/dm/gfx/tests/t_rt_continue_texu.m b/dm/gfx/tests/t_rt_continue_texu.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_rt_continue_texu.m
+@@ -0,0 +1,404 @@
++// Continued render passes with bindless handles and storage buffers:
++// - SBUFP / SBUFU / SBUFQ disjoint-range proof when !pool && !dyn
++// - TEXA / IMGU / TBUFU exact handle resolution
++// - Unbound/short UBO handles on TEXU / IMGU / TBUFU match encode_args (dummy texture, no false split)
++// - Pass-level memoization invalidates on g_ubo_rc_gen, g_prog_ser_gen, and pool_gen_cur changes
++// - Conservative splits for overlapping buffers, GMEM, pool, and DM_NVN_RT_TEXU=0
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
++
++static void rf_clear(nvn_refl *rf) {
++    nvn_rbind *b = rf->b; uint16_t b_cap = rf->b_cap;
++    struct nvn_refl_bf *bf = rf->bf; uint8_t bf_owned = rf->bf_owned;
++    memset(rf, 0, sizeof *rf);
++    if (b && b_cap) memset(b, 0, (size_t)b_cap * sizeof *b);
++    rf->b = b; rf->b_cap = b_cap; rf->bf = bf; rf->bf_owned = bf_owned;
++}
++
++typedef struct { uint8_t p[8192]; size_t n; } chain;
++static void emit(chain *c, unsigned op, const void *a, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull;
++    if (c->n + size > sizeof c->p) abort();
++    op_hdr h = {op, (uint32_t)size};
++    memcpy(c->p + c->n, &h, 8);
++    if (n) memcpy(c->p + c->n + 8, a, n);
++    c->n += size;
++}
++static tex_t make_tex(uint64_t serial, void *mem) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = serial, .mem = mem, .off = (int64_t)serial << 20};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L);
++    return t;
++}
++static void triangle(chain *c) {
++    p_draw d = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
++    emit(c, OP_DRAW, &d, sizeof d);
++}
++static void program(chain *c, const prog_t *pg, unsigned stages) {
++    p_bind_program bind = {.prog = pg, .stages = stages};
++    emit(c, OP_BIND_PROGRAM, &bind, sizeof bind);
++}
++static void run(chain *c) {
++    emit(c, OP_END, NULL, 0);
++    state_reset();
++    memset(&R, 0, sizeof R);
++    mtl_sub_begin();
++    mtl_exec(c->p);
++    mtl_sub_commit();
++    mtl_drain();
++    CHECK(!mtl_last_commit_error(), "submission has no GPU error");
++    CHECK(!g_unb, "submission leaves no deferred unbind");
++}
++static void check_pixels(tex_t *t, int red, int green, const char *label) {
++    id<MTLTexture> mt = tex_mtl(t);
++    id<MTLBuffer> b = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared];
++    CHECK(mt && b, "readback resources allocate");
++    if (!mt || !b) return;
++    id<MTLCommandQueue> q = [g_dev newCommandQueue];
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLBlitCommandEncoder> en = [cb blitCommandEncoder];
++    [en copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++             sourceSize:MTLSizeMake(8, 8, 1) toBuffer:b destinationOffset:0
++      destinationBytesPerRow:256 destinationBytesPerImage:2048 options:MTLBlitOptionNone];
++    [en endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++    CHECK(cb.status == MTLCommandBufferStatusCompleted, "GPU readback completes");
++    if (cb.status != MTLCommandBufferStatusCompleted) return;
++    int ok = 1;
++    for (int y = 0; y < 8; y++) {
++        for (int x = 0; x < 8; x++) {
++            const uint8_t *p = (const uint8_t *)b.contents + y * 256 + x * 4;
++            ok &= p[0] == red && p[1] == green && p[2] == 0 && p[3] == 255;
++        }
++    }
++    CHECK(ok, label);
++}
++static void *alloc_pool(size_t bytes) {
++    void *mem = NULL;
++    if (posix_memalign(&mem, (size_t)getpagesize(), bytes)) abort();
++    memset(mem, 0, bytes);
++    mtl_pool_add(mem, bytes);
++    return mem;
++}
++static uint64_t replay_after_barrier(const prog_t *red_pg, const prog_t *second_pg, tex_t *target,
++                                     const p_bind_buf *ub, const p_bind_buf *sb,
++                                     const p_bind_tex1 *t0, const p_bind_tex1 *t1) {
++    p_set_rt rt = {.n = 1};
++    rt.color[0] = target;
++    uint32_t bar_bits = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
++    chain c = {0};
++    emit(&c, OP_SET_RT, &rt, sizeof rt);
++    program(&c, red_pg, 3);
++    triangle(&c);
++    emit(&c, OP_BARRIER, &bar_bits, 4);
++    emit(&c, OP_SET_RT, &rt, sizeof rt);
++    program(&c, second_pg, 3);
++    if (ub) emit(&c, OP_BIND_UBO, ub, sizeof *ub);
++    if (sb) emit(&c, OP_BIND_SSBO, sb, sizeof *sb);
++    if (t0) emit(&c, OP_BIND_TEX1, t0, sizeof *t0);
++    if (t1) emit(&c, OP_BIND_TEX1, t1, sizeof *t1);
++    triangle(&c);
++    chain warm = c;
++    run(&warm);
++    uint64_t before = g_stat_pass;
++    run(&c);
++    return g_stat_pass - before;
++}
++
++static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, void *pool_buf, void *pool_ubo) {
++    state_reset();
++    memset(&R, 0, sizeof R);
++    R.rt.n = 1;
++    R.rt.color[0] = rt_tex;
++    g_samples_fb_left = 1;
++
++    static NvProg *pr;
++    static NvShader *fs;
++    if (!pr) {
++        pr = [NvProg new];
++        fs = [NvShader new];
++        fs->stage = 1;
++        pr->sh[1] = fs;
++    }
++
++    // IMGU: disjoint vs colliding vs unbound UBO (dummy, as in encode_args)
++    rf_clear(&fs->rf);
++    fs->rf.bindless = 1;
++    fs->rf.nb = 1;
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGU, .reg = 2, .off = 0};
++    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++    *(uint32_t *)pool_ubo = 702;   // other_tex
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "IMGU disjoint handle continues when DM_NVN_RT_TEXU=1");
++    *(uint32_t *)pool_ubo = 701;   // rt_tex
++    CHECK(draw_samples_rt(pr) == 1, "IMGU colliding handle splits");
++    S.ubo[1][2] = (p_bind_buf){0};
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "IMGU unbound UBO binds dummy without false split when DM_NVN_RT_TEXU=1");
++
++    // TBUFU: disjoint vs colliding vs unbound UBO vs array cap
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TBUFU, .reg = 2, .off = 0};
++    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++    *(uint32_t *)pool_ubo = 702;
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "TBUFU disjoint handle continues when DM_NVN_RT_TEXU=1");
++    *(uint32_t *)pool_ubo = 701;
++    CHECK(draw_samples_rt(pr) == 1, "TBUFU colliding handle splits");
++    S.ubo[1][2] = (p_bind_buf){0};
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "TBUFU unbound UBO binds dummy without false split when DM_NVN_RT_TEXU=1");
++    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++    fs->rf.b[0].n = 600;
++    *(uint32_t *)pool_ubo = 702;
++    CHECK(draw_samples_rt(pr) == 1, "TBUFU array exceeding cap stays conservative");
++
++    // SBUFQ: disjoint vs colliding vs null address
++    rf_clear(&fs->rf);
++    fs->rf.bindless = 1;
++    fs->rf.nb = 2;
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0};
++    fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0};
++    *(uint32_t *)pool_ubo = 702;
++    uint64_t buf_addr = (uint64_t)(uintptr_t)pool_buf;
++    memcpy(S.push[0], &buf_addr, 8);
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "SBUFQ disjoint pool continues when DM_NVN_RT_TEXU=1");
++    uint64_t rt_addr = (uint64_t)(uintptr_t)pool_rt;
++    memcpy(S.push[0], &rt_addr, 8);
++    CHECK(draw_samples_rt(pr) == 1, "SBUFQ overlapping RT pool splits");
++    uint64_t zero_addr = 0;
++    memcpy(S.push[0], &zero_addr, 8);
++    CHECK(draw_samples_rt(pr) == 1, "SBUFQ null address stays conservative");
++
++    // TEXU with unbound UBO stays dummy (no regression vs main)
++    fs->rf.nb = 1;
++    S.ubo[1][2] = (p_bind_buf){0};
++    CHECK(draw_samples_rt(pr) == 0, "TEXU unbound UBO binds dummy without false split");
++
++    // Memoization invalidates on g_ubo_rc_gen (e.g. GPU write / snapshot change) inside an open pass
++    if (rt_texu_on()) {
++        fs->rf.bindless = 1;
++        fs->rf.nb = 2;
++        fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0};
++        fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 2, .off = 8};
++        S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++        *(uint32_t *)pool_ubo = 702;
++        memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
++        id saved_enc = g_enc; uint64_t saved_pser = g_pass.serial;
++        uint64_t saved_fbar = g_fb_bar, saved_pfbar = g_pass_fb_bar;
++        g_enc = (id)pr; g_pass.serial = 999999; g_fb_bar = 2; g_pass_fb_bar = 1;
++        CHECK(draw_samples_rt(pr) == 0, "memo warm: disjoint SBUFU continues in open pass");
++        memcpy((uint8_t *)pool_ubo + 8, &rt_addr, 8);
++        g_ubo_rc_gen++;
++        CHECK(draw_samples_rt(pr) == 1, "memo invalidates on g_ubo_rc_gen bump");
++        // Memoization also invalidates on g_prog_ser_gen (program table change)
++        memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
++        g_ubo_rc_gen++;
++        CHECK(draw_samples_rt(pr) == 0, "memo warm again after g_ubo_rc_gen bump");
++        fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_GMEM};
++        atomic_fetch_add(&g_prog_ser_gen, 1);
++        CHECK(draw_samples_rt(pr) == 1, "memo invalidates on g_prog_ser_gen bump");
++        g_enc = saved_enc; g_pass.serial = saved_pser;
++        g_fb_bar = saved_fbar; g_pass_fb_bar = saved_pfbar;
++    }
++
++    g_samples_fb_left = 0;
++    (void)other_tex;
++}
++
++int main(void) { @autoreleasepool {
++    alarm(60);
++    setvbuf(stdout, NULL, _IONBF, 0);
++    mtl_init();
++
++    NSError *error = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
++        @"#include <metal_stdlib>\nusing namespace metal;\n"
++         "float4 position(uint i) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],0,1); }\n"
++         "vertex float4 v(uint i [[vertex_id]]) { return position(i); }\n"
++         "fragment float4 red() { return float4(1,0,0,1); }\n"
++         "fragment float4 green() { return float4(0,1,0,1); }\n"
++         "struct TexSbuf { texture2d<float,access::read> tex [[id(0)]]; const device uint *buf [[id(1)]]; };\n"
++         "fragment float4 read_tex_sbuf(float4 p [[position]], constant TexSbuf &a [[buffer(0)]]) {\n"
++         "    float4 c = a.tex.read(uint2(p.xy));\n"
++         "    return a.buf[0] ? c : float4(0,0,1,1);\n"
++         "}\n"
++         "struct TexArr { array<texture2d<float,access::read>, 2> tex [[id(0)]]; };\n"
++         "fragment float4 read_texa(float4 p [[position]], constant TexArr &a [[buffer(0)]]) {\n"
++         "    return a.tex[0].read(uint2(p.xy));\n"
++         "}\n" options:nil error:&error];
++    if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
++
++    size_t page = (size_t)getpagesize();
++    void *pool_rt = alloc_pool(page);
++    void *pool_other = alloc_pool(page);
++    void *pool_buf = alloc_pool(page);
++    void *pool_ubo = alloc_pool(page);
++    *(uint32_t *)pool_rt = 1;
++    *(uint32_t *)pool_buf = 1;
++
++    tex_t rt_tex = make_tex(991001, pool_rt);
++    tex_t green_tex = make_tex(991002, pool_other);
++    mtl_reg_tex(701, &rt_tex, NULL);
++    mtl_reg_tex(702, &green_tex, NULL);
++
++    static NvShader *vs;
++    vs = [NvShader new];
++    vs->fn = [lib newFunctionWithName:@"v"];
++    vs->stage = 0;
++
++    prog_t red_pg = {.serial = 991010}, green_pg = {.serial = 991011};
++    static NvProg *red_pr, *green_pr;
++    red_pr = [NvProg new]; red_pr->sh[0] = vs; red_pr->sh[1] = [NvShader new];
++    red_pr->sh[1]->fn = [lib newFunctionWithName:@"red"]; red_pr->sh[1]->stage = 1;
++    red_pr->sh[1]->rf.color_known = 1; red_pr->sh[1]->rf.color_mask = 1;
++    serial_put(red_pg.serial, red_pr);
++
++    green_pr = [NvProg new]; green_pr->sh[0] = vs; green_pr->sh[1] = [NvShader new];
++    green_pr->sh[1]->fn = [lib newFunctionWithName:@"green"]; green_pr->sh[1]->stage = 1;
++    green_pr->sh[1]->rf.color_known = 1; green_pr->sh[1]->rf.color_mask = 1;
++    serial_put(green_pg.serial, green_pr);
++
++    // Seed green_tex with solid green (0, 255, 0, 255).
++    {
++        chain seed = {0};
++        p_set_rt rt = {.n = 1};
++        rt.color[0] = &green_tex;
++        emit(&seed, OP_SET_RT, &rt, sizeof rt);
++        program(&seed, &green_pg, 3);
++        triangle(&seed);
++        run(&seed);
++        check_pixels(&green_tex, 0, 255, "seed green texture renders green");
++    }
++
++    // Programs for Cases 1-4 (kept in static strong refs so ARC never reuses pointers in g_pso).
++    prog_t sbufp_pg = {.serial = 991012}, sbufu_pg = {.serial = 991013};
++    prog_t gmem_pg = {.serial = 991014}, pool_pg = {.serial = 991015}, texa_pg = {.serial = 991016};
++    static NvProg *sbufp_pr, *sbufu_pr, *gmem_pr, *pool_pr, *texa_pr;
++
++    sbufp_pr = [NvProg new]; sbufp_pr->sh[0] = vs; sbufp_pr->sh[1] = [NvShader new];
++    sbufp_pr->sh[1]->stage = 1; sbufp_pr->sh[1]->fn = [lib newFunctionWithName:@"read_tex_sbuf"];
++    strcpy(sbufp_pr->sh[1]->key, "rt-texu-sbufp");
++    sbufp_pr->sh[1]->ae = [sbufp_pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
++    sbufp_pr->sh[1]->arg_len = sbufp_pr->sh[1]->ae.encodedLength;
++    sbufp_pr->sh[1]->rf.bindless = 1; sbufp_pr->sh[1]->rf.nb = 2;
++    sbufp_pr->sh[1]->rf.color_known = 1; sbufp_pr->sh[1]->rf.color_mask = 1;
++    sbufp_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
++    sbufp_pr->sh[1]->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1};
++    serial_put(sbufp_pg.serial, sbufp_pr);
++
++    sbufu_pr = [NvProg new]; sbufu_pr->sh[0] = vs; sbufu_pr->sh[1] = [NvShader new];
++    sbufu_pr->sh[1]->stage = 1; sbufu_pr->sh[1]->fn = [lib newFunctionWithName:@"read_tex_sbuf"];
++    strcpy(sbufu_pr->sh[1]->key, "rt-texu-sbufu");
++    sbufu_pr->sh[1]->ae = [sbufu_pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
++    sbufu_pr->sh[1]->arg_len = sbufu_pr->sh[1]->ae.encodedLength;
++    sbufu_pr->sh[1]->rf.bindless = 1; sbufu_pr->sh[1]->rf.nb = 2;
++    sbufu_pr->sh[1]->rf.color_known = 1; sbufu_pr->sh[1]->rf.color_mask = 1;
++    sbufu_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
++    sbufu_pr->sh[1]->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 2, .off = 8, .aid = 1};
++    serial_put(sbufu_pg.serial, sbufu_pr);
++
++    gmem_pr = [NvProg new]; gmem_pr->sh[0] = vs; gmem_pr->sh[1] = [NvShader new];
++    gmem_pr->sh[1]->stage = 1; gmem_pr->sh[1]->fn = [lib newFunctionWithName:@"green"];
++    strcpy(gmem_pr->sh[1]->key, "rt-texu-gmem");
++    gmem_pr->sh[1]->rf.bindless = 1; gmem_pr->sh[1]->rf.nb = 2;
++    gmem_pr->sh[1]->rf.color_known = 1; gmem_pr->sh[1]->rf.color_mask = 1;
++    gmem_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
++    gmem_pr->sh[1]->rf.b[1] = (nvn_rbind){.kind = NVN_RB_GMEM};
++    serial_put(gmem_pg.serial, gmem_pr);
++
++    pool_pr = [NvProg new]; pool_pr->sh[0] = vs; pool_pr->sh[1] = [NvShader new];
++    pool_pr->sh[1]->stage = 1; pool_pr->sh[1]->fn = [lib newFunctionWithName:@"green"];
++    strcpy(pool_pr->sh[1]->key, "rt-texu-pool");
++    pool_pr->sh[1]->rf.bindless = 1; pool_pr->sh[1]->rf.pool = 1; pool_pr->sh[1]->rf.nb = 1;
++    pool_pr->sh[1]->rf.color_known = 1; pool_pr->sh[1]->rf.color_mask = 1;
++    pool_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
++    serial_put(pool_pg.serial, pool_pr);
++
++    texa_pr = [NvProg new]; texa_pr->sh[0] = vs; texa_pr->sh[1] = [NvShader new];
++    texa_pr->sh[1]->stage = 1; texa_pr->sh[1]->fn = [lib newFunctionWithName:@"read_texa"];
++    strcpy(texa_pr->sh[1]->key, "rt-texu-texa");
++    texa_pr->sh[1]->ae = [texa_pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
++    texa_pr->sh[1]->arg_len = texa_pr->sh[1]->ae.encodedLength;
++    texa_pr->sh[1]->rf.nb = 1;
++    texa_pr->sh[1]->rf.color_known = 1; texa_pr->sh[1]->rf.color_mask = 1;
++    texa_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXA, .off = DMSH_C2_TEX, .n = 2, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
++    serial_put(texa_pg.serial, texa_pr);
++
++    p_bind_buf ub = {.stage = 1, .index = 2, .addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++    uint64_t expected_cont = rt_texu_on() && rtc_on() ? 1u : 2u;
++
++    // Case 1: bindless=1 (TEXU disjoint) + disjoint SBUFP / SBUFU -> continues when DM_NVN_RT_TEXU=1 (splits when =0)
++    *(uint32_t *)pool_ubo = 702;
++    {
++        p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)pool_buf, .size = 64};
++        uint64_t passes = replay_after_barrier(&red_pg, &sbufp_pg, &rt_tex, &ub, &sb, NULL, NULL);
++        CHECK(passes == expected_cont, rt_texu_on() ? "Case 1a: disjoint TEXU + SBUFP continues (1 pass)" : "Case 5a: DM_NVN_RT_TEXU=0 splits disjoint TEXU + SBUFP (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 1a: disjoint TEXU + SBUFP pixels exact");
++    }
++    {
++        uint64_t buf_addr = (uint64_t)(uintptr_t)pool_buf;
++        memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
++        uint64_t passes = replay_after_barrier(&red_pg, &sbufu_pg, &rt_tex, &ub, NULL, NULL, NULL);
++        CHECK(passes == expected_cont, rt_texu_on() ? "Case 1b: disjoint TEXU + SBUFU continues (1 pass)" : "Case 5b: DM_NVN_RT_TEXU=0 splits disjoint TEXU + SBUFU (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 1b: disjoint TEXU + SBUFU pixels exact");
++    }
++
++    // Case 2: bindless=1 (TEXU disjoint) + colliding SBUFP / SBUFU overlapping rt_tex's backing pool -> splits (2 passes)
++    {
++        p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)pool_rt, .size = 64};
++        uint64_t passes = replay_after_barrier(&red_pg, &sbufp_pg, &rt_tex, &ub, &sb, NULL, NULL);
++        CHECK(passes == 2u, "Case 2a: overlapping SBUFP splits (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 2a: overlapping SBUFP pixels exact");
++    }
++    {
++        uint64_t rt_addr = (uint64_t)(uintptr_t)pool_rt;
++        memcpy((uint8_t *)pool_ubo + 8, &rt_addr, 8);
++        uint64_t passes = replay_after_barrier(&red_pg, &sbufu_pg, &rt_tex, &ub, NULL, NULL, NULL);
++        CHECK(passes == 2u, "Case 2b: overlapping SBUFU splits (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 2b: overlapping SBUFU pixels exact");
++    }
++
++    // Case 3: bindless=1 + NVN_RB_GMEM or sh->rf.pool=1 -> conservative split (2 passes)
++    {
++        uint64_t passes = replay_after_barrier(&red_pg, &gmem_pg, &rt_tex, &ub, NULL, NULL, NULL);
++        CHECK(passes == 2u, "Case 3a: NVN_RB_GMEM stays conservative (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 3a: NVN_RB_GMEM pixels exact");
++    }
++    {
++        uint64_t passes = replay_after_barrier(&red_pg, &pool_pg, &rt_tex, &ub, NULL, NULL, NULL);
++        CHECK(passes == 2u, "Case 3b: sh->rf.pool=1 stays conservative (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 3b: sh->rf.pool=1 pixels exact");
++    }
++
++    // Case 4: TEXA disjoint vs colliding -> continues vs splits
++    {
++        p_bind_tex1 t0 = {.stage = 1, .slot = 0, .h = 702};
++        p_bind_tex1 t1 = {.stage = 1, .slot = 1, .h = 702};
++        uint64_t passes = replay_after_barrier(&red_pg, &texa_pg, &rt_tex, NULL, NULL, &t0, &t1);
++        CHECK(passes == expected_cont, rt_texu_on() ? "Case 4a: disjoint TEXA continues (1 pass)" : "Case 5c: DM_NVN_RT_TEXU=0 splits disjoint TEXA (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 4a: disjoint TEXA pixels exact");
++    }
++    {
++        p_bind_tex1 t0 = {.stage = 1, .slot = 0, .h = 702};
++        p_bind_tex1 t1 = {.stage = 1, .slot = 1, .h = 701};
++        uint64_t passes = replay_after_barrier(&red_pg, &texa_pg, &rt_tex, NULL, NULL, &t0, &t1);
++        CHECK(passes == 2u, "Case 4b: colliding TEXA splits (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 4b: colliding TEXA pixels exact");
++    }
++
++    test_direct_guards(&rt_tex, &green_tex, pool_rt, pool_buf, pool_ubo);
++
++    mtl_tex_release(&rt_tex);
++    mtl_tex_release(&green_tex);
++    mtl_pool_del(pool_rt); free(pool_rt);
++    mtl_pool_del(pool_other); free(pool_other);
++    mtl_pool_del(pool_buf); free(pool_buf);
++    mtl_pool_del(pool_ubo); free(pool_ubo);
++
++    printf("rt_continue_texu (DM_NVN_RT_TEXU=%d): %d checks, %d failed\n", rt_texu_on(), checks, failed);
++    return failed != 0;
++} }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -305,6 +305,7 @@ DM_NVN_RT_DEAD_EVERY	switch	`=<deciseconds>`: how often the render targets drawn
+ DM_NVN_RT_DEAD_MAX	switch	`=<textures>`: the most render targets one release pass lets go (`DM_NVN_RT_DEAD`); default 32 on iOS, 256 on the Mac, the limit before: past 64 (SER_NOTES) the next submission sends every texture ID down the slow path, a 120-250 ms frame on an iPhone
+ DM_NVN_RT_RECYCLE	switch	`0` makes each render target in a GPU-only pool, each feedback snapshot and each resolution family heap its own exact Metal allocation, freed with its texture, as before; by default they are placed in heaps from one free list, and a freed one's heap waits, resident, for the next texture it fits (`ab` alternates it with the `DM_AB` phases)
+ DM_NVN_RT_SUBSET	switch	`0` begins a pass of its own for targets that are the first ones of the open pass's, as before; by default the pass goes on with the others attached, unwritten (`rt_prefix`); `ab` alternates it with `DM_AB`
++DM_NVN_RT_TEXU	switch	`0` keeps the conservative `bindless-buffer` and `TEXA`/`IMGU`/`TBUFU` splits in `draw_samples_rt`; by default (`1`) continued passes prove `SBUFP`/`SBUFU`/`SBUFQ` ranges disjoint from open attachments (when `!pool && !dyn`) and resolve `TEXA`/`IMGU`/`TBUFU` handles; `ab` alternates with `DM_AB`
+ DM_NVN_RUNTIME_COMPILER	path	Mac development runs: `dmsh_live.py` from the same checkout as the host. Compiles missing NVN1 vertex and pixel stages with the packer's toolchain and caches them under `DM_TEMP/nvn-shaders`.
+ DM_NVN_RUNTIME_PYTHON	path	Mac development runs: the Python executable that runs `DM_NVN_RUNTIME_COMPILER`.
+ DM_NVN_RUNTIME_SOURCE	switch	`1` makes the shader compiler emit Metal source for the host to compile with the Metal API. The Mac app launcher sets this when the compiler is bundled.

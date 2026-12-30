@@ -1,0 +1,139 @@
+# 0990-lost-specialization-never-ends-the-game
+#
+# Ours. Metal's compiler service is shared by the whole process: when a compile kills it, or the system ends it for memory, the function specializations under way fail.
+# Their shaders kept the plain function, and the first pipeline built from it made Metal abort the process. dev_fn asks again (3 times at most) when the service was lost,
+# and dev_cps, dev_rps, dev_mps take a function that still waits for its constants as missing. Seen in Dragon's Dogma 2 on an M1 Pro. Test: t_fn_spec_lost.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -168,8 +168,16 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+     if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+     plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; return compile_done(ps, e, out);
+ }
++// The compiler service is shared by every compile of the process: when one of them kills it (a pixel shader using vertex_value beside a native mesh shader does before Apple9: SIGSEGV in
++// AGCLLVMUserMeshShaderSW::getBasePointer; the system also ends it when memory is short), the specializations under way fail with it, though nothing is wrong with them: tried again
++#define FN_DIED_RETRY_MAX 3
++static int err_compiler_died(NSError *e);
+ static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **out) {
+-    plain_compile_begin(); NSError *e = nil; id f = [lib newFunctionWithName:name constantValues:cv error:&e]; return compile_done(f, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil; id f = [lib newFunctionWithName:name constantValues:cv error:&e]; compile_done(f, e, NULL);
++        if (f || n == FN_DIED_RETRY_MAX || !err_compiler_died(e)) { if (!f && out) *out = e; return f; }
++        usleep(50000u << n);
++    }
+ }
+ static id<MTLLibrary> dev_lib(NSString *source, NSError **out) {
+     plain_compile_begin(); NSError *e = nil; id lib = [g_dev newLibraryWithSource:source options:nil error:&e]; return compile_done(lib, e, out);
+@@ -758,8 +766,12 @@ static void dva_save(int wait_ms, int ending) {
+          "%llu missed it busy)", ending ? "exit" : "a wait", late ? "not all written in time" : "written", (bp_now() - t0) / 1e6, pend, left, (unsigned long long)atomic_load(&g_dva_count),
+          (unsigned long long)atomic_load(&g_dva_waited), (unsigned long long)atomic_load(&g_dva_busy));
+ }
++// A function that still waits for its constants (newFunctionWithName: of an entry point that declares function constants, what a caller keeps when the specialization failed) makes no
++// pipeline: Metal returns no error for it, it ends the process ("cannot be used to build a pipeline state"), with or without the debug layer. It counts as a missing function
++static int fn_unspecialized(id<MTLFunction> f) { return f && f.functionConstantsDictionary.count; }
+ // The MTLDevice's pipeline builds, through the archive (paches/0009's dev_* above are not reached from here on)
+ static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
++    if (fn_unspecialized(f)) return missing_pipeline_function(@"specialized compute", out);
+     if (!f) return missing_pipeline_function(@"compute", out);   // upstream v1.5.3 (dev_cps's guard): this archive path replaces dev_cps and must keep it
+     plain_compile_begin(); NSError *e = nil;
+     MTLComputePipelineDescriptor *cd = nil; id ps = nil;
+@@ -768,12 +780,14 @@ static void dva_save(int wait_ms, int ending) {
+     return compile_done(ps, e, out);
+ }
+ static id<MTLRenderPipelineState> dva_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
++    if (fn_unspecialized(d.vertexFunction) || fn_unspecialized(d.fragmentFunction)) return missing_pipeline_function(@"specialized vertex or fragment", out);
+     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);   // upstream d0824312 (dev_rps's guard): this archive path replaces dev_rps and must keep it
+     plain_compile_begin(); NSError *e = nil; id ps = dva_on() ? dva_lookup(0, d) : nil;
+     if (!ps) { ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; if (ps && DVA_ST() == 1) dva_offer(0, d); }
+     return compile_done(ps, e, out);
+ }
+ static id<MTLRenderPipelineState> dva_mps(MTLMeshRenderPipelineDescriptor *d, NSError **out) {
++    if (fn_unspecialized(d.objectFunction) || fn_unspecialized(d.meshFunction) || fn_unspecialized(d.fragmentFunction)) return missing_pipeline_function(@"specialized object, mesh or fragment", out);
+     if (!d.meshFunction) return missing_pipeline_function(@"mesh", out);   // upstream d0824312 (dev_mps's guards), as in dva_rps
+     if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+     plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -892,6 +892,9 @@ t_pso_pending: $(OBJ_DIR)/t/t_pso_pending.m.o $(MTL_T_OBJ)
+ t_pso_look_wait: $(OBJ_DIR)/t/t_pso_look_wait.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ check_t_pso_look_wait: RUN_ENV = MTL_DEBUG_LAYER=1
++t_fn_spec_lost: $(OBJ_DIR)/t/t_fn_spec_lost.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++check_t_fn_spec_lost: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_pso_demand_record: $(OBJ_DIR)/t/t_pso_demand_record.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_pso_demand_record
+diff --git a/dm/gfx/tests/t_fn_spec_lost.m b/dm/gfx/tests/t_fn_spec_lost.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_fn_spec_lost.m
+@@ -0,0 +1,66 @@
++// A specialization lost with Metal's compiler service (dev_fn), and a function left without its constants (dev_cps, dev_rps, dev_mps).
++// The service is shared by the whole process: a compile that kills it takes the specializations under way with it. Before, such a shader kept its plain function, and the first pipeline
++// built from it ended the process: Metal aborts for a function whose constants are not set, it returns no error (Dragon's Dogma 2 on an M1 Pro, at its first screen).
++// The lost service is played by a library that answers with the error Metal gives.
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } else printf("ok: %s\n", label); fflush(stdout); } while (0)
++
++@interface LostLibrary : NSObject { @public id<MTLLibrary> real; int losses, calls; NSString *text; } @end
++@implementation LostLibrary
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)e {
++    calls++;
++    if (losses-- > 0) { if (e) *e = [NSError errorWithDomain:@"AGXMetalG13X" code:2 userInfo:@{NSLocalizedDescriptionKey: text}]; return nil; }
++    return [real newFunctionWithName:name constantValues:cv error:e];
++}
++@end
++
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    setenv("DM_PSO_MTL4", "0", 1);
++    mtl_init();
++    NSError *e = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nconstant uint c [[function_constant(0)]];\n"
++        "kernel void k(device uint *o [[buffer(0)]]) { o[0] = c; }\n"
++        "vertex float4 v(uint n [[vertex_id]]) { return float4(float(n), float(c), 0, 1); }\nfragment float4 f() { return float4(1, 0, 0, float(c)); }\nfragment float4 plain() { return 1; }\n"
++        "struct V { float4 p [[position]]; };\n[[mesh]] void m(metal::mesh<V, void, 3, 1, topology::triangle> out) { out.set_primitive_count(c); }\n" options:nil error:&e];
++    if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
++    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; uint32_t one = 1; [cv setConstantValue:&one type:MTLDataTypeUInt atIndex:0];
++    NSString *lost = @"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries.";
++
++    // 1. The service is lost twice: the specialization is asked for again and comes
++    LostLibrary *l = [LostLibrary new]; l->real = lib; l->text = lost; l->losses = 2; e = nil;
++    id<MTLFunction> k = dev_fn((id<MTLLibrary>)l, @"k", cv, &e);
++    CHECK(k && !e && l->calls == 3, "a specialization lost twice with the compiler service comes at the third try, with no error left");
++    CHECK(k && dev_cps(k, &e), "its pipeline builds");
++    // 2. Another error is the shader's own: asked once
++    l = [LostLibrary new]; l->real = lib; l->text = @"Unsupported i64 atomic operation for given target."; l->losses = 9; e = nil;
++    CHECK(!dev_fn((id<MTLLibrary>)l, @"k", cv, &e) && e && l->calls == 1, "a specialization refused for another reason is not tried again");
++    // 3. Lost every time: bounded, with the error
++    l = [LostLibrary new]; l->real = lib; l->text = lost; l->losses = 1000; e = nil;
++    CHECK(!dev_fn((id<MTLLibrary>)l, @"k", cv, &e) && e && l->calls == 1 + FN_DIED_RETRY_MAX, "a service lost every time ends the tries, with the error");
++
++    // 4. A function that still waits for its constants: an error, not the end of the process
++    e = nil; CHECK(!dev_cps([lib newFunctionWithName:@"k"], &e) && e, "a compute function without its constants makes no pipeline, with an error");
++    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    d.vertexFunction = [lib newFunctionWithName:@"v"]; d.fragmentFunction = [lib newFunctionWithName:@"plain"];
++    e = nil; CHECK(!dev_rps(d, &e) && e, "nor a vertex function");
++    d.vertexFunction = dev_fn(lib, @"v", cv, &e); d.fragmentFunction = [lib newFunctionWithName:@"f"];
++    e = nil; CHECK(!dev_rps(d, &e) && e, "nor a fragment function");
++    d.fragmentFunction = dev_fn(lib, @"f", cv, &e);
++    e = nil; CHECK(dev_rps(d, &e) && !e, "with their constants both build");
++    d.fragmentFunction = nil; d.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
++    e = nil; CHECK(dev_rps(d, &e) && !e, "and a pipeline with no fragment function still builds");
++    MTLMeshRenderPipelineDescriptor *md = [MTLMeshRenderPipelineDescriptor new]; md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    md.meshFunction = [lib newFunctionWithName:@"m"]; md.fragmentFunction = [lib newFunctionWithName:@"plain"];
++    e = nil; CHECK(!dev_mps(md, &e) && e, "nor a mesh function");
++    md.meshFunction = dev_fn(lib, @"m", cv, &e);
++    e = nil; CHECK(dev_mps(md, &e) && !e, "with its constants it builds");
++    printf("lost specializations: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++} }

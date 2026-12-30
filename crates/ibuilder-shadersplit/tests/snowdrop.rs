@@ -4,6 +4,7 @@
 //! (a BERG data slice, cut, flipped and rewritten in every place a reader looks at: what `snowdrop_shaders` found, or the `[RED]` text) for the reader. The games under `tests/data/games/snowdrop*`
 //! are split end to end by `tests/games.rs`.
 
+use crate::common::{lcg, sha, zmsg};
 use ibuilder_shadersplit::archive::{
     SNOWDROP_ZLIB_MAX_RAW, b64decode, snowdrop_shaders, snowdrop_zlib_capped,
 };
@@ -15,7 +16,6 @@ use ibuilder_shadersplit::unity::Trees;
 use ibuilder_shadersplit::zlibx;
 use ibuilder_shadersplit::{Failure, Ruzstd};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
@@ -45,18 +45,6 @@ fn shader(stage: &str) -> (Vec<u8>, Vec<u8>) {
 fn both(stage: &str) -> Vec<u8> {
     let (c, k) = shader(stage);
     [c, k].concat()
-}
-
-fn lcg(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
 }
 
 /// a zstd frame of one raw block (what `compression.zstd.compress` of incompressible data would give, byte for byte not needed): the decoder is what is under test
@@ -405,20 +393,6 @@ fn vectors() -> Option<Vec<Value>> {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect(),
     )
-}
-
-fn sha(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
-}
-
-/// This Mac's zlib (Apple's 1.2.12) words an invalid code met by its fast path as one message; zlib's slow path, and upstream's fast path, give the two
-fn zmsg(s: &str) -> String {
-    s.replace("invalid literal/length/distance code", "invalid code")
-        .replace("invalid literal/length code", "invalid code")
-        .replace("invalid distance code", "invalid code")
 }
 
 fn zlib_outcome(py: &Value, rust: Result<zlibx::Z, String>, what: &str) {

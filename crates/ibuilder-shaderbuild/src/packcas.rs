@@ -45,27 +45,13 @@ const MAX_ENTRY_BYTES: usize = 64 << 20;
 const MAX_RECORD_BYTES: u64 = MAX_ENTRY_BYTES as u64 + (1 << 20);
 /// the fixed part of a record: magic, version, digest length, frame length
 const REC_FIXED: usize = 8 + 4 + 2 + 8;
+/// what a header lookup reads of a raw record first: enough for the file table of any usual shader (a longer one is read in longer pieces)
+const HEADER_PROBE: usize = 4 << 10;
 /// touches batched in memory before they are appended to the index log
 const TOUCH_BATCH: usize = 4096;
 
 pub type PackEntry = (Meta, Vec<(String, Vec<u8>)>);
 pub type PackHeader = (Meta, Vec<(String, u64, u64)>);
-
-/// Summary of a differential CAS export (`PackCas::export_delta`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DeltaExportStats {
-    pub exported_entries: usize,
-    pub skipped_entries: usize,
-    pub bytes: u64,
-}
-
-/// Summary of a differential CAS import (`PackCas::import_delta`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DeltaImportStats {
-    pub imported_entries: usize,
-    pub skipped_existing: usize,
-    pub bytes: u64,
-}
 
 /// What a pack operation can fail with: the drive (`Io`), the data (`Corrupt`), or a request that cannot be stored (`TooLarge`)
 #[derive(Debug)]
@@ -299,177 +285,6 @@ impl PackCas {
         out
     }
 
-    /// Exports only records whose digest is NOT in `exclude_digests` into `out_path` (atomic write),
-    /// copying the already-compressed `DMSBCASP` frames verbatim with zero recompression.
-    pub fn export_delta(
-        &self,
-        exclude_digests: &HashSet<String>,
-        out_path: &Path,
-    ) -> Result<DeltaExportStats, PackError> {
-        let (file, to_copy, skipped) = {
-            let st = self.inner.lock().unwrap();
-            let mut list: Vec<(String, u64, u64)> = Vec::new();
-            let mut skipped = 0usize;
-            for (d, e) in &st.entries {
-                if exclude_digests.contains(d) {
-                    skipped += 1;
-                } else {
-                    list.push((d.clone(), e.offset, e.total_len));
-                }
-            }
-            list.sort_by(|a, b| a.0.cmp(&b.0));
-            (st.file.clone(), list, skipped)
-        };
-
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = out_path.with_extension(format!("tmp.{}", std::process::id()));
-        let mut out_file = std::io::BufWriter::with_capacity(
-            256 * 1024,
-            OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)?,
-        );
-        let mut exported = 0usize;
-        let mut bytes = 0u64;
-        let write_res: Result<(), PackError> = (|| {
-            for (digest, offset, total_len) in to_copy {
-                if total_len < REC_FIXED as u64 || total_len > MAX_RECORD_BYTES {
-                    return corrupt("invalid record length during delta export");
-                }
-                let mut raw = vec![0u8; total_len as usize];
-                file.read_exact_at(&mut raw, offset)?;
-                // Validate framing matches expected digest before emitting.
-                let _ = decode_record(&digest, &raw)?;
-                out_file.write_all(&raw)?;
-                bytes += total_len;
-                exported += 1;
-            }
-            out_file.flush()?;
-            out_file.get_ref().sync_all()?;
-            Ok(())
-        })();
-        drop(out_file);
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&tmp_path, out_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        Ok(DeltaExportStats {
-            exported_entries: exported,
-            skipped_entries: skipped,
-            bytes,
-        })
-    }
-
-    /// Validates every `DMSBCASP` record in `delta_path` and appends only digests missing from this
-    /// pack. Any corrupt record rejects the import before mutating the pack.
-    pub fn import_delta(&self, delta_path: &Path) -> Result<DeltaImportStats, PackError> {
-        let delta_file = File::open(delta_path)?;
-        let file_len = delta_file.metadata()?.len();
-        // (digest, file_offset, length) of each validated record: never buffers the whole delta in RAM.
-        let mut parsed: Vec<(String, u64, usize)> = Vec::new();
-        let mut pos = 0u64;
-        while pos < file_len {
-            let rem = file_len - pos;
-            if rem < REC_FIXED as u64 {
-                return corrupt("truncated delta record header");
-            }
-            let mut hdr = [0u8; 14];
-            delta_file.read_exact_at(&mut hdr, pos)?;
-            if &hdr[0..8] != PACK_MAGIC {
-                return corrupt("bad delta pack magic");
-            }
-            let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-            if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
-                return corrupt("bad delta pack version");
-            }
-            let dlen = u16::from_le_bytes(hdr[12..14].try_into().unwrap()) as usize;
-            let prefix_len = 14 + dlen + 8;
-            if dlen == 0 || dlen > 1024 || (prefix_len as u64) > rem {
-                return corrupt("bad delta digest length");
-            }
-            let mut rest_hdr = vec![0u8; dlen + 8];
-            delta_file.read_exact_at(&mut rest_hdr, pos + 14)?;
-            let digest = std::str::from_utf8(&rest_hdr[..dlen])
-                .map_err(|_| PackError::Corrupt("non-UTF8 delta digest"))?
-                .to_string();
-            let clen_u64 = u64::from_le_bytes(rest_hdr[dlen..dlen + 8].try_into().unwrap());
-            let total = prefix_len
-                .checked_add(
-                    usize::try_from(clen_u64)
-                        .map_err(|_| PackError::Corrupt("delta length overflow"))?,
-                )
-                .ok_or(PackError::Corrupt("delta record overflow"))?;
-            if total as u64 > MAX_RECORD_BYTES || (total as u64) > rem {
-                return corrupt("truncated delta record payload");
-            }
-            let mut raw = vec![0u8; total];
-            delta_file.read_exact_at(&mut raw, pos)?;
-            // Verify full zstd + CAS1 payload integrity before accepting anything.
-            let _ = decode_record(&digest, &raw)?;
-            parsed.push((digest, pos, total));
-            pos += total as u64;
-        }
-
-        let now = self.now();
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-        let mut bytes = 0u64;
-        for (digest, start, len) in parsed {
-            if self.inner.lock().unwrap().entries.contains_key(&digest) {
-                skipped += 1;
-                continue;
-            }
-            // read again and checked again outside the lock: the bytes written are the bytes checked, even if the
-            // delta file changed since the first pass
-            let mut raw = vec![0u8; len];
-            delta_file.read_exact_at(&mut raw, start)?;
-            let _ = decode_record(&digest, &raw)?;
-            let mut st = self.inner.lock().unwrap();
-            if st.entries.contains_key(&digest) {
-                skipped += 1;
-                continue;
-            }
-            let off = st.end_offset;
-            // written at `end_offset` like `put` (not at the file's end): a failed write leaves `end_offset` where it was, so the bytes past it are a tail the next insert overwrites, never under an entry
-            st.file.write_all_at(&raw, off)?;
-            let total_len = raw.len() as u64;
-            st.end_offset = off + total_len;
-            self.pack_written.fetch_add(total_len, Ordering::Relaxed);
-            let e = IndexEntry {
-                offset: off,
-                total_len,
-                last_touch: now,
-                dirty: false,
-            };
-            let line = encode_index_record(&digest, &e);
-            st.entries.insert(digest, e);
-            self.append_index(&mut st, &line, 1);
-            imported += 1;
-            bytes += total_len;
-        }
-        // bounded like `put`: past the limit by a quarter the pack is compacted (the imported entries are the newest)
-        let mut st = self.inner.lock().unwrap();
-        let limit = st.limit;
-        if limit > 0 && st.end_offset > st.next_compact_at {
-            let _ = self.compact_locked(&mut st, limit);
-        }
-        Ok(DeltaImportStats {
-            imported_entries: imported,
-            skipped_existing: skipped,
-            bytes,
-        })
-    }
-
     pub fn bytes_on_disk(&self) -> u64 {
         fs::metadata(&self.pack_path).map(|m| m.len()).unwrap_or(0)
     }
@@ -502,24 +317,24 @@ impl PackCas {
     }
 
     pub fn get(&self, digest: &str) -> Result<Option<PackEntry>, PackError> {
-        self.get_inner(digest, false, decode_record)
+        self.get_inner(digest, false, |f, off, len| {
+            decode_record(digest, &read_record(f, off, len)?)
+        })
     }
 
-    /// Reads `digest` and pins it atomically under the same lock so no concurrent compaction can evict it before the caller uses it.
-    pub fn get_and_pin(&self, digest: &str) -> Result<Option<PackEntry>, PackError> {
-        self.get_inner(digest, true, decode_record)
-    }
-
-    /// Verifies `digest` integrity and parses its metadata and file table without copying file payloads, pinning it atomically.
+    /// The metadata and file table of `digest` (name, offset in the payload, length), pinning it atomically. A compressed record is read and decoded whole, its checksum verified; of
+    /// a raw record only the start is read ([`read_header_at`]).
     pub fn get_header_and_pin(&self, digest: &str) -> Result<Option<PackHeader>, PackError> {
-        self.get_inner(digest, true, decode_record_header)
+        self.get_inner(digest, true, |f, off, len| {
+            read_header_at(f, off, len, digest)
+        })
     }
 
     fn get_inner<T>(
         &self,
         digest: &str,
         pin: bool,
-        decode: impl FnOnce(&str, &[u8]) -> Result<T, PackError>,
+        read: impl FnOnce(&File, u64, u64) -> Result<T, PackError>,
     ) -> Result<Option<T>, PackError> {
         let now = self.now();
         let (file, offset, total_len) = {
@@ -544,20 +359,11 @@ impl PackCas {
             }
             (st.file.clone(), offset, total_len)
         };
-        let res = (|| {
-            if total_len < REC_FIXED as u64 || total_len > MAX_RECORD_BYTES {
-                return corrupt("record length");
-            }
-            let mut raw = vec![0u8; total_len as usize];
-            match file.read_exact_at(&mut raw, offset) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return corrupt("record past the end of the pack");
-                }
-                Err(e) => return Err(e.into()),
-            }
-            decode(digest, &raw)
-        })();
+        let res = if total_len < REC_FIXED as u64 || total_len > MAX_RECORD_BYTES {
+            corrupt("record length")
+        } else {
+            read(&file, offset, total_len)
+        };
         match res {
             Ok(entry) => Ok(Some(entry)),
             Err(PackError::Corrupt(why)) => {
@@ -582,12 +388,13 @@ impl PackCas {
         self.put_inner(digest, meta, files, false)
     }
 
-    /// Inserts `digest` and pins it atomically under the same lock before any auto-compaction can run.
-    /// Controls whether newly written records are zstd-compressed (`true`, default) or stored raw (`false`, for transient builds).
+    /// Controls whether newly written records are zstd-compressed (`true`, default) or stored raw (`false`, for transient builds with room to spare). Each record says which it is, so a
+    /// pack may hold both.
     pub fn set_compress(&self, compress: bool) {
         self.compress.store(compress, Ordering::Relaxed);
     }
 
+    /// Inserts `digest` and pins it atomically under the same lock before any auto-compaction can run.
     pub fn put_pinned(
         &self,
         digest: &str,
@@ -884,6 +691,17 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The end-of-build cut of a pack the build left whole (`BuildOptions::discard_cache`) and that stays on the drive after all. Nothing when there is no pack; `limit` 0: none.
+pub fn compact_left_pack(cas: &Path, chain: &str, limit: u64) {
+    // `open` would create a pack that is not there
+    if cas.join(format!("cas-{chain}.pack")).is_file()
+        && let Ok(pack) = PackCas::open(cas, chain)
+    {
+        pack.set_limit(limit);
+        let _ = pack.compact_if_over_limit(); // a failure is logged by the pack itself, and leaves it whole
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn encode_record(digest: &str, compressed: &[u8]) -> Vec<u8> {
     encode_record_version(PACK_VERSION, digest, compressed)
@@ -928,8 +746,65 @@ impl<'a> Cur<'a> {
     }
 }
 
-fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
-    let mut c = Cur { b: raw, pos: 0 };
+/// `len` bytes of the pack at `offset`, all of them there
+fn read_record(file: &File, offset: u64, len: u64) -> Result<Vec<u8>, PackError> {
+    let mut raw = vec![0u8; len as usize];
+    match file.read_exact_at(&mut raw, offset) {
+        Ok(()) => Ok(raw),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            corrupt("record past the end of the pack")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The header of the record of `total_len` bytes at `offset`. A raw record has no checksum: all that its payload's bytes could be checked for is that they are there, which the
+/// lengths say. So only its start is read, and what the header shows is checked as a full read checks it: the magic, the version, the digest, the payload's length against the
+/// record's, the file count and the files' lengths against what is left, and the record lying whole inside the pack. Not seen here: a drive that cannot give the payload's bytes
+/// back. They are read, and their lengths checked again, when the library is composed, which fails there instead of translating the shader again.
+fn read_header_at(
+    file: &File,
+    offset: u64,
+    total_len: u64,
+    digest: &str,
+) -> Result<PackHeader, PackError> {
+    let mut n = total_len.min(HEADER_PROBE as u64);
+    loop {
+        let start = read_record(file, offset, n)?;
+        let mut c = Cur { b: &start, pos: 0 };
+        let version = record_version(&mut c, digest);
+        if matches!(version, Ok(PACK_VERSION)) {
+            break;
+        }
+        let header = version.and_then(|_| {
+            let clen = c.u64("truncated pack")?;
+            if clen > total_len - c.pos as u64 {
+                return corrupt("short zstd frame");
+            }
+            if clen > MAX_ENTRY_BYTES as u64 {
+                return corrupt("raw record exceeds max entry size");
+            }
+            let have = start.len().min(c.pos + clen as usize);
+            decode_plain_dmsbcas1_header(&start[c.pos..have], clen as usize)
+        });
+        match header {
+            Ok(h) => {
+                if file.metadata()?.len() < offset + total_len {
+                    return corrupt("record past the end of the pack");
+                }
+                return Ok(h);
+            }
+            // a table (or a meta) longer than what was read looks like a short record: more of it is read before it is called damaged
+            Err(_) if n < total_len => n = total_len.min(n.saturating_mul(8)),
+            Err(e) => return Err(e),
+        }
+    }
+    let raw = read_record(file, offset, total_len)?;
+    decode_record_header(digest, &raw)
+}
+
+/// The record's magic, version and digest; `c` is left at the payload's length
+fn record_version(c: &mut Cur<'_>, want: &str) -> Result<u32, PackError> {
     if c.take(8, "short record")? != PACK_MAGIC {
         return corrupt("bad pack magic");
     }
@@ -941,6 +816,12 @@ fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
     if c.take(dlen, "truncated digest")? != want.as_bytes() {
         return corrupt("record is another entry's");
     }
+    Ok(ver)
+}
+
+fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
+    let mut c = Cur { b: raw, pos: 0 };
+    let ver = record_version(&mut c, want)?;
     let clen = c.u64("truncated pack")?;
     let clen = usize::try_from(clen).map_err(|_| PackError::Corrupt("short zstd frame"))?;
     let body = c.take(clen, "short zstd frame")?;
@@ -961,10 +842,11 @@ fn decode_record(want: &str, raw: &[u8]) -> Result<PackEntry, PackError> {
 
 fn decode_record_header(want: &str, raw: &[u8]) -> Result<PackHeader, PackError> {
     let plain = unpack_record_plain(want, raw)?;
-    decode_plain_dmsbcas1_header(&plain)
+    decode_plain_dmsbcas1_header(&plain, plain.len())
 }
 
-fn decode_plain_dmsbcas1_header(plain: &[u8]) -> Result<PackHeader, PackError> {
+/// The header of a `DMSBCAS1` payload of `len` bytes, of which `plain` holds at least the meta and the file table
+fn decode_plain_dmsbcas1_header(plain: &[u8], len: usize) -> Result<PackHeader, PackError> {
     let mut c = Cur { b: plain, pos: 0 };
     if c.take(8, "bad CAS1 magic")? != crate::cache::MAGIC {
         return corrupt("bad CAS1 magic");
@@ -973,7 +855,7 @@ fn decode_plain_dmsbcas1_header(plain: &[u8]) -> Result<PackHeader, PackError> {
     let meta =
         Meta::from_json(c.take(mlen, "bad meta")?).ok_or(PackError::Corrupt("bad meta json"))?;
     let count = c.u32("bad count")? as usize;
-    if count > c.left() / 10 {
+    if count > (len - c.pos) / 10 {
         return corrupt("file count exceeds the entry");
     }
     let mut hdrs = Vec::with_capacity(count);
@@ -985,11 +867,11 @@ fn decode_plain_dmsbcas1_header(plain: &[u8]) -> Result<PackHeader, PackError> {
         hdrs.push((name, len));
     }
     let mut files = Vec::with_capacity(count);
-    let mut off = 0u64;
+    let (mut off, mut left) = (0u64, (len - c.pos) as u64);
     for (name, len) in hdrs {
-        let len_usize =
-            usize::try_from(len).map_err(|_| PackError::Corrupt("truncated payload"))?;
-        let _ = c.take(len_usize, "truncated payload")?;
+        left = left
+            .checked_sub(len)
+            .ok_or(PackError::Corrupt("truncated payload"))?;
         files.push((name, off, len));
         off += len;
     }
@@ -1705,7 +1587,7 @@ mod tests {
             cas.put_pinned(&d, &meta(), &[("f".into(), payload(i))])
                 .unwrap();
             assert!(
-                cas.get_and_pin(&d).unwrap().is_some(),
+                cas.get(&d).unwrap().is_some(),
                 "freshly put_pinned entry {i} must never be evicted by its own auto-compact"
             );
         }
@@ -1819,160 +1701,6 @@ mod tests {
             let _ = fs::remove_dir_all(&after);
         }
         drop(cas);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn delta_export_sends_only_missing_digests_and_imports_cleanly() {
-        let dir_a = tmpdir("delta-a");
-        let dir_b = tmpdir("delta-b");
-        let cas_a = PackCas::open(&dir_a, "chain1").unwrap();
-        let cas_b = PackCas::open(&dir_b, "chain1").unwrap();
-
-        for i in 0..4u32 {
-            let d = format!("{i:064x}");
-            cas_a
-                .put(
-                    &d,
-                    &meta(),
-                    &[("shader.metal".into(), format!("s{i}").into_bytes())],
-                )
-                .unwrap();
-        }
-        // Device B already has shaders 0 and 1.
-        for i in 0..2u32 {
-            let d = format!("{i:064x}");
-            cas_b
-                .put(
-                    &d,
-                    &meta(),
-                    &[("shader.metal".into(), format!("s{i}").into_bytes())],
-                )
-                .unwrap();
-        }
-
-        let b_known: HashSet<String> = cas_b.digests().into_iter().collect();
-        let delta_file = dir_a.join("delta.pack");
-        let exp = cas_a.export_delta(&b_known, &delta_file).unwrap();
-        assert_eq!(exp.exported_entries, 2);
-        assert_eq!(exp.skipped_entries, 2);
-        assert!(exp.bytes > 0);
-
-        let imp = cas_b.import_delta(&delta_file).unwrap();
-        assert_eq!(imp.imported_entries, 2);
-        assert_eq!(imp.skipped_existing, 0);
-        assert_eq!(cas_b.digests(), cas_a.digests());
-
-        // Re-importing the same delta is a clean no-op.
-        let imp2 = cas_b.import_delta(&delta_file).unwrap();
-        assert_eq!(imp2.imported_entries, 0);
-        assert_eq!(imp2.skipped_existing, 2);
-
-        // Decoded content matches byte for byte.
-        let (_, files) = cas_b.get(&format!("{:064x}", 3u32)).unwrap().unwrap();
-        assert_eq!(files[0].1, b"s3");
-
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
-    }
-
-    #[test]
-    fn delta_import_writes_at_end_offset_over_a_partial_tail() {
-        let dir_a = tmpdir("delta-tail-a");
-        let dir_b = tmpdir("delta-tail-b");
-        let cas_a = PackCas::open(&dir_a, "chain1").unwrap();
-        for i in 0..3u32 {
-            let d = format!("{i:064x}");
-            cas_a
-                .put(
-                    &d,
-                    &meta(),
-                    &[("shader.metal".into(), format!("s{i}").into_bytes())],
-                )
-                .unwrap();
-        }
-        let delta_file = dir_a.join("delta.pack");
-        cas_a.export_delta(&HashSet::new(), &delta_file).unwrap();
-
-        let cas_b = PackCas::open(&dir_b, "chain1").unwrap();
-        let d9 = format!("{:064x}", 9u32);
-        cas_b
-            .put(&d9, &meta(), &[("own.metal".into(), b"own".to_vec())])
-            .unwrap();
-        // a `put` whose write failed half-way (ENOSPC): bytes past `end_offset`, which is unchanged
-        let mut w = OpenOptions::new()
-            .append(true)
-            .open(dir_b.join("cas-chain1.pack"))
-            .unwrap();
-        w.write_all(b"DMSBCASP\x01\x00\x00\x00partial").unwrap();
-        drop(w);
-
-        let imp = cas_b.import_delta(&delta_file).unwrap();
-        assert_eq!(imp.imported_entries, 3);
-        for i in 0..3u32 {
-            let (_, files) = cas_b.get(&format!("{i:064x}")).unwrap().unwrap();
-            assert_eq!(files[0].1, format!("s{i}").into_bytes());
-        }
-        // the next insert must not overwrite an imported record
-        let d8 = format!("{:064x}", 8u32);
-        cas_b
-            .put(&d8, &meta(), &[("next.metal".into(), b"next".to_vec())])
-            .unwrap();
-        drop(cas_b);
-
-        let reopened = PackCas::open(&dir_b, "chain1").unwrap();
-        assert_eq!(reopened.len(), 5);
-        for i in 0..3u32 {
-            let (_, files) = reopened.get(&format!("{i:064x}")).unwrap().unwrap();
-            assert_eq!(files[0].1, format!("s{i}").into_bytes());
-        }
-        assert_eq!(reopened.get(&d8).unwrap().unwrap().1[0].1, b"next");
-        assert_eq!(reopened.get(&d9).unwrap().unwrap().1[0].1, b"own");
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
-    }
-
-    #[test]
-    fn delta_import_compacts_past_the_limit() {
-        let dir_a = tmpdir("delta-limit-a");
-        let dir_b = tmpdir("delta-limit-b");
-        let cas_a = PackCas::open(&dir_a, "chain1").unwrap();
-        for i in 0..20u32 {
-            let d = format!("{i:064x}");
-            let body: Vec<u8> = (0..4096u32)
-                .map(|j| (j.wrapping_mul(2654435761).wrapping_add(i) >> 13) as u8)
-                .collect();
-            cas_a.put(&d, &meta(), &[("s.metal".into(), body)]).unwrap();
-        }
-        let delta_file = dir_a.join("delta.pack");
-        let exp = cas_a.export_delta(&HashSet::new(), &delta_file).unwrap();
-        let cas_b = PackCas::open(&dir_b, "chain1").unwrap();
-        let limit = exp.bytes / 4;
-        cas_b.set_limit(limit);
-        cas_b.import_delta(&delta_file).unwrap();
-        assert!(cas_b.bytes_on_disk() <= limit + limit / 4);
-        assert!(cas_b.compactions() > 0 && cas_b.len() < 20);
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
-    }
-
-    #[test]
-    fn delta_import_rejects_corrupt_record_without_corrupting_existing_pack() {
-        let dir = tmpdir("delta-corrupt");
-        let cas = PackCas::open(&dir, "chain1").unwrap();
-        let d0 = format!("{:064x}", 10u32);
-        cas.put(&d0, &meta(), &[("ok.metal".into(), b"good".to_vec())])
-            .unwrap();
-
-        let bad_delta = dir.join("bad.pack");
-        fs::write(
-            &bad_delta,
-            b"DMSBCASP\x01\x00\x00\x00\x04\x00abcd\x05\x00\x00\x00\x00\x00\x00\x00corru",
-        )
-        .unwrap();
-        assert!(cas.import_delta(&bad_delta).is_err());
-        assert_eq!(cas.len(), 1);
-        assert!(cas.get(&d0).unwrap().is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2117,6 +1845,105 @@ mod tests {
             vec![("a.metal".to_string(), 0, 5), ("b.json".to_string(), 5, 8),]
         );
         assert!(cas.inner.lock().unwrap().pinned.contains(&pin_key(&d)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the header of the record `raw` says by the header lookup, the record written at `off` of a file of its own
+    fn header_of(path: &Path, raw: &[u8], off: u64, digest: &str) -> Result<PackHeader, PackError> {
+        let mut bytes = vec![0xAAu8; off as usize];
+        bytes.extend_from_slice(raw);
+        fs::write(path, bytes).unwrap();
+        read_header_at(&File::open(path).unwrap(), off, raw.len() as u64, digest)
+    }
+
+    #[test]
+    fn a_raw_records_header_is_the_full_reads_and_the_same_damage_is_refused() {
+        let dir = tmpdir("raw-header");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("record");
+        let d = format!("{:064x}", 7u32);
+        // a small table, and one far longer than the first piece read
+        for count in [3usize, 600] {
+            let files: Vec<(String, Vec<u8>)> = (0..count)
+                .map(|i| {
+                    (
+                        format!("shader_{i:05}_b.metallib"),
+                        vec![i as u8; 40 + i % 3],
+                    )
+                })
+                .collect();
+            let plain = encode(&meta(), &files);
+            let raw = encode_record_version(PACK_VERSION_RAW, &d, &plain);
+            let table: usize = files.iter().map(|f| 10 + f.0.len()).sum();
+            assert_eq!(table > HEADER_PROBE, count > 3);
+            let want = decode_record_header(&d, &raw).unwrap();
+            let got = header_of(&path, &raw, 5, &d).unwrap();
+            assert_eq!(got.1, want.1);
+            assert_eq!((&got.0.c1, &got.0.cb), (&want.0.c1, &want.0.cb));
+            // the record cut short, in the pack (a torn file) and by its index length
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(5 + raw.len() as u64 - 1).unwrap();
+            let f = File::open(&path).unwrap();
+            assert!(read_header_at(&f, 5, raw.len() as u64, &d).is_err());
+            assert!(read_header_at(&f, 5, raw.len() as u64 - 1, &d).is_err());
+            assert!(header_of(&path, &raw, 0, &format!("{:064x}", 8u32)).is_err());
+        }
+        // every truncation and every flipped bit of a small record: refused or accepted as by the full read
+        let files = vec![
+            ("a.metallib".to_string(), b"hello".to_vec()),
+            ("b.json".to_string(), b"world!!!".to_vec()),
+        ];
+        let raw = encode_record_version(PACK_VERSION_RAW, &d, &encode(&meta(), &files));
+        let same = |bytes: &[u8], what: String| {
+            let want = decode_record_header(&d, bytes).map(|h| h.1).ok();
+            let got = header_of(&path, bytes, 0, &d).map(|h| h.1).ok();
+            assert_eq!(got, want, "{what}");
+        };
+        for cut in REC_FIXED..=raw.len() {
+            same(&raw[..cut], format!("cut at {cut}"));
+        }
+        for at in 0..raw.len() {
+            for bit in 0..8 {
+                let mut bad = raw.clone();
+                bad[at] ^= 1 << bit;
+                same(&bad, format!("byte {at} bit {bit}"));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pack that holds raw records and, after them, compressed ones (a build that ran short of space): every reader takes both
+    #[test]
+    fn raw_and_compressed_records_share_a_pack() {
+        let dir = tmpdir("mixed");
+        let files = vec![("a.metallib".to_string(), vec![5u8; 9000])];
+        let (a, b) = (format!("{:064x}", 1u32), format!("{:064x}", 2u32));
+        {
+            let cas = PackCas::open(&dir, "chain1").unwrap();
+            cas.set_compress(false);
+            cas.put(&a, &meta(), &files).unwrap();
+            cas.set_compress(true);
+            cas.put(&b, &meta(), &files).unwrap();
+            assert!(cas.bytes_on_disk() < 9000 + 2000);
+        }
+        // reopened, with the index and by a scan of the pack
+        for scan in [false, true] {
+            if scan {
+                fs::remove_file(dir.join("cas-chain1.idx")).unwrap();
+            }
+            let cas = PackCas::open(&dir, "chain1").unwrap();
+            for d in [&a, &b] {
+                assert_eq!(cas.get(d).unwrap().unwrap().1, files);
+                let table = cas.get_header_and_pin(d).unwrap().unwrap().1;
+                assert_eq!(table, vec![("a.metallib".to_string(), 0, 9000)]);
+            }
+        }
+        let cas = PackCas::open(&dir, "chain1").unwrap();
+        cas.pin(&a);
+        cas.pin(&b);
+        cas.compact(1).unwrap();
+        assert_eq!(cas.get(&a).unwrap().unwrap().1, files);
+        assert_eq!(cas.get(&b).unwrap().unwrap().1, files);
         let _ = fs::remove_dir_all(&dir);
     }
 }

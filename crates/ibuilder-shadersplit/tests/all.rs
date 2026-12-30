@@ -13,6 +13,8 @@ mod bulletstorm_ue3;
 mod carve;
 #[path = "codecs.rs"]
 mod codecs;
+#[path = "common.rs"]
+mod common;
 #[path = "cpk.rs"]
 mod cpk;
 #[path = "cra.rs"]
@@ -25,16 +27,32 @@ mod easf;
 mod games;
 #[path = "grizzy.rs"]
 mod grizzy;
+#[path = "keen_pak.rs"]
+mod keen_pak;
+#[path = "kpka_sdf5.rs"]
+mod kpka_sdf5;
+#[path = "late_formats.rs"]
+mod late_formats;
+#[path = "made.rs"]
+mod made;
+#[path = "metaltech.rs"]
+mod metaltech;
 #[path = "missing_formats.rs"]
 mod missing_formats;
 #[path = "overflow_guards.rs"]
 mod overflow_guards;
+#[path = "readers.rs"]
+mod readers;
 #[path = "rebase.rs"]
 mod rebase;
 #[path = "record.rs"]
 mod record;
+#[path = "remedy_rfx.rs"]
+mod remedy_rfx;
 #[path = "rpf6.rs"]
 mod rpf6;
+#[path = "saber_ounce.rs"]
+mod saber_ounce;
 #[path = "shipped_tables.rs"]
 mod shipped_tables;
 #[path = "short_linkdata_index.rs"]
@@ -59,3 +77,9 @@ mod ttdat_frostbite;
 mod uepak;
 #[path = "uepak_io.rs"]
 mod uepak_io;
+#[path = "unity_xor.rs"]
+mod unity_xor;
+#[path = "xnz.rs"]
+mod xnz;
+#[path = "zip_oodle.rs"]
+mod zip_oodle;

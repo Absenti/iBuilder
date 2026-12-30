@@ -137,7 +137,16 @@ final class GameLifecycle {
         task = app.beginBackgroundTask(withName: "game save", expirationHandler: end)
         DispatchQueue.global(qos: .utility).async {
             // a Quit may have torn the host down since the block was queued: its pointer is not called any more
-            if ibuilder_host_torn_down() == 0, flush(20_000) == 0 { RunJournal.app("cycle de vie du jeu : la sauvegarde n'est pas partie avant la suspension") }
+            if ibuilder_host_torn_down() == 0 {
+                if flush(20_000) == 0 { RunJournal.app("cycle de vie du jeu : la sauvegarde n'est pas partie avant la suspension") }
+                // record conflicts across all accounts before iOS may kill the app on swipe-close (Quit would never run)
+                if GameLifecycleLogic.shouldRecordConflictAfterBackgroundFlush(
+                    tornDown: ibuilder_host_torn_down() != 0,
+                    hasTitleToProbe: CloudSavesBookmark.titleToProbe != nil
+                ) {
+                    CloudSavesBookmark.recordConflictBeforeTeardown(waitMs: GameLifecycleLogic.backgroundConflictWaitMs)
+                }
+            }
             DispatchQueue.main.async(execute: end)
         }
     }
@@ -153,5 +162,19 @@ final class GameLifecycle {
         case .foreground: return "retour au premier plan (GPU repris)"
         case .active: return "actif"
         }
+    }
+}
+
+/// Asks iOS to let the app run while a game quits (its saves, then the engine's teardown), when the player leaves the app right after « Quitter ».
+@MainActor
+final class QuitAssertion {
+    private var task = UIBackgroundTaskIdentifier.invalid
+
+    init() { task = UIApplication.shared.beginBackgroundTask(withName: "ibuildernx.quit") { [weak self] in self?.end() } }
+
+    func end() {
+        guard task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
     }
 }

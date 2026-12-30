@@ -27,36 +27,6 @@ pub fn program_tag(index: u16) -> String {
     format!("p{index}")
 }
 
-/// Mach-O segment/section names for a module embedded with optional `--tag <tag>` (`gen_embed.py`).
-/// Enforces Mach-O's 16-byte segment/section name limit.
-pub fn tagged_section_names(tag: Option<&str>, module: &str, arm32: bool) -> Result<Vec<String>> {
-    let t = tag.unwrap_or("");
-    let sects = if arm32 {
-        vec![
-            format!("__TEXT,__dm{t}{module}tr"),
-            format!("__DM{t}{module}W,__img"),
-            format!("__DATA,__dm{t}{module}ix"),
-        ]
-    } else {
-        vec![
-            format!("__TEXT,__dm{t}{module}x0"),
-            format!("__DM{t}{module}W,__img"),
-            format!("__TEXT,__dm{t}{module}x1"),
-            format!("__TEXT,__dm{t}{module}x2"),
-        ]
-    };
-    for s in &sects {
-        for part in s.split(',') {
-            if part.len() > 16 {
-                return Err(PipelineError::failed(format!(
-                    "Mach-O section/segment name exceeds 16 bytes: {part} (from {s})"
-                )));
-            }
-        }
-    }
-    Ok(sects)
-}
-
 /// One program row of a multi-program application (`build_ipa.sh PROGRAMS_TSV`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramEntry {
@@ -502,7 +472,7 @@ pub fn stage_multi_program_flat(
             is_file(&sib_prof).then_some(sib_prof.as_path()),
             &mut env,
         );
-        env.insert(DM_EMBED_TAG_ENV.into(), tag.clone());
+        env.insert(DM_EMBED_TAG_ENV.into(), tag);
         // its nn::jit image (Super Mario 64 of Super Mario 3D All-Stars is program 1): from Documents/games/<its id>/jit/ into flat_multi/p<N>/jit/, embedded as
         // __TEXT,__dm<tag>_jit; with its setting jit_capture on a host that runs the plugin (the Mac), a capture folder of its own instead
         let jit_src = crate::jit::game_jit_dir(ctx, &sib.title_id);
@@ -592,9 +562,9 @@ fn add_program_capture_and_pso_env(
 /// zsign hashes the framework's Info.plist into the signature and writes the resource seal, so the framework dir needs one.
 pub const INFO_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>DmGameProbe</string><key>CFBundleIdentifier</key><string>dev.nxpocket.DmGameProbe</string><key>CFBundlePackageType</key><string>FMWK</string></dict></plist>\n";
 
-/// `flat/`: `<name>.patched.bin` + `.fixups.tsv` per module, and the rewriter's other tables (`.gates.tsv` and the rest -- without them the host reports "gates 0" and aborts with "unknown gate").
-/// Rebuilt fresh so no stale hard-link survives. Hard links, not copies: nothing writes these files in place (the boot reads them, a new chain removes flat/ first), and a copy kept a second full
-/// set of the rewritten modules on the phone (a large main is over 100 MB). Returns the number of files linked.
+/// `flat/`: `<name>.patched.bin` + `.fixups.tsv` per module, and the rewriter's other tables (without `.gates.tsv` the host aborts with "unknown gate").
+/// Rebuilt fresh so no stale hard link survives. Hard links, not copies: nothing writes these files in place, and a large main is over 100 MB. Returns the
+/// number of files linked.
 pub fn make_flat(patched: &Path, flat: &Path, modules: &[String]) -> Result<usize> {
     rmtree(flat);
     fs::create_dir_all(flat)
@@ -766,10 +736,9 @@ pub const EXPORT_ONLY_SIGNATURE: &str = "adhoc-export";
 /// so launching later without JIT gives a clear message instead of failing `dlopen` (C-8.1.1). `trollstore` and `mac` stay stably playable without this stamp.
 pub const RELAXED_JIT_SIGNATURE: &str = "adhoc-relaxed:jit";
 
-/// The signer's rc that means "no signing identity on this install", not "a broken one": 10 no embedded.mobileprovision, 12 no certificate in this app's Keychain, 13 the
-/// item carries no .p12. Stage 4b then signs the framework ad hoc (`Signer::sign_adhoc`) instead of failing: the game can be exported (the installer re-signs every executable
-/// of an IPA), and importing the .p12 later lets the app sign it again to play. 11 (unreadable), 14 (a passphrase that does not fit), 15 (the phone is locked) and 20 (zsign refused) are a .p12 that is
-/// there and could not be used: those still fail, so the player fixes the certificate instead of getting an export-only build without being told why.
+/// The signer's rc that means "no signing identity on this install": 10 no embedded.mobileprovision, 12 no certificate in the Keychain, 13 no .p12 in it. Stage
+/// 4b then signs ad hoc: the game can be exported, or signed again later. 11, 14, 15 and 20 are a .p12 that is there and could not be used: those still fail,
+/// so the player fixes the certificate.
 pub fn adhoc_fallback(rc: i32) -> bool {
     matches!(rc, 10 | 12 | 13)
 }
@@ -794,13 +763,6 @@ fn framework_out(ctx: &Ctx) -> Result<PathBuf> {
     Ok(PathBuf::from(ctx.cfg.get("framework_out").ok_or_else(
         || PipelineError::missing("framework_out is not in the config"),
     )?))
-}
-
-/// `do_assemble`: stage 4a assembles, 4b signs, then stamps `Documents/gameapp.framework` (when stage 3 did not fail). Returns `(framework, flat)`.
-pub fn do_assemble(ctx: &mut Ctx) -> Result<(PathBuf, PathBuf)> {
-    let r = do_assemble_unstamped(ctx)?;
-    stamp_framework(ctx);
-    Ok(r)
 }
 
 /// Stage 4a + 4b without writing `Documents/gameapp.framework` yet: used by the chain, which looks for a cancel first, and by Oodle pre-assembly in stage 3 so a subsequent stage-3
@@ -847,10 +809,9 @@ pub(crate) fn do_assemble_unstamped(ctx: &mut Ctx) -> Result<(PathBuf, PathBuf)>
     Ok((out, flat))
 }
 
-/// A hot re-assembly (`chain::reassemble_only`, after the engine host changed): the framework again from the `flat/` already there, with `modules`, never from `extract/rewrite/`.
-/// That folder belongs to the last game BUILT, while `flat/` (and `profile.tsv`) are the active game's -- a build slot restores them, not the rewrite: rebuilding `flat/` from it
-/// grafted another game's modules onto this one (or, for a game whose modules the rewrite lacks, failed after `flat/` was already deleted). `flat/` is not touched; the framework
-/// is assembled and signed in a folder aside and replaces the one in place only once it is signed, so a failure leaves the game as it was. Returns `(framework, flat)`.
+/// A hot re-assembly (`chain::reassemble_only`, after the engine host changed): the framework again from the `flat/` already there, with `modules`. Never from
+/// `extract/rewrite/`: that folder belongs to the last game BUILT, `flat/` and `profile.tsv` to the active game. The framework is assembled and signed in a
+/// folder aside and replaces the one in place only then, so a failure leaves the game as it was. Returns `(framework, flat)`.
 pub fn reassemble_from_flat(
     ctx: &mut Ctx,
     flat: &Path,
@@ -1231,31 +1192,6 @@ mod tests {
             vec!["main".to_string()],
             "flat_modules must not list NROs as ExeFS modules"
         );
-    }
-
-    #[test]
-    fn tagged_section_names_follow_gen_embed_and_enforce_16_byte_limit() {
-        let s0 = super::tagged_section_names(Some(&super::program_tag(0)), "main", false).unwrap();
-        assert_eq!(
-            s0,
-            vec![
-                "__TEXT,__dmp0mainx0",
-                "__DMp0mainW,__img",
-                "__TEXT,__dmp0mainx1",
-                "__TEXT,__dmp0mainx2",
-            ]
-        );
-        let s32 = super::tagged_section_names(Some("p1"), "main", true).unwrap();
-        assert_eq!(
-            s32,
-            vec![
-                "__TEXT,__dmp1maintr",
-                "__DMp1mainW,__img",
-                "__DATA,__dmp1mainix",
-            ]
-        );
-        // Module name too long for Mach-O 16-byte section name
-        assert!(super::tagged_section_names(Some("p12"), "verylongmodname", false).is_err());
     }
 
     #[test]

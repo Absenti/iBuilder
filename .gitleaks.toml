@@ -16,10 +16,13 @@ paths = [
 ]
 
 [[allowlists]]
-description = "placeholder values the generic-api-key rule takes for secrets: test keys made of counting digits, a doc phrase, a code offset, the mock package key of an upstream unit test"
+description = "placeholder values the generic-api-key rule takes for secrets: test keys made of counting digits (also the shader keys of the engine's own tests), a doc phrase, a code offset, the mock package key of an upstream unit test"
 regexes = [
   '''^0123456789abcdef''',
   '''^fedcba9876543210''',
+  '''^0123456789abcde[0-9a-f]_b$''',
+  '''^fedcba987654321[0-9]_b$''',
+  '''^0x123456789abcdef0''',
   '''^AES-128-ECB-decrypted$''',
   '''^main\+0x[0-9a-f]+$''',
   '''^pkg-key-toad''',

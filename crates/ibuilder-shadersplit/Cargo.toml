@@ -31,10 +31,12 @@ lzma-rs = "0.3"
 brotli-decompressor = "6"
 # CRC-32 of zip members (the crate flate2 already uses)
 crc32fast = "1"
-# the built-in Oodle decoder (src/builtin_oodle.rs), tried before the game's own: pure Rust, MIT (a port of powzix/ooz, GPL-3.0-or-later)
+# the built-in Oodle decoder (src/builtin_oodle.rs), tried before the game's own: pure Rust, a port of powzix/ooz (GPL-3.0-or-later)
 oozextract = { package = "ibuilder-ooz", path = "../ibuilder-ooz", default-features = false }
 # LZ5 2.0 (Unreal paks with compression method 3), BSD-2-Clause
 ibuilder-lz5 = { path = "../ibuilder-lz5" }
+# the format readers that are data (src/readers.rs): their language and its interpreter
+ibuilder-readers = { path = "../ibuilder-readers" }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }

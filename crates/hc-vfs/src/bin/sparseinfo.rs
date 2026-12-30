@@ -1,23 +1,14 @@
 //! `sparseinfo <container> <prod.keys> [nca-name-substring]`: for every NCA of a `.nsp` (or `.xci`),
-//! dump what the section table and FS headers really say — and, for every section whose
-//! `SparseInfo.generation != 0`, decode the `BKTR` table and print its ranges.
-//!
-//! This is the measuring instrument behind `crate::sparse`: the table's counter, its absolute
-//! position and the virtual/physical meaning of its entries are printed as measured bytes, and the
-//! alternative counter hypotheses are tried so the one that yields a real RomFS says so.
-//!
-//! ```text
-//! cargo run -p hc-vfs --release --bin sparseinfo -- game.nsp prod.keys
-//! ```
-//!
-//! Read-only: nothing is written, no section is extracted.
+//! dumps what the section table and FS headers say, and for every section whose
+//! `SparseInfo.generation != 0`, decodes the `BKTR` table and prints its ranges, with the
+//! alternative counter hypotheses tried. The measuring instrument behind `crate::sparse`. Read-only.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use hc_vfs::ctr::Ctr;
 use hc_vfs::ctr_ex::{self, SparseInfo};
 use hc_vfs::nca::{FS_HEADER_AT, FS_HEADER_STRIDE, HEADER_KEY, Header};
-use hc_vfs::sparse::{SparseMap, SparseSource};
+use hc_vfs::sparse::SparseMap;
 use hc_vfs::{Pfs0, container, hfs0, romfs};
 use ibuilder_shadersplit::aes::Aes128;
 
@@ -531,21 +522,11 @@ fn print_section(
                     "       RomFS à 0x{start:x}: entrée #{i} (0x{span_start:x}..0x{span_end:x}), is_zero={}",
                     e.is_zero as u8
                 );
-                println!("         source crate = {:?}", image_source(&map, start));
             }
             None => println!("       RomFS à 0x{start:x}: AUCUNE entrée ne le couvre"),
         }
         payload_candidates(f, nca.offset, section, &info, &map, Some(key), start, upper);
     }
-}
-
-fn image_source(map: &SparseMap, virt: u64) -> Option<SparseSource> {
-    let (i, _, _) = map.cover(virt)?;
-    Some(if map.entries()[i].is_zero {
-        SparseSource::Zero
-    } else {
-        SparseSource::Stored
-    })
 }
 
 fn dump_nca(f: &File, keys: &hc_keys::Keys, e: &NcaRef, ticket: Option<Ticket>) {

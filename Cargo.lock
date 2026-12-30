@@ -808,9 +808,6 @@ name = "hc-core"
 version = "0.1.0"
 dependencies = [
  "ibuilder-testkit",
- "libc",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -824,16 +821,9 @@ dependencies = [
 name = "hc-forge-lan"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
- "curve25519-dalek",
- "getrandom 0.4.4",
- "hkdf",
- "hmac",
  "ibuilder-testkit",
  "sha2",
  "socket2",
- "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -849,6 +839,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hc-core",
+ "ibuilder-readers",
  "ibuilder-sign",
  "serde",
  "serde_json",
@@ -863,6 +854,7 @@ version = "0.1.0"
 name = "hc-vfs"
 version = "0.1.0"
 dependencies = [
+ "hc-core",
  "hc-keys",
  "ibuilder-shadersplit",
  "ibuilder-testkit",
@@ -942,6 +934,7 @@ name = "ibuilder-cli"
 version = "0.1.0"
 dependencies = [
  "hc-keys",
+ "hc-ota",
  "hc-vfs",
  "ibuilder-air",
  "ibuilder-alloc",
@@ -952,6 +945,7 @@ dependencies = [
  "ibuilder-nup",
  "ibuilder-pipeline",
  "ibuilder-profile",
+ "ibuilder-readers",
  "ibuilder-rewrite",
  "ibuilder-shaderbuild",
  "ibuilder-shadersplit",
@@ -1013,6 +1007,13 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "ibuilder-libpack"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
 ]
 
 [[package]]
@@ -1103,6 +1104,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hc-core",
+ "ibuilder-libpack",
  "ibuilder-ooz",
  "ibuilder-pipeline",
  "ibuilder-testkit",
@@ -1127,6 +1129,14 @@ dependencies = [
  "lz4_flex",
  "rayon",
  "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "ibuilder-readers"
+version = "0.1.0"
+dependencies = [
+ "memchr",
  "sha2",
 ]
 
@@ -1162,6 +1172,7 @@ name = "ibuilder-shader"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
+ "ibuilder-libpack",
  "ibuilder-testkit",
  "memchr",
  "memmap2",
@@ -1177,6 +1188,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "ibuilder-air",
+ "ibuilder-libpack",
  "ibuilder-pipeline",
  "ibuilder-shader",
  "ibuilder-shadersplit",
@@ -1202,6 +1214,7 @@ dependencies = [
  "ibuilder-nso",
  "ibuilder-ooz",
  "ibuilder-pipeline",
+ "ibuilder-readers",
  "ibuilder-testkit",
  "lz4_flex",
  "lzma-rs",

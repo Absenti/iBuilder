@@ -56,12 +56,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let map = match &expect {
         Some(p) => {
             let f = std::fs::File::open(p)?; // SAFETY: a read-only map of a finished image; nothing writes to it meanwhile
-            Some(unsafe { memmap2::Mmap::map(&f)? })
+            // compared with the files a compressed library holds, not with their records
+            let plain = ibuilder_libpack::plain_image(&f)?;
+            Some((unsafe { memmap2::Mmap::map(&f)? }, plain))
         }
         None => None,
     };
     let img = match &map {
-        Some(m) => Some(Image::open(&m[..])?),
+        Some((m, plain)) => Some(Image::open(plain.as_deref().unwrap_or(&m[..]))?),
         None => None,
     };
     let expected = |key: &str| -> Option<&[u8]> {

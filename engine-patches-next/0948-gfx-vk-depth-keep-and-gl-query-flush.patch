@@ -1,0 +1,284 @@
+# 0948-gfx-vk-depth-keep-and-gl-query-flush
+#
+# Port upstream commits f3476ae56 and 11d758e68 (seedds/nxnative, MIT):
+#
+# 1. f3476ae56 (vulkan/pass: resolve depth when an interrupted pass draws no more):
+#    - In end_rp (dm/gfx/vk/hle_vk.m), end interrupted depth attachments with
+#      keep(s->st_d) instead of MTLStoreActionStore, matching color attachments
+#      and preserving depth MSAA resolve when no draw follows an interruption.
+#    - Port resolve_after_interruption to dm/gfx/tests/t_vk_clear_attachments.m
+#      (adapted for base-0899 without dynamic rendering vkCmdBeginRendering:
+#      tests color interruption via vkCmdBeginRenderPass + vkCmdWriteTimestamp
+#      and depth MSAA resolve interruption directly via end_rp(&s, 0) on Metal).
+#
+# 2. 11d758e68 (opengl: submit a query's open command buffer when it is polled):
+#    - In query_result (dm/gfx/gl/hle_gl.m), when GL_QUERY_RESULT_AVAILABLE
+#      sees q->serial == g_serial, submit the open command buffer once under
+#      dm_gfx_enter()/dm_gfx_leave() so loops without glFlush complete in finite time.
+#    - Port test_query_polling to dm/gfx/tests/t_gl_imports.m (plus --fixed-function
+#      mode to run the GPU fixed-function + query-polling checks independently of
+#      the pre-existing M1 Pro test_lod_bias failure at line 512).
+#
+# Tests BEFORE -> AFTER (Apple M1 Pro, MTL_DEBUG_LAYER=1):
+# - t_vk_clear_attachments (MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1):
+#   BEFORE FAILED (_MTLDebugValidateDeferredStoreActionOnDevice:4497, rc=134) ->
+#   AFTER PASS (38 GPU cases passed, all 6 resolve_after_interruption cases OK).
+# - t_gl_imports --fixed-function (MTL_DEBUG_LAYER=1):
+#   BEFORE FAILED (NOT READY after 5 s / 37238 polls, 0 commits, rc=134) ->
+#   AFTER PASS (ready after 8 polls, 1 commits; GL fixed-function OK).
+# - t_gl_imports --cpu and --cpu --stubs: PASS.
+# - iOS arm64 -fsyntax-only hle_vk.m and hle_gl.m: OK.
+
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -2365,7 +2365,13 @@ static int query_active(const gl_query_t *q) {
+ static int query_result(GLuint name, GLenum p, uint64_t *v) {
+     gl_query_t *q = query_of(name);
+     if (!q || !q->target || query_active(q)) { gl_error(GL_INVALID_OPERATION); return 0; }
+-    if (p == GL_QUERY_RESULT_AVAILABLE) { *v = q->serial <= atomic_load(&g_done); return 1; }
++    if (p == GL_QUERY_RESULT_AVAILABLE) {
++        *v = q->serial <= atomic_load(&g_done);
++        // Its passes are still being recorded: submit them, as ARB_occlusion_query asks of the first poll of a result that is not ready, so that a loop on this ends without a glFlush.
++        // Later polls, and those of an earlier frame's query, find the work submitted and cost no commit
++        if (q->serial == g_serial) { dm_gfx_enter(); cb_commit(); dm_gfx_leave(); }
++        return 1;
++    }
+     if (p != GL_QUERY_RESULT) { gl_error(GL_INVALID_ENUM); return 0; }
+     if (q->target == GL_TIMESTAMP) {
+         if (q->timestamp) {
+diff --git a/dm/gfx/tests/t_gl_imports.m b/dm/gfx/tests/t_gl_imports.m
+--- a/dm/gfx/tests/t_gl_imports.m
++++ b/dm/gfx/tests/t_gl_imports.m
+@@ -1958,6 +1958,52 @@ static void test_rg_texture_uploads(void) {
+     puts("GL texture uploads: RED/RG expansion, typed components, row length and byte swapping: OK");
+ }
+ 
++// Ask whether the query is ready as a game's wait loop does, with a limit in place of its endless loop: 1 when it became ready
++static int query_poll(GLuint q, unsigned *polls) {
++    const uint64_t end = now_ns() + 5000000000ull;
++    for (*polls = 1;; ++*polls) {
++        GLuint ready = 0;
++        h_glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &ready);
++        if (ready) return 1;
++        if (now_ns() > end) return 0;
++        usleep(100);
++    }
++}
++// A loop on GL_QUERY_RESULT_AVAILABLE ends without a glFlush (ARB_occlusion_query, issue "Will polling a query without a Flush possibly cause an infinite loop?"), at the price of one
++// commit however many queries and polls there are, and of none for work already submitted. Draws the caller's triangle: one pixel per viewport
++static void test_query_polling(void) {
++    GLuint q[3], result = 0; unsigned polls;
++    h_glGenQueries(3, q);
++    h_glDisable(GL_TEXTURE_2D);
++    h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
++    h_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
++    h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
++    h_glEndQuery(GL_SAMPLES_PASSED);
++    h_glBeginQuery(GL_ANY_SAMPLES_PASSED, q[1]); h_glDrawArrays(GL_TRIANGLES, 0, 3); h_glEndQuery(GL_ANY_SAMPLES_PASSED);
++    h_glBeginQuery(GL_SAMPLES_PASSED, q[2]); h_glEndQuery(GL_SAMPLES_PASSED);
++    uint64_t serial = g_serial;
++    h_glGetQueryObjectuiv(q[2], GL_QUERY_RESULT_AVAILABLE, &result); assert(result == 1 && g_serial == serial);   // it covered no draw: ready at once
++    int ready = query_poll(q[0], &polls);
++    printf("GL query polled in the frame that draws it: %s after %u polls, %llu commits\n", ready ? "ready" : "NOT READY (gave up after 5 s)", polls, (unsigned long long)(g_serial - serial));
++    assert(ready && query_poll(q[1], &polls) && g_serial == serial + 1);
++    h_glGetQueryObjectuiv(q[0], GL_QUERY_RESULT, &result); assert(result == 1);
++    h_glGetQueryObjectuiv(q[1], GL_QUERY_RESULT, &result); assert(result == 1);
++    h_glGetQueryObjectuiv(q[2], GL_QUERY_RESULT, &result); assert(result == 0 && g_serial == serial + 1);
++
++    // The frame goes on after that commit: the next draw keeps what the framebuffer held
++    h_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
++    h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
++    h_glEndQuery(GL_SAMPLES_PASSED);
++    h_glFlush();
++    serial = g_serial;
++    assert(query_poll(q[0], &polls) && g_serial == serial);   // submitted already, as a query of an earlier frame is: no commit
++    uint8_t px[8];
++    h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
++    assert(px[0] == 255 && px[1] == 0 && px[4] == 255 && px[5] == 0);
++    h_glEnable(GL_TEXTURE_2D);
++    h_glDeleteQueries(3, q); assert(h_glGetError() == GL_NO_ERROR);
++}
++
+ static void test_fixed_function(int gpu) {
+     const EGLint core[] = {0x3098, 3, 0x30fb, 2, 0x3038};
+     const EGLint compat[] = {0x3098, 3, 0x30fb, 2, 0x30fd, 2, 0x3038};
+@@ -2040,6 +2086,7 @@ static void test_fixed_function(int gpu) {
+         h_glGetQueryObjectuiv(q, GL_QUERY_RESULT, &result); assert(result == 40);
+         h_glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &result); assert(result == 1);
+         h_glDeleteQueries(1, &q);
++        test_query_polling();
+ 
+         h_glClearColor(0, 0, 1, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+         h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+@@ -3508,6 +3555,7 @@ static void test_core_gl_completeness(void) {
+ int main(int argc, char **argv) {
+     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
+     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
++    if (argc == 2 && !strcmp(argv[1], "--fixed-function")) { dev_init(); test_fixed_function(1); return 0; }
+     int stubs = 0, cpu = 0; const char *fixture = NULL;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--stubs")) stubs = 1;
+diff --git a/dm/gfx/tests/t_vk_clear_attachments.m b/dm/gfx/tests/t_vk_clear_attachments.m
+--- a/dm/gfx/tests/t_vk_clear_attachments.m
++++ b/dm/gfx/tests/t_vk_clear_attachments.m
+@@ -326,12 +326,85 @@ static void partial_render_area_discard_and_resolve(void) {
+         free_target(&msaa); free_target(&res); cases++;
+     }
+ }
++// A command inside a render pass that needs another Metal encoder ends the pass's render encoder via end_rp(s, 0).
++// Without dynamic rendering (vkCmdBeginRendering) in this base, exercise color resolve interruption through
++// vkCmdBeginRenderPass + vkCmdWriteTimestamp and depth resolve interruption directly through end_rp(&s, 0) on Metal.
++static void resolve_after_interruption(void) {
++    enum { WHOLE, STAMP_LAST, STAMP_THEN_WRITE, MODES };
++    static const char *const names[MODES] = {"no interruption", "interrupted after last write", "interrupted between two writes"};
++    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1};
++    VkQueryPool q; assert(h_vkCreateQueryPool(&g_device, &qi, NULL, &q) == VK_SUCCESS);
++    int wrong = 0;
++    for (int mode = 0; mode < MODES; mode++) for (int discard = 0; discard < 2; discard++) {
++        // 1. Color MSAA resolve via vkCmdBeginRenderPass + vkCmdWriteTimestamp
++        target color = make_target(VK_FORMAT_R32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_4_BIT), color1 = make_target(VK_FORMAT_R32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_1_BIT);
++        VkCommandBuffer cb = begin(&color1, (VkClearValue){.color.float32 = {1}}); h_vkCmdEndRenderPass(cb); submit(cb);
++        VkAttachmentStoreOp store = discard ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
++        VkAttachmentDescription ad[2] = {
++            {.format = VK_FORMAT_R32_SFLOAT, .samples = VK_SAMPLE_COUNT_4_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = store, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE},
++            {.format = VK_FORMAT_R32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE},
++        };
++        VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, rref = {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
++        VkSubpassDescription sp = {.colorAttachmentCount = 1, .pColorAttachments = &cref, .pResolveAttachments = &rref};
++        VkRenderPassCreateInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = ad, .subpassCount = 1, .pSubpasses = &sp};
++        VkRenderPass rp; assert(h_vkCreateRenderPass(&g_device, &rpi, NULL, &rp) == VK_SUCCESS);
++        VkImageView views[2] = {color.view, color1.view};
++        VkFramebufferCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 2, .pAttachments = views, .width = 4, .height = 4, .layers = 1};
++        VkFramebuffer fb; assert(h_vkCreateFramebuffer(&g_device, &fbi, NULL, &fb) == VK_SUCCESS);
++        VkClearValue cv[2] = {{.color.float32 = {0.5f}}};
++        cb = commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY, NULL, NULL);
++        h_vkCmdResetQueryPool(cb, q, 0, 1);
++        VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {4, 4}}, .clearValueCount = 2, .pClearValues = cv};
++        h_vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
++        VkClearRect all = {{{0, 0}, {4, 4}}, 0, 1};
++        VkClearAttachment cfirst = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = {0.25f}};
++        VkClearAttachment csecond = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = {0.75f}};
++        h_vkCmdClearAttachments(cb, 1, &cfirst, 1, &all);
++        if (mode != WHOLE) h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, 0);
++        if (mode == STAMP_THEN_WRITE) h_vkCmdClearAttachments(cb, 1, &csecond, 1, &all);
++        h_vkCmdEndRenderPass(cb); submit(cb);
++        h_vkDestroyFramebuffer(&g_device, fb, NULL); h_vkDestroyRenderPass(&g_device, rp, NULL);
++
++        // 2. Depth MSAA resolve via end_rp(&s, 0) directly on Metal GPU
++        target depth = make_target(VK_FORMAT_D32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_4_BIT), depth1 = make_target(VK_FORMAT_D32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_1_BIT);
++        cb = begin(&depth1, (VkClearValue){.depthStencil = {1, 0}}); h_vkCmdEndRenderPass(cb); submit(cb);
++        id<MTLCommandBuffer> mcb = [g_q commandBuffer];
++        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
++        rpd.depthAttachment.texture = depth.im->tex;
++        rpd.depthAttachment.resolveTexture = depth1.im->tex;
++        rpd.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
++        rpd.depthAttachment.loadAction = MTLLoadActionClear;
++        rpd.depthAttachment.clearDepth = 0.25;
++        rpd.depthAttachment.storeAction = MTLStoreActionUnknown;
++        rs_t s = {.cb = mcb, .rpd = rpd, .st_d = discard ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve};
++        s.re = [mcb renderCommandEncoderWithDescriptor:rpd];
++        end_rp(&s, mode == WHOLE ? 1 : 0);
++        if (mode == STAMP_THEN_WRITE) {
++            rpd.depthAttachment.loadAction = MTLLoadActionClear;
++            rpd.depthAttachment.clearDepth = 0.75;
++            rpd.depthAttachment.storeAction = MTLStoreActionUnknown;
++            s.rpd = rpd;
++            s.re = [mcb renderCommandEncoderWithDescriptor:rpd];
++            end_rp(&s, 1);
++        }
++        [mcb commit]; [mcb waitUntilCompleted];
++
++        id<MTLBuffer> co = pixels(color1.im, 0, 0, 4, MTLBlitOptionNone), dp = pixels(depth1.im, 0, 0, 4, MTLBlitOptionNone);
++        const float *c = co.contents, *d = dp.contents, want = mode == STAMP_THEN_WRITE ? 0.75f : 0.25f;
++        int bad = 0; for (int i = 0; i < 16; i++) bad |= c[i] != want || d[i] != want;
++        fprintf(stderr, "%s, %s: resolved color %.2f, depth %.2f, expected %.2f%s\n", names[mode], discard ? "DONT_CARE" : "STORE", c[0], d[0], want, bad ? "  WRONG" : "");
++        wrong += bad;
++        free_target(&color); free_target(&color1); free_target(&depth); free_target(&depth1); cases++;
++    }
++    h_vkDestroyQueryPool(&g_device, q, NULL);
++    assert(!wrong);
++}
+ int main(void) {
+     @autoreleasepool {
+         dev_init(); VkCommandPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+         assert(h_vkCreateCommandPool(&g_device, &ci, NULL, &pool) == VK_SUCCESS);
+         typed_colors(); attachments_and_rectangles(); view_layers(); multisample(); depth_stencil(); secondary_clear(); draw_clear_draw();
+-        partial_render_area_depth_stencil(); partial_render_area_discard_and_resolve();
++        partial_render_area_depth_stencil(); partial_render_area_discard_and_resolve(); resolve_after_interruption();
+         h_vkDestroyCommandPool(&g_device, pool, NULL);
+     }
+     printf("Vulkan attachment clears: %d GPU cases passed\n", cases); return 0;
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -2460,11 +2460,13 @@ static int rect_covers_tex(VkRect2D area, id<MTLTexture> t, NSUInteger level) {
+            (int64_t)area.offset.x + area.extent.width >= (int64_t)w &&
+            (int64_t)area.offset.y + area.extent.height >= (int64_t)h;
+ }
+-static void end_rp(rs_t *s, int final) {   // final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes
++// final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes, and resolved: with no draw after the interruption no
++// other encoder is opened, so this one is the pass's last
++static void end_rp(rs_t *s, int final) {
+     MTLRenderPassDescriptor *d = s->rpd;
+     if (s->re) {
+         for (int i = 0; i < 8; i++) if (d.colorAttachments[i].texture) [s->re setColorStoreAction:final ? s->st_col[i] : keep(s->st_col[i]) atIndex:i];
+-        if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : MTLStoreActionStore];
++        if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : keep(s->st_d)];
+         if (d.stencilAttachment.texture) [s->re setStencilStoreAction:final ? s->st_s : MTLStoreActionStore];
+         [s->re endEncoding]; s->re = nil;
+     }
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1670,6 +1670,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - `vk_shaders.py` stops with `spirv-cross failed: SPIRV-Cross threw an exception: Entry point does not exist.` A shader with push constants has no `p:` row. Metal rejects a generated dual-source variant of a shader with ordinary render targets. → [SPIR-V compiled by DXC](../reference/rendering.md#spir-v-compiled-by-dxc)
+ - Vulkan command lookup returns null for recorded commands. A pipeline requesting a missing fragment shader runs as depth-only and leaves the picture black. → [Commands reached through the Vulkan loader](../reference/rendering.md#commands-reached-through-the-vulkan-loader)
+ - `vkCmdClearAttachments region requires a partial attachment clear`; pixels retain their old color or depth. A 2×2 clear in a 4×4 image changed no pixels instead of four on the Mac. → [Vulkan partial attachment clears skipped](../reference/rendering.md#vulkan-partial-attachment-clears-skipped)
++- the single-sampled depth image a multisampled `vkCmdBeginRendering` pass resolves into keeps what it held before, so effects that sample it read an older frame's depth, while the pass's resolved color is right. Under Metal validation: `Store action for depth attachment must be one of MTLStoreActionMultisampleResolve or MTLStoreActionStoreAndMultisampleResolve`. → [Vulkan depth resolve lost when a pass is interrupted](../reference/rendering.md#vulkan-depth-resolve-lost-when-a-pass-is-interrupted)
+ - a GPU copy after `vkCmdCopyQueryPoolResults` and a transfer barrier reads the old bytes. The CPU reads the new result after the submission completes. → [Vulkan query copies consumed by the GPU](../reference/rendering.md#vulkan-query-copies-consumed-by-the-gpu)
+ - `vkCreateComputePipelines` and dispatch commands are missing, or a clustered-light kernel reads the wrong texture type. → [Vulkan compute dispatch](../reference/rendering.md#vulkan-compute-dispatch)
+ - the shader-table loader reports resource entries it cannot parse, and affected draws use missing or stale sampler state. Shadows, reflections or other texture samples can be wrong even though the shader compiled. → [Vulkan shader resource tables truncated](../reference/rendering.md#vulkan-shader-resource-tables-truncated)
+@@ -1681,6 +1682,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - the survey reports no graphics API and the host drops OpenGL draws that have no shader program. → [OpenGL 1.x fixed function](../reference/rendering.md#opengl-1x-fixed-function)
+ - `UNIMPL eglGetDisplay`, then `Break` right after `nv::InitializeGraphics` and `vi::OpenDefaultDisplay` (`main+0x5ed9d0`). → [Games that render with desktop OpenGL through EGL](../reference/rendering.md#games-that-render-with-desktop-opengl-through-egl)
+ - the app closes with no message of its own, `[dm] CRASH sig=11 addr=0 pc=0` and a guest return address inside `main` (Well Dweller: `lr=main+0x3409a78`, the same address every time); `DM_GL_STUBS=1` then names the call: `[RED] glFlush called: not implemented, returns 0`. → [`glFlush` hands the frame so far to the GPU](../reference/rendering.md#glflush-hands-the-frame-so-far-to-the-gpu)
++- an OpenGL game hangs in the frame that draws an occlusion query while it asks for `GL_QUERY_RESULT_AVAILABLE` again and again: the answer stays 0, and no `[RED]` line appears. → [A loop on `GL_QUERY_RESULT_AVAILABLE` without a `glFlush`](../reference/rendering.md#a-loop-on-gl_query_result_available-without-a-glflush)
+ - `UNIMPL glCreateShader` returns 0, followed by `UNIMPL glShaderSource`, `glCompileShader`, `glGetShaderiv` and `glGetShaderInfoLog`; the game crashes in `sdk` with a null shader handle even though EGL initialized. → [Direct GL imports use the same implementations as the loader](../reference/rendering.md#direct-gl-imports-use-the-same-implementations-as-the-loader)
+ - `[gl] [RED] texture internal format 0x822c` is followed by `framebuffer … has no usable attachment` and dropped draws. → [GL_RG16 render targets](../reference/rendering.md#gl_rg16-render-targets)
+ - `DM_GL_MISSES=1` lists `glCompressedTexImage3D` and `glCompressedTexSubImage3D`, and the game crashes at `pc=0` right after GL initialisation; with `DM_GL_STUBS=1` the stubs are called with `GL_TEXTURE_2D_ARRAY` (`0x8c1a`) and BC7 sRGB (`0x8e8d`). → [Compressed OpenGL texture arrays](../reference/rendering.md#compressed-opengl-texture-arrays)
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -3075,6 +3075,15 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
+ - **Check:** `check_t_vk_clear_attachments` reads back full and partial typed clears (including `0x80000000` and `0xffffffff`), sRGB, multiple rectangles and subpass attachment slots, mip/array views, MSAA, independent depth/stencil planes, secondary-buffer clears, and draw–clear–draw order with preserved scissor and occlusion counts.
+ - **Found on:** investigated for [Minecraft 1.26.62](../../dm/games/0100D71004694000/README.md#attachment-clears). The host defect was reproduced synthetically; no unsupported-clear call or visible Minecraft failure was reproduced in the tested menu-to-world route.
+ 
++### Vulkan depth resolve lost when a pass is interrupted
++
++- **Symptom:** the single-sampled depth image a multisampled `vkCmdBeginRendering` pass resolves into keeps what it held before, so effects that sample it read an older frame's depth, while the pass's resolved color is right. Under Metal validation: `Store action for depth attachment must be one of MTLStoreActionMultisampleResolve or MTLStoreActionStoreAndMultisampleResolve`.
++- **Cause:** a command inside the pass that needs another kind of Metal encoder ends the pass's render encoder, and the next draw opens a new one. A timestamp is one that Vulkan allows there; the host also takes copies, dispatches and `vkCmdPipelineBarrier2`. The interrupted encoder stored and resolved color, but only stored depth. When no draw followed, no other encoder was opened and nothing resolved the depth.
++- **Fix:** `end_rp` ends an interrupted encoder's depth with a store and resolve too, as it does color. A pass that draws on resolves again at its end, so its last contents are the ones that stay. Only passes with a depth resolve attachment change.
++- **Limits:** a depth resolve over part of the attachment and a stencil resolve are not implemented (`[RED]`).
++- **Check:** `check_t_vk_clear_attachments` (`resolve_after_interruption`) reads back resolved color and depth after an interruption, between two writes, with `STORE` and `DONT_CARE`.
++- **Found on:** reading the code; no game is known to show it.
++
+ ### Vulkan query copies consumed by the GPU
+ 
+ - **Symptom:** a GPU copy after `vkCmdCopyQueryPoolResults` and a transfer barrier reads the old bytes. The CPU reads the new result after the submission completes.
+@@ -3168,6 +3177,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
+ - **Check:** Well Dweller, the same scripted input that crashed at the pause menu: the OPTIONS, GRAPHICS, STATS and PAGES screens open and the game returns to play (`[gl] frame 15300`, 35 draws per frame).
+ - **Found on:** [Well Dweller](../../dm/games/0100217023F6C000/README.md).
+ 
++### A loop on `GL_QUERY_RESULT_AVAILABLE` without a `glFlush`
++
++- **Symptom:** an OpenGL game hangs in the frame that draws an occlusion query while it asks for `GL_QUERY_RESULT_AVAILABLE` again and again: the answer stays 0, and no `[RED]` line appears.
++- **Cause:** the host only compared the query's command buffer with the last completed one. That command buffer was still being recorded, and nothing in the loop submitted it. `ARB_occlusion_query` says the application needs no flush here: the first poll of a result that is not ready flushes, so that a loop ends in finite time.
++- **Fix:** the poll that finds the query in the open command buffer answers 0 and submits it (`query_result` in `dm/gfx/gl/hle_gl.m`). That is one commit, whatever the number of queries in it and of polls after it, and it ends the open render pass, as `glFlush` does. A query of an earlier frame is submitted already and costs nothing.
++- **Not changed:** `glGetSynciv(GL_SYNC_STATUS)`, and `glClientWaitSync` with a zero timeout and no `GL_SYNC_FLUSH_COMMANDS_BIT`, do not submit the fence's command buffer: `ARB_sync` leaves that flush to the application.
++- **Check:** `test_query_polling` in `t_gl_imports` (its GPU run) polls with a limit of 5 s, and counts the commits.
++- **Found on:** reading the code; no game is known to do this.
++
+ ### Direct GL imports use the same implementations as the loader
+ 
+ - **Symptom:** `UNIMPL glCreateShader` returns 0, followed by `UNIMPL glShaderSource`, `glCompileShader`, `glGetShaderiv` and `glGetShaderInfoLog`; the game crashes in `sdk` with a null shader handle even though EGL initialized.

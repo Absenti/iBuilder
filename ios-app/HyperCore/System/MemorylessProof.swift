@@ -88,9 +88,4 @@ enum MemorylessProof {
     static func abCheckCommand(folder: String) -> String {
         "cargo run --release -p hc-validate --bin ab-check -- --memless-ab \(folder)"
     }
-
-    /// Whether `log.txt` ends with a finished capture (its `done` line).
-    static var captureFinished: Bool {
-        lastMemorylessLine()?.contains(" done ") ?? false
-    }
 }

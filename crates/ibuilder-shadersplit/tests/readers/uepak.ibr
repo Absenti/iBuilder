@@ -1,0 +1,101 @@
+ibr 1
+# Unreal Engine 4's paks of version 11, in the clear: the shader code archives named by the full directory index
+reader uepak 1 "Unreal Engine 4 pak, version 11"
+match ext ".pak" and magic -204 "\xe1\x12\x6f\x5a\x0b\0\0\0"
+
+let foot = load(file[len(file) - 204..])
+need file[len(file) - 205] == 0, "the index is encrypted"
+let index = load(file[u64(foot, 8)..+u64(foot, 16)])
+let pos = after(index, 0) + 12
+if u32(index, pos) { pos = pos + 36 }
+pos = pos + 4
+need u32(index, pos), "no full directory index"
+let dirs = load(file[u64(index, pos + 4)..+u64(index, pos + 12)])
+pos = pos + 40
+let entries = index[pos + 4..+u32(index, pos)]
+
+let p = 4
+for i in 0..u32(dirs, 0) {
+    p = after(dirs, p)
+    let files = u32(dirs, p)
+    p = p + 4
+    for k in 0..files {
+        let name = text(dirs, p)
+        p = after(dirs, p)
+        if ends(name, ".ushaderbytecode") { archive(member(entries[i32(dirs, p)..], foot), name) }
+        p = p + 4
+    }
+}
+
+# a text: its length with the NUL, negative when it is UTF-16
+fn after(d: bytes, at: int) -> int {
+    let n = i32(d, at)
+    if n < 0 { return at + 4 - 2 * n }
+    return at + 4 + n
+}
+fn text(d: bytes, at: int) -> bytes {
+    if i32(d, at) <= 0 { return "" }
+    return d[at + 4..after(d, at) - 1]
+}
+
+# a file: its packed entry, then its blocks after the header it has in front of its data
+fn member(e: bytes, foot: bytes) -> bytes {
+    let v = u32(e, 0)
+    let at = 4
+    let block = (v & 0x3f) << 11
+    if v & 0x3f == 0x3f { block = u32(e, 4)  at = 8 }
+    let blocks = v >> 6 & 0xffff
+    let method = v >> 23 & 0x3f
+    need v >> 22 & 1 == 0, "an encrypted file"
+    let start = field(e, at, v >> 31 & 1)
+    at = at + 8 - 4 * (v >> 31 & 1)
+    let size = field(e, at, v >> 30 & 1)
+    at = at + 8 - 4 * (v >> 30 & 1)
+    if method == 0 { return file[start + 53..+size] }
+    let stored = field(e, at, v >> 29 & 1)
+    at = at + 8 - 4 * (v >> 29 & 1)
+    start = start + 57 + 16 * blocks
+    if blocks == 1 { return block_of(file[start..+stored], size, method, foot) }
+    let o = buf(size)
+    for i in 0..blocks {
+        let n = u32(e, at + 4 * i)
+        append(o, block_of(file[start..+n], min(block, size - len(o)), method, foot))
+        start = start + n
+    }
+    return done(o)
+}
+fn field(e: bytes, at: int, small: int) -> int {
+    if small { return u32(e, at) }
+    return u64(e, at)
+}
+fn block_of(d: bytes, n: int, method: int, foot: bytes) -> bytes {
+    let name = zstr(foot, 44 + 32 * (method - 1))
+    if name == "Zlib" { return unpack("zlib", d, n) }
+    if name == "Zstd" { return unpack("zstd", d, n) }
+    if name == "LZ4" { return unpack("lz4", d, n) }
+    return unpack("oodle", d, n)
+}
+
+# a shader code archive of version 2: four tables, the shaders' rows among them, then the code
+fn archive(d: bytes, name: bytes) {
+    need u32(d, 0) == 2, f"{name}: a shader archive of another version"
+    let p = 8 + 20 * u32(d, 4)
+    p = p + 4 + 20 * u32(d, p)
+    p = p + 4 + 16 * u32(d, p)
+    let count = u32(d, p)
+    let rows = d[p + 4..+17 * count]
+    p = p + 4 + 17 * count
+    p = p + 4 + 16 * u32(d, p)
+    let code = d[p + 4 + 4 * u32(d, p)..]
+    for i in 0..count {
+        let s = code[u64(rows, 17 * i)..+u32(rows, 17 * i + 8)]
+        let raw = u32(rows, 17 * i + 12)
+        if len(s) != raw { s = unpack("lz4|oodle", s, raw) }
+        # u32 length, the code, u32 length, the control section
+        let c = find(s, "\x34\x12\x76\x98")
+        need c >= 8 && has(s, c, 0x708), f"{name}: shader {i} is not a record this reader knows"
+        let n = u32(s, c + 0x704)
+        need u32(s, c - 8 - n) == n, f"{name}: shader {i} is not a record this reader knows"
+        shader s[c..+u32(s, c - 4)], s[c - 4 - n..+n] as f"/ue_shaders/{name}#UE{i}"
+    }
+}

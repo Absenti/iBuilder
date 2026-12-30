@@ -1,13 +1,6 @@
-//! The NCA header: what a `.nsp` entry really is, and the only part readable without a ticket.
-//!
-//! The 0xC00-byte header is AES-128-XTS encrypted with `header_key`, sector by sector.  Everything
-//! here was checked against a real `.nsp`: the sector index is big-endian (with little-endian, the
-//! block decrypts to noise), and the fields at 0x200 land where the format documents them — magic,
-//! content type, key generation, `kaek` index, size, title id, and the game's title id matching the
-//! one in the file name.
-//!
-//! Not in this file: the ticket (`titlekek`), the key area, section keys, and the RomFS inside.  That
-//! is the next layer, and it needs a `.tik` to decrypt the key area.
+//! The NCA header: what a `.nsp` entry really is, and the only part readable without a ticket. The
+//! 0xC00-byte header is AES-128-XTS encrypted with `header_key`, sector by sector, with a big-endian
+//! sector index.
 
 use std::fmt;
 use std::fs::File;
@@ -150,10 +143,6 @@ impl Header {
         if generation == 0 { 0 } else { generation - 1 }
     }
 
-    pub fn kaek_index(&self) -> u8 {
-        self.raw[0x207]
-    }
-
     /// The 16 encrypted bytes of one key-area slot (0x300 + 16 * index).
     pub fn encrypted_key(&self, index: usize) -> Option<[u8; 16]> {
         if index >= 4 {
@@ -205,19 +194,12 @@ mod tests {
     }
 }
 
-/// The section table as the format documents it, checked against a real `.nsp`:
+/// The section table:
 ///
 /// * `0x240`: four `FsEntry` of `{ start_block u32, end_block u32, reserved u64 }`, in 0x200-byte
-///   blocks — on the measured programme NCA, section 1 spans blocks 0xe0..0x278e40 and holds the
-///   **RomFS**, section 0 spans 0x278e40..0x2a1500 and holds a **PartitionFS**;
-/// * `0x400 + i*0x200`: the section's `FsHeader`, whose byte 0x2 is the filesystem type
-///   (0 = RomFS, 1 = PartitionFS) and byte 0x4 the encryption (1 = none, 2 = AES-XTS, 3 = AES-CTR).
-///
-/// What is *not* solved: the key.  A ticket-based NCA has no key area, so the section key should be
-/// the ticket's title key (`.tik`, decrypted with `titlekek_XX`); every combination tried so far
-/// (32 titlekeks × 4 offsets in the ticket) gives noise where the RomFS should start with `IVFC`.
-/// The offsets above are measured; the key is the open question, and it is written here rather than
-/// guessed at in code.
+///   blocks;
+/// * `0x400 + i*0x200`: the section's `FsHeader`, whose byte 0x2 is the filesystem type (0 = RomFS,
+///   1 = PartitionFS) and byte 0x4 the encryption ([`EncryptionType`]).
 pub const FS_ENTRY_AT: usize = 0x240;
 pub const FS_HEADER_AT: usize = 0x400;
 pub const FS_HEADER_STRIDE: usize = 0x200;

@@ -98,12 +98,18 @@ enum ShaderPackTransfer {
         }.value
     }
 
+    /// Whether the new pack fits beside what is on the disk now (unknown free space: yes, as for the export itself).
+    nonisolated static func hasRoomToExport(titleID: String, flags: UInt32) -> Bool {
+        let free = Engine.freeBytes
+        return free < 0 || free >= ShaderPackNames.roomToExport(packBytes(titleID: titleID.uppercased(), profile: cacheProfileDir(flags: flags)))
+    }
+
     /// The installed library's size, from the folder `exportPack` reads.
-    private static func packBytes(titleID: String, profile: String) -> Int64 {
+    nonisolated private static func packBytes(titleID: String, profile: String) -> Int64 {
         let root = Engine.documents.appendingPathComponent("shaders", isDirectory: true)
         let own = root.appendingPathComponent(profile, isDirectory: true).appendingPathComponent(titleID, isDirectory: true)
         let dir = !profile.isEmpty && FileManager.default.fileExists(atPath: own.path) ? own : root.appendingPathComponent(titleID, isDirectory: true)
-        return Storage.sizeOffMain(dir)
+        return Storage.size(of: dir)
     }
 
     static func tryDownloadFromMirror(titleID: String, chain: String, log: @escaping (String) -> Void) async -> Bool {

@@ -1,23 +1,27 @@
 //! `gameapp/profile_derive.py`: derive the per-game runtime profile (`profile.tsv`) from the game's own files.
 //!
-//! Two paths, exactly as the Python has them:
-//! * the game is one of the registered ones (`<bundle>/dm/games/<title ID>/game.tsv` exists): the engine's own
-//!   generator renders that table ([`crate::game::write_profile`]);
-//! * it is not, but the engine's repository has it ([`DeriveConfig::upstream`], docs/UPSTREAM-PROFILES.md): the folder
-//!   cached in `Documents/profiles-cache/<title ID>/` (fetched once, checked) is rendered by the same generator, as a
-//!   registered table is;
-//! * neither: a **provisional** `game.tsv` is derived from the extraction (`facts_of` + `guess`, the port of
-//!   `build_ipa_from_nsp.py write_profile`) and rendered by the same generator.
+//! * the game is a registered one (`<bundle>/dm/games/<title ID>/game.tsv` exists): that table is rendered
+//!   ([`crate::game::write_profile`]);
+//! * it is not, but the engine's repository has it ([`DeriveConfig::upstream`], docs/UPSTREAM-PROFILES.md): the folder cached in
+//!   `Documents/profiles-cache/<title ID>/` is rendered the same way;
+//! * neither: a **provisional** `game.tsv` is derived from the extraction (`facts_of` + `guess`) and rendered.
 //!
 //! The last line of the log names the path taken: `profile source: registered | upstream cache | upstream fetched | provisional`.
 use crate::error::{Error, Result};
 use crate::facts::{Facts, facts_of};
 use crate::game::{Game, find_dir, write_profile};
-use crate::guess::{GL_CAPTURE_TSV, GlEvidence, Guess, gl_capture_table, guess};
+use crate::guess::{
+    FROSTBITE_KEY_SKIP, FROSTBITE_KEY_SKIP_WHY, GL_CAPTURE_TSV, GlEvidence, Guess, OUNCE_POOL,
+    gl_capture_table, guess, load_order, main_modules,
+};
 use crate::nacp;
 use crate::syms::HookSet;
 use crate::upstream::{self, Miss, Upstream};
+use ibuilder_pipeline::profile::with_fitted_modules;
 use std::path::{Path, PathBuf};
+
+/// The first words of a guessed game table.
+const PROVISIONAL_HEAD: &str = ibuilder_pipeline::preflight::PROVISIONAL_HEAD;
 
 /// `ipa_name(name, app)`: "The Legend of Zelda: Link's Awakening" -> TheLegendOfZeldaLinksAwakening.ipa
 pub fn ipa_name(name: &str, app: u64) -> String {
@@ -280,6 +284,67 @@ fn parent_of(p: &Path) -> PathBuf {
     p.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
+/// A version the table was not brought up on (`main`'s build ID is in none of its `build` rows) may ship other modules than the table lists: one it does not
+/// ship goes, and those `main` imports from that the list leaves out are added (`build_ipa_from_nsp.py derive_profile`: Absolum 1.2.1 moved its movie module
+/// from subsdk2 to subsdk0).  The list is written in `profile`, under the note by which `ibuilder_pipeline::profile` keeps it.
+fn fit_modules(
+    cfg: &DeriveConfig,
+    table: &Path,
+    exefs: &Path,
+    profile: &Path,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let Some(bid) = main_build_id(exefs) else {
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(table)?;
+    if table_main_builds(&text)
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(&bid))
+    {
+        return Ok(());
+    }
+    let listed: Vec<String> = Game::from_text(PathBuf::new(), &text)
+        .get_or("modules", "")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let mut modules: Vec<String> = listed
+        .iter()
+        .filter(|m| exefs.join(m).is_file())
+        .cloned()
+        .collect();
+    if !modules.iter().any(|m| m == "main") {
+        return Ok(());
+    }
+    let added = match &cfg.hooks {
+        Some(h) => Ok(h.clone()),
+        None => HookSet::from_host_dir(&cfg.bundle.join("dm").join("host"), false),
+    }
+    .and_then(|hooks| main_modules(exefs, &listed, &hooks));
+    match added {
+        Ok(added) if !added.is_empty() => {
+            modules.extend(added);
+            modules.sort_by_key(|m| load_order(m));
+        }
+        Ok(_) => {}
+        Err(e) => log(&format!(
+            "  modules: what main imports from the others could not be read ({e}): none added"
+        )),
+    }
+    if modules == listed {
+        return Ok(());
+    }
+    let modules = modules.join(" ");
+    log(&format!(
+        "  modules: this version (main {bid}) is in no build row of the table: {modules} (the table lists {})",
+        listed.join(" ")
+    ));
+    let rendered = std::fs::read_to_string(profile)?;
+    hc_core::util::write_atomic(profile, with_fitted_modules(&rendered, &modules).as_bytes())
+        .map_err(|e| Error::Format(e.to_string()))
+}
+
 /// `.gl_capture_guess`: the guessed profile's OpenGL capture decision, written beside the provisional table once it is made, so a
 /// `gl_capture.tsv` deleted by hand stays deleted and `main` is not scanned again on every boot.
 pub const GL_CAPTURE_DECIDED: &str = ".gl_capture_guess";
@@ -311,25 +376,56 @@ fn guess_gl_capture(
     Ok(())
 }
 
-/// `write_provisional_profile`: the provisional `game.tsv` + the empty tables. Returns `(facts, guess)`.
-#[allow(clippy::too_many_arguments)]
-pub fn write_provisional_profile(
-    pdir: &Path,
-    app: u64,
-    exefs: &Path,
-    romfs: &Path,
-    name: &str,
-    display: &str,
-    version: &str,
-    hooks: &HookSet,
-    log: &mut dyn FnMut(&str),
-) -> Result<(Facts, Guess)> {
-    write_provisional(
-        pdir, app, exefs, romfs, name, display, version, hooks, false, log,
-    )
+/// A provisional table derived before the guess set `shader_key_skip`: a Frostbite game's gets the row. Not when the game's library
+/// was made elsewhere than on this device: its keys are not made again here.
+fn add_frostbite_key_skip(pdir: &Path, romfs: &Path, log: &mut dyn FnMut(&str)) -> Result<()> {
+    let gtsv = pdir.join("game.tsv");
+    let text = std::fs::read_to_string(&gtsv)?;
+    let row = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('\t'))
+    };
+    if !text.starts_with(PROVISIONAL_HEAD)
+        || row("shader_key_skip").is_some()
+        || tsv_is_arm32(&text)
+        || row("app_pool") == Some(format!("0x{OUNCE_POOL:X}").as_str())
+        || !row("shader_groups").is_some_and(|g| g.contains("/Data/="))
+    {
+        return Ok(());
+    }
+    // <Documents>/profile-derived/<id> beside <Documents>/shaders/<id>
+    let pack = pdir
+        .parent()
+        .and_then(Path::parent)
+        .zip(pdir.file_name())
+        .map(|(docs, id)| docs.join("shaders").join(id).join("pack.txt"));
+    if pack
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|t| !t.lines().any(|l| l.starts_with("made\ton this device")))
+    {
+        return Ok(());
+    }
+    match crate::facts::frostbite(romfs) {
+        Ok(false) => {}
+        Ok(true) => {
+            let new = format!(
+                "{}\n# {FROSTBITE_KEY_SKIP_WHY}\nshader_key_skip\t{FROSTBITE_KEY_SKIP}\n",
+                text.trim_end_matches('\n')
+            );
+            hc_core::util::write_atomic(&gtsv, new.as_bytes())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            log(&format!(
+                "    shader_key_skip {FROSTBITE_KEY_SKIP}: {FROSTBITE_KEY_SKIP_WHY}"
+            ));
+        }
+        Err(e) => log(&format!(
+            "  the Frostbite guess could not read the RomFS ({e}): left as it is"
+        )),
+    }
+    Ok(())
 }
 
-/// [`write_provisional_profile`]; `keep_tables`: a shader table already in `pdir` (filled by a shader split, or brought by an imported
+/// The provisional `game.tsv` + the empty tables. Returns `(facts, guess)`. `keep_tables`: a shader table already in `pdir` (filled by a shader split, or brought by an imported
 /// game) is kept instead of written empty, for a table derived again from another build of the game.
 #[allow(clippy::too_many_arguments)]
 fn write_provisional(
@@ -469,6 +565,7 @@ fn write_provisional(
         groups.join(" ")
     };
     l.extend(key("shader_groups", Some(&default_groups)));
+    l.extend(key("shader_key_skip", None));
     l.push(format!("shader_note\t{name} shaders"));
     let gtsv_path = pdir.join("game.tsv");
     hc_core::util::write_atomic(&gtsv_path, (l.join("\n") + "\n").as_bytes())
@@ -599,6 +696,7 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             refresh_device_copy(&table, &pdir, log)?;
             let extra = vec![parent_of(&pdir)];
             let out = render(&id, &games_dir, &extra, true, &out_tsv, log)?;
+            fit_modules(cfg, &table, &exefs, &out, log)?;
             log(&format!(
                 "profile source: registered+device ({}/game.tsv over dm/games/{id}/game.tsv)",
                 pdir.display()
@@ -613,6 +711,7 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             "  source: dm/games/{id}/game.tsv (registered, not derived)"
         ));
         let out = render(&id, &games_dir, &[], false, &out_tsv, log)?;
+        fit_modules(cfg, &table, &exefs, &out, log)?;
         log(&format!(
             "profile source: registered (dm/games/{id}/game.tsv in the bundle)"
         ));
@@ -652,6 +751,8 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
                 } else {
                     render(&id, &up.cache_root, &[], false, &out_tsv, log)?
                 };
+                let table = up.cache_root.join(&id).join("game.tsv");
+                fit_modules(cfg, &table, &exefs, &out, log)?;
                 log(&format!(
                     "profile source: {} ({})",
                     found.how(),
@@ -670,6 +771,24 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
                 hint = Some(format!("upstream: {m}"));
             }
         }
+    }
+
+    // a release of a registered build under another title ID (a regional one): that profile, under this title ID
+    if let Some(bid) = main_build_id(&exefs)
+        && let Some(parent) = by_build(&games_dir, &bid, is_aarch64)
+    {
+        let cache_root = cfg
+            .upstream
+            .as_ref()
+            .map(|u| u.cache_root.clone())
+            .unwrap_or_else(|| parent_of(extract).join(upstream::CACHE_DIR));
+        set_aside_provisional(&pdir, &cache_root, &id, log);
+        copy_same_build(&games_dir.join(&parent), &pdir, &parent, &id)?;
+        let out = render(&id, &games_dir, &[parent_of(&pdir)], true, &out_tsv, log)?;
+        log(&format!(
+            "profile source: same build (main {bid} is registered as {parent}: its profile under {id})"
+        ));
+        return Ok(out);
     }
 
     if !is_aarch64 {
@@ -693,6 +812,7 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             "profile: reusing the provisional table already derived: {}/game.tsv",
             pdir.display()
         ));
+        add_frostbite_key_skip(&pdir, &romfs, log)?;
         if !pdir.join(GL_CAPTURE_DECIDED).exists() {
             // derived before the guess turned the OpenGL capture on: main alone answers (once: the decision is kept beside the table)
             match GlEvidence::of_main(&exefs.join("main")) {
@@ -879,6 +999,59 @@ fn refresh_device_copy(base: &Path, pdir: &Path, log: &mut dyn FnMut(&str)) -> R
     Ok(())
 }
 
+/// The bundle's profile whose `build` rows register this `main` build ID (the original's `by_build`), the first by title ID.
+fn by_build(games_dir: &Path, bid: &str, is_aarch64: bool) -> Option<String> {
+    let mut ids: Vec<String> = std::fs::read_dir(games_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| upstream::is_title_id(n))
+        .collect();
+    ids.sort();
+    ids.into_iter().find(|id| {
+        std::fs::read_to_string(games_dir.join(id).join("game.tsv")).is_ok_and(|text| {
+            tsv_is_arm32(&text) != is_aarch64
+                && table_main_builds(&text)
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(bid))
+        })
+    })
+}
+
+/// `parent`'s folder of tables as `id`'s derived one, where every later stage looks: `game.tsv` says `id` and whose it is, this device's
+/// heap check stays over it.
+fn copy_same_build(from: &Path, pdir: &Path, parent: &str, id: &str) -> Result<()> {
+    let write = |name: &std::ffi::OsStr, data: &[u8]| {
+        hc_core::util::write_atomic(&pdir.join(name), data)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    };
+    std::fs::create_dir_all(pdir)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let name = e.file_name();
+        let text = name.to_string_lossy();
+        if text != "game.tsv" && (text.ends_with(".tsv") || text.ends_with(".tsv.gz")) {
+            write(&name, &std::fs::read(e.path())?)?;
+        }
+    }
+    let mut table = format!("# same_build\t{parent}\n");
+    for line in std::fs::read_to_string(from.join("game.tsv"))?.lines() {
+        match line.split('\t').next().map(str::trim) {
+            Some(key @ ("title_id" | "program_id")) => table.push_str(&format!("{key}\t{id}\n")),
+            _ => {
+                table.push_str(line);
+                table.push('\n');
+            }
+        }
+    }
+    if has_device_derived(pdir) {
+        let device = std::fs::read_to_string(pdir.join("game.tsv"))?;
+        table = with_device_keys(&table, &device).0;
+    }
+    write("game.tsv".as_ref(), table.as_bytes())?;
+    Ok(())
+}
+
 /// A provisional table this app derived before a registered or upstream one was there would shadow it for the stages after this
 /// one (they look in `profile-derived/<id>` first): it is moved to `<cache>/.replaced/<id>` (kept for diagnosis, out of
 /// every search path). A table there that is not provisional (the heap check's copy of a registered or upstream table,
@@ -887,7 +1060,9 @@ fn set_aside_provisional(pdir: &Path, cache_root: &Path, id: &str, log: &mut dyn
     let Ok(text) = std::fs::read_to_string(pdir.join("game.tsv")) else {
         return;
     };
-    if !text.starts_with("# Provisional game profile") {
+    // a copy of another title's profile is replaced like a provisional one, unless the heap check adjusted it
+    let copied = text.starts_with("# same_build\t") && !has_device_derived(pdir);
+    if !text.starts_with("# Provisional game profile") && !copied {
         return;
     }
     if !hc_core::path::single_normal_component(id) {

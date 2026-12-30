@@ -4,8 +4,8 @@
 //! the image is read after earlier phases changed it, stats and log lines come out in that order).
 
 use crate::detect::{
-    fps_target, monolith, monolith_region, re_engine_region, snowdrop, ue_cvar, ue_fixed_rate,
-    ue_malloc, ue_region, ue_ring, unity_bucket, unity_fps,
+    fps_target, game_quality, monolith, monolith_region, re_engine_region, snowdrop, ue_cvar,
+    ue_fixed_rate, ue_malloc, ue_region, ue_ring, unity_bucket, unity_fps,
 };
 use crate::matching::{self, Outcome, hex, unhex};
 use crate::patches;
@@ -166,19 +166,19 @@ impl Img {
             .copied()
             .unwrap_or_else(|| self.w(off))
     }
-    /// Full image bytes with any modified text words restored to their original values.
-    /// Borrows `self.b` without cloning when no text words have been modified yet.
-    pub fn orig_image(&self) -> std::borrow::Cow<'_, [u8]> {
-        if self.orig.is_empty() {
-            return std::borrow::Cow::Borrowed(&self.b);
+    /// `f` reads the image as the file has it: the changed text words are put back while it runs
+    pub fn with_orig<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.swap_orig();
+        let r = f(&self.b);
+        self.swap_orig();
+        r
+    }
+    fn swap_orig(&mut self) {
+        for (&a, w) in &mut self.orig {
+            let now = rd32(&self.b, a);
+            self.b[a..a + 4].copy_from_slice(&w.to_le_bytes());
+            *w = now;
         }
-        let mut out = self.b.clone();
-        for (&a, &w) in &self.orig {
-            if a + 4 <= out.len() {
-                out[a..a + 4].copy_from_slice(&w.to_le_bytes());
-            }
-        }
-        std::borrow::Cow::Owned(out)
     }
     fn log(&mut self, off: usize) {
         let a = off & !3;
@@ -361,6 +361,8 @@ pub struct Rw<'o> {
     pub nlg_limit_ms: Option<i64>,
     /// Criterion timing `(mode_off, step_ptr, ticks_off)`
     pub criterion_timing: Option<(i64, i64, i64)>,
+    /// CryEngine's `sys_MaxFPS` global and Saber's shortest render-thread frame (`CRY_MAXFPS`, `CRY_RENDER_PERIOD`)
+    pub cryengine_fps: Option<(i64, Option<i64>)>,
     /// Liquid Engine render-limit immediate loads `(site0, site1)` (`LIQUID_RENDER_PERIOD`)
     pub liquid_sites: Option<(i64, i64)>,
     /// Level-5 startup frame interval `(load_off, interval_va)` (`FPS_STARTUP_INTERVAL`)
@@ -368,6 +370,10 @@ pub struct Rw<'o> {
     pub monolith_interval: Option<i64>,
     pub ue_fixed: Option<(i64, i64, u32)>,
     pub unity: unity_fps::UnityFps,
+    /// what « Qualité du jeu » may raise (`GAME_QUALITY`, `UE_Q:`, `UNITY_Q:`): read by the engine only when the player turns it on
+    pub quality: game_quality::Quality,
+    /// « Format large » (`Options::target_aspect`): the header lines of what it changed, none when it is off or found nothing
+    pub wide: String,
     pub ue_malloc: Option<ue_malloc::Found>,
     pub ue3_malloc: Option<ue_malloc::Ue3Found>,
     pub ue_region: Option<(i64, u32, Option<i64>)>,
@@ -465,6 +471,8 @@ impl<'o> Rw<'o> {
     }
 
     // ---- hops: branches beyond a b's reach ----
+    const REACH: i64 = (1 << 27) - 4;
+
     fn hop_holes(&self) -> Vec<i64> {
         // the padding words that may hold a hop, in address order (the text as the file has it)
         let mut out = Vec::new();
@@ -497,9 +505,57 @@ impl<'o> Rw<'o> {
         out
     }
 
+    /// Split the sites in the branch gap (`SPLIT..BACK_MIN`) between `patch_front` and `patch_back`
+    /// in proportion to the hop padding words each side can reach (`patch_nso.py` `if GAP:`).
+    pub(crate) fn balance_gap_split(&mut self) {
+        if !self.gap {
+            return;
+        }
+        let Some(split) = self.split else {
+            return;
+        };
+        let holes = self.hop_holes();
+        let front_holes = holes.partition_point(|&x| x <= self.patch_off + Self::REACH);
+        let back_holes = holes.len() - holes.partition_point(|&x| x < self.back_min - 0x100000);
+        let mut gap_sites: Vec<i64> = self
+            .windows
+            .iter()
+            .map(|w| w[0].address)
+            .chain(self.retries.iter().map(|p| p[0].0[0].address))
+            .chain(
+                self.kinds
+                    .iter()
+                    .filter(|(a, _)| !self.done.contains(a))
+                    .map(|&(a, _)| a),
+            )
+            .filter(|&a| split <= a && a < self.back_min)
+            .collect();
+        gap_sites.sort_unstable();
+        if !gap_sites.is_empty() && front_holes > 0 {
+            let total = front_holes + back_holes;
+            let toward_front =
+                ((gap_sites.len() as u128 * front_holes as u128) / total as u128) as usize;
+            let new_split = if toward_front < gap_sites.len() {
+                gap_sites[toward_front]
+            } else {
+                self.back_min
+            };
+            self.split = Some(new_split);
+            self.say(format!(
+                "{}: {} sites in the branch gap, split at {} ({} front and {} back padding words)",
+                self.name,
+                gap_sites.len(),
+                hx(new_split),
+                front_holes,
+                back_holes
+            ));
+        }
+        self.holes = Some(holes);
+    }
+
     /// `reach_via(frm, to)`: `to` when a b at `frm` reaches it, else a hop that does (and that reaches `to`)
     pub fn reach_via(&mut self, frm: i64, to: i64) -> Res<i64> {
-        const REACH: i64 = (1 << 27) - 4;
+        const REACH: i64 = Rw::REACH;
         if -REACH - 4 <= to - frm && to - frm <= REACH {
             return Ok(to);
         }
@@ -747,11 +803,14 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         fromsoft_flipper: None,
         nlg_limit_ms: None,
         criterion_timing: None,
+        cryengine_fps: None,
         liquid_sites: None,
         level5_startup: None,
         monolith_interval: None,
         ue_fixed: None,
         unity: unity_fps::UnityFps::default(),
+        quality: Default::default(),
+        wide: String::new(),
         ue_malloc: None,
         ue3_malloc: None,
         ue_region: None,
@@ -824,13 +883,14 @@ impl Rw<'_> {
 
         // ---- Unreal console variables, target frame rate, Monolith, Unity FPS (read-only detectors run in parallel) ----
         let n = self.name.clone();
-        let (ue_cvar_res, fps_res, mono_res, unity_res, malloc_res) = {
+        let (ue_cvar_res, fps_res, mono_res, unity_res, quality_res, malloc_res) = {
             let img_b = &self.img.b;
             let (te, ro, da, de) = (self.text_end, self.ro_off, self.data_off, self.data_end);
             let mut r_cvar = None;
             let mut r_fps = None;
             let mut r_mono = None;
             let mut r_unity = None;
+            let mut r_quality = None;
             let mut r_malloc = None;
             rayon::scope(|s| {
                 if name_is_main {
@@ -854,10 +914,11 @@ impl Rw<'_> {
                     });
                     s.spawn(|_| r_mono = Some(monolith::find(img_b, te, ro, da)));
                     s.spawn(|_| r_unity = Some(unity_fps::find_fps(img_b, te, ro, da)));
+                    s.spawn(|_| r_quality = Some(game_quality::find_unreal(img_b, te, ro, da)));
                 }
                 s.spawn(|_| r_malloc = Some(ue_malloc::find_malloc(img_b, te, ro, da, de)));
             });
-            (r_cvar, r_fps, r_mono, r_unity, r_malloc.unwrap())
+            (r_cvar, r_fps, r_mono, r_unity, r_quality, r_malloc.unwrap())
         };
         if name_is_main {
             let (found, why) = ue_cvar_res.unwrap();
@@ -933,17 +994,28 @@ impl Rw<'_> {
             } else if let Some(r) = nlg_why.strip_prefix("[RED] ") {
                 self.say(format!("[RED] {n}: {r}: the host cannot write it"));
             }
-            let orig_img = self.img.orig_image();
-            let (crit, crit_why) = fps_target::find_criterion_timing(
-                &orig_img,
-                self.text_end,
-                self.data_off,
-                self.data_end,
-            );
+            let (crit, crit_why) = self.img.with_orig(|img| {
+                fps_target::find_criterion_timing(img, self.text_end, self.data_off, self.data_end)
+            });
             if let Some(c) = crit {
                 self.criterion_timing = Some(c);
                 self.say(format!("{n}: {crit_why} (fps_target.py)"));
             } else if let Some(r) = crit_why.strip_prefix("[RED] ") {
+                self.say(format!("[RED] {n}: {r}: the host cannot write it"));
+            }
+            let (cry, cry_why) = self.img.with_orig(|img| {
+                fps_target::find_cryengine_fps(
+                    img,
+                    self.text_end,
+                    self.ro_off,
+                    self.data_off,
+                    self.data_end,
+                )
+            });
+            if let Some(c) = cry {
+                self.cryengine_fps = Some(c);
+                self.say(format!("{n}: {cry_why} (fps_target.py)"));
+            } else if let Some(r) = cry_why.strip_prefix("[RED] ") {
                 self.say(format!("[RED] {n}: {r}: the host cannot write it"));
             }
             crate::mark("fps_target");
@@ -983,6 +1055,20 @@ impl Rw<'_> {
                 ));
             }
             self.unity = u;
+            // ---- the quality settings the Switch release turned down (« Qualité du jeu ») ----
+            self.quality = quality_res.unwrap();
+            if self.quality.rows.is_empty() {
+                self.quality = std::mem::take(&mut self.unity.quality);
+            }
+            if !self.quality.rows.is_empty() {
+                let l: Vec<String> = self
+                    .quality
+                    .rows
+                    .iter()
+                    .map(|(k, v)| format!("{k} at {v:#x}"))
+                    .collect();
+                self.say(format!("{n}: game quality settings: {}", l.join(", ")));
+            }
         }
 
         crate::mark("unity_fps");
@@ -1008,14 +1094,15 @@ impl Rw<'_> {
         } else if let Some(r) = why.strip_prefix("[RED] ") {
             self.say(format!("[RED] {n}: {r}: Unreal's own allocator runs"));
         } else {
-            let orig_img = self.img.orig_image();
-            let (ue3, ue3_why) = ue_malloc::find_ue3(
-                &orig_img,
-                self.text_end,
-                self.ro_off,
-                self.data_off,
-                self.data_end,
-            );
+            let (ue3, ue3_why) = self.img.with_orig(|img| {
+                ue_malloc::find_ue3(
+                    img,
+                    self.text_end,
+                    self.ro_off,
+                    self.data_off,
+                    self.data_end,
+                )
+            });
             if let Some(u) = ue3 {
                 if self.img.w(u.cut_site) != u.cut_insn {
                     self.say(format!(
@@ -1187,6 +1274,7 @@ impl Rw<'_> {
             let (mut outcomes, mut sdk_outcomes): (Vec<Outcome>, Vec<Outcome>) =
                 (Vec::new(), Vec::new());
             let mut lines: Vec<String> = Vec::new();
+            let sdk_key = patches::sdk_key(&self.name, &self.img.b);
             // one Image for both rule sets: the SDK rules reuse the bodies and fingerprints the profile's rules computed
             let mut shared = matching::LazyImage::new(&self.img.b, self.text_end);
             let r1 = matching::resolve_in(
@@ -1201,7 +1289,7 @@ impl Rw<'_> {
             .map_err(|e| Fail::new(e.0))?;
             let r2 = matching::resolve_in(
                 &mut shared,
-                &patches::sdk_match_cuts(&self.name),
+                &patches::sdk_match_cuts(sdk_key),
                 &mut |l| lines.push(l),
                 Some(&mut sdk_outcomes),
                 false,
@@ -1214,7 +1302,7 @@ impl Rw<'_> {
                 (Vec::new(), Vec::new());
             let r3 = matching::resolve_in(
                 &mut shared,
-                &patches::extra_sdk_match_cuts(&self.name),
+                &patches::extra_sdk_match_cuts(sdk_key),
                 &mut |l| extra_lines.push(l),
                 Some(&mut extra_outcomes),
                 false,
@@ -1421,18 +1509,16 @@ impl Rw<'_> {
     fn analyze_and_emit(&mut self) -> Res<()> {
         self.apply_widescreen_aspect();
         crate::scan::run(self)?;
+        if self.name == "main" {
+            crate::katana_wake::run(self)?;
+        }
         self.bake_cheats()?;
         Ok(())
     }
 
-    fn orig_text_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.text_end as usize);
-        let mut a = 0i64;
-        while a + 4 <= self.text_end {
-            out.extend_from_slice(&self.img.orig_word(a).to_le_bytes());
-            a += 4;
-        }
-        out
+    fn orig_text_bytes(&mut self) -> Vec<u8> {
+        let end = self.text_end as usize & !3;
+        self.img.with_orig(|img| img[..end].to_vec())
     }
 
     fn bake_cheats(&mut self) -> Res<()> {
@@ -1510,11 +1596,23 @@ impl Rw<'_> {
         if self.name != "main" || !(aspect.is_finite() && aspect > 0.0) {
             return;
         }
+        // a Unity game wider than 16:9: its own window textures, not constants of its code; the shape itself is chosen while it runs (`unity_wide`)
+        if aspect > 16.0 / 9.0 + 0.01 && self.unity.any() {
+            match self.widen_unity(aspect) {
+                Ok(()) => return,
+                Err(why) => self.say(format!(
+                    "[aspect] no wide picture for this Unity game: {why}"
+                )),
+            }
+        }
         let sites = crate::detect::aspect_ratio::detect_aspect_sites(
             &self.img.b,
             self.text_end.max(0) as usize,
         );
+        // the app reads the row: with nothing patched the picture stays 16:9, and must not be stretched to the chosen shape
+        self.wide = format!("# ASPECT_SITES\t{:#x}\n", sites.len());
         if sites.is_empty() {
+            self.say("[aspect] nothing to widen in this game: its picture stays 16:9".to_string());
             return;
         }
         let edits = crate::detect::aspect_ratio::patch_aspect_sites(&sites, aspect);
@@ -1526,6 +1624,24 @@ impl Rw<'_> {
             sites.len(),
             aspect
         ));
+    }
+
+    fn widen_unity(&mut self, aspect: f64) -> Result<(), String> {
+        let (te, ro, da) = (self.text_end, self.ro_off, self.data_off);
+        let rel = crate::fde::try_got_values(&self.img.b).map_err(|e| e.to_string())?;
+        let calls = unity_fps::internal_calls(&self.img.b, &rel, te, ro, da);
+        let wide =
+            crate::detect::unity_wide::find_wide(&self.img.b, &rel, &calls, te, ro, da, aspect)?;
+        for &(at, w) in &wide.cuts {
+            self.img.set(at, w);
+        }
+        self.say(format!(
+            "[aspect] Unity's screen: 1920 -> {} wide ({} places); the engine asks the game for the shape of the screen it is shown on",
+            wide.width,
+            wide.cuts.len()
+        ));
+        self.wide = wide.header();
+        Ok(())
     }
 
     /// `Options::apple_silicon_turbo` (off by default): LL/SC loops to LSE atomics (`turbo.rs`).
@@ -1586,5 +1702,19 @@ impl crate::cheat_bake::TrampolineSink for Rw<'_> {
             &mut self.patch_front
         };
         buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_orig_reads_the_file_words_and_keeps_the_changes() {
+        let file: Vec<u8> = (0..32).collect();
+        let mut img = Img::new(file.clone(), 32);
+        img.set(8, NOP);
+        assert_eq!(img.with_orig(|b| b.to_vec()), file);
+        assert_eq!((img.w(8), img.orig_word(8)), (NOP, 0x0B0A_0908));
     }
 }

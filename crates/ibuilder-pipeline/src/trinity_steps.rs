@@ -1,14 +1,10 @@
-//! Rust port of upstream `nxnative` `dm/gfx/tools/trinity_steps.py`.
+//! Port of upstream `dm/gfx/tools/trinity_steps.py`: moves Pokémon Scarlet / Violet's two indoor
+//! movement accumulators in `script/lua/bin/release/main/main.blua` (inside the Trinity
+//! `arc/data.trpfs` + `arc/data.trpfd`) from the 30 Hz to the 60 Hz step, and removes that entry
+//! from `arc/data.trpfd` so Trinity loads the patched loose script from the RomFS overlay.
 //!
-//! Moves Pokémon Scarlet / Violet's two indoor movement accumulators in
-//! `script/lua/bin/release/main/main.blua` (inside Game Freak's Trinity
-//! `arc/data.trpfs` + `arc/data.trpfd`) from 30 Hz (`1/30`) to the native
-//! 60 Hz (`1/60`) cadence, and removes that entry from `arc/data.trpfd` so
-//! Trinity loads the patched loose script from the RomFS overlay.
-//!
-//! Triggered during stage 2 when `main.match.tsv` records a matched
-//! `Trinity 60 fps refresh rate` patch (same condition as upstream
-//! `build_ipa_from_nsp.py:trinity_refresh_matched`).
+//! Triggered during stage 2 when `main.match.tsv` records a matched `Trinity 60 fps refresh rate`
+//! patch.
 
 use crate::adapters::RomfsFile;
 use crate::ctx::Ctx;
@@ -97,10 +93,12 @@ fn fb_root(buf: &[u8], at: usize) -> Result<usize, String> {
 
 fn fb_field(buf: &[u8], table: usize, field: usize) -> Result<Option<usize>, String> {
     let vrel = rd_i32(buf, table)?;
-    let vtable = (table as i64 - vrel as i64) as usize;
-    if vtable + 2 > buf.len() {
-        return Err(format!("FlatBuffers vtable out of bounds at {vtable:#x}"));
-    }
+    // a vtable before the start of the buffer is refused here, not wrapped into a huge offset
+    let vtable = (table as i64)
+        .checked_sub(i64::from(vrel))
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v < buf.len())
+        .ok_or_else(|| format!("FlatBuffers vtable out of bounds for the table at {table:#x}"))?;
     let vlen = rd_u16(buf, vtable)? as usize;
     let slot = 4 + 2 * field;
     if slot + 2 > vlen {
@@ -135,6 +133,10 @@ fn fb_vec(buf: &[u8], table: usize, field: usize) -> Result<(usize, usize), Stri
 
 fn fb_refs(buf: &[u8], table: usize, field: usize) -> Result<Vec<usize>, String> {
     let (start, count) = fb_vec(buf, table, field)?;
+    // the count comes from the game's file: one that cannot fit is refused before anything is allocated for it
+    if count > (buf.len() - start) / 4 {
+        return Err(format!("FlatBuffers vector count {count} out of bounds"));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let elem = start + 4 * i;
@@ -213,6 +215,10 @@ pub fn remove_file(descriptor: &[u8], index: usize) -> Result<Vec<u8>, String> {
     if index >= count || files_count != count {
         return Err("Trinity descriptor index out of bounds".to_string());
     }
+    // the slices below take the whole of both vectors
+    if count > (descriptor.len() - hashes) / 8 || count > (descriptor.len() - files) / 4 {
+        return Err(format!("Trinity descriptor count {count} out of bounds"));
+    }
     for i in index..count - 1 {
         let offset = rd_u32(descriptor, files + 4 * (i + 1))?;
         let adjusted = offset
@@ -238,6 +244,14 @@ struct FileReader<'a> {
 
 impl<'a> FileReader<'a> {
     fn read_exact(&self, off: u64, n: usize) -> Result<Vec<u8>, String> {
+        if off
+            .checked_add(n as u64)
+            .is_none_or(|end| end > self.file.len)
+        {
+            return Err(format!(
+                "read past the end of {ARCHIVE} at {off:#x} ({n} bytes)"
+            ));
+        }
         let buf = self
             .file
             .read(off, n)
@@ -284,7 +298,12 @@ impl<'a> FileReader<'a> {
 
     fn fb_field(&self, table: u64, field: u64) -> Result<Option<u64>, String> {
         let vrel = self.rd_i32(table)?;
-        let vtable = (table as i64 - vrel as i64) as u64;
+        let vtable = table
+            .checked_add_signed(-i64::from(vrel))
+            .filter(|&v| v < self.file.len)
+            .ok_or_else(|| {
+                format!("FlatBuffers vtable out of bounds in {ARCHIVE} for the table at {table:#x}")
+            })?;
         let vlen = self.rd_u16(vtable)? as u64;
         let slot = 4 + 2 * field;
         if slot + 2 > vlen {
@@ -294,7 +313,11 @@ impl<'a> FileReader<'a> {
         if foff == 0 {
             return Ok(None);
         }
-        Ok(Some(table + foff))
+        let pos = table
+            .checked_add(foff)
+            .filter(|&p| p < self.file.len)
+            .ok_or_else(|| format!("FlatBuffers field {field} out of bounds in {ARCHIVE}"))?;
+        Ok(Some(pos))
     }
 
     fn fb_vec(&self, table: u64, field: u64) -> Result<(u64, usize), String> {
@@ -302,18 +325,33 @@ impl<'a> FileReader<'a> {
             return Ok((0, 0));
         };
         let rel = self.rd_u32(pos)? as u64;
-        let vstart = pos + rel;
+        let vstart = pos
+            .checked_add(rel)
+            .ok_or_else(|| "FlatBuffers vector offset overflow".to_string())?;
+        // a count that was read ends inside the file, so the start of the data does too
         let count = self.rd_u32(vstart)? as usize;
         Ok((vstart + 4, count))
     }
 
     fn fb_refs(&self, table: u64, field: u64) -> Result<Vec<u64>, String> {
         let (start, count) = self.fb_vec(table, field)?;
-        let mut out = Vec::with_capacity(count);
+        if count as u64 > self.file.len.saturating_sub(start) / 4 {
+            return Err(format!(
+                "FlatBuffers vector count {count} out of bounds in {ARCHIVE}"
+            ));
+        }
+        // the archive is several GB: a count that fits in it can still be more than memory holds
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|e| format!("FlatBuffers vector count {count} in {ARCHIVE}: {e}"))?;
         for i in 0..count {
             let elem = start + 4 * i as u64;
             let rel = self.rd_u32(elem)? as u64;
-            out.push(elem + rel);
+            let target = elem
+                .checked_add(rel)
+                .filter(|&p| p < self.file.len)
+                .ok_or_else(|| format!("FlatBuffers ref {i} out of bounds in {ARCHIVE}"))?;
+            out.push(target);
         }
         Ok(out)
     }
@@ -342,7 +380,8 @@ pub fn read_archive(romfs_files: &[RomfsFile]) -> Result<(Vec<u8>, usize, Vec<u8
     for (i, &name_off) in pack_names.iter().enumerate() {
         let slen = rd_u32(&descriptor, name_off)? as usize;
         let sbytes = descriptor
-            .get(name_off + 4..name_off + 4 + slen)
+            .get(name_off + 4..)
+            .and_then(|s| s.get(..slen))
             .ok_or_else(|| format!("pack name {i} out of bounds"))?;
         if sbytes == PACK {
             pack_matches.push(i as u64);
@@ -379,7 +418,8 @@ pub fn read_archive(romfs_files: &[RomfsFile]) -> Result<(Vec<u8>, usize, Vec<u8
     let header_at = arch.rd_u64(8)?;
     let header = arch.fb_root(header_at)?;
     let (offsets_start, pack_count) = arch.fb_vec(header, 1)?;
-    if pack_count as u64 > arch.file.len / 8 {
+    // read whole below: each pack is also named in the descriptor, so there are never more offsets than its size limit
+    if pack_count as u64 > arch.file.len.min(MAX_DESCRIPTOR_BYTES) / 8 {
         return Err(format!(
             "Trinity archive pack table too large ({pack_count} entries)"
         ));
@@ -775,6 +815,67 @@ mod tests {
             let _ = fs::remove_dir_all(&tmp);
             assert!(!stage_into(&files, &tmp).unwrap(), "{extra}");
             assert!(!tmp.exists(), "{extra}: nothing written");
+        }
+    }
+
+    /// A table at 8 (vtable at 0) whose field 0 is a vector at 16 that claims `count` elements; `vrel` is the table's vtable offset (8 for the right one).
+    fn one_vector(vrel: i32, count: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for x in [6u16, 8, 4, 0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&vrel.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b
+    }
+
+    fn mem_file(bytes: Vec<u8>) -> RomfsFile {
+        RomfsFile {
+            path: ARCHIVE.to_string(),
+            len: bytes.len() as u64,
+            data: Arc::new(MemRead(bytes)),
+        }
+    }
+
+    #[test]
+    fn a_count_that_cannot_fit_is_refused_before_it_is_allocated() {
+        for count in [2, u32::MAX] {
+            let buf = one_vector(8, count);
+            let e = fb_refs(&buf, 8, 0).unwrap_err();
+            assert!(e.contains("count"), "{e}");
+            let file = mem_file(buf);
+            let e = FileReader { file: &file }.fb_refs(8, 0).unwrap_err();
+            assert!(e.contains("count"), "{e}");
+        }
+        let buf = one_vector(8, 1);
+        assert_eq!(fb_refs(&buf, 8, 0).unwrap(), [20]);
+        let file = mem_file(buf);
+        assert_eq!(FileReader { file: &file }.fb_refs(8, 0).unwrap(), [20]);
+
+        // a hash vector that claims more than the descriptor holds, beside a files vector that fits
+        let (mut trpfd, _) = build_synthetic_trinity(&make_lua_chunk(1.0 / 30.0));
+        let root = fb_root(&trpfd, 0).unwrap();
+        let (hashes, _) = fb_vec(&trpfd, root, 0).unwrap();
+        let mut tail = trpfd.len() as u32;
+        let slot = fb_field(&trpfd, root, 0).unwrap().unwrap();
+        tail -= slot as u32;
+        trpfd[slot..slot + 4].copy_from_slice(&tail.to_le_bytes());
+        trpfd.extend_from_within(hashes - 4..hashes);
+        let e = remove_file(&trpfd, 0).unwrap_err();
+        assert!(e.contains("count"), "{e}");
+    }
+
+    #[test]
+    fn a_vtable_before_the_start_is_an_error() {
+        for vrel in [9, i32::MAX, i32::MIN] {
+            let buf = one_vector(vrel, 0);
+            let e = fb_field(&buf, 8, 0).unwrap_err();
+            assert!(e.contains("vtable"), "{e}");
+            let file = mem_file(buf);
+            let e = FileReader { file: &file }.fb_field(8, 0).unwrap_err();
+            assert!(e.contains("vtable"), "{e}");
         }
     }
 

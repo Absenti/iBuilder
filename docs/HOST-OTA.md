@@ -201,7 +201,7 @@ Documents/engine/
   Sans cela, un retour arrière laisserait les jeux déjà construits sur le moteur fautif.
   Un jeu construit par un autre moteur peut toutefois **se lancer avec le moteur qu'il contient** (« Prêt · moteur précédent ») quand sa bibliothèque
   de shaders est encore là et que l'interface app ↔ moteur (`HYPER_ABI_VERSION`) n'a pas changé : voir [BUILDING.md](BUILDING.md), « Booting with the
-  earlier engine ». Ce démarrage écrit `host=previous` dans `boot.marker` : il n'est compté pour aucun moteur de l'historique.
+  earlier engine ». Pas avec un moteur que le retour arrière a écarté : ce jeu-là est « à reconstruire ». Ce démarrage écrit `host=previous` dans `boot.marker` : il n'est compté pour aucun moteur de l'historique.
 
 ## 6. Retour arrière automatique
 

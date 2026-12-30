@@ -7,6 +7,7 @@ use crate::stubs::StubCtx;
 use crate::stubs_games::GamePort;
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{self, addi, b, ldp_post, stp_pre};
+use ibuilder_a64::bits::sx;
 use std::collections::HashMap;
 
 pub static PORT: GamePort = GamePort {
@@ -713,14 +714,6 @@ static SITES: [(i64, &str, u32, &str); 112] = [
     (0x9abf40, "29050011", 0x14018c02, "[up] pad auto-repeat count +0x30: b cave 0xa0ef48 (was add w9, w9, #1)"),
 ];
 
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
 /// `width(w)`: how many words `relocate` makes of one
 fn width(w: u32) -> i64 {
     if w & 0x9f000000 == 0x10000000
@@ -739,12 +732,12 @@ fn relocate(w: u32, old: i64, new: i64, targets: &HashMap<i64, i64>) -> Res<Vec<
     if w & 0x7c000000 == 0x14000000 {
         // B / BL
         return Ok(vec![
-            b(new, dest(old + signed((w & 0x3ffffff) as i64, 26) * 4))? | (w & 0x80000000),
+            b(new, dest(old + sx(w & 0x3ffffff, 26) * 4))? | (w & 0x80000000),
         ]);
     }
     if matches!(w & 0x9f000000, 0x10000000 | 0x90000000) {
         // ADR / ADRP
-        let imm = signed(((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) as i64, 21);
+        let imm = sx((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21);
         if w & 0x80000000 != 0 {
             return Ok(vec![asm::adrp(w & 31, new, (old & !0xfff) + (imm << 12))?]);
         }
@@ -757,7 +750,7 @@ fn relocate(w: u32, old: i64, new: i64, targets: &HashMap<i64, i64>) -> Res<Vec<
     if w & 0xff000010 == 0x54000000 || matches!(w & 0x7e000000, 0x34000000 | 0x36000000) {
         let bits: u32 = if w & 0x7e000000 == 0x36000000 { 14 } else { 19 };
         let mask: u32 = ((1u32 << bits) - 1) << 5;
-        let a = dest(old + signed(((w >> 5) & ((1 << bits) - 1)) as i64, bits) * 4);
+        let a = dest(old + sx((w >> 5) & ((1 << bits) - 1), bits) * 4);
         let invert: u32 = if w & 0xff000010 == 0x54000000 {
             1
         } else {

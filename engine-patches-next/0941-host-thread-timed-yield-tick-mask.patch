@@ -1,0 +1,261 @@
+# 0941-host-thread-timed-yield-tick-mask
+#
+# Upstream: seedds/nxnative be4196e54 (MIT, host/thread subset only)
+# host/nvn/chain: cut timed yield spin (host part: dm.h, hle.h, hle_os.c,
+# hle_thread.c, thread tests, thread docs)
+#
+# Changes:
+# - Record the last four guest_ticks() values per thread in dm_clock_ticks[4]
+#   (dm.h, hle.h, hle_os.c).
+# - Add yield_sig_ticks() in hle_thread.c to mask live tick registers in
+#   x19-x28 when dm_clock_reads advanced, so timed poll loops back off via
+#   yield_for without entering clock_wait prediction, while work loops
+#   advancing non-tick registers stay unthrottled.
+# - Add dm_clock_ticks[4] stubs to t_condvar_stub.c and t_system_event.c,
+#   port timed-poll tests in t_clockwait.c, and update threads docs.
+#
+# Local iBuilderNX deviations:
+# - Host-only subset of be4196e54 per Part D scope (nvn_mtl.m, dmsh_*,
+#   DM_NVN_BARRIER_PRIM, rendering.md, shaders.md intentionally untouched).
+# - Integrated with 0563's 8-entry yield signature ring (yrun_sigs[8] +
+#   parallel yrun_tsigs[8] in yrun_step_ex), preserving 0553 (WFET) and
+#   0886 (20 us short nanosleep).
+#
+# Tests:
+# - BEFORE (new tests in t_clockwait.c without hle_thread.c fix):
+#   Assertion failed: (self()->nbackoff >= b0 + 18) (rc=134).
+# - AFTER: t_clockwait PASS (real 0.24s, user 0.00s, sys 0.00s), t_pollwait
+#   PASS, t_condvar 1/1, t_condvar_old 1/1, t_system_event PASS, t_sync_wait
+#   PASS, t_scheduler_config default PASS.
+
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -258,6 +258,7 @@ void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (hle_os.c
+ void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits during suspension or preparation
+ void guest_applet_wait(void);         // Before returning from a guest SVC or spin-wait gate (AlwaysSuspend applet or Mac focus pause)
+ extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
++extern __thread uint64_t dm_clock_ticks[4];   // last four guest_ticks() values returned on this thread (hle_os.c; thr_yield masks live tick registers)
+ void dm_guest_frame_tick(void);        // Called on every present (NVN, Vulkan, OpenGL): runs dm_cheats_present and, when DM_DETCLOCK is on, advances the guest clock
+ uint64_t dm_nvn_frame_count(void);
+ uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds of submit (excluding present)
+diff --git a/dm/host/hle.h b/dm/host/hle.h
+--- a/dm/host/hle.h
++++ b/dm/host/hle.h
+@@ -56,6 +56,7 @@ void guest_clock_freeze(int on);
+ void dm_movie_active(int active);   // iOS movie decoder recovery waits for activation
+ const char *dm_system_dir(char *buf, size_t n) __attribute__((warn_unused_result));   // hle_fs.c: $DM_SYSTEM_DIR, default $DM_ROOT/run/platform/system; buf is fallback scratch only, use the return value
+ extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
++extern __thread uint64_t dm_clock_ticks[4];   // last four guest_ticks() values returned on this thread (hle_os.c; thr_yield masks live tick registers)
+ 
+ // Forced takeover: even if the SDK module has a definition, all references to that symbol at load time (JUMP_SLOT/GLOB_DAT/ABS64) are resolved to the host implementation.
+ // Used only for the service-layer nn:: (service clients of fs/oe/aoc/pctl...); the SDK's libc++ and nn::os internals do not go into this table.
+diff --git a/dm/host/hle_os.c b/dm/host/hle_os.c
+--- a/dm/host/hle_os.c
++++ b/dm/host/hle_os.c
+@@ -73,7 +73,11 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
+ // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
+ // (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
+ // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
+-uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
++uint64_t guest_ticks(void) {
++    uint64_t t = dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625;
++    dm_clock_ticks[dm_clock_reads & 3] = t;
++    return t;
++}
+ __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
+ int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
+ void dm_guest_frame_tick(void) {
+@@ -119,6 +123,7 @@ static void guest_wait_for(unsigned mask) {
+ }
+ // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
+ __thread uint64_t dm_clock_reads;
++__thread uint64_t dm_clock_ticks[4];
+ void guest_clock_read_wait(void) {
+     dm_clock_reads++;
+     if (dm_teardown_is_parking()) { dm_teardown_check_current_thread(); return; }
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -86,8 +86,8 @@ typedef struct thr {
+     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
+     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
+     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
+-    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sigs[8], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the last 8 step signatures (a run lasts while no other SVC comes between two steps and the signature matches one of the last 8); when the last yield or short timed-out wait returned (poll_wait_begin)
+-    uint8_t yrun_pos, yrun_len;               // Ring write index and valid entry count in yrun_sigs
++    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sigs[8], yrun_tsigs[8], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the last 8 step signatures (unmasked and with live clock-tick registers masked; a run lasts while no other SVC comes between two steps and the signature matches one of the last 8); when the last yield or short timed-out wait returned (poll_wait_begin)
++    uint8_t yrun_pos, yrun_len;               // Ring write index and valid entry count in yrun_sigs / yrun_tsigs
+     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
+     uint64_t cw_sig, cw_run, cw_last, cw_end, cw_per, cw_per2, cw_wake, ncwpred, ncwpred_seen;   // The clock wait followed (clock_wait): its x19–x28, the run it was last seen in, when its last yield returned,
+     int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
+@@ -1208,6 +1208,23 @@ static uint64_t yield_sig(const uint64_t *regs) {
+     for (int i = 19; i <= 28; i++) sig = fnv_mix(sig, regs[i]);
+     return sig;
+ }
++// Same signature with callee-saved registers holding recent guest_ticks() values replaced by a fixed sentinel. A poll loop that times its own yields
++// (UE4 FNvnGPUProfiler: t0 = GetSystemTick(); SleepThread(0); stat += GetSystemTick() - t0) keeps those ticks live in x19–x28 across the SVC, which
++// otherwise looks like progress on every iteration and defeats the yield back-off (FFVII Remake RHIThread: 21M yields / 300 frames, +3.2 W CPU).
++static uint64_t yield_sig_ticks(const uint64_t *regs, int *masked) {
++    uint64_t sig = 0xcbf29ce484222325ull;
++    int m = 0;
++    for (int i = 19; i <= 28; i++) {
++        uint64_t v = regs[i];
++        if (v && (v == dm_clock_ticks[0] || v == dm_clock_ticks[1] || v == dm_clock_ticks[2] || v == dm_clock_ticks[3])) {
++            v = 0x5449434b5449434bull;
++            m = 1;
++        }
++        sig = fnv_mix(sig, v);
++    }
++    if (masked) *masked = m;
++    return sig;
++}
+ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
+ static inline void yrun_reset(thr_t *me, uint64_t now) {
+     me->yrun_t0 = now;
+@@ -1215,9 +1232,9 @@ static inline void yrun_reset(thr_t *me, uint64_t now) {
+     me->yrun_pos = 0;
+ }
+ 
+-static inline int yrun_step(thr_t *me, int same, uint64_t sig, uint64_t now, uint8_t win) {
++static inline int yrun_step_ex(thr_t *me, int same, uint64_t sig, uint64_t tsig, int try_tsig, uint64_t now, uint8_t win, int *tick_poll) {
+     uint8_t cap = (uint8_t)(sizeof me->yrun_sigs / sizeof me->yrun_sigs[0]);
+-    int seen = 0;
++    int seen = 0, tseen = 0;
+     if (!same) {
+         yrun_reset(me, now);
+     } else {
+@@ -1226,24 +1243,40 @@ static inline int yrun_step(thr_t *me, int same, uint64_t sig, uint64_t now, uin
+             uint8_t idx = (uint8_t)((me->yrun_pos + cap - k) % cap);
+             if (me->yrun_sigs[idx] == sig) { seen = 1; break; }
+         }
++        if (!seen && try_tsig) {
++            for (uint8_t k = 1; k <= n; k++) {
++                uint8_t idx = (uint8_t)((me->yrun_pos + cap - k) % cap);
++                if (me->yrun_tsigs[idx] == tsig) { tseen = 1; break; }
++            }
++        }
+     }
+-    int moved = same && !seen;
++    int moved = same && !seen && !tseen;
++    if (tick_poll) *tick_poll = tseen;
+     if (moved) me->yrun_t0 = now;
+     me->yrun_sigs[me->yrun_pos] = sig;
++    me->yrun_tsigs[me->yrun_pos] = tsig;
+     me->yrun_pos = (uint8_t)((me->yrun_pos + 1) % cap);
+     if (me->yrun_len < cap) me->yrun_len++;
+     return moved;
+ }
+ 
++static inline int yrun_step(thr_t *me, int same, uint64_t sig, uint64_t now, uint8_t win) {
++    return yrun_step_ex(me, same, sig, sig, 0, now, win, NULL);
++}
++
+ static void thr_yield(thr_t *me, const uint64_t *regs) {
+     if (!me) { sched_yield(); return; }
+     uint64_t y0 = now_ns(), sig = yield_sig(regs);
++    int clk_read = dm_clock_reads != me->yrun_clk;
++    int masked = 0;
++    uint64_t tsig = clk_read ? yield_sig_ticks(regs, &masked) : sig;
+     int same = me->yrun_svc && me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
+-    int moved = yrun_step(me, same, sig, y0, 8);   // the loop moved on beyond its last 8 steps
+-    int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
++    int tick_poll = 0;
++    int moved = yrun_step_ex(me, same, sig, tsig, clk_read && masked, y0, 8, &tick_poll);   // the loop moved on beyond its last 8 steps (unmasked or tick-masked)
++    int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && clk_read && !tick_poll;   // consecutive yields whose pass read the clock
+     me->nyield++; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1; me->yrun_clk = dm_clock_reads;
+     if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
+-    else if (!moved) yield_for(me, y0 - me->yrun_t0, 0);
++    else if (!moved) yield_for(me, y0 - me->yrun_t0, tick_poll && g_yield_clock != 0);
+     me->poll_ret = now_ns();
+     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
+     if (me->handle == 0x1001) { g_main_yield_ns += me->poll_ret - y0; g_main_yield_n++; }
+diff --git a/dm/host/tests/t_clockwait.c b/dm/host/tests/t_clockwait.c
+--- a/dm/host/tests/t_clockwait.c
++++ b/dm/host/tests/t_clockwait.c
+@@ -89,5 +89,35 @@ int main(void) {
+     poll_wait_begin(500);
+     assert(self()->yrun_len == 0 && self()->yrun_pos == 0);
+     puts("PASS: cyclic 4/8-sig yield loops back off while linear progressing walks stay unthrottled");
++
++    // A timed poll loop that keeps live guest_ticks() values in callee-saved registers (x23, x24) across YieldThread:
++    // the changing tick values must be masked so the poll backs off immediately without entering clock_wait prediction.
++    other_svc(); b0 = self()->nbackoff; p0 = self()->ncwpred;
++    for (int k = 0; k < 20; k++) {
++        uint64_t t1 = test_now_ns() / 52, t2 = t1 + 1;
++        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
++        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t2;
++        uint64_t r[32] = {0};
++        for (int i = 19; i <= 28; i++) r[i] = 0x2000 + (uint64_t)i;
++        r[23] = t1; r[24] = t2;
++        svc_thread(0x0B, r);
++    }
++    assert(self()->nbackoff >= b0 + 18);
++    assert(self()->ncwpred == p0);
++    puts("PASS: a poll loop holding live clock ticks in x19-x28 backs off without clock_wait prediction");
++
++    // A work loop that reads the clock AND advances a non-tick counter in x21 must NOT be backed off.
++    other_svc(); b0 = self()->nbackoff;
++    for (int k = 0; k < 20; k++) {
++        uint64_t t1 = test_now_ns() / 52 + (uint64_t)k;
++        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
++        uint64_t r[32] = {0};
++        for (int i = 19; i <= 28; i++) r[i] = 0x3000 + (uint64_t)i;
++        r[21] = 0x100 + (uint64_t)k;
++        r[23] = t1;
++        svc_thread(0x0B, r);
++    }
++    assert(self()->nbackoff == b0);
++    puts("PASS: a clock-reading work loop with a changing non-tick register does not back off");
+     return 0;
+ }
+diff --git a/dm/host/tests/t_condvar_stub.c b/dm/host/tests/t_condvar_stub.c
+--- a/dm/host/tests/t_condvar_stub.c
++++ b/dm/host/tests/t_condvar_stub.c
+@@ -25,6 +25,7 @@ uint64_t now_ns(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach
+ uint64_t guest_ns(void) { return now_ns(); }
+ int dm_detclock_enabled(void) { return 0; }
+ __thread uint64_t dm_clock_reads;   // guest clock reads per thread (hle_os.c in the host; thr_yield reads it)
++__thread uint64_t dm_clock_ticks[4];
+ #endif
+ __thread _Atomic int dm_host_work;   // referenced by hle_thread.c; in the host it is defined in hle_nvn.c
+ #ifndef DM_TEST_REAL_THREAD
+diff --git a/dm/host/tests/t_system_event.c b/dm/host/tests/t_system_event.c
+--- a/dm/host/tests/t_system_event.c
++++ b/dm/host/tests/t_system_event.c
+@@ -65,6 +65,7 @@ uint64_t guest_ns(void) { return now_ns(); }
+ int dm_detclock_enabled(void) { return 0; }
+ int dm_net_enabled(void) { return 0; }
+ __thread uint64_t dm_clock_reads;   // guest clock reads per thread (hle_os.c in the host; thr_yield reads it)
++__thread uint64_t dm_clock_ticks[4];
+ int dm_guest_as_contains(uintptr_t addr) { (void)addr; return 0; }
+ int dm_sdk_major(void) { return 20; }
+ int dm_game_imports(const char *prefix) { (void)prefix; return 1; }
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -424,6 +424,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - a loading screen sits for a minute with the CPU nearly idle; one thread yields thousands of times a second, every yield a back-off sleep (the power line's top yielder, with as many back-off sleeps). → [Yields that make progress return at once (`thr_yield`)](../reference/threads.md#yields-that-make-progress-return-at-once-thr_yield)
+ - one guest thread keeps a host core at 100% with about a billion yields a minute (`SVC 0xb` in `DM_HLECOUNT`), none of them a back-off sleep, while the game itself plays normally. → [A wait at two yields is not progress](../reference/threads.md#a-wait-at-two-yields-is-not-progress)
+ - a game's frame limiter that yields and reads the clock holds 59.4–59.5 fps instead of 60 (frame time p50 about 16.8 ms instead of 16.68; the HUD rounds it to 60), and uses more CPU energy than the same game sleeping: the power line's top yielder is the main thread with thousands of yields a frame. → [Clock waits sleep to their predicted end](../reference/threads.md#clock-waits-sleep-to-their-predicted-end)
++- one guest thread (such as Unreal's `RHIThread`) makes tens of millions of `YieldThread` / `SleepThread(0)` calls per 300 frames with `back-off sleeps 0`, pinning a performance core (+2.4–2.8 W CPU) and causing sustained thermal throttling on heavy GPU scenes. → [Timed poll loops holding live clock ticks in callee-saved registers](../reference/threads.md#timed-poll-loops-holding-live-clock-ticks-in-callee-saved-registers)
+ - a wait times out after its event was signaled and cleared; closing and reusing a handle redirects a blocked wait to an unrelated event, or a wait on an exiting thread never completes. A signaled first entry also hides an invalid later handle. `ResetSignal` on a thread handle returns `0xfa01` (invalid state) instead of `0xe401` (invalid handle). → [Synchronization waits retain objects and completed notifications](../reference/threads.md#synchronization-waits-retain-objects-and-completed-notifications)
+ - a host helper thread aborts when signalling a destroyed `SystemEvent`; repeated `vi::GetDisplayVsyncEvent` calls double the event's tick rate. Rapid replacement can abort with `too many vsync events`, or a retired vsync worker can signal another service's event at reused storage. → [Service-event producers follow the binding lifetime](../reference/threads.md#service-event-producers-follow-the-binding-lifetime)
+ - the main thread waits forever on a job's done event at boot while every worker sleeps, two of them on one event (`main+0x1426c` waiting on `Job::m_doneEvent`); 4 of 6 Mac runs. → [One auto-clear event shared by a pool's workers](../reference/threads.md#one-auto-clear-event-shared-by-a-pools-workers)
+diff --git a/docs/reference/threads.md b/docs/reference/threads.md
+--- a/docs/reference/threads.md
++++ b/docs/reference/threads.md
+@@ -386,6 +386,14 @@ The yield back-off (`DM_YIELD_BACKOFF`) and the rewriter's spin waits (`patch_ns
+ - **Found on:** [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md#frame-rate), whose frame limiter (`main+0x5be430`) had a per-build cut that made it sleep; the cut is removed. On the Mac in a window, 100 s from the boot to the title: without the cut, the old back-off 59.4–59.5 fps, frame p50 16.80–16.85 ms, 0.28–0.79 W of CPU; backing off from the start alone 59.4–59.5 fps, 0.19–0.35 W; with the predicted sleep 59.8–60.0 fps, 16.67–16.81 ms in most windows (up to 17.06), 0.09–0.16 W, about 1,330 wakeups a second, 294–300 of every 300 waits slept to their predicted end. With the cut it was 59.9 fps, 16.68 ms, 0.11–0.49 W.
+ - **Check:** `make -C dm/host/tests GAME=<id> build/t_clockwait && dm/host/tests/build/t_clockwait`, on a test clock that only sleeps and yields advance: a yield loop that reads the clock backs off from its start and one that does not after 2 ms; a limiter at a steady period sleeps to its predicted end and ends within a few yields of its deadline; a longer period never makes a wait later than the back-off's own lateness; a shorter period costs two late waits, then the waits end on time again.
+ 
++### Timed poll loops holding live clock ticks in callee-saved registers
++
++- **Symptom:** one guest thread (such as Unreal's `RHIThread`) makes tens of millions of `YieldThread` / `SleepThread(0)` calls per 300 frames with `back-off sleeps 0`, pinning a performance core (+2.4–2.8 W CPU) and causing sustained thermal throttling on heavy GPU scenes.
++- **Cause:** the poll loop times its own wait around the yield (`t0 = GetSystemTick(); SleepThread(0); total += GetSystemTick() - t0;`, as in UE4's `FNvnGPUProfiler` / `FPlatformProcess::SleepNoStats`) and keeps the tick timestamps live in callee-saved registers (`x19–x28`) across the SVC. Because those tick values change on every iteration, `thr_yield`'s progress check (`yield_sig`) saw `x19–x28` moving on every yield, reset the run each time, and never backed off.
++- **Fix:** general, `guest_ticks` (`hle_os.c`) and `yield_sig_ticks` / `thr_yield` (`hle_thread.c`). Each `guest_ticks()` read records its return value in a 4-entry per-thread ring (`dm_clock_ticks[4]`). When `dm_clock_reads` advanced since the last yield and `yield_sig` changed, `yield_sig_ticks` hashes `x19–x28` with any slot equal to one of `dm_clock_ticks[0..3]` replaced by a fixed sentinel. If the masked signature matches any of the last steps in the thread's yield ring (`yrun_tsigs`), the loop is treated as a waiting poll rather than progress and backs off via `yield_for(me, elapsed, g_yield_clock != 0)` without entering `clock_wait` deadline prediction (since event/fence waits are not periodic limiters). A clock-reading work loop whose non-tick counters move in `x19–x28` still differs after masking and returns at once.
++- **Found on:** [FINAL FANTASY VII REMAKE INTERGRADE](../../dm/games/040093D0233B0000/README.md#frame-rate) (`RHIThread`: 21.3M yields / 300 frames → ~0, CPU energy 6.02–6.10 → 3.54–3.86 W uncapped and 5.63–5.67 → 2.74–2.80 W at 60 fps, eliminating the sustained 60.0 → 53.3 fps drop on an M4 Pro).
++- **Check:** `make -C dm/host/tests GAME=<id> build/t_clockwait && dm/host/tests/build/t_clockwait`: a poll loop holding advancing `dm_clock_ticks` in `x23`/`x24` backs off immediately without `clock_wait` prediction, while a clock-reading loop advancing a non-tick counter in `x21` does not back off.
++
+ ## Events and notifications
+ 
+ ### Synchronization waits retain objects and completed notifications

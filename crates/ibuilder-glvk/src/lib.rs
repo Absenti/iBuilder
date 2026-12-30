@@ -2,7 +2,7 @@
 //!
 //! | module | engine original (`dm/gfx/tools/`) | input | output |
 //! |---|---|---|---|
-//! | [`vk`] | `vk_shaders.py` | SPIR-V files (RomFS, capture folders), bgfx shaders in `main` and in RenderDragon `.material.bin` files | `vk/vk_shaders.tsv` + MSL |
+//! | [`vk`] | `vk_shaders.py` | SPIR-V files (RomFS, capture folders), bgfx shaders in `main` and in RenderDragon `.material.bin` files, `.gro`, UCFB, `.dtz`, `@FSL` and CRAB (`.bar`) containers | `vk/vk_shaders.tsv` + MSL |
 //! | [`gl`] (+ [`mvgl`]) | `gl_shaders.py` (+ `mvgl.py`) | GLSL: `.vert` / `.frag` / `.glsl` / libGDX `.vs` + `.fs` files, MVGL archives, `#version` strings in `main` | `gl/gl_shaders.tsv` + MSL |
 //! | [`idtech4`] | `idtech4_programs.py` | `main` + the RomFS's `base/*.resources` (DOOM 3 BFG) | the `DM_GL_RENDERPROGS` job file |
 //!
@@ -25,6 +25,7 @@ pub mod smolv;
 pub mod spv;
 pub mod tools;
 pub mod vk;
+mod vk_containers;
 pub mod vk_gro;
 pub mod walk;
 
@@ -143,60 +144,62 @@ impl Layer {
         Ok(())
     }
 
-    /// `<out>/<api>/air/<name>.metallib` for every function of [`Layer::air`] the AIR compiler `translate` makes (`(&AirJob, function name)` -> the `.metallib`, or why
-    /// not); an existing `air/` folder is replaced, and one is made only when a function is written. Returns how many were written and the refusals,
-    /// `(name, why)`: those functions keep their Metal source.
+    /// `<out>/<api>/air/<name>.metallib` for every function of [`Layer::air`] the AIR compiler `translate` makes; an existing `air/` folder is replaced, and
+    /// one is made only when a function is written. Returns how many were written and the refusals, `(name, why)`: those functions keep their Metal source.
+    ///
+    /// The translations run on `pool`, whose size is the build's number of jobs, and each library is written as it is made. `stop` is asked before each one;
+    /// once it says yes nothing is replaced and the error is of kind `Interrupted`.
     pub fn write_air(
         &self,
         out: &Path,
         translate: &air::TranslateFn,
+        pool: &rayon::ThreadPool,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> std::io::Result<(usize, Vec<(String, String)>)> {
+        use rayon::prelude::*;
         let dir = out.join(self.api.dir()).join("air");
-        let made: Vec<(String, Result<Vec<u8>, String>)> = {
-            use rayon::prelude::*;
-            self.air
-                .par_iter()
-                .map(|job| {
-                    let f = format!("{}_{}", self.api.dir(), job.name);
-                    (job.name.clone(), translate(job, &f))
-                })
-                .collect()
-        };
         let tmp_dir = out
             .join(self.api.dir())
             .join(format!("air.tmp.{}", std::process::id()));
         if tmp_dir.exists() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
-        let (mut n, mut refused) = (0, Vec::new());
-        let write_res: std::io::Result<()> = (|| {
-            for (name, r) in made {
-                match r {
-                    Ok(lib) => {
-                        if n == 0 {
-                            std::fs::create_dir_all(&tmp_dir)?;
+        // one entry a function, in the order of `air`: `None` written, else why not
+        let write_res: std::io::Result<(usize, Vec<(String, String)>)> = (|| {
+            let made: Vec<Option<(String, String)>> = pool.install(|| {
+                self.air
+                    .par_iter()
+                    .map(|job| -> std::io::Result<Option<(String, String)>> {
+                        if stop() {
+                            return Err(std::io::ErrorKind::Interrupted.into());
                         }
-                        let tmp = tmp_dir.join(format!("{name}.metallib.part"));
-                        std::fs::write(&tmp, &lib)?;
-                        std::fs::rename(&tmp, tmp_dir.join(format!("{name}.metallib")))?;
-                        n += 1;
-                    }
-                    Err(e) => refused.push((name, e)),
-                }
-            }
+                        let name = &job.name;
+                        match translate(job, &format!("{}_{name}", self.api.dir())) {
+                            Ok(lib) => {
+                                std::fs::create_dir_all(&tmp_dir)?;
+                                let tmp = tmp_dir.join(format!("{name}.metallib.part"));
+                                std::fs::write(&tmp, &lib)?;
+                                std::fs::rename(&tmp, tmp_dir.join(format!("{name}.metallib")))?;
+                                Ok(None)
+                            }
+                            Err(e) => Ok(Some((name.clone(), e))),
+                        }
+                    })
+                    .collect::<std::io::Result<_>>()
+            })?;
+            let n = made.iter().filter(|r| r.is_none()).count();
             if dir.is_dir() {
                 std::fs::remove_dir_all(&dir)?;
             }
             if n > 0 {
                 std::fs::rename(&tmp_dir, &dir)?;
             }
-            Ok(())
+            Ok((n, made.into_iter().flatten().collect()))
         })();
-        if let Err(e) = write_res {
+        if write_res.is_err() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(e);
         }
-        Ok((n, refused))
+        write_res
     }
 }
 
@@ -207,6 +210,7 @@ pub fn layer_version() -> String {
     let mut h = Sha256::new();
     for s in [
         include_str!("vk.rs"),
+        include_str!("vk_containers.rs"),
         include_str!("vk_gro.rs"),
         include_str!("smolv.rs"),
         include_str!("gl.rs"),
@@ -290,7 +294,13 @@ mod tests {
                 Err(format!("refused {f}"))
             }
         };
-        let (n, refused) = l.write_air(&out, &tr).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let go = || false;
+        let write = |l: &Layer, tr: &air::TranslateFn| l.write_air(&out, tr, &pool, &go);
+        let (n, refused) = write(&l, &tr).unwrap();
         assert_eq!(n, 1);
         assert_eq!(refused, vec![("b".to_string(), "refused vk_b".to_string())]);
         assert_eq!(
@@ -304,12 +314,74 @@ mod tests {
         names.sort();
         assert_eq!(names, vec![std::ffi::OsString::from("a.metallib")]);
         // nothing translates: no folder; and a rewrite of the layer drops the AIR of the library before it
-        assert_eq!(layer(&[("b", b"no")]).write_air(&out, &tr).unwrap().0, 0);
+        assert_eq!(write(&layer(&[("b", b"no")]), &tr).unwrap().0, 0);
         assert!(!out.join("vk/air").exists());
-        l.write_air(&out, &tr).unwrap();
+        write(&l, &tr).unwrap();
         l.write(&out).unwrap();
         assert!(!out.join("vk/air").exists());
         assert!(out.join("vk/msl/b.metal").is_file());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod air_jobs_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The translations run on the pool given, each library is on disk before the next is made, and a stop between two keeps nothing of the run.
+    #[test]
+    fn air_runs_on_the_pool_given_writes_as_it_goes_and_stops_between_two_shaders() {
+        let out = std::env::temp_dir().join(format!("glvk-air-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(out.join("vk")).unwrap();
+        let layer = Layer {
+            api: Api::Vk,
+            table: String::new(),
+            msl: vec![],
+            air: (0..12)
+                .map(|i| air::AirJob {
+                    name: format!("k{i:02}"),
+                    spv: vec![],
+                    argument_buffer: false,
+                    expected_argbuf0_slots: None,
+                    argbuf0_layout: None,
+                    flip_vert_y: false,
+                    fixup_clipspace: false,
+                    use_opname_for_user_attr: false,
+                })
+                .collect(),
+            log: vec![],
+            shaders: 12,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "one-job".into())
+            .build()
+            .unwrap();
+        let tmp = out.join(format!("vk/air.tmp.{}", std::process::id()));
+        let written = || std::fs::read_dir(&tmp).map_or(0, |d| d.count());
+        let calls = AtomicUsize::new(0);
+        let tr = |_: &air::AirJob, f: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(std::thread::current().name(), Some("one-job"));
+            let before = calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(written(), before, "the libraries before {f} are written");
+            Ok(f.as_bytes().to_vec())
+        };
+        let (n, refused) = layer.write_air(&out, &tr, &pool, &|| false).unwrap();
+        assert_eq!((n, refused.len()), (12, 0));
+        assert_eq!(
+            std::fs::read(out.join("vk/air/k11.metallib")).unwrap(),
+            b"vk_k11"
+        );
+
+        std::fs::write(out.join("vk/air/kept"), b"x").unwrap();
+        calls.store(0, Ordering::SeqCst);
+        let stop = || calls.load(Ordering::SeqCst) == 3;
+        let e = layer.write_air(&out, &tr, &pool, &stop).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!tmp.exists() && out.join("vk/air/kept").is_file());
         std::fs::remove_dir_all(&out).unwrap();
     }
 }

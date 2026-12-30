@@ -1,24 +1,16 @@
 //! `prod.keys` and the AES-128 key derivation of the Switch key hierarchy.
 //!
-//! The file is a list of `name = hex` lines: names are matched **case-insensitively** (`PROD.KEYS`
-//! in the wild has both `master_key_00` and `Master_Key_00`), `#` starts a comment, and a value is 32
-//! or 64 hex characters.  Nothing is ever printed: a key is bytes, and `Debug` masks it.
-//!
-//! Derivation, **measured against a real `prod.keys`** (all 16 generations of `titlekek_XX` and
-//! `key_area_key_application_XX` reproduce exactly):
+//! The file is a list of `name = hex` lines: names are matched **case-insensitively**, `#` starts a
+//! comment, and a value is 32 or 64 hex characters. Nothing is ever printed: `Debug` masks a key.
 //!
 //! ```text
 //! kek = AES-128-ECB-decrypt(key = master_key_<generation>, block = source)
 //! ```
 //!
-//! Note this is *not* the shape the public notes suggest (XOR the generation into the source and use
-//! `master_key_00`): with that rule 43 of 44 stored keys came out wrong, with this one all of them
-//! match.  `keycheck` re-derives and compares against the file, so the rule is checked, not assumed.
-//!
-//! `titlekek(g)` derives from `titlekek_source`, `key_area_key_application(g)` from
-//! `key_area_key_application_source`.  No official test vector ships with the format, so the tests
-//! here pin the structure (AES-128 against FIPS-197, generation sensitivity, delimiter handling) and
-//! the crate says so instead of pretending to be certified.
+//! This is *not* the shape the public notes suggest (XOR the generation into the source and use
+//! `master_key_00`): `keycheck` re-derives all 16 generations of `titlekek_XX` (from
+//! `titlekek_source`) and `key_area_key_application_XX` and compares them with a real file. No
+//! official test vector ships with the format: the tests here pin the structure.
 
 #![deny(unsafe_code)]
 
@@ -28,7 +20,6 @@ use std::fmt;
 use ibuilder_shadersplit::aes::Aes128;
 
 pub const MASTER_KEY: &str = "master_key_00";
-pub const KEY_GENERATION_SOURCE: &str = "key_generation_source";
 pub const AES_KEK_GENERATION_SOURCE: &str = "aes_kek_generation_source";
 pub const AES_KEY_GENERATION_SOURCE: &str = "aes_key_generation_source";
 pub const TITLEKEK_SOURCE: &str = "titlekek_source";
@@ -208,13 +199,6 @@ impl Keys {
         let kek = self.generate_aes_kek(&kek_seed, generation)?;
         let src_kek = aes_kek(&kek, &app_source);
         Ok(aes_kek(&src_kek, &key_seed))
-    }
-
-    /// The generation source is checked when it exists, and reported when it does not: a file without
-    /// it still derives (with the `key_generation_source` the caller already has), so this only says.
-    pub fn generation_source(&self) -> Option<[u8; 16]> {
-        self.get(KEY_GENERATION_SOURCE)
-            .and_then(|k| k.as16().copied())
     }
 }
 

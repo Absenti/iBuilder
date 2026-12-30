@@ -1,6 +1,7 @@
 //! EA's archives (easf.rs): BIG4 → EASF (AES-128-CBC, the key found in main by its ID record) → chunk container → BIG4 of NXSHADER `.fxo` → GLSLC outputs, end to end on synthetic
 //! fixtures made here with a test key. No game data, no real key.
 
+use crate::common::{lcg, nso, shader};
 use ibuilder_shadersplit::aes::Aes128;
 use ibuilder_shadersplit::ctl::*;
 use ibuilder_shadersplit::easf;
@@ -15,44 +16,6 @@ use std::sync::Mutex;
 const GAME: &str = "0100TESTTEST0000";
 const KEY: [u8; 16] = *b"0123456789abcdef"; // a test key, nothing else
 const KEY_ID: &[u8; 8] = b"testkey ";
-
-fn lcg(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
-/// a control section + code area of stage `st` (as tests/synthetic.rs makes them)
-fn shader(seed: u64, st: St) -> (Vec<u8>, Vec<u8>) {
-    let (n, ncode) = (0x850usize, 0x100usize);
-    let mut code = lcg(seed, ncode);
-    let mut ctl = lcg(seed + 1, n);
-    ctl[..4].copy_from_slice(&CTL_MAGIC);
-    ctl[0x20..0x24].copy_from_slice(&(n as u32).to_le_bytes());
-    ctl[0x704..0x708].copy_from_slice(&(ncode as u32).to_le_bytes());
-    for buf in [&mut ctl[4..], &mut code[..]] {
-        let mut i = 0;
-        while let Some(p) = buf[i..].windows(4).position(|w| w == CTL_MAGIC) {
-            buf[i + p] ^= 0x55;
-            i += p + 1;
-        }
-    }
-    if st == St::Cs {
-        code[..4].copy_from_slice(&CS_MAGIC);
-        ctl[0x748..0x758].copy_from_slice(&[64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-    } else {
-        code[..4].copy_from_slice(&GFX_MAGIC);
-        let w: u32 = if st == St::Vs { 0x461 } else { 1 | (5 << 10) };
-        code[0x30..0x34].copy_from_slice(&w.to_le_bytes());
-    }
-    (ctl, code)
-}
 
 /// a GLSLC output of the given stages (one program), with its section headers
 fn glslc(stages: &[(u64, St)]) -> Vec<u8> {
@@ -158,27 +121,6 @@ fn easf_of(plain: &[u8], key: &[u8; 16], id: &[u8; 8]) -> Vec<u8> {
     d.extend_from_slice(&Sha256::digest(&plain[..32]));
     d.extend_from_slice(&Aes128::new(key).cbc_encrypt_pkcs7(key, plain));
     d
-}
-
-/// an uncompressed NSO with `text` as its text segment
-fn nso(text: &[u8]) -> Vec<u8> {
-    let mut h = vec![0u8; 0x100];
-    h[..4].copy_from_slice(b"NSO0");
-    let end = ((text.len() + 0xfff) & !0xfff) as u32;
-    for (i, (fo, mo, sz)) in [
-        (0x100u32, 0u32, text.len() as u32),
-        (0x100 + text.len() as u32, end, 0),
-        (0x100 + text.len() as u32, end, 0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        h[0x10 + i * 0x10..0x14 + i * 0x10].copy_from_slice(&fo.to_le_bytes());
-        h[0x14 + i * 0x10..0x18 + i * 0x10].copy_from_slice(&mo.to_le_bytes());
-        h[0x18 + i * 0x10..0x1c + i * 0x10].copy_from_slice(&sz.to_le_bytes());
-    }
-    h.extend_from_slice(text);
-    h
 }
 
 /// main's text: junk, a record of the key ID with a wrong key (a decoy the digest refuses), then the real record

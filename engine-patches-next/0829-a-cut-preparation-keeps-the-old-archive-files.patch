@@ -1,0 +1,187 @@
+# iBuilderNX (Claude) 2026-12-25: a shader preparation that is cut short no longer erases pipelines that would then have to be compiled again, and the next launch builds the lines it had left.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 4186b1a..5b93f52 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -24132,6 +24132,8 @@ static void warm_finish_ex(int walked_all, int keep_dict) {
+ // capture joins a period after the exit handed it over; what they had not built is built at the next start. The compiles under way finish (the period's write waits for them)
+ void mtl_warm_stop(void) {
+     gpu_keep_quit();
++    // Said before the stop can be seen: a compacting prewarm under way has not captured every base again, so the old archive files stay (arch_compact_finish), wherever it stops
++    if (g_compact_enabled && atomic_load(&g_warm_running)) atomic_store(&g_compact_bad, 1);
+     if (atomic_exchange(&g_warm_stop, 1)) return;
+     if (atomic_load(&g_warm_running)) MLOG("pipeline prewarm stopped: the process is ending (%llu lines done)", (unsigned long long)g_warm_done);
+     if (atomic_load(&g_pre_running)) MLOG("pipeline prebuild stopped: the process is ending (%d pairs handed out)", (int)atomic_load(&g_pre_next));
+@@ -24359,6 +24361,9 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+             break;
+         }
+     }
++    // A compacting start removes the old archive files for the bases it captured again (arch_compact_finish). Cut short (stalled compiles left behind, the process ending), it has not reached them
++    // all: the old files stay, and the next start compacts them
++    if (g_compact_enabled && (atomic_load(&st->detached) || warm_task_abort(NULL))) atomic_store(&g_compact_bad, 1);
+     atomic_store(&g_warm_defer_on, 0);
+     warm_later_reset();
+     if (prog->shown) {
+@@ -25541,7 +25546,8 @@ static void warm_start(void) {
+                     uint32_t uncacheable = 0, uncaptured = 0, rec_na_lines = 0, rec_na_rps = 0, rec_na_cps = 0;
+                     NSData *na_text = nil;
+                     NSData *kdata = warm_rec_finish(&uncacheable, &uncaptured, &na_text, &rec_na_lines, &rec_na_rps, &rec_na_cps);
+-                    if (!atomic_load(&g_warm_stop) && sf->file_hash.length == 32 && sf->lines > 0 && !sf->skipped &&
++                    // A list cut short (lines left to stalled compiles) is not done: recorded, the next start would skip the lines left, and a compaction would then remove the files holding them
++                    if (!atomic_load(&g_warm_stop) && !atomic_load(&g_warm_prepare_detached) && sf->file_hash.length == 32 && sf->lines > 0 && !sf->skipped &&
+                         !atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop) &&
+                         g_pre_warm_failed == fail0 && !uncacheable && !uncaptured && kdata.length) {
+                         WarmKeyRec *r = [WarmKeyRec new];
+@@ -25565,6 +25571,8 @@ static void warm_start(void) {
+                 }
+                 arch_batch_end();
+                 warm_prog_end(&prog, cached_lines);
++                // Each list's step says for itself whether it was cut short: one that was makes the whole start so, even when the last list ran whole (warm_finish_ex would sweep the archive)
++                if (prog.detached) atomic_store(&g_warm_prepare_detached, 1);
+             } else if (cached_lines) {
+                 MLOG("pipeline prepare: %ld lines (0 shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen not shown; "
+                      "bases 0 compiled, 0 from the archive, 0 reused; 0 specializations; archive compile-only: %llu indexed, 0 compiled (cached keys)",
+@@ -25615,7 +25623,7 @@ static void warm_start(void) {
+             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
+         for (WarmTask *t in tasks) { if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
+         if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) warm_finish();
+-        else { warm_dict_clear(); atomic_store(&g_warm_running, 0); }
++        else { if (g_compact_enabled) atomic_store(&g_compact_bad, 1); warm_dict_clear(); atomic_store(&g_warm_running, 0); }   // as warm_prepare_run: not every base was captured again
+     } });
+ }
+ static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index eb49dab..764e20e 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -570,6 +570,10 @@ static void warm_order_case(void) {
+     return manifest;
+ }
+ 
++// The prepare step's second task never returns until the test lets it: the step is cut short (DM_PSO_PREPARE_STALL_MS)
++static dispatch_semaphore_t g_cut_release;
++static void cut_hook(long idx) { static _Atomic int cut; if (idx == 1 && !atomic_exchange(&cut, 1)) dispatch_semaphore_wait(g_cut_release, DISPATCH_TIME_FOREVER); }
++
+ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch) {
+     setenv("DM_PSO_ARCHIVE", arch.UTF8String, 1);
+     setenv("DM_PSO_PREPARE", "1", 1);
+@@ -704,6 +708,41 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
+         warm_start();
+         EXPECT("miss compile-only: fell back to full scan and recompiled all 4", 4, atomic_load(&g_warm_compiled));
+         EXPECT("miss compile-only: 0 cached hits on missing archives", 0, atomic_load(&g_warm_arch_hits));
++    } else if (!strcmp(mode, "--compile-only-cut-first")) {
++        // Two lists, this device's then the seed: the first cut short, the second whole. The start as a whole was cut short: no sweep, which would take the archive files whose pipelines are in the
++        // lines left; the second list alone is recorded as done
++        NSString *folder = [arch stringByAppendingPathComponent:@"lists"];
++        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
++        EXPECT("cut first list: seed list written", 1, [@"C\twarm-cs\n" writeToFile:[folder stringByAppendingPathComponent:@"pso_manifest.tsv"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++        // the C row is the seed's alone: a row this device's list has too is not walked again
++        NSString *user = [folder stringByAppendingPathComponent:@"pso_user.tsv"], *rows = [NSString stringWithContentsOfFile:manifest encoding:NSUTF8StringEncoding error:nil];
++        EXPECT("cut first list: user list written", 1, [[rows stringByReplacingOccurrencesOfString:@"C\twarm-cs\n" withString:@""] writeToFile:user atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++        g_shmap_path = [folder stringByAppendingPathComponent:@"shader_map.tsv"];
++        EXPECT("cut first list: shader map written", 1, [@"" writeToFile:g_shmap_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++        unsetenv("DM_PSO_MANIFEST"); setenv("DM_PSO_USER", user.UTF8String, 1);
++        setenv("DM_PSO_PREPARE_THREADS", "1", 1); setenv("DM_PSO_PREPARE_STALL_MS", "200", 1);
++        g_cut_release = dispatch_semaphore_create(0);
++        g_warm_task_hook = cut_hook;
++        warm_start();
++        EXPECT("cut first list: the second list is recorded as done, the first is not", 1, warm_keys_load().count);
++        EXPECT("cut first list: the start still counts as cut short", 1, atomic_load(&g_warm_prepare_detached));
++        EXPECT("cut first list: no archive sweep", 0, atomic_load(&g_sweep_warm));
++        g_warm_task_hook = NULL;
++        dispatch_semaphore_signal(g_cut_release);
++        for (int i = 0; i < 300 && atomic_load(&g_warm_detached_inflight); i++) usleep(10000);
++    } else if (!strcmp(mode, "--compile-only-cut")) {
++        // A list whose prepare step was cut short has not had all its lines built: warm_keys.bin must not record it as done, or the next start skips the lines left (and a compaction then removes
++        // the files that hold them)
++        setenv("DM_PSO_PREPARE_THREADS", "1", 1); setenv("DM_PSO_PREPARE_STALL_MS", "200", 1);
++        g_cut_release = dispatch_semaphore_create(0);
++        g_warm_task_hook = cut_hook;
++        warm_start();
++        EXPECT("cut compile-only: the step was cut short", 1, atomic_load(&g_warm_prepare_detached));
++        EXPECT("cut compile-only: something was captured first", 1, atomic_load(&g_warm_compiled) >= 1);
++        EXPECT("cut compile-only: the list is not recorded as done", 0, warm_keys_load().count);
++        g_warm_task_hook = NULL;
++        dispatch_semaphore_signal(g_cut_release);
++        for (int i = 0; i < 300 && atomic_load(&g_warm_detached_inflight); i++) usleep(10000);
+     } else if (!strcmp(mode, "--compile-only-busy")) {
+         // Under fn_claim contention longer than g_fn_wait_ms, compile-only warm_prepare must defer and capture rather than
+         // falling back to an uncaptured plain_rps build; when a direct non-deferred capture falls back (cap == 0), g_warm_compiled must not count it (#4007).
+@@ -857,7 +896,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
+                 EXPECT("progress solo: claimed compute fn", 1, fn_claim(fk, fn, 0));
+                 test_prog_reset(1);
+                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ fn_release(fkp, fn); });
+-                warm_prepare(solo_tasks, solo_lines);
++                warm_prepare(solo_tasks, (long)solo_tasks.count, solo_lines);
+                 warm_finish();
+                 os_unfair_lock_lock(&g_test_prog_lock);
+                 rec = g_test_prog;
+@@ -943,6 +982,19 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
+     if (bok) [bt waitUntilExit];
+     EXPECT("--compile-only-busy", 0, bok ? bt.terminationStatus : 1);
+     [NSFileManager.defaultManager removeItemAtPath:busy_arch error:nil];
++    for (NSString *cut in @[@"--compile-only-cut", @"--compile-only-cut-first"]) {
++        char cut_tmpl[] = "/tmp/t_pso_warm_cut.XXXXXX";
++        if (!mkdtemp(cut_tmpl)) { EXPECT("compile-only cut archive dir", 1, 0); return; }
++        NSString *cut_arch = @(cut_tmpl);
++        NSTask *ct = [NSTask new];
++        ct.executableURL = [NSURL fileURLWithPath:@(self_path)];
++        ct.arguments = @[cut, dir, cut_arch];
++        NSError *cerr = nil;
++        int cok = [ct launchAndReturnError:&cerr];
++        if (cok) [ct waitUntilExit];
++        EXPECT(cut.UTF8String, 0, cok ? ct.terminationStatus : 1);
++        [NSFileManager.defaultManager removeItemAtPath:cut_arch error:nil];
++    }
+     char prog_tmpl[] = "/tmp/t_pso_warm_prog.XXXXXX";
+     if (!mkdtemp(prog_tmpl)) { EXPECT("compile-only progress archive dir", 1, 0); return; }
+     NSString *prog_arch = @(prog_tmpl);
+diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
+index 404444c..42a6746 100644
+--- a/dm/gfx/tests/t_pso_warm_stall.m
++++ b/dm/gfx/tests/t_pso_warm_stall.m
+@@ -79,6 +79,21 @@ static void freeze_hook(long idx) {
+     usleep(500000);
+ }
+ 
++static void quit_hook(long idx) { if (idx == 1) mtl_warm_stop(); }   // the graceful exit's first step, during the prepare step
++
++// A start that compacts the pipeline archive, cut short or not, then the end of the compaction (arch_compact_finish, on the archive's queue in the host): is the old file still there?
++static int old_file_kept(void (^prepare)(void)) {
++    NSString *old = [g_dir stringByAppendingPathComponent:@"00000-4.mtl4a"];
++    [@"old" writeToFile:old atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    g_compact_enabled = 1; g_compact_files = @[old]; g_compact_state = NULL; g_compacted = 1;   // one base captured again from it
++    atomic_store(&g_compact_bad, 0); atomic_store(&g_compact_closed, 0); atomic_store(&g_compact_periods, 0); atomic_store(&g_compact_harvests, 0);
++    prepare();
++    arch_compact_finish();
++    int kept = [NSFileManager.defaultManager fileExistsAtPath:old];
++    g_compact_enabled = 0; g_compact_files = nil; g_compacted = 0; atomic_store(&g_compact_bad, 0);
++    return kept;
++}
++
+ static int wait_inflight_zero(int timeout_ms) {
+     for (int i = 0; i < timeout_ms / 10; i++) {
+         if (atomic_load(&g_warm_detached_inflight) == 0) return 1;
+@@ -255,6 +270,22 @@ int main(void) {
+         EXPECT_NOLOG("stopped process: no stall log", l7, "still stalled after");
+         EXPECT("stopped process: detached_inflight returns to 0", 1, wait_inflight_zero(3000));
+ 
++        // 8. A compacting start removes the old files only when its prepare step reached every line
++        for (int cut = 0; cut < 4; cut++) {   // 0: whole; 1: a stalled compile; 2: the process ending in the step; 3: the process ending between two lists, no step running
++            reset_env();
++            setenv("DM_PSO_PREPARE_THREADS", "1", 1);
++            setenv("DM_PSO_PREPARE_STALL_MS", "100", 1);
++            if (cut == 1) { g_hook_entered = dispatch_semaphore_create(0); g_hook_release = dispatch_semaphore_create(0); atomic_store(&g_hook_target, 1); g_warm_task_hook = stall_hook; }
++            if (cut == 2) g_warm_task_hook = quit_hook;
++            mtl_init();
++            g_msl_dir = g_dir; g_shmap = g_map;
++            int kept = old_file_kept(cut < 3 ? ^{ warm_start(); } : ^{ atomic_store(&g_warm_running, 1); mtl_warm_stop(); atomic_store(&g_warm_running, 0); });
++            if (cut == 0) EXPECT("compaction, whole prepare step: the old file goes", 0, kept);
++            else if (cut == 1) EXPECT("compaction, a stalled compile: the old file stays", 1, kept);
++            else EXPECT("compaction, the process ending: the old file stays", 1, kept);   // 2 and 3
++            if (cut == 1) { dispatch_semaphore_signal(g_hook_release); EXPECT("compaction: detached_inflight returns to 0", 1, wait_inflight_zero(1000)); }
++        }
++
+         g_warm_task_hook = NULL;
+         dm_gfx_teardown();
+         [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];

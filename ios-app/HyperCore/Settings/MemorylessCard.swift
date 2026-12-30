@@ -107,15 +107,6 @@ struct MemorylessModeBlock: View {
         note = ok ? String(localized: "Documents/env.txt effacé · les clés cessent d'agir au prochain lancement de l'app.")
                    : String(localized: "Suppression impossible : voir le log.")
     }
-
-    private func pill(_ text: LocalizedStringKey, tint: Color = Theme.text) -> some View {
-        Text(text)
-            .font(.hyper(11, .semibold))
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Capsule().fill(Theme.panel))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
-            .foregroundStyle(tint)
-    }
 }
 
 // MARK: - Les preuves laissées dans Documents
@@ -220,15 +211,6 @@ struct MemorylessEvidenceCard: View {
         Text(text)
             .font(.hyper(10, .semibold))
             .padding(.horizontal, 9).padding(.vertical, 5)
-            .background(Capsule().fill(Theme.panel))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
-            .foregroundStyle(Theme.text)
-    }
-
-    private func pill(_ text: LocalizedStringKey) -> some View {
-        Text(text)
-            .font(.hyper(11, .semibold))
-            .padding(.horizontal, 10).padding(.vertical, 7)
             .background(Capsule().fill(Theme.panel))
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
             .foregroundStyle(Theme.text)

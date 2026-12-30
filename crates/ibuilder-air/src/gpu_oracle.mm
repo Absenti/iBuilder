@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "gpu_wait.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -91,7 +93,7 @@ int ibuilder_air_oracle_compute(const uint8_t *metallib, size_t len, char *err_b
       [enc dispatchThreadgroups:MTLSizeMake((count + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
       [enc endEncoding];
       [cb commit];
-      [cb waitUntilCompleted];
+      wait_bounded(cb);
       return cb.status == MTLCommandBufferStatusCompleted;
     };
 
@@ -252,7 +254,7 @@ int ibuilder_air_oracle_render(const uint8_t *vs_lib, size_t vs_len,
       [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
       [enc endEncoding];
       [cb commit];
-      [cb waitUntilCompleted];
+      wait_bounded(cb);
       return cb.status == MTLCommandBufferStatusCompleted;
     };
 
@@ -356,7 +358,7 @@ int ibuilder_air_oracle_render_pixels(const uint8_t *vs_lib, size_t vs_len, cons
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:n_verts];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) { write_err(err_buf, err_cap, "render GPU execution failed"); return 4; }
     [dst getBytes:out_rgba bytesPerRow:size * 4 fromRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:0];
     return 0;
@@ -402,7 +404,7 @@ int ibuilder_air_oracle_compute_vs_msl(const uint8_t *metallib, size_t len, cons
       [enc dispatchThreadgroups:MTLSizeMake((count + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
       [enc endEncoding];
       [cb commit];
-      [cb waitUntilCompleted];
+      wait_bounded(cb);
       return cb.status == MTLCommandBufferStatusCompleted;
     };
 
@@ -472,7 +474,7 @@ int ibuilder_air_oracle_run_compute(const uint8_t *metallib, size_t len, const c
     [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, "compute GPU execution failed");
       return 4;
@@ -624,7 +626,7 @@ int ibuilder_air_oracle_render_textured(const uint8_t *vs_lib, size_t vs_len,
       [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
       [enc endEncoding];
       [cb commit];
-      [cb waitUntilCompleted];
+      wait_bounded(cb);
       return cb.status == MTLCommandBufferStatusCompleted;
     };
 
@@ -857,7 +859,7 @@ int ibuilder_air_oracle_compute_u32_atomics(const uint8_t *metallib, size_t len,
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed");
       return 3;
@@ -953,7 +955,7 @@ int ibuilder_air_oracle_verify_gs(const uint8_t *metallib, size_t len,
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, cb.error ? cb.error.localizedDescription.UTF8String : "gs cmdbuf failed");
       return 4;
@@ -1124,7 +1126,7 @@ int ibuilder_air_oracle_run_compute_tex_arrays(const uint8_t *metallib, size_t l
     }
     [blit endEncoding];
     [up commit];
-    [up waitUntilCompleted];
+    wait_bounded(up);
     if (up.status != MTLCommandBufferStatusCompleted) { write_err(err_buf, err_cap, "texture upload failed"); return 4; }
 
     id<MTLBuffer> uboBuf = [dev newBufferWithBytes:ubo length:ubo_len options:MTLResourceStorageModeShared];
@@ -1143,7 +1145,7 @@ int ibuilder_air_oracle_run_compute_tex_arrays(const uint8_t *metallib, size_t l
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, "compute GPU execution failed");
       return 4;
@@ -1210,7 +1212,7 @@ int ibuilder_air_oracle_run_compute_words(const uint8_t *metallib, size_t len, c
     [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, "compute GPU execution failed");
       return 4;
@@ -1300,7 +1302,7 @@ int ibuilder_air_oracle_run_compute_texture(const uint8_t *metallib, size_t len,
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, "compute GPU execution failed");
       return 4;
@@ -1503,7 +1505,7 @@ int ibuilder_air_oracle_run_tess(const uint8_t *metallib, size_t len, const char
       [enc endEncoding];
     }
     [cb commit];
-    [cb waitUntilCompleted];
+    wait_bounded(cb);
     if (cb.status != MTLCommandBufferStatusCompleted) {
       write_err(err_buf, err_cap, cb.error ? cb.error.localizedDescription.UTF8String : "GPU execution failed");
       return 4;
@@ -1511,6 +1513,181 @@ int ibuilder_air_oracle_run_tess(const uint8_t *metallib, size_t len, const char
     for (size_t i = 0; i < n_bufs; ++i)
       if (bufs[i].out && bufs[i].len) std::memcpy(bufs[i].data, [mb[i] contents], bufs[i].len);
     return 0;
+  }
+}
+
+int ibuilder_air_oracle_mtl4_msaa_waterfall(const uint8_t *ps_lib, size_t ps_len, const char *ps_entry,
+                                            uint32_t *out_written, char *err_buf, size_t err_cap) {
+  @autoreleasepool {
+    if (out_written) *out_written = 0;
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+      id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+      if (!dev) {
+        write_err(err_buf, err_cap, "no Metal device available");
+        return -1;
+      }
+      NSError *err = nil;
+      MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+      id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:cd error:&err];
+      id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+      if (!comp || !q) {
+        write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "Metal 4 unavailable");
+        return -1;
+      }
+
+      NSString *vs_src =
+          @"#include <metal_stdlib>\n"
+           "using namespace metal;\n"
+           "struct VOut { float4 pos [[position]]; float4 v0 [[user(locn0)]] [[flat]]; };\n"
+           "vertex VOut vs0(uint vid [[vertex_id]]) {\n"
+           "  uint tri = vid / 3u; uint c = vid % 3u;\n"
+           "  float gx = float((tri & 3u) * 2u) / 32.0 - 1.0;\n"
+           "  float gy = float(((tri >> 2u) & 3u) * 2u) / 32.0 - 1.0;\n"
+           "  float s = 2.0 / 32.0;\n"
+           "  float2 p = c == 0u ? float2(gx, gy) : c == 1u ? float2(gx + s, gy) : float2(gx, gy + s);\n"
+           "  VOut o; o.pos = float4(p, 0.5, 1.0);\n"
+           "  o.v0 = float4(as_type<float>((tri & 15u) * 4u), 0.0, 0.0, 0.0);\n"
+           "  return o;\n"
+           "}\n";
+      id<MTLLibrary> vlib = [dev newLibraryWithSource:vs_src options:[MTLCompileOptions new] error:&err];
+      if (!vlib) {
+        write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "vs compile failed");
+        return 2;
+      }
+      dispatch_data_t dd = dispatch_data_create(ps_lib, ps_len, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{});
+      id<MTLLibrary> flib = [dev newLibraryWithData:dd error:&err];
+      if (!flib) {
+        write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "newLibraryWithData failed");
+        return 2;
+      }
+
+      MTL4LibraryFunctionDescriptor *vfd = [MTL4LibraryFunctionDescriptor new];
+      vfd.library = vlib;
+      vfd.name = @"vs0";
+      MTL4LibraryFunctionDescriptor *fld = [MTL4LibraryFunctionDescriptor new];
+      fld.library = flib;
+      fld.name = [NSString stringWithUTF8String:ps_entry];
+      MTL4SpecializedFunctionDescriptor *sfd = [MTL4SpecializedFunctionDescriptor new];
+      sfd.functionDescriptor = fld;
+      MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+      BOOL mwa3_off = NO;
+      [cv setConstantValue:&mwa3_off type:MTLDataTypeBool atIndex:220];
+      sfd.constantValues = cv;
+
+      MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+      d.vertexFunctionDescriptor = vfd;
+      d.fragmentFunctionDescriptor = sfd;
+      d.rasterSampleCount = 4;
+      for (int i = 0; i < 8; ++i) {
+        MTL4RenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[i];
+        a.pixelFormat = MTLPixelFormatUnspecialized;
+        a.writeMask = MTLColorWriteMaskUnspecialized;
+        a.blendingState = MTL4BlendStateUnspecialized;
+        a.sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
+        a.destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+        a.sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
+        a.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+        a.rgbBlendOperation = MTLBlendOperationUnspecialized;
+        a.alphaBlendOperation = MTLBlendOperationUnspecialized;
+      }
+
+      id<MTLRenderPipelineState> base_ps = [comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&err];
+      if (!base_ps) {
+        write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "MTL4 unspec PSO failed");
+        return 3;
+      }
+      MTL4RenderPipelineDescriptor *sd =
+          (MTL4RenderPipelineDescriptor *)[base_ps newRenderPipelineDescriptorForSpecialization];
+      sd.rasterSampleCount = 4;
+      sd.alphaToCoverageState = MTL4AlphaToCoverageStateDisabled;
+      sd.rasterizationEnabled = YES;
+      for (int i = 0; i < 8; ++i) {
+        MTL4RenderPipelineColorAttachmentDescriptor *a = sd.colorAttachments[i];
+        a.pixelFormat = MTLPixelFormatInvalid;
+        a.writeMask = MTLColorWriteMaskNone;
+        a.blendingState = MTL4BlendStateDisabled;
+      }
+      id<MTLRenderPipelineState> ps =
+          [comp newRenderPipelineStateBySpecializationWithDescriptor:sd pipeline:base_ps error:&err];
+      if (!ps) {
+        write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "MTL4 specialize PSO failed");
+        return 3;
+      }
+
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                    width:64
+                                                                                   height:64
+                                                                                mipmapped:NO];
+      td.textureType = MTLTextureType2DMultisample;
+      td.sampleCount = 4;
+      td.usage = MTLTextureUsageRenderTarget;
+      td.storageMode = MTLStorageModePrivate;
+      id<MTLTexture> dtex = [dev newTextureWithDescriptor:td];
+
+      id<MTLBuffer> outbuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+      std::memset([outbuf contents], 0, 256);
+      id<MTLBuffer> argbuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+      static_cast<uint64_t *>([argbuf contents])[0] = outbuf.gpuAddress;
+
+      id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+      id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+      [cb beginCommandBufferWithAllocator:alloc];
+
+      MTL4RenderPassDescriptor *rpd = [MTL4RenderPassDescriptor new];
+      rpd.renderTargetWidth = 64;
+      rpd.renderTargetHeight = 64;
+      rpd.defaultRasterSampleCount = 4;
+      rpd.depthAttachment.texture = dtex;
+      rpd.depthAttachment.loadAction = MTLLoadActionClear;
+      rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+      rpd.depthAttachment.clearDepth = 1.0;
+
+      MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+      atd.maxBufferBindCount = 4;
+      id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+      if (!at) {
+        write_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "MTL4 argument table failed");
+        return 3;
+      }
+      [at setAddress:argbuf.gpuAddress atIndex:0];
+
+      id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+      [enc setRenderPipelineState:ps];
+      [enc setArgumentTable:at atStages:MTLRenderStageFragment];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:48];
+      [enc endEncoding];
+      [cb endCommandBuffer];
+
+      dispatch_semaphore_t done_sem = dispatch_semaphore_create(0);
+      __block NSError *cb_err = nil;
+      MTL4CommitOptions *co = [MTL4CommitOptions new];
+      [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        cb_err = fb.error;
+        dispatch_semaphore_signal(done_sem);
+      }];
+      id<MTL4CommandBuffer> cbs[1] = {cb};
+      [q commit:cbs count:1 options:co];
+      if (dispatch_semaphore_wait(done_sem, dispatch_time(DISPATCH_TIME_NOW, 4LL * NSEC_PER_SEC)) != 0) {
+        std::fprintf(stderr, "MTL4 GPU run past 4 s: this process ends\n");
+        _exit(124);
+      }
+
+      const auto *op = static_cast<const uint32_t *>([outbuf contents]);
+      uint32_t written = 0;
+      for (int i = 0; i < 16; ++i) {
+        if (op[i] == 65535u) ++written;
+      }
+      if (out_written) *out_written = written;
+      if (cb_err != nil) {
+        write_err(err_buf, err_cap, cb_err.localizedDescription.UTF8String);
+        return 4;
+      }
+      return 0;
+    }
+#endif
+    write_err(err_buf, err_cap, "Metal 4 unavailable on this macOS");
+    return -1;
   }
 }
 

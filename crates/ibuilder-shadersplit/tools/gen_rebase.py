@@ -80,18 +80,8 @@ def mk_rt(seed, nentries=None):
     for _ in range(rr.pick([0, 1, 2])):
         i = rr.below(nreg); kind = rr.pick([-56, -56, 3])
         relocs.append(struct.pack('<QQQiIII', 16 * rr.below(sizes[i] // 16), rr.below(9), rr.below(9), kind, starts[i], rr.below(nreg) if kind < 0 else rr.below(len(code)), 0))
+    selectors = [rr.pick([0, 1, 0xffffffc8]) for _ in range(nreg)]
     b = bytearray(56)
-    def put_u32s(vals):
-        at = len(b); b.extend(b''.join(u32(v) for v in vals)); return at
-    starts_off, sizes_off = put_u32s(starts), put_u32s(sizes)
-    names_off = len(b); b.extend(bytes(4 * nreg))
-    sel_off = put_u32s([rr.pick([0, 1, 0xffffffc8]) for _ in range(nreg)])
-    ec_off = put_u32s(counts)
-    for i, n in enumerate(names):
-        struct.pack_into('<I', b, names_off + 4 * i, len(b)); b.extend(n.encode() + b'\0')
-    while len(b) % 8: b.append(0)
-    reloc_off = len(b); b.extend(b''.join(relocs))
-    while len(b) % 8: b.append(0)
     inner_off = len(b)
     w = W(b)
     w.take(lcg_fill(seed + 6, 16)); w.vector(b'fp', 1); w.align(8); w.take(lcg_fill(seed + 7, 0xc5)); w.vector(b'opts', 1); w.take(b'abc'); w.align(4); w.u32(1)
@@ -114,7 +104,21 @@ def mk_rt(seed, nentries=None):
     n = rr.pick([0, 1, 2]); w.count(n)
     for i in range(n): mk_resource(w, f'res{i}', rr)
     w.u8(1); w.align(4); w.u32(9); w.vector(b'end', 1)
-    struct.pack_into('<14I', b, 0, 0, 0, len(b) - inner_off, inner_off, nreg, starts_off, sizes_off, names_off, sel_off, len(relocs), reloc_off, len(counts), ec_off, 0)
+    inner_size = len(b) - inner_off
+    # the outer tables behind the inner block, as RTCore lays them out: a header whose tables start before it is taken for the form without region selectors
+    while len(b) % 8: b.append(0)
+    def put_u32s(vals):
+        at = len(b); b.extend(b''.join(u32(v) for v in vals)); return at
+    starts_off, sizes_off = put_u32s(starts), put_u32s(sizes)
+    names_off = len(b); b.extend(bytes(4 * nreg))
+    sel_off = put_u32s(selectors)
+    ec_off = put_u32s(counts)
+    for i, n in enumerate(names):
+        struct.pack_into('<I', b, names_off + 4 * i, len(b)); b.extend(n.encode() + b'\0')
+    while len(b) % 8: b.append(0)
+    reloc_off = len(b); b.extend(b''.join(relocs))
+    while len(b) % 8: b.append(0)
+    struct.pack_into('<14I', b, 0, 0, 0, inner_size, inner_off, nreg, starts_off, sizes_off, names_off, sel_off, len(relocs), reloc_off, len(counts), ec_off, 0)
     return rt_ctl(bytes(b), code), code
 
 def rt_ctl(meta, code, pmeta=0x68, ncode=None, stage=8):

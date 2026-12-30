@@ -1,4 +1,4 @@
-//! HFS0: the partition table of a `.xci`.  Same shape as PFS0 but with hashes and 0x40-byte entries,
+//! HFS0: the partition table of a `.xci`. Same shape as PFS0 but with hashes and 0x40-byte entries,
 //! and the partitions it names (`update`, `normal`, `secure`) each hold a PFS0 of NCAs.
 //!
 //! ```text
@@ -7,13 +7,10 @@
 //!                ... }
 //! ...  string table, then the data region the offsets count from
 //! ```
-//!
-//! Verified on synthetic images only: no `.xci` was available here.  What it does prove is that a
-//! partition chain is walked by extents and that a table which runs past its container is refused.
 
 #![deny(unsafe_code)]
 
-use crate::{Error, Pfs0};
+use crate::Error;
 
 pub const MAGIC: [u8; 4] = *b"HFS0";
 const HEADER: usize = 0x10;
@@ -49,10 +46,11 @@ impl Hfs0 {
             return Err(Error::CountTooLarge(count));
         }
         let table_len = HEADER + ENTRY * count as usize;
-        if header.len() < table_len {
+        // the string table too: a header cut inside it is short, not one whose names overflow
+        if header.len() < table_len.saturating_add(names_len) {
             return Err(Error::TooShort(header.len()));
         }
-        let names = header.get(table_len..table_len + names_len).unwrap_or(&[]);
+        let names = &header[table_len..table_len + names_len];
         // `base` (the table's own offset) and the string table's size are the file's words: a start past 2^64 is no start
         let data_start =
             base.checked_add((table_len + names_len) as u64)
@@ -128,45 +126,13 @@ pub fn secure_partition_name() -> &'static str {
     "secure"
 }
 
-impl Pfs0 {
-    /// Reads the PFS0 inside a partition of an already-parsed container.  Kept here so the two
-    /// tables (HFS0 then PFS0) read in one place.
-    pub fn inside(header: &[u8], file_len: u64) -> Result<Pfs0, Error> {
-        Pfs0::parse(header, file_len)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn build(parts: &[(&str, &[u8])]) -> Vec<u8> {
-        let names: Vec<u8> = parts
-            .iter()
-            .flat_map(|(n, _)| n.as_bytes().iter().copied().chain(std::iter::once(0)))
-            .collect();
-        let mut out = Vec::new();
-        out.extend_from_slice(b"HFS0");
-        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(names.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let mut data_offset = 0u64;
-        let mut name_offset = 0u32;
-        for (name, body) in parts {
-            out.extend_from_slice(&data_offset.to_le_bytes());
-            out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-            out.extend_from_slice(&name_offset.to_le_bytes());
-            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            out.extend_from_slice(&[0u8; 0x20]);
-            out.extend_from_slice(&[0u8; 0x08]); // entry is 0x40 bytes
-            data_offset += body.len() as u64;
-            name_offset += name.len() as u32 + 1;
-        }
-        out.extend_from_slice(&names);
-        for (_, body) in parts {
-            out.extend_from_slice(body);
-        }
-        out
+        let owned: Vec<_> = parts.iter().map(|(n, b)| (*n, b.to_vec())).collect();
+        crate::testgen::hfs0(&owned)
     }
 
     #[test]
@@ -224,6 +190,17 @@ mod tests {
             Hfs0::parse(&image, u64::MAX, u64::MAX - 4),
             Err(Error::DataOutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn a_header_cut_inside_its_string_table_is_too_short() {
+        let image = build(&[("update", &[1]), ("secure", &[2])]);
+        let names_end = HEADER + 2 * ENTRY + "update\0secure\0".len();
+        for cut in [HEADER + 2 * ENTRY, names_end - 1] {
+            let r = Hfs0::parse(&image[..cut], image.len() as u64, 0);
+            assert!(matches!(r, Err(Error::TooShort(n)) if n == cut), "{cut}");
+        }
+        assert!(Hfs0::parse(&image[..names_end], image.len() as u64, 0).is_ok());
     }
 
     #[test]

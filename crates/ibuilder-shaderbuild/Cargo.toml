@@ -19,6 +19,8 @@ f2-finish = []
 [dependencies]
 ibuilder-air = { path = "../ibuilder-air" }
 ibuilder-shader = { path = "../ibuilder-shader" }
+# the compressed text files of a library image (`library.rs`)
+ibuilder-libpack = { path = "../ibuilder-libpack" }
 # only `ibuilder_pipeline::stop`: the process-wide pause / cancel request that the build's workers read between shaders (the pipeline does not depend on this crate)
 ibuilder-pipeline = { path = "../ibuilder-pipeline" }
 rayon = { workspace = true }

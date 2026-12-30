@@ -1,0 +1,93 @@
+# iBuilderNX (Gemini) 2026-12-26: prefetch_on enables program-creation shader library prefetch when the packed b-<chain>.img is whole-mapped and sliced (measured ~1.6 KiB dirty phys_footprint per distinct metallib vs ~14.3 KiB copied), while staying off under DM_MSL_LIB_COPY=1 or loose files on iOS.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 77d4e93..e4d0bbe 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -35366,14 +35366,43 @@ static dispatch_queue_t progpf_queue(void) {
+ // with the drive idle and up to 4 s with it busy. A draw that comes before its library has loaded loads it itself, as before. DM_NVN_PREFETCH=0 turns it off
+ static _Atomic uint64_t g_progpf_loaded;
+ static _Atomic int g_progpf_on = -1;
+-// Default on only when shader libraries borrow reclaimable file mappings (macOS, or DM_MSL_LIB_COPY=0). When libraries
+-// are copied into malloc (iOS default, #2965), eager program-creation prefetch loads thousands of never-drawn shaders
+-// into permanent dirty memory (#3561); DM_NVN_PREFETCH=1/0 overrides explicitly.
++// Default on when shader libraries do not copy AIR into malloc: either individual file mappings are borrowed (macOS, or DM_MSL_LIB_COPY=0)
++// or the packed shader library image (b-<chain>.img) is mapped whole so libraries are dispatch_data subrange slices of it (iOS default;
++// measured ~1.6 KiB dirty phys_footprint per distinct library vs ~14.3 KiB copied). When libraries are copied into malloc (DM_MSL_LIB_COPY=1
++// or loose files on iOS, #2965), eager program-creation prefetch stays off (#3561); DM_NVN_PREFETCH=1/0 overrides explicitly.
++static int prefetch_allows_auto(int borrow, int copy_forced, int whole_state) {
++    return borrow || (!copy_forced && whole_state == 1);
++}
++static int msl_image_whole_ready_slot0(void) {
++    if (lib_copy_forced()) return 0;
++    int ws = atomic_load_explicit(&g_msl_img_whole_state, memory_order_acquire);
++    if (ws == 1) return 1;
++    if (ws == 2) return 0;
++    shmap_read_once();
++    msl_img_slot_t *sl = &g_msl_slots[0];
++    romfs_img *m = atomic_load_explicit(&sl->img, memory_order_acquire);
++    if (!m && g_msl_dir) {
++        pthread_mutex_lock(&sl->lock);
++        if (!(m = atomic_load_explicit(&sl->img, memory_order_acquire))) {
++            m = romfs_image_open_library([g_msl_dir stringByAppendingString:@".img"].fileSystemRepresentation);
++            if (m) atomic_store_explicit(&sl->img, m, memory_order_release);
++        }
++        pthread_mutex_unlock(&sl->lock);
++    }
++    if (!m) return 0;
++    return msl_image_whole_init_slot(0, m) == 1;
++}
+ static int prefetch_on(void) {
+     int v = atomic_load_explicit(&g_progpf_on, memory_order_relaxed);
+     if (v < 0) {
+         const char *e = getenv("DM_NVN_PREFETCH");
+-        v = e && *e ? strcmp(e, "0") != 0 : lib_borrow();
++        if (e && *e) {
++            v = strcmp(e, "0") != 0;
++        } else {
++            int borrow = lib_borrow(), copy_forced = lib_copy_forced();
++            int whole = (!borrow && !copy_forced && msl_image_whole_ready_slot0()) ? 1 : 0;
++            v = prefetch_allows_auto(borrow, copy_forced, whole);
++        }
+         int expected = -1;
+         if (atomic_compare_exchange_strong_explicit(&g_progpf_on, &expected, v, memory_order_relaxed, memory_order_relaxed)) {
+             if (!v && !(e && *e))
+diff --git a/dm/gfx/tests/t_shmap_warm.m b/dm/gfx/tests/t_shmap_warm.m
+index 3dcc70c..8119986 100644
+--- a/dm/gfx/tests/t_shmap_warm.m
++++ b/dm/gfx/tests/t_shmap_warm.m
+@@ -646,6 +646,35 @@ int main(void) { @autoreleasepool {
+     setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
+     EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
+     unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
++    // Whole-mapped shader library image (sliced, zero-copy) enables prefetch even without per-file borrow (the iOS default), unless copy mode is forced.
++    EXPECT_EQ("prefetch_allows_auto enables on sliced whole image without per-file borrow", 1, prefetch_allows_auto(0, 0, 1));
++    EXPECT_EQ("prefetch_allows_auto stays off when whole-map failed or loose files", 0, prefetch_allows_auto(0, 0, 2) | prefetch_allows_auto(0, 0, 0));
++    EXPECT_EQ("prefetch_allows_auto stays off when DM_MSL_LIB_COPY=1 forces copy", 0, prefetch_allows_auto(0, 1, 1));
++    EXPECT_EQ("prefetch_allows_auto enables when per-file borrow is active", 1, prefetch_allows_auto(1, 0, 0));
++    {
++        // Live whole-image probe on slot 0: maps b-<chain>.img and reports ready when copy is not forced, 0 when DM_MSL_LIB_COPY=1.
++        NSString *saved_dir = g_msl_dir;
++        msl_image_reset();
++        NSString *pf_dir = [dir stringByAppendingPathComponent:@"pf_whole"];
++        NSString *pf_img = [pf_dir stringByAppendingString:@".img"];
++        const char *txt = "ok\n"; const char *nm = "inputs.tsv";
++        uint64_t idx_off = 32 + strlen(txt), idx_sz = 2 * sizeof(img_ent) + strlen(nm);
++        NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)(idx_off + idx_sz)];
++        uint8_t *p = buf.mutableBytes; uint64_t hd[3] = {idx_off, idx_sz, 2};
++        memcpy(p, "DMROMFS1", 8); memcpy(p + 8, hd, sizeof hd); memcpy(p + 32, txt, strlen(txt));
++        img_ent e[2] = {{1, 1, 0, 0, 0, 0}, {32, strlen(txt), 0, (uint16_t)strlen(nm), 1, 0}};
++        memcpy(p + idx_off, e, sizeof e); memcpy(p + idx_off + sizeof e, nm, strlen(nm));
++        [buf writeToFile:pf_img atomically:YES];
++        g_msl_dir = pf_dir;
++        setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_copy_mode, -1);
++        EXPECT_EQ("msl_image_whole_ready_slot0 is 0 when DM_MSL_LIB_COPY=1", 0, msl_image_whole_ready_slot0());
++        unsetenv("DM_MSL_LIB_COPY"); atomic_store(&g_lib_copy_mode, -1); msl_image_reset();
++        EXPECT_EQ("msl_image_whole_ready_slot0 maps whole .img and returns 1", 1, msl_image_whole_ready_slot0());
++        EXPECT_EQ("slot 0 whole_state became 1", 1, atomic_load(&g_msl_img_whole_state));
++        msl_image_reset();
++        g_msl_dir = saved_dir;
++        atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
++    }
+ 
+     // Multi-program sibling NVN shader libraries (DM_PROGRAMS): primary keeps its own keys; sibling-only keys resolve from the sibling's
+     // folder or packed .img library, and sibling inputs.tsv / c1_full.tsv / cb_extent.tsv load lazily on first shader load without st_game false reds.

@@ -13,10 +13,11 @@
 //! ```text
 //! shaderbuild live  --entries <dir of <key>.ctl/<key>.code> --pack <pack dir> --derived <profile table dir> --game <id> --work <dir> --chain <chain> [--cas <dir>] [--engine ..] [--finisher ..]
 //! ```
+//! `--refused <folder of the learned shaders>`: the Metal text of shaders the pack holds as converted libraries, as when Metal refused them; the texts are written there.
 //! Prints the engine's progress lines to stderr, and at the end the report (wall time, shader counts, cache hits, tool time, peak RSS).
 use ibuilder_shaderbuild::build::{BuildEnv, BuildOptions, build};
 use ibuilder_shaderbuild::finish::{Finished, Finisher, MockFinisher, Partners, ReplayFinisher};
-use ibuilder_shaderbuild::live::{LiveEntry, live_translate};
+use ibuilder_shaderbuild::live::{LiveEntry, live_text, live_translate};
 use ibuilder_shaderbuild::tools::ProcessTools;
 use ibuilder_shaderbuild::tools::ShaderTools;
 use serde_json::Value;
@@ -330,25 +331,47 @@ fn main() {
                 }
             };
             let t = std::time::Instant::now();
-            match live_translate(
-                &entries,
-                &PathBuf::from(&pack),
-                &PathBuf::from(&derived),
-                &game,
-                &PathBuf::from(&work),
-                &chain,
-                &pt,
-                &make,
-                &log,
-                cas.as_deref(),
-                // as the library the translations join was built: its pack.txt row when it has one (a pipeline pack); a library this tool's
-                // `build` made has no pack.txt, and was built with `default_air_emit()`
-                if PathBuf::from(&pack).join("pack.txt").is_file() {
-                    ibuilder_pipeline::shaders::pack_air_emit(&PathBuf::from(&pack))
-                } else {
-                    ibuilder_shaderbuild::default_air_emit()
-                },
-            ) {
+            let refused = arg(&args, "--refused").map(PathBuf::from);
+            let made = match &refused {
+                Some(learned) => live_text(
+                    &entries,
+                    &PathBuf::from(&pack),
+                    &PathBuf::from(&derived),
+                    &game,
+                    &PathBuf::from(&work),
+                    &chain,
+                    &pt,
+                    &make,
+                    &log,
+                    cas.as_deref(),
+                    learned,
+                ),
+                None => live_translate(
+                    &entries,
+                    &PathBuf::from(&pack),
+                    &PathBuf::from(&derived),
+                    &game,
+                    &PathBuf::from(&work),
+                    &chain,
+                    &pt,
+                    &make,
+                    &log,
+                    cas.as_deref(),
+                    // as the library the translations join was built: its pack.txt row when it has one (a pipeline pack); a library this tool's
+                    // `build` made has no pack.txt, and was built with `default_air_emit()`
+                    if PathBuf::from(&pack).join("pack.txt").is_file() {
+                        ibuilder_pipeline::shaders::pack_air_emit(&PathBuf::from(&pack))
+                    } else {
+                        ibuilder_shaderbuild::default_air_emit()
+                    },
+                ),
+            };
+            if let (Some(dir), Ok(r)) = (&refused, &made) {
+                for (n, data) in &r.files {
+                    std::fs::write(dir.join(n), data).unwrap_or_else(|e| die(&format!("{n}: {e}")));
+                }
+            }
+            match made {
                 Ok(r) => eprintln!(
                     "LIVE {:.2} s: ok {:?} bad {:?} files {}",
                     t.elapsed().as_secs_f64(),

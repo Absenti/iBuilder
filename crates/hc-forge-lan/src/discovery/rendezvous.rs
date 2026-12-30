@@ -1,12 +1,9 @@
-//! Rendezvous file: a deliberately dumb fallback when multicast DNS is unavailable.
+//! Rendezvous file: a deliberately dumb fallback when multicast DNS is unavailable. **Not Bonjour,
+//! and it does not cross devices**: two devices on the same Wi-Fi do *not* discover each other
+//! through it.
 //!
 //! One TSV line per peer: `name<TAB>ip<TAB>port<TAB>version<TAB>caps<TAB>unix_time`. Advertising
 //! rewrites the file atomically (temp + rename); browsing drops lines older than the max age.
-//!
-//! **This is not Bonjour and does not cross devices.** It is a local file, useful for tests, CI, a
-//! single Mac running several builds, or a shared folder the user explicitly synchronizes. Two
-//! devices on the same Wi-Fi do *not* discover each other through it; for that, mDNS must work (or
-//! the user types `host:port`).
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -1,0 +1,71 @@
+# iBuilderNX (Claude) 2026-12-25: leaving the app during « Préparation des shaders » and coming back no longer abandons the preparation.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 1b86412..4186b1a 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -24306,13 +24306,16 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+         os_unfair_lock_unlock(&st->lock);
+     });
+     long last_done = warm_prog_done(prog), last_log_done = last_done;
+-    uint64_t last_progress = bp_now(), stop_t0 = 0, last_log_t = prog->t0;
++    uint64_t last_progress = bp_now(), last_poll = last_progress, stop_t0 = 0, last_log_t = prog->t0;
+     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
+         // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes), or past 1.5 s unconditionally
+         uint64_t now = bp_now(), el = now - prog->t0;
+         long done = warm_prog_done(prog);
+         double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
+-        if (done != last_done) { last_done = done; last_progress = now; }
++        // A turn of this loop waits 50 ms and blocks on nothing else: one that took over a second means the process itself was stopped, the workers with it (iOS suspends an app left for
++        // another one, and this clock runs on). That is no time the compiler stalled: the wait for a line starts over
++        if (done != last_done || now - last_poll > 1000000000ull) { last_done = done; last_progress = now; }
++        last_poll = now;
+         if (!prog->shown && el >= 500000000ull && (rest >= 3e8 || el >= 1500000000ull)) {
+             prog->shown = 1; last_log_t = now; last_log_done = done;
+             MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
+diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
+index a412902..404444c 100644
+--- a/dm/gfx/tests/t_pso_warm_stall.m
++++ b/dm/gfx/tests/t_pso_warm_stall.m
+@@ -68,6 +68,17 @@ static int build_fixtures(NSString *dir) {
+     return [manifest writeToFile:g_manifest atomically:YES encoding:NSUTF8StringEncoding error:nil];
+ }
+ 
++// The process is stopped for 4 s in the middle of the prepare step, as iOS stops an app left for another one: compiles of 0.5 s, and at the second one a shell that stops and resumes this process
++static void freeze_hook(long idx) {
++    static _Atomic int frozen;
++    if (idx == 1 && !atomic_exchange(&frozen, 1)) {
++        char cmd[128];
++        snprintf(cmd, sizeof cmd, "(sleep 0.1; kill -STOP %d; sleep 4; kill -CONT %d) >/dev/null 2>&1 &", getpid(), getpid());
++        if (system(cmd)) printf("FAIL the freeze could not be started\n");
++    }
++    usleep(500000);
++}
++
+ static int wait_inflight_zero(int timeout_ms) {
+     for (int i = 0; i < timeout_ms / 10; i++) {
+         if (atomic_load(&g_warm_detached_inflight) == 0) return 1;
+@@ -226,6 +237,24 @@ int main(void) {
+         dispatch_semaphore_signal(g_hook_release);
+         EXPECT("ser_gate: detached_inflight returns to 0", 1, wait_inflight_zero(1000));
+ 
++        // 7. A process stopped longer than the stall limit is no stalled compile: every line is still built before the first frame
++        reset_env();
++        setenv("DM_PSO_PREPARE_THREADS", "1", 1);
++        setenv("DM_PSO_PREPARE_STALL_MS", "1500", 1);
++        g_warm_task_hook = freeze_hook;
++        mtl_init();
++        g_msl_dir = g_dir; g_shmap = g_map;
++        log_since();
++        t0 = bp_now();
++        warm_start();
++        dt_ms = (bp_now() - t0) / 1000000ull;
++        EXPECT("stopped process: it was stopped during the step (over 5000 ms)", 1, dt_ms > 5000);
++        EXPECT("stopped process: detached == 0", 0, atomic_load(&g_warm_prepare_detached));
++        EXPECT("stopped process: all 4 lines done", 4, atomic_load(&g_warm_done));
++        NSString *l7 = log_since();
++        EXPECT_NOLOG("stopped process: no stall log", l7, "still stalled after");
++        EXPECT("stopped process: detached_inflight returns to 0", 1, wait_inflight_zero(3000));
++
+         g_warm_task_hook = NULL;
+         dm_gfx_teardown();
+         [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];

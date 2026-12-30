@@ -1,9 +1,9 @@
 import SwiftUI
 
 /// Settings card for Point 9 (Accessibilité):
-/// - One-handed mode and hold-to-toggle for physical controllers (`GCController`) and app menus.
+/// - One-handed mode and hold-to-toggle for physical controllers (`GCController`): in the game (`AccessibilityLogic.engineEnv`) and its menu.
 /// - Reduced motion option for in-game overlays.
-/// - Honest explanation of what depends on the host-rendered touch pad (`dm_front_pad_*`).
+/// - What they do not reach: the touch pad (`dm_front_pad_*`).
 struct AccessibilityCard: View {
     @State private var prefs = Self.loadPrefs()
 
@@ -30,7 +30,10 @@ struct AccessibilityCard: View {
                     }
                     .pickerStyle(.segmented)
                     .accessibilityLabel(Text("Mode une main pour manette physique"))
-                    .accessibilityHint(Text("Regroupe les gâchettes sur un côté de la manette physique."))
+                    Text("Main gauche : L2 envoie R1. Main droite : R2 envoie L1.")
+                        .font(Theme.body(11))
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider().overlay(Theme.line)
@@ -90,7 +93,7 @@ struct AccessibilityCard: View {
                 }
                 .tint(Theme.accent)
 
-                Text("Le jeu à une main et l'appui maintenu en interrupteur s'appliquent ici aux manettes physiques et à l'interface de l'app. Sur la manette tactile dessinée par le moteur (dm_front_pad_*), ils dépendent d'un support côté moteur.")
+                Text("Le mode une main et l'interrupteur s'appliquent aux manettes physiques, dans le jeu dès son prochain lancement. La manette tactile n'est pas concernée.")
                     .font(Theme.body(11))
                     .foregroundStyle(Theme.dim)
                     .fixedSize(horizontal: false, vertical: true)

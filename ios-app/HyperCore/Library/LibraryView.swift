@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// What a launch does about the run before it, once per process, from whichever library is shown first (the portrait one, or the iPhone's
 /// landscape console one): the verdict on a run iOS ended (`RunJournal.previousRun`), the build to resume, the flag doctor's test boot.
@@ -20,6 +19,11 @@ enum LaunchRecovery {
         if let line = await FlagDoctor.shared.afterLaunch(verdict: RunJournal.lastVerdict, library: library) {
             library.refresh()
             shelf.notice = line
+        }
+        // the engine stopped the game for want of room: a window says it, in place of the library's line
+        if let verdict, verdict.diskFull {
+            DiskRoom.tellStop(verdict) { shelf.settingsPage = "stockage"; shelf.requestedTab = "Réglages" }
+            return nil
         }
         return verdict.flatMap { $0.endedCleanly ? nil : $0 }
     }
@@ -43,10 +47,6 @@ struct LibraryView: View {
     @State private var sortMode: LibrarySort = LibrarySort(rawValue: UIPrefs.librarySort) ?? .recent
     @State private var previous: RunJournal.Verdict?
     @State private var showLastRunLog = false
-    @State private var copyChoice = false
-    @State private var pickFolder = false
-    @State private var folderSheet: FolderImportModel?
-    @State private var howTo = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.padLayout) private var pad
 
@@ -71,9 +71,9 @@ struct LibraryView: View {
         shelf.items(library: library, sources: sources, chain: chain, queue: queue).filter { !$0.isCompanion }
     }
     /// what the filter, the search and the sort keep of `all` (the shelf's items, computed ONCE per render by `body`: the shelf walks every
-    /// game, import and remote file)
-    private func filteredItems(_ all: [ShelfItem]) -> [ShelfItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// game, import and remote file); the iPad's library too (`PadLibrary`)
+    static func shown(_ all: [ShelfItem], filter: LibraryFilter, search: String, sort: LibrarySort) -> [ShelfItem] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = all.filter { item in
             let matchFilter: Bool = {
                 switch filter {
@@ -87,8 +87,9 @@ struct LibraryView: View {
             if q.isEmpty { return true }
             return item.name.localizedCaseInsensitiveContains(q)
                 || (item.titleId?.localizedCaseInsensitiveContains(q) ?? false)
+                || (item.game?.otherNames.contains { $0.localizedCaseInsensitiveContains(q) } ?? false)
         }
-        return Shelf.sort(filtered, by: sortMode)
+        return Shelf.sort(filtered, by: sort)
     }
 
     private var hasActiveFilterOrSearch: Bool {
@@ -99,7 +100,7 @@ struct LibraryView: View {
         let _ = shelf.prefsVersion
         let _ = remoteCovers.revision
         let allItems = items
-        let shown = filteredItems(allItems)
+        let shown = Self.shown(allItems, filter: filter, search: searchText, sort: sortMode)
         GeometryReader { geometry in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -146,7 +147,10 @@ struct LibraryView: View {
                     .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Theme.surface.opacity(0.96)))
                     .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Theme.line))
                     .padding(.horizontal, 16).padding(.bottom, 10)
-                    .onTapGesture { shelf.notice = nil }
+                    .onTapGesture {
+                        if notice == shelf.lastRunNotice { showLastRunLog = true }   // the landscape library's line, the phone turned since
+                        shelf.notice = nil
+                    }
                     .accessibilityIdentifier("library-notice")
             }
         }
@@ -165,26 +169,7 @@ struct LibraryView: View {
                 previous = v
             }
         }
-        .confirmationDialog("Cette installation ne permet pas l'ouverture sur place", isPresented: $copyChoice, titleVisibility: .visible) {
-            Button("Ouvrir le dossier Games (aucune copie)") { games.openInFiles() }
-            Button("Choisir un fichier (copie temporaire)") { presentPicker() }
-            Button("Annuler", role: .cancel) { }
-        } message: {
-            Text("Le sélecteur copiera le jeu dans l'app (espace libre : \(byteText(library.freeBytes))), puis le déplacera dans games. Déposer directement dans games ne copie rien.")
-        }
-        .alert("Ajouter depuis Fichiers", isPresented: $howTo) {
-            Button("Ouvrir Fichiers") { games.openInFiles() }
-            Button("Fermer", role: .cancel) {}
-        } message: {
-            Text("Dans Fichiers, touche longuement le jeu, Partager, iBuilderNX : il est ajouté là où il est, sans copie. Plusieurs fichiers (un jeu, sa mise à jour et ses DLC) peuvent être partagés ensemble.")
-        }
-        .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { result in
-            if case .success(let url) = result { folderSheet = FolderImportModel(folder: url) }
-        }
         .sheet(isPresented: $showLastRunLog) { BuildLogSheet().environmentObject(chain) }
-        .sheet(item: $folderSheet) { model in
-            FolderImportSheet(model: model).environmentObject(sources).environmentObject(library)
-        }
     }
 
     // MARK: Header
@@ -229,23 +214,7 @@ struct LibraryView: View {
                     .accessibilityHint(Text("Affiche ou masque la recherche et les filtres de la bibliothèque."))
                 }
 
-                Menu {
-                    Button { addFile() } label: { Label("Ajouter un fichier de jeu", systemImage: "doc.badge.plus") }
-                    if ImportMode.copyOnly {
-                        Button { howTo = true } label: { Label("Dossier indisponible avec cette signature : dépose dans Fichiers", systemImage: "folder.badge.questionmark") }
-                    } else {
-                        Button { pickFolder = true } label: { Label("Ajouter depuis un dossier sans copier", systemImage: "folder.badge.plus") }
-                    }
-                    Button { shelf.requestedTab = "Sources" } label: { Label("Depuis iCloud ou un NAS", systemImage: "icloud") }
-                    Button { howTo = true } label: { Label("Comment ajouter depuis Fichiers", systemImage: "square.and.arrow.up") }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(width: 40, height: 40)
-                        .background(Theme.deepAccent, in: Circle())
-                }
-                .accessibilityLabel("Ajouter un jeu")
+                AddGameMenu(size: 40)
 
                 if count > 0 {
                     Button {
@@ -293,19 +262,6 @@ struct LibraryView: View {
         }
     }
 
-    private func addFile() {
-        let signing = SigningInspector.current
-        if signing.hasMismatch || signing.isWildcard { copyChoice = true } else { presentPicker() }
-    }
-
-    private func presentPicker() {
-        PickerPresenter.shared.present { url in
-            library.registerPicked(url)
-            games.scan()
-            library.refresh()
-        } onCancel: { }
-    }
-
     private var searchAndFilters: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
@@ -327,56 +283,9 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Theme.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.line))
-            )
+            .cardSurface(radius: 12)
 
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    Menu {
-                        ForEach(LibrarySort.allCases) { m in
-                            Button {
-                                sortMode = m
-                                UIPrefs.librarySort = m.rawValue
-                            } label: {
-                                if sortMode == m {
-                                    Label(m.title, systemImage: "checkmark")
-                                } else {
-                                    Text(m.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(sortMode.title)
-                                .font(Theme.body(12, .semibold))
-                        }
-                        .foregroundStyle(Theme.text)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Theme.raised))
-                    }
-                    ForEach(LibraryFilter.allCases) { f in
-                        let on = filter == f
-                        Button {
-                            withAnimation(.snappy(duration: 0.18)) { filter = f }
-                        } label: {
-                            Text(f.title)
-                                .font(Theme.body(12, .semibold))
-                                .foregroundStyle(on ? Theme.onAccent : Theme.text.opacity(0.82))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Capsule().fill(on ? Theme.accent : Theme.surface))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .scrollIndicators(.hidden)
+            LibraryChips(filter: $filter.animation(.snappy(duration: 0.18)), sortMode: $sortMode)
         }
     }
 
@@ -419,13 +328,64 @@ struct LibraryView: View {
                 .foregroundStyle(Theme.muted)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
-            CapsuleButton(title: "Ajouter un jeu", symbol: "plus", height: 48) { shelf.requestedTab = "Build" }
+            CapsuleButton(title: "Ajouter un jeu", symbol: "plus", height: 48) { shelf.addFile(library: library) }
                 .frame(maxWidth: 240)
         }
         .padding(28)
         .frame(maxWidth: .infinity)
         .shellStitched(radius: 22)
         .padding(.top, 28)
+    }
+}
+
+/// The sort menu and the filters, on the phone and on the iPad.
+struct LibraryChips: View {
+    @Binding var filter: LibraryView.LibraryFilter
+    @Binding var sortMode: LibrarySort
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(LibrarySort.allCases) { m in
+                        Button {
+                            sortMode = m
+                            UIPrefs.librarySort = m.rawValue
+                        } label: {
+                            if sortMode == m {
+                                Label(m.title, systemImage: "checkmark")
+                            } else {
+                                Text(m.title)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(sortMode.title)
+                            .font(Theme.body(12, .semibold))
+                    }
+                    .foregroundStyle(Theme.text)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Theme.raised))
+                }
+                ForEach(LibraryView.LibraryFilter.allCases) { f in
+                    let on = filter == f
+                    Button { filter = f } label: {
+                        Text(f.title)
+                            .font(Theme.body(12, .semibold))
+                            .foregroundStyle(on ? Theme.onAccent : Theme.text.opacity(0.82))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(on ? Theme.accent : Theme.surface))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
     }
 }
 
@@ -474,6 +434,7 @@ extension ShelfItem {
         case .notBuilt: return staleReason == nil ? (String(localized: "Pas construit"), Theme.accent) : (String(localized: "À reconstruire"), Theme.warn)
         case .built:
             if updateAvailable { return (String(localized: "Mise à jour"), Theme.accent) }
+            if dlcToAdd { return (String(localized: "DLC à ajouter"), Theme.accent) }
             return previousEngineNote == nil ? (String(localized: "Prêt"), Theme.ok) : (String(localized: "Prêt · moteur précédent"), Theme.ok)
         }
     }
@@ -489,13 +450,31 @@ extension ShelfItem {
         switch state {
         case .cloudOnly: parts.append(whereText ?? String(localized: "dans le cloud"))
         case .downloading: if let t = progressText { parts = [whereText ?? "", t] }
-        default: parts.append(staleReason ?? state.word)
+        default: parts.append(staleReason ?? (dlcToAdd && state == .built ? String(localized: "reconstruis pour ajouter le DLC") : state.word))
         }
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
 // MARK: - Buttons of a state
+
+/// The label of the main button of the game's page, and of the landscape library.
+struct CTALabel: View {
+    let title: LocalizedStringKey
+    let symbol: String
+    var font: CGFloat = 16
+    var height: CGFloat = 50
+    let ink: Color
+    let fill: Color
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(Theme.display(font, .bold))
+            .foregroundStyle(ink)
+            .frame(maxWidth: .infinity).frame(height: height)
+            .background(Capsule().fill(fill))
+    }
+}
 
 struct StateButtons: View {
     let item: ShelfItem
@@ -519,7 +498,7 @@ struct StateButtons: View {
                     if let r = item.remote { sources.download(r) }
                 }
             case .downloading:
-                let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+                let canCancel = sources.downloads[item.remote?.id ?? ""] != nil
                 let canPause = item.remote.map(sources.canPause) ?? false
                 let isPausing = item.remote.map(sources.isPausing) ?? false
                 if canPause || isPausing {
@@ -578,13 +557,10 @@ struct ItemMenu: View {
             if let tid = item.game?.id ?? item.titleId, !tid.isEmpty {
                 Menu {
                     Button { GameSettingsFile.applyBuiltInPreset("standard", to: tid); shelf.flashNotice(String(localized: "Profil Standard appliqué.")) } label: { Text("Standard") }
-                    Button { GameSettingsFile.applyBuiltInPreset("memory", to: tid); shelf.flashNotice(String(localized: "Profil Mémoire appliqué.")) } label: { Text("Mémoire") }
-                    Button { GameSettingsFile.applyBuiltInPreset("performance_8gb", to: tid); shelf.flashNotice(String(localized: "Profil Éco 8 Go appliqué.")) } label: { Text("Éco 8 Go") }
+                    Button { GameSettingsFile.applyBuiltInPreset("memory", to: tid); shelf.flashNotice(String(localized: "Profil Éco / Mémoire appliqué.")) } label: { Text("Éco / Mémoire") }
                     if GameSettingsFile.supports40(tid) {
                         Button { GameSettingsFile.applyBuiltInPreset("quality_40", to: tid); shelf.flashNotice(String(localized: "Profil Fluide 40 appliqué.")) } label: { Text("Fluide 40") }
                     }
-                    Button { GameSettingsFile.applyBuiltInPreset("coolboost", to: tid); shelf.flashNotice(String(localized: "Profil CoolBoost appliqué.")) } label: { Text("CoolBoost") }
-                    Button { GameSettingsFile.applyBuiltInPreset("turbo_fps", to: tid); shelf.flashNotice(String(localized: "Profil Turbo FPS appliqué.")) } label: { Text("Turbo FPS") }
                     let customs = CustomProfilesStore.load(from: GameSettingsFile.customProfilesURL)
                     if !customs.isEmpty {
                         Divider()
@@ -1015,7 +991,7 @@ struct CoverFlowStage: View {
             .buttonStyle(.plain)
 
         case .downloading:
-            let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+            let canCancel = sources.downloads[item.remote?.id ?? ""] != nil
             let canPause = item.remote.map(sources.canPause) ?? false
             let isPausing = item.remote.map(sources.isPausing) ?? false
             HStack(spacing: 10) {
@@ -1080,7 +1056,6 @@ struct GridView: View {
         LazyVGrid(columns: columns, spacing: 20) {
             ForEach(items) { item in
                 card(item)
-                    .onTapGesture { shelf.sheet = item }
                     .contextMenu { ItemMenu(item: item) }
             }
         }
@@ -1088,55 +1063,66 @@ struct GridView: View {
 
     private func card(_ item: ShelfItem) -> some View {
         let isFav = UIPrefs.isFavorite(item.favoriteKey)
+        let meta = gridMeta(item)
         return VStack(alignment: .leading, spacing: 8) {
-            CoverView(
-                name: item.name,
-                icon: item.icon,
-                cloud: item.state == .cloudOnly || item.state == .downloading,
-                radius: 20,
-                initialsSize: 44
-            )
-            .aspectRatio(1, contentMode: .fit)
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.line))
-            .overlay(alignment: .topLeading) {
-                if isFav {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.warn)
-                        .padding(5)
-                        .background(Circle().fill(Color.black.opacity(0.75)))
-                        .padding(8)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if item.state == .cloudOnly || item.state == .downloading {
-                    Image(systemName: "icloud")
-                        .font(.system(size: 12, weight: .semibold))
+            Button { shelf.sheet = item } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    CoverView(
+                        name: item.name,
+                        icon: item.icon,
+                        cloud: item.state == .cloudOnly || item.state == .downloading,
+                        radius: 20,
+                        initialsSize: 44
+                    )
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.line))
+                    .overlay(alignment: .topLeading) {
+                        if isFav {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Theme.warn)
+                                .padding(5)
+                                .background(Circle().fill(Color.black.opacity(0.75)))
+                                .padding(8)
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if item.state == .cloudOnly || item.state == .downloading {
+                            Image(systemName: "icloud")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+                                .frame(width: 26, height: 26)
+                                .background(Circle().fill(Color.black.opacity(0.72)))
+                                .padding(8)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if item.state == .building || item.state == .downloading {
+                            ProgressBar(value: item.progress, height: 4)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 10)
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.4), radius: 10, y: 5)
+
+                    Text(item.name)
+                        .font(Theme.display(14, .bold))
                         .foregroundStyle(Theme.text)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.black.opacity(0.72)))
-                        .padding(8)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if item.state == .building || item.state == .downloading {
-                    ProgressBar(value: item.progress, height: 4)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 10)
-                }
-            }
-            .shadow(color: .black.opacity(0.4), radius: 10, y: 5)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
 
-            Text(item.name)
-                .font(Theme.display(14, .bold))
-                .foregroundStyle(Theme.text)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-
-            Text(gridMeta(item))
-                .font(Theme.body(11))
-                .foregroundStyle(item.state == .downloading || item.state == .building ? Theme.accent : Theme.muted)
-                .lineLimit(1)
+                    Text(meta)
+                        .font(Theme.body(11))
+                        .foregroundStyle(item.state == .downloading || item.state == .building ? Theme.accent : Theme.muted)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(item.name)
+            .accessibilityValue(meta)
+            .accessibilityAddTraits(.isButton)
 
             gridButtons(item)
         }
@@ -1172,7 +1158,7 @@ struct GridView: View {
             let paused = item.remote.map(sources.isPaused) ?? false
             CapsuleButton(title: paused ? "Reprendre" : "Télécharger", symbol: paused ? "play.fill" : "icloud.and.arrow.down", height: 36, font: 13) { if let r = item.remote { sources.download(r) } }
         case .downloading:
-            let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+            let canCancel = sources.downloads[item.remote?.id ?? ""] != nil
             let canPause = item.remote.map(sources.canPause) ?? false
             let isPausing = item.remote.map(sources.isPausing) ?? false
             if canPause || isPausing {
@@ -1208,6 +1194,11 @@ struct PreparingBanner: View {
             Text("\(made) ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoute le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
                 .onTapGesture { games.clearPreparingNotice() }
+        }
+        // on its own, not in the chain above: an archive can leave this line and lead to the notice of a .ncz it held
+        if let others = games.othersNotice {
+            Text(others).font(Theme.body(12)).foregroundStyle(Theme.muted)
+                .onTapGesture { games.clearOthersNotice() }
         }
     }
 }

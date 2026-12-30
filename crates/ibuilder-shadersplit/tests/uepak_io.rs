@@ -2,6 +2,7 @@
 //! library that needs Oodle, and a pak whose AES key main does not hold, end the split as an unsupported container (with the reason). The games themselves are compared with the
 //! Python in tests/games.rs (ue-io-lib, ue-io-bundles, ue-aes-window, ue-aes-code: tools/gen_uepak_io.py).
 
+use crate::common::copy_dir;
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitError, SplitOptions, split};
 use std::path::{Path, PathBuf};
 
@@ -9,19 +10,6 @@ fn game(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data/games")
         .join(name)
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let t = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
-            copy_dir(&e.path(), &t);
-        } else {
-            std::fs::copy(e.path(), &t).unwrap();
-        }
-    }
 }
 
 /// a copy of a game, changed by `edit`, split
@@ -103,4 +91,56 @@ fn aes_256_ecb_and_the_test_key() {
     let d = ibuilder_shadersplit::aes::decrypt(&key, &[0u8; 32]).unwrap();
     assert_eq!(d.len(), 32);
     assert_eq!(d[..16], d[16..]);
+}
+
+/// The labels of the shaders a split wrote (its map names the source of each), the game `base` with `dlc` as its add-on.
+fn split_with_dlc(base: &str, dlc: &Path, tag: &str) -> (usize, Vec<String>) {
+    let w = std::env::temp_dir().join(format!("ibuilder-uepak-dlc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&w);
+    let g = game(base);
+    let (romfs, main, prof) = (g.join("RomFS"), g.join("main"), g.join("profile"));
+    let (pkg, tables) = (w.join("out/pkg"), w.join("out/tables"));
+    let mut o = SplitOptions::single(&romfs, &main, &pkg, &tables, &prof, "0100TESTTEST0000");
+    o.dlc = vec![dlc];
+    let log = std::sync::Mutex::new(Vec::new());
+    let r = split(&o, &Ruzstd, &NoGate, &|l| {
+        log.lock().unwrap().push(l.to_string())
+    })
+    .expect("the split");
+    let _ = std::fs::remove_dir_all(&w);
+    (r.shaders, log.into_inner().unwrap())
+}
+
+/// An add-on's own Unreal shader archives (IoStore library, `.ushaderbytecode` in a pak) are read, as the game's are: they were passed over without a word.
+#[test]
+fn the_shader_archives_of_an_add_on_are_read() {
+    let empty =
+        std::env::temp_dir().join(format!("ibuilder-uepak-dlc-empty-{}", std::process::id()));
+    std::fs::create_dir_all(empty.join("romfs")).unwrap();
+    let (alone, _) = split_with_dlc("ue-v8-kakarot", &empty.join("romfs"), "none");
+    let (io, _) = split_with_dlc("ue-v8-kakarot", &game("ue-io-lib").join("RomFS"), "io");
+    assert_eq!(io, alone + 6, "the six of the add-on's IoStore library");
+    let (pak, _) = split_with_dlc("ue-v8-kakarot", &game("ue-v11").join("RomFS"), "pak");
+    assert_eq!(pak, alone + 7, "five inline, two in the archive");
+    let _ = std::fs::remove_dir_all(&empty);
+}
+
+/// One that cannot be read costs the add-on's shaders, not the build.
+#[test]
+fn an_add_on_whose_archives_cannot_be_read_does_not_end_the_split() {
+    let w = std::env::temp_dir().join(format!("ibuilder-uepak-addon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&w);
+    copy_dir(&game("ue-io-lib").join("RomFS"), &w);
+    let p = w.join("Game/Content/Paks/Game-Switch_0_P.utoc");
+    let mut b = std::fs::read(&p).unwrap();
+    b[144 + 24 + 20 + 11] = 3; // Oodle, which this split cannot decode
+    std::fs::write(&p, &b).unwrap();
+    let (n, log) = split_with_dlc("ue-v8-kakarot", &w, "bad");
+    assert!(n > 0);
+    assert!(
+        log.iter()
+            .any(|l| l.contains("[RED] aoc/") && l.contains("left out") && l.contains("Oodle")),
+        "{log:?}"
+    );
+    let _ = std::fs::remove_dir_all(&w);
 }

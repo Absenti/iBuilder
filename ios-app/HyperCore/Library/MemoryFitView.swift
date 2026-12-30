@@ -56,11 +56,7 @@ struct MemoryFitView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Theme.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.line))
-            )
+            .cardSurface()
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("game-memory-fit")
         }

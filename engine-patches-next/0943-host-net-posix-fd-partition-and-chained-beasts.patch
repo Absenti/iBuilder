@@ -1,0 +1,1023 @@
+# 0943-host-net-posix-fd-partition-and-chained-beasts
+#
+# Upstream: eda38e796 (seedds/nxnative, MIT)
+#
+# Add Chained Beasts (0100B04026946000) game profile and fix POSIX socket
+# descriptor partitioning and offline Linux errno alignment:
+# - Partition descriptors above nnmusl's 0..63 range (DM_LOCAL_FD_BASE = 64..127
+#   offline, DM_NET_FD_BASE = 128..1023 in network mode).
+# - Route POSIX close/fcntl/read/write for open host descriptors to dm_sk_*
+#   (using dm_net_is_open in network mode) and forward non-socket descriptors to
+#   SDK nnmusl via guest_sym.
+# - Sync *__errno_location() offline as well as in network mode and align offline
+#   errno constants to Horizon Linux errno numbers.
+#
+# Deviations from upstream (iBuilderNX teardown invariants):
+# - Preserved dm_teardown_is_parking() guards in sk_guest_errno, efd_read,
+#   dm_sk_recvfrom, sk_poll_local, and added guards in h_libc_{Close,Fcntl,Read,Write}.
+# - Replaced un-resettable pthread_once g_guest_errno and function-local orig
+#   caches with file-scope atomic slots cleared in dm_net_teardown() so a game
+#   switch in the same iOS process never calls unmapped guest symbols.
+# - pso_manifest.tsv.gz excluded from moteur/ tree per PLAN.md; docs/agents/game-patches.md
+#   untouched due to pre-existing base-0899 mem_alias_holes key in docs_patches.py.
+#
+# Tests:
+# - BEFORE: t_net_resolve with updated offline ENETDOWN=100 FAILED (56 checks, 4 failed, rc=1).
+# - AFTER (ASan/UBSan): t_net_eventfd OK, t_net_loopback OK, t_net 145/145,
+#   t_net --online 131/131, t_net_resolve 56/56, t_net_teardown offline (2 waits)
+#   and online (6 waits) OK, t_profile_runtime OK.
+# - AFTER (TSan): t_net_eventfd, t_net_loopback, t_net 145/145, t_net --online
+#   131/131, t_net_resolve 56/56 all PASS.
+
+diff --git a/dm/games/0100B04026946000/README.md b/dm/games/0100B04026946000/README.md
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0100B04026946000/README.md
+@@ -0,0 +1,48 @@
++# Chained Beasts (`0100B04026946000`)
++
++The [profile](game.tsv) registers Switch update `1.2.0` (`v393216`) over the base NSP (`v0`). It uses Unity `6000.3.21f1` IL2CPP, FMOD, UnityTransport (`baselib_Socket`), Nintendo SDK `22.2.8`, and NVN. `subsdk0` is `NintendoSDK_movie`.
++
++## What it needs
++
++- **Address space**: the NPDM declares 16 MiB of system resource (virtual address memory) and `main` never sets a fixed heap. On the compact unentitled iOS alias layout (`0x118000000`, `4.375 GiB`), live tutorial arena gameplay peaks at alias `+2.76 GiB` (`1.62 GiB` headroom), so no `stdalloc_cap` is needed. (During `main` rewrite, the Unity bucket-allocator matcher notes that Unity 6000.3 passes `"ALLOC_BUCKET"` in `x0` rather than `x1` and leaves the reservation untouched, which is harmless here.)
++- **Near-zero depth (`depth_mode zero`)**: the game sets NVN `near = 0` (`nvnDeviceSetDepthMode`), so offline pipeline bases are built for `main0_z` vertex entries.
++- **60 fps target (`fps_target 60`)**: the game runs at present interval 2 (30 fps) on Switch. The shared Unity internal-call matcher (`unity_fps.py`) locates `Application.targetFrameRate` (`main+0x91943a0`), `QualitySettings.vSyncCount` (`[[main+0x9440898]+0x20] + [[main+0x9440898]+0x64] * 0x108 + 0x88`, level 0 `2 → 1`), the NVN vSyncCount (`main+0x91990a8`), and the NVN fresh-stamp vblank period (`main+0x91990b4`, `0.03333 s → one vblank`) for locked 60 fps (`DM_FPS_TARGET=0` restores native 30 fps).
++- **No game-specific code patches**: no `patches.py` or host overrides are needed.
++
++## Found on this game
++
++- [POSIX `close`, `fcntl`, `read`, `write` on host sockets and offline Linux `errno`](../../../docs/reference/services.md#posix-close-fcntl-read-write-on-host-sockets-and-offline-linux-errno): Unity 6's `baselib_Socket` (`UnityTransport`) opens a loopback UDP socket for solo play and calls POSIX `fcntl(F_GETFL)` / `close()` through `nnmusl` while reading `*__errno_location()` with Horizon's Linux errno numbers. Routing open host socket descriptors in `close`/`fcntl`/`read`/`write` to `dm_sk_*`, moving offline descriptors to `64..127` (disjoint from `nnmusl` `0..63`), and unifying offline `*__errno_location()` + Linux errno numbers unblocked `PLAY → SOLO` into the tutorial arena.
++
++## Shaders
++
++`shader_split.py` extracted 4,452 unique shader stages (947 compute, 1 geometry, 1,754 pixel, 1,750 vertex; 4,441 from `Data/` and 11 GLSLC outputs from `main`) and 1,747 variation pairs (+ 3 cover pairs). On 2026-12-23 with Apple Metal `32023.928` (`metalfe-32023.928.1`) and shader chain `639cc368a284`, `dmsh_build.py` compiled all 4,452 of 4,452 Mac shader libraries with zero failures, zero undecoded bindings, and zero unfillable driver-bank reads (`3,817` uniform extent rows in `cb_extent.tsv`, `495` in `c1_full.tsv`). Pipeline prebuild archived 1,734 bases from the 1,747 variation pairs (13 left to draws, 0 failed) and all 55 seed lines. [pso_manifest.tsv.gz](pso_manifest.tsv.gz) holds 67 render pipeline lines (25 existing inbox captures from `1.0.1` plus 42 captured across menus and the tutorial arena on Mac).
++
++## Mac validation
++
++Tested on 2026-12-23 on an Apple M6 (`Mac18,5`, 16 GB, macOS `27.3` build `26C62`, Xcode `27.3` build `27C47`, `1920 × 1080` swapchain) with `DM_WINDOW=1 DM_AUDIO=1 DM_SHOW_FPS=1` on the compact unentitled iOS layout (`DM_ALIAS_SIZE=0x118000000 DM_KEEP_ALIAS_CUTS=1`) at both stock 30 fps (`DM_FPS_TARGET=0`, 50 s) and 60 fps (`DM_FPS_TARGET=60`, 50 s + 25 s fresh-save boot):
++
++- Fresh-save boot mounted transactional save data (`ChainedBeasts:` → `PlayerPrefs`, `SaveData`, `SaveDataPrivate`, `Settings`), committed 4 times cleanly, and played the `NintendoSDK_movie` VP8 (`1920 × 1080`, 24 fps) + Vorbis (`48 kHz` stereo) opening cinematic with subtitles.
++- Reloading the save booted to the main menu, entered `PLAY → SOLO → FIGHT` (Armoured Rhino character select), loaded the live 3D tutorial arena, responded to left-stick movement (`LUp~1.0`), stretched the anchor chain, and triggered the next tutorial prompt (`First, press X to pick up a shield.`).
++- Zero `[RED]` lines, zero `UNIMPL` calls, zero missing shaders (`DM_NVN_SHDUMP` empty), and zero crashes or freezes across all runs.
++- Stereo 48 kHz audio ran with `0` underruns (`0.0 ms` zero-padded) across all 8,000 callbacks at 30 fps and across steady callbacks 2,001–8,000 at 60 fps (7 startup underruns / `32.3 ms` during initial boot load).
++- Resident memory settled at `2,777 MB` (`481 MB` GPU allocated) at frame 2,400 and held flat at `2,774 MB` at frame 2,700.
++
++On the Mac keyboard (`J` = A, `K` = B, `I` = X, arrows / WASD = left stick), skip or watch the intro movie on first launch, then press `J` on `PLAY`, `J` on `SOLO`, and `J` on `FIGHT` to enter the tutorial arena.
++
++## Frame rate
++
++Chained Beasts natively paces at 30 fps (`present interval 2`). With `fps_target 60`, the host updates Unity's `QualitySettings.vSyncCount` and NVN vblank wait from 2 vblanks to 1 ([Unity's frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)). Identical timed `1.0 s` left-stick walks (`LUp~1.0`) in the tutorial arena produced matching character displacement and chain position at 30 fps (`f1120`) and 60 fps (`f2240`), confirming `1.0×` game speed.
++
++Measured on the Apple M6 Mac window (`1920 × 1080` swapchain, compact alias layout, 300-frame windows):
++
++| Mode & Scene | Game FPS | Frame time p50 / p95 | GPU p50 / p95 | CPU (1 core = 100%) / Energy |
++|---|---:|---:|---:|---:|
++| Stock 30 fps — Menus (frames 300–600) | 29.3 | 33.33 / 33.57 ms | 1.14 / 5.87 ms | 25% / 0.26 W |
++| Stock 30 fps — Tutorial arena (frames 900–1,200) | 29.7 | 33.34 / 33.72 ms | 5.73 / 7.89 ms | 29% / 0.37 W |
++| 60 fps target (`compact alias`) — Menus (frames 600–900) | 59.8 | 16.66 / 16.79 ms | 1.10 / 1.43 ms | 31% / 0.08 W |
++| 60 fps target (`compact alias`) — Tutorial arena (frames 2,100–2,700) | 59.2–59.8 | 16.66–16.67 / 16.93–17.01 ms | 6.61–7.96 / 8.57–9.42 ms | 34% / 0.66–0.67 W |
++
++## Open
++
++- Final Mac app (`--platform mac-app`) and iOS IPA (`--platform ios`) builds were skipped.
++- Base-only (`v0`), later arena waves and combat, local co-op / online lobby modes, and iOS device runtime remain unverified.
+diff --git a/dm/games/0100B04026946000/game.tsv b/dm/games/0100B04026946000/game.tsv
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0100B04026946000/game.tsv
+@@ -0,0 +1,46 @@
++# Chained Beasts (Switch, base v0 + update 1.2.0 = v393216)
++# Unity 6000.3.21f1 IL2CPP with FMOD and UnityTransport, Nintendo SDK 22.2.8 and NVN.
++# Format: see dm/games/README.md
++
++# ---- Identity ----
++title_id	0100B04026946000
++program_id	0100B04026946000
++
++# ---- App ----
++name	Chained Beasts
++ipa	ChainedBeasts.ipa
++app_category	public.app-category.action-games
++
++# ---- Versions ----
++build	v393216	1.2.0	main=bfbd6b2b5057ddff56775a861d61dc31	subsdk0=f8d104d0506dd81b8ded236fe0f9e9f2	sdk=7c061c742df3aab3f0d5522ea5cb89a2
++package	v393216
++shader_versions	v393216
++
++# ---- Files ----
++# Load order from the imports. subsdk0 is NintendoSDK_movie.
++modules	main subsdk0 sdk
++romfs_marker	Data/StreamingAssets/aa/Switch/networkprefabs_assets_all.bundle
++zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
++
++# ---- Memory ----
++# The NPDM declares 16 MiB of system resource (virtual address memory) and main never sets a heap.
++# Compact iOS alias layout (4.375 GiB) peaks at +2.76 GiB in tutorial arena gameplay, leaving 1.62 GiB headroom.
++mem_reserve	0x140000000
++mem_alias	0x118000000
++mem_stack	0x10000000
++app_pool	0xCD500000
++sys_resource	0x1000000
++
++# ---- Shader split ----
++shader_groups	/Data/=data
++shader_note	Chained Beasts shaders
++
++# ---- Graphics ----
++# The game sets NVN near = 0. Build offline pipeline bases for that mode.
++depth_mode	zero
++
++# ---- Frame rate ----
++# Native Switch present interval is 2 (30 fps). The Unity internal-call matcher finds
++# Application.targetFrameRate, QualitySettings.vSyncCount (2 -> 1), and the NVN vblank wait
++# for locked 60 fps at 1.0x game speed.
++fps_target	60
+diff --git a/dm/games/README.md b/dm/games/README.md
+--- a/dm/games/README.md
++++ b/dm/games/README.md
+@@ -153,6 +153,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
+ | [Catherine: Full Body](0100BF00112C0000/README.md) | `0100BF00112C0000` | 1.0.1a | 8.2.1 | Atlus GFD (CRI middleware) | NVN | <!-- frame-rate-note --> [60 fps mode](0100BF00112C0000/README.md#frame-rate) |
+ | [Cave Story+](0100B7D0022EE000/README.md) | `0100B7D0022EE000` | 1.3 | 11.4.3 | Native C++, GLSLC, NintendoSDK_movie | NVN | — |
+ | [Celeste](01002B30028F6000/README.md) | `01002B30028F6000` | 1.4.1.1 | 15.3.2 | MonoGame (C# → C++ by BRUTE) | NVN | — |
++| [Chained Beasts](0100B04026946000/README.md) | `0100B04026946000` | 1.2.0 (Mac tutorial arena verified) | 22.2.8 | Unity 6000.3.21f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](0100B04026946000/README.md#frame-rate) |
+ | [Chained Echoes](0100C510166F0000/README.md) | `0100C510166F0000` | 1.1.1 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, NintendoSDK_movie | NVN | — |
+ | [Chicory: A Colorful Tale](0100DEC01622A000/README.md) | `0100DEC01622A000` | 1.0.4 (Mac opening verified) | 13.3.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
+ | [Child of Light Ultimate Edition + Valiant Hearts: The Great War](01006C70146A2000/README.md) | `01006C70146A2000` | 1.0 (both openings verified on Mac) | 10.4.1 / 5.4.0 | Unity selector, UbiArt Framework | NVN | — |
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -89,36 +89,40 @@ HLE_FORCE("nnsslInitializeWithConcurrencyLimit", "offline ssl initialization ref
+ HLE_FORCE("nnsslFinalize", "releases an offline ssl initialization reference", Result, h_ssl_Finalize, void) { return ssl_finalize(); }
+ 
+ // ---------- BSD service: local UDP/EventFd work offline; remote networking stays unavailable ----------
+-// Local transports are used even by offline games: RakNet sends a startup datagram to itself in Divinity: Original Sin 2. No host socket is opened. Descriptors belong to
+-// this service, not Darwin's fd table, and stay small enough for games' fd_set arrays. Address/flag/error constants below are the Horizon/FreeBSD ABI (libnx's BSD service passes
+-// these structures/flags unchanged; FreeBSD11 sys/socket.h and netinet/in.h). IPv4 payloads retain packet boundaries; the per-endpoint queue holds at most256 packets/1MiB.
+-#define SK_ENETDOWN 50
++// Local transports are used even by offline games: RakNet sends a startup datagram to itself in Divinity: Original Sin 2, and Unity 6's baselib_Socket / UnityTransport uses
++// loopback UDP for solo play in Chained Beasts. No host socket is opened. Descriptors belong to this service, not Darwin's fd table, start at DM_LOCAL_FD_BASE (64..127) so
++// they never collide with nnmusl stdio (0..2) or regular files, and stay inside 1024-bit fd_set arrays. Address and flag layouts follow Horizon's BSD ABI, while errno numbers
++// are Horizon's Linux errno numbers (matching sdk's nn::socket::detail::GetLastError / GetLastErrno reading *__errno_location() directly, and hle_net_backend.c).
++// IPv4 payloads retain packet boundaries; the per-endpoint queue holds at most 256 packets / 1 MiB.
++#define SK_ENETDOWN 100
+ static __thread int t_skerr = SK_ENETDOWN;
+-// The game's own errno, in network mode. On Horizon nn::socket's errno is the C library's: detail::SetLastErrno and GetLastErrno write and read *__errno_location(), and code
+-// such as gRPC's reads errno itself. Super Mario Bros. Wonder 1.2.1's gRPC sets 97 (EAFNOSUPPORT) when it falls back from IPv6 (main+0xb61480), then reads errno after its
+-// non-blocking connect (main+0xb61e38, tcp_client_posix.cc:299): with only the host's copy set, it took that connect's EINPROGRESS for the stale 97 and gave the address up.
+-// Routing dm_sk_errno and dm_sk_set_errno through *__errno_location() keeps every socket hook (including GetLastError / GetLastErrno / SetLastErrno and resolver cuts) in sync
+-// without per-hook wrappers. Offline nothing changes; a game without __errno_location keeps the host's copy only. Never call while holding a host mutex.
+-static int *(*g_guest_errno)(void);
+-static _Atomic int g_guest_errno_ready;
+-static pthread_once_t g_guest_errno_once = PTHREAD_ONCE_INIT;
+-static void sk_find_guest_errno(void) {
+-    g_guest_errno = (int *(*)(void))guest_sym("__errno_location");
+-    atomic_store_explicit(&g_guest_errno_ready, 1, memory_order_release);
++// The game's own errno, in both offline and network modes. On Horizon nn::socket's errno is the C library's: detail::GetLastError / GetLastErrno / SetLastErrno read and write
++// *__errno_location(), and code such as gRPC (Super Mario Bros. Wonder) and Unity 6's baselib_Socket (Chained Beasts) reads errno directly after POSIX socket calls.
++// Routing dm_sk_errno and dm_sk_set_errno through *__errno_location() keeps every socket hook in sync without per-hook wrappers; a game or unit test without __errno_location
++// keeps the host's copy only. Never call while holding a host mutex.
++// iBuilderNX: all cached guest symbol pointers (including __errno_location and SDK POSIX close/fcntl/read/write) live in resettable atomic slots cleared in dm_net_teardown().
++static _Atomic uintptr_t g_guest_errno_slot, g_orig_close, g_orig_fcntl, g_orig_read, g_orig_write;
++static void *sk_orig_sym(_Atomic uintptr_t *slot, const char *name) {
++    uintptr_t p = atomic_load_explicit(slot, memory_order_acquire);
++    if (!p) {
++        void *sym = guest_sym(name);
++        p = sym ? (uintptr_t)sym : 1;
++        atomic_store_explicit(slot, p, memory_order_release);
++    }
++    return p == 1 ? NULL : (void *)p;
+ }
+ int dm_teardown_is_parking(void);
+ static int *sk_guest_errno(void) {
+-    if (!dm_net_enabled() || dm_teardown_is_parking()) return NULL;   // iBuilderNX: __errno_location is the game's code, and a thread the quit finds there ends without coming back to what it holds here
+-    if (!atomic_load_explicit(&g_guest_errno_ready, memory_order_acquire)) pthread_once(&g_guest_errno_once, sk_find_guest_errno);
+-    return g_guest_errno ? g_guest_errno() : NULL;
++    if (dm_teardown_is_parking()) return NULL;   // iBuilderNX: __errno_location is the game's code, and a thread the quit finds there ends without coming back to what it holds here
++    int *(*fn)(void) = sk_orig_sym(&g_guest_errno_slot, "__errno_location");
++    return fn ? fn() : NULL;
+ }
+ int dm_sk_errno(void) { int *e = sk_guest_errno(); return e ? *e : t_skerr; }
+ void dm_sk_set_errno(int error) { t_skerr = error; int *e = sk_guest_errno(); if (e) *e = error; }
+ static int sk_error(int error) { dm_sk_set_errno(error); return -1; }
+-static int sk_net_down(void) { return dm_net_enabled() ? 100 : SK_ENETDOWN; }
++static int sk_net_down(void) { return SK_ENETDOWN; }
+ static int sk_fail(void) { return sk_error(sk_net_down()); }
+-// Network mode owns every descriptor from DM_NET_FD_BASE up, its sockets and its event descriptors; below it are the offline service's EventFd counters and local UDP sockets.
+-// Checking dm_net_owns first keeps offline descriptors (0..63) off dm_net_enabled.
++// Network mode owns DM_NET_FD_BASE..DM_NET_FD_END-1 (128..1023); offline local UDP / EventFd own DM_LOCAL_FD_BASE..DM_LOCAL_FD_BASE+EFD_MAX-1 (64..127); 0..63 stay nnmusl's.
+ static int sk_net(int fd) { return dm_net_owns(fd) && dm_net_enabled(); }
+ #define SKF(m, cname, ...) HLE_FORCE(m, "local BSD descriptor service; remote networking unavailable", int, cname, __VA_ARGS__)
+ void dm_guest_sleep_ns(int64_t ns);
+@@ -126,7 +130,8 @@ void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns);
+ static int sk_idle(int64_t ms) { dm_guest_sleep_ns((ms < 0 ? 100 : ms) * 1000000); return 0; }
+ typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
+ enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLPRI = 2, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20,
+-       SK_EBADF = 9, SK_EAGAIN = 35, SK_EINVAL = 22, SK_EMSGSIZE = 40, SK_EOPNOTSUPP = 45, SK_EADDRINUSE = 48, SK_ENOTCONN = 57,
++       SK_EBADF = 9, SK_EAGAIN = 11, SK_EINVAL = 22, SK_EDESTADDRREQ = 89, SK_EMSGSIZE = 90, SK_ENOPROTOOPT = 92, SK_EOPNOTSUPP = 95,
++       SK_EADDRINUSE = 98, SK_ENOBUFS = 105, SK_ENOTCONN = 107,
+        SK_NONBLOCK = 0x800, SK_MSG_PEEK = 2, SK_MSG_DONTWAIT = 0x80, SK_UDP = 2, SK_EFD = 1,
+        SK_SOCK_NONBLOCK = 0x20000000, SK_SOCK_CLOEXEC = 0x10000000,   // in a socket() type, above its low four bits, as dm_net_socket reads them
+        SK_UDP_MAX = 65507, SK_QUEUE_MAX = 1024 * 1024, SK_PACKET_MAX = 256, SK_DEFAULT_BUF = 256 * 1024 };
+@@ -142,7 +147,8 @@ static uint64_t g_sk_generation;
+ static uint16_t g_sk_ephemeral = 49152;
+ static pthread_mutex_t g_efd_m = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t g_efd_c = PTHREAD_COND_INITIALIZER;
+-static int sk_kind_locked(int fd) { return fd >= 0 && fd < EFD_MAX ? g_efd[fd].used : 0; }
++static int sk_slot(int fd) { return fd >= DM_LOCAL_FD_BASE && fd < DM_LOCAL_FD_BASE + EFD_MAX ? fd - DM_LOCAL_FD_BASE : -1; }
++static int sk_kind_locked(int fd) { int s = sk_slot(fd); return s >= 0 ? g_efd[s].used : 0; }
+ static int efd_used(int fd) { return sk_kind_locked(fd) == SK_EFD; }
+ static int sk_new_locked(int kind) {
+     for (int i = 0; i < EFD_MAX; i++) if (!g_efd[i].used) {
+@@ -151,11 +157,17 @@ static int sk_new_locked(int kind) {
+     }
+     return -24;   // EMFILE
+ }
+-static int sk_udp_locked(int fd) { return sk_kind_locked(fd) == SK_UDP; }
++static int sk_owns_open(int fd) {
++    if (sk_net(fd)) return dm_net_is_open(fd);
++    int s = sk_slot(fd);
++    if (s < 0) return 0;
++    dm_host_mutex_lock(&g_efd_m); int used = g_efd[s].used; pthread_mutex_unlock(&g_efd_m);
++    return used != 0;
++}
+ static int efd_create(uint64_t v, int flags) {
+-    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_EFD);
+-    if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
+-    pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
++    dm_host_mutex_lock(&g_efd_m); int s = sk_new_locked(SK_EFD);
++    if (s >= 0) { g_efd[s].count = v; g_efd[s].flags = flags; }
++    pthread_mutex_unlock(&g_efd_m); return s < 0 ? sk_error(-s) : DM_LOCAL_FD_BASE + s;
+ }
+ // The type's SOCK_NONBLOCK and SOCK_CLOEXEC bits set O_NONBLOCK and FD_CLOEXEC from creation, as Fcntl(F_SETFL / F_SETFD) would. DOOM (2016) creates its lobby's
+ // UDP socket as SOCK_DGRAM | SOCK_NONBLOCK (main+0xa74f0); refused as an unknown type, it warned and retried 24 times a second from its title screen on.
+@@ -163,17 +175,19 @@ int dm_sk_socket(int family, int type, int protocol) {
+     if (dm_net_enabled()) return dm_net_socket(family, type, protocol);
+     unsigned base = (unsigned)type & 0xf, flags = (unsigned)type & ~0xfu;
+     if (family != 2 || base != 2 || (protocol && protocol != 17) || (flags & ~(unsigned)(SK_SOCK_NONBLOCK | SK_SOCK_CLOEXEC))) return sk_fail();
+-    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP);
+-    if (fd >= 0) { g_efd[fd].flags = flags & SK_SOCK_NONBLOCK ? SK_NONBLOCK : 0; g_efd[fd].fdflags = flags & SK_SOCK_CLOEXEC ? 1 : 0; }
+-    pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
++    dm_host_mutex_lock(&g_efd_m); int s = sk_new_locked(SK_UDP);
++    if (s >= 0) { g_efd[s].flags = flags & SK_SOCK_NONBLOCK ? SK_NONBLOCK : 0; g_efd[s].fdflags = flags & SK_SOCK_CLOEXEC ? 1 : 0; }
++    pthread_mutex_unlock(&g_efd_m); return s < 0 ? sk_error(-s) : DM_LOCAL_FD_BASE + s;
+ }
+ int dm_sk_close(int fd) {
+     if (sk_net(fd)) return dm_net_close(fd);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_fail();
+     dm_host_mutex_lock(&g_efd_m);
+-    if (!sk_kind_locked(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
+-    sk_packet *p = g_efd[fd].head;
++    if (!g_efd[s].used) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
++    sk_packet *p = g_efd[s].head;
+     while (p) { sk_packet *next = p->next; free(p); p = next; }
+-    g_efd[fd].head = g_efd[fd].tail = NULL; g_efd[fd].used = 0; pthread_cond_broadcast(&g_efd_c);
++    g_efd[s].head = g_efd[s].tail = NULL; g_efd[s].used = 0; pthread_cond_broadcast(&g_efd_c);
+     pthread_mutex_unlock(&g_efd_m); return 0;
+ }
+ __attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }
+@@ -184,21 +198,25 @@ void dm_net_wake_teardown(void) {
+     pthread_mutex_unlock(&g_efd_m);
+ }
+ static int efd_read(int fd, uint64_t *out) {
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int r = -1, err = 0;
+-    uint64_t gen = efd_used(fd) ? g_efd[fd].generation : 0;
++    uint64_t gen = g_efd[s].used == SK_EFD ? g_efd[s].generation : 0;
+     for (;;) {
+         if (dm_teardown_is_parking()) { pthread_mutex_unlock(&g_efd_m); dm_teardown_check_current_thread(); return -1; }
+-        if (!efd_used(fd) || g_efd[fd].generation != gen) { err = SK_EBADF; break; }
+-        uint64_t *c = &g_efd[fd].count; int f = g_efd[fd].flags;
++        if (g_efd[s].used != SK_EFD || g_efd[s].generation != gen) { err = SK_EBADF; break; }
++        uint64_t *c = &g_efd[s].count; int f = g_efd[s].flags;
+         if (*c) { if (f & 1) { *out = 1; *c -= 1; } else { *out = *c; *c = 0; } r = 0; break; }
+-        if (f & 6) { err = dm_net_enabled() ? 11 : SK_EAGAIN; break; }
++        if (f & 6) { err = SK_EAGAIN; break; }
+         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() ? 1000000 : 100000000);
+     }
+     pthread_mutex_unlock(&g_efd_m); return r < 0 ? sk_error(err) : 0;
+ }
+ static int efd_write(int fd, uint64_t v) {
+-    dm_host_mutex_lock(&g_efd_m); int ok = efd_used(fd);
+-    if (ok) { g_efd[fd].count += v; pthread_cond_broadcast(&g_efd_c); }
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
++    dm_host_mutex_lock(&g_efd_m); int ok = g_efd[s].used == SK_EFD;
++    if (ok) { g_efd[s].count += v; pthread_cond_broadcast(&g_efd_c); }
+     pthread_mutex_unlock(&g_efd_m); return ok ? 0 : sk_error(SK_EBADF);
+ }
+ // sockaddr_in is {u8 length, u8 family, u16 port, u32 address, padding}, port/address in network byte order.
+@@ -217,28 +235,30 @@ static void sk_addr_write(void *a, unsigned *n, uint32_t addr, uint16_t port) {
+     uint8_t b[16] = {16, 2, (uint8_t)(port >> 8), (uint8_t)port, (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr};
+     memcpy(a, b, *n < sizeof b ? *n : sizeof b); *n = sizeof b;
+ }
+-static int sk_port_free(int fd, uint32_t addr, uint16_t port) {
+-    for (int i = 0; i < EFD_MAX; i++) if (i != fd && sk_udp_locked(i) && g_efd[i].port == port && (!addr || !g_efd[i].addr || addr == g_efd[i].addr)) {
+-        int both = g_efd[i].reuse & g_efd[fd].reuse;
++static int sk_port_free(int slot, uint32_t addr, uint16_t port) {
++    for (int i = 0; i < EFD_MAX; i++) if (i != slot && g_efd[i].used == SK_UDP && g_efd[i].port == port && (!addr || !g_efd[i].addr || addr == g_efd[i].addr)) {
++        int both = g_efd[i].reuse & g_efd[slot].reuse;
+         if (!(both & 0x200) && !((both & 4) && addr != g_efd[i].addr)) return 0;
+     }
+     return 1;
+ }
+-static int sk_bind_locked(int fd, uint32_t addr, uint16_t port) {
+-    if (g_efd[fd].port) return SK_EINVAL;
++static int sk_bind_locked(int slot, uint32_t addr, uint16_t port) {
++    if (g_efd[slot].port) return SK_EINVAL;
+     if (!port) {
+         for (unsigned i = 0; i < 16384; i++) {
+             uint16_t candidate = g_sk_ephemeral; g_sk_ephemeral = candidate == 65535 ? 49152 : (uint16_t)(candidate + 1);
+-            if (sk_port_free(fd, addr, candidate)) { port = candidate; break; }
++            if (sk_port_free(slot, addr, candidate)) { port = candidate; break; }
+         }
+         if (!port) return SK_EADDRINUSE;
+-    } else if (!sk_port_free(fd, addr, port)) return SK_EADDRINUSE;
+-    g_efd[fd].addr = addr; g_efd[fd].port = port; return 0;
++    } else if (!sk_port_free(slot, addr, port)) return SK_EADDRINUSE;
++    g_efd[slot].addr = addr; g_efd[slot].port = port; return 0;
+ }
+ int dm_sk_bind(int fd, const void *a, unsigned n) {
+     if (sk_net(fd)) return dm_net_bind(fd, a, n);
+     uint32_t addr; uint16_t port; if (sk_addr_read(a, n, &addr, &port)) return -1;
+-    dm_host_mutex_lock(&g_efd_m); int err = sk_udp_locked(fd) ? sk_bind_locked(fd, addr, port) : SK_EBADF; pthread_mutex_unlock(&g_efd_m);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
++    dm_host_mutex_lock(&g_efd_m); int err = g_efd[s].used == SK_UDP ? sk_bind_locked(s, addr, port) : SK_EBADF; pthread_mutex_unlock(&g_efd_m);
+     return err ? sk_error(err) : 0;
+ }
+ int dm_sk_connect(int fd, const void *a, unsigned n) {
+@@ -246,62 +266,80 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
+     uint32_t addr = 0; uint16_t port = 0; int disconnect = a && n >= 2 && ((const uint8_t *)a)[1] == 0;
+     if (!disconnect && sk_addr_read(a, n, &addr, &port)) return -1;
+     if (!disconnect && !port) return sk_error(SK_EINVAL);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int err = 0;
+-    if (!sk_udp_locked(fd)) err = SK_EBADF;
+-    else if (!g_efd[fd].port && (err = sk_bind_locked(fd, 0, 0))) {}
+-    else { g_efd[fd].connected = !disconnect; g_efd[fd].peer_addr = addr ? addr : 0x7f000001; g_efd[fd].peer_port = port; }
++    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
++    else {
++        if (!g_efd[s].port && (err = sk_bind_locked(s, 0, 0))) {}
++        else { g_efd[s].connected = !disconnect; g_efd[s].peer_addr = addr ? addr : 0x7f000001; g_efd[s].peer_port = port; }
++    }
+     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
+ }
+ int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
+     if (sk_net(fd)) return dm_net_name(fd, a, n, peer);
+     if (!a || !n) return sk_error(SK_EINVAL);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int err = 0;
+-    if (!sk_udp_locked(fd)) err = SK_EBADF;
+-    else if (peer && !g_efd[fd].connected) err = SK_ENOTCONN;
+-    else sk_addr_write(a, n, peer ? g_efd[fd].peer_addr : g_efd[fd].addr, peer ? g_efd[fd].peer_port : g_efd[fd].port);
++    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
++    else {
++        if (peer && !g_efd[s].connected) err = SK_ENOTCONN;
++        else sk_addr_write(a, n, peer ? g_efd[s].peer_addr : g_efd[s].addr, peer ? g_efd[s].peer_port : g_efd[s].port);
++    }
+     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
+ }
+ int dm_sk_shutdown(int fd, int how) {
+     if (sk_net(fd)) return dm_net_shutdown(fd, how);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int err = 0;
+-    if (!sk_udp_locked(fd)) err = SK_EBADF;
++    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+     else if (how < 0 || how > 2) err = SK_EINVAL;
+-    else if (!g_efd[fd].connected) err = SK_ENOTCONN;
+-    else { if (how != 1) g_efd[fd].shut_read = 1; if (how != 0) g_efd[fd].shut_write = 1; pthread_cond_broadcast(&g_efd_c); }
++    else {
++        if (!g_efd[s].connected) err = SK_ENOTCONN;
++        else { if (how != 1) g_efd[s].shut_read = 1; if (how != 0) g_efd[s].shut_write = 1; pthread_cond_broadcast(&g_efd_c); }
++    }
+     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
+ }
+ int dm_sk_fcntl(int fd, int cmd, int value) {
+     if (sk_net(fd)) return dm_net_fcntl(fd, cmd, value);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int r = 0, err = 0;
+-    if (!sk_kind_locked(fd)) err = SK_EBADF;
+-    else if (cmd == 1) r = g_efd[fd].fdflags;
+-    else if (cmd == 2) g_efd[fd].fdflags = value & 1;
+-    else if (cmd == 3) r = g_efd[fd].used == SK_EFD ? (g_efd[fd].flags & 6 ? SK_NONBLOCK : 0) : g_efd[fd].flags;
+-    else if (cmd == 4) { if (g_efd[fd].used == SK_EFD) g_efd[fd].flags = (g_efd[fd].flags & ~6) | (value & SK_NONBLOCK ? 2 : 0); else g_efd[fd].flags = value & SK_NONBLOCK; }
+-    else err = SK_EINVAL;
++    if (!g_efd[s].used) err = SK_EBADF;
++    else {
++        if (cmd == 1) r = g_efd[s].fdflags;
++        else if (cmd == 2) g_efd[s].fdflags = value & 1;
++        else if (cmd == 3) r = g_efd[s].used == SK_EFD ? (g_efd[s].flags & 6 ? SK_NONBLOCK : 0) : g_efd[s].flags;
++        else if (cmd == 4) { if (g_efd[s].used == SK_EFD) g_efd[s].flags = (g_efd[s].flags & ~6) | (value & SK_NONBLOCK ? 2 : 0); else g_efd[s].flags = value & SK_NONBLOCK; }
++        else err = SK_EINVAL;
++    }
+     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : r;
+ }
+ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size) {
+     if (sk_net(fd)) return dm_net_sockopt(fd, level, option, (void *)value, &size, 1);
+     if (!value) return sk_error(SK_EINVAL);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int err = 0;
+-    if (!sk_udp_locked(fd)) err = SK_EBADF;
++    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+     else if (level == 0xffff && (option == 0x1006 || option == 0x1005) && size >= 16) {
+         int64_t tv[2]; memcpy(tv, value, sizeof tv);
+         if (tv[0] < 0 || tv[0] > INT64_MAX / 1000000000 - 1 || tv[1] < 0 || tv[1] >= 1000000) err = SK_EINVAL;
+-        else if (option == 0x1006) g_efd[fd].recv_timeout = tv[0] * 1000000000 + tv[1] * 1000;
+-        else g_efd[fd].send_timeout = tv[0] * 1000000000 + tv[1] * 1000;
++        else if (option == 0x1006) g_efd[s].recv_timeout = tv[0] * 1000000000 + tv[1] * 1000;
++        else g_efd[s].send_timeout = tv[0] * 1000000000 + tv[1] * 1000;
+     } else if (level == 0xffff && size >= sizeof(int)) {
+         int v; memcpy(&v, value, sizeof v);
+-        if (option == 4 || option == 0x200) { g_efd[fd].reuse &= ~option; if (v) g_efd[fd].reuse |= option; }
++        if (option == 4 || option == 0x200) { g_efd[s].reuse &= ~option; if (v) g_efd[s].reuse |= option; }
+         // Horizon's sockets are FreeBSD's, where SO_NO_OFFLOAD and SO_NO_DDP are plain so_options bits any socket takes. Crysis 3 Remastered's CryNetwork sets
+         // SO_NO_OFFLOAD on its two wake-up sockets at start-up (main+0x102666c) and gives up its socket manager for a null one when the call fails
+-        else if (option == 0x4000 || option == 0x8000) { g_efd[fd].no_offload &= ~option; if (v) g_efd[fd].no_offload |= option; }
+-        else if (option == 0x20) g_efd[fd].broadcast = !!v;
++        else if (option == 0x4000 || option == 0x8000) { g_efd[s].no_offload &= ~option; if (v) g_efd[s].no_offload |= option; }
++        else if (option == 0x20) g_efd[s].broadcast = !!v;
+         else if (option == 0x1001 || option == 0x1002) {
+             if (v <= 0) err = SK_EINVAL;
+-            else { if (v > SK_QUEUE_MAX) v = SK_QUEUE_MAX; if (option == 0x1001) g_efd[fd].sndbuf = v; else g_efd[fd].rcvbuf = v; }
+-        } else err = 42;   // ENOPROTOOPT
++            else { if (v > SK_QUEUE_MAX) v = SK_QUEUE_MAX; if (option == 0x1001) g_efd[s].sndbuf = v; else g_efd[s].rcvbuf = v; }
++        } else err = SK_ENOPROTOOPT;
+     } else if (level == 0) {
+         // Basic IPPROTO_IP options (IP_TOS, IP_TTL, IP_MULTICAST_TTL, IP_MULTICAST_LOOP) used by UE4 FUdpSocketBuilder on local UDP sockets.
+         int v = 0;
+@@ -310,48 +348,50 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
+             else {
+                 memcpy(&v, value, sizeof v);
+                 if (option == 4 && (v < 0 || v > 255)) err = SK_EINVAL;
+-                else if (option == 3) g_efd[fd].ip_tos = v;
+-                else g_efd[fd].ip_ttl = v;
++                else if (option == 3) g_efd[s].ip_tos = v;
++                else g_efd[s].ip_ttl = v;
+             }
+         } else if (option == 10 || option == 11) {
+             if (size == 1) v = *(const uint8_t *)value;
+             else if (size >= sizeof(int)) memcpy(&v, value, sizeof v);
+             else err = SK_EINVAL;
+             if (!err) {
+-                if (option == 10) { if (v < 0 || v > 255) err = SK_EINVAL; else g_efd[fd].mcast_ttl = v; }
+-                else g_efd[fd].mcast_loop = !!v;
++                if (option == 10) { if (v < 0 || v > 255) err = SK_EINVAL; else g_efd[s].mcast_ttl = v; }
++                else g_efd[s].mcast_loop = !!v;
+             }
+-        } else err = 42;
+-    } else err = 42;
++        } else err = SK_ENOPROTOOPT;
++    } else err = SK_ENOPROTOOPT;
+     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
+ }
+ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
+     if (sk_net(fd)) return dm_net_sockopt(fd, level, option, value, size, 0);
+     if (!value || !size) return sk_error(SK_EINVAL);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); int err = 0, v = 0;
+-    if (!sk_udp_locked(fd)) err = SK_EBADF;
++    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+     else if (level == 0) {
+         if (option == 3 || option == 4) {
+             if (*size < sizeof v) err = SK_EINVAL;
+-            else { v = option == 3 ? g_efd[fd].ip_tos : g_efd[fd].ip_ttl; memcpy(value, &v, sizeof v); *size = sizeof v; }
++            else { v = option == 3 ? g_efd[s].ip_tos : g_efd[s].ip_ttl; memcpy(value, &v, sizeof v); *size = sizeof v; }
+         } else if (option == 10 || option == 11) {
+-            v = option == 10 ? g_efd[fd].mcast_ttl : g_efd[fd].mcast_loop;
++            v = option == 10 ? g_efd[s].mcast_ttl : g_efd[s].mcast_loop;
+             if (*size == 1) { *(uint8_t *)value = (uint8_t)v; *size = 1; }
+             else if (*size >= sizeof v) { memcpy(value, &v, sizeof v); *size = sizeof v; }
+             else err = SK_EINVAL;
+-        } else err = 42;
+-    } else if (level != 0xffff) err = 42;
++        } else err = SK_ENOPROTOOPT;
++    } else if (level != 0xffff) err = SK_ENOPROTOOPT;
+     else if ((option == 0x1006 || option == 0x1005) && *size >= 16) {
+-        int64_t ns = option == 0x1006 ? g_efd[fd].recv_timeout : g_efd[fd].send_timeout;
++        int64_t ns = option == 0x1006 ? g_efd[s].recv_timeout : g_efd[s].send_timeout;
+         int64_t tv[2] = {ns / 1000000000, ns % 1000000000 / 1000}; memcpy(value, tv, sizeof tv); *size = sizeof tv;
+     } else if (*size < sizeof v) err = SK_EINVAL;
+     else {
+         if (option == 0x1008) v = 2; else if (option == 0x1007) v = 0; else if (option == 0x1016) v = 17;
+-        else if (option == 4 || option == 0x200) v = !!(g_efd[fd].reuse & option);
+-        else if (option == 0x4000 || option == 0x8000) v = g_efd[fd].no_offload & option;   // FreeBSD returns the option's bit
+-        else if (option == 0x20) v = g_efd[fd].broadcast;
+-        else if (option == 0x1001) v = g_efd[fd].sndbuf; else if (option == 0x1002) v = g_efd[fd].rcvbuf;
+-        else err = 42;
++        else if (option == 4 || option == 0x200) v = !!(g_efd[s].reuse & option);
++        else if (option == 0x4000 || option == 0x8000) v = g_efd[s].no_offload & option;   // FreeBSD returns the option's bit
++        else if (option == 0x20) v = g_efd[s].broadcast;
++        else if (option == 0x1001) v = g_efd[s].sndbuf; else if (option == 0x1002) v = g_efd[s].rcvbuf;
++        else err = SK_ENOPROTOOPT;
+         if (!err) { memcpy(value, &v, sizeof v); *size = sizeof v; }
+     }
+     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
+@@ -361,17 +401,19 @@ long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const vo
+     if ((!data && n) || n > SK_UDP_MAX) return sk_error(n > SK_UDP_MAX ? SK_EMSGSIZE : SK_EINVAL);
+     if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) return sk_error(SK_EOPNOTSUPP);
+     uint32_t addr = 0; uint16_t port = 0; if (a && sk_addr_read(a, al, &addr, &port)) return -1;
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); long r = -1; int err = 0;
+-    if (!sk_udp_locked(fd)) { err = SK_EBADF; goto done; }
+-    if (g_efd[fd].shut_write) { err = 32; goto done; }
+-    if (!a) { if (!g_efd[fd].connected) { err = 39; goto done; } addr = g_efd[fd].peer_addr; port = g_efd[fd].peer_port; }
++    if (g_efd[s].used != SK_UDP) { err = SK_EBADF; goto done; }
++    if (g_efd[s].shut_write) { err = 32; goto done; }
++    if (!a) { if (!g_efd[s].connected) { err = SK_EDESTADDRREQ; goto done; } addr = g_efd[s].peer_addr; port = g_efd[s].peer_port; }
+     if (!port) { err = SK_EINVAL; goto done; }
+     if (!addr) addr = 0x7f000001;
+-    if (!g_efd[fd].port && (err = sk_bind_locked(fd, 0, 0))) goto done;
+-    uint32_t src = g_efd[fd].addr ? g_efd[fd].addr : 0x7f000001;
++    if (!g_efd[s].port && (err = sk_bind_locked(s, 0, 0))) goto done;
++    uint32_t src = g_efd[s].addr ? g_efd[s].addr : 0x7f000001;
+     int target = -1, specificity = -1;
+-    for (int i = 0; i < EFD_MAX; i++) if (sk_udp_locked(i) && !g_efd[i].shut_read && g_efd[i].port == port && (!g_efd[i].addr || g_efd[i].addr == addr)) {
+-        if (g_efd[i].connected && (g_efd[i].peer_addr != src || g_efd[i].peer_port != g_efd[fd].port)) continue;
++    for (int i = 0; i < EFD_MAX; i++) if (g_efd[i].used == SK_UDP && !g_efd[i].shut_read && g_efd[i].port == port && (!g_efd[i].addr || g_efd[i].addr == addr)) {
++        if (g_efd[i].connected && (g_efd[i].peer_addr != src || g_efd[i].peer_port != g_efd[s].port)) continue;
+         int score = (g_efd[i].addr != 0) + 2 * g_efd[i].connected;
+         if (score > specificity) { target = i; specificity = score; }
+     }
+@@ -379,8 +421,8 @@ long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const vo
+         // UDP drops a datagram when the receive queue is full; the sender still succeeds, as it has no delivery acknowledgement.
+         if (g_efd[i].packets < SK_PACKET_MAX && n <= (size_t)g_efd[i].rcvbuf && g_efd[i].queued <= (size_t)g_efd[i].rcvbuf - n) {
+             sk_packet *p = malloc(sizeof *p + n);
+-            if (!p) { err = 55; goto done; }   // ENOBUFS
+-            p->next = NULL; p->addr = src; p->port = g_efd[fd].port; p->size = n; if (n) memcpy(p->data, data, n);
++            if (!p) { err = SK_ENOBUFS; goto done; }
++            p->next = NULL; p->addr = src; p->port = g_efd[s].port; p->size = n; if (n) memcpy(p->data, data, n);
+             if (g_efd[i].tail) g_efd[i].tail->next = p; else g_efd[i].head = p;
+             g_efd[i].tail = p; g_efd[i].queued += n; g_efd[i].packets++; pthread_cond_broadcast(&g_efd_c);
+         }
+@@ -419,21 +461,23 @@ long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, uns
+     if (sk_net(fd)) return dm_net_recv(fd, data, n, flags, a, al);
+     if ((!data && n) || (a && !al)) return sk_error(SK_EINVAL);
+     if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK)) return sk_error(SK_EOPNOTSUPP);
++    int s = sk_slot(fd);
++    if (s < 0) return sk_error(SK_EBADF);
+     dm_host_mutex_lock(&g_efd_m); long r = -1; int err = 0;
+-    if (!sk_udp_locked(fd)) { err = SK_EBADF; goto done; }
+-    uint64_t gen = g_efd[fd].generation, start = guest_ns();
++    if (g_efd[s].used != SK_UDP) { err = SK_EBADF; goto done; }
++    uint64_t gen = g_efd[s].generation, start = guest_ns();
+     for (;;) {
+         if (dm_teardown_is_parking()) { pthread_mutex_unlock(&g_efd_m); dm_teardown_check_current_thread(); return sk_error(4); }   // iBuilderNX: as efd_read; a receive without a timeout outlived the game's memory
+-        if (!sk_udp_locked(fd) || g_efd[fd].generation != gen) { err = SK_EBADF; break; }
+-        sk_packet *p = g_efd[fd].head;
++        if (g_efd[s].used != SK_UDP || g_efd[s].generation != gen) { err = SK_EBADF; break; }
++        sk_packet *p = g_efd[s].head;
+         if (p) {
+             size_t copied = n < p->size ? n : p->size; if (copied) memcpy(data, p->data, copied); sk_addr_write(a, al, p->addr, p->port); r = (long)copied;
+-            if (!(flags & SK_MSG_PEEK)) { g_efd[fd].head = p->next; if (!p->next) g_efd[fd].tail = NULL; g_efd[fd].queued -= p->size; g_efd[fd].packets--; free(p); }
++            if (!(flags & SK_MSG_PEEK)) { g_efd[s].head = p->next; if (!p->next) g_efd[s].tail = NULL; g_efd[s].queued -= p->size; g_efd[s].packets--; free(p); }
+             break;
+         }
+-        if (g_efd[fd].shut_read) { r = 0; break; }
+-        if (flags & SK_MSG_DONTWAIT || g_efd[fd].flags & SK_NONBLOCK) { err = SK_EAGAIN; break; }
+-        int64_t left = g_efd[fd].recv_timeout ? g_efd[fd].recv_timeout - (int64_t)(guest_ns() - start) : 100000000;
++        if (g_efd[s].shut_read) { r = 0; break; }
++        if (flags & SK_MSG_DONTWAIT || g_efd[s].flags & SK_NONBLOCK) { err = SK_EAGAIN; break; }
++        int64_t left = g_efd[s].recv_timeout ? g_efd[s].recv_timeout - (int64_t)(guest_ns() - start) : 100000000;
+         if (left <= 0) { err = SK_EAGAIN; break; }
+         if (dm_detclock_enabled() && left > 1000000) left = 1000000;
+         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
+@@ -445,11 +489,11 @@ done:
+ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t generation[EFD_MAX]) {
+     int ready = 0;
+     for (uint64_t i = 0; i < n; i++) {
+-        p[i].revents = 0; int fd = p[i].fd;
+-        if (fd < 0 || fd >= EFD_MAX || !(open >> fd & 1)) continue;
+-        if (!sk_kind_locked(fd) || g_efd[fd].generation != generation[fd]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
+-        if (g_efd[fd].used == SK_EFD ? g_efd[fd].count != 0 : (g_efd[fd].head != NULL || g_efd[fd].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
+-        if (g_efd[fd].used == SK_EFD || !g_efd[fd].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
++        p[i].revents = 0; int s = sk_slot(p[i].fd);
++        if (s < 0 || !(open >> s & 1)) continue;
++        if (!g_efd[s].used || g_efd[s].generation != generation[s]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
++        if (g_efd[s].used == SK_EFD ? g_efd[s].count != 0 : (g_efd[s].head != NULL || g_efd[s].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
++        if (g_efd[s].used == SK_EFD || !g_efd[s].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
+         if (p[i].revents) ready++;
+     }
+     return ready;
+@@ -469,7 +513,10 @@ static int sk_poll_local(void *fds, uint64_t n, int ms) {
+     sk_pollfd *p = fds; uint64_t open = 0, generation[EFD_MAX] = {0};
+     if (!p && n) return sk_error(SK_EINVAL);
+     dm_host_mutex_lock(&g_efd_m);
+-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_kind_locked(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
++    for (uint64_t i = 0; i < n; i++) {
++        int s = sk_slot(p[i].fd);
++        if (s >= 0 && g_efd[s].used) { open |= 1ull << s; generation[s] = g_efd[s].generation; }
++    }
+     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
+     if (!open) { pthread_mutex_unlock(&g_efd_m); return sk_idle(ms); }
+     // Periodically return from an endless wait, as before, so guest garbage collection/shutdown can observe a thread outside the host hook.
+@@ -481,16 +528,16 @@ static int sk_poll_local(void *fds, uint64_t n, int ms) {
+     }
+     pthread_mutex_unlock(&g_efd_m); return ready;
+ }
+-// fd_set is 1024 bits; timeval is {i64 seconds, i64 microseconds}. Offline, only this service's small descriptors can become ready; network mode watches its descriptors too.
++// fd_set is 1024 bits; timeval is {i64 seconds, i64 microseconds}. Offline, only this service's descriptors can become ready; network mode watches its descriptors too.
+ // The exception set is urgent data (POLLPRI), which only a network-mode TCP socket can have. As in BSD, the result counts every bit set across the three sets.
+ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t *tv) {
+     if (nfds < 0 || (tv && (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000))) return sk_error(SK_EINVAL);
+     if (nfds > 1024) nfds = 1024;
+-    int net = nfds > DM_NET_FD_BASE && dm_net_enabled(), limit = net ? DM_NET_FD_END : EFD_MAX;
++    int net = nfds > DM_NET_FD_BASE && dm_net_enabled(), first = net ? 0 : DM_LOCAL_FD_BASE, limit = net ? DM_NET_FD_END : DM_LOCAL_FD_BASE + EFD_MAX;
+     uint64_t *sets[3] = {r, w, e}; static const int16_t ask[3] = {SK_POLLIN, SK_POLLOUT, SK_POLLPRI};
+     sk_pollfd stack_p[EFD_MAX], *p = stack_p, *heap = NULL; int np = 0;
+     if (net) { heap = calloc((size_t)DM_NET_FD_END, sizeof *heap); if (!heap) return sk_error(12); p = heap; }
+-    for (int fd = 0; fd < nfds && fd < limit; fd++) { int in = 0; int16_t ev = 0;
++    for (int fd = first; fd < nfds && fd < limit; fd++) { int in = 0; int16_t ev = 0;
+         for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { in = 1; ev |= ask[k]; }
+         if (in) p[np++] = (sk_pollfd){fd, ev, 0};
+     }
+@@ -533,6 +580,34 @@ SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, i
+ // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
+ // to the host's Poll too
+ SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
++// SDK nnmusl's multi-purpose POSIX descriptor operations (close, fcntl, read, write) consult nnmusl's internal fd table (kind == 4 for sockets, e.g. SDK 22 sdk+0x9e040) before
++// forwarding to nn::socket. Because dm_sk_socket / dm_net_socket replace nn::socket::Socket without populating nnmusl's table, calling POSIX fcntl/close/read/write on a host
++// socket (Unity 6 baselib_Socket / UnityTransport in Chained Beasts, main+0x1c92238) fails with EBADF in nnmusl. Route open host socket descriptors to dm_sk_* and forward all
++// other descriptors (stdio and regular open() files in 0..63) to the SDK's own C library function. h_libc_Fcntl is non-variadic because AAPCS64 passes the 3rd arg in x2.
++HLE_FORCE("close", "host socket close when fd is a host socket, else SDK nnmusl close", int, h_libc_Close, int fd) {
++    if (sk_owns_open(fd)) return dm_sk_close(fd);
++    if (dm_teardown_is_parking()) return -1;
++    int (*fn)(int) = sk_orig_sym(&g_orig_close, "close");
++    return fn ? fn(fd) : sk_error(SK_EBADF);
++}
++HLE_FORCE("fcntl", "host socket fcntl when fd is a host socket, else SDK nnmusl fcntl", int, h_libc_Fcntl, int fd, int cmd, intptr_t arg) {
++    if (sk_owns_open(fd)) return dm_sk_fcntl(fd, cmd, (int)arg);
++    if (dm_teardown_is_parking()) return -1;
++    int (*fn)(int, int, intptr_t) = sk_orig_sym(&g_orig_fcntl, "fcntl");
++    return fn ? fn(fd, cmd, arg) : sk_error(SK_EBADF);
++}
++HLE_FORCE("read", "host socket/EventFd read when fd is a host socket, else SDK nnmusl read", long, h_libc_Read, int fd, void *buf, unsigned long n) {
++    if (sk_owns_open(fd)) return dm_sk_read(fd, buf, n);
++    if (dm_teardown_is_parking()) return -1;
++    long (*fn)(int, void *, unsigned long) = sk_orig_sym(&g_orig_read, "read");
++    return fn ? fn(fd, buf, n) : sk_error(SK_EBADF);
++}
++HLE_FORCE("write", "host socket/EventFd write when fd is a host socket, else SDK nnmusl write", long, h_libc_Write, int fd, const void *buf, unsigned long n) {
++    if (sk_owns_open(fd)) return dm_sk_write(fd, buf, n);
++    if (dm_teardown_is_parking()) return -1;
++    long (*fn)(int, const void *, unsigned long) = sk_orig_sym(&g_orig_write, "write");
++    return fn ? fn(fd, buf, n) : sk_error(SK_EBADF);
++}
+ SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return dm_sk_select(n, r, w, e, t); }
+ // A host counter in either mode: offline this service's table, in network mode a slot of the transport's socket table, so its Poll sees the counter beside the sockets
+ HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "a host counter descriptor: the offline service's, or the transport's in network mode", int, h_sk_EventFd, unsigned long v, int f) {
+@@ -667,6 +742,11 @@ void dm_net_teardown(void) {
+     dm_ssl_apple_teardown();
+     atomic_store(&g_nifm_submitted, 0);
+     atomic_store(&g_ssl_refs, 0);
++    atomic_store(&g_guest_errno_slot, 0);
++    atomic_store(&g_orig_close, 0);
++    atomic_store(&g_orig_fcntl, 0);
++    atomic_store(&g_orig_read, 0);
++    atomic_store(&g_orig_write, 0);
+     pthread_mutex_lock(&g_efd_m);
+     for (int i = 0; i < EFD_MAX; i++) {
+         sk_packet *p = g_efd[i].head;
+diff --git a/dm/host/hle_net_backend.c b/dm/host/hle_net_backend.c
+--- a/dm/host/hle_net_backend.c
++++ b/dm/host/hle_net_backend.c
+@@ -1067,6 +1067,12 @@ int dm_net_is_event(int guest) {
+     const net_slot *e = &g_net[guest - DM_NET_FD_BASE]; int event = e->used && e->type == NET_EVENT;
+     pthread_mutex_unlock(&g_net_lock); return event;
+ }
++int dm_net_is_open(int guest) {
++    if (!dm_net_owns(guest)) return 0;
++    dm_host_mutex_lock(&g_net_lock);
++    int used = g_net[guest - DM_NET_FD_BASE].used;
++    pthread_mutex_unlock(&g_net_lock); return used;
++}
+ int dm_net_eventfd(uint64_t initial, int flags) {
+     int pair[2], one = 1;
+     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return net_error(net_errno(errno));
+diff --git a/dm/host/hle_net_resolve.c b/dm/host/hle_net_resolve.c
+--- a/dm/host/hle_net_resolve.c
++++ b/dm/host/hle_net_resolve.c
+@@ -23,7 +23,7 @@
+ enum { NX_EAI_AGAIN = 2, NX_EAI_BADFLAGS = 3, NX_EAI_FAIL = 4, NX_EAI_FAMILY = 5, NX_EAI_MEMORY = 6, NX_EAI_NONAME = 8, NX_EAI_SERVICE = 9, NX_EAI_SOCKTYPE = 10,
+        NX_EAI_SYSTEM = 11, NX_EAI_PROTOCOL = 13 };
+ enum { NX_EIO = 5, NX_EAGAIN = 11, NX_ENOMEM = 12, NX_EACCES = 13, NX_EFAULT = 14, NX_EINVAL = 22, NX_EOVERFLOW = 75, NX_EOPNOTSUPP = 95,
+-       NX_ENETDOWN = 100, NX_ENETDOWN_OFFLINE = 50, NX_ETIMEDOUT = 110, NX_ECANCELED = 125 };
++       NX_ENETDOWN = 100, NX_ETIMEDOUT = 110, NX_ECANCELED = 125 };
+ enum { NX_AI_PASSIVE = 1, NX_AI_CANONNAME = 2, NX_AI_NUMERICHOST = 4, NX_AI_NUMERICSERV = 8, NX_AI_ADDRCONFIG = 0x400 };
+ enum { RES_ADDRESSES = 64, RES_JOBS = 64, RES_NO_ADDRESS = -1 };
+ 
+@@ -114,7 +114,7 @@ __attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }   // hle_th
+ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
+     struct in_addr literal;
+     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
+-    if (!dm_net_online_enabled()) return dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE;
++    if (!dm_net_online_enabled()) return NX_ENETDOWN;
+     dispatch_queue_t queue = res_queue();
+     res_job *job = queue ? calloc(1, sizeof *job) : NULL;
+     if (!job) return NX_ENOMEM;
+@@ -138,13 +138,13 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
+ }
+ 
+ uint32_t dm_net_request_cancel_handle(void) {
+-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return 0; }
++    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return 0; }
+     uint64_t id = atomic_load(&g_res_next_id);
+     while (id <= UINT32_MAX) if (atomic_compare_exchange_weak(&g_res_next_id, &id, id + 1)) return (uint32_t)id;
+     dm_sk_set_errno(NX_EAGAIN); return 0;   // 2^32 - 1 handles in one process
+ }
+ int dm_net_cancel(uint32_t id) {
+-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
++    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return -1; }
+     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
+     dispatch_queue_t queue = res_queue();
+     if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }
+diff --git a/dm/host/hle_offline.c b/dm/host/hle_offline.c
+--- a/dm/host/hle_offline.c
++++ b/dm/host/hle_offline.c
+@@ -45,7 +45,7 @@ HLE_FORCE("_ZN2nn9bluetooth35UnregisterGattOperationNotificationERKNS0_17GattAtt
+     (void)uuid; return RES_OK; }
+ 
+ // ---------- socket: aliases of the offline BSD service, including its process-local UDP transport ----------
+-enum { SK_ENETDOWN = 50, SK_EAI_FAIL = 4 };
++enum { SK_EAI_FAIL = 4 };
+ HLE_FORCE("_ZN2nn6socket10InitializeEPvmmi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_sk_Init4, void *mem, uint64_t sz, uint64_t alloc, int conc) { (void)mem; (void)sz; (void)alloc; (void)conc; return RES_OK; }
+ HLE_FORCE("_ZN2nn6socket8FinalizeEv", "pairs with Initialize (cut)", Result, h_sk_Fini, void) { return RES_OK; }
+ HLE_FORCE("_ZN2nn6socket12GetLastErrnoEv", "local UDP (offline BSD service)", int, h_sk_Errno, void) { return dm_sk_errno(); }
+diff --git a/dm/host/net_socket.h b/dm/host/net_socket.h
+--- a/dm/host/net_socket.h
++++ b/dm/host/net_socket.h
+@@ -1,13 +1,14 @@
+ // Network-mode nn::socket transport (hle_net_backend.c): real Darwin IPv4 TCP/UDP sockets behind the guest's BSD ABI.
+ // Off by default. DM_NETWORK=lan turns on on-link LAN-isolated IPv4 sockets (+ optional LAN peer discovery/fanout); DM_NETWORK=online turns on unrestricted IPv4 sockets.
+ // With DM_NETWORK off/unset, hle_net.c's offline local UDP/EventFd service answers every call unchanged.
+-// The guest's descriptors here start at DM_NET_FD_BASE, above the offline service's range (0..63), so both fit one fd_set namespace. In network mode the event descriptors
+-// are this table's too (dm_net_eventfd), so one host poll waits on sockets and event descriptors together.
++// The guest's descriptors start above nnmusl's stdio and low file-descriptor range (0..63): offline local UDP/EventFd descriptors use DM_LOCAL_FD_BASE..DM_NET_FD_BASE-1 (64..127),
++// and network-mode descriptors use DM_NET_FD_BASE..DM_NET_FD_END-1 (128..1023), so both stay disjoint from regular POSIX files while fitting one 1024-bit fd_set. In network mode
++// the event descriptors are this table's too (dm_net_eventfd), so one host poll waits on sockets and event descriptors together.
+ #pragma once
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
++enum { DM_LOCAL_FD_BASE = 64, DM_NET_FD_BASE = 128, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
+ typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
+ dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
+ int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
+@@ -49,6 +50,7 @@ int dm_net_eventfd(uint64_t initial, int flags);
+ int dm_net_eventfd_read(int fd, uint64_t *value);
+ int dm_net_eventfd_write(int fd, uint64_t value);
+ int dm_net_is_event(int fd);   // sets no errno
++int dm_net_is_open(int fd);    // sets no errno: true iff fd is an open network-mode socket or event descriptor
+ // Readiness of network descriptors only: entries outside this transport's range are left untouched (revents 0)
+ int dm_net_poll(void *fds, uint64_t count, int timeout_ms);
+ // TLS (hle_ssl_apple.m): a duplicate of a network socket's native descriptor that the caller closes, and the slot's generation; -1 for a descriptor not open as a socket here.
+diff --git a/dm/host/tests/t_net.c b/dm/host/tests/t_net.c
+--- a/dm/host/tests/t_net.c
++++ b/dm/host/tests/t_net.c
+@@ -23,10 +23,24 @@ void dm_thread_native_wait(int entering) {
+ // Records the spans the transport prepares before the kernel writes guest memory
+ static _Atomic(void *) g_prep_addr; static _Atomic size_t g_prep_len; static _Atomic int g_prep_count;
+ void dm_guest_write_prepare(void *addr, size_t len) { atomic_store(&g_prep_addr, addr); atomic_store(&g_prep_len, len); atomic_fetch_add(&g_prep_count, 1); }
+-// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares
++// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares, plus mock SDK POSIX libc fds (0..63).
+ static __thread int g_game_errno;
+ static int *game_errno_location(void) { return &g_game_errno; }
+-void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno_location : NULL; }
++static int g_sdk_close_fd = -1, g_sdk_fcntl_fd = -1, g_sdk_fcntl_cmd = -1;
++static intptr_t g_sdk_fcntl_arg;
++static int g_sdk_read_fd = -1, g_sdk_write_fd = -1;
++static int mock_sdk_close(int fd) { g_sdk_close_fd = fd; return 0; }
++static int mock_sdk_fcntl(int fd, int cmd, intptr_t arg) { g_sdk_fcntl_fd = fd; g_sdk_fcntl_cmd = cmd; g_sdk_fcntl_arg = arg; return 42; }
++static long mock_sdk_read(int fd, void *buf, unsigned long n) { g_sdk_read_fd = fd; if (buf && n) memset(buf, 'R', n); return (long)n; }
++static long mock_sdk_write(int fd, const void *buf, unsigned long n) { (void)buf; g_sdk_write_fd = fd; return (long)n; }
++void *guest_sym(const char *name) {
++    if (!strcmp(name, "__errno_location")) return (void *)game_errno_location;
++    if (!strcmp(name, "close")) return (void *)mock_sdk_close;
++    if (!strcmp(name, "fcntl")) return (void *)mock_sdk_fcntl;
++    if (!strcmp(name, "read")) return (void *)mock_sdk_read;
++    if (!strcmp(name, "write")) return (void *)mock_sdk_write;
++    return NULL;
++}
+ 
+ static int checks, failed;
+ #define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
+@@ -374,13 +388,27 @@ int main(int argc, char **argv) {
+     CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "SubmitNetworkRequestAndWait settles before returning");
+     h_nifm_Cancel();
+ 
++    // POSIX libc close / fcntl / read / write route open host sockets to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
++    int pf = h_sk_Socket(2, 2, 0);
++    CHECK(pf >= DM_NET_FD_BASE, "POSIX routing test socket allocated in network range");
++    CHECK((h_libc_Fcntl(pf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(pf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket");
++    CHECK(g_sdk_fcntl_fd == -1, "POSIX fcntl on host socket does not fall through to SDK");
++    CHECK(h_libc_Close(pf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open host socket without calling SDK");
++    char fbuf[4] = {0};
++    CHECK(h_libc_Fcntl(3, 4, 0x800) == 42 && g_sdk_fcntl_fd == 3 && g_sdk_fcntl_cmd == 4 && g_sdk_fcntl_arg == 0x800, "POSIX fcntl forwards non-socket fd to SDK");
++    CHECK(h_libc_Read(3, fbuf, sizeof fbuf) == 4 && g_sdk_read_fd == 3 && !memcmp(fbuf, "RRRR", 4), "POSIX read forwards non-socket fd to SDK");
++    CHECK(h_libc_Write(3, "ok", 2) == 2 && g_sdk_write_fd == 3, "POSIX write forwards non-socket fd to SDK");
++    CHECK(h_libc_Close(3) == 0 && g_sdk_close_fd == 3, "POSIX close forwards non-socket fd to SDK");
++
+     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
+-    // Verify dm_net_backend_teardown closes both ends of an open eventfd socketpair (no peer fd leak)
++    // Verify dm_net_teardown clears cached guest symbols and closes both ends of an open eventfd socketpair (no peer fd leak)
+     int fds_before = 0, fds_after = 0;
+     for (int fd = 0; fd < 512; fd++) if (fcntl(fd, F_GETFD) >= 0) fds_before++;
+     int leaked_efd = dm_net_eventfd(1, 0);
+     CHECK(leaked_efd >= DM_NET_FD_BASE, "teardown: eventfd opened");
+-    dm_net_backend_teardown();
++    dm_net_teardown();
++    CHECK(atomic_load(&g_guest_errno_slot) == 0 && atomic_load(&g_orig_close) == 0 && atomic_load(&g_orig_fcntl) == 0 &&
++          atomic_load(&g_orig_read) == 0 && atomic_load(&g_orig_write) == 0, "teardown: resets cached guest libc symbol pointers");
+     for (int fd = 0; fd < 512; fd++) if (fcntl(fd, F_GETFD) >= 0) fds_after++;
+     CHECK(fds_after == fds_before, "teardown: closes both ends of eventfd socketpair without leaking peer fd");
+     CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");
+diff --git a/dm/host/tests/t_net_eventfd.c b/dm/host/tests/t_net_eventfd.c
+--- a/dm/host/tests/t_net_eventfd.c
++++ b/dm/host/tests/t_net_eventfd.c
+@@ -16,7 +16,7 @@ static void *closer(void *fd) { dm_guest_sleep_ns(20000000); assert(h_sk_Close((
+ 
+ int main(void) {
+     int fd = h_sk_EventFd(0, 6);   // the flags gRPC creates its descriptor with: never blocks
+-    assert(fd == 0);   // the bsd service's numbers: the lowest free one, from 0
++    assert(fd == DM_LOCAL_FD_BASE);   // above nnmusl's stdio and low file-descriptor range (0..63)
+     unsigned long v = 99;
+     assert(h_sk_EventFdRead(fd, &v) == -1 && h_sk_GetLastError() == SK_EAGAIN && v == 99);
+ 
+@@ -50,8 +50,8 @@ int main(void) {
+     assert(h_sk_Select(fd + 1, rs, NULL, NULL, tv) == 0 && !(rs[fd >> 6] >> (fd & 63) & 1));   // nothing written: the timeout passes and the set comes back empty
+     assert(guest_ns() - t0 >= 15000000);
+     assert(h_sk_EventFdWrite(fd, 1) == 0);
+-    rs[fd >> 6] |= 1ull << (fd & 63); ws[fd >> 6] |= 1ull << (fd & 63); ws[0] |= 1ull << 40;   // with a descriptor the host never made beside it: not ready
+-    assert(h_sk_Select(41, rs, ws, NULL, tv) == 2 && rs[fd >> 6] >> (fd & 63) & 1 && ws[fd >> 6] >> (fd & 63) & 1 && !(ws[0] >> 40 & 1));
++    rs[fd >> 6] |= 1ull << (fd & 63); ws[fd >> 6] |= 1ull << (fd & 63); ws[(fd + 40) >> 6] |= 1ull << ((fd + 40) & 63);   // with a descriptor the host never made beside it: not ready
++    assert(h_sk_Select(fd + 41, rs, ws, NULL, tv) == 2 && (rs[fd >> 6] >> (fd & 63) & 1) && (ws[fd >> 6] >> (fd & 63) & 1) && !(ws[(fd + 40) >> 6] >> ((fd + 40) & 63) & 1));
+     assert(h_sk_EventFdRead(fd, &v) == 0 && v == 1);
+     uint64_t only[16] = {[15] = 1ull << 63};   // only a descriptor the host never made (1023): nothing ready at the timeout, as Poll
+     t0 = guest_ns();
+@@ -59,13 +59,13 @@ int main(void) {
+     assert(h_sk_Select(0, NULL, NULL, NULL, tv) == 0);
+ 
+     int sem = h_sk_EventFd(2, 1 | 2);   // one at a time
+-    assert(sem == 1);
++    assert(sem == DM_LOCAL_FD_BASE + 1);
+     assert(h_sk_EventFdRead(sem, &v) == 0 && v == 1 && h_sk_EventFdRead(sem, &v) == 0 && v == 1 && h_sk_EventFdRead(sem, &v) == -1);
+ 
+-    assert(h_nsk_Close(fd) == 0 && h_sk_EventFd(0, 6) == 0 && h_nsk_Close(0) == 0);   // the lowest free number is taken again
++    assert(h_nsk_Close(fd) == 0 && h_sk_EventFd(0, 6) == DM_LOCAL_FD_BASE && h_nsk_Close(DM_LOCAL_FD_BASE) == 0);   // the lowest free number is taken again
+     // Closed during a Select: EBADF, as select
+     uint64_t cs[16] = {0}; int64_t tv1[2] = {5, 0};
+-    cs[0] = 1ull << sem;
++    cs[sem >> 6] = 1ull << (sem & 63);
+     pthread_create(&th, NULL, closer, (void *)(intptr_t)sem);
+     assert(h_sk_Select(sem + 1, cs, NULL, NULL, tv1) == -1 && h_sk_GetLastError() == SK_EBADF);
+     pthread_join(th, NULL);
+@@ -75,13 +75,13 @@ int main(void) {
+ 
+     // The table is reused and bounded
+     int all[EFD_MAX];
+-    for (int i = 0; i < EFD_MAX; i++) { all[i] = h_sk_EventFd(0, 6); assert(all[i] == i); }
++    for (int i = 0; i < EFD_MAX; i++) { all[i] = h_sk_EventFd(0, 6); assert(all[i] == DM_LOCAL_FD_BASE + i); }
+     assert(h_sk_EventFd(0, 6) == -1 && h_sk_GetLastError() == 24);
+     for (int i = 0; i < EFD_MAX; i++) assert(h_sk_Close(all[i]) == 0);
+ 
+     // What needs the network stays offline
+     assert(h_nsk_Socket(2, 1, 0) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
+-    sk_pollfd bad = {EFD_MAX, SK_POLLIN, 0};
++    sk_pollfd bad = {DM_LOCAL_FD_BASE + EFD_MAX, SK_POLLIN, 0};
+     assert(h_nsk_Poll(&bad, 1, 0) == 0 && bad.revents == 0);   // one the host never made: nothing ready, as a socket with nothing to say
+     sk_pollfd none = {-1, SK_POLLIN, 0x7f};
+     assert(h_nsk_Poll(&none, 1, 1) == 0 && none.revents == 0);
+diff --git a/dm/host/tests/t_net_loopback.c b/dm/host/tests/t_net_loopback.c
+--- a/dm/host/tests/t_net_loopback.c
++++ b/dm/host/tests/t_net_loopback.c
+@@ -46,10 +46,10 @@ static void ssl_lifecycle(void) {
+ int main(void) {
+     ssl_lifecycle();
+     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
+-    int event = h_sk_EventFd(0, 6); assert(event == 0);
+-    int self = bound(0, a); assert(self == 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
++    int event = h_sk_EventFd(0, 6); assert(event == DM_LOCAL_FD_BASE);
++    int self = bound(0, a); assert(self == DM_LOCAL_FD_BASE + 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
+     // RakNet's offline startup: two UDP descriptors, ANY/loopback bind, four bytes sent to the sender itself.
+-    int other = bound(0x7f000001, b); assert(other == 2);
++    int other = bound(0x7f000001, b); assert(other == DM_LOCAL_FD_BASE + 2);
+     assert(dm_sk_sendto(self, "test", 4, 0, a, 16) == 4);
+     n = sizeof from; assert(h_sk_RecvFrom(self, data, sizeof data, SK_MSG_DONTWAIT, from, &n) == 4 && !memcmp(data, "test", 4));
+     assert(n == 16 && from[4] == 127 && port_of(from) == port);
+@@ -86,8 +86,8 @@ int main(void) {
+     uint8_t unspec[16] = {0}; assert(h_nsk_Connect(other, unspec, 16) == 0);
+     assert(h_sk_Poll(&poll, 1, 1000) == 1 && poll.revents == SK_POLLIN); pthread_join(thread, NULL);
+     assert(h_sk_EventFdWrite(event, 1) == 0);
+-    uint64_t rs[16] = {0}; rs[0] = (1ull << event) | (1ull << other); int64_t zero[2] = {0, 0};
+-    assert(h_sk_Select(other + 1, rs, NULL, NULL, zero) == 2 && rs[0] == ((1ull << event) | (1ull << other)));
++    uint64_t rs[16] = {0}; rs[event >> 6] |= 1ull << (event & 63); rs[other >> 6] |= 1ull << (other & 63); int64_t zero[2] = {0, 0};
++    assert(h_sk_Select(other + 1, rs, NULL, NULL, zero) == 2 && (rs[event >> 6] >> (event & 63) & 1) && (rs[other >> 6] >> (other & 63) & 1));
+     assert(h_sk_Recv(other, data, sizeof data, 0) == 4 && !memcmp(data, "ping", 4));
+     unsigned long count; assert(h_sk_EventFdRead(event, &count) == 0 && count == 1);
+     count = 7; assert(h_nsk_Write(event, &count, sizeof count) == sizeof count);
+@@ -122,7 +122,7 @@ int main(void) {
+     v = 256; assert(h_nsk_SetSockOpt(reused, 0, 4, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_EINVAL);
+     assert(h_nsk_SetSockOpt(reused, 0, 10, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_EINVAL);
+     uint16_t badsz = 1; assert(h_nsk_SetSockOpt(reused, 0, 11, &badsz, sizeof badsz) == -1 && h_sk_GetLastError() == SK_EINVAL);
+-    v = 1; assert(h_nsk_SetSockOpt(reused, 0, 0x123, &v, sizeof v) == -1 && h_sk_GetLastError() == 42);
++    v = 1; assert(h_nsk_SetSockOpt(reused, 0, 0x123, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_ENOPROTOOPT);
+     assert(h_nsk_SetSockOpt(reused, 0xffff, 0x12345, &v, sizeof v) == -1);
+     // SO_NO_OFFLOAD (0x4000) and SO_NO_DDP (0x8000): FreeBSD's offload hints, which any socket takes and reads back as the option's bit
+     { int got = -1; unsigned gl = sizeof got;
+@@ -161,5 +161,17 @@ int main(void) {
+     dm_sk_set_errno(0); assert(h_sk_GetHostEnt21("example.test") == NULL && dm_sk_errno() == SK_ENETDOWN);
+     dm_sk_set_errno(0); assert(h_sk_RequestCancel() == 0 && dm_sk_errno() == SK_ENETDOWN);
+     dm_sk_set_errno(0); assert(h_sk_Cancel(0) == -1 && dm_sk_errno() == SK_ENETDOWN);
++    // POSIX libc close / fcntl / read / write route open host sockets and EventFds through dm_sk_* without colliding with low nnmusl fds (0..63).
++    int posix_sock = h_sk_Socket(2, 2, 17); assert(posix_sock >= DM_LOCAL_FD_BASE);
++    assert(h_libc_Fcntl(posix_sock, 3, 0) == 0 && h_libc_Fcntl(posix_sock, 4, SK_NONBLOCK) == 0 && h_libc_Fcntl(posix_sock, 3, 0) == SK_NONBLOCK);
++    assert(h_sk_Recv(posix_sock, data, sizeof data, 0) == -1 && h_sk_GetLastError() == 11);
++    assert(h_libc_Close(posix_sock) == 0);
++    assert(h_libc_Close(posix_sock) == -1 && h_sk_GetLastError() == SK_EBADF);
++    assert(h_libc_Fcntl(0, 3, 0) == -1 && h_sk_GetLastError() == SK_EBADF);
++    int posix_ev = h_sk_EventFd(0, 6); assert(posix_ev >= DM_LOCAL_FD_BASE);
++    unsigned long ev_val = 5;
++    assert(h_libc_Write(posix_ev, &ev_val, sizeof ev_val) == sizeof ev_val);
++    ev_val = 0; assert(h_libc_Read(posix_ev, &ev_val, sizeof ev_val) == sizeof ev_val && ev_val == 5);
++    assert(h_libc_Close(posix_ev) == 0);
+     puts("ok t_net_loopback"); return 0;
+ }
+diff --git a/dm/host/tests/t_net_resolve.c b/dm/host/tests/t_net_resolve.c
+--- a/dm/host/tests/t_net_resolve.c
++++ b/dm/host/tests/t_net_resolve.c
+@@ -111,14 +111,14 @@ int main(void) {
+     void *res = NULL;
+     // Offline mode: numeric host entries work without a resolver queue
+     g_test_mode = DM_NET_OFF;
+-    t_errno = 0; CHECK(dm_net_request_cancel_handle() == 0 && t_errno == NX_ENETDOWN_OFFLINE, "offline RequestCancelHandle returns 0 with ENETDOWN");
+-    t_errno = 0; CHECK(dm_net_cancel(0) == -1 && t_errno == NX_ENETDOWN_OFFLINE, "offline Cancel(0) returns -1 with ENETDOWN (never EINVAL)");
+-    t_errno = 0; CHECK(dm_net_cancel(1) == -1 && t_errno == NX_ENETDOWN_OFFLINE, "offline Cancel(1) returns -1 with ENETDOWN");
++    t_errno = 0; CHECK(dm_net_request_cancel_handle() == 0 && t_errno == NX_ENETDOWN, "offline RequestCancelHandle returns 0 with ENETDOWN");
++    t_errno = 0; CHECK(dm_net_cancel(0) == -1 && t_errno == NX_ENETDOWN, "offline Cancel(0) returns -1 with ENETDOWN (never EINVAL)");
++    t_errno = 0; CHECK(dm_net_cancel(1) == -1 && t_errno == NX_ENETDOWN, "offline Cancel(1) returns -1 with ENETDOWN");
+     nx_hostent *h = dm_net_gethostbyname("0.0.0.0", 0);
+     CHECK(h && h->addresses[0] && entry_address(h, 0) == 0 && !h->addresses[1], "offline wildcard address for bind");
+     h = dm_net_gethostbyname("127.0.0.1", 0);
+     CHECK(h && entry_address(h, 0) == 0x7f000001, "offline loopback address");
+-    t_errno = 0; CHECK(!dm_net_gethostbyname("example.test", 0) && t_errno == NX_ENETDOWN_OFFLINE, "offline hostname fails with ENETDOWN");
++    t_errno = 0; CHECK(!dm_net_gethostbyname("example.test", 0) && t_errno == NX_ENETDOWN, "offline hostname fails with ENETDOWN");
+     CHECK(dm_net_getaddrinfo("127.0.0.1", NULL, NULL, &res, DM_NET_AI_MODERN) == NX_EAI_FAIL && !res, "offline GetAddrInfo fails with EAI_FAIL");
+     CHECK(g_res_queue == NULL && g_start_count == 0, "offline creates no resolver queue or DNS query");
+ 
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -662,6 +662,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - under `DM_NETWORK=lan`, a room shows in another device's Local Wireless room list, but choosing it waits forever: the joiner's log has `ldn: scan … matched=1` and then `ldn: created network`, with no `ldn: connect` line. → [Local wireless: `ConnectPrivate`](../reference/services.md#local-wireless-connectprivate)
+ - with every socket served inside the process, a game's LAN mode finds no other console: `Socket` works, but nothing it sends leaves the Mac, and `nifm` reports no network, so a LAN menu stays empty or refuses to open. → [Network mode: the game's sockets on the host's own](../reference/services.md#network-mode-the-games-sockets-on-the-hosts-own)
+ - in network mode, a game opens a socket and connects, then closes it without sending anything. Super Mario Bros. Wonder's gRPC logs `tcp_client_posix.cc:299` "Address family not supported by protocol", and its online menu shows 2321-4992. → [Network mode: the game's errno is the C library's](../reference/services.md#network-mode-the-games-errno-is-the-c-librarys)
++- pressing **A** on **SOLO** in the main menu does nothing and stays on the menu with no `[RED]` line or crash (Chained Beasts). `DM_HLECOUNT` shows `nn::socket::Socket` incrementing twice with no subsequent `Bind`, `Fcntl`, or `Close` calls. → [POSIX `close`, `fcntl`, `read`, `write` on host sockets and offline Linux `errno`](../reference/services.md#posix-close-fcntl-read-write-on-host-sockets-and-offline-linux-errno)
+ - in network mode, a game that uses gRPC (`nn::npln`) connects its TCP socket, then gets nowhere: every read and write fails, and the request ends as UNAVAILABLE (Super Mario Bros. Wonder shows 2321-4992 in its online menu). → [Network mode: `RecvMsg` and `SendMsg`](../reference/services.md#network-mode-recvmsg-and-sendmsg)
+ - in network mode, a game that uses gRPC (`nn::npln`) waits in `Poll` on its sockets and its wakeup event descriptor together, and each wakeup can come up to 5 ms late. → [Network mode: `EventFd` in the socket table](../reference/services.md#network-mode-eventfd-in-the-socket-table)
+ - in network mode on a host with two usable interfaces (Wi-Fi and Ethernet, or an iPhone's hotspot bridge beside its Wi-Fi), `GetCurrentPrimaryIpAddress` reports the one the game's traffic does not use. Other players get that address for a direct link and cannot reach it. → [Network mode: the address `nifm` reports](../reference/services.md#network-mode-the-address-nifm-reports)
+diff --git a/docs/reference/services.md b/docs/reference/services.md
+--- a/docs/reference/services.md
++++ b/docs/reference/services.md
+@@ -1744,7 +1744,7 @@ Most service calls can be found before they crash, before the first boot or the
+ 
+ - **Symptom:** offline campaign stays on “Starting game”. The embedded server logs `Invalid listen URI` before opening its UDP socket.
+ - **Cause:** the host rejected every offline `GetHostByName` and `GetHostEntByName` call before the resolver could parse a numeric IPv4 address. A wildcard bind and a loopback connection both work without DNS.
+-- **Fix:** the non-cancellable host lookups use the resolver's existing `inet_pton` path in every mode. Only online mode can submit DNS queries. Offline hostnames still fail with `ENETDOWN` (50). The socket backend, cancel handles and `GetAddrInfo` are unchanged.
++- **Fix:** the non-cancellable host lookups use the resolver's existing `inet_pton` path in every mode. Only online mode can submit DNS queries. Offline hostnames still fail with `ENETDOWN` (100). The socket backend, cancel handles and `GetAddrInfo` are unchanged.
+ - **Check:** `t_net_loopback` exercises the SDK hooks. `t_net_resolve` checks wildcard and loopback address bytes, hostname rejection and that the resolver queue stays uncreated.
+ - **Found on:** [World War Z](../../dm/games/010099F013898000/README.md) 1.0.8.
+ 
+@@ -1818,7 +1818,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
+ 
+ - **Symptom:** with every socket served inside the process, a game's LAN mode finds no other console: `Socket` works, but nothing it sends leaves the Mac, and `nifm` reports no network, so a LAN menu stays empty or refuses to open.
+ - **Cause:** the offline BSD service ([UDP loopback works offline](#udp-loopback-works-offline)) is deliberately local; remote traffic needs the host's own sockets, behind the guest's BSD ABI: the `{u8 length, u8 family}` sockaddr, Horizon's Linux errno numbers (an empty non-blocking receive is EAGAIN 11, which Mario Kart 8 Deluxe's receive loop compares), O_NONBLOCK 0x800, SOCK_NONBLOCK 0x20000000 and FreeBSD option numbers that Darwin numbers differently (SO_NOSIGPIPE 0x800 there, 0x1022 here). Three host facts decide correctness beyond the ABI: Darwin has no MSG_NOSIGNAL, so a send to a TCP peer that closed raises SIGPIPE and ends the process; the kernel's copyout into a write-protected guest page fails with EFAULT instead of reaching the dirty-page fault hook; and a Close on one thread must end another thread's blocking call on that socket.
+-- **Fix:** `DM_NETWORK` selects the opt-in transport (off by default: local UDP/EventFd only): `DM_NETWORK=lan` enables on-link/loopback IPv4 isolation (`IP_TTL=1`, off-subnet rejected with `ENETUNREACH`, `IP_PKTINFO` / `IP_BOUND_IF` interface pinning, IGMP refused, and additive UDP broadcast combining real 1-hop IPv4 broadcast with unicast fanout to optional LAN hooks via `dm_net_set_lan_hooks`, tolerating unentitled iOS broadcast refusal); `DM_NETWORK=online` enables unrestricted IPv4 sockets without on-link isolation or discovery. `hle_net_backend.c` (`net_socket.h`) handles every `dm_sk_*` call for a network descriptor so every entry point follows without a hook of its own. Network descriptors are numbered from 64, above the offline service's, in one 1024-entry fd namespace, so `Select`'s `fd_set` keeps working (`Select` heap-allocates the 1024-entry poll buffer only in network mode, handles exception-set `POLLPRI`, and checks `POLLNVAL` before clearing caller sets). Event descriptors are the transport's too in this mode ([Network mode: `EventFd` in the socket table](#network-mode-eventfd-in-the-socket-table)), and TCP urgent data (`POLLPRI` / `POLLRDBAND`) uses `kqueue` (`EVFILT_EXCEPT` `NOTE_OOB`) so Darwin `poll` neither misses urgent bytes nor reports `POLLPRI` on EOF. Native sockets are always non-blocking and carry SO_NOSIGPIPE (a guest that clears it keeps it on, and gets EPIPE 32 as Horizon gives); guest blocking, SO_RCVTIMEO / SO_SNDTIMEO (u32 milliseconds or the 16-byte TimeVal) and MSG_WAITALL are waits in 100 ms slices with the guest core released (`dm_thread_native_wait`). A call borrows a duplicate of the native descriptor, and the slot's generation ends a wait whose socket was closed with EBADF; Close also shuts the socket down, which wakes a TCP waiter at once. Every receive and `GetSockOpt` calls `dm_guest_write_prepare` on its output before the kernel writes it, again after each wait, and TCP `RecvFrom` writes `addrlen = 0` instead of copying an unpopulated source address. `nifm` keeps its on-hold sequence, settles `SubmitNetworkRequestAndWait`, and prefers the LAN discovery Wi-Fi address when registered or else the up, running, broadcast-capable IPv4 interface the default route leaves by ([Network mode: the address `nifm` reports](#network-mode-the-address-nifm-reports)), across both `hle_net.c` and `hle_offline.c`'s SDK 4 / SDK 10 `GetCurrentPrimaryIpAddress` and `GetCurrentIpConfigInfo` overloads. System DNS resolution and guest TLS are gated on `DM_NETWORK=online` ([Name resolution in network mode](#name-resolution-in-network-mode), [TLS in network mode](#tls-in-network-mode)); Nintendo online services keep their offline answers.
++- **Fix:** `DM_NETWORK` selects the opt-in transport (off by default: local UDP/EventFd only): `DM_NETWORK=lan` enables on-link/loopback IPv4 isolation (`IP_TTL=1`, off-subnet rejected with `ENETUNREACH`, `IP_PKTINFO` / `IP_BOUND_IF` interface pinning, IGMP refused, and additive UDP broadcast combining real 1-hop IPv4 broadcast with unicast fanout to optional LAN hooks via `dm_net_set_lan_hooks`, tolerating unentitled iOS broadcast refusal); `DM_NETWORK=online` enables unrestricted IPv4 sockets without on-link isolation or discovery. `hle_net_backend.c` (`net_socket.h`) handles every `dm_sk_*` call for a network descriptor so every entry point follows without a hook of its own. Network descriptors are numbered from 128 (`DM_NET_FD_BASE`), above the offline service's `64..127` (`DM_LOCAL_FD_BASE`, leaving `0..63` to `nnmusl` stdio and regular files), in one 1024-entry fd namespace, so `Select`'s `fd_set` keeps working (`Select` heap-allocates the 1024-entry poll buffer only in network mode, handles exception-set `POLLPRI`, and checks `POLLNVAL` before clearing caller sets). Event descriptors are the transport's too in this mode ([Network mode: `EventFd` in the socket table](#network-mode-eventfd-in-the-socket-table)), and TCP urgent data (`POLLPRI` / `POLLRDBAND`) uses `kqueue` (`EVFILT_EXCEPT` `NOTE_OOB`) so Darwin `poll` neither misses urgent bytes nor reports `POLLPRI` on EOF. Native sockets are always non-blocking and carry SO_NOSIGPIPE (a guest that clears it keeps it on, and gets EPIPE 32 as Horizon gives); guest blocking, SO_RCVTIMEO / SO_SNDTIMEO (u32 milliseconds or the 16-byte TimeVal) and MSG_WAITALL are waits in 100 ms slices with the guest core released (`dm_thread_native_wait`). A call borrows a duplicate of the native descriptor, and the slot's generation ends a wait whose socket was closed with EBADF; Close also shuts the socket down, which wakes a TCP waiter at once. Every receive and `GetSockOpt` calls `dm_guest_write_prepare` on its output before the kernel writes it, again after each wait, and TCP `RecvFrom` writes `addrlen = 0` instead of copying an unpopulated source address. `nifm` keeps its on-hold sequence, settles `SubmitNetworkRequestAndWait`, and prefers the LAN discovery Wi-Fi address when registered or else the up, running, broadcast-capable IPv4 interface the default route leaves by ([Network mode: the address `nifm` reports](#network-mode-the-address-nifm-reports)), across both `hle_net.c` and `hle_offline.c`'s SDK 4 / SDK 10 `GetCurrentPrimaryIpAddress` and `GetCurrentIpConfigInfo` overloads. System DNS resolution and guest TLS are gated on `DM_NETWORK=online` ([Name resolution in network mode](#name-resolution-in-network-mode), [TLS in network mode](#tls-in-network-mode)); Nintendo online services keep their offline answers.
+ - **Check:** `t_net` and `t_net --online` (`make -C dm/host/tests GAME=<id> run`, also under ASan/UBSan and TSan) run loopback UDP and TCP through the game's entry points: mode selection (`lan` vs `online`), mock LAN hook registration, on-link rejection (`ENETUNREACH` 101 for off-subnet, IGMP refusal, shadowed `SO_DONTROUTE`/`IP_TTL`) in `lan` vs direct kernel `IP_TTL` in `online`, additive broadcast fanout (both unconnected and `NET_BROADCAST_PEER` connected), TCP `MSG_OOB` `POLLPRI` in `Poll`/`Select` (and no `POLLPRI` on EOF), the address layout both ways and a short address buffer, Linux errno numbers, option translation, SO_NOSIGPIPE kept on, timeouts, O_NONBLOCK, a Close that ends a blocked receive on another thread, Poll/Select of a socket beside an EventFd, bounds check and POLLNVAL without clobbering sets, TCP `RecvFrom` leaving `addrlen = 0`, a refused connect, EPIPE after the peer closed with the process alive, and `nifm` (`SubmitNetworkRequest`, `SubmitNetworkRequestAndWait`, `wifi_ipconfig` override in `lan`, primary IP and IP config). `t_net_loopback` and `t_net_eventfd` check that the offline service is unchanged without `DM_NETWORK`.
+ - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md): extracted from the NX Port Studio transport that carried a completed Mac–Switch LAN race on 3.0.5 (2026-10-31); this base slice is checked by the host and sanitizer tests above and not yet run in a multi-device game session on this head.
+ 
+@@ -1830,6 +1830,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
+ - **Check:** `t_net` provides a thread-local `__errno_location` cell and verifies failed `SendTo` (97), empty `MSG_DONTWAIT` `Recv` (11), direct guest `errno` reads via `GetLastError` / `GetLastErrno`, `SetLastErrno`, pointer-returning `GetHostEntByName` and resolver failures (100), empty non-blocking `EventFdRead` (11), and that succeeding `POLLNVAL` `Poll` and partial `MSG_WAITALL` `Recv` leave `errno` untouched (also under ASan/UBSan and TSan).
+ - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) 1.2.1, on an iPhone, with the network transport from the PR author's fork (PR #3433). With guest errno synced, its online sign-in, room creation and room search went through; this revised implementation on `main` is verified by the unit and sanitizer tests above and has not yet been run in an online game session on this head.
+ 
++### POSIX `close`, `fcntl`, `read`, `write` on host sockets and offline Linux `errno`
++
++- **Symptom:** pressing **A** on **SOLO** in the main menu does nothing and stays on the menu with no `[RED]` line or crash (Chained Beasts). `DM_HLECOUNT` shows `nn::socket::Socket` incrementing twice with no subsequent `Bind`, `Fcntl`, or `Close` calls.
++- **Cause:** two host gaps on the POSIX socket path. First, in Nintendo SDK's `nnmusl` C library, socket-specific calls (`socket`, `bind`, `sendto`, `recvfrom`, `setsockopt`) tail-call `nn::socket::*`, which `hle_net.c` hooks, whereas multi-purpose POSIX `close`, `fcntl`, `read`, and `write` look up the descriptor in `nnmusl`'s internal fd table (`kind == 4` for sockets, e.g. SDK 22 `sdk+0x9e040`) before dispatching to `nn::socket`. Because the host hooks replace `nn::socket::Socket` without populating `nnmusl`'s table, Unity 6's `baselib_Socket_Create` (`UnityTransport`) failed immediately on `fcntl(fd, F_GETFL)` with `EBADF` and could not `close(fd)`, while offline host sockets starting at fd `0` collided with `nnmusl` stdio (`0..2`) and regular files. Second, on Horizon `nn::socket::detail::GetLastError` / `GetLastErrno` read `*__errno_location()` directly using Linux errno numbers (`EAGAIN = 11`, `ENOPROTOOPT = 92`, `ENETDOWN = 100`, `ENOBUFS = 105`), which `baselib_Socket` checks directly; `hle_net.c` previously synced `*__errno_location()` only in network mode and reported FreeBSD errno numbers offline.
++- **Fix:** `net_socket.h` / `hle_net.c` / `hle_net_backend.c` partition host descriptors above `nnmusl`'s `0..63` range (`DM_LOCAL_FD_BASE = 64..127` for offline local UDP/EventFd, `DM_NET_FD_BASE = 128..1023` for network mode). `hle_net.c` hooks POSIX `close`, `fcntl` (non-variadic `(int, int, intptr_t)` for AAPCS64 `x2`), `read`, and `write` via `HLE_FORCE`: open host socket/EventFd descriptors (`sk_owns_open`, using `dm_net_is_open` in network mode) go to `dm_sk_*`, and all other descriptors forward to the SDK's own symbol via `guest_sym(...)`. `sk_guest_errno()` now syncs `*__errno_location()` in both offline and network modes, and offline errno constants in `hle_net.c` and `hle_net_resolve.c` use Horizon's Linux errno numbers.
++- **Check:** `t_net_loopback` and `t_net_eventfd` verify offline descriptor ranges, Linux errno constants, and POSIX `close`/`fcntl`/`read`/`write` on offline sockets and EventFds; `t_net` (`lan` and `--online`) verifies both host-socket routing and non-socket forwarding to mock SDK libc symbols; `t_net_resolve` verifies `ENETDOWN = 100`. On Chained Beasts, `PLAY → SOLO → FIGHT` enters the tutorial arena cleanly.
++- **Found on:** [Chained Beasts](../../dm/games/0100B04026946000/README.md) (update 1.2.0, Unity 6000.3.21f1 IL2CPP, SDK 22.2.8).
++
+ ### Network mode: `RecvMsg` and `SendMsg`
+ 
+ - **Symptom:** in network mode, a game that uses gRPC (`nn::npln`) connects its TCP socket, then gets nowhere: every read and write fails, and the request ends as UNAVAILABLE (Super Mario Bros. Wonder shows 2321-4992 in its online menu).

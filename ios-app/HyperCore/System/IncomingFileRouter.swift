@@ -57,25 +57,44 @@ final class IncomingFileRouter: ObservableObject {
                 options: [.skipsHiddenFiles]
             ), !entries.isEmpty else { return }
 
-            let supported = entries
-                .filter { url in
-                    guard !Self.needsNormalization(url) else { return false }
+            var toNormalize: [URL] = []
+            var supported: [URL] = []
+            for url in entries {
+                if Self.needsNormalization(url) {
+                    toNormalize.append(url)
+                } else {
                     let isDumpDir = DumpFolderLogic.isDumpFolder(url)
                     let ext = url.pathExtension.lowercased()
-                    return isDumpDir || supportedKinds.contains(ext)
+                    if isDumpDir || supportedKinds.contains(ext) {
+                        supported.append(url)
+                    }
                 }
-                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            }
+            toNormalize.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            supported.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 
-            guard !supported.isEmpty else { return }
+            guard !toNormalize.isEmpty || !supported.isEmpty else { return }
 
             await MainActor.run {
                 guard let self else { return }
+                let fm = FileManager.default
+                let pendingNormalize = toNormalize.filter { fm.fileExists(atPath: $0.path) }
+                if !pendingNormalize.isEmpty {
+                    var started: [String] = []
+                    for url in pendingNormalize where self.stageForNormalization(url: url, inInbox: true) {
+                        started.append(url.lastPathComponent)
+                    }
+                    if !started.isEmpty {
+                        PickerLog.shared.add("Inbox à préparer relancé : \(started.joined(separator: ", "))")
+                    }
+                }
+                guard !supported.isEmpty else { return }
                 let existing = Set(
                     ([self.pendingInbox].compactMap { $0 } + self.waitingInbox)
                         .map { $0.resolvingSymlinksInPath().standardizedFileURL }
                 )
                 let fresh = supported.filter {
-                    !existing.contains($0.resolvingSymlinksInPath().standardizedFileURL) && FileManager.default.fileExists(atPath: $0.path)
+                    !existing.contains($0.resolvingSymlinksInPath().standardizedFileURL) && fm.fileExists(atPath: $0.path)
                 }
                 guard !fresh.isEmpty else { return }
                 var remaining = fresh
@@ -111,6 +130,17 @@ final class IncomingFileRouter: ObservableObject {
             return
         }
         PickerLog.shared.add("entrant \(url.lastPathComponent) · openInPlace=\(openInPlace) · inbox=\(inInbox) · dump=\(isDumpDir)")
+
+        let stdPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let docsPrefix = Engine.documents.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        if !inInbox && !stdPath.contains("/Documents/Inbox/") && stdPath.hasPrefix(docsPrefix)
+            && PickedFileLogic.isAdopted(relativePath: String(stdPath.dropFirst(docsPrefix.count)), isFolder: isDumpDir)
+        {
+            // Already an adopted local file/folder inside Documents (e.g. Documents/games/<file>); do not bookmark as external.
+            PickerLog.shared.add("déjà dans Documents : \(url.lastPathComponent)")
+            lastResult = nil
+            return
+        }
 
         guard openInPlace && !inInbox else {
             // iOS copied it (or dropped it in Inbox): the app says so and offers the instantaneous
@@ -206,7 +236,7 @@ final class IncomingFileRouter: ObservableObject {
         }
         let lower = name.lowercased()
         let ext = (lower as NSString).pathExtension
-        if ["zip", "7z", "rar", "xcz", "ncz"].contains(ext) { return true }
+        if ["zip", "7z", "rar", "xcz", "ncz"].contains(ext) || DumpFolderLogic.isOldRarVolume(ext) { return true }
         // Split parts (first AND later parts so multi-selecting all volumes copies every part into games/)
         if (ext.hasPrefix("xc") || ext.hasPrefix("ns")) && ext.count > 2 && ext.dropFirst(2).allSatisfy(\.isNumber) {
             return true
@@ -220,6 +250,22 @@ final class IncomingFileRouter: ObservableObject {
 
     private static let stagingDestLock = NSLock()
     nonisolated(unsafe) private static var reservedStagingDests = Set<String>()
+    private static let stagingSourceLock = NSLock()
+    nonisolated(unsafe) private static var activeStagingSources = Set<String>()
+
+    nonisolated private static func beginStagingSource(_ url: URL) -> Bool {
+        let key = url.resolvingSymlinksInPath().standardizedFileURL.path
+        stagingSourceLock.lock()
+        defer { stagingSourceLock.unlock() }
+        return activeStagingSources.insert(key).inserted
+    }
+
+    nonisolated private static func endStagingSource(_ url: URL) {
+        let key = url.resolvingSymlinksInPath().standardizedFileURL.path
+        stagingSourceLock.lock()
+        activeStagingSources.remove(key)
+        stagingSourceLock.unlock()
+    }
 
     nonisolated private static func reserveStagingDest(in gamesDir: URL, for name: String) -> URL {
         stagingDestLock.lock()
@@ -249,12 +295,18 @@ final class IncomingFileRouter: ObservableObject {
 
     /// Copies (or moves from Inbox) a file/folder that needs normalization into `Documents/games/`.
     /// An external source is never deleted; `GamesFolder` removes only the staged copy once normalized.
-    private func stageForNormalization(url: URL, inInbox: Bool) {
+    /// Returns `false` if this source is already being staged.
+    @discardableResult
+    private func stageForNormalization(url: URL, inInbox: Bool) -> Bool {
+        guard Self.beginStagingSource(url) else { return false }
         let name = url.lastPathComponent
         let gamesDir = Engine.gamesRootDir
         let job = LongJob("import-normalize")
         Task.detached(priority: .userInitiated) { [weak self] in
-            defer { Task { @MainActor in job.end() } }
+            defer {
+                Self.endStagingSource(url)
+                Task { @MainActor in job.end() }
+            }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let fm = FileManager.default
@@ -302,6 +354,7 @@ final class IncomingFileRouter: ObservableObject {
                 }
             }
         }
+        return true
     }
 
     /// A shader pack from AirDrop or Files: validated by name (`<16 hex digits>.shaders.tar`, so nothing can
@@ -348,6 +401,12 @@ final class IncomingFileRouter: ObservableObject {
                     movedSource = true
                 } else {
                     try fm.copyItem(at: url, to: part)
+                }
+                // made by another version of the app while this game's library is the right one: the next launch would set it aside, so it is said now
+                let tid = String(dest.lastPathComponent.dropLast(".shaders.tar".count))
+                let pack = Engine.documents.appendingPathComponent("shaders").appendingPathComponent(Engine.cacheDir(word: Engine.flags(titleId: tid))).appendingPathComponent(tid)
+                guard ibuilder_shader_pack_refused(part.path, pack.path, FrameworkCheck.appShaderChain) != 1 else {
+                    throw ShaderPackTransfer.PackError.failed(String(localized: "il vient d'une autre version d'iBuilderNX, et ce jeu a déjà les bons shaders"))
                 }
                 // an older pack is replaced in one step: it is never deleted before the new one is in place
                 if fm.fileExists(atPath: dest.path) {
@@ -522,7 +581,7 @@ enum ExternalLibrary {
         let keysStamp = prodKeysStamp()
         var out: [String: String] = [:]
         enum ReadState { case unavailable, probed(String?) }
-        for g in all() where g.idFromFile != true && ["NSP", "NSZ", "XCI", "XCZ"].contains(g.kind) {
+        for g in all() where g.idFromFile != true && LateTitleIdLogic.readable.contains(g.kind) {
             let key = "\(g.id)|\(keysStamp)"
             let already = askedLock.withLock { asked.contains(key) }
             guard !already else { continue }
@@ -530,7 +589,8 @@ enum ExternalLibrary {
                 // a cloud file that is not on the device: one read would download all of it; leave unasked so it is read once downloaded
                 var st = stat()
                 guard stat(url.path, &st) == 0, st.st_flags & UInt32(SF_DATALESS) == 0 else { return .unavailable }
-                return .probed(Engine.fileTitleId(path: url.path))
+                return .probed(LateTitleIdLogic.read(kind: g.kind, nupHead: { Engine.readNupHead(path: url.path)?.titleId },
+                                                     container: { Engine.fileTitleId(path: url.path) }))
             }
             guard case .probed(let id) = state else { continue }
             askedLock.withLock { _ = asked.insert(key) }
@@ -539,16 +599,42 @@ enum ExternalLibrary {
         return out
     }
 
-    /// Updates `titleId` / `idFromFile` for the given external game ids (serialized by `ioLock`).
+    /// Updates `titleId` / `idFromFile` for the given external game ids (serialized by `ioLock`).  What was kept for a card under its earlier
+    /// identity follows it: hidden, and the program and version picked in a .nup.
+    @MainActor
     static func setTitleIds(_ ids: [String: String]) {
+        var changed: [(game: ExternalGame, oldId: String?, id: String)] = []
         ioLock.withLock {
             var list = readAllUnlocked()
             for i in list.indices {
                 guard let id = ids[list[i].id] else { continue }
+                let old = Shelf.tid(of: list[i])
+                if old != id { changed.append((list[i], old, id)) }
                 list[i].titleId = id
                 list[i].idFromFile = true
             }
             saveUnlocked(list)
+        }
+        for c in changed { keepSettings(of: c.game, oldId: c.oldId, id: c.id) }
+    }
+
+    @MainActor
+    private static func keepSettings(of game: ExternalGame, oldId: String?, id: String) {
+        UIPrefs.hidden = LateTitleIdLogic.hidden(UIPrefs.hidden, cardName: Shelf.clean(game.name), oldId: oldId, id: id,
+                                                 hasFolder: FileManager.default.fileExists(atPath: Engine.gameDir(id).path))
+        guard game.kind == "NUP" else { return }
+        // where they were kept: under the card's id, else the file's (`GameSheet.nupSelKey`).  A choice already made for the title wins.
+        let key = oldId ?? game.id
+        if Engine.NupSelectionStore.program(for: id) == nil, let p = Engine.NupSelectionStore.program(for: key) {
+            Engine.NupSelectionStore.setProgram(p, for: id)
+        }
+        if Engine.NupSelectionStore.version(for: id) == nil, let v = Engine.NupSelectionStore.version(for: key) {
+            Engine.NupSelectionStore.setVersion(v, for: id)
+        }
+        // the file's own key moves: left there, it came back over a later « automatique » when the file was opened again
+        if oldId == nil {
+            Engine.NupSelectionStore.setProgram(nil, for: key)
+            Engine.NupSelectionStore.setVersion(nil, for: key)
         }
     }
 

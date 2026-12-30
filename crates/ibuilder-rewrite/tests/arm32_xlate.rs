@@ -187,7 +187,10 @@ fn arm32_pure_and_level5_match_upstream_c_oracle_byte_for_byte() {
 
     for ext in ["bin", "tr.bin", "tr.idx", "fixups.tsv"] {
         let r = fs::read(rust_out.join(format!("main.{ext}"))).unwrap();
-        let o = fs::read(oracle_out.join(format!("main.{ext}"))).unwrap();
+        let mut o = fs::read(oracle_out.join(format!("main.{ext}"))).unwrap();
+        if ext == "fixups.tsv" {
+            o.extend(ibuilder_rewrite::arm32::NOTHING_WIDENED.bytes());
+        }
         assert_eq!(r, o, "mismatch on main.{ext}");
     }
     let fix = fs::read_to_string(rust_out.join("main.fixups.tsv")).unwrap();
@@ -327,10 +330,29 @@ fn arm32_refuses_truncated_and_invalid_inputs_cleanly() {
     let _ = fs::remove_dir_all(&work);
 }
 
-/// `vseleq.f32 s0, s1, s2` selects on the APSR's flags, as every conditional instruction (ARM ARM, VSEL: ConditionHolds on PSTATE), never on
-/// FPSCR's: `cmp r0, r1; vseleq` is how a compiler writes `x == y ? a : b`. The guest's APSR flags live in NZCV, which FCSEL reads, so nothing may
-/// load others before it (0657 did: Ni no Kuni and the other 32-bit games selected on their last floating-point compare). The engine's
-/// t_arm32_xlate runs the translated code (test 2b).
+/// The app reads in main's header what « Format large » did (`ScreenShapeLogic.wideBuild`): nothing in a 32-bit game, whose 16:9 picture must not be stretched. No row in another module.
+#[test]
+fn a_32_bit_main_says_that_nothing_was_widened() {
+    let work = temp_dir("wide");
+    let text: Vec<u8> = [0xE3A0_0007u32, 0xE12F_FF1E] // mov r0, #7; bx lr
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let nso = make_nso(&text, b"", b"", 0, [0x11; 16]);
+    let header = |module: &str| {
+        ibuilder_rewrite::arm32::translate_nso(&nso, &work, module).unwrap();
+        fs::read_to_string(work.join(format!("{module}.fixups.tsv"))).unwrap()
+    };
+    let (main, sdk) = (header("main"), header("sdk"));
+    // built again in the same folder, the row is there once
+    assert_eq!(header("main"), main);
+    let _ = fs::remove_dir_all(&work);
+    assert_eq!(main, format!("{sdk}# ASPECT_SITES\t0x0\n"));
+}
+
+/// `vseleq.f32 s0, s1, s2` selects on the APSR's flags, as every conditional instruction (ARM ARM, VSEL), never on FPSCR's: `cmp r0, r1; vseleq`
+/// is how a compiler writes `x == y ? a : b`. The guest's APSR flags live in NZCV, which FCSEL reads, so nothing may load others before it (0657
+/// did: Ni no Kuni selected on its last floating-point compare).
 #[test]
 fn vsel_selects_on_apsr_flags() {
     let work = temp_dir("vsel");

@@ -1,23 +1,21 @@
 //! # ibuilder-alloc
 //!
-//! `BigBlocks`: a `#[global_allocator]` that keeps **big blocks** out of malloc's hands. On macOS and iOS a block of 128 KiB or more that Rust frees stays in the process's
-//! `phys_footprint` (the number jetsam counts) because libmalloc keeps it for reuse, and `malloc_zone_pressure_relief` does not give it back (measured, `docs/chain/MEMORY-RUST.md`
-//! section 3: it reports 0 MiB in every case tried). A chain that reads a 100 MB file, decodes it, drops it and goes on to the next stage therefore carries those buffers for
-//! the rest of the run. `BigBlocks` serves every allocation of at least [`BIG_BLOCK`] bytes with an anonymous `mmap` and frees it with `munmap`, so the pages are gone the
-//! moment the `Vec` is dropped; everything smaller goes to the system allocator unchanged.
+//! `BigBlocks`: a `#[global_allocator]` that keeps **big blocks** out of malloc's hands. On macOS and iOS a block of 128 KiB or more that Rust frees stays in
+//! the process's `phys_footprint` (the number jetsam counts), and `malloc_zone_pressure_relief` does not give it back (`docs/chain/MEMORY-RUST.md` section 3).
+//! `BigBlocks` serves every allocation of at least [`BIG_BLOCK`] bytes with an anonymous `mmap` and frees it with `munmap`; everything smaller goes to the
+//! system allocator.
 //!
 //! ```ignore
 //! #[global_allocator]
 //! static GLOBAL: ibuilder_alloc::BigBlocks = ibuilder_alloc::BigBlocks;
 //! ```
 //!
-//! * **Where it applies**: `target_vendor = "apple"` (macOS, iOS, the simulators). Everywhere else `BigBlocks` is the system allocator, byte for byte (glibc and Android's
-//!   allocator already hand big blocks back with `munmap`), so a Linux CI run is unaffected.
-//! * **Correctness**: the size class of a block is a function of its `Layout` alone, so `dealloc` and `realloc` always know which allocator made it. A block whose alignment is
-//!   larger than a page is never mapped (it falls back to the system allocator). A mapping is zero-filled, so `alloc_zeroed` needs no `memset`.
-//! * **Cost**: one `mmap` and one `munmap` per big block (a few microseconds each) and the page faults of fresh memory, which malloc's cache of freed blocks would sometimes
-//!   have saved. `realloc` of a block that is, or becomes, big copies it (there is no `mremap` on Darwin); `Vec` growth is geometric, so the copies add up to about twice the final size.
-//! * **Not a leak detector**: [`stats`] only counts the mapped bytes, for tests and for the chain's memory line.
+//! * **Where it applies**: `target_vendor = "apple"`. Everywhere else `BigBlocks` is the system allocator.
+//! * **Correctness**: the size class of a block is a function of its `Layout` alone, so `dealloc` and `realloc` always know which allocator made it. A block
+//!   whose alignment is larger than a page is never mapped. A mapping is zero-filled, so `alloc_zeroed` needs no `memset`.
+//! * **Cost**: one `mmap` and one `munmap` per big block, and the page faults of fresh memory. `realloc` of a block that is, or becomes, big copies it (there
+//!   is no `mremap` on Darwin).
+//! * [`stats`] counts the mapped bytes, for tests and for the chain's memory line.
 
 #![deny(unsafe_code)]
 

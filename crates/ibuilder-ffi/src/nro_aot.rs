@@ -1,13 +1,9 @@
-//! Ahead-of-time `.nro` dylib resolver and loader for `hyper_fs_ops_t.ro_load_aot_nro_dylib`.
+//! Ahead-of-time `.nro` dylib resolver and loader for `hyper_fs_ops_t.ro_load_aot_nro_dylib`: when
+//! a game loads an `.nro` module, `<bundle>/Frameworks/nro_<sha256>.dylib` is `dlopen`ed once if it
+//! is there.
 //!
-//! When a Switch game dynamically loads an `.nro` module (`NRO0`), `ro_load_aot_nro_dylib`
-//! receives its SHA-256 digest and looks for `<bundle>/Frameworks/nro_<sha256>.dylib`: inside the
-//! signed app bundle only. If present, it `dlopen`s it once and caches the handle; otherwise it
-//! returns `None` (`false` across the FFI seam).
-//!
-//! Never Documents: the Files app (and any file import) can write there, so a dylib dropped in
-//! `Documents/aot-nro/` would be arbitrary native code run in the app's process. A dylib in the
-//! bundle is covered by the app's code signature.
+//! Inside the signed app bundle only, never Documents: any file import can write there, and a dylib
+//! from it would be arbitrary native code run in the app's process.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};

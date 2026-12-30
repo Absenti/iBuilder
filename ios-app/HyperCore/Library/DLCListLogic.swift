@@ -74,7 +74,7 @@ enum DLCListLogic {
     }
 
     /// Resolves the effective DLC stored paths for a game:
-    /// - No `dlc.list` (`listText == nil`): every discovered DLC in `games/` / `imports/`.
+    /// - No `dlc.list` (`listText == nil`): every DLC `DLCStore.listing` finds.
     /// - Tracked `dlc.list` (`# format=2` or `# removed:`): `active` plus any discovered DLC
     ///   not in `removed` (a new DLC arriving later is included even when `dlc.list` is `# empty`,
     ///   while any DLC manually removed by the player stays excluded).

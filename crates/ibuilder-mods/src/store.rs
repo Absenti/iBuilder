@@ -405,12 +405,10 @@ fn cheat_file_has_code_writes(path: &Path) -> bool {
     cheat_text_has_code_writes(&String::from_utf8_lossy(&bytes))
 }
 
-/// `exefs_signature`: what the last rewrite must have seen for the player's enabled mods: each enabled mod's exefs files with their digests, the
-/// non-default patch-block choices of the enabled mods, and each enabled mod's `cheats/*.txt` files for this build that contain static `Main` code writes
-/// (because stage 2 bakes those code cheats into `main`; pure memory/heap cheats and unrelated-build cheat files run live or are skipped without rebuilding).
-/// A `.pchtxt` block whose explicit entry in `mods.tsv` matches the file's own default (`@enabled`/`@disabled`) is omitted so toggling a patch off and back
-/// on reproduces the untouched default signature. Individual cheat toggles in `mods.tsv` (`state.cheat`) are intentionally omitted because toggling a baked
-/// cheat on or off happens live at runtime without rebuilding.
+/// What the last rewrite must have seen for the player's enabled mods: each one's exefs files with their digests, its non-default patch-block choices, and
+/// its `cheats/*.txt` files for this build that contain static `Main` code writes (stage 2 bakes those into `main`; the other cheats run live). A `.pchtxt`
+/// block set to the file's own default is omitted, so toggling a patch off and back on gives the untouched signature. Cheat toggles are omitted: a baked
+/// cheat is switched live, without rebuilding.
 pub fn exefs_signature(docs: &Path, tid: &str) -> Result<String> {
     let state = read_state(&state_path(docs, tid))?;
     let cur_bid = read_main_bid16(docs, tid);

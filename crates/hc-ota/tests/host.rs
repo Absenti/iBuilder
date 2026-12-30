@@ -1154,6 +1154,10 @@ fn two_abnormal_ends_in_a_row_roll_back_to_the_previous_confirmed_host() {
     let e = w.entry(&b);
     assert_eq!((e.status.as_str(), e.usable), ("rolled_back", true));
     assert!(e.status_reason.contains("fins anormales"));
+    // a game built with B is known by its stamp, one built with A or by the bundled engine is not
+    let set_aside = |sha: Option<&str>| st.is_rolled_back("base", &framework_id("base", sha));
+    assert!(set_aside(Some(&b)));
+    assert!(!set_aside(Some(&a)) && !set_aside(None));
     // it is recorded in the history the card shows
     let view = st.view(&app(), &trust());
     assert_eq!(view.last_rollback.as_ref().unwrap().to, a);
@@ -1164,6 +1168,23 @@ fn two_abnormal_ends_in_a_row_roll_back_to_the_previous_confirmed_host() {
         "{:?}",
         view.events
     );
+    // an activation whose history cannot be written (disk full) leaves the pointer alone: the host would run without the counter that rolls it back
+    let hold = |flag: &str| {
+        let state = w.docs.join("engine/state.json");
+        assert!(
+            Command::new("chflags")
+                .arg(flag)
+                .arg(state)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    hold("uchg");
+    let refused = st.activate(&b, &app(), &trust(), 225, None);
+    hold("nouchg");
+    assert!(refused.is_err());
+    assert_eq!(st.active(), a);
     // a rolled back host can be tried again on purpose: it is pending again with a fresh counter
     st.activate(&b, &app(), &trust(), 230, None).unwrap();
     assert_eq!(w.entry(&b).status, "active");

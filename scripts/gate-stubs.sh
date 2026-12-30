@@ -1,32 +1,22 @@
 #!/usr/bin/env bash
-# gate-stubs.sh [<root>] -- blueprint §3.1 #6: no stub, no placeholder and no closed Apple API in the tree.
+# gate-stubs.sh [<root>] -- no stub, no placeholder and no closed Apple API in the tree.
 #
-#   scripts/gate-stubs.sh            # checks the repository this script lives in
-#   scripts/gate-stubs.sh <root>     # checks another checkout
+# What it refuses, anywhere under crates/, ios-app/ and host/ (a file a build would compile; generated
+# trees are skipped):
+#   todo!( unimplemented!( // TODO    an unfinished function or a note to self (also inside tests)
+#   fatalError("not implemented"      a Swift app that dies instead of failing its own way
+#   xpc_shmem_create                  raw XPC shared memory: not reachable from an App Store entitlement set
+#   os_workgroup_                     workgroup APIs do not exist on iOS
+#   withSecurityScope                 macOS-only URL scope API (iOS uses open-in-place + bookmarks)
+#   statvfs(                          must go through the platform seam (libc::statvfs on the host, the
+#                                     volumeAvailableCapacity keys on Apple) so the two never drift
 #
-# What it refuses, anywhere under crates/, ios-app/ and host/ (a file a build would compile):
-#   todo!(                        an unfinished function left in the code
-#   unimplemented!(               the same, spelled honestly
-#   // TODO                       a note to self that never got done (also inside tests)
-#   fatalError("not implemented"  a Swift app that dies instead of failing its own way
-#   xpc_shmem_create              raw XPC shared memory: not reachable from an App Store entitlement set
-#   os_workgroup_                 workgroup APIs are macOS-only: they do not exist on iOS
-#   withSecurityScope             macOS-only URL scope API (iOS uses open-in-place + bookmarks)
-#   statvfs(                      must go through the platform seam (libc::statvfs on the host, the
-#                                 volumeAvailableCapacity keys on Apple) so the two never drift
+# Exceptions are line-precise: a file may carry an allowed occurrence only when the line also contains the
+# required text (EXCL_NEED), so a real call added next to it still fails. Nothing else is exempt, not even
+# tests.
 #
-# The scan skips generated trees (target/, build/, dist/, .build/, DerivedData/), never follows the
-# ios-app/Frameworks symlink, and only reads the three roots below -- docs/, shader-bridge/ and this
-# script quote the patterns on purpose and are not source.
-#
-# Exceptions are explicit and line-precise: a file may carry an allowed *occurrence* only when the
-# offending line also contains the required text (EXCL_NEED). A real call added next to the allowed
-# one therefore still fails. Every entry says why. Nothing else is exempt -- not even tests: a test
-# that needs to quote a pattern must be listed here with its reason, so the list stays the review
-# point for the rule.
-#
-# Exit status: 0 nothing found, 1 at least one hit (printed as file:line, with the pattern), 2 bad
-# argument or missing tool. Never writes to the tree; only mktemp under $TMPDIR.
+# Exit status: 0 nothing found, 1 at least one hit (printed as file:line, with the pattern), 2 bad argument
+# or missing tool.
 set -uo pipefail
 
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -91,10 +81,6 @@ EXCL_FILE+=("crates/hc-vfs/src/ncz.rs")
 EXCL_PAT+=("statvfs(")
 EXCL_NEED+=("libc::statvfs(")
 EXCL_WHY+=("host free-space query before NCZ spill file allocation through the libc binding")
-EXCL_FILE+=("crates/ibuilder-ffi/src/unpack.rs")
-EXCL_PAT+=("statvfs(")
-EXCL_NEED+=("libc::statvfs(")
-EXCL_WHY+=("host free-space query before archive unpack through the libc binding")
 
 # 3. Upstream Public-Domain LZHAM decompressor headers vendored verbatim in crates/ibuilder-lzham/vendor/.
 EXCL_FILE+=("crates/ibuilder-lzham/vendor/include/lzham.h")

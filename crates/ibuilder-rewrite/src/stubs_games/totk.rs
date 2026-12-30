@@ -3,20 +3,25 @@
 //! measured frame time until the host has decided one, with the lead paid back by later frames; prerendered movies hold 30, the D-pad menu fade starts at full rate and the
 //! swapchain argument becomes 1 (FPSLocker's fixes), and the render scale (state +0x10) sizes each view.
 //!
+//! 1.5.0's compiler also inlined the menu fade's function into its caller, behind a comparison of the virtual call's target with that function: every copy gets the stub.
+//!
 //! All six functions are located without fixed addresses or whole-function fingerprints: anchored on the one caller of nn::oe::TryPopNotificationMessage (read1, which calls
 //! the frame step directly right before reading timing +0x250), `find_frame_step` locates the other five structurally and verifies every site's instructions, branches and dead
 //! registers in that build's code, and returns the function-relative sites and registers (`ctx.found`) with the five starts (`ctx.others`), all or nothing.
+//!
+//! Its `MATCH_STUBS` rule, the Ultrahand and Recall crash, is in `totk_pick.rs`.
 
-use crate::matching::{Function, Image, MatchError};
+use crate::matching::{Function, Image, MatchError, adrp_of};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, word_hex};
+use crate::stubs_games::{GamePort, totk_pick, word_hex};
 use crate::{Fail, Res, hx};
 use ibuilder_a64::asm::{self, NOP, b, stp_pre};
+use ibuilder_a64::bits::sx;
 use ibuilder_a64::cs;
 
 pub static PORT: GamePort = GamePort {
     profile: "0100F2C0115B6000",
-    digest: "1837da8281259a60",
+    digest: "eb22aecb62adb4fc",
     frame_step: &[],
     stubs: &[],
     match_frame_step: &[(
@@ -27,19 +32,25 @@ pub static PORT: GamePort = GamePort {
             locate: None,
         }],
     )],
-    match_stubs: &[],
+    match_stubs: &[(
+        "main",
+        &[RulePort {
+            stub: totk_pick::stub,
+            find: None,
+            locate: Some(totk_pick::locate),
+        }],
+    )],
+};
+
+/// The Switch 2 Edition: the ScreenPicker rule alone (`tools/overlay/dm/games/0400F2C0115B6001/patches.py`), no frame step.
+pub static PORT_S2: GamePort = GamePort {
+    profile: "0400F2C0115B6001",
+    digest: "b51775a417ce7d7c",
+    match_frame_step: &[],
+    ..PORT
 };
 
 type Found6 = Result<Found, MatchError>;
-
-fn signed(n: u32, bits: u32) -> i64 {
-    let n = n as i64;
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
 
 /// `img.find(pat, pos, end)`: the first offset >= pos at which pat lies wholly before end
 fn find_bytes(img: &[u8], pat: &[u8], pos: usize, end: usize) -> Option<usize> {
@@ -67,7 +78,7 @@ fn find_word(img: &[u8], te: i64, word: u32) -> Vec<i64> {
 }
 
 /// the register names an instruction reads and writes (`regs_access()`); the Python raises where Capstone cannot list them, here that is a `MatchError`
-fn regs_of(op: &cs::Ins) -> Result<(Vec<&'static str>, Vec<&'static str>), MatchError> {
+pub(super) fn regs_of(op: &cs::Ins) -> Result<(Vec<&'static str>, Vec<&'static str>), MatchError> {
     let Some((read, written)) = &op.regs else {
         return Err(MatchError(format!(
             "cannot read the registers of {} at {}",
@@ -82,7 +93,11 @@ fn regs_of(op: &cs::Ins) -> Result<(Vec<&'static str>, Vec<&'static str>), Match
 }
 
 /// `_overwrites_reg`: true when the instruction at addr writes one of names without reading any of them
-fn overwrites_reg(module: &Image, addr: i64, names: &[&str]) -> Result<bool, MatchError> {
+pub(super) fn overwrites_reg(
+    module: &Image,
+    addr: i64,
+    names: &[&str],
+) -> Result<bool, MatchError> {
     let lo = (addr.max(0) as usize).min(module.image.len());
     let hi = ((addr + 4).max(0) as usize).min(module.image.len());
     let ins = cs::disasm(&module.image[lo..hi], addr);
@@ -318,23 +333,28 @@ fn parse_step(module: &Image, start: i64) -> Result<(i64, i64), MatchError> {
     Ok((site_off, 4 * (ep_i + 1)))
 }
 
+/// `_compares_with`: true when f forms target's address (adrp xN; add xN,xN,#lo) and then compares with it (cmp xM,xN or cmp xN,xM), as before a copy of target inlined in
+/// place of a virtual call
+fn compares_with(f: &Function, target: i64) -> bool {
+    f.words.windows(2).enumerate().any(|(i, pair)| {
+        let rd = pair[0] & 31;
+        let Some((_, page)) = adrp_of(pair[0], f.start + 4 * i as i64) else {
+            return false;
+        };
+        rd != 31
+            && pair[1] & 0xffc003ff == 0x91000000 | rd << 5 | rd
+            && page + ((pair[1] >> 10) & 0xfff) as i64 == target
+            && f.words[i + 2..f.words.len().min(i + 6)].iter().any(|u| {
+                u & 0xfffffc1f == 0xeb00001f | rd << 16 || u & 0xffe0ffff == 0xeb00001f | rd << 5
+            })
+    })
+}
+
 /// `find_frame_step`: locate all six Tears of the Kingdom 1.4.x timing and render-scale functions and verify every site's instructions, branches and dead registers: (found, others)
 fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
     let (img, te) = (module.image, module.text_end);
     let text: Vec<u32> = f.text_words().collect();
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort();
-    let fn_of = |addr: i64| -> Option<i64> {
-        let pos = starts.partition_point(|&s| s <= addr);
-        if pos >= 1 {
-            let s = starts[pos - 1];
-            if s <= addr && addr < module.functions[&s] {
-                return Some(s);
-            }
-        }
-        None
-    };
-    let bl_target = |at: i64, w: u32| at + signed(w & 0x3ffffff, 26) * 4;
+    let bl_target = |at: i64, w: u32| at + sx(w & 0x3ffffff, 26) * 4;
 
     // 1 & 2. read1 (this anchor, the one caller of nn::oe::TryPopNotificationMessage) and step (its direct bl target).
     let mut r1_hits = Vec::new();
@@ -365,7 +385,9 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
     let mut r2_hits = Vec::new();
     for cvt_addr in find_word(img, te, 0x5e21d800) {
         // scvtf s0,s0
-        let Some(s) = fn_of(cvt_addr) else { continue };
+        let Some((s, _)) = module.fn_of(cvt_addr) else {
+            continue;
+        };
         if s == f.start {
             continue;
         }
@@ -411,8 +433,10 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         if base == 8 || base == 31 || text[iu + 4] != (0x79002808 | (base << 5)) {
             continue;
         }
-        let Some(s) = fn_of(4 * i) else { continue };
-        if 4 * (i + 5) > module.functions[&s] {
+        let Some((s, e)) = module.fn_of(4 * i) else {
+            continue;
+        };
+        if 4 * (i + 5) > e {
             continue;
         }
         let fade_fn = module.function(s, Vec::new());
@@ -429,15 +453,29 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         if fade_fn.branch_targets().contains(&(4 * i + 4)) {
             continue;
         }
-        fade_hits.push((s, (4 * i - s, base, dst)));
+        fade_hits.push((fade_fn, 4 * i - s, base, dst));
     }
-    if fade_hits.len() != 1 {
+    // The function itself: the one hit every other hit's function compares a virtual call's target with (1.5.0 inlined it into its caller).
+    let owners: Vec<usize> = (0..fade_hits.len())
+        .filter(|&o| {
+            let start = fade_hits[o].0.start;
+            fade_hits
+                .iter()
+                .enumerate()
+                .all(|(j, hit)| j == o || compares_with(&hit.0, start))
+        })
+        .collect();
+    let [owner] = owners[..] else {
         return Err(MatchError(format!(
-            "{} D-pad menu fade sites in main (need one)",
+            "{} D-pad menu fade sites in main (need one function and its inlined copies)",
             fade_hits.len()
         )));
-    }
-    let (fade_start, fade_info) = fade_hits[0];
+    };
+    let (fade_fn, fade_off, fade_base, fade_dst) = fade_hits.remove(owner);
+    let fade_copies: Vec<i64> = fade_hits
+        .iter()
+        .flat_map(|(copy, off, base, dst)| [copy.start + off - f.start, *base as i64, *dst as i64])
+        .collect();
 
     // 5. Swapchain argument: unique 20-byte triple-buffer setter (2 vs 3 buffers) and its one direct caller.
     let mut setters = Vec::new();
@@ -478,7 +516,9 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         if bl_target(at, w) != setter_start {
             continue;
         }
-        let Some(s) = fn_of(at) else { continue };
+        let Some((s, e)) = module.fn_of(at) else {
+            continue;
+        };
         if at - 4 < s {
             continue;
         }
@@ -488,7 +528,7 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         }
         // Confirm setPresentInterval (reading [x0, buf_off - 1]) is called right after.
         let mut iv_ok = false;
-        for k in i + 1..((module.functions[&s] / 4) as usize).min(i + 5) {
+        for k in i + 1..((e / 4) as usize).min(i + 5) {
             if text[k] & 0xfc000000 != 0x94000000 {
                 continue;
             }
@@ -531,14 +571,14 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         )));
     }
     let view_addr = view_hits[0];
-    let view_start = match fn_of(view_addr) {
-        Some(vs) if view_addr + 0x18 <= module.functions[&vs] => vs,
-        _ => {
-            return Err(MatchError(format!(
-                "view render size at {} is not inside a verified unwind function",
-                hx(view_addr)
-            )));
-        }
+    let Some((view_start, _)) = module
+        .fn_of(view_addr)
+        .filter(|&(_, e)| view_addr + 0x18 <= e)
+    else {
+        return Err(MatchError(format!(
+            "view render size at {} is not inside a verified unwind function",
+            hx(view_addr)
+        )));
     };
     let view_fn = module.function(view_start, Vec::new());
     if view_fn
@@ -595,10 +635,8 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         ("step", vec![step_info.0, step_info.1]),
         ("read1", vec![r1.0, r1.1, r1.2 as i64]),
         ("read2", vec![r2.0, r2.1, r2.2 as i64]),
-        (
-            "fade",
-            vec![fade_info.0, fade_info.1 as i64, fade_info.2 as i64],
-        ),
+        ("fade", vec![fade_off, fade_base as i64, fade_dst as i64]),
+        ("fade copies", fade_copies),
         ("swap", vec![swap_info.0, swap_info.1 as i64]),
         ("view", vec![view_info.0, view_info.1]),
     ];
@@ -607,7 +645,7 @@ fn find_frame_step(module: &mut Image, f: &Function) -> Found6 {
         others: vec![
             ("frame step", step_start),
             ("game step reader 2", read2_start),
-            ("menu fade", fade_start),
+            ("menu fade", fade_fn.start),
             ("swapchain argument", swap_start),
             ("view render size", view_start),
         ],
@@ -767,45 +805,49 @@ fn stub(ctx: &mut StubCtx) -> Res<()> {
         );
         ctx.put(cvt, &[NOP], "scvtf moved into the stub at the load");
     }
-    // D-pad menu fade (w8 is overwritten right after the site; base and dst vary by build: x24/s10 on 1.4.3, x25/s9 on 1.4.2)
-    let [fade_off, fade_base, fade_dst] = found::<3>(ctx, "fade")?;
-    let (fade_base, fade_dst) = (fade_base as u32, fade_dst as u32);
-    let fmadd = 0x1f080400 | fade_dst;
-    ctx.site(
-        fade + fade_off,
-        &(String::from("0820201e") + &word_hex(fmadd)),
-    )?;
-    let start = ctx.here();
-    let w = asm::adrp(8, ctx.here(), st)?;
-    ctx.emit(w);
-    for w in [
-        0xb9400108u32,
-        0x340001a8, // ldr w8,[x8]; cbz w8,off (+52)
-        0x1e202028,
-        0x54000101, // fcmp s1,#0.0; b.ne go
-        0x785fa008 | fade_base << 5,
-        0x7100151f,
-        0x540000a1, // ldurh w8,[x<base>,#-6]; cmp w8,#5; b.ne go
-        0x785f8008 | fade_base << 5,
-        0x7100151f,
-        0x54000041, // ldurh w8,[x<base>,#-8]; cmp w8,#5; b.ne go
-        0x1e2e1008, // fmov s8,#1.0
-        fmadd,
-        0x1e202008,
-        0x14000003, // go: fmadd s<dst>,s0,s8,s1; fcmp s0,#0.0; b end
-        0x1e202008,
-        fmadd, // off: the original fcmp s0,#0.0; fmadd s<dst>,s0,s8,s1
-    ] {
+    // D-pad menu fade (w8 is overwritten right after the site; base and dst vary by build: x24/s10 on 1.4.3 and 1.5.0, x25/s9 on 1.4.2 and in 1.5.0's inlined copy;
+    // fadd s<dst>,s0,s1 instead of fmov s8,#1.0, so callee-saved s8 stays untouched in both the function and any inlined caller)
+    let [fade_off, base, dst] = found::<3>(ctx, "fade")?;
+    let copies = ctx.found_get("fade copies")?.as_chunks::<3>().0.iter();
+    let sites: Vec<(i64, u32, u32)> = std::iter::once((fade + fade_off, base as u32, dst as u32))
+        .chain(copies.map(|&[off, base, dst]| (read1 + off, base as u32, dst as u32)))
+        .collect();
+    for (site, fade_base, fade_dst) in sites {
+        let fmadd = 0x1f080400 | fade_dst;
+        ctx.site(site, &(String::from("0820201e") + &word_hex(fmadd)))?;
+        let start = ctx.here();
+        let w = asm::adrp(8, ctx.here(), st)?;
         ctx.emit(w);
+        for w in [
+            0xb9400108u32,
+            0x340001c8, // ldr w8,[x8]; cbz w8,off (+56)
+            0x1e202028,
+            0x54000121, // fcmp s1,#0.0; b.ne go (+36)
+            0x785fa008 | fade_base << 5,
+            0x7100151f,
+            0x540000c1, // ldurh w8,[x<base>,#-6]; cmp w8,#5; b.ne go (+24)
+            0x785f8008 | fade_base << 5,
+            0x7100151f,
+            0x54000061, // ldurh w8,[x<base>,#-8]; cmp w8,#5; b.ne go (+12)
+            0x1e212800 | fade_dst,
+            0x14000002, // fadd s<dst>,s0,s1 (s0 * 1.0 + s1, s8 untouched); b cmp_s0 (+8)
+            fmadd,
+            0x1e202008,
+            0x14000003, // go: fmadd s<dst>,s0,s8,s1; cmp_s0: fcmp s0,#0.0; b end (+12)
+            0x1e202008,
+            fmadd, // off: the original fcmp s0,#0.0; fmadd s<dst>,s0,s8,s1
+        ] {
+            ctx.emit(w);
+        }
+        let w = b(ctx.here(), site + 8)?;
+        ctx.emit(w);
+        let w = b(site, start)?;
+        ctx.put(
+            site,
+            &[w, NOP],
+            "D-pad menu fade starts at full rate under fractional steps (FPSLocker)",
+        );
     }
-    let w = b(ctx.here(), fade + fade_off + 8)?;
-    ctx.emit(w);
-    let w = b(fade + fade_off, start)?;
-    ctx.put(
-        fade + fade_off,
-        &[w, NOP],
-        "D-pad menu fade starts at full rate under fractional steps (FPSLocker)",
-    );
     // swapchain argument (x16 is dead before the bl that follows)
     let [swap_off, swap_word] = found::<2>(ctx, "swap")?;
     let swap_word = swap_word as u32;

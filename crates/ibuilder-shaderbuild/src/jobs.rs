@@ -32,7 +32,7 @@ pub struct XlateOpts {
 }
 
 impl Default for XlateOpts {
-    /// `debug` is on unless the app's "Optimized translator (experimental)" setting is (`set_optimized`, speed-up B9): the translator's DebugMode skips its AST optimizer, so its output
+    /// `debug` is on unless the app's "Optimized translator (experimental)" setting is (`optimized`, speed-up B9): the translator's DebugMode skips its AST optimizer, so its output
     /// is full of temporaries (dmsh_xlate Program.cs: "semantics unchanged"); without it the MSL is smaller and every later step is faster, but outputs change: a library built with it
     /// differs from one built without it (the option is in every shader's digest, `key.rs`).
     fn default() -> Self {
@@ -43,12 +43,8 @@ impl Default for XlateOpts {
     }
 }
 
-/// The app's "Optimized translator (experimental)" setting (`ibuilder_pipeline::sys::qos::set_xlate_optimized`, set by the FFI at every `ibuilder_run_chain`)
-pub fn set_optimized(on: bool) {
-    ibuilder_pipeline::sys::qos::set_xlate_optimized(on);
-}
-
-/// `true` while the translator runs without its DebugMode (`set_optimized`).
+/// `true` while the translator runs without its DebugMode: the app's "Optimized translator (experimental)" setting
+/// (`ibuilder_pipeline::sys::qos::set_xlate_optimized`, set by the FFI at every `ibuilder_run_chain`)
 pub fn optimized() -> bool {
     ibuilder_pipeline::sys::qos::xlate_optimized()
 }
@@ -109,6 +105,26 @@ pub fn is_nvn2(ctl: &[u8]) -> bool {
         && u32::from_le_bytes(ctl[4..8].try_into().unwrap()) == NVN2_VERSION
 }
 
+/// `dmsh_ampere.compute_local_memory`: NVN2 compute per-thread local memory in bytes (control +0x68; +0x50 is 32x)
+pub fn compute_local_memory(ctl: &[u8]) -> u32 {
+    if ctl.len() >= 0x6c {
+        u32::from_le_bytes(ctl[0x68..0x6c].try_into().unwrap())
+    } else {
+        0
+    }
+}
+
+/// `dmsh_ampere.sph_local_memory`: NVN2 task/mesh per-thread local memory in bytes from the 0x80-byte SPH (words 1..3)
+pub fn sph_local_memory(code: &[u8]) -> u32 {
+    if code.len() < 0x10 {
+        return 0;
+    }
+    let w1 = u32::from_le_bytes(code[4..8].try_into().unwrap()) & 0xffffff;
+    let w2 = u32::from_le_bytes(code[8..12].try_into().unwrap()) & 0xffffff;
+    let w3 = u32::from_le_bytes(code[12..16].try_into().unwrap()) & 0xffffff;
+    w1 + w2 + w3 / 32
+}
+
 /// `dmsh_build.unity_acescc_lut` (nxnative 34a7b06, 3736ce6a, Outer Wilds): the Unity Post Processing v1 LUT generator lost the two half-subnormal constants of
 /// ACES_to_ACEScc when compiled for Maxwell. Only that shader's exact bytes (4,304 bytes, sha256 4beffc02...) are patched: `RRO.EX2 R5, R5`'s slot loads 2^-16 into R254, and each
 /// low branch computes x * 0.5 + 2^-16 and tests x < 2^-15 before selecting its logarithm. Offsets are from the SPH (the code after its 0x30 header)
@@ -140,8 +156,8 @@ fn nvn2_early_fragment_tests(ctl: &[u8]) -> bool {
     ctl.len() > 0x5b && ctl[0x5b] != 0
 }
 
-/// `dmsh_build.early_fragment_tests`: a pixel shader's early fragment tests flag unless its SPH writes depth (word 19 bit 1)
-pub fn early_fragment_tests(ctl: &[u8], code: &[u8]) -> bool {
+/// `dmsh_build.early_flag`: the control section's early fragment tests flag, for a pixel shader whose SPH does not write depth (word 19 bit 1)
+pub fn early_flag(ctl: &[u8], code: &[u8]) -> bool {
     let flag = if is_nvn2(ctl) {
         nvn2_early_fragment_tests(ctl)
     } else {
@@ -149,6 +165,22 @@ pub fn early_fragment_tests(ctl: &[u8], code: &[u8]) -> bool {
     };
     flag && code.len() >= 0x50
         && u32::from_le_bytes(code[19 * 4..19 * 4 + 4].try_into().unwrap()) & 2 == 0
+}
+
+/// `dmsh_build.kills_pixels`: SPH common word 0 bit 15 (`ShaderHeader.KillsPixels`)
+pub fn kills_pixels(code: &[u8]) -> bool {
+    code.len() >= 4 && ((u32::from_le_bytes(code[0..4].try_into().unwrap()) >> 15) & 1) != 0
+}
+
+/// `dmsh_build.early_killer` (upstream 1ac400bca): a pixel shader that sets the early fragment tests flag, may discard, and writes colour outputs;
+/// its `main0` stays late and it gets `main0_early` marked `early_read_only` (unless `fragment_stores` promotes `main0` back to early).
+pub fn early_killer(ctl: &[u8], code: &[u8]) -> bool {
+    early_flag(ctl, code) && kills_pixels(code) && ps_omap(code).is_some_and(|m| m != 0)
+}
+
+/// `dmsh_build.early_fragment_tests`: a pixel shader's early fragment tests flag unless its SPH writes depth (word 19 bit 1) or it is a colour-writing pixel killer (`early_killer`)
+pub fn early_fragment_tests(ctl: &[u8], code: &[u8]) -> bool {
+    early_flag(ctl, code) && !early_killer(ctl, code)
 }
 
 /// `dmsh_build.ps_omap`: SPH word 18, the output map (None for a code area shorter than the SPH)
@@ -371,6 +403,10 @@ pub fn job_for(
             v.extend(&push[1..]);
             v.extend([ctl[0xb6] as u32, ctl[0xb7] as u32]);
             extra.push(("nvn2_cs".into(), json!(v)));
+            let lmem = compute_local_memory(ctl);
+            if lmem != 0 {
+                extra.push(("lmem".into(), json!(lmem)));
+            }
         }
         if stage == "ts" || stage == "ms" {
             // A task or mesh shader: translated as compute, its SPH taken off and its stage memory in shared memory, then wrapped as the Metal stage function (dmsh_meshstage.py).
@@ -398,6 +434,10 @@ pub fn job_for(
                     "stage_input_words".into(),
                     json!(ibuilder_shader::finish::meshstage::payload_words(&mesh)),
                 ));
+            }
+            let lmem = sph_local_memory(&code);
+            if lmem != 0 {
+                extra.push(("lmem".into(), json!(lmem)));
             }
             extra.push(("mesh_stage".into(), mesh.to_json()));
             extra.push(("stage_memory".into(), json!(lay)));
@@ -441,6 +481,8 @@ pub fn job_for(
     }
     if stage == "ps" && early_fragment_tests(ctl, &code) {
         extra.push(("early_fragment_tests".into(), json!(true)));
+    } else if stage == "ps" && early_killer(ctl, &code) {
+        extra.push(("early_killer".into(), json!(true)));
     }
     if (stage == "hs" || stage == "ds")
         && let Some(tm) = tess_control_mode(ctl, &stage)
@@ -499,9 +541,9 @@ mod tests {
     #[test]
     fn the_optimized_translator_setting_turns_debug_off() {
         assert!(XlateOpts::default().debug);
-        set_optimized(true);
+        ibuilder_pipeline::sys::qos::set_xlate_optimized(true);
         assert!(!XlateOpts::default().debug && XlateOpts::default().reduced);
-        set_optimized(false);
+        ibuilder_pipeline::sys::qos::set_xlate_optimized(false);
         assert!(XlateOpts::default().debug);
     }
 
@@ -529,5 +571,189 @@ mod tests {
             tess_control_mode(&d, "ds"),
             Some(json!({"mode": "triangles", "spacing": "equal", "winding": "cw"}))
         );
+    }
+
+    #[test]
+    fn nvn2_local_memory_helpers_and_job_for() {
+        let mut ctl = vec![0u8; 0xe0];
+        ctl[0x68..0x6c].copy_from_slice(&4752u32.to_le_bytes());
+        assert_eq!(compute_local_memory(&ctl), 4752);
+        ctl[0x68..0x6c].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(compute_local_memory(&ctl), 0);
+        assert_eq!(compute_local_memory(&[0u8; 0x68]), 0);
+
+        let mut sph = vec![0u8; 0x80];
+        sph[4..8].copy_from_slice(&(0xaa000000u32 | 9200).to_le_bytes());
+        sph[8..12].copy_from_slice(&(0xbb000000u32 | 32).to_le_bytes());
+        sph[12..16].copy_from_slice(&(0xcc000000u32 | 1024).to_le_bytes());
+        assert_eq!(sph_local_memory(&sph), 9264);
+        assert_eq!(sph_local_memory(&[0u8; 0x80]), 0);
+        assert_eq!(sph_local_memory(&[0u8; 0x0c]), 0);
+
+        let exit_inst = [
+            0x000000000000794du64.to_le_bytes(),
+            0x000fea0003800000u64.to_le_bytes(),
+        ]
+        .concat();
+        let make_nvn2_ctl = |stage_byte: u8, code_len: usize, lmem: u32| {
+            let mut c = vec![0u8; 0xe0];
+            c[0..4].copy_from_slice(&0x98761234u32.to_le_bytes());
+            c[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+            for off in [0x38usize, 0x3c, 0x40] {
+                c[off..off + 4].copy_from_slice(&(code_len as u32).to_le_bytes());
+            }
+            c[0x56] = stage_byte;
+            if stage_byte == 5 {
+                c[0x68..0x6c].copy_from_slice(&lmem.to_le_bytes());
+            } else if stage_byte == 6 || stage_byte == 7 {
+                c[0x58..0x5a].copy_from_slice(&32u16.to_le_bytes());
+                c[0x5a..0x5c].copy_from_slice(&0x20u16.to_le_bytes());
+                c[0x5c..0x5e].copy_from_slice(&0u16.to_le_bytes());
+                if stage_byte == 7 {
+                    c[0x60..0x62].copy_from_slice(&32u16.to_le_bytes());
+                    c[0x62..0x64].copy_from_slice(&32u16.to_le_bytes());
+                }
+            }
+            c
+        };
+        let run = |stage: &str, code: &[u8], c: &[u8]| {
+            let mut rec = vec![0u8; 0x38];
+            rec.extend_from_slice(code);
+            rec.extend_from_slice(c);
+            job_for(
+                "k",
+                &format!("{stage}_other.bin"),
+                &rec,
+                "k.bin",
+                None,
+                &XlateOpts::default(),
+            )
+            .unwrap()
+            .job
+        };
+
+        let cs_job = run("cs", &exit_inst, &make_nvn2_ctl(5, exit_inst.len(), 4752));
+        assert_eq!(cs_job.get("lmem"), Some(&json!(4752)));
+        let cs_zero = run("cs", &exit_inst, &make_nvn2_ctl(5, exit_inst.len(), 0));
+        assert!(!cs_zero.contains_key("lmem"));
+
+        let mut code_lmem = sph.clone();
+        code_lmem.extend_from_slice(&exit_inst);
+        let mut code_zero = vec![0u8; 0x80];
+        code_zero.extend_from_slice(&exit_inst);
+        for (stage, byte) in [("ts", 6u8), ("ms", 7u8)] {
+            let j = run(stage, &code_lmem, &make_nvn2_ctl(byte, code_lmem.len(), 0));
+            assert_eq!(j.get("lmem"), Some(&json!(9264)), "stage {stage}");
+            let j0 = run(stage, &code_zero, &make_nvn2_ctl(byte, code_zero.len(), 0));
+            assert!(!j0.contains_key("lmem"), "stage {stage} zero");
+        }
+
+        let mut nvn1_ctl = vec![0u8; 0x880];
+        nvn1_ctl[0..4].copy_from_slice(&0x98761234u32.to_le_bytes());
+        nvn1_ctl[4..8].copy_from_slice(&1u32.to_le_bytes());
+        nvn1_ctl[0x700..0x704].copy_from_slice(&0x20u32.to_le_bytes());
+        nvn1_ctl[0x704..0x708].copy_from_slice(&0x20u32.to_le_bytes());
+        let nvn1_job = run("cs", &[0u8; 0x20], &nvn1_ctl);
+        assert!(!nvn1_job.contains_key("lmem"));
+    }
+
+    #[test]
+    fn early_killer_nvn1_nvn2_and_job_for() {
+        let ctl1 = |flag: u8| {
+            let mut c = vec![0u8; 0x880];
+            c[..4].copy_from_slice(&CTL_MAGIC);
+            c[0x718] = flag;
+            c
+        };
+        let sph1 = |w0: u32, w18: u32, w19: u32| {
+            let mut b = vec![0u8; 0x50 + 0x40];
+            b[0..4].copy_from_slice(&w0.to_le_bytes());
+            b[18 * 4..19 * 4].copy_from_slice(&w18.to_le_bytes());
+            b[19 * 4..20 * 4].copy_from_slice(&w19.to_le_bytes());
+            b
+        };
+        let ctl2 = |flags: &[u8]| {
+            let mut c = vec![0u8; 0xe0];
+            c[0..4].copy_from_slice(&0x9876_1234u32.to_le_bytes());
+            c[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+            c[8..12].copy_from_slice(&0x11u32.to_le_bytes());
+            c[0x58..0x58 + flags.len()].copy_from_slice(flags);
+            c
+        };
+        let sph2 = |w0: u32, w18: u32, w19: u32| {
+            let mut b = vec![0u8; 0x80 + 0x40];
+            b[0..4].copy_from_slice(&w0.to_le_bytes());
+            b[18 * 4..19 * 4].copy_from_slice(&w18.to_le_bytes());
+            b[19 * 4..20 * 4].copy_from_slice(&w19.to_le_bytes());
+            b
+        };
+
+        // NVN1 colour-writing pixel killer: main0 late, early_killer true
+        assert!(!early_fragment_tests(&ctl1(1), &sph1(1 << 15, 0xf, 0)));
+        assert!(early_killer(&ctl1(1), &sph1(1 << 15, 0xf, 0)));
+        // MRT enable (bit 14) is not KillsPixels
+        assert!(early_fragment_tests(&ctl1(1), &sph1(1 << 14, 0xf, 0)));
+        assert!(!early_killer(&ctl1(1), &sph1(1 << 14, 0xf, 0)));
+        // Depth writer stays late in both; no flag means neither
+        assert!(!early_killer(&ctl1(0), &sph1(1 << 15, 0xf, 0)));
+        assert!(!early_killer(&ctl1(1), &sph1(1 << 15, 0xf, 2)));
+        // Colourless killer stays early
+        assert!(early_fragment_tests(&ctl1(1), &sph1(1 << 15, 0, 0)));
+        assert!(!early_killer(&ctl1(1), &sph1(1 << 15, 0, 0)));
+
+        // NVN2 colour-writing pixel killer vs colourless killer
+        assert!(!early_fragment_tests(
+            &ctl2(&[0, 0, 0, 1]),
+            &sph2(1 << 15, 0x00ff_ffff, 0)
+        ));
+        assert!(early_killer(
+            &ctl2(&[0, 0, 0, 1]),
+            &sph2(1 << 15, 0x00ff_ffff, 0)
+        ));
+        assert!(early_fragment_tests(
+            &ctl2(&[0, 0, 0, 1]),
+            &sph2(1 << 15, 0, 0)
+        ));
+        assert!(!early_killer(&ctl2(&[0, 0, 0, 1]), &sph2(1 << 15, 0, 0)));
+
+        // job_for emits early_killer (and not early_fragment_tests) for NVN2 colour-writing killers
+        let mk_nvn2_rec = |flags: &[u8], w0: u32, w18: u32| {
+            let code = sph2(w0, w18, 0);
+            let mut c = ctl2(flags);
+            let n = code.len() as u32;
+            c[0x38..0x3c].copy_from_slice(&n.to_le_bytes());
+            c[0x3c..0x40].copy_from_slice(&n.to_le_bytes());
+            c[0x40..0x44].copy_from_slice(&n.to_le_bytes());
+            let mut rec = vec![0u8; 0x38];
+            rec.extend_from_slice(&code);
+            rec.extend_from_slice(&c);
+            rec
+        };
+        let opts = XlateOpts::default();
+        let j = job_for(
+            "k",
+            "ps_k",
+            &mk_nvn2_rec(&[0, 0, 0, 1], 1 << 15, 0xf),
+            "/tmp/k.bin",
+            None,
+            &opts,
+        )
+        .unwrap()
+        .job;
+        assert!(!j.contains_key("early_fragment_tests"));
+        assert_eq!(j.get("early_killer"), Some(&json!(true)));
+
+        let j2 = job_for(
+            "k",
+            "ps_k",
+            &mk_nvn2_rec(&[0, 0, 0, 1], 1 << 15, 0),
+            "/tmp/k.bin",
+            None,
+            &opts,
+        )
+        .unwrap()
+        .job;
+        assert_eq!(j2.get("early_fragment_tests"), Some(&json!(true)));
+        assert!(!j2.contains_key("early_killer"));
     }
 }

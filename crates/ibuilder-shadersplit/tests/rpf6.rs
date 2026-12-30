@@ -1,13 +1,13 @@
 //! Rockstar RPF6 (`rpf6.rs`, `aes.rs`): the synthetic archive of tests/data/games/sync-rpf6 damaged in 400 ways, damaged key setups and key windows, and AES-256 blocks, against what
 //! the engine's own rpf6.py (and CommonCrypto) answered for each (tests/data/vectors-rpf6.jsonl.gz, tools/gen_sync_rpf6.py). The key is a made-up one. No game data.
 
+use crate::common::{damaged, norm_v, sha16};
 use ibuilder_shadersplit::Ruzstd;
 use ibuilder_shadersplit::aes::Aes256;
 use ibuilder_shadersplit::bytes::{hex, unhex};
 use ibuilder_shadersplit::rpf6;
 use ibuilder_shadersplit::source::MemSource;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 
@@ -16,24 +16,11 @@ fn key() -> [u8; 32] {
     std::array::from_fn(|i| ((0x3b * i + 0x11) & 0xff) as u8)
 }
 
-fn h16(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<String>()[..16]
-        .to_string()
-}
-
 /// libzstd's words for a damaged frame are not the port's to copy
-fn norm(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(match s.find("ZstdError: ") {
-            Some(i) => format!("{}zstd refused", &s[..i]),
-            None => s.clone(),
-        }),
-        Value::Array(a) => Value::Array(a.iter().map(norm).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), norm(v))).collect()),
-        v => v.clone(),
+fn norm(s: &str) -> String {
+    match s.find("ZstdError: ") {
+        Some(i) => format!("{}zstd refused", &s[..i]),
+        None => s.to_string(),
     }
 }
 
@@ -49,23 +36,12 @@ fn outcome(d: &[u8]) -> Value {
         .map(|e| {
             let row = json!([e.path, e.off, e.stored, e.size, e.comp, e.rflags]);
             match rpf6::read(&Ruzstd, &src, "P", &key(), e) {
-                Ok(x) => json!([row, {"ok": h16(&x)}]),
+                Ok(x) => json!([row, {"ok": sha16(&x)}]),
                 Err(x) => json!([row, {"err": x}]),
             }
         })
         .collect();
     json!({ "ok": files })
-}
-
-fn damaged(base: &[u8], r: &Value) -> Vec<u8> {
-    let mut b = base.to_vec();
-    for m in r["muts"].as_array().unwrap() {
-        b[m[0].as_u64().unwrap() as usize] = m[1].as_u64().unwrap() as u8;
-    }
-    if let Some(c) = r["cut"].as_u64() {
-        b.truncate(c as usize);
-    }
-    b
 }
 
 #[test]
@@ -145,7 +121,7 @@ fn damaged_archives_and_key_setups_read_as_the_python_reads_them() {
             k => panic!("vector kind {k}"),
         };
         n += 1;
-        if norm(&got) != norm(&r["out"]) {
+        if norm_v(&got, norm) != norm_v(&r["out"], norm) {
             bad.push(format!(
                 "{} {:?} cut {:?}:\n  python {}\n  rust   {}",
                 r["kind"], r["muts"], r["cut"], r["out"], got

@@ -18,10 +18,13 @@
 #      scripts/gate-host-surface.sh    contracts/host-surface.tsv against the code: every dm_*/mtl_*
 #                                      the app resolves is declared, with its provenance and whether
 #                                      it can change during a game (prints the unverified ones)
+#      scripts/gate-licenses.sh        licenses/ is whole and names the Rust crates the app links today
 #   4. scripts/check-l10n.sh           en/es/zh-Hans/fr .strings catalogs match ios-app/HyperCore/Localization/keys.tsv
 #                                      (missing/extra keys, format specifiers, syntax)
-#   5. scripts/gate-c-tests.sh         syntax check of app/c/inapp_shim.cpp and app/c/test/run.sh (runs nsz_test and
-#                                      spvc_test when ZSTD_SRC and SPVC_INC are present, says SKIP without them)
+#      scripts/check-port-drift.sh     each Rust port follows the engine tool it was made from, as the engine has it today
+#                                      (scripts/port-sources.tsv; says SKIP without an engine tree)
+#   5. scripts/gate-c-tests.sh         syntax check of app/c/inapp_shim.cpp and app/c/test/run.sh (runs
+#                                      spvc_test when SPVC_INC is present, says SKIP without it)
 #   6. scripts/gate-swift-tests.sh     fast native Swift unit tests for HyperCore logic modules
 #   7. scripts/gate-swift-compile.sh   EVERY Swift file of the app compiles for the iOS Simulator SDK (~25 s; needs
 #                                      Xcode + XcodeGen, says SKIP without them; no simulator booted, its ~200 MB
@@ -50,7 +53,7 @@ for arg in "$@"; do
   case "$arg" in
     --no-tests|--fast) RUN_TESTS=0 ;;
     --debug) CARGO_PROFILE="" ;;
-    -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "gate-all.sh: unknown argument: $arg (use --no-tests or --debug)" >&2; exit 2 ;;
   esac
 done
@@ -60,7 +63,7 @@ echo "gate-all: $ROOT"
 echo "gate-all: logs in $LOGDIR"
 echo
 
-GATES=(gate-stubs gate-manual-pbxproj gate-abi gate-host-surface check-l10n gate-c-tests gate-swift-tests gate-swift-compile)
+GATES=(gate-stubs gate-manual-pbxproj gate-abi gate-host-surface gate-licenses check-l10n check-port-drift gate-c-tests gate-swift-tests gate-swift-compile)
 # the tests that need a build of their own run with the test suite, not with --no-tests
 [ "$RUN_TESTS" = 1 ] && GATES+=(gate-release-tests)
 NAMES=()

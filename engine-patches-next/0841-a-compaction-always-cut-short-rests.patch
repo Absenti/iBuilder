@@ -1,0 +1,97 @@
+# iBuilderNX (Claude) 2026-12-26: on top of 0829: a compile that stalls at every launch no longer makes every launch start the archive compaction again (whole list before the first frame).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index ae8e3d7..deb152c 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -19568,12 +19568,30 @@ static int pso4_on(void) {
+ static NSString *arch_compact_marker(void) { return [g_arch_dir stringByAppendingPathComponent:@"compacting"]; }
+ static NSString *arch_os_build(void) { char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0); return [NSString stringWithFormat:@"os\t%s\n", b]; }
+ static NSString *arch_compact_stamp(void) { return [arch_os_build() stringByAppendingString:@"capture\toriginal-functions-v1\n"]; }
++// A pipeline Metal always takes longer over than the stall limit cuts every compaction short: the old files stay, so each start would compact again, and a compacting start builds the
++// whole list before the first frame. After PSO_COMPACT_CUTS in a row the files are left as they are for PSO_COMPACT_REST starts, then one start tries again (a phone that was only hot).
++// `compact-cuts` holds the count for this system build: the cuts, then the starts that rested; a compaction that ends removes it. A process that ends is no cut (warm_prepare_run)
++enum { PSO_COMPACT_CUTS = 2, PSO_COMPACT_REST = 8 };
++static int g_compact_cuts;   // the count as this start found it (arch_compact_allowed): a start of several lists cut short counts once
++static NSString *arch_compact_cuts_path(void) { return [g_arch_dir stringByAppendingPathComponent:@"compact-cuts"]; }
++static void arch_compact_cuts_save(int n) {
++    if (g_arch_dir) [[arch_compact_stamp() stringByAppendingFormat:@"cuts\t%d\n", n] writeToFile:arch_compact_cuts_path() atomically:YES encoding:NSUTF8StringEncoding error:nil];
++}
++static void arch_compact_cut(void) { arch_compact_cuts_save(g_compact_cuts >= PSO_COMPACT_CUTS ? PSO_COMPACT_CUTS : g_compact_cuts + 1); }
++static int arch_compact_rests(void) {
++    NSString *s = g_arch_dir ? [NSString stringWithContentsOfFile:arch_compact_cuts_path() encoding:NSUTF8StringEncoding error:nil] : nil, *head = [arch_compact_stamp() stringByAppendingString:@"cuts\t"];
++    g_compact_cuts = [s hasPrefix:head] ? [s substringFromIndex:head.length].intValue : 0;
++    if (g_compact_cuts < PSO_COMPACT_CUTS || g_compact_cuts >= PSO_COMPACT_CUTS + PSO_COMPACT_REST) return 0;
++    arch_compact_cuts_save(g_compact_cuts + 1);
++    MLOG("pipeline archive: %d compactions in a row were cut short by a stalled compile: the files are left as they are for %d more starts", PSO_COMPACT_CUTS, PSO_COMPACT_CUTS + PSO_COMPACT_REST - g_compact_cuts - 1);
++    return 1;
++}
+ static int arch_compact_allowed(void) {
+     NSString *m = [NSString stringWithContentsOfFile:arch_compact_marker() encoding:NSUTF8StringEncoding error:nil];
+-    if (!m) return 1;
++    if (!m) return !arch_compact_rests();
+     if ([m isEqualToString:arch_compact_stamp()]) { MLOG("[RED] pipeline archive: a compaction did not finish on this system build (issue #342): the files are left as they are"); return 0; }
+     unlink(arch_compact_marker().fileSystemRepresentation);   // another system build or capture method: try once more
+-    return 1;
++    return !arch_compact_rests();
+ }
+ // The marker around a compacting period's write (arch_write_file): on 1 writes it, 0 removes it once the write returned. -1: the process is ending (mtl_arch_save), so a write
+ // it cuts short is no crash in Metal: this run's marker goes (one a crashed run left stays) and none is written again
+@@ -21802,6 +21820,7 @@ static void arch_compact_finish(void) {   // after every period that may hold re
+     NSArray<id<MTL4Archive>> *run = g_arch_run.count ? g_arch_run : g_arch4;   // in g_compact_files' order (arch_compact_takes)
+     int gone = 0; for (NSUInteger i = 0; i < g_compact_files.count; i++) if (!g_compact_state || g_compact_state[i]) { if (i < run.count) arch_path_gone(run[i]); unlink(g_compact_files[i].fileSystemRepresentation); unlink(arch_keys_path(g_compact_files[i]).fileSystemRepresentation); gone++; }
+     MLOG("pipeline archive compacted: %d files of bases with a vertex layout gave %d bases to the files just written and were removed", gone, (int)g_compacted);
++    if (g_arch_dir) unlink(arch_compact_cuts_path().fileSystemRepresentation);   // it ended: no cut in a row any more
+     g_compact_files = nil;
+ }
+ static void pso_col4(MTL4RenderPipelineColorAttachmentDescriptor *a, MTLRenderPipelineColorAttachmentDescriptor *c) {
+@@ -24363,7 +24382,10 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+     }
+     // A compacting start removes the old archive files for the bases it captured again (arch_compact_finish). Cut short (stalled compiles left behind, the process ending), it has not reached them
+     // all: the old files stay, and the next start compacts them
+-    if (g_compact_enabled && (atomic_load(&st->detached) || warm_task_abort(NULL))) atomic_store(&g_compact_bad, 1);
++    if (g_compact_enabled && (atomic_load(&st->detached) || warm_task_abort(NULL))) {
++        atomic_store(&g_compact_bad, 1);
++        if (!warm_task_abort(NULL)) arch_compact_cut();   // by a stalled compile
++    }
+     atomic_store(&g_warm_defer_on, 0);
+     warm_later_reset();
+     if (prog->shown) {
+diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
+index 42a6746..d26ac3e 100644
+--- a/dm/gfx/tests/t_pso_warm_stall.m
++++ b/dm/gfx/tests/t_pso_warm_stall.m
+@@ -286,6 +286,34 @@ int main(void) {
+             if (cut == 1) { dispatch_semaphore_signal(g_hook_release); EXPECT("compaction: detached_inflight returns to 0", 1, wait_inflight_zero(1000)); }
+         }
+ 
++        // 9. A compile that stalls at every start: two compactions are cut, eight starts leave the files alone, then one tries again; the process ending is no cut, a compaction that ends clears the count
++        {
++            NSString *arch_dir = g_arch_dir;
++            int (^one)(int) = ^int(int cut) {   // 0 whole, 1 stalled, 2 the process ending; -1: this start does not compact
++                reset_env();
++                setenv("DM_PSO_PREPARE_THREADS", "1", 1);
++                setenv("DM_PSO_PREPARE_STALL_MS", "100", 1);
++                if (cut == 1) { g_hook_entered = dispatch_semaphore_create(0); g_hook_release = dispatch_semaphore_create(0); atomic_store(&g_hook_target, 1); g_warm_task_hook = stall_hook; }
++                if (cut == 2) g_warm_task_hook = quit_hook;
++                mtl_init();
++                g_msl_dir = g_dir; g_shmap = g_map; g_arch_dir = [g_dir stringByAppendingPathComponent:@"arch"];
++                [NSFileManager.defaultManager createDirectoryAtPath:g_arch_dir withIntermediateDirectories:YES attributes:nil error:nil];
++                int kept = arch_compact_allowed() ? old_file_kept(^{ warm_start(); }) : -1;
++                if (cut == 1 && kept >= 0) { dispatch_semaphore_signal(g_hook_release); EXPECT("cut starts: detached_inflight returns to 0", 1, wait_inflight_zero(1000)); }
++                return kept;
++            };
++            EXPECT("the process ending is no cut", 1, one(2)); EXPECT("nor twice", 1, one(2));
++            EXPECT("first cut", 1, one(1)); EXPECT("the process ending between two cuts", 1, one(2)); EXPECT("second cut", 1, one(1));
++            for (int i = 0; i < 8; i++) EXPECT("the files are left alone", -1, one(1));
++            EXPECT("one start tries again, cut", 1, one(1)); EXPECT("and they are left alone again", -1, one(1));
++            for (int i = 0; i < 7; i++) one(1);
++            EXPECT("a compaction that ends", 0, one(0));
++            EXPECT("first cut after it", 1, one(1)); EXPECT("second cut after it", 1, one(1)); EXPECT("left alone", -1, one(1));
++            [[@"os\tanother build\n" stringByAppendingString:@"capture\toriginal-functions-v1\ncuts\t4\n"] writeToFile:arch_compact_cuts_path() atomically:YES encoding:NSUTF8StringEncoding error:nil];
++            EXPECT("another system build", 0, one(0));
++            g_arch_dir = arch_dir;
++        }
++
+         g_warm_task_hook = NULL;
+         dm_gfx_teardown();
+         [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];

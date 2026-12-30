@@ -31,7 +31,7 @@ on the phone use no `fork`, `exec` or embedded interpreter.
 
 ## The crates
 
-31 crates under `crates/`, all in one Cargo workspace.
+33 crates under `crates/`, all in one Cargo workspace.
 
 | crate | what |
 |---|---|
@@ -41,14 +41,16 @@ on the phone use no `fork`, `exec` or embedded interpreter.
 | `ibuilder-nso`, `ibuilder-a64`, `ibuilder-rewrite` | NSO modules, AArch64 encoding and decoding, the module rewriter ([reference/rewrite.md](reference/rewrite.md)) |
 | `ibuilder-shadersplit`, `ibuilder-shader`, `ibuilder-shaderbuild`, `ibuilder-lzham` | stage 3 for NVN games ([reference/shaders.md](reference/shaders.md), [reference/shader-split.md](reference/shader-split.md)); LZHAM decompression for `.DATNX` shader archives |
 | `ibuilder-ooz`, `ibuilder-lz5` | the built-in Oodle (Kraken, Mermaid, Selkie, Leviathan) and LZ5 decoders of the shader split, tried before the game's own |
+| `ibuilder-readers` | the interpreter of the format readers installed over the air, for the containers no built-in reader knows ([OTA-READERS.md](OTA-READERS.md)) |
 | `ibuilder-glvk` | stage 3 for OpenGL / Vulkan games (GLSL and SPIR-V to MSL) |
 | `ibuilder-air` | the on-device compiler from SPIR-V to Apple AIR (`.metallib`), with `.metal` source as the fallback ([PLAN-ONDEVICE-AIR-COMPILER.md](PLAN-ONDEVICE-AIR-COMPILER.md)) |
 | `ibuilder-macho`, `ibuilder-sign`, `ibuilder-pack` | assembler, ad hoc signer, `.nxgame` packager ([reference/assemble-sign-pack.md](reference/assemble-sign-pack.md)) |
+| `ibuilder-libpack` | the compressed text files of a shader library: written by stage 3, read back by every tool of the app ([reference/shaders.md](reference/shaders.md)) |
 | `ibuilder-export` | a built game exported as its own IPA ([EXPORT-LIVECONTAINER.md](EXPORT-LIVECONTAINER.md)) |
 | `ibuilder-mods` | Atmosphere-style mods and cheats ([reference/mods.md](reference/mods.md)) |
 | `ibuilder-sftp`, `hc-forge-lan` | game sources: a NAS over SFTP (pinned host key), and a game server / resumable client on the local network (`IBFL0001`) |
-| `hc-ota` | Ed25519-signed packs: per-game profiles and engine host updates, accepted only from trusted publishers ([HOST-OTA.md](HOST-OTA.md)) |
-| `hc-core`, `hc-flags`, `hc-validate` | run resilience (atomic checkpoints, the seed file); the per-game acceleration flags (`contracts/hyper_abi.h`); the A/B render check of the memoryless path ([MEMORYLESS-PROOF.md](MEMORYLESS-PROOF.md)) |
+| `hc-ota` | Ed25519-signed packs: per-game profiles, engine host updates and format readers, accepted only from trusted publishers ([HOST-OTA.md](HOST-OTA.md), [OTA-READERS.md](OTA-READERS.md)) |
+| `hc-core`, `hc-flags`, `hc-validate` | shared zero-dep helpers (atomic writes, confined paths, UTF-8 slicing, decision journal, `control.nacp`); the per-game acceleration flags (`contracts/hyper_abi.h`); the A/B render check of the memoryless path ([MEMORYLESS-PROOF.md](MEMORYLESS-PROOF.md)) |
 | `ibuilder-testkit` | shared test helpers (`skip`, `have`, `compare_files`, `local_env`, ...); never linked into the app |
 
 ## The app
@@ -61,8 +63,8 @@ and the Rust core:
    |  Engine.swift: the only door to the Rust core (bridging header -> ibuilder.h)
    |  ShaderBridge.swift: dlopen of RyujinxShaderBridge.framework (NativeAOT), in a build session, or in a game that lacks a shader
    v
- libgameappshim_rust.a   app/gameapp_shim_rust.c : Keychain identity, nsz, host symbols, translator trampoline
-                          zsign + OpenSSL, SPIRV-Cross wrapper, glslang wrapper, zstd   (scripts/build-app.sh)
+ libgameappshim_rust.a   app/gameapp_shim_rust.c : Keychain identity, host symbols, translator trampoline
+                          zsign + OpenSSL, SPIRV-Cross wrapper, glslang wrapper   (scripts/build-app.sh)
    |  ibuilder.h
  libibuilder_ffi.a       the Rust chain (--features real-stages)
 ```

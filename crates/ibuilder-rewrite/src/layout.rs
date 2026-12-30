@@ -7,8 +7,9 @@
 //! out of the moved part changes by D: the NRO header (module size, ro size, data offset), the MOD0 offset at +4 and MOD0's offsets, the dynamic section's address tags, symbol
 //! values (not `STT_TLS`), RELA / JMPREL offsets and RELATIVE (and symbol-less ABS64) addends, DT_RELR offsets and slot contents, the text's adrp / adr / literal loads into the
 //! moved part (not the MOD0 offset at +4, MOD0 itself in text, the data blocks in text and the literal pools in-text literal loads read), and the pointers of
-//! `.eh_frame_hdr` / `.eh_frame` (and an LSDA's explicit lpstart). A module whose data already sits on its own 16 KB page (every module the rewriter saw before) is returned
-//! unchanged: the rewrite of such a module is byte-identical to the one without this step.
+//! `.eh_frame_hdr` / `.eh_frame` (and an LSDA's explicit lpstart and the entries of its type table, which `mod_layout.py` leaves: a C++ `catch` of a type then reads another
+//! address). A module whose data already sits on its own 16 KB page (every module the rewriter saw before) is returned unchanged: the rewrite of such a module is
+//! byte-identical to the one without this step.
 //!
 //! The rewriter calls [`relayout_module`] right after loading the module (`patch_nso.py`, after `nso.load()`); the words it changes in text keep their pre-move value as the
 //! original (`ORIG_TEXT` is taken before the move), so they are listed in `changed.tsv`.
@@ -153,6 +154,125 @@ fn uleb(b: &[u8], mut o: i128) -> Result<(i128, i128), String> {
             return Ok((r, o));
         }
     }
+}
+
+fn sleb(b: &[u8], o: i128) -> Result<(i128, i128), String> {
+    let (v, end) = uleb(b, o)?;
+    let bits = (end - o) * 7;
+    let negative = byte(b, end - 1)? & 0x40 != 0 && bits < 120;
+    Ok((if negative { v - (1i128 << bits) } else { v }, end))
+}
+
+/// The entries of an LSDA's type table that point into the moved part, from the table's encoding byte at `p`; how many changed. The C++
+/// personality reads the type of a `catch` clause there, relative to the entry itself. The table has no count: the action records the call
+/// sites name, and the exception specifications those name, say which entries are read. Only a table relative to its entries is rewritten
+/// (absolute entries are moved by their relocations); another encoding stops the move.
+fn move_type_table(
+    old: &[u8],
+    new: &mut [u8],
+    lsda: i128,
+    mut p: i128,
+    mv: impl Fn(i128) -> i128,
+) -> Result<usize, String> {
+    let tte = byte(old, p)?;
+    if tte == 0xff {
+        return Ok(0);
+    }
+    let (offset, q) = uleb(old, p + 1)?;
+    let base = q.saturating_add(offset);
+    p = q;
+    if tte & 0x70 == 0 {
+        return Ok(0);
+    }
+    let f = fmt_info(tte & 0xf)
+        .filter(|_| tte & 0x70 == 0x10)
+        .ok_or_else(|| {
+            format!(
+                "type table encoding {} of the LSDA at {}",
+                px(tte as i128),
+                px(lsda)
+            )
+        })?;
+    let cse = byte(old, p)?;
+    let (length, calls) = uleb(old, p + 1)?;
+    let actions = calls.saturating_add(length);
+    // the size of a call site's start, length and landing pad: 0 for a LEB128
+    let width = match cse & 0xf {
+        0x1 | 0x9 => 0,
+        0x2 | 0xA => 2,
+        0x3 | 0xB => 4,
+        0x0 | 0x4 | 0xC => 8,
+        _ => {
+            return Err(format!(
+                "call site encoding {} of the LSDA at {}",
+                px(cse as i128),
+                px(lsda)
+            ));
+        }
+    };
+    let mut last = 0i128; // the highest type index read
+    let mut walked = std::collections::HashSet::new();
+    p = calls;
+    while p < actions {
+        for _ in 0..3 {
+            p = if width == 0 {
+                uleb(old, p)?.1
+            } else {
+                p + width
+            };
+        }
+        let (action, q) = uleb(old, p)?;
+        p = q;
+        if action == 0 {
+            continue;
+        }
+        let mut record = actions.saturating_add(action - 1);
+        // (type filter, offset of the next record from that field)
+        while walked.insert(record) {
+            let (filter, at) = sleb(old, record)?;
+            let (next, _) = sleb(old, at)?;
+            if filter > 0 {
+                last = last.max(filter);
+            } else if filter < 0 {
+                // an exception specification: a list of type indices after the table's end, 0 ends it
+                let mut s = base.saturating_add(-filter - 1);
+                loop {
+                    let (index, q) = uleb(old, s)?;
+                    if index == 0 {
+                        break;
+                    }
+                    last = last.max(index);
+                    s = q;
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            record = at.saturating_add(next);
+        }
+    }
+    let size = f.size() as i128;
+    if last > 0 && (base < actions || last > (base - actions) / size) {
+        return Err(format!(
+            "the type table of the LSDA at {} has no room for entry {last}",
+            px(lsda)
+        ));
+    }
+    let mut changed = 0;
+    for index in 1..=last {
+        let o = base - index * size;
+        let v = get(old, o, f)?;
+        if v == 0 {
+            continue; // `catch (...)`
+        }
+        let t = o + v;
+        let nv = mv(t) - mv(o);
+        if nv != v {
+            set(new, mv(o), f, nv)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// `FMT_INFO` of a pointer encoding's format: (struct format), None for one the move cannot rewrite
@@ -452,7 +572,14 @@ pub fn relayout_module_with_data_blocks(
 
     // .eh_frame_hdr and .eh_frame (old offsets; a pointer read at o from base b to target t becomes mv(t) - mv(b))
     let (ehs, ehe) = (m0 + mod0[3], m0 + mod0[4]);
-    if ehe - ehs >= 8 && byte(old, ehs)? == 1 {
+    let has_hdr = ehe - ehs >= 8 && byte(old, ehs)? == 1;
+    // devkitA64 points both MOD0 fields directly at .eh_frame, whose first record is a CIE
+    let has_raw = ehe == ehs
+        && mod0[3] != 0
+        && ehs + 8 <= len
+        && !matches!(get(old, ehs, F::U32)?, 0 | 0xffff_ffff)
+        && get(old, ehs + 4, F::U32)? == 0;
+    if has_hdr || has_raw {
         // rewrites the encoded pointer at old offset o: (old target, size)
         let fix = |new: &mut Vec<u8>,
                    n: &mut [usize; 8],
@@ -498,31 +625,33 @@ pub fn relayout_module_with_data_blocks(
             }
             Ok((t, sz))
         };
-        let (penc, cenc, tenc) = (
-            byte(old, ehs + 1)?,
-            byte(old, ehs + 2)?,
-            byte(old, ehs + 3)?,
-        );
-        let mut o = ehs + 4;
-        let mut ehf: Option<i128> = None;
-        if penc != 0xff {
-            let (t, s) = fix(&mut new, &mut n, o, penc, false)?;
-            ehf = Some(t);
-            o += s;
-        }
-        let cnt = if cenc == 0xff {
-            0
-        } else if cenc & 0xf == 0x3 || cenc & 0xf == 0xb {
-            let c = get(old, o, if cenc & 0xf == 3 { F::U32 } else { F::I32 })?;
-            o += 4;
-            c
-        } else {
-            return Err(format!("eh_frame_hdr count encoding {}", px(cenc as i128)));
-        };
-        if tenc != 0xff && tenc != 0 {
-            for _ in 0..cnt.max(0) {
-                o += fix(&mut new, &mut n, o, tenc, false)?.1;
-                o += fix(&mut new, &mut n, o, tenc, false)?.1;
+        let mut ehf = has_raw.then_some(ehs);
+        if has_hdr {
+            let (penc, cenc, tenc) = (
+                byte(old, ehs + 1)?,
+                byte(old, ehs + 2)?,
+                byte(old, ehs + 3)?,
+            );
+            let mut o = ehs + 4;
+            if penc != 0xff {
+                let (t, s) = fix(&mut new, &mut n, o, penc, false)?;
+                ehf = Some(t);
+                o += s;
+            }
+            let cnt = if cenc == 0xff {
+                0
+            } else if cenc & 0xf == 0x3 || cenc & 0xf == 0xb {
+                let c = get(old, o, if cenc & 0xf == 3 { F::U32 } else { F::I32 })?;
+                o += 4;
+                c
+            } else {
+                return Err(format!("eh_frame_hdr count encoding {}", px(cenc as i128)));
+            };
+            if tenc != 0xff && tenc != 0 {
+                for _ in 0..cnt.max(0) {
+                    o += fix(&mut new, &mut n, o, tenc, false)?.1;
+                    o += fix(&mut new, &mut n, o, tenc, false)?.1;
+                }
             }
         }
         // the .eh_frame records
@@ -610,9 +739,11 @@ pub fn relayout_module_with_data_blocks(
                             let (lsda, _) = fix(&mut new, &mut n, p, le, true)?;
                             if lsda != 0 && has_p {
                                 let lpe = byte(old, lsda)?;
+                                let mut tte = lsda + 1;
                                 if lpe != 0xff {
-                                    fix(&mut new, &mut n, lsda + 1, lpe, false)?;
+                                    tte += fix(&mut new, &mut n, tte, lpe, false)?.1;
                                 }
+                                n[n_eh] += move_type_table(old, &mut new, lsda, tte, mv)?;
                             }
                         }
                     }

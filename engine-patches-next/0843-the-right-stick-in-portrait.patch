@@ -1,0 +1,83 @@
+# iBuilderNX (Claude) 2026-12-26: touch controls in portrait: the right stick, which is not drawn, answers in the right half of the controls (it was the right third, where the A B X Y diamond is), and goes as far as on a phone held sideways (27 points turned the camera all the way).
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index d88537c..4f856fd 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -14,7 +14,7 @@
+ //   The player can move single controls in the shell's settings (DM_TOUCH_LAYOUT, one arrangement per layout): the geometry places each only where it fits and keeps the rest where they were.
+ //   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one CAShapeLayer each: a press only swaps the fill, a stick only moves its knob, nothing redraws the whole screen.
+ //   Where each control sits is DmPadGeometry.h (pure, tested on the Mac); the player picks the size through DM_TOUCH_SIZE (small, medium, large; overridden per game by DmPadScale) and the left stick's place through DM_TOUCH_STICK (corner, higher, inward).
+-//   Touches no control takes (outside the right third while the right stick is on) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
++//   Touches no control takes (outside the right stick's area while it is on) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
+ //   The virtual gamepad (all but the menu button) hides while a physical controller is connected, and after a mapped physical keyboard key press until a direct screen touch or keyboard disconnect; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
+ //   Physical keyboards (GCKeyboard) use the Mac key map (front_mac.m): WASD left stick, arrow keys D-pad (with Shift held: right stick), J=A K=B U=X I=Y, F/G stick presses, Q/E/Z/C = L/R/ZL/ZR, Return=+ Tab=−, [ / ] = SL/SR on a single Joy-Con, Space=shake.
+ //   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad and physical keyboard, the next player 2, and so on up to 8; see "Physical controllers" below.
+@@ -265,8 +265,7 @@ static void phone_motion_start(UIView *body) {
+ static const CGFloat                               // (the grab radii of the stick and the D-pad are DmPadGeometry.h's DM_PAD_STICK_GRAB and DM_PAD_DPAD_GRAB)
+     K_FULL = 0.8,                                   // full tilt at this fraction of the ring radius (the knob still travels to the ring edge)
+     K_DEAD = 0.1,                                   // stick dead zone (times the ring radius)
+-    K_RSTICK_R = 60,                                // right stick (not drawn): radius around its centre, the touch-down point
+-    K_RSWIPE = 1.0 / 3;                             // right stick area: this fraction of the screen width from the right edge (not in u)
++    K_RSWIPE = 1.0 / 3;                             // where the right stick's hint is put: this fraction of the screen width from the right edge (not in u); its area: dm_pad_rstick_left
+ static const NSTimeInterval K_MENU_SHOWN = 3;       // seconds at full opacity before dimming / auto-hiding
+ static const CGFloat K_MENU_IDLE_ALPHA = 0.25;      // idle opacity in Dimmed mode
+ typedef NS_ENUM(NSInteger, DmMenuMode) { DmMenuModeDim = 0, DmMenuModeFade = 1, DmMenuModeOff = 2 };
+@@ -323,7 +322,7 @@ - (void)contextMenuInteraction:(UIContextMenuInteraction *)i willEndForConfigura
+ @implementation DmGamepad {
+     NSMapTable<UITouch *, NSNumber *> *_owner;     // touch → control (with the key for C_BTN or the stick for C_STICK, << 8)
+     UITouch *_stick[2]; CGPoint _stickNow[2];      // the touch holding each stick and where it is now (0 left, 1 right)
+-    CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
++    CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past its radius
+     uint64_t _faceBits, _dpadBits, _btnBits;
+     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
+     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
+@@ -825,8 +824,8 @@ - (CGPoint)stickHome {
+     return g->stick;
+ }
+ - (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
+-- (CGFloat)stickR:(int)i { return i ? K_RSTICK_R * self.u : self.geo->stickR; }
+-- (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
++- (CGFloat)stickR:(int)i { return i ? dm_pad_rstick_r(self.geo) : self.geo->stickR; }
++- (BOOL)inRightArea:(CGPoint)p { return p.x >= dm_pad_rstick_left(self.geo, _layout.controls); }
+ - (CGPoint)dpadCenter {
+     const DmPadGeo *g = self.geo;
+     if (!self.leftStickOn && !(g->moved & (1u << DM_PAD_C_DPAD))) {
+diff --git a/dm/ios/Sources/DmPadGeometry.h b/dm/ios/Sources/DmPadGeometry.h
+index d2efd77..917afe8 100644
+--- a/dm/ios/Sources/DmPadGeometry.h
++++ b/dm/ios/Sources/DmPadGeometry.h
+@@ -137,6 +137,13 @@ static inline CGPoint dm_pad_drop_tip(const DmPadGeo *g, int i) {
+     return CGPointMake(g->drop[i].x + d * cos(a), g->drop[i].y + d * sin(a));
+ }
+ 
++// The right stick is not drawn: a touch no control takes starts it, right of dm_pad_rstick_left, and it is all the way over at DM_PAD_RSTICK_FULL of its radius. Landscape: the right third
++// of the screen. Portrait: the diamond is in that third, which is 130 points wide on an iPhone, so the right half; and the unit there is made for keys that must fit, not for how far
++// a thumb goes: the radius is never under what it is on an iPhone held sideways (55 points), or a few millimetres turned the camera all the way
++static const CGFloat DM_PAD_RSTICK_R = 60, DM_PAD_RSTICK_MIN_PORTRAIT = 55;
++static inline CGFloat dm_pad_rstick_r(const DmPadGeo *g) { return g->portrait ? fmax(DM_PAD_RSTICK_R * g->u, DM_PAD_RSTICK_MIN_PORTRAIT) : DM_PAD_RSTICK_R * g->u; }
++static inline CGFloat dm_pad_rstick_left(const DmPadGeo *g, CGRect controls) { return CGRectGetMaxX(controls) - controls.size.width * (g->portrait ? 1.0 / 2 : 1.0 / 3); }
++
+ // The drawn shapes as circles and rectangles, for the fit test and for tests: each with the rectangle it must stay inside.
+ typedef struct { CGPoint c; CGFloat r; CGRect rect; BOOL isRect; CGRect within; int id; } DmPadShape;
+ enum { DM_PAD_SHAPE_FACE = 0, DM_PAD_SHAPE_STICK = 4, DM_PAD_SHAPE_DPAD, DM_PAD_SHAPE_DROP, DM_PAD_SHAPE_TIP = 10, DM_PAD_SHAPE_CLICK = 14, DM_PAD_SHAPE_PILL = 16, DM_PAD_SHAPE_SWAP = 18 };
+diff --git a/dm/ios/tests/pad_geometry/pad_geometry_check.m b/dm/ios/tests/pad_geometry/pad_geometry_check.m
+index 18936c1..856ac21 100644
+--- a/dm/ios/tests/pad_geometry/pad_geometry_check.m
++++ b/dm/ios/tests/pad_geometry/pad_geometry_check.m
+@@ -272,6 +272,16 @@ int main(void) {
+     };
+     int nscreens = (int)(sizeof screens / sizeof *screens);
+ 
++    // The right stick, which is not drawn: the right third in landscape, as always; in portrait the right half, and as far to go as on a phone held sideways.
++    for (int k = 0; k < nscreens; k++) {
++        const Screen *s = &screens[k]; DmLayout l = dm_layout(s->bounds, s->insets, s->partiallyOpen, s->division, DM_PICTURE_16_9);
++        DmPadGeo g = dm_pad_geo(s->bounds, s->insets, l, YES, (DmPadOptions){1});
++        CGFloat left = dm_pad_rstick_left(&g, l.controls), r = dm_pad_rstick_r(&g), w = l.controls.size.width;
++        if (!NEAR(left, CGRectGetMaxX(l.controls) - w * (g.portrait ? 0.5 : 1.0 / 3))) FAIL("%s: the right stick starts at %.1f", s->name, left);
++        if (g.portrait ? r < 55 || r < 60 * g.u - 0.01 : !NEAR(r, 60 * g.u)) FAIL("%s: the right stick's radius is %.1f", s->name, r);
++        if (g.portrait && left < g.stick.x + g.stickR * DM_PAD_STICK_GRAB) FAIL("%s: the right stick's area reaches the left stick", s->name);
++    }
++
+     // Option parsing.
+     if (dm_pad_size_scale(NULL) != 1 || dm_pad_size_scale("") != 1 || dm_pad_size_scale("medium") != 1 || dm_pad_size_scale("huge") != 1) FAIL("DM_TOUCH_SIZE: medium is the default");
+     if (!(dm_pad_size_scale("small") < 1) || !(dm_pad_size_scale("large") > 1)) FAIL("DM_TOUCH_SIZE: small is smaller and large larger");

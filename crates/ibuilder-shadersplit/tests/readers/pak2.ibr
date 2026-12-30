@@ -1,0 +1,31 @@
+ibr 1
+reader pak2 1 "Super Evil Megacorp PAK2 (Splintered Fate)"
+match magic 0 "PAK2\x01\0\x01\0" and magic 12 "\0\0\0\0"
+
+let count = u64(file, 8)
+let rows = u64(file, 0x10)
+let index = load(file[rows..])
+need rows >= 0x28 && len(index) == count * 32, "the index does not fit"
+let end = 0x28
+for i in 0..count {
+    let row = index[i * 32..+32]
+    let at = u32(row, 8)
+    let stored = u32(row, 12)
+    let size = u32(row, 20)
+    let mode = i64(row, 24)
+    need at >= end && u32(row, 16) == align(stored, 16) && at + u32(row, 16) <= rows, f"invalid range at {at:#x}"
+    end = at + u32(row, 16)
+    need mode == 1 << 56 || mode == 0 && size == stored, f"invalid encoding {mode:#x}"
+    let d = file[at..+stored]
+    # only the head of what is no shader is unpacked
+    let head = clip(d, 0, 0x24)
+    if mode { head = unpack_head("zlib", d, 0x24) }
+    if clip(head, 0, 4) != "RSC0" { continue }
+    let packed = u32(head, 12) & 1
+    if !packed && head[0x20..] != "\x91\x68\x86\x19" { continue }
+    need size == 0x20 + u32(head, 4) && (packed || u32(head, 4) == u32(head, 8)), f"a resource at {at:#x} does not fit"
+    if mode { d = unpack("zlib", d, size) }
+    d = d[0x20..]
+    if packed { d = unpack("zlib", d, u32(head, 8)) }
+    if clip(d, 0, 4) == "\x91\x68\x86\x19" { scan d as f"#RSC0@{at:#x}" required }
+}

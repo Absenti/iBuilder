@@ -3,10 +3,11 @@
 use crate::Res;
 use crate::matching::{Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, word_hex};
+use crate::stubs_games::{GamePort, u32_at, word_hex};
 use ibuilder_a64::asm::{NOP, b, cbnzw};
+use ibuilder_a64::bits::{self, sx};
 use ibuilder_a64::cs;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub static PORT: GamePort = GamePort {
     profile: "0400DDB020648000",
@@ -26,47 +27,11 @@ pub static PORT: GamePort = GamePort {
 
 const RET_WORDS: [u32; 3] = [0xd65f03c0, 0xd65f0bff, 0xd65f0fff]; // ret, retaa, retab
 
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn relative(w: u32) -> Option<(u32, i64)> {
-    if w & 0x7c000000 == 0x14000000 {
-        return Some((0x03ffffff, signed((w & 0x3ffffff) as i64, 26) * 4));
-    }
-    if w & 0xff000010 == 0x54000000 || w & 0x7e000000 == 0x34000000 {
-        return Some((0x00ffffe0, signed(((w >> 5) & 0x7ffff) as i64, 19) * 4));
-    }
-    if w & 0x7e000000 == 0x36000000 {
-        return Some((0x0007ffe0, signed(((w >> 5) & 0x3fff) as i64, 14) * 4));
-    }
-    None
-}
-
-fn enclosing_fn(starts: &[i64], functions: &HashMap<i64, i64>, addr: i64) -> Option<i64> {
-    let idx = starts.partition_point(|&s| s <= addr);
-    if idx == 0 {
-        return None;
-    }
-    let start = starts[idx - 1];
-    (start <= addr && addr < functions[&start]).then_some(start)
-}
-
 fn branch_target(pc: i64, word: u32) -> Option<i64> {
     if (word & 0xfc000000) == 0x94000000 {
         return None;
     }
-    relative(word).map(|(_, disp)| pc + disp)
+    bits::branch_target(word, pc)
 }
 
 fn reg_written(ins: &cs::Ins, reg: u32) -> bool {
@@ -217,8 +182,8 @@ fn match_shader_cache_fn(module: &Image, start: i64) -> Option<Found> {
         if (w2 & 0xff00001f) != (0x35000000 | mode_reg) {
             continue;
         }
-        let comp_addr = start + 4 * (i + 1) as i64 + signed(((w1 >> 5) & 0x7ffff) as i64, 19) * 4;
-        let ret_addr = start + 4 * (i + 2) as i64 + signed(((w2 >> 5) & 0x7ffff) as i64, 19) * 4;
+        let comp_addr = start + 4 * (i + 1) as i64 + sx((w1 >> 5) & 0x7ffff, 19) * 4;
+        let ret_addr = start + 4 * (i + 2) as i64 + sx((w2 >> 5) & 0x7ffff, 19) * 4;
         if start <= comp_addr
             && comp_addr < fn_obj.end
             && start <= ret_addr
@@ -353,8 +318,6 @@ fn match_shader_cache_fn(module: &Image, start: i64) -> Option<Found> {
 }
 
 fn locate_shader_cache_loader(module: &mut Image) -> Result<(i64, Found), MatchError> {
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
     let te = (module.text_end.max(0) as usize).min(module.image.len());
     let raw = &module.image[..te];
     const PAT: [u8; 3] = [0x00, 0x80, 0x52];
@@ -389,7 +352,7 @@ fn locate_shader_cache_loader(module: &mut Image) -> Result<(i64, Found), MatchE
         if !has_swpal {
             continue;
         }
-        let Some(fn_start) = enclosing_fn(&starts, &module.functions, off) else {
+        let Some((fn_start, _)) = module.fn_of(off) else {
             continue;
         };
         if !seen.insert(fn_start) {

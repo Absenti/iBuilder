@@ -16,6 +16,7 @@ struct ConsoleLandscapeLibraryView: View {
     @ObservedObject private var remoteCovers = RemoteCovers.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var focused: String?
+    @State private var showLastRunLog = false
     @StateObject private var gamepad = ConsoleGamepadController()
 
     private var sortMode: LibrarySort {
@@ -105,6 +106,9 @@ struct ConsoleLandscapeLibraryView: View {
                                                     }
                                                 }
                                             }
+                                            .accessibilityElement(children: .combine)
+                                            .accessibilityLabel(item.name)
+                                            .accessibilityAddTraits(sel ? [.isButton, .isSelected] : .isButton)
                                             .contextMenu { ItemMenu(item: item) }
                                     }
                                 }
@@ -134,7 +138,7 @@ struct ConsoleLandscapeLibraryView: View {
                             .font(Theme.display(16, .semibold))
                             .foregroundStyle(Theme.muted)
                         CapsuleButton(title: "Ajouter un jeu", symbol: "plus", height: 42, font: 14, expand: false) {
-                            tab = .build
+                            shelf.addFile(library: library)
                         }
                     }
                     Spacer()
@@ -154,7 +158,10 @@ struct ConsoleLandscapeLibraryView: View {
                         .padding(.leading, 16)
                         // under the covers, never over the launch card's buttons (260 wide, 16 from the edge)
                         .padding(.trailing, cur == nil ? 16 : 260 + 16 + 18)
-                        .onTapGesture { shelf.notice = nil }
+                        .onTapGesture {
+                            if notice == shelf.lastRunNotice { showLastRunLog = true }   // it says « voir le log »
+                            shelf.notice = nil
+                        }
                 }
             }
         }
@@ -171,8 +178,10 @@ struct ConsoleLandscapeLibraryView: View {
             if let v = await LaunchRecovery.run(library: library, chain: chain, queue: queue, shelf: shelf),
                ResumeBuild.shared.note == nil, shelf.notice == nil {
                 shelf.notice = v.notice
+                shelf.lastRunNotice = v.notice
             }
         }
+        .sheet(isPresented: $showLastRunLog) { BuildLogSheet().environmentObject(chain) }
         .onDisappear {
             gamepad.stop()
         }
@@ -183,6 +192,10 @@ struct ConsoleLandscapeLibraryView: View {
             } else {
                 configureGamepad()
             }
+        }
+        // the game's screen is gone and has put back the buttons it found, which this library had let go of: they are taken again after it, not before
+        .onReceive(NotificationCenter.default.publisher(for: OverlayGamepadMonitor.released)) { _ in
+            configureGamepad()
         }
         .onChange(of: shelf.sheet?.id) { _, sheet in
             gamepad.isActive = (shelf.playing == nil && sheet == nil)
@@ -381,33 +394,21 @@ struct ConsoleLandscapeLibraryView: View {
         case .built:
             let canPlay = !chain.running && DeviceCompat.canRun
             Button { shelf.play(item) } label: {
-                Label("Jouer", systemImage: "play.fill")
-                    .font(Theme.display(14, .bold))
-                    .foregroundStyle(canPlay ? palette.onPrimary : Theme.dim)
-                    .frame(maxWidth: .infinity).frame(height: 40)
-                    .background(Capsule().fill(canPlay ? palette.primary : Theme.raised))
+                CTALabel(title: "Jouer", symbol: "play.fill", font: 14, height: 40, ink: canPlay ? palette.onPrimary : Theme.dim, fill: canPlay ? palette.primary : Theme.raised)
             }
             .buttonStyle(.plain)
             .disabled(!canPlay)
         case .notBuilt:
             let ok = (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
             Button { shelf.build(item, library: library, chain: chain, queue: queue) } label: {
-                Label(chain.running ? "File" : "Build", systemImage: "hammer.fill")
-                    .font(Theme.display(14, .bold))
-                    .foregroundStyle(ok ? palette.onPrimary : Theme.dim)
-                    .frame(maxWidth: .infinity).frame(height: 40)
-                    .background(Capsule().fill(ok ? palette.primary : Theme.raised))
+                CTALabel(title: chain.running ? "File" : "Build", symbol: "hammer.fill", font: 14, height: 40, ink: ok ? palette.onPrimary : Theme.dim, fill: ok ? palette.primary : Theme.raised)
             }
             .buttonStyle(.plain)
             .disabled(!ok)
         case .paused:
             let canResume = !chain.running && DeviceCompat.canRun
             Button { shelf.resume(item, library: library, chain: chain, queue: queue) } label: {
-                Label("Reprendre", systemImage: "play.fill")
-                    .font(Theme.display(14, .bold))
-                    .foregroundStyle(canResume ? Theme.onAccent : Theme.dim)
-                    .frame(maxWidth: .infinity).frame(height: 40)
-                    .background(Capsule().fill(canResume ? Theme.warn : Theme.raised))
+                CTALabel(title: "Reprendre", symbol: "play.fill", font: 14, height: 40, ink: canResume ? Theme.onAccent : Theme.dim, fill: canResume ? Theme.warn : Theme.raised)
             }
             .buttonStyle(.plain)
             .disabled(!canResume)
@@ -423,25 +424,17 @@ struct ConsoleLandscapeLibraryView: View {
         case .cloudOnly:
             let paused = item.remote.map(sources.isPaused) ?? false
             Button { if let r = item.remote { sources.download(r) } } label: {
-                Label(paused ? "Reprendre" : "Télécharger", systemImage: paused ? "play.fill" : "icloud.and.arrow.down")
-                    .font(Theme.display(13, .bold))
-                    .foregroundStyle(palette.onPrimary)
-                    .frame(maxWidth: .infinity).frame(height: 40)
-                    .background(Capsule().fill(palette.primary))
+                CTALabel(title: paused ? "Reprendre" : "Télécharger", symbol: paused ? "play.fill" : "icloud.and.arrow.down", font: 13, height: 40, ink: palette.onPrimary, fill: palette.primary)
             }
             .buttonStyle(.plain)
         case .downloading:
-            let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+            let canCancel = sources.downloads[item.remote?.id ?? ""] != nil
             let canPause = item.remote.map(sources.canPause) ?? false
             let isPausing = item.remote.map(sources.isPausing) ?? false
             HStack(spacing: 8) {
                 if canPause || isPausing {
                     Button { if let r = item.remote { sources.pause(r) } } label: {
-                        Label(isPausing ? "Pause…" : "Pause", systemImage: "pause.fill")
-                            .font(Theme.display(13, .bold))
-                            .foregroundStyle(Theme.text)
-                            .frame(maxWidth: .infinity).frame(height: 40)
-                            .background(Capsule().fill(Theme.raised))
+                        CTALabel(title: isPausing ? "Pause…" : "Pause", symbol: "pause.fill", font: 13, height: 40, ink: Theme.text, fill: Theme.raised)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canPause || isPausing)
@@ -466,7 +459,9 @@ struct ConsoleLandscapeLibraryView: View {
         withAnimation(.snappy(duration: 0.18)) { tab = all[next] }
     }
 
+    /// Not under a game: this library also appears when the phone is turned while one is played, and the buttons are the game's then.
     private func configureGamepad() {
+        guard shelf.playing == nil else { return }
         updateGamepadHandlers()
         gamepad.start()
     }
@@ -550,8 +545,12 @@ private final class ConsoleGamepadController: ObservableObject {
         if let disconnectObs { NotificationCenter.default.removeObserver(disconnectObs) }
         connectObs = nil
         disconnectObs = nil
+        detach()
+    }
+
+    /// Only what `attachAll` set: the pad's own `valueChangedHandler` is the game's.
+    private func detach() {
         for c in attached {
-            c.extendedGamepad?.valueChangedHandler = nil
             c.extendedGamepad?.dpad.left.pressedChangedHandler = nil
             c.extendedGamepad?.dpad.right.pressedChangedHandler = nil
             c.extendedGamepad?.leftThumbstick.xAxis.valueChangedHandler = nil
@@ -565,16 +564,7 @@ private final class ConsoleGamepadController: ObservableObject {
     }
 
     private func attachAll() {
-        for c in attached {
-            c.extendedGamepad?.dpad.left.pressedChangedHandler = nil
-            c.extendedGamepad?.dpad.right.pressedChangedHandler = nil
-            c.extendedGamepad?.leftThumbstick.xAxis.valueChangedHandler = nil
-            c.extendedGamepad?.leftShoulder.pressedChangedHandler = nil
-            c.extendedGamepad?.rightShoulder.pressedChangedHandler = nil
-            c.extendedGamepad?.buttonA.pressedChangedHandler = nil
-            c.extendedGamepad?.buttonY.pressedChangedHandler = nil
-            c.extendedGamepad?.buttonMenu.pressedChangedHandler = nil
-        }
+        detach()
         let controllers = GCController.controllers().filter { $0.extendedGamepad != nil }
         attached = controllers
         connected = !controllers.isEmpty

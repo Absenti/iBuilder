@@ -1,11 +1,11 @@
-//! Shader packs and the shader map the engine's host reads at the boot, and what stage 3 needs to know about a library already on disk
-//! (`install_shader_packs`, `set_shader_pack`, `set_shader_map`, `shader_cache_folder`, `aoc_images`, `dlc_signature`, `stale_split`, `stale_dlc`).
+//! Shader packs and the shader map the engine's host reads at the boot, and what stage 3 needs to know about a library already on disk.
 //!
-//! A pack is what `tools/make_shader_pack.sh` makes on a Mac: the game's Switch shaders translated to Metal for THIS app's host (`b-<chain>.img`, the translation
-//! chain version the host was built with) and the profile tables the host reads beside the shader map. It is imported as `Documents/<id>.shaders.tar` and unpacked
-//! into `Documents/shaders/<id>/`; stage 3 builds the same folder on the device when no pack was imported.
+//! A pack (`tools/make_shader_pack.sh` on a Mac) is the game's Switch shaders translated to Metal for THIS app's host (`b-<chain>.img`) and the profile tables
+//! the host reads beside the shader map. It is imported as `Documents/<id>.shaders.tar` and unpacked into `Documents/shaders/<id>/`; stage 3 builds the same
+//! folder on the device.
 
 use crate::ctx::Ctx;
+use crate::seedstore::BuildList;
 use crate::tsv::{map_has_rows, map_rows, profile_title_id};
 use crate::util::{
     folder_bytes, gib_text, is_dir, is_file, list_names, mtime_secs, read_text, rmtree,
@@ -23,10 +23,8 @@ pub const SHADER_PACK_SUFFIX: &str = ".shaders.tar";
 /// stage for, and prog_get reports each such shader `[RED] shader <key> is not in the shader map` and skips its draw), a missing file is (DECISIONS trap 23).
 pub const SHADER_MAP_HEADER: &str = "# kind: evidence  provisional profile: filled by the shader split (a Vulkan game's SPIR-V shaders go through the Vulkan layer and leave it empty)\npackage\tindex\tstage\tdm_ctl_sha16\tsource\n";
 
-/// `use_config_paths`: the config's `shader_packs=` is where this run's libraries are. The app's own and the player's of the app's IPA exports are
-/// `Documents/shaders/<cache profile>`: writable, a library cloned there at the first launch (`ExportedGame.installIfNeeded`) or unpacked from a `<id>.shaders.tar`
-/// ([`install_shader_packs`]; an export « sans les shaders » gets its library only that way). Only the legacy bundle layout (`<bundle>/ExportedGame/shaders/<id>`, read-only,
-/// `configtext::PlayerPaths::shaders_in_bundle`) is not writable: nothing is built or added there.
+/// The config's `shader_packs=` is where this run's libraries are: `Documents/shaders/<cache profile>`, writable (an app's IPA export clones or unpacks its
+/// library there too). Only the legacy bundle layout (`<bundle>/ExportedGame/shaders/<id>`) is read-only: nothing is built or added there.
 pub fn use_config_paths(ctx: &mut Ctx) {
     if let Some(packs) = ctx.cfg.get_nonempty("shader_packs") {
         let packs = PathBuf::from(packs);
@@ -45,14 +43,11 @@ pub fn use_config_paths(ctx: &mut Ctx) {
     }
 }
 
-/// The packs folder is the app's own, writable one: `Documents/shaders` itself or a cache profile under it (`Documents/shaders/classic_v1`, which
-/// `ChainRunner` has passed as `shader_packs=` since the flags chose the sub-directory). Only an exported game's bundle folder is not: nothing is written there.
-/// Comparing with `Documents/shaders` alone took every classic_v1 pack for an exported one, so [`top_up_pack`] never added the game's seed list
-/// (`[RED] pipeline prewarm: seed list does not exist`, Ocarina of Time, device log 2026-11-30): no pipeline prewarm beyond this device's own list.
+/// The packs folder is the app's own, writable one: `Documents/shaders` itself or a cache profile under it (`Documents/shaders/classic_v1`); an exported game's
+/// bundle folder is not, and nothing is written there.
 ///
-/// `Path::starts_with` compares components and does not resolve `..`, so `Documents/shaders/../Elsewhere` would count as the app's own: a path with a `..` component is never accepted.
-/// On Apple platforms, `/var` is a symlink to `/private/var` (and `/tmp` to `/private/tmp`).
-/// Swift (`FileManager`) and Obj-C (`NSHomeDirectory` / `realpath`) can disagree on the `/private` prefix for the same app container.
+/// `Path::starts_with` does not resolve `..`, so a path with a `..` component is never accepted. On Apple platforms `/var` and `/tmp` are symlinks into
+/// `/private`, and Swift (`FileManager`) and Obj-C (`realpath`) can disagree on the prefix for the same container.
 fn normalize_apple_private(p: &Path) -> PathBuf {
     #[cfg(target_vendor = "apple")]
     {
@@ -89,22 +84,22 @@ pub enum LibraryState {
     Missing,
 }
 
-/// [`LibraryState`] of `tid` under `ctx.shader_packs` (the player's writable `Documents/shaders/<cache profile>`, as the config says). With `shader_chain=` in the config
-/// the library must be of that chain: a host refuses another one, so it is not « Ready ».
-///
-/// In the boot's own order: [`set_shader_pack`] runs [`install_shader_packs`] FIRST, and a waiting `<id>.shaders.tar` replaces the pack in place, so a waiting tar is « TarWaiting » even
-/// beside a ready pack (it said « Ready » there, and the next boot replaced that library with the tar's, of another chain perhaps: tests/contract_equivalence.rs `library_state`).
+/// [`LibraryState`] of `tid` under `ctx.shader_packs`. With `shader_chain=` in the config the library must be of that chain: a host refuses another one. As at
+/// the boot, [`install_shader_packs`] comes first: a waiting `<id>.shaders.tar` replaces the pack, so it is « TarWaiting » even beside a ready pack.
 pub fn library_state(ctx: &Ctx, tid: &str) -> LibraryState {
     let tid = tid.to_uppercase();
     let tar = format!("{tid}{SHADER_PACK_SUFFIX}");
+    let pack = ctx.shader_packs.join(&tid);
+    // (one the install sets aside, made for another engine while the right library is there, or apple10_only on pre-Apple10, changes nothing)
     if packs_are_the_apps(ctx)
-        && list_names(ctx.docs.root())
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(&tar))
+        && list_names(ctx.docs.root()).iter().any(|n| {
+            n.eq_ignore_ascii_case(&tar)
+                && replaces_the_only_library(ctx, &ctx.docs.join(n), &pack).is_none()
+                && !(pv_fallback_wanted(ctx) && tar_pack_is_apple10_only(&ctx.docs.join(n)))
+        })
     {
         return LibraryState::TarWaiting;
     }
-    let pack = ctx.shader_packs.join(&tid);
     let chain = ctx.cfg.get_or("shader_chain", "").to_string();
     let has_library = list_names(&pack).iter().any(|n| {
         n.starts_with("b-")
@@ -116,6 +111,25 @@ pub fn library_state(ctx: &Ctx, tid: &str) -> LibraryState {
         return LibraryState::Ready;
     }
     LibraryState::Missing
+}
+
+/// The library of a built game when it has some, and none of this app's shader chain: an engine put into that game refuses it, and with no ExeFS left it cannot be made again at the boot.
+pub fn library_of_another_chain(ctx: &Ctx, tid: &str) -> Option<String> {
+    let chain = ctx.cfg.get_nonempty("shader_chain")?;
+    let pack = ctx.shader_packs.join(tid.to_uppercase());
+    if crate::layers::layer_of(&pack).is_some() {
+        return None;
+    }
+    let own = format!("b-{chain}");
+    let mut libraries: Vec<String> = list_names(&pack)
+        .into_iter()
+        .filter(|n| n.starts_with("b-") && !n.ends_with(".part"))
+        .collect();
+    if libraries.iter().any(|n| n.trim_end_matches(".img") == own) {
+        return None;
+    }
+    libraries.sort();
+    libraries.into_iter().next()
 }
 
 /// `_derived_shader_maps`: every `Documents/profile-derived/<id>/shader_map.tsv`, THIS game's first, then the most recently written.
@@ -146,9 +160,8 @@ pub fn derived_shader_maps(ctx: &Ctx, profile: Option<&Path>) -> Vec<PathBuf> {
     found
 }
 
-/// The map [`set_shader_map`] chooses when the environment names none that exists: the derived folders (this game's first), then the file beside profile.tsv, then Documents itself;
-/// the first one WITH ROWS, else the first that exists. `None`: no candidate exists (`set_shader_map` writes the header-only map at `Documents/shader_map.tsv`). Looks only: the
-/// prediction of the boot ([`predicted_seed_lines`]) asks it too.
+/// The map [`set_shader_map`] chooses when the environment names none that exists: the derived folders (this game's first), then the file beside profile.tsv,
+/// then Documents itself; the first one WITH ROWS, else the first that exists. Looks only: the prediction of the boot ([`predicted_seed_lines`]) asks it too.
 pub fn shader_map_choice(ctx: &Ctx) -> Option<PathBuf> {
     let prof = ctx.cfg.get_nonempty("profile").map(PathBuf::from);
     let mut cands = derived_shader_maps(ctx, prof.as_deref());
@@ -173,10 +186,8 @@ pub fn shader_map_choice(ctx: &Ctx) -> Option<PathBuf> {
         .map(|p| (*p).clone())
 }
 
-/// `set_shader_map`: point the engine at the shader map this app derived, and say which file that was. Candidates: the derived folders (this game's first),
-/// then the file beside profile.tsv, then Documents itself. The first one WITH ROWS wins, so the header-only placeholder this function writes when nothing was
-/// derived can never shadow a real map found later or elsewhere; with no map holding a row, the first file that exists is used. Nothing found at all: a
-/// header-only map is written, because a missing file kills the boot and an empty one only costs a RED line per unpaired shader.
+/// Points the engine at the shader map [`shader_map_choice`] names, and says which file that was. Nothing at all: a header-only map is written, because
+/// a missing file kills the boot and an empty one only costs a RED line per unpaired shader.
 pub fn set_shader_map(ctx: &Ctx) -> PathBuf {
     if let Some(have) = ctx.env.get("DM_NVN_SHMAP").filter(|s| !s.is_empty())
         && is_file(Path::new(&have))
@@ -327,6 +338,33 @@ fn quarantine_pack_tar(ctx: &Ctx, name: &str, path: &Path, reason: &str) {
     }
 }
 
+/// Why a waiting pack must not take the place of `dest`: it was made by another version of the app (its `b-<chain>.img` are of other chains), and `dest` holds the library this app's engine
+/// reads. Installed, the game would have no shaders: to be built again, and in an exported app, which cannot build, not playable at all.
+fn replaces_the_only_library(ctx: &Ctx, path: &Path, dest: &Path) -> Option<String> {
+    replaces_library_of(ctx.cfg.get_nonempty("shader_chain")?, path, dest)
+}
+
+/// The same for the shader chain `chain`: asked by the app when a pack is imported, so that it says it at once instead of announcing a pack the next launch sets aside.
+pub fn replaces_library_of(chain: &str, path: &Path, dest: &Path) -> Option<String> {
+    let own = format!("b-{chain}.img");
+    if !dest.join(&own).is_file() {
+        return None;
+    }
+    let images: Vec<String> = list_members(path)
+        .ok()?
+        .iter()
+        .filter_map(|m| m.name.split('/').nth(1))
+        .filter(|n| n.starts_with("b-") && n.ends_with(".img"))
+        .map(String::from)
+        .collect();
+    (!images.is_empty() && !images.contains(&own)).then(|| {
+        format!(
+            "it holds {} only, made by another version of the app, and the library in place is the one this engine reads ({own})",
+            images.join(", ")
+        )
+    })
+}
+
 /// The title id a waiting pack's members all sit under, or why the install refuses the whole pack (`corrupt == true` when the archive itself is corrupt or truncated and should be quarantined; `false` on a layout refusal or transient I/O error).
 fn pack_tar_id(name: &str, path: &Path) -> Result<String, (String, bool)> {
     let members = list_members(path).map_err(|e| {
@@ -384,16 +422,16 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, (String, bool)> {
     Ok(tid)
 }
 
-/// Unpacks the members of a pack `pack_tar_id` accepted into `tmp` (made afresh), with the install's limits (members, bytes, entry types, paths under `<id>/`). `skeleton`: the files of the
-/// libraries (`b-*` folders and images) are made empty and not read (their sizes still count against the limit, from their headers): what the predictors that judge a pack by its
-/// small tables (`pack.txt`, `shader_map.tsv`, the layer tables, the library names) need, without a library's room.
+/// Unpacks the members of a pack `pack_tar_id` accepted into `tmp` (made afresh), with the install's limits (members, bytes, entry types, paths under `<id>/`).
+/// `skeleton`: the files of the libraries (`b-*`) are made empty (their sizes still count against the limit): enough for the predictors that judge a pack by
+/// its small tables.
 fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Result<()> {
     rmtree(tmp);
     fs::create_dir_all(tmp)?;
     let file = fs::File::open(path)?;
-    // a pack is a plain (uncompressed) tar: its members can never hold more bytes than the tar itself, so the tar's own size bounds the unpacking (a fixed 16 GiB cap refused
-    // real packs of ~32 GB, issue #36) and still refuses headers that claim more than the file holds (the skeleton counts sizes from headers without reading them). A packed member
-    // (crate::packtar) says its own size, which it must keep to; the install has checked that the disk has room for all of them.
+    // a pack is a plain tar: the tar's own size bounds the unpacking (a fixed 16 GiB cap refused real packs of ~32 GB, issue #36) and still refuses headers
+    // that claim more than the file holds. A packed member (crate::packtar) says its own size, which it must keep to; the install has checked that the disk has
+    // room for all of them.
     let max_bytes = file.metadata()?.len();
     let mut ar = tar::Archive::new(file);
     let mut extracted_members = 0usize;
@@ -487,6 +525,15 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
 /// `install_shader_packs`: unpack every `Documents/<id>.shaders.tar` the user imported into `Documents/shaders/<id>/`, then remove the .tar. Members must stay
 /// inside one `<id>/` folder; anything else refuses the whole pack (nothing is deleted on a refusal). Returns the ids installed.
 pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
+    install_shader_packs_for_build(ctx, false)
+}
+
+/// Like [`install_shader_packs`], but during a build (`stage_over_other_chain`), a pack that would replace another chain's library is staged into `<tid>.work/staged` with `kept.split`
+/// so the previous engine's library stays intact until [`crate::shaders::commit_library`] installs it after stage 4.
+pub(crate) fn install_shader_packs_for_build(
+    ctx: &Ctx,
+    stage_over_other_chain: bool,
+) -> Vec<String> {
     let mut done = Vec::new();
     if !packs_are_the_apps(ctx) {
         return done;
@@ -517,12 +564,28 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
             }
         };
         let dest = ctx.shader_packs.join(&tid);
+        if pv_fallback_wanted(ctx) && tar_pack_is_apple10_only(&path) {
+            quarantine_pack_tar(
+                ctx,
+                &name,
+                &path,
+                "it is marked apple10_only (missing _bpv/_bm fallback libraries) and this device is pre-Apple10",
+            );
+            continue;
+        }
+        if let Some(why) = replaces_the_only_library(ctx, &path, &dest) {
+            quarantine_pack_tar(ctx, &name, &path, &why);
+            continue;
+        }
+        let stage_it = stage_over_other_chain
+            && library_of_another_chain(ctx, &tid).is_some()
+            && crate::layers::layer_of(&dest).is_none();
         let mut tmp_name = dest.as_os_str().to_owned();
         tmp_name.push(".part");
         let tmp = PathBuf::from(tmp_name);
         // `Err((e, true))`: the archive itself is refused (corrupt, truncated, or not a pack: `InvalidData` / `UnexpectedEof`); `false`: a passing or environmental failure
         // (disk full, permission, read-only fs, transient I/O) that leaves the archive as it is for the next try.
-        let result = (|| -> Result<(), (io::Error, bool)> {
+        let result = (|| -> Result<Option<PathBuf>, (io::Error, bool)> {
             // the pack in place stays until the new one is whole: room for all of it, or nothing is written (this runs before every boot, and it filled the disk each time)
             let need = crate::packtar::unpacked_size(&path)
                 .map_err(|e| {
@@ -548,18 +611,30 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
                 let corrupt = io_error_is_corrupt(&e);
                 (e, corrupt)
             })?;
-            crate::shaders::install_pack(&tmp, &dest).map_err(|e| (e, false))?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
-            Ok(())
+            if stage_it {
+                let staged = crate::shaders::stage_pack_for_build(ctx, &tid, &tmp)
+                    .map_err(|e| (e, false))?;
+                Ok(Some(staged))
+            } else {
+                crate::shaders::install_pack(&tmp, &dest).map_err(|e| (e, false))?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
+                Ok(None)
+            }
         })();
         match result {
-            Ok(()) => {
+            Ok(staged) => {
                 // installed: the .tar is only a leftover now, a failed removal does not undo the install
                 if let Err(e) = fs::remove_file(&path) {
                     ctx.log(&format!(
                         "shader pack {name}: the .tar could not be removed: {e}"
                     ));
                 }
-                ctx.log(&format!("shader pack {name} installed into Documents/shaders/{tid} (the .tar was removed: the folder is the pack now)"));
+                if staged.is_some() {
+                    ctx.log(&format!(
+                        "shader pack {name} staged into Documents/shaders/{tid}.work/staged (waiting for stage 4; existing library kept)"
+                    ));
+                } else {
+                    ctx.log(&format!("shader pack {name} installed into Documents/shaders/{tid} (the .tar was removed: the folder is the pack now)"));
+                }
                 done.push(tid);
             }
             Err((e, false)) => {
@@ -599,11 +674,23 @@ impl Drop for ScratchDir {
 pub fn pending_install_view(ctx: &Ctx, tid: &str) -> Option<ScratchDir> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tid = tid.to_uppercase();
-    let mut view = None;
+    let mut view: Option<ScratchDir> = None;
+    // the pack in place by then: an interrupted install is put right first (`shaders::recover_interrupted_installs`: `<id>.old` with no `<id>`)
+    let mut placed = ctx.shader_packs.join(&tid);
+    if !placed.exists() {
+        placed = ctx.shader_packs.join(format!("{tid}.old"));
+    }
     for name in waiting_pack_tars(ctx) {
         let path = ctx.docs.join(&name);
         if pack_tar_id(&name, &path).ok().as_deref() != Some(tid.as_str()) {
             continue;
+        }
+        if pv_fallback_wanted(ctx) && tar_pack_is_apple10_only(&path) {
+            continue; // set aside, as the install does
+        }
+        let dest = view.as_ref().map_or(placed.as_path(), |v| v.path());
+        if replaces_the_only_library(ctx, &path, dest).is_some() {
+            continue; // set aside, the pack in place stays
         }
         let dir = ScratchDir(std::env::temp_dir().join(format!(
             "ibx-pack-view-{}-{}-{tid}",
@@ -619,14 +706,13 @@ pub fn pending_install_view(ctx: &Ctx, tid: &str) -> Option<ScratchDir> {
 
 // ---- topping up a pack that already exists ----------------------------------------------------------------------------------------------
 
-/// The registered game's small INPUT tables that ride with its shader pack (every `.tsv` of the game's table folder went into a pack the Python build made; the app's bundle carries these,
-/// `scripts/build-app.sh`, because the game's folder in the engine holds them beside `game.tsv`): `bf_want.tsv` / `dual_want.tsv` (which pixel shaders get the extra variants),
-/// `geo_mesh.tsv` (vertex/geometry pairs that get a mesh library), `shader_facts_manual.tsv` (hand-written facts merged over the split's), `pso_manifest.tsv` (the pipeline prewarm seed
-/// list the host reads BESIDE the shader map at a start: "[RED] pipeline prewarm: seed list does not exist", Mario Kart 8 Deluxe, device log 2026-11-19), `shader_seen.tsv` (the shaders the Mac playtests asked for, also read BESIDE
-/// the shader map: engine-patches/0545's `DM_PSO_SEEN_FIRST` builds the seed's tasks that name them first; without it the seed keeps its own order) and `bench.tsv`.
-/// `pso_manifest.tsv.gz` is the same seed list gzipped (NX2Apple v1.5.3 ships it so for 326 of its 327 games; the host reads it BEFORE `pso_manifest.tsv`: [`crate::seedlist`]).
-/// The split's own tables (`shader_map`, `shader_pairs`, `pso_pairs`, `shader_facts`, `c1_full`, `cb_extent`) are never in this list: they belong to the library they were made with.
-/// `bc3_keep_rgba8.tsv` (the BC3 textures kept as RGBA8 on a GPU without BC, read by `nvn_mtl.m keep_load` BESIDE the shader map; `DM_NO_BC_ASTC_KEEP_TABLE` overrides the path).
+/// The registered game's small INPUT tables that ride with its shader pack (the bundle carries them: `scripts/build-app.sh`): `bf_want.tsv` / `dual_want.tsv`
+/// (pixel shaders with extra variants), `geo_mesh.tsv` (vertex/geometry pairs that get a mesh library), `shader_facts_manual.tsv` (hand-written facts merged
+/// over the split's), and those the host reads BESIDE the shader map: `pso_manifest.tsv`(`.gz`, read first: [`crate::seedlist`]), the pipeline prewarm's seed
+/// list; `shader_seen.tsv`, whose shaders the prewarm builds first (`DM_PSO_SEEN_FIRST`); `bc3_keep_rgba8.tsv`, the BC3 textures kept as RGBA8 on a GPU without
+/// BC; and `bench.tsv`.
+/// The split's own tables (`shader_map`, `shader_pairs`, `pso_pairs`, `shader_facts`, `c1_full`, `cb_extent`) are never in this list: they belong to the
+/// library they were made with.
 pub const PACK_INPUT_TABLES: [&str; 9] = [
     "bf_want.tsv",
     "dual_want.tsv",
@@ -639,9 +725,8 @@ pub const PACK_INPUT_TABLES: [&str; 9] = [
     "bc3_keep_rgba8.tsv",
 ];
 
-/// A table bigger than this is not copied by a top-up (the largest registered `pso_manifest.tsv` is about 3 MiB, Ocarina of Time's upstream one about 25 MB with its pipeline rows, and
-/// upstream only adds rows): a step that runs at every boot stays cheap, and the stamp ([`REFRESH_STAMP`]) means a refreshed table is read once, not at every boot. The same figure
-/// as `ibuilder_profile::upstream::MAX_FILE_BYTES`: a table the refresh takes is a table the pack can take.
+/// A table bigger than this is not copied by a top-up, so a step that runs at every boot stays cheap (the largest `pso_manifest.tsv` known is about 25 MB). The
+/// same figure as `ibuilder_profile::upstream::MAX_FILE_BYTES`: a table the refresh takes is a table the pack can take.
 pub const TOP_UP_MAX_BYTES: u64 = 64 << 20;
 
 /// Whether the library of a pack built without `name` is missing something the table asks for: a row of a build input, or a `G` row (a mesh pair) of the pipeline record.
@@ -656,24 +741,19 @@ fn table_changes_the_build(name: &str, text: &str) -> bool {
     }
 }
 
-/// `top_up_pack`: a pack that is already on the phone was made before the app carried some of its game's small input tables (a bundle that held only `game.tsv`), so a table added to the
-/// bundle later never reached it: a new app build does not build the library again, and the host asked for `pso_manifest.tsv` beside the shader map in vain. This puts the registered game's
-/// tables that the pack LACKS beside its shader map: from the game's derived folder (`Documents/profile-derived/<id>/`), else from the bundle's (`dm/games/<id>/`), else from the
-/// upstream profile cache (`Documents/profiles-cache/<id>/`), the first that has the file, as the build itself takes them.
+/// Puts the registered game's small tables ([`PACK_INPUT_TABLES`]) that an installed pack LACKS beside its shader map: an app update can bring a table and
+/// never builds the library again. From the game's derived folder, else the bundle's (its seed list: the one downloaded into `Documents/seed-lists/<id>/`),
+/// else the upstream profile cache, the first that has the file, as the build itself takes them.
 ///
-/// Cheap and safe, by construction: it reads no library and no map; only the [`PACK_INPUT_TABLES`] names are ever considered; a file the pack already has is never touched (not even an empty
-/// one); each copy is written aside (`.<name>.part`) and renamed, so the host never reads half a file; a pack that is not a real installed one (no shader map with rows), or one that is not
-/// the app's own writable `Documents/shaders` (an exported game boots from its read-only bundle), is left alone; a failure is one log line and the boot goes on. A boot that finds nothing to
-/// add logs nothing. Returns the names it added.
+/// A file the pack already has is never touched (not even an empty one); each copy is written aside and renamed, so the host never reads half a file; a pack
+/// with no map rows, or outside the app's own writable `Documents/shaders`, is left alone; a failure is one log line and the boot goes on. Returns the names it
+/// added.
 ///
-/// Then, for the three start-time tables only (`pso_manifest.tsv`, `shader_seen.tsv`, `bench.tsv`), a NEWER copy the upstream refresh kept in `Documents/profiles-refresh/<id>/` replaces the pack's own
-/// ([`refresh_pack_tables`]: atomic, the old file kept as `<name>.prev`, the `G` rows and the shader chain handled as that function says): the one exception to "never overwrites".
+/// Then a NEWER copy of a start-time table kept by the upstream refresh replaces the pack's own ([`refresh_pack_tables`]), and the lists of a collection's
+/// other programs are added ([`merge_program_lists`]).
 ///
-/// Last, the start-time lists of a collection's other programs are added to the pack's own ([`merge_program_lists`]).
-///
-/// What it cannot do is make the library use a table it was built without: a table that the BUILD reads (`bf_want`, `geo_mesh`, `shader_facts_manual`, the `G` rows of
-/// `pso_manifest`) and that was absent when this pack was built means the library lacks the variants it names; that is said ([ORANGE]) with the way to build it again. `pso_manifest.tsv`'s
-/// seed list and `bench.tsv` are read at a start, so they take effect at the next boot.
+/// A table that the BUILD reads (`bf_want`, `geo_mesh`, `shader_facts_manual`, the `G` rows of `pso_manifest`) cannot help a library built without it: that is
+/// said ([ORANGE]) with the way to build it again.
 pub fn top_up_pack(ctx: &Ctx, tid: &str, pack: &Path) -> Vec<String> {
     // an exported game's library is in its bundle, read-only: nothing is written there
     if !packs_are_the_apps(ctx) || !is_dir(pack) {
@@ -693,7 +773,13 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
     let sources = crate::tsv::game_table_sources(&ctx.docs.profile_derived(), &ctx.bundle, tid);
     for name in PACK_INPUT_TABLES {
         let is_seed = matches!(name, crate::seedlist::SEED_GZ | crate::seedlist::SEED_TSV);
+        // empty, or the mesh pairs alone (a build that did not have the game's list yet: `seedstore::for_the_build`)
         let replacing_empty_seed = is_seed && pfs.has_seed() && pfs.own_seed_lines() == Some(0);
+        let built_from = if replacing_empty_seed {
+            pfs.mesh_rows()
+        } else {
+            Default::default()
+        };
         if is_seed && pfs.has_seed() && !replacing_empty_seed {
             continue; // keep existing non-empty .tsv (for refresh_pack_tables census+merge) or .gz (never pull obsolete .tsv beside it)
         }
@@ -734,6 +820,8 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
                         name,
                         &crate::seedlist::read_list_text(&pfs.pack.join(name)),
                     )
+                    // the library was built from the same mesh pairs: nothing is missing from it
+                    && !(replacing_empty_seed && pfs.mesh_rows() == built_from)
                 {
                     build_inputs.push(name);
                 }
@@ -767,9 +855,8 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
 // ---- newer start-time tables from upstream (docs/UPSTREAM-PROFILES.md "Newer tables for a bundled game") -----------------------------------------
 
 /// `Documents/shaders/<id>/refresh-applied.txt`: which refreshed table each file of the pack was made from, one `name<TAB>blob<TAB>commit<TAB>status` line each
-/// (`applied`, `same` as the pack's, `kept` the pack's own because the new one names fewer of the library's shaders). A table whose blob the stamp already holds is
-/// not read again, so a start with nothing new costs one small file. Not a `.tsv`: no stage reads it as a table.
-/// `programs:<name>` lines are [`merge_program_lists`]'s: the fingerprints of the lists it read and of the one it wrote.
+/// (`applied`, `same` as the pack's, `kept` because the new one names fewer of the library's shaders). A blob already in the stamp is not read again. Not a
+/// `.tsv`: no stage reads it as a table. The `programs:<name>` lines are [`merge_program_lists`]'s fingerprints.
 pub const REFRESH_STAMP: &str = "refresh-applied.txt";
 
 pub(crate) type Stamp = BTreeMap<String, (String, String, String)>;
@@ -968,7 +1055,11 @@ fn write_list(
     }
 }
 
-/// The line a merged list has before the rows of the collection's other programs ([`merge_program_lists`])
+/// This app's own rows for a game's seed list, in the same format (`app/game-tables/<id>/pso_extra.tsv`): pipelines recorded with a version of the game the engine's list was not made from
+/// (The Witcher 3's base game: 105 of the engine's 801 rows name shaders it has). A file of its own, so that a newer list of the engine ([`crate::refresh`]) does not take them away.
+pub const SEED_EXTRA: &str = "pso_extra.tsv";
+
+/// The line a merged list has before the rows [`merge_program_lists`] added
 const PROGRAMS_MARK: &str = "# the other programs of this collection";
 
 /// `own` (a list as the pack holds it, merged before or not) with the rows of `programs` it lacks after [`PROGRAMS_MARK`]. Their `G` rows (mesh pairs, stage 3's input) are left out:
@@ -1006,10 +1097,10 @@ fn with_program_rows(own: &[u8], programs: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// The start-time lists of a collection's other programs (Assassin's Creed: The Ezio Collection: Brotherhood and Revelations have their own table folders, `<id>` + 1, + 2...) added to the
-/// pack's own (C2-C-3.30): every program draws with the one library, and the host reads the one list beside its shader map, whichever program is started. The seed list is made when the
-/// first program has none; `shader_seen.tsv` is not: it says which shaders come first, and with only another program's this one's own would come last. Done again when a refresh or an app
-/// update changed one of the lists; else a start reads their fingerprints and writes nothing. Real or dry as `pfs` is.
+/// The start-time lists of a collection's other programs (their own table folders, `<id>` + 1, + 2...) added to the pack's own: every program draws with the
+/// one library, and the host reads the one list beside its shader map. The seed list is made when the first program has none; `shader_seen.tsv` is not, or this
+/// program's shaders would come last. The game's [`SEED_EXTRA`] rows go into the seed list the same way. Done again only when one of the lists changed
+/// (fingerprints). Real or dry as `pfs` is.
 fn merge_program_lists(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) {
     use crate::seedlist::{SEED_GZ, SEED_TSV};
     use crate::shaders::file_fingerprint;
@@ -1027,7 +1118,11 @@ fn merge_program_lists(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) {
         .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id != tid)
         .map(|id| tables(&id))
         .collect();
-    if programs.is_empty() {
+    let extra = tables(tid)
+        .iter()
+        .map(|d| d.join(SEED_EXTRA))
+        .find(|p| is_file(p));
+    if programs.is_empty() && extra.is_none() {
         return;
     }
     // a list made here is the plain one: beside a `.gz` the game's own `.tsv`, bundled or refreshed later, is never taken
@@ -1044,13 +1139,15 @@ fn merge_program_lists(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) {
         if absent && name != seed {
             continue;
         }
-        let lists: Vec<PathBuf> = programs
+        let lists: Vec<PathBuf> = extra
             .iter()
-            .filter_map(|dirs| {
+            .filter(|_| name == seed)
+            .cloned()
+            .chain(programs.iter().filter_map(|dirs| {
                 dirs.iter()
                     .flat_map(|d| forms.iter().map(|f| d.join(f)))
                     .find(|p| is_file(p))
-            })
+            }))
             .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= TOP_UP_MAX_BYTES))
             .collect();
         if lists.is_empty() {
@@ -1083,14 +1180,14 @@ fn merge_program_lists(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) {
                 Ok(()) => pfs.say(
                     ctx,
                     &format!(
-                        "shader pack: {name} of {tid} holds {lines} rows of the collection's other programs too ({} list(s)): they draw with the same library",
+                        "shader pack: {name} of {tid} holds {lines} rows of {} other list(s) too (this app's own, or the collection's other programs'): they draw with the same library",
                         lists.len()
                     ),
                 ),
                 Err(e) => {
                     pfs.say(
                         ctx,
-                        &format!("shader pack: {name} of {tid} could not take the rows of the collection's other programs: {e}"),
+                        &format!("shader pack: {name} of {tid} could not take the rows of its other lists: {e}"),
                     );
                     continue;
                 }
@@ -1157,9 +1254,9 @@ impl Put {
     }
 }
 
-/// A pack folder as [`top_up_in`] sees it. Real: the disk, written as before. Dry: the disk plus the files the run planned (`over`), nothing written and nothing logged: what
-/// [`predicted_seed_lines`] runs. A dry run reads what the real one reads (a damaged list fails the same way), it only skips the writes. `base` is `false` for the pack a BUILD will
-/// make: the folder on disk now is not looked at (the build replaces it), only what `over` says the build puts in it.
+/// A pack folder as [`top_up_in`] sees it. Real: the disk. Dry ([`predicted_seed_lines`]): the disk plus the files the run planned (`over`), nothing written,
+/// nothing logged; it reads what the real one reads, so a damaged list fails the same way. `base` is `false` for the pack a BUILD will make: only what `over`
+/// says is in it.
 struct PackFs<'a> {
     pack: &'a Path,
     dry: bool,
@@ -1185,16 +1282,30 @@ impl<'a> PackFs<'a> {
             ..PackFs::real(pack)
         }
     }
-    /// The pack a stage 3 build makes (shaders.rs `build_shaders_with_mode`, its `assemble`): the library, the split's tables and every `.tsv` and the gzipped seed list of the
-    /// game's table folder (`profile::table_dir`), in a new folder (`install_pack` replaces the old one: no stamp). The split's map is not known before the split: the table folder's
-    /// own `shader_map.tsv` (the derived profile's, the split's of an earlier build of the same game) stands for it, for the shader keys a newer seed list is weighed against.
-    fn built(pack: &'a Path, table_dir: &Path) -> PackFs<'a> {
+    /// The pack a stage 3 build makes: the library, the split's tables, every `.tsv` and the gzipped seed list of the game's table folder
+    /// (`profile::table_dir`), in a new folder (no stamp). The split's map is not known before the split: the table folder's own `shader_map.tsv` stands for
+    /// it.
+    fn built(pack: &'a Path, table_dir: &Path, list: Option<BuildList>) -> PackFs<'a> {
         let mut over = BTreeMap::new();
         for name in list_names(table_dir) {
             let p = table_dir.join(&name);
             if is_file(&p) && (name.ends_with(".tsv") || name == crate::seedlist::SEED_GZ) {
                 over.insert(name, Planned::Copy(p));
             }
+        }
+        // the pipeline record stage 3 takes from outside that folder (shaders.rs, the same `for_the_build`)
+        match list {
+            Some(BuildList::Whole(p)) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                over.insert(name.into_owned(), Planned::Copy(p));
+            }
+            Some(BuildList::MeshRows(rows)) => {
+                over.insert(
+                    crate::seedlist::SEED_TSV.into(),
+                    Planned::Bytes(rows.into_bytes()),
+                );
+            }
+            None => {}
         }
         PackFs {
             pack,
@@ -1301,15 +1412,36 @@ impl<'a> PackFs<'a> {
         }
         r
     }
-    /// [`PackFs::seed_lines`] without the rows [`merge_program_lists`] added: a list that holds only those still takes the game's own
-    fn own_seed_lines(&self) -> Option<u64> {
-        let name = [crate::seedlist::SEED_GZ, crate::seedlist::SEED_TSV]
+    /// The name of the list the host reads in this pack
+    fn seed_name(&self) -> Option<&'static str> {
+        [crate::seedlist::SEED_GZ, crate::seedlist::SEED_TSV]
             .into_iter()
-            .find(|n| self.is_file(n))?;
-        if !self.stamp.contains_key(&format!("programs:{name}")) {
-            return self.seed_lines();
-        }
-        Some(data_lines(&with_program_rows(&self.list_bytes(name)?, &[])))
+            .find(|n| self.is_file(n))
+    }
+    /// The rows of the seed list a start compiles from, without its mesh pairs nor the rows [`merge_program_lists`] added: a list that holds only those still takes the game's own
+    fn own_seed_lines(&self) -> Option<u64> {
+        use crate::seedlist::{count_rows, rows_of};
+        let name = self.seed_name()?;
+        let rows = if self.stamp.contains_key(&format!("programs:{name}")) {
+            rows_of(&with_program_rows(&self.list_bytes(name)?, &[]))
+        } else {
+            // streamed: this runs at every boot, and Ocarina of Time's list is 84 MB inflated
+            match self.over.get(name) {
+                Some(Planned::Merged { new, .. }) => count_rows(new).ok()?,
+                Some(Planned::Bytes(text)) => rows_of(text),
+                Some(Planned::Copy(p)) => count_rows(p).ok()?,
+                None => count_rows(&self.disk(name)?).ok()?,
+            }
+        };
+        Some(rows.for_the_start())
+    }
+    /// The mesh pairs (`G` rows) of the pack's seed list: what its library was built from
+    fn mesh_rows(&self) -> std::collections::BTreeSet<Vec<u8>> {
+        self.seed_name()
+            .and_then(|n| self.path(n))
+            .and_then(|p| census(&p, crate::seedlist::SEED_GZ, &Default::default()).ok())
+            .map(|c| c.g_rows)
+            .unwrap_or_default()
     }
     /// The data lines of the seed list the host reads beside this pack's shader map (`seedlist::seed_in`: the `.gz` when it is a file, else the `.tsv`), counted as the host counts
     /// them; a planned merge is counted as [`copy_merged`] writes it: the newer list's rows but its `G` rows, then the pack's own `G` rows. `None`: no list it can read.
@@ -1334,19 +1466,18 @@ impl<'a> PackFs<'a> {
     }
 }
 
-/// Puts the newer copy of a start-time table (`crate::refresh::REFRESHABLE`: `pso_manifest.tsv`, `shader_seen.tsv`, `bench.tsv`; `Documents/profiles-refresh/<id>/`,
-/// fetched and checked by the refresh) in the place of the pack's own. Called by [`top_up_pack`], so a start or a build does it, never a refresh in the middle of a game.
+/// Puts the newer copy of a start-time table (`crate::refresh::REFRESHABLE`, in `Documents/profiles-refresh/<id>/`) in the place of the pack's own. Called by
+/// [`top_up_pack`], so never in the middle of a game.
 ///
 /// Safe by construction:
-/// * only the three names, only what the refresh recorded (size checked), only once per blob (the stamp);
-/// * the replacement is written aside and renamed over the old file, which is first linked as `<name>.prev` (the previous file stays, one generation), so the host never reads half a file;
-/// * the `G` rows of a seed list are stage 3's (mesh libraries), not the host's: they are kept from the pack's own copy, so the manifest never says more than the library was built from. Upstream
-///   `G` rows that differ are said ([ORANGE]), and only an app build whose bundle holds that engine's tables takes them;
-/// * a newer seed list or seen list that names FEWER of this library's shaders than the one it replaces is not applied (`kept`): upstream's shader chain or the game version may differ,
-///   and the old rows would be lost for nothing;
-/// * the shaders a newer table names that the library's map lacks are counted and said: the host skips such a row (`shader keys not in the shader map (another game version)`), it is harmless.
+/// * only those names, only what the refresh recorded (size checked), only once per blob (the stamp);
+/// * the replacement is written aside and renamed over the old file, first linked as `<name>.prev`;
+/// * the `G` rows of a seed list (mesh libraries) are kept from the pack's own copy, so the manifest never says more than the library was built from; upstream
+///   `G` rows that differ are said ([ORANGE]);
+/// * a newer list that names FEWER of this library's shaders is not applied (`kept`): upstream's shader chain or the game version may differ;
+/// * the shaders a newer table names that the library lacks are counted and said: the host skips such a row.
 ///
-/// A table the pack lacks (no bundle copy to copy first) is added from the refresh as the first pass would add it. Real or dry as `pfs` is ([`PackFs`]).
+/// A table the pack lacks is added from the refresh. Real or dry as `pfs` is ([`PackFs`]).
 fn refresh_pack_tables(
     ctx: &Ctx,
     tid: &str,
@@ -1405,10 +1536,7 @@ fn refresh_pack_tables(
                 {
                     if new.known < old.known {
                         pfs.say(ctx, &not_applied(new.known, old.known));
-                        stamp.insert(
-                            name.into(),
-                            (rec.blob.clone(), commit.clone(), "kept".into()),
-                        );
+                        stamp.insert(name.into(), (rec.blob, commit.clone(), "kept".into()));
                         continue;
                     }
                     let g_differs = new.g_rows != old.g_rows;
@@ -1421,16 +1549,13 @@ fn refresh_pack_tables(
                         if g_differs {
                             pfs.say(ctx, &orange_g(name));
                         }
-                        stamp.insert(
-                            name.into(),
-                            (rec.blob.clone(), commit.clone(), "applied".into()),
-                        );
+                        stamp.insert(name.into(), (rec.blob, commit.clone(), "applied".into()));
                     }
                     continue;
                 }
             }
             if pfs
-                .put(name, Planned::Copy(src.clone()), Put::new_file(false))
+                .put(name, Planned::Copy(src), Put::new_file(false))
                 .is_ok()
             {
                 if !pfs.dry
@@ -1442,10 +1567,7 @@ fn refresh_pack_tables(
                     build_inputs.push(name);
                 }
                 added.push(name.to_string());
-                stamp.insert(
-                    name.into(),
-                    (rec.blob.clone(), commit.clone(), "applied".into()),
-                );
+                stamp.insert(name.into(), (rec.blob, commit.clone(), "applied".into()));
             }
             continue;
         }
@@ -1453,10 +1575,7 @@ fn refresh_pack_tables(
             continue; // a merge this run planned: never the case (each name is looked at once)
         };
         if same_bytes(&src, &dest) {
-            stamp.insert(
-                name.into(),
-                (rec.blob.clone(), commit.clone(), "same".into()),
-            );
+            stamp.insert(name.into(), (rec.blob, commit.clone(), "same".into()));
             continue;
         }
         // what the two name, against the library's own map
@@ -1467,21 +1586,18 @@ fn refresh_pack_tables(
         };
         if new.known < old.known {
             pfs.say(ctx, &not_applied(new.known, old.known));
-            stamp.insert(
-                name.into(),
-                (rec.blob.clone(), commit.clone(), "kept".into()),
-            );
+            stamp.insert(name.into(), (rec.blob, commit.clone(), "kept".into()));
             continue;
         }
         let g_differs = is_seed && new.g_rows != old.g_rows;
         // the new file's own G rows are never taken (the library was built from the pack's)
         let what = if is_seed {
             Planned::Merged {
-                new: src.clone(),
+                new: src,
                 old: dest,
             }
         } else {
-            Planned::Copy(src.clone())
+            Planned::Copy(src)
         };
         match pfs.put(name, what, Put::replacing(name == crate::seedlist::SEED_GZ)) {
             Ok(()) => {
@@ -1501,10 +1617,7 @@ fn refresh_pack_tables(
                     pfs.say(ctx, &orange_g(name));
                 }
                 added.retain(|n| n != name);
-                stamp.insert(
-                    name.into(),
-                    (rec.blob.clone(), commit.clone(), "applied".into()),
-                );
+                stamp.insert(name.into(), (rec.blob, commit.clone(), "applied".into()));
             }
             Err(e) => {
                 pfs.say(ctx, &format!(
@@ -1519,14 +1632,35 @@ fn refresh_pack_tables(
     pfs.stamp = stamp;
 }
 
+/// The seed list the app downloaded since this pack was made, put beside its shader map now and not at the next boot: « Préparer les shaders » orders its work by the pack's own.
+/// The rule is the top-up's (an existing list is only replaced when it has nothing a start compiles from). Says whether it did.
+pub fn place_downloaded_list(docs: &Path, pack: &Path, tid: &str) -> bool {
+    let list = docs
+        .join(crate::seedstore::SEED_LISTS)
+        .join(tid)
+        .join(crate::seedlist::SEED_GZ);
+    if !is_file(&list) || !map_has_rows(&pack.join("shader_map.tsv")) {
+        return false;
+    }
+    let mut pfs = PackFs::real(pack);
+    if pfs.has_seed() && pfs.own_seed_lines() != Some(0) {
+        return false;
+    }
+    crate::seedlist::count_rows(&list).is_ok_and(|r| r.for_the_start() > 0)
+        && pfs
+            .put(
+                crate::seedlist::SEED_GZ,
+                Planned::Copy(list),
+                Put::new_file(false),
+            )
+            .is_ok()
+}
+
 // ---- what the next boot reads: the prediction -----------------------------------------------------------------------------------------
 
-/// The data lines of the pipeline prewarm seed list the host will read at the next boot of `tid` (`None`: none it can read), predicted WITHOUT writing anything, by running the
-/// boot's own steps dry: [`set_shader_pack`] (which tops an installed pack of the app's own up: [`top_up_in`] on a dry [`PackFs`], every condition of [`top_up_pack`] and
-/// [`refresh_pack_tables`] included: the copy cap, `refresh.txt`'s record and sizes, the `refresh-applied.txt` stamp, the census, the merge of the `G` rows, `packs_are_the_apps`), then
-/// [`set_shader_map`] (the map the host is pointed at: [`shader_map_choice`] when the pack has none), then `profile::set_pso_nowait`'s list (`DM_PSO_MANIFEST`, else the list beside that map).
-/// A pack of the app's own that has no map with rows yet is the one stage 3 will BUILD before the boot (the chain writes the settings sheet after stage 2): it is predicted as the build makes
-/// it ([`PackFs::built`]), then topped up.
+/// The data lines of the seed list the host will read at the next boot of `tid` (`None`: none it can read), predicted WITHOUT writing anything, by running the
+/// boot's own steps dry: [`set_shader_pack`] (with [`top_up_in`] on a dry [`PackFs`]), [`set_shader_map`], then `profile::set_pso_nowait`'s list. A pack that
+/// has no map with rows yet is predicted as stage 3 will build it before the boot ([`PackFs::built`]), then topped up.
 pub fn predicted_seed_lines(ctx: &Ctx, tid: &str) -> Option<u64> {
     if let Some(r) = crate::profile::pso_manifest_override(ctx) {
         return r
@@ -1549,7 +1683,8 @@ pub fn predicted_seed_lines(ctx: &Ctx, tid: &str) -> Option<u64> {
         && ctx.cfg.get_or("shader_build", "1") != "0"
         && let Some(table) = crate::profile::table_dir(ctx, tid)
     {
-        let mut pfs = PackFs::built(&pack, &table);
+        let list = crate::seedstore::for_the_build(ctx, tid, &table);
+        let mut pfs = PackFs::built(&pack, &table, list);
         top_up_in(ctx, tid, &mut pfs);
         model = Some(pfs);
     }
@@ -1574,10 +1709,119 @@ pub fn predicted_seed_lines(ctx: &Ctx, tid: &str) -> Option<u64> {
     }
 }
 
-/// `set_shader_pack`: the installed pack of the game being booted (`Documents/shaders/<id>/`): its shader map, and its library folder as DM_MSL_DIR, where the
-/// host looks for `b-<chain>.img`. Says which chain the pack carries and, when the config names the host's own (`shader_chain=`, from the app build), whether
-/// they match: a host only accepts libraries of its own chain. Returns the pack folder, or `None`. An installed pack is topped up first with the game's small input tables it lacks
-/// ([`top_up_pack`]), so the host finds the prewarm seed list beside the shader map.
+/// Whether a `DMROMFS1` shader library image holds at least one text pulling library (`*_bp.metal`).
+/// Reads ONLY the 32-byte header and contiguous index once, with early exit on the first matching
+/// filename (no per-entry syscalls, no per-entry allocations), so even a 28,000-shader image takes < 1 ms.
+fn dmromfs1_has_text_bp(img: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    const MAX_IMAGE_INDEX_BYTES: u64 = 128 << 20;
+    const SUFFIX: &[u8] = b"_bp.metal";
+    let Ok(mut f) = fs::File::open(img) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut head = [0u8; 32];
+    if f.read_exact(&mut head).is_err() || &head[..8] != b"DMROMFS1" {
+        return false;
+    }
+    let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let (ioff, isz, n) = (le64(&head, 8), le64(&head, 16), le64(&head, 24));
+    if ioff < 32
+        || !(1..=4_000_000).contains(&n)
+        || isz > MAX_IMAGE_INDEX_BYTES
+        || ioff as u128 + isz as u128 > len as u128
+        || (n as u128) * 24 > isz as u128
+    {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(ioff)).is_err() {
+        return false;
+    }
+    let mut index = vec![0u8; isz as usize];
+    if f.read_exact(&mut index).is_err() {
+        return false;
+    }
+    let pool = n as usize * 24;
+    let (first, count) = (le64(&index, 0), le64(&index, 8));
+    if first as u128 + count as u128 > n as u128 {
+        return false;
+    }
+    for i in first..first + count {
+        let e = i as usize * 24;
+        if index[e + 22] != 1 {
+            continue;
+        }
+        let name_at = u32::from_le_bytes(index[e + 16..e + 20].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(index[e + 20..e + 22].try_into().unwrap()) as usize;
+        if pool + name_at + name_len > index.len() || name_len < SUFFIX.len() {
+            continue;
+        }
+        let tail = &index[pool + name_at + name_len - SUFFIX.len()..pool + name_at + name_len];
+        if tail.eq_ignore_ascii_case(SUFFIX) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a directory directly holds at least one regular `*_bp.metal` file (early exit on first match).
+fn dir_has_text_bp(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() >= 9
+            && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"_bp.metal")
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the shader pack at `pack` (for `chain`, or any `b-*` library when `chain` is empty)
+/// contains at least one pulling library in Metal source text (`*_bp.metal`).
+/// A single `_bp.metal` in a mixed pack is enough to return `true`; a pack whose `_bp` libraries
+/// are compiled `.metallib` (or absent) returns `false`.
+pub fn pack_has_text_bp(pack: &Path, chain: &str) -> bool {
+    if !is_dir(pack) {
+        return false;
+    }
+    if !chain.is_empty() {
+        let img = pack.join(format!("b-{chain}.img"));
+        if is_file(&img) && dmromfs1_has_text_bp(&img) {
+            return true;
+        }
+        let dir = pack.join(format!("b-{chain}"));
+        if is_dir(&dir) && dir_has_text_bp(&dir) {
+            return true;
+        }
+        return dir_has_text_bp(pack);
+    }
+    for name in list_names(pack) {
+        if name.starts_with("b-") && name.ends_with(".img") {
+            let p = pack.join(&name);
+            if is_file(&p) && dmromfs1_has_text_bp(&p) {
+                return true;
+            }
+        } else if name.starts_with("b-") && !name.ends_with(".part") {
+            let p = pack.join(&name);
+            if is_dir(&p) && dir_has_text_bp(&p) {
+                return true;
+            }
+        }
+    }
+    dir_has_text_bp(pack)
+}
+
+/// The installed pack of the game being booted: its shader map, and its library folder as DM_MSL_DIR, where the host looks for `b-<chain>.img`. Says whether
+/// the pack's chain is the host's (`shader_chain=`): a host only accepts its own. The pack is topped up first ([`top_up_pack`]). Returns the pack folder, or
+/// `None`.
 pub fn set_shader_pack(ctx: &Ctx) -> Option<PathBuf> {
     install_shader_packs(ctx);
     let tid = ctx.title_id()?;
@@ -1665,9 +1909,10 @@ fn stale_cache_reason(name: &str, chain: &str) -> Option<&'static str> {
     if !name.starts_with("cas") || name == shader_cache_name(chain) {
         return None;
     }
-    // this chain's single-file cache (`ibuilder_shaderbuild::packcas`: `cas-<chain>.pack`, its index `.idx`, a compaction's `.pack.tmp`) is the cache, not a stale one
+    // this chain's single-file cache (`ibuilder_shaderbuild::packcas`: `cas-<chain>.pack`, its index `.idx`, a compaction's `.pack.tmp`) is the cache, not a stale one; nor is the app's list
+    // of what it took from the NAS into it (`applied-deltas.txt`, ShaderPackSync.swift): without it every delta is downloaded again
     if let Some(rest) = name.strip_prefix(&format!("cas-{chain}."))
-        && matches!(rest, "pack" | "idx" | "pack.tmp")
+        && matches!(rest, "pack" | "idx" | "pack.tmp" | "applied-deltas.txt")
     {
         return None;
     }
@@ -1682,17 +1927,17 @@ fn stale_cache_reason(name: &str, chain: &str) -> Option<&'static str> {
 
 // ---- the kept translation cache --------------------------------------------------------------------------------------------------------
 //
-// `shader_cache_keep=1` keeps `Documents/shadercache/cas-<chain>.dmsb` after a finished build, so that the next build of the game (or of another game on the same chain) restores what it
-// can instead of translating it again. A kept cache is PACKED (the build writes its entries as zstd frames: Ocarina's 10.4 GB come to ~1.5 GB, `ibuilder_shaderbuild::cache`), bounded by
-// `shader_cache_gib` (4 when the cache is kept, 2 otherwise) by dropping the least recently used entries (`prune_lru`: a hit touches its entry), and it also keeps the tool memo
-// (`shader_tool_memo`, default the same as keep: the translator's and SPIRV-Cross's answers, which survive a change of the finishing code that the first level cannot). The two switches
-// reach the build through these process-wide cells (the precedent of `sys::qos::xlate_optimized`): `BuildRequest` is a struct its callers build by hand.
+// `shader_cache_keep=1` keeps `Documents/shadercache/cas-<chain>.dmsb` after a finished build, for the next build on the same chain. A kept cache is PACKED
+// (zstd frames: 10.4 GB come to ~1.5 GB), bounded by `shader_cache_gib` (4 when kept, 2 otherwise; `prune_lru`), and holds the tool memo too
+// (`shader_tool_memo`, off by default: the translator's and SPIRV-Cross's answers, which survive a change of the finishing code). The switches reach the build
+// through these process-wide cells: `BuildRequest` is a struct its callers build by hand.
 
 static CACHE_KEEP: AtomicBool = AtomicBool::new(false);
 static TOOL_MEMO: AtomicBool = AtomicBool::new(false);
 static FAST_BOOT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static MSL_MINIFY: AtomicBool = AtomicBool::new(false);
 static LIB_DEDUP: AtomicBool = AtomicBool::new(false);
+static LIB_PACK: AtomicBool = AtomicBool::new(false);
 /// stage 3's build checks the free space once it knows what it has to translate (off outside it: a live translation writes a few shaders)
 static SPACE_GATE: AtomicBool = AtomicBool::new(false);
 static SINGLE_FILE_CAS: AtomicBool = AtomicBool::new(false);
@@ -1760,6 +2005,12 @@ pub fn set_lib_dedup(on: bool) {
 pub fn lib_dedup() -> bool {
     LIB_DEDUP.load(Ordering::Relaxed)
 }
+pub fn set_lib_pack(on: bool) {
+    LIB_PACK.store(on, Ordering::Relaxed);
+}
+pub fn lib_pack() -> bool {
+    LIB_PACK.load(Ordering::Relaxed)
+}
 pub fn set_space_gate(on: bool) {
     SPACE_GATE.store(on, Ordering::Relaxed);
 }
@@ -1773,10 +2024,8 @@ pub fn single_file_cas() -> bool {
     SINGLE_FILE_CAS.load(Ordering::Relaxed)
 }
 /// What a build does when nothing says whether to emit AIR (`.metallib`): no per-game `air_emit` row, no `IBUILDER_AIR_EMIT`, no `shader_air_emit` app setting.
-/// The ONE default for every reader: `air_emit_wanted` (stage 3 of the app and of the Mac CLI, which also hears the process's `IBUILDER_AIR_EMIT`) and
-/// `ibuilder_shaderbuild::default_air_emit` (`BuildOptions::new`: a build no pipeline configured, e.g. the `shaderbuild` tool).
-/// There is deliberately no process-wide switch: stage 3 passes its choice in `BuildRequest::air_emit` and a live translation passes the pack's (`pack_air_emit`) in
-/// `LiveRequest::air_emit`, so a live translation never inherits another game's (or an earlier build's) setting.
+/// The ONE default of `air_emit_wanted` and `ibuilder_shaderbuild::default_air_emit`. There is deliberately no process-wide switch: a live translation never
+/// inherits another game's setting.
 pub const AIR_EMIT_DEFAULT: bool = true;
 
 /// A yes/no value of the AIR switch (`1`/`on`/`yes`/`true`, `0`/`off`/`no`/`false`, any case, trimmed); None for anything else (empty, a typo): the next source decides
@@ -1846,6 +2095,81 @@ pub fn fast_boot_wanted(ctx: &Ctx) -> u8 {
     }
     0
 }
+/// `pack.txt` row and build marker written when an Apple10 build (`pv_fallback = false`) contains at least one LDTRAM `per_vertex` pixel shader without `_bpv.metal` or `_bpv.metallib`.
+pub const APPLE10_ONLY_ROW: &str = "apple10_only";
+pub const APPLE10_ONLY_MARKER: &str = "apple10_only.tsv";
+
+/// Whether `model` is known to be Apple10 or later (A19 / M5), where native `vertex_value<T>` works without `_bpv`/`_bm`.
+pub fn reads_per_vertex(model: &str) -> bool {
+    let numbers = |prefix: &str| -> Option<(u32, u32)> {
+        let (a, b) = model.strip_prefix(prefix)?.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    numbers("iPhone").is_some_and(|(a, _)| a >= 18)
+        || numbers("iPad").is_some_and(|(a, b)| a == 17 && (1..=4).contains(&b))
+}
+
+fn env_txt_option(docs: &crate::layout::Docs, name: &str) -> Option<String> {
+    let text = read_text(&docs.env_txt()).ok()?;
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == name {
+            found = Some(v.trim().to_string());
+        }
+    }
+    found
+}
+
+/// Whether this device requires the `_bpv`/`_bm` fallback libraries for LDTRAM pixel shaders.
+pub fn pv_fallback_wanted(ctx: &Ctx) -> bool {
+    let raw = crate::env::run_option(&*ctx.env, "IBUILDER_PV_FALLBACK")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env_txt_option(&ctx.docs, "IBUILDER_PV_FALLBACK"));
+    match raw.as_deref().map(str::trim) {
+        Some(v)
+            if matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "off" | "no" | "false"
+            ) =>
+        {
+            false
+        }
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true") => true,
+        _ => !crate::sys::machine_model().is_some_and(|m| reads_per_vertex(&m)),
+    }
+}
+
+fn tar_pack_is_apple10_only(path: &Path) -> bool {
+    fs::File::open(path).is_ok_and(tar_is_apple10_only)
+}
+
+/// Sought through, never read: `pack.txt` comes after the image (gigabytes), by name order.
+fn tar_is_apple10_only<R: Read + io::Seek>(r: R) -> bool {
+    let mut ar = tar::Archive::new(r);
+    let Ok(entries) = ar.entries_with_seek() else {
+        return false;
+    };
+    for e in entries.flatten() {
+        let Ok(name) = e.path() else { continue };
+        let parts: Vec<&str> = name
+            .to_str()
+            .map(|s| s.split('/').collect())
+            .unwrap_or_default();
+        if parts.len() == 2 && parts[1] == "pack.txt" && e.size() <= 64 * 1024 {
+            let mut text = String::new();
+            if e.take(64 * 1024).read_to_string(&mut text).is_ok() {
+                return text.lines().any(|l| l.trim() == "apple10_only\t1");
+            }
+            return false;
+        }
+    }
+    false
+}
+
 pub fn msl_minify_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_minify")
 }
@@ -1854,13 +2178,31 @@ pub fn msl_minify_wanted(ctx: &Ctx) -> bool {
 pub fn lib_dedup_wanted(ctx: &Ctx) -> bool {
     ctx.cfg.get_or("shader_dedup", "1").trim() != "0"
 }
+/// Whether the text of the library (Metal sources, reflections) is to be stored compressed (`ibuilder_libpack`): `DM_SHADER_LIB_PACK`, else the run's config, where the app writes
+/// `shader_lib_pack` from what the engine of the build reads (`dm_lib_pack_version`). `None`: nobody says, so a new library is plain and one that is there is kept.
+pub fn lib_pack_asked(ctx: &Ctx) -> Option<bool> {
+    let env = std::env::var("DM_SHADER_LIB_PACK").ok();
+    let env = env.filter(|v| !v.trim().is_empty());
+    let raw = env.or_else(|| ctx.cfg.get("shader_lib_pack").map(String::from));
+    raw.map(|v| v.trim() != "0")
+}
+/// Whether the shader library in this folder (`DM_MSL_DIR`) holds compressed files: an engine without `dm_lib_pack_version` (engine-patches-next/0790) reads nothing of it
+pub fn library_is_packed(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("b-")
+                && name.ends_with(".img")
+                && fs::File::open(e.path()).is_ok_and(|f| ibuilder_libpack::holds_records(&f))
+        })
+    })
+}
 /// FP16 relaxation of the pixel shaders: the app's `shader_fp16_relax` (Réglages › Expérimental), or a developer's `DM_SHADER_FP16=1`. Off by default.
 pub fn fp16_relax_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_fp16_relax") || experimental_env("DM_SHADER_FP16")
 }
-/// Structural deduplication of the `.metal` outputs: the app's `shader_struct_dedup` (Réglages › Expérimental). Off by default.
-/// Nothing to gain on the games measured (2026-12-23): Asterix's 20,956 shaders have no two sources that differ by naming only, nor have the `.metal` files of four other games'
-/// libraries (Horizon Chase 2, Super Mario 3D All-Stars, DOA Xtreme 3 Scarlet, Plants vs. Zombies BfN); equal sources are equal bytes, which the library keeps once with or without it.
+/// Structural deduplication of the `.metal` outputs: the app's `shader_struct_dedup` (Réglages › Expérimental). Off by default: nothing to gain on the five
+/// games measured (2026-12-23), whose equal sources are equal bytes, which the library keeps once anyway.
 pub fn struct_dedup_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_struct_dedup")
 }
@@ -1887,9 +2229,7 @@ pub fn gl_capture_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_gl_capture")
 }
 pub fn single_file_cas_wanted(ctx: &Ctx) -> bool {
-    let raw = ctx
-        .env
-        .get("IBUILDER_SINGLE_FILE_CAS")
+    let raw = crate::env::run_option(&*ctx.env, "IBUILDER_SINGLE_FILE_CAS")
         .filter(|s| !s.trim().is_empty())
         .or_else(|| crate::shaders::app_setting(ctx, "shader_single_file_cas"))
         .unwrap_or_else(|| "1".to_string());
@@ -1938,18 +2278,18 @@ pub fn air_emit_wanted_for(ctx: &Ctx, tid: Option<&str>) -> bool {
         .and_then(|raw| parse_air_emit(&raw))
         .unwrap_or(AIR_EMIT_DEFAULT)
 }
-/// Lazy side-variants are NOT a setting. They leave out a pixel shader's `_bx` / `_bf` libraries AND the reflection that names them (`alpha`, `logic`, `fetch`, `entry_u_side`), which the engine
-/// reads to draw an alpha-tested or logic-op pixel shader: a pack built so draws wrong, and nothing builds the variants later. The app's `shader_lazy_variants` row is therefore ignored;
-/// only a developer's `IBUILDER_UNSAFE_LAZY_VARIANTS=1` turns it on (off by default, never from the app).
+/// Lazy side-variants are NOT a setting. They leave out a pixel shader's `_bx` / `_bf` libraries AND the reflection that names them, which the engine reads to
+/// draw an alpha-tested or logic-op pixel shader: a pack built so draws wrong, and nothing builds the variants later. The app's `shader_lazy_variants` row is
+/// ignored; only a developer's `IBUILDER_UNSAFE_LAZY_VARIANTS=1` turns it on.
 pub fn lazy_variants_wanted(_ctx: &Ctx) -> bool {
     experimental_env("IBUILDER_UNSAFE_LAZY_VARIANTS")
 }
 pub fn pipelined_prep_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "pipelined_metal_prep")
 }
-/// The pixel shaders' `fast::` rewrite is NOT a setting either: the engine already compiles every library with `mathMode = Relaxed` (engine-patches-next/0535), which is what `fast::sin` and
-/// friends are, so the rewrite measured nothing, and a `fast::` call is not invariant (the engine also sets `preserveInvariance`). The app's `shader_fp16_fast` row is ignored; only a
-/// developer's `IBUILDER_EXPERIMENTAL_FP16_FAST=1` turns it on (off by default).
+/// The pixel shaders' `fast::` rewrite is NOT a setting either: the engine already compiles every library with `mathMode = Relaxed` (engine-patches-next/0535),
+/// so it measured nothing, and a `fast::` call is not invariant. The app's `shader_fp16_fast` row is ignored; only a developer's
+/// `IBUILDER_EXPERIMENTAL_FP16_FAST=1` turns it on.
 pub fn fp16_fast_wanted(_ctx: &Ctx) -> bool {
     experimental_env("IBUILDER_EXPERIMENTAL_FP16_FAST")
 }
@@ -1999,11 +2339,7 @@ pub fn cache_keep_effective(ctx: &Ctx) -> bool {
 
 /// `shader_tool_memo`: `1`/`0`; unset defaults to `false` so zero-disk in-memory translation stays active even when `shader_cache_keep` is enabled.
 pub fn tool_memo_wanted(ctx: &Ctx) -> bool {
-    match ctx.cfg.get_or("shader_tool_memo", "").trim() {
-        "1" => true,
-        "0" => false,
-        _ => false,
-    }
+    ctx.cfg.get_or("shader_tool_memo", "").trim() == "1"
 }
 
 /// The cache's limit in bytes: `shader_cache_gib`, else 4 GiB for a kept cache and 2 GiB for one that goes after the build
@@ -2048,9 +2384,8 @@ fn walk_files(dir: &Path, out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>) 
     }
 }
 
-/// Brings the folder `root` (a chain's cache, both levels: entries and the tool memo) under `limit` bytes on the drive by removing the least recently used files, oldest modification
-/// time first (a build that keeps its cache touches an entry when it hits it; a new entry has the time it was written). Files being written (`.tmp-` names) are left alone, nothing is
-/// removed at or under the limit, and a file that cannot be removed is skipped.
+/// Brings the folder `root` (a chain's cache: entries and the tool memo) under `limit` bytes on the drive by removing the files modified longest ago (a build
+/// that keeps its cache touches an entry when it hits it). Files being written (`.tmp-` names) are left alone, and a file that cannot be removed is skipped.
 pub fn prune_lru(root: &Path, limit: u64) -> PruneStats {
     let mut all = Vec::new();
     walk_files(root, &mut all);
@@ -2068,9 +2403,13 @@ pub fn prune_lru(root: &Path, limit: u64) -> PruneStats {
         if have <= limit {
             break;
         }
-        // Protect single-file PackCas archives (`cas-<chain>.pack`, `.idx`, `.pack.tmp`) from per-file LRU pruning.
+        // Protect single-file PackCas archives (`cas-<chain>.pack`, `.idx`, `.pack.tmp`) from per-file LRU pruning, and the app's list of what it took from the NAS into one
+        // (`stale_cache_reason` says why).
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname.ends_with(".pack") || fname.ends_with(".idx") || fname.ends_with(".pack.tmp") {
+        if [".pack", ".idx", ".pack.tmp", ".applied-deltas.txt"]
+            .iter()
+            .any(|e| fname.ends_with(e))
+        {
             continue;
         }
         if fs::remove_file(&path).is_ok() {
@@ -2082,12 +2421,15 @@ pub fn prune_lru(root: &Path, limit: u64) -> PruneStats {
     st
 }
 
-/// `shader_cache_folder`: the translation cache every game's stage 3 shares (trap 51): `Documents/shadercache/cas-<chain>.dmsb`, a content-addressed FOLDER (one file per
-/// finished shader, keyed by a digest of the shader's bytes and everything its translation reads; the Python build's was one SQLite file, `cas-<chain>.db`), so a shader seen in
-/// an earlier build -- another game on the same engine, or this game built again -- is restored instead of translated. Before the build everything else that starts with `cas`
-/// goes, files AND folders: other chains' caches can never hit (the digest covers the chain) and the engine's SQLite files are not readable here. Over the limit
-/// (`shader_cache_gib`, default 2; the folder's total size, entries in sub-folders counted) the cache starts again. `None` when `shader_cache=0` (the build keeps its cache in
-/// its work folder). `resuming`: this build resumes an interrupted one, whose finished shaders are in the cache: it is not started again over the limit.
+/// Empty marker left in `Documents/shadercache/` after a disk-full failure so the next build of this game preserves an over-limit cache instead of wiping it.
+pub fn failed_marker_path(cache_dir: &Path, tid: &str) -> PathBuf {
+    cache_dir.join(format!("failed-{tid}"))
+}
+
+/// The translation cache every game's stage 3 shares (trap 51): `Documents/shadercache/cas-<chain>.dmsb`, a content-addressed FOLDER keyed by a digest of
+/// everything a translation reads, so a shader seen in an earlier build is restored. Everything else that starts with `cas` goes first: another chain's cache
+/// can never hit. Over the limit (`shader_cache_gib`, default 2) the cache starts again, unless `resuming`: an interrupted build's finished shaders are in it.
+/// `None` when `shader_cache=0` (the cache stays in the work folder).
 pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<PathBuf> {
     if ctx.cfg.get_or("shader_cache", "1") == "0" {
         ctx.log("shader cache: off (shader_cache=0)");
@@ -2099,6 +2441,8 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
         return None;
     }
     let own_tid = ctx.title_id().unwrap_or_default();
+    let resuming =
+        resuming || (!own_tid.is_empty() && failed_marker_path(&dir, &own_tid).is_file());
     let other_paused = crate::shaders::other_paused_work_exists(&ctx.shader_packs, &own_tid);
     for name in list_names(&dir) {
         let Some(why) = stale_cache_reason(&name, chain) else {
@@ -2208,43 +2552,10 @@ pub fn dlc_signature(images: &[PathBuf]) -> String {
     }
 }
 
-fn pack_rows(pack: &Path) -> Option<BTreeMap<String, String>> {
-    let text = read_text(&pack.join("pack.txt")).ok()?;
-    let mut rows = BTreeMap::new();
-    for l in text.lines() {
-        if let Some((k, v)) = l.split_once('\t') {
-            rows.insert(k.to_string(), v.to_string());
-        }
-    }
-    Some(rows)
-}
-
-/// `stale_split`: the split version a library built ON THIS DEVICE records when it is not this app's (`none` for one from before the field), else `None`. An imported
-/// pack (made on a Mac) is never second-guessed.
-pub fn stale_split(pack: &Path, current_split: &str) -> Option<String> {
-    let rows = pack_rows(pack)?;
-    if !rows
-        .get("made")
-        .map(|m| m.starts_with("on this device"))
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let have = rows
-        .get("split")
-        .cloned()
-        .unwrap_or_else(|| "none".to_string());
-    if have != current_split && current_split != "-" {
-        Some(have)
-    } else {
-        None
-    }
-}
-
 /// `stale_dlc`: `(had, want)` when a library built ON THIS DEVICE was split with another DLC set than the one installed now (a library from before the field counts
 /// as split with none), else `None`. An imported pack is never second-guessed.
 pub fn stale_dlc(pack: &Path, want: &str) -> Option<(String, String)> {
-    let rows = pack_rows(pack)?;
+    let rows = crate::shaders::pack_rows(&read_text(&pack.join("pack.txt")).ok()?);
     if !rows
         .get("made")
         .map(|m| m.starts_with("on this device"))
@@ -2271,7 +2582,7 @@ mod stale_cache_tests {
     #[test]
     fn the_single_file_cache_of_this_chain_is_not_stale() {
         let c = "ce42b3f44d72";
-        for ext in ["pack", "idx", "pack.tmp"] {
+        for ext in ["pack", "idx", "pack.tmp", "applied-deltas.txt"] {
             assert_eq!(
                 stale_cache_reason(&format!("cas-{c}.{ext}"), c),
                 None,
@@ -2367,6 +2678,92 @@ mod stale_cache_tests {
         assert!(top_up_pack(&ctx, tid, &pack).is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The list the app downloaded takes the place of the bundle's: beside the shader map of a pack that has none, or that a build made with the mesh pairs alone; the pairs being
+    /// the ones the library was built from, nothing is said to be missing from it. A list a start compiles from is never replaced.
+    #[test]
+    fn the_downloaded_list_reaches_a_pack_built_without_it() {
+        use crate::seedlist::{SEED_GZ, SEED_TSV};
+        use crate::testutil::{TempDir, write};
+        let tid = "0100416004C00000";
+        let run = |own: Option<&str>, list: &str| {
+            let t = TempDir::new("downloaded-list");
+            let log = crate::log::MemLog::new();
+            let ctx = Ctx::builder(t.join("Documents"))
+                .bundle(t.join("app"))
+                .log(log.clone())
+                .build();
+            let pack = ctx.shader_packs.join(tid);
+            write(
+                pack.join("shader_map.tsv"),
+                "package\tidx\tstage\tdm_ctl_sha16\np\t0\tps\t0000000000000001\n",
+            );
+            if let Some(own) = own {
+                write(pack.join(SEED_TSV), own);
+            }
+            write(t.join("Documents/seed-lists").join(tid).join(SEED_GZ), list);
+            let predicted = predicted_seed_lines(&ctx, tid);
+            let added = top_up_pack(&ctx, tid, &pack);
+            let lines =
+                crate::profile::seed_list_lines(&crate::seedlist::seed_in(&pack)).unwrap_or(0);
+            assert_eq!(predicted, Some(lines));
+            let orange = log.lines().iter().any(|l| l.contains("[ORANGE]"));
+            let placed = place_downloaded_list(ctx.docs.root(), &pack, tid);
+            assert!(!placed, "there already");
+            (added, lines, orange)
+        };
+        let list = "S\taa_b\t0\nR\t01\nG\tv\tg\n";
+        let gz = vec![SEED_GZ.to_string()];
+        assert_eq!(run(None, list).1, 3, "a pack with no list");
+        assert_eq!(
+            run(Some("G\tv\tg\n"), list),
+            (gz.clone(), 3, false),
+            "built with the same mesh pairs"
+        );
+        assert_eq!(
+            run(Some("G\tv\tother\n"), list),
+            (gz.clone(), 3, true),
+            "built with other pairs: said"
+        );
+        assert_eq!(
+            run(Some("# empty\n"), list),
+            (gz, 3, true),
+            "built with none: said, as before"
+        );
+        assert_eq!(
+            run(Some("S\tbb_b\t0\nG\tv\tg\n"), list),
+            (vec![], 2, false),
+            "its own list stays"
+        );
+    }
+
+    /// « Préparer les shaders » reads the pack before any boot has topped it up.
+    #[test]
+    fn a_downloaded_list_is_placed_for_the_preparation() {
+        use crate::seedlist::{SEED_GZ, SEED_TSV};
+        use crate::testutil::{TempDir, write};
+        let t = TempDir::new("placed-list");
+        let (docs, tid) = (t.join("Documents"), "0100416004C00000");
+        let pack = docs.join("shaders").join(tid);
+        let list = docs.join("seed-lists").join(tid).join(SEED_GZ);
+        write(&list, "S\taa_b\t0\n");
+        assert!(!place_downloaded_list(&docs, &pack, tid), "no pack");
+        write(
+            pack.join("shader_map.tsv"),
+            "package\tidx\np\t0\tps\t0000000000000001\n",
+        );
+        write(pack.join(SEED_TSV), "G\tv\tg\n");
+        assert!(place_downloaded_list(&docs, &pack, tid));
+        assert_eq!(fs::read(pack.join(SEED_GZ)).unwrap(), b"S\taa_b\t0\n");
+        write(&list, "S\tcc_b\t0\n");
+        assert!(
+            !place_downloaded_list(&docs, &pack, tid),
+            "a list in place stays"
+        );
+        fs::remove_file(pack.join(SEED_GZ)).unwrap();
+        write(&list, [0x1f, 0x8b, 8, 0, 1]);
+        assert!(!place_downloaded_list(&docs, &pack, tid), "a damaged list");
     }
 
     /// ibuilder_profile::upstream: an upstream folder with only `pso_manifest.tsv.gz` (no `game.tsv`) is cached in `Documents/profiles-cache/<id>/` while the
@@ -2509,6 +2906,38 @@ mod stale_cache_tests {
         write(pack.join("pso_manifest.tsv.gz"), "R\t33\n");
         top_up_pack(&ctx, tid, &pack);
         assert_eq!(listed("pso_manifest.tsv.gz"), ["R\t33"]);
+    }
+
+    /// The app's own rows for a game (`pso_extra.tsv`) follow the engine's in the pack, once, and come back when a refresh brings another list
+    #[test]
+    fn the_apps_own_rows_follow_the_engines_list() {
+        use crate::testutil::write;
+        let d = crate::testutil::TempDir::new("extra-rows");
+        let mut ctx = Ctx::builder(d.path()).build();
+        ctx.bundle = d.join("app");
+        let tid = "0100A0800E9C4000";
+        let game = ctx.bundle.join("dm/games").join(tid);
+        write(game.join("game.tsv"), "name\tx\n");
+        write(game.join("pso_manifest.tsv.gz"), "R\t11\nR\taa\n");
+        write(game.join(SEED_EXTRA), "# recorded here\nR\taa\nR\tbb\n");
+        let pack = ctx.shader_packs.join(tid);
+        write(
+            pack.join("shader_map.tsv"),
+            "package\tindex\tstage\tdm_ctl_sha16\tsource\np\t0\tv\tabc\ts\n",
+        );
+        let listed = || {
+            let text = crate::seedlist::read_list_text(&pack.join("pso_manifest.tsv.gz"));
+            let rows = text.lines().filter(|l| !l.starts_with('#'));
+            rows.map(str::to_string).collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            top_up_pack(&ctx, tid, &pack);
+            assert_eq!(listed(), ["R\t11", "R\taa", "R\tbb"]);
+        }
+        assert!(!pack.join(SEED_EXTRA).exists(), "merged, not copied");
+        write(pack.join("pso_manifest.tsv.gz"), "R\t22\n");
+        top_up_pack(&ctx, tid, &pack);
+        assert_eq!(listed(), ["R\t22", "R\taa", "R\tbb"]);
     }
 
     #[test]
@@ -2800,5 +3229,61 @@ mod stale_cache_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod apple10_tar_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A pack archive in name order: the image first, then `pack.txt`.
+    fn pack_tar(image: usize) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("0100ABC000000000/b-x.img", vec![0u8; image]),
+            (
+                "0100ABC000000000/pack.txt",
+                b"made\ton mac\napple10_only\t1\n".to_vec(),
+            ),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, data.as_slice()).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    struct Counting(Cursor<Vec<u8>>, u64);
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+    impl io::Seek for Counting {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn the_image_is_sought_over_not_read() {
+        let mut r = Counting(Cursor::new(pack_tar(4 << 20)), 0);
+        assert!(tar_is_apple10_only(&mut r));
+        assert!(r.1 < 64 << 10, "{} bytes read", r.1);
+    }
+
+    #[test]
+    fn no_predictor_judges_an_apple10_only_tar_the_install_refuses() {
+        let d = crate::testutil::TempDir::new("apple10-view");
+        let ctx = Ctx::builder(d.path()).build();
+        crate::testutil::write(ctx.docs.root().join("env.txt"), "IBUILDER_PV_FALLBACK=1\n");
+        fs::write(ctx.docs.join("0100ABC000000000.shaders.tar"), pack_tar(64)).unwrap();
+        assert!(pending_install_view(&ctx, "0100ABC000000000").is_none());
+        crate::testutil::write(ctx.docs.root().join("env.txt"), "IBUILDER_PV_FALLBACK=0\n");
+        assert!(pending_install_view(&ctx, "0100ABC000000000").is_some());
     }
 }

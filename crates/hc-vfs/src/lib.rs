@@ -1,4 +1,4 @@
-//! Container reading for the DirectArchive VFS, starting with the one format that needs no key:
+//! Container reading for the DirectArchive VFS. This file reads the one format that needs no key:
 //! **PFS0**, the partition inside a `.nsp`.
 //!
 //! ```text
@@ -10,9 +10,7 @@
 //! ...   string table (names, NUL separated), then the file data
 //! ```
 //!
-//! Everything here is positioned reads: a 25 GB `.nsp` is never mapped nor read whole.  The NCA
-//! layer (keys, AES-XTS, RomFS) sits above this and is not in this file yet; what is here is the
-//! part whose format is public and whose tests can be exact.
+//! Everything here is positioned reads: a 25 GB `.nsp` is never mapped nor read whole.
 
 #![deny(unsafe_code)]
 
@@ -89,12 +87,6 @@ pub struct Entry {
     pub size: u64,
 }
 
-impl Entry {
-    pub fn end(&self) -> u64 {
-        self.offset.saturating_add(self.size)
-    }
-}
-
 /// The partition's table, without its data.
 #[derive(Debug, Clone, Default)]
 pub struct Pfs0 {
@@ -130,12 +122,12 @@ impl Pfs0 {
             .checked_add(names_len)
             .ok_or(Error::TooShort(usize::MAX))?;
 
-        // The caller gives us at least the whole table + names in `header`; when it does not, the
-        // length check below catches it with a precise message.
-        if header.len() < table_len {
+        // The caller gives us at least the whole table + names in `header`; when it does not, this
+        // says so, and a caller that read only the start of the section reads more.
+        if header.len() < data_start {
             return Err(Error::TooShort(header.len()));
         }
-        let names = header.get(table_len..table_len + names_len).unwrap_or(&[]);
+        let names = &header[table_len..data_start];
 
         let mut entries = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
@@ -168,17 +160,9 @@ impl Pfs0 {
         })
     }
 
-    pub fn find(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name == name)
-    }
-
     /// The NCAs, which is what the layer above reads.
     pub fn ncas(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|e| e.name.ends_with(".nca"))
-    }
-
-    pub fn total(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
     }
 }
 
@@ -208,30 +192,8 @@ mod tests {
 
     /// Builds a PFS0 the way a packer does: header, entries, names, then data.
     fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let names: Vec<u8> = files
-            .iter()
-            .flat_map(|(n, _)| n.as_bytes().iter().copied().chain(std::iter::once(0)))
-            .collect();
-        let mut out = Vec::new();
-        out.extend_from_slice(b"PFS0");
-        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(names.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let mut data_offset = 0u64;
-        let mut name_offset = 0u32;
-        for (name, body) in files {
-            out.extend_from_slice(&data_offset.to_le_bytes());
-            out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-            out.extend_from_slice(&name_offset.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            data_offset += body.len() as u64;
-            name_offset += name.len() as u32 + 1;
-        }
-        out.extend_from_slice(&names);
-        for (_, body) in files {
-            out.extend_from_slice(body);
-        }
-        out
+        let owned: Vec<_> = files.iter().map(|(n, b)| (*n, b.to_vec())).collect();
+        crate::testgen::pfs0(&owned)
     }
 
     #[test]
@@ -242,12 +204,10 @@ mod tests {
         assert_eq!(pfs.entries[0].name, "a.nca");
         assert_eq!(pfs.entries[0].size, 4);
         assert_eq!(pfs.entries[1].name, "b.nca");
-        assert_eq!(pfs.total(), 6);
         // The extents really point at the data that follows the table.
-        let a = pfs.find("a.nca").unwrap();
-        assert_eq!(&image[a.offset as usize..a.end() as usize], &[1, 2, 3, 4]);
-        let b = pfs.find("b.nca").unwrap();
-        assert_eq!(&image[b.offset as usize..b.end() as usize], &[5, 6]);
+        for (e, body) in pfs.entries.iter().zip([&[1, 2, 3, 4][..], &[5, 6]]) {
+            assert_eq!(&image[e.offset as usize..][..e.size as usize], body);
+        }
     }
 
     #[test]
@@ -285,6 +245,18 @@ mod tests {
             Pfs0::parse(&image[..12], image.len() as u64),
             Err(Error::TooShort(12))
         ));
+    }
+
+    /// A header cut inside its string table is short (the reader of an ExeFS reads more then), not one whose names overflow.
+    #[test]
+    fn a_header_cut_inside_its_string_table_is_too_short() {
+        let image = build(&[("main", &[1]), ("main.npdm", &[2])]);
+        let names_end = HEADER + 2 * ENTRY + "main\0main.npdm\0".len();
+        for cut in [HEADER + 2 * ENTRY, names_end - 1] {
+            let r = Pfs0::parse(&image[..cut], image.len() as u64);
+            assert!(matches!(r, Err(Error::TooShort(n)) if n == cut), "{cut}");
+        }
+        assert!(Pfs0::parse(&image[..names_end], image.len() as u64).is_ok());
     }
 
     /// An entry whose offset or size wraps past 2^64 is refused, in every build (a release build used to fold it back into the container: offset 25, or an

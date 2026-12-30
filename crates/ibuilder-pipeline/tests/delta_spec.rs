@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use ibuilder_pipeline::adapters::*;
-use ibuilder_pipeline::boot::{boot_after_build, prepare_boot};
+use ibuilder_pipeline::boot::prepare_boot;
 use ibuilder_pipeline::chain::{RC_FAILED, run_chain};
 use ibuilder_pipeline::ctx::{Ctx, View};
 use ibuilder_pipeline::env::{Env, MapEnv};
@@ -75,27 +75,14 @@ impl MemSource for Giving {
 }
 
 fn restart_fixture() -> Fx {
-    let mut fx = Fx::new();
-    write(
-        fx.p(&format!("profile-derived/{STID}/game.tsv")),
-        format!("title_id\t{STID}\n"),
-    );
-    fx.profile(&format!("title_id\t{STID}\n"));
-    write(fx.p("extract/RomFS.img"), "rom");
-    write(fx.p("extract/ExeFS/main"), "main");
+    let mut fx = Fx::stage3(STID, CHAIN);
     for (k, v) in [
-        ("shader_chain", CHAIN),
-        ("shader_free_gib", "0"),
-        ("shader_tables", "0"),
         ("game", "Grizzy.nsp"),
         ("app_build", "b1"),
         ("modules", "main"),
     ] {
         fx.set_cfg(k, v);
     }
-    fx.set_cfg("romfs", &fx.p("extract/RomFS.img").to_string_lossy());
-    fx.set_cfg("exe_dir", &fx.p("extract/ExeFS").to_string_lossy());
-    fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
     let key = rewrite_key(&fx.ctx, &fx.p("extract/ExeFS/main"), "")
         .unwrap()
         .unwrap();
@@ -578,7 +565,6 @@ impl LauncherBase for SheetBase {
         _m: &Path,
         _c: &Path,
         gfx: &str,
-        _d: Option<&Path>,
     ) -> ibuilder_pipeline::Result<serde_json::Value> {
         Ok(
             serde_json::json!({"schema": 1, "game": tid, "gfxapi": gfx, "settings": [
@@ -683,22 +669,6 @@ fn the_nvn_sheet_has_one_metalfx_row_and_dm_metalfx_becomes_two_engine_switches(
         got.get("DM_PRESENT_UPSCALE").map(String::as_str),
         Some("metalfx")
     );
-}
-
-// ---- the in-process boot's own line --------------------------------------------------------------------------------------------------------------------------
-
-#[test]
-fn the_in_process_boot_says_the_guest_ran_in_this_process() {
-    let mut fx = Fx::new();
-    fx.set_cfg("boot_after_build", "1");
-    fx.set_cfg("boot_seconds", "0");
-    fx.ctx.adapters.boot = Some(FakeBoot::new(fx.p("gameapp.boot-only"), "ok"));
-    let fw = fx.p("fw/DmGameProbe.framework/DmGameProbe");
-    write(&fw, "x");
-    write(fx.p("extract/flat/main.patched.bin"), "x");
-    let flat = fx.p("extract/flat");
-    boot_after_build(&mut fx.ctx, &fw, &flat);
-    assert!(fx.log.contains("stage 5 boot returned 0, the guest returned 0 (stage 0 = the guest ran in this process and came back; 3 = dlopen failed, 4 = dm_host_probe_boot not found, guest -1 = never called)"), "{:?}", fx.log.lines());
 }
 
 // ---- a tool's sys.exit inside the app is an error, not the app's end (trap 58) ----------------------------------------------------------------------------------------

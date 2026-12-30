@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod lean;
 pub mod mesh;
 pub mod meshstage;
+pub mod pvm;
 pub mod pycompat;
 pub mod pyjson;
 pub mod reflect;
@@ -417,7 +418,9 @@ fn jstr<'a>(j: &'a Value, k: &str) -> Option<&'a str> {
 #[allow(clippy::result_large_err)] // Err is the finished-job record (flow control); boxing it would reshape every caller
 fn run_cross_mem(tools: &dyn ShaderTools, key: &str, work: &Path, spv_data: &[u8]) -> R<String> {
     let args = spv::cross_args(spv_data, key).map_err(|e| Finished::fail("fatal", e))?;
-    if let Some(r) = tools.spirv_cross_mem(spv_data, &args) {
+    // spirv-cross takes the module with its signed arithmetic made to wrap; `spv_data` itself stays as the translator wrote it, for the AIR translator
+    let wrapped = spv::wrap_signed_integers(spv_data).map_err(|e| Finished::fail("fatal", e))?;
+    if let Some(r) = tools.spirv_cross_mem(&wrapped, &args) {
         if r.rc != 0 {
             return Err(Finished::fail("MSL failed", t160(r.stderr.trim())));
         }
@@ -436,7 +439,8 @@ fn run_cross(tools: &dyn ShaderTools, key: &str, work: &Path) -> R<String> {
     let msl = work.join(format!("{key}.metal"));
     let data = read(&spv)?;
     let mut args = spv::cross_args(&data, &s(&spv)).map_err(|e| Finished::fail("fatal", e))?;
-    args.push(s(&spv));
+    let input = spv::wrapped_file(&spv, &data).map_err(|e| Finished::fail("fatal", e))?;
+    args.push(s(&input));
     args.push("--output".into());
     args.push(s(&msl));
     let r = tools.spirv_cross(&args);
@@ -467,6 +471,43 @@ fn chain_err(e: PostError) -> Finished {
 static RE_ENTRY_KIND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(").expect("static regex")
 });
+
+/// A job key the caller sets on a vertex shader that a mesh library will be composed from (`geo_pairs.tsv`): `finish` then also gives the shader's own source as
+/// `<key>_b.meshsrc` when `<key>_b.metal` is not it. Only `finish` reads the key.
+pub const KEEP_PLAIN_VS: &str = "keep_plain_vs";
+
+/// A job key the caller sets on a pixel shader when the library is for a GPU that reads per-vertex attributes itself (Apple10): `finish` then makes no `<key>_bpv` and its reflection says
+/// nothing of it. Only `finish` reads the key.
+pub const NO_PV_PRIM: &str = "no_pv_prim";
+
+/// `dmsh_build.ps_libraries`' `pv_finish(full)` in source mode: the library `<key>_bpv` of a pixel shader that reads per-vertex attributes (`pervertex.rs`), for the GPUs before Apple10, and what the
+/// reflection says of it (`per_vertex`, `per_vertex_lib`). Any other shader: nothing at all
+fn pv_finish(
+    key: &str,
+    full: &str,
+    lib: bool, // NO_PV_PRIM: no library, yet the reflection says what the shader reads: a GPU before Apple10 that gets this pack must not build it with a mesh shader
+    outputs: &mut Vec<(String, Vec<u8>)>,
+    side: &mut J,
+    log: &mut Vec<String>,
+) {
+    match crate::pervertex::per_vertex_prim(full) {
+        Ok(None) => {}
+        Ok(Some((src, locs))) => {
+            side.set(
+                "per_vertex",
+                J::Arr(locs.iter().map(|l| J::from(*l)).collect()),
+            );
+            if lib {
+                outputs.push((format!("{key}_bpv.metal"), src.into_bytes()));
+                side.set("per_vertex_lib", true);
+            }
+        }
+        Err(e) => log.push(format!(
+            "[RED] {key}: pre-Apple10 per-vertex side library rewrite failed ({})",
+            e.chars().take(120).collect::<String>()
+        )),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_large_err)] // Err is the finished-job record (flow control); boxing it would reshape every caller
@@ -561,8 +602,11 @@ fn finish_inner(
                     ),
                 );
             }
-            let jobs_bytes =
-                serde_json::to_vec(&Value::Array(vec![job.clone()])).unwrap_or_default();
+            let mut again = job.clone();
+            if let Some(o) = again.as_object_mut() {
+                o.remove(KEEP_PLAIN_VS); // not the translator's
+            }
+            let jobs_bytes = serde_json::to_vec(&Value::Array(vec![again])).unwrap_or_default();
             let jobs_str = String::from_utf8_lossy(&jobs_bytes);
             if let Some(ref m) = mem
                 && let Some(mut mx) = tools.xlate_mem(&jobs_str, &[(key, m.code)])
@@ -649,6 +693,10 @@ fn finish_inner(
     } else {
         None
     };
+    let early_killer = job
+        .get("early_killer")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let jb = Job {
         stage: Stage::parse(&stage),
         local: local.clone(),
@@ -657,8 +705,15 @@ fn finish_inner(
         partner_locs: partner.as_ref(),
         res: Some(&res),
         mesh: mesh_json.is_some(),
+        early_killer,
     };
     let mut post = post_rewrites(&src, &jb).map_err(chain_err)?;
+    if post.early_killer_promoted
+        && let Some(obj) = job.as_object_mut()
+    {
+        obj.remove("early_killer");
+        obj.insert("early_fragment_tests".into(), Value::Bool(true));
+    }
     // the source the reflection reads: the one with only main0 (`src` after vs_depth / before the shared body of a pixel shader); the chain says when it is not `out` itself.
     // `None`: the same text as `msl_text` (most shaders): no copy of the ~100 KB source is made for it (Perf Rust #2)
     let mut analysis: Option<String> = post.analysis.take();
@@ -790,6 +845,10 @@ fn finish_inner(
         let (files, s) = unit::ps_libraries(key, &msl_text, &binds, ctx.bf_want.contains(key));
         outputs.extend(files);
         side = s;
+    }
+    if stage == "ps" {
+        let lib = job.get(NO_PV_PRIM).is_none();
+        pv_finish(key, &msl_text, lib, &mut outputs, &mut side, log);
     }
     if !vs {
         outputs.push((format!("{key}_b.metal"), msl_text.clone().into_bytes()));
@@ -1007,6 +1066,11 @@ fn finish_inner(
             side.set("bias_depth", bd);
         }
         cut = libs.cut;
+        // a mesh library is composed from the shader's own source, the copy the engine takes before the unit (dmsh_build.mesh_finish): the unit's added entry
+        // points hold the buffers the composition needs
+        if cut && job.get(KEEP_PLAIN_VS).is_some() {
+            outputs.push((format!("{key}_b.meshsrc"), msl_text.clone().into_bytes()));
+        }
     }
     refl.extend(&side);
     // nxnative 2b67b381: after `refl.update(side)`, `if early_src: refl['entry_early'] = 'main0_early'; if early == 'read_only': refl['early_read_only'] = True`
@@ -1166,6 +1230,73 @@ mod mem_tests {
         let second = run_cross_mem(&FileOnly, "k", &dir, b"SECOND-MODULE").unwrap();
         assert_eq!(first, "FIRST-MODULE");
         assert_eq!(second, "SECOND-MODULE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPIRV-Cross stand-in that writes one vertex shader, whatever module it is given
+    struct OneVertex;
+    impl ShaderTools for OneVertex {
+        fn xlate(&self, _: &[String]) -> ToolRun {
+            ToolRun::fail(1, "no translator here")
+        }
+        fn spirv_cross(&self, argv: &[String]) -> ToolRun {
+            let out = argv
+                .iter()
+                .skip_while(|a| *a != "--output")
+                .nth(1)
+                .expect("--output");
+            let msl = "#include <metal_stdlib>\nusing namespace metal;\n\nstruct main0_out\n{\n    float4 gl_Position [[position]];\n};\n\nstruct main0_in\n{\n    \
+                       float4 m_1 [[attribute(0)]];\n};\n\nvertex main0_out main0(main0_in in [[stage_in]])\n{\n    main0_out out = {};\n    out.gl_Position = in.m_1;\n    \
+                       return out;\n}\n";
+            std::fs::write(out, msl).unwrap();
+            ToolRun::ok()
+        }
+    }
+
+    /// The vertex shader of a mesh pair: `_b.metal` is the unit, so its own source comes out beside it, and only when the job asks
+    #[test]
+    fn a_mesh_vertex_shader_keeps_its_own_source_beside_the_unit() {
+        let key = "00000000000000cc";
+        let dir = std::env::temp_dir().join(format!("ibshader-meshsrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = format!("vs_data.bin\t0\tvs\t{key}\tmade up\n");
+        let ctx = Ctx::from_tables("c", Options::ios_source_mode(true), &map, "", &[], "");
+        // a module of no instruction: the header alone
+        let spv: Vec<u8> = [0x0723_0203u32, 0x0001_0000, 0, 1, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        std::fs::write(dir.join(format!("{key}.spv")), spv).unwrap();
+        std::fs::write(dir.join(format!("{key}.res.json")), "{}").unwrap();
+        let outputs = |asked: bool| {
+            let mut job = serde_json::json!({"stage": "vs", "attr": {}});
+            if asked {
+                job[KEEP_PLAIN_VS] = Value::Bool(true);
+            }
+            let f = finish(&ctx, key, &dir, &mut job, &[], &OneVertex, &|_| None);
+            assert!(f.is_ok(), "{} {}", f.status, f.detail);
+            f.outputs
+                .into_iter()
+                .map(|(n, d)| (n, String::from_utf8(d).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let (asked, plain) = (outputs(true), outputs(false));
+        let (unit, own) = (
+            &asked[&format!("{key}_b.metal")],
+            &asked[&format!("{key}_b.meshsrc")],
+        );
+        assert!(
+            unit.contains("[[buffer(16)]]") && !own.contains("[[buffer(16)]]"),
+            "{unit}\n{own}"
+        );
+        assert!(
+            own.contains("main0_z"),
+            "the source the chain made, before the unit: {own}"
+        );
+        assert!(vin::pull_variant(own).is_ok() && vin::pull_variant(unit).is_err());
+        assert!(!plain.contains_key(&format!("{key}_b.meshsrc")));
+        assert_eq!(&plain[&format!("{key}_b.metal")], unit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,160 @@
+# 0933-nvn-view-layer-count-cut-to-the-texture
+#
+# Upstream: seedds/nxnative 1ff02530e05fb4a69845757c9994472aa24d4128 (MIT license)
+#
+# - Guard s0 >= total before the remaining layer count of a registered view is
+#   computed (tex_by_id_ref), cut a count past the texture's layers to those it
+#   has (whole cubes for cube and cube-array views, one cube at most for a single
+#   cube), and answer an empty slot (RED_ONCE 207) when no usable layer remains.
+# - 2D multisample views take one layer, like 2D ones.
+#
+# Deviations from upstream:
+# - g_red_once stays a plain int here (upstream made it atomic in an unrelated
+#   commit), so the test reads it without atomic_load. The table is raised to 208
+#   entries to keep upstream's key 207; keys 198 to 206 are unused here.
+# - The prose docs are not ported, as for the patches before this one.
+#
+# Later upstream fixes to this code: none (looked at up to ea1c516).
+#
+# Verification (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_view_levels aborts in Metal's validation,
+#   "(newSliceRange.location + newSliceRange.length)(36) must be <= (6)".
+# - AFTER: t_view_levels 74/0; t_view_reuse 38/0.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -7661,7 +7661,7 @@ static BOOL obj_is_tex(id object) {
+     return is_texture;
+ }
+ 
+-static int g_red_once[198];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
++static int g_red_once[208];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+ #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+ // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
+ // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
+@@ -18289,22 +18289,39 @@ static inline __attribute__((always_inline)) int treg_view_fresh(const treg_t *r
+         // Levels finer than the first mapped one are sampled from it, as the texture's own binding is (sparse_view)
+         if (l0 < lb) { NSUInteger end = l0 + nl; l0 = lb; nl = end > lb ? end - lb : 1; }
+         l0 -= lb;
+-        NSUInteger s0 = r.v.set_layers ? r.v.min_layer : 0;
+-        NSUInteger ns = base.textureType == MTLTextureType3D ? 1 : (r.v.set_layers && r.v.nlayers ? r.v.nlayers : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1) - s0);
++        NSUInteger total = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
++        NSUInteger s0 = base.textureType == MTLTextureType3D ? 0 : (r.v.set_layers ? r.v.min_layer : 0);
++        if (s0 >= total) {
++            RED_ONCE(207, "texture view id %d starts at layer %lu past the %lu of its texture: an empty slot", tid, (unsigned long)s0, (unsigned long)total);
++            return NULL;
++        }
++        NSUInteger ns = base.textureType == MTLTextureType3D ? 1 : (r.v.set_layers && r.v.nlayers ? r.v.nlayers : total - s0);
+         // A view that sets no target reads as the texture's own target (tex_reg_target), not as the host texture's type: the host keeps cubes and cube arrays as 2D arrays, so
+         // falling back to that type made a CUBEMAP texture viewed through layers 0 + 1 a one-layer 2D array, which no cube slot can take (tex_fit binds the zero cube). Yo-kai Watch 4++
+         // registers its 128x128 environment cube map that way (levels 0 + 7, layers 0 + 1, no target): its diffuse ambient term read zero, and every face turned from the sun was dark blue
+         MTLTextureType tt = ttype(tex_reg_target(&r), base.textureType);
+-        if (tt == MTLTextureType2D && ns > 1) ns = 1;
++        if ((tt == MTLTextureType2D || tt == MTLTextureType2DMultisample) && ns > 1) ns = 1;
+         // A cube view whose layer range is not whole cubes of faces counts its layers in cubes, as the hardware's texture header does for cube maps (Pokémon Sword's environment maps:
+         // 6-layer 2D array textures sampled through views with target CUBEMAP and layers 0 + 1, as the outdoors loads). Metal counts faces, and its validation aborts on a cube view of 1 slice
+         if ((tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray) && ns % 6) {
+-            NSUInteger total = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+             int fits = (s0 + ns) * 6 <= total;
+             static int noted; if (fits && !noted++) MLOG("[nvn-mtl] cube texture view of %u + %u layers (texture ID %d, %lu faces): counted in cubes, as the hardware does", (unsigned)s0, (unsigned)ns, tid, (unsigned long)total);
+             if (!fits) RED_ONCE(110, "cube texture view of %u + %u layers past the %lu faces of texture ID %d: read as a 2D array", (unsigned)s0, (unsigned)ns, (unsigned long)total, tid);
+             if (fits) { s0 *= 6; ns *= 6; } else tt = MTLTextureType2DArray;
+         }
++        // A layer count past the texture's layers is cut to those it has, as the level count is above (BRIGANDINE ABYSS, Unreal Engine 5.5: 6-face cube maps viewed as cubes of
++        // layers 0 + 36, which Metal's validation answers by aborting the process). A cube view keeps whole cubes, at most one for a single cube; a view with no layer left is an empty slot
++        if (base.textureType != MTLTextureType3D) {
++            if (ns > total - s0) {
++                NSUInteger cut = total - s0;
++                if (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray) cut -= cut % 6;
++                if (tt == MTLTextureTypeCube && cut > 6) cut = 6;
++                if (!cut) { RED_ONCE(207, "texture view id %d has no usable layers from %lu of %lu (type %lu): an empty slot", tid, (unsigned long)s0, (unsigned long)total, (unsigned long)tt); return NULL; }
++                static int noted; if (!noted++) MLOG("texture view of layers %lu + %lu past the %lu of texture ID %d: cut to %lu", (unsigned long)s0, (unsigned long)ns, (unsigned long)total, tid, (unsigned long)cut);
++                ns = cut;
++            }
++            if (tt == MTLTextureTypeCube && ns > 6) ns = 6;
++        }
+         vc_key k; memset(&k, 0, sizeof k); k.pf = pf; k.tt = (uint8_t)tt; k.l0 = (uint32_t)l0; k.nl = (uint32_t)nl; k.s0 = (uint32_t)s0; k.ns = (uint32_t)ns; memcpy(k.sw, sw, 4);
+         NvPkg *pkg = nil;
+         if (!(v = vc_get_registered(base, &k, rp->t.serial, &pkg))) {
+diff --git a/dm/gfx/tests/t_view_levels.m b/dm/gfx/tests/t_view_levels.m
+--- a/dm/gfx/tests/t_view_levels.m
++++ b/dm/gfx/tests/t_view_levels.m
+@@ -1,6 +1,7 @@
+-// Registered texture views use only the mip levels present in the texture; exercise the production Metal path.
++// Registered texture views use only the mip levels and array layers present in the texture; exercise the production Metal path.
+ // Texture fields Metal refuses (tex_desc): levels past what the size holds, layer counts of 0 or past 2048, sample counts the GPU lacks; copies at a missing level are skipped.
+ // A view that sets layers but no target reads as the texture's own target: a CUBEMAP through layers 0 + 1 is a cube (Yo-kai Watch 4++'s environment map).
++// A view whose layer range runs past the texture is cut to the layers it has, keeping whole cubes for cube views (BRIGANDINE ABYSS: 6-face cubes viewed as layers 0 + 36).
+ #include "../nvn/nvn_mtl.m"
+ uint64_t g_t0_ns;
+ int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
+@@ -125,11 +126,68 @@ static void desc_caps(void) {
+     CHECK(d && d.sampleCount == 4 && d.mipmapLevelCount == 1 && [g_dev newTextureWithDescriptor:d], "4 samples: made");
+     CHECK(desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 1) == nil, "multisample of one sample: not made");
+ }
++// Texture views whose layer range runs past the texture (or asks a single cube for more than 6 faces): cut to the layers the texture has, keeping whole cubes,
++// and returning an empty slot when no usable layer remains (including nlayers == 0 past the end, which must not underflow).
++static tex_t layer_tex(uint64_t serial, int target, uint32_t depth) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = serial};
++    t.d = (nvn_texdesc){.target = target, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = depth, .levels = 1, .samples = 1};
++    id<MTLTexture> base = [g_dev newTextureWithDescriptor:tex_desc(&t, 0)];
++    CHECK(base != nil, "base texture for layer view test created");
++    serial_put(t.serial, base);
++    return t;
++}
++static void view_layers(void) {
++    tex_t cube = layer_tex(99201, NVN_TEXTURE_TARGET_CUBEMAP, 6);
++    tex_t arr = layer_tex(99202, NVN_TEXTURE_TARGET_2D_ARRAY, 4);
++    tex_t arr14 = layer_tex(99203, NVN_TEXTURE_TARGET_2D_ARRAY, 14);
++    tex_t cubes2 = layer_tex(99204, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 12);
++    view_t cube_over = {.set_layers = 1, .min_layer = 0, .nlayers = 36, .set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP};
++    view_t arr_tail = {.set_layers = 1, .min_layer = 2, .nlayers = 8};
++    view_t cubearr_over = {.set_layers = 1, .min_layer = 0, .nlayers = 18, .set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY};
++    view_t single_cube_12 = {.set_layers = 1, .min_layer = 0, .nlayers = 12, .set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP};
++    view_t single_cube_all = {.set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP};
++    view_t second_cube = {.set_layers = 1, .min_layer = 1, .nlayers = 1, .set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP};
++    view_t past_one = {.set_layers = 1, .min_layer = 4, .nlayers = 1};
++    view_t past_rem_eq = {.set_layers = 1, .min_layer = 4, .nlayers = 0};
++    view_t past_rem_gt = {.set_layers = 1, .min_layer = 5, .nlayers = 0};
++    view_t partial_cube = {.set_layers = 1, .min_layer = 2, .nlayers = 6, .set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP};
++    mtl_reg_tex(330, &cube, &cube_over);
++    mtl_reg_tex(331, &arr, &arr_tail);
++    mtl_reg_tex(332, &arr14, &cubearr_over);
++    mtl_reg_tex(333, &cubes2, &single_cube_12);
++    mtl_reg_tex(334, &cubes2, &single_cube_all);
++    mtl_reg_tex(335, &cubes2, &second_cube);
++    mtl_reg_tex(336, &arr, &past_one);
++    mtl_reg_tex(337, &arr, &past_rem_eq);
++    mtl_reg_tex(338, &arr, &past_rem_gt);
++    mtl_reg_tex(339, &cube, &partial_cube);
++    int red_before = g_red_once[207];
++    os_unfair_lock_lock(&g_rmu);
++    id<MTLTexture> c = tex_by_id(330), a = tex_by_id(331), ca = tex_by_id(332);
++    id<MTLTexture> c12 = tex_by_id(333), call = tex_by_id(334), c2 = tex_by_id(335);
++    int red_after_valid = g_red_once[207];
++    id<MTLTexture> p1 = tex_by_id(336), p0 = tex_by_id(337), pgt = tex_by_id(338), pc = tex_by_id(339);
++    int red_after_empty = g_red_once[207];
++    os_unfair_lock_unlock(&g_rmu);
++    CHECK(c && c.textureType == MTLTextureTypeCube && c.arrayLength == 1 && c.parentRelativeSlice == 0, "cube view of layers 0 + 36 over 6 faces is the one cube");
++    CHECK(a && a.textureType == MTLTextureType2DArray && a.arrayLength == 2 && a.parentRelativeSlice == 2, "array view of layers 2 + 8 over 4 is layers 2 + 2");
++    CHECK(ca && ca.textureType == MTLTextureTypeCubeArray && ca.arrayLength == 2 && ca.parentRelativeSlice == 0, "cube-array view of layers 0 + 18 over 14 faces keeps 2 whole cubes");
++    CHECK(c12 && c12.textureType == MTLTextureTypeCube && c12.arrayLength == 1 && c12.parentRelativeSlice == 0, "single-cube view of 0 + 12 over 12 faces caps to one cube");
++    CHECK(call && call.textureType == MTLTextureTypeCube && call.arrayLength == 1 && call.parentRelativeSlice == 0, "single-cube view without layer range over 12 faces caps to one cube");
++    CHECK(c2 && c2.textureType == MTLTextureTypeCube && c2.arrayLength == 1 && c2.parentRelativeSlice == 6, "cube-counted view of 1 + 1 over 12 faces selects the second cube");
++    CHECK(red_after_valid == red_before, "valid layer clamps emit no RED_ONCE(207)");
++    CHECK(!p1, "view starting at layer 4 of 4 with count 1 is an empty slot");
++    CHECK(!p0, "view starting at layer 4 of 4 with remaining count 0 is an empty slot");
++    CHECK(!pgt, "view starting at layer 5 of 4 with remaining count 0 does not underflow");
++    CHECK(!pc, "cube view with fewer than 6 faces left is an empty slot");
++    CHECK(red_after_empty > red_before, "empty-slot layer views report RED_ONCE(207)");
++}
+ int main(void) { @autoreleasepool {
+     mtl_init();
+     desc_caps();
+     nested_registered_view();
+     cube_view_without_target();
++    view_layers();
+     view_case(300, 0, 7, 7, 1);
+     view_case(301, 1, 7, 6, 6);
+     view_case(302, 1, 2, 2, 1);

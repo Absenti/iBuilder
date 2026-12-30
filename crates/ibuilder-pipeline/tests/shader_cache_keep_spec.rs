@@ -59,6 +59,13 @@ fn the_least_recently_used_files_go_first_across_both_levels() {
     let st = prune_lru(&root, 0);
     assert_eq!(st.removed_files, 2);
     assert_eq!(names(&root), vec!["e.tmp-1-ThreadId1"]);
+    // the single-file cache is not an entry, nor is the list of what the app took from the NAS into it: without it every delta is downloaded again
+    let single = ["cas-c.applied-deltas.txt", "cas-c.idx", "cas-c.pack"];
+    for name in single {
+        put(&root, name, 10_000, 99_999);
+    }
+    assert_eq!(prune_lru(&root, 0).removed_files, 0);
+    assert_eq!(names(&root)[..3], single);
     // an absent folder is nothing
     assert_eq!(prune_lru(&root.join("nope"), 0), Default::default());
     let _ = fs::remove_dir_all(&root);

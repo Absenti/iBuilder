@@ -3,6 +3,7 @@
 //! control section rules (`adjacent_shader`, `referenced_shader_copy`, upstream's test_split_adjacent.py cases); and the refusals the Python has no counterpart for (Oodle members and
 //! blocks, which the Python decodes with the game's own decoder in the Mac host). No game data.
 
+use crate::common::{copy_dir, norm_v, sha16, shaders, zmsg};
 use ibuilder_shadersplit::ctl::{St, check, glslc_stage};
 use ibuilder_shadersplit::error::Failure;
 use ibuilder_shadersplit::frostbite::{self, COMPILED_BYTECODE, FbRoot};
@@ -13,17 +14,11 @@ use ibuilder_shadersplit::source::MemSource;
 use ibuilder_shadersplit::ttdat;
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitError, SplitOptions, split};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn data() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
-}
-
-fn sha16(b: &[u8]) -> String {
-    let h = Sha256::digest(b);
-    h.iter().map(|x| format!("{x:02x}")).collect::<String>()[..16].to_string()
 }
 
 fn text(e: &Failure) -> String {
@@ -50,10 +45,7 @@ fn tt_outcome(b: &[u8]) -> Value {
             }
         };
         members.push(match ttdat::programs(&d, &format!("/x/{}", e.0)) {
-            Ok(found) => json!({"read": sha16(&d), "ok": found
-                .iter()
-                .map(|s| json!([s.label, s.st.short(), sha16(&[s.ctl.clone(), s.code.clone()].concat())]))
-                .collect::<Vec<_>>()}),
+            Ok(found) => json!({"read": sha16(&d), "ok": shaders(&found)}),
             Err(x) => json!({"read": sha16(&d), "err": text(&x)}),
         });
     }
@@ -143,35 +135,6 @@ fn sorted_resources(v: &Value) -> Value {
     v
 }
 
-/// zlib's fast path words a bad code otherwise than its slow path, which `zlibx` models (as tests/uepak.rs)
-fn norm_text(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(
-            s.replace("invalid literal/length/distance code", "invalid code")
-                .replace("invalid literal/length code", "invalid code")
-                .replace("invalid distance code", "invalid code"),
-        ),
-        Value::Array(a) => Value::Array(a.iter().map(norm_text).collect()),
-        Value::Object(o) => {
-            Value::Object(o.iter().map(|(k, v)| (k.clone(), norm_text(v))).collect())
-        }
-        v => v.clone(),
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let t = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
-            copy_dir(&e.path(), &t);
-        } else {
-            std::fs::copy(e.path(), t).unwrap();
-        }
-    }
-}
-
 #[test]
 fn damaged_containers_read_as_the_python_reads_them() {
     let p = data().join("vectors-ttdat-frostbite.jsonl.gz");
@@ -213,7 +176,7 @@ fn damaged_containers_read_as_the_python_reads_them() {
         };
         n += 1;
         let want = sorted_resources(&r["out"]);
-        if norm_text(&got) != norm_text(&want) {
+        if norm_v(&got, zmsg) != norm_v(&want, zmsg) {
             bad.push(format!(
                 "{base} {:?} cut {:?}:\n  python {want}\n  rust   {got}",
                 r["muts"], r["cut"]

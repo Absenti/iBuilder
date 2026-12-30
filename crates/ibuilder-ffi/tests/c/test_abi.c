@@ -30,10 +30,9 @@ struct seen {
     int stop_line;
 };
 
-/* a stop the test raises from inside the run, as the UI thread would: when the log says `g_stop_line`, kind 1 / 2 go to ibuilder_request_stop, kind 99 to ibuilder_cancel(g_handle) */
+/* a stop the test raises from inside the run, as the UI thread would: when the log says `g_stop_line`, kind 1 / 2 go to ibuilder_request_stop */
 static const char *g_stop_line = NULL;
 static int g_stop_kind = 0;
-static ibuilder_t *g_handle = NULL;
 
 static void on_log(void *user, int stream, const char *line)
 {
@@ -45,8 +44,7 @@ static void on_log(void *user, int stream, const char *line)
     if (strstr(line, "[stop] the chain was ")) s->stop_line = 1;
     if (g_stop_line != NULL && strstr(line, g_stop_line)) {
         g_stop_line = NULL;
-        if (g_stop_kind == 99) ibuilder_cancel(g_handle);
-        else ibuilder_request_stop(g_stop_kind);
+        ibuilder_request_stop(g_stop_kind);
     }
 }
 
@@ -171,7 +169,6 @@ int main(int argc, char **argv)
     }
     CHECK(ibuilder_run_chain(NULL, NULL) == IBUILDER_E_BAD_ARG, "ibuilder_run_chain(NULL) fails with E_BAD_ARG");
     ibuilder_destroy(NULL);     /* a no-op */
-    ibuilder_cancel(NULL);      /* a no-op */
 
     /* ---- one run of the whole chain on the stand-in workers ---- */
     ibuilder_options o; memset(&o, 0, sizeof o);
@@ -188,7 +185,6 @@ int main(int argc, char **argv)
     CHECK(h != NULL, "ibuilder_create with the callbacks");
     if (!h) return 1;
 
-    ibuilder_cancel(h);             /* a cancel before the run is forgotten when the run starts (a new run, a new decision) */
     int rc = ibuilder_run_chain(h, NULL);
     CHECK(rc == IBUILDER_RC_OK, "the chain ran: rc 0");
     /* the app's Finish(): without IBUILDER_FLAG_BOOT_IN_PROCESS the chain leaves the interrupted-run marker to the caller (the boot is what clears it) */
@@ -219,10 +215,6 @@ int main(int argc, char **argv)
     }
     CHECK(exists(docs, "pipeline.stages.log") && exists(docs, "gameapp.chain.log") && exists(docs, "build_times.tsv"), "the logs and the build-times row are written");
 
-    /* a second run on the same handle is fine once the first ended; with a pending cancel the chain stops at its first safe point */
-    ibuilder_cancel(h);
-    CHECK(ibuilder_run_chain(h, NULL) == IBUILDER_RC_OK, "a cancel before a run is cleared by the run (the flag is per run)");
-
     /* ---- pause and cancel: ibuilder_request_stop / ibuilder_stop_requested ---- */
     CHECK(IBUILDER_RC_PAUSED == 131 && IBUILDER_RC_CANCELLED == 130, "the result codes of a pause and of a cancel");
     CHECK(ibuilder_stop_requested() == IBUILDER_STOP_NONE, "no request is pending after a run");
@@ -234,7 +226,6 @@ int main(int argc, char **argv)
     ibuilder_request_stop(IBUILDER_STOP_PAUSE);
     CHECK(ibuilder_run_chain(h, NULL) == IBUILDER_RC_OK && ibuilder_stop_requested() == 0, "a request that came before a run is cleared when the run starts");
 
-    g_handle = h;
     g_stop_line = "stage 2 rewrite:"; g_stop_kind = IBUILDER_STOP_PAUSE;
     seen.stop_line = 0;
     rc = ibuilder_run_chain(h, NULL);
@@ -248,9 +239,6 @@ int main(int argc, char **argv)
     CHECK(rc == IBUILDER_RC_CANCELLED, "a cancel asked for while the chain runs ends it with IBUILDER_RC_CANCELLED (130)");
     ibuilder_chain_status(h, status, sizeof status);
     CHECK(strstr(status, "result=cancelled") != NULL, "the status says cancelled");
-
-    g_stop_line = "stage 2 rewrite:"; g_stop_kind = 99;    /* the handle's own ibuilder_cancel stops the run like a cancel request */
-    CHECK(ibuilder_run_chain(h, NULL) == IBUILDER_RC_CANCELLED, "ibuilder_cancel(handle) during a run still ends it with 130");
 
     rc = ibuilder_run_chain(h, NULL);
     CHECK(rc == IBUILDER_RC_OK && ibuilder_stop_requested() == 0, "the run after a pause and a cancel runs to its end (rc 0)");
@@ -278,10 +266,10 @@ int main(int argc, char **argv)
         char why[4096];   /* the reason names a path: longer than the status buffer above */
         int whyn = ibuilder_chain_status(h, why, sizeof why);
         int said = whyn > 0 && whyn < (int) sizeof why && strstr(why, "shaders=failed (no library: ") != NULL && strstr(why, " free") != NULL
-                   && strstr(why, "assemble=ok") != NULL && strstr(why, "result=failed (shaders)") != NULL;
+                   && strstr(why, "assemble=none (no shader library)") != NULL && strstr(why, "result=failed (shaders)") != NULL;
         if (!said) printf("  status (%d bytes): %s\n", whyn, why);
-        CHECK(said, "the status says stage 3 failed and why");
-        CHECK(exists(docs, "DmGameProbe.framework/DmGameProbe") && !exists(docs, "gameapp.framework"), "the chain still assembled, but the framework is not stamped (the game is not ready)");
+        CHECK(said, "the status says stage 3 failed and stage 4 was skipped");
+        CHECK(!exists(docs, "gameapp.framework"), "the framework is not stamped (the game is not ready)");
         ibuilder_finish_run(docs);
     }
 
@@ -329,11 +317,6 @@ int main(int argc, char **argv)
     }
 
     /* ---- memory: the kernel's numbers ---- */
-    ibuilder_mem m; memset(&m, 0, sizeof m);
-    CHECK(ibuilder_mem_info(docs, &m) == 0 && m.resident > (1u << 20) && m.peak >= m.resident && m.free_bytes > 0, "ibuilder_mem_info: resident, peak, free");
-#if defined(__APPLE__)
-    CHECK(m.footprint > 0, "phys_footprint from task_info");
-#endif
     char line[256];
     CHECK(ibuilder_mem_line(docs, line, sizeof line) > 20 && strstr(line, "Used") && strstr(line, "Available"), "ibuilder_mem_line");
     int64_t avail = ibuilder_available_bytes();
@@ -358,17 +341,12 @@ int main(int argc, char **argv)
     CHECK(ibuilder_self_identifier(ident, sizeof ident) > 0, "ibuilder_self_identifier");
 
     /* ---- the launch state machine ---- */
-    CHECK(ibuilder_classify_boot_request(1, "attempted pid 5") == IBUILDER_BOOT_REQUEST_ATTEMPTED && ibuilder_classify_boot_request(1, "boot it") == IBUILDER_BOOT_REQUEST_ARMED &&
-          ibuilder_classify_boot_request(0, NULL) == IBUILDER_BOOT_REQUEST_NONE, "ibuilder_classify_boot_request");
-    CHECK(ibuilder_classify_framework(1, "app_build=B1\ngame=G\n", "B1") == IBUILDER_FRAMEWORK_FRESH && ibuilder_classify_framework(1, "app_build=B1\n", "B2") == IBUILDER_FRAMEWORK_STALE &&
-          ibuilder_classify_framework(0, NULL, "B1") == IBUILDER_FRAMEWORK_NONE, "ibuilder_classify_framework");
     CHECK(ibuilder_classify_framework_id(1, "app_build=B1\nframework_id=F1\ngame=G\n", "B2", "F1") == IBUILDER_FRAMEWORK_FRESH &&
           ibuilder_classify_framework_id(1, "app_build=B1\nframework_id=F1\n", "B1", "F2") == IBUILDER_FRAMEWORK_STALE &&
           ibuilder_classify_framework_id(1, "app_build=B1\ngame=G\n", "B1", "F1") == IBUILDER_FRAMEWORK_FRESH &&
           ibuilder_classify_framework_id(1, "app_build=B1\ngame=G\n", "B2", "F1") == IBUILDER_FRAMEWORK_STALE &&
           ibuilder_classify_framework_id(1, "app_build=B1\nframework_id=F1\n", "B1", NULL) == IBUILDER_FRAMEWORK_FRESH &&
-          ibuilder_classify_framework_id(0, NULL, "B1", "F1") == IBUILDER_FRAMEWORK_NONE &&
-          ibuilder_classify_framework(1, "app_build=B1\nframework_id=F1\n", "B2") == IBUILDER_FRAMEWORK_STALE, "ibuilder_classify_framework_id: the framework id decides, an older stamp falls back to the build id");
+          ibuilder_classify_framework_id(0, NULL, "B1", "F1") == IBUILDER_FRAMEWORK_NONE, "ibuilder_classify_framework_id: the framework id decides, an older stamp falls back to the build id");
     {
         char pv[512];
         int n1 = ibuilder_framework_previous_engine(NULL, "/nonexistent-pack", pv, sizeof pv);
@@ -377,30 +355,25 @@ int main(int argc, char **argv)
         CHECK(ok1 && n2 > 3 && strncmp(pv, "no ", 3) == 0 && strstr(pv, "da51882ee408") != NULL,
               "ibuilder_framework_previous_engine: no stamp, or a stamped chain whose library is gone, is refused with the reason");
     }
-    CHECK(ibuilder_classify_previous_run("stage 5/5: booting the guest (x)", "[gameapp] the player ended the game: sending SIGTERM to self", "[dm] graceful exit done") == IBUILDER_PREV_PLAYER_END &&
-          ibuilder_classify_previous_run("stage 2/5: rewriting", "[gameapp] dlopen OK", NULL) == IBUILDER_PREV_KILLED_OR_UNKNOWN, "ibuilder_classify_previous_run");
+    CHECK(ibuilder_image_containers(NULL, NULL, NULL, 0) == IBUILDER_E_BAD_ARG && ibuilder_image_containers("/nonexistent", "/nonexistent/RomFS.img.src", NULL, 0) == IBUILDER_E_IO,
+          "ibuilder_image_containers: no descriptor, no file named");
+    { uint8_t out[8]; CHECK(ibuilder_prepare_source((const uint8_t *)"source", 6, out, sizeof out) == 6 && !memcmp(out, "source", 6) && ibuilder_prepare_source(NULL, 0, out, 8) == IBUILDER_E_BAD_ARG &&
+          ibuilder_prepare_source((const uint8_t *)"source", 6, out, 5) == IBUILDER_E_BAD_ARG, "ibuilder_prepare_source: a plain source as it is"); }
+    CHECK(ibuilder_shader_pack_refused(NULL, NULL, NULL) == IBUILDER_E_BAD_ARG && ibuilder_shader_pack_refused("/nonexistent.tar", "/nonexistent", "e2490ba328fe") == 0,
+          "ibuilder_shader_pack_refused: nothing in place, nothing refused");
+    CHECK(ibuilder_framework_loads_on_ios26(NULL) == -1 && ibuilder_framework_loads_on_ios26("/nonexistent") == -1, "ibuilder_framework_loads_on_ios26: no file, no verdict");
     CHECK(ibuilder_classify_previous_run_exit("stage 5/5: booting the guest (x)", "[gameapp] dm_host_probe_boot(x)", "[dm] graceful exit done", "[dm] received svcExitProcess: graceful exit") == IBUILDER_PREV_GUEST_EXIT &&
           ibuilder_classify_previous_run_exit("stage 5/5: booting the guest (x)", "[gameapp] the player ended the game: sending SIGTERM to self", "[dm] graceful exit done", "[dm] received SIGTERM: graceful exit") == IBUILDER_PREV_PLAYER_END &&
           ibuilder_classify_previous_run_exit("stage 5/5: booting the guest (x)", "[gameapp] dlopen OK", NULL, NULL) == IBUILDER_PREV_KILLED_OR_UNKNOWN, "ibuilder_classify_previous_run_exit");
     ibuilder_stage st;
     CHECK(ibuilder_parse_stage("stage 2/5: rewriting the modules (2/3: subsdk0)", &st) == 1 && st.step == 2 && st.of == 5 && st.fraction > 0.4 && strstr(st.text, "subsdk0"), "ibuilder_parse_stage");
-    CHECK(ibuilder_parse_stage("stage 1/5 profile: derived in 5.2s", &st) == 0 && ibuilder_is_boot_stage("stage 5/5: booting the guest") == 1 && ibuilder_is_boot_stage("stage 4/5: signing") == 0, "stage line validity");
+    CHECK(ibuilder_parse_stage("stage 1/5 profile: derived in 5.2s", &st) == 0, "stage line validity");
 
     const char *launch = argc > 2 ? argv[2] : docs;
-    char json[4096];
     {
-        /* a launch with a one-shot request and no interruption starts it once and consumes it */
-        char p[1024]; snprintf(p, sizeof p, "%s/gameapp.args", launch);
-        FILE *f = fopen(p, "w"); if (f) { fputs("chain-only\n", f); fclose(f); }
-        int n = ibuilder_decide_launch(launch, "B1", 0, NULL, NULL, json, sizeof json);
-        CHECK(n > 0 && strstr(json, "\"kind\":\"run\"") && strstr(json, "chain-only") && strstr(json, "\"interrupted\":false"), "ibuilder_decide_launch: a one-shot request starts a run");
-        CHECK(!exists(launch, "gameapp.args") && exists(launch, "gameapp.args.done"), "  and is consumed (renamed to .done) where it is honoured");
         CHECK(ibuilder_begin_run(launch, "Grizzy.nsp", 0) == 0 && exists(launch, "gameapp.running"), "ibuilder_begin_run writes the interrupted-run marker");
-        f = fopen(p, "w"); if (f) { fputs("chain-only\n", f); fclose(f); }
-        n = ibuilder_decide_launch(launch, "B1", 0, NULL, NULL, json, sizeof json);
-        CHECK(n > 0 && strstr(json, "\"interrupted\":true") && strstr(json, "\"kind\":\"nothing\"") && strstr(json, "PREVIOUS RUN WAS INTERRUPTED"),
-              "a relaunch after a run that never finished reports it and starts NOTHING (one run per explicit action)");
-        CHECK(!exists(launch, "gameapp.running") && !exists(launch, "gameapp.args"), "  the marker is reported once and the stale request dropped");
+        ibuilder_finish_run(launch);
+        CHECK(!exists(launch, "gameapp.running"), "ibuilder_finish_run removes it");
     }
 
     /* ---- log rotation ---- */

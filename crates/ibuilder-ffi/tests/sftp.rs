@@ -51,7 +51,7 @@ fn refusals_never_leak_the_secret() {
     let bad_kind = c("token");
     assert_eq!(
         unsafe {
-            ibuilder_sftp_list(
+            ibuilder_sftp_list_cancellable(
                 h.as_ptr(),
                 22,
                 u.as_ptr(),
@@ -60,6 +60,7 @@ fn refusals_never_leak_the_secret() {
                 std::ptr::null(),
                 p.as_ptr(),
                 f.as_ptr(),
+                std::ptr::null_mut(),
                 buf.as_mut_ptr(),
                 512,
             )
@@ -69,7 +70,7 @@ fn refusals_never_leak_the_secret() {
     // no pin: refused before any connection is tried
     let nopin = c("");
     let r = unsafe {
-        ibuilder_sftp_list(
+        ibuilder_sftp_list_cancellable(
             h.as_ptr(),
             1,
             u.as_ptr(),
@@ -78,6 +79,7 @@ fn refusals_never_leak_the_secret() {
             std::ptr::null(),
             nopin.as_ptr(),
             f.as_ptr(),
+            std::ptr::null_mut(),
             buf.as_mut_ptr(),
             512,
         )
@@ -86,7 +88,7 @@ fn refusals_never_leak_the_secret() {
     assert!(last_error().contains("clé du serveur"), "{}", last_error());
     // a closed port: an I/O error that names the host and never the secret
     let r = unsafe {
-        ibuilder_sftp_list(
+        ibuilder_sftp_list_cancellable(
             h.as_ptr(),
             1,
             u.as_ptr(),
@@ -95,6 +97,7 @@ fn refusals_never_leak_the_secret() {
             std::ptr::null(),
             p.as_ptr(),
             f.as_ptr(),
+            std::ptr::null_mut(),
             buf.as_mut_ptr(),
             512,
         )
@@ -169,7 +172,7 @@ fn through_the_c_abi_against_a_real_sshd() {
     let wrong = c("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     let mut list = vec![0 as c_char; 8192];
     let r = unsafe {
-        ibuilder_sftp_list(
+        ibuilder_sftp_list_cancellable(
             h.as_ptr(),
             port,
             u.as_ptr(),
@@ -178,6 +181,7 @@ fn through_the_c_abi_against_a_real_sshd() {
             std::ptr::null(),
             wrong.as_ptr(),
             folder.as_ptr(),
+            std::ptr::null_mut(),
             list.as_mut_ptr(),
             8192,
         )
@@ -186,7 +190,7 @@ fn through_the_c_abi_against_a_real_sshd() {
     assert!(last_error().contains(&fp));
 
     let n = unsafe {
-        ibuilder_sftp_list(
+        ibuilder_sftp_list_cancellable(
             h.as_ptr(),
             port,
             u.as_ptr(),
@@ -195,6 +199,7 @@ fn through_the_c_abi_against_a_real_sshd() {
             std::ptr::null(),
             pinned.as_ptr(),
             folder.as_ptr(),
+            std::ptr::null_mut(),
             list.as_mut_ptr(),
             8192,
         )

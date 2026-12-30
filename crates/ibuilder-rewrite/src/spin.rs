@@ -13,8 +13,37 @@ use ibuilder_a64::asm;
 use ibuilder_a64::bits::rd32;
 use ibuilder_a64::cs::{self, Ins, OP_IMM, OP_MEM, OP_REG, reg_name};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+
+/// Fast integer hasher for the `i64` address maps and sets in this module (replaces SipHash on
+/// millions of instruction-address lookups without changing iteration-order-independent results).
+#[derive(Default, Clone, Copy)]
+pub struct IntHasher(u64);
+
+impl std::hash::Hasher for IntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+}
+
+type IntBuildHasher = std::hash::BuildHasherDefault<IntHasher>;
+type HashMap<K, V> = std::collections::HashMap<K, V, IntBuildHasher>;
+type HashSet<K> = std::collections::HashSet<K, IntBuildHasher>;
 
 const SPIN_PATHS: i64 = 256;
 const SPIN_STEPS: i64 = 4096;
@@ -202,7 +231,7 @@ impl<'a> SpinCache<'a> {
     pub fn new(img: &'a [u8]) -> SpinCache<'a> {
         SpinCache {
             img,
-            map: HashMap::new(),
+            map: HashMap::default(),
         }
     }
     fn ins(&mut self, a: i64) -> Option<Arc<Ins>> {
@@ -309,6 +338,15 @@ fn plain(x: &Ins, i: usize) -> bool {
 
 /// An exclusive spin lock sequence or a test loop entered at a (see `spin_lock` in patch_nso.py)
 fn spin_lock(c: &mut SpinCache, a: i64) -> Option<Lock> {
+    // Every pattern below starts with `ldxr`/`ldaxr`, `stlr`, or `ldr`/`ldrb`/`ldrh`: all live in
+    // A64's load/store encoding group (`op0 = x1x0`, bit 27 = 1 and bit 25 = 0). Reject everything
+    // else before decoding six instructions into the cache.
+    let o0 = pyoff(c.img, a);
+    if o0.checked_add(4).is_none_or(|e| e > c.img.len())
+        || (rd32(c.img, o0) & 0x0A00_0000) != 0x0800_0000
+    {
+        return None;
+    }
     let l: Vec<Option<Arc<Ins>>> = (0..6).map(|i| c.ins(a + 4 * i)).collect();
     let l0 = l[0].clone()?;
     let all = l.iter().all(|x| x.is_some());
@@ -515,7 +553,7 @@ fn pyoff(img: &[u8], a: i64) -> usize {
 
 /// a back-edge to T can be reached from T without passing a word of SPIN_STOP
 fn spin_quick(img: &[u8], t0: i64, hi: i64) -> bool {
-    let mut seen: HashSet<i64> = HashSet::new();
+    let mut seen: HashSet<i64> = HashSet::default();
     let mut todo = vec![t0];
     while let Some(a) = todo.pop() {
         if seen.contains(&a) || !(t0 <= a && a <= hi) {
@@ -686,9 +724,9 @@ fn spin_region1(
     if rw.data_blocks.iter().any(|&(s, e)| s < hi + 4 && t < e) || !spin_quick(c.img, t, hi) {
         return R1::None;
     }
-    let mut nodes: HashMap<i64, Node> = HashMap::new();
-    let (mut back, mut bad): (BTreeSet<i64>, HashSet<i64>) = (BTreeSet::new(), HashSet::new());
-    let mut inner: HashSet<i64> = HashSet::new();
+    let mut nodes: HashMap<i64, Node> = HashMap::default();
+    let (mut back, mut bad): (BTreeSet<i64>, HashSet<i64>) = (BTreeSet::new(), HashSet::default());
+    let mut inner: HashSet<i64> = HashSet::default();
     let mut todo = vec![t];
     while let Some(a) = todo.pop() {
         if nodes.contains_key(&a) || bad.contains(&a) {
@@ -1008,9 +1046,9 @@ enum Fix {
 fn spin_emit(rw: &mut Rw, g: &Region) -> Res<()> {
     let (t, r, nodes, valid) = (g.t, &g.r, &g.nodes, &g.valid);
     rw.use_area(t);
-    let mut cpy: HashMap<i64, i64> = HashMap::new();
+    let mut cpy: HashMap<i64, i64> = HashMap::default();
     let mut fixes: Vec<(usize, Fix)> = Vec::new();
-    let mut tramp: HashMap<i64, i64> = HashMap::new();
+    let mut tramp: HashMap<i64, i64> = HashMap::default();
     for (i, &a) in r.iter().enumerate() {
         let n = &nodes[&a];
         cpy.insert(a, rw.here());
@@ -1135,7 +1173,8 @@ fn out(rw: &mut Rw, tramp: &mut HashMap<i64, i64>, t: i64) -> Res<i64> {
 }
 
 /// `find_spin_regions()` and `spin_emit` of every region, in address order
-pub fn run(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
+/// `spin_cand`: the (head, back-edge) pairs of the linear scan, sorted
+pub fn run(rw: &mut Rw, spin_cand: Vec<(i64, i64)>) -> Res<()> {
     // spin_touched = set(kinds) | done | observation gate offsets | cut words
     let mut touched: HashSet<i64> = rw.kinds.iter().map(|k| k.0).collect();
     touched.extend(rw.done.iter().copied());
@@ -1148,21 +1187,23 @@ pub fn run(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
             o += 4;
         }
     }
-    let heads: Vec<(i64, Vec<i64>)> = spin_cand.into_iter().collect();
     let regions: Vec<Region> = {
         let img = &rw.img.b[..];
         let ctx = SpinCtx {
             data_blocks: &rw.data_blocks,
             touched: &touched,
         };
-        let found: Vec<Option<Region>> = heads
-            .par_iter()
+        spin_cand
+            .par_chunk_by(|a, b| a.0 == b.0)
             .map_init(
                 || SpinCache::new(img),
-                |c, (t, bes)| spin_region(c, &ctx, *t, bes),
+                |c, loops| {
+                    let bes: Vec<i64> = loops.iter().map(|l| l.1).collect();
+                    spin_region(c, &ctx, loops[0].0, &bes)
+                },
             )
-            .collect();
-        found.into_iter().flatten().collect()
+            .flatten()
+            .collect()
     };
     // spin_regions are found on the unchanged image first: emitting patches back-edges
     rw.spin_sites = regions
@@ -1193,4 +1234,73 @@ pub fn run(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn spin_lock_fast_reject_keeps_every_lock_pattern_and_skips_non_load_store() {
+        // 1) Acq (4 ins): ldxr w0,[x1]; cbnz w0,-4; stxr w2,w3,[x1]; cbnz w2,-12; nop; nop
+        let acq = words_bytes(&[
+            0x885F_7C20, // ldxr w0, [x1]
+            0x35FF_FFE0, // cbnz w0, #0
+            0x8802_7C23, // stxr w2, w3, [x1]
+            0x35FF_FFA2, // cbnz w2, #0
+            0xD503_201F, // nop
+            0xD503_201F, // nop
+        ]);
+        let mut c = SpinCache::new(&acq);
+        let lk = spin_lock(&mut c, 0).expect("ldxr acquire loop must still match");
+        assert_eq!(lk.kind, NK::Acq);
+        assert_eq!(lk.n, 4);
+
+        // 2) stlr wzr,[x1] and stlr xzr,[x1]
+        for stlr in [0x889F_FC3Fu32, 0xC89F_FC3F] {
+            let img = words_bytes(&[stlr]);
+            let mut c = SpinCache::new(&img);
+            let lk = spin_lock(&mut c, 0).expect("stlr release must still match");
+            assert_eq!(lk.kind, NK::Rel);
+            assert_eq!(lk.n, 1);
+        }
+
+        // 3) Test loops: ldr / ldrb / ldrh w0,[x1]; cmp w0,#0; b.ne -8
+        for ld in [0xB940_0020u32, 0x3940_0020, 0x7940_0020] {
+            let img = words_bytes(&[ld, 0x7100_001F, 0x54FF_FFC1]);
+            let mut c = SpinCache::new(&img);
+            let lk = spin_lock(&mut c, 0).expect("ldr/ldrb/ldrh test loop must still match");
+            assert_eq!(lk.kind, NK::Tst);
+            assert_eq!(lk.n, 3);
+        }
+
+        // 4) Non load/store instructions must be rejected without populating the decode cache
+        let non_ls = words_bytes(&[
+            0xD503_201F, // nop
+            0x1100_0400, // add w0, w0, #1
+            0x1400_0000, // b .
+            0x3400_0000, // cbz w0, .
+            0xD503_201F,
+            0xD503_201F,
+        ]);
+        let mut c = SpinCache::new(&non_ls);
+        for off in (0..16).step_by(4) {
+            assert!(spin_lock(&mut c, off).is_none());
+        }
+        assert!(
+            c.map.is_empty(),
+            "fast reject should avoid decoding non-load/store words"
+        );
+
+        // 5) Out-of-bounds offset safely returns None
+        assert!(spin_lock(&mut c, non_ls.len() as i64).is_none());
+    }
 }

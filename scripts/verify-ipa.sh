@@ -11,6 +11,8 @@
 #     executable's load commands (link: false -- dyld must not pull .NET in at launch);
 #   * no .NET / Mono runtime and no managed assembly is in the bundle;
 #   * the signature carries the increased-memory-limit entitlement;
+#   * the data a build reads is in it (HyperBuild.plist, dm/: scripts/bundle-data.sh);
+#   * the licence texts of what it embeds travel with it (Licenses/, scripts/licenses.py);
 #   * when the IPA carries games (SlotGames/), each one has its metadata, and the installer tests
 #     for an existing title id before it copies (a reinstall keeps Documents/, saves included).
 set -euo pipefail
@@ -81,6 +83,33 @@ check "C shim is linked (SPIRV-Cross, zsign, glslang)" \
 check "OpenSSL.framework is embedded" "[ -f \"\$APP/Frameworks/OpenSSL.framework/OpenSSL\" ]"
 
 check "engine host is embedded (host-prebuilt.dylib)" "[ -f \"\$APP/host-prebuilt.dylib\" ]"
+
+# What a build reads in the bundle (scripts/bundle-data.sh, which goes on without them under ALLOW_NO_ENGINE=1): without the shader chain of HyperBuild.plist no shader is translated, without the
+# tables no game has its profile, and the app says neither before a game is built.
+if [ "$KIND" = simulator ] && [ ! -d "$APP/dm/games" ]; then
+  skip "the data a build reads is in it" "no dm/games (ALLOW_NO_ENGINE=1)"
+else
+  check "the data a build reads is in it (HyperBuild.plist, game tables, settings, host hooks)" \
+        "plutil -extract shader_chain raw \"\$APP/HyperBuild.plist\" | grep -Eq '^[0-9a-f]{12}\$' && [ -s \"\$APP/dm/games/settings.tsv\" ] && [ -n \"\$(/usr/bin/find \"\$APP/dm/games\" -name game.tsv -print -quit)\" ] && [ -n \"\$(/usr/bin/find \"\$APP/dm/host\" -name '*.c' -print -quit)\" ]"
+fi
+
+# The licences ask for their text beside what they cover: a component without one, or no list at all, is a failed artifact.
+if LICENCES="$(python3 -I "$ROOT/scripts/licenses.py" check "$APP/Licenses" 2>&1)"; then
+  ok "the licence texts of what it embeds are in it (Licenses/, $(/usr/bin/find "$APP/Licenses" -name '*.txt' | wc -l | tr -d ' ') texts)"
+else
+  bad "the licence texts of what it embeds are in it ($(printf '%s' "$LICENCES" | head -3 | tr '\n' ' '))"
+fi
+
+# The seed lists are published beside the app, not in it: its index must be whole, and none may be left in the bundle (68 MB). A build that keeps them (bundle-data.sh, SEED_LISTS_IN_IPA) has no index.
+if [ ! -d "$APP/dm/games" ]; then
+  skip "the seed lists are out of the app" "no dm/games (ALLOW_NO_ENGINE=1)"
+elif [ ! -f "$APP/dm/games/pso_lists.tsv" ] && [ -n "$(/usr/bin/find "$APP/dm/games" -name 'pso_manifest.tsv*' -print -quit)" ]; then
+  skip "the seed lists are out of the app" "they are in it (SEED_LISTS_IN_IPA=1, or their file is not online): nothing to publish"
+elif LISTS="$(python3 -I "$ROOT/scripts/seed-lists.py" check "$APP/dm/games" 2>&1)"; then
+  ok "the seed lists are out of the app (${LISTS#seed-lists: })"
+else
+  bad "the seed lists are out of the app (${LISTS#seed-lists: })"
+fi
 
 # ---- the games the IPA carries (SlotGames/) --------------------------------------------------
 # Present only when the packaging script was asked for them: an IPA without a slot is not a failure,

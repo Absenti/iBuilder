@@ -2,6 +2,59 @@ import MessageUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Remembers and restores `shader_minify` and `pipelined_metal_prep` across `apple_silicon_turbo` ON/OFF transitions.
+enum TurboToggleLogic {
+    static let prevMinifyKey = "apple_silicon_turbo_prev_minify"
+    static let prevPipelinedKey = "apple_silicon_turbo_prev_pipelined"
+
+    struct State: Equatable {
+        var minify: Bool
+        var pipelinedPrep: Bool
+    }
+
+    struct Transition: Equatable {
+        let next: State
+        let savePrev: State?
+        let clearPrev: Bool
+    }
+
+    static func toggle(to on: Bool, current: State, savedPrev: State?) -> Transition {
+        if on {
+            // Capture the pre-turbo state once on OFF -> ON without overwriting an existing snapshot.
+            return Transition(
+                next: State(minify: true, pipelinedPrep: true),
+                savePrev: savedPrev ?? current,
+                clearPrev: false
+            )
+        }
+        return Transition(
+            next: savedPrev ?? current,
+            savePrev: nil,
+            clearPrev: true
+        )
+    }
+
+    static func loadSaved(defaults: UserDefaults = .standard) -> State? {
+        guard defaults.object(forKey: prevMinifyKey) != nil || defaults.object(forKey: prevPipelinedKey) != nil else {
+            return nil
+        }
+        return State(
+            minify: defaults.bool(forKey: prevMinifyKey),
+            pipelinedPrep: defaults.bool(forKey: prevPipelinedKey)
+        )
+    }
+
+    static func savePrev(_ state: State, defaults: UserDefaults = .standard) {
+        defaults.set(state.minify, forKey: prevMinifyKey)
+        defaults.set(state.pipelinedPrep, forKey: prevPipelinedKey)
+    }
+
+    static func clearPrev(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: prevMinifyKey)
+        defaults.removeObject(forKey: prevPipelinedKey)
+    }
+}
+
 /// Réglages tab, in the reference app's order: four tiles, the storage bar, the BUILD group, SOURCES,
 /// DIAGNOSTICS, a footer.  Everything the previous Réglages held (storage, signature, profils en ligne, the
 /// Memoryless card, the saves, the certificate import) is the « Avancé » row.
@@ -34,6 +87,8 @@ struct SettingsHome: View {
     @State private var singleFileCas = AppSettings.bool("shader_single_file_cas", default: true)
     @State private var airEmit = AppSettings.bool("shader_air_emit", default: true)
     @State private var autoShaderPrep = AppSettings.bool("auto_shader_prep", default: true)
+    @State private var buildPrebuildPipelines = AppSettings.bool(PipelinePrebuildLogic.settingKey, default: PipelinePrebuildLogic.defaultEnabled)
+    @State private var pipelinePrepareMode = PipelinePrebuildLogic.prepareMode(raw: AppSettings.string(PipelinePrebuildLogic.prepareModeKey))
     @State private var appleTurbo = AppSettings.bool("apple_silicon_turbo", default: false)
     @State private var mirrorEnabled = AppSettings.bool("shader_pack_mirror_enabled", default: false)
     @State private var mirrorURL = AppSettings.string("shader_pack_mirror_url") ?? ""
@@ -41,6 +96,21 @@ struct SettingsHome: View {
     @State private var shaderSyncSourceId = AppSettings.string(ShaderPackSyncLogic.settingKey) ?? ""
     @State private var buildAdvancedOpen = false
     @State private var buildExperimentalOpen = false
+    @State private var playPrefsOpen = false
+    @State private var playAudioMute = AppSettings.string(GlobalPlayPrefsLogic.audioMuteKey) == "1"
+    @State private var playAudioMix = AppSettings.string(GlobalPlayPrefsLogic.audioMixKey) == "1"
+    @State private var playAudioChannels = GlobalPlayPrefsLogic.audioChannels(global: AppSettings.string) ?? "2"
+    @State private var playShowFps = InGameLiveBridge.effectiveGlobalShowFps()
+    @State private var playTouchHaptics = GlobalPlayPrefsLogic.touchHaptics(global: AppSettings.string) ?? true
+    @State private var playMenuButton = AppSettings.string(GlobalPlayPrefsLogic.menuButtonKey) ?? "dim"
+    @State private var playPadLetters = AppSettings.string(GlobalPlayPrefsLogic.padLettersKey) == "1"
+    @State private var playPressToJoin = AppSettings.string(GlobalPlayPrefsLogic.padPressToJoinKey) == "1"
+    @State private var playStickDeadzone = MergedSettings.StickDeadzoneMode.normalize(AppSettings.string(GlobalPlayPrefsLogic.stickDeadzoneKey)).rawValue
+    @State private var playSw2Controllers = AppSettings.string(GlobalPlayPrefsLogic.sw2ControllersKey) == "1"
+    @State private var playSw2Motion = AppSettings.string(GlobalPlayPrefsLogic.sw2MotionKey) != "0"
+    @State private var playSw2MotionSide = AppSettings.string(GlobalPlayPrefsLogic.sw2MotionSideKey) ?? "R"
+    @State private var playPadBack = AppSettings.string(GlobalPlayPrefsLogic.padBackKey) ?? "auto"
+    @State private var playVirtualNmouse = AppSettings.string(GlobalPlayPrefsLogic.virtualNmouseKey) != "0"
     @State private var notify = UIPrefs.notifyOnBuildEnd
     @State private var impactBadges = AppSettings.bool("perf_impact_badges", default: true)
     @State private var quitClosesApp = UIPrefs.quitClosesApp
@@ -57,7 +127,7 @@ struct SettingsHome: View {
     @State private var shareURL: URL?
     @State private var airMailPayload: AirReportStore.Payload?
     @State private var buildingAirReport = false
-    @State private var note = ""
+    @State private var note: (text: String, ok: Bool)?
     @State private var notifyDenied = false
     @State private var logsMessage: String?
     /// what is typed in the search field: the matching rows of the whole screen, in one list
@@ -85,13 +155,14 @@ struct SettingsHome: View {
                     } else {
                         AnyView(tiles)
                         AnyView(storageCard)
+                        AnyView(playPrefsGroup)
                         AnyView(buildGroup)
                         AnyView(sourcesCard)
                         AnyView(diagnostics)
                     }
                     Text("Tes propres jeux et clés uniquement. Rien n'est inclus ni envoyé, sauf les sources NAS/iCloud que tu actives.")
                         .font(Theme.body(12)).foregroundStyle(Theme.dim)
-                    if !note.isEmpty { Text(note).font(Theme.body(12)).foregroundStyle(Theme.ok) }
+                    if let note { Text(note.text).font(Theme.body(12)).foregroundStyle(note.ok ? Theme.ok : Theme.warn) }
                 }
                 .padding(.horizontal, Theme.inset).padding(.top, 8).padding(.bottom, 24)
                 .frame(maxWidth: 700).frame(maxWidth: .infinity)
@@ -113,6 +184,7 @@ struct SettingsHome: View {
                     case "stockage": StoragePage()
                     case "labo": EngineLabView()
                     case "pourquoi": WhyView()
+                    case "licences": LicensesPage()
                     default: EmptyView()
                     }
                 }
@@ -126,9 +198,9 @@ struct SettingsHome: View {
         }
         .onChange(of: isActive) { _, active in if active { reload() } }
         .onChange(of: showAdvanced) { _, shown in if !shown { advancedSection = nil; if isActive { reload() } } }
-        .onChange(of: optimizeRequest.pending, initial: true) { _, asked in if asked { showAdvanced = true } }
+        .onChange(of: optimizeRequest.pending, initial: true) { _, asked in if asked { openAdvanced("stockage") } }
         .onChange(of: chain.runEndCount) { _, _ in if isActive { reload() } }
-        .onChange(of: library.freeBytes) { _, _ in if isActive { reload() } }
+        .onChange(of: library.refreshCount) { _, _ in if isActive { reload(measureFree: false) } }
         .onChange(of: sources.sources) { _, _ in validateAutoSaveTarget() }
         .onChange(of: shelf.settingsPage) { _, p in if let p { page = p; shelf.settingsPage = nil } }
         .task { if let p = shelf.settingsPage { page = p; shelf.settingsPage = nil } }
@@ -141,18 +213,30 @@ struct SettingsHome: View {
             Button("Vider", role: .destructive) {
                 // the state may have changed while the confirmation was up
                 guard !busy else {
-                    note = String(localized: "Un build, un jeu ou une préparation de shaders est en cours : rien n'est vidé.")
+                    note = (String(localized: "Un build, un jeu ou une préparation de shaders est en cours : rien n'est vidé."), false)
                     return
                 }
                 // off the main thread, the size shown on the tile (not walked again)
-                Task { let n = await Storage.clearShaderCache(bytes: shaderCache); note = String(localized: "Cache libéré : \(byteText(n))"); reload() }
+                Task {
+                    let r = await Storage.clearShaderCacheOutcome(bytes: shaderCache)
+                    note = r.error.map { (String(localized: "Suppression impossible : \($0)"), false) } ?? (String(localized: "Cache libéré : \(byteText(r.freed))"), true)
+                    reload()
+                }
             }
             Button("Annuler", role: .cancel) {}
-        } message: { Text("Libère \(byteText(shaderCache)). Les jeux déjà construits gardent leurs shaders ; les prochains builds retraduisent chaque shader.") }
+        } message: { Text(clearCacheMessage) }
         .alert("Remontrer les jeux masqués ?", isPresented: $confirmShow) {
             Button("Les remontrer") { shelf.showHidden() }
             Button("Annuler", role: .cancel) {}
         }
+    }
+
+    private var clearCacheMessage: String {
+        let base = String(localized: "Libère \(byteText(shaderCache)). Les jeux déjà construits gardent leurs shaders ; les prochains builds retraduisent chaque shader.")
+        if let warning = Storage.shaderCachePausedWarning {
+            return base + "\n\n" + warning
+        }
+        return base
     }
 
     /// Same rule as the storage page (G-1.27): a build, a game or a shader preparation reads the shader cache, so it is not emptied under them.
@@ -169,13 +253,14 @@ struct SettingsHome: View {
                  library.keysPresent ? String(localized: "prod.keys, sur cet \(DeviceCompat.deviceWord) seulement") : String(localized: "Touche pour importer ton prod.keys")) { page = "cles" }
             let _ = identityGeneration
             let profileWarn = SigningInspector.current.isExpired || SigningInspector.current.isExpiringSoon
-            let certEval = CertTeamCheck.evaluate(identityPresent: identity == 1, metadata: CertTeamCheck.loadMetadata())
+            let certEval = CertTeamCheck.evaluate(identityPresent: identity == 1, metadata: CertTeamCheck.loadMetadata(), inProfile: CertProfileCheck.current)
             let certTone: Color = (certEval.health.isProblem || profileWarn) ? Theme.warn : (certEval.health.isHealthy ? Theme.ok : Theme.muted)
             let certValue: String = {
                 guard identity == 1 else { return identityText }
                 switch certEval.health {
                 case .expired: return String(localized: "Expiré")
                 case .wrongTeam: return String(localized: "Mauvaise équipe")
+                case .notInProfile: return String(localized: "Pas celui de l'app")
                 case .distribution: return String(localized: "Distribution")
                 case .valid, .presentUnknown, .missing: return identityText
                 }
@@ -221,14 +306,7 @@ struct SettingsHome: View {
                 Text(verbatim: note).font(Theme.body(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
             .padding(14).frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Theme.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(tone.opacity(0.24), lineWidth: 1)
-                    )
-            )
+            .cardSurface(border: tone.opacity(0.24))
         }
         .buttonStyle(.plain)
     }
@@ -236,7 +314,7 @@ struct SettingsHome: View {
     // MARK: Storage
 
     struct StorageBar {
-        var games: Int64 = 0, builds: Int64 = 0, shaders: Int64 = 0, apps: Int64 = 0, free: Int64 = 0, total: Int64 = 0
+        var games: Int64 = 0, builds: Int64 = 0, shaders: Int64 = 0, apps: Int64 = 0, total: Int64 = 0
     }
 
     private var storageCard: some View {
@@ -246,7 +324,7 @@ struct SettingsHome: View {
                     Text("Stockage").font(Theme.body(13, .semibold)).foregroundStyle(Theme.text)
                     Spacer()
                     HStack(spacing: 4) {
-                        Text(storage.total > 0 ? "\(byteText(storage.free)) libres sur \(byteText(storage.total))" : "\(byteText(library.freeBytes)) libres")
+                        Text(storage.total > 0 ? "\(byteText(max(0, library.freeBytes))) libres sur \(byteText(storage.total))" : "\(byteText(library.freeBytes)) libres")
                             .font(Theme.body(12, .semibold)).foregroundStyle(Theme.muted)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
@@ -256,7 +334,7 @@ struct SettingsHome: View {
                 GeometryReader { g in
                     let total = Double(max(storage.total, 1))
                     let parts: [(Int64, Color)] = [(storage.games, Theme.accent), (storage.builds, Theme.ok), (storage.shaders, Theme.text.opacity(0.6)),
-                                                   (storage.apps, Theme.text.opacity(0.34)), (storage.free, Color.white.opacity(0.16))]
+                                                   (storage.apps, Theme.text.opacity(0.34)), (max(0, library.freeBytes), Color.white.opacity(0.16))]
                     HStack(spacing: 2) {
                         ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
                             if p.0 > 0 { RoundedRectangle(cornerRadius: 2).fill(p.1).frame(width: max(3, g.size.width * Double(p.0) / total)) }
@@ -268,10 +346,139 @@ struct SettingsHome: View {
                 FlowLegend(items: [(String(localized: "Jeux"), byteText(storage.games), Theme.accent), (String(localized: "Builds"), byteText(storage.builds), Theme.ok),
                                    (String(localized: "Shaders"), byteText(storage.shaders), Theme.text.opacity(0.6))]
                            + (storage.apps > 0 ? [(String(localized: "Exports"), byteText(storage.apps), Theme.text.opacity(0.34))] : [])
-                           + [(String(localized: "Libre"), byteText(storage.free), Color.white.opacity(0.4))])
+                           + [(String(localized: "Libre"), byteText(max(0, library.freeBytes)), Color.white.opacity(0.4))])
             })
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: Play prefs (device-wide Audio, HUD & Controllers)
+
+    private var playPrefsGroup: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel(title: "Jeu, audio & manettes")
+            GroupCard {
+                DisclosureHeader(
+                    title: "Audio, affichage & manettes",
+                    subtitle: "Son, compteur fps, retour tactile, manettes physiques et Switch 2",
+                    open: $playPrefsOpen
+                )
+                .accessibilityIdentifier("settings-play-prefs")
+                if playPrefsOpen {
+                    Hairline()
+                    playPrefsRows
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var playPrefsRows: some View {
+        switchRow("Couper le son des jeux", "Lance les jeux en mode muet.", $playAudioMute) {
+            AppSettings.set(GlobalPlayPrefsLogic.audioMuteKey, string: $0 ? "1" : "0")
+        }
+        separator
+        switchRow("Mixer avec les autres apps", "Laisse jouer la musique ou les podcasts en fond avec le son du jeu.", $playAudioMix) {
+            AppSettings.set(GlobalPlayPrefsLogic.audioMixKey, string: $0 ? "1" : "0")
+        }
+        separator
+        found("Audio surround 5.1", "Stéréo par défaut, ou 5.1 (6 canaux) sur sortie HDMI ou AirPlay compatible.") {
+            Segmented(
+                label: "Audio surround 5.1",
+                caption: "Stéréo par défaut, ou 5.1 (6 canaux) sur sortie HDMI ou AirPlay compatible.",
+                options: [("2", "Stéréo"), ("auto", "5.1 auto")],
+                selection: Binding(
+                    get: { playAudioChannels == "auto" ? "auto" : "2" },
+                    set: { playAudioChannels = $0; AppSettings.set(GlobalPlayPrefsLogic.audioChannelsKey, string: $0) }
+                )
+            )
+            .padding(.horizontal, 16).padding(.vertical, 12)
+        }
+        separator
+        switchRow("Afficher les images par seconde", "Affiche le compteur de fps en haut de l'écran pendant la partie. Modifiable aussi dans le menu en jeu.", $playShowFps) { on in
+            AppSettings.set(GlobalPlayPrefsLogic.showFpsKey, string: on ? "1" : "0")
+            UserDefaults.standard.set(on, forKey: "DMShowFPS")
+            GameSettingsFile.clearRowAcrossGames(key: "show_fps")
+        }
+        separator
+        switchRow("Retour tactile", "Un léger tap quand tu appuies sur un bouton à l'écran.", $playTouchHaptics) { on in
+            AppSettings.set(GlobalPlayPrefsLogic.touchHapticsKey, string: on ? "1" : "0")
+            GameSettingsFile.clearRowAcrossGames(key: "DM_TOUCH_HAPTICS")
+        }
+        separator
+        found("Bouton menu en jeu", "Le bouton de menu pendant la partie : atténué, invisible jusqu'au toucher, ou caché.") {
+            Segmented(
+                label: "Bouton menu en jeu",
+                caption: "Le bouton de menu pendant la partie : atténué, invisible jusqu'au toucher, ou caché.",
+                options: [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")],
+                selection: Binding(
+                    get: { playMenuButton },
+                    set: { playMenuButton = $0; AppSettings.set(GlobalPlayPrefsLogic.menuButtonKey, string: $0) }
+                )
+            )
+            .padding(.horizontal, 16).padding(.vertical, 12)
+        }
+        separator
+        switchRow("Boutons par lettre", "Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). Désactivé : ils gardent leur place.", $playPadLetters) {
+            AppSettings.set(GlobalPlayPrefsLogic.padLettersKey, string: $0 ? "1" : "0")
+        }
+        separator
+        switchRow("Appuyer pour rejoindre", "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un bouton, au lieu de prendre un numéro dès sa connexion.", $playPressToJoin) {
+            AppSettings.set(GlobalPlayPrefsLogic.padPressToJoinKey, string: $0 ? "1" : "0")
+        }
+        separator
+        found("Zone morte des sticks", "Appliquée aux deux sticks d'une manette physique si un stick dérive au repos.", names: ["deadzone", "stick"]) {
+            Segmented(
+                label: "Zone morte des sticks",
+                caption: "Appliquée aux deux sticks d'une manette physique si un stick dérive au repos.",
+                options: [("default", "Auto"), ("5", "5 %"), ("10", "10 %"), ("15", "15 %"), ("20", "20 %"), ("30", "30 %")],
+                selection: Binding(
+                    get: { playStickDeadzone },
+                    set: { playStickDeadzone = $0; AppSettings.set(GlobalPlayPrefsLogic.stickDeadzoneKey, string: $0) }
+                )
+            )
+            .padding(.horizontal, 16).padding(.vertical, 12)
+        }
+        separator
+        switchRow("Manettes Switch 2", "Active les Joy-Con 2 et la Pro Controller 2 en Bluetooth. Maintiens Sync pendant le jeu pour jumeler.", $playSw2Controllers) {
+            AppSettings.set(GlobalPlayPrefsLogic.sw2ControllersKey, string: $0 ? "1" : "0")
+        }
+        if playSw2Controllers || searching {
+            separator
+            switchRow("Mouvement Switch 2", "Transmet le gyroscope des manettes Switch 2.", $playSw2Motion) {
+                AppSettings.set(GlobalPlayPrefsLogic.sw2MotionKey, string: $0 ? "1" : "0")
+            }
+            separator
+            found("Côté mouvement Joy-Con 2", "Joy-Con 2 utilisé pour le capteur de mouvement d'une paire.") {
+                Segmented(
+                    label: "Côté mouvement Joy-Con 2",
+                    caption: "Joy-Con 2 utilisé pour le capteur de mouvement d'une paire.",
+                    options: [("R", "Droit"), ("L", "Gauche")],
+                    selection: Binding(
+                        get: { playSw2MotionSide },
+                        set: { playSw2MotionSide = $0; AppSettings.set(GlobalPlayPrefsLogic.sw2MotionSideKey, string: $0) }
+                    )
+                )
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+            separator
+            found("Boutons arrière GL / GR", "Manettes Switch 2 : ce que font les deux boutons à l'arrière.") {
+                Segmented(
+                    label: "Boutons arrière GL / GR",
+                    caption: "Manettes Switch 2 : ce que font les deux boutons à l'arrière.",
+                    options: [("auto", "Aucun"), ("zlzr", "ZL / ZR"), ("lr", "L / R"), ("l3r3", "L3 / R3")],
+                    selection: Binding(
+                        get: { playPadBack },
+                        set: { playPadBack = $0; AppSettings.set(GlobalPlayPrefsLogic.padBackKey, string: $0) }
+                    )
+                )
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+        }
+        // Engine enables DM_VIRTUAL_NMOUSE independently of DM_SW2 (hle_hid.c).
+        separator
+        switchRow("Souris virtuelle Switch 2", "Émule la souris Joy-Con 2 via le tactile ou un pointeur quand le jeu la demande.", $playVirtualNmouse) {
+            AppSettings.set(GlobalPlayPrefsLogic.virtualNmouseKey, string: $0 ? "1" : "0")
+        }
     }
 
     // MARK: Build group
@@ -346,6 +553,34 @@ struct SettingsHome: View {
         separator
         switchRow("Préparer les shaders .metal après le build", "Si le compilateur AIR n'a pas pu tout couvrir, prépare automatiquement le reliquat .metal en arrière-plan dès la fin du build.", $autoShaderPrep) { AppSettings.set("auto_shader_prep", bool: $0) }
         separator
+        found("Préparation des pipelines", "« Base » prépare le début du jeu : démarre vite, avec de possibles saccades dans un endroit nouveau. « Rien » lance tout de suite et prépare en jeu. « Tout » prépare toutes les listes : long la première fois (plusieurs minutes sur un gros jeu), puis plus fluide.") {
+            VStack(alignment: .leading, spacing: 6) {
+                Segmented(label: "Préparation des pipelines",
+                          caption: "« Base » prépare le début du jeu : démarre vite, avec de possibles saccades dans un endroit nouveau. « Rien » lance tout de suite et prépare en jeu. « Tout » prépare toutes les listes : long la première fois (plusieurs minutes sur un gros jeu), puis plus fluide.",
+                          options: [("none", "Rien"), ("base", "Base"), ("all", "Tout")],
+                          selection: Binding(
+                              get: { pipelinePrepareMode.rawValue },
+                              set: { raw in
+                                  let mode = PipelinePrebuildLogic.prepareMode(raw: raw)
+                                  pipelinePrepareMode = mode
+                                  AppSettings.set(PipelinePrebuildLogic.prepareModeKey, string: mode.rawValue)
+                              }
+                          ))
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+        }
+        separator
+        switchRow(
+            "Préparer les pipelines à la fin du build",
+            "Prépare les pipelines selon le choix « Préparation des pipelines » juste après la traduction des shaders, au lieu du premier lancement. Désactivé quand « Préparation des pipelines » est sur « Rien ». Il faut fermer puis rouvrir l'app avant de jouer. Une seule préparation par ouverture de l'app : les autres builds se préparent au premier lancement.",
+            Binding(
+                get: { PipelinePrebuildLogic.effectivePostBuildEnabled(settingEnabled: buildPrebuildPipelines, prepareMode: pipelinePrepareMode) },
+                set: { buildPrebuildPipelines = $0 }
+            )
+        ) { AppSettings.set(PipelinePrebuildLogic.settingKey, bool: $0) }
+        .disabled(pipelinePrepareMode == .none)
+        .opacity(pipelinePrepareMode == .none ? 0.55 : 1)
+        separator
         switchRow("Garder le cache de traduction", "Un rebuild réutilise les shaders déjà traduits au lieu de tout retraduire (Ocarina sur Mac : 1 042 s → 41 s). Occupe jusqu'à 4 Go, les plus anciens sont retirés d'abord. Désactivé, il est quand même gardé si « Shaders construits avant le premier lancement » n'est pas sur « Tous ».", $keepCache) { AppSettings.set("shader_cache_keep", bool: $0) }
         separator
         found("Shaders construits avant le premier lancement", "« Tous » prépare tout le jeu : le build est plus long et prend plus de place. « Essentiels » va plus vite : les autres shaders sont traduits pendant la partie, avec de courtes pauses, et le build d'après complète la bibliothèque. S'applique au prochain build.") {
@@ -385,27 +620,20 @@ struct SettingsHome: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
         }
+        if SeedLists.store != nil {
+            separator
+            found("Listes de départ", SeedListsRow.caption, "Tout télécharger pour jouer hors ligne") { SeedListsRow() }
+        }
         separator
         if !searching {
-            Button { withAnimation(.easeInOut(duration: 0.2)) { buildAdvancedOpen.toggle() } } label: {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Options avancées du build").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
-                        Text("Chauffe, taille des shaders, cache et miroir").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: buildAdvancedOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("settings-build-advanced")
+            DisclosureHeader(title: "Options avancées du build", subtitle: "Chauffe, taille des shaders, cache et miroir", open: $buildAdvancedOpen)
+                .accessibilityIdentifier("settings-build-advanced")
         }
         if buildAdvancedOpen || searching {
             separator
             switchRow("Gouverneur thermique", "Ralentit le build dès que l'\(DeviceCompat.deviceWord) chauffe (moins de tâches, petites pauses) au lieu de rester à pleine vitesse. Activé ou non, le build attend si l'\(DeviceCompat.deviceWord) devient critique. S'applique au prochain build.", $adaptiveThermal) { AppSettings.set("adaptive_thermal", bool: $0) }
             separator
-            switchRow("Barre de diagnostic en jeu", "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut. En jeu : le petit bouton en haut de l'écran, « Image », puis « Compteur à l'écran » choisit entre rien, FPS et cette barre.", $gameHUD) { AppSettings.set("game_hud", bool: $0) }
+            switchRow("Barre de diagnostic en jeu", "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut.", $gameHUD) { AppSettings.set("game_hud", bool: $0) }
             separator
             // the shared ranges of identical files are not part of this: every build makes them (`shaderpack::lib_dedup_wanted`), and unlike this they translate nothing again
             switchRow("Réduire la taille des shaders", "Allège le code des shaders : plus de shaders tiennent dans le cache de Metal. S'applique au prochain build, qui traduit de nouveau tous les shaders.", $minify) { AppSettings.set("shader_minify", bool: $0) }
@@ -418,19 +646,8 @@ struct SettingsHome: View {
         }
         separator
         if !searching {
-            Button { withAnimation(.easeInOut(duration: 0.2)) { buildExperimentalOpen.toggle() } } label: {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Expérimental (build)").font(Theme.display(16, .medium)).foregroundStyle(Theme.warn)
-                        Text("Turbo Apple Silicon, traducteur optimisé").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: buildExperimentalOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("settings-build-experimental")
+            DisclosureHeader(title: "Expérimental (build)", subtitle: "Turbo Apple Silicon, traducteur optimisé", tint: Theme.warn, open: $buildExperimentalOpen)
+                .accessibilityIdentifier("settings-build-experimental")
         }
         if buildExperimentalOpen || searching {
             separator
@@ -443,12 +660,21 @@ struct SettingsHome: View {
             separator
             switchRow("Turbo Apple Silicon (expérimental)", "Réécrit les boucles atomiques et active aussi la réduction des shaders et la pré-compilation Metal en parallèle. Gain non mesuré. S'applique au prochain build.", $appleTurbo) { on in
                 AppSettings.set("apple_silicon_turbo", bool: on)
-                if on {
-                    minify = true
-                    pipelinedPrep = true
-                    AppSettings.set("shader_minify", bool: true)
-                    AppSettings.set("pipelined_metal_prep", bool: true)
+                let transition = TurboToggleLogic.toggle(
+                    to: on,
+                    current: TurboToggleLogic.State(minify: minify, pipelinedPrep: pipelinedPrep),
+                    savedPrev: TurboToggleLogic.loadSaved()
+                )
+                if let prev = transition.savePrev {
+                    TurboToggleLogic.savePrev(prev)
                 }
+                if transition.clearPrev {
+                    TurboToggleLogic.clearPrev()
+                }
+                minify = transition.next.minify
+                pipelinedPrep = transition.next.pipelinedPrep
+                AppSettings.set("shader_minify", bool: transition.next.minify)
+                AppSettings.set("pipelined_metal_prep", bool: transition.next.pipelinedPrep)
             }
             separator
             switchRow("Traducteur optimisé (expérimental)", "Shaders plus petits et plus rapides, mais un jeu construit avec peut avoir des erreurs graphiques. S'applique au prochain build ; coupe-le et reconstruis si un jeu est abîmé.", $optimized) { AppSettings.set("xlate_optimized", bool: $0) }
@@ -517,6 +743,15 @@ struct SettingsHome: View {
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.ground))
                     .onSubmit { AppSettings.set("shader_pack_mirror_url", string: mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)) }
                     .onChange(of: mirrorURL) { _, v in AppSettings.set("shader_pack_mirror_url", string: v.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                let chain = FrameworkCheck.appShaderChain
+                let rawBase = mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let basePrefix = rawBase.isEmpty ? "https://exemple.local/shaders" : (rawBase.hasSuffix("/") ? String(rawBase.dropLast()) : rawBase)
+                let expectedPath = "\(basePrefix)/\(chain.isEmpty ? "<chain>" : chain)/<id>.shaders.tar"
+                Text("Chemin attendu sur le serveur : \(expectedPath) (avec .sha256)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.muted)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)
@@ -583,6 +818,7 @@ struct SettingsHome: View {
                     place("Adressage étendu", nil, "gauge.with.dots.needle.67percent") { page = "cles" }
                     place("Stockage", "Optimiser le stockage", "internaldrive") { page = "stockage" }
                 }
+                playPrefsRows
                 buildRows
                 sourceRows
                 diagnosticRows
@@ -594,6 +830,7 @@ struct SettingsHome: View {
                     place("Profils en ligne", nil, "arrow.down.circle") { openAdvanced("profils") }
                     place("Packs de profils", "hors ligne · signés", "shippingbox") { openAdvanced("packs") }
                     place("Moteur", "mise à jour sans IPA", "cpu") { openAdvanced("moteur") }
+                    place("Lecteurs de formats", "hors ligne · signés", "doc.text.magnifyingglass") { openAdvanced("lecteurs") }
                     place("Accélérateurs", "ce que le moteur lit", "bolt") { openAdvanced("accel") }
                     place("Signature", nil, "signature") { openAdvanced("signature") }
                     place("Dossier Games", "dépôt direct", "folder") { openAdvanced("games") }
@@ -642,75 +879,59 @@ struct SettingsHome: View {
         if !UploadStore.shared.targets.isEmpty || !autoSaveSourceId.isEmpty {
             separator
             found("Sauvegarde auto des parties", "Envoie les nouvelles copies de sauvegarde vers ta NAS ou un dossier.") {
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Theme.muted)
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Sauvegarde auto des parties").font(Theme.body(15, .medium)).foregroundStyle(Theme.text)
-                        Text("Envoie les nouvelles copies de sauvegarde vers ta NAS ou un dossier.")
-                            .font(Theme.body(12)).foregroundStyle(Theme.muted)
-                    }
-                    Spacer(minLength: 8)
-                    Picker("", selection: $autoSaveSourceId) {
-                        Text("Désactivé").tag("")
-                        ForEach(UploadStore.shared.targets) { t in
-                            Text(verbatim: t.name).tag(t.id)
-                        }
-                        // a chosen source that is unusable for now (host key forgotten, password missing…) stays chosen: it is shown, not erased
-                        if !autoSaveSourceId.isEmpty, !UploadStore.shared.targets.contains(where: { $0.id == autoSaveSourceId }),
-                           let unusable = sources.sources.first(where: { $0.id == autoSaveSourceId }) {
-                            Text("\(unusable.name) (indisponible)").tag(unusable.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                    .onChange(of: autoSaveSourceId) { _, value in
-                        AppSettings.set(AutoSaveSync.sourceKey, string: value)
-                    }
+                sourcePicker("Sauvegarde auto des parties", caption: Text("Envoie les nouvelles copies de sauvegarde vers ta NAS ou un dossier."),
+                             symbol: "arrow.triangle.2.circlepath.icloud", targets: UploadStore.shared.targets, selection: $autoSaveSourceId) { value in
+                    AppSettings.set(AutoSaveSync.sourceKey, string: value)
                 }
-                .padding(.horizontal, 16).padding(.vertical, 11)
             }
         }
         let nasTargets = UploadStore.shared.targets.filter { $0.kind == .sftp }
         if !nasTargets.isEmpty || !shaderSyncSourceId.isEmpty {
             separator
             found("Synchroniser les packs de shaders sur le NAS") {
-                HStack(spacing: 10) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Theme.muted)
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Synchroniser les packs de shaders sur le NAS").font(Theme.body(15, .medium)).foregroundStyle(Theme.text)
-                        Text("Envoie le pack de shaders de chaque jeu construit vers ta NAS, et le récupère avant de traduire les shaders sur un autre appareil ou après une réinstallation.")
-                            .font(Theme.body(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    Picker("", selection: $shaderSyncSourceId) {
-                        Text("Désactivé").tag("")
-                        ForEach(nasTargets) { t in
-                            Text(verbatim: t.name).tag(t.id)
-                        }
-                        if !shaderSyncSourceId.isEmpty, !nasTargets.contains(where: { $0.id == shaderSyncSourceId }),
-                           let unusable = sources.sources.first(where: { $0.id == shaderSyncSourceId }) {
-                            Text("\(unusable.name) (indisponible)").tag(unusable.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                    .onChange(of: shaderSyncSourceId) { _, value in
-                        AppSettings.set(ShaderPackSyncLogic.settingKey, string: value)
-                        if !value.isEmpty, AppSettings.string("shader_cache_keep") == nil {
-                            keepCache = true
-                            AppSettings.set("shader_cache_keep", bool: true)
-                        }
+                sourcePicker("Synchroniser les packs de shaders sur le NAS",
+                             caption: Text("Envoie le pack de shaders de chaque jeu construit vers ta NAS, et le récupère avant de traduire les shaders sur un autre appareil ou après une réinstallation.")
+                                 .fixedSize(horizontal: false, vertical: true),
+                             symbol: "cpu", targets: nasTargets, selection: $shaderSyncSourceId) { value in
+                    AppSettings.set(ShaderPackSyncLogic.settingKey, string: value)
+                    if !value.isEmpty, AppSettings.string("shader_cache_keep") == nil {
+                        keepCache = true
+                        AppSettings.set("shader_cache_keep", bool: true)
                     }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 11)
             }
         }
+    }
+
+    /// A row that picks the source something is sent to, or none.
+    private func sourcePicker(_ title: LocalizedStringKey, caption: some View, symbol: String, targets: [GameSource], selection: Binding<String>,
+                              changed: @escaping (String) -> Void) -> some View {
+        let chosen = selection.wrappedValue
+        return HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Theme.body(15, .medium)).foregroundStyle(Theme.text)
+                caption.font(Theme.body(12)).foregroundStyle(Theme.muted)
+            }
+            Spacer(minLength: 8)
+            Picker("", selection: selection) {
+                Text("Désactivé").tag("")
+                ForEach(targets) { t in
+                    Text(verbatim: t.name).tag(t.id)
+                }
+                // a chosen source that is unusable for now (host key forgotten, password missing…) stays chosen: it is shown, not erased
+                if !chosen.isEmpty, !targets.contains(where: { $0.id == chosen }), let unusable = sources.sources.first(where: { $0.id == chosen }) {
+                    Text("\(unusable.name) (indisponible)").tag(unusable.id)
+                }
+            }
+            .labelsHidden()
+            .tint(Theme.accent)
+            .onChange(of: chosen) { _, value in changed(value) }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 11)
     }
 
     // MARK: Diagnostics
@@ -727,6 +948,12 @@ struct SettingsHome: View {
         separator
         found("Cet \(DeviceCompat.deviceWord)", "clés, certificat, mémoire") {
             Button { page = "cles" } label: { ListRow(title: "Cet \(DeviceCompat.deviceWord)", value: "clés, certificat, mémoire", symbol: DeviceCompat.deviceSymbol) }.buttonStyle(.plain)
+        }
+        separator
+        found("Assistant de démarrage", "clés, certificat, mémoire, premier jeu") {
+            Button { WelcomeRequest.shared.asked = true } label: { ListRow(title: "Assistant de démarrage", value: "clés, certificat, mémoire, premier jeu", symbol: "list.bullet.clipboard") }
+                .buttonStyle(.plain).disabled(chain.running).opacity(chain.running ? 0.45 : 1)
+                .accessibilityIdentifier("settings-welcome")
         }
         separator
         found("Logs") {
@@ -760,6 +987,11 @@ struct SettingsHome: View {
         separator
         found("Labo moteur", "fonctions exportées, réglages en jeu") {
             Button { page = "labo" } label: { ListRow(title: "Labo moteur", value: "fonctions exportées, réglages en jeu", symbol: "cpu") }.buttonStyle(.plain)
+        }
+        separator
+        found("Licences", "ce que l'app embarque", names: LicensesPage.searchNames) {
+            Button { page = "licences" } label: { ListRow(title: "Licences", value: "ce que l'app embarque", symbol: "doc.plaintext") }.buttonStyle(.plain)
+                .accessibilityIdentifier("settings-licenses")
         }
         separator
         found("Diagnostics cachés") { ListRow(title: "Diagnostics cachés", value: "dossier .diag de l'app", chevron: false) }
@@ -805,16 +1037,21 @@ struct SettingsHome: View {
         AppSettings.set("adaptive_thermal", bool: true)
         AppSettings.set("shader_air_emit", bool: true)
         AppSettings.set("auto_shader_prep", bool: true)
+        buildPrebuildPipelines = PipelinePrebuildLogic.defaultEnabled
+        AppSettings.set(PipelinePrebuildLogic.settingKey, bool: PipelinePrebuildLogic.defaultEnabled)
+        pipelinePrepareMode = PipelinePrebuildLogic.defaultPrepareMode
+        AppSettings.set(PipelinePrebuildLogic.prepareModeKey, string: PipelinePrebuildLogic.defaultPrepareMode.rawValue)
         AppSettings.set("shader_single_file_cas", bool: true)
         AppSettings.set("shader_minify", bool: false)
         AppSettings.set("pipelined_metal_prep", bool: false)
         AppSettings.set("apple_silicon_turbo", bool: false)
+        TurboToggleLogic.clearPrev()
         AppSettings.set("xlate_optimized", bool: false)
         AppSettings.set("shader_carve", bool: false)
         AppSettings.set("shader_fp16_relax", bool: false)
         AppSettings.set("shader_struct_dedup", bool: false)
         AppSettings.set("shader_gl_capture", bool: false)
-        note = String(localized: "Réglages recommandés appliqués.")
+        note = (String(localized: "Réglages recommandés appliqués."), true)
     }
 
     /// Forgets the auto-save destination only when its source was deleted.  A source that is merely unusable for now (its SFTP host key was
@@ -835,7 +1072,9 @@ struct SettingsHome: View {
         return saved
     }
 
-    private func reload() {
+    /// `measureFree`: false after a `refresh()`, which has just published its own figure
+    private func reload(measureFree: Bool = true) {
+        if measureFree { library.measureFreeBytes() }
         parallel = AppSettings.bool("parallel_shaders", default: true)
         lowPerf = AppSettings.bool("low_performance", default: false)
         optimized = AppSettings.bool("xlate_optimized", default: false)
@@ -855,9 +1094,25 @@ struct SettingsHome: View {
         singleFileCas = AppSettings.bool("shader_single_file_cas", default: true)
         airEmit = AppSettings.bool("shader_air_emit", default: true)
         autoShaderPrep = AppSettings.bool("auto_shader_prep", default: true)
+        buildPrebuildPipelines = AppSettings.bool(PipelinePrebuildLogic.settingKey, default: PipelinePrebuildLogic.defaultEnabled)
+        pipelinePrepareMode = PipelinePrebuildLogic.prepareMode(raw: AppSettings.string(PipelinePrebuildLogic.prepareModeKey))
         appleTurbo = AppSettings.bool("apple_silicon_turbo", default: false)
         mirrorEnabled = AppSettings.bool("shader_pack_mirror_enabled", default: false)
         mirrorURL = AppSettings.string("shader_pack_mirror_url") ?? ""
+        playAudioMute = AppSettings.string(GlobalPlayPrefsLogic.audioMuteKey) == "1"
+        playAudioMix = AppSettings.string(GlobalPlayPrefsLogic.audioMixKey) == "1"
+        playAudioChannels = GlobalPlayPrefsLogic.audioChannels(global: AppSettings.string) ?? "2"
+        playShowFps = InGameLiveBridge.effectiveGlobalShowFps()
+        playTouchHaptics = GlobalPlayPrefsLogic.touchHaptics(global: AppSettings.string) ?? true
+        playMenuButton = AppSettings.string(GlobalPlayPrefsLogic.menuButtonKey) ?? "dim"
+        playPadLetters = AppSettings.string(GlobalPlayPrefsLogic.padLettersKey) == "1"
+        playPressToJoin = AppSettings.string(GlobalPlayPrefsLogic.padPressToJoinKey) == "1"
+        playStickDeadzone = MergedSettings.StickDeadzoneMode.normalize(AppSettings.string(GlobalPlayPrefsLogic.stickDeadzoneKey)).rawValue
+        playSw2Controllers = AppSettings.string(GlobalPlayPrefsLogic.sw2ControllersKey) == "1"
+        playSw2Motion = AppSettings.string(GlobalPlayPrefsLogic.sw2MotionKey) != "0"
+        playSw2MotionSide = AppSettings.string(GlobalPlayPrefsLogic.sw2MotionSideKey) ?? "R"
+        playPadBack = AppSettings.string(GlobalPlayPrefsLogic.padBackKey) ?? "auto"
+        playVirtualNmouse = AppSettings.string(GlobalPlayPrefsLogic.virtualNmouseKey) != "0"
         notify = UIPrefs.notifyOnBuildEnd
         validateAutoSaveTarget()
         var len = 0
@@ -870,15 +1125,14 @@ struct SettingsHome: View {
         Task.detached {
             let docs = Engine.documents
             let builds = Storage.totalBuildsBytes(docs: docs)
-            let cache = Storage.sizeOffMain(docs.appendingPathComponent("shadercache"))
-            let sh = Storage.sizeOffMain(docs.appendingPathComponent("shaders")) + cache
+            let cache = Storage.size(of: docs.appendingPathComponent("shadercache"))
+            let sh = Storage.size(of: docs.appendingPathComponent("shaders")) + cache + Storage.size(of: SeedLists.folderURL)
             let apps = Storage.exclusiveExportsBytes(docs: docs)
             let attrs = try? FileManager.default.attributesOfFileSystem(forPath: docs.path)
             let total = (attrs?[.systemSize] as? Int64) ?? 0
-            let free = Engine.freeBytes
             await MainActor.run {
                 guard reloadGen == gen else { return }
-                storage = StorageBar(games: games, builds: builds, shaders: sh, apps: apps, free: max(0, free), total: total)
+                storage = StorageBar(games: games, builds: builds, shaders: sh, apps: apps, total: total)
                 shaderCache = cache
             }
         }
@@ -903,7 +1157,7 @@ struct SettingsHome: View {
             await MainActor.run {
                 buildingAirReport = false
                 guard let payload else {
-                    note = String(localized: "Impossible de préparer les logs.")
+                    note = (String(localized: "Impossible de préparer les logs."), false)
                     return
                 }
                 if MFMailComposeViewController.canSendMail() {
@@ -948,9 +1202,7 @@ struct MailComposerSheet: UIViewControllerRepresentable {   // also the exported
         }
 
         func mailComposeController(_ controller: MFMailComposeViewController, didFinishWith result: MFMailComposeResult, error: Error?) {
-            if TempSweepLogic.removeAfterShare(url, tmpRoot: FileManager.default.temporaryDirectory) {
-                try? FileManager.default.removeItem(at: url)
-            }
+            TempSweepLogic.shared([url])
             dismiss()
         }
     }
@@ -976,12 +1228,8 @@ struct FlowLegend: View {
 
 struct KeysPage: View {
     @EnvironmentObject private var library: LibraryStore
-    @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
     @State private var importing = false
     @State private var pickingP12 = false
-    @State private var pendingP12: Data?
-    @State private var p12Passphrase = ""
-    @State private var askingP12Passphrase = false
     @State private var message = ""
     @State private var info = ibuilder_address_space()
     @State private var haveInfo = false
@@ -995,7 +1243,7 @@ struct KeysPage: View {
                 Text("Clés et certificat").font(Theme.display(28, .bold)).foregroundStyle(Theme.text)
                 Theme.card(VStack(alignment: .leading, spacing: 10) {
                     check(library.keysPresent ? .good : .bad, Text(verbatim: "prod.keys"), library.keysPresent ? Self.keyCountText(Engine.keyCount) : String(localized: "manquant"))
-                    let certEval = CertTeamCheck.evaluate(identityPresent: identity == 1, metadata: CertTeamCheck.loadMetadata())
+                    let certEval = CertTeamCheck.evaluate(identityPresent: identity == 1, metadata: CertTeamCheck.loadMetadata(), inProfile: CertProfileCheck.current)
                     let certDot: Mark = certEval.health.isHealthy ? .good : (certEval.health.isProblem ? .bad : .none)
                     check(certDot, Text("Certificat de signature"), certEval.label)
                     let play = CertTeamCheck.playInApp(health: identity < 0 ? .presentUnknown : certEval.health, relaxedEnv: String(cString: gameapp_relaxed_signing_env()))
@@ -1018,18 +1266,7 @@ struct KeysPage: View {
                     CapsuleButton(title: "Importer prod.keys", symbol: "key", height: 48, font: 15) { importing = true }
                     CapsuleButton(title: "Importer un .p12", symbol: "key.horizontal", kind: .secondary, height: 48, font: 15) { pickingP12 = true }
                 }
-                HStack(spacing: 10) {
-                    ForEach(CertStore.offered) { store in
-                        CapsuleButton(title: "\(store.name) (1 tap)", symbol: "arrow.down.app", kind: .secondary, height: 44, font: 14) { sideStoreCert.openStore(store) }
-                    }
-                    if SideStoreCertImport.runsInLiveContainer {
-                        CapsuleButton(title: "LiveContainer (1 tap)", symbol: "shippingbox", kind: .secondary, height: 44, font: 14) { sideStoreCert.importFromLiveContainer(automatic: false) }
-                    }
-                }
-                if !sideStoreCert.lastMessage.isEmpty {
-                    Text(sideStoreCert.lastMessage).font(Theme.body(12))
-                        .foregroundStyle(sideStoreCert.lastSuccess ? Theme.ok : Theme.warn)
-                }
+                OneTapCertificate()
                 if !message.isEmpty { Text(message).font(Theme.body(12)).foregroundStyle(Theme.muted) }
                 Text("prod.keys ouvre les fichiers de jeu ; il reste sur cet \(DeviceCompat.deviceWord) (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore, AltStore ou Feather, ou en .p12 dans Réglages › Avancé).")
                     .font(Theme.body(12)).foregroundStyle(Theme.dim)
@@ -1047,60 +1284,7 @@ struct KeysPage: View {
             identity = Int(gameapp_identity_status(&len))
             identityGeneration &+= 1
         }
-        .safeFileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText]) { result in
-            guard case .success(let url) = result else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer {
-                if scoped { url.stopAccessingSecurityScopedResource() }
-                if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
-            }
-            do {
-                guard let data = Engine.readCappedData(at: url, maxBytes: 262_144),
-                      String(decoding: data, as: UTF8.self).contains("master_key") else {
-                    message = String(localized: "Ce fichier ne ressemble pas à un prod.keys (aucune ligne master_key).")
-                    return
-                }
-                // validated by the engine before it replaces the current prod.keys: a refused file leaves the old one and its keys
-                try Engine.installProdKeys(data, reason: "import")
-                NotificationCenter.default.post(name: Engine.prodKeysDidChange, object: nil)   // RootView refreshes the library (and the covers) on it
-                message = Engine.keyCount == 1 ? String(localized: "prod.keys importé : 1 clé.") : String(localized: "prod.keys importé : \(Engine.keyCount) clés.")
-            } catch { message = String(localized: "Import impossible : \(error.localizedDescription)") }
-        }
-        .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
-            if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
-                message = String(localized: "Le fichier .p12 n'a pas pu être ouvert : \(error.localizedDescription)")
-            }
-            if case .success(let urls) = result, let url = urls.first {
-                Task { @MainActor in
-                    let (data, _) = await SideStoreCertImport.readPickedP12(at: url)
-                    guard let data else {
-                        message = String(localized: "Le fichier .p12 n'a pas pu être lu.")
-                        return
-                    }
-                    pendingP12 = data
-                    p12Passphrase = ""
-                    if CertTeamCheck.opensWithEmptyPassphrase(data) {
-                        let res = SideStoreCertImport.storeManualP12(data, passphrase: "")
-                        message = res.message
-                        pendingP12 = nil
-                    } else {
-                        askingP12Passphrase = true
-                    }
-                }
-            }
-        }
-        .alert("Phrase du .p12", isPresented: $askingP12Passphrase) {
-            SecureField("phrase", text: $p12Passphrase)
-            Button("Annuler", role: .cancel) { pendingP12 = nil; p12Passphrase = "" }
-            Button("Importer") {
-                if let data = pendingP12 {
-                    let res = SideStoreCertImport.storeManualP12(data, passphrase: p12Passphrase)
-                    message = res.message
-                }
-                pendingP12 = nil
-                p12Passphrase = ""
-            }
-        }
+        .modifier(IdentityImports(pickingKeys: $importing, pickingP12: $pickingP12, message: $message))
     }
 
     enum Mark { case good, warn, bad, none }
@@ -1215,7 +1399,7 @@ struct SourcesPage: View {
         .alert("Retirer cette source ?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { s in
             Button("Retirer", role: .destructive) { sources.remove(s.id) }
             Button("Annuler", role: .cancel) {}
-        } message: { s in Text(verbatim: s.kind == .sftp ? String(localized: "\(s.name) n'apparaît plus dans la bibliothèque. Rien n'est supprimé, ni là-bas ni ici. Le mot de passe ou la clé est effacé du Trousseau.") : String(localized: "\(s.name) n'apparaît plus dans la bibliothèque. Rien n'est supprimé, ni là-bas ni ici.")) }
+        } message: { s in Text(verbatim: sources.removalMessage(s)) }
     }
 
     private func sourceRow(_ s: GameSource) -> some View {
@@ -1257,8 +1441,7 @@ struct SourcesPage: View {
     private func state(_ s: GameSource) -> String {
         if let e = s.error { return String(localized: "Actualisation impossible : \(e)") }
         guard let t = s.refreshed else { return String(localized: "Pas encore lu") }
-        let f = DateFormatter(); f.dateFormat = "HH:mm"
-        let time = f.string(from: t)
+        let time = t.formatted(date: .omitted, time: .shortened)
         return s.count == 1 ? String(localized: "1 fichier · actualisé \(time)") : String(localized: "\(s.count) fichiers · actualisé \(time)")
     }
 }
@@ -1286,7 +1469,7 @@ struct AppLanguageRow: View {
                 }
             }
             Divider()
-            Button { Self.openLanguageSettings() } label: { Label("Réglages iOS de l'app", systemImage: "gear") }
+            Button { BuildQueue.openSystemSettings() } label: { Label("Réglages iOS de l'app", systemImage: "gear") }
         } label: {
             ListRow(title: "Langue", value: value, symbol: "globe", chevron: true,
                     caption: pending ? "Ferme puis rouvre l'app pour changer de langue." : "La langue de l'app ; « Système » suit celle de l'\(DeviceCompat.deviceWord).")
@@ -1326,10 +1509,5 @@ struct AppLanguageRow: View {
             d.removeObject(forKey: AppLanguageLogic.choiceKey)
         }
         choice = AppLanguageLogic.choice(code)
-    }
-
-    private static func openLanguageSettings() {
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
     }
 }

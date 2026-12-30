@@ -9,10 +9,35 @@ use crate::image::Loc;
 use crate::nvn::*;
 use crate::red;
 use crate::scan_types::*;
-use crate::source::{MemSource, Source, contains_each};
+use crate::source::{MemSource, Source, contains_each, contains_each_if};
 use crate::unity::{self, Trees, Val};
 use crate::zstd::{LZ4_FRAME_MAGIC, ZSTD_MAGIC};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// [`length_prefixed_code_src`] of a blob in memory.
+pub(crate) fn length_prefixed_code(d: &[u8]) -> bool {
+    length_prefixed_code_src(&MemSource(d))
+}
+
+/// NVN code with its two lengths (code, control section) right before it, in the first 0x24 bytes, and the control section right after it, naming the same code
+/// length: a loose program of FFX / X-2 (code at 8), Thumper's `cache/shaders.nx` (at 16). `VPAK` and `RFX ` stay with their versioned headers.
+pub(crate) fn length_prefixed_code_src(src: &dyn Source) -> bool {
+    let found = || -> Option<bool> {
+        let head = src.read(0, src.len().min(0x24) as usize).ok()?;
+        if head.starts_with(b"VPAK") || head.starts_with(b"RFX ") {
+            return None;
+        }
+        let k = 8 + head.get(8..)?.windows(4).position(|w| w == GFX_MAGIC)?;
+        let (kn, cn) = (u32le(&head, k - 8).ok()?, u32le(&head, k - 4).ok()?);
+        let c = k as u64 + kn as u64;
+        if kn < 0x80 || cn < 0x760 || c + cn as u64 > src.len() {
+            return None;
+        }
+        let ctl = src.read(c, 0x708).ok()?;
+        Some(ctl.starts_with(&CTL_MAGIC) && u32le(&ctl, 0x704).ok() == Some(kn))
+    };
+    found().unwrap_or(false)
+}
 
 /// A file to scan: the root it belongs to (the files of one version / DLC root), its path below it and where its bytes are
 #[derive(Clone)]
@@ -205,6 +230,7 @@ pub fn ps_inputs_mask(nvn2: bool, code: &[u8]) -> Option<u32> {
 
 /// The generic attributes a pixel shader reads (2b67b381: `set(dmsh_meshstage.pixel_reads(code if nvn2_ctl(ctl) else code[0x30:]))`): attribute n is read when its byte of the SPH's
 /// input map, SPH + 0x18 + n, is not zero (Ryujinx ShaderHeader ImapTypes); the SPH is at the code area's start in an NVN2 shader, after the 0x30-byte header otherwise
+#[cfg(test)] // what [`ps_inputs_mask`] is checked against
 fn ps_inputs(nvn2: bool, code: &[u8]) -> Res<BTreeSet<u32>> {
     let Some(mask) = ps_inputs_mask(nvn2, code) else {
         return Err(Failure::Red("IndexError: index out of range".into()));
@@ -219,28 +245,28 @@ fn ps_inputs(nvn2: bool, code: &[u8]) -> Res<BTreeSet<u32>> {
     Ok(s)
 }
 
-/// `pixel_input_cover(shaders)`: {pixel key: (control section, code area)} → a deterministic greedy cover of their generic inputs; ties take the smaller key
-pub fn pixel_input_cover_pub(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
-    pixel_input_cover(shaders)
-}
-
-/// The bytes of a pixel shader's code area that [`ps_inputs`] reads: the input map is SPH + 0x18 + n (n < 32), the SPH at +0x30 unless the shader is NVN2 (+0), so the first
-/// `PS_INPUTS_PREFIX` bytes are all that matter (a code area shorter than that is read whole and fails in `ps_inputs` as the Python does).
-pub const PS_INPUTS_PREFIX: usize = 0x30 + 0x18 + 32;
-
-/// `ps_inputs` for the split's pixel cover (`code` may be the first [`PS_INPUTS_PREFIX`] bytes of the code area; `nvn2` = `nvn2_ctl(ctl)`)
-pub fn ps_inputs_pub(nvn2: bool, code: &[u8]) -> Res<BTreeSet<u32>> {
-    ps_inputs(nvn2, code)
-}
-
 /// The cover of pixel shaders given by their generic inputs ({pixel key: inputs}): what `pixel_input_cover` does after reading the inputs
-pub fn pixel_cover_of_inputs(ins: &BTreeMap<String, BTreeSet<u32>>) -> Vec<String> {
+#[cfg(test)] // what [`pixel_cover_of_masks`] is checked against
+fn pixel_cover_of_inputs(ins: &BTreeMap<String, BTreeSet<u32>>) -> Vec<String> {
     let ins: BTreeMap<&String, &BTreeSet<u32>> = ins.iter().collect();
     let mut left: BTreeSet<u32> = BTreeSet::new();
     for v in ins.values() {
         left.extend(v.iter().copied());
     }
-    cover_greedy(&ins, left)
+    let mut cover = Vec::new();
+    while !left.is_empty() {
+        let k = ins
+            .iter()
+            // ties to the smaller key: compared as `&str` (the same order as the `String` the key was copied into before, without a copy per candidate and step)
+            .min_by_key(|(k, v)| (std::cmp::Reverse(v.intersection(&left).count()), k.as_str()))
+            .map(|(k, _)| (*k).clone())
+            .unwrap();
+        for x in ins[&k].iter() {
+            left.remove(x);
+        }
+        cover.push(k);
+    }
+    cover
 }
 
 /// Bitmask equivalent of [`pixel_cover_of_inputs`]: greedy cover of 32-bit generic input masks,
@@ -271,7 +297,8 @@ pub fn pixel_cover_of_masks(ins: &BTreeMap<&str, u32>) -> Vec<String> {
     cover
 }
 
-fn pixel_input_cover(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
+/// `pixel_input_cover(shaders)`: {pixel key: (control section, code area)} → a deterministic greedy cover of their generic inputs; ties take the smaller key
+pub fn pixel_input_cover(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
     let mut ins: BTreeMap<&str, u32> = BTreeMap::new();
     for (k, (ctl, code)) in shaders {
         let mask = ps_inputs_mask(nvn2_ctl(ctl), code)
@@ -279,24 +306,6 @@ fn pixel_input_cover(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<
         ins.insert(k.as_str(), mask);
     }
     Ok(pixel_cover_of_masks(&ins))
-}
-
-/// The greedy loop: the shader that covers the most of what is left, ties to the smaller key
-fn cover_greedy(ins: &BTreeMap<&String, &BTreeSet<u32>>, mut left: BTreeSet<u32>) -> Vec<String> {
-    let mut cover = Vec::new();
-    while !left.is_empty() {
-        let k = ins
-            .iter()
-            // ties to the smaller key: compared as `&str` (the same order as the `String` the key was copied into before, without a copy per candidate and step)
-            .min_by_key(|(k, v)| (std::cmp::Reverse(v.intersection(&left).count()), k.as_str()))
-            .map(|(k, _)| (*k).clone())
-            .unwrap();
-        for x in ins[&k].iter() {
-            left.remove(x);
-        }
-        cover.push(k);
-    }
-    cover
 }
 
 type Legacy = HashMap<(i64, i64), (St, Vec<u8>, Vec<u8>)>;
@@ -607,7 +616,7 @@ pub fn scan_blob(
     }
     // Cornfox & Bros.' VFS2 archive (ba82ccb9)
     if starts(d, crate::vfs2::MAGIC) {
-        out.extend(crate::vfs2::vfs2_shaders(d, label)?);
+        out.extend(crate::vfs2::vfs2_shaders(&MemSource(d), label)?);
         return Ok(());
     }
     // MGS4 stores NVN code immediately before its control section, the same layout Phyre uses.
@@ -879,7 +888,7 @@ pub fn scan_blob(
         out.extend(loose);
         return Ok(());
     }
-    if starts(d, b"RYHP") || eq_at(d, 8, &GFX_MAGIC) {
+    if starts(d, b"RYHP") || eq_at(d, 8, &GFX_MAGIC) || length_prefixed_code(d) {
         // Phyre's effects and loose programs (FFX / X-2, Unravel TWO): when none is found the file goes on through the other readers
         let ph = phyre_shaders(d, label)?;
         if !ph.is_empty() {
@@ -1033,6 +1042,59 @@ pub fn finish(
     })
 }
 
+/// [`finish`] for a reader whose files repeat their shaders many times: a repeat is compared with its first copy and its bytes are let go at once, only its label stays for the pairs.
+/// Dragon's Dogma 2's definitions name one shader in thousands of variations: one job's shaders took 14 GB before `finish` dropped the repeats.
+pub struct Gather<'c, 'a> {
+    cx: &'c Ctx<'a>,
+    found: Vec<Shader>,
+    keys: Vec<String>,
+    first: HashMap<String, usize>,
+}
+
+impl<'c, 'a> Gather<'c, 'a> {
+    pub fn new(cx: &'c Ctx<'a>) -> Self {
+        Gather {
+            cx,
+            found: Vec::new(),
+            keys: Vec::new(),
+            first: HashMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, mut s: Shader) -> Res<()> {
+        let key = self.cx.skey(&s.ctl, &s.code)?;
+        if let Some(&i) = self.first.get(&key) {
+            if !self.cx.same_shader(&self.found[i], &s)? {
+                return Err(Failure::Red(format!(
+                    "key {key} is the same but the control section or code area differs ({})",
+                    s.label
+                )));
+            }
+            (s.ctl, s.code) = (Vec::new(), Vec::new());
+        } else {
+            self.first.insert(key.clone(), self.found.len());
+        }
+        self.found.push(s);
+        self.keys.push(key);
+        Ok(())
+    }
+
+    pub fn finish(self, rel: &str) -> FileResult {
+        let pairs = var_pairs(self.cx, &self.found, &self.keys);
+        let first = self.first;
+        let uniq = (self.found.into_iter().zip(self.keys).enumerate())
+            .filter(|(i, (_, key))| first[key] == *i)
+            .map(|(_, (s, key))| (key, s))
+            .collect();
+        FileResult {
+            rel: rel.to_string(),
+            uniq,
+            pairs,
+            extra: Extra::Trees(Trees::new()),
+        }
+    }
+}
+
 // ---- scan_file ------------------------------------------------------------------------------------------------------------------
 
 fn splitext(p: &str) -> (&str, &str) {
@@ -1167,10 +1229,10 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         r.pairs.clear();
         return Ok(r);
     }
-    if ext.eq_ignore_ascii_case(".zxnb") {
-        // a raw-DEFLATE XNB (Tribute Games' ParisEngine): only an effect is inflated whole and read for its MGFX shaders (3bcf8213, 551228c9)
+    if ext.eq_ignore_ascii_case(".zxnb") || ext.eq_ignore_ascii_case(".xnz") {
+        // a deflated XNB (Tribute Games' ParisEngine, Owlboy): only an effect is inflated whole and read for its MGFX shaders (3bcf8213, 551228c9, 98ef88f5)
         let raw = f.loc.open().and_then(|s| s.read_all()).map_err(ioerr)?;
-        if let Some(d) = crate::nvn::zxnb_effect(&raw, &format!("/{rel}"))? {
+        if let Some(d) = crate::nvn::deflated_xnb_effect(&raw, &format!("/{rel}"))? {
             if d.is_empty() {
                 return Ok(FileResult::empty(rel));
             }
@@ -1216,7 +1278,7 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
             return finish(cx, rel, found, [], Trees::new());
         }
         if sl(&head, 0, 4) == b"PARC" && crate::parc::archive_endian(&head).is_some() {
-            let mut h32 = head.clone();
+            let mut h32 = head;
             h32.extend_from_slice(&src.read(16, 16).map_err(ioerr)?);
             let mut found = Vec::new();
             for (name, offset, data) in crate::parc::shader_members(&src, &h32)? {
@@ -1253,7 +1315,8 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         // REDengine 3 cooked assets, collision, sound and speech.
         if (ext == ".bundle" && sl(&head, 0, 8) == b"POTATO70")
             || (ext == ".cache" && matches!(sl(&head, 0, 4), b"CC3W" | b"CS3W"))
-            || (ext == ".w3speech" && sl(&head, 0, 4) == b"CSPW")
+            // `CPSW` in The Witcher 3 on Switch 2; `CSPW` is what shader_split.py looks for
+            || (ext == ".w3speech" && matches!(sl(&head, 0, 4), b"CPSW" | b"CSPW"))
         {
             return Ok(FileResult::empty(rel));
         }
@@ -1402,14 +1465,12 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         return finish(cx, rel, found, [], trees);
     }
     if h4 == RFRM {
-        let d = src.read_all().map_err(ioerr)?;
-        found.extend(rfrm_shaders(cx, &d, &label)?);
+        found.extend(rfrm_shaders(cx, &src, &label)?);
         return finish(cx, rel, found, [], trees);
     }
     if h4 == crate::vfs2::MAGIC {
         // Cornfox & Bros.' VFS2 archive: indexed GLSLC outputs (ba82ccb9)
-        let d = src.read_all().map_err(ioerr)?;
-        found.extend(crate::vfs2::vfs2_shaders(&d, &label)?);
+        found.extend(crate::vfs2::vfs2_shaders(&src, &label)?);
         return finish(cx, rel, found, [], trees);
     }
     if crate::vfs3_early::is_early(&head) {
@@ -1418,8 +1479,7 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         return finish(cx, rel, found, [], trees);
     }
     if starts(&head, crate::vfs3::HEADER) {
-        let d = src.read_all().map_err(ioerr)?;
-        for (member, body) in crate::vfs3::shader_members(&d, &label, cx.zstd)? {
+        for (member, body) in crate::vfs3::shader_members(&src, &label, cx.zstd)? {
             found.extend(glslc_shaders(&body, &format!("/{rel}{member}"), true, &[])?);
         }
         return finish(cx, rel, found, [], trees);
@@ -1483,6 +1543,11 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         found.extend(crate::redengine::fzlc_shaders(cx, &src, &label)?);
         return finish(cx, rel, found, [], trees);
     }
+    if crate::gdat::is_gdat(&head) {
+        // WORLD OF FINAL FANTASY MAXIMA's GxArchivedFile: compressed shader packages beside whole GLSLC outputs, read one member at a time
+        found.extend(crate::gdat::gdat_shaders(&src, &label)?);
+        return finish(cx, rel, found, [], trees);
+    }
     if sl(&head, 0, 8) == crate::pak2::PAK2 && sl(&head, 12, 16) == [0, 0, 0, 0] {
         // 2b67b381: Super Evil Megacorp's PAK2 v1.1 (magic, version 1.1, zero count high word); skips unrelated PAK2 containers such as Cathode's .pak/.pak_switch
         let d = src.read_all().map_err(ioerr)?;
@@ -1544,6 +1609,17 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     {
         // read block by block, never whole; nothing on the generic path before its own Unity branch takes a file that starts so
         return scan_unity(cx, rel, &src, true, trees);
+    }
+    if crate::keen_pak::MAGICS.iter().any(|m| h4 == *m) {
+        // a KPKl / bKPK archive as a file of its own, read entry by entry (99250a1a)
+        let archive = crate::keen_pak::keen_pak_shaders(cx, &src, &label)?;
+        if !archive.is_empty() {
+            return finish(cx, rel, archive, [], trees);
+        }
+    }
+    if let Some(mask) = unity::xor_mask(&src.read(0, 128).map_err(ioerr)?, src.len()) {
+        // RichMan 10's bundles: the same reader, through the mask (94a35a61)
+        return scan_unity(cx, rel, &unity::Unmasked(&src, mask), true, trees);
     }
     // ---- the generic path: the bytes, decoded when they are zstd
     let big = src.len() > STREAM_MIN;
@@ -1752,6 +1828,48 @@ fn scan_unity(
     }
 }
 
+/// Whether the four bytes of `BAHS`, a GLSLC output or `MGFX` at `p` of a big file start such a thing, by its header alone. Compressed or encrypted data (a
+/// Unity game's `.resS` of 2 GiB) has one of them by chance more often than not, and reading the file whole for it got the build killed on a phone of 4 GB.
+/// What is asked is what the readers ask themselves (`carve.rs`, `glslc_shaders`, `mgfx_effect`), with a size no real one comes near
+fn short_magic_ok(
+    src: &dyn Source,
+    magic: &[u8],
+    p: u64,
+    searched: &mut u64,
+) -> std::io::Result<bool> {
+    const MOST: u64 = 256 << 20;
+    /// past it the file is simply read, as before
+    const SEARCH_MOST: u64 = 1 << 30;
+    let h = src.read(p, 0x68)?;
+    let left = src.len() - p;
+    let w = |o: usize| u32le(&h, o).map_or(0, u64::from);
+    if magic == b"BAHS" {
+        let (records, region) = (w(0x18), w(0x1c));
+        return Ok(h.len() >= 0x20
+            && (0x20..=MOST).contains(&region)
+            && records <= MOST
+            && records + region <= left);
+    }
+    if magic == MGFX {
+        return Ok(matches!(h.get(4), Some(5 | 8 | 10)));
+    }
+    let Ok((size, _, first, _)) = crate::glslc::glslc_layout(&h, 0) else {
+        return Ok(false);
+    };
+    let size = size as u64;
+    if size > left.min(MOST) {
+        return Ok(false);
+    }
+    if first == 0xa8 {
+        return Ok(size > 0);
+    }
+    if size <= 0x760 {
+        return Ok(false);
+    }
+    *searched += size;
+    Ok(*searched > SEARCH_MOST || crate::source::contains_between(src, &CTL_MAGIC, p, p + size)?)
+}
+
 /// The tail of `scan_file_in` for a big file whose start is plain: a Unity serialized file is read through its tables, anything else is searched for the container magics first
 fn scan_plain_big(
     cx: &Ctx<'_>,
@@ -1781,8 +1899,14 @@ fn scan_plain_big(
         &ZSTD_MAGIC,
         &CTL_MAGIC,
     ];
-    let seen = contains_each(src, &ns).map_err(ioerr)?;
     let pre = |a: usize| sl(head, 0, a);
+    // a file that opens as a container of ours may hold them in a form of its own (a RAGE effect's records, an archive's members): any place counts there
+    let ours = [&b"rgxd"[..], b"SARC", b"NARC", b"DAT\0", b"BAHS", b"RYHP"].contains(&pre(4));
+    let mut searched = 0u64;
+    let seen = contains_each_if(src, &ns, &mut |i, p| {
+        Ok(ours || !(1..4).contains(&i) || short_magic_ok(src, ns[i], p, &mut searched)?)
+    })
+    .map_err(ioerr)?;
     let is_roulibr = src
         .read(0, 16 + 16 * 64)
         .ok()
@@ -1795,6 +1919,7 @@ fn scan_plain_big(
         || pre(4) == b"ROUL"
         || is_roulibr
         || is_nvn_loose
+        || sead_prim_nvn1_head(&src.read(0, 0x58).map_err(ioerr)?)
         || is_pacx4(head)
         || pre(8) == crate::archive::PACX402
         || pre(8) == SUMO_MUX
@@ -1893,6 +2018,7 @@ fn scan_after_read(
         || starts(&d, b"VPAK\x03\x00\x01\x00")
         || starts(&d, b"RFX \x09\x00\x00\x00")
         || eq_at(&d, 8, &GFX_MAGIC)
+        || length_prefixed_code(&d)
     {
         scan_blob(cx, &d, &label, &mut found, 0, None)?;
         return finish(cx, rel, found, [], trees);
@@ -1924,6 +2050,11 @@ fn scan_after_read(
         } else {
             d = xnb_decompress(&d, &label, false)?;
         }
+    }
+    // sead's NVN1 primitive drawer and font programs: no magic of their own for the tests below
+    let sead = sead_prim_nvn1(&d, &label)?;
+    if !sead.is_empty() {
+        return finish(cx, rel, sead, [], trees);
     }
     let ufs_payload = unity::bundle_payload(&d);
     let is_ufs = ufs_payload.is_some();
@@ -1963,29 +2094,7 @@ fn scan_after_read(
 
 /// `scan_file(args)`: a file no reader can read is left out, and the split goes on (its red line, or the exception it raised); an unsupported container ends the split
 pub fn scan_file(cx: &Ctx<'_>, f: &FileRef) -> Result<FileResult, String> {
-    match scan_file_in(cx, f) {
-        Ok(r) => Ok(r),
-        Err(Failure::Unsupported(m)) => Err(m),
-        Err(e) => {
-            let msg = e.to_string();
-            let name = f.rel.as_str();
-            let why = if msg
-                .trim_start_matches('/')
-                .starts_with(name.trim_start_matches('/'))
-            {
-                msg
-            } else {
-                format!("{name}: {msg}")
-            };
-            cx.print(&format!("[RED] {why} (its shaders are left out)"));
-            Ok(FileResult {
-                rel: f.rel.clone(),
-                uniq: vec![],
-                pairs: vec![],
-                extra: Extra::Unreadable { why, count: 1 },
-            })
-        }
-    }
+    crate::falcom::left_out(cx, &f.rel, scan_file_in(cx, f))
 }
 
 /// the scan of a block of bytes in memory the way a `main` is scanned (`scan_blob`, then `glslc_shaders`, ...): used by the main part of the split. `bl`: the version's RomFS
@@ -2019,6 +2128,11 @@ pub fn scan_main_image(
     // 2b67b381: Spelunky 2's shader members in the archive embedded in main
     if contains(img, crate::spelunky::PREFIX) {
         found.extend(crate::spelunky::spelunky_shaders(img, label, cx.zstd)?);
+    }
+    // 99250a1a: the packed archive Darksiders Warmastered Edition's engine keeps its own shaders in
+    if crate::keen_pak::MAGICS.iter().any(|m| contains(img, *m)) {
+        let img = MemSource(img);
+        found.extend(crate::keen_pak::keen_pak_shaders(cx, &img, label)?);
     }
     if contains(img, b"rgxd") {
         found.extend(rgxd_shaders(cx, img, label)?);
@@ -2142,6 +2256,7 @@ mod tests {
             ".assets",
             ".xnb",
             ".zxnb",
+            ".xnz",
             ".wad",
             ".pck",
             ".pkg",
@@ -2175,10 +2290,10 @@ mod tests {
     fn ps_inputs_mask_and_pixel_cover_match_btreeset_reference() {
         // Check exact boundary lengths for NVN1 (base 0x48, needs 0x68) and NVN2 (base 0x18, needs 0x38).
         assert_eq!(ps_inputs_mask(false, &[1u8; 0x67]), None);
-        assert!(ps_inputs_pub(false, &[1u8; 0x67]).is_err());
+        assert!(ps_inputs(false, &[1u8; 0x67]).is_err());
         assert_eq!(ps_inputs_mask(false, &[0u8; 0x68]), Some(0));
         assert_eq!(ps_inputs_mask(true, &[1u8; 0x37]), None);
-        assert!(ps_inputs_pub(true, &[1u8; 0x37]).is_err());
+        assert!(ps_inputs(true, &[1u8; 0x37]).is_err());
         assert_eq!(ps_inputs_mask(true, &[0u8; 0x38]), Some(0));
 
         let mut code_nvn1 = vec![0u8; 0x68];
@@ -2190,7 +2305,7 @@ mod tests {
             Some((1u32 << 0) | (1u32 << 5) | (1u32 << 31))
         );
         assert_eq!(
-            ps_inputs_pub(false, &code_nvn1).unwrap(),
+            ps_inputs(false, &code_nvn1).unwrap(),
             BTreeSet::from([0, 5, 31])
         );
 
@@ -2202,7 +2317,7 @@ mod tests {
             Some((1u32 << 3) | (1u32 << 16))
         );
         assert_eq!(
-            ps_inputs_pub(true, &code_nvn2).unwrap(),
+            ps_inputs(true, &code_nvn2).unwrap(),
             BTreeSet::from([3, 16])
         );
 
@@ -2274,5 +2389,183 @@ mod tests {
                 "case {case}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod short_magic_tests {
+    use super::*;
+
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n.div_ceil(8))
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()
+            })
+            .take(n)
+            .collect()
+    }
+
+    fn put(d: &mut [u8], at: usize, b: &[u8]) {
+        d[at..at + b.len()].copy_from_slice(b);
+    }
+
+    fn ok(d: &[u8], magic: &[u8], p: u64) -> bool {
+        short_magic_ok(&MemSource(d), magic, p, &mut 0).unwrap()
+    }
+
+    /// Four bytes that are there by chance in packed data are not what they name; a header that says so is.
+    #[test]
+    fn four_bytes_alone_do_not_make_a_container() {
+        const AT: usize = 1 << 20;
+        let mut d = noise(4 << 20);
+        for m in [&b"BAHS"[..], &GLSLC_MAGIC, MGFX] {
+            put(&mut d, AT, m);
+            assert!(!ok(&d, m, AT as u64), "{m:02x?} in noise");
+            assert!(!ok(&d[..AT + 4], m, AT as u64), "{m:02x?} at the very end");
+        }
+        // agl's library: records and code region within the file
+        put(&mut d, AT, b"BAHS");
+        put(&mut d, AT + 0x18, &0x400u32.to_le_bytes());
+        put(&mut d, AT + 0x1c, &0x2000u32.to_le_bytes());
+        assert!(ok(&d, b"BAHS", AT as u64));
+        // a MonoGame effect
+        put(&mut d, AT, b"MGFX\x0a");
+        assert!(ok(&d, MGFX, AT as u64));
+        // a GLSLC output of 0x3000 bytes: only with a control section in it
+        put(&mut d, AT, &GLSLC_MAGIC);
+        put(&mut d, AT + 0x30, &[0; 4]);
+        put(&mut d, AT + 0x44, &0x3000u32.to_le_bytes());
+        assert!(!ok(&d, &GLSLC_MAGIC, AT as u64), "no control section");
+        put(&mut d, AT + 0x1000, &CTL_MAGIC);
+        assert!(ok(&d, &GLSLC_MAGIC, AT as u64));
+        // the Switch 2 one says it by its version
+        put(&mut d, AT + 0x1000, &[0; 4]);
+        put(&mut d, AT + 0x30, &0xc9u32.to_le_bytes());
+        put(&mut d, AT + 0x44, &[0; 4]);
+        put(&mut d, AT + 0x5c, &0x500u32.to_le_bytes());
+        assert!(ok(&d, &GLSLC_MAGIC, AT as u64));
+    }
+
+    /// The search goes on past a place that does not count to one that does, also across the edge of a window.
+    #[test]
+    fn a_later_real_one_is_still_found() {
+        let mut d = noise(3 << 20);
+        let places = [5usize, (1 << 20) - 2, 2 << 20];
+        for at in places {
+            put(&mut d, at, b"MGFX\0");
+        }
+        d[places[2] + 4] = 8;
+        let mut asked = Vec::new();
+        let src = MemSource(&d);
+        let seen = contains_each_if(&src, &[MGFX], &mut |_, p| {
+            asked.push(p as usize);
+            short_magic_ok(&src, MGFX, p, &mut 0)
+        })
+        .unwrap();
+        assert_eq!(seen, [true]);
+        assert_eq!(asked, places);
+    }
+
+    #[test]
+    fn length_prefixed_stage_records_past_offset_8_are_read() {
+        let make_prog = |stage: St, seed: u64| -> Vec<u8> {
+            let (ctl, code) = crate::bethesda::testkit::shader(seed, stage, 0x100);
+            let mut p = Vec::with_capacity(code.len() + ctl.len());
+            p.extend_from_slice(&code);
+            p.extend_from_slice(&ctl);
+            p
+        };
+        let record = |stage: St, seed: u64, tail_len: usize| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.extend_from_slice(&0x100u32.to_le_bytes());
+            r.extend_from_slice(&0x880u32.to_le_bytes());
+            r.extend_from_slice(&make_prog(stage, seed));
+            r.resize(r.len() + tail_len, 0x11);
+            r
+        };
+        let mut cache = Vec::new();
+        cache.extend_from_slice(&0x12u32.to_le_bytes());
+        cache.extend_from_slice(&3u32.to_le_bytes());
+        cache.extend_from_slice(&record(St::Vs, 10, 0x44));
+        cache.extend_from_slice(&record(St::Ps, 20, 0x58));
+        cache.extend_from_slice(&record(St::Vs, 30, 0x30));
+
+        assert!(length_prefixed_code(&cache));
+        assert!(length_prefixed_code_src(&MemSource(&cache)));
+        assert!(length_prefixed_code(&record(St::Vs, 90, 0))); // FFX/X-2 loose program (+8)
+
+        // Mismatched code length in control section -> rejected
+        let mut bad_len = cache.clone();
+        bad_len[16 + 0x100 + 0x704..16 + 0x100 + 0x708].copy_from_slice(&0x104u32.to_le_bytes());
+        assert!(!length_prefixed_code(&bad_len));
+
+        // No lengths before the code -> rejected
+        let mut no_lens = vec![0u8; 16];
+        no_lens.extend_from_slice(&make_prog(St::Vs, 10));
+        assert!(!length_prefixed_code(&no_lens));
+
+        // Control shorter than declared -> rejected
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&0x12u32.to_le_bytes());
+        trunc.extend_from_slice(&1u32.to_le_bytes());
+        trunc.extend_from_slice(&0x100u32.to_le_bytes());
+        trunc.extend_from_slice(&0x880u32.to_le_bytes());
+        let p = make_prog(St::Vs, 10);
+        trunc.extend_from_slice(&p[..p.len() - 0x100]);
+        assert!(!length_prefixed_code(&trunc));
+
+        // Non-length word where control length belongs -> rejected
+        let mut bad_cn = Vec::new();
+        bad_cn.extend_from_slice(&0x12u32.to_le_bytes());
+        bad_cn.extend_from_slice(&1u32.to_le_bytes());
+        bad_cn.extend_from_slice(&0x100u32.to_le_bytes());
+        bad_cn.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        bad_cn.extend_from_slice(&make_prog(St::Vs, 10));
+        assert!(!length_prefixed_code(&bad_cn));
+
+        // Unknown RFX version -> still rejected
+        let mut rfx10 = Vec::new();
+        rfx10.extend_from_slice(b"RFX ");
+        rfx10.extend_from_slice(&10u32.to_le_bytes());
+        rfx10.extend_from_slice(&record(St::Vs, 10, 0));
+        assert!(!length_prefixed_code(&rfx10));
+
+        // Full scan_file_in finds all 3 stages in cache/shaders.nx
+        let tmp =
+            std::env::temp_dir().join(format!("ibuilder-thumper-test-{}.nx", std::process::id()));
+        std::fs::write(&tmp, &cache).unwrap();
+        let rules = crate::ctl::KeyRules::default();
+        let zstd = crate::zstd::Ruzstd;
+        let trees = Trees::new();
+        let dicts = HashMap::new();
+        let files = crate::split::FileIndex::empty();
+        let log = |_: &str| {};
+        let cx = Ctx {
+            rules: &rules,
+            zstd: &zstd,
+            common: None,
+            borrowed: &trees,
+            zdicts: &dicts,
+            log: &log,
+            files: &files,
+            oodle: None,
+            bahs_var: std::cell::RefCell::new(HashMap::new()),
+            target_nvn2: None,
+        };
+        let f = FileRef {
+            root: 0,
+            rel: "cache/shaders.nx".into(),
+            loc: Loc::Path(tmp.clone(), cache.len() as u64),
+        };
+        let res = scan_file_in(&cx, &f).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(res.uniq.len(), 3);
+        let mut stages: Vec<St> = res.uniq.iter().map(|(_, v)| v.st).collect();
+        stages.sort_by_key(|s| s.short());
+        assert_eq!(stages, vec![St::Ps, St::Vs, St::Vs]);
     }
 }

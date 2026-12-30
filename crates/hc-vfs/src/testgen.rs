@@ -1,13 +1,10 @@
 //! Synthetic containers, for tests only: this crate's [`crate::direct`] tests, `ibuilder-nup`'s
-//! DirectArchive descriptor tests, and the C test of the engine seam (`scripts/test-romfs-source-nca.sh`
-//! writes its container with `romfs-direct synth`).
+//! DirectArchive descriptor tests, and the C test of the engine seam
+//! (`scripts/test-romfs-source-nca.sh`, with `romfs-direct synth`).
 //!
-//! Everything here is built the way the readers expect a real file to be — NCA header sealed with
-//! AES-XTS under a test `header_key`, the content key in key-area slot 2 under a test KAEK, sections
-//! in AES-CTR (or CTR-Ex for an update), a RomFS image behind an `IVFC` superblock — but with keys
-//! that are **not** Nintendo's ([`keys_text`]).  The builders mirror the fixtures of
-//! `extract.rs`'s own tests (which are private to that module), extended with nested directories,
-//! empty directories and multi-block LZ4 sections.  Nothing in a production path calls this module.
+//! Built the way the readers expect a real file to be (NCA header sealed with AES-XTS, sections in
+//! AES-CTR or CTR-Ex, a RomFS image behind an `IVFC` superblock), but with keys that are **not**
+//! Nintendo's ([`keys_text`]).
 
 use hc_keys::Keys;
 
@@ -436,6 +433,24 @@ pub fn program_nca_for_ncz(exefs: Vec<u8>, image: &[u8]) -> Vec<u8> {
     )
 }
 
+/// [`program_nca_for_ncz`] the way the dumps seen are laid out: the RomFS first and the ExeFS (hashed,
+/// `main` holding `main_bytes`) at the end of the NCA.
+pub fn program_nca_for_ncz_exefs_last(main_bytes: &[u8], image: &[u8]) -> Vec<u8> {
+    let pad = 0x1000u64;
+    let mut plain = vec![0u8; pad as usize];
+    plain.extend_from_slice(image);
+    let (exefs, hash) = hashed_exefs(main_bytes);
+    nca_at(
+        0,
+        &[
+            Section::ctr(0, plain, Some(ivfc(pad, image.len() as u64))),
+            Section::ctr(1, exefs, Some(hash)),
+        ],
+        0x4000,
+        &|_, _, _| {},
+    )
+}
+
 /// The `.ncz` form of `nca` (built by [`program_nca_for_ncz`]): its first 0x4000 bytes as they are,
 /// one `NCZSECTN` span over the rest, then the rest as one solid zstd stream (`block_exp: None`) or
 /// as `NCZBLOCK` blocks of `2^block_exp` bytes.
@@ -499,6 +514,16 @@ pub fn lz4_literals(data: &[u8]) -> Vec<u8> {
 /// (`type 3`).  More than 682 blocks spill into a second entry set.  Returns the NCA; the image a
 /// reader must present is `image` itself.
 pub fn compressed_program_nca(exefs: Vec<u8>, image: &[u8], block: usize) -> Vec<u8> {
+    compressed_program(exefs, image, block, false)
+}
+
+/// [`compressed_program_nca`] with a REAL IVFC chain, laid out as Nintendo's: the integrity layer under the compression one, so it hashes the bytes as they are stored (the
+/// compressed blocks and their table), and its data level is that long.
+pub fn compressed_program_nca_hashed(exefs: Vec<u8>, image: &[u8], block: usize) -> Vec<u8> {
+    compressed_program(exefs, image, block, true)
+}
+
+fn compressed_program(exefs: Vec<u8>, image: &[u8], block: usize, hashed: bool) -> Vec<u8> {
     let pad = 0x1000u64;
     let len = image.len() as u64;
     let mut stored = Vec::new();
@@ -550,7 +575,30 @@ pub fn compressed_program_nca(exefs: Vec<u8>, image: &[u8], block: usize) -> Vec
     info[0x10..0x14].copy_from_slice(b"BKTR");
     info[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
     info[0x18..0x1C].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    let mut romfs = Section::ctr(0, plain, Some(ivfc(pad, len)));
+    let mut superblock = ivfc(pad, len);
+    if hashed {
+        use sha2::{Digest, Sha256};
+        const B: usize = 0x4000;
+        let data = plain[pad as usize..].to_vec();
+        let used = data.len().div_ceil(B) * 32;
+        assert!(
+            used <= pad as usize,
+            "a test image of at most {} KiB",
+            pad / 32 * 16
+        );
+        for (i, chunk) in data.chunks(B).enumerate() {
+            let mut full = chunk.to_vec();
+            full.resize(B, 0);
+            plain[i * 32..i * 32 + 32].copy_from_slice(&Sha256::digest(&full));
+        }
+        let mut level0 = plain[..used].to_vec();
+        level0.resize(B, 0);
+        put32(&mut superblock, 0x0C, 3);
+        put64(&mut superblock, 0x18, used as u64); // level 0's table
+        put64(&mut superblock, 0x30, data.len() as u64); // the data level
+        superblock[0xC0..0xE0].copy_from_slice(&Sha256::digest(&level0));
+    }
+    let mut romfs = Section::ctr(0, plain, Some(superblock));
     romfs.compression = Some(info);
     nca(0, &[Section::ctr(1, exefs, None), romfs], &ctr_seal)
 }
@@ -866,7 +914,7 @@ const PATCH_END: u64 = 0x11010;
 const PATCH_GEN: u32 = 5;
 const PATCH_UPPER: u64 = 0x0000_0002_0000_0015;
 
-fn bucket_table(end: u64, entries: &[(u64, u32)]) -> Vec<u8> {
+pub(crate) fn bucket_table(end: u64, entries: &[(u64, u32)]) -> Vec<u8> {
     let mut table = vec![0u8; 0x8000];
     put32(&mut table, 4, 1);
     put64(&mut table, 8, end);
@@ -881,23 +929,36 @@ fn bucket_table(end: u64, entries: &[(u64, u32)]) -> Vec<u8> {
     table
 }
 
-fn indirect_table(end: u64, entries: &[(u64, u64, u32)]) -> Vec<u8> {
-    let mut table = vec![0u8; 0x8000];
-    put32(&mut table, 4, 1);
+/// A decrypted `BKTR` table the way an NCA stores it: offset node, then entry nodes of 0x14-byte
+/// `{ virtual u64, physical u64, source / is_zero u32 }` entries (an indirect table, or a sparse one).
+pub(crate) fn indirect_table(end: u64, entries: &[(u64, u64, u32)]) -> Vec<u8> {
+    let nodes: Vec<_> = entries
+        .chunks((ctr_ex::NODE_LEN - ctr_ex::NODE_HEADER_LEN) / ctr_ex::INDIRECT_ENTRY_LEN)
+        .collect();
+    let mut table = vec![0u8; ctr_ex::NODE_LEN * (1 + nodes.len())];
+    put32(&mut table, 4, nodes.len() as u32);
     put64(&mut table, 8, end);
-    put64(&mut table, 0x10, entries[0].0);
-    put32(&mut table, 0x4004, entries.len() as u32);
-    put64(&mut table, 0x4008, end);
-    for (i, (virtual_offset, physical_offset, source)) in entries.iter().enumerate() {
-        let at = 0x4010 + i * 0x14;
-        put64(&mut table, at, *virtual_offset);
-        put64(&mut table, at + 8, *physical_offset);
-        put32(&mut table, at + 0x10, *source);
+    for (k, node) in nodes.iter().enumerate() {
+        put64(&mut table, 0x10 + 8 * k, node[0].0);
+        let base = ctr_ex::NODE_LEN * (1 + k);
+        put32(&mut table, base, k as u32);
+        put32(&mut table, base + 4, node.len() as u32);
+        put64(
+            &mut table,
+            base + 8,
+            nodes.get(k + 1).map_or(end, |n| n[0].0),
+        );
+        for (i, (virtual_offset, physical_offset, source)) in node.iter().enumerate() {
+            let at = base + ctr_ex::NODE_HEADER_LEN + i * ctr_ex::INDIRECT_ENTRY_LEN;
+            put64(&mut table, at, *virtual_offset);
+            put64(&mut table, at + 8, *physical_offset);
+            put32(&mut table, at + 0x10, *source);
+        }
     }
     table
 }
 
-fn patch_info(indirect: (u64, u64, u32), ctr: (u64, u64, u32)) -> [u8; 0x40] {
+pub(crate) fn patch_info(indirect: (u64, u64, u32), ctr: (u64, u64, u32)) -> [u8; 0x40] {
     let mut b = [0u8; 0x40];
     for (i, (offset, size, count)) in [indirect, ctr].into_iter().enumerate() {
         let at = i * 0x20;
@@ -937,26 +998,38 @@ pub fn merged_pair_with(
     let base = program_nca(exefs(b"MAIN-V0"), &base_image);
 
     let base_origin = 0x1000u64;
-    let vlen = (0x1000 + image.len() as u64).div_ceil(0x200) * 0x200;
-    let ctr_table = bucket_table(PATCH_INDIRECT_AT, &[(0, PATCH_GEN)]);
     let entries = vec![
         (0u64, 0x1008u64, 1u32),
         (0x1000, base_origin, 0),
         (0x1200, 0, 1),
         (0x1208, base_origin + 0x208, 0),
     ];
-    let indirect = indirect_table(vlen, &entries);
     let mut section = vec![0u8; PATCH_END as usize];
     section[..8].copy_from_slice(b"V22-DATA");
+    let update = patch_nca(update_exefs, section, image.len() as u64, 0x1000, &entries);
+    (base, update, image)
+}
+
+/// A CTR-Ex programme over `section` (its payload below 0x1010; the two `BKTR` tables are written here): the RomFS of `image_len` bytes is at `pad` of the
+/// virtual image `entries` spell.
+fn patch_nca(
+    update_exefs: Section,
+    mut section: Vec<u8>,
+    image_len: u64,
+    pad: u64,
+    entries: &[(u64, u64, u32)],
+) -> Vec<u8> {
+    let vlen = (pad + image_len).div_ceil(0x200) * 0x200;
+    let ctr_table = bucket_table(PATCH_INDIRECT_AT, &[(0, PATCH_GEN)]);
     section[PATCH_INDIRECT_AT as usize..PATCH_INDIRECT_AT as usize + 0x8000]
-        .copy_from_slice(&indirect);
+        .copy_from_slice(&indirect_table(vlen, entries));
     section[PATCH_CTR_EX_AT as usize..PATCH_CTR_EX_AT as usize + 0x8000]
         .copy_from_slice(&ctr_table);
     let romfs_section = Section {
         fs_type: 0,
         encryption: 4,
         upper: PATCH_UPPER,
-        ivfc: Some(ivfc(0x1000, image.len() as u64)),
+        ivfc: Some(ivfc(pad, image_len)),
         patch_info: Some(patch_info(
             (PATCH_INDIRECT_AT, 0x8000, entries.len() as u32),
             (PATCH_CTR_EX_AT, 0x8000, 1),
@@ -969,7 +1042,7 @@ pub fn merged_pair_with(
         version: ctr_ex::BKTR_VERSION,
         entry_count: 1,
     };
-    let update = nca(0, &[update_exefs, romfs_section], &|index, start, buf| {
+    nca(0, &[update_exefs, romfs_section], &|index, start, buf| {
         if index == 0 {
             Ctr::decrypt(&CONTENT_KEY, 0, start, buf);
             return;
@@ -990,8 +1063,26 @@ pub fn merged_pair_with(
             start + PATCH_CTR_EX_AT,
             &mut buf[PATCH_CTR_EX_AT as usize..PATCH_END as usize],
         );
-    });
-    (base, update, image)
+    })
+}
+
+/// A standalone programme an update adds (XCOM 2: War of the Chosen): CTR-Ex, no base, every indirect range in the update's own storage.
+/// Its image is stored away from where it reads, as a real patch's is, so the section alone is not the RomFS. `image` is at most 0x800 bytes.
+pub fn standalone_patch_nca(update_exefs: Section, image: &[u8]) -> Vec<u8> {
+    let (pad, stored) = (0x200, 0x600);
+    assert!(
+        stored + pad + image.len() <= 0x1000,
+        "standalone_patch_nca: image too large"
+    );
+    let mut section = vec![0u8; PATCH_END as usize];
+    section[stored + pad..stored + pad + image.len()].copy_from_slice(image);
+    patch_nca(
+        update_exefs,
+        section,
+        image.len() as u64,
+        pad as u64,
+        &[(0, stored as u64, 1)],
+    )
 }
 
 /// A deterministic byte pattern (an xorshift stream), so files are not all zeros or repeats.

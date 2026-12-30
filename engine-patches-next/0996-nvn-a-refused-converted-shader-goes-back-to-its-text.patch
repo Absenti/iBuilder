@@ -1,0 +1,554 @@
+# 0996-nvn-a-refused-converted-shader-goes-back-to-its-text
+#
+# Ours. The app converts most shaders into .metallib files itself (AIR), and its library then holds no Metal text for them. When Metal refused one on the device, its draws were missing for good.
+# Now the shader goes back to its Metal text. Its key is added to the file DM_NVN_AIR_REFUSED (a key a line; the app names it after the AIR compiler that made the library), the app translates the
+# shader again, as text, into DM_MSL_LEARNED with the bytes the game holds in memory (host/0017 asks for it while the game runs), and the next build keeps it as text. The text is taken as soon as it is there.
+#
+# Covered: a library Metal refuses, an entry point it lacks, a pipeline it refuses (draws, dispatches, rasterizer discard, transform feedback, geometry capture). Until its text is there, a shader
+# without its entry point is no shader, as one whose library is refused, and not one without a function. Metal does not say which shader of a pipeline it was: every converted one of the pair is noted,
+# and a sound one kept as text only compiles more slowly the first time.
+# Not covered: a wrong picture Metal accepts, which nothing here can see; a shader under which Metal's compiler service dies (err_compiler_died says nothing of the shader, so it is not a refusal);
+# the OpenGL and Vulkan layers' libraries, which have readers of their own; native mesh shaders, which are always text; an entry point missing from an NDVE kernel (cs_fn_lazy). A side library
+# refused alone (_bx, _bf, _bv, _bpv) is noted, and its shader takes its text at the next start.
+#
+# Once a shader and a play, one red line with its key and Metal's reason (32 lines, then at each doubling), no more than 64 refused pipelines a play: past that it is not the shaders. A refused shader
+# without a text (an app without the translator) goes on with its library: another pipeline may take it. Without DM_NVN_AIR_REFUSED nothing changes.
+# A play where nothing is refused pays 75 ns a library (M1 Pro), where the smallest library takes 25 us to load.
+# Test: t_air_refused (new, synthetic shaders, this Mac's GPU): 47 checks, 89 in a tree with the host series. With the reading of the text taken out, 25 of the 89 fail.
+# Not run on an iPhone, nor with a game: no real shader is known to be refused.
+
+diff --git a/dm/gfx/nvn/nvn_feedback.inc b/dm/gfx/nvn/nvn_feedback.inc
+--- a/dm/gfx/nvn/nvn_feedback.inc
++++ b/dm/gfx/nvn/nvn_feedback.inc
+@@ -69,7 +69,7 @@ static id<MTLRenderPipelineState> tf_pso(NvShader *vs) {
+     id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);
+     if (cached || hm_get_id(&g_pso_fail, &k)) return cached;
+     NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);
+-    if (!ps) { MLOG("[RED] transform feedback pipeline %s: %s", vs->key, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
++    if (!ps) { air_refuse_pipe(vs, nil, e); MLOG("[RED] transform feedback pipeline %s: %s", vs->key, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
+     else hm_put_id(&g_pso, &k, ps);
+     return ps;
+ }
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -98,7 +98,7 @@ static id<MTLRenderPipelineState> geo_capture_pso(NvShader *vs) {
+     NSError *e = nil;
+     ps = pso_build_dev(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);   // a vertex shader that samples declares the border corrections' constant: specialized, as every device pipeline's (fn_dev_b)
+     if (ps) hm_put_id(&g_pso, &k, ps);
+-    else { hm_put_id(&g_pso_fail, &k, NSNull.null); MLOG("[RED] geometry vertex capture %s: %s", vs->key, e.localizedDescription.UTF8String); }
++    else { air_refuse_pipe(vs, nil, e); hm_put_id(&g_pso_fail, &k, NSNull.null); MLOG("[RED] geometry vertex capture %s: %s", vs->key, e.localizedDescription.UTF8String); }
+     return ps;
+ }
+ // One diagnostic snapshot through the same native vertex fetch as geometry
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2177,15 +2177,36 @@ static int want_add(want_list *w, uint64_t k) {   // 1 when k is new. Open addre
+         if (!w->tab[i]) { w->tab[i] = k; w->n++; return 1; }
+     }
+ }
+-static void want_note(want_list *w, const char *key) {
+-    const char *path = getenv(w->env); uint64_t k;
+-    if (!path || !*path || !key || strlen(key) < 16 || (key[16] && key[16] != '_') || !want_hex(key, &k)) return;
+-    pthread_mutex_lock(&w->mu);
++static void want_load(want_list *w, const char *path) {   // under w->mu
+     if (!w->loaded) {
+         FILE *f = fopen(path, "r"); char line[64]; uint64_t v;
+         if (f) { while (fgets(line, sizeof line, f)) { size_t l = strcspn(line, "\r\n"); w->torn = !line[l]; if (l == 16 && line[l] && want_hex(line, &v)) want_add(w, v); } fclose(f); }   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a one-time load under the list's lock, which a note needs before it can tell a key is new
+         w->loaded = 1;
+     }
++}
++static int want_has(want_list *w, const char *key) {   // whether the file holds the key, or this run noted it
++    const char *path = getenv(w->env); uint64_t k; int has;
++    if (!path || !*path || !want_hex(key, &k)) return 0;
++    pthread_mutex_lock(&w->mu);
++    want_load(w, path);
++    if (!k) has = w->has0;
++    else { has = 0; for (size_t i = (size_t)(k * 0x9E3779B97F4A7C15ull >> 20) & (w->cap - 1); w->cap && w->tab[i]; i = (i + 1) & (w->cap - 1)) if (w->tab[i] == k) { has = 1; break; } }
++    pthread_mutex_unlock(&w->mu);
++    return has;
++}
++static int want_any(want_list *w) {   // whether it holds a key at all
++    const char *path = getenv(w->env); if (!path || !*path) return 0;
++    pthread_mutex_lock(&w->mu); want_load(w, path); int any = w->n || w->has0; pthread_mutex_unlock(&w->mu);
++    return any;
++}
++static void want_forget(want_list *w) {   // the game is over: the next one's file is another
++    pthread_mutex_lock(&w->mu); free(w->tab); w->tab = NULL; w->n = w->cap = 0; w->has0 = w->loaded = w->torn = w->warned = 0; pthread_mutex_unlock(&w->mu);
++}
++static void want_note(want_list *w, const char *key) {
++    const char *path = getenv(w->env); uint64_t k;
++    if (!path || !*path || !key || strlen(key) < 16 || (key[16] && key[16] != '_') || !want_hex(key, &k)) return;
++    pthread_mutex_lock(&w->mu);
++    want_load(w, path);
+     // Prefetch and the draw can miss the same shader. Publish its key before writing so replay never waits for an append
+     // to find a known key. Only new keys serialize on the file, including the repair of a torn line.
+     int fresh = want_add(w, k);
+@@ -15625,6 +15646,7 @@ @interface NvShader : NSObject { @public
+     uint16_t ab_cb_mask;
+     int16_t lists_nb;   // rf.nb it was made for + 1, 0 = not made
+     uint8_t fr;   // what fr_first needs to know of it (sh_fr), 0 = not asked yet
++    uint8_t air_text;   // 0996: made from the text of a converted library Metal refused
+     char key[24];
+     uint8_t ubd_nu, ubd_ix[23];   // rf.b indices that read a uniform slot (ubd_conflict_ubo); 0 unbuilt, 1..24 = n + 1, 0xff overflow (full stage scan)
+     uint8_t ab_np, ab_ix[23], ab_cb_bix[16], ab_gnp, ab_gix[23];   // rf.b indices for encode_args_patch_cb and g_args_geo_only patching
+@@ -16227,6 +16249,83 @@ static int lib_copy_mode(void) {
+     if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
+     return lib_mark_file(lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err), path);
+ }
++// ---------- 0996: a converted library that Metal refuses gives way to the shader's Metal text ----------
++// The app turns most shaders into .metallib files itself (AIR), and the library then holds no text for them. When Metal refuses one, its library, an entry point or a pipeline made of it, the
++// shader's key goes to DM_NVN_AIR_REFUSED: the app translates that shader again, as text, into DM_MSL_LEARNED (host/0017 asks for it), and its next build keeps it as text. The text is taken
++// here as soon as it is there. A compiler service that died says nothing of the shader (err_compiler_died). A wrong picture Metal accepts is not seen here
++static want_list g_air_refused = WANT_LIST("DM_NVN_AIR_REFUSED");
++static _Atomic int g_air_refused_n, g_air_refused_pipes;   // in this play
++static __thread int t_lib_text;   // what lib_or_text gave this thread last is the text of a refused library
++#define AIR_PIPES_MAX 64   // past so many refused pipelines, it is not the shaders
++static int msl_own(NSString *path);
++static int air_key(NSString *path, char key[17]) {   // the shader of a library's file <key>_b<side>.metallib
++    const char *n = path.lastPathComponent.UTF8String; uint64_t v;
++    if (!n || ![path hasSuffix:@".metallib"] || strlen(n) < 17 || n[16] != '_' || !want_hex(n, &v)) return 0;
++    memcpy(key, n, 16); key[16] = 0; return 1;
++}
++static int air_refuse(const char *key, const char *what, NSError *e) {   // 1: noted now
++    const char *list = getenv("DM_NVN_AIR_REFUSED");
++    if (!list || !*list || err_compiler_died(e) || want_has(&g_air_refused, key)) return 0;
++    want_note(&g_air_refused, key);
++    int n = atomic_fetch_add(&g_air_refused_n, 1) + 1;
++    if (n <= 32 || !(n & (n - 1))) MLOG("[RED] shader %.16s: Metal refuses its converted %s (%s): it goes back to its Metal text (%d in this play)", key, what, e ? e.localizedDescription.UTF8String : "no reason given", n);
++    return 1;
++}
++// The text the app made of path's shader; nil: not there, or the library has the text itself (a build kept the shader as text), which its own reader takes
++static NSString *air_text_path(NSString *path) {
++    NSString *t = [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"metal"];
++    return msl_own(t) ? nil : msl_learned(t);
++}
++// Whether shader k (16 digits) is refused and its text is nowhere: the app is to be asked for it (host/0017)
++__attribute__((unused)) static int air_wants_text(NSString *k) {
++    if (!want_has(&g_air_refused, k.UTF8String)) return 0;
++    NSString *t = [NSString stringWithFormat:@"%@/%@_b.metal", msl_dir_at(msl_lib_index(k)), k];
++    return !msl_own(t) && !msl_learned(t);
++}
++static id<MTLLibrary> air_text(NSString *path, NSError **err) {   // nil: there is none, it does not compile, or it is being compiled (AIR_TEXT_PENDING)
++    NSString *src = air_text_path(path); NSData *d = src ? [NSData dataWithContentsOfFile:src] : nil;
++    if (!d) return nil;
++#ifdef HOST_SRC_TEARDOWN   // host/0007 compiles sources: each once, in the background for a draw
++#define AIR_TEXT_PENDING t_src_pending
++    return lib_from_source(path, d, err);
++#else
++#define AIR_TEXT_PENDING 0
++    NSString *text = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]; if (!text) return nil;
++    MTLCompileOptions *opt = [MTLCompileOptions new];
++    opt.mathMode = MTLMathModeRelaxed; opt.preserveInvariance = YES;
++    if ([text containsString:@"vertex_value<"]) { if (@available(iOS 26.0, macOS 26.0, *)) opt.languageVersion = MTLLanguageVersion4_0; }
++    plain_compile_begin(); NSError *e = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:text options:opt error:&e];
++    lib = lib_mark_file(lib_tag(compile_done(lib, e, err), lib_digest(d.bytes, d.length)), path);
++    if (!lib) MLOG("[RED] shader library %s: its Metal text does not compile either: %s", path.lastPathComponent.UTF8String, e.localizedDescription.UTF8String);
++    return lib;
++#endif
++}
++static int air_refused(NSString *path) { char key[17]; return want_any(&g_air_refused) && air_key(path, key) && want_has(&g_air_refused, key); }   // asked of every library
++static id<MTLLibrary> lib_or_text(NSString *path, NSError **err) {
++    char key[17]; NSError *e = nil, *te = nil; id<MTLLibrary> lib = nil; t_lib_text = 0;
++    if (air_refused(path) && ((lib = air_text(path, &te)) || AIR_TEXT_PENDING)) { t_lib_text = 1; return lib; }
++    lib = lib_from_file(path, &e);   // also for a refused shader without its text yet: a pipeline refused it, another may not
++    // Metal's own refusal of a .metallib that is there: not a file that is missing, nor a text that does not compile
++    if (!lib && [e.domain isEqualToString:MTLLibraryErrorDomain] && air_key(path, key) && (msl_own(path) || msl_learned(path)) && air_refuse(key, "library", e) && ((lib = air_text(path, &te)) || AIR_TEXT_PENDING)) {
++        t_lib_text = 1; return lib;
++    }
++    if (!lib && err) *err = e;
++    return lib;
++}
++// Metal refused a pipeline and does not say which of its shaders it was: every converted one of the two is noted. A sound one kept as text only compiles more slowly the first time
++static void air_refuse_pipe(NvShader *a, NvShader *b, NSError *e) {
++    if (!e || err_compiler_died(e) || atomic_load(&g_air_refused_pipes) >= AIR_PIPES_MAX) return;
++    int n = 0;
++    for (int i = 0; i < 2; i++) { NvShader *s = i ? b : a;
++        if (!s || s->air_text || strlen(s->key) < 17) continue;
++        NSString *p = [NSString stringWithFormat:@"%@/%s.metallib", msl_dir_at(s->msl_lib), s->key]; char key[17];
++        if (air_key(p, key) && (msl_own(p) || msl_learned(p))) n += air_refuse(key, "pipeline", e);
++    }
++    if (n) atomic_fetch_add(&g_air_refused_pipes, 1);
++}
++static void air_refused_teardown(void) { want_forget(&g_air_refused); atomic_store(&g_air_refused_n, 0); atomic_store(&g_air_refused_pipes, 0); }
++#define lib_from_file lib_or_text   // for every reader below
+ #undef MTLCompileOptions   // engine-patches/0535: the span paches/0007's src_compile lands in ends here
+ // NVN depth mode (nvnDeviceSetDepthMode): every vertex library has two entry points (dmsh_entry.py vs_depth): main0 rewrites z for the GL convention (near = -w, NVN's default),
+ // main0_z leaves z as is (near = 0, which Link's Awakening, 13 Sentinels and Engage set). Loading picks by the mode the game set, so no game needs a setting for it.
+@@ -16575,7 +16674,7 @@ static int cs_fn_lazy(NvShader *cs) {
+     if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
+     if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
+     if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
+-    NvShader *o = [[NvShader alloc] initCompact]; o->gs_loc = o->lay_loc = -1; o->msl_lib = lib_idx;
++    NvShader *o = [[NvShader alloc] initCompact]; o->gs_loc = o->lay_loc = -1; o->msl_lib = lib_idx; o->air_text = (uint8_t)t_lib_text;
+     if (stage == NVN_RT_RESOURCE_STAGE && [j[@"rt"] isKindOfClass:NSDictionary.class]) o->rtMetadata = [j[@"rt"] copy];
+     if (stage == 0 && [j[@"layer_from"] isKindOfClass:[NSDictionary class]]) { o->lay_loc = [j[@"layer_from"][@"loc"] intValue]; o->lay_comp = [[j[@"layer_from"][@"comp"] description] UTF8String][0]; }
+     char err[160];
+@@ -16616,6 +16715,13 @@ static int cs_fn_lazy(NvShader *cs) {
+     NSError *fe = nil;
+     o->fn = fn_load(lib, entry, &fe);
+     if (!o->fn && fe) { MLOG("[RED] shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); o->fn = [lib newFunctionWithName:entry]; }
++    // 0996: a converted library without the entry point is refused as one Metal does not take: its text at once when it is there, else no shader until it is (host/0017 asks for it), rather than one
++    // without a function, whose argument buffer cannot be measured below. So is a text without it
++    char ak[17]; if (!o->fn && o->air_text) return nil;
++    if (!o->fn && (msl_own(lp) || msl_learned(lp)) && air_key(lp, ak)) {
++        if (air_refuse(ak, "entry point", fe) && air_text_path(lp)) return shader_load_z(pc, stage, layer, zero, dev_gen);
++        if (want_has(&g_air_refused, ak)) return nil;
++    }
+     o->stage = stage; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = entry;
+     if (stage == 0 && !layer) {   // the same entry point in the side libraries <key>_bp, <key>_bv and <key>_bd (pull_load, vin_fn, bc_vs_fn), by the names the reflection gives them
+         o->pentry = side_entry(j[@"pull"], ez ? @"entry_z" : @"entry", entry);
+@@ -25149,7 +25255,7 @@ static int pso_skip_safe(NvProg *pr) {
+         NSError *error = nil;
+         id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, nil, nil, 0), pso_off(&k, nil, 0), &error);
+         if (ps) hm_put_id(&g_pso, &k, ps);
+-        else { MLOG("[RED] rasterizer-discard pipeline (vertex %s): %s", vs->key, error.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
++        else { air_refuse_pipe(vs, nil, error); MLOG("[RED] rasterizer-discard pipeline (vertex %s): %s", vs->key, error.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
+         return (__bridge void *)ps;
+     }
+     if (g_pso_lmap) { memcpy(k.lmap, g_pso_lmap, 8); k.fsfn = (__bridge void *)g_pso_fsfn; }
+@@ -25231,6 +25337,7 @@ static int pso_skip_safe(NvProg *pr) {
+         if (lg > 0 && w > 20000000) { lg--; MLOG("pipeline wait %.1f ms (%s): vertex %s fragment %s, %u samples", w / 1e6, g_pw_why[why], vs->key, fs ? fs->key : "-", k.samples); }
+     }
+     g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
++    if (!ps) air_refuse_pipe(vs, fs, e);   // 0996
+     if (!ps) { char hint[200]; MLOG("[RED] failed to create render pipeline (vertex %s fragment %s): %s%s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, pso_fout_hint(fs, g_pass.cfmt, hint, sizeof hint));
+                hm_put_id(&g_pso_fail, &k, NSNull.null); return NULL; }
+     { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
+@@ -39421,6 +39528,7 @@ static uint64_t loop_state(NvShader *cs) {
+             int interrupted = err_compiler_died(e);
+             int retry = interrupted && ++cs->cps_died_retries < CPS_DIED_RETRY_MAX;
+             if (!retry) cs->cps_failed = 1;
++            if (!cs->builtin) air_refuse_pipe(cs, nil, e);   // 0996
+             MLOG("[RED] failed to create compute pipeline for %s: %s (%s)", cs->key, e.localizedDescription.UTF8String,
+                  retry ? "this dispatch is skipped, a later dispatch can retry"
+                        : interrupted ? "compiler service died repeatedly, its dispatches are skipped" : "its dispatches are skipped");
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -474,6 +474,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_shlib = nil; g_sib_libs = nil;
+     // 0667: what paches/0007 (libraries compiled from source, and the sources that did not compile) and 0008 (shaders translated in play, and those refused) keep, in the copy of nvn_mtl.m they are
+     // applied to: with the game gone, and not in the next play's way. The background compiles are over (bg_group, above)
++    air_refused_teardown();   // 0996
+ #ifdef HOST_SRC_TEARDOWN
+     HOST_SRC_TEARDOWN();
+ #endif
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -950,6 +950,12 @@ t_library_data: $(OBJ_DIR)/t/t_library_data.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ t_lib_pack: $(OBJ_DIR)/t/t_lib_pack.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++# 0996: a library damaged on purpose, on this Mac's GPU
++t_air_refused: $(OBJ_DIR)/t/t_air_refused.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_air_refused
++check_t_air_refused: t_air_refused
++	./t_air_refused
+ # engine-patches-next/0667: the host-level patches' reading of the library (host/0007, 0008). They change a copy of nvn_mtl.m only, so the test needs that copy:
+ # make t_msl_source GAME=... NVN_MTL=<absolute path of the patched nvn_mtl.m> (build-host.sh leaves it in <HOST_WORK>/out-ios/patched-src-ios/dm/gfx/nvn)
+ t_msl_source: t_msl_source.m $(NVN_MTL) $(MTL_T_OBJ)
+diff --git a/dm/gfx/tests/t_air_refused.m b/dm/gfx/tests/t_air_refused.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_air_refused.m
+@@ -0,0 +1,295 @@
++// 0996: a converted library (AIR) that Metal refuses gives way to the shader's Metal text. A library damaged on purpose, on this Mac's GPU: its key is noted for the app, its text, once there, is
++// taken, and the draw comes back with the right colour. With the host series (host/0017), real frames too: the app is asked for the text while the game runs. Synthetic shaders, no game files
++#include "../nvn/nvn_mtl.m"
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { checks++; uint64_t w_ = (want), g_ = (got); if (w_ != g_) { failed++; fprintf(stderr, "FAIL %s: expected %llu, got %llu\n", name, (unsigned long long)w_, (unsigned long long)g_); } } while (0)
++
++static NSString *folder, *learned, *list;
++static NSString *file(NSString *dir, NSString *n) { return [dir stringByAppendingPathComponent:n]; }
++static NSString *keys(void) { return [NSString stringWithContentsOfFile:list encoding:NSUTF8StringEncoding error:nil] ?: @""; }
++static void put(NSString *dir, NSString *n, NSString *t) { [t writeToFile:file(dir, n) atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
++static NSString *fragment(const char *entry, const char *rgba) {
++    return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 %s() { return float4(%s); }\n", entry, rgba];
++}
++static NSString *vs_text;   // the text of the next vertex shader made, which has an entry point for the rasterizer discard (nil: VS)
++static NSString *binds = @"[]";   // the bindings the next reflections name: a shader of a game has some, and its argument buffer is measured when it loads
++static NSString *const CBUF = @"[{\"kind\": \"cbuf\", \"reg\": 0, \"arg_id\": 0, \"msl_name\": \"c\", \"msl_type\": \"constant float4*\"}]";
++static NSString *const BOUND = @"#include <metal_stdlib>\nusing namespace metal;\nstruct A { constant float4 *c [[id(0)]]; };\nfragment float4 main0(constant A &a [[buffer(0)]]) { return float4(0, 1, a.c != nullptr ? 0.0f : 0.001f, 1); }\n";
++static void reflection(NSString *key, NSString *stage) {
++    put(folder, [key stringByAppendingString:@"_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%@\", \"route\": \"B\", \"stage\": \"%@\", \"entry\": \"main0\", \"entry_z\": \"main0\", \"bindings\": %@, \"vertex_inputs\": [], \"threadgroup_size\": [1, 1, 1]%@}", @DMSH_CHAIN, stage, binds, vs_text && [stage isEqualToString:@"vs"] ? @", \"entry_discard\": \"main0_discard\"" : @""]);
++}
++static int compiled(NSString *text, NSString *to) {   // a .metallib as the app writes one
++    put(folder, @"tmp.metal", text);
++    return system([NSString stringWithFormat:@"xcrun -sdk macosx metal -o '%@' '%@' 2>/dev/null", to, file(folder, @"tmp.metal")].UTF8String);
++}
++static NSError *pipe_error;   // Metal's word on the last pipeline
++static uint32_t drawn(id<MTLFunction> fn) {   // one pixel of a full-target triangle, the clear colour (black) without a pipeline
++    id<MTLCommandQueue> q = [g_dev newCommandQueue]; NSError *e = nil;
++    id<MTLLibrary> vl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]) { return float4(float2(i == 1u, i == 2u) * 4.0f - 1.0f, 0.0f, 1.0f); }" options:nil error:&e];
++    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.vertexFunction = [vl newFunctionWithName:@"v"]; d.fragmentFunction = fn; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    e = nil; id<MTLRenderPipelineState> ps = fn ? [g_dev newRenderPipelineStateWithDescriptor:d error:&e] : nil; pipe_error = e;
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
++    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
++    if (ps) { [en setRenderPipelineState:ps]; [en setFragmentBytes:(char[64]){0} length:64 atIndex:0]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }
++    [en endEncoding]; dispatch_semaphore_t done = dispatch_semaphore_create(0); [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; dispatch_semaphore_signal(done); }]; [cb commit];
++    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) { fprintf(stderr, "FAIL the GPU did not answer in 5 s\n"); _exit(2); }
++    uint32_t px = 0; [t getBytes:&px bytesPerRow:16 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0]; return px;
++}
++#define GREEN 0xff00ff00u
++#define BLACK 0xff000000u
++
++#ifdef HOST_AIR_TEXT
++// host/0017: programs as a game makes them, drawn through command lists, and an app that lays the text when the test says so
++enum { LEN = 8 << 20, W = 16 };
++static uint8_t *g_mem; static pool_t g_pl; static int g_nt;
++static NSMutableArray<NSString *> *asked; static int app_says, app_bad, app_calls; static NSString *app_text[3];   // the app's answer; its text of a vertex, a pixel and a compute shader
++static NSMutableDictionary<NSString *, NSNumber *> *stage_of_key;
++static int app(const char *key, const void *ctl, uint32_t nctl, const void *code, uint32_t ncode, char *stage, int cap) {
++    if (strcmp(stage, "text") || cap < 8 || nctl < 0x48 || !ncode || ((const uint8_t *)code)[2] != 0x5a || *(const uint32_t *)ctl != 0x98761234u) app_bad++;
++    app_calls++; NSString *k = @(key); if (![asked containsObject:k]) [asked addObject:k];
++    if (app_says > 0) strlcpy(stage, ((const char *[]){"vertex", "pixel", "compute"})[stage_of_key[k].intValue], (size_t)cap);
++    return app_says;
++}
++static void app_lays(void) {   // every text asked for, then the host is told
++    for (NSString *k in asked) put(learned, [k stringByAppendingString:@"_b.metal"], app_text[stage_of_key[k].intValue]);
++    app_says = 2; nvn_live_ready();
++}
++static NSString *const VS = @"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 main0(uint i [[vertex_id]]) { return float4(float2(i == 1u, i == 2u) * 4.0f - 1.0f, 0.5f, 1.0f); }\n";
++static NSString *const KERNEL = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void main0() {}\n";
++static NSString *const GONE = @"#include <metal_stdlib>\nusing namespace metal;\n[[visible]] float gone(float x);\nkernel void main0(threadgroup float *g [[threadgroup(0)]]) { g[0] = gone(1.0f); }\n";   // calls what no library has: no pipeline
++static int discards;   // frame: with the rasterizer discard
++static NSString *const PIPE = @"#include <metal_stdlib>\nusing namespace metal;\nstruct I { float4 a [[user(locn3)]]; };\nfragment float4 main0(I i [[stage_in]]) { return i.a; }\n";   // reads what its vertex shader does not write: no pipeline
++static prog_t *program(int n, int first, int count, NSString *ps) {   // stages first .. first + count - 1 of vertex, pixel, compute; ps nil: a library cut in the middle
++    prog_t *p = calloc(1, sizeof *p); p->magic = MAGIC('P', 'R', 'O', 'G'); p->nstage = (uint32_t)count; p->serial = nvn_new_serial();
++    for (int i = 0; i < count; i++) {
++        int st = first + i; uint8_t *c = calloc(1, 0x100), *code = calloc(1, 256), md[8]; uint32_t magic = 0x98761234u, ver = 0xc9u, len = 128;
++        memcpy(c, &magic, 4); memcpy(c + 4, &ver, 4); memcpy(c + 0x44, &len, 4); code[0] = (uint8_t)n; code[1] = (uint8_t)st; code[2] = 0x5a; p->sd[i].control = c; p->sd[i].data = (uint64_t)(uintptr_t)code;
++        if (!prog_key(p, i, md)) abort();
++        NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]], *lib = file(folder, [k stringByAppendingString:@"_b.metallib"]);
++        g_shmap[k] = @[@"vertex", @"pixel", @"compute"][(NSUInteger)st]; stage_of_key[k] = @(st); NSString *own = binds; if (st != 1) binds = @"[]"; reflection(k, @[@"vs", @"ps", @"cs"][(NSUInteger)st]); binds = own;
++        if (compiled(st ? ps ?: st == 2 ? KERNEL : PIPE : vs_text ?: VS, lib)) abort();
++        if (st && !ps) { NSData *d = [NSData dataWithContentsOfFile:lib]; [[d subdataWithRange:NSMakeRange(0, d.length / 2)] writeToFile:lib atomically:YES]; }
++    }
++    return p;
++}
++static prog_t *again(const prog_t *p) { prog_t *q = malloc(sizeof *q); *q = *p; q->serial = nvn_new_serial(); return q; }   // the same shaders in a program of its own
++static tex_t target(void) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = &g_pl, .off = g_nt * 65536, .mem = g_mem + g_nt * 65536}; if (++g_nt * 65536 > LEN) abort();
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = W, .height = W, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t); return t;
++}
++typedef struct { uint8_t p[1024]; size_t n; } chain;
++static void emit(chain *c, unsigned op, const void *a, size_t n) { size_t size = (8 + n + 7) & ~7ull; if (c->n + size > sizeof c->p) abort(); op_hdr h = {op, (uint32_t)size}; memcpy(c->p + c->n, &h, 8); if (n) memcpy(c->p + c->n + 8, a, n); c->n += size; }
++static uint32_t frame(const prog_t *vs, const prog_t *ps, tex_t *rt) {   // one frame: the target cleared, a triangle over it (ps: a second program for the pixel stage); a pixel of it
++    chain c = {0}; p_set_rt to = {.n = 1}; to.color[0] = rt; emit(&c, OP_SET_RT, &to, sizeof to);
++    p_clear_color k = {.mask = 15, .rgba = {0, 0, 0, 1}}; emit(&c, OP_CLEAR_COLOR, &k, sizeof k);
++    p_bind_program b = {.prog = vs, .stages = ps ? 1 : 3}; emit(&c, OP_BIND_PROGRAM, &b, sizeof b); if (ps) { b = (p_bind_program){.prog = ps, .stages = 2}; emit(&c, OP_BIND_PROGRAM, &b, sizeof b); }
++    if (discards) { p_rast_discard on = {1}; emit(&c, OP_RAST_DISCARD, &on, sizeof on); }
++    p_draw d = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1}; emit(&c, OP_DRAW, &d, sizeof d); emit(&c, OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); S.has_vp = 1; memcpy(S.vp[0], (float[4]){0, 0, W, W}, sizeof S.vp[0]); R.has_sc = 1; R.sc = (p_scissor){.w = W, .h = W};
++    mtl_set_frame(atomic_load(&g_cur_frame) + 1); mtl_sub_begin(); mtl_exec(c.p);
++    if (!mtl_wait(mtl_sub_commit(), 5000000000ull) || mtl_last_commit_error()) { fprintf(stderr, "FAIL a frame did not end in 5 s\n"); _exit(2); }
++    id<MTLTexture> mt = tex_mtl_all(rt); while (mt.parentTexture) mt = mt.parentTexture;
++    id<MTLBuffer> out = [g_dev newBufferWithLength:W * W * 4 options:MTLResourceStorageModeShared]; id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++    [bl copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * W * 4]; [bl endEncoding];
++    dispatch_semaphore_t done = dispatch_semaphore_create(0); [cb addCompletedHandler:^(id<MTLCommandBuffer> x) { (void)x; dispatch_semaphore_signal(done); }]; [cb commit];
++    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) { fprintf(stderr, "FAIL the GPU did not answer in 5 s\n"); _exit(2); }
++    return ((const uint32_t *)out.contents)[W + 1];
++}
++static void dispatches(const prog_t *cs, int frames) {   // each a dispatch of one group, and no draw
++    for (int i = 0; i < frames; i++) @autoreleasepool {
++        chain c = {0}; p_bind_program b = {.prog = cs, .stages = 0x20}; emit(&c, OP_BIND_PROGRAM, &b, sizeof b); p_dispatch d = {.x = 1, .y = 1, .z = 1}; emit(&c, OP_DISPATCH, &d, sizeof d); emit(&c, OP_END, NULL, 0);
++        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(c.p); if (!mtl_wait(mtl_sub_commit(), 5000000000ull) || mtl_last_commit_error()) { fprintf(stderr, "FAIL a dispatch did not end in 5 s\n"); _exit(2); }
++    }
++}
++static uint32_t settled(const prog_t *vs, const prog_t *ps, tex_t *rt, uint32_t want, int ms) {   // the frames go on until one has the colour, for ms at most
++    uint32_t px = 0; for (uint64_t t0 = bp_now(); bp_now() - t0 < (uint64_t)ms * 1000000ull; usleep(2000)) @autoreleasepool { px = frame(vs, ps, rt); if (px == want) break; }
++    return px;
++}
++static void case_(int says) { [asked removeAllObjects]; app_says = says; }
++static void host_cases(void) { @autoreleasepool {
++    const int SETTLE = 4000;
++    air_refused_teardown(); setenv("DM_NVN_AIR_REFUSED", list.fileSystemRepresentation, 1); [NSFileManager.defaultManager removeItemAtPath:list error:nil];
++    asked = [NSMutableArray array]; stage_of_key = [NSMutableDictionary dictionary]; g_shmap = [NSMutableDictionary dictionary];
++    app_text[0] = VS; app_text[1] = fragment("main0", "0, 1, 0, 1"); app_text[2] = KERNEL; nvn_live_set(app);
++    g_mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (g_mem == MAP_FAILED) abort();
++    g_pl = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .mem = g_mem, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED}; mtl_pool_add(g_mem, LEN);
++    tex_t rt = target(); prog_t *none = program(1, 0, 2, fragment("main0", "0, 1, 0, 1"));
++    EXPECT("host: sound libraries draw", GREEN, settled(none, NULL, &rt, GREEN, SETTLE)); EXPECT("host: and the app is asked nothing", 0, asked.count);   // the target is an old one from here on: a draw into it may be skipped
++
++    // the library refused: the draw is missing, never waited for, and there in the same play once the app has laid the text
++    prog_t *cut = program(2, 0, 2, nil); case_(0); uint64_t t0 = bp_now(); uint32_t px = frame(cut, NULL, &rt);
++    EXPECT("host: a refused library draws nothing", BLACK, px); EXPECT("host: its frame does not wait", 1, bp_now() - t0 < 1000000000ull);
++    EXPECT("host: the app is asked for that shader alone", 1, asked.count == 1 && stage_of_key[asked[0]].intValue == 1); EXPECT("host: still nothing while it works", BLACK, settled(cut, NULL, &rt, GREEN, 60));
++    int calls = app_calls; for (int i = 0; i < 20; i++) (void)frame(cut, NULL, &rt);
++    EXPECT("host: one question until the app answers, not one a draw", calls, app_calls);
++    app_lays(); EXPECT("host: the text draws in the same play", GREEN, settled(cut, NULL, &rt, GREEN, SETTLE));
++
++    // an entry point missing from a shader with bindings: the same
++    binds = CBUF; prog_t *gone = program(9, 0, 2, fragment("other", "1, 0, 0, 1")); binds = @"[]"; app_text[1] = BOUND; case_(0);
++    EXPECT("host: a missing entry point draws nothing", BLACK, settled(gone, NULL, &rt, GREEN, 60)); EXPECT("host: its text is asked for", 1, asked.count);
++    app_lays(); EXPECT("host: and draws in the same play", GREEN, settled(gone, NULL, &rt, GREEN, SETTLE)); app_text[1] = fragment("main0", "0, 1, 0, 1");
++
++    // the pipeline refused: its two converted shaders are asked for, and the object comes back in the same play
++    prog_t *pipe = program(3, 0, 2, PIPE), *other = again(pipe); case_(0); EXPECT("host: a refused pipeline draws nothing", BLACK, settled(pipe, NULL, &rt, GREEN, 200));
++    EXPECT("host: both shaders of the pair are asked for", 2, asked.count); EXPECT("host: a second program of theirs waits too", BLACK, settled(other, NULL, &rt, GREEN, 60));
++    app_lays(); EXPECT("host: their texts draw in the same play", GREEN, settled(pipe, NULL, &rt, GREEN, SETTLE)); EXPECT("host: the second program too", GREEN, settled(other, NULL, &rt, GREEN, SETTLE)); EXPECT("host: and the first still does", GREEN, frame(pipe, NULL, &rt));
++
++    // the same with the stages in programs of their own (Unreal Engine)
++    prog_t *v = program(4, 0, 1, nil), *p = program(4, 1, 1, PIPE); case_(0); EXPECT("host: separate programs, a refused pipeline", BLACK, settled(v, p, &rt, GREEN, 200)); EXPECT("host: both asked for", 2, asked.count);
++    app_lays(); EXPECT("host: separate programs draw in the same play", GREEN, settled(v, p, &rt, GREEN, SETTLE));
++
++    // a refused pipeline with the rasterizer discard, which has the vertex shader's own entry point for it alone
++    vs_text = [VS stringByAppendingString:@"[[visible]] float gone(float x);\nvertex void main0_discard(uint i [[vertex_id]], device float *o [[buffer(20)]]) { o[i] = gone(float(i)); }\n"]; app_text[0] = [VS stringByAppendingString:@"vertex void main0_discard() {}\n"]; prog_t *disc = program(10, 0, 2, fragment("main0", "0, 1, 0, 1")); vs_text = nil; discards = 1; case_(0); for (int i = 0; i < 5; i++) (void)frame(disc, NULL, &rt);
++    EXPECT("host: a refused discard pipeline is asked for", 1, asked.count == 1 && stage_of_key[asked[0]].intValue == 0);
++    app_lays(); NvShader *dv = nil; for (int i = 0; i < 1000 && !(dv && dv->air_text); i++) @autoreleasepool { (void)frame(disc, NULL, &rt); dv = prog_get(disc)->sh[0]; usleep(2000); }
++    EXPECT("host: and its text is taken in the same play", 1, dv && dv->air_text); discards = 0; app_text[0] = VS; EXPECT("host: it draws without the discard", GREEN, settled(disc, NULL, &rt, GREEN, SETTLE));
++
++    // a program the game finalizes while its refused pipeline waits for the next draw is not looked at again
++    prog_t *dead = program(11, 0, 2, PIPE); case_(0); for (int i = 0; i < 1000 && !g_air_hit_on; i++) { (void)frame(dead, NULL, &rt); usleep(1000); }
++    EXPECT("host: a refused pipeline names its program", 1, g_air_hit_on && g_air_hit[5].p == dead); mtl_prog_forget(none); EXPECT("host: another program finalized changes nothing", 1, g_air_hit_on);
++    mtl_prog_forget(dead); EXPECT("host: its own does", 1, !g_air_hit_on && !g_air_hit[5].p); memset(dead, 0xff, sizeof *dead); (void)frame(none, NULL, &rt); EXPECT("host: nothing is asked for it", 0, asked.count);
++
++    // compute, in submissions without a draw: a refused library, then a refused pipeline
++    for (int c = 0; c < 2; c++) {
++        prog_t *k = program(7 + c, 2, 1, c ? GONE : nil); case_(0); dispatches(k, 5); EXPECT(c ? "host: a refused compute pipeline is asked for" : "host: a refused compute library is asked for", 1, asked.count);
++        app_lays(); NvShader *cs = nil; for (int i = 0; i < 1000 && !(cs && cs->air_text); i++) @autoreleasepool { dispatches(k, 1); cs = prog_get(k)->sh[5]; usleep(2000); }
++        EXPECT("host: and its text runs in the same play", 1, cs && cs->air_text && !cs->cps_failed && dispatch_pso(cs) != nil);
++    }
++
++    // an app that cannot translate (exported without the translator): asked once a shader, and the converted library stays
++    prog_t *no = program(5, 0, 2, PIPE); case_(-1); (void)settled(no, NULL, &rt, GREEN, 200); EXPECT("host: no text: nothing is drawn", BLACK, frame(no, NULL, &rt)); EXPECT("host: both asked for once", 2, g_air_denied.count);
++    [asked removeAllObjects]; for (int i = 0; i < 30; i++) (void)frame(no, NULL, &rt);
++    EXPECT("host: not asked again in this play", 0, asked.count);
++
++    // a text that does not compile: tried once
++    app_text[1] = @"this is no Metal"; prog_t *bad = program(6, 0, 2, PIPE); case_(0); (void)settled(bad, NULL, &rt, GREEN, 200); app_lays(); (void)settled(bad, NULL, &rt, GREEN, 300); long tried = g_src_failed;
++    for (int i = 0; i < 30; i++) (void)frame(bad, NULL, &rt);
++    EXPECT("host: a text that does not compile is not tried again", tried, g_src_failed); EXPECT("host: and draws nothing", BLACK, frame(bad, NULL, &rt)); app_text[1] = fragment("main0", "0, 1, 0, 1");
++
++    // the next play: from the list and the texts alone, at once and without the app; a refused shader whose text is gone is asked for before its library is tried again
++    air_refused_teardown(); live_map_teardown(); air_ask_teardown(); src_teardown(); [g_shcache removeAllObjects]; case_(0);
++    prog_t *next = again(pipe); EXPECT("host: the next play draws it", GREEN, settled(next, NULL, &rt, GREEN, SETTLE)); EXPECT("host: without the app", 0, asked.count);
++    prog_t *later = again(no); EXPECT("host: one without a text is asked for", BLACK, settled(later, NULL, &rt, GREEN, 60)); EXPECT("host: both shaders", 2, asked.count);
++    app_lays(); EXPECT("host: and drawn in that play", GREEN, settled(later, NULL, &rt, GREEN, SETTLE));
++    EXPECT("host: every question carried the shader's bytes", 0, app_bad); nvn_live_set(NULL); mtl_drain();
++} }
++#endif
++
++int main(void) { @autoreleasepool {
++    char tmp[] = "/tmp/t_air_refused.XXXXXX"; if (!mkdtemp(tmp)) return 2;
++    NSString *root = @(tmp); folder = file(root, @"msl"); learned = file(root, @"learned"); list = file(root, @"air_refused.txt");
++    for (NSString *d in @[folder, learned]) [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
++    setenv("DM_MSL_LEARNED", learned.fileSystemRepresentation, 1); setenv("DM_NVN_AIR_REFUSED", list.fileSystemRepresentation, 1);
++#ifdef HOST_AIR_TEXT
++    setenv("DM_PSO_NOWAIT", "1", 1);   // as on iOS
++#endif
++    mtl_init(); if (!g_dev) { fprintf(stderr, "no Metal device\n"); return 2; }
++    g_msl_dir = folder;
++    NSString *A = @"00000000000000a1", *B = @"00000000000000b2", *C = @"00000000000000c3", *D = @"00000000000000d4", *green = fragment("main0", "0, 1, 0, 1");
++    NSError *e = nil; NvShader *s;
++
++    // a sound library is used as it is
++    reflection(B, @"ps"); EXPECT("the sound library is made", 0, compiled(green, file(folder, [B stringByAppendingString:@"_b.metallib"])));
++    s = shader_load_z([B stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("a sound library draws", GREEN, s ? drawn(s->fn) : 0); EXPECT("and nothing is noted", 0, keys().length);
++
++    // cut in the middle: Metal refuses it, the key is noted once, the draw is missing until the text is there
++    reflection(A, @"ps");
++    NSData *whole = [NSData dataWithContentsOfFile:file(folder, [B stringByAppendingString:@"_b.metallib"])];
++    [[whole subdataWithRange:NSMakeRange(0, whole.length / 2)] writeToFile:file(folder, [A stringByAppendingString:@"_b.metallib"]) atomically:YES];
++    s = shader_load_z([A stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("a damaged library gives no shader", 1, s == nil); EXPECT("its draw is missing", BLACK, drawn(nil));
++    EXPECT("its key is noted for the app", 1, [keys() isEqualToString:[A stringByAppendingString:@"\n"]]);
++    EXPECT("its text is asked for", 1, air_wants_text(A)); EXPECT("not the sound one's", 0, air_wants_text(B));
++    s = shader_load_z([A stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("still none", 1, s == nil); EXPECT("noted once", 17, keys().length);
++    put(learned, [A stringByAppendingString:@"_b.metal"], green);   // what the app's translation lays there
++    EXPECT("nothing more to ask", 0, air_wants_text(A));
++    s = shader_load_z([A stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("the text gives the shader", 1, s != nil); EXPECT("and its draw comes back", GREEN, s ? drawn(s->fn) : 0);
++    // a side library of the same shader, sound, keeps to the text too when there is one, and to itself when there is none
++    EXPECT("the side library is made", 0, compiled(fragment("main0_u", "1, 0, 0, 1"), file(folder, [A stringByAppendingString:@"_bx.metallib"])));
++    EXPECT("a side library without a text is taken", 1, [lib_from_file(file(folder, [A stringByAppendingString:@"_bx.metallib"]), &e).functionNames containsObject:@"main0_u"]);
++    put(learned, [A stringByAppendingString:@"_bx.metal"], fragment("main0_l", "0, 0, 1, 1"));
++    EXPECT("its text once it is there", 1, [lib_from_file(file(folder, [A stringByAppendingString:@"_bx.metallib"]), &e).functionNames containsObject:@"main0_l"]);
++
++    // the next play: the file alone says so
++    air_refused_teardown(); EXPECT("known from the file", 1, air_wants_text(A) == 0 && want_has(&g_air_refused, A.UTF8String));
++    s = shader_load_z([A stringByAppendingString:@"_b"], 1, 0, 0, 1); EXPECT("the next play draws it at once", GREEN, s ? drawn(s->fn) : 0);
++
++    // an entry point the library lacks
++    reflection(C, @"ps"); EXPECT("a library without main0", 0, compiled(fragment("other", "1, 0, 0, 1"), file(folder, [C stringByAppendingString:@"_b.metallib"])));
++    put(learned, [C stringByAppendingString:@"_b.metal"], green);
++    s = shader_load_z([C stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("a missing entry point is a refusal too", 1, [keys() containsString:C]); EXPECT("and the text draws", GREEN, s ? drawn(s->fn) : 0);
++
++    // the same as it comes in a game: its text is nowhere yet, and the shader has bindings. No shader, as for a library Metal refuses, not one without a function; and the text once it is there
++    NSString *G = @"0000000000000107", *g = [G stringByAppendingString:@"_b"]; binds = CBUF; reflection(G, @"ps"); binds = @"[]"; compiled(fragment("other", "1, 0, 0, 1"), file(folder, [g stringByAppendingString:@".metallib"]));
++    for (int i = 0; i < 2; i++) EXPECT("a missing entry point without a text gives no shader", 1, shader_load_z(g, 1, 0, 0, 1) == nil);
++    EXPECT("it is noted and its text asked for", 1, [keys() containsString:G] && air_wants_text(G));
++    put(learned, [g stringByAppendingString:@".metal"], @"this is no Metal"); EXPECT("nor does a text that does not compile", 1, shader_load_z(g, 1, 0, 0, 1) == nil);
++    put(learned, [g stringByAppendingString:@".metal"], fragment("other", "0, 1, 0, 1")); EXPECT("nor one without that entry point", 1, shader_load_z(g, 1, 0, 0, 1) == nil);
++    put(learned, [g stringByAppendingString:@".metal"], BOUND); s = shader_load_z(g, 1, 0, 0, 1);
++    EXPECT("its text, with its bindings", 8, s && s->air_text ? s->arg_len : 0); EXPECT("draws", GREEN, s ? drawn(s->fn) : 0);
++
++    // what is no refusal: a file that is not there, a text that does not compile, a compiler service that died
++    NSUInteger was = keys().length;
++    EXPECT("a missing file", 1, lib_from_file(file(folder, [D stringByAppendingString:@"_b.metallib"]), &e) == nil && keys().length == was);
++    NSError *died = [NSError errorWithDomain:MTLLibraryErrorDomain code:2 userInfo:@{NSLocalizedDescriptionKey: @"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED"}];
++    EXPECT("a compiler service that died", 0, air_refuse(D.UTF8String, "library", died)); EXPECT("notes nothing", was, keys().length);
++    put(learned, [A stringByAppendingString:@"_b.metal"], @"this is no Metal");
++    EXPECT("a text that does not compile", 1, shader_load_z([A stringByAppendingString:@"_b"], 1, 0, 0, 1) == nil);
++
++    // a pipeline Metal refuses, of a library it took (its fragment gives integers to a colour target): the converted shader is noted, and its text draws
++    NSString *E = @"00000000000000e5"; reflection(E, @"ps");
++    EXPECT("a library whose pipeline fails", 0, compiled(@"#include <metal_stdlib>\nusing namespace metal;\nfragment uint4 main0() { return uint4(1); }\n", file(folder, [E stringByAppendingString:@"_b.metallib"])));
++    s = shader_load_z([E stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("Metal takes the library", 1, s && s->fn && !s->air_text && ![keys() containsString:E]); EXPECT("and draws nothing with it", BLACK, s ? drawn(s->fn) : 0); EXPECT("for a reason it gives", 1, pipe_error != nil);
++    air_refuse_pipe(nil, s, pipe_error); EXPECT("the shader is noted", 1, [keys() containsString:E] && air_wants_text(E));
++    put(learned, [E stringByAppendingString:@"_b.metal"], green); s = shader_load_z([E stringByAppendingString:@"_b"], 1, 0, 0, 1);
++    EXPECT("its text draws", GREEN, s && s->air_text ? drawn(s->fn) : 0);
++    // a pipeline refused with the text too: nothing more to note, so nothing more to try
++    was = keys().length; air_refuse_pipe(nil, s, pipe_error); EXPECT("a text's pipeline notes nothing", was, keys().length);
++
++    // both converted shaders of a pair, never one the library has no .metallib of, and not past AIR_PIPES_MAX
++    NvShader *v = [[NvShader alloc] initCompact], *f = [[NvShader alloc] initCompact]; strlcpy(v->key, "00000000000000d4_b", sizeof v->key); strlcpy(f->key, "00000000000000b2_b", sizeof f->key);
++    NSError *pe = [NSError errorWithDomain:@"AGXMetalG13X" code:3 userInfo:@{NSLocalizedDescriptionKey: @"Encountered unlowered function call"}];
++    air_refuse_pipe(v, f, died); EXPECT("a pipeline whose compiler died", was, keys().length);
++    air_refuse_pipe(v, f, pe);
++    EXPECT("the converted one is noted", 1, [keys() containsString:B]); EXPECT("the one without a library is not", 0, [keys() containsString:D]);
++    // noted, no text yet, and its library is one Metal takes (another system, another pipeline): it is used
++    s = shader_load_z([B stringByAppendingString:@"_b"], 1, 0, 0, 1); EXPECT("a noted shader without a text keeps its library", GREEN, s && !s->air_text ? drawn(s->fn) : 0);
++    NSString *F = @"00000000000000f6"; compiled(green, file(folder, [F stringByAppendingString:@"_b.metallib"])); strlcpy(v->key, "00000000000000f6_b", sizeof v->key);
++    atomic_store(&g_air_refused_pipes, AIR_PIPES_MAX); air_refuse_pipe(v, nil, pe); EXPECT("past so many pipelines, nothing is noted", 0, [keys() containsString:F]);
++    atomic_store(&g_air_refused_pipes, 0); air_refuse_pipe(v, f, pe); EXPECT("the other of a pair whose first is noted", 1, [keys() containsString:F]);
++
++    // what the question costs each library: a play where none is refused
++    air_refused_teardown(); [NSFileManager.defaultManager removeItemAtPath:list error:nil];
++    enum { N = 20000 }; NSString *lp = file(folder, [B stringByAppendingString:@"_b.metallib"]); int no = 0; uint64_t t0 = bp_now();
++    for (int i = 0; i < N; i++) { @autoreleasepool { no += !air_refused(lp); } }
++    uint64_t t1 = bp_now(); EXPECT("none is refused", N, no);
++    enum { L = 400 }; for (int i = 0; i < L; i++) @autoreleasepool { (void)lib_from_file(lp, &e); }
++    printf("  the question: %.0f ns a library; loading a small one: %.0f ns\n", (double)(t1 - t0) / N, (double)(bp_now() - t1) / L);
++    put(root, @"air_refused.txt", [NSString stringWithFormat:@"%@\n", A]);
++
++    // no list: the engine of an app that does not know it
++    air_refused_teardown(); unsetenv("DM_NVN_AIR_REFUSED"); [NSFileManager.defaultManager removeItemAtPath:list error:nil];
++    EXPECT("without the list nothing changes", 1, shader_load_z([A stringByAppendingString:@"_b"], 1, 0, 0, 1) == nil && ![NSFileManager.defaultManager fileExistsAtPath:list]);
++
++#ifdef HOST_AIR_TEXT
++    host_cases();
++#endif
++    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
++    printf("t_air_refused: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }

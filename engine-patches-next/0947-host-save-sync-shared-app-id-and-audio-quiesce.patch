@@ -1,0 +1,566 @@
+# 0947-host-save-sync-shared-app-id-and-audio-quiesce
+#
+# Port upstream commits bb79c84af (multi-program shared app ID subset) and
+# 964e92cdc (live-AU quiesce completing 0850) (seedds/nxnative, MIT):
+#
+# 1. bb79c84af (multi-program shared save identity):
+#    - Preserves iBuilderNX 0833 (erased\t) and 0834 (cloud\t + elsewhere) in
+#      save_sync.c untouched, taking only the shared application ID part.
+#    - Load program_of into struct dm_profile (hle_profile.h / hle_profile.c,
+#      from DM_PROFILE already emitted by ibuilder-profile, DM_PROF_PROGRAM_OF,
+#      or program 0 under DM_GAME_MULTI; cleared at read_file() start so a
+#      loaded DM_PROFILE never inherits a compiled child link).
+#    - Resolve dm_save_title() (and save_sync_or_stop in hle_fs.c) to
+#      p->program_of[0] ? p->program_of : p->id.
+#    - Add section (26) to t_save_sync.c verifying Program 0 -> Program 1 ->
+#      Program 0 shared archive (010049900F546000 / 010049900F546001),
+#      destination-switching no-rollback protection, and Switch 2 Jamboree TV
+#      (0400965017338001 -> 0100965017338000).
+#
+# 2. 964e92cdc (live AudioUnit quiesce in au_flush_locked):
+#    - Completes iBuilderNX 0850 in hle_audio.c: au_flush_locked quiesces a
+#      live BK_AU via au_quiesce_device(a) + hold_device=0 without calling
+#      au_halt/null_start, keeping the AudioUnit live so subsequent writes are
+#      not eaten by the silent sink; stops/restarts null_sink only on BK_NULL;
+#      preserves 0850's ostream_acquire + ao_find_locked in h_os_Purge.
+#    - Port live-AU flush checks to t_audio_device.c and purge_while_playing(0/1)
+#      to t_output_stream.c.
+#
+# Tests BEFORE -> AFTER:
+# - t_save_sync: BEFORE 320 checks, 6 failed -> AFTER 320/320 OK (plain + TSan);
+#   t_save_sync_metadata, t_save_sync_apple, t_fs (355/355), t_fs_case,
+#   t_profile_runtime ALL PASS.
+# - t_audio_device: BEFORE FAILED (line 312, a->backend == BK_AU, rc=134) ->
+#   AFTER PASS (plain + TSan + ASan/UBSan).
+# - t_output_stream: BEFORE FAILED (purge took the queue from the device, rc=1) ->
+#   AFTER PASS (plain + TSan + ASan/UBSan).
+# - t_audio, t_audio_in, t_audio_stats, t_audio_spsc, t_audio_spsc_tsan: PASS.
+#   (Note: pre-existing TSan warning in t_audio dm_audren_teardown_post
+#   unrelated to Part D.)
+
+diff --git a/dm/games/010049900F546000/README.md b/dm/games/010049900F546000/README.md
+--- a/dm/games/010049900F546000/README.md
++++ b/dm/games/010049900F546000/README.md
+@@ -43,6 +43,7 @@ General host changes first needed here; each applies to every game:
+ - [Multi-program applications: `oe::ExecuteProgram`](../../../docs/reference/services.md#multi-program-applications-oeexecuteprogram).
+ - [Offline HTML pages in a web view](../../../docs/reference/services.md#offline-html-pages-in-a-web-view).
+ - [Under `--work-dir` the programs of one game overwrote each other's RomFS](../../../docs/reference/packing.md#under---work-dir-the-programs-of-one-game-overwrote-each-others-romfs): the app build stopped at the launcher's RomFS marker.
++- [Switching cloud destinations or multi-program profiles could silently roll back saves](../../../docs/reference/services.md#switching-cloud-destinations-or-multi-program-profiles-could-silently-roll-back-saves): child programs share Program 0's `DM_SAVE`, so cloud sync uses Program 0's title ID (`dm_save_title` via `program_of`).
+ 
+ Not needed here: the same-pass gamma draw over each movie tile (agl's `021631192bc452b6`) that earlier patches gave a `feedback_snap` for: main's general snapshot of an attachment a draw samples (`fb_prepare`, `nvn_mtl.m`) already handles it.
+ 
+diff --git a/dm/host/hle_audio.c b/dm/host/hle_audio.c
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -1103,19 +1103,17 @@ static void au_stop_at(void *g, void *lr) {
+     pthread_mutex_unlock(&g_aos_lock);
+ }
+ HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "stop playback", void, h_au_Stop, void *g) { au_stop_at(g, dm_bigstack_caller(__builtin_return_address(0))); }
+-// Drops what is queued. Quiesce a started output's consumer before returning descriptors and dropping staged PCM, then resume with the same guest playback state. g_aos_lock held
++// Return the queued buffers (and drop any staged PCM) of an output that may go on playing: its consumer must be out of the queue meanwhile. The AudioUnit keeps running and
++// a callback that comes now plays silence, as it would on the empty queue. Stopping the unit instead would let the silent sink take what the game writes next until the unit
++// called back again. Caller holds g_aos_lock.
+ static bool au_flush_locked(aout *a) {
+     if (!queued_pcm_blocks(a)) return false;
+-    int started = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED;
+-    if (started) {
+-        au_halt(a);
+-        if (a->backend == BK_NULL) null_stop(a);
+-    }
++    int backend = a->backend;
++    if (backend == BK_AU) au_quiesce_device(a);
++    if (backend == BK_NULL) null_stop(a);
+     bool flushed = au_release_pending(a);
+-    if (started && !g_paused) {
+-        null_start(a);
+-        au_request_start(a);
+-    }
++    if (backend == BK_AU) atomic_store_explicit(&a->hold_device, 0, memory_order_release);
++    if (backend == BK_NULL) null_start(a);
+     return flushed;
+ }
+ // audout flushes a started output
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -1243,7 +1243,7 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
+ // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
+ // start tries again
+ static Result save_sync_or_stop(const char *dd, int user) {
+-    int r = save_sync_mount_user(dd, dm_profile()->id, user, user == dm_account_preselected_user());
++    int r = save_sync_mount_user(dd, dm_save_title(), user, user == dm_account_preselected_user());
+     if (r == SS_LOCK_BUSY) {
+         LOG("[RED] save %s is in use by another process: not mounted", dd);
+         return RES_TARGET_LOCKED;
+@@ -1272,7 +1272,12 @@ HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3
+     if (save_app_self(app) == dm_profile()->program_id) return user >= 0 ? mount_own_save_ro(name, user) : 0x7d402u;
+     LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
+ }
+-const char *dm_save_title(void) { return dm_profile()->id; }   // save_sync.h: the iPhone launcher names the cloud file with it before the game runs
++// Stable application identity for cloud saves: all programs of a multi-program application share one local DM_SAVE and one cloud
++// destination under program 0's title ID (program_of, matching Info.plist DMTitleID on Mac and iOS), rather than the running child program's id.
++const char *dm_save_title(void) {
++    const struct dm_profile *p = dm_profile();
++    return p->program_of[0] ? p->program_of : p->id;
++}
+ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each registered account has its own host save transaction", Result, h_fs_MountSave, const char *name, const void *uid) { dm_thread_service_request();
+     // NULL is the host's internal primary/device-save route, not a guest UID.
+     int user = uid ? dm_account_user(uid) : 0;
+diff --git a/dm/host/hle_profile.c b/dm/host/hle_profile.c
+--- a/dm/host/hle_profile.c
++++ b/dm/host/hle_profile.c
+@@ -47,6 +47,9 @@ static uint64_t hex(const char *v, uint64_t dflt) {
+ #ifndef DM_GAME_PROGRAM_ID
+ #define DM_GAME_PROGRAM_ID 0ull
+ #endif
++#ifndef DM_GAME_PROGRAM_OF
++#define DM_GAME_PROGRAM_OF ""
++#endif
+ #ifndef DM_GAME_MEM_RESERVE
+ #define DM_GAME_MEM_RESERVE 0ull
+ #define DM_GAME_MEM_ALIAS 0ull
+@@ -142,6 +145,13 @@ static uint64_t hex(const char *v, uint64_t dflt) {
+ static void defaults(void) {
+     memset(&P, 0, sizeof P);
+     copy_str(P.id, sizeof P.id, DM_GAME_ID);
++#ifdef DM_GAME_MULTI
++    copy_str(P.program_of, sizeof P.program_of, dm_games[0].id);
++    for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++)
++        if (dm_games[i].program == 0 && dm_games[i].id && *dm_games[i].id) { copy_str(P.program_of, sizeof P.program_of, dm_games[i].id); break; }
++#else
++    copy_str(P.program_of, sizeof P.program_of, DM_GAME_PROGRAM_OF);
++#endif
+     copy_str(P.name, sizeof P.name, DM_GAME_NAME);
+     copy_str(P.romfs_marker, sizeof P.romfs_marker, DM_GAME_ROMFS_MARKER);
+     P.program_id = DM_GAME_PROGRAM_ID;
+@@ -186,6 +196,7 @@ static void defaults(void) {
+ // ---- one key/value: the same key names as game.tsv (so `game.py` can write the file), plus the header's own names ----
+ static void set_kv(const char *k, const char *v) {
+     if (!strcmp(k, "title_id") || !strcmp(k, "id")) copy_str(P.id, sizeof P.id, v);
++    else if (!strcmp(k, "program_of")) copy_str(P.program_of, sizeof P.program_of, v);
+     else if (!strcmp(k, "name")) copy_str(P.name, sizeof P.name, v);
+     else if (!strcmp(k, "romfs_marker")) copy_str(P.romfs_marker, sizeof P.romfs_marker, v);
+     else if (!strcmp(k, "program_id")) P.program_id = hex(v, P.program_id);
+@@ -263,6 +274,7 @@ static void set_kv(const char *k, const char *v) {
+ static void read_file(const char *path) {
+     FILE *f = fopen(path, "r");
+     if (!f) { LOG("[RED] DM_PROFILE %s cannot be read; keeping the compiled profile", path); return; }
++    P.program_of[0] = 0;   // a DM_PROFILE file without program_of is program 0 / single-program, never inheriting a compiled child link
+     char line[4096];
+     int rows = 0;
+     while (fgets(line, sizeof line, f)) {
+@@ -287,7 +299,7 @@ static void read_file(const char *path) {
+ 
+ // Environment: DM_PROF_<KEY> with the game.tsv key upper-cased (DM_PROF_MEM_RESERVE=0x140000000).
+ static void read_env(void) {
+-    static const char *keys[] = {"TITLE_ID","NAME","ROMFS_MARKER","PROGRAM_ID","MODULES","MEM_RESERVE","MEM_ALIAS","MEM_ALIAS_ALIGN","MEM_STACK","APP_POOL",
++    static const char *keys[] = {"TITLE_ID","PROGRAM_OF","NAME","ROMFS_MARKER","PROGRAM_ID","MODULES","MEM_RESERVE","MEM_ALIAS","MEM_ALIAS_ALIGN","MEM_STACK","APP_POOL",
+         "MEM_USED","SYS_RESOURCE","MEM_39BIT","PRESENT_INTERVAL","CORE_PREEMPT","FPS_TARGET","FPS_HOLD","PRESENT_SNAP",
+         "PSO_MTL4","SHARED_FONT","PAD_LAYOUT","OP_MODE","PERF_MODE","FEEDBACK_SNAP","TEX_DIRTY_UPLOAD",
+         "TEX_DYN_SLOTS","GPU_TIMESTAMPS","DEVICE_API","STDALLOC_CAP","SHADER_KEY_SKIP","TEX_BC_CPU","UE_TEXTURE_POOL","ENC_THREAD","GAME_ARGS","GAME_ENV",
+diff --git a/dm/host/hle_profile.h b/dm/host/hle_profile.h
+--- a/dm/host/hle_profile.h
++++ b/dm/host/hle_profile.h
+@@ -14,6 +14,7 @@
+ 
+ struct dm_profile {
+     char id[24];                 // base game title ID, hex text
++    char program_of[24];         // parent application title ID for child programs of a multi-program app (empty for program 0 / single-program games)
+     char name[128];
+     char romfs_marker[256];
+     uint64_t program_id;
+diff --git a/dm/host/save_sync.h b/dm/host/save_sync.h
+--- a/dm/host/save_sync.h
++++ b/dm/host/save_sync.h
+@@ -75,7 +75,7 @@ int save_store_acquire(const char *base);
+ int save_store_acquire_temp(const char *base, uint64_t *token_out);
+ void save_store_release(uint64_t token);
+ 
+-const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
++const char *dm_save_title(void);          // the application title ID the cloud file is named after (hle_fs.c: program 0's ID for multi-program apps, else dm_profile()->id): shared by the host and iPhone launcher
+ // The game's first save mount (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
+ // cleans leftover backup staging, brings the cloud's save in when it is the one to keep, keeps the start copy, and starts the sender.
+ // 0 (SS_LOCK_OK): the save may be mounted (whether or not the cloud's came in);
+diff --git a/dm/host/tests/t_audio_device.c b/dm/host/tests/t_audio_device.c
+--- a/dm/host/tests/t_audio_device.c
++++ b/dm/host/tests/t_audio_device.c
+@@ -299,6 +299,25 @@ static void blocked_start(void *out) {
+         au_render(a, NULL, NULL, 0, callback_frames, &bl);
+     assert(h_au_Released(out) == &next);
+ 
++    // Flushing a live AudioUnit drops staged and pending PCM without stopping the unit or handing back to the silent sink.
++    static int16_t flush_pcm[2][callback_frames * 2 * 2], after_pcm[callback_frames * 2];
++    for (unsigned i = 0; i < callback_frames * 4; i++) { flush_pcm[0][i] = 2222; flush_pcm[1][i] = 3333; }
++    for (unsigned i = 0; i < callback_frames * 2; i++) after_pcm[i] = 4444;
++    aout_buf fb0 = {.ptr = flush_pcm[0], .cap = sizeof flush_pcm[0], .size = sizeof flush_pcm[0]};
++    aout_buf fb1 = {.ptr = flush_pcm[1], .cap = sizeof flush_pcm[1], .size = sizeof flush_pcm[1]};
++    aout_buf after = {.ptr = after_pcm, .cap = sizeof after_pcm, .size = sizeof after_pcm};
++    assert(h_au_Append(out, &fb0) && h_au_Append(out, &fb1));
++    au_render(a, NULL, NULL, 0, callback_frames, &bl);   // plays first half of fb0 and stages its tail
++    assert(samples[0] == 2222 && h_au_Flush(out));
++    assert(a->backend == BK_AU && a->start_phase == AU_IDLE && !signaled(device_stopped, 0));
++    assert(h_au_Released(out) == &fb0 && h_au_Released(out) == &fb1 && !h_au_Released(out));
++    memset(samples, 0x5a, sizeof samples);
++    au_render(a, NULL, NULL, 0, callback_frames, &bl);
++    assert(!samples[0] && !samples[1]);   // staged tail was dropped
++    assert(h_au_Append(out, &after));
++    au_render(a, NULL, NULL, 0, callback_frames, &bl);
++    assert(samples[0] == 4444 && samples[1] == 4444 && h_au_Released(out) == &after);
++
+     dm_audio_suspend(1);
+     assert(signaled(device_stopped, 1));
+     dm_audio_suspend(0);
+diff --git a/dm/host/tests/t_output_stream.c b/dm/host/tests/t_output_stream.c
+--- a/dm/host/tests/t_output_stream.c
++++ b/dm/host/tests/t_output_stream.c
+@@ -1,7 +1,35 @@
+ // hle_audio.c unit test (silent sink): SDK 21's OutputStream on the host's AudioOut. A write of interleaved float frames becomes one 16-bit interleaved block,
+ // the free frame count is the capacity less the frames queued, played blocks come back (the release event fires) and the count recovers; a purge after a stop
+-// drops what was queued; the states are 0 not open, 1 stopped, 2 started. The default virtual device's properties name it, and the overload without flags opens too.
++// drops what was queued, and so does one while it plays, once the consumer has finished its copy; the states are 0 not open, 1 stopped, 2 started. The default
++// virtual device's properties name it, and the overload without flags opens too.
++#include <dispatch/dispatch.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++// purge_while_playing holds the consumer as it copies one block, where the system can preempt it too, and keeps the blocks the host frees meanwhile
++static const char no_src;
++static _Atomic(const void *) held_src = &no_src;
++static dispatch_semaphore_t copy_entered, copy_go;
++static void *test_memcpy(void *d, const void *s, size_t n) {
++    const void *want = s;
++    if (atomic_compare_exchange_strong(&held_src, &want, &no_src)) {
++        dispatch_semaphore_signal(copy_entered); dispatch_semaphore_wait(copy_go, DISPATCH_TIME_FOREVER);
++    }
++    return memcpy(d, s, n);
++}
++static _Atomic int keep_freed, nfreed;
++static void *freed[32];
++static void test_free(void *p) {
++    if (!atomic_load(&keep_freed)) { free(p); return; }
++    int i = atomic_fetch_add(&nfreed, 1);
++    if (i < 32) freed[i] = p;
++}
++#undef memcpy
++#define memcpy test_memcpy
++#define free test_free
+ #include "../hle_audio.c"
++#undef free
++#undef memcpy
+ #include <time.h>
+ __thread _Atomic int dm_host_work;   // defined by the graphics host in a full build
+ uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
+@@ -21,6 +49,89 @@ void dm_host_helper_qos(qos_class_t q) { (void)q; }
+ 
+ static void *purge_stream(void *g) { h_os_Purge(g); return NULL; }
+ #define FAIL(...) do { printf("FAIL " __VA_ARGS__); puts(""); return 1; } while (0)
++static int signaled(dispatch_semaphore_t s, int ms) { return !dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, ms * 1000000ll)); }
++static int freed_times(const void *p) { int n = 0; for (int i = 0; i < 32 && i < atomic_load(&nfreed); i++) n += freed[i] == p; return n; }
++enum { PERIOD = 240 };   // 5 ms, what a device callback asks for
++typedef struct { aout *a; int16_t out[2 * PERIOD]; } callback;
++static void *device_callback(void *p) {
++    callback *c = p; AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof c->out, c->out}}};
++    au_render(c->a, NULL, NULL, 0, PERIOD, &bl);
++    return NULL;
++}
++static dispatch_semaphore_t purged;
++static void *purge(void *g) { h_os_Purge(g); dispatch_semaphore_signal(purged); return NULL; }
++// PurgeOutputStream on a started stream, with the silent sink (device 0) or the AudioUnit's callback (1) copying a block. The purge frees the blocks: until the copy ends it must
++// free none. Afterwards every block is freed once, none plays again, the same consumer goes on without a restart and the next write plays from its first sample.
++static int purge_while_playing(int device) {
++    enum { BLOCKS = 3, CAP = 4800 };
++    const char *who = device ? "device callback" : "silent sink";
++    static char streams[2][0x350]; char *g = streams[device];
++    int32_t fmt[3] = {OS_PCM16, 2, RATE};
++    int16_t pcm[2 * PERIOD]; const oblock *block[BLOCKS];
++    if (h_os_Open(g, NULL, NULL, 0, VDEV_OUT, fmt, CAP, 0, 0)) FAIL("purge while playing: open");
++    ostream *os = ostream_acquire(g); if (!os) FAIL("purge while playing: acquire");
++    void *okey = os->key; aout *a = ao(okey); ostream_release(os);
++    copy_entered = dispatch_semaphore_create(0); copy_go = dispatch_semaphore_create(0); purged = dispatch_semaphore_create(0);
++    if (device) {   // the watchdog hands the queue to the AudioUnit after its first callback
++        if (h_os_Start(g)) FAIL("purge while playing: start");
++        pthread_mutex_lock(&g_aos_lock);
++        a->start_phase = AU_WAIT_CALLBACK; atomic_store(&a->cb_n, a->wd_n + 1);
++        au_watchdog_output(a, now_ns(), 0);
++        pthread_mutex_unlock(&g_aos_lock);
++        if (a->backend != BK_AU) FAIL("purge while playing: the device has not taken over");
++    }
++    for (int i = 0; i < BLOCKS; i++) {
++        for (int j = 0; j < 2 * PERIOD; j++) pcm[j] = (int16_t)(1000 * (i + 1));
++        if (h_os_Write(g, pcm, PERIOD) != PERIOD) FAIL("purge while playing: write %d", i);
++        block[i] = (oblock *)a->q[i];
++    }
++    atomic_store(&nfreed, 0); atomic_store(&keep_freed, 1);
++    atomic_store(&held_src, block[0]->pcm);
++    callback c = {.a = a}, next = {.a = a};
++    pthread_t callback_th, purge_th;
++    if (device) pthread_create(&callback_th, NULL, device_callback, &c);
++    else if (h_os_Start(g)) FAIL("purge while playing: start");
++    if (!signaled(copy_entered, 5000)) FAIL("purge while playing: the %s has not reached the first block", who);
++    pthread_create(&purge_th, NULL, purge, g);
++    int early = signaled(purged, 100), early_freed = atomic_load(&nfreed);
++    dispatch_semaphore_signal(copy_go);
++    if (device) pthread_join(callback_th, NULL);
++    pthread_join(purge_th, NULL);
++    int failed = 0;
++    if (early || early_freed) { failed = 1; printf("FAIL purge while playing: %d blocks freed while the %s was copying the first\n", early_freed, who); }
++    if (device) {
++        device_callback(&next);
++        if (next.out[0]) { failed = 1; printf("FAIL purge while playing: the callback after the purge plays %d, a sample of a purged block\n", next.out[0]); }
++        if (a->backend != BK_AU) { failed = 1; puts("FAIL purge while playing: the purge took the queue from the device"); }
++    } else usleep(20000);   // the sink's next periods: on the queue the purge left
++    int left = CAP - h_os_Free(g);
++    if (left) { failed = 1; printf("FAIL purge while playing: %d frames queued after it (%s)\n", left, who); }
++    for (int i = 0; i < BLOCKS; i++) {
++        int n = freed_times(block[i]);
++        if (n != 1) { failed = 1; printf("FAIL purge while playing: block %d freed %d times (%s)\n", i, n, who); }
++    }
++    if (failed) return 1;   // the queue is corrupt: nothing to close
++    for (int i = 0; i < BLOCKS; i++) free(freed[i]);
++    atomic_store(&keep_freed, 0);
++    if (h_os_State(g) != OS_STARTED || h_au_State(okey) != STATE_STARTED) FAIL("purge while playing: the stream stopped (%s)", who);
++    for (int j = 0; j < 2 * PERIOD; j++) pcm[j] = (int16_t)(j + 1);
++    if (h_os_Write(g, pcm, PERIOD) != PERIOD) FAIL("purge while playing: write after the purge");
++    if (device) {
++        device_callback(&next);
++        if (memcmp(next.out, pcm, sizeof pcm)) FAIL("purge while playing: the next write starts at sample %d", next.out[0] - 1);
++    }
++    uint64_t t0 = now_ns();
++    while (h_os_Free(g) != CAP && now_ns() - t0 < 5000000000ull) usleep(1000);
++    if (h_os_Free(g) != CAP) FAIL("purge while playing: the next write does not play (%s)", who);
++    dm_audio_pause(1);   // paused, nothing consumes: a purge still drops the frames and must not start a consumer
++    if (h_os_Write(g, pcm, PERIOD) != PERIOD) FAIL("purge while paused: write");
++    h_os_Purge(g);
++    if (h_os_Free(g) != CAP || a->backend != BK_NONE) FAIL("purge while paused: %d frames queued, backend %d", CAP - h_os_Free(g), a->backend);
++    dm_audio_pause(0);
++    h_os_Close(g);
++    dispatch_release(copy_entered); dispatch_release(copy_go); dispatch_release(purged);
++    return 0;
++}
+ int main(void) {
+     enum { CAP = 4800, FRAMES = 960 };   // capacity 100 ms, writes of 20 ms
+     static char stream[0x350], ev[64];
+@@ -130,9 +241,12 @@ int main(void) {
+     if (atomic_load(&a->q_head) != reading) early = a;
+     atomic_store(&a->device_pulling, 0); pthread_join(th, NULL);
+     if (early) FAIL("a purge while started freed the block the callback was reading");
+-    if (h_os_State(stream) != OS_STARTED || a->backend != BK_NULL || h_os_Free(stream) != CAP) FAIL("purge while started: state %d, backend %d, free %d", h_os_State(stream), a->backend, h_os_Free(stream));
++    if (h_os_State(stream) != OS_STARTED || a->backend != BK_AU || h_os_Free(stream) != CAP) FAIL("purge while started: state %d, backend %d, free %d", h_os_State(stream), a->backend, h_os_Free(stream));
+     if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write after a purge while started");
+-    for (t0 = now_ns(); h_os_Free(stream) != CAP && now_ns() - t0 < 5000000000ull; ) usleep(2000);
++    {
++        static int16_t drain[FRAMES * 2];
++        pull(a, (uint8_t *)drain, sizeof drain);
++    }
+     if (h_os_Free(stream) != CAP) FAIL("nothing plays after a purge while started");
+     h_os_Stop(stream); bound_signals = 0;
+ 
+@@ -147,6 +261,8 @@ int main(void) {
+ 
+     h_os_Close(stream);
+     if (h_os_State(stream) != OS_NONE) FAIL("state after close");
++    int purge_failed = purge_while_playing(0); purge_failed |= purge_while_playing(1);
++    if (purge_failed) return 1;
+     printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&release_signals));
+     return 0;
+ }
+diff --git a/dm/host/tests/t_save_sync.c b/dm/host/tests/t_save_sync.c
+--- a/dm/host/tests/t_save_sync.c
++++ b/dm/host/tests/t_save_sync.c
+@@ -334,6 +334,27 @@ int main(int argc, char **argv) {
+         Result r = h_fs_MountSave("save", NULL);
+         return r == RES_OK ? 0 : r == RES_TARGET_LOCKED ? 2 : 3;
+     }
++    if (argc >= 5 && !strcmp(argv[1], "--multi-prog")) {
++        // argv: --multi-prog <mode> <profile_tsv> <expect_id> <expect_save_title> [save] [cloud] [choice] [write_val]
++        const char *mode = argv[2], *prof = argv[3], *want_id = argv[4], *want_title = argv[5];
++        setenv("DM_PROFILE", prof, 1);
++        if (strcmp(dm_profile()->id, want_id) != 0 || strcmp(dm_save_title(), want_title) != 0) return 10;
++        if (!strcmp(mode, "id")) return 0;
++        if (!strcmp(mode, "report")) {
++            char rep[1024] = "";
++            if (save_sync_report_user(argv[6], dm_save_title(), argv[7], 0, 2000, rep, sizeof rep)) return 11;
++            return (strstr(rep, argv[8]) && strstr(rep, "cloud=1 ")) ? 0 : 12;
++        }
++        if (!strcmp(mode, "session")) {
++            setenv("DM_SAVE", argv[6], 1); setenv("DM_SAVE_SYNC", argv[7], 1);
++            if (argv[8][0]) setenv("DM_SAVE_SYNC_CHOICE", argv[8], 1); else unsetenv("DM_SAVE_SYNC_CHOICE");
++            int bad = h_fs_MountSave("save", NULL) != RES_OK;
++            if (argc > 9 && argv[9][0]) bad += write_save("save:/slot.dat", argv[9]) != RES_OK || h_fs_Commit("save") != RES_OK;
++            if (save_sync_flush(10000) != 1) bad += NOT_SENT;
++            return bad;
++        }
++        return 13;
++    }
+     char root[1024]; const char *sp = getenv("TMPDIR"); snprintf(root, sizeof root, "%s/t_save_sync.XXXXXX", sp ? sp : "/private/tmp");
+     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
+     char p[1400], q[1400], u[1400], bundle[1400];
+@@ -1710,6 +1731,101 @@ int main(int argc, char **argv) {
+         snprintf(u, sizeof u, "base\t%s\n", now.hash); put(sf, u);
+         CHECK(run(S, cb, NULL, NULL, "ask", NULL, READABLE) == 0 && same(p, "from-mac"), "an old <save>.sync: only the cloud's changed, it comes in");
+     }
++    printf("(26) multi-program shared save identity\n");
++    {
++        char mroot[1200], p0[1400], p1[1400], pj[1400], msave[1200], mcloudA[1200], mcloudB[1200], mf[1400];
++        char cf0[1400], cf1[1400], cf0B[1400];
++        snprintf(mroot, sizeof mroot, "%s/multi-prog", root);
++        snprintf(p0, sizeof p0, "%s/prog0.tsv", mroot);
++        snprintf(p1, sizeof p1, "%s/prog1.tsv", mroot);
++        snprintf(pj, sizeof pj, "%s/jamboree_tv.tsv", mroot);
++        snprintf(msave, sizeof msave, "%s/save", mroot);
++        snprintf(mcloudA, sizeof mcloudA, "%s/cloudA", mroot);
++        snprintf(mcloudB, sizeof mcloudB, "%s/cloudB", mroot);
++        snprintf(mf, sizeof mf, "%s/slot.dat", msave);
++        snprintf(cf0, sizeof cf0, "%s/010049900F546000/save.dmsync", mcloudA);
++        snprintf(cf1, sizeof cf1, "%s/010049900F546001/save.dmsync", mcloudA);
++        snprintf(cf0B, sizeof cf0B, "%s/010049900F546000/save.dmsync", mcloudB);
++        mkd(msave); mkd(mcloudA); mkd(mcloudB);
++        put(p0, "title_id\t010049900F546000\nprogram_id\t010049900F546000\nname\tSuper Mario 3D All-Stars\nmodules\tmain sdk\n");
++        put(p1, "title_id\t010049900F546001\nprogram_id\t010049900F546001\nprogram_of\t010049900F546000\nname\tSuper Mario 64\nmodules\tmain sdk\n");
++        put(pj, "title_id\t0400965017338001\nprogram_id\t0400965017338001\nprogram_of\t0100965017338000\nname\tJamboree TV\nmodules\tmain sdk\n");
++
++        // Program 0 syncs v1 under 010049900F546000
++        int rc = -1;
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "session", p0, "010049900F546000", "010049900F546000", msave, mcloudA, "", "v1", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0 && cloud_has(cf0, mroot, "slot.dat", "v1"), "multi-prog: program 0 syncs v1 under shared app ID 010049900F546000 (rc=%d)", rc);
++
++        // Program 1 (Super Mario 64) shares DM_SAVE, saves v2, and updates the SAME 010049900F546000 archive (never creates cf1)
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "session", p1, "010049900F546001", "010049900F546000", msave, mcloudA, "ask", "v2", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0 && same(mf, "v2") && cloud_has(cf0, mroot, "slot.dat", "v2") && !exists(cf1),
++              "multi-prog: program 1 updates shared 010049900F546000 archive with v2 and creates no child archive (rc=%d)", rc);
++
++        // Return to Program 0: report says conflict=0 and mount keeps v2 with no rollback
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "report", p0, "010049900F546000", "010049900F546000", msave, mcloudA, "conflict=0", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0, "multi-prog: returning to program 0 reports cloud=1 conflict=0 (rc=%d)", rc);
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "session", p0, "010049900F546000", "010049900F546000", msave, mcloudA, "ask", "", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0 && same(mf, "v2") && cloud_has(cf0, mroot, "slot.dat", "v2"),
++              "multi-prog: returning to program 0 keeps v2 in step with no rollback (rc=%d)", rc);
++
++        // Switching cloud folder to B (save v3) and returning to A (still v2) never rolls back player save v3
++        set_mtime(mf, time(NULL) - 100);
++        {
++            ss_meta mtmp; CHECK(!ss_pack(msave, "010049900F546000", cf0, &mtmp), "multi-prog: seed older mtime on cloudA");
++        }
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "session", p1, "010049900F546001", "010049900F546000", msave, mcloudB, "", "v3", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0 && cloud_has(cf0B, mroot, "slot.dat", "v3") && cloud_has(cf0, mroot, "slot.dat", "v2"),
++              "multi-prog: program 1 syncs newer v3 to cloudB while cloudA keeps v2 (rc=%d)", rc);
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "report", p0, "010049900F546000", "010049900F546000", msave, mcloudA, "conflict=1", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0, "multi-prog: returning to cloudA flags conflict=1 instead of silent rollback (rc=%d)", rc);
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "session", p0, "010049900F546000", "010049900F546000", msave, mcloudA, "ask", "", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == NOT_SENT && same(mf, "v3") && cloud_has(cf0, mroot, "slot.dat", "v2"),
++              "multi-prog: mount with ask preserves local v3 and never overwrites or rolls back (rc=%d)", rc);
++
++        // Cross-prefix Switch 2 Edition child (0400965017338001 -> 0100965017338000) resolves dm_save_title() to program 0
++        {
++            fflush(stdout); fflush(stderr);
++            pid_t mp = fork();
++            if (!mp) { execl(argv[0], argv[0], "--multi-prog", "id", pj, "0400965017338001", "0100965017338000", (char *)NULL); _exit(99); }
++            rc = child_status(mp);
++        }
++        CHECK(rc == 0, "multi-prog: Switch 2 child 0400965017338001 resolves dm_save_title() to 0100965017338000 (rc=%d)", rc);
++    }
+     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
+     if (!fails) rm_tree(root);
+     return fails != 0;
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -471,6 +471,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - after the app was killed while it brought the cloud's save in, or after `[RED] save sync: bringing the cloud's save in failed (errno=…), and this device's could not all be put back`, the game started on a save that was half the cloud's (its `save` folder the cloud's, `save_device` this device's, or the other way round), and the sender could send it over the cloud's. This device's folders were in `<save>-backups`, but nothing put them back. → [A pull cut short left a half-replaced save](../reference/services.md#a-pull-cut-short-left-a-half-replaced-save)
+ - `[RED] fs mount save data …: save … is in use by another process` (or `[RED] save sync: save … is in use by another process: not mounted` / `deferring post-exit send`). Previously, launching a second host on the same `DM_SAVE` (or racing the Mac launcher's post-exit upload) deleted the first process's live `.work`/`.new`/`.sync-tmp`/backup-staging directories, ran pull recovery mid-pull, or clobbered `.size.tmp`. → [Competing processes on the same save store](../reference/services.md#competing-processes-on-the-same-save-store)
+ - `[RED] save sync: snapshotting … failed (errno=…): not sent` on a failed component clone, or previously a published cloud archive mixing components from different committed states (for example, account save `1` with device save `2`, or updated save files with a stale `.size` record) after a concurrent `Commit` or `ExtendSaveData`. → [Cloud send could publish a torn multi-component save snapshot](../reference/services.md#cloud-send-could-publish-a-torn-multi-component-save-snapshot)
++- multi-program child programs synced their shared `DM_SAVE` under the child program's title ID instead of Program 0's application ID (`DMTitleID`), splitting cloud archives from Program 0 and the launcher. → [Switching cloud destinations or multi-program profiles could silently roll back saves](../reference/services.md#switching-cloud-destinations-or-multi-program-profiles-could-silently-roll-back-saves)
+ - two senders racing on the same cloud title both succeed: the second overwrites the first's `save.dmsync` without a backup and advances its own `<save>.sync` base, so the first device's next start sees `local == base != remote` and pulls over its own progress without asking. → [A competing cloud save could be overwritten during send](../reference/services.md#a-competing-cloud-save-could-be-overwritten-during-send)
+ - none in a log. With `DM_SAVE_SYNC` exported in the shell, a `scripts/regress.py` route with `save=new` starts with the player's cloud save for that game, and the run's own progress then replaces it in the cloud. → [Automated runs synced their scratch save with the player's cloud save](../reference/services.md#automated-runs-synced-their-scratch-save-with-the-players-cloud-save)
+ - after a game commits a damaged save (for example Silver Pines #2146), a host bug during play, or a mod, the previous committed save is gone and `<save>-backups` holds nothing to roll back to: with cloud saves off it is never created, and with cloud saves on it holds only saves that sync replaced from another device. → [A save broken in a session had no earlier copy](../reference/services.md#a-save-broken-in-a-session-had-no-earlier-copy)
+@@ -898,6 +899,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - with a DualSense connected over Bluetooth and its microphone asked to stream, the game reads buttons and sticks no one touched. With the controller lying still, GameController reported about 1,300 button presses and 300 sticks past half in 5 s. Over Bluetooth the controller is in no input-device list (macOS's Sound settings, the launcher's picker). Over USB it is an input device, but its mic may stay silent: muted, or in power saving. → [A DualSense's microphone over Bluetooth](../reference/audio.md#a-dualsenses-microphone-over-bluetooth)
+ - `game called nn::diag abort: Result 0xe15, call site sdk+0x1f8704`, i.e. inside `nn::audio::CreateAudioOutManagerByHipc+0xb4`, before any audio device opened. → [`OpenAudioOut` without a release event (SDK 22)](../reference/audio.md#openaudioout-without-a-release-event-sdk-22)
+ - `[RED] sf: the game connects to service auddmg:u itself, which the host does not serve`, then `game called nn::diag abort: Result 0xa99` under `nn::audio::GetDefaultVirtualOutputDevice` (`sdk+0x221520`, `audio::detail::GetVirtualOutputDeviceProperties`). → [SDK 21's OutputStream on a virtual output device](../reference/audio.md#sdk-21s-outputstream-on-a-virtual-output-device)
++- after `PurgeOutputStream` on a started stream: a crash in `pull_pcm` or `os_reclaim`, `malloc`'s abort on a block freed twice, or purged sound that plays again. → [Purging an OutputStream while it plays](../reference/audio.md#purging-an-outputstream-while-it-plays)
+ - `[RED] sf: the game connects to service auddmg:u itself, which the host does not serve`, then `game called nn::diag abort: Result 0xa99, call site sdk+0x224d1c` (`audio::detail::GetVirtualOutputDeviceProperties`), right after `GetDefaultVirtualOutputDevice`. → [The virtual output device's properties, and the OutputStream open without flags](../reference/audio.md#the-virtual-output-devices-properties-and-the-outputstream-open-without-flags)
+ - FMOD initialization aborts with Result `0xa99` after the SDK tries to connect to `auddmg:u`. With enumeration supplied, the format query triggers the same abort. → [Enumerating virtual audio outputs and opening a polling stream](../reference/audio.md#enumerating-virtual-audio-outputs-and-opening-a-polling-stream)
+ - `[RED] OutputStream sample rate 32000: not supported (48 kHz only), the open fails`, followed by `[game] Bink: Mismatched number of tracks opened.` and silent Bink video playback. → [OutputStream sample rates below 48 kHz](../reference/audio.md#outputstream-sample-rates-below-48-khz)
+diff --git a/docs/reference/audio.md b/docs/reference/audio.md
+--- a/docs/reference/audio.md
++++ b/docs/reference/audio.md
+@@ -258,9 +258,9 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
+ 
+ - **Symptom:** a null read in `nn::audio::FlushAudioOutBuffers` at `sdk+0x9a3e4` after the title movie stops its audio output.
+ - **Cause:** the host opens and owns the AudioOut. The unhooked SDK function looks it up in the SDK's own service-session table and dereferences the null result.
+-- **Fix:** implement `FlushAudioOutBuffers` on the host output. A started output with pending PCM pauses its consumer, returns the queued buffers in order, drops any staged PCM and resumes playback in the same state. It returns whether PCM was flushed and signals the release event when descriptors are returned. A stopped output keeps its buffers for the next Start.
++- **Fix:** implement `FlushAudioOutBuffers` on the host output. A started output with pending PCM quiesces its consumer (`au_flush_locked`: `hold_device` / `device_pulling` on a running AudioUnit without stopping it, or stopping and restarting the silent sink), returns the queued buffers in order, drops any staged PCM and resumes playback in the same state. It returns whether PCM was flushed and signals the release event when descriptors are returned. A stopped output keeps its buffers for the next Start.
+ - **Found on:** [Devil May Cry 3 Special Edition 1.0.1](../../dm/games/01007B600D5BC000/README.md), SDK 8.2.0. The movie teardown calls Stop, Flush, then Close.
+-- **Check:** `t_audio_spsc` verifies the return value, release order and signal, staged PCM, and the playback state. The Mac build reaches the title menu with the fix.
++- **Check:** `t_audio_spsc` verifies the return value, release order and signal, staged PCM, and the playback state; `t_audio_device` verifies flushing a live AudioUnit drops staged and pending PCM without stopping the unit and plays the next buffer immediately. The Mac build reaches the title menu with the fix.
+ 
+ ### AudioOut format queries during open
+ 
+@@ -471,6 +471,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
+ - **Focus:** Star Fox closes its stream when its window loses focus and opens a new one when it regains it; 14 rounds went by with the sound intact.
+ - **Found on:** Xenoblade Chronicles 2, Nintendo Switch 2 Edition (`0400E95004038001`) (SDK 21.4.4, one or two 2-channel streams at 48 kHz, 10 ms periods, 40 ms capacity; the second when the active device is `AudioExternalOutput`); [Star Fox](../../dm/games/0400E88025B1A000/README.md) (Wwise 2024.1, SDK 21.4.4).
+ 
++### Purging an OutputStream while it plays
++
++- **Symptom:** after `PurgeOutputStream` on a started stream: a crash in `pull_pcm` or `os_reclaim`, `malloc`'s abort on a block freed twice, or purged sound that plays again.
++- **Cause:** the purge emptied the queue while its consumer (the AudioUnit's callback or the silent sink) kept running, and freed the blocks. A consumer in the middle of a block went on reading freed memory, then released the block a second time and set the queue's head back, so the purged blocks were pending again. Stop and Flush take the consumer off the queue first.
++- **Fix:** `PurgeOutputStream` shares `au_flush_locked` with `FlushAudioOutBuffers` (without the started-state gate). For the AudioUnit it uses the handshake with the callback that Stop uses (`hold_device` / `device_pulling`): it waits for a callback in progress and one that comes meanwhile plays silence. The unit keeps running, so nothing the game writes next is lost, and the callback does no extra work. The silent sink's thread is ended and started again.
++- **Check:** `t_output_stream` holds the silent sink, then the device callback, while it copies a block and purges: no block may be freed until the copy ends, each is freed once, none plays again, and the next write plays from its first sample on the same consumer.
++- **Found on:** reading the code. No game is known to purge a stream that plays; Xenoblade Chronicles 2 stops it first.
++
+ ### The virtual output device's properties, and the OutputStream open without flags
+ 
+ - **Symptom:** `[RED] sf: the game connects to service auddmg:u itself, which the host does not serve`, then `game called nn::diag abort: Result 0xa99, call site sdk+0x224d1c` (`audio::detail::GetVirtualOutputDeviceProperties`), right after `GetDefaultVirtualOutputDevice`.
+diff --git a/docs/reference/services.md b/docs/reference/services.md
+--- a/docs/reference/services.md
++++ b/docs/reference/services.md
+@@ -258,6 +258,14 @@ Most service calls can be found before they crash, before the first boot or the
+ - **Check:** `dm/host/tests/t_save_sync.c` section 22 (deterministic `1/1 → 2/1 → 2/2` barriers across account/device commits and capacity extensions, verifying zero torn states in published archives and live sender snapshots), `dm/host/tests/t_save_sync_metadata.c` (`snapshot_failure_cases`: injected `clonefile` failures on `_device`, `.size`, and `_device.size` discard partial outputs and leave the previous cloud archive and `.sync` base intact), plus plain, ASan/UBSan, and TSan runs.
+ - **Found on:** no single game; codebase save-integrity audit.
+ 
++### Switching cloud destinations or multi-program profiles could silently roll back saves
++
++- **Symptom:** multi-program child programs synced their shared `DM_SAVE` under the child program's title ID instead of Program 0's application ID (`DMTitleID`), splitting cloud archives from Program 0 and the launcher.
++- **Cause:** `hle_fs.c` (`save_sync_or_stop` and `dm_save_title`) passed `dm_profile()->id` (the running child program's ID) instead of Program 0's shared application ID (`program_of`). (Cloud-destination switching itself is already guarded by `cloud\t` in `<save>.sync`.)
++- **Fix:** `hle_profile.c` loads `program_of` from `DM_PROFILE` (or Program 0's entry under `DM_GAME_MULTI`), and `dm_save_title()` (`dm/host/hle_fs.c`, also called by `save_sync_or_stop`) returns `p->program_of[0] ? p->program_of : p->id`, keeping every program of a multi-program application aligned on one shared cloud archive.
++- **Check:** `dm/host/tests/t_save_sync.c` sections 25 and 26 (folder switching A -> B -> A and multi-program `DM_PROFILE` runs covering Super Mario 3D All-Stars `010049900F546000`/`010049900F546001` and Switch 2 Jamboree `0100965017338000`/`0400965017338001`), plus `t_save_sync_metadata`, `t_save_sync_apple`, `t_fs`, `t_fs_case`, and TSan.
++- **Found on:** [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md) (`010049900F546000` / `010049900F546001`).
++
+ ### A competing cloud save could be overwritten during send
+ 
+ - **Symptom:** two senders racing on the same cloud title both succeed: the second overwrites the first's `save.dmsync` without a backup and advances its own `<save>.sync` base, so the first device's next start sees `local == base != remote` and pulls over its own progress without asking.

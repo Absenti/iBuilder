@@ -21,6 +21,8 @@ final class BootRefill: ObservableObject {
         let path: String
         let offset: UInt64?
         let size: UInt64
+        /// how many bytes to read at `offset` when the library keeps this source compressed; nil: `size`
+        let stored: UInt64?
     }
 
     /// The overlay is up.
@@ -61,7 +63,8 @@ final class BootRefill: ObservableObject {
     }
 
     /// Runs the refill for `game` when it applies, and returns when it is over, skipped or not needed: the caller starts the game after it.
-    func run(game: GameEntry) async {
+    /// `plan`: when the caller already computed `ShaderPrep.shared.planNow(game.id)` right before calling `run`, reuse it instead of scanning the shader image twice.
+    func run(game: GameEntry, plan existingPlan: ShaderPrep.Plan? = nil) async {
         guard !ExportedGame.isPlayer, !inFlight, !active, !hasRunningWorkers else { return }
         inFlight = true
         skipping = false
@@ -70,7 +73,8 @@ final class BootRefill: ObservableObject {
         let hasPrep = FileManager.default.fileExists(atPath: Engine.gameDir(id).appendingPathComponent("prepare.tsv").path)
         // a build or a game running is not the refill's moment (the engine and the shader queue are busy with it), nor a storage delete under way
         guard hasPrep, !ShaderPrep.shared.busyElsewhere, !ShaderPrep.shared.clearing else { return }
-        let plan = await ShaderPrep.shared.planNow(id)
+        let plan: ShaderPrep.Plan
+        if let existingPlan { plan = existingPlan } else { plan = await ShaderPrep.shared.planNow(id) }
         guard ShaderPrep.shared.isStartReady(plan) || ShaderPrep.shared.isComplete(plan) else { return }
         let (docs, root, chain, _, size) = ShaderPrep.shared.inputs(for: id)
         let entries: [Entry] = await Task.detached(priority: .userInitiated) {
@@ -133,7 +137,7 @@ final class BootRefill: ObservableObject {
               let items = o["items"] as? [[String: Any]] else { return [] }
         return items.compactMap { it in
             guard let n = it["n"] as? String, let p = it["p"] as? String else { return nil }
-            return Entry(name: n, path: p, offset: (it["o"] as? NSNumber)?.uint64Value, size: (it["s"] as? NSNumber)?.uint64Value ?? 0)
+            return Entry(name: n, path: p, offset: (it["o"] as? NSNumber)?.uint64Value, size: (it["s"] as? NSNumber)?.uint64Value ?? 0, stored: (it["z"] as? NSNumber)?.uint64Value)
         }
     }
 
@@ -160,6 +164,8 @@ final class BootRefill: ObservableObject {
         let lock = NSLock()
         var next = 0
         var done = 0
+        var failed = 0
+        var firstError = ""
         /// when the compiler service died, nobody compiles before this
         var pauseUntil = Date.distantPast
     }
@@ -172,9 +178,27 @@ final class BootRefill: ObservableObject {
         defer { try? h.close() }
         if let off = e.offset {
             do { try h.seek(toOffset: off) } catch { return nil }
-            return try? h.read(upToCount: Int(e.size))
+            guard let bytes = try? h.read(upToCount: Int(e.stored ?? e.size)) else { return nil }
+            return e.stored == nil ? bytes : unpack(bytes, size: Int(e.size))
         }
         return try? h.readToEnd()
+    }
+
+    /// A source of a compressed library (`ibuilder_prepare_source`): Metal was given its compressed bytes, refused every one, and the check of the start prepared nothing.
+    nonisolated static func unpack(_ stored: Data, size: Int) -> Data? {
+        guard size > 0, !stored.isEmpty else { return nil }
+        var out = Data(count: size)
+        let n = out.withUnsafeMutableBytes { o in
+            stored.withUnsafeBytes { s in
+                ibuilder_prepare_source(s.bindMemory(to: UInt8.self).baseAddress, stored.count, o.bindMemory(to: UInt8.self).baseAddress, size)
+            }
+        }
+        return n == Int64(size) ? out : nil
+    }
+
+    /// When thermal state reaches serious or critical mid-refill, secondary workers stop instead of waiting so worker 0 finishes alone.
+    nonisolated static func shouldSecondWorkerStop(workerIndex: Int, thermalState: ProcessInfo.ThermalState) -> Bool {
+        workerIndex > 0 && thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
     }
 
     /// Worker threads walk the list once (1 worker when thermal state is serious/critical so compiles don't pile up behind skip); each library is compiled at most once, a failure is left.
@@ -182,13 +206,17 @@ final class BootRefill: ObservableObject {
     nonisolated private static func compile(_ entries: [Entry], sizeLevel: Bool, flag: Flag, progress: @escaping @Sendable (Int) -> Void, finished: @escaping @Sendable () -> Void) {
         let cursor = Cursor()
         let group = DispatchGroup()
-        let workers = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue ? 1 : 2
-        for _ in 0..<workers {
+        let workers = shouldSecondWorkerStop(workerIndex: 1, thermalState: ProcessInfo.processInfo.thermalState) ? 1 : 2
+        for workerIndex in 0..<workers {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { group.leave() }
                 while !flag.isSet {
                     cursor.lock.lock()
+                    if shouldSecondWorkerStop(workerIndex: workerIndex, thermalState: ProcessInfo.processInfo.thermalState) {
+                        cursor.lock.unlock()
+                        break
+                    }
                     let i = cursor.next
                     cursor.next += 1
                     let wait = cursor.pauseUntil.timeIntervalSinceNow
@@ -204,15 +232,23 @@ final class BootRefill: ObservableObject {
                     }
                     if flag.isSet { return }
                     let e = entries[i]
+                    var why: String?
                     if let data = read(e) {
                         let r = ShaderPrepCompile.compile(name: e.name, source: data, sizeLevel: sizeLevel)
+                        why = r.error
                         if let err = r.error, ShaderPrepCompile.isServiceDeath(err) {
                             cursor.lock.lock()
                             cursor.pauseUntil = max(cursor.pauseUntil, Date(timeIntervalSinceNow: servicePause))
                             cursor.lock.unlock()
                         }
+                    } else {
+                        why = "source illisible"
                     }
                     cursor.lock.lock()
+                    if let why {
+                        if cursor.failed == 0 { cursor.firstError = "\(e.name) : \(why)" }
+                        cursor.failed += 1
+                    }
                     cursor.done += 1
                     let n = cursor.done
                     cursor.lock.unlock()
@@ -221,6 +257,8 @@ final class BootRefill: ObservableObject {
             }
         }
         group.notify(queue: .global()) {
+            // the start goes on without them, but a check that prepares nothing must be seen in the journal
+            if cursor.failed > 0 { RunJournal.app("shaders du démarrage : \(cursor.failed) sur \(cursor.done) pas compilés (\(cursor.firstError.prefix(200)))") }
             progress(cursor.done)
             finished()
         }
@@ -243,8 +281,7 @@ struct BootRefillOverlay: View {
                 }
                 .frame(maxWidth: 300)
                 .padding(.horizontal, 24).padding(.vertical, 20)
-                .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
-                    .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+                .cardSurface()
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("boot-refill-overlay")

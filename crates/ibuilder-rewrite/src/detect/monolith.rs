@@ -250,6 +250,38 @@ pub fn locate_interval_setter(module: &Image, expected_current: Option<i64>) -> 
     Ok(hits[0])
 }
 
+/// `(adrp_off, ldr_off)` relative to `setter` of its `current` interval GOT load.
+pub fn setter_current_got_offsets(module: &Image, setter: i64) -> Res<(i64, i64)> {
+    let img = module.image;
+    let mut pages: HashMap<u32, i64> = HashMap::new();
+    let end = module.functions[&setter];
+    let mut at = setter;
+    while at < end {
+        let w = rd32(img, at as usize);
+        if let Some((rd, _)) = adrp(w, at) {
+            pages.insert(rd, at - setter);
+            at += 4;
+            continue;
+        }
+        if let Some((rt, rn, _)) = ldr64(w)
+            && let Some(&adrp_off) = pages.get(&rn)
+        {
+            let mut at2 = at + 4;
+            while at2 < end {
+                let w2 = rd32(img, at2 as usize);
+                if (w2 & 0xffc0_001f) == 0xb900_0000 && ((w2 >> 5) & 31) == rt {
+                    return Ok((adrp_off, at - setter));
+                }
+                at2 += 4;
+            }
+        }
+        at += 4;
+    }
+    Err(MatchError(format!(
+        "Monolith setter {setter:#x}: cannot resolve current GOT adrp/ldr offsets"
+    )))
+}
+
 /// Return every 32-bit float literal loaded from rodata via `ADRP + LDR sD, [xB, #lo]` in `start`.
 fn wait_rodata_float_literals(module: &Image, start: i64, ro_off: i64, data_off: i64) -> Vec<u32> {
     let mut pages: HashMap<u32, i64> = HashMap::new();

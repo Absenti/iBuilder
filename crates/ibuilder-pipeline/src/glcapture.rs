@@ -1,15 +1,13 @@
-//! NVN games that also draw through OpenGL (Naruto Storm 4: NVN for the game, OpenGL ES for the UI; the profile registers it with `gl_capture.tsv`). Their GLSL is
-//! compiled at run time, so no split finds it: the Mac packer boots the game to capture it (`build_ipa_from_nsp.py`, `nvn_gl`). On the phone the boot does the same:
-//! `DM_GL_CAPTURE=Documents/glcapture/<id>` makes the host write every source the game compiles (`hle_gl.m sh_capture`, `<key>.vert` / `<key>.frag`), and the next
-//! boot translates what was captured into `<pack>/gl/` (`gl/gl_shaders.tsv` and `gl/msl/`), beside the NVN library, where the host's GL layer looks (`<DM_MSL_DIR>/gl/`).
-//! The first session draws the UI without those shaders (the host says which are missing); every later one has them. `gl/captured.txt` lists the captures the
-//! library was made from, so only new captures make it again (a capture that does not translate is not tried at every boot).
-//! The GLSL is also text in the game's main module (Naruto Storm 4: all 387 captured sources among the 664 of `main`): stage 3 keeps `main` beside the captures
-//! (`main.nso`, [`from_game`]; the phone removes the ExeFS after the build) and makes `gl/` from it at once, so the first session already has its UI shaders. The
-//! capture stays as a safety net: a source `main` does not hold makes `gl/` again at the next boot, from `main.nso` and the captures together.
-//! An OpenGL game whose RomFS holds no GLSL file (Balatro's LÖVE puts it all together at run time, GameMaker most of it) gets a layer library that says so, empty if need be
-//! (`ibuilder_glvk::gl::build_for_game`): every boot captures ([`runtime_glsl`]) and the next one adds what was captured to that library.
-//! `gl/captured.txt` also names the layer version that translated its sources: a later translator makes them again.
+//! NVN games that also draw through OpenGL (Naruto Storm 4: OpenGL ES for the UI; the profile registers it with `gl_capture.tsv`). Their GLSL is compiled at
+//! run time, so no split finds it: `DM_GL_CAPTURE=Documents/glcapture/<id>` makes the host write every source the game compiles, and the next boot translates
+//! them into `<pack>/gl/` (`gl/gl_shaders.tsv`, `gl/msl/`), beside the NVN library, where the host's GL layer looks. `gl/captured.txt` lists the captures the
+//! library was made from (one that does not translate is not tried at every boot) and the layer version, as a later translator makes them again.
+//!
+//! The GLSL is also text in the game's main module: stage 3 keeps `main.nso` beside the captures ([`from_game`]; the phone removes the ExeFS after the build)
+//! and makes `gl/` from it at once, so the first session already has its UI shaders. The capture stays as a safety net.
+//!
+//! An OpenGL game whose RomFS holds no GLSL file (Balatro's LÖVE, GameMaker) gets a layer library that says so, empty if need be
+//! (`ibuilder_glvk::gl::build_for_game`): every boot captures ([`runtime_glsl`]) and the next one adds what was captured.
 
 use crate::adapters::LayerRequest;
 use crate::ctx::Ctx;
@@ -56,9 +54,9 @@ pub fn runtime_glsl(pack: &Path) -> bool {
             .any(|l| l == RUNTIME_GLSL)
 }
 
-/// Whether this boot captures: the profile asks for it ([`wanted`]), the game may have no other source of shaders ([`runtime_glsl`]), or the app's
-/// « Shaders OpenGL gardés d'une session à l'autre (expérimental) » (`shader_gl_capture`) is on and the game's pack is an NVN library or a GL layer library (an OpenGL game: what it compiles at run time and the split did
-/// not find is translated at the next boot and added to its `gl/`). A Vulkan layer pack never: its game does not compile GLSL.
+/// Whether this boot captures: the profile asks for it ([`wanted`]), the game may have no other source of shaders ([`runtime_glsl`]), or `shader_gl_capture` is
+/// on and the game's pack is an NVN or a GL layer library (what the split did not find is translated at the next boot). A Vulkan layer pack never: its game
+/// compiles no GLSL.
 pub fn enabled(ctx: &Ctx, tid: &str) -> bool {
     if wanted(ctx, tid) {
         return true;
@@ -146,6 +144,7 @@ pub fn missing(pack: &Path, have: &BTreeSet<String>, version: &str) -> Vec<Strin
 /// (`DM_GL_CAPTURE`, unless the environment names a folder). Nothing for any other game. Returns how many shaders `gl/` was made with now.
 pub fn prepare(ctx: &Ctx) -> Option<usize> {
     let tid = ctx.title_id()?;
+    recover(ctx, &tid); // before anything looks for gl/, whether this boot captures or not
     if !enabled(ctx, &tid) {
         return None;
     }
@@ -171,6 +170,7 @@ pub fn from_game(ctx: &Ctx, tid: &str, main_nso: &Path) -> Option<usize> {
     if !wanted(ctx, tid) || !is_file(main_nso) {
         return None;
     }
+    recover(ctx, tid);
     let dir = capture_dir(ctx, tid);
     let kept = dir.join(MAIN);
     let tmp = dir.join(format!("{MAIN}.part"));
@@ -196,6 +196,13 @@ pub fn from_game(ctx: &Ctx, tid: &str, main_nso: &Path) -> Option<usize> {
         return None;
     }
     top_up(ctx, tid, &dir)
+}
+
+/// A kill between the two renames of the install of `gl/` ([`crate::shaders::install_pack`]) leaves the library as `gl.old` and no `gl/`: it is put back.
+fn recover(ctx: &Ctx, tid: &str) {
+    if let Some(what) = crate::shaders::recover_pack(&ctx.shader_packs.join(tid).join("gl")) {
+        ctx.log(&format!("gl capture: {what}"));
+    }
 }
 
 fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
@@ -238,7 +245,12 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
         .iter()
         .filter(|n| !n.starts_with(MAIN) && !have.contains(*n))
         .collect();
-    let merge = layer || !lost.is_empty();
+    // nor does it replace the library of a collection's OpenGL programs, which was made with the NVN one (`layers::add_programs`, the pack's `layers` row)
+    // when there is one: the row is also there for programs that all draw with Vulkan
+    let with_programs = is_file(&pack.join("gl/gl_shaders.tsv"))
+        && crate::util::read_text(&pack.join("pack.txt"))
+            .is_ok_and(|t| crate::shaders::pack_rows(&t).contains_key("layers"));
+    let merge = layer || with_programs || !lost.is_empty();
     let work = ctx.shader_packs.join(format!("{tid}.glwork"));
     rmtree(&work);
     let out = work.join("out");
@@ -320,11 +332,9 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
             }
         };
     }
-    let installed = fs::write(out.join(CAPTURED), list).and_then(|_| {
-        let gl = pack.join("gl");
-        rmtree(&gl);
-        fs::rename(out.join("gl"), &gl)
-    });
+    // the old gl/ is moved aside, not removed, until the new one is in its place: a failure or a kill never costs the game the library it had ([`recover`])
+    let installed = fs::write(out.join(CAPTURED), list)
+        .and_then(|_| crate::shaders::install_pack(&out.join("gl"), &pack.join("gl")));
     rmtree(&work);
     if let Err(e) = installed {
         ctx.log(&format!(
@@ -343,10 +353,9 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
 /// The first line of a `gl_shaders.tsv`, before its number (`ibuilder_glvk::gl::TABLE_ABI`)
 const ABI_LINE: &str = "# GL shader ABI ";
 
-/// Adds the rows of `new`'s `gl_shaders.tsv` whose key and stage `gl`'s table lacks, and their `msl/<key>_<v|f>.metal`, to the GL layer library `gl`: the table
-/// keeps its header (the ABI line first) and its rows, sorted by key and stage as `ibuilder_glvk::gl::build` writes them; it is replaced whole (a temporary file
-/// renamed), after the MSL files it names. `again`: another translator made `new`, whose rows and MSL replace those of the same key and stage. Returns how many
-/// rows were added or replaced.
+/// Adds the rows of `new`'s `gl_shaders.tsv` whose key and stage `gl`'s table lacks, and their `msl/<key>_<v|f>.metal`, to the GL layer library `gl`. The table
+/// keeps its header (the ABI line first) and its order (key, stage), and is replaced whole after the MSL files it names. `again`: another translator made
+/// `new`, whose rows and MSL replace those of the same key and stage. Returns how many rows were added or replaced.
 pub fn merge_into(gl: &Path, new: &Path, again: bool) -> std::io::Result<usize> {
     let old = read_text(&gl.join("gl_shaders.tsv"))?;
     let add = read_text(&new.join("gl_shaders.tsv"))?;
@@ -611,6 +620,40 @@ mod tests {
     }
 
     #[test]
+    fn an_install_that_fails_or_is_killed_keeps_the_gl_library() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, ctx) = ctx_for("install", true);
+        let tid = "01006CF00CF60000";
+        let pack = ctx.shader_packs.join(tid);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("shader_map.tsv"), "package\tindex\nmain\t0\n").unwrap();
+        let dir = capture_dir(&ctx, tid);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("00112233aabbccdd.vert"), "v").unwrap();
+        assert_eq!(prepare(&ctx), Some(1));
+        let table = read_text(&pack.join("gl/gl_shaders.tsv")).unwrap();
+
+        // the renames fail (the pack's folder takes no change): the library stays whole
+        fs::write(dir.join("44556677aabbccdd.frag"), "f").unwrap();
+        let mode = |m| fs::set_permissions(&pack, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        let made = prepare(&ctx);
+        mode(0o755);
+        assert_eq!(made, None);
+        assert_eq!(read_text(&pack.join("gl/gl_shaders.tsv")).unwrap(), table);
+        assert_eq!(prepare(&ctx), Some(2), "made once the folder takes it");
+        assert!(!pack.join("gl.old").exists());
+
+        // a kill between the two renames left only gl.old: put back at the next run
+        let table = read_text(&pack.join("gl/gl_shaders.tsv")).unwrap();
+        fs::rename(pack.join("gl"), pack.join("gl.old")).unwrap();
+        assert_eq!(prepare(&ctx), None, "nothing new to translate");
+        assert_eq!(read_text(&pack.join("gl/gl_shaders.tsv")).unwrap(), table);
+        assert!(!pack.join("gl.old").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_capture_the_library_already_holds_makes_nothing_again() {
         let pack = tmp("rows");
         fs::create_dir_all(pack.join("gl")).unwrap();
@@ -764,6 +807,30 @@ mod tests {
         assert!(enabled(&ctx, tid));
         fs::write(dir.join("44556677aabbccdd.frag"), "f").unwrap();
         assert_eq!(prepare(&ctx), Some(1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `pack.txt` has a `layers` row for a collection whose other programs draw with Vulkan too: with no OpenGL library to add to, the captures make it
+    #[test]
+    fn captures_make_the_library_of_a_collection_that_has_only_vulkan_beside_nvn() {
+        let (root, mut ctx) = ctx_for("nvn-vk", true);
+        ctx.adapters.shaders = Some(std::sync::Arc::new(Translator("v1")));
+        let tid = "01006CF00CF60000";
+        let pack = ctx.shader_packs.join(tid);
+        fs::create_dir_all(pack.join("vk")).unwrap();
+        fs::write(pack.join("shader_map.tsv"), "package\tindex\nmain\t0\n").unwrap();
+        fs::write(pack.join("pack.txt"), "layers\tv1\n").unwrap();
+        let dir = capture_dir(&ctx, tid);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("00112233aabbccdd.vert"), "v").unwrap();
+        assert_eq!(prepare(&ctx), Some(1));
+        assert!(is_file(&pack.join("gl/gl_shaders.tsv")));
+        assert_eq!(prepare(&ctx), None, "made once");
+        // from then on there is one, and it is added to
+        fs::write(dir.join("44556677aabbccdd.frag"), "f").unwrap();
+        assert!(prepare(&ctx).is_some());
+        assert!(is_file(&pack.join("gl/msl/00112233aabbccdd_v.metal")));
+        assert!(is_file(&pack.join("gl/msl/44556677aabbccdd_f.metal")));
         let _ = fs::remove_dir_all(&root);
     }
 

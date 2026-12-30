@@ -4,11 +4,10 @@
 #   scripts/check-next-series.sh            exit 0 when every shipped patch is accounted for, 1 and the list when not
 #   scripts/check-next-series.sh --record   rewrite engine-patches-next/SHIPPED.sha256 from the shipped series as it is now (after a re-cut, never before)
 #
-# engine-patches-next/ is a re-cut of engine-patches/ on another engine base (docs/ENGINE-UPSTREAM-SYNC.md). It stays right only while the shipped series stays what it was when it was cut, so this
-# checks three things, none of which needs an engine tree:
-#   1. SHIPPED.sha256 (sha256 of every engine-patches/0[45]*.patch at the cut) still matches the shipped series: a patch that changed, or one that came after (0547 ...), has to be re-cut, or
-#      recorded as dropped in PORTING.tsv, and then --record run;
-#   2. PORTING.tsv has one row per shipped patch (PORTING.tsv is where "why is it not in the next series" is answered);
+# engine-patches-next/ is a re-cut of engine-patches/ on another engine base (docs/ENGINE-UPSTREAM-SYNC.md). Three checks, none of which needs an engine tree:
+#   1. SHIPPED.sha256 (sha256 of every engine-patches/0[45]*.patch at the cut) still matches the shipped series: a patch that changed or came after has to be
+#      re-cut, or recorded as dropped in PORTING.tsv, and then --record run;
+#   2. PORTING.tsv has one row per shipped patch;
 #   3. the rows and the files agree: UNCHANGED / RECUT / KEPT / NEW rows have their .patch in engine-patches-next/, DROPPED / DEFERRED rows do not.
 # build-host.sh runs it with IBUILDER_ENGINE_NEXT=1 and stops on a failure (IBUILDER_NEXT_DRIFT_OK=1 builds anyway, naming what drifted).
 set -uo pipefail
@@ -53,7 +52,8 @@ while IFS=$'\t' read -r n series status note; do
     *) say_bad "PORTING.tsv: $n has the status '$status' (UNCHANGED, RECUT, KEPT, NEW, DROPPED (...), DEFERRED, REDUCED (...), RESERVED)" ;;
   esac
 done < "$POR"
-for f in "$NEXT"/0*.patch; do
+for f in "$NEXT"/0*.patch "$NEXT"/1[0-9][0-9][0-9]-*.patch; do
+  [ -f "$f" ] || continue
   n="$(basename "$f")"
   awk -F'\t' -v n="$n" '$1 == n && ($2 == "engine-patches" || $2 == "engine-patches-next only" || $2 == "engine-patches-next only (load/)") {f = 1} END {exit !f}' "$POR" || say_bad "engine-patches-next/$n has no row in PORTING.tsv"
 done

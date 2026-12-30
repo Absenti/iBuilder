@@ -1,0 +1,350 @@
+# iBuilderNX (Claude) 2026-12-25: on iPhones before the 15 Pro, a compressed texture the game copies into another one on the GPU is no longer replaced later by the old content (blurred, black or garbled textures, mostly while Unreal games stream their detail levels).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 501ef41..8a93b07 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -7243,6 +7243,9 @@ static void pkg_edge_heap_sub(size_t n) {
+ @implementation NvPkg
+ - (void)dealloc { free(runs); vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
+ @end
++// On the object of a texture that holds, without BC formats, blocks its storage lacks (set by gsb_missed): its storage is no source for another texture's (gsb_copy_blocks)
++static char g_gsb_lacks_key;
++static void gsb_lacks_clear(NvPkg *pk) { if (no_bc()) objc_setAssociatedObject(pk, &g_gsb_lacks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }   // uploaded whole from its storage: they hold the same again
+ // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
+ static void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
+     if (pk->tex == texture) return;
+@@ -10317,7 +10320,8 @@ static int tex_cpu_content(const tex_t *t) {
+ // what they held before, flat blue holes in the ground after an hour. Its normal maps, which the CPU zeroes and the GPU then draws, stay the GPU's. A block-compressed texture is uploaded
+ // whatever the GPU wrote: it cannot be rendered into, and GPU copies into it while registered are written into its storage too (tex_storage_dst), as are a compressed-alias pair's
+ // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
+-// ASTC arrays). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
++// ASTC arrays). Without BC formats a texture copy reaches the storage from the source's storage (gsb_copy_blocks), and a GPU write it cannot follow (a clear, a copy from a source
++// whose storage lacks its bytes) does leave it stale, with a red line (gsb_missed). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
+ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
+     int unc = tex_unc(t);
+     if (tex_storage_ok(t, unc)) {
+@@ -11296,7 +11300,7 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
+                 uint64_t st, lg = atomic_load(&g_up_lost_gen); unsigned taken = 0, new_skip = 0;
+                 id<MTLTexture> nt = pkg_upload(pk->wt_t, &st, reuse, pk->tex.usage, nil, pk->span, pk->stamp, &taken, &new_skip);
+                 if (nt) {
+-                    id<MTLTexture> old = pk->tex; uint8_t old_skip = pk->mip_skip; pkg_replace_texture(pk, nt); pk->mip_skip = (uint8_t)new_skip; pk->stored = 0; pk->movie_gen = 0; pk->part = 0; pk->lost_gen = lg;
++                    id<MTLTexture> old = pk->tex; uint8_t old_skip = pk->mip_skip; pkg_replace_texture(pk, nt); pk->mip_skip = (uint8_t)new_skip; pk->stored = 0; pk->movie_gen = 0; pk->part = 0; pk->lost_gen = lg; gsb_lacks_clear(pk);
+                     if (old.parentTexture) defer_obj_unref(old);
+                     else {
+                         if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare);
+@@ -12209,7 +12213,7 @@ static int lossy_eligible(const tex_t *t, MTLTextureDescriptor *d) {
+             uint64_t st, vg = nvn_sparse_gen(), b0 = g_bp_up_bytes, lg = atomic_load(&g_up_lost_gen), c0 = g_up_cpu_count, t0 = bp_now(); unsigned taken = 0, new_skip = 0;
+             id<MTLTexture> nt = pkg_upload(t, &st, reuse, pk->tex.usage, whole ? nil : pk->tex, pk->span, pk->stamp, &taken, &new_skip);
+             reup_note(pk, t, taken, g_bp_up_bytes - b0, bp_now() - t0, g_up_cpu_count != c0);
+-            if (nt) { id<MTLTexture> old = pk->tex; uint8_t old_skip = pk->mip_skip; pkg_replace_texture(pk, nt); pk->mip_skip = (uint8_t)new_skip; pk->stored = 0; pk->movie_gen = 0; pk->part = taken != 0; if (!taken) pk->lost_gen = lg;
++            if (nt) { id<MTLTexture> old = pk->tex; uint8_t old_skip = pk->mip_skip; pkg_replace_texture(pk, nt); pk->mip_skip = (uint8_t)new_skip; pk->stored = 0; pk->movie_gen = 0; pk->part = taken != 0; if (!taken) { pk->lost_gen = lg; gsb_lacks_clear(pk); }
+                 if (old.parentTexture) defer_obj_unref(old);
+                 else {
+                     if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare);   // still in use, or of another shape: retired as before
+@@ -13009,6 +13013,7 @@ static void gsb_swz(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src,
+     gsb_swz_one(&ce, gsb_swz_pso(), t, g, n, src, pitch, img, 0);
+ }
+ static void gsb_missed(const tex_t *t, unsigned level, const char *why) {   // a write the storage of a texture uploaded from it does not get: its next upload drops it
++    if (nvn_fmt_bc(t->d.format) && no_bc()) { id o = tex_get(t->serial); if (o) objc_setAssociatedObject(o, &g_gsb_lacks_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+     static int n; if (tex_storage_dst(t) && n++ < 8) MLOG("[RED] GPU write into ser=%llu %ux%ux%u format %#x target %d level %u not written into its storage (%s): the next upload from there drops it",
+                                                          (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, level, why);
+ }
+@@ -37410,8 +37415,71 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+         }
+     return d;
+ }
+-// The destination's written region reaches its storage too when the CPU can read it (gsb_store), after the copy in command order: a 3D destination's planes from the region's z, any
+-// other's layers from the view's first
++// Without BC formats (before the iPhone 15 Pro) a block-compressed texture's host texture holds ASTC or decompressed texels, which are not what its storage holds (gsb_host_ok): after
++// a texture copy into one, the blocks are copied from the source's storage into the destination's, as the console copies them in memory. The source's level is deswizzled into the
++// staging buffer (the uploads' deswz kernel), and the region swizzled from there into the destination (gsb_swz), both after earlier work in command order; the staging makes a copy
++// within one memory read all before it writes. Only from a source whose storage holds its bytes: one the GPU's writes are stored into (gsb_target) and have all reached (not
++// g_gsb_lacks_key), not of a sparse pool (unmapped pages) nor placement sparse. → 0 when not taken: gsb_store then reports it, as before
++static id<MTLComputePipelineState> gsb_deswz_pso(void) {
++    static id<MTLComputePipelineState> ps; static int failed;
++    if (failed) return nil;
++    if (!ps) {
++        NSError *e = nil; id<MTLLibrary> lib = host_lib("deswz", &e); id<MTLFunction> fn = [lib newFunctionWithName:@"deswz"];
++        ps = fn ? dev_cps(fn, &e) : nil;
++        if (!ps) { failed = 1; MLOG("[RED] cannot create the GPU deswizzle of texture storage: %s (texture copies stay out of it without BC)", e.localizedDescription.UTF8String); return nil; }
++    }
++    return ps;
++}
++static int gsb_copy_blocks(const p_copy_t2t *c, id<MTLTexture> d, unsigned dl, unsigned first, unsigned n) {
++    const tex_t *s = c->src, *t = c->dst;
++    if (!nvn_fmt_bc(t->d.format) || mtl_fmt_block_bc(d.pixelFormat) || !nvn_fmt_bc(s->d.format)) return 0;
++    // Blocks of the same size, copied as they are: no scaling, mirroring or resolve, and no view that counts the region in other units
++    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh), sw, sh;
++    if (!bpb || nvn_fmt_bpb(s->d.format, &sw, &sh) != bpb || sw != bw || sh != bh
++        || (c->has_sv && c->sv.set_format && (nvn_fmt_bpb(c->sv.format, &sw, &sh) != bpb || sw != bw || sh != bh))
++        || (c->has_dv && c->dv.set_format && (nvn_fmt_bpb(c->dv.format, &sw, &sh) != bpb || sw != bw || sh != bh))) return 0;
++    if ((c->flags & ~(NVN_COPY_FLAGS_ENGINE_2D_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT)) || c->sr.width != c->dr.width || c->sr.height != c->dr.height
++        || (unsigned)(c->sr.depth ? c->sr.depth : 1) != n || c->sr.xoffset < 0 || c->sr.yoffset < 0 || c->sr.zoffset < 0 || c->dr.xoffset < 0 || c->dr.yoffset < 0 || c->dr.zoffset < 0
++        || c->dr.width <= 0 || c->dr.height <= 0 || c->sr.xoffset % bw || c->sr.yoffset % bh || c->dr.xoffset % bw || c->dr.yoffset % bh) return 0;
++    // A part block only at the level's edge (a mip smaller than a block, or of a size that is no multiple of it): elsewhere the whole block would overwrite texels beside the region
++    if ((c->dr.width % bw && c->dr.xoffset + c->dr.width < (int)MAX(t->d.width >> dl, 1u)) || (c->dr.height % bh && c->dr.yoffset + c->dr.height < (int)MAX(t->d.height >> dl, 1u))) return 0;
++    if (!gsb_target(t) || !gsb_target(s) || (s->pool && nvn_sparse_pool(s->pool))) return 0;
++    id so = tex_get(s->serial);
++    if (!so || objc_getAssociatedObject(so, &g_gsb_lacks_key) || ([so isKindOfClass:[NvPkg class]] && ((NvPkg *)so)->ps)) return 0;
++    gsb_geo g;
++    if (gsb_geom(t, dl, first, n, &c->dr, &g) || g.xb1 - g.xb0 != (uint32_t)((c->dr.width + bw - 1) / bw * bpb) || g.rows != (uint32_t)((c->dr.height + bh - 1) / bh)) return 0;
++    unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0;
++    int s3 = s->d.target == NVN_TEXTURE_TARGET_3D;
++    unsigned z0 = (!s3 && c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0) + (unsigned)c->sr.zoffset;
++    uint32_t row, rows, slices, gbpb; uint64_t base; unsigned th, td;
++    // The last layer exists when the first and it do (a 3D source: its planes are the level's slices)
++    if (nvn_deswizzle_geom(&s->d, sl, s3 ? 0 : z0 + n - 1, &row, &rows, &slices, &base, &th, &td, &gbpb) || gbpb != (uint32_t)bpb || (s3 && z0 + n > slices)) return 0;
++    size_t sx = (size_t)(c->sr.xoffset / bw) * (size_t)bpb, sy = (size_t)(c->sr.yoffset / bh);
++    if (sx + (g.xb1 - g.xb0) > row || sy + g.rows > rows) return 0;
++    void *pb; uint64_t po, pg;
++    if (!mtl_gpu_addr((uint64_t)(uintptr_t)s->mem, s->L.size, &pb, &po, &pg)) return 0;
++    if (__builtin_expect(g_nrtmd != 0, 0) && !g_rtmd_flushing && (rtmd_overlaps_tex(s) || rtmd_overlaps_tex(t))) rt_mirror_drain();
++    // Staging: the source's level a layer after the other (a 3D level: all its planes), from byte 16 on (gsb_swz's source address starts up to 15 bytes before the region)
++    size_t pitch = ((size_t)row + 15) & ~(size_t)15, img = pitch * rows;
++    // The kernel takes a whole level: not for a small piece of a big one (a 128x128 tile of a 4096x4096 BC7 atlas would cost 16 MB each time)
++    if (img * (s3 ? slices : n) > (16u << 20) - 1 && (size_t)(g.xb1 - g.xb0) * g.rows * n * 4 < img * (s3 ? slices : n)) return 0;
++    id<MTLComputePipelineState> ps = gsb_deswz_pso();
++    if (!ps || !gsb_swz_pso() || !gsb_st_ensure(16 + img * (s3 ? slices : n))) return 0;
++    id<MTL4ComputeCommandEncoder> e = dispatch_enc(); enc_c_pso(e, ps);
++    for (unsigned z = 0; z < (s3 ? 1 : n); z++) {
++        if (nvn_deswizzle_geom(&s->d, sl, s3 ? 0 : z0 + z, &row, &rows, &slices, &base, &th, &td, &gbpb)) return 0;
++        id<MTLBuffer> qb; size_t qo = arena_alloc(64, &qb);
++        struct { uint64_t src_off, dst_off, base, pitch; uint32_t row_bytes, rows, slices, th, td, gobs_x, gob2; } *p = (void *)((uint8_t *)qb.contents + qo);   // deswz.metal's P
++        _Static_assert(sizeof *p <= 64, "the deswz parameters fit their arena slot");
++        *p = (typeof(*p)){0, 0, base, pitch, row, rows, slices, th, td, MAX(nvn_tex_level_gobs(&s->d, sl), (row + 63u) >> 6), (uint32_t)nvn_gob_order(&s->d)};
++        enc_c_args(e, pg, 0); enc_c_args(e, g_gsb_st.gpuAddress + 16 + z * img, 1); enc_c_args(e, qb.gpuAddress + qo, 2);
++        enc_c_dispatch(e, MTLSizeMake((row + 63u) >> 6, (rows + 7u) >> 3, slices), MTLSizeMake(32, 1, 1));
++    }
++    gsb_swz(t, &g, n, g_gsb_st.gpuAddress + 16 + (s3 ? z0 * img : 0) + sy * pitch + sx - (g.xb0 & 15u), pitch, img);
++    return 1;
++}
++// The destination's written region reaches its storage too when the CPU can read it (gsb_store, or gsb_copy_blocks), after the copy in command order: a 3D destination's planes from the
++// region's z, any other's layers from the view's first
+ static void copy_t2t(const p_copy_t2t *c) {
+     id<MTLTexture> d = copy_t2t_enc(c);
+     if (!d) return;
+@@ -37421,7 +37489,8 @@ static void copy_t2t(const p_copy_t2t *c) {
+     bcp_after(c->dst, level, first, &c->dr);
+     if (!level) ua_note_write(c->dst, d, 0, 0);
+     fb_snap_invalidate(c->dst->serial);
+-    gsb_store(c->dst, d, level, first, (unsigned)(c->dr.depth ? c->dr.depth : 1), &c->dr);
++    unsigned n = (unsigned)(c->dr.depth ? c->dr.depth : 1);
++    if (!gsb_copy_blocks(c, d, level, first, n)) gsb_store(c->dst, d, level, first, n, &c->dr);
+ }
+ 
+ // NVN2's DLSS on MetalFX's temporal scaler, one scaler per network and set of formats and texture sizes (hle_nvn.c "NVN2's DLSS"). The flags are NGX's feature flags (the game passes 0x2000000a: motion
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1ac1061..f7daa65 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1048,6 +1048,10 @@ check_t_compressed_copy: t_compressed_copy
+ 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_compressed_copy
+ 	DM_NVN_ENC_THREAD=0 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
+ 	DM_NVN_ENC_THREAD=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
++	DM_TEST_NO_BC=1 DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_compressed_copy
++	DM_TEST_NO_BC=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_compressed_copy
++	DM_TEST_NO_BC=1 DM_NO_BC_ASTC=0 MTL_DEBUG_LAYER=1 ./t_compressed_copy
++	DM_TEST_NO_BC=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
+ 
+ t_copy_alias: $(OBJ_DIR)/t/t_copy_alias.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_compressed_copy.m b/dm/gfx/tests/t_compressed_copy.m
+index 58bd059..c0103fd 100644
+--- a/dm/gfx/tests/t_compressed_copy.m
++++ b/dm/gfx/tests/t_compressed_copy.m
+@@ -1,4 +1,5 @@
+-// GPU copies to compressed IMAGE textures keep guest storage coherent.
++// GPU copies to compressed IMAGE textures keep guest storage coherent. DM_TEST_NO_BC=1: only the texture-to-texture cases, the ones that hold without BC formats (the others compare a
++// host texture with the BC bytes).
+ #define nvn_game_fps nvn_game_fps_mtl_default
+ #include "../nvn/nvn_mtl.m"
+ #undef nvn_game_fps
+@@ -354,8 +355,187 @@ static void rgb3_cases(void) {
+     munmap(dst, blen); munmap(buf, blen); munmap(mem, plen);
+ }
+ 
++// A texture copy between block-compressed textures reaches the destination's guest storage: the same blocks, nothing outside the region, and the next upload from that storage (after
++// any CPU write) shows what the copy did. Without BC formats the host textures hold ASTC or decompressed texels, and the blocks go from storage to storage (gsb_copy_blocks).
++typedef struct { uint8_t *mem, *out; size_t len; pool_t pool, gpu_pool; uint64_t serial; size_t next; } t2t_fix;
++static tex_t t2t_tex(t2t_fix *f, int format, int target, int w, int h, int depth, int levels, int gpu_only) {
++    tex_t t = {.magic = MAGIC('T','E','X',0), .pool = gpu_only ? &f->gpu_pool : &f->pool, .mem = f->mem + f->next, .off = (int64_t)f->next, .serial = f->serial++};
++    t.d = (nvn_texdesc){.target = target, .format = format, .width = w, .height = h, .depth = depth, .levels = levels, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L);
++    f->next += (t.L.size + 0xFFFF) & ~(size_t)0xFFFF;   // pages of its own
++    CHECK(f->next <= f->len, "t2t fixture large enough");
++    return t;
++}
++// The bytes of one level and layer (a 3D level: all its planes) as the storage holds them, rows tightly packed
++static uint8_t *level_bytes(const tex_t *t, unsigned level, unsigned layer, size_t *row, size_t *rows, size_t *planes) {
++    uint32_t rb, r, sl, bpb; uint64_t base; unsigned th, td;
++    CHECK(!nvn_deswizzle_geom(&t->d, level, layer, &rb, &r, &sl, &base, &th, &td, &bpb), "level geometry");
++    uint8_t *p = malloc((size_t)rb * r * sl);
++    CHECK(!nvn_deswizzle(&t->d, level, layer, t->mem, p, rb), "storage deswizzles");
++    *row = rb; *rows = r; *planes = sl; return p;
++}
++static unsigned layers_of(const tex_t *t) { return t->d.target == NVN_TEXTURE_TARGET_3D ? 1 : t->L.layers; }
++static void fill_storage(const tex_t *t, unsigned seed) {
++    for (unsigned l = 0; l < t->d.levels; l++) for (unsigned a = 0; a < layers_of(t); a++) {
++        size_t row, rows, planes; uint8_t *p = level_bytes(t, l, a, &row, &rows, &planes);
++        for (size_t i = 0; i < row * rows * planes; i++) p[i] = seed ? (uint8_t)((i * 13 + seed + l * 53 + a * 101) ^ (i >> 7)) : 0x55;
++        CHECK(!nvn_swizzle(&t->d, l, a, p, row, t->mem), "storage swizzles"); free(p);
++    }
++}
++static void t2t_ready(const tex_t *t) { mtl_tex_init(t); mtl_sub_begin(); CHECK(tex_mtl(t) != nil, "t2t texture resolves"); finish(); }
++static void t2t_record(const tex_t *s, const tex_t *t, const p_copy_t2t *c) { p_copy_t2t cp = *c; cp.src = s; cp.dst = t; mtl_tex_gpu_written(t); copy_t2t(&cp); }
++// The host texture's bytes of one level and layer or plane, whatever its format
++static NSData *host_bytes(const tex_t *t, unsigned level, unsigned slice) {
++    mtl_sub_begin(); id<MTLTexture> mt = tex_mtl(t); finish();
++    NSUInteger w = MAX(mt.width >> level, 1u), h = MAX(mt.height >> level, 1u);
++    int block = mtl_fmt_block(mt.pixelFormat); size_t bpx = mtl_pf_block_bytes(mt.pixelFormat);
++    size_t row = (block ? (w + 3) / 4 : w) * bpx, size = row * (block ? (h + 3) / 4 : h);
++    id<MTLBuffer> b = [g_dev newBufferWithLength:size options:MTLResourceStorageModeShared]; res_add(b);
++    int d3 = mt.textureType == MTLTextureType3D;
++    mtl_sub_begin(); enc_b_copy_texture_buffer(blit(), mt, d3 ? 0 : slice, level, MTLOriginMake(0, 0, d3 ? slice : 0), MTLSizeMake(w, h, 1), b, 0, row, 0); finish();
++    NSData *out = [NSData dataWithBytes:b.contents length:size]; res_remove(b); return out;
++}
++// The destination's storage is `was` but for the region, which holds the source's blocks (copied = 0: nothing changed)
++static void check_storage(const tex_t *s, const tex_t *t, const p_copy_t2t *c, uint8_t *const *was, int copied, const char *label) {
++    unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
++    unsigned s0 = (c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0) + c->sr.zoffset, d0 = (c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0) + c->dr.zoffset;
++    int bpb = t->d.format == 0x42 ? 8 : 16, d3 = t->d.target == NVN_TEXTURE_TARGET_3D, n = c->dr.depth ? c->dr.depth : 1, k = 0;
++    for (unsigned l = 0; l < t->d.levels; l++) for (unsigned a = 0; a < layers_of(t); a++, k++) {
++        size_t row, rows, planes, srow = 0, srows = 0, splanes = 0; uint8_t *got = level_bytes(t, l, a, &row, &rows, &planes), *src = NULL;
++        uint8_t *want = malloc(row * rows * planes); memcpy(want, was[k], row * rows * planes);
++        for (int z = 0; copied && z < n; z++) {
++            if (l != dl || (!d3 && a != d0 + z)) continue;
++            free(src); src = level_bytes(s, sl, s->d.target == NVN_TEXTURE_TARGET_3D ? 0 : s0 + z, &srow, &srows, &splanes);
++            size_t dp = d3 ? d0 + z : 0, sp = s->d.target == NVN_TEXTURE_TARGET_3D ? s0 + z : 0;
++            size_t wb = (size_t)((c->dr.width + 3) / 4) * bpb, hb = (c->dr.height + 3) / 4;
++            for (size_t y = 0; y < hb; y++)
++                memcpy(want + (dp * rows + c->dr.yoffset / 4 + y) * row + (size_t)(c->dr.xoffset / 4) * bpb, src + (sp * srows + c->sr.yoffset / 4 + y) * srow + (size_t)(c->sr.xoffset / 4) * bpb, wb);
++        }
++        CHECK(!memcmp(got, want, row * rows * planes), label);
++        free(got); free(want); free(src);
++    }
++}
++static void snapshot_storage(const tex_t *t, uint8_t **was) {
++    int k = 0;
++    for (unsigned l = 0; l < t->d.levels; l++) for (unsigned a = 0; a < layers_of(t); a++) { size_t r, n, p; was[k++] = level_bytes(t, l, a, &r, &n, &p); }
++}
++// The CPU writes one byte of the destination's storage (its first, block 0 of level 0 and layer 0) and the texture is uploaded from there again: the upload shows the source's blocks
++static void check_reload(const tex_t *s, const tex_t *t, const p_copy_t2t *c, const char *label) {
++    unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
++    unsigned s0 = (c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0) + c->sr.zoffset, d0 = (c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0) + c->dr.zoffset;
++    dm_guest_write_prepare(t->mem, 1); t->mem[0] ^= 1; mtl_tex_cpu_written(t);
++    int written = !dl && !d0 && !c->dr.xoffset && !c->dr.yoffset;   // the written block is one of the copied ones
++    // Host against host, region against region, in blocks or texels as the host keeps them
++    for (int z = 0; z < (c->dr.depth ? c->dr.depth : 1); z++) {
++        mtl_sub_begin(); id<MTLTexture> mt = tex_mtl(t); finish();
++        NSData *got = host_bytes(t, dl, d0 + z), *src = host_bytes(s, sl, s0 + z);
++        int unit = mtl_fmt_block(mt.pixelFormat) ? 4 : 1; size_t bpx = mtl_pf_block_bytes(mt.pixelFormat);
++        size_t row = (MAX(mt.width >> dl, 1u) + unit - 1) / unit * bpx, wb = (size_t)((c->dr.width + unit - 1) / unit) * bpx;
++        // Texels of a part block beyond the level are not there to compare
++        if (c->dr.xoffset / unit * bpx + wb > row) wb = row - c->dr.xoffset / unit * bpx;
++        int same = 1, head = 4 / unit;   // head: rows of the host in the first block row
++        for (int y = 0; y < (c->dr.height + unit - 1) / unit; y++) {
++            size_t skip = written && !z && y < head ? MIN((size_t)head * bpx, wb) : 0;   // the block the CPU wrote
++            same &= !memcmp((const uint8_t *)got.bytes + (c->dr.yoffset / unit + y) * row + c->dr.xoffset / unit * bpx + skip, (const uint8_t *)src.bytes + (c->sr.yoffset / unit + y) * row + c->sr.xoffset / unit * bpx + skip, wb - skip);
++        }
++        CHECK(same, label);
++    }
++    dm_guest_write_prepare(t->mem, 1); t->mem[0] ^= 1;
++}
++// One copy, its destination filled with other bytes and both textures uploaded from their storage before it
++static void t2t_one(t2t_fix *f, int format, int target, int w, int h, int depth, int levels, p_copy_t2t c, const char *what) {
++    tex_t s = t2t_tex(f, format, target, w, h, depth, levels, 0), t = t2t_tex(f, format, target, w, h, depth, levels, 0);
++    fill_storage(&s, 7); fill_storage(&t, 0);
++    t2t_ready(&s); t2t_ready(&t);
++    uint8_t *was[64]; snapshot_storage(&t, was);
++    mtl_sub_begin(); t2t_record(&s, &t, &c); finish();
++    char label[160];
++    snprintf(label, sizeof label, "%s format %#x: the copy is in the destination's storage", what, format); check_storage(&s, &t, &c, was, 1, label);
++    snprintf(label, sizeof label, "%s format %#x: the upload after a CPU write keeps the copy", what, format); check_reload(&s, &t, &c, label);
++    snprintf(label, sizeof label, "%s format %#x: the storage still holds it after that upload", what, format); check_storage(&s, &t, &c, was, 1, label);
++    for (unsigned i = 0; i < levels * layers_of(&t); i++) free(was[i]);
++    mtl_tex_release(&s); mtl_tex_release(&t);
++}
++static void t2t_storage_cases(void) {
++    t2t_fix f = {.len = 32 << 20, .serial = 99400};
++    f.mem = mmap(NULL, f.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
++    CHECK(f.mem != MAP_FAILED, "t2t fixture allocation");
++    pool_builder_t pb = {.mem = f.mem, .size = 24 << 20, .flags = 0x22}, gb = {.mem = f.mem + (24 << 20), .size = 8 << 20, .flags = 0x21};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool*)&f.pool, (NVNmemoryPoolBuilder*)&pb), "t2t pool initialized");
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool*)&f.gpu_pool, (NVNmemoryPoolBuilder*)&gb), "t2t GPU pool initialized");
++    static const int formats[] = {0x42, 0x44, 0x4B, 0x4D};   // BC1, BC3, BC5, BC7
++    for (int i = 0; i < 4; i++) {
++        int fmt = formats[i], D2 = NVN_TEXTURE_TARGET_2D;
++        p_copy_t2t c = {.sr = {0, 0, 0, 256, 256, 1}, .dr = {0, 0, 0, 256, 256, 1}};
++        t2t_one(&f, fmt, D2, 256, 256, 1, 1, c, "whole level");
++        c = (p_copy_t2t){.sr = {0, 0, 0, 32, 32, 1}, .dr = {0, 0, 0, 32, 32, 1}, .has_sv = 1, .has_dv = 1, .sv = {.set_levels = 1, .base_level = 1}, .dv = {.set_levels = 1, .base_level = 1}};
++        t2t_one(&f, fmt, D2, 64, 64, 1, 7, c, "one level of several");
++        c = (p_copy_t2t){.sr = {8, 12, 0, 20, 16, 1}, .dr = {36, 4, 0, 20, 16, 1}};
++        t2t_one(&f, fmt, D2, 64, 64, 1, 1, c, "region away from the origin");
++        c = (p_copy_t2t){.sr = {0, 0, 0, 2, 2, 1}, .dr = {0, 0, 0, 2, 2, 1}, .has_sv = 1, .has_dv = 1, .sv = {.set_levels = 1, .base_level = 5}, .dv = {.set_levels = 1, .base_level = 5}};
++        t2t_one(&f, fmt, D2, 64, 64, 1, 7, c, "2x2 mip");
++        c = (p_copy_t2t){.sr = {0, 0, 0, 18, 18, 1}, .dr = {0, 0, 0, 18, 18, 1}, .has_sv = 1, .has_dv = 1, .sv = {.set_levels = 1, .base_level = 1}, .dv = {.set_levels = 1, .base_level = 1}};
++        t2t_one(&f, fmt, D2, 36, 36, 1, 3, c, "18x18 mip, part blocks at its edges");
++        c = (p_copy_t2t){.sr = {0, 0, 0, 64, 64, 1}, .dr = {0, 0, 1, 64, 64, 1}, .has_sv = 1, .sv = {.set_layers = 1, .min_layer = 2}};
++        t2t_one(&f, fmt, NVN_TEXTURE_TARGET_2D_ARRAY, 64, 64, 3, 1, c, "one array layer");
++        c = (p_copy_t2t){.sr = {0, 0, 1, 32, 32, 2}, .dr = {0, 0, 2, 32, 32, 2}};
++        t2t_one(&f, fmt, NVN_TEXTURE_TARGET_2D_ARRAY, 32, 32, 4, 1, c, "two array layers");
++    }
++    {   // a 3D texture's planes
++        p_copy_t2t c = {.sr = {0, 0, 1, 32, 32, 3}, .dr = {0, 0, 4, 32, 32, 3}};
++        t2t_one(&f, 0x42, NVN_TEXTURE_TARGET_3D, 32, 32, 8, 1, c, "3D planes");
++    }
++    int D2 = NVN_TEXTURE_TARGET_2D;
++    p_copy_t2t all = {.sr = {0, 0, 0, 64, 64, 1}, .dr = {0, 0, 0, 64, 64, 1}};
++    {   // A -> B -> C in one command buffer, A itself filled by a buffer copy in it: each reads the storage the one before wrote on the GPU
++        tex_t a = t2t_tex(&f, 0x44, D2, 64, 64, 1, 1, 0), b = t2t_tex(&f, 0x44, D2, 64, 64, 1, 1, 0), c = t2t_tex(&f, 0x44, D2, 64, 64, 1, 1, 0);
++        fill_storage(&a, 7); fill_storage(&b, 0); fill_storage(&c, 0); t2t_ready(&a); t2t_ready(&b); t2t_ready(&c);
++        uint8_t *bytes = f.mem + f.next; f.next += 0x10000;
++        for (size_t i = 0; i < 4096; i++) bytes[i] = (uint8_t)(i * 29 + 3);
++        uint8_t *was; size_t r, n, p; was = level_bytes(&c, 0, 0, &r, &n, &p);
++        p_copy_b2t up = {.src = (uint64_t)bytes, .tex = &a, .r = {.width = 64, .height = 64, .depth = 1}};
++        mtl_sub_begin(); copy_b2t(&up, COPY_STRIDES_OFF); t2t_record(&a, &b, &all); t2t_record(&b, &c, &all); finish();
++        uint8_t *got = level_bytes(&c, 0, 0, &r, &n, &p);
++        CHECK(!memcmp(got, bytes, 4096), "buffer -> A -> B -> C in one command buffer reaches C's storage"); free(got); free(was);
++        mtl_tex_release(&a); mtl_tex_release(&b); mtl_tex_release(&c);
++    }
++    {   // one texture's layer copied into another of its layers: the same memory holds source and destination
++        tex_t a = t2t_tex(&f, 0x42, NVN_TEXTURE_TARGET_2D_ARRAY, 64, 64, 2, 1, 0);
++        fill_storage(&a, 7); t2t_ready(&a);
++        uint8_t *was[2]; snapshot_storage(&a, was);
++        p_copy_t2t c = {.sr = {0, 0, 0, 64, 64, 1}, .dr = {0, 0, 1, 64, 64, 1}};
++        mtl_sub_begin(); t2t_record(&a, &a, &c); finish();
++        check_storage(&a, &a, &c, was, 1, "a layer copied within one texture");
++        free(was[0]); free(was[1]); mtl_tex_release(&a);
++    }
++    {   // A source in a pool the CPU cannot write gets no store of its own: without BC its stale storage is not copied (nor that of a texture filled from it), and BC copies from the host texture
++        tex_t a = t2t_tex(&f, 0x42, D2, 64, 64, 1, 1, 1), b = t2t_tex(&f, 0x42, D2, 64, 64, 1, 1, 0), c = t2t_tex(&f, 0x42, D2, 64, 64, 1, 1, 0);
++        memset(a.mem, 0x11, a.L.size); fill_storage(&b, 0); fill_storage(&c, 9); t2t_ready(&a); t2t_ready(&b); t2t_ready(&c);
++        size_t r, n, p; uint8_t *had = level_bytes(&c, 0, 0, &r, &n, &p);   // C's own bytes, unlike B's
++        uint8_t *bytes = f.mem + f.next; f.next += 0x10000;
++        for (size_t i = 0; i < 2048; i++) bytes[i] = (uint8_t)(i * 31 + 5);
++        p_copy_b2t up = {.src = (uint64_t)bytes, .tex = &a, .r = {.width = 64, .height = 64, .depth = 1}};
++        mtl_sub_begin(); copy_b2t(&up, COPY_STRIDES_OFF); t2t_record(&a, &b, &all); finish();
++        mtl_sub_begin(); t2t_record(&b, &c, &all); finish();
++        uint8_t *gb = level_bytes(&b, 0, 0, &r, &n, &p), *gc = level_bytes(&c, 0, 0, &r, &n, &p);
++        uint8_t old[2048]; memset(old, 0x55, sizeof old);
++        CHECK(!memcmp(gb, no_bc() ? old : bytes, 2048), "a source whose storage lacks its bytes does not spread it");
++        CHECK(!memcmp(gc, no_bc() ? had : bytes, 2048), "nor does the texture copied from it");
++        // The CPU writes all of B again and it is uploaded whole from there: its storage is its content once more, and a copy from it reaches C's
++        free(gb); free(gc); dm_guest_write_prepare(b.mem, b.L.size); fill_storage(&b, 21); mtl_tex_cpu_written(&b);
++        mtl_sub_begin(); CHECK(tex_mtl(&b) != nil, "the rewritten texture resolves"); finish();
++        mtl_sub_begin(); t2t_record(&b, &c, &all); finish();
++        gb = level_bytes(&b, 0, 0, &r, &n, &p); gc = level_bytes(&c, 0, 0, &r, &n, &p);
++        CHECK(!memcmp(gb, gc, 2048), "a source uploaded again from its storage is one again");
++        free(had); free(gb); free(gc); mtl_tex_release(&a); mtl_tex_release(&b); mtl_tex_release(&c);
++    }
++    h_nvnMemoryPoolFinalize((NVNmemoryPool*)&f.pool); h_nvnMemoryPoolFinalize((NVNmemoryPool*)&f.gpu_pool); mtl_drain();
++    munmap(f.mem, f.len);
++}
++
+ int main(void) { @autoreleasepool {
+-    mtl_init(); compressed_copy_chunk_case(0); compressed_copy_chunk_case(1); unaligned_copy_cases(); rgb3_cases();
++    mtl_init(); t2t_storage_cases();
++    if (!no_bc()) { compressed_copy_chunk_case(0); compressed_copy_chunk_case(1); unaligned_copy_cases(); rgb3_cases(); }
+     printf("t_compressed_copy: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }

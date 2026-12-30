@@ -1,20 +1,12 @@
-//! `ENGINE_ENV`: which engine switches a flag turns on — and, more importantly, which ones it must
-//! never claim.
+//! `ENGINE_ENV`: which engine switches a flag turns on — and, more importantly, which ones it must never
+//! claim: a flag mapped onto an unrelated switch looks wired in the UI while changing nothing.
 //!
-//! These tests exist because the app used to map `HYPER_EXP_INDIRECT_CMD_BUFFER` onto
-//! `DM_PSO_HYBRID`.  That switch is real and the ICB bit is real, but they are unrelated: the
-//! engine has no `MTLIndirectCommandBuffer` path (`docs/ENGINE-ACCEL.md`, accelerator 5), so the
-//! toggle looked wired in the UI while changing nothing but the pipeline wait.
-//!
-//! The decisions of **2026-11-28** closed two accelerators outright (bindless Tier 2 for its shader
-//! cache cost, ICB because `MTLDrawIndexedPrimitivesIndirectArguments` already covers NVN).  Their
-//! tests are written the *other* way round — "this bit sets no switch, and says why" — so the
-//! regression they guard against is a future pass quietly wiring them back in.
+//! Two accelerators are closed (bindless Tier 2 for its shader cache cost, ICB because
+//! `MTLDrawIndexedPrimitivesIndirectArguments` already covers NVN): their tests say "this bit sets no
+//! switch, and says why", so that no future pass wires them back in quietly.
 //!
 //! The last test reads the engine's own switch manifest when the engine tree is reachable
-//! (`$IBUILDER_ENGINE_DM`, else `target/deps/engine` populated by `scripts/fetch-deps.sh`).  It is a no-op
-//! with a printed reason when the engine tree is not there, so `cargo test` stays green on a
-//! machine without it — but on a machine that has the engine, a switch name we invented fails.
+//! (`$IBUILDER_ENGINE_DM`, else `target/deps/engine`): a switch name we invented fails there.
 
 use hc_flags::*;
 use std::path::PathBuf;
@@ -70,10 +62,6 @@ fn bindless_tier2_is_closed_and_sets_no_switch() {
         flags.engine_env()
     );
     assert!(
-        !flags.has_engine_env(),
-        "bindless Tier 2 must not look wired"
-    );
-    assert!(
         !ENGINE_ENV
             .iter()
             .any(|(bit, _, _)| *bit == MTL_BINDLESS_TIER2),
@@ -98,7 +86,6 @@ fn icb_is_closed_and_claims_no_engine_switch() {
         "HYPER_EXP_INDIRECT_CMD_BUFFER has no engine path; got {:?}",
         flags.engine_env()
     );
-    assert!(!flags.has_engine_env());
     // The exact regression: this pairing is what the app shipped.
     assert!(
         !flags
@@ -233,13 +220,9 @@ fn every_switch_is_one_the_engine_documents() {
 
 // ---- Every DM_* the app can send is READ by the shipped engine -------------------------------
 //
-// `engine_reads.tsv` is the manifest: each switch the app can set (the settings sheet, the
-// profiles, GameApp's rows, `ENGINE_ENV`) and where the patched next engine reads it.  The first
-// test needs no engine checkout, so it runs everywhere: adding a `DM_*` to the app without a row
-// here fails.  The second compares the rows with the engine's sources when they are reachable.
-// Both exist because a switch the engine never reads looks wired in the UI and does nothing
-// (`DM_NVN_TEX_MIP_LEVELS` was sent for a form of `DM_NVN_TEX_MIP_SKIP` the engine no longer has;
-// `DM_NVN_TEX_MIP_SKIP=512` read as "two levels").
+// `engine_reads.tsv` lists each switch the app can set and where the patched next engine reads it.
+// The first test needs no engine checkout: a `DM_*` added to the app without a row here fails. The
+// second compares the rows with the engine's sources when they are reachable.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

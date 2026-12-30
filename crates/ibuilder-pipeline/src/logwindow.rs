@@ -1,10 +1,10 @@
-//! Log files with rotation: the last 10 minutes of every log file, complete (port of `LogWindow` in `gameapp/GameAppLogs.cs`, without the zip, which stays with the UI).
+//! Log files with rotation: the last 10 minutes of every log file, complete.
 //!
-//! The log files are written by different hands (the app, the chain, the shim, the guest's own stdout) and only the app's has lines it could time-stamp. So the window is kept the
-//! format-independent way: every 30 s the app writes down each log file's length and the time ("marks", `Documents/gameapp.logmarks`). The last 10 minutes of a file are then everything from
-//! the length it had at the newest mark that is 10 minutes old or older, to its end: no line inside the window is cut and no byte cap sits in the middle. What is older may go.
+//! The log files are written by different hands and most lines have no time, so every 30 s the app writes down each file's length and the time
+//! (`Documents/gameapp.logmarks`). The last 10 minutes of a file are everything from the length it had at the newest mark that is 10 minutes old or older. What
+//! is older may go.
 
-use crate::layout::{CHAIN_LOG, Docs, GUEST_LOG, STAGE_FILE, STAGES_LOG, UI_LOG};
+use crate::layout::{CHAIN_LOG, Docs, GUEST_LOG, STAGE_FILE, STAGES_LOG};
 use crate::util::list_names;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,7 +21,7 @@ pub(crate) fn trim_generation() -> u64 {
     TRIM_GEN.load(Ordering::Acquire)
 }
 
-const NAMED: [&str; 5] = [UI_LOG, STAGES_LOG, CHAIN_LOG, STAGE_FILE, GUEST_LOG];
+const NAMED: [&str; 4] = [STAGES_LOG, CHAIN_LOG, STAGE_FILE, GUEST_LOG];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
@@ -280,7 +280,7 @@ mod tests {
         let docs = Docs::new(d.path());
         let now = 1_795_000_000;
         write(
-            docs.join(UI_LOG),
+            docs.join(CHAIN_LOG),
             "old line 1\nold line 2\nline inside the window 1\nline inside the window 2\n",
         );
         let cut = "old line 1\nold line 2\n".len() as u64;
@@ -288,13 +288,13 @@ mod tests {
             docs.logmarks(),
             format!(
                 "{}\n{}\n",
-                mark_line(&m(now - 660, UI_LOG, cut)),
-                mark_line(&m(now - 300, UI_LOG, cut + 10))
+                mark_line(&m(now - 660, CHAIN_LOG, cut)),
+                mark_line(&m(now - 300, CHAIN_LOG, cut + 10))
             ),
         );
-        assert!(trim_to_window(&docs, UI_LOG, now));
+        assert!(trim_to_window(&docs, CHAIN_LOG, now));
         assert_eq!(
-            fs::read_to_string(docs.join(UI_LOG)).unwrap(),
+            fs::read_to_string(docs.join(CHAIN_LOG)).unwrap(),
             "line inside the window 1\nline inside the window 2\n"
         );
         let marks = read_marks(&docs);
@@ -302,7 +302,10 @@ mod tests {
             marks.iter().all(|x| x.length <= 52),
             "marks move with the file: {marks:?}"
         );
-        assert!(!trim_to_window(&docs, UI_LOG, now), "nothing older is left");
+        assert!(
+            !trim_to_window(&docs, CHAIN_LOG, now),
+            "nothing older is left"
+        );
     }
 
     #[test]

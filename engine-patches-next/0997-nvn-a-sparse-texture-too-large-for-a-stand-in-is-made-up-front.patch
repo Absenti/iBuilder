@@ -1,0 +1,124 @@
+# 0997-nvn-a-sparse-texture-too-large-for-a-stand-in-is-made-up-front
+#
+# Ours. Past pool_budget() a texture no shader has read is not made, and its entry of the bindless pool table holds a stand-in cut from its smallest level. In a sparse pool nothing past
+# STAND_SPARSE_GATHER (256 KB) can be cut, so the entry held the dummy, all zero. A single-level texture was made up front for that reason (pool_single_level_eager); one of more levels, the smallest
+# of them past that size too, was not. Dragon's Dogma 2's faces are 2048x2048 BC1 of 2 levels, the smaller 512 KB, and the character creation draws each head of its grid once: 17 of 48 heads had
+# black skin on an M1 Pro (0994 cannot take those draws back: they have a depth target and write storage).
+# Now such a texture is made up front as well, by the same rules (2D, compressed or written by the CPU, 16 MB at most, POOL_REQ_BYTES a frame, not under memory pressure), once its storage is mapped from
+# the first level its view reads: the game streams the larger level in later, and views the smaller alone until then. An array read as 2D is
+# asked for whole, as sparse_view does not bind it from its first mapped level. A texture with a stand-in waits for its first read as before.
+# Measured on Dragon's Dogma 2 (M1 Pro): 0 black heads of 72; in the first playable scene the same memory (8.3 to 8.5 GB) and frame times with and without.
+# Test: t_pool_standin_sparse (74 checks; 4 fail without this).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -28349,8 +28349,11 @@ void mtl_pool_stats(uint64_t s[POOL_STATS]) {
+ enum { POOL_SINGLE_LEVEL_MAX = 16u << 20 };
+ static int pool_single_level_eager(const treg_t *r, int dtt) {
+     const tex_t *t = &r->t;
+-    if (!g_walk_over || dtt != MTLTextureType2D || r->evicted || t->d.levels > 1 || t->d.samples > 1) return 0;
++    if (!g_walk_over || dtt != MTLTextureType2D || r->evicted || t->d.samples > 1) return 0;
+     if (!t->pool || !nvn_sparse_pool(t->pool)) return 0;
++    // With more levels too when even the smallest is past STAND_SPARSE_GATHER, so no stand-in can be cut from it: Dragon's Dogma 2's faces are 2048x2048 BC1 of 2 levels (512 KB the smaller). The
++    // character creation draws each head of its grid once, and a third of them had black skin
++    uint64_t lo, hi; if (t->d.levels > 1 && stand_span(t, 0, t->d.levels - 1, &lo, &hi)) return 0;
+     if (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return 0;
+     int tgt = tex_reg_target(r);
+     if (tgt != NVN_TEXTURE_TARGET_2D && tgt != NVN_TEXTURE_TARGET_RECTANGLE) return 0;
+@@ -28358,7 +28361,11 @@ static int pool_single_level_eager(const treg_t *r, int dtt) {
+     if (!tex_from_storage(t)) return 0;
+     if (!fmt_compressed(t->d.format) && !t->has_layout && !tex_cpu_written(t)) return 0;
+     if (res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1) return 0;
+-    return nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size);
++    // Mapped from the first level its view reads: the game may stream the larger ones in later (treg_sparse_notes uploads them then). A plain 2D texture only, which is bound from its first
++    // mapped level whoever reads it (sparse_view); of an array read as 2D, the offset skips the first layer's larger levels alone, and another ID would read them as zeros
++    uint64_t from = t->d.target == NVN_TEXTURE_TARGET_2D && r->has_v && r->v.set_levels && r->v.base_level < t->d.levels ? nvn_tex_level_offset(&t->d, r->v.base_level) : 0;
++    if (from >= t->L.size) from = 0;
++    return nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)t->mem + from, t->L.size - from);
+ }
+ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, int *gone, int *left, int *left_req, int *transient, int *dead, uint32_t *lead) {
+     if (id_ < 0 || (samp && !id_)) return 0;
+diff --git a/dm/gfx/tests/t_pool_standin_sparse.m b/dm/gfx/tests/t_pool_standin_sparse.m
+--- a/dm/gfx/tests/t_pool_standin_sparse.m
++++ b/dm/gfx/tests/t_pool_standin_sparse.m
+@@ -16,7 +16,7 @@ void svc_thread_dump(void) {}
+ static int checks, failed;
+ #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+ static pool_t g_phys, g_sparse;
+-static NVNtexture g_tx[10];
++static NVNtexture g_tx[14];
+ // A 256x256 RGBA8 sparse texture of 5 levels at voff in the sparse pool; the first map bytes of it mapped to the same offset of the physical pool (0: all of it)
+ static const tex_t *tex_at(int k, uint64_t voff, uint64_t map) {
+     NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, 256); h_nvnTextureBuilderSetHeight(&tb, 256);
+@@ -27,10 +27,10 @@ void svc_thread_dump(void) {}
+     CHECK("mapping request", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&g_sparse, 1, (const NVNmappingRequest *)&r));
+     return T;
+ }
+-// A single-level 2D texture in the sparse virtual pool (flags=0 unless given); map_all: map its full span into g_phys
+-static const tex_t *tex_1lvl(int k, uint64_t voff, uint32_t w, uint32_t h, int fmt, int flags, int map_all) {
++// A 2D texture of n levels in the sparse virtual pool (flags=0 unless given); map_all: map its full span into g_phys
++static const tex_t *tex_nlvl(int k, uint64_t voff, uint32_t w, uint32_t h, int fmt, int flags, int map_all, int n) {
+     NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, (int)w); h_nvnTextureBuilderSetHeight(&tb, (int)h);
+-    h_nvnTextureBuilderSetLevels(&tb, 1); h_nvnTextureBuilderSetFormat(&tb, fmt); h_nvnTextureBuilderSetFlags(&tb, flags); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&g_sparse, (int64_t)voff);
++    h_nvnTextureBuilderSetLevels(&tb, n); h_nvnTextureBuilderSetFormat(&tb, fmt); h_nvnTextureBuilderSetFlags(&tb, flags); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&g_sparse, (int64_t)voff);
+     CHECK("single-level texture", h_nvnTextureInitialize(&g_tx[k], &tb));
+     const tex_t *T = (const tex_t *)&g_tx[k];
+     if (map_all) {
+@@ -39,6 +39,7 @@ void svc_thread_dump(void) {}
+     }
+     return T;
+ }
++static const tex_t *tex_1lvl(int k, uint64_t voff, uint32_t w, uint32_t h, int fmt, int flags, int map_all) { return tex_nlvl(k, voff, w, h, fmt, flags, map_all, 1); }
+ // One submission that looks at the 2D float texture table: the entry of ID id_, and the dummy's in *dummy
+ static uint64_t entry(int id_, uint64_t *dummy) {
+     mtl_sub_begin();
+@@ -52,7 +53,7 @@ static uint64_t entry(int id_, uint64_t *dummy) {
+ }
+ int main(void) { @autoreleasepool {
+     mtl_init();
+-    size_t plen = 16u << 20;
++    size_t plen = 24u << 20;
+     uint8_t *phys = mmap(NULL, plen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (phys == MAP_FAILED) abort();
+     for (size_t i = 0; i < plen; i++) phys[i] = (uint8_t)(i * 7 + 1);
+     pool_builder_t pb = {.mem = phys, .size = plen, .flags = 0x24};
+@@ -131,6 +132,39 @@ int main(void) { @autoreleasepool {
+     e14 = entry(14, &dummy);
+     CHECK("once mapped, single-level sparse texture uploads eagerly on the next table lookup", !pool_seen(14) && g_treg[14].view && e14 == g_treg[14].view_rid && e14 != dummy);
+ 
++    // 5b. two levels, the smaller (512 KB) past STAND_SPARSE_GATHER too: no stand-in can be cut from it, so it is made up front like a single-level one (Dragon's Dogma 2's faces, black in the
++    //     grid of the character creation); with a smallest level that makes a stand-in (64 KB), it waits for its first read as before
++    const tex_t *M2 = tex_nlvl(10, 16u << 20, 2048, 2048, NVN_FORMAT_RGBA_DXT1_SRGB, 0, 1, 2), *M3 = tex_nlvl(11, 20u << 20, 1024, 1024, NVN_FORMAT_BPTC_UNORM, 0, 1, 3);
++    mtl_reg_tex(18, M2, NULL); mtl_reg_tex(19, M3, NULL);
++    uint64_t e18 = entry(18, &dummy), e19 = entry(19, &dummy);
++    CHECK("a mapped sparse texture whose smallest level is too large for a stand-in is made without a read mark", !pool_seen(18) && g_treg[18].view && e18 == g_treg[18].view_rid && e18 != dummy);
++    CHECK("whole, with its two levels", g_treg[18].view && ((__bridge id<MTLTexture>)g_treg[18].view).width == 2048 && ((__bridge id<MTLTexture>)g_treg[18].view).mipmapLevelCount == 2);
++    CHECK("one with a small last level holds its stand-in", !g_treg[19].view && g_treg[19].stand && e19 == g_treg[19].stand_rid && e19 != dummy);
++    mtl_reg_tex(18, NULL, NULL); mtl_reg_tex(19, NULL, NULL);
++    // the same with only its smaller level mapped: made for a view that starts there, not for one that reads the level still missing
++    const tex_t *M4 = tex_nlvl(12, 0x10000000, 2048, 2048, NVN_FORMAT_RGBA_DXT1_SRGB, 0, 0, 2); uint64_t l1 = nvn_tex_level_offset(&M4->d, 1);
++    map_req r4 = {.phys = (NVNmemoryPool *)&g_phys, .poff = 16u << 20, .voff = (int64_t)(0x10000000 + l1), .size = (M4->L.size - l1 + 0xFFFF) & ~0xFFFFull};
++    CHECK("the smaller level alone is mapped", !(l1 & 0xFFFF) && h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&g_sparse, 1, (const NVNmappingRequest *)&r4));
++    view_t small = {.set_levels = 1, .base_level = 1, .nlevels = 1};
++    mtl_reg_tex(18, M4, NULL); e18 = entry(18, &dummy);
++    CHECK("the whole texture, a level missing, waits", !g_treg[18].view && e18 == dummy);
++    mtl_reg_tex(19, M4, &small); e19 = entry(19, &dummy);
++    CHECK("a view that starts at the mapped level gets the texture without a read mark", !pool_seen(19) && g_treg[19].view && e19 == g_treg[19].view_rid && e19 != dummy);
++    mtl_reg_tex(18, NULL, NULL); mtl_reg_tex(19, NULL, NULL);
++    // an array of 2 layers read as 2D through its second, all mapped but the first layer's larger level: waits, as it is not bound from its first mapped level; made once that level is there
++    NVNtextureBuilder ab; h_nvnTextureBuilderSetDefaults(&ab); h_nvnTextureBuilderSetTarget(&ab, NVN_TEXTURE_TARGET_2D_ARRAY); h_nvnTextureBuilderSetWidth(&ab, 2048); h_nvnTextureBuilderSetHeight(&ab, 2048);
++    h_nvnTextureBuilderSetDepth(&ab, 2); h_nvnTextureBuilderSetLevels(&ab, 2); h_nvnTextureBuilderSetFormat(&ab, NVN_FORMAT_RGBA_DXT1_SRGB); h_nvnTextureBuilderSetStorage(&ab, (NVNmemoryPool *)&g_sparse, 0x11000000);
++    CHECK("array texture", h_nvnTextureInitialize(&g_tx[13], &ab)); const tex_t *A2 = (const tex_t *)&g_tx[13]; l1 = nvn_tex_level_offset(&A2->d, 1);
++    map_req r5 = {.phys = (NVNmemoryPool *)&g_phys, .poff = 16u << 20, .voff = (int64_t)(0x11000000 + l1), .size = (A2->L.size - l1 + 0xFFFF) & ~0xFFFFull};
++    CHECK("all but the first layer's larger level is mapped", A2->L.layers == 2 && !(l1 & 0xFFFF) && h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&g_sparse, 1, (const NVNmappingRequest *)&r5));
++    view_t second = {.set_levels = 1, .base_level = 1, .nlevels = 1, .set_layers = 1, .min_layer = 1, .nlayers = 1, .set_target = 1, .target = NVN_TEXTURE_TARGET_2D};
++    mtl_reg_tex(18, A2, &second); e18 = entry(18, &dummy);
++    CHECK("an array read as 2D, a level of its first layer missing, waits", !g_treg[18].view && !tex_get(A2->serial) && e18 == dummy);
++    map_req r6 = {.phys = (NVNmemoryPool *)&g_phys, .poff = 8u << 20, .voff = 0x11000000, .size = l1};
++    CHECK("then that level", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&g_sparse, 1, (const NVNmappingRequest *)&r6)); e18 = entry(18, &dummy);
++    CHECK("and is made up front once it is there", !pool_seen(18) && g_treg[18].view && e18 == g_treg[18].view_rid && e18 != dummy);
++    mtl_reg_tex(18, NULL, NULL);
++
+     // 6. exclusions: uncompressed flags=0 has_layout=0 (DRS render targets), COMPRESSIBLE, and evicted textures are not uploaded eagerly
+     const tex_t *U1 = tex_1lvl(5, 13u << 20, 512, 512, NVN_FORMAT_RGBA8, 0, 1);                              // 1 MB uncompressed, has_layout=0
+     const tex_t *RT1 = tex_1lvl(6, 14u << 20, 512, 512, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 1); // unwritten RT

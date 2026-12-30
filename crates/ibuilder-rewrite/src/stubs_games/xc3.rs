@@ -1,14 +1,14 @@
 //! Xenoblade Chronicles 3 (010074F013262000): `MATCH_STUBS` of `dm/games/010074F013262000/patches.py`.
 
 use crate::Res;
-use crate::fde::{Rel, try_got_values};
+use crate::detect::monolith::{locate_interval_setter, setter_current_got_offsets};
 use crate::matching::{Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use ibuilder_a64::asm::{self, b, beq, ldrx};
-use ibuilder_a64::bits::{adrp_page, rd32, sx};
+use ibuilder_a64::bits::{rd32, sx};
 use ibuilder_a64::cs;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub static PORT: GamePort = GamePort {
     profile: "010074F013262000",
@@ -25,192 +25,6 @@ pub static PORT: GamePort = GamePort {
         }],
     )],
 };
-
-const RET: u32 = 0xd65f03c0;
-
-fn adrp(w: u32, pc: i64) -> Option<(u32, i64)> {
-    if (w & 0x9f00_0000) != 0x9000_0000 {
-        None
-    } else {
-        Some((w & 31, adrp_page(w, pc)))
-    }
-}
-
-fn ldr64(w: u32) -> Option<(u32, u32, i64)> {
-    if (w & 0xffc0_0000) == 0xf940_0000 {
-        Some((w & 31, (w >> 5) & 31, (((w >> 10) & 0xfff) * 8) as i64))
-    } else {
-        None
-    }
-}
-
-#[derive(Clone, PartialEq)]
-enum Val {
-    Page(i64),
-    Address(i64),
-    Read(i64),
-    Input,
-}
-
-fn setter_fields(module: &Image, start: i64, relocations: &Rel) -> Result<(i64, i64), MatchError> {
-    let mut values: HashMap<u32, Val> = HashMap::new();
-    let mut writes: Vec<(i64, Option<Val>)> = Vec::new();
-    let end = module.functions[&start];
-    let mut at = start;
-    while at < end {
-        let word = rd32(module.image, at as usize);
-        let here = at;
-        at += 4;
-        if let Some((d, p)) = adrp(word, here) {
-            values.insert(d, Val::Page(p));
-            continue;
-        }
-        if let Some((d, n, imm)) = ldr64(word) {
-            match values.get(&n) {
-                Some(Val::Page(p)) => {
-                    let Some(t) = relocations.get(p + imm) else {
-                        return Err(MatchError(
-                            "setter GOT slot has no relative relocation".into(),
-                        ));
-                    };
-                    values.insert(d, Val::Address(t));
-                }
-                _ => return Err(MatchError("setter has no GOT address".into())),
-            }
-            continue;
-        }
-        if (word & 0xffc0_0000) == 0xb940_0000 {
-            match values.get(&((word >> 5) & 31)) {
-                Some(Val::Address(a)) if ((word >> 10) & 0xfff) == 0 => {
-                    let a = *a;
-                    values.insert(word & 31, Val::Read(a));
-                }
-                _ => {
-                    return Err(MatchError(
-                        "setter does not read the interval directly".into(),
-                    ));
-                }
-            }
-            continue;
-        }
-        if (word & 0xffc0_0000) == 0xb900_0000 {
-            let base = match values.get(&((word >> 5) & 31)) {
-                Some(Val::Address(a)) if ((word >> 10) & 0xfff) == 0 => *a,
-                _ => {
-                    return Err(MatchError(
-                        "setter does not write the interval directly".into(),
-                    ));
-                }
-            };
-            let source = if (word & 31) == 0 {
-                Some(Val::Input)
-            } else {
-                values.get(&(word & 31)).cloned()
-            };
-            writes.push((base, source));
-            continue;
-        }
-        if word == RET && here == end - 4 {
-            continue;
-        }
-        return Err(MatchError("setter contains an unreviewed operation".into()));
-    }
-    if writes.len() != 2
-        || writes[0].1 != Some(Val::Input)
-        || writes[1].1 != Some(Val::Read(writes[0].0))
-    {
-        return Err(MatchError("setter does not save the old interval".into()));
-    }
-    let (current, previous) = (writes[0].0, writes[1].0);
-    if previous != current + 4 {
-        return Err(MatchError(
-            "previous interval is not beside the current one".into(),
-        ));
-    }
-    Ok((current, previous))
-}
-
-fn locate_interval_setter(module: &Image) -> Result<i64, MatchError> {
-    let img = module.image;
-    let mut fns: Vec<(i64, i64)> = module.function_list.clone();
-    fns.sort_unstable_by_key(|&(s, _)| s);
-    let mut cands = Vec::new();
-    for (s, e) in fns {
-        if e - s != 32 {
-            continue;
-        }
-        let base = s as usize;
-        if rd32(img, base + 28) == RET
-            && (rd32(img, base + 16) & 0xffc0_0000) == 0xb940_0000
-            && (rd32(img, base + 20) & 0xffc0_001f) == 0xb900_0000
-            && (rd32(img, base + 24) & 0xffc0_0000) == 0xb900_0000
-        {
-            let mut adrps = 0;
-            let mut ldrs = 0;
-            for k in 0..4 {
-                let w = rd32(img, base + k * 4);
-                if adrp(w, s + (k * 4) as i64).is_some() {
-                    adrps += 1;
-                }
-                if ldr64(w).is_some() {
-                    ldrs += 1;
-                }
-            }
-            if adrps == 2 && ldrs == 2 {
-                cands.push(s);
-            }
-        }
-    }
-    let relocs = if cands.is_empty() {
-        Rel::default()
-    } else {
-        try_got_values(img).map_err(MatchError)?
-    };
-    let mut hits = Vec::new();
-    for s in cands {
-        if setter_fields(module, s, &relocs).is_ok() {
-            hits.push(s);
-        }
-    }
-    if hits.len() != 1 {
-        return Err(MatchError(format!(
-            "expected 1 Monolith interval setter, found {}",
-            hits.len()
-        )));
-    }
-    Ok(hits[0])
-}
-
-fn setter_current_got_offsets(module: &Image, setter: i64) -> Result<(i64, i64), MatchError> {
-    let img = module.image;
-    let mut pages: HashMap<u32, i64> = HashMap::new();
-    let end = module.functions[&setter];
-    let mut at = setter;
-    while at < end {
-        let w = rd32(img, at as usize);
-        if let Some((rd, _)) = adrp(w, at) {
-            pages.insert(rd, at - setter);
-            at += 4;
-            continue;
-        }
-        if let Some((rt, rn, _)) = ldr64(w)
-            && let Some(&adrp_off) = pages.get(&rn)
-        {
-            let mut at2 = at + 4;
-            while at2 < end {
-                let w2 = rd32(img, at2 as usize);
-                if (w2 & 0xffc0_001f) == 0xb900_0000 && ((w2 >> 5) & 31) == rt {
-                    return Ok((adrp_off, at - setter));
-                }
-                at2 += 4;
-            }
-        }
-        at += 4;
-    }
-    Err(MatchError(format!(
-        "Monolith setter {setter:#x}: cannot resolve current GOT adrp/ldr offsets"
-    )))
-}
 
 /// Confirm x8/w8 is overwritten or dropped before any read in the straight-line block after `site_addr`.
 fn x8_dead_after(module: &Image, site_addr: i64, end_addr: i64) -> bool {
@@ -247,14 +61,12 @@ fn x8_dead_after(module: &Image, site_addr: i64, end_addr: i64) -> bool {
 
 /// Locate XC3's two 1/30 s event-completion checks and Monolith's interval setter structurally.
 fn locate_event_completion(module: &mut Image) -> Result<(i64, Found), MatchError> {
-    let setter = locate_interval_setter(module)?;
+    let setter = locate_interval_setter(module, None)?;
     let (adrp_off, ldr_off) = setter_current_got_offsets(module, setter)?;
     let img = module.image;
-    let mut fns: Vec<(i64, i64)> = module.function_list.clone();
-    fns.sort_unstable_by_key(|&(s, _)| s);
 
     let mut by_callee: BTreeMap<i64, Vec<(u32, i64, i64, u32)>> = BTreeMap::new();
-    for (s, e) in fns {
+    for &(s, e) in &module.function_list {
         let lo = (s / 4) as usize;
         let hi = (e / 4) as usize;
         if hi <= lo + 1 {

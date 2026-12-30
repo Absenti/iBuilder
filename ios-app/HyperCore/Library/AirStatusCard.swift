@@ -92,11 +92,7 @@ struct AirStatusCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("air-status-card")
         .onAppear { reload() }

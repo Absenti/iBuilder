@@ -39,6 +39,8 @@ pub struct StubCtx<'a, 'o> {
     pub found: Option<Found>,
     /// `ctx.scratch`: the address of the zero-filled bytes the rule asked for (`MatchRule::scratch`), 0: none
     pub scratch: i64,
+    /// `ctx.fps_mode`: the byte that says at run time whether the game is at 60 fps (the timing page), when this module has runtime-selectable 60 fps cuts; 0: it has none
+    pub fps_mode: i64,
     /// plain stubs or frame step stubs: the reason suffix of `put` and the stat name
     pub(crate) suffix: &'static str,
     pub(crate) stat: &'static str,
@@ -533,14 +535,15 @@ fn locate_stub(
 /// whose one implementation matches (most games ship other engines: a group that does not match is a plain line). A matched rule whose stub is not ported (or
 /// older than the tables) stops the rewrite, as a game's own would.
 fn locate_shared(rw: &mut Rw) -> Res<Vec<FsMatch>> {
-    let shared = patches::shared_match_stub_rules(&rw.name);
+    let key = patches::sdk_key(&rw.name, &rw.img.b);
+    let shared = patches::shared_match_stub_rules(key);
     if shared.is_empty() {
         return Ok(Vec::new());
     }
     // the rules of all shared files in their order, each with its file and its port (None: the file's stubs are not ported)
     let mut all: Vec<(&'static str, &'static MatchRule, Option<&'static RulePort>)> = Vec::new();
     for (file, rules) in &shared {
-        let ports = stubs_games::match_rules(file, &rw.name, true);
+        let ports = stubs_games::match_rules(file, key, true);
         for (i, r) in rules.iter().enumerate() {
             all.push((file, r, ports.map(|p| &p[i])));
         }
@@ -987,6 +990,11 @@ fn alloc_scratch(rw: &Rw, next: &mut i64, size: i64) -> Res<i64> {
 pub fn emit(rw: &mut Rw) -> Res<()> {
     emit_timing_page_stubs(rw)?;
     emit_fps_cuts(rw)?;
+    let fps_mode = if rw.fps_cuts.is_empty() {
+        0
+    } else {
+        rw.key_page_off + 0x4000
+    };
     if rw.name == "main" && has_frame_step(rw) {
         // the build's stubs (FRAME_STEP of its patches.py), or those placed by their function (MATCH_FRAME_STEP: ctx.base is its start)
         let (f, base, others, found, suffix): StubChoice = match &rw.fs_match {
@@ -1020,7 +1028,8 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
         if !(st % 0x1000 == 0 && (rw.far || st + 0x40 <= rw.patch_off) && tail_zero) {
             return Err(Fail::new("frame step state page"));
         }
-        rw.use_area(0);
+        // the area the patched function reaches: a main split in two has one on each side of its code (a build's own stubs have base 0)
+        rw.use_area(base);
         let mut ctx = StubCtx {
             rw,
             state: st,
@@ -1036,6 +1045,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             others,
             found,
             scratch: 0,
+            fps_mode,
             suffix,
             stat: "frame_step",
         };
@@ -1084,6 +1094,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             others: Vec::new(),
             found: None,
             scratch: 0,
+            fps_mode,
             suffix: "",
             stat: "stub",
         };
@@ -1130,6 +1141,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
                 others: m.others,
                 found: m.found,
                 scratch,
+                fps_mode,
                 suffix: " [function match]",
                 stat: "stub",
             };
@@ -1171,6 +1183,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             others: m.others,
             found: m.found,
             scratch,
+            fps_mode,
             suffix: " [function match]",
             stat: "stub",
         };

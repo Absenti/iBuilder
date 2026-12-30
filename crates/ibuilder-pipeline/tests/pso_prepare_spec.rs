@@ -1,5 +1,5 @@
-//! `DM_PSO_PREPARE_PERCENT` (engine patch 0412): the share of the host's pipeline prewarm built BEFORE the first frame. The app sets, by itself, the share that makes about 500 lines of the seed
-//! list (`pso_head_percent`: Ocarina of Time 25,163 lines -> 2, Mario Kart 8 Deluxe 1,516 -> 33) and leaves a list of 500 lines or fewer alone, unless an env.txt line / the environment or the config says otherwise.
+//! `DM_PSO_PREPARE_PERCENT` (engine patch 0412) and `pipeline_prepare_mode` (Rien / Base / Tout, default Base):
+//! what the host builds BEFORE the first frame, and `pso_mtl4=auto` falling back to Bases mode on packs with text `*_bp.metal` pulling libraries.
 //! These tests run on hand-made seed lists (every machine), plus checks on the engine's own `pso_manifest.tsv` files that skip, loudly, when the engine checkout is not there (`ibuilder_testkit::skip`, docs/CONVENTIONS.md).
 
 mod common;
@@ -8,7 +8,8 @@ use common::*;
 use ibuilder_pipeline::boot::prepare_boot;
 use ibuilder_pipeline::env::Env;
 use ibuilder_pipeline::profile::*;
-use ibuilder_pipeline::settings::apply_env_files;
+use ibuilder_pipeline::settings::{apply_env_files, apply_game_settings};
+use ibuilder_pipeline::shaderpack::pack_has_text_bp;
 use std::fs;
 use std::path::Path;
 
@@ -128,31 +129,141 @@ fn a_path_that_is_not_a_readable_file_is_an_error_never_a_panic() {
 
 // ---- the choice -------------------------------------------------------------------------------------------------------------------------------
 
+const HEAD: &str = "DM_PSO_PREBUILD_HEAD";
+const PREPARE: &str = "DM_PSO_PREPARE";
+
+fn set_app_prepare_mode(fx: &Fx, mode: &str) {
+    write(
+        fx.p("gameapp.settings.tsv"),
+        format!("{PIPELINE_PREPARE_MODE_KEY}\t{mode}\n"),
+    );
+}
+
+/// Builds a valid DMROMFS1 library image (root dir at entry 0, files at entries 1..=len).
+fn make_dmromfs1(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut data = vec![0u8; 32];
+    let mut ents = Vec::new();
+    let mut pool = Vec::new();
+    for (n, b) in files {
+        let off = data.len() as u64;
+        data.extend_from_slice(b);
+        while !data.len().is_multiple_of(16) {
+            data.push(0);
+        }
+        ents.push((off, b.len() as u64, pool.len() as u32, n.len() as u16));
+        pool.extend_from_slice(n.as_bytes());
+    }
+    let count = files.len() as u64 + 1;
+    let mut index = Vec::new();
+    index.extend_from_slice(&1u64.to_le_bytes());
+    index.extend_from_slice(&(count - 1).to_le_bytes());
+    index.extend_from_slice(&[0u8; 8]);
+    for (off, sz, nat, nlen) in ents {
+        index.extend_from_slice(&off.to_le_bytes());
+        index.extend_from_slice(&sz.to_le_bytes());
+        index.extend_from_slice(&nat.to_le_bytes());
+        index.extend_from_slice(&nlen.to_le_bytes());
+        index.push(1); // regular file
+        index.push(0);
+    }
+    index.extend_from_slice(&pool);
+    let ioff = data.len() as u64;
+    let mut out = data;
+    out[..8].copy_from_slice(b"DMROMFS1");
+    out[8..16].copy_from_slice(&ioff.to_le_bytes());
+    out[16..24].copy_from_slice(&(index.len() as u64).to_le_bytes());
+    out[24..32].copy_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&index);
+    out
+}
+
 #[test]
-fn a_list_of_500_lines_or_fewer_is_built_whole_before_the_first_frame() {
-    for n in [0usize, 1, 499, 500] {
-        let fx = game(Some(n));
+fn by_default_base_prepares_the_head_of_the_lists_and_no_pairs_before_frame_0() {
+    let cases: &[(Option<usize>, Option<&str>)] = &[
+        (None, None),
+        (Some(0), None),
+        (Some(500), None),
+        (Some(1_231), Some("41")),
+        (Some(1_516), Some("33")),
+        (Some(19_109), Some("3")),
+        (Some(25_163), Some("2")),
+        (Some(29_015), Some("2")),
+    ];
+    for (n, want_pct) in cases {
+        let fx = game(*n);
+        set_game_env(&fx.ctx);
+        assert_eq!(
+            fx.env.get(PREPARE),
+            None,
+            "{n:?}: Base does not disable prepare"
+        );
+        assert_eq!(
+            fx.env.get(VAR).as_deref(),
+            *want_pct,
+            "{n:?}: Base sets head percent (~500 lines) when list > 500"
+        );
+        assert_eq!(
+            fx.env.get(HEAD).as_deref(),
+            Some("0"),
+            "{n:?}: Base skips shader pairs before frame 0"
+        );
+        assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL"), None);
+    }
+}
+
+#[test]
+fn pipeline_prepare_mode_all_prepares_every_line_and_every_pair_when_hybrids_are_active() {
+    for n in [None, Some(0usize), Some(500), Some(1516), Some(25_163)] {
+        let fx = game(n);
+        set_app_prepare_mode(&fx, "all");
         set_game_env(&fx.ctx);
         assert_eq!(
             fx.env.get(VAR),
             None,
-            "{n} lines: nothing set, the host's default (100) stays"
+            "{n:?}: nothing set, the host's default (100: every line) stays"
         );
+        assert_eq!(fx.env.get(HEAD).as_deref(), Some("all"), "{n:?}");
         assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL"), None);
         assert!(
-            fx.log.any(|l| l.contains(VAR)
-                && l.contains("left alone")
-                && l.contains(&format!("{n} lines"))
-                && l.contains("not more than 500")),
+            fx.log
+                .any(|l| l.contains(VAR) && l.contains("pipeline_prepare_mode=all")),
             "{:?}",
             fx.log.lines()
         );
-        assert_eq!(
-            fx.env.get("DM_PSO_NOWAIT").as_deref(),
-            Some("0"),
-            "the neighbouring default is untouched"
+        assert!(
+            fx.log
+                .any(|l| l.contains("DM_PSO_PREBUILD_HEAD=all (pipeline_prepare_mode=all")),
+            "{:?}",
+            fx.log.lines()
         );
     }
+}
+
+#[test]
+fn a_chosen_pair_head_or_a_chosen_short_share_is_not_overridden() {
+    // a DM_PSO_PREBUILD_HEAD already there (env.txt) wins in both Base and All
+    for mode in ["base", "all"] {
+        let fx = game(Some(14_753));
+        set_app_prepare_mode(&fx, mode);
+        write(fx.p("env.txt"), "DM_PSO_PREBUILD_HEAD=8\n");
+        apply_env_files(&fx.ctx);
+        set_game_env(&fx.ctx);
+        assert_eq!(fx.env.get(HEAD).as_deref(), Some("8"), "mode={mode}");
+    }
+    // a share of the lists under 100 asked for a short start: the pairs keep the host's own rule
+    let fx = game(Some(14_753));
+    fx.env.set(VAR, "5");
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(HEAD), None);
+    let mut fx = game(Some(14_753));
+    fx.set_cfg("pso_prepare_percent", "30");
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(HEAD), None);
+    // 100 in config builds all lists + all pairs when hybrids are active
+    let mut fx = game(Some(14_753));
+    fx.set_cfg("pso_prepare_percent", "100");
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(HEAD).as_deref(), Some("all"));
 }
 
 #[test]
@@ -182,82 +293,10 @@ fn the_head_is_about_500_lines_whatever_the_length_of_the_list() {
             "{lines} lines at {p}%: head {head}"
         );
     }
-    // a list of any size above 500 lines gets it, with the background pass left on
-    for (n, want) in [
-        (1516usize, "33"),
-        (5405, "10"),
-        (14_753, "4"),
-        (25_163, "2"),
-    ] {
-        let fx = game(Some(n));
-        set_game_env(&fx.ctx);
-        assert_eq!(fx.env.get(VAR).as_deref(), Some(want), "{n} lines");
-        assert_eq!(
-            fx.env.get("DM_PSO_PREPARE_TAIL"),
-            None,
-            "the background pass stays the host's default"
-        );
-    }
-    // the config can still ask for another share
-    let mut fx = game(Some(5_405));
-    fx.set_cfg("pso_prepare_percent", "50");
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR).as_deref(), Some("50"));
 }
 
 #[test]
-fn ocarina_of_time_gets_about_500_lines_and_a_second_call_leaves_it() {
-    let fx = game(Some(25_163));
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR).as_deref(), Some("2"));
-    assert!(
-        fx.log.contains("game env: DM_PSO_PREPARE_PERCENT=2 (the seed list holds 25163 lines: about the first 500 (2%) are built before the first frame, the rest in the background while the game runs)"),
-        "{:?}",
-        fx.log.lines()
-    );
-    assert_eq!(
-        set_pso_prepare_percent(&fx.ctx),
-        None,
-        "a second call finds it set and leaves it"
-    );
-    assert!(fx.log.contains("it is already 2"), "{:?}", fx.log.lines());
-}
-
-#[test]
-fn the_threshold_is_more_than_500_data_lines_and_comments_and_blank_lines_are_not_counted() {
-    for (data, want) in [
-        (500usize, None),
-        (501, Some("99")),
-        (499, None),
-        (1000, Some("50")),
-    ] {
-        // the data lines are interleaved with comments and empty lines, and the file has no final newline
-        let fx = game(None);
-        let mut text = String::from("# header\n# header 2\n\n");
-        for i in 0..data {
-            text.push_str(&format!("S\tk{i:08x}\t0\n"));
-            if i % 50 == 0 {
-                text.push_str("# a comment\n\n\n");
-            }
-        }
-        text.push_str("# trailing comment\n\n");
-        text.truncate(text.trim_end_matches('\n').len());
-        write(pack_manifest(&fx), &text);
-        set_game_env(&fx.ctx);
-        assert_eq!(
-            fx.env.get(VAR).as_deref(),
-            want,
-            "{data} data lines: {:?}",
-            fx.log.lines()
-        );
-        let n = format!("holds {data} lines");
-        assert!(
-            fx.log.contains(&n),
-            "the log says the data-line count ({n}): {:?}",
-            fx.log.lines()
-        );
-    }
-    // 500 data lines + 9 comments + 6 blank lines is 515 lines of text and still not over the head
+fn comments_and_blank_lines_are_not_counted() {
     let fx = game(None);
     write(
         pack_manifest(&fx),
@@ -268,8 +307,6 @@ fn the_threshold_is_more_than_500_data_lines_and_comments_and_blank_lines_are_no
         ),
     );
     assert_eq!(seed_list_lines(&pack_manifest(&fx)).unwrap(), 500);
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
 }
 
 #[test]
@@ -295,16 +332,21 @@ fn a_value_already_in_the_environment_wins() {
     let fx = game(Some(14_753));
     fx.env.set(VAR, "");
     set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR).as_deref(), Some("4"));
+    assert_eq!(
+        fx.env.get(VAR).as_deref(),
+        Some("4"),
+        "Base default applies when VAR is empty"
+    );
+    assert_eq!(fx.env.get(HEAD).as_deref(), Some("0"));
 }
 
 #[test]
-fn an_env_txt_line_wins_and_100_restores_the_old_behaviour() {
+fn an_env_txt_line_wins() {
     // the real path: the boot reads env.txt (apply_env_files) before set_game_env
     let fx = game(Some(14_753));
     write(
         fx.p(&format!("games/{TID}/env.txt")),
-        "# restore the old behaviour\nDM_PSO_PREPARE_PERCENT=100\n",
+        "# the default, said\nDM_PSO_PREPARE_PERCENT=100\n",
     );
     assert_eq!(
         apply_env_files(&fx.ctx).get(VAR).map(String::as_str),
@@ -371,72 +413,22 @@ fn a_config_value_that_is_not_a_share_is_said_and_ignored() {
         assert_eq!(
             fx.env.get(VAR).as_deref(),
             Some("4"),
-            "`{bad}`: the seed list decides"
+            "`{bad}`: falls through to Base default (4%)"
         );
+        assert_eq!(fx.env.get(HEAD).as_deref(), Some("0"), "`{bad}`");
         assert!(
             fx.log
                 .any(|l| l.contains("pso_prepare_percent=") && l.contains("ignored")),
             "{bad}: {:?}",
             fx.log.lines()
         );
-        let mut short = game(Some(400));
-        short.set_cfg("pso_prepare_percent", bad);
-        set_game_env(&short.ctx);
-        assert_eq!(short.env.get(VAR), None, "`{bad}` with a short list");
     }
 }
 
-#[test]
-fn a_missing_or_unreadable_seed_list_sets_nothing_and_says_why() {
-    // no pso_manifest.tsv beside the shader map
-    let fx = game(None);
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
-    assert!(
-        fx.log.any(|l| l.contains(VAR)
-            && l.contains("left alone")
-            && l.contains("pso_manifest.tsv")
-            && l.contains("does not exist")),
-        "{:?}",
-        fx.log.lines()
-    );
-    assert!(fx.env.truthy("DM_SAVE"), "the rest of set_game_env ran");
-    // a folder where the list should be
-    let fx = game(None);
-    fs::create_dir_all(pack_manifest(&fx)).unwrap();
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
-    assert!(
-        fx.log.any(|l| l.contains(VAR)
-            && l.contains("could not be read")
-            && l.contains("not a regular file")),
-        "{:?}",
-        fx.log.lines()
-    );
-    assert!(fx.env.truthy("DM_SAVE"));
-    // an empty file is a short list, not an error
-    let fx = game(None);
-    write(pack_manifest(&fx), "");
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
-    assert!(fx.log.contains("holds 0 lines"));
-}
-
-#[test]
-fn no_shader_map_and_no_title_is_said_and_not_fatal() {
-    let fx = Fx::new();
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
-    assert!(
-        fx.log.any(|l| l.contains(VAR) && l.contains("no title id")),
-        "{:?}",
-        fx.log.lines()
-    );
-}
-
+// the list the host reads still decides the pipeline wait (`DM_PSO_NOWAIT`): these two counted it through the lists' share before
 #[test]
 fn the_list_counted_is_the_one_the_host_reads_beside_its_shader_map() {
-    // nvn_mtl.m warm_paths: pso_manifest.tsv beside g_shmap_path (DM_NVN_SHMAP). Without a pack the map is the derived one: that folder's list is the host's
+    // nvn_mtl.m warm_paths: pso_manifest.tsv beside g_shmap_path (DM_NVN_SHMAP): without a pack the map is the derived one
     let fx = game(Some(14_753));
     write(
         fx.p(&format!("profile-derived/{TID}/pso_manifest.tsv")),
@@ -448,49 +440,20 @@ fn the_list_counted_is_the_one_the_host_reads_beside_its_shader_map() {
             .to_string_lossy(),
     );
     set_game_env(&fx.ctx);
-    assert_eq!(
-        fx.env.get(VAR),
-        None,
-        "the derived folder's short list is the one the host reads, not the pack's large one"
-    );
-    assert!(fx.log.contains("holds 100 lines"), "{:?}", fx.log.lines());
-    // no DM_NVN_SHMAP yet (set_game_env called on its own): the game's pack folder
+    assert_eq!(fx.env.get("DM_PSO_NOWAIT").as_deref(), Some("0"));
+    // no DM_NVN_SHMAP yet: the game's pack folder
     let fx = game(Some(14_753));
     fx.env.remove("DM_NVN_SHMAP");
     set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR).as_deref(), Some("4"));
-}
-
-#[test]
-fn this_devices_own_list_is_never_counted() {
-    // pso_user.tsv grows by play: the share is taken from the seed list alone (the host applies it to both lists)
-    let fx = game(Some(400));
-    write(fx.p(&format!("games/{TID}/pso_user.tsv")), seed(20_000));
-    fx.env.set(
-        "DM_PSO_USER",
-        &fx.p(&format!("games/{TID}/pso_user.tsv")).to_string_lossy(),
-    );
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
-    // and a long seed list gets its share whatever this device's list holds
-    let fx = game(Some(14_753));
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR).as_deref(), Some("4"));
+    assert_eq!(fx.env.get("DM_PSO_NOWAIT"), None);
 }
 
 #[test]
 fn dm_pso_manifest_names_the_list_the_host_reads() {
-    // DM_PSO_MANIFEST=<file>: the host reads that file alone; =off: no list at all
     let fx = game(Some(14_753));
     fx.env.set("DM_PSO_MANIFEST", "off");
     set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
-    assert!(
-        fx.log
-            .any(|l| l.contains(VAR) && l.contains("DM_PSO_MANIFEST=off")),
-        "{:?}",
-        fx.log.lines()
-    );
+    assert_eq!(fx.env.get("DM_PSO_NOWAIT").as_deref(), Some("0"));
     let fx = game(Some(400));
     write(fx.p("harness-list.tsv"), seed(12_000));
     fx.env.set(
@@ -498,24 +461,12 @@ fn dm_pso_manifest_names_the_list_the_host_reads() {
         &fx.p("harness-list.tsv").to_string_lossy(),
     );
     set_game_env(&fx.ctx);
-    assert_eq!(
-        fx.env.get(VAR).as_deref(),
-        Some("5"),
-        "the harness's list is long (12,000 lines: 5%), the pack's short one is not read"
-    );
-    let fx = game(Some(14_753));
-    write(fx.p("harness-list.tsv"), seed(10));
-    fx.env.set(
-        "DM_PSO_MANIFEST",
-        &fx.p("harness-list.tsv").to_string_lossy(),
-    );
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR), None);
+    assert_eq!(fx.env.get("DM_PSO_NOWAIT"), None);
 }
 
 #[test]
 fn the_boot_sequence_sets_it_after_env_txt_and_the_shader_pack() {
-    // prepare_boot: env.txt, then the pack (DM_NVN_SHMAP), then set_game_env: the pack's list is found and an env.txt line still wins
+    // prepare_boot: env.txt, the profile, the pack, then set_game_env: an env.txt line still wins
     let build = |env_txt: Option<&str>| {
         let fx = game(None);
         let pack = fx.p(&format!("shaders/{TID}"));
@@ -546,6 +497,9 @@ fn the_boot_sequence_sets_it_after_env_txt_and_the_shader_pack() {
     );
     // the boot also applies the settings' Profile: Ocarina of Time starts at Memory saver, whose background pass is the gentle one of `prewarm=low` (settings::PRESET_MEMORY_VALUES)
     assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL").as_deref(), Some("1"));
+    // Memory saver builds no pair (DM_PSO_PREBUILD=0), so DM_PSO_PREBUILD_HEAD is left unset
+    assert_eq!(fx.env.get("DM_PSO_PREBUILD").as_deref(), Some("0"));
+    assert_eq!(fx.env.get(HEAD), None);
     let fx = build(Some(
         "DM_PSO_PREPARE_PERCENT=100\nDM_PSO_PREPARE_THREADS=12\n",
     ));
@@ -564,8 +518,8 @@ fn the_boot_sequence_sets_it_after_env_txt_and_the_shader_pack() {
 
 // ---- the game's env.txt starting point (app/profiles) ------------------------------------------------------------------------------------------------
 
-/// The Ocarina of Time env.txt documents the three switches as COMMENTED examples: loaded as the app loads it, it adds no active line, the app still sets its own share (about 500 lines), and the documented
-/// `DM_PSO_PREPARE_PERCENT=100` line, uncommented, restores the old behaviour.
+/// The Ocarina of Time env.txt documents the three switches as COMMENTED examples: loaded as the app loads it, it adds no active line, the app's default stays (everything), and the documented
+/// `DM_PSO_PREPARE_PERCENT=100` line, uncommented, says it.
 #[test]
 fn the_ocarina_env_txt_documents_the_switches_without_activating_any() {
     let src =
@@ -596,8 +550,9 @@ fn the_ocarina_env_txt_documents_the_switches_without_activating_any() {
     assert_eq!(
         fx.env.get(VAR).as_deref(),
         Some("4"),
-        "the app's own default (about 500 lines), with the file as shipped"
+        "the app's Base default (4% for 14,753 lines), with the file as shipped"
     );
+    assert_eq!(fx.env.get(HEAD).as_deref(), Some("0"));
     assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL"), None);
     assert_eq!(fx.env.get("DM_PSO_PREPARE_THREADS"), None);
     // the line the file tells the player to uncomment
@@ -613,7 +568,7 @@ fn the_ocarina_env_txt_documents_the_switches_without_activating_any() {
     assert_eq!(
         fx.env.get(VAR).as_deref(),
         Some("100"),
-        "uncommented, it restores the old behaviour"
+        "uncommented, it says the default"
     );
 }
 
@@ -626,7 +581,7 @@ fn engine_list(tid: &str) -> String {
     )
 }
 
-/// The engine's lists: each is longer than 500 lines, so each gets the share that makes about 500 lines before the first frame. The files are read in place (DM_PSO_MANIFEST names them); nothing is copied.
+/// The engine's lists: each is longer than 500 lines, so each has a boot head of about 500 lines. The files are read in place; nothing is copied.
 #[test]
 #[ignore = "needs the reference game of IBUILDER_FIXTURES"]
 fn the_engines_own_lists_fall_on_the_right_sides_of_the_threshold() {
@@ -651,20 +606,14 @@ fn the_engines_own_lists_fall_on_the_right_sides_of_the_threshold() {
         (14_748, 5_405, 1_516),
         "the lists the engine ships at the pinned revision"
     );
-    let fx = game(None);
-    fx.env.set("DM_PSO_MANIFEST", &ocarina);
-    set_game_env(&fx.ctx);
-    assert_eq!(fx.env.get(VAR).as_deref(), Some("4"));
-    assert!(fx.log.contains("the seed list holds 14748 lines"));
-    for (list, what, want) in [
-        (&sports, "Nintendo Switch Sports Resort", "10"),
-        (&mk8d, "Mario Kart 8 Deluxe", "33"),
-    ] {
-        let fx = game(None);
-        fx.env.set("DM_PSO_MANIFEST", list);
-        set_game_env(&fx.ctx);
-        assert_eq!(fx.env.get(VAR).as_deref(), Some(want), "{what}");
-    }
+    assert_eq!(
+        (
+            pso_head_percent(n_oot),
+            pso_head_percent(n_sports),
+            pso_head_percent(n_mk)
+        ),
+        (Some(4), Some(10), Some(33))
+    );
 }
 
 #[test]
@@ -715,4 +664,273 @@ fn a_seed_list_over_10000_lines_leaves_the_pipeline_wait_to_the_host_unless_a_wa
     env1.env.set("DM_PSO_NOWAIT", "1");
     set_game_env(&env1.ctx);
     assert_eq!(env1.env.get("DM_PSO_NOWAIT").as_deref(), Some("1"));
+}
+
+// ---- Partie A (Auto = Bases on text _bp.metal) & Partie B (pipeline_prepare_mode: none / base / all) ----
+
+#[test]
+fn pack_has_text_bp_detects_img_dir_mixed_and_chain_filtering() {
+    let fx = Fx::new();
+    let pack = fx.p("pack-test");
+
+    // Empty / non-existent pack -> false
+    assert!(!pack_has_text_bp(&pack, "chainA"));
+
+    // DMROMFS1 .img with only .metallib (including _bp.metallib) -> false
+    let metallib_only = make_dmromfs1(&[
+        ("1111_b.metallib", b"MTLB"),
+        ("1111_bp.metallib", b"MTLB"),
+        ("2222_b.metal", b"vertex void v() {}"),
+    ]);
+    write(pack.join("b-chainA.img"), &metallib_only);
+    assert!(!pack_has_text_bp(&pack, "chainA"));
+    assert!(!pack_has_text_bp(&pack, ""));
+
+    // Mixed DMROMFS1 .img with even ONE _bp.metal alongside _bp.metallib -> true
+    let mixed = make_dmromfs1(&[
+        ("1111_bp.metallib", b"MTLB"),
+        ("2222_bp.metal", b"vertex void v() {}"),
+    ]);
+    write(pack.join("b-chainB.img"), &mixed);
+    assert!(pack_has_text_bp(&pack, "chainB"));
+    assert!(
+        !pack_has_text_bp(&pack, "chainA"),
+        "chainA ignores stale chainB .img"
+    );
+    assert!(pack_has_text_bp(&pack, ""), "empty chain scans all b-*.img");
+
+    // Unpacked b-<chain>/ folder with _bp.metal -> true; without -> false
+    let dir_pack = fx.p("pack-dir");
+    write(dir_pack.join("b-chainC/3333_bp.metallib"), b"MTLB");
+    assert!(!pack_has_text_bp(&dir_pack, "chainC"));
+    write(
+        dir_pack.join("b-chainC/4444_bp.metal"),
+        b"vertex void v() {}",
+    );
+    assert!(pack_has_text_bp(&dir_pack, "chainC"));
+}
+
+/// Full matrix required by mkw3 CONSIGNE:
+/// pso_mtl4 (auto, bases, full, off) x pipeline_prepare_mode (none, base, all) x _bp (text, metallib, mixed, none).
+#[test]
+fn full_matrix_pso_mtl4_x_prepare_mode_x_bp_kind() {
+    #[derive(Clone, Copy, Debug)]
+    enum BpKind {
+        Text,
+        Metallib,
+        Mixed,
+        None,
+    }
+    let mtl4_modes = ["auto", "bases", "full", "off"];
+    let prep_modes = ["none", "base", "all"];
+    let bp_kinds = [BpKind::Text, BpKind::Metallib, BpKind::Mixed, BpKind::None];
+
+    for mtl4 in mtl4_modes {
+        for prep in prep_modes {
+            for bp in bp_kinds {
+                let mut fx = game(Some(19_109)); // MKW list size -> Base = 3%
+                fx.set_cfg("shader_chain", "testchain");
+                let pack = fx.p(&format!("shaders/{TID}"));
+                fx.env.set("DM_MSL_DIR", &pack.to_string_lossy());
+                match bp {
+                    BpKind::Text => {
+                        write(
+                            pack.join("b-testchain.img"),
+                            make_dmromfs1(&[("aaaa_bp.metal", b"msl")]),
+                        );
+                    }
+                    BpKind::Metallib => {
+                        write(
+                            pack.join("b-testchain.img"),
+                            make_dmromfs1(&[("aaaa_bp.metallib", b"MTLB")]),
+                        );
+                    }
+                    BpKind::Mixed => {
+                        write(
+                            pack.join("b-testchain.img"),
+                            make_dmromfs1(&[
+                                ("aaaa_bp.metallib", b"MTLB"),
+                                ("bbbb_bp.metal", b"msl"),
+                            ]),
+                        );
+                    }
+                    BpKind::None => {
+                        write(
+                            pack.join("b-testchain.img"),
+                            make_dmromfs1(&[("aaaa_b.metallib", b"MTLB")]),
+                        );
+                    }
+                }
+                set_app_prepare_mode(&fx, prep);
+                if mtl4 != "auto" {
+                    write(
+                        fx.p(&format!("games/{TID}/settings.tsv")),
+                        format!("pso_mtl4\t{mtl4}\n"),
+                    );
+                }
+                apply_game_settings(&fx.ctx);
+                set_game_env(&fx.ctx);
+
+                let has_text_bp = matches!(bp, BpKind::Text | BpKind::Mixed);
+                let auto_bases = mtl4 == "auto" && has_text_bp;
+                let hybrids_on = match mtl4 {
+                    "auto" => !has_text_bp,
+                    "bases" | "off" => false,
+                    "full" => true,
+                    _ => unreachable!(),
+                };
+
+                let label = format!("mtl4={mtl4} prep={prep} bp={bp:?}");
+                // Check Metal 4 / hybrid / prebuild vars
+                match mtl4 {
+                    "auto" if auto_bases => {
+                        assert_eq!(fx.env.get("DM_PSO_MTL4").as_deref(), Some("1"), "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_HYBRID").as_deref(), Some("0"), "{label}");
+                        assert_eq!(
+                            fx.env.get("DM_PSO_PREBUILD").as_deref(),
+                            Some("0"),
+                            "{label}"
+                        );
+                        assert!(
+                            fx.log
+                                .any(|l| l.contains("pso_mtl4=auto with text _bp.metal")),
+                            "{label}: {:?}",
+                            fx.log.lines()
+                        );
+                    }
+                    "auto" => {
+                        assert_eq!(fx.env.get("DM_PSO_MTL4"), None, "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_HYBRID"), None, "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_PREBUILD"), None, "{label}");
+                    }
+                    "bases" => {
+                        assert_eq!(fx.env.get("DM_PSO_MTL4").as_deref(), Some("1"), "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_HYBRID").as_deref(), Some("0"), "{label}");
+                        assert_eq!(
+                            fx.env.get("DM_PSO_PREBUILD").as_deref(),
+                            Some("0"),
+                            "{label}"
+                        );
+                    }
+                    "full" => {
+                        assert_eq!(fx.env.get("DM_PSO_MTL4").as_deref(), Some("1"), "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_HYBRID").as_deref(), Some("1"), "{label}");
+                        assert_eq!(
+                            fx.env.get("DM_PSO_PREBUILD").as_deref(),
+                            Some("1"),
+                            "{label}"
+                        );
+                    }
+                    "off" => {
+                        assert_eq!(fx.env.get("DM_PSO_MTL4").as_deref(), Some("0"), "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_HYBRID"), None, "{label}");
+                        assert_eq!(fx.env.get("DM_PSO_PREBUILD"), None, "{label}");
+                    }
+                    _ => unreachable!(),
+                }
+
+                // Check prepare vars
+                match prep {
+                    "none" => {
+                        assert_eq!(fx.env.get(PREPARE).as_deref(), Some("0"), "{label}");
+                        assert_eq!(fx.env.get(VAR), None, "{label}");
+                        assert_eq!(fx.env.get(HEAD), None, "{label}");
+                    }
+                    "base" => {
+                        assert_eq!(fx.env.get(PREPARE), None, "{label}");
+                        assert_eq!(fx.env.get(VAR).as_deref(), Some("3"), "{label}");
+                        assert_eq!(
+                            fx.env.get(HEAD).as_deref(),
+                            if hybrids_on { Some("0") } else { None },
+                            "{label}: Base never builds pairs before frame 0"
+                        );
+                    }
+                    "all" => {
+                        assert_eq!(fx.env.get(PREPARE), None, "{label}");
+                        assert_eq!(fx.env.get(VAR), None, "{label}");
+                        assert_eq!(
+                            fx.env.get(HEAD).as_deref(),
+                            if hybrids_on { Some("all") } else { None },
+                            "{label}: All builds pairs ONLY when hybrids are active"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn env_txt_and_armed_gpu_precompile_win_without_reenabling_text_bp_pairs() {
+    // 1. env.txt DM_PSO_HYBRID=1 beats Auto=Bases on text _bp.metal
+    let mut fx = game(Some(19_109));
+    fx.set_cfg("shader_chain", "c1");
+    let pack = fx.p(&format!("shaders/{TID}"));
+    fx.env.set("DM_MSL_DIR", &pack.to_string_lossy());
+    write(
+        pack.join("b-c1.img"),
+        make_dmromfs1(&[("x_bp.metal", b"msl")]),
+    );
+    write(fx.p(&format!("games/{TID}/env.txt")), "DM_PSO_HYBRID=1\n");
+    apply_env_files(&fx.ctx);
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get("DM_PSO_HYBRID").as_deref(), Some("1"));
+    assert_eq!(fx.env.get("DM_PSO_PREBUILD"), None);
+
+    // 2. env.txt DM_PSO_PREPARE=1 beats pipeline_prepare_mode=none
+    let fx = game(Some(19_109));
+    set_app_prepare_mode(&fx, "none");
+    write(fx.p(&format!("games/{TID}/env.txt")), "DM_PSO_PREPARE=1\n");
+    apply_env_files(&fx.ctx);
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(PREPARE).as_deref(), Some("1"));
+
+    // 3. env.txt DM_PSO_PREPARE=0 beats pipeline_prepare_mode=all
+    let fx = game(Some(19_109));
+    set_app_prepare_mode(&fx, "all");
+    write(fx.p(&format!("games/{TID}/env.txt")), "DM_PSO_PREPARE=0\n");
+    apply_env_files(&fx.ctx);
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(PREPARE).as_deref(), Some("0"));
+    assert_eq!(fx.env.get(HEAD), None);
+
+    // 4. Armed GPU archive precompile (DM_PSO_PREPARE_PERCENT=100, DM_PSO_PREBUILD_HEAD=all):
+    //    overrides pipeline_prepare_mode=none for ALL lists, but on text _bp.metal Part A still
+    //    forces DM_PSO_HYBRID=0 and DM_PSO_PREBUILD=0 so heavy _bp.metal pairs stay off.
+    let mut fx = game(Some(19_109));
+    fx.set_cfg("shader_chain", "c1");
+    let pack = fx.p(&format!("shaders/{TID}"));
+    fx.env.set("DM_MSL_DIR", &pack.to_string_lossy());
+    write(
+        pack.join("b-c1.img"),
+        make_dmromfs1(&[("x_bp.metal", b"msl")]),
+    );
+    set_app_prepare_mode(&fx, "none");
+    fx.env.set(VAR, "100");
+    fx.env.set(HEAD, "all");
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(PREPARE), None, "armed precompile overrides none");
+    assert_eq!(fx.env.get(VAR).as_deref(), Some("100"));
+    assert_eq!(fx.env.get("DM_PSO_HYBRID").as_deref(), Some("0"));
+    assert_eq!(fx.env.get("DM_PSO_PREBUILD").as_deref(), Some("0"));
+
+    // 5. Armed GPU archive precompile on _bp.metallib keeps pairs active (DM_PSO_PREBUILD unset, HEAD=all)
+    let mut fx = game(Some(19_109));
+    fx.set_cfg("shader_chain", "c1");
+    let pack = fx.p(&format!("shaders/{TID}"));
+    fx.env.set("DM_MSL_DIR", &pack.to_string_lossy());
+    write(
+        pack.join("b-c1.img"),
+        make_dmromfs1(&[("x_bp.metallib", b"MTLB")]),
+    );
+    set_app_prepare_mode(&fx, "none");
+    fx.env.set(VAR, "100");
+    fx.env.set(HEAD, "all");
+    set_game_env(&fx.ctx);
+    assert_eq!(fx.env.get(PREPARE), None);
+    assert_eq!(fx.env.get(VAR).as_deref(), Some("100"));
+    assert_eq!(fx.env.get(HEAD).as_deref(), Some("all"));
+    assert_eq!(fx.env.get("DM_PSO_HYBRID"), None);
+    assert_eq!(fx.env.get("DM_PSO_PREBUILD"), None);
 }

@@ -1,0 +1,833 @@
+# 0942-tools-smo-opening-init-order
+#
+# Upstream: 55a33d851, a18278a60, 2c7ace234 (seedds/nxnative, MIT)
+#
+# Port Super Mario Odyssey (Switch 1 0100000000010000 and Switch 2 0400000000010000)
+# opening init-order serialization patch smo_opening_init_order into
+# dm/tools/engine_patches.py with fail-closed validation of initSystem, scene
+# stores, async boot-thread check, and epilogue bounds.
+#
+# Deviations from upstream:
+# - docs/agents/game-patches.md not regenerated because dm/tools/docs_patches.py
+#   fails on pre-existing base-0899 profile key mem_alias_holes (0898/0899).
+#
+# Tests:
+# - BEFORE 2c7ace234 tightenings: test_smo_opening_init_order_locator FAILED (10/10 fail-closed regression subtests failed).
+# - AFTER 2c7ace234 tightenings: test_smo_opening_init_order_locator OK; full dm/tools/tests/test_patches.py: Ran 82 tests OK.
+# - Rust parity (depot-D): cargo test --offline -p ibuilder-rewrite (91 unit + 55 integration including smo_opening_init_order_matches_python_byte_for_byte), check-port-drift.sh (118 originals OK), check-patch-coverage.sh (159 registrations / 66 code-valued OK).
+
+diff --git a/dm/games/0100000000010000/README.md b/dm/games/0100000000010000/README.md
+--- a/dm/games/0100000000010000/README.md
++++ b/dm/games/0100000000010000/README.md
+@@ -9,8 +9,9 @@ Update 1.4.1 (v393216) over the base game, SDK 7.3.2. Nintendo EPD's sead / agl
+ | `pad_layout full` | `game.tsv` | the 3D gamepad layout |
+ | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | from the NSP script's provisional profile |
+ | Node area cut and 2 MB alignment of large regions (SDK 20's) | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `fcf93a41…` | DRAGON QUEST XI S's build, cut by the SDK-wide rules; Odyssey has no virtual address memory and never allocates an address region |
++| `serialize InitSystem before opening scene initialization` | [`patches.py`](patches.py) (`smo_opening_init_order` in [`dm/tools/engine_patches.py`](../../tools/engine_patches.py)) | serializes `InitSystem` before the fresh-save opening scene's `InitializeThread` (`HakoniwaStateDemoOpening::exeStart`, shared with [Switch 2 Edition](../0400000000010000/README.md)) |
+ 
+-No `patches.py`. `op_mode` stays docked: Odyssey only takes its motion moves in its default docked mode.
++`op_mode` stays docked: Odyssey only takes its motion moves in its default docked mode.
+ 
+ ## Input
+ 
+@@ -34,6 +35,7 @@ No `patches.py`. `op_mode` stays docked: Odyssey only takes its motion moves in
+ ## Services
+ 
+ - **Resolved: modern Chinese language codes selected Japanese.** The general [Chinese language alias comparison fix](../../../docs/reference/services.md#chinese-language-aliases-in-settings-comparisons) makes raw `DM_LANG=zh-Hans` and `zh-Hant` select Simplified and Traditional Chinese. Checked on the Mac with separate fresh test saves, through the startup mode-selection menus; no new gameplay or iPhone test.
++- **Resolved (offline rewrite verified; shared from [Switch 2 Edition issue #4368](../0400000000010000/README.md#found-on-this-game)): fresh-save race between `InitSystem` and the opening scene's `InitializeThread`.** Disassembly confirmed Switch 1 1.4.1 (`b424be15…`) and 1.0.0 (`3ca12dfa…`) have the same concurrent launch in `HakoniwaStateDemoOpening::exeStart` (`main+0x4b8d30` / `0x5127bc`) with an unlocked `StationedResourceHeap` (`enableLock = false` at `main+0x4bf4bc` / `0x515588`), while `HakoniwaStateBootLoadData` (`main+0x4b7400`) waits for `InitSystem->isDone()`. Fixed via [`patches.py`](patches.py) (`smo_opening_init_order` in [`dm/tools/engine_patches.py`](../../tools/engine_patches.py), `game` / `structural`). Verified offline by patching and disassembling both 1.4.1 and 1.0.0 `main` builds; live Switch 1 Mac/iPhone boot retest remains open (live A/B verification ran on Switch 2 1.4.1).
+ - Start-up calls no game before it made, each answered by the host: the aborting `account::OpenPreselectedUser` and `GetLastOpenedUser` (a null read), news delivery (`bcat`: the delivery storage does not mount, which the game treats as "nothing delivered"), HOME-button blocking, the parental 3D-mode setting, `vi::SetLayerScalingMode`, `time::ToPosixTimeFromUtc`, the debug pad, and the SDK 7 names of two audio-device calls (`audio::AcquireAudioDeviceSwitchNotification` aborted). Each aborted with no message in the SDK's IPC; frames resolved with `sdis.py --sym`.
+ - Command memory: it hands out many 512-byte command memory grants before recording; with no recording to reclaim them by, 256 KB host segments each reached the cap entering the Wooded Kingdom, so an empty-pool grant of at most 4 KB outside a recording gets a 4 KB segment (`hostseg_size`). The `GetCommandMemoryUsed` count from the last `AddCommandMemory` (found on Three Houses) left it unchanged.
+ - **Resolved: `FATAL NVN command memory` after about 11 minutes of play (Mac, 1.4.1).** Host-lent segments grew all session, about 260,000 of 4 KB at the abort. Those grants are the game's display lists: it keeps them in a GPU bump heap named "DisplayList" (`main+0x5e8280` finds the heap by name; used at `+0x68`, capacity 62 MB at `+0x6c`; a null block when full), and `main+0x983760` gives a null block's size as 0, so `main+0x983590` passes `AddCommandMemory` the null pool with max(size, 512) and then begins the recording; its out-of-memory callback (`main+0x983690`) is an empty `ret`. With the host's records the heap filled while the kingdom loaded (from 650 KB at frame 622 to `0x3dffee8` at frame 1,306, probed at `main+0x5e8310` and the failure branch `main+0x5e8320`, from the player's save), and every list set up after that, and every re-recording of one, took a new segment nothing reclaimed. The display lists' bytes (about 90,000 recordings, 511 bytes on average) were 39% state binds at 40 bytes, 24% uniform binds at 24, 13% single texture binds at 32 and 10% calls at 16. Fixed in general: shorter state and single texture binds ([Model heaps sized by the host's command record sizes](../../../docs/reference/memory.md#model-heaps-sized-by-the-hosts-command-record-sizes)), which bring the mean to 368 bytes; the load now peaks at `0x3bc75d0` of the heap's `0x3e00000` and no list gets a null block. Most of the heap is fixed 768-byte blocks (`main+0x6af094`) that do not depend on record sizes, so the margin is about 2.3 MB in this kingdom. **Open:** if a heavier scene still overflows the heap, its null-pool lists take host segments again until the 1 GB abort ([Host-lent command memory segments](../../../docs/reference/nvn-objects.md#host-lent-command-memory-segments)); the fix for that is smaller records again, not recycling the segments. Reusing a segment by the command buffer's callback data was tried (the PR #838 draft: 895 segments instead of 3,034 on the same route with the old record sizes) and left out, because callback data does not identify one recording in every game. Checked on the Mac with a host at the libraries' chain (`f8389959`) with the change applied, from the player's save: 14,000 frames with Mario walking in circles took no host segment at all (before, the same save took its first at frame 1,264), the heap never failed, and the footprint stayed at 3.3 GB. Not checked: other kingdoms, the iPhone.
+diff --git a/dm/games/0100000000010000/patches.py b/dm/games/0100000000010000/patches.py
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0100000000010000/patches.py
+@@ -0,0 +1,5 @@
++"""Serialize fresh-save InitSystem before the opening scene's InitializeThread."""
++from engine_patches import smo_opening_init_order, smo_opening_init_order_binding
++
++MATCH_STUBS = {'main': [smo_opening_init_order]}
++BINDING = smo_opening_init_order_binding
+diff --git a/dm/games/0400000000010000/README.md b/dm/games/0400000000010000/README.md
+--- a/dm/games/0400000000010000/README.md
++++ b/dm/games/0400000000010000/README.md
+@@ -4,7 +4,7 @@ The NUP carries 1.4.1 as its base package (`v0`, filename `v393216`). The [origi
+ 
+ ## What it needs
+ 
+-- Load `main`, `subsdk0` (NintendoSDK_movie) and `sdk`. The latter two match [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](../04006F8002326000/README.md). The shared rewriter handles all three modules without game-specific cuts.
++- Load `main`, `subsdk0` (NintendoSDK_movie) and `sdk`. The latter two match [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](../04006F8002326000/README.md). [`patches.py`](patches.py) serializes `InitSystem` before the fresh-save opening scene's `InitializeThread` (`HakoniwaStateDemoOpening::exeStart`, structurally matched).
+ - The NPDM declares no system resource. The game requested a 4.22 GiB heap in the 9 GiB Switch 2 heap region.
+ - Keep the default docked mode and the game’s own present interval. The full touch layout matches the original profile and includes the right stick for the camera tutorial.
+ 
+@@ -22,3 +22,7 @@ The opening averaged **60.0 fps** over frames 2101–3600. Cap Kingdom averaged
+ Both runs exited cleanly with no `[RED]` lines. The logs showed occasional hitches while loading scenes and audio underruns in the first 2,000 device callbacks of each run. Subsequent callback reports showed no underruns.
+ 
+ Later kingdoms, the packaged Mac app and iOS remain untested.
++
++## Found on this game
++
++- **Resolved: intermittent cold-launch crash without a save ([issue #4368](https://github.com/seedds/nxnative/issues/4368)).** On an empty save folder, `HakoniwaStateDemoOpening::exeStart` (`main+0x4a3a6c`) starts `al::InitializeThread` (`main+0x4a3af4` → `0x972230`, priority 47, core 0) and immediately starts `InitSystem` (`main+0x4a3afc` → `0x9ab2d0`, priority 47, core 0), whereas the with-save state `HakoniwaStateBootLoadData` (`main+0x4a234c`) waits for `InitSystem->isDone()` before starting `InitializeThread`. On Horizon, equal-priority threads pinned to core 0 never execute concurrently; on the host they ran in parallel and corrupted the unlocked `StationedResourceHeap` (`enableLock = false` at `main+0x4aa154`) and `al::ResourceSystem` tables (`main+0x948a80` / `0x948c00` / `0x949000`), crashing in 8 of 62 cold launches (~4–5 s after start). Fixed via [`patches.py`](patches.py) (`smo_opening_init_order` in [`dm/tools/engine_patches.py`](../../tools/engine_patches.py), `MATCH_STUBS`, `game` / `structural`, shared with [Switch 1 Odyssey](../0100000000010000/README.md)): start `InitSystem` on `isFirstStep` when `mSequence->mIsInitSystemDone` (`+0x1f8` on 1.4.1, `+0x1e8` on Switch 1 1.0.0) is 0 and defer `FirstSequenceScene` creation / `createSceneAsync` until `InitSystem->isDone()` returns 1 (matching `HakoniwaStateBootLoadData`, with no timeout or hook on later scene loads). Verified offline across Switch 2 1.4.1 (`dfc5bb2d…`), Switch 1 1.4.1 (`b424be15…`), and Switch 1 1.0.0 (`3ca12dfa…`) with zero false positives across 40 unrelated mains, synthetic locator tests (`test_smo_opening_init_order_locator`), and live Mac fresh-save boots on Apple M6 (`DM_PROBE=main:49fc7c,main:49fdac,main:9ab5e0` confirmed `InitSystem` completed at 6.350 s / frame 82 before `InitializeThread` entered at 6.361 s / frame 83, vs 1.5 ms overlap unpatched; 6/6 fresh-save and 1/1 existing-save boots clean with 0 `[RED]` lines). Note: `WorldResourceLoader` (`main+0x4a853c`, priority 50, core 0) also loads via `al::findOrCreateResource` with unlocked frame heaps (no failure observed).
+diff --git a/dm/games/0400000000010000/patches.py b/dm/games/0400000000010000/patches.py
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0400000000010000/patches.py
+@@ -0,0 +1,5 @@
++"""Serialize fresh-save InitSystem before the opening scene's InitializeThread."""
++from engine_patches import smo_opening_init_order, smo_opening_init_order_binding
++
++MATCH_STUBS = {'main': [smo_opening_init_order]}
++BINDING = smo_opening_init_order_binding
+diff --git a/dm/tools/engine_patches.py b/dm/tools/engine_patches.py
+--- a/dm/tools/engine_patches.py
++++ b/dm/tools/engine_patches.py
+@@ -1785,6 +1785,471 @@ bf2_simulation_binding = [
+ ]
+ 
+ 
++_smo_opening_patch_name = 'serialize InitSystem before opening scene initialization'
++_smo_dmb_ish = 0xd5033bbf
++_smo_ret_words = (0xd65f03c0, 0xd65f0fff)  # ret / retab
++
++
++def _smo_cbz_w(rt, frm, to):
++    off = to - frm
++    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
++    return 0x34000000 | (((off >> 2) & 0x7ffff) << 5) | rt
++
++
++def _smo_cbz_x(rt, frm, to):
++    off = to - frm
++    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
++    return 0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | rt
++
++
++def _smo_ldrb(rt, rn, imm):
++    assert 0 <= imm < 4096
++    return 0x39400000 | (imm << 10) | (rn << 5) | rt
++
++
++def _smo_unique_cstring(img, start, needle):
++    pos = img.find(needle, start)
++    if pos < 0:
++        return None
++    if img.find(needle, pos + 1) >= 0:
++        return None
++    return pos
++
++
++def _smo_branch_target(at, w):
++    if (w & 0x7c000000) == 0x14000000:
++        return ('bl' if (w >> 31) else 'b'), at + _signed(w & 0x3ffffff, 26) * 4
++    return None, None
++
++
++def _smo_find_string_refs(module, str_addr):
++    """Return [(fn_start, fn_end, add_pc, out_reg)] for `adrp`+`add` (up to 3 interleaved insns) referencing `str_addr`."""
++    words = module.text
++    fn_of, _ = locator_searches(module)
++    want_page = str_addr & ~0xfff
++    want_off = str_addr & 0xfff
++    n = len(words)
++    hits = []
++    for i in range(n - 1):
++        p = adrp(words[i], i * 4)
++        if p is None or p[1] != want_page:
++            continue
++        rd = p[0]
++        bounds = fn_of(i * 4)
++        if bounds is None:
++            continue
++        max_j = min(n, bounds[1] // 4, i + 5)
++        for j in range(i + 1, max_j):
++            w2 = words[j]
++            if (w2 & 0xffc003e0) == (0x91000000 | (rd << 5)) and ((w2 >> 10) & 0xfff) == want_off:
++                hits.append((bounds[0], bounds[1], j * 4, w2 & 31))
++                break
++            if _relative(w2) or (w2 & 0xfe000000) == 0xd6000000:
++                break
++            if adrp(w2, j * 4) is not None and (w2 & 31) == rd:
++                break
++    return hits
++
++
++def _smo_writes_zero(words, idx, rt):
++    if rt == 31:
++        return True
++    if idx > 0:
++        prev = words[idx - 1]
++        if prev in (0x52800000 | rt, 0xd2800000 | rt, 0x2a1f03e0 | rt, 0xaa1f03e0 | rt):
++            return True
++    return False
++
++
++def _smo_extract_init_system_done_off(module, tgt):
++    """If `tgt` is HakoniwaSequence::initSystem guarded by a done byte, return its offset, else None."""
++    if tgt not in module.functions:
++        return None
++    end = module.functions[tgt]
++    if end - tgt < 12:
++        return None
++    words = module.text
++    done_off = None
++    body_start = None
++    this_reg = 0
++    # Form A (shrink-wrapped, e.g. 1.4.1): `ldrb wR, [x0, #done_off]; cbz wR, tgt+12; ret`.
++    w0, w1, w2 = words[tgt // 4:tgt // 4 + 3]
++    if (w0 & 0xffc003e0) == 0x39400000 and (w0 & 31) not in (0, 31) and w2 == 0xd65f03c0:
++        r = w0 & 31
++        cand = (w0 >> 10) & 0xfff
++        if (w1 & 0xff00001f) == (0x34000000 | r) and (tgt + 4 + _signed((w1 >> 5) & 0x7ffff, 19) * 4) == tgt + 12:
++            done_off = cand
++            body_start = tgt + 12
++    # Form B (non-shrink-wrapped prologue, e.g. 1.0.0): `mov xThis, x0; ldrb wR, [xThis, #done_off]; cbnz wR, epilogue`.
++    if done_off is None:
++        scan_hi = min(end - 4, tgt + 0x30)
++        for a in range(tgt, scan_hi, 4):
++            w = words[a // 4]
++            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
++                this_reg = w & 31
++                continue
++            if (w & 0xffc003e0) == (0x39400000 | (this_reg << 5)) and (w & 31) not in (this_reg, 31):
++                r = w & 31
++                cand = (w >> 10) & 0xfff
++                wn = words[a // 4 + 1]
++                if (wn & 0xff00001f) == (0x35000000 | r):
++                    ep = (a + 4) + _signed((wn >> 5) & 0x7ffff, 19) * 4
++                    if a + 4 < ep < end and any(
++                        words[k] in _smo_ret_words for k in range(ep // 4, min(end // 4, ep // 4 + 6))
++                    ):
++                        done_off = cand
++                        body_start = a + 8
++                        break
++            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
++                break
++    if done_off is None or body_start is None:
++        return None
++    # In shrink-wrapped bodies (or if `ldrb` preceded `mov xThis, x0`), `this` is saved in the body prologue.
++    if this_reg == 0:
++        for a in range(body_start, min(end, body_start + 0x80), 4):
++            w = words[a // 4]
++            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
++                this_reg = w & 31
++                break
++            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
++                break
++    store_end = end
++    if this_reg == 0:
++        for a in range(body_start, end, 4):
++            w = words[a // 4]
++            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
++                store_end = a
++                break
++    done_stores = [
++        (k, words[k] & 31)
++        for k in range(body_start // 4, store_end // 4)
++        if (words[k] & 0xffc003e0) == (0x39000000 | (this_reg << 5))
++        and ((words[k] >> 10) & 0xfff) == done_off
++    ]
++    if not done_stores or any(_smo_writes_zero(words, k, rt) for k, rt in done_stores):
++        return None
++    return done_off
++
++
++def _smo_locate_init_system_done_off(module):
++    """Locate HakoniwaSequence::initSystem via StartOpeningDemo + InitSystem and read its done-byte offset."""
++    img, text_end = module.image, module.text_end
++    words = module.text
++
++    demo_str = _smo_unique_cstring(img, text_end, b'StartOpeningDemo\0')
++    init_str = _smo_unique_cstring(img, text_end, b'InitSystem\0')
++    if demo_str is None or init_str is None:
++        raise MatchError('StartOpeningDemo or InitSystem string not unique')
++
++    demo_refs = _smo_find_string_refs(module, demo_str)
++    demo_ctors = sorted({fs for fs, _, _, _ in demo_refs})
++    if len(demo_ctors) != 1:
++        raise MatchError(f'expected 1 HakoniwaStateDemoOpening constructor, found {len(demo_ctors)}')
++    demo_ctor = demo_ctors[0]
++
++    init_refs = _smo_find_string_refs(module, init_str)
++    seq_inits = []
++    for fs, fe, pc, _ in init_refs:
++        calls_demo = any(
++            _smo_branch_target(a, words[a // 4]) == ('bl', demo_ctor)
++            for a in range(fs, fe, 4)
++        )
++        if calls_demo:
++            seq_inits.append((fs, fe, pc))
++    if len(seq_inits) != 1:
++        raise MatchError(f'expected 1 HakoniwaSequence::init creating InitSystem + DemoOpening, found {len(seq_inits)}')
++    fs, fe, init_pc = seq_inits[0]
++
++    gots = got_values(img)
++    win_lo = max(fs, init_pc - 0x40)
++    win_hi = min(fe, init_pc + 0x50)
++    adrp_pages = {}
++    functor_hits = []
++    for a in range(win_lo, win_hi, 4):
++        w = words[a // 4]
++        p = adrp(w, a)
++        if p is not None:
++            adrp_pages[p[0]] = p[1]
++            continue
++        ld = ldr64(w)
++        if ld is not None and ld[1] in adrp_pages:
++            slot = adrp_pages[ld[1]] + ld[2]
++            tgt = gots.get(slot)
++            if tgt is not None:
++                done_off = _smo_extract_init_system_done_off(module, tgt)
++                if done_off is not None:
++                    functor_hits.append((tgt, done_off))
++    if len(functor_hits) != 1:
++        raise MatchError(f'expected 1 InitSystem functor with done-byte guard, found {len(functor_hits)}')
++    return functor_hits[0]
++
++
++def _smo_verify_async_functor_thread(module, start_fn):
++    """Verify AsyncFunctorThread::start and its companion isDone, returning (is_done_fn, thr_done_off)."""
++    if start_fn not in module.functions:
++        return None
++    start_end = module.functions[start_fn]
++    if not (0x20 <= start_end - start_fn <= 0x60):
++        return None
++    words = module.text
++    saw_blr = False
++    thr_done_off = None
++    for a in range(start_fn, start_end, 4):
++        w = words[a // 4]
++        if (w & 0xfffffc1f) == 0xd63f0000:
++            saw_blr = True
++        elif saw_blr and (w & 0xffc0001f) == 0x3900001f:  # strb wzr, [xRn, #imm]
++            thr_done_off = (w >> 10) & 0xfff
++            break
++    if thr_done_off is None:
++        return None
++
++    # Companion `isDone`: `ldrb w0, [x0, #thr_done_off]; ret`, immediately after `start` or 16-byte aligned.
++    want_w0 = 0x39400000 | (thr_done_off << 10)
++    cands = [start_end]
++    aligned = (start_end + 15) & ~15
++    if aligned != start_end:
++        cands.append(aligned)
++    for cand in cands:
++        if cand in module.functions and module.functions[cand] - cand == 8:
++            if words[cand // 4] == want_w0 and words[cand // 4 + 1] == 0xd65f03c0:
++                return cand, thr_done_off
++    return None
++
++
++def _locate_smo_opening_init_order(module):
++    """Locate HakoniwaStateDemoOpening::exeStart where createSceneAsync and InitSystem->start overlap."""
++    img, text_end = module.image, module.text_end
++    words = module.text
++
++    init_fn, done_off = _smo_locate_init_system_done_off(module)
++
++    seq_str = _smo_unique_cstring(img, text_end, b'Sequence=ProductSequence\0')
++    if seq_str is None:
++        raise MatchError('Sequence=ProductSequence string not unique')
++
++    matches = []
++    for fs, fe, str_pc, str_reg in _smo_find_string_refs(module, seq_str):
++        if str_reg != 5:  # x5 = "Sequence=ProductSequence" argument to createSceneAsync
++            continue
++        create_call = None
++        for a in range(str_pc + 4, min(fe, str_pc + 56), 4):
++            kind, _ = _smo_branch_target(a, words[a // 4])
++            if kind == 'bl':
++                create_call = a
++                break
++            if kind == 'b':
++                break
++        if create_call is None or create_call + 12 > fe:
++            continue
++
++        # Immediately after createSceneAsync: `ldr x0, [xThis, #init_thr_off]; bl start_fn`.
++        w_ldr, w_bl = words[create_call // 4 + 1], words[create_call // 4 + 2]
++        if (w_ldr & 0xffc0001f) != 0xf9400000:
++            continue
++        this_reg = (w_ldr >> 5) & 31
++        if not (19 <= this_reg <= 28):
++            continue
++        init_thr_off = ((w_ldr >> 10) & 0xfff) * 8
++        kind, start_fn = _smo_branch_target(create_call + 8, w_bl)
++        if kind != 'bl':
++            continue
++        verified_thr = _smo_verify_async_functor_thread(module, start_fn)
++        if verified_thr is None:
++            continue
++        is_done_fn, thr_done_off = verified_thr
++
++        # Verify `mov xThis, x0; bl isFirstStep; tbz w0, #0, check_60f` near function entry.
++        tbz_addr = check_60f = None
++        saw_this_mov = False
++        for a in range(fs, min(str_pc, fs + 0x30), 4):
++            w = words[a // 4]
++            if w == (0xaa0003e0 | this_reg):  # mov xThis, x0
++                saw_this_mov = True
++            elif saw_this_mov and (w & 0xfff8001f) == 0x36000000:  # tbz w0, #0, target
++                prev_kind, _ = _smo_branch_target(a - 4, words[a // 4 - 1])
++                if prev_kind == 'bl':
++                    tgt = a + _signed((w >> 5) & 0x3fff, 14) * 4
++                    if create_call + 12 < tgt < fe:
++                        tbz_addr, check_60f = a, tgt
++                        break
++        if tbz_addr is None or check_60f is None:
++            continue
++
++        # Extract mSequence and mFirstScene offsets from `ldp xRt1, x1, [xThis, #seq_off]` before str_pc
++        # and confirm `str x*, [xThis, #scene_off]` stores a non-null newly constructed scene.
++        seq_off = scene_off = ldp_pc = None
++        for a in range(str_pc - 4, tbz_addr, -4):
++            w = words[a // 4]
++            if (w & 0xffc07fe0) == (0xa9400400 | (this_reg << 5)) and (w & 31) != 31:
++                imm = _signed((w >> 15) & 0x7f, 7) * 8
++                if 0 <= imm < 0x200:
++                    seq_off, scene_off, ldp_pc = imm, imm + 8, a
++                    break
++        if seq_off is None:
++            continue
++        scene_stores = []
++        for a in range(tbz_addr + 4, create_call, 4):
++            w = words[a // 4]
++            if (w & 0xffc003e0) == (0xf9000000 | (this_reg << 5)) and ((w >> 10) & 0xfff) * 8 == scene_off:
++                scene_stores.append((a, w & 31))
++            elif (w & 0xffc003e0) == (0xa9000000 | (this_reg << 5)):
++                imm = _signed((w >> 15) & 0x7f, 7) * 8
++                if imm == scene_off:
++                    scene_stores.append((a, w & 31))
++                elif imm + 8 == scene_off:
++                    scene_stores.append((a, (w >> 10) & 31))
++        if not any(a < ldp_pc for a, _ in scene_stores) or any(
++            _smo_writes_zero(words, a // 4, rt) for a, rt in scene_stores
++        ):
++            continue
++
++        # Verify `mov w1, #0x3c; [mov x0, xThis;] bl isGreaterEqualStep; tbz w0, #0, epilogue` at check_60f.
++        epilogue = None
++        mov_x0_this = 0xaa0003e0 | (this_reg << 16)
++        for a in range(check_60f, min(fe - 8, check_60f + 0x28), 4):
++            if words[a // 4] not in (0x52800781, 0x321e0fe1):  # movz / orr w1, #0x3c
++                continue
++            bl_at = a + 8 if (a + 12 < fe and words[a // 4 + 1] == mov_x0_this) else a + 4
++            if bl_at + 8 > fe:
++                continue
++            w1, w2 = words[bl_at // 4], words[bl_at // 4 + 1]
++            if _smo_branch_target(bl_at, w1)[0] == 'bl' and (w2 & 0xfff8001f) == 0x36000000:
++                ep = (bl_at + 4) + _signed((w2 >> 5) & 0x3fff, 14) * 4
++                if bl_at + 4 < ep < fe and any(
++                    words[k] in _smo_ret_words for k in range(ep // 4, min(fe // 4, ep // 4 + 8))
++                ):
++                    epilogue = ep
++                    break
++        if epilogue is None:
++            continue
++
++        found = {
++            'tbz_delta': tbz_addr - fs,
++            'tbz_orig': struct.pack('<I', words[tbz_addr // 4]).hex(),
++            'start_call_delta': (create_call + 8) - fs,
++            'start_call_orig': struct.pack('<I', w_bl).hex(),
++            'check_60f_delta': check_60f - fs,
++            'epilogue_delta': epilogue - fs,
++            'this_reg': this_reg,
++            'seq_off': seq_off,
++            'scene_off': scene_off,
++            'init_thr_off': init_thr_off,
++            'done_off': done_off,
++            'thr_done_off': thr_done_off,
++        }
++        matches.append((fs, found, {
++            'InitSystem functor': init_fn,
++            'AsyncFunctorThread::start': start_fn,
++            'AsyncFunctorThread::isDone': is_done_fn,
++        }))
++
++    if len(matches) != 1:
++        raise MatchError(f'expected 1 HakoniwaStateDemoOpening::exeStart site, found {len(matches)}')
++    return matches[0]
++
++
++def _smo_opening_init_order_stub(ctx):
++    """Run InitSystem to completion before creating FirstSequenceScene and starting InitializeThread."""
++    start_fn = ctx.others.get('AsyncFunctorThread::start')
++    is_done_fn = ctx.others.get('AsyncFunctorThread::isDone')
++    if start_fn is None or is_done_fn is None:
++        return
++
++    f = ctx.found
++    base = ctx.base
++    tbz_site = base + f['tbz_delta']
++    body = tbz_site + 4
++    start_call_site = base + f['start_call_delta']
++    check_60f = base + f['check_60f_delta']
++    epilogue = base + f['epilogue_delta']
++    this_reg = f['this_reg']
++
++    ctx.site(tbz_site, f['tbz_orig'])
++    ctx.site(start_call_site, f['start_call_orig'])
++
++    # Stub layout (17 words, 0x44 bytes):
++    #   +0x00: cbz  w0, +0x20 (check_scene)
++    #   +0x04: ldr  x8, [xThis, #seq_off]
++    #   +0x08: ldrb w8, [x8, #done_off]
++    #   +0x0c: cbz  w8, +0x14 (start_init)
++    #   +0x10: b    body
++    #   +0x14: ldr  x0, [xThis, #init_thr_off]
++    #   +0x18: bl   AsyncFunctorThread::start
++    #   +0x1c: b    epilogue
++    #   +0x20: ldr  x8, [xThis, #scene_off]
++    #   +0x24: cbz  x8, +0x2c (check_done)
++    #   +0x28: b    check_60f
++    #   +0x2c: ldr  x0, [xThis, #init_thr_off]
++    #   +0x30: bl   AsyncFunctorThread::isDone
++    #   +0x34: cbnz w0, +0x3c (go_body)
++    #   +0x38: b    epilogue
++    #   +0x3c: dmb  ish
++    #   +0x40: b    body
++    stub = ctx.here()
++    ctx.emit(_smo_cbz_w(0, stub + 0x00, stub + 0x20))
++    ctx.emit(nso_asm.LDRX(8, this_reg, f['seq_off'] // 8))
++    ctx.emit(_smo_ldrb(8, 8, f['done_off']))
++    ctx.emit(_smo_cbz_w(8, stub + 0x0c, stub + 0x14))
++    ctx.emit(nso_asm.B(stub + 0x10, body))
++    ctx.emit(nso_asm.LDRX(0, this_reg, f['init_thr_off'] // 8))
++    ctx.emit(nso_asm.BL(stub + 0x18, start_fn))
++    ctx.emit(nso_asm.B(stub + 0x1c, epilogue))
++    ctx.emit(nso_asm.LDRX(8, this_reg, f['scene_off'] // 8))
++    ctx.emit(_smo_cbz_x(8, stub + 0x24, stub + 0x2c))
++    ctx.emit(nso_asm.B(stub + 0x28, check_60f))
++    ctx.emit(nso_asm.LDRX(0, this_reg, f['init_thr_off'] // 8))
++    ctx.emit(nso_asm.BL(stub + 0x30, is_done_fn))
++    ctx.emit(nso_asm.CBNZW(0, stub + 0x34, stub + 0x3c))
++    ctx.emit(nso_asm.B(stub + 0x38, epilogue))
++    ctx.emit(_smo_dmb_ish)
++    ctx.emit(nso_asm.B(stub + 0x40, body))
++
++    ctx.put(tbz_site, [nso_asm.B(tbz_site, stub)], 'start InitSystem first and defer FirstSequenceScene until InitSystem completes')
++    ctx.put(start_call_site, [nso_asm.NOP], 'InitSystem already started and completed before createSceneAsync')
++
++
++smo_opening_init_order = {
++    'name': _smo_opening_patch_name,
++    'anchor': 'HakoniwaStateDemoOpening::exeStart (StartOpeningDemo + InitSystem + Sequence=ProductSequence)',
++    'locate': _locate_smo_opening_init_order,
++    'others': ['InitSystem functor', 'AsyncFunctorThread::start', 'AsyncFunctorThread::isDone'],
++    'reviewed': [
++        {   # Switch 2 1.4.1 (dfc5bb2d13bddab1)
++            'tbz_delta': 0x1c, 'tbz_orig': 'a0040036',
++            'start_call_delta': 0x90, 'start_call_orig': 'f51d1494',
++            'check_60f_delta': 0xb0, 'epilogue_delta': 0xd8,
++            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
++            'init_thr_off': 0x68, 'done_off': 0x1f8, 'thr_done_off': 0x18,
++        },
++        {   # Switch 1 1.4.1 (b424be150a8e7d78)
++            'tbz_delta': 0x18, 'tbz_orig': 'a0040036',
++            'start_call_delta': 0x8c, 'start_call_orig': '29cf0b94',
++            'check_60f_delta': 0xac, 'epilogue_delta': 0xd4,
++            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
++            'init_thr_off': 0x68, 'done_off': 0x1f8, 'thr_done_off': 0x18,
++        },
++        {   # Switch 1 1.0.0 (3ca12dfaaf9c82da)
++            'tbz_delta': 0x18, 'tbz_orig': 'a0040036',
++            'start_call_delta': 0x8c, 'start_call_orig': '01651494',
++            'check_60f_delta': 0xac, 'epilogue_delta': 0xd4,
++            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
++            'init_thr_off': 0x68, 'done_off': 0x1e8, 'thr_done_off': 0x18,
++        },
++    ],
++    'stub': _smo_opening_init_order_stub,
++}
++
++smo_opening_init_order_binding = [{
++    'what': _smo_opening_patch_name,
++    'now': 'game',
++    'goal': 'game',
++    'purpose': 'race',
++    'checked': 'Switch 2 1.4.1 (dfc5bb2d…), Switch 1 1.4.1 (b424be15…), and Switch 1 1.0.0 (3ca12dfa…) mains: disassembled HakoniwaStateDemoOpening::exeStart, HakoniwaSequence::initSystem, AsyncFunctorThread::start/isDone, and unlocked StationedResourceHeap; structural locator verified offline with zero false positives across 40 unrelated mains and live Mac fresh-save boots on Switch 2 1.4.1',
++    'why': 'on a fresh save, HakoniwaStateDemoOpening starts InitializeThread and InitSystem together (both priority 47, core 0); on the host they run in parallel and race unlocked StationedResourceHeap and al::ResourceSystem tables. Deferring createSceneAsync until InitSystem completes matches HakoniwaStateBootLoadData without a host per-core lock',
++}]
++
++
+ def find_sora_allocator_multiplier(fn):
+     """Locate the SORA allocator's 10.0x reservation multiplier before nn::os::AllocateAddressRegion.
+ 
+diff --git a/dm/tools/tests/test_patches.py b/dm/tools/tests/test_patches.py
+--- a/dm/tools/tests/test_patches.py
++++ b/dm/tools/tests/test_patches.py
+@@ -5570,6 +5570,274 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
+                 with self.assertRaises(MatchError):
+                     locate(bad_mod)
+ 
++    def test_smo_opening_init_order_locator(self):
++        import importlib.util
++        import types
++        import engine_patches
++        import nso_asm
++        from nso_match import MatchError, validate_stub
++
++        rule = engine_patches.smo_opening_init_order
++        validate_stub(rule)
++        for gid in ('0100000000010000', '0400000000010000'):
++            spec = importlib.util.spec_from_file_location(
++                f'smo_{gid}_patches',
++                str(REPO / f'dm/games/{gid}/patches.py'),
++            )
++            assert spec is not None and spec.loader is not None
++            m = importlib.util.module_from_spec(spec)
++            spec.loader.exec_module(m)
++            self.assertEqual(m.MATCH_STUBS['main'], [rule])
++            self.assertEqual(m.BINDING, engine_patches.smo_opening_init_order_binding)
++        locate, stub = rule['locate'], rule['stub']
++
++        def adrp_add(rd, pc, target):
++            return [nso_asm.ADRP(rd, pc, target), nso_asm.ADDI(rd, rd, target & 0xfff)]
++
++        def build(
++            *,
++            this_reg=19,
++            seq_off=0x18,
++            init_thr_off=0x68,
++            done_off=0x1f8,
++            thr_done_off=0x18,
++            shrink_wrapped_init=True,
++            align_is_done_16=False,
++            interleave_seq_adrp=False,
++            orr_3c_with_mov_x0=False,
++            drop_init_str=False,
++            drop_done_store=False,
++            done_store_base=19,
++            done_store_reg=8,
++            done_store_val_zero=False,
++            done_skip_save_this=False,
++            done_bl_before_store=False,
++            bad_is_done=False,
++            drop_start_after_create=False,
++            drop_scene_store=False,
++            scene_store_reg=20,
++            scene_store_val_zero=False,
++            clear_scene_after=False,
++        ):
++            scene_off = seq_off + 8
++            is_first_fn = 0x800
++            create_scene_fn = 0x810
++            ge_step_fn = 0x820
++            demo_ctor_fn = 0x900
++            seq_init_fn = 0xa00
++            init_sys_fn = 0xb00
++            start_fn = 0xc00
++            is_done_fn = 0xc30 if align_is_done_16 else 0xc24
++            exe_start_fn = 0xd00
++
++            str_demo = 0x5100
++            str_init = 0x5120
++            str_seq = 0x5140
++            got_slot = 0x7080
++
++            demo_w = adrp_add(1, demo_ctor_fn, str_demo) + [0xd65f03c0]
++            seq_init_w = (
++                adrp_add(10, seq_init_fn, str_init)
++                + [
++                    nso_asm.ADRP(9, seq_init_fn + 8, got_slot),
++                    nso_asm.LDRX(9, 9, (got_slot & 0xfff) // 8),
++                    nso_asm.BL(seq_init_fn + 16, demo_ctor_fn),
++                    0xd65f03c0,
++                ]
++            )
++            done_val_insn = 0x52800008 if done_store_val_zero else 0x52800028  # mov w8, #0 / #1
++            done_store_insn = (
++                0xd503201f
++                if drop_done_store
++                else (0x39000000 | (done_off << 10) | (done_store_base << 5) | done_store_reg)
++            )
++            if shrink_wrapped_init:
++                init_sys_w = [
++                    0x39400008 | (done_off << 10),        # ldrb w8, [x0, #done_off]
++                    0x34000048,                           # cbz w8, +8 (init_sys_fn + 12)
++                    0xd65f03c0,                           # ret
++                ]
++                if not done_skip_save_this:
++                    init_sys_w.append(nso_asm.MOVX(19, 0))
++                if done_bl_before_store:
++                    init_sys_w.append(nso_asm.BL(init_sys_fn + len(init_sys_w) * 4, is_first_fn))
++                init_sys_w.extend([
++                    done_val_insn,
++                    done_store_insn,
++                    0xd65f03c0,
++                ])
++            else:
++                init_sys_w = [
++                    0xd503201f,                           # prologue nop
++                    nso_asm.MOVX(19, 0),                  # mov x19, x0
++                    0x39400268 | (done_off << 10),        # ldrb w8, [x19, #done_off]
++                    0x35000068,                           # cbnz w8, +12 (epilogue at +24)
++                    done_val_insn,
++                    done_store_insn,
++                    0xd503201f,                           # epilogue nop
++                    0xd65f03c0,                           # ret
++                ]
++            start_w = [
++                0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
++                0xd63f0100,                           # blr x8
++                0x3900027f | (thr_done_off << 10),    # strb wzr, [x19, #thr_done_off]
++                0xd503201f, 0xd503201f,
++                0xd65f03c0,
++            ]
++            is_done_w = [
++                0x39400000 | (((thr_done_off + 1) if bad_is_done else thr_done_off) << 10),
++                0xd65f03c0,
++            ]
++
++            exe_w = [
++                nso_asm.MOVX(this_reg, 0),
++                nso_asm.BL(exe_start_fn + 4, is_first_fn),
++                0,  # +8: tbz w0, #0, check_60f
++                (0xd2800000 | scene_store_reg) if scene_store_val_zero else 0xd503201f,  # +12: body
++                (0xd503201f if drop_scene_store else nso_asm.STRX(scene_store_reg, this_reg, scene_off // 8)),
++                *(
++                    [nso_asm.STRX(31, this_reg, scene_off // 8)]
++                    if clear_scene_after
++                    else []
++                ),
++                0xa9400408 | (((seq_off // 8) & 0x7f) << 15) | (this_reg << 5),  # ldp x8, x1, [xThis, #seq_off]
++            ]
++            if interleave_seq_adrp:
++                adrp_pc = exe_start_fn + len(exe_w) * 4
++                exe_w.extend([
++                    nso_asm.ADRP(5, adrp_pc, str_seq),
++                    0x9a8903e0,  # csel x0, xzr, x9, eq (interleaved)
++                    nso_asm.ADDI(5, 5, str_seq & 0xfff),
++                ])
++            else:
++                exe_w.extend(adrp_add(5, exe_start_fn + len(exe_w) * 4, str_seq))
++            create_i = len(exe_w)
++            exe_w.append(nso_asm.BL(exe_start_fn + create_i * 4, create_scene_fn))
++            exe_w.append(nso_asm.LDRX(0, this_reg, init_thr_off // 8))
++            start_call_i = len(exe_w)
++            exe_w.append(0xd503201f if drop_start_after_create else nso_asm.BL(exe_start_fn + start_call_i * 4, start_fn))
++            exe_w.append(0xd503201f)
++            check_60f_i = len(exe_w)
++            if orr_3c_with_mov_x0:
++                exe_w.extend([
++                    0x321e0fe1,                            # orr w1, wzr, #0x3c
++                    0xaa0003e0 | (this_reg << 16),         # mov x0, xThis
++                    nso_asm.BL(exe_start_fn + (check_60f_i + 2) * 4, ge_step_fn),
++                    0,                                     # tbz w0, #0, epilogue
++                    0xd503201f,
++                ])
++                tbz_ep_i = check_60f_i + 3
++            else:
++                exe_w.extend([
++                    0x52800781,                            # movz w1, #0x3c
++                    nso_asm.BL(exe_start_fn + (check_60f_i + 1) * 4, ge_step_fn),
++                    0,                                     # tbz w0, #0, epilogue
++                    0xd503201f,
++                ])
++                tbz_ep_i = check_60f_i + 2
++            epilogue_i = len(exe_w)
++            exe_w.extend([0xd503201f, 0xd65f0fff])  # retab
++
++            exe_w[2] = 0x36000000 | (((check_60f_i - 2) & 0x3fff) << 5)
++            exe_w[tbz_ep_i] = 0x36000000 | (((epilogue_i - tbz_ep_i) & 0x3fff) << 5)
++
++            cw = [
++                (is_first_fn, [0xd65f03c0]),
++                (create_scene_fn, [0xd65f03c0]),
++                (ge_step_fn, [0xd65f03c0]),
++                (demo_ctor_fn, demo_w),
++                (seq_init_fn, seq_init_w),
++                (init_sys_fn, init_sys_w),
++                (start_fn, start_w),
++                (is_done_fn, is_done_w),
++                (exe_start_fn, exe_w),
++            ]
++            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
++            ro = [
++                (str_demo, b'StartOpeningDemo\x00'),
++                (str_seq, b'Sequence=ProductSequence\x00'),
++            ]
++            if not drop_init_str:
++                ro.append((str_init, b'InitSystem\x00'))
++            mod = _synth_module(
++                funcs=funcs, code_writes=cw, ro_writes=ro,
++                relas=[(got_slot, init_sys_fn)], text_end=0x2000, img_size=0x8000,
++            )
++            return mod, exe_start_fn, init_sys_fn, start_fn, is_done_fn, start_call_i * 4
++
++        # Positive 1: canonical Switch 2 1.4.1 shape.
++        mod1, exe1, init1, start1, is_done1, sc1 = build()
++        got_fn, found1, others1 = locate(mod1)
++        self.assertEqual(got_fn, exe1)
++        self.assertEqual(others1, {
++            'InitSystem functor': init1,
++            'AsyncFunctorThread::start': start1,
++            'AsyncFunctorThread::isDone': is_done1,
++        })
++        self.assertEqual(
++            (found1['this_reg'], found1['seq_off'], found1['scene_off'], found1['init_thr_off'], found1['done_off'], found1['thr_done_off']),
++            (19, 0x18, 0x20, 0x68, 0x1f8, 0x18),
++        )
++
++        # Positive 2: Switch 1 1.0.0/1.4.1 compiler variants (non-shrink-wrapped initSystem, 16-byte aligned isDone,
++        # interleaved adrp+add, orr #0x3c + mov x0, xThis) + shifted register/offsets + stub emission check.
++        mod2, exe2, _, start2, is_done2, sc2 = build(
++            this_reg=22, seq_off=0x28, init_thr_off=0x78, done_off=0x1e8, thr_done_off=0x20,
++            shrink_wrapped_init=False, align_is_done_16=True, interleave_seq_adrp=True, orr_3c_with_mov_x0=True,
++        )
++        got_fn2, found2, others2 = locate(mod2)
++        self.assertEqual(got_fn2, exe2)
++        self.assertEqual(
++            (found2['this_reg'], found2['seq_off'], found2['scene_off'], found2['init_thr_off'], found2['done_off'], found2['thr_done_off']),
++            (22, 0x28, 0x30, 0x78, 0x1e8, 0x20),
++        )
++        emitted, puts = [], []
++        area = [0x10000]
++        def emit(w):
++            emitted.append(w)
++            area[0] += 4
++        ctx = types.SimpleNamespace(
++            here=lambda: area[0], emit=emit, base=got_fn2, others=others2, found=found2,
++            site=lambda a, orig: None, put=lambda a, ws, why: puts.append((a, ws)),
++        )
++        stub(ctx)
++        self.assertEqual(len(puts), 2)
++        self.assertEqual(puts[0][0], got_fn2 + found2['tbz_delta'])
++        self.assertEqual(puts[1], (got_fn2 + sc2, [nso_asm.NOP]))
++        self.assertEqual(len(emitted), 17)
++        self.assertEqual(emitted[1], nso_asm.LDRX(8, 22, 0x28 // 8))
++        self.assertEqual(emitted[2], 0x39400000 | (0x1e8 << 10) | (8 << 5) | 8)
++        self.assertEqual(emitted[6], nso_asm.BL(0x10018, start2))
++        self.assertEqual(emitted[12], nso_asm.BL(0x10030, is_done2))
++        self.assertEqual(emitted[15], 0xd5033bbf)  # dmb ish
++
++        # Positive 3: shrink-wrapped leaf body storing done byte directly through x0 before any call.
++        mod3, exe3, _, _, _, _ = build(done_skip_save_this=True, done_store_base=0)
++        self.assertEqual(locate(mod3)[0], exe3)
++
++        # Fail-closed cases.
++        for label, bad_mod in (
++            ('missing_init_str', build(drop_init_str=True)[0]),
++            ('missing_done_store', build(drop_done_store=True)[0]),
++            ('missing_done_store_non_shrink', build(shrink_wrapped_init=False, drop_done_store=True)[0]),
++            ('done_store_wrong_object', build(done_store_base=20)[0]),
++            ('done_store_wrong_object_non_shrink', build(shrink_wrapped_init=False, done_store_base=20)[0]),
++            ('done_store_cleared_wzr', build(done_store_reg=31)[0]),
++            ('done_store_cleared_wzr_wrong_object', build(done_store_base=20, done_store_reg=31)[0]),
++            ('done_store_cleared_wzr_non_shrink', build(shrink_wrapped_init=False, done_store_base=20, done_store_reg=31)[0]),
++            ('done_store_cleared_mov_zero', build(done_store_val_zero=True)[0]),
++            ('done_store_x0_after_call', build(done_skip_save_this=True, done_bl_before_store=True, done_store_base=0)[0]),
++            ('mismatched_is_done', build(bad_is_done=True)[0]),
++            ('missing_start_call', build(drop_start_after_create=True)[0]),
++            ('missing_scene_store', build(drop_scene_store=True)[0]),
++            ('null_scene_store_xzr', build(scene_store_reg=31)[0]),
++            ('null_scene_store_mov_zero', build(scene_store_val_zero=True)[0]),
++            ('scene_store_cleared_after', build(clear_scene_after=True)[0]),
++        ):
++            with self.subTest(label=label):
++                with self.assertRaises(MatchError):
++                    locate(bad_mod)
++
+ 
+ if __name__ == '__main__':
+     unittest.main()

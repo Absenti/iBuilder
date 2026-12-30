@@ -1,6 +1,6 @@
 //! Final Fantasy Crystal Chronicles Remastered Edition (0100CE4010AAC000): `MATCH_STUBS` of `dm/games/0100CE4010AAC000/patches.py`.
 
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, scan_words};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use crate::{Fail, Res};
@@ -34,44 +34,9 @@ fn b_or_bl(w: u32, pc: i64) -> Option<(i64, bool)> {
     Some((pc + (sx(w & 0x03ff_ffff, 26) << 2), op == 0x9400_0000))
 }
 
-fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
-    let mut needle = Vec::with_capacity(pat.len() * 4);
-    for &w in pat {
-        needle.extend_from_slice(&w.to_le_bytes());
-    }
-    let hi = (text_end as usize).min(img.len());
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + needle.len() <= hi {
-        if let Some(rel) = img[pos..hi].windows(needle.len()).position(|w| w == needle) {
-            let at = pos + rel;
-            if at.is_multiple_of(4) {
-                out.push(at as i64);
-                pos = at + 4;
-            } else {
-                pos = at + (4 - (at % 4));
-            }
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 fn locate_cflat_timing(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
     let text_end = module.text_end;
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
-    let fn_of = |addr: i64| -> Option<(i64, i64)> {
-        let i = starts.partition_point(|&s| s <= addr);
-        if i == 0 {
-            return None;
-        }
-        let s = starts[i - 1];
-        let e = *module.functions.get(&s)?;
-        (s <= addr && addr < e).then_some((s, e))
-    };
 
     // 1. PadController.UpdatePad -> unique wrapper `b UpdatePad` -> caller CFlatEngine.Update +0xac (`ldr x0,[x19,#0x50]`).
     let pad_tails = scan_words(
@@ -87,7 +52,7 @@ fn locate_cflat_timing(module: &mut Image) -> Result<(i64, Found), MatchError> {
         ],
     );
     let Some((pad_s, _)) = (pad_tails.len() == 1)
-        .then(|| fn_of(pad_tails[0]))
+        .then(|| module.fn_of(pad_tails[0]))
         .flatten()
     else {
         return Err(MatchError(format!(
@@ -115,7 +80,7 @@ fn locate_cflat_timing(module: &mut Image) -> Result<(i64, Found), MatchError> {
         let w = rd32(img, i * 4);
         if let Some((tgt, true)) = b_or_bl(w, pc)
             && pad_targets.contains(&tgt)
-            && let Some((u_s, _)) = fn_of(pc)
+            && let Some((u_s, _)) = module.fn_of(pc)
             && pc - 8 >= u_s
             && rd32(img, (pc - 8) as usize) == 0xf940_2a60
             && rd32(img, (pc - 4) as usize) == 0xaa1f_03e1
@@ -152,7 +117,7 @@ fn locate_cflat_timing(module: &mut Image) -> Result<(i64, Found), MatchError> {
         ],
     );
     let Some((late_s, _)) = (late_hits.len() == 1)
-        .then(|| fn_of(late_hits[0]))
+        .then(|| module.fn_of(late_hits[0]))
         .flatten()
     else {
         return Err(MatchError(format!(
@@ -180,7 +145,10 @@ fn locate_cflat_timing(module: &mut Image) -> Result<(i64, Found), MatchError> {
             0xb900_c808,
         ],
     );
-    let Some((tmu_s, tmu_e)) = (tmu_hits.len() == 1).then(|| fn_of(tmu_hits[0])).flatten() else {
+    let Some((tmu_s, tmu_e)) = (tmu_hits.len() == 1)
+        .then(|| module.fn_of(tmu_hits[0]))
+        .flatten()
+    else {
         return Err(MatchError(format!(
             "expected 1 Unity TimeManager frame update, found {}",
             tmu_hits.len()

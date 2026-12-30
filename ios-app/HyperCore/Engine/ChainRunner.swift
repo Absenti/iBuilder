@@ -20,6 +20,8 @@ final class ChainRunner: ObservableObject {
     @Published private(set) var stageCount = 0
     @Published private(set) var lastResult = ""
     @Published private(set) var lastRC: Int32?
+    /// Set when a build/re-assembly succeeded but could not be captured into its slot: surfaced as a visible notice.
+    @Published private(set) var slotNotKeptNotice: String?
     /// Why the last « Jouer » ended without a game on screen, in plain French (nil while it is under way, and when the game booted): the boot overlay shows it instead of its spinner.
     @Published private(set) var playFailure: String?
     /// The file name of the container the current (or last) build reads: the Library and the Build tab
@@ -137,6 +139,8 @@ final class ChainRunner: ObservableObject {
     private(set) var lastProgressText = ""
 
     private var stopping = false
+    /// `applyProgress` looked at the seed list of the game this build reads (once a build)
+    private var seedListAsked = false
     /// `quitPlay` cancelled the launch under way: `play` and `bootNow` look at it after each wait, the chain hears `ibuilder_request_stop`.
     private var playCancelled = false
     /// `gameapp_run_chain` was started for the launch under way: only the chain can end it from then on.
@@ -150,7 +154,6 @@ final class ChainRunner: ObservableObject {
     private var beatTask: Task<Void, Never>?
 
     var configURL: URL { Engine.documents.appendingPathComponent("gameapp.config") }
-    var statusURL: URL { Engine.documents.appendingPathComponent("gameapp.chain.log") }
 
     // MARK: - The config the chain reads
 
@@ -189,6 +192,13 @@ final class ChainRunner: ObservableObject {
             return primary.version
         }()
         return UpdateSelectionLogic.Candidate(path: url.path, name: url.lastPathComponent, metaVersion: ver, size: size, modifiedAt: mod)
+    }
+
+    /// The update of `titleID` inside the game's own file, as a candidate that names that file; nil when it holds none.
+    nonisolated static func embeddedUpdate(of titleID: String?, in container: URL?, metas: [PackageMeta]?) -> UpdateSelectionLogic.Candidate? {
+        guard let titleID = titleID?.uppercased(), let container, let metas,
+              let version = metas.filter({ $0.kind == .patch && $0.applicationHex.uppercased() == titleID }).map(\.version).max() else { return nil }
+        return updateCandidate(for: container, metaVersion: version, readMeta: false)
     }
 
     /// Selects the newest update for `titleId` across `passed` (e.g. an external bookmark or caller-chosen file)
@@ -267,7 +277,8 @@ final class ChainRunner: ObservableObject {
         // so a newer update (even a smaller `.nsz`) wins over an older one regardless of caller ordering.
         let effectiveID = dumpTid ?? named ?? metas.flatMap(PackageMetaLogic.primary)?.applicationHex
         let selected = isNsp ? Self.resolveNewestUpdate(for: effectiveID, container: container, passed: update) : nil
-        return (effectiveID, selected, metas)
+        // the update the game's own file holds, when it is newer than the separate one: `nsp_update=` names the file itself then, as stage 1 does when it is given no update
+        return (effectiveID, UpdateSelectionLogic.withEmbedded(separate: selected, container: Self.embeddedUpdate(of: effectiveID, in: container, metas: metas)), metas)
     }
 
     /// Mirrors `GameAppMain.ConfigText` of the reference app: same keys, same order, same paths.
@@ -282,6 +293,8 @@ final class ChainRunner: ObservableObject {
         let extract = docs.appendingPathComponent("extract")
         try? FileManager.default.createDirectory(at: extract, withIntermediateDirectories: true)
 
+        let host = HostStore.resolveHostPath()
+        let packedText = HostSurfaceProbe.rows(forHostAt: host)?.contains { $0.symbol == "dm_lib_pack_version" && $0.exported } ?? false
         var lines: [String] = [
             "extract_out=\(extract.path)",
             "exe_dir=\(extract.appendingPathComponent("ExeFS").path)",
@@ -289,7 +302,9 @@ final class ChainRunner: ObservableObject {
             "patched_dir=\(extract.appendingPathComponent("rewrite").path)",
             // the engine host the game is grafted onto: the bundled one, or the OTA one Réglages › Avancé › Moteur made active
             // (the core re-checks it against this app and falls back to the bundled one by itself: docs/HOST-OTA.md)
-            "host_dylib=\(HostStore.resolveHostPath())",
+            "host_dylib=\(host)",
+            // the text of the shader library is stored compressed for an engine that reads it, and written plain again for an older one
+            "shader_lib_pack=\(packedText ? 1 : 0)",
             // an exported IPA boots the game from its bundle (every installer signs Frameworks/)
             "framework_out=\(ExportedGame.isPlayer ? ExportedGame.frameworkURL.path : docs.appendingPathComponent("DmGameProbe.framework/DmGameProbe").path)",
             "profile=\(docs.appendingPathComponent("profile.tsv").path)",
@@ -299,18 +314,19 @@ final class ChainRunner: ObservableObject {
             // select, so toggling bindless never reuses a Metal binary built for the other emission.
             "shader_packs=\(docs.appendingPathComponent("shaders").appendingPathComponent(Engine.cacheDir(word: game?.flags ?? 0)).path)",
             "boot_seconds=0",
-            "boot_after_build=0",
             "keep_exefs=0",
-            "boot_floor_mib=2500",
         ]
         let info = buildInfo
         lines.append("app_build=\(info["app_build"] ?? "dev")")
+        lines.append("title_langs=\(Engine.titleLanguages)")
         // the app's framework id with the active host folded in: a game built with another host is rebuilt (assembled and signed again, shaders kept)
         lines.append("framework_id=\(HostStore.frameworkId(base: info["framework_id"] ?? "dev"))")
         lines.append("shader_chain=\(info["shader_chain"] ?? "")")
         // Réglages › Profils en ligne: may the profile stage ask seedds/nxnative for a game no bundled table knows
         // (docs/UPSTREAM-PROFILES.md)?  Off: no request; a profile already in Documents/profiles-cache still serves.
         lines.append("profile_upstream=\(UpstreamProfiles.enabled ? 1 : 0)")
+        // Réglages › Lecteurs de formats: whose packs the split may use for the files no reader of the app knows (docs/OTA-READERS.md).  No row without one.
+        if let readers = FormatReaders.configLine() { lines.append(readers) }
         lines.append("game=\(container?.lastPathComponent ?? "")")
         // the DLC attached on the game's page (Library/DLCSheet.swift), by the game's id: its title when it has been built, else the item's or the one in the file's name
         let dlcID = game?.id ?? titleId ?? container.flatMap { FolderScan.titleId(in: $0.lastPathComponent) }
@@ -328,9 +344,6 @@ final class ChainRunner: ObservableObject {
                 }
                 // each file is paired with the game by title id by stage 1 (docs/DLC.md); `|` separates them
                 if !dlc.isEmpty { lines.append("nsp_dlc=\(dlc)") }
-                if UserDefaults.standard.bool(forKey: "ibuilder.allowDamaged") {
-                    lines.append("allow_damaged=1")
-                }
             } else if key == "nup" {
                 // R9-H9: optional program index and update/base version selection for .nup containers
                 if let p = nupProgram ?? Engine.NupSelectionStore.program(for: dlcID) {
@@ -349,6 +362,10 @@ final class ChainRunner: ObservableObject {
                 lines.append("keys=\(Engine.keysURL.path)")
                 lines.append("nsp_dlc=\(dlc)")
             }
+            // « Tolérer les dumps endommagés »: a container's hashes, and the files of a .nup or a dump that are not what their names promise
+            if ["nsp", "nup", "dump"].contains(key), UserDefaults.standard.bool(forKey: "ibuilder.allowDamaged") {
+                lines.append("allow_damaged=1")
+            }
             // the player's own DLC images: put back in `aoc/` after stage 1 pruned it
             if ["nsp", "nup", "dump"].contains(key), let dlcID, !DLCStore.userImages(dlcID).isEmpty {
                 lines.append("aoc_dir=\(DLCStore.userImagesDir(dlcID).path)")
@@ -363,6 +380,17 @@ final class ChainRunner: ObservableObject {
             return nil
         }
         return configURL
+    }
+
+    /// `gameapp.config` before this run wrote its own.
+    private var configBefore: Data?
+    /// `profile.tsv` then: a run that ends without having written its own left the build before it paused.
+    private var profileBefore: Data?
+
+    /// The run ended before the chain read anything, or before it wrote its own `profile.tsv`: the files in Documents are still those of the build before it, a paused one maybe, and the config names that one again.
+    /// Left with this run's file, that pause went to this file's card, and deleting it took the other build's work.
+    private func putConfigBack() {
+        if let configBefore { try? configBefore.write(to: configURL, options: .atomic) } else { try? FileManager.default.removeItem(at: configURL) }
     }
 
     /// A small file the chain needs could not be written: in practice, a full disk.
@@ -382,6 +410,7 @@ final class ChainRunner: ObservableObject {
     static var startBlocker: String? {
         if PartialBuild.isDiscarding { return String(localized: "Écartement d'un build partiel en cours : réessaie dans un instant.") }
         if IPAExport.isExporting { return String(localized: "Un export IPA est en cours : attends sa fin avant de lancer un build.") }
+        if PipelinePrebuild.shared.running { return String(localized: "Préparation des pipelines en cours : attends sa fin ou arrête-la avant de lancer un build.") }
         return nil
     }
 
@@ -427,7 +456,9 @@ final class ChainRunner: ObservableObject {
         }
         lastStartParams = (game, container, update, external, titleId, externalUpdate, externalDLCs, nupProgram, nupVersion)
         let resolvedUpdate = update ?? externalUpdate.flatMap(resolve)
-        let resolvedDLCs = externalDLCs.compactMap(resolve)
+        let opened = externalDLCs.compactMap { ext in resolve(ext).map { (name: ext.containerName, url: $0) } }
+        externalDLCNames = opened.map(\.name)
+        let resolvedDLCs = opened.map(\.url)
         startInner(game: game, container: runURL, update: resolvedUpdate, titleId: titleId ?? external?.titleId, extraDLCs: resolvedDLCs, nupProgram: nupProgram, nupVersion: nupVersion)
         return true
     }
@@ -443,6 +474,8 @@ final class ChainRunner: ObservableObject {
     }
 
     private var heldScopes: [URL] = []
+    /// The DLCs opened in place that the last build could reach, by the name their card knows them by (`dlc.used`).
+    private var externalDLCNames: [String] = []
     private var lastStartParams: (game: GameEntry?, container: URL?, update: URL?, external: ExternalGame?, titleId: String?, externalUpdate: ExternalGame?, externalDLCs: [ExternalGame], nupProgram: Int?, nupVersion: UInt32?)?
     /// The flag word of the run being played, kept between `play()` and `bootNow()`.
     private var playWord: UInt32 = 0
@@ -545,6 +578,7 @@ final class ChainRunner: ObservableObject {
         startedAt = Date()
         endedAt = nil
         stageStarts = [:]
+        seedListAsked = false
         shaderPace.reset()
         lastProgressText = ""
         clearPendingLines()
@@ -556,6 +590,7 @@ final class ChainRunner: ObservableObject {
         stageCount = 0
         lastResult = ""
         lastRC = nil
+        slotNotKeptNotice = nil
         // `setenv` / `unsetenv` while another thread calls `getenv` is undefined behaviour, and the shader preparation's workers (Metal compiles, the core) read the environment:
         // they are stopped for real (cancelled and joined, not merely asked to pause) before the switches below are written.
         Task { @MainActor in
@@ -572,6 +607,7 @@ final class ChainRunner: ObservableObject {
                 self.finishCount += 1
                 RunJournal.app("construction refusée : la préparation des shaders ne s'est pas arrêtée en 2 minutes")
                 self.cleanupBuildResources(success: false)
+                self.lines = [self.lastResult]
                 self.running = false
                 return
             }
@@ -591,8 +627,7 @@ final class ChainRunner: ObservableObject {
         var buildOpts = ibuilder_build_options()
         buildOpts.struct_size = UInt32(MemoryLayout<ibuilder_build_options>.size)
         buildOpts.romfs_source = 1
-        buildOpts.build_gentle = gentleBg ? 1 : 0
-        buildOpts.build_gentle_live = 1
+        buildOpts.build_gentle_live = 1   // the build screen's switch acts on the build under way, both ways
         buildOpts.adaptive_thermal = (gentleBg || AppSettings.bool("adaptive_thermal", default: false)) ? 1 : 0
         switch AppSettings.resolveFastBootShaders() {
         case "seen": buildOpts.fast_boot = UInt8(IBUILDER_FAST_BOOT_SEEN)
@@ -617,13 +652,17 @@ final class ChainRunner: ObservableObject {
         // Host-consumed pre-launch env vars (DM_*/MTL_*): set here strictly before ibuilder_run_chain / boot,
         // after ShaderPrep has quiesced, and never mutated once a game is running.
         setAccelerators(word: game?.flags ?? 0, gameID: game?.id, consumePrecompile: false)
+        configBefore = try? Data(contentsOf: configURL)
+        profileBefore = try? Data(contentsOf: Engine.documents.appendingPathComponent("profile.tsv"))
         guard let config = writeConfig(game: game, container: container, update: effectiveUpdateURL, titleId: effectiveID, extraDLCs: extraDLCs,
                                        containerMetas: inputs.containerMetas, nupProgram: nupProgram, nupVersion: nupVersion) else {
+            RunJournal.app("construction refusée : gameapp.config n'a pas pu être écrit")
             stageText = String(localized: "arrêté")
             lastResult = Self.cannotWriteText
             lastRC = 1
             finishCount += 1
             cleanupBuildResources(success: false)
+            lines = [lastResult]
             running = false
             return
         }
@@ -631,6 +670,8 @@ final class ChainRunner: ObservableObject {
             lines.append("entrée : \(container.lastPathComponent) → \(Self.configKey(for: container).map { "\($0)=" } ?? "type inconnu")")
         }
         configPath = config.path
+        // what this build is given, noted once it has succeeded (`dlc.used`)
+        let takenDLC = UpdateSelectionLogic.BuiltDLCStamp.names(inConfig: (try? String(contentsOf: config, encoding: .utf8)) ?? "") + externalDLCNames
         // A build request supersedes any pending play request: the chain checks `gameapp.boot-only` before anything else, and a marker left
         // by a play that was killed (never consumed) made every build boot the old framework in the background instead (2026-12-10: "rebuild
         // Mario" and "build Hogwarts" both booted the 12-08 Mario framework). Same removal as `ResumeBuild`'s continuation.
@@ -652,7 +693,17 @@ final class ChainRunner: ObservableObject {
             },
             onResume: { [weak self] in
                 guard let self, !self.running, self.lastRC == 131, let p = self.lastStartParams else { return }
-                self.start(game: p.game, container: p.container, update: p.update, external: p.external, titleId: p.titleId, externalUpdate: p.externalUpdate, externalDLCs: p.externalDLCs, nupProgram: p.nupProgram, nupVersion: p.nupVersion)
+                let name = self.currentContainer ?? p.container?.lastPathComponent ?? p.external?.containerName
+                guard Shelf.missing([p.externalUpdate].compactMap { $0 } + p.externalDLCs).isEmpty else {
+                    RunJournal.app("reprise automatique impossible : mise à jour ou DLC externe introuvable")
+                    BackgroundBuild.shared.onAutoResumeFailed?(name, String(localized: "La mise à jour ou un DLC du jeu est introuvable"))
+                    return
+                }
+                let started = self.start(game: p.game, container: p.container, update: p.update, external: p.external, titleId: p.titleId, externalUpdate: p.externalUpdate, externalDLCs: p.externalDLCs, nupProgram: p.nupProgram, nupVersion: p.nupVersion)
+                if !started {
+                    RunJournal.app("reprise automatique refusée : la ligne de la file repasse en pause")
+                    BackgroundBuild.shared.onAutoResumeFailed?(name, String(localized: "en pause : reprends-le depuis l'onglet Build"))
+                }
             }
         )
         beatTask?.cancel()
@@ -694,6 +745,10 @@ final class ChainRunner: ObservableObject {
                     Task { @MainActor in self.appendLine(line) }
                 }
             }
+            // the game's seed list, which the app does not carry: stage 3 orders the shaders by it (« Essentiels » picks them with it).  Waited for a little, never required
+            if let mirrorTID, !nasStop.isSet {
+                await SeedLists.shared.beforeBuild(mirrorTID, stopped: { nasStop.isSet }) { self.appendLine($0) }
+            }
             // Pause / Annuler pressed before the chain starts: stop here.  The chain would first invalidate the game in Documents (its stamp,
             // extract, flat) and only then see the stop, so a rebuild cancelled at once used to cost the game that was playable.
             let early = self.stopWantedNow()
@@ -704,6 +759,13 @@ final class ChainRunner: ObservableObject {
                     self.lastRC = rc
                     self.pausedContainer = rc == 131 ? self.currentContainer : nil
                     if rc != 131 { self.lastStartParams = nil }
+                    // « Annuler » on a resume: the paused build's files are still there, and go as after the chain's own cancel (else it stayed paused, the
+                    // other games refused); so do the note and the continuation of a killed build it was resuming, even one that left no file paused
+                    if rc == 130, let gid = self.lastRunGameID, BuildSlots.pausedOwner() == gid {
+                        PartialBuild.discardAfterCancel(titleId: gid)
+                    }
+                    if rc == 130 { ResumeBuild.shared.cancelledBeforeStart(self.currentContainer) }
+                    self.putConfigBack()
                     self.finishCount += 1
                     self.lastResult = String(localized: "code \(rc)")
                     self.stageText = String(localized: "arrêté")
@@ -716,11 +778,13 @@ final class ChainRunner: ObservableObject {
             guard BuildSlots.captureBeforeBuild(of: mirrorTID) else {
                 await MainActor.run {
                     RunJournal.app("construction refusée : le jeu jouable dans Documents n'a pas pu être gardé, ce build l'aurait effacé")
+                    self.putConfigBack()
                     self.lastRC = 1
                     self.finishCount += 1
                     self.stageText = String(localized: "arrêté")
                     self.lastResult = String(localized: "Impossible de garder le jeu actuel avant d'en changer (place ou droits) : rien n'a été modifié.")
                     self.cleanupBuildResources(success: false)
+                    self.lines = [self.lastResult]
                     self.running = false
                 }
                 return
@@ -762,6 +826,8 @@ final class ChainRunner: ObservableObject {
                 let msg = "ibuilder_create a échoué (\(err)) : \(String(cString: m))"
                 let shown = String(localized: "ibuilder_create a échoué (\(err)) : \(String(cString: m))")
                 await MainActor.run {
+                    RunJournal.app("construction refusée : \(msg)")
+                    self.putConfigBack()
                     self.lines.append(msg)
                     self.lastResult = shown
                     self.lastRC = err != 0 ? err : 1
@@ -789,21 +855,27 @@ final class ChainRunner: ObservableObject {
             let statusText = String(cString: status)
             await MainActor.run {
                 let resolvedGid = (builtTid?.isEmpty == false ? builtTid : self.lastRunGameID)?.uppercased()
+                var postBuildName = ""
+                var postBuildSchedule: (@MainActor () -> Void)?
                 if rc == 0, let gid = resolvedGid, !gid.isEmpty {
                     self.lastRunGameID = gid
                     UpdateSelectionLogic.BuiltUpdateStamp.record(gameDir: Engine.gameDir(gid), update: selectedUpdate)
+                    UpdateSelectionLogic.BuiltDLCStamp.record(gameDir: Engine.gameDir(gid), names: takenDLC)
                     ShaderPrep.shared.invalidatePlans()
                     // the pack this build made or topped up goes to the user's NAS (opt-in; in the background, only when newer than the NAS's)
                     if !mirrorChain.isEmpty { ShaderPackSync.pushAfterBuild(titleID: gid, chain: mirrorChain, flags: mirrorFlags) }
                     let coldName = game?.name ?? self.currentContainer.map { Shelf.clean(URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent) } ?? gid
-                    Task { @MainActor in
-                        let plan = await ShaderPrep.shared.planNow(gid)
-                        if AppSettings.bool("auto_shader_prep", default: true), plan.total > 0 && !ShaderPrep.shared.isComplete(plan) {
-                            let scope = ShaderPrep.shared.defaultScope(plan)
-                            ShaderPrep.shared.enqueue(gid, name: coldName, scope: scope)
+                    postBuildName = coldName
+                    postBuildSchedule = {
+                        Task { @MainActor in
+                            let plan = await ShaderPrep.shared.planNow(gid)
+                            if AppSettings.bool("auto_shader_prep", default: true), plan.total > 0 && !ShaderPrep.shared.isComplete(plan) {
+                                let scope = ShaderPrep.shared.defaultScope(plan)
+                                ShaderPrep.shared.enqueue(gid, name: coldName, scope: scope)
+                            }
+                            // after the run started now, never instead of it: what it leaves is for the charger
+                            ShaderPrep.shared.scheduleColdChargerIfEnabled(gameID: gid, name: coldName)
                         }
-                        // after the run started now, never instead of it: what it leaves is for the charger
-                        ShaderPrep.shared.scheduleColdChargerIfEnabled(gameID: gid, name: coldName)
                     }
                 } else if rc == 0 {
                     ShaderPrep.shared.invalidatePlans()
@@ -811,6 +883,9 @@ final class ChainRunner: ObservableObject {
                 self.lastRC = rc
                 self.pausedContainer = (rc == 131 || rc == 75) ? self.currentContainer : nil
                 if rc != 131 && rc != 75 { self.lastStartParams = nil }
+                // ended while it read its file (damaged, no keys, paused there): the build paused in Documents is still another game's
+                if rc != 0, rc != 75, let owner = BuildSlots.pausedOwner(), owner != self.lastRunGameID,
+                   (try? Data(contentsOf: Engine.documents.appendingPathComponent("profile.tsv"))) == self.profileBefore { self.putConfigBack() }
                 // a cancelled build leaves nothing that looks paused (C-2.5)
                 if rc == 130 { PartialBuild.discardAfterCancel(titleId: self.lastRunGameID) }
                 self.finishCount += 1
@@ -821,6 +896,17 @@ final class ChainRunner: ObservableObject {
                 if !slotKept { self.noteSlotNotKept() }
                 self.running = false
                 self.cleanupBuildResources(success: rc == 0)
+                // Run optional post-build pipeline prebuild ONLY after the build is completely closed
+                // and the game is marked ready (an iOS kill mid-prebuild never fails the build).
+                if rc == 0, let gid = resolvedGid, !gid.isEmpty, let scheduleShaderPrep = postBuildSchedule {
+                    PipelinePrebuild.shared.startAfterBuild(
+                        titleID: gid,
+                        name: postBuildName,
+                        configURL: config,
+                        buildRC: rc,
+                        onFinished: scheduleShaderPrep
+                    )
+                }
             }
         }
     }
@@ -833,6 +919,10 @@ final class ChainRunner: ObservableObject {
     /// launch goes straight to a boot with no build before it, and a flag that only reached the
     /// engine during a build would do nothing on that path.
     func play(game: GameEntry? = nil) {
+        if PipelinePrebuildLogic.blocksPlayWhileRunning(prebuildRunning: PipelinePrebuild.shared.running) {
+            playFailure = String(localized: "Préparation des pipelines en cours : attends sa fin ou arrête-la avant de lancer un jeu.")
+            return
+        }
         guard !running else {
             // a build that waited for the same cool-down started first: said, instead of a game screen that turns for ever over a build
             if !lastRunWasPlay {
@@ -859,6 +949,8 @@ final class ChainRunner: ObservableObject {
         Engine.loadDirectKeys(reason: "jeu")
         let word = game?.flags ?? 0
         playWord = word
+        // a game built without its seed list: asked for behind the launch, which does not wait for it
+        if let id = game?.id { SeedLists.shared.atLaunch(id, flags: word) }
         // The two numbers the run is judged on, journalled while the game draws.
         PerfMeter.shared.start(metalFX: Engine.metalFXActive(word: word, gameID: game?.id), gameID: game?.id)
         // The boot draws into the layer the view registered; wait for it before the chain starts,
@@ -868,11 +960,10 @@ final class ChainRunner: ObservableObject {
             let attached = await GameLayerRegistry.attach()
             if self.playCancelled { self.endCancelledPlay(); return }   // its screen is closed: no surface is not a failure to report
             guard attached else {
-                PerfMeter.shared.stop()
-                self.stageText = String(localized: "surface Metal absente : le jeu n'a pas démarré")
-                self.lastResult = String(localized: "aucune couche à l'écran")
-                self.playFailure = String(localized: "Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu.")
-                self.running = false
+                self.refusePlay(
+                    String(localized: "Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu."),
+                    stage: String(localized: "surface Metal absente : le jeu n'a pas démarré"),
+                    result: String(localized: "aucune couche à l'écran"))
                 return
             }
             await self.bootNow()
@@ -932,15 +1023,13 @@ final class ChainRunner: ObservableObject {
     /// A game screen opens: it must not show the last launch's failure before `play` clears it.
     func forgetPlayFailure() { if playFailure != nil { playFailure = nil } }
 
-    /// Re-assembles and re-signs only the host framework (the extracted game, the NROs and the shaders are kept), with the engine host that is active now:
-    /// the config is written again first (the trusted OTA host and the framework id are resolved from `HostStore`), and the run is journalled and held like a build.
-    func reassembleHost(for titleID: String, onComplete: ((Int32) -> Void)? = nil) {
+    /// The state `reassembleHost` and `resignFramework` start from; false: something runs (or this is an exported game), and `onComplete` is told.
+    private func beginReassembly(of tid: String, stage: String, fraction: Double, onComplete: ((Int32) -> Void)?) -> Bool {
         guard !running, !ExportedGame.isPlayer else {
             onComplete?(1)
-            return
+            return false
         }
         onReassembleFinished = onComplete
-        let tid = titleID.uppercased()
         running = true
         lastRunWasReassembly = true
         lastRunWasPlay = false
@@ -949,29 +1038,40 @@ final class ChainRunner: ObservableObject {
         resetStopWanted()
         clearPendingLines()
         lines = []
-        stageText = String(localized: "préparation du jeu…")
-        stageFraction = 0.1
+        stageText = stage
+        stageFraction = fraction
         lastResult = ""
         lastRC = nil
+        slotNotKeptNotice = nil
         lastRunGameID = tid
         lastRunContainer = nil
+        return true
+    }
+
+    /// The shader preparation stopped and the game the one in Documents; false: it could not be, and the run is over (`failed`).
+    private func prepareReassembly(of tid: String, failed: String) async -> Bool {
+        var why: String?
+        if await !ShaderPrep.shared.quiesceForEnvironmentChange() {
+            why = String(localized: "la préparation des shaders ne s'est pas arrêtée à temps")
+        } else if case .failed(let reason) = await BuildSlots.ensureActive(titleID: tid) {
+            why = reason
+        }
+        if let why { finishReassemble(rc: 1, text: failed, result: why, extra: nil, ranJournal: false) }
+        return why == nil
+    }
+
+    /// Re-assembles and re-signs only the host framework (the extracted game, the NROs and the shaders are kept), with the engine host that is active now:
+    /// the config is written again first (the trusted OTA host and the framework id are resolved from `HostStore`), and the run is journalled and held like a build.
+    func reassembleHost(for titleID: String, onComplete: ((Int32) -> Void)? = nil) {
+        let tid = titleID.uppercased()
+        guard beginReassembly(of: tid, stage: String(localized: "préparation du jeu…"), fraction: 0.1, onComplete: onComplete) else { return }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         let docsPath = Engine.documents.path
         let bundlePath = Bundle.main.bundlePath
         Task { @MainActor in
-            guard await ShaderPrep.shared.quiesceForEnvironmentChange() else {
-                self.finishReassemble(rc: 1, text: String(localized: "échec réassemblage"),
-                                      result: String(localized: "la préparation des shaders ne s'est pas arrêtée à temps"),
-                                      extra: nil, ranJournal: false)
-                return
-            }
+            guard await self.prepareReassembly(of: tid, failed: String(localized: "échec réassemblage")) else { return }
             Task.detached(priority: .userInitiated) {
                 let ctxAny = UnsafeMutableRawPointer(ctx)
-                // the game must be the one in Documents (off the main thread: a swap of clones)
-                if case .failed(let why) = BuildSlots.activate(titleID: tid) {
-                    await MainActor.run { self.finishReassemble(rc: 1, text: String(localized: "échec réassemblage"), result: why, extra: nil, ranJournal: false) }
-                    return
-                }
                 let written: String? = await MainActor.run {
                     let game = GameEntry(id: tid, name: tid, icon: nil, built: true, flags: Engine.flags(titleId: tid))
                     guard let path = self.writeConfig(game: game, container: nil)?.path else {
@@ -1000,7 +1100,7 @@ final class ChainRunner: ObservableObject {
                         opts.sign_adhoc = gameapp_sign_adhoc
                         opts.spirv_cross = gameapp_spirv_cross
                         opts.glslang = gameapp_glslang
-                        opts.xlate = ShaderBridge.shared.toolPointer
+                        // no translator: nothing here translates a shader, and to open it takes 512 MB of addresses from the game « Jouer » starts right after (`Shelf.renewOldEngine`)
                         opts.flags = gameapp_gpu_bc_textures() == 0 ? UInt32(IBUILDER_FLAG_GPU_NO_BC) : 0
                         return ibuilder_create(&opts, &err)
                     }
@@ -1041,6 +1141,7 @@ final class ChainRunner: ObservableObject {
     private func noteSlotNotKept() {
         let note = String(localized: "Jeu construit, mais son emplacement n'a pas été enregistré (voir le log) : le prochain build l'effacera.")
         lastResult = note
+        slotNotKeptNotice = note
         lines.append(note)
     }
 
@@ -1080,41 +1181,12 @@ final class ChainRunner: ObservableObject {
     /// without reassembling the engine host or touching modules/shaders. Signs a staged copy first and swaps atomically so
     /// a failure leaves the previous framework intact.
     func resignFramework(for titleID: String, onComplete: ((Int32) -> Void)? = nil) {
-        guard !running, !ExportedGame.isPlayer else {
-            onComplete?(1)
-            return
-        }
-        onReassembleFinished = onComplete
         let tid = titleID.uppercased()
-        running = true
-        lastRunWasReassembly = true
-        lastRunWasPlay = false
-        stopping = false
-        stopRequest = 0
-        resetStopWanted()
-        clearPendingLines()
-        lines = []
-        stageText = String(localized: "re-signature du jeu…")
-        stageFraction = 0.2
-        lastResult = ""
-        lastRC = nil
-        lastRunGameID = tid
-        lastRunContainer = nil
+        guard beginReassembly(of: tid, stage: String(localized: "re-signature du jeu…"), fraction: 0.2, onComplete: onComplete) else { return }
         let docsURL = Engine.documents
         Task { @MainActor in
-            guard await ShaderPrep.shared.quiesceForEnvironmentChange() else {
-                self.finishReassemble(rc: 1, text: String(localized: "échec re-signature"),
-                                      result: String(localized: "la préparation des shaders ne s'est pas arrêtée à temps"),
-                                      extra: nil, ranJournal: false)
-                return
-            }
+            guard await self.prepareReassembly(of: tid, failed: String(localized: "échec re-signature")) else { return }
             Task.detached(priority: .userInitiated) {
-                if case .failed(let why) = BuildSlots.activate(titleID: tid) {
-                    await MainActor.run {
-                        self.finishReassemble(rc: 1, text: String(localized: "échec re-signature"), result: why, extra: nil, ranJournal: false)
-                    }
-                    return
-                }
                 await MainActor.run {
                     RunJournal.begin(game: nil)
                     self.session.hold("re-signature")   // released by finishReassemble(ranJournal: true): never before the activation, whose failure ends with ranJournal false
@@ -1192,8 +1264,7 @@ final class ChainRunner: ObservableObject {
                 try? fm.removeItem(at: stagingRoot)
                 let stampURL = docsURL.appendingPathComponent("gameapp.framework")
                 if let stamp = try? String(contentsOf: stampURL, encoding: .utf8),
-                   FrameworkCheck.isExportOnly(stamp) {
-                    let updated = FrameworkCheck.removingExportOnlySignature(stamp)
+                   case let updated = FrameworkCheck.removingAdHocSignature(stamp), updated != stamp {
                     try? updated.write(to: stampURL, atomically: true, encoding: .utf8)
                 }
                 let slotKept = BuildSlots.captureAfterBuild()
@@ -1215,6 +1286,7 @@ final class ChainRunner: ObservableObject {
         case 15: return String(localized: "l'écran était verrouillé, le certificat est illisible : déverrouille et réessaie")
         case 20: return String(localized: "zsign a refusé la signature (certificat invalide ou expiré)")
         case 21: return String(localized: "re-signature annulée")
+        case 22: return String(localized: "plus assez de place sur l'appareil : libère de l'espace et réessaie")
         default: return String(localized: "code \(rc)")
         }
     }
@@ -1257,16 +1329,18 @@ final class ChainRunner: ObservableObject {
         }
     }
 
-    /// HDR (on unless the player turned it off) and the shape of the picture for the window the game is in (an iPad's 4:3, a TV's 16:9): `env.txt` and the switches already
-    /// decided win.
+    /// HDR (on unless the player turned it off), the shape of the picture for the window the game is in (an iPad's 4:3, a TV's 16:9) and the controller choices of « Accessibilité »:
+    /// `env.txt` and the switches already decided win.
     private func playDefaults(gameID: String?, taken: Set<String>) -> [(String, String)] {
         guard let gid = gameID, !gid.isEmpty else { return [] }
         let perGameEnv = EnvFile.read(at: Engine.gameDir(gid).appendingPathComponent("env.txt"))
         let named = taken
             .union(EnvFile.read().map(\.name))
             .union(perGameEnv.map(\.name))
-        let window = (GameLayerRegistry.layer?.delegate as? UIView)?.window?.bounds.size ?? UIScreen.main.bounds.size
-        return GameSettingsFile.playDefaults(gid, window: window).filter { !named.contains($0.0) }
+        let shown = (GameLayerRegistry.layer?.delegate as? UIView)?.window
+        let window = shown?.bounds.size ?? UIScreen.main.bounds.size, edges = shown?.safeAreaInsets ?? .zero
+        let defaults = GameSettingsFile.playDefaults(gid, window: window, inset: max(edges.top, edges.left, edges.right)) + AccessibilityLogic.engineEnv(AccessibilityCard.loadPrefs())
+        return defaults.filter { !named.contains($0.0) }
     }
 
     /// The config the last build wrote, brought to this app and to the game being played before the boot reads it (`PlayConfigLogic`): the app's identity and chain (an app
@@ -1286,18 +1360,27 @@ final class ChainRunner: ObservableObject {
         RunJournal.app("gameapp.config : l'identité de l'app et le dossier des shaders du jeu sont mis à jour pour ce lancement")
     }
 
+    private func refusePlay(_ text: String, stage: String = String(localized: "arrêté"), result: String? = nil, rc: Int32? = nil, journal: String? = nil) {
+        PerfMeter.shared.stop()
+        if let journal { RunJournal.app(journal) }
+        stageText = stage
+        lastResult = result ?? text
+        if let rc { lastRC = rc }
+        playFailure = text
+        running = false
+    }
+
     private func bootNow() async {
         // the engine's switches are written below: no shader-preparation worker may be reading the environment meanwhile
         let quiet = await ShaderPrep.shared.quiesceForEnvironmentChange()
         // the last wait before the chain: nothing was written for this launch yet
         if playCancelled { endCancelledPlay(); return }
         guard quiet else {
-            PerfMeter.shared.stop()
-            stageText = String(localized: "la préparation des shaders ne s'arrête pas : réessaie dans un instant")
-            lastResult = String(localized: "la préparation des shaders n'a pas pu être arrêtée à temps")
-            RunJournal.app("démarrage refusé : la préparation des shaders ne s'est pas arrêtée en 2 minutes")
-            playFailure = String(localized: "La préparation des shaders ne s'arrête pas : ferme cet écran et réessaie dans un instant.")
-            running = false
+            refusePlay(
+                String(localized: "La préparation des shaders ne s'arrête pas : ferme cet écran et réessaie dans un instant."),
+                stage: String(localized: "la préparation des shaders ne s'arrête pas : réessaie dans un instant"),
+                result: String(localized: "la préparation des shaders n'a pas pu être arrêtée à temps"),
+                journal: "démarrage refusé : la préparation des shaders ne s'est pas arrêtée en 2 minutes")
             return
         }
         // a save being restored or imported (off the main thread) is in place before the engine opens it
@@ -1309,12 +1392,7 @@ final class ChainRunner: ObservableObject {
         // Before the switches: a refused launch leaves nothing in the environment
         if !ExportedGame.isPlayer, let tid = lastRunGameID,
            let why = ProgramSwitch.takePendingBlocker(titleID: tid, collectionName: playGame?.name, documentsDir: Engine.documents, activeOwner: BuildSlots.owner()) {
-            PerfMeter.shared.stop()
-            RunJournal.app("démarrage refusé (\(tid)) : \(why)")
-            stageText = String(localized: "arrêté")
-            lastResult = why
-            playFailure = why
-            running = false
+            refusePlay(why, journal: "démarrage refusé (\(tid)) : \(why)")
             return
         }
         // After the reset above: the run log must open on the switches, never on a stale list.
@@ -1322,7 +1400,7 @@ final class ChainRunner: ObservableObject {
         let willBoot = !Engine.engineSpentInProcess
             && Self.nothingToBoot(frameworkBuilt: frameworkBuilt, hasConfig: ExportedGame.isPlayer || FileManager.default.fileExists(atPath: configURL.path)) == nil
         setAccelerators(word: playWord, gameID: lastRunGameID, consumePrecompile: willBoot)
-        for (name, value) in CloudSavesBookmark.launchEnvironment(externalSaveSyncPresent: getenv("DM_SAVE_SYNC") != nil, titleID: lastRunGameID, consumeOneShot: false) {
+        for (name, value) in CloudSavesBookmark.launchEnvironment(externalSaveSyncPresent: getenv("DM_SAVE_SYNC") != nil, titleID: lastRunGameID) {
             if let value { setenv(name, value, 1) } else { unsetenv(name) }
         }
         for (name, value) in InGameMenuLocalization.environmentPairs() {
@@ -1356,29 +1434,24 @@ final class ChainRunner: ObservableObject {
         // the loaded host, its state included), so the player is told to reopen the app instead of a boot the core refuses — before the flag doctor
         // counts this boot as one of its tests.
         if Engine.engineSpentInProcess {
-            PerfMeter.shared.stop()
             if !ExportedGame.isPlayer, let tid = lastRunGameID, !tid.isEmpty {
                 _ = RelaunchGuardStore.arm(titleID: tid, reason: "relaunch", documentsDir: Engine.documents)
                 RunJournal.app("démarrage différé : marqueur de relance posé pour \(tid) (moteur déjà utilisé dans cette session)")
             } else {
                 RunJournal.app("démarrage refusé : un jeu a déjà tourné dans cette session (moteur arrêté dans l'app)")
             }
-            stageText = String(localized: "arrêté")
-            lastResult = Self.reopenToPlayText
-            lastRC = nil
-            playFailure = Self.reopenToPlayText
-            running = false
+            refusePlay(Self.reopenToPlayText)
+            return
+        }
+        // Signed under JIT and opened without it (a relaunch loses it): the core refuses it with « rien à lancer », said here for what it is.
+        if !ExportedGame.isPlayer, let tid = lastRunGameID, FrameworkCheck.needsJIT(titleID: tid) {
+            let why = FrameworkCheck.needsJITReason(hasIdentity: gameapp_identity_status(nil) == 1)
+            refusePlay(why, journal: "démarrage refusé (\(tid)) : le jeu est signé sous JIT et le JIT n'est pas actif")
             return
         }
         // The game must be where the boot will look for it: otherwise this launch has nothing to boot, and saying so now beats a chain that fails behind a spinner.
         if let why = Self.nothingToBoot(frameworkBuilt: frameworkBuilt, hasConfig: ExportedGame.isPlayer || FileManager.default.fileExists(atPath: configURL.path)) {
-            PerfMeter.shared.stop()
-            RunJournal.app("démarrage refusé : \(why.journal)")
-            stageText = String(localized: "arrêté")
-            lastResult = why.text
-            lastRC = 3
-            playFailure = why.text
-            running = false
+            refusePlay(why.text, rc: 3, journal: "démarrage refusé : \(why.journal)")
             return
         }
         if ShaderBridge.frameworkPresent {   // an app exported before December 23, 2026 has no translator
@@ -1395,13 +1468,7 @@ final class ChainRunner: ObservableObject {
                 to: Engine.documents.appendingPathComponent("gameapp.boot-only"),
                 atomically: true, encoding: .utf8)
         } catch {
-            PerfMeter.shared.stop()
-            RunJournal.app("démarrage refusé : gameapp.boot-only n'a pas pu être écrit (\(error.localizedDescription))")
-            stageText = String(localized: "arrêté")
-            lastResult = Self.cannotWriteText
-            lastRC = 3
-            playFailure = Self.cannotWriteText
-            running = false
+            refusePlay(Self.cannotWriteText, rc: 3, journal: "démarrage refusé : gameapp.boot-only n'a pas pu être écrit (\(error.localizedDescription))")
             return
         }
         // what this launch uses up from here on, given back if the core refuses it after all
@@ -1427,6 +1494,7 @@ final class ChainRunner: ObservableObject {
             // program.bin as it is before the boot: only a file the game (re)writes during the run is a program switch
             let programRecordBefore = ProgramSwitch.stamp(documentsDir: Engine.documents)
             let rc = gameapp_run_chain()
+            let sandboxBlocked = !ExportedGame.isPlayer && rc != 0 && ProfileFixRules.sandboxBlockedMmap(chainLog: RunJournal.tailText(RunJournal.chainLog))
             await MainActor.run {
                 // the chain came back, so this process was not killed: the marker goes even on a path of the chain that left it
                 if RunJournal.running { RunJournal.finish() }
@@ -1494,7 +1562,7 @@ final class ChainRunner: ObservableObject {
                     : programBlocked != nil ? programBlocked
                     : quitByPlayer ? nil
                     : reloadRefused ? Self.reopenToPlayText
-                    : Self.bootFailureText(rc: rc)
+                    : Self.bootFailureText(rc: rc, sandboxBlocked: sandboxBlocked)
                 self.running = false
                 // a choice in the collection's menu says nothing of the flag doctor's test (if this boot was one): it is given back, or its card would wait for
                 // ever on « Essai en cours » with the test's time limit left in the config
@@ -1522,7 +1590,7 @@ final class ChainRunner: ObservableObject {
     }
 
     /// What the player is told when the chain's run ended without a game (`gameapp_run_chain` returned `rc`; the library's own codes, `IBUILDER_RC_*`).
-    nonisolated static func bootFailureText(rc: Int32) -> String {
+    nonisolated static func bootFailureText(rc: Int32, sandboxBlocked: Bool = false) -> String {
         if ExportedGame.isPlayer {
             switch rc {
             case 3, 5: return exportedGameMissingText
@@ -1532,14 +1600,17 @@ final class ChainRunner: ObservableObject {
             default: return String(localized: "Le jeu n'a pas pu démarrer (code \(rc)) : réexporte-le depuis iBuilderNX si cela se répète.")
             }
         }
+        if sandboxBlocked {
+            return String(localized: "Ce certificat ne permet pas de jouer dans l'app : exporte ce jeu en IPA depuis sa fiche.")
+        }
         switch rc {
         case 3: return String(localized: "Le jeu construit est introuvable : relance un build.")
-        case 4: return String(localized: "Ce jeu n'a pas de bibliothèque de shaders : prépare les shaders, puis relance le jeu.")
+        case 4: return String(localized: "La bibliothèque de shaders de ce jeu manque : reconstruis le jeu, puis relance-le.")
         case 5: return String(localized: "Le build n'a pas produit de jeu jouable : relance un build.")
         case 2: return String(localized: "Le moteur n'a pas pu démarrer : relance le jeu, ou un build si cela continue.")
         case 130, 131: return String(localized: "Le démarrage a été interrompu.")
         case 0: return String(localized: "Le jeu s'est arrêté avant d'afficher une image.")
-        default: return String(localized: "Le jeu n'a pas pu démarrer (code \(rc)) : relance un build si cela se répète.")
+        default: return String(localized: "Le jeu n'a pas pu démarrer (code \(rc)) : ouvre sa fiche pour voir la cause.")
         }
     }
 
@@ -1598,6 +1669,7 @@ final class ChainRunner: ObservableObject {
         let want = cancel ? 2 : 1
         guard running, want > stopRequest else { return }
         stopping = true
+        BackgroundBuild.shared.playerStopped()
         preChainStop?.set()
         stopRequest = Int(ibuilder_request_stop(Int32(want)))
         logLock.lock()
@@ -1612,7 +1684,7 @@ final class ChainRunner: ObservableObject {
         let text = line.trimmingCharacters(in: .newlines)
         guard !text.isEmpty else { return }
         print("[chain] \(text)")
-        let said = Self.profileSourceLine(text)
+        let said = Self.profileSourceLine(text) ?? FormatReadersLogic.logLine(text)
         var scheduleFlush = false
         logLock.lock()
         pendingLines.append(text)
@@ -1695,6 +1767,11 @@ final class ChainRunner: ObservableObject {
 
     private func applyProgress(k: Int, n: Int, text: String, fraction: Double) {
         if k > 0, stageStarts[k] == nil { stageStarts[k] = Date() }
+        // stage 1 has read the game's files: a file whose name and headers said no title id has one now, and its list still comes before the shaders
+        if k >= 2, !seedListAsked, buildRunning {
+            seedListAsked = true
+            if lastRunGameID == nil, let tid = StorageOptimizer.extractionTitle(in: Engine.documents) { SeedLists.shared.inBackground(tid, going: "le build continue") }
+        }
         stageIndex = k
         stageCount = n
         stageText = text

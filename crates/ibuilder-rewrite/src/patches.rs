@@ -132,6 +132,20 @@ pub fn alias_cuts_for(build_id: &str) -> &'static [i64] {
         .unwrap_or(&[])
 }
 
+/// The name the SDK-wide and engine-wide rules of a module are filed under (`SDK_KEY` of `patch_nso.py`): some games ship nnSdk as a `subsdk<N>` and no `sdk`
+/// (Hogwarts Legacy Switch 2), and its rules are the same ones. Only a subsdk that names itself nnSdk counts: the others hold other components.
+pub fn sdk_key<'a>(module: &'a str, img: &[u8]) -> &'a str {
+    let subsdk = module
+        .strip_prefix("subsdk")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let nnsdk: [&[u8]; 2] = [b"NintendoSDK_nnSdk-", b"NintendoSdk_nnSdk-"];
+    if subsdk && nnsdk.iter().any(|m| memchr::memmem::find(img, m).is_some()) {
+        "sdk"
+    } else {
+        module
+    }
+}
+
 /// SDK-wide and engine-wide MATCH_STUBS (sdk_patches.py / engine_patches.py, `SDK_MATCH_STUBS` of `patch_nso.py`) of a module name, in file order: (file, rules)
 pub fn shared_match_stub_rules(module: &str) -> Vec<(&'static str, &'static [MatchRule])> {
     tables::MATCH_STUBS
@@ -213,8 +227,24 @@ const EXTRA_SDK_MATCH_CUTS: &[(&str, &[Rule])] = &[(
 
 type ProfileRules = (&'static str, &'static [(&'static str, &'static [Rule])]);
 
-/// iBuilderNX-only per-game MATCH_CUTS (none at present; engine-wide ones go in `EXTRA_SDK_MATCH_CUTS`).
-const EXTRA_PROFILE_MATCH_CUTS: &[ProfileRules] = &[];
+/// iBuilderNX-only per-game MATCH_CUTS (engine-wide ones go in `EXTRA_SDK_MATCH_CUTS`).
+const EXTRA_PROFILE_MATCH_CUTS: &[ProfileRules] = &[(
+    // Atelier Lydie & Suelle, original edition: the DX edition's boot banner deadlock (upstream 8a723e70f). DX has it in the generated tables.
+    "0100512005AD2000",
+    &[(
+        "main",
+        &[Rule {
+            name: "Atelier Lydie & Suelle boot system-load banner deadlock",
+            multi: false,
+            functions: &[],
+            alias_only: false,
+            fps_60: false,
+            dynamic: Some(DynamicRule::Located {
+                locate: ("_locate_boot_sysload_hold", "08091cbbe22153cb"),
+            }),
+        }],
+    )],
+)];
 
 /// A game profile's MATCH_CUTS for a module
 pub fn profile_match_cuts(profile: &str, module: &str) -> Vec<Rule> {

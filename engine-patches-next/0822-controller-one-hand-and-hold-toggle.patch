@@ -1,0 +1,159 @@
+# iBuilderNX (Claude) 2026-12-24: the app's « Mode une main » and « Appui maintenu → interrupteur » reach the game: DM_PAD_ONE_HAND and DM_PAD_HOLD_TOGGLE on iOS controllers
+diff --git a/dm/host/input_map.h b/dm/host/input_map.h
+--- a/dm/host/input_map.h
++++ b/dm/host/input_map.h
+@@ -218,3 +218,25 @@ static inline int pad_map_is_default(const pad_map *m) {
+     for (int b = 0; b < IM_BUTTONS; b++) if (m->to[b] != b) return 0;
+     return m->to[IM_PAD_GL] < 0 && m->to[IM_PAD_GR] < 0;
+ }
++
++// iBuilderNX (0822): two aids for a player who holds a controller with one hand or cannot keep a button down, on top of the button map: what the game receives, on every controller.
++// DM_PAD_ONE_HAND=left: ZL sends R, so the left hand has L and R; =right: ZR sends L. DM_PAD_HOLD_TOGGLE=<button>,... (names above): one press keeps the button down until the next one.
++typedef struct { uint64_t toggle; int hand; } pad_assist;            // the choices: fixed for the run; hand -1 left, 1 right, 0 off
++typedef struct { uint64_t down, on; } pad_assist_state;              // one per controller: the toggle buttons held at its last report, and those kept down
++
++static inline void pad_assist_parse(pad_assist *a, const char *hand, const char *toggle) {
++    a->hand = !hand ? 0 : !strcasecmp(hand, "left") ? -1 : !strcasecmp(hand, "right") ? 1 : 0; a->toggle = 0;
++    for (const char *p = toggle; p && *p; ) {
++        const char *end = strchr(p, ','); size_t n = end ? (size_t)(end - p) : strlen(p);
++        int f = im_name(p, n); if (f >= 0 && f < IM_BUTTONS) a->toggle |= 1ull << f;
++        p = end ? end + 1 : NULL;
++    }
++}
++static inline int pad_assist_on(const pad_assist *a) { return a->hand || a->toggle; }
++static inline uint64_t pad_assist_apply(const pad_assist *a, pad_assist_state *s, uint64_t m) {
++    if (a->hand < 0 && (m & DM_BTN_ZL)) m = (m & ~(uint64_t)DM_BTN_ZL) | DM_BTN_R;
++    if (a->hand > 0 && (m & DM_BTN_ZR)) m = (m & ~(uint64_t)DM_BTN_ZR) | DM_BTN_L;
++    uint64_t t = m & a->toggle;
++    s->on ^= t & ~s->down; s->down = t;
++    return (m & ~a->toggle) | s->on;
++}
+diff --git a/dm/host/tests/t_input_map.c b/dm/host/tests/t_input_map.c
+--- a/dm/host/tests/t_input_map.c
++++ b/dm/host/tests/t_input_map.c
+@@ -150,6 +150,23 @@ int main(void) {
+     CHECK(!input_map_valid("", 0) && !input_map_valid("", 1) && !input_map_valid(NULL, 0) && !input_map_valid(NULL, 1), "empty and NULL invalid");
+     CHECK(!input_map_valid(",", 0) && !input_map_valid("A=40,,B=38", 0) && !input_map_valid(",A=40", 0), "empty entries invalid");
+ 
++    // 0822: one hand, and a press that stays
++    { pad_assist a; pad_assist_state st = {0};
++      pad_assist_parse(&a, NULL, NULL);
++      CHECK(!pad_assist_on(&a) && pad_assist_apply(&a, &st, DM_BTN_ZL | DM_BTN_A) == (DM_BTN_ZL | DM_BTN_A), "assist off: every button as it is");
++      pad_assist_parse(&a, "left", "");
++      CHECK(pad_assist_on(&a) && pad_assist_apply(&a, &st, DM_BTN_ZL) == DM_BTN_R && pad_assist_apply(&a, &st, DM_BTN_L | DM_BTN_ZL) == (DM_BTN_L | DM_BTN_R) && pad_assist_apply(&a, &st, DM_BTN_ZR) == DM_BTN_ZR, "left hand: ZL sends R");
++      pad_assist_parse(&a, "Right", NULL);
++      CHECK(pad_assist_apply(&a, &st, DM_BTN_ZR) == DM_BTN_L && pad_assist_apply(&a, &st, DM_BTN_ZL) == DM_BTN_ZL, "right hand: ZR sends L");
++      pad_assist_parse(&a, "none", "ZL,a,LUp,Shake,Q,,");
++      CHECK(!a.hand && a.toggle == (DM_BTN_ZL | DM_BTN_A), "toggle: the 16 buttons only, any case, unknown names left out");
++      st = (pad_assist_state){0};
++      CHECK(pad_assist_apply(&a, &st, DM_BTN_ZL) == DM_BTN_ZL && pad_assist_apply(&a, &st, 0) == DM_BTN_ZL && pad_assist_apply(&a, &st, DM_BTN_B) == (DM_BTN_ZL | DM_BTN_B), "one press keeps ZL down");
++      CHECK(pad_assist_apply(&a, &st, DM_BTN_ZL) == 0 && pad_assist_apply(&a, &st, DM_BTN_ZL | DM_BTN_B) == DM_BTN_B && pad_assist_apply(&a, &st, 0) == 0, "the next one lets it go, once however long it is held");
++      CHECK(pad_assist_apply(&a, &st, DM_BTN_ZL | DM_BTN_A) == (DM_BTN_ZL | DM_BTN_A) && pad_assist_apply(&a, &st, DM_BTN_A) == (DM_BTN_ZL | DM_BTN_A) && pad_assist_apply(&a, &st, 0) == (DM_BTN_ZL | DM_BTN_A), "two of them, each its own");
++      pad_assist_parse(&a, "left", "R"); st = (pad_assist_state){0};
++      CHECK(pad_assist_apply(&a, &st, DM_BTN_ZL) == DM_BTN_R && pad_assist_apply(&a, &st, 0) == DM_BTN_R, "both: the toggle follows what the button sends"); }
++
+     printf("input map: %d checks, %d failed\n", checks, fails);
+     return fails != 0;
+ }
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1350,6 +1350,19 @@ - (void)windowResignedKey:(NSNotification *)note {
+ // with the touch gamepad; a one-player game that supports only No1 / Handheld still sees every controller as player 1 (hle_hid.c). Each player has its controller's rumble and
+ // gyro; the phone's gyro is player 1's. With DM_PAD_MERGE=1 every controller is player 1, as before (the last one moved wins). With DM_PAD_PRESS_TO_JOIN=1 a controller is
+ // no player until one of its buttons is pressed, then it is the lowest player free (pad_slot_take_lowest), as on the Mac: the players choose their order
++// iBuilderNX (0822): DM_PAD_ONE_HAND and DM_PAD_HOLD_TOGGLE (input_map.h), the last step before the game. The state is the controller's own: with DM_PAD_MERGE two of them report as player 1.
++// Main queue, as every report
++static pad_assist g_assist; static struct { const void *owner; pad_assist_state st; } g_assist_of[16];
++static uint64_t pad_assist_for(const void *owner, uint64_t m) {
++    if (!pad_assist_on(&g_assist)) return m;
++    int at = -1;
++    for (int i = 0; i < 16; i++) { if (g_assist_of[i].owner == owner) { at = i; break; } if (at < 0 && !g_assist_of[i].owner) at = i; }
++    if (at < 0) return m;
++    g_assist_of[at].owner = owner;
++    return pad_assist_apply(&g_assist, &g_assist_of[at].st, m);
++}
++// What a controller kept down is let go: it left (gone), or nothing may stay pressed (NULL: every one)
++static void pad_assist_forget(const void *gone) { for (int i = 0; i < 16; i++) if (!gone || g_assist_of[i].owner == gone) memset(&g_assist_of[i], 0, sizeof g_assist_of[i]); }
+ static pad_slots g_slots;
+ static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps and Switch 2 GL / GR back buttons
+ static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
+@@ -1379,7 +1392,7 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
+     int32_t st[4];
+     stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+     stick_deadzone_stick_f(rx, ry, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
+-    dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
++    dm_pad_set_player(p, pad_assist_for((__bridge const void *)c, m), st[0], st[1], st[2], st[3]);
+ }
+ // iOS presents a lone Joy-Con sideways through live input, with no extended gamepad (#2971).
+ // Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping.
+@@ -1458,6 +1471,7 @@ static BOOL pad_listen(GCController *c) {
+     return YES;
+ }
+ static void pad_unlisten(GCController *c) {
++    pad_assist_forget((__bridge const void *)c);
+     if (c.extendedGamepad) {
+         c.extendedGamepad.valueChangedHandler = nil;
+         c.extendedGamepad.buttonHome.pressedChangedHandler = nil;
+@@ -1486,6 +1500,8 @@ static void pads_start(void) {
+     e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
+     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : "each controller is a player of its own, the touch gamepad plays with player 1");
+     if (g_press_to_join) LOG("front end: a controller becomes a player at its first button press, the lowest player free (DM_PAD_PRESS_TO_JOIN)");
++    pad_assist_parse(&g_assist, getenv("DM_PAD_ONE_HAND"), getenv("DM_PAD_HOLD_TOGGLE"));
++    if (pad_assist_on(&g_assist)) LOG("front end: controllers: %s, buttons kept down by one press %#llx (DM_PAD_ONE_HAND, DM_PAD_HOLD_TOGGLE)", g_assist.hand < 0 ? "left hand (ZL sends R)" : g_assist.hand > 0 ? "right hand (ZR sends L)" : "both hands", (unsigned long long)g_assist.toggle);
+     if (dm_pad_letters()) LOG("front end: non-Nintendo face buttons mapped by Xbox letters (DM_PAD_LETTERS)");
+     { int dzl = stick_deadzone_env(0), dzr = stick_deadzone_env(1);
+       if (dzl >= 0 || dzr >= 0) LOG("front end: controller stick deadzone override: L=%d%% R=%d%% (-1 keeps backend default)", dzl, dzr); }
+@@ -1550,6 +1566,7 @@ static BOOL pads_slotted(GCController *gone) {
+ }
+ // Nothing the controllers pressed stays pressed (resign active, user picker, controller prompt open); main queue
+ static void pads_release(void) {
++    pad_assist_forget(NULL);
+     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
+     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int p = s2pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
+@@ -1731,7 +1748,7 @@ static void s2pad_read(s2_pad *d) {
+     }
+     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
+     if (m) merge_rumble_to_s2(1);
+-    if (g_merge) dm_pad_set(m, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
++    uint64_t am = pad_assist_for(d, m); if (g_merge) dm_pad_set(am, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, am, st[0], st[1], st[2], st[3]);
+ }
+ static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its first button press); 0: no free player (pad_switch2_apple.h)
+     if (g_press_to_join && !g_merge) { LOG("controller '%s' (Bluetooth) connected: press a button to play (DM_PAD_PRESS_TO_JOIN)", d->name); [g_view padsChanged:nil]; cp_poll(); return 1; }
+@@ -1744,6 +1761,7 @@ static void s2pad_read(s2_pad *d) {
+     return 1;
+ }
+ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
++    pad_assist_forget(d);
+     g_s2_cap_held = s2_capture_down();
+     if (g_merge) {
+         LOG("controller '%s' (Bluetooth) disconnected", d->name);
+diff --git a/dm/ios/Sources/player_env.h b/dm/ios/Sources/player_env.h
+--- a/dm/ios/Sources/player_env.h
++++ b/dm/ios/Sources/player_env.h
+@@ -34,7 +34,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
+         "DM_NETWORK", "DM_NICK", "DM_NO_BC_ASTC", "DM_NO_BC_ASTC_KEEP",
+         "DM_NO_BC_ASTC_KEEP_TABLE", "DM_NS_TAG", "DM_NVN_ANISO", "DM_NVN_ENC_THREAD",
+         "DM_NVN_PREFETCH", "DM_NVN_TEX_MIP_SKIP", "DM_OPMODE", "DM_PAD_BACKGROUND",
+-        "DM_PAD_IDENTICAL", "DM_PAD_LETTERS", "DM_PAD_MAP", "DM_PAD_MERGE",
++        "DM_PAD_HOLD_TOGGLE", "DM_PAD_IDENTICAL", "DM_PAD_LETTERS", "DM_PAD_MAP", "DM_PAD_MERGE", "DM_PAD_ONE_HAND",
+         "DM_PAD_PRESS_TO_JOIN", "DM_PAD_QUIT_HINT", "DM_PARTIAL_SHADERS", "DM_PAUSE_ON_FOCUS_LOSS",
+         "DM_PHONE_MOTION", "DM_PREEMPT", "DM_PREFLIGHT", "DM_PRESENT_DEPTH",
+         "DM_PRESENT_DRAIN", "DM_PRESENT_FIFO", "DM_PRESENT_HZ", "DM_PRESENT_INTERVAL",
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -372,10 +372,12 @@ DM_OODLE_SERVE	switch	`=1`: the host answers decode requests on stdin / stdout w
+ DM_OPEN_USERS	switch	Hexadecimal bitmask of open local users emitted by `oe::ExecuteProgram` from `account::PushOpenUsers` for the next program; `account::PopOpenUsers` consumes it once and opens fresh sessions; relaunch, unpushed hops and missing-program fallback drop it
+ DM_OPMODE	player	The operation mode the game sees: `0` handheld, `1` console (default: the profile's `op_mode`, console unless set); read once at startup
+ DM_PAD_BACKGROUND	player	`1` keeps Mac controllers active and keeps guest focus (`InFocus`, unless `DM_FOCUS_KEEP=0`) when the game window loses key focus (`GCController.shouldMonitorBackgroundEvents = YES`, all controller backends stay routed while keyboard and mouse still release; minimizing or opening an in-app modal dialog still releases controllers); off by default. Mac launcher setting
++DM_PAD_HOLD_TOGGLE	player	iOS controllers: `<name>,…` (the names of `DM_PAD_MAP`): one press keeps that button down for the game until the next press; let go when the controller leaves or the app loses focus (`input_map.h`)
+ DM_PAD_IDENTICAL	switch	`0` stops reading identical pads here when GameController lists fewer of their model than IOKit has, such as two Pro Controllers over USB (each a player of its own: a Pro Controller from its report 0x30, another model from its HID elements; `pad_hid_mac.h`, `pad_pro.h`); `DM_HID_PADS=0` stops it too; Mac only
+ DM_PAD_LETTERS	player	`1`: the face buttons of a pad with an Xbox pad's letters (A bottom, B right, X left, Y top) press the game's button of the letter they show, instead of the one at their place on a Switch controller (right A, bottom B, top X, left Y, the default): GameController's pads other than Nintendo's (`pad_apple.h`, Mac and iOS), raw HID pads in the default and Xbox 360 maps (`pad_hid.h`; `DM_HID_MAP` still replaces entries), the Steam Controller (`pad_steam.h`), and wired USB Xbox One / Xbox 360 pads (`pad_gip.h`, `pad_xusb.h`); the settings window's Buttons by letter (`dm_input.h`)
+ DM_PAD_MAP	player	Mac and iOS controllers: `<name>=<name>,…` remaps the 16 standard controller buttons (or `none`) after default mapping across all full-controller paths, and accepts Switch 2 `GL` / `GR` back buttons as source-only names (unassigned by default; Pro Controller 2 and Joy-Con 2 charging grip, including separate Joy-Con device states), e.g. `A=B,B=A,GL=ZL,GR=ZR` (`input_map.h`); a Mac app also reads it as the saved choice `launcher.DM_PAD_MAP` when the host accepts the whole value
+ DM_PAD_MERGE	switch	`=1` merges every controller into player 1, as before, instead of giving each controller a player of its own (Mac and iOS)
++DM_PAD_ONE_HAND	player	iOS controllers: `left`: ZL sends R, `right`: ZR sends L, so one hand has both shoulder buttons; after `DM_PAD_MAP` and the player's own map (`input_map.h`)
+ DM_PAD_PRESS_TO_JOIN	player	`1`: a controller is no player until one of its buttons is pressed, then it is the lowest player free, whatever its port, link or model, identical pads included (`front_mac.m`, `DmGamepad.m`, `pad_slots.h`); not with `DM_PAD_MERGE`. Launcher setting
+ DM_PAD_QUIT_HINT	player	Localized words for the iOS controller quit hint below the menu button, with {-} and {+} keycap placeholders, shown once per launch while the menu button is up before fading with it. Empty disables the hint
+ DM_PARTIAL_SHADERS	switch	1 tells build_ipa.sh that MSL_IOS holds a partial iOS shader library built with --seen-shaders, skipping the full inputs.tsv and c1_full.tsv checks and omitting c1_full.tsv and cb_extent.tsv from the packed tables

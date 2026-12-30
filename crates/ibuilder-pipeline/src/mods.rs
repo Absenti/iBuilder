@@ -1,6 +1,6 @@
-//! Mods in the chain (`gameapp_pipeline.py`'s `mods_module()`, `apply_mods` and the hooks in `do_rewrite` / `rewrite_is_cached`): the enabled mods' exefs patches are applied to the
-//! NSO modules BEFORE stage 2 (`plan`, `apply_module`), the rewrite cache key includes their digest, and RomFS files and cheats are handed to the engine at each boot (`apply_mods`).
-//! The mods themselves are `ibuilder-mods` behind the [`crate::adapters::ModsHost`] trait; this file is only what the chain does with them.
+//! Mods in the chain: the enabled mods' exefs patches are applied to the NSO modules BEFORE stage 2 (`plan`, `apply_module`), the rewrite cache key includes
+//! their digest, and RomFS files and cheats are handed to the engine at each boot (`apply_mods`). The mods themselves are `ibuilder-mods`, behind the
+//! [`crate::adapters::ModsHost`] trait.
 
 use crate::adapters::{ModPlanEntry, ModsHost};
 use crate::ctx::Ctx;
@@ -89,9 +89,9 @@ pub fn mods_signature(ctx: &Ctx) -> Option<String> {
     host.signature(ctx.docs.root(), &ctx.title_id()?).ok()
 }
 
-/// The enabled mods' cheats joined into `cheats-run/` before stage 2 reads it (`rewrite::cheat_dir`: the code cheats are baked into `main`). Only the boot wrote that folder, so a
-/// cheat added before the first play was in no build until the one after it (C-5.7). The boot's own step, on an environment of its own; run after the plan, which records the build id
-/// the cheat files are picked by. A failure costs the cheats, not the build, as at the boot.
+/// The enabled mods' cheats joined into `cheats-run/` before stage 2 reads it (`rewrite::cheat_dir`: the code cheats are baked into `main`), or a cheat added
+/// before the first play would be in no build until the next one. Run after the plan, which records the build id the cheat files are picked by. A failure costs
+/// the cheats, not the build.
 pub fn prepare_cheats(ctx: &Ctx) {
     let (Some(tid), Some(host)) = (ctx.title_id(), ctx.adapters.mods.clone()) else {
         return;

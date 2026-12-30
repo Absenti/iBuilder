@@ -67,6 +67,7 @@ pub fn hvp_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
             .map_err(|e| Failure::Red(format!("UnicodeDecodeError: {e}")))?;
         let where_str = format!("{label}#HVP@{offset:#x}/{name_str}");
         if !(index_end <= offset
+            && offset <= end
             && 0 < stored
             && stored <= end - offset
             && 0 < size

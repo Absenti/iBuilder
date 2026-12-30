@@ -1,0 +1,35 @@
+# iBuilderNX (Claude) 2026-12-26: on top of 0584: the prewarm tail's wait for a cooler device ends on the memory stop too. A hot iPhone short of memory kept the prewarm's shaders until it cooled.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index caa9942..bda8d11 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -25402,7 +25402,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+                 if (!hot_ok) {   // speculative work waits while the device is hot
+                     int th = warm_thermal(); uint64_t w0 = bp_now();
+                     if (th >= 2 && !atomic_exchange(&r->hot_said, 1)) MLOG("pipeline prewarm tail: the device is hot (thermal state %d): the seed list's rows wait (this device's rows do not; DM_PSO_TAIL_HOT=1: no wait)", th);
+-                    while (th >= 2 && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) { usleep((useconds_t)g_warm_tail_poll_ms * 1000); th = warm_thermal(); }
++                    while (th >= 2 && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !warm_budget_exceeded()) { usleep((useconds_t)g_warm_tail_poll_ms * 1000); th = warm_thermal(); }
+                     if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+                     if (bp_now() - w0 > 1000000000ull && atomic_exchange(&r->hot_said, 0)) MLOG("pipeline prewarm tail: cool again after %.0f s: the seed list's rows go on", (bp_now() - w0) / 1e9);
+                 }
+diff --git a/dm/gfx/tests/t_pso_tail_resume.m b/dm/gfx/tests/t_pso_tail_resume.m
+index 0a3276b..41414e7 100644
+--- a/dm/gfx/tests/t_pso_tail_resume.m
++++ b/dm/gfx/tests/t_pso_tail_resume.m
+@@ -223,6 +223,16 @@ int main(void) { @autoreleasepool {
+         EXPECT("hot stop: the waiting tail ends", 1, wait_idle(10));
+         EXPECT_LOG("hot stop: it says it stopped", log_since(), "pipeline prewarm tail: stopped after 5 of 30 tasks");
+         atomic_store(&g_warm_stop, 0); th_value = 0;
++        // so does the memory stop: hot is when an iPhone runs short of memory, and the waiting tail holds the prewarm's shaders
++        [fm removeItemAtPath:g_state error:nil]; th_value = 2;
++        (void)start(0);
++        t0 = bp_now(); while (built().count < 15 && bp_now() - t0 < 20000000000ull) usleep(5000);
++        usleep(100000);
++        atomic_store(&g_warm_budget_stop, 1);
++        EXPECT("hot, memory stop: the waiting tail ends", 1, wait_idle(10));
++        EXPECT("hot, memory stop: the prewarm's shaders are let go", 1, g_warm_dict == nil);
++        EXPECT_LOG("hot, memory stop: said", log_since(), "pipeline prewarm tail: stopped on memory (the OS's memory pressure) after 5 of 30 tasks");
++        atomic_store(&g_warm_budget_stop, 0); th_value = 0; EXPECT("hot, memory stop: idle", 1, wait_idle(60));
+         // DM_PSO_TAIL_HOT=1: no wait
+         [fm removeItemAtPath:g_state error:nil]; th_value = 2; setenv("DM_PSO_TAIL_HOT", "1", 1);
+         log = start(0); EXPECT("hot=1: the tail finishes while hot", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()];

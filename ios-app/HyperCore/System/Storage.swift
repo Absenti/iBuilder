@@ -6,49 +6,12 @@ import UIKit
 /// because a 25 GB dump leaves no room for a second one.
 @MainActor
 enum Storage {
-    struct Item: Identifiable {
-        let id = UUID()
-        let name: String
-        let path: String
-        let bytes: Int64
-    }
-
+    /// A file's length now (a URL would keep its first answer on a thread with no run loop), or what a folder takes on disk.
     nonisolated static func size(of url: URL) -> Int64 {
-        let fm = FileManager.default
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue {
-            return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-        }
-        var total: Int64 = 0
-        let e = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .totalFileAllocatedSizeKey],
-                              options: [], errorHandler: nil)
-        while let f = e?.nextObject() as? URL {
-            let v = try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-            total += Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
-        }
-        return total
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return entrySize(url) }
+        return ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
     }
-
-    /// Everything the app can reclaim, biggest first.
-    nonisolated static func breakdown() -> [Item] {
-        let docs = Engine.documents
-        let candidates: [(String, URL)] = [
-            (String(localized: "Extraction (jeu décompressé)"), docs.appendingPathComponent("extract")),
-            (String(localized: "Jeux construits (frameworks)"), docs.appendingPathComponent("DmGameProbe.framework")),
-            (String(localized: "Builds gardés par jeu"), docs.appendingPathComponent("slots")),
-            (String(localized: "Shaders"), docs.appendingPathComponent("shaders")),
-            (String(localized: "Cache de shaders"), docs.appendingPathComponent("shadercache")),
-            (String(localized: "Exports"), docs.appendingPathComponent("Exports")),
-            (String(localized: "Snapshots de sauvegarde"), docs.appendingPathComponent("Saves")),
-        ]
-        return candidates
-            .map { Item(name: $0.0, path: $0.1.path, bytes: size(of: $0.1)) }
-            .filter { $0.bytes > 0 }
-            .sorted { $0.bytes > $1.bytes }
-    }
-
-    static var total: Int64 { breakdown().reduce(0) { $0 + $1.bytes } }
 
     enum CategoryKind: String, CaseIterable, Identifiable {
         case games, builds, shaders, saves, exports
@@ -71,7 +34,8 @@ enum Storage {
         var id: String { kind.id }
     }
 
-    nonisolated private static func entrySize(_ url: URL) -> Int64 {
+    /// What a file or a folder takes on disk.
+    nonisolated static func entrySize(_ url: URL) -> Int64 {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
@@ -110,6 +74,12 @@ enum Storage {
         return total
     }
 
+    /// Every save a game's folder holds: each account's, the console's, their `.size` records and the list of users.
+    nonisolated private static func saveFiles(in gameDir: URL) -> [URL] {
+        (AccountUsersLogic.allSaveDirNames + [SaveVault.deviceSaveDirName] + SaveVault.sizeFileNames).map { gameDir.appendingPathComponent($0) }
+            + [AccountUsersLogic.registryURL(gameDir: gameDir)]
+    }
+
     /// Total build bytes for a single title (`games/<ID>` minus all saves/sidecars + `slots/<ID>`).
     /// Single source of truth shared by `GameSheet`, `Storage.detailedBreakdown()`, and `SettingsHome` (C2-C-2.17 / C2-C-3.33).
     nonisolated static func buildBytes(titleID: String, docs: URL = Engine.documents) -> Int64 {
@@ -121,20 +91,7 @@ enum Storage {
         var total: Int64 = 0
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue, !LibraryStore.isDumpImport(dir, gamesDir: gamesDir) {
-            total = entrySize(dir)
-            for name in AccountUsersLogic.allSaveDirNames {
-                let saveDir = dir.appendingPathComponent(name)
-                if fm.fileExists(atPath: saveDir.path) { total -= entrySize(saveDir) }
-            }
-            let deviceSaveDir = dir.appendingPathComponent(SaveVault.deviceSaveDirName)
-            if fm.fileExists(atPath: deviceSaveDir.path) { total -= entrySize(deviceSaveDir) }
-            for name in SaveVault.sizeFileNames {
-                let szFile = dir.appendingPathComponent(name)
-                if fm.fileExists(atPath: szFile.path) { total -= entrySize(szFile) }
-            }
-            let usersFile = AccountUsersLogic.registryURL(gameDir: dir)
-            if fm.fileExists(atPath: usersFile.path) { total -= entrySize(usersFile) }
-            total = max(0, total)
+            total = max(0, saveFiles(in: dir).reduce(entrySize(dir)) { $0 - entrySize($1) })
         }
         let slotDir = docs.appendingPathComponent("slots", isDirectory: true).appendingPathComponent(tid, isDirectory: true)
         if fm.fileExists(atPath: slotDir.path) {
@@ -143,34 +100,12 @@ enum Storage {
         return total
     }
 
-    /// Bytes of `Documents/extract/` that are NOT shared via APFS clone with the active game's `slots/<owner>/extract`.
-    nonisolated private static func unsharedExtractBytes(docs: URL = Engine.documents) -> Int64 {
-        let extractDir = docs.appendingPathComponent("extract")
-        let extractSize = entrySize(extractDir)
-        guard extractSize > 0 else { return 0 }
-        guard let owner = StorageOptimizer.extractionTitle(in: docs)?.uppercased(), !owner.isEmpty else {
-            return extractSize
-        }
-        let slotExtract = docs.appendingPathComponent("slots", isDirectory: true)
-            .appendingPathComponent(owner, isDirectory: true)
-            .appendingPathComponent("extract", isDirectory: true)
-        let shared = entrySize(slotExtract)
-        return max(0, extractSize - shared)
-    }
-
-    /// Bytes of `Documents/DmGameProbe.framework` that are NOT shared via APFS clone with the active game's `slots/<owner>/DmGameProbe.framework`.
-    nonisolated private static func unsharedFrameworkBytes(docs: URL = Engine.documents) -> Int64 {
-        let fwDir = docs.appendingPathComponent("DmGameProbe.framework")
-        let fwSize = entrySize(fwDir)
-        guard fwSize > 0 else { return 0 }
-        guard let owner = StorageOptimizer.extractionTitle(in: docs)?.uppercased(), !owner.isEmpty else {
-            return fwSize
-        }
-        let slotFW = docs.appendingPathComponent("slots", isDirectory: true)
-            .appendingPathComponent(owner, isDirectory: true)
-            .appendingPathComponent("DmGameProbe.framework", isDirectory: true)
-        let shared = entrySize(slotFW)
-        return max(0, fwSize - shared)
+    /// Bytes of `Documents/<name>` (`extract`, `DmGameProbe.framework`) that are NOT shared via APFS clone with the active game's `slots/<owner>/<name>`.
+    nonisolated private static func unsharedBytes(_ name: String, docs: URL) -> Int64 {
+        let size = entrySize(docs.appendingPathComponent(name))
+        guard size > 0, let owner = StorageOptimizer.extractionTitle(in: docs)?.uppercased(), !owner.isEmpty else { return size }
+        let slot = docs.appendingPathComponent("slots", isDirectory: true).appendingPathComponent(owner, isDirectory: true)
+        return max(0, size - entrySize(slot.appendingPathComponent(name, isDirectory: true)))
     }
 
     /// Exclusive bytes under `Documents/Exports` (excluding hard links shared with `games/` or `shaders/`, C2-C-1.10).
@@ -200,8 +135,8 @@ enum Storage {
             if isDir, tid.count == 16 { tids.insert(tid) }
         }
         var total = tids.reduce(Int64(0)) { $0 + buildBytes(titleID: $1, docs: docs) }
-        total += unsharedFrameworkBytes(docs: docs)
-        total += unsharedExtractBytes(docs: docs)
+        total += unsharedBytes("DmGameProbe.framework", docs: docs)
+        total += unsharedBytes("extract", docs: docs)
         return total
     }
 
@@ -214,9 +149,8 @@ enum Storage {
     nonisolated private static func gameName(for titleID: String, docs: URL) -> String {
         let tid = titleID.uppercased()
         let nameFile = docs.appendingPathComponent("games").appendingPathComponent(tid).appendingPathComponent("name.txt")
-        if let txt = try? String(contentsOf: nameFile, encoding: .utf8)
-            .split(whereSeparator: \.isNewline).first.map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) }),
-           !txt.isEmpty {
+        if let first = try? String(contentsOf: nameFile, encoding: .utf8).split(whereSeparator: \.isNewline).first,
+           let txt = GameTitleFormatter.validCachedTitle(String(first)) {
             return txt
         }
         // no build yet (a cancelled one leaves files under the id): the name its file has in the library
@@ -299,7 +233,7 @@ enum Storage {
                 ))
             }
         }
-        let activeFWUnshared = unsharedFrameworkBytes(docs: docs)
+        let activeFWUnshared = unsharedBytes("DmGameProbe.framework", docs: docs)
         if activeFWUnshared > 0 {
             buildEntries.append(GameBreakdownEntry(
                 id: "build:active-fw",
@@ -310,7 +244,7 @@ enum Storage {
             ))
         }
         let extractDir = docs.appendingPathComponent("extract")
-        let extractUnshared = unsharedExtractBytes(docs: docs)
+        let extractUnshared = unsharedBytes("extract", docs: docs)
         if extractUnshared > 0 {
             buildEntries.append(GameBreakdownEntry(
                 id: "build:extract",
@@ -332,14 +266,20 @@ enum Storage {
             guard sz > 0 else { continue }
             if f.isWork {
                 // several GB a build leaves beside the pack: its own row, so that it can go without the pack; a build that can go on keeps it
+                // staged/ or prev/ holds the only copy of translated shaders awaiting commit/recovery, even with kept.split beside it
+                let hasPending = StorageLeftoverLogic.hasPendingLibrary(in: f.url)
                 let deletable = StorageLeftoverLogic.workIsDeletable(
                     keptSplit: fm.fileExists(atPath: f.url.appendingPathComponent("kept.split").path),
                     hasResume: fm.fileExists(atPath: f.url.appendingPathComponent("resume.json").path),
-                    isExtractionOwner: extractionOwner == f.tid, killedBuildNoted: killedNoted)
+                    isExtractionOwner: extractionOwner == f.tid, killedBuildNoted: killedNoted,
+                    hasPendingLibrary: hasPending)
+                let subtitle = hasPending
+                    ? String(localized: "Shaders prêts pour la reprise du build")
+                    : (deletable ? String(localized: "fichiers de travail du build") : String(localized: "fichiers de travail (build à reprendre)"))
                 shaderEntries.append(GameBreakdownEntry(
                     id: "work:" + f.url.path,
                     title: gameName(for: f.tid, docs: docs),
-                    subtitle: deletable ? String(localized: "fichiers de travail du build") : String(localized: "fichiers de travail (build à reprendre)"),
+                    subtitle: subtitle,
                     bytes: sz,
                     deletablePath: deletable ? f.url.path : nil
                 ))
@@ -370,6 +310,17 @@ enum Storage {
                 deletablePath: cacheDir.path
             ))
         }
+        // the seed lists the app downloaded (`SeedLists`): deleted, one comes back when its game needs it
+        let listsSize = entrySize(SeedLists.folderURL)
+        if listsSize > 0 {
+            shaderEntries.append(GameBreakdownEntry(
+                id: "shader:lists",
+                title: String(localized: "Listes de départ"),
+                subtitle: "\(SeedListsLogic.folder)/",
+                bytes: listsSize,
+                deletablePath: SeedLists.folderURL.path
+            ))
+        }
         shaderEntries.sort { $0.bytes > $1.bytes }
 
         // 4. Saves (live save + per-account save_user2..8 + Documents/Saves/<TID>[_userN])
@@ -377,15 +328,7 @@ enum Storage {
         for dir in gameFiles {
             let tid = dir.lastPathComponent.uppercased()
             guard tid.count == 16 else { continue }
-            var sz: Int64 = 0
-            for name in AccountUsersLogic.allSaveDirNames {
-                sz += entrySize(dir.appendingPathComponent(name))
-            }
-            sz += entrySize(dir.appendingPathComponent(SaveVault.deviceSaveDirName))
-            for name in SaveVault.sizeFileNames {
-                sz += entrySize(dir.appendingPathComponent(name))
-            }
-            sz += entrySize(AccountUsersLogic.registryURL(gameDir: dir))
+            let sz = saveFiles(in: dir).reduce(Int64(0)) { $0 + entrySize($1) }
             if sz > 0 {
                 saveMap[tid] = (gameName(for: tid, docs: docs), sz, 0)
             }
@@ -449,15 +392,10 @@ enum Storage {
     /// The folders a storage delete leaves its `.trash-*` in: Documents (`extract/`, `shadercache/`, `Exports/`), `games/`, `imports/`,
     /// `Exports/` and its game folders, `shaders/` and `shaders/<profile>/`.
     nonisolated static func trashParents() -> [URL] {
-        let fm = FileManager.default
         let docs = Engine.documents
-        func subdirs(_ dir: URL) -> [URL] {
-            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? [])
-                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
-        }
         let exports = docs.appendingPathComponent("Exports", isDirectory: true)
         let shaders = docs.appendingPathComponent("shaders", isDirectory: true)
-        return [docs, Engine.gamesDir, Engine.importsDir, exports, shaders] + subdirs(exports) + subdirs(shaders)
+        return [docs, Engine.gamesDir, Engine.importsDir, exports, shaders] + StorageLeftoverLogic.subfolders(exports) + StorageLeftoverLogic.subfolders(shaders)
     }
 
     /// At launch: what a delete the app was killed in the middle of left as `.trash-*` goes, off the main thread.
@@ -479,6 +417,13 @@ enum Storage {
         prep.setClearing(true)
         defer { prep.setClearing(false) }
         return await Task.detached(priority: .userInitiated, operation: body).value
+    }
+
+    /// Warning shown before emptying `shadercache/` while a paused build still relies on it.
+    nonisolated static var shaderCachePausedWarning: String? {
+        BuildSlots.pausedOwner() != nil
+            ? String(localized: "Un build est en pause : vider ce cache efface aussi ses shaders déjà traduits.")
+            : nil
     }
 
     /// What a delete freed, and why it failed (`freed` is then 0: nothing is announced as freed when the delete did not go through).
@@ -528,19 +473,10 @@ enum Storage {
     }
 
     /// `entry.bytes`, the size the page shows, is what it frees (not walked again).
-    @discardableResult
-    static func deleteEntry(_ entry: GameBreakdownEntry) async -> Int64 {
-        await deleteEntryOutcome(entry).freed
-    }
-
     static func deleteEntryOutcome(_ entry: GameBreakdownEntry) async -> FreeOutcome {
         guard let path = entry.deletablePath else { return FreeOutcome(freed: 0, error: nil) }
         let url = URL(fileURLWithPath: path)
         let bytes = entry.bytes
-        if entry.id == "build:extract" {
-            // C2-C-1.10: route `build:extract` through `clearExtractOutcome` so cloned active-slot blocks are never counted as freed.
-            return await clearExtractOutcome(bytes: entrySize(url))
-        }
         // an exported IPA takes the RomFS.img / shader pack its export left in Exports/<game>/ with it
         let exportsDir = IPAExport.exportsDir
         if url.pathExtension.lowercased() == "ipa",
@@ -555,7 +491,10 @@ enum Storage {
     private static func deleteIPA(at url: URL, exportsDir: URL) async -> FreeOutcome {
         let prep = ShaderPrep.shared
         prep.setClearing(true)
-        defer { prep.setClearing(false) }
+        defer {
+            prep.setClearing(false)
+            NotificationCenter.default.post(name: exportsChanged, object: nil)
+        }
         let plan = await Task.detached(priority: .userInitiated) { ExportedAppsModel.deletePlan(at: url, exportsDir: exportsDir) }.value
         let ipa = moveToTrash(url) ?? url
         let companions = plan.beside.map { (url: $0, target: moveToTrash($0) ?? $0) }
@@ -571,35 +510,26 @@ enum Storage {
         return FreeOutcome(freed: error == nil ? plan.freed : 0, error: error)
     }
 
-    /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.  `bytes`: the size the page showed.
-    @discardableResult
-    static func clearExtract(bytes: Int64) async -> Int64 { await clearExtractOutcome(bytes: bytes).freed }
-
+    /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.  `bytes`: the size the page showed, already without the
+    /// blocks shared with the owner's kept build (`unsharedBytes`), which stay on disk.
     static func clearExtractOutcome(bytes: Int64) async -> FreeOutcome {
-        // the owner's kept build is an APFS clone of `extract/` (`BuildSlots`): the blocks they share stay on disk
-        let shared = await Task.detached(priority: .userInitiated) { () -> Int64 in
-            guard let owner = StorageOptimizer.extractionTitle(in: Engine.documents) else { return 0 }
-            return size(of: BuildSlots.slotDir(owner).appendingPathComponent("extract"))
-        }.value
-        return await trashAndRemove(Engine.documents.appendingPathComponent("extract"), bytes: max(0, bytes - shared))
+        await trashAndRemove(Engine.documents.appendingPathComponent("extract"), bytes: bytes)
     }
-
-    @discardableResult
-    static func clearShaderCache(bytes: Int64) async -> Int64 { await clearShaderCacheOutcome(bytes: bytes).freed }
 
     static func clearShaderCacheOutcome(bytes: Int64) async -> FreeOutcome {
         await trashAndRemove(Engine.documents.appendingPathComponent("shadercache"), bytes: bytes)
     }
 
-    @discardableResult
-    static func clearExports(bytes: Int64) async -> Int64 { await clearExportsOutcome(bytes: bytes).freed }
-
     static func clearExportsOutcome(bytes: Int64) async -> FreeOutcome {
         // C2-C-1.10: only report exclusive bytes (hard-linked companions keep their blocks on disk).
         let exportsDir = Engine.documents.appendingPathComponent("Exports")
         let exclusive = await Task.detached(priority: .userInitiated) { exclusiveEntrySize(exportsDir) }.value
+        defer { NotificationCenter.default.post(name: exportsChanged, object: nil) }
         return await trashAndRemove(exportsDir, bytes: min(bytes, exclusive))
     }
+
+    /// Posted (main thread) when an exported IPA was deleted from the storage page: « Apps exportées » reads its list again.
+    static let exportsChanged = Notification.Name("ibuildernx.exportsChanged")
 
     static func openExports() {
         let url = Engine.documents.appendingPathComponent("Exports", isDirectory: true)
@@ -689,6 +619,8 @@ enum Saves {
     struct Outcome {
         let ok: Bool
         let message: String
+        /// false after a failed restore that left the live save neither as it was nor as the snapshot
+        var liveKept = true
     }
 
     nonisolated static var exportsDir: URL { Engine.documents.appendingPathComponent("Exports", isDirectory: true) }
@@ -747,13 +679,6 @@ enum Saves {
 
     /// Every replacement of a live save goes through it (`restore`, `switchProfile`, `startBlankProfile`, `JKSV.importBackup`); « Jouer » waits for it.
     nonisolated static let liveSaveGate = SaveVault.LiveSaveGate()
-
-    /// The top-level names in the selected account's live save (and in the console's, for account 1).
-    nonisolated static func liveSaveEntries(_ titleID: String) -> [String] {
-        let slot = activeUser(for: titleID)
-        let folders = [liveSave(titleID, user: slot)] + (slot == 1 ? [deviceSave(titleID)] : [])
-        return folders.flatMap { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] }
-    }
 
     /// True when `titleID` holds live save data for `slot` (`save` / `save_userN`, plus `save_device` for slot 1).
     nonisolated static func hasLiveSaveData(_ titleID: String, user: Int? = nil) -> Bool {
@@ -850,10 +775,11 @@ enum Saves {
                 let isGameFolder = fm.fileExists(atPath: nameURL.path) || (tid.count == 16 && tid.allSatisfy(\.isHexDigit))
                 guard isGameFolder else { return nil }
             }
-            let name = (try? String(contentsOf: nameURL, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = GameTitleFormatter.validCachedTitle(
+                try? String(contentsOf: nameURL, encoding: .utf8)
+            )
             return Entry(id: tid,
-                         name: (name?.isEmpty == false ? name! : tid.uppercased()),
+                         name: name ?? tid.uppercased(),
                          bytes: hasActiveSave ? liveSaveBytes(tid, user: active) : 0,
                          date: hasActiveSave ? liveSaveDate(tid, user: active) : nil,
                          hasSave: hasActiveSave, user: active)
@@ -861,37 +787,35 @@ enum Saves {
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    /// A copy, never a move: the game keeps playing with the live save.
+    /// A copy, never a move: the game keeps playing with the live save.  nil when there is no save, or when one file of it could not be copied.
     @discardableResult
     nonisolated static func export(_ entry: Entry) -> URL? {
         let fm = FileManager.default
+        guard hasLiveSaveData(entry.id, user: entry.user) else { return nil }
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let dest = exportsDir.appendingPathComponent("\(entry.id)_\(stamp)", isDirectory: true)
-        do {
-            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+        let done = SaveVault.exportFolder(dest) { into in
             let from = liveSave(entry.id, user: entry.user)
             if fm.fileExists(atPath: from.path) {
-                for item in (try? fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil)) ?? [] {
-                    try? fm.copyItem(at: item, to: dest.appendingPathComponent(item.lastPathComponent))
+                for item in try fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil) {
+                    try fm.copyItem(at: item, to: into.appendingPathComponent(item.lastPathComponent))
                 }
             }
             if entry.user == 1 {
                 let dev = deviceSave(entry.id)
                 if fm.fileExists(atPath: dev.path) {
-                    try? fm.copyItem(at: dev, to: dest.appendingPathComponent(SaveVault.deviceSaveDirName))
+                    try fm.copyItem(at: dev, to: into.appendingPathComponent(SaveVault.deviceSaveDirName))
                 }
                 let gameDir = Engine.gamesDir.appendingPathComponent(entry.id, isDirectory: true)
                 for name in SaveVault.sizeFileNames {
                     let src = gameDir.appendingPathComponent(name)
                     if fm.fileExists(atPath: src.path) {
-                        try? fm.copyItem(at: src, to: dest.appendingPathComponent(name))
+                        try fm.copyItem(at: src, to: into.appendingPathComponent(name))
                     }
                 }
             }
-            return dest
-        } catch {
-            return nil
         }
+        return done ? dest : nil
     }
 
     // MARK: - Snapshots
@@ -922,6 +846,21 @@ enum Saves {
         case failed(String)
 
         var snapshot: Snapshot? { if case .made(let s) = self { return s } else { return nil } }
+    }
+
+    /// Every account slot (`1...AccountUsersLogic.maxUsers`) that holds live save data (including `save_device` on slot 1
+    /// even when another account is selected), ascending.
+    nonisolated static func liveSaveSlots(for titleID: String) -> [Int] {
+        (1...AccountUsersLogic.maxUsers).filter { hasLiveSaveData(titleID, user: $0) }
+    }
+
+    /// Snapshots every account slot (`1...AccountUsersLogic.maxUsers`) that holds live save data (including `save_device` on slot 1
+    /// even when another account is selected). Returns `(user, outcome)` for each attempted slot.
+    @discardableResult
+    nonisolated static func snapshotAllUsers(titleID: String, origin: Origin = .auto, label: String? = nil) -> [(user: Int, outcome: SnapshotOutcome)] {
+        liveSaveSlots(for: titleID).map { slot in
+            (user: slot, outcome: snapshotOutcome(titleID: titleID, user: slot, origin: origin, label: label))
+        }
     }
 
     /// `auto`: nothing is made when the save holds what the newest snapshot already holds (whatever that snapshot's origin), and the
@@ -973,13 +912,19 @@ enum Saves {
         SaveVault.list(store(for: titleID, user: user)).map { make($0, titleID: titleID) }
     }
 
+    /// The copy made last (`SaveVault.newestIndex`): what goes to the NAS.
+    nonisolated static func newest(for titleID: String, user: Int? = nil) -> Snapshot? {
+        let all = snapshots(for: titleID, user: user)
+        return SaveVault.newestIndex(all.map(\.date)).map { all[$0] }
+    }
+
     nonisolated static func latest(for titleID: String, limit: Int = 3) -> [Snapshot] {
         Array(snapshots(for: titleID).prefix(limit))
     }
 
     nonisolated private static func make(_ s: SaveVault.Stored, titleID: String) -> Snapshot {
         let m = s.manifest
-        let bytes = m?.bytes ?? (s.legacyPayload ? Storage.sizeOffMain(s.payload) : 0)
+        let bytes = m?.bytes ?? (s.legacyPayload ? Storage.size(of: s.payload) : 0)
         let combined = m?.isDeduplicated == true ? m?.combinedEntries : nil
         let files = m?.files ?? combined?.count ?? 0
         return Snapshot(titleID: titleID, folder: s.folder, url: s.dir, date: s.date, bytes: bytes, fileCount: files,
@@ -990,7 +935,7 @@ enum Saves {
     }
 
     /// Thread-safe human timestamp formatter for `nonisolated` save operations.
-    nonisolated private static func formatHumanStamp(_ date: Date) -> String {
+    nonisolated static func formatHumanStamp(_ date: Date) -> String {
         let f = DateFormatter()
         f.locale = Locale.current
         f.setLocalizedDateFormatFromTemplate("d MMM yyyy HH:mm")
@@ -1035,12 +980,14 @@ enum Saves {
         case .swap(.liveAside(let aside)):
             RunJournal.app("restauration : l'ancienne sauvegarde de \(snap.titleID) est restée dans \(aside.lastPathComponent)")
             let stamp = before.map { formatHumanStamp($0.date) } ?? "?"
-            return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-restauration du \(stamp)."))
+            return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-restauration du \(stamp)."),
+                           liveKept: outcome.leftLiveAsItWas)
         case .swap(.swapped):
             break
         }
         // A restored save supersedes any pending blank-start offline marker for this title and account (C2-C-4.2).
         CloudSavesBookmark.clearBlankStart(titleID: snap.titleID, user: owner)
+        AccountUsersLogic.registerSlot(owner, in: gameDir)   // gone with the game's folder when the game was deleted and its copies kept
         RunJournal.app("sauvegarde restaurée (\(snap.titleID)) depuis \(snap.folder)")
         let stamp = formatHumanStamp(snap.date)
         let message = before.map { String(localized: "Sauvegarde restaurée depuis le \(stamp) · état précédent conservé (\($0.folder))") }
@@ -1090,7 +1037,7 @@ enum Saves {
         }
         _ = setPinned(snap, true)
         let store = store(for: titleID, user: slot)
-        for folder in SaveProfilesLogic.superseded(profileItems(titleID, user: slot), name: n) {
+        for folder in SaveProfilesLogic.superseded(profileItems(titleID, user: slot), name: n, keeping: snap.folder) {
             let dir = Saves.snapshotsDir(for: titleID, user: slot).appendingPathComponent(folder, isDirectory: true)
             _ = try? SaveVault.updateManifest(dir, store: store) { $0.origin = Origin.auto.rawValue; $0.pinned = nil }
         }
@@ -1129,9 +1076,15 @@ enum Saves {
             let kept = saveProfile(titleID: titleID, name: current, user: slot)
             guard kept.ok else { return kept }
         }
+        // cleared first: a kill in the middle must not leave the old name on the new save
+        let previous = activeProfile(for: titleID, user: slot)
         setActiveProfile(titleID, nil, user: slot)
         let r = restore(snap)
-        guard r.ok else { return r }
+        guard r.ok else {
+            // nothing was replaced: what is played next is still this profile's
+            if r.liveKept { setActiveProfile(titleID, previous, user: slot) }
+            return r
+        }
         setActiveProfile(titleID, target.name, user: slot)
         RunJournal.app("profil de sauvegarde « \(target.name) » chargé (\(titleID))")
         return Outcome(ok: true, message: String(localized: "Profil « \(target.name) » chargé."))
@@ -1150,17 +1103,21 @@ enum Saves {
         let hasDev = dev.map { fm.fileExists(atPath: $0.path) } ?? false
         if hasLive || hasDev {
             let kept: Bool
-            if let current = activeProfile(for: titleID) {
+            let previous = activeProfile(for: titleID)
+            if let current = previous {
                 kept = saveProfile(titleID: titleID, name: current).ok
             } else {
                 kept = snapshot(titleID: titleID, user: slot, origin: .manuelle, label: "avant-nouveau-profil") != nil
             }
             guard kept else { return Outcome(ok: false, message: String(localized: "Impossible de conserver la sauvegarde actuelle : rien n'a été changé.")) }
             let gameDir = live.deletingLastPathComponent()
+            // cleared before the save is taken away, as in `switchProfileNow`; put back with the save when it cannot be
+            setActiveProfile(titleID, nil, user: slot)
             var liveAside: URL?
             if hasLive {
                 let aside = gameDir.appendingPathComponent(".save-aside-\(UUID().uuidString.prefix(8))", isDirectory: true)
                 do { try fm.moveItem(at: live, to: aside); liveAside = aside } catch {
+                    setActiveProfile(titleID, previous, user: slot)
                     return Outcome(ok: false, message: String(localized: "Impossible de vider la sauvegarde : rien n'a été changé."))
                 }
             }
@@ -1168,7 +1125,9 @@ enum Saves {
             if hasDev, let dev {
                 let aside = gameDir.appendingPathComponent(".save-device-aside-\(UUID().uuidString.prefix(8))", isDirectory: true)
                 do { try fm.moveItem(at: dev, to: aside); devAside = aside } catch {
-                    if let liveAside { try? fm.moveItem(at: liveAside, to: live) }
+                    var back = true
+                    if let liveAside { back = (try? fm.moveItem(at: liveAside, to: live)) != nil }
+                    if back { setActiveProfile(titleID, previous, user: slot) }
                     return Outcome(ok: false, message: String(localized: "Impossible de vider la sauvegarde : rien n'a été changé."))
                 }
             }
@@ -1367,32 +1326,30 @@ enum Saves {
         }
     }
 
-    /// A snapshot travels with its manifest: the export is a plain folder the Files app can take.
+    /// A snapshot travels with its manifest: the export is a plain folder the Files app can take.  nil when one file could not be copied.
     @discardableResult
     nonisolated static func export(_ snap: Snapshot) -> URL? {
         let fm = FileManager.default
         let dest = exportsDir.appendingPathComponent("\(snap.titleID)_snapshot_\(snap.folder)", isDirectory: true)
         let done: Bool? = withReadableFolder(snap) { folder in
-            do {
-                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-                for item in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+            SaveVault.exportFolder(dest) { into in
+                for item in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
                     let name = item.lastPathComponent
                     if name == SaveVault.archiveDeviceSubdir {
-                        try? fm.copyItem(at: item, to: dest.appendingPathComponent(SaveVault.deviceSaveDirName))
+                        try fm.copyItem(at: item, to: into.appendingPathComponent(SaveVault.deviceSaveDirName))
                     } else if name == SaveVault.archiveMetaSubdir {
-                        for meta in (try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil)) ?? [] {
-                            try? fm.copyItem(at: meta, to: dest.appendingPathComponent(meta.lastPathComponent))
+                        for meta in try fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil) {
+                            try fm.copyItem(at: meta, to: into.appendingPathComponent(meta.lastPathComponent))
                         }
                     } else {
-                        try? fm.copyItem(at: item, to: dest.appendingPathComponent(name))
+                        try fm.copyItem(at: item, to: into.appendingPathComponent(name))
                     }
                 }
-                if fm.fileExists(atPath: snap.manifest.path) {
-                    try? fm.copyItem(at: snap.manifest, to: dest.appendingPathComponent("manifest.json"))
+                // a game may keep its own manifest.json in its save: that one stays, it is part of what is exported
+                let manifest = into.appendingPathComponent("manifest.json")
+                if fm.fileExists(atPath: snap.manifest.path), !fm.fileExists(atPath: manifest.path) {
+                    try fm.copyItem(at: snap.manifest, to: manifest)
                 }
-                return true
-            } catch {
-                return false
             }
         }
         return done == true ? dest : nil
@@ -1469,14 +1426,16 @@ enum Saves {
         let resolvedName: String
         if let g = trimmedGame, !g.isEmpty {
             resolvedName = g
-        } else if let txt = try? String(contentsOf: Engine.gameDir(titleID).appendingPathComponent("name.txt"), encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty {
+        } else if let txt = GameTitleFormatter.validCachedTitle(
+            try? String(contentsOf: Engine.gameDir(titleID).appendingPathComponent("name.txt"), encoding: .utf8)
+        ) {
             resolvedName = txt
         } else {
             resolvedName = titleID
         }
+        // an exported app has no way to its `Exports`: there the zip goes with the share sheet (`TempSweepLogic`)
         let zipURL = SaveArchiveNaming.uniqueZipURL(
-            in: exportsDir,
+            in: ExportedGame.isPlayer ? fm.temporaryDirectory.appendingPathComponent("save-export-\(UUID().uuidString)", isDirectory: true) : exportsDir,
             game: resolvedName,
             titleID: titleID,
             stamp: stamp ?? archiveStamp(from: now)
@@ -1559,14 +1518,4 @@ enum Saves {
     }()
 
     static func openInFiles() { Storage.openExports() }
-
-    nonisolated static func exports() -> [URL] {
-        let fm = FileManager.default
-        let items = (try? fm.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        return items.sorted {
-            let l = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            let r = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            return l > r
-        }
-    }
 }

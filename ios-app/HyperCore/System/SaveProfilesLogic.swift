@@ -44,9 +44,11 @@ enum SaveProfilesLogic {
     }
 
     /// The snapshots of the profile `name` that are no longer its latest state: they go back to the ordinary retention.
-    static func superseded(_ items: [Item], name: String) -> [String] {
+    /// `keeping`: the copy just made, which is the profile's state whatever the dates say (a state kept while the device's date was ahead is dated after it).
+    static func superseded(_ items: [Item], name: String, keeping: String? = nil) -> [String] {
         guard let key = clean(name)?.lowercased() else { return [] }
         let mine = items.filter { $0.origin == origin && $0.label.flatMap(clean)?.lowercased() == key }
+        if let keeping, mine.contains(where: { $0.folder == keeping }) { return mine.filter { $0.folder != keeping }.map(\.folder) }
         guard let latest = mine.max(by: { $0.date < $1.date }) else { return [] }
         return mine.filter { $0.folder != latest.folder }.map(\.folder)
     }
@@ -55,6 +57,24 @@ enum SaveProfilesLogic {
     static func active(_ stored: String?, among profiles: [Profile]) -> String? {
         guard let s = stored.flatMap(clean) else { return nil }
         return profiles.first { $0.name.caseInsensitiveCompare(s) == .orderedSame }?.name
+    }
+
+    /// The profile a copy holds, nil for an ordinary copy: deleting that copy deletes the profile (its older states are ordinary copies again).
+    static func held(origin: String, label: String?) -> String? { origin == self.origin ? label.flatMap(clean) : nil }
+
+    /// Why a copy was made, on its row (`originLabel`: the origin's own word); a profile's says which one.
+    static func rowText(_ originLabel: String, profile: String?) -> String {
+        profile.map { String(localized: "profil « \($0) »") } ?? originLabel
+    }
+
+    /// The question before a copy is deleted: a profile's is named, and said to take the profile with it.
+    static func deleteQuestion(profile: String?, date: String) -> (title: String, message: String) {
+        guard let profile else {
+            return (String(localized: "Supprimer cette copie ?"),
+                    String(localized: "La copie du \(date) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé."))
+        }
+        return (String(localized: "Supprimer le profil « \(profile) » ?"),
+                String(localized: "La copie du \(date) est ce profil : sans elle, il disparaît de la liste des profils. La sauvegarde actuelle du jeu ne change pas. Cela ne peut pas être annulé."))
     }
 
     /// Whether `name` can be created: not empty and not the name of another profile than `except` (the one being re-saved).

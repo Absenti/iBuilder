@@ -1,15 +1,10 @@
-//! `dm/games/game.py`: a game's `game.tsv` (`key<TAB>values...`, `#` comments) and its `profile` subcommand, the
-//! runtime profile the host reads from `DM_PROFILE` (`hle_profile.c set_kv`).
+//! `dm/games/game.py`: a game's `game.tsv` (`key<TAB>values...`, `#` comments) and its `profile` subcommand, the runtime
+//! profile the host reads from `DM_PROFILE` (`hle_profile.c set_kv`).
 //!
 //! `profile` goes through `header_one(g)` (the host's `game_profile.h` macros: all the validation lives there) and
-//! writes the macros' values back as key/value rows. This port builds the same macro list, with the same
-//! validation and messages, then renders the same rows, so a profile rendered here is byte-identical to the
-//! Python's. Not ported because they cannot change the profile: the multi-program `header()`, `build_modules`
-//! failures, and `UPSCALER_KEYS` (it reads `shader_map.tsv`, which the app bundle does not ship).
-//!
-//! Follows the next engine's `game.py` (nxnative 2b67b381 + NX2Apple v1.5.3 + engine-patches-next): `mem_alias_align`
-//! (a runtime profile key), `mem_map_limit` unset written `-1` (the host decides by the console), `tex_copy_staging` and
-//! `shader_covers` validated. One deliberate difference: `screen_aspect` still takes `wide` / `both` (see there).
+//! writes the macros' values back as key/value rows, byte-identical to the Python's. Not ported because they cannot
+//! change the profile: the multi-program `header()`, `build_modules` failures, and `UPSCALER_KEYS`. One deliberate
+//! difference: `screen_aspect` still takes `wide` / `both` (see there).
 use crate::error::{Error, Result, fmt_err};
 use crate::pyutil::{hex, py_int0, py_lstrip, py_repr, py_split_ws, py_splitlines, py_strip};
 use std::path::{Path, PathBuf};
@@ -22,6 +17,8 @@ pub struct Game {
     pub dir: PathBuf,
     pub id: String,
     rows: Vec<(String, Vec<String>)>,
+    /// `# same_build <id>`: the registered profile this table was copied from (same `main` build, another title ID)
+    same_build: Option<String>,
 }
 
 impl Game {
@@ -40,7 +37,11 @@ impl Game {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut rows = Vec::new();
+        let mut same_build = None;
         for line in py_splitlines(text) {
+            if let Some(id) = line.strip_prefix("# same_build\t") {
+                same_build = Some(py_strip(id).to_string());
+            }
             if py_strip(line).is_empty() || py_lstrip(line).starts_with('#') {
                 continue;
             }
@@ -50,7 +51,12 @@ impl Game {
                 c[1..].iter().map(|v| py_strip(v).to_string()).collect(),
             ));
         }
-        Game { dir, id, rows }
+        Game {
+            dir,
+            id,
+            rows,
+            same_build,
+        }
     }
 
     fn values(&self, key: &str) -> Vec<&Vec<String>> {
@@ -590,8 +596,8 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     add("PRESENT_DISPLAY", b(pi == "display"));
     add("CORE_PREEMPT", b(cp == "on"));
     add("ALLOC_BIG_ALIGN", b(aba == "on"));
-    add("FPS_TARGET", ft.clone());
-    add("FPS_MAX", fm.clone());
+    add("FPS_TARGET", ft);
+    add("FPS_MAX", fm);
     add("FPS_HOLD", b(fh == "on"));
     add(
         "UE_TEXTURE_POOL",
@@ -779,6 +785,10 @@ pub fn render_profile(g: &Game) -> Result<Rendered> {
         "# Read by the host from DM_PROFILE (hle_profile.c set_kv): KEY<TAB>VALUE, # starts a comment. Every value the compiled".into(),
         "# profile would hold is written, so the file alone describes the game.".into(),
     ];
+    // read by the rewrite stage: the rules and tables are keyed by the registered title ID
+    if let Some(id) = &g.same_build {
+        l.push(format!("# same_build\t{id}"));
+    }
     for (key, macro_) in KEYS.iter() {
         if let Some(v) = val(&m, macro_) {
             l.push(format!("{key}\t{v}"));
@@ -833,22 +843,6 @@ pub fn render_profile(g: &Game) -> Result<Rendered> {
         text: l.join("\n") + "\n",
         warnings,
     })
-}
-
-/// Render program 0 and every sibling listed by `g.programs()` into `(program_index, Rendered)` pairs.
-/// Program 0 is always first, followed by each sibling in ascending program index order.
-pub fn render_multi_profiles<F>(g: &Game, load_sibling: F) -> Result<Vec<(u16, Rendered)>>
-where
-    F: Fn(&str) -> Result<Game>,
-{
-    let mut out = vec![(0u16, render_profile(g)?)];
-    let mut progs = g.programs()?;
-    progs.sort_by_key(|(idx, _)| *idx);
-    for (idx, tid) in progs {
-        let sibling = load_sibling(&tid)?;
-        out.push((idx, render_profile(&sibling)?));
-    }
-    Ok(out)
 }
 
 /// The `profile` subcommand: write `out` only when its text changes (keeps the mtime). Returns the row count the
@@ -1278,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn programs_and_render_multi_profiles() {
+    fn programs_are_rendered_and_bad_entries_refused() {
         let root = game(&format!(
             "{MIN}programs\t2=0100aaaaaaaaaa02 1=0100aaaaaaaaaa01\n"
         ));
@@ -1297,24 +1291,8 @@ mod tests {
             r.text
         );
 
-        let multi = render_multi_profiles(&root, |tid| {
-            let text = format!(
-                "title_id\t{tid}\nprogram_id\t{tid}\nprogram_of\t0100AAAAAAAAAAAA\nname\tSub {tid}\nromfs_marker\tData/x\nmodules\tmain\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv0\t1.0.0\tmain=1234\n"
-            );
-            Ok(Game::from_text(PathBuf::from(format!("/x/{tid}")), &text))
-        })
-        .unwrap();
-        assert_eq!(multi.len(), 3);
-        assert_eq!(multi[0].0, 0);
-        assert_eq!(multi[1].0, 1);
-        assert_eq!(multi[2].0, 2);
-        assert!(multi[1].1.text.contains("\nprogram_of\t0100AAAAAAAAAAAA\n"));
-        assert!(
-            multi[2]
-                .1
-                .text
-                .contains("\nprogram_id\t0x0100AAAAAAAAAA02\n")
-        );
+        let sub = render_profile(&game(&format!("{MIN}program_of\t0100AAAAAAAAAAAA\n"))).unwrap();
+        assert!(sub.text.contains("\nprogram_of\t0100AAAAAAAAAAAA\n"));
 
         // Invalid programs entries are refused
         let bad = |line: &str| {

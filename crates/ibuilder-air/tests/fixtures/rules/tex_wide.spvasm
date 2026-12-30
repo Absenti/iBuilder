@@ -1,0 +1,150 @@
+; SPIR-V
+; Version: 1.3
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 103
+; Schema: 0
+               OpCapability Shader
+               OpCapability StorageImageExtendedFormats
+               OpCapability ImageQuery
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gl_LocalInvocationIndex %gl_GlobalInvocationID
+               OpExecutionMode %main LocalSize 8 8 1
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %t "t"
+               OpName %gl_LocalInvocationIndex "gl_LocalInvocationIndex"
+               OpName %p "p"
+               OpName %gl_GlobalInvocationID "gl_GlobalInvocationID"
+               OpName %cp_i0_rg32ui "cp_i0_rg32ui"
+               OpName %depth "depth"
+               OpName %In "In"
+               OpMemberName %In 0 "data"
+               OpName %cp_s0 "cp_s0"
+               OpName %cp_i1_rg32ui "cp_i1_rg32ui"
+               OpName %cp_i2_rg32ui "cp_i2_rg32ui"
+               OpDecorate %gl_LocalInvocationIndex BuiltIn LocalInvocationIndex
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %cp_i0_rg32ui Binding 1
+               OpDecorate %cp_i0_rg32ui DescriptorSet 0
+               OpDecorate %_runtimearr_uint ArrayStride 4
+               OpDecorate %In Block
+               OpMemberDecorate %In 0 NonWritable
+               OpMemberDecorate %In 0 Offset 0
+               OpDecorate %cp_s0 NonWritable
+               OpDecorate %cp_s0 Binding 0
+               OpDecorate %cp_s0 DescriptorSet 0
+               OpDecorate %cp_i1_rg32ui Binding 2
+               OpDecorate %cp_i1_rg32ui DescriptorSet 0
+               OpDecorate %cp_i2_rg32ui Binding 3
+               OpDecorate %cp_i2_rg32ui DescriptorSet 0
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%_ptr_Function_uint = OpTypePointer Function %uint
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_LocalInvocationIndex = OpVariable %_ptr_Input_uint Input
+        %int = OpTypeInt 32 1
+      %v2int = OpTypeVector %int 2
+%_ptr_Function_v2int = OpTypePointer Function %v2int
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+     %v2uint = OpTypeVector %uint 2
+      %int_1 = OpConstant %int 1
+         %27 = OpTypeImage %uint 2D 0 0 0 2 Rg32ui
+%_ptr_UniformConstant_27 = OpTypePointer UniformConstant %27
+%cp_i0_rg32ui = OpVariable %_ptr_UniformConstant_27 UniformConstant
+       %bool = OpTypeBool
+     %v2bool = OpTypeVector %bool 2
+%_runtimearr_uint = OpTypeRuntimeArray %uint
+         %In = OpTypeStruct %_runtimearr_uint
+%_ptr_StorageBuffer_In = OpTypePointer StorageBuffer %In
+      %cp_s0 = OpVariable %_ptr_StorageBuffer_In StorageBuffer
+      %int_0 = OpConstant %int 0
+%_ptr_StorageBuffer_uint = OpTypePointer StorageBuffer %uint
+     %uint_3 = OpConstant %uint 3
+     %uint_0 = OpConstant %uint 0
+%_ptr_Image_uint = OpTypePointer Image %uint
+     %uint_1 = OpConstant %uint 1
+         %61 = OpTypeImage %uint 2D 0 1 0 2 Rg32ui
+%_ptr_UniformConstant_61 = OpTypePointer UniformConstant %61
+%cp_i1_rg32ui = OpVariable %_ptr_UniformConstant_61 UniformConstant
+      %int_2 = OpConstant %int 2
+      %v3int = OpTypeVector %int 3
+     %uint_5 = OpConstant %uint 5
+         %83 = OpTypeImage %uint 3D 0 0 0 2 Rg32ui
+%_ptr_UniformConstant_83 = OpTypePointer UniformConstant %83
+%cp_i2_rg32ui = OpVariable %_ptr_UniformConstant_83 UniformConstant
+     %uint_8 = OpConstant %uint 8
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_8 %uint_8 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+          %t = OpVariable %_ptr_Function_uint Function
+          %p = OpVariable %_ptr_Function_v2int Function
+      %depth = OpVariable %_ptr_Function_uint Function
+         %11 = OpLoad %uint %gl_LocalInvocationIndex
+               OpStore %t %11
+         %20 = OpLoad %v3uint %gl_GlobalInvocationID
+         %21 = OpVectorShuffle %v2uint %20 %20 0 1
+         %22 = OpBitcast %v2int %21
+         %24 = OpCompositeConstruct %v2int %int_1 %int_1
+         %25 = OpShiftRightArithmetic %v2int %22 %24
+               OpStore %p %25
+         %26 = OpLoad %v2int %p
+         %30 = OpLoad %27 %cp_i0_rg32ui
+         %31 = OpImageQuerySize %v2int %30
+         %34 = OpSLessThan %v2bool %26 %31
+         %35 = OpAll %bool %34
+               OpSelectionMerge %37 None
+               OpBranchConditional %35 %36 %37
+         %36 = OpLabel
+         %44 = OpLoad %uint %t
+         %46 = OpAccessChain %_ptr_StorageBuffer_uint %cp_s0 %int_0 %44
+         %47 = OpLoad %uint %46
+         %49 = OpBitwiseAnd %uint %47 %uint_3
+               OpStore %depth %49
+         %50 = OpLoad %v2int %p
+         %51 = OpLoad %uint %t
+         %54 = OpImageTexelPointer %_ptr_Image_uint %cp_i0_rg32ui %50 %uint_0
+         %56 = OpAtomicUMax %uint %54 %uint_1 %uint_0 %51
+         %57 = OpLoad %v2int %p
+         %58 = OpLoad %uint %depth
+         %59 = OpImageTexelPointer %_ptr_Image_uint %cp_i0_rg32ui %57 %uint_0
+         %60 = OpAtomicUMax %uint %59 %uint_1 %uint_0 %58
+               OpBranch %37
+         %37 = OpLabel
+         %64 = OpLoad %v2int %p
+         %67 = OpCompositeExtract %int %64 0
+         %68 = OpCompositeExtract %int %64 1
+         %69 = OpCompositeConstruct %v3int %67 %68 %int_2
+         %70 = OpLoad %uint %t
+         %72 = OpIMul %uint %70 %uint_5
+         %73 = OpImageTexelPointer %_ptr_Image_uint %cp_i1_rg32ui %69 %uint_0
+         %74 = OpAtomicUMin %uint %73 %uint_1 %uint_0 %72
+         %75 = OpLoad %v2int %p
+         %76 = OpCompositeExtract %int %75 0
+         %77 = OpCompositeExtract %int %75 1
+         %78 = OpCompositeConstruct %v3int %76 %77 %int_2
+         %79 = OpLoad %uint %t
+         %80 = OpBitwiseAnd %uint %79 %uint_1
+         %81 = OpImageTexelPointer %_ptr_Image_uint %cp_i1_rg32ui %78 %uint_0
+         %82 = OpAtomicUMin %uint %81 %uint_1 %uint_0 %80
+         %86 = OpLoad %v2int %p
+         %87 = OpCompositeExtract %int %86 0
+         %88 = OpCompositeExtract %int %86 1
+         %89 = OpCompositeConstruct %v3int %87 %88 %int_1
+         %90 = OpLoad %uint %t
+         %91 = OpImageTexelPointer %_ptr_Image_uint %cp_i2_rg32ui %89 %uint_0
+         %92 = OpAtomicUMax %uint %91 %uint_1 %uint_0 %90
+         %93 = OpLoad %v2int %p
+         %94 = OpCompositeExtract %int %93 0
+         %95 = OpCompositeExtract %int %93 1
+         %96 = OpCompositeConstruct %v3int %94 %95 %int_1
+         %97 = OpLoad %uint %t
+         %98 = OpShiftRightLogical %uint %97 %uint_3
+         %99 = OpImageTexelPointer %_ptr_Image_uint %cp_i2_rg32ui %96 %uint_0
+        %100 = OpAtomicUMax %uint %99 %uint_1 %uint_0 %98
+               OpReturn
+               OpFunctionEnd

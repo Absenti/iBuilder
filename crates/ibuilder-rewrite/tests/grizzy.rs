@@ -1,9 +1,7 @@
-//! The Rust rewrite of the three modules of Grizzy & the Lemmings: Crazy Party (the dump in `$IBUILDER_FIXTURES/out/ref-out-grizzy/ExeFS`) against the Python oracle, kept as SHA-256s (the
-//! 167 MB `main.patched.bin` does not belong in a repository). The oracle is the current engine's `patch_nso.py` (`target/engine-sync/base-nxmain/dm`, the tree the builds take
-//! as `NXPOCKET_ENGINE_BASE`) run with no game profile (`DM_GAME` unset), `DM_REWRITE_J=6`, from a copy of that tree's `dm` in a scratch folder, as
-//! `python -B patch_nso.py <module> <out> <module>` (Python 3.14.1, capstone 5.0.7); "log" is what it printed.
-//! Recorded 2026-12-23, replacing v1.5.3's (2026-12-02): the three `patched.bin`, every `sites`, `gates`, `cuts`, `obs` and `changed` file and all of subsdk0 are the same; only
-//! `main.fixups.tsv`, the `match.tsv` files and two logs moved, with the engine's rules.
+//! The Rust rewrite of the three modules of Grizzy & the Lemmings: Crazy Party (the dump in `$IBUILDER_FIXTURES/out/ref-out-grizzy/ExeFS`) against the Python
+//! oracle, kept as SHA-256s. The oracle is the current engine's `patch_nso.py` (`target/engine-sync/base-nxmain/dm`) run with no game profile (`DM_GAME`
+//! unset), `DM_REWRITE_J=6`, from a copy of that tree's `dm`, as `python -B patch_nso.py <module> <out> <module>` (Python 3.14.1, capstone 5.0.7); "log" is
+//! what it printed.
 //! Ignored by default (the dump is not in the repository): `IBUILDER_FIXTURES=<folder> cargo test -p ibuilder-rewrite --test all grizzy:: -- --ignored`.
 //! `build_src.sha256` (the hash of the Python sources folder) is not kept: it depends on where the tools were copied from.
 
@@ -84,8 +82,9 @@ fn check(module: &str, threads: usize) {
     let mut h = Hasher(Sha256::new(), 0);
     r.write_patched(&mut h).unwrap();
     got.push(("patched.bin", hex(h.0.finalize()), h.1));
+    let fixups = ibuilder_rewrite::detect::game_quality::python_form(&r.fixups);
     let texts = [
-        ("fixups.tsv", &r.fixups),
+        ("fixups.tsv", &fixups),
         ("sites.tsv", &r.sites),
         ("gates.tsv", &r.gates),
         ("cuts.tsv", &r.cuts),
@@ -98,7 +97,8 @@ fn check(module: &str, threads: usize) {
     if let Some(m) = &r.match_tsv {
         got.push(("match.tsv", hex(Sha256::digest(m.as_bytes())), m.len()));
     }
-    let log = format!("{}\n", r.log.join("\n"));
+    let log =
+        ibuilder_rewrite::detect::game_quality::python_form(&format!("{}\n", r.log.join("\n")));
     got.push(("log", hex(Sha256::digest(log.as_bytes())), log.len()));
     let want: Vec<&(&str, &str, &str, usize)> = ORACLE.iter().filter(|o| o.0 == module).collect();
     assert_eq!(

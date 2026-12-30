@@ -11,6 +11,8 @@ final class GameScreenModel: ObservableObject {
     @Published var padUp = false
     /// The picture is on an external display and this screen is the controller.
     @Published var onDisplay = false
+    /// The « sur la TV » cover is up with the host's own menu button on it (a hardware controller plays): this screen needs no other.
+    @Published var tvMenuUp = false
 }
 
 /// The game on screen: the CAMetalLayer the engine draws into, the engine's touch gamepad over it, and the way to an
@@ -119,6 +121,13 @@ final class GameScreenController: UIViewController {
         root.clipsToBounds = true
         game.frame = root.bounds
         root.addSubview(game)
+        // the images-per-second counter SwiftUI draws over this view: these move it, every other touch stays the game's
+        for kind in [CounterPlaceLogic.Touch.watched, .taken] {
+            let counter = CounterGrabRecognizer(kind)
+            counter.pad = { [weak self] in self?.pad }
+            counter.surfaces = { [weak self] in [self?.viewIfLoaded, self?.game, self?.pad, self?.tvCover].compactMap { $0 } }
+            root.addGestureRecognizer(counter)
+        }
         view = root
     }
 
@@ -132,7 +141,17 @@ final class GameScreenController: UIViewController {
         observers.append(nc.addObserver(forName: Notification.Name("GameAppQuitRequested"), object: nil, queue: .main) { [weak self] _ in self?.askToQuit() })
         // a new picture shape (front_picture_shape)
         observers.append(nc.addObserver(forName: Notification.Name("DmFrontPictureShape"), object: nil, queue: .main) { [weak self] _ in
+            self?.notePicturePicked()
             self?.view.setNeedsLayout(); self?.tvView?.setNeedsLayout()
+        })
+        // the phone turned end for end: the same size, the island on the other side of a wide picture
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        observers.append(nc.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in   // the window has turned by then
+                // the pad reads which way the interface faces (the gyroscope's axes) on its own layout only, which a half turn does not ask for
+                self?.pad?.setNeedsLayout()
+                if self?.wideFrame == true { self?.view.setNeedsLayout() }
+            }
         })
         // a hardware controller coming or going changes what the phone shows while the picture is on a TV
         observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.updateTvCover() })
@@ -196,6 +215,7 @@ final class GameScreenController: UIViewController {
         painter?.stop(); painter = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
         // Not now: teardown runs from dismantleUIViewController, inside SwiftUI's graph invalidation, and a @Published write
         // there makes SwiftUI read the graph it is modifying (Swift's « Simultaneous accesses … » abort, seen on iOS 26 when the
         // player closed). The next main-queue turn is after the invalidation; a value already false is not written at all.
@@ -256,6 +276,7 @@ final class GameScreenController: UIViewController {
         if let toggleButton { view.bringSubviewToFront(toggleButton) }
         model?.padUp = true
         InGameLiveBridge.tellHostCounter(gameID: gameID)
+        notePicturePicked()
         hideNativeFpsLabel()
         updateTvCover()
         view.setNeedsLayout()
@@ -280,6 +301,7 @@ final class GameScreenController: UIViewController {
         // fill done by the app when the engine lacks dm_front_set_picture_fit: a layer of the picture's shape covering the screen, its edges
         // cropped (the engine centres its picture in whatever drawable it gets); stretch: the full screen, the drawable keeping the picture's shape
         view.clipsToBounds = true
+        placeWidePicture(in: b)
         let mode = InGameLiveBridge.appPictureMode(gameID: gameID), aspect = InGameLiveBridge.pictureAspect()
         var hostPicture = CGRect.zero
         if let pad {
@@ -308,18 +330,53 @@ final class GameScreenController: UIViewController {
         if let toggleButton { toggleButton.frame = CGRect(x: 16 + view.safeAreaInsets.left, y: b.height - 60 - view.safeAreaInsets.bottom, width: 170, height: 36) }
     }
 
+    /// « Format large » of a game that draws the sides itself (`ScreenShapeLogic`): it is asked for the shape of this screen, and its picture is put clear of the island and the
+    /// rounded corners. The engine keeps that place in DM_VIEWPORT_*, where the pad and `customLandscapeViewport` read it. A frame of the player's own, « Remplie » and « Étirée » stay as chosen.
+    private func placeWidePicture(in b: CGRect) {
+        let i = view.safeAreaInsets
+        let own = !wideFrame && envOrSetting("DM_VIEWPORT_CUSTOM", "viewport_custom") == "1"
+        let fitted = !own && InGameLiveBridge.pictureMode(gameID: gameID) == .fit
+        let turned = view.window?.windowScene?.effectiveGeometry.interfaceOrientation
+        let hidden: (left: Double, right: Double) = fitted ? ScreenShapeLogic.hiddenEdges(size: b.size, inset: max(i.left, i.right), islandLeft: turned == .landscapeRight) : (0, 0)
+        let wide = InGameLiveBridge.setWideAspect(ScreenShapeLogic.wideAspect(chosen: wideChosen, size: b.size, hidden: hidden.left + hidden.right))
+        guard wide, fitted, wideChosen != nil else {
+            if wideFrame { InGameLiveBridge.setWideFrame(.nan); wideFrame = false }
+            return
+        }
+        InGameLiveBridge.setWideFrame(ScreenShapeLogic.wideShift(picture: Double(InGameLiveBridge.pictureAspect()), size: b.size, hidden: hidden))
+        wideFrame = true
+    }
+    /// The frame in DM_VIEWPORT_* is `placeWidePicture`'s, not the player's.
+    private var wideFrame = false
+    private var wideChosen: Double? {
+        guard let gid = gameID, !gid.isEmpty else { return nil }
+        return ScreenShapeLogic.ratio(GameSettingsFile.effective(gid, "widescreen_aspect")?.value)
+    }
+
+    /// « Image » of the gear's menu: the host writes the row itself (front_pad.m) and tells the app nothing but the new shape.  Without this note, « Étirée » picked there passed for the one
+    /// « Format large » had set, and the next start took it back (`ScreenShapeLogic.needlessStretch`).
+    private func notePicturePicked() {
+        guard pad != nil, let gid = gameID, !gid.isEmpty else { return }
+        let mode = InGameLiveBridge.pictureMode(gameID: gid)
+        if let before = pictureSeen, before != mode { GameSettingsFile.notePictureChosen(gid, true) }
+        pictureSeen = mode
+    }
+    /// The framing the engine last had, from the moment it is loaded.
+    private var pictureSeen: PictureMode?
+
+    private func envOrSetting(_ envKey: String, _ settingKey: String) -> String? {
+        if let p = getenv(envKey) {
+            let s = String(cString: p)
+            if !s.isEmpty { return s }
+        }
+        if let gid = gameID, !gid.isEmpty {
+            return GameSettingsFile.effective(gid, settingKey)?.value
+        }
+        return nil
+    }
+
     private func customLandscapeViewport(in b: CGRect, aspect: CGFloat) -> CGRect? {
         guard b.width > b.height else { return nil }
-        let envOrSetting: (String, String) -> String? = { envKey, settingKey in
-            if let p = getenv(envKey) {
-                let s = String(cString: p)
-                if !s.isEmpty { return s }
-            }
-            if let gid = self.gameID, !gid.isEmpty {
-                return GameSettingsFile.effective(gid, settingKey)?.value
-            }
-            return nil
-        }
         guard envOrSetting("DM_VIEWPORT_CUSTOM", "viewport_custom") == "1" else { return nil }
         let scale = envOrSetting("DM_VIEWPORT_SCALE", "viewport_scale").flatMap(Double.init).map { CGFloat($0) } ?? 1.0
         let x = envOrSetting("DM_VIEWPORT_X", "viewport_x").flatMap(Double.init).map { CGFloat($0) } ?? 0.0
@@ -360,6 +417,7 @@ final class GameScreenController: UIViewController {
     /// The picture's rectangle in the display's window: the engine's own layout for its size (the picture's shape, « Remplie »
     /// included), or 16:9 fitted before the host is loaded.
     func layoutPictureOnDisplay(_ b: CGRect) {
+        _ = InGameLiveBridge.setWideAspect(ScreenShapeLogic.wideAspect(chosen: wideChosen, size: b.size, hidden: 0))   // « Format large »: this display's shape, not the phone's
         var rect = [Double](repeating: 0, count: 4)
         let stretched = PictureFitFallback.stretches(InGameLiveBridge.appPictureMode(gameID: gameID), in: b)
         game.stretchedAspect = stretched ? InGameLiveBridge.pictureAspect() : 0
@@ -375,8 +433,9 @@ final class GameScreenController: UIViewController {
         game.frame = CGRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
     }
 
+    /// A lone Joy-Con has no extended profile, and the engine plays with it too (`DmGamepad.m` pad_usable).
     private static func hardwareController() -> Bool {
-        GCController.controllers().contains { $0.extendedGamepad != nil }
+        GCController.controllers().contains { $0.extendedGamepad != nil || $0.productCategory.hasPrefix("Nintendo Switch Joy-Con (") }
     }
 
     /// « Le jeu s'affiche sur la TV » over the pad while a hardware controller plays (the engine's pad hides its controls AND its
@@ -384,6 +443,7 @@ final class GameScreenController: UIViewController {
     private func updateTvCover() {
         let show = onDisplay && (Self.hardwareController() || pad == nil)
         guard show else {
+            noteTvMenu(false)
             tvCover?.removeFromSuperview()
             telemetryTimer?.invalidate(); telemetryTimer = nil
             return
@@ -397,9 +457,14 @@ final class GameScreenController: UIViewController {
             tvMenu?.menu = Unmanaged<UIMenu>.fromOpaque(raw).takeRetainedValue()
         }
         tvMenu?.isHidden = tvMenu?.menu == nil
+        noteTvMenu(tvMenu?.menu != nil)
         tvCover?.frame = view.bounds
         if let cover = tvCover, cover.superview !== view { view.addSubview(cover) }
         if let toggleButton { view.bringSubviewToFront(toggleButton) }
+    }
+
+    private func noteTvMenu(_ up: Bool) {
+        if let model, model.tvMenuUp != up { model.tvMenuUp = up }
     }
 
     /// The line under « Le jeu s'affiche sur la TV »: what the pad is doing and, once the meter has frames, its figures.
@@ -490,6 +555,7 @@ final class GameScreenController: UIViewController {
         cover.addSubview(menu)
         var snapConfig = UIButton.Configuration.plain()
         snapConfig.title = String(localized: "Copier la sauvegarde")
+        snapConfig.titleAlignment = .center
         snapConfig.baseForegroundColor = .white
         snapConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
         snapConfig.background.backgroundColor = UIColor.white.withAlphaComponent(0.14)
@@ -515,6 +581,7 @@ final class GameScreenController: UIViewController {
             menu.heightAnchor.constraint(equalToConstant: 44),
             snapBtn.topAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.topAnchor, constant: 16),
             snapBtn.trailingAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            snapBtn.leadingAnchor.constraint(greaterThanOrEqualTo: menu.trailingAnchor, constant: 8),   // a phone held upright: the title takes two lines, never the gear's place
         ])
         tvCover = cover; tvMenu = menu; tvSub = sub
     }
@@ -551,13 +618,6 @@ final class GameScreenController: UIViewController {
             view.addSubview(b)
             toggleButton = b
         }
-    }
-
-    var drawableInfoForDebug: String {
-        let l = game.layer as? CAMetalLayer
-        let s = l?.drawableSize ?? .zero
-        let screen = game.window?.screen.bounds.size ?? .zero
-        return "drawable \(Int(s.width))x\(Int(s.height)) contentsScale \(l?.contentsScale ?? 0) sur \(Int(screen.width))x\(Int(screen.height)) pt · image sur l'écran externe : \(onDisplay)"
     }
 }
 

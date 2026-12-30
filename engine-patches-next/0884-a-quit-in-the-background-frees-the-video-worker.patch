@@ -1,0 +1,21 @@
+# iBuilderNX (Claude + Gemini) 2026-12-26: dm_codec_video_stop_all and dm_codec_video_teardown_post cancel each decoder's wait (movie_vt_cancel) after setting quit = 1 under d->mu, as cv_dec_fin and hle_movie.c do: a worker parked in movie_vt_wait while the app is not active held a Quit until its 45 s limit closed the app, and cancelling after quit = 1 prevents a pending reopen from clearing cancelled via movie_vt_continue.
+diff --git a/dm/host/hle_codec_video.c b/dm/host/hle_codec_video.c
+index 564b510..f0c2e41 100644
+--- a/dm/host/hle_codec_video.c
++++ b/dm/host/hle_codec_video.c
+@@ -714,6 +714,7 @@ void dm_codec_video_stop_all(void) {
+         d->quit = 1;
+         pthread_cond_signal(&d->work);
+         pthread_mutex_unlock(&d->mu);
++        movie_vt_cancel(&d->vt);   // after quit = 1 (as cv_dec_fin): a worker parked while inactive would hold Quit until the 45 s limit, and cancelling after quit = 1 prevents reopen from clearing cancelled
+     }
+     pthread_mutex_unlock(&g_cv_mu);
+ }
+@@ -733,6 +734,7 @@ void dm_codec_video_teardown_post(void) {
+         d->quit = 1;
+         pthread_cond_signal(&d->work);
+         pthread_mutex_unlock(&d->mu);
++        movie_vt_cancel(&d->vt);
+         pthread_join(d->th, NULL);
+         if (d->codec != CV_H264 && d->codec != CV_AV1 && d->vpx_ok) vpx_codec_destroy(&d->vpx);
+         if (d->avc) mavc_free(d->avc);

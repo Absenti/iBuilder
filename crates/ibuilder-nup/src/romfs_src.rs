@@ -1,14 +1,8 @@
-//! DirectArchive: a RomFS image whose file data is NOT in the image.
-//!
-//! The image keeps the DMROMFS1 layout (header, data region, index) but its data region is a hole:
-//! the bytes stay in the Switch 2 package and a sidecar tells the host where.  A host that knows
-//! the format (`DMROMFS2` + `<image>.src`) reads a guest file by translating the image offset into
-//! a `pread` on the container; a host that does not refuses the image instead of serving zeros.
-//!
-//! Why the data region is only a hole: the container stores each file as one raw extent
-//! (`FileRec::eoff`/`esz`), so a guest read at image offset `o` is a read at `src_off + (o - img_off)`.
-//! Compressed files have no such extent, so an image that would need to decompress anything is
-//! refused here and the caller falls back to the full pack.
+//! DirectArchive: a RomFS image whose file data is NOT in the image. It keeps the DMROMFS1 layout but
+//! its data region is a hole: a host that knows the format (`DMROMFS2` + `<image>.src`) reads a guest
+//! file by translating the image offset into a `pread` on the container (each raw file of a `.nup` is
+//! one extent, `FileRec::eoff`/`esz`); one that does not refuses the image. An image that would need to
+//! decompress anything is refused here ([`crate::romfs_nup`]).
 //!
 //! Sidecar layout (little-endian):
 //! ```text
@@ -16,15 +10,10 @@
 //! segment: u64 image offset, u64 length, u64 container offset   (sorted, non-overlapping)
 //! ```
 //!
-//! # The path is relative to Documents, never absolute
-//!
-//! On a device the container lives under `/var/mobile/Containers/Data/Application/<uuid>/Documents/…`;
-//! writing that absolute path into the sidecar would freeze one install's UUID into a file that is
-//! meant to travel with the image, and leaks the sandbox layout.  The sidecar therefore stores the
-//! path **relative to Documents** (`romfs/game.nup`), and the reader resolves it against
-//! [`documents_root`]: `IBUILDER_DOCS_ROOT` when set (tests, or a host with a different documents
-//! directory), else `$HOME/Documents`.  A container outside that root is refused rather than
-//! written absolute, and a sidecar that *does* carry an absolute path is refused when read.
+//! The path is **relative to Documents**, never absolute (an absolute one would freeze one install's
+//! container UUID): the reader resolves it against [`documents_root`], `IBUILDER_DOCS_ROOT` when set,
+//! else `$HOME/Documents`. A container outside that root is refused when writing, an absolute path when
+//! reading.
 use crate::error::{Result, bail};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -208,7 +197,7 @@ pub fn read_sidecar_within(root: &Path, path: &Path) -> Result<(String, Vec<Segm
 
 /// The absolute path a sidecar's stored path names: resolved against `root` when relative,
 /// refused when absolute.
-fn resolve_stored_path(root: &Path, sidecar: &Path, stored: &str) -> Result<String> {
+pub(crate) fn resolve_stored_path(root: &Path, sidecar: &Path, stored: &str) -> Result<String> {
     let stored = Path::new(stored);
     if stored.is_absolute() {
         bail!(

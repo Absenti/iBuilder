@@ -2,23 +2,15 @@
 //! `cpk.py` / `d3cpk.py` / `shader_split.py` answered for each (tests/data/vectors-cpk.jsonl.gz, tools/gen_cpk.py): `cpk_jobs` (its jobs, its log line, or the exception that ends
 //! the split), every entry as `cpk_shaders` reads it, the CRILAYLA decoder alone, and `d3cpk_shaders` over the jobs' ranges and over ranges cut anywhere. No game data.
 
+use crate::common::{damaged, sha16, shaders};
 use ibuilder_shadersplit::cpk::{self, PyErr, Val};
 use ibuilder_shadersplit::source::{MemSource, Source};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn games() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/games")
-}
-
-fn sha16(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<String>()[..16]
-        .to_string()
 }
 
 fn val(v: &Val) -> Value {
@@ -87,24 +79,13 @@ fn d3_outcome(d: &[u8], ranges: &[(u64, u64)]) -> Value {
         match cpk::d3cpk_range(&src, "x.cpk", a, b) {
             Ok((found, line)) => res.push(json!({
                 "range": [a, b],
-                "found": found.iter().map(|s| json!([s.label, s.st.short(), sha16(&[s.ctl.as_slice(), &s.code].concat())])).collect::<Vec<_>>(),
+                "found": shaders(&found),
                 "log": line.into_iter().collect::<Vec<_>>(),
             })),
             Err(e) => res.push(json!({"range": [a, b], "err": e.to_string()})),
         }
     }
     json!({"jobs": jobs.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(), "ranges": res})
-}
-
-fn damaged(base: &[u8], r: &Value) -> Vec<u8> {
-    let mut d = base.to_vec();
-    for m in r["muts"].as_array().unwrap() {
-        d[m[0].as_u64().unwrap() as usize] = m[1].as_u64().unwrap() as u8;
-    }
-    if let Some(c) = r["cut"].as_u64() {
-        d.truncate(c as usize);
-    }
-    d
 }
 
 #[test]

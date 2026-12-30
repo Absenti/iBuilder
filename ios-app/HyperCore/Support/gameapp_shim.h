@@ -1,8 +1,8 @@
 /* The C shim the Swift app calls: app/gameapp_shim_rust.c, built by `SHIM_ONLY=1 scripts/build-app.sh`.
  *
  * It brings the pieces the Rust core cannot do by itself and that are not .NET: SPIRV-Cross (SPIR-V
- * to MSL), glslang (GLSL games), zsign + OpenSSL (signing a framework with the user's .p12), the
- * NSZ converter.  The shader translator is NOT here: it is the NativeAOT bridge, registered through
+ * to MSL), glslang (GLSL games), zsign + OpenSSL (signing a framework with the user's .p12).
+ * The shader translator is NOT here: it is the NativeAOT bridge, registered through
  * gameapp_set_xlate().
  */
 #ifndef GAMEAPP_SHIM_H
@@ -30,6 +30,9 @@ int gameapp_glslang(int argc, const char **argv, char **out_stdout, char **out_s
 
 int gameapp_sign(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
                  char *identifier, int identifier_cap, char *err, int err_cap);
+/* The same with the Keychain's certificate or not at all: an exported app signed ad hoc in its place would lose its memory rights without a word. */
+int gameapp_sign_identity(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
+                          char *identifier, int identifier_cap, char *err, int err_cap);
 int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
                        char *identifier, int identifier_cap, char *err, int err_cap);
 /* Re-sign an already-built framework in place with the Keychain .p12 without reassembling the engine. */
@@ -49,6 +52,9 @@ int gameapp_gpu_bc_textures(void);
 
 /* The signing identity kept in the Keychain: 0 none, 1 present (*p12Len gets its size). */
 int gameapp_identity_status(size_t *p12Len);
+/* Whether the profile iOS checks this app against lists that certificate: 1 yes, 0 no (iOS refuses every game signed with it, whatever its team), -1 not known (no certificate, a locked
+ * phone, no profile). */
+int gameapp_certificate_in_profile(void);
 /* Where iOS lets a game start without a certificate: "jit", "trollstore", "mac"; "" everywhere else. */
 const char *gameapp_relaxed_signing_env(void);
 int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *passphrase);
@@ -58,9 +64,6 @@ int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *pas
  * options; these are for the player path, which needs the shim's boot bookkeeping. */
 void gameapp_set_game_layer(void *layer);
 int gameapp_run_chain(void);
-
-/* NSZ (a compressed NSP) -> NSP, with a log callback of the caller's. */
-int gameapp_nsz_to_nsp(const char *src, const char *dst, char *err, int errlen, void (*log)(const char *));
 
 #ifdef __cplusplus
 }

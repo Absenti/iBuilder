@@ -85,6 +85,12 @@ enum GameLanguageLogic {
     }
 }
 
+/// What the frame generation row of a game's settings shows (`GameSettingsCard`, tested by HyperCoreLogicTests).
+enum FrameGenSupportLogic {
+    /// « Éco » and « Caméra » are offered where the device can find the motion off its GPU, and stay in the row when one of them is chosen already, so that it can be left again.
+    static func offered(_ offGPU: Bool, chosen: String?) -> Bool { offGPU || chosen == "eco" || chosen == "camera" }
+}
+
 /// « HDR » (a game's settings): the engine's `DM_HDR` (nvn_mtl.m HDR output, docs/env_switches.tsv), read at every present by the host's iPhone front end
 /// (front_ios.m `front_layer_hdr`).  settings.tsv's `DM_HDR` row reaches the engine through `apply_game_settings` (a switch the game's launcher.json offers:
 /// the engine catalogue's row is `always`).
@@ -95,24 +101,26 @@ enum GameHDRLogic {
     static let key = "DM_HDR"
     /// `0` Off · `1` the BT.2446 inverse tone map: an SDR game shown brighter on an HDR screen · `2` the game's own HDR: vi reports
     /// an HDR screen, so a game that renders HDR itself (Switch 2: Ocarina of Time, Mario Kart World) writes it; a game that never asks gets `1`'s picture
-    static let off = "0", toneMap = "1", game = "2"
+    /// · `3` the light the game's own tone map hid (nvn_scenehdr.h): the sun, fire and reflections go past white, menus and text stay at the screen's normal white; the engine
+    /// falls back to `1`'s picture where it finds no such light
+    static let off = "0", toneMap = "1", game = "2", scene = "3"
 
-    /// The modes the game offers: Off and the tone map always, « du jeu » when the game's launcher.json row lists `2` (main or an NRO imports
-    /// `nn::vi::QueryDisplayHdrStatus`; before the first build there is no launcher.json and so no `2`).
+    /// The modes the game offers: Off and the tone map always, « Lumières » and « du jeu » when the game's launcher.json row lists them (`3`: a game drawn through NVN;
+    /// `2`: main or an NRO imports `nn::vi::QueryDisplayHdrStatus`; before the first build there is no launcher.json and so neither).
     static func modes(launcherJSON data: Data?) -> [String] {
         var out = [off, toneMap]
         if let data,
            let doc = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let settings = doc["settings"] as? [[String: Any]],
            let r = settings.first(where: { ($0["env"] as? String) == key }),
-           let options = r["options"] as? [[Any]],
-           options.contains(where: { ($0.first as? String) == game }) {
-            out.append(game)
+           let options = r["options"] as? [[Any]] {
+            let listed = options.compactMap { $0.first as? String }
+            out += [scene, game].filter(listed.contains)
         }
         return out
     }
 
-    /// The mode of a game the player chose nothing for: its own HDR when it has one, else the tone map.
+    /// The mode of a game the player chose nothing for: its own HDR when it has one, else the tone map.  Never « Lumières »: it is the player's to try.
     static func defaultMode(modes: [String]) -> String { modes.contains(game) ? game : toneMap }
 
     /// The mode the game starts with: the player's when the game offers it, else the default (a game that lost « du jeu » keeps an HDR picture).
@@ -123,6 +131,28 @@ enum GameHDRLogic {
 
     /// Whether the screen can show more than SDR white (`UIScreen.potentialEDRHeadroom`): 1.0 on an LCD iPhone, where the engine keeps the SDR present anyway.
     static func screenSupportsHDR(potentialHeadroom: Double) -> Bool { potentialHeadroom > 1.0 }
+}
+
+/// « Affichage direct » (`present_direct`, DM_PRESENT_DIRECT, engine-patches-next/0770): the game draws into the screen's image itself, without the last copy.  The engine takes
+/// that path only when nothing else changes the picture or times it (nvn_direct.h `nvn_direct_refuse`), and says so in the log only: the sheet names the player's own
+/// settings that stand in the way, since the row would do nothing beside them (HDR is on by default).
+enum DirectPresentLogic {
+    static let key = "present_direct"
+    enum Blocker: Equatable { case hdr, framegen, metalFX, latency, picture, rate(String) }
+
+    /// The settings of this game that keep the last copy, from what the sheet shows.  `hdr`: nil on a screen without HDR.  `rate`: the images per second chosen when they run on the
+    /// 120 Hz display link (40 and 120), which the engine's direct path does not follow.
+    static func blockers(hdr: String?, rate: String? = nil, value: (String) -> String?) -> [Blocker] {
+        func on(_ key: String, _ off: Set<String>) -> Bool { value(key).map { !off.contains($0) } ?? false }
+        var out: [Blocker] = []
+        if let hdr, hdr != GameHDRLogic.off { out.append(.hdr) }
+        if on("framegen", ["off", "0"]) { out.append(.framegen) }
+        if on("upscaler", ["off"]) { out.append(.metalFX) }
+        if on("low_latency", ["auto", "off"]) || on("present_snap", ["0"]) { out.append(.latency) }
+        if on("present_sharp", ["auto", "0"]) || on("present_aa", ["0"]) || on("present_dither", ["0"]) || on("present_color", ["off"]) || on("present_filter", ["off"]) || on("picture", ["fit"]) { out.append(.picture) }
+        if let rate { out.append(.rate(rate)) }
+        return out
+    }
 }
 
 /// One row of the game's launcher.json: the engine catalogue's switch as this game and this platform offer it (launcher.rs keeps only the rows whose
@@ -160,6 +190,18 @@ enum LauncherRowLogic {
                                    defaultValue: r["default"] as? String)
         }
         return out
+    }
+
+    /// A setting the engine reads in its NVN renderer only (`gfx/nvn/`: frame generation, mip skip, memoryless targets): offered as usual; kept on show, said to do
+    /// nothing, on an OpenGL or Vulkan game that already has it chosen; else left out there.
+    enum NVNOnly: Equatable { case offered, inert, hidden }
+
+    /// `launcherJSON`: the game's, whose `gfxapi` says what it draws with (`nvn`, `gl`, `vulkan`: settings.rs `write_launcher_settings`); none before the first
+    /// build, and then the row is offered. `chosen`: the game's own row for the setting.
+    static func nvnOnly(launcherJSON data: Data?, chosen: String?) -> NVNOnly {
+        let doc = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        guard let api = doc?["gfxapi"] as? String, api == "gl" || api == "vulkan" else { return .offered }
+        return chosen == nil || chosen == "off" || chosen == "0" || chosen == "auto" ? .hidden : .inert
     }
 
     /// The candidates the row takes: a choice's listed values, a toggle's on / off, a range's numbers within its bounds; none without the row.
@@ -210,10 +252,11 @@ enum ScreenShapeLogic {
         return value == "portrait-full" && window.height > window.width ? "1.333" : "0"
     }
 
-    /// The screen's own ratio as « Format large » stores it (`2752:2064`), for a screen taller than 16:9 (an iPad); nil elsewhere, where the listed formats do.
+    /// The screen's own ratio as « Format large » stores it (`2752:2064`), for a screen of another shape than 16:9 (an iPad, an iPhone with an island or a notch); nil for a
+    /// 16:9 one (iPhone SE), which has nothing to gain.
     static func widescreenValue(screen: CGSize) -> String? {
         let long = Int(max(screen.width, screen.height).rounded()), short = Int(min(screen.width, screen.height).rounded())
-        guard short > 0, Double(long) / Double(short) < 1.7 else { return nil }
+        guard short > 0, Double(long) / Double(short) < 1.7 || Double(long) / Double(short) > wideFrom else { return nil }
         return "\(long):\(short)"
     }
 
@@ -221,6 +264,105 @@ enum ScreenShapeLogic {
     static func isScreenRatio(_ value: String) -> Bool {
         let parts = value.split(separator: ":", omittingEmptySubsequences: false)
         return parts.count == 2 && parts.allSatisfy { (3...5).contains($0.count) && $0.allSatisfy { $0.isASCII && $0.isNumber } && !$0.hasPrefix("0") }
+    }
+
+    /// The value of the choice « Écran »: the stored one when it is another device's screen of the same kind (settings that came from an iPhone of another size), so that the choice shows
+    /// as made; else this screen's.
+    static func screenChoice(stored: String?, here: String) -> String {
+        guard let stored, isScreenRatio(stored), let a = ratio(stored), let b = ratio(here), (a > wideFrom) == (b > wideFrom) else { return here }
+        return stored
+    }
+
+    // MARK: « Format large »: the picture a game draws wider itself (engine 0781, a Unity game built for it)
+
+    /// Wider than this a screen has room beside a 16:9 picture (the engine's `ws_width` has the same limit).
+    static let wideFrom = 16.0 / 9 + 0.01
+
+    /// `19.5:9`, `2556:1179` as width / height; nil for « Non » and anything else.
+    static func ratio(_ value: String?) -> Double? {
+        let n = (value ?? "").split(separator: ":", omittingEmptySubsequences: false).map { Double($0) ?? 0 }
+        return n.count == 2 && n[0] > 0 && n[1] > 0 ? n[0] / n[1] : nil
+    }
+
+    /// What the last build did about « Format large », from the header of `main.fixups.tsv` (ibuilder-rewrite).
+    enum WideBuild: Equatable {
+        case unknown         // off, never built, or built by an older version
+        case drawn(Int)      // a Unity game with a screen up to so many pixels wide: it draws the sides itself
+        case stretched       // the 16:9 constants of its code were changed: right once its 16:9 image is stretched
+        case nothing         // nothing was found: 16:9, and never stretched
+    }
+
+    static func wideBuild(header: String?) -> WideBuild {
+        for line in (header ?? "").split(whereSeparator: \.isNewline) {
+            let f = line.split(separator: "\t")
+            guard f.count == 2, let n = Int(f[1].hasPrefix("0x") ? String(f[1].dropFirst(2)) : String(f[1]), radix: 16) else { continue }
+            if f[0] == "# WIDE_SCREEN" { return .drawn(n) }
+            if f[0] == "# ASPECT_SITES" { return n > 0 ? .stretched : .nothing }
+        }
+        return .unknown
+    }
+
+    /// What a phone's screen hides on its left and right, held in landscape: the island or the notch on its side, the rounded corners on the other. `inset`: the safe area's (the
+    /// same on both sides; an iPhone SE, an iPad and an external display have none). A game puts its hearts and its buttons about 2.5 % of the height from the edges: that point
+    /// must be on the glass, whose corner's radius is about the inset; the island ends 11 points before it.
+    static func hiddenEdges(size: CGSize, inset: CGFloat, islandLeft: Bool) -> (left: Double, right: Double) {
+        guard size.width > size.height, inset > 20 else { return (0, 0) }
+        let r = Double(inset), m = 0.025 * Double(size.height), island = r - 11
+        let corner = m < r ? max(0, r - (r * r - (r - m) * (r - m)).squareRoot() - m) : 0
+        return islandLeft ? (island, corner) : (corner, island)
+    }
+
+    /// The shape asked of the game (`DM_WIDE_ASPECT`, `dm_wide_aspect_set`) for the screen that shows it: the player's, never wider than what that screen shows; 0: the game's own
+    /// 16:9, for a screen that is not wider (iPhone SE, iPad, television) or a phone held upright.
+    static func wideAspect(chosen: Double?, size: CGSize, hidden: Double) -> Double {
+        guard let chosen, size.width > size.height, size.height > 0 else { return 0 }
+        let a = min(chosen, (Double(size.width) - hidden) / Double(size.height))
+        return a > wideFrom ? a : 0
+    }
+
+    /// Where the picture goes across the screen (`DM_VIEWPORT_X`: -1 left, 0 centre, 1 right): the middle when that clears the island and the corners, else just beside them.
+    static func wideShift(picture: Double, size: CGSize, hidden: (left: Double, right: Double)) -> Double {
+        let w = Double(size.width), free = w - min(w, Double(size.height) * picture), both = hidden.left + hidden.right
+        guard free > 0.5 else { return 0 }
+        let x = both >= free ? free * hidden.left / both : min(max(free / 2, hidden.left), free - hidden.right)
+        return x / free * 2 - 1
+    }
+
+    /// Whether the chosen widescreen ratio uses a stretched build (aspect constants baked at build time for every screen).
+    static func widescreenIsStretched(chosen: String?, build: WideBuild) -> Bool {
+        guard let chosen, chosen != "off", build == .stretched else { return false }
+        return true
+    }
+
+    /// « Étirée » is there for « Format large » only, in a game whose last build has no use for it: it draws the sides itself, or nothing could be widened.
+    static func needlessStretch(chosen: String?, picture: String?, build: WideBuild) -> Bool {
+        guard ratio(chosen) != nil, picture == "stretch" else { return false }
+        switch build {
+        case .drawn, .nothing: return true
+        case .unknown, .stretched: return false
+        }
+    }
+
+    /// A profile takes « Format large » away (`before` a format, `after` none or « Non »): the « Étirée » that came with it goes too, or the 16:9 image stayed stretched
+    /// with nothing to tidy it.  A picture the player chose himself stays.
+    static func stretchGoesWithWide(before: String?, after: String?, picture: String?, pictureChosen: Bool) -> Bool {
+        ratio(before) != nil && ratio(after) == nil && picture == "stretch" && !pictureChosen
+    }
+
+    /// The switches a game starts with (`playDefaults`). `picture`: the row « Cadrage de l'image ». « Étirée » came with the format when it was chosen: a game that draws the sides
+    /// itself, or in which nothing was found, would only be distorted by it.
+    /// `pictureChosen`: the player picked that row himself, so it stays as chosen.
+    static func wideSwitches(chosen: String?, picture: String?, pictureChosen: Bool = false, header: String?, window: CGSize, inset: CGFloat) -> [(String, String)] {
+        let build = wideBuild(header: header), ratio = ratio(chosen)
+        let framing = !pictureChosen && needlessStretch(chosen: chosen, picture: picture, build: build) ? [("DM_PICTURE_FIT", "fit")] : []
+        switch build {
+        case .unknown, .stretched: return []
+        case .nothing: return framing
+        case .drawn:
+            let size = CGSize(width: max(window.width, window.height), height: min(window.width, window.height))
+            let hidden = picture == "fill" ? (0, 0) : hiddenEdges(size: size, inset: inset, islandLeft: true)
+            return [("DM_WIDE_ASPECT", String(format: "%.4f", wideAspect(chosen: ratio, size: size, hidden: hidden.0 + hidden.1)))] + framing
+        }
     }
 }
 
@@ -275,7 +417,6 @@ enum AppLanguageLogic {
 /// (`DM_LAN_PEERS`, `lan_peers` row of settings.tsv). Pure: in the logic tests.
 enum LanPeersLogic {
     static let key = "lan_peers"
-    static let userKey = "user"
     static let userSlots = ["1", "2", "3", "4", "5", "6", "7", "8"]
 
     /// Validates and normalizes a `DM_LAN_PEERS` list (comma, semicolon, or whitespace separated IPv4s,
@@ -318,11 +459,6 @@ enum AccountUsersLogic {
         var nicknames: [Int: String]
 
         static let defaultSingle = Registry(mask: 1, nicknames: [:])
-
-        func isRegistered(_ slot: Int) -> Bool {
-            guard (1...maxUsers).contains(slot) else { return false }
-            return (mask & (1 << (slot - 1))) != 0
-        }
     }
 
     static func isValidNickname(_ nick: String) -> Bool {
@@ -488,11 +624,12 @@ enum AccountUsersLogic {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: gameDir, withIntermediateDirectories: true)
+            try format(reg).write(to: registryURL(gameDir: gameDir), atomically: true, encoding: .utf8)
+            // only for a slot the registry now names: a folder of an account that was not written would be left behind
             if slot > 1 {
                 try? fm.createDirectory(at: gameDir.appendingPathComponent(saveDirName(for: slot), isDirectory: true),
                                         withIntermediateDirectories: true)
             }
-            try format(reg).write(to: registryURL(gameDir: gameDir), atomically: true, encoding: .utf8)
             return true
         } catch {
             return false
@@ -503,6 +640,12 @@ enum AccountUsersLogic {
 /// Unpacked console dump and Switch 2 KaiDump folder detection (`hc_vfs::dump::is_dump`) and
 /// `ibuilder_dump_inspect` output parser. Pure: in the logic tests.
 enum DumpFolderLogic {
+    /// `.r00`, `.r01`… `.s00`…: the later volumes of a RAR of the older naming (`x.rar` is the first).  Not `.z01`, a split zip's.
+    static func isOldRarVolume(_ ext: String) -> Bool {
+        let c = Array(ext.lowercased().utf8)
+        return c.count == 3 && (UInt8(ascii: "r")...UInt8(ascii: "y")).contains(c[0]) && c[1...].allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+    }
+
     struct DumpInfo: Equatable {
         let titleId: String
         let updates: [UInt32]

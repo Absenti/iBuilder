@@ -79,6 +79,8 @@ final class HeatGate: ObservableObject {
     struct Ask: Identifiable {
         let id = UUID()
         let what: String
+        let titleId: String?
+        let file: String?
         let action: () -> Void
         let cancelled: (() -> Void)?
     }
@@ -86,23 +88,27 @@ final class HeatGate: ObservableObject {
     struct Waiter: Identifiable {
         let id = UUID()
         let what: String
+        let titleId: String?
+        let file: String?
         let action: () -> Void
         let cancelled: (() -> Void)?
+        /// its game went away (`forget(titleId:)`, `forget(file:)`)
+        var dropped: (() -> Void)?
     }
 
     @Published var ask: Ask?
+    /// the build screen is up, over everything: the alert is its own then (one on the screen below cannot show, and « Reprendre » seemed to do nothing)
+    @Published var coverUp = false
     @Published private(set) var waiters: [Waiter] = []
     /// the state seen at the last look (so the card follows it)
     @Published private(set) var thermal = 0
     private var timer: Timer?
     private var observer: NSObjectProtocol?
 
-    var currentChip: String? { BuildHeat.chip(BuildHeat.state) }
-
     /// Runs `action` now unless the phone is hot, in which case the alert asks.  `cancelled`: « Annuler », in the alert or in the wait that follows it.
-    func gate(_ what: String, cancelled: (() -> Void)? = nil, _ action: @escaping () -> Void) {
+    func gate(_ what: String, titleId: String? = nil, file: String? = nil, cancelled: (() -> Void)? = nil, _ action: @escaping () -> Void) {
         guard BuildHeat.shouldAsk(BuildHeat.state) else { action(); return }
-        ask = Ask(what: what, action: action, cancelled: cancelled)
+        ask = Ask(what: what, titleId: titleId, file: file, action: action, cancelled: cancelled)
         RunJournal.app("chaleur : l'iPhone est chaud (état \(BuildHeat.state)), « \(what) » demande avant de démarrer")
     }
 
@@ -118,7 +124,7 @@ final class HeatGate: ObservableObject {
     func wait() {
         guard let a = ask else { return }
         ask = nil
-        whenCool(a.what, cancelled: a.cancelled, a.action)
+        whenCool(a.what, titleId: a.titleId, file: a.file, cancelled: a.cancelled, a.action)
     }
 
     /// The alert closed with no answer that goes on.  The other two buttons take `ask` first.
@@ -128,13 +134,45 @@ final class HeatGate: ObservableObject {
         a.cancelled?()
     }
 
-    /// Runs `action` when the thermal state is back to fair or nominal (now, if it already is).
-    func whenCool(_ what: String, cancelled: (() -> Void)? = nil, _ action: @escaping () -> Void) {
-        if BuildHeat.coolEnough(BuildHeat.state) { action(); return }
+    /// Runs `action` when the thermal state is back to fair or nominal (now, if it already is: nil then).
+    @discardableResult
+    func whenCool(_ what: String, titleId: String? = nil, file: String? = nil, cancelled: (() -> Void)? = nil, dropped: (() -> Void)? = nil, _ action: @escaping () -> Void) -> UUID? {
+        if BuildHeat.coolEnough(BuildHeat.state) { action(); return nil }
         thermal = BuildHeat.state
-        waiters.append(Waiter(what: what, action: action, cancelled: cancelled))
+        let waiter = Waiter(what: what, titleId: titleId, file: file, action: action, cancelled: cancelled, dropped: dropped)
+        waiters.append(waiter)
         RunJournal.app("chaleur : « \(what) » attend que l'iPhone refroidisse (il démarre tout seul à tiède ou nominal)")
         watch()
+        return waiter.id
+    }
+
+    /// The one who waits has given up by itself (« Arrêter la file »): nothing is run nor told.
+    func forget(_ id: UUID) {
+        waiters.removeAll { $0.id == id }
+        if waiters.isEmpty { unwatch() }
+    }
+
+    private func drop(where gone: (Waiter) -> Bool) {
+        let lost = waiters.filter(gone)
+        waiters.removeAll(where: gone)
+        if waiters.isEmpty { unwatch() }
+        lost.forEach { $0.dropped?() }
+    }
+
+    /// Cancels any pending heat ask or waiter associated with `titleId` (without running its action or `cancelled`: only `dropped`).
+    func forget(titleId: String) {
+        let tid = titleId.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !tid.isEmpty else { return }
+        if let a = ask, a.titleId?.uppercased() == tid { ask = nil }
+        drop { $0.titleId?.uppercased() == tid }
+    }
+
+    /// Cancels any pending heat ask or waiter associated with container `file` (without running its action or `cancelled`: only `dropped`).
+    func forget(file: String) {
+        let name = file.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        if let a = ask, ChainRunner.sameContainer(a.file, name) { ask = nil }
+        drop { ChainRunner.sameContainer($0.file, name) }
     }
 
     func cancelWaiting() {
@@ -147,6 +185,7 @@ final class HeatGate: ObservableObject {
 
     private func watch() {
         guard timer == nil else { return }
+        ScreenAwake.hold("heat-wait")
         observer = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.check() }
         }
@@ -159,6 +198,7 @@ final class HeatGate: ObservableObject {
         timer?.invalidate(); timer = nil
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
+        ScreenAwake.release("heat-wait")
     }
 
     private func check() {
@@ -176,14 +216,15 @@ final class HeatGate: ObservableObject {
     }
 }
 
-/// The alert, one per app (RootView).
+/// The alert, one per app (RootView), and one for the full screen cover that starts builds (BuildScreen): only the one on top shows.
 struct HeatAlert: ViewModifier {
+    var inCover = false
     @ObservedObject private var gate = HeatGate.shared
 
     func body(content: Content) -> some View {
-        content.alert("Contrôle de chaleur", isPresented: Binding(get: { gate.ask != nil }, set: { shown in
+        content.alert("Contrôle de chaleur", isPresented: Binding(get: { gate.ask != nil && gate.coverUp == inCover }, set: { shown in
             // the setter can run before the tapped button's action: the question is dropped once the tap is over
-            guard !shown, let id = gate.ask?.id else { return }
+            guard !shown, gate.coverUp == inCover, let id = gate.ask?.id else { return }
             DispatchQueue.main.async { gate.cancelAsk(id) }
         })) {
             Button("Démarrer quand même", role: .destructive) { gate.startAnyway() }
@@ -214,6 +255,8 @@ struct HeatWaitCard: View {
                 }
                 Text(waitText)
                     .font(Theme.body(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                Text("Garde l'écran allumé pendant l'attente : si l'iPhone se verrouille, la file reprendra au déverrouillage.")
+                    .font(Theme.body(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 CapsuleButton(title: "Annuler l'attente", symbol: "xmark", kind: .secondary, height: 40, font: 14) { gate.cancelWaiting() }
                     .accessibilityIdentifier("heat-cancel")
             })

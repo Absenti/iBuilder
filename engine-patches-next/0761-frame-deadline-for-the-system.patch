@@ -1,0 +1,410 @@
+# iBuilderNX (Claude) 2026-12-23: one deadline for all the threads of a frame, told to the system through a public work interval (DM_FRAME_DEADLINE=1, off by default)
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -26,7 +26,7 @@
+ #include <os/os_sync_wait_on_address.h>   // the uniform copy hand-off (nvn_rec.h ubc_wait)
+ #include <malloc/malloc.h>
+ #include "../../host/dm_spin.h"
+-#include "../../host/frame_wg.h"
++#include "../../host/frame_deadline.h"
+ #if TARGET_OS_IPHONE
+ #include <os/proc.h>   // os_proc_available_memory: for the memory readout line
+ #endif
+@@ -4220,6 +4220,7 @@ void mtl_prepare(void) {
+        MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
+ void mtl_sub_begin(void) {
+     dm_frame_wg_frame_begin(0);
++    if (dm_frame_deadline_on()) dm_frame_deadline_begin(fdl_now());
+     mtl_init(); g_sub_serial++; g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+     g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
+     treg_sparse_notes();   // the mappings made before this submission
+@@ -41905,10 +41906,20 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+ static _Atomic int g_load_free;   // hle_nvn.c load_pace_present: the game loads and its frames wait for no tick
+ void mtl_load_free_set(int on) { atomic_store_explicit(&g_load_free, on, memory_order_relaxed); }
+ int mtl_load_free(void) { return atomic_load_explicit(&g_load_free, memory_order_relaxed); }
++// DM_FRAME_DEADLINE=1 (frame_deadline.h): a present ends the frame's work, here or, with records still to encode, on the encode thread (nvn_rec.h rec_thread)
++static __attribute__((noinline, cold)) void frame_deadline_present(void) {
++    static unsigned nev, np; uint64_t now = fdl_now();
++    int ev = dm_frame_deadline_present(now, mtl_load_free() ? 0 : 1000000000ull / (uint64_t)mtl_fps_target());
++    if (rec_quiet()) dm_frame_deadline_end(now);
++    if (!np) MLOG("frame deadline: the frame's threads tell the system when each frame has to be ready (DM_FRAME_DEADLINE=1)");
++    if (ev && nev++ < 40) MLOG("frame deadline: %s (present %u)", ev == FDL_CUT ? "taken away for a while, frames came late" : ev == FDL_BACK ? "given again" : "the system refuses it, not given any more", np);
++    if (++np % 1800 == 0) { uint64_t over; double ms; uint64_t n = dm_frame_deadline_stats(&over, &ms); MLOG("frame deadline: %llu of the last 1800 frames had one, %llu were ready after it, %.1f ms before it on average", (unsigned long long)n, (unsigned long long)over, ms); }
++}
+ // copy (may be NULL): the g_snap_ev value of the snapshot copy this present took, 0 when it took none (mtl_present_wait_texture)
+ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy) {
+     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
+     if (!t || !t->serial || g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) return 0;
++    if (dm_frame_deadline_on()) frame_deadline_present();
+     // Resolve the concrete Metal texture here rather than lazily on the display thread:
+     // - A texture whose content comes from its storage is uploaded on the submit thread (Bastion WriteTexels, unwritten Smash window textures), and flushed before the present reads it.
+     // - An already-finalized texture (!own_tex_live, e.g., splash swapchain destroyed right after nvnQueuePresentTexture in Streets of Rage 4) must neither dereference t->pool (which may
+diff --git a/dm/gfx/nvn/nvn_rec.h b/dm/gfx/nvn/nvn_rec.h
+--- a/dm/gfx/nvn/nvn_rec.h
++++ b/dm/gfx/nvn/nvn_rec.h
+@@ -43,6 +43,7 @@ static void *ubc_thread(void *arg) {
+     (void)arg; pthread_setname_np("dm-ub-copy"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+     dm_frame_wg_join_current();
+     for (uint64_t t = 0;;) {
++        if (dm_frame_deadline_on()) dm_frame_wg_frame_begin(0);   // the group may have changed (frame_deadline.h)
+         uint64_t h = atomic_load_explicit(&g_ubc_head, memory_order_acquire);
+         int wfet = dm_wfet_enabled();
+         int max_spin = wfet ? 512 : 2000;
+@@ -393,11 +394,14 @@ static void *rec_thread(void *arg) {
+         rec_blk *b = g_rb_head; g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL; g_rb_busy = 1;
+         pthread_mutex_unlock(&g_rb_mu);
+         nvn_rt_tick(rt);
++        if (dm_frame_deadline_on()) dm_frame_wg_frame_begin(0);
+         @autoreleasepool { for (int i = 0; i < b->n; i++) rec_exec(&b->r[i]); }
+         pthread_mutex_lock(&g_rb_mu);
+         b->n = 0; b->next = g_rb_free; g_rb_free = b; g_rb_busy = 0;
+-        if (!g_rb_head) pthread_cond_broadcast(&g_rb_idle);
++        int quiet = !g_rb_head;
++        if (quiet) pthread_cond_broadcast(&g_rb_idle);
+         pthread_mutex_unlock(&g_rb_mu);
++        if (quiet && dm_frame_deadline_on()) dm_frame_deadline_end(fdl_now());
+     }
+     dm_frame_wg_leave_current();
+     return NULL;
+@@ -431,6 +435,8 @@ static inline rec_t *rec_put(uint32_t op, uint32_t nobj) {
+     }
+     return rec_put_slow(op, nobj);
+ }
++// Nothing handed over is left to encode. A present marks its frame before it asks, and the encode thread looks for the mark after it said so here: one of the two ends the frame's interval
++static int rec_quiet(void) { pthread_mutex_lock(&g_rb_mu); int q = !g_rb_head && !g_rb_busy; pthread_mutex_unlock(&g_rb_mu); return q; }
+ // Hand over what is recorded and wait until the encode thread has made every call
+ static void rec_drain(void) {
+     if (!g_rb_started) return;
+diff --git a/dm/host/frame_deadline.h b/dm/host/frame_deadline.h
+new file mode 100644
+--- /dev/null
++++ b/dm/host/frame_deadline.h
+@@ -0,0 +1,123 @@
++// The time a frame has to be ready by, told to the system (DM_FRAME_DEADLINE=1; off by default). engine-patches-next/0761.
++// The threads that make a frame (frame_wg.h: queue replay, encode, copy, present) each declare a period and a computation of their own (hle_nvn.c rt_declare). They work one after the
++// other, and what counts is when the last one is done. A work interval says that for the group: os_workgroup_interval_start with the deadline when a frame's first submission begins,
++// os_workgroup_interval_finish once its present is queued and everything recorded is encoded. The system then picks the cores and the clock; nothing is forced. Public API:
++// AudioWorkIntervalCreate (iOS 14), looked up by name because the graphics unit tests link no AudioToolbox; without it the group stays the plain one.
++// Too slow is worse than too hot: FDL_LATE presents of the last FDL_WIN that came half a period late or more take the deadline away, and the group with it, for ten seconds, then for
++// twice as long each time. Off, nothing here runs but one test of the switch
++#pragma once
++#include <dlfcn.h>
++#include <mach/mach_time.h>
++#include <os/clock.h>
++#include <time.h>
++#include "frame_wg.h"
++#define FDL_WIN 120
++#define FDL_LATE 4
++#define FDL_PAUSE_NS 10000000000ull
++#define FDL_PAUSE_MAX_NS 300000000000ull
++#define FDL_CLEAN 3600                 // that many frames in a row with a deadline: the next pause is ten seconds again
++
++// ---- When (pure) ----
++typedef struct { uint64_t last, until, pause; int at, late, run; uint8_t ring[FDL_WIN]; } fdl_judge;   // last: the last present; until: no deadline before; run: frames judged since the last pause
++// The deadline of a frame whose first submission begins at `start`: a period later, when the next one's begins. (A period after the last present would leave no slack to use: the presents of
++// a game that holds its rate are exactly that far apart.) A period or more after the last present the frame is late already, or the first after a stop, and gets half of one
++static inline uint64_t fdl_due(uint64_t start, uint64_t last, uint64_t period) { return start + (last && start >= last && start - last < period ? period : period / 2); }
++// A present at `now` in a game that runs at `period` (0: no rate, as while it loads): 1 when its next frame gets a deadline
++static inline int fdl_present(fdl_judge *j, uint64_t now, uint64_t period) {
++    uint64_t gap = j->last ? now - j->last : 0; j->last = now;
++    if (!period || now < j->until) return 0;
++    if (!gap || gap > 10 * period) return 1;   // the first one, or the frame loop stood still: not a frame that came late
++    int late = gap * 2 > 3 * period;
++    j->late += late - j->ring[j->at]; j->ring[j->at] = (uint8_t)late; j->at = (j->at + 1) % FDL_WIN;
++    if (++j->run >= FDL_CLEAN) j->pause = 0;
++    if (j->late < FDL_LATE) return 1;
++    uint64_t p = !j->pause ? FDL_PAUSE_NS : j->pause * 2 < FDL_PAUSE_MAX_NS ? j->pause * 2 : FDL_PAUSE_MAX_NS;
++    *j = (fdl_judge){.last = now, .until = now + p, .pause = p};
++    return 0;
++}
++
++// ---- The system's side ----
++enum { FDL_NONE = 0, FDL_CUT, FDL_BACK, FDL_FAILED };   // what dm_frame_deadline_present did, for the log
++static struct {
++    pthread_mutex_t mu; int state;   // 0 no interval open, 1 open, 2 open and its present is queued
++    uint64_t due, period; fdl_judge j; unsigned errs;
++    uint64_t n, over; int64_t slack_ns;   // intervals finished, those after their deadline, and the sum of deadline - finish, since the last dm_frame_deadline_stats
++} g_fdl = {.mu = PTHREAD_MUTEX_INITIALIZER};
++static _Atomic int g_fdl_want = 1;         // the group is to be an interval one
++static void *_Atomic g_fdl_wg;             // the interval group in use, never dereferenced: compared with the one a thread joined
++static inline uint64_t fdl_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // mach_absolute_time in nanoseconds
++static os_workgroup_t fdl_make(void) {   // frame_wg.h, under g_frame_wg_mu
++    atomic_store(&g_fdl_wg, NULL);
++    if (!atomic_load(&g_fdl_want)) return NULL;
++    void *(*make)(const char *, os_clockid_t, void *) = (void *(*)(const char *, os_clockid_t, void *))dlsym(RTLD_DEFAULT, "AudioWorkIntervalCreate");
++    if (!make) { void *h = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY); if (h) make = (void *(*)(const char *, os_clockid_t, void *))dlsym(h, "AudioWorkIntervalCreate"); }
++    void *p = make ? make("dm.frame", OS_CLOCK_MACH_ABSOLUTE_TIME, NULL) : NULL;   // returned retained
++    atomic_store(&g_fdl_wg, p);
++#if __has_feature(objc_arc)
++    return (__bridge_transfer os_workgroup_t)p;
++#else
++    return (os_workgroup_t)p;
++#endif
++}
++static inline int dm_frame_deadline_on(void) {   // the switch alone, whatever the frames do: one value for the run
++    static _Atomic int on = -1; int v = atomic_load_explicit(&on, memory_order_acquire);
++    if (__builtin_expect(v < 0, 0)) {
++        const char *e = getenv("DM_FRAME_DEADLINE"); v = e && !strcmp(e, "1") && dm_frame_wg_enabled();
++        if (v) { g_frame_wg_make = fdl_make; dm_frame_wg_renew(); }   // the threads already in a plain group join this one at their next piece of work
++        atomic_store_explicit(&on, v, memory_order_release);
++    }
++    return v;
++}
++static inline os_workgroup_interval_t fdl_mine(void) {   // the interval group, if this thread is in it
++    dm_frame_wg_thr_t *s = dm_frame_wg_thr_get(0);
++#if __has_feature(objc_arc)
++    return s && s->wg_ptr && s->wg_ptr == atomic_load(&g_fdl_wg) ? (__bridge os_workgroup_interval_t)s->wg_ptr : NULL;
++#else
++    return s && s->wg_ptr && s->wg_ptr == atomic_load(&g_fdl_wg) ? (os_workgroup_interval_t)s->wg_ptr : NULL;
++#endif
++}
++static void fdl_finish_locked(uint64_t now) {   // by any thread of the group; another one leaves it open for them
++    os_workgroup_interval_t wg = fdl_mine(); if (!wg || !g_fdl.state) return;
++    if (os_workgroup_interval_finish(wg, NULL)) g_fdl.errs++; else { g_fdl.n++; g_fdl.over += now > g_fdl.due; g_fdl.slack_ns += (int64_t)(g_fdl.due - now); }
++    g_fdl.state = 0;
++}
++// The submit thread, when a submission begins (it has joined the group): the first one of a frame opens its interval
++static void dm_frame_deadline_begin(uint64_t now) {
++    pthread_mutex_lock(&g_fdl.mu);
++    if (g_fdl.state == 2 || (g_fdl.state == 1 && now > g_fdl.due + 10 * g_fdl.period)) fdl_finish_locked(now);   // the last frame is still being encoded, or this one was left behind (the app was away)
++    os_workgroup_interval_t wg = !g_fdl.state && g_fdl.period && atomic_load(&g_fdl_want) ? fdl_mine() : NULL;
++    if (wg) {
++        static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
++        uint64_t t = mach_absolute_time(); g_fdl.due = fdl_due(now, g_fdl.j.last, g_fdl.period);
++        if (os_workgroup_interval_start(wg, t, t + (g_fdl.due - now) * tb.denom / tb.numer, NULL)) g_fdl.errs++; else g_fdl.state = 1;
++    }
++    pthread_mutex_unlock(&g_fdl.mu);
++}
++// Everything recorded is encoded: the encode thread when it has nothing left, or the submit thread itself
++static void dm_frame_deadline_end(uint64_t now) {
++    pthread_mutex_lock(&g_fdl.mu);
++    if (g_fdl.state == 2) fdl_finish_locked(now);
++    pthread_mutex_unlock(&g_fdl.mu);
++}
++// The frame's present is queued. period: the game's, in ns, 0 while it has none
++static int dm_frame_deadline_present(uint64_t now, uint64_t period) {
++    int ev = FDL_NONE, want;
++    pthread_mutex_lock(&g_fdl.mu);
++    if (g_fdl.state == 1) g_fdl.state = 2;
++    want = fdl_present(&g_fdl.j, now, period); g_fdl.period = period;
++    if (g_fdl.errs >= 8) want = 0;   // the system refuses it
++    if (!period && g_fdl.errs < 8) want = atomic_load(&g_fdl_want);   // a load: no deadline, the same group
++    if (want != atomic_load(&g_fdl_want)) {
++        if (!want) { fdl_finish_locked(now); g_fdl.state = 0; }
++        atomic_store(&g_fdl_want, want); ev = want ? FDL_BACK : g_fdl.errs >= 8 ? FDL_FAILED : FDL_CUT;
++    }
++    pthread_mutex_unlock(&g_fdl.mu);
++    if (ev) dm_frame_wg_renew();   // each thread joins the group of the other kind at its next piece of work
++    return ev;
++}
++static uint64_t dm_frame_deadline_stats(uint64_t *over, double *slack_ms) {   // since the last call
++    pthread_mutex_lock(&g_fdl.mu);
++    uint64_t n = g_fdl.n; *over = g_fdl.over; *slack_ms = n ? (double)g_fdl.slack_ns / (double)n / 1e6 : 0; g_fdl.n = g_fdl.over = 0; g_fdl.slack_ns = 0;
++    pthread_mutex_unlock(&g_fdl.mu);
++    return n;
++}
+diff --git a/dm/host/frame_wg.h b/dm/host/frame_wg.h
+--- a/dm/host/frame_wg.h
++++ b/dm/host/frame_wg.h
+@@ -13,6 +13,7 @@ static _Atomic int g_frame_wg_on = -1;
+ static _Atomic uint64_t g_frame_wg_epoch = 1;
+ static pthread_mutex_t g_frame_wg_mu = PTHREAD_MUTEX_INITIALIZER;
+ static os_workgroup_t g_frame_wg;
++static os_workgroup_t (*g_frame_wg_make)(void);   // frame_deadline.h (DM_FRAME_DEADLINE=1): a group whose frames carry a deadline, or NULL for the plain one
+ 
+ typedef struct {
+     void *wg_ptr;
+@@ -89,14 +90,18 @@ static inline int dm_frame_wg_enabled(void) {
+     return v;
+ }
+ 
++static inline os_workgroup_t dm_frame_wg_create(void) {   // under g_frame_wg_mu
++    os_workgroup_t wg = g_frame_wg_make ? g_frame_wg_make() : NULL;
++    if (!wg) {
++        if (__builtin_available(iOS 14.0, macOS 11.0, *)) wg = (os_workgroup_t)os_workgroup_parallel_create("dm.frame", NULL);
++    }
++    return wg;
++}
++
+ static inline void dm_frame_wg_init(void) {
+     if (!dm_frame_wg_enabled()) return;
+     pthread_mutex_lock(&g_frame_wg_mu);
+-    if (!g_frame_wg) {
+-        if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
+-            g_frame_wg = (os_workgroup_t)os_workgroup_parallel_create("dm.frame", NULL);
+-        }
+-    }
++    if (!g_frame_wg) g_frame_wg = dm_frame_wg_create();
+     pthread_mutex_unlock(&g_frame_wg_mu);
+ }
+ 
+@@ -115,11 +120,7 @@ static inline void dm_frame_wg_join_current(void) {
+     os_workgroup_t wg = NULL;
+     uint64_t cur_ep = 0;
+     pthread_mutex_lock(&g_frame_wg_mu);
+-    if (!g_frame_wg) {
+-        if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
+-            g_frame_wg = (os_workgroup_t)os_workgroup_parallel_create("dm.frame", NULL);
+-        }
+-    }
++    if (!g_frame_wg) g_frame_wg = dm_frame_wg_create();
+     if (g_frame_wg) {
+ #if __has_feature(objc_arc)
+         wg = g_frame_wg;
+@@ -157,6 +158,17 @@ static inline void dm_frame_wg_frame_end(void) {
+     // Kept joined for the life of the present/render/encode/copy thread; left on exit or teardown.
+ }
+ 
++// Another group from now on: each member leaves the old one and joins the new one at its next dm_frame_wg_frame_begin
++static inline void dm_frame_wg_renew(void) {
++    pthread_mutex_lock(&g_frame_wg_mu);
++    atomic_fetch_add_explicit(&g_frame_wg_epoch, 1, memory_order_acq_rel);
++#if !__has_feature(objc_arc)
++    if (g_frame_wg) os_release(g_frame_wg);
++#endif
++    g_frame_wg = NULL;
++    pthread_mutex_unlock(&g_frame_wg_mu);
++}
++
+ static inline void dm_frame_wg_teardown(void) {
+     pthread_mutex_lock(&g_frame_wg_mu);
+     atomic_fetch_add_explicit(&g_frame_wg_epoch, 1, memory_order_acq_rel);
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -807,6 +807,19 @@ $(B)/t_wfet_wg: t_wfet_wg.c ../dm_spin.h ../frame_wg.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_wfet_wg.c
+ $(B)/t_wfet_wg_arc: t_wfet_wg.c ../dm_spin.h ../frame_wg.h | $(B)
+ 	$(CLANG) -O1 -g -fobjc-arc -x objective-c -Wall -Werror -Wno-unused-function -I.. -o $@ t_wfet_wg.c -framework Foundation
++# engine-patches-next/0761: the frame's deadline for the system (frame_deadline.h, DM_FRAME_DEADLINE)
++$(B)/t_frame_deadline: t_frame_deadline.c ../frame_deadline.h ../frame_wg.h | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_frame_deadline.c
++$(B)/t_frame_deadline_arc: t_frame_deadline.c ../frame_deadline.h ../frame_wg.h | $(B)
++	$(CLANG) -O1 -g -fobjc-arc -x objective-c -Wall -Werror -Wno-unused-function -I.. -o $@ t_frame_deadline.c -framework Foundation
++$(B)/t_frame_deadline_tsan: t_frame_deadline.c ../frame_deadline.h ../frame_wg.h | $(B)
++	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. -o $@ t_frame_deadline.c
++.PHONY: check_t_frame_deadline
++check_t_frame_deadline: $(B)/t_frame_deadline $(B)/t_frame_deadline_arc $(B)/t_frame_deadline_tsan
++	DM_FRAME_DEADLINE=1 $(B)/t_frame_deadline
++	$(B)/t_frame_deadline
++	DM_FRAME_DEADLINE=1 $(B)/t_frame_deadline_arc
++	DM_FRAME_DEADLINE=1 $(B)/t_frame_deadline_tsan
+ .PHONY: check_t_wfet_wg
+ check_t_wfet_wg: $(B)/t_wfet_wg $(B)/t_wfet_wg_arc
+ 	DM_WFET=1 DM_FRAME_WG=1 $(B)/t_wfet_wg
+diff --git a/dm/host/tests/t_frame_deadline.c b/dm/host/tests/t_frame_deadline.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_frame_deadline.c
+@@ -0,0 +1,69 @@
++// engine-patches-next/0761: the deadline of a frame (frame_deadline.h). First when a frame gets one, with a fake clock; then the system's own interval, opened on one thread and
++// finished on another as the engine does, taken away and given back. Without DM_FRAME_DEADLINE=1 the threads stay in the plain group and no interval is made
++#include <stdio.h>
++#include <unistd.h>
++#include <dispatch/dispatch.h>
++#include "frame_deadline.h"
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++#define P 16666667ull
++static uint64_t g_t = 1000 * P;   // the fake clock
++static int presents(fdl_judge *j, int n, uint64_t gap) { int r = 1; for (int i = 0; i < n; i++) { g_t += gap; r = fdl_present(j, g_t, P); } return r; }
++static dispatch_semaphore_t g_go, g_done; static _Atomic int g_stop; static uint64_t g_enc_epoch;
++static void *encoder(void *arg) {   // the encode thread: it has nothing left after each frame
++    (void)arg; dm_frame_wg_join_current();
++    for (;;) {
++        dispatch_semaphore_wait(g_go, DISPATCH_TIME_FOREVER); if (atomic_load(&g_stop)) break;
++        if (dm_frame_deadline_on()) dm_frame_wg_frame_begin(0);
++        g_enc_epoch = dm_frame_wg_thr_get(0) ? dm_frame_wg_thr_get(0)->epoch : 0;
++        dm_frame_deadline_end(fdl_now()); dispatch_semaphore_signal(g_done);
++    }
++    return NULL;
++}
++static int frame(uint64_t period) {   // two submissions, the present, then what is left to encode on the other thread
++    dm_frame_wg_frame_begin(0); dm_frame_deadline_begin(fdl_now()); usleep(300);
++    dm_frame_wg_frame_begin(0); dm_frame_deadline_begin(fdl_now());
++    int ev = dm_frame_deadline_present(fdl_now(), period);
++    dispatch_semaphore_signal(g_go); dispatch_semaphore_wait(g_done, DISPATCH_TIME_FOREVER);
++    return ev;
++}
++int main(void) {
++    CHECK(fdl_due(g_t, g_t - 4 * P / 10, P) == g_t + P && fdl_due(g_t, g_t - P + 1000, P) == g_t + P, "a period after the frame's first submission");
++    CHECK(fdl_due(g_t, g_t - P, P) == g_t + P / 2 && fdl_due(g_t, 0, P) == g_t + P / 2, "late already, or the first frame: half a period");
++    fdl_judge j = {0};
++    CHECK(presents(&j, 2000, P), "frames in time carry a deadline"); CHECK(presents(&j, 1, 5 * P / 2) && presents(&j, 1, 5 * P / 2) && presents(&j, 1, 5 * P / 2), "three late ones are a hitch");
++    CHECK(presents(&j, 118, P), "  a window later"); CHECK(presents(&j, 3, 2 * P), "  and three more"); CHECK(!presents(&j, 1, 2 * P), "four late in 120: taken away");
++    CHECK(!presents(&j, 598, P), "for ten seconds"); CHECK(presents(&j, 10, P), "then given again"); CHECK(!presents(&j, 4, 2 * P), "late again: taken away");
++    CHECK(!presents(&j, 1190, P), "for twenty"); CHECK(presents(&j, 20, P), "then given again");
++    for (int i = 0; i < 12; i++) { presents(&j, 4, 2 * P); g_t = j.until; } CHECK(j.pause == FDL_PAUSE_MAX_NS, "five minutes at the most");
++    presents(&j, FDL_CLEAN + 10, P); presents(&j, 4, 2 * P); CHECK(j.pause == FDL_PAUSE_NS, "a minute of frames in time: ten seconds again");
++    j = (fdl_judge){0}; presents(&j, 200, P); for (int i = 0; i < 20; i++) presents(&j, 1, 60 * P); CHECK(presents(&j, 1, P), "a frame loop that stood still is not late");
++    CHECK(!fdl_present(&j, g_t += P, 0) && fdl_present(&j, g_t += P, P), "no rate (a load): none for that frame");
++
++    const char *e = getenv("DM_FRAME_DEADLINE"); int want = e && !strcmp(e, "1");
++    dm_frame_wg_frame_begin(0);   // in the plain group before the switch is read, as the submit thread is
++    CHECK(dm_frame_deadline_on() == want, "the switch");
++    g_go = dispatch_semaphore_create(0); g_done = dispatch_semaphore_create(0); pthread_t enc; pthread_create(&enc, NULL, encoder, NULL);
++    if (!want) {
++        uint64_t ep = atomic_load(&g_frame_wg_epoch); dm_frame_wg_frame_begin(0);
++        CHECK(!g_frame_wg_make && !atomic_load(&g_fdl_wg) && !fdl_mine() && ep == 1 && dm_frame_wg_thr_get(0)->epoch == ep, "off: the plain group, the same one");
++    } else {
++        const uint64_t p = 4000000; int ev = 0; uint64_t over; double ms;
++        for (int i = 0; i < 200; i++) { ev |= frame(p); usleep(2000); }
++        uint64_t n = dm_frame_deadline_stats(&over, &ms);
++        CHECK(fdl_mine() != NULL, "the threads are in the interval group"); CHECK(!g_fdl.errs, "the system takes every start and finish (%u refused)", g_fdl.errs);
++        printf("  %llu intervals, %llu after their deadline, %.2f ms before it on average, events %d\n", (unsigned long long)n, (unsigned long long)over, ms, ev);
++        CHECK(n >= 100 && g_fdl.state == 0, "the frames had one, finished by the encode thread (%llu)", (unsigned long long)n);
++        CHECK(!frame(0), "a load: no event"); dm_frame_deadline_begin(fdl_now()); CHECK(g_fdl.state == 0 && fdl_mine(), "  no interval, the same group"); frame(p);
++        for (int i = 0; i < FDL_LATE; i++) { g_fdl.j.last = fdl_now() - 3 * p; ev = frame(p); }
++        CHECK(ev == FDL_CUT && !atomic_load(&g_fdl_want), "late frames: taken away"); CHECK(!frame(p) && !fdl_mine() && g_enc_epoch == atomic_load(&g_frame_wg_epoch), "  and both threads are in a plain group again");
++        CHECK(g_fdl.state == 0, "  with no interval"); g_fdl.j.until = 0; ev = frame(p); CHECK(ev == FDL_BACK, "given back"); frame(p); frame(p);
++        CHECK(fdl_mine() && dm_frame_deadline_stats(&over, &ms) > 0 && !g_fdl.errs, "  with intervals the system takes");
++        dm_frame_wg_frame_begin(0); dm_frame_deadline_begin(fdl_now()); CHECK(g_fdl.state == 1, "an interval left open (the app was away)");
++        dm_frame_deadline_begin(g_fdl.due + 20 * p); CHECK(g_fdl.state == 1 && !g_fdl.errs, "  gives way to the next frame's");
++        g_fdl.errs = 8; ev = dm_frame_deadline_present(fdl_now(), p); CHECK(ev == FDL_FAILED && !dm_frame_deadline_present(fdl_now() + p, p) && !atomic_load(&g_fdl_want), "a system that refuses it is not asked again");
++    }
++    atomic_store(&g_stop, 1); dispatch_semaphore_signal(g_go); pthread_join(enc, NULL);
++    printf("t_frame_deadline (%s): %d checks, %d failed\n", want ? "on" : "off", checks, failed);
++    return failed ? 1 : 0;
++}
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1050,6 +1050,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - gameplay has low CPU clocks, large render submission wall time compared with thread CPU time, and default QoS (`0x15`) on the main guest thread while workers report user-interactive (`0x21`). → [Main guest thread keeps inherited default QoS](../reference/frame-rate.md#main-guest-thread-keeps-inherited-default-qos)
+ - stalls of 30–60 ms about once a second, at 30 fps and at 60 (99th percentile 63–127 ms); the main thread waits 20–34 ms for the render thread once a second. → [Time-constraint computation declared below the thread's peaks](../reference/frame-rate.md#time-constraint-computation-declared-below-the-threads-peaks)
+ - on an iPhone at the 30 fps cap, frames late with the CPU work mostly on efficiency cores: 1-25% of the process's CPU time on performance cores, the submit thread at 1.55-1.66 GHz with 16-24 ms of CPU a frame, frame p50 35-38 ms (25-26 fps) where the GPU needs 20-27 ms. → [Frame threads with no deadline of their own run on efficiency cores at 30 fps](../reference/frame-rate.md#frame-threads-with-no-deadline-of-their-own-run-on-efficiency-cores-at-30-fps)
++- on an iPhone the same scene at the same frame rate costs 0.54 W of CPU energy at 1.4 GHz in one minute and 1.05 W at 2.7 GHz in another (the `power up to frame` lines of one run). → [One deadline for all the threads of a frame (an experiment, off by default)](../reference/frame-rate.md#one-deadline-for-all-the-threads-of-a-frame-an-experiment-off-by-default)
+ - the acquire thread's declared computation is too low for a frame acquired in several calls (a third or half of the frame's CPU time), or, after the game acquires from another thread, the new thread gets no policy of its own, its computation is inflated to the cap, or the old thread keeps the frame's deadline. → [A time-constraint computation sampled per acquire or across acquire threads](../reference/frame-rate.md#a-time-constraint-computation-sampled-per-acquire-or-across-acquire-threads)
+ - a freeze of tens of seconds as one `[longframe]` (`whole frame 51828.5 ms, submit+present 11.5 ms`) with the GPU idle. The 300-frame window that holds it shows a low share on performance cores (`13% of it on performance cores`), the main thread holding the CPU, and `real-time policy in effect`. → [A lone acquire thread kept its time-constraint policy through a long CPU burst](../reference/frame-rate.md#a-lone-acquire-thread-kept-its-time-constraint-policy-through-a-long-cpu-burst)
+ - a `sample` of the queue replay thread shows `own_alias_publish` → `alias_take_over` → `nvn_hm_get` and `memcmp` under the passes' first draws (`draw_` → `rt_dims` → `tex_mtl_at`): 3% of the thread's samples, 6% of its busy time, in a scene where the game makes its render targets again as new texture objects. → [A storage takeover looked at a spared entry once per 64 KB cell](../reference/frame-rate.md#a-storage-takeover-looked-at-a-spared-entry-once-per-64-kb-cell)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -73,6 +73,7 @@ DM_FOCUS_KEEP	switch	`1` keeps the game in focus while its Mac window is up, whi
+ DM_FONT_DIR	path	Folder of the shared-font stand-ins (`standard.ttf`, `nintendo_ext.ttf` with the button icons); the app, the Mac launcher and the NSP script set it
+ DM_FPS_HOLD	player	`on` / `off` overrides the profile's `fps_hold`: whether late frames may raise the hold above the frame cap's vsyncs (on by default)
+ DM_FPS_TARGET	player	Frame-rate cap: `30` or `60`, `40` for a build whose frame step takes ticks of 1/120 s (`FRAME_STEP_120`: Ocarina of Time; 30 elsewhere, on a screen not at a multiple of 120 Hz, in Low Power Mode, or with `DM_PRESENT_LINK=1`) ([40 fps in ticks of 1/120 s](reference/frame-rate.md#40-fps-in-ticks-of-1120-s)), `120` for a game whose profile has `fps_max 120` (60 otherwise), or `0` for the game's own limit; overrides the profile's `fps_target`
++DM_FRAME_DEADLINE	switch	`1` (off by default, an experiment for CPU energy on iPhone) tells the system when each frame has to be ready, for all the threads that make it: their workgroup becomes an interval one (`frame_deadline.h`, `AudioWorkIntervalCreate`). Taken away for 10 s and more when frames come late; `frame deadline:` lines in the log (engine-patches-next/0761)
+ DM_FRAMEGEN	player	`1` (launcher: Frame generation, offered with the 30 fps frame rate): synthesizes a halfway frame between each two held presents on the display link, showing 60 pictures a second while the game draws 30; turns present snapshots on with a ring of at least 3; supports compute-writable formats and sRGB swapchains (normalized to raw non-sRGB storage; unsupported formats log `[RED]` once). `0` off (default) ([Frame generation between held presents](reference/frame-rate.md#frame-generation-between-held-presents))
+ DM_FRAMEGEN_ENGINE	switch	What finds the motion for `DM_FRAMEGEN=1` (iOS / macOS 26 for all but the first): `gpu` (unset) the host's own search on the GPU; `media` the video encoder's motion search, the GPU only moving the game's two pictures by it, at their size; `ane` the Neural Engine's frame interpolator, which gives the whole picture, for presents of at most 1280x720; `auto` the first of `media`, `ane`, `gpu` that starts on this device. A picture that is not ready for its tick is not shown (the game's own is), and repeated lateness, failures or memory pressure stop it for a time ([Frame generation off the GPU](reference/frame-rate.md#frame-generation-off-the-gpu))
+ DM_FRAMEGEN_SCALE	switch	`0.5` to `1.0` scales the snapshot and generated picture size below the shown size under `DM_FRAMEGEN=1`; unset (`0`) uses the shown size (clamped to the drawable)
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -1325,6 +1325,15 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game), iPhone 17, Kakariko Village, the unattended camera route, 7 minutes each, back to back in the normal GPU state (thermal state 2): 26.4 → 29.1 fps, frame p50 / p95 37.0 / 45.4 → 33.7 / 38.1 ms, submit thread 15.2 ms at 1.67 GHz → 13.2 ms at 1.78 GHz, 48 → 52% on performance cores, CPU 0.78 → 0.87 W; all three threads at priority 97 and demoted in 0 frames. **Open:** in another state of the same phone and route the GPU took 2-3 times as long for the same draws (66-80 ms against 27-32) while the CPU ran on performance cores at 3.4-3.8 GHz, 1.7 W for about one core of work, at 9-13 fps with either build; the baseline went into it too, and it grew over a night of runs. Whether the CPU's clock takes the GPU's share of the power budget there, and whether more declared deadlines make that worse, is not known. **Open, Mac:** OCTOPATH TRAVELER II on an M4 Pro (the regression route, 300-440 s runs) had stretches where one command buffer took 120-160 ms of GPU time against 3-9 ms of encoder work, with the CPU side unchanged (submit 1-3 ms, no thread demoted): in 2 of 9 runs with the frame threads declaring, both within half an hour of each other while a remote-desktop session streamed the screen, and in none of the next 7, nor in any of 18 runs without (`DM_RT_FRAME=0` or before this change). Whether the declarations play a part is not shown; `DM_RT_FRAME=0` is the switch to compare with if it comes back.
+ - **Check:** the summary's `thread policy` line every 300 frames: each declaring thread at priority 97, `demoted in 0 of 300 frames`, and its clock; the `power up to frame` line's share on performance cores.
+ 
++### One deadline for all the threads of a frame (an experiment, off by default)
++
++- **Symptom:** on an iPhone the same scene at the same frame rate costs 0.54 W of CPU energy at 1.4 GHz in one minute and 1.05 W at 2.7 GHz in another (the `power up to frame` lines of one run).
++- **Cause:** not known. Each frame thread declares its own period and computation (the entry above), and they work one after the other; nothing says when the last one has to be done. `frame_wg.h` got the frame's period and dropped it.
++- **Switch:** `DM_FRAME_DEADLINE=1` (`frame_deadline.h`) makes the frame threads' workgroup an interval one (`AudioWorkIntervalCreate`, public since iOS 14). `os_workgroup_interval_start` gives each frame a period from its first submission; `os_workgroup_interval_finish` comes when its present is queued and everything recorded is encoded. The system decides what to do with it. Four presents of the last 120 that come half a period late take the deadline away and put the threads back in the plain group, for 10 s, then 20 s, up to 5 minutes. No deadline while a load runs free of the screen. Without the switch nothing changes.
++- **Measured on a Mac** (M1 Pro, no window). Three threads that work like the engine's, with its policies, 5 s each in turn: a frame of 2 ms of work in all costs 0.29 mJ instead of 0.7 to 3.4 (it moves to the efficiency cores), one of 4.5 ms the same or up to a quarter more, one of 12 ms the same; no more late frames. Plants vs. Zombies: Battle for Neighborville without its shaders, the machine calm: 13.3 → 12.3 mJ a frame, 100 → 74% of the CPU time on performance cores, 60.0 fps both ways. The spread between two equal runs on a busy machine is larger than that.
++- **Open:** the iPhone, whose controller also chooses the clock. Same scene, five minutes with and five without, and compare `CPU energy` and the frame rate in the `power up to frame` lines; `frame deadline:` lines say how many frames had one and when it was taken away. Until then it is off.
++- **Check:** `make -C dm/host/tests check_t_frame_deadline` (when a frame gets one, with a fake clock; the system's interval opened on one thread and finished on another; taken away and given back; off: the plain group; also under the thread sanitizer).
++
+ ### A time-constraint computation sampled per acquire or across acquire threads
+ 
+ - **Symptom:** the acquire thread's declared computation is too low for a frame acquired in several calls (a third or half of the frame's CPU time), or, after the game acquires from another thread, the new thread gets no policy of its own, its computation is inflated to the cap, or the old thread keeps the frame's deadline.

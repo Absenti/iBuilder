@@ -1,11 +1,8 @@
-//! zstd behind one small trait, as the shader split's `Zstd`, but streaming: a NUP file can be tens of GB, so a frame is decoded
-//! chunk by chunk and never held whole (the Python's `gameapp/nup_zstd.py` exists for the same reason: the one-shot binding would).
+//! zstd behind one small trait, streaming: a NUP file can be tens of GB, so a frame is decoded chunk by chunk and never held whole.
 //!
-//! Three implementations:
-//! * [`NativeZstd`] (feature `native-zstd`, the default): the C libzstd through the `zstd` crate, built by `cc`; builds for
-//!   `aarch64-apple-ios` and is several times faster than the pure-Rust decoder (numbers in `docs/crates/SWITCH2-RUST.md`).
-//! * [`Ruzstd`]: the pure-Rust `ruzstd` crate (already in the lock through `ibuilder-shadersplit`), no C at all.
-//! * [`CallbackZstd`]: whatever the host app supplies (the app already has a streaming zstd binding, `zstd_stream_feed`).
+//! * [`NativeZstd`] (feature `native-zstd`, the default): the C libzstd, several times faster than the pure-Rust decoder.
+//! * [`Ruzstd`]: the pure-Rust `ruzstd` crate, no C at all.
+//! * [`CallbackZstd`]: whatever the host app supplies.
 //!
 //! The contract: decode exactly ONE zstd frame from `src` (a file's extent) and give the output to `sink` in chunks. A frame that
 //! ends before `src` does (trailing bytes), or `src` ending inside a frame, is an `Err`.

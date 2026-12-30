@@ -70,9 +70,8 @@ pub fn set_mtime(path: impl AsRef<Path>, secs: u64) {
 
 // ---- property checks: a seeded generator and a runner (AGENTS.md "Tests d'équivalence et matriciels") -----------------------------------
 //
-// No dependency: a SplitMix64 stream is enough to draw on-disk states, and a seed printed on failure replays the case exactly. The contract tests
-// (`tests/contract_equivalence.rs` here, `tests/export_contract.rs` in ibuilder-ffi) draw a state per seed, run the PREDICTOR on it, run the REAL operation on the
-// same state, and compare.
+// A SplitMix64 stream draws the on-disk states, and the seed printed on failure replays the case. The contract tests (`tests/contract_equivalence.rs` here,
+// `tests/export_contract.rs` in ibuilder-ffi) run the PREDICTOR and the REAL operation on the same state, and compare.
 
 /// A deterministic generator (SplitMix64): the same seed draws the same state on every machine.
 #[derive(Clone, Debug)]

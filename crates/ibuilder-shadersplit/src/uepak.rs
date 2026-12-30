@@ -47,6 +47,18 @@ pub fn ue_tag(t: &str) -> Option<St> {
         _ => None,
     }
 }
+/// `UE_RT_TAG`: the frequency of an LSLG ray-tracing record (ray generation, miss, hit group), None for any other record
+fn rt_frequency(s: &[u8]) -> Option<u8> {
+    if !starts(s, b"LSLG") {
+        return None;
+    }
+    match sl(s, 4, 6) {
+        b"S3" => Some(6),
+        b"S2" => Some(7),
+        b"S1" => Some(8),
+        _ => None,
+    }
+}
 /// `FREQ`: EShaderFrequency in Unreal 4's numbering
 pub fn freq(f: u8) -> Option<St> {
     match f {
@@ -1530,24 +1542,6 @@ impl UeJob {
     }
 }
 
-/// Numeric patch mount order matching `uestore::mount_order` (`_2_P.pak` before `_10_P.pak`).
-fn pak_mount_order(path: &str) -> (u8, u128, String) {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let lower = base.to_ascii_lowercase();
-    if let Some(stem) = lower.strip_suffix("_p.pak") {
-        let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        let n = if digits > 0 && stem[..stem.len() - digits].ends_with('_') {
-            stem[stem.len() - digits..]
-                .parse::<u128>()
-                .unwrap_or(u128::MAX)
-        } else {
-            0
-        };
-        return (1, n, path.to_string());
-    }
-    (0, 0, path.to_string())
-}
-
 fn dir_of(rel: &str) -> &str {
     rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
@@ -1643,7 +1637,7 @@ pub fn legacy_jobs(
     if paks.is_empty() {
         return Ok((Vec::new(), taken));
     }
-    paks.sort_by_key(|a| pak_mount_order(&a.0.rel));
+    paks.sort_by_key(|a| mount_order(&a.0.rel, "_p.pak"));
     // (root, folder, normpath(mount + name)) -> (pak index, name, raw size)
     let mut view: HashMap<(usize, String, String), (usize, String, i128)> = HashMap::new();
     let mut pak_keys: HashMap<usize, Option<[u8; 32]>> = HashMap::new();
@@ -1717,7 +1711,7 @@ pub fn legacy_jobs(
         .filter(|f| f.rel.ends_with(".utoc") && folders.contains(&(f.root, dir_of(&f.rel))))
         .map(|f| (f, path_of(f)))
         .collect();
-    tocs.sort_by_cached_key(|(_, p)| mount_order(p));
+    tocs.sort_by_cached_key(|(_, p)| mount_order(p, "_p.utoc"));
     let mut io: Vec<IoToc<'_>> = Vec::new();
     let mut chunks: HashMap<ChunkAt, (usize, usize, i128)> = HashMap::new();
     for (f, path) in tocs {
@@ -2066,21 +2060,62 @@ pub fn inline_shaders(
         out.extend(crate::glslc::glslc_shaders_at(d, label, false, &[0])?);
     }
     let take = |s: &[u8], at: usize, out: &mut Vec<Shader>, probe: bool| -> UeRes<bool> {
-        let Some((tag, ctl, code)) = lslg(s) else {
-            if probe {
-                return Ok(false);
+        // a ray-tracing record (Switch 2) holds one module per ray shader, two for some hit groups
+        if rt_frequency(s).is_some() {
+            let Some(modules) = lslg_rt_records(s) else {
+                if probe {
+                    return Ok(false);
+                }
+                return Err(UeErr::Red(format!(
+                    "{label}: the shader record at {at:#x} has invalid LSLG ray module ranges"
+                )));
+            };
+            let mut items = Vec::new();
+            for (j, (ctl, code)) in modules.into_iter().enumerate() {
+                let wh = format!("{label}#UE{at:x}#RT{j}");
+                if let Some(w) = check(St::Rt, ctl, code)? {
+                    if probe {
+                        return Ok(false);
+                    }
+                    return Err(UeErr::Red(format!("{wh}: {w}")));
+                }
+                items.push(Shader::new(wh, St::Rt, ctl, code));
             }
-            return Err(UeErr::Red(format!(
-                "{label}: the shader record at {at:#x} is not an LSLG record of the known layout"
-            )));
-        };
-        let Some(st) = ue_tag(&tag) else {
-            if probe {
-                return Ok(false);
-            }
-            return Err(UeErr::Red(format!(
-                "{label}: the shader record at {at:#x} has stage tag {tag}"
-            )));
+            out.extend(items);
+            return Ok(true);
+        }
+        let (st, ctl, code) = if let Some((tag, ctl, code)) = lslg(s) {
+            let Some(st) = ue_tag(&tag) else {
+                if probe {
+                    return Ok(false);
+                }
+                return Err(UeErr::Red(format!(
+                    "{label}: the shader record at {at:#x} has stage tag {tag}"
+                )));
+            };
+            (st, ctl, code)
+        } else {
+            // a Switch 2 record: an NVN2 control section holds no code length where a Switch 1 one does (`sage_record`). The stage is the record's own, and the tag has to agree
+            let Some((ctl, code)) = starts(s, b"LSLG").then(|| sage_record(s)).flatten() else {
+                if probe {
+                    return Ok(false);
+                }
+                return Err(UeErr::Red(format!(
+                    "{label}: the shader record at {at:#x} is not an LSLG record of the known layout"
+                )));
+            };
+            let tag: String = sl(s, 4, 6).iter().map(|&c| c as char).collect();
+            let st = nvn2_stage(ctl, code);
+            let Some(st) = st.filter(|&st| ue_tag(&tag) == Some(st)) else {
+                if probe {
+                    return Ok(false);
+                }
+                return Err(UeErr::Red(format!(
+                    "{label}: the shader record at {at:#x} has stage tag {tag} (control says {})",
+                    stname(st)
+                )));
+            };
+            (st, ctl, code)
         };
         let why = if code.is_empty() {
             Some("empty code area")
@@ -2179,7 +2214,13 @@ pub fn inline_shaders(
         } else {
             d[at..at + n].to_vec()
         };
-        if lslg(&s).is_none() && sage_record(&s).is_none() {
+        // a compressed ray-tracing hit group of two modules is no `sage_record`: its own layout proves it
+        if lslg(&s).is_none()
+            && sage_record(&s).is_none()
+            && !(n as u64 != raw as u64
+                && rt_frequency(&s).is_some()
+                && lslg_rt_records(&s).is_some())
+        {
             return Ok(false);
         }
         first.insert(at, s);
@@ -2389,23 +2430,14 @@ pub fn decoded_shaders(
 pub fn ue_shaders(shaders: &[(u8, Vec<u8>)], label: &str) -> Res<Vec<Shader>> {
     // R10-10: UE 4.26.1 mesh-shader frequency table (FF7 Rebirth) uses 0..7 including HS=3, DS=4,
     // PS=5, GS=6, CS=7 whenever any sage_record in the archive has frequency 6 or 7; UE5 uses 0..5.
-    let ue4_mesh_sage = shaders
-        .iter()
-        .any(|(fr, s)| (*fr == 6 || *fr == 7) && sage_record(s).is_some());
+    // An LSLG ray shader has a frequency of 6 or 7 of its own (ray generation, miss) and says nothing about the table.
+    let ue4_mesh_sage = shaders.iter().any(|(fr, s)| {
+        (*fr == 6 || *fr == 7) && rt_frequency(s).is_none() && sage_record(s).is_some()
+    });
     let mut out = Vec::new();
     for (i, (fr, s)) in shaders.iter().enumerate() {
         let fr = *fr;
-        let rt_frequency = if starts(s, b"LSLG") {
-            match sl(s, 4, 6) {
-                b"S3" => Some(6u8),
-                b"S2" => Some(7u8),
-                b"S1" => Some(8u8),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(rt_freq) = rt_frequency {
+        if let Some(rt_freq) = rt_frequency(s) {
             if rt_freq != fr {
                 red!(
                     "{label}: shader {i} has ray tag {:?} but frequency {fr}",
@@ -2528,7 +2560,7 @@ pub fn archives(
         .filter(|f| f.rel.ends_with(".utoc"))
         .map(|f| (*f, path_of(f)))
         .collect();
-    found.sort_by_cached_key(|(_, p)| mount_order(p));
+    found.sort_by_cached_key(|(_, p)| mount_order(p, "_p.utoc"));
     let mut tocs: Vec<Toc> = found
         .iter()
         .filter_map(|(f, p)| open_toc(f, p, None, &lookup).ok())
@@ -2651,7 +2683,7 @@ pub fn archives(
         .copied()
         .filter(|f| f.rel.ends_with(".pak"))
         .collect();
-    paks.sort_by_cached_key(|f| pak_mount_order(&f.rel));
+    paks.sort_by_cached_key(|f| mount_order(&f.rel, "_p.pak"));
     for f in paks {
         let Ok(src) = f.loc.open() else { continue };
         let path = path_of(f);
@@ -2692,6 +2724,11 @@ mod tests {
     use crate::bethesda::testkit::nvn2;
 
     fn make_valid_rt_module() -> (Vec<u8>, Vec<u8>) {
+        rt_module(false, false)
+    }
+
+    /// A small RTCore module, its outer tables after the inner block as RTCore lays them out. `versioned`: a u32 tag of 2 before the fingerprint; `sdk19`: no table of region selectors
+    fn rt_module(versioned: bool, sdk19: bool) -> (Vec<u8>, Vec<u8>) {
         struct W(Vec<u8>);
         impl W {
             fn align(&mut self, a: usize) {
@@ -2718,6 +2755,9 @@ mod tests {
         let mut m = vec![0u8; 128];
         m[120] = b'r';
         let mut w = W(m);
+        if versioned {
+            w.u32(2);
+        }
         w.zeros(16);
         w.u64(0);
         w.align(8);
@@ -2768,17 +2808,55 @@ mod tests {
         w.zeros(1);
         w.u32(0);
         w.u64(0);
+        let inner = (w.0.len() - 128) as u32;
+        w.align(8);
+        let t = w.0.len() as u32;
+        for v in [0x10, 0x10, 120, 0xffff_ffff, 1] {
+            w.u32(v); // region start, size, name, selector, then the entry's region count
+        }
+        w.align(8);
+        let reloc = w.0.len();
+        w.zeros(40);
         let mut m = w.0;
-        let inner = (m.len() - 128) as u32;
-        let h: [u32; 14] = [0, 0, inner, 128, 1, 56, 60, 64, 68, 1, 80, 1, 72, 0];
+        m[reloc + 28..reloc + 32].copy_from_slice(&0x10u32.to_le_bytes());
+        let h: [u32; 14] = if sdk19 {
+            [
+                0,
+                0,
+                inner,
+                128,
+                1,
+                t,
+                t + 4,
+                t + 8,
+                1,
+                reloc as u32,
+                1,
+                t + 16,
+                0,
+                0,
+            ]
+        } else {
+            [
+                0,
+                0,
+                inner,
+                128,
+                1,
+                t,
+                t + 4,
+                t + 8,
+                t + 12,
+                1,
+                reloc as u32,
+                1,
+                t + 16,
+                0,
+            ]
+        };
         for (i, v) in h.iter().enumerate() {
             m[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
-        m[56..60].copy_from_slice(&0x10u32.to_le_bytes());
-        m[60..64].copy_from_slice(&0x10u32.to_le_bytes());
-        m[64..68].copy_from_slice(&120u32.to_le_bytes());
-        m[72..76].copy_from_slice(&1u32.to_le_bytes());
-        m[108..112].copy_from_slice(&0x10u32.to_le_bytes());
         (m, vec![0u8; 0x20])
     }
 
@@ -2828,6 +2906,104 @@ mod tests {
         assert_eq!(shaders[0].st, St::Rt);
         assert_eq!(shaders[1].label, "/rt.ushaderbytecode#UE0#RT1");
         assert_eq!(shaders[1].st, St::Rt);
+    }
+
+    /// `'LSLG'`, a stage tag, then the code length, the code, the control length and the control section
+    fn lslg_record(tag: &[u8], ctl: &[u8], code: &[u8]) -> Vec<u8> {
+        let mut r = b"LSLG".to_vec();
+        r.extend_from_slice(tag);
+        r.extend_from_slice(&[0u8; 16]);
+        r.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        r.extend_from_slice(code);
+        r.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+        r.extend_from_slice(ctl);
+        r.extend_from_slice(&[0u8; 12]);
+        r
+    }
+
+    fn rt_record(tag: &[u8], (meta, code): (Vec<u8>, Vec<u8>)) -> Vec<u8> {
+        lslg_record(tag, &make_rt_ctl(&meta, code.len() as u32), &code)
+    }
+
+    fn found(shaders: &[Shader]) -> Vec<(St, &str)> {
+        shaders.iter().map(|s| (s.st, s.label.as_str())).collect()
+    }
+
+    /// Stellar Blade: the global archive holds ray shaders (frequencies 6, 7 and 8) beside Switch 2 records, which are numbered as Unreal 5 numbers them
+    #[test]
+    fn a_switch2_ray_shader_does_not_choose_the_ue4_mesh_table() {
+        let (ctl, code) = nvn2(202, St::Ps, 0x100, 0x80);
+        let arch = [
+            (6, rt_record(b"S3", rt_module(false, false))),
+            (3, lslg_record(b"SP", &ctl, &code)),
+        ];
+        assert_eq!(
+            found(&ue_shaders(&arch, "A").unwrap()),
+            [(St::Rt, "A#UE0#RT0"), (St::Ps, "A#UE1")]
+        );
+    }
+
+    /// The two other forms of an RTCore module's metadata: a version tag before the fingerprint, an outer header without region selectors
+    #[test]
+    fn versioned_and_sdk19_ray_metadata_are_read() {
+        for (versioned, sdk19) in [(true, false), (false, true), (true, true)] {
+            let arch = [(8, rt_record(b"S1", rt_module(versioned, sdk19)))];
+            let s = ue_shaders(&arch, "A").unwrap_or_else(|e| panic!("{versioned} {sdk19}: {e}"));
+            assert_eq!(found(&s), [(St::Rt, "A#UE0#RT0")]);
+        }
+        // another tag is not the versioned form: the first reading's refusal stands
+        let (mut meta, code) = rt_module(true, false);
+        meta[128] = 3;
+        assert!(crate::rt::parse_module(&meta, &code).is_err());
+    }
+
+    /// Persona 3 Reload keeps its Switch 2 shaders inline, as LSLG records with an NVN2 control section
+    #[test]
+    fn inline_switch2_lslg_records_are_read() {
+        use std::io::Write;
+        fn put(d: &mut Vec<u8>, stored: &[u8]) -> usize {
+            d.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            let at = d.len();
+            d.extend_from_slice(stored);
+            d.extend_from_slice(&[0u8; 32]);
+            at
+        }
+        let zlib = |b: &[u8]| {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(b).unwrap();
+            e.finish().unwrap()
+        };
+        let (vctl, vcode) = nvn2(203, St::Vs, 0x100, 0x80);
+        let (pctl, pcode) = nvn2(204, St::Ps, 0x100, 0x80);
+        let mut d = vec![0u8; 64];
+        let a = put(&mut d, &zlib(&lslg_record(b"SV", &vctl, &vcode)));
+        let b = put(&mut d, &lslg_record(b"SP", &pctl, &pcode));
+        let c = put(&mut d, &zlib(&rt_record(b"S2", rt_module(false, true))));
+        let mut out = Vec::new();
+        inline_shaders(&d, "A", &mut out, None).unwrap();
+        let labels = [
+            format!("A#UE{a:x}"),
+            format!("A#UE{c:x}#RT0"),
+            format!("A#UE{b:x}"),
+        ];
+        assert_eq!(
+            found(&out),
+            [
+                (St::Vs, labels[0].as_str()),
+                (St::Rt, labels[1].as_str()),
+                (St::Ps, labels[2].as_str()),
+            ]
+        );
+        assert_eq!((&out[0].ctl, &out[0].code), (&vctl, &vcode));
+        // the tag has to agree with the stage the control section gives
+        let mut d = vec![0u8; 64];
+        put(&mut d, &zlib(&lslg_record(b"SC", &vctl, &vcode)));
+        let e = inline_shaders(&d, "A", &mut Vec::new(), None).unwrap_err();
+        assert!(
+            e.text().contains("has stage tag SC (control says vs)"),
+            "{}",
+            e.text()
+        );
     }
 
     /// An untagged record: header, code length, code, control length, control (its own length at +0x20 as `own`), tail.
@@ -2905,5 +3081,72 @@ mod tests {
         let shaders = ue_shaders(&dec, "/sage.ushaderbytecode").unwrap();
         assert_eq!(shaders.len(), 1);
         assert_eq!(shaders[0].st, St::Vs);
+    }
+
+    #[test]
+    fn inline_shaders_false_0x8c_bytes_do_not_count_as_oodle_misses() {
+        use crate::BuiltinOodle;
+
+        // 1. False positive matching shader_map_entries (count=1, 20B hash, count=1, n=8, 0x8c 0x06 + 6 zero bytes, raw=62053, f=0)
+        let mut false_map = vec![0u8; 16];
+        false_map.extend_from_slice(&1u32.to_le_bytes()); // hash count = 1
+        false_map.extend_from_slice(&[0x11u8; 20]); // 20-byte fake hash
+        false_map.extend_from_slice(&1u32.to_le_bytes()); // entry count = 1
+        false_map.extend_from_slice(&8u32.to_le_bytes()); // n = 8
+        false_map.extend_from_slice(&[0x8c, 0x06, 0, 0, 0, 0, 0, 0]); // u64 integer 0x068c
+        false_map.extend_from_slice(&62053u32.to_le_bytes()); // raw
+        false_map.push(0u8); // f = 0
+        false_map.extend_from_slice(&[0u8; 16]);
+
+        // 2. False positive matching Borderlands 3 {u64 raw, u32 n, 0x8c 0x0c ...} frame
+        let mut false_b3 = vec![0u8; 16];
+        false_b3.extend_from_slice(&85009u64.to_le_bytes()); // raw = 85009
+        false_b3.extend_from_slice(&8u32.to_le_bytes()); // n = 8
+        false_b3.extend_from_slice(&[0x8c, 0x0c, 0, 0, 0, 0, 0, 0]); // u64 integer 0x0c8c
+        false_b3.extend_from_slice(&[0u8; 16]);
+
+        let dec = BuiltinOodle::new();
+        let mut out = Vec::new();
+        inline_shaders(&false_map, "map.umap", &mut out, Some(&dec)).unwrap();
+        inline_shaders(&false_b3, "dt.uexp", &mut out, Some(&dec)).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            dec.misses(),
+            0,
+            "random 0x8c integers must not count as Oodle misses"
+        );
+
+        // 3. Real validly framed Oodle blocks that built-in decoder cannot decode MUST still count as misses
+        //    (e.g. Kraken 0x8c 0x06 with valid 3-byte quantum header: compressed_size = 5 -> 2 + 3 + 5 = 10 bytes, corrupt payload)
+        let bad_oodle = [0x8c, 0x06, 0x00, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x55];
+        let mut real_b3 = vec![0u8; 16];
+        real_b3.extend_from_slice(&2048u64.to_le_bytes()); // raw >= LSLG_MIN_SIZE
+        real_b3.extend_from_slice(&(bad_oodle.len() as u32).to_le_bytes());
+        real_b3.extend_from_slice(&bad_oodle);
+        real_b3.extend_from_slice(&[0u8; 16]);
+
+        let mut real_map = vec![0u8; 16];
+        real_map.extend_from_slice(&1u32.to_le_bytes());
+        real_map.extend_from_slice(&[0x22u8; 20]);
+        real_map.extend_from_slice(&1u32.to_le_bytes());
+        real_map.extend_from_slice(&(bad_oodle.len() as u32).to_le_bytes());
+        real_map.extend_from_slice(&bad_oodle);
+        real_map.extend_from_slice(&2048u32.to_le_bytes());
+        real_map.push(0u8);
+        real_map.extend_from_slice(&[0u8; 16]);
+
+        let dec2 = BuiltinOodle::new();
+        inline_shaders(&real_b3, "b3.uexp", &mut out, Some(&dec2)).unwrap();
+        assert_eq!(
+            dec2.misses(),
+            1,
+            "framed unreadable Oodle block in B3 frame must count"
+        );
+        inline_shaders(&real_map, "sm.uasset", &mut out, Some(&dec2)).unwrap();
+        assert_eq!(
+            dec2.misses(),
+            2,
+            "framed unreadable Oodle block in shader_map must count"
+        );
     }
 }

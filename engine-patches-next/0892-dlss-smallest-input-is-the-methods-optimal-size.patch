@@ -1,0 +1,70 @@
+# iBuilderNX (Claude) 2026-12-27: hle_nvn.c: nvnDlssNetworkBuilderGetOptimalSettings answers the method's optimal size as the smallest input (method 0: half the output, 1: a third) instead of a third for every method. Method 2 (1x) keeps a third.
+# Seen on ELDEN RING Tarnished Edition (0400F5802371E000, handheld): the game takes that answer as its dynamic resolution's floor, and at the floor shows the network's output cut to floor / optimal. With 512x288 of 1536x864 the 3D picture
+# filled the screen with its top left two thirds as soon as the GPU was loaded, the HUD in place. Measured on the Mac host, handheld, with a GPU load beside it: cut at 512x288 every time (and with the bilinear stand-in, so not MetalFX's);
+# told 384x216, cut to a half; told 768x432, whole. Upstream (seedds/nxnative) answers a third on main at 2026-12-27.
+# Tests: t_dlss_scaler (the builder's answers for the three methods).
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -5773,15 +5773,19 @@
+ // (main+0x8ee0e0) returns before nvnCommandBufferEvaluateDlss unless lower <= input <= upper in both axes. It renders 1024x576 into its 1536x864 network (method 0); when this answered one
+ // size per method (768x432 for all three), it never evaluated DLSS, its upscaler read an output nothing wrote, and the title and every 3D frame reached the window black. The order
+ // rests on that game alone: Fire Emblem Fortune's Weave stores the values (main+0x1913cfc) but checks no bound.
+-// The range is this host's choice from DLSS's modes, not NVIDIA's driver's: down to a third of the output (ultra performance), up to the output itself (DLAA). MetalFX's temporal
++// The range is this host's choice from DLSS's modes, not NVIDIA's driver's, up to the output itself (DLAA). Its smallest input is the method's optimal size (half the output for method 0,
++// a third for method 1), as NGX's performance and ultra performance modes: ELDEN RING Tarnished Edition (0400F5802371E000, handheld) takes it as its dynamic resolution's floor, and at that
++// floor shows the network's output cut to floor / optimal. Told a third (512x288 of 1536x864, method 0), it showed the top left two thirds of the 3D picture across the whole screen under
++// load, the HUD in place; told a quarter, the top left half; told the optimal size, the whole picture. Method 2 (1x) keeps a third: no game here has shown its floor. MetalFX's temporal
+ // scaler stands in at any scale in it, and an input that changes size in the same textures keeps its scaler (nvn_mtl.m dlss_scaler_for); the optimal size stays the method's
+ // (0: 2x, 1: 3x, 2: 1x)
+ NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_builder_t *b, int *ow, int *oh, int *minw, int *minh, int *maxw, int *maxh, float *sharp) {
+     int f = dlss_factor(b->method);
+     if (ow) *ow = dlss_ceil_div(b->w, f);
+     if (oh) *oh = dlss_ceil_div(b->h, f);
+-    if (minw) *minw = dlss_ceil_div(b->w, 3);
+-    if (minh) *minh = dlss_ceil_div(b->h, 3);
++    int lo = b->method == 2 ? 3 : f;
++    if (minw) *minw = dlss_ceil_div(b->w, lo);
++    if (minh) *minh = dlss_ceil_div(b->h, lo);
+     if (maxw) *maxw = b->w;
+     if (maxh) *maxh = b->h;
+     if (sharp) *sharp = 0;
+diff --git a/dm/gfx/tests/t_dlss_scaler.m b/dm/gfx/tests/t_dlss_scaler.m
+--- a/dm/gfx/tests/t_dlss_scaler.m
++++ b/dm/gfx/tests/t_dlss_scaler.m
+@@ -137,6 +137,18 @@
+     dlss_scaler *esub_back = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1024, 576);
+     check(esub_back == esub && esub_back->fresh, "returning from a downscale reuses the sub-output scaler with reset history");
+ 
++    // The smallest input the builder answers is the method's optimal size (hle_nvn.c nvnDlssNetworkBuilderGetOptimalSettings): ELDEN RING shows its picture cut to smallest / optimal at its
++    // dynamic resolution's floor. Xenoblade Chronicles 2's 1024x576 into 1536x864 (method 0) stays in the range; method 2 keeps a third
++    void (*defaults)(void *) = nvn_entry("nvnDlssNetworkBuilderSetDefaults"), (*size)(void *, int, int) = nvn_entry("nvnDlssNetworkBuilderSetOutputResolution"), (*method)(void *, int) = nvn_entry("nvnDlssNetworkBuilderSetMethod");
++    NVNboolean (*optimal)(const void *, int *, int *, int *, int *, int *, int *, float *) = nvn_entry("nvnDlssNetworkBuilderGetOptimalSettings");
++    int have = defaults && size && method && optimal; check(have, "the DLSS builder's entry points are there");
++    static const int want[3][6] = {{768, 432, 768, 432, 1536, 864}, {512, 288, 512, 288, 1536, 864}, {1536, 864, 512, 288, 1536, 864}};
++    for (int m = 0; have && m < 3; m++) {
++        dlss_builder_t b; int v[6] = {0}; float sharp = -1;
++        defaults(&b); size(&b, 1536, 864); method(&b, m); optimal(&b, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &sharp);
++        char what[96]; snprintf(what, sizeof what, "method %d of a 1536x864 network: optimal, smallest and largest input", m);
++        check(!memcmp(v, want[m], sizeof v), what);
++    }
+     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
+     return fails != 0;
+ } }
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -2300,11 +2300,11 @@
+ 
+ - **Symptom:** a Switch 2 game calls `nvnCommandBufferEvaluateDlss` and its builder functions, which the host did not have.
+ - **Cause:** NVN2 has DLSS as a part of the API, a neural network that runs on NVIDIA's GPU, with no counterpart on the Mac.
+-- **Fix:** `hle_nvn.c` takes the builder, the network and the parameters (the network's texture IDs and storage are the driver's own needs and are dropped), and answers `GetOptimalSettings` with the optimal input from the method (0: 2x, 1: 3x, 2: 1x) and a range of inputs from a third of the output to the output (see Input range below). The replay's `OP_DLSS` runs MetalFX's temporal scaler (`dlss_eval`, `nvn_mtl.m`) over colour, depth and motion vectors, with the jitter and a history reset, falling back to a bilinear draw when there is no scaler. This replaces the upscaler, so the picture is close to the game's, not the same.
++- **Fix:** `hle_nvn.c` takes the builder, the network and the parameters (the network's texture IDs and storage are the driver's own needs and are dropped), and answers `GetOptimalSettings` with the optimal input from the method (0: 2x, 1: 3x, 2: 1x) and a range of inputs from the method's optimal size to the output (see Input range below). The replay's `OP_DLSS` runs MetalFX's temporal scaler (`dlss_eval`, `nvn_mtl.m`) over colour, depth and motion vectors, with the jitter and a history reset, falling back to a bilinear draw when there is no scaler. This replaces the upscaler, so the picture is close to the game's, not the same.
+ - **Builder getters:** Skyrim Anniversary Edition calls `GetOutputResolution` at `main+0xbff570` and compares the two output integers to the requested size. It compares `GetPreset`'s integer return at `main+0xbff604` to the requested preset. The unimplemented resolution getter left the two stack words unwritten. Both getters now return the values written by the corresponding setters, so the game can decide when to recreate a network.
+ - **Bias mask:** DLSS's bias-current-colour mask (`nvnDlssParametersSetBiasCurrentColorMask` and its subrectangle base) is MetalFX's reactive mask: both run from 0, the temporal history as usual, to 1, the current colour alone. The scaler is made with `reactiveMaskTextureEnabled` and the mask's format (a part of its key), and each evaluation gives it the texture and its corner; a mask too small for the input is not used, and a format MetalFX makes no scaler for is dropped with a red line, keeping the scaler. Before, the mask was only logged (`[RED] DLSS: the game's bias mask (a reactive mask for MetalFX) is not passed on`). Star Fox's mask is R8 at the input's size, 960x540, with 0 or 255 only: 21-27% of the picture across its prologue, a band at the top and the bottom (about 57 rows each, the 2.39:1 frame inside 16:9) and the near cockpit and ship edges that cross into it, and 0 on every character. In the prologue on an M4 Pro, shots with the mask passed and not passed show no visible difference, fur and bands included, and neither shows trails. Check: `check_t_dlss_mfx` moves a checkerboard one pixel with motion vectors of 0, not reset: 0.164 from a reset's output with the mask at 0, 0.021 at 1, and 0.164 at 1 before the change.
+ - **Encoding thread:** with `DM_NVN_ENC_THREAD` (the iOS default) the replay's command buffer is the recording's stand-in, which has none of MetalFX's calls: the host stopped at the first evaluation (`deferred encoding: DmRecCB has no stand-in for -useResidencySet:`). The scaler's state and its encode are a block run on the encoding thread with the real command buffer (`rec_cb_block` in `nvn_rec.h`), as for [a game's own upscaler](#a-games-own-upscaler-drawn-by-metalfx). Check: `make -C dm/gfx/tests GAME=040074A01BF12000 check_t_dlss_mfx` (two evaluations through one scaler in a submission, the thread off and on). Not run on a game with the thread. The scaler's encoders take no barrier: `mfx_order` orders them after the work before them and the next draw pass after them ([An encoder of barriers alone orders nothing](#an-encoder-of-barriers-alone-orders-nothing)).
+-- **Input range:** `GetOptimalSettings` returns the optimal input size, then the smallest and the largest input the network takes (not NGX's order, which has the largest first). A game may render at another size in that range and evaluates only inside it: Xenoblade Chronicles 2's Switch 2 program stores the fourth and fifth arguments as its lower bound and the sixth and seventh as its upper one, and its evaluation (`main+0x8ee0e0`) returns before `nvnCommandBufferEvaluateDlss` unless lower <= input <= upper. It renders 1024x576 into its 1536x864 network (method 0); while the host answered one size per method (min = max = 768x432), DLSS never ran, the game's own upscaler after it read an output nothing wrote, and every 3D frame reached the window black. The order rests on that one game: Fire Emblem Fortune's Weave stores the four values (`main+0x1913cfc`) but its evaluation (`main+0xb70f00`) checks no bound, and Donkey Kong Bananza, Switch Sports Resort, Pokopia, Resident Evil 4 and PRAGMATA look the function up without calling it. The range's values are this host's choice from DLSS's modes, not read from NVIDIA's driver. A game with a dynamic resolution renders a new size into the same textures as often as each frame, so `dlss_scaler_for` keys a scaler by the textures' sizes, not the input's: the scaler's input is the textures' common size, its content scale runs from that size's up to the device's most (3x on the M6 tested), and each evaluation sets its content size. Keyed by the input's size, each new size made a scaler again (a Metal compile) and reset its history. Check: `check_t_dlss_mfx` runs a 1024x576 → 1536x864 evaluation, then 768x432 in the same textures through the same scaler.
++- **Input range:** `GetOptimalSettings` returns the optimal input size, then the smallest and the largest input the network takes (not NGX's order, which has the largest first). A game may render at another size in that range and evaluates only inside it: Xenoblade Chronicles 2's Switch 2 program stores the fourth and fifth arguments as its lower bound and the sixth and seventh as its upper one, and its evaluation (`main+0x8ee0e0`) returns before `nvnCommandBufferEvaluateDlss` unless lower <= input <= upper. It renders 1024x576 into its 1536x864 network (method 0); while the host answered one size per method (min = max = 768x432), DLSS never ran, the game's own upscaler after it read an output nothing wrote, and every 3D frame reached the window black. The order rests on that one game: Fire Emblem Fortune's Weave stores the four values (`main+0x1913cfc`) but its evaluation (`main+0xb70f00`) checks no bound, and Donkey Kong Bananza, Switch Sports Resort, Pokopia, Resident Evil 4 and PRAGMATA look the function up without calling it. The range's values are this host's choice from DLSS's modes, not read from NVIDIA's driver. Its smallest input is the method's optimal size (a third of the output for method 2): ELDEN RING Tarnished Edition takes it as the floor of its dynamic resolution in handheld mode, and at that floor shows the network's output cut to floor / optimal. While the host answered a third for method 0 (512x288 of 1536x864), its 3D picture filled the screen with its top left two thirds whenever the GPU was loaded, the HUD in place; a quarter gave the top left half, the optimal 768x432 the whole picture. Check: `check_t_dlss_scaler`. A game with a dynamic resolution renders a new size into the same textures as often as each frame, so `dlss_scaler_for` keys a scaler by the textures' sizes, not the input's: the scaler's input is the textures' common size, its content scale runs from that size's up to the device's most (3x on the M6 tested), and each evaluation sets its content size. Keyed by the input's size, each new size made a scaler again (a Metal compile) and reset its history. Check: `check_t_dlss_mfx` runs a 1024x576 → 1536x864 evaluation, then 768x432 in the same textures through the same scaler.
+ - **Open:** the jitter's sign has not been checked by a measurement; on Hogwarts Legacy (Switch 2) all 16 combinations of the jitter's and the motion scale's signs looked alike, and its trails came from [motion vectors at the output's size](#dlss-motion-vectors-at-the-outputs-size). A game whose bias mask covers what it draws, not only a band, has not been run.
+ - **Found on:** [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md): `gfxa::TaskDLSS`, 1024x576 to 2048x1152. [Star Fox](../../dm/games/0400E88025B1A000/README.md): the bias mask. Xenoblade Chronicles 2, Nintendo Switch 2 Edition (`0400E95004038001`): the input range.
+ 

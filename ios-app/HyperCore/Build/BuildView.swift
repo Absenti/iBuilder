@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Build tab — Proposal 2 ("Onglets Build & Transferts"):
 /// Top segmented switcher separating `Builds` (active build, queue, ready-to-build 1:1 cards, compatibility footer)
@@ -15,14 +14,9 @@ struct BuildView: View {
     @EnvironmentObject private var sources: SourceStore
     @EnvironmentObject private var queue: BuildQueue
     @EnvironmentObject private var shelf: Shelf
-    @ObservedObject private var games = GamesFolder.shared
     @ObservedObject private var uploads = UploadStore.shared
     @ObservedObject private var remoteCovers = RemoteCovers.shared
     @State private var activeTab: BuildTab = .builds
-    @State private var copyChoice = false
-    @State private var pickFolder = false
-    @State private var folderSheet: FolderImportModel?
-    @State private var howTo = false
     @State private var showLog = false
     @State private var showCompatible = false
     @State private var showUpstream = false
@@ -65,13 +59,6 @@ struct BuildView: View {
         .onAppear { applyRequestedBuildTab(); remoteCovers.scanLocalImports(library.imports) }
         .onChange(of: library.imports) { _, imports in remoteCovers.scanLocalImports(imports) }
         .onChange(of: shelf.requestedBuildTab) { _, _ in applyRequestedBuildTab() }
-        .confirmationDialog("Cette installation ne permet pas l'ouverture sur place", isPresented: $copyChoice, titleVisibility: .visible) {
-            Button("Ouvrir le dossier Games (aucune copie)") { games.openInFiles() }
-            Button("Choisir un fichier (copie temporaire)") { presentPicker() }
-            Button("Annuler", role: .cancel) { }
-        } message: {
-            Text("Le sélecteur copiera le jeu dans l'app (espace libre : \(byteText(library.freeBytes))), puis le déplacera dans games. Déposer directement dans games ne copie rien.")
-        }
         .confirmationDialog("Annuler le build ?", isPresented: $confirmCancel, titleVisibility: .visible) {
             Button("Annuler le build", role: .destructive) { chain.stop(cancel: true) }
             Button("Continuer", role: .cancel) {}
@@ -80,16 +67,6 @@ struct BuildView: View {
         }
         // the question was about the build that just ended: answered now, it would stop the next one
         .onChange(of: chain.runEndCount) { _, _ in confirmCancel = false }
-        .alert("Ajouter depuis Fichiers", isPresented: $howTo) {
-            Button("Ouvrir Fichiers") { games.openInFiles() }
-            Button("Fermer", role: .cancel) {}
-        } message: {
-            Text("Dans Fichiers, touche longuement le jeu, Partager, iBuilderNX : il est ajouté là où il est, sans copie. Plusieurs fichiers (un jeu, sa mise à jour et ses DLC) peuvent être partagés ensemble.")
-        }
-        .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { result in
-            if case .success(let url) = result { folderSheet = FolderImportModel(folder: url) }
-        }
-        .sheet(item: $folderSheet) { model in FolderImportSheet(model: model).environmentObject(sources).environmentObject(library) }
         .sheet(isPresented: $showLog) { BuildLogSheet().environmentObject(chain) }
         .sheet(isPresented: $showCompatible) { CompatibleGamesView().environmentObject(library).environmentObject(chain) }
         .sheet(isPresented: $showUpstream) { ToolsSheet { ScrollView { UpstreamProfilesCard().padding(Theme.inset) }.environmentObject(library).environmentObject(chain) } }
@@ -189,20 +166,7 @@ struct BuildView: View {
                     RoundIconButton(symbol: "arrow.triangle.2.circlepath", size: 36, label: "Actualiser les sources") { sources.refreshAll() }
                 }
             }
-            Menu {
-                Button { addFile() } label: { Label("Ajouter un fichier de jeu", systemImage: "doc.badge.plus") }
-                if ImportMode.copyOnly {
-                    Button { howTo = true } label: { Label("Dossier indisponible avec cette signature : dépose dans Fichiers", systemImage: "folder.badge.questionmark") }
-                } else {
-                    Button { pickFolder = true } label: { Label("Ajouter depuis un dossier sans copier", systemImage: "folder.badge.plus") }
-                }
-                Button { shelf.requestedTab = "Sources" } label: { Label("Depuis iCloud ou un NAS", systemImage: "icloud") }
-                Button { howTo = true } label: { Label("Comment ajouter depuis Fichiers", systemImage: "square.and.arrow.up") }
-            } label: {
-                Image(systemName: "plus").font(.system(size: 16, weight: .bold)).foregroundStyle(Theme.onAccent)
-                    .frame(width: 42, height: 42).background(Circle().fill(Theme.deepAccent))
-            }
-            .accessibilityLabel("Ajouter un jeu")
+            AddGameMenu(size: 42)
         }
     }
 
@@ -267,7 +231,7 @@ struct BuildView: View {
         if let firstDL = downloading.first, let st = firstDL.downloadState {
             compactTransferStrip(item: firstDL, state: st)
         }
-        if !chain.running, !chain.lastRunWasReassembly, !chain.lastRunWasPlay, current == nil, let rc = chain.lastRC, rc != 0, rc != 75, rc != 131, rc != 130, dismissedRun != chain.finishCount {
+        if !chain.running, !chain.lastRunWasReassembly, !chain.lastRunWasPlay, current?.state != .building, let rc = chain.lastRC, rc != 0, rc != 75, rc != 131, rc != 130, dismissedRun != chain.finishCount {
             failedCard(rc)
         }
         if !chain.running, chain.provisionalWithUpstreamOff, !upstreamEnabled, dismissedProvisional != chain.finishCount {
@@ -276,8 +240,9 @@ struct BuildView: View {
         HeatWaitCard()
         ResumeBanner()
         if let current { nowCard(current) }
+        PipelinePrebuildBuildCard()
         ShaderPrepBuildCard()
-        if !queue.items.isEmpty { queueCard(all) }
+        if !queue.items.isEmpty { queueCard }
         if !ready.isEmpty { readySection(ready) }
         if current == nil && ready.isEmpty && queue.items.isEmpty { emptyBuildCard }
         if let notice = shelf.notice ?? queue.notice {
@@ -307,11 +272,7 @@ struct BuildView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Theme.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.accent.opacity(0.32)))
-            )
+            .cardSurface(radius: 14, border: Theme.accent.opacity(0.32))
         }
         .buttonStyle(.plain)
     }
@@ -476,12 +437,14 @@ struct BuildView: View {
         if !visibleCloudOnly.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel(title: "Sur la NAS & dans le cloud", trailing: String(visibleCloudOnly.count))
-                GroupCard {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(visibleCloudOnly.enumerated()), id: \.element.id) { idx, item in
                         if idx > 0 { Hairline() }
                         cloudCatalogRow(item)
                     }
                 }
+                .cardSurface()
+                .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             }
         }
 
@@ -537,85 +500,46 @@ struct BuildView: View {
 
     private func liveDownloadCard(_ item: ShelfItem) -> some View {
         let st = item.downloadState ?? DownloadState(done: 0, total: item.size, rate: 0)
-        let pct = Int((st.fraction * 100).rounded())
-        let palette = CoverPalette.forItem(name: item.name, iconData: item.icon)
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                CoverView(name: item.name, icon: item.icon, cloud: true, radius: 14, initialsSize: 20)
-                    .frame(width: 56, height: 56)
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.line))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.name)
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(Theme.text)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        StatusPill(text: item.whereText ?? String(localized: "NAS / Cloud"), tint: Theme.accent, symbol: "icloud.and.arrow.down")
-                        Text(st.phase)
-                            .font(Theme.body(11))
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                Text("\(pct) %")
-                    .font(Theme.display(22, .bold))
-                    .foregroundStyle(Theme.accent)
-                    .monospacedDigit()
-            }
-
-            ProgressBar(value: st.fraction, height: 8, tint: palette.bright)
-
-            HStack(spacing: 8) {
-                metricPill(icon: "internaldrive", value: DownloadMetricsFormatter.formatTransferred(done: st.done, total: st.total))
-                metricPill(icon: "speedometer", value: st.rate > 0 ? DownloadMetricsFormatter.formatSpeed(st.rate) : String(localized: "Calcul…"))
-                metricPill(icon: "clock", value: DownloadMetricsFormatter.formatETA(st.etaSeconds))
-            }
-
+        return downloadCard(
+            name: item.name, icon: item.icon, fraction: st.fraction, tint: Theme.accent, bar: CoverPalette.forItem(name: item.name, iconData: item.icon).bright,
+            pill: StatusPill(text: item.whereText ?? String(localized: "NAS / Cloud"), tint: Theme.accent, symbol: "icloud.and.arrow.down"), detail: st.phase
+        ) {
+            if let r = item.remote { sources.cancel(r) }
+        } metrics: {
+            metricPill(icon: "internaldrive", value: DownloadMetricsFormatter.formatTransferred(done: st.done, total: st.total))
+            metricPill(icon: "speedometer", value: st.rate > 0 ? DownloadMetricsFormatter.formatSpeed(st.rate) : String(localized: "Calcul…"))
+            metricPill(icon: "clock", value: DownloadMetricsFormatter.formatETA(st.etaSeconds))
+        } action: {
             let isPausing = item.remote.map(sources.isPausing) ?? false
             let canPause = item.remote.map(sources.canPause) ?? false
-            HStack(spacing: 10) {
-                if canPause || isPausing {
-                    CapsuleButton(
-                        title: isPausing ? "Mise en pause…" : "Pause",
-                        symbol: "pause.fill",
-                        kind: .secondary,
-                        height: 42,
-                        font: 14,
-                        enabled: canPause && !isPausing
-                    ) {
-                        if let r = item.remote { sources.pause(r) }
-                    }
-                }
-                CapsuleButton(
-                    title: "Annuler",
-                    symbol: "xmark",
-                    kind: .destructive,
-                    height: 42,
-                    font: 14,
-                    enabled: st.cancellable
-                ) {
-                    if let r = item.remote { sources.cancel(r) }
+            if canPause || isPausing {
+                CapsuleButton(title: isPausing ? "Mise en pause…" : "Pause", symbol: "pause.fill", kind: .secondary, height: 42, font: 14, enabled: canPause && !isPausing) {
+                    if let r = item.remote { sources.pause(r) }
                 }
             }
         }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.accent.opacity(0.32)))
-        )
     }
 
     private func pausedDownloadCard(_ paused: SourceStore.PausedDownload) -> some View {
-        let name = GameTitleFormatter.cleanTitle(paused.file.display)
-        let icon = RemoteCovers.shared.icon(for: paused.file)
-        let pct = Int((paused.fraction * 100).rounded())
+        downloadCard(
+            name: GameTitleFormatter.cleanTitle(paused.file.display), icon: RemoteCovers.shared.icon(for: paused.file), fraction: paused.fraction, tint: Theme.warn, bar: Theme.warn,
+            pill: StatusPill(text: String(localized: "En pause"), tint: Theme.warn, symbol: "pause.circle.fill"), detail: sources.whereText(paused.file)
+        ) {
+            sources.cancel(paused.file)
+        } metrics: {
+            metricPill(icon: "internaldrive", value: DownloadMetricsFormatter.formatTransferred(done: paused.done, total: paused.total))
+            metricPill(icon: "pause.fill", value: String(localized: "En pause"))
+        } action: {
+            CapsuleButton(title: "Reprendre", symbol: "play.fill", height: 42, font: 14) { sources.resume(paused.file) }
+        }
+    }
 
+    /// The card of one download, live or paused. `action`: the button before « Annuler ».
+    private func downloadCard<Metrics: View, Action: View>(
+        name: String, icon: Data?, fraction: Double, tint: Color, bar: Color, pill: StatusPill, detail: String,
+        cancel: @escaping () -> Void, @ViewBuilder metrics: () -> Metrics, @ViewBuilder action: () -> Action
+    ) -> some View {
+        let pct = Int((fraction * 100).rounded())
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 CoverView(name: name, icon: icon, cloud: true, radius: 14, initialsSize: 20)
@@ -628,8 +552,8 @@ struct BuildView: View {
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
                     HStack(spacing: 6) {
-                        StatusPill(text: String(localized: "En pause"), tint: Theme.warn, symbol: "pause.circle.fill")
-                        Text(sources.whereText(paused.file))
+                        pill
+                        Text(detail)
                             .font(Theme.body(11))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
@@ -640,43 +564,21 @@ struct BuildView: View {
 
                 Text("\(pct) %")
                     .font(Theme.display(22, .bold))
-                    .foregroundStyle(Theme.warn)
+                    .foregroundStyle(tint)
                     .monospacedDigit()
             }
 
-            ProgressBar(value: paused.fraction, height: 8, tint: Theme.warn)
+            ProgressBar(value: fraction, height: 8, tint: bar)
 
-            HStack(spacing: 8) {
-                metricPill(icon: "internaldrive", value: DownloadMetricsFormatter.formatTransferred(done: paused.done, total: paused.total))
-                metricPill(icon: "pause.fill", value: String(localized: "En pause"))
-            }
+            HStack(spacing: 8) { metrics() }
 
             HStack(spacing: 10) {
-                CapsuleButton(
-                    title: "Reprendre",
-                    symbol: "play.fill",
-                    height: 42,
-                    font: 14
-                ) {
-                    sources.resume(paused.file)
-                }
-                CapsuleButton(
-                    title: "Annuler",
-                    symbol: "xmark",
-                    kind: .destructive,
-                    height: 42,
-                    font: 14
-                ) {
-                    sources.cancel(paused.file)
-                }
+                action()
+                CapsuleButton(title: "Annuler", symbol: "xmark", kind: .destructive, height: 42, font: 14, action: cancel)
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.warn.opacity(0.32)))
-        )
+        .cardSurface(border: tint.opacity(0.32))
     }
 
     private func liveUploadCard(_ job: UploadJob) -> some View {
@@ -708,8 +610,7 @@ struct BuildView: View {
             }
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+        .cardSurface()
     }
 
     private func metricPill(icon: String, value: String) -> some View {
@@ -769,19 +670,6 @@ struct BuildView: View {
     }
 
     // MARK: Actions & Existing Build Cards
-
-    private func addFile() {
-        let signing = SigningInspector.current
-        if signing.hasMismatch || signing.isWildcard { copyChoice = true } else { presentPicker() }
-    }
-
-    private func presentPicker() {
-        PickerPresenter.shared.present { url in
-            library.registerPicked(url)
-            games.scan()
-            library.refresh()
-        } onCancel: { }
-    }
 
     private func importCard(_ st: DownloadState) -> some View {
         Theme.card(VStack(alignment: .leading, spacing: 8) {
@@ -871,8 +759,9 @@ struct BuildView: View {
                         if !chain.lastRunWasReassembly {
                             smallButton(Text("Pause"), "pause.fill", Theme.text) { chain.stop(cancel: false) }
                                 .disabled(chain.stopRequest != 0)
+                            smallButton(Text("Annuler"), "xmark", Theme.error) { confirmCancel = true }
+                                .disabled(chain.stopRequest == 2)
                         }
-                        smallButton(Text("Annuler"), "xmark", Theme.error) { confirmCancel = true }.disabled(chain.stopRequest == 2)
                     } else {
                         smallButton(Text("Reprendre"), "play.fill", Theme.accent) { shelf.resume(item, library: library, chain: chain, queue: queue) }
                     }
@@ -985,7 +874,7 @@ struct BuildView: View {
         }.buttonStyle(.plain)
     }
 
-    private func queueCard(_ all: [ShelfItem]) -> some View {
+    private var queueCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel(title: "File", trailing: String(queue.items.count))
             Theme.card(VStack(alignment: .leading, spacing: 10) {
@@ -1025,7 +914,7 @@ struct BuildView: View {
                 Text(queueStatus).font(Theme.body(12)).foregroundStyle(Theme.muted)
                 CapsuleButton(title: queue.autostart ? "Arrêter la file" : "Démarrer la file", symbol: queue.autostart ? "stop.fill" : "play.fill",
                               height: 52, enabled: queue.queuedCount > 0 || queue.autostart) {
-                    if queue.autostart { queue.stop() } else { shelf.notice = nil; queue.notice = nil; queue.start(library: library, chain: chain); queue.startHeat() }
+                    if queue.autostart { queue.stop() } else { shelf.notice = nil; queue.notice = nil; queue.start(library: library, chain: chain) }
                 }
             })
         }
@@ -1270,7 +1159,7 @@ struct FolderImportSheet: View {
                 if let note = model.note { Text(note).font(Theme.body(12)).foregroundStyle(Theme.warn).multilineTextAlignment(.center) }
                 CapsuleButton(title: model.chosen.isEmpty ? "Ajouter" : "Ajouter \(model.chosen.count)", symbol: "plus", height: 52, enabled: !model.chosen.isEmpty && sources.importState == nil) {
                     let files = chosenFiles
-                    sources.importFiles(files, from: model.folder) { msg in library.refresh(); GamesFolder.shared.scan(); sources.lastNotice = msg }
+                    sources.importFiles(files, from: model.folder) { _ in library.refresh(); GamesFolder.shared.scan() }
                     dismiss()
                 }
             }

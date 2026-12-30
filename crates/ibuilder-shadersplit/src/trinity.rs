@@ -195,11 +195,6 @@ fn too_long(n: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// `size >= step` of the Python's planner, exactly
-fn reaches(size: u128, step: f64) -> bool {
-    crate::smash_arc::reaches(size, step)
-}
-
 /// `trpfs_jobs(files)`: every `.trpfs` with the magic and a `.trpfd` beside it, its packs in 64 ranges of about equal size (the descriptor's pack sizes), in offset order.
 /// → (the jobs, the files taken: the pack file and its descriptor). A pack none of whose files the descriptor lists is skipped (the game cannot read it through this descriptor:
 /// files moved out to the loose RomFS by a mod descriptor, nxnative 4a226034); a file whose packs are all such, or a damaged descriptor, ends the split (the Python's `red`, or its exception).
@@ -236,7 +231,7 @@ pub fn plan(
         for (off, name, s) in packs {
             cur.push((off, name));
             size += s as u128;
-            if reaches(size, step) {
+            if crate::smash_arc::reaches(size, step) {
                 jobs.push(TrinityJob {
                     file: f.clone(),
                     packs: std::mem::take(&mut cur),

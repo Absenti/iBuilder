@@ -85,6 +85,14 @@ final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePrese
                     IncomingFileRouter.shared.handle(url: adopted, openInPlace: false)
                     continue
                 }
+                // neither a game nor an archive (a .iso, a `prod.keys` picked here by mistake): games/ would keep it for good without a word.  The router says that it is not supported
+                let folder = (try? adopted.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard folder || IncomingFileRouter.kinds.contains(adopted.pathExtension.lowercased()) || IncomingFileRouter.needsNormalization(adopted) else {
+                    PickerLog.shared.add("copie d'un fichier qui n'est pas un jeu → \(adopted.lastPathComponent)")
+                    IncomingFileRouter.shared.handle(url: adopted, openInPlace: false)
+                    TemporaryImportCleanup.discard(adopted)
+                    continue
+                }
                 guard let kept = TemporaryImportCleanup.keepInGames(adopted) else { continue }
                 PickerLog.shared.add("copie adoptée → \(kept.lastPathComponent)")
                 handler?(kept)

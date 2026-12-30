@@ -1,15 +1,7 @@
 //! `extract <nsp|xci> <prod.keys> <out_dir> [update]`: a container into the `extract/` layout the chain
-//! reads — `ExeFS/`, `RomFS.img`, `control.nacp`, `icon.jpg` — by extents, with every step logged.
-//! With an update, both are merged (pass the same file twice when it holds the base and its update).
-//!
-//! ```text
-//! cargo run -p hc-vfs --release --bin extract -- game.nsp prod.keys /tmp/ex_game
-//! ```
-//!
-//! The ExeFS section's `HierarchicalSha256` chain is verified against its fs-header's master hash
-//! before a module is written (`Options::verify_exefs`); a mismatch is a refusal naming the block.
-//!
-//! Exit code 0 when the extraction completed, 1 with the reason otherwise.
+//! reads (`ExeFS/`, `RomFS.img`, `control.nacp`, `icon.jpg`), with every step logged. With an update,
+//! both are merged (pass the same file twice when it holds the base and its update). The ExeFS hash
+//! chain is verified (`Options::verify_exefs`). Exit code 0, or 1 with the reason.
 use std::path::{Path, PathBuf};
 
 use hc_vfs::extract::{self, Options};

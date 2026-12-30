@@ -29,9 +29,9 @@ const HDR_MAX: u64 = 64 << 20;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SignOptions {
     /// When a signature already in the file is dropped, also shrink `__LINKEDIT`'s `filesize` to the new end of the
-    /// file. adhoc_sign.py only ever grows it (`max(old, new)`), so re-signing a file whose previous signature was
-    /// *larger* (e.g. a zsign/CMS one) leaves `__LINKEDIT` reaching past the end of the file, which `codesign`
-    /// rejects ("main executable failed strict validation"). Off by default: byte-identical to the Python.
+    /// file. adhoc_sign.py only ever grows it, so re-signing a file whose previous signature was *larger* leaves
+    /// `__LINKEDIT` reaching past the end of the file, which `codesign` rejects. Off by default: byte-identical to
+    /// the Python.
     pub shrink_linkedit: bool,
 }
 
@@ -462,7 +462,7 @@ pub fn sign_file_with(
         .unwrap_or_default();
     let p = plan_with(&src, identifier, &default_name, opts)?;
     p.apply_to_file(&src.file)?;
-    Ok(p.info.clone())
+    Ok(p.info)
 }
 
 /// [`sign_file_with`] plus a [`Binding`] (entitlements, bundle hashes, main-binary fields).
@@ -481,7 +481,7 @@ pub fn sign_file_bound(
         .unwrap_or_default();
     let p = plan_bound(&src, identifier, &default_name, opts, bind)?;
     p.apply_to_file(&src.file)?;
-    Ok(p.info.clone())
+    Ok(p.info)
 }
 
 /// Parsed fixed fields of a CodeDirectory (what `verify()` unpacks).
@@ -552,12 +552,9 @@ pub fn verify_source<S: Source + ?Sized>(src: &S) -> Result<VerifyInfo, Error> {
         return fmt_err(format!("implausible page size 1<<{}", v.page_log2));
     }
     let page = 1u64 << v.page_log2;
-    // What a CodeDirectory must say for "every page matched" to mean anything. `hashSize == 0` makes `want == got[..0]` true for every slot, `nCodeSlots == 0` makes the loop empty (`0 == 0`), a count
-    // smaller than `codeLimit` needs looks at the first pages only, one larger is walked slot by slot (2^32 - 1 of them: ~40 s here), and a hash type that is not SHA-256 was never compared as one.
-    // Every signature this tool writes has hashSize 32, hashType 2 and nCodeSlots == ceil(codeLimit / pageSize); a bad one is not "verified", whatever the loop would have counted.
-    // codeLimit and nCodeSlots are words of the file, not of its size: a codeLimit past the end of the file (nothing there to hash), or a hash
-    // table that does not fit in the CodeDirectory, is not a signature of this file either. Both bound the walk by the file's own length (with
-    // `page_log2 = 0` and codeLimit 0xFFFFFFFF, nCodeSlots == ceil(codeLimit / page) used to be 2^32 - 1 hashes of empty pages).
+    // What a CodeDirectory must say for "every page matched" to mean anything: `hashSize == 0` or `nCodeSlots == 0` would match without comparing, a count
+    // smaller than `codeLimit` needs looks at the first pages only, and another hash type was never compared. codeLimit and nCodeSlots are words of the
+    // file: both are bounded by the file's own length, or the walk could be 2^32 - 1 slots long.
     let well_formed = v.hash_size == 32
         && v.hash_type == HASH_TYPE_SHA256
         && v.n_code != 0

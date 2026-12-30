@@ -1,0 +1,72 @@
+# iBuilderNX (Claude) 2026-12-26: on top of 0843: in portrait with the right stick on, a touch in an empty corner between two of the A B X Y keys starts the right stick. The diamond took it (its target is one disc around the four keys) and nothing happened. The keys, the way between two of them and the middle stay the diamond's; landscape and the 2D layout are unchanged. One rule for the gamepad and its test (dm_pad_face_distance).
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 4f856fd..39fa731 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1041,16 +1041,7 @@ - (BOOL)gameBegin:(UITouch *)t {
+ // While an offline HTML page is shown over the picture (web_apple.m front_web_touch), a touch no control would take goes to the page instead of the game's touch screen:
+ // the gamepad lets it through. The same tests as touchesBegan
+ int front_web_touch(void);
+-- (CGFloat)faceDistanceAt:(CGPoint)p {
+-    const DmPadGeo *g = self.geo;
+-    if (g->faceSplit) {
+-        CGFloat best = CGFLOAT_MAX;
+-        CGFloat r = MAX(g->faceR * 1.6, g->faceHitR);
+-        for (int i = 0; i < 4; i++) best = fmin(best, dist(p, g->faceKey[i]) / r);
+-        return best;
+-    }
+-    return dist(p, g->face) / (g->faceGap + MAX(g->faceR * 1.6, g->faceHitR));
+-}
++- (CGFloat)faceDistanceAt:(CGPoint)p { return dm_pad_face_distance(self.geo, self.rightStickOn, p); }
+ - (BOOL)controlAt:(CGPoint)p {
+     if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
+     if (_tap) return NO;
+diff --git a/dm/ios/Sources/DmPadGeometry.h b/dm/ios/Sources/DmPadGeometry.h
+index 917afe8..44cf455 100644
+--- a/dm/ios/Sources/DmPadGeometry.h
++++ b/dm/ios/Sources/DmPadGeometry.h
+@@ -425,14 +425,21 @@ static inline BOOL dm_pad_menu_takes(const DmPadGeo *g, BOOL full, BOOL sep, CGP
+     if (d > 1) return NO;
+     return dm_pad_locked_at(g, full, sep, p, &kd) < 0 || d < kd;
+ }
++// The diamond's distance from p in units of its grab radius (1 or less is a hit): one disc around the four keys, so that a thumb beside a key slides onto it. In portrait with the right
++// stick on (rstick), that disc covered the empty corners between two keys, where the thumb that turns the camera comes down: there only the keys and the middle between them.
++static inline CGFloat dm_pad_face_distance(const DmPadGeo *g, BOOL rstick, CGPoint p) {
++    CGFloat r = MAX(g->faceR * 1.6, g->faceHitR), d = dm_pad_dist(p, g->face);
++    if (!g->faceSplit && !(g->portrait && rstick)) return d / (g->faceGap + r);
++    d = g->faceSplit ? CGFLOAT_MAX : d / r;
++    for (int i = 0; i < 4; i++) d = fmin(d, dm_pad_dist(p, g->faceKey[i]) / r);
++    return d;
++}
+ // A touch-down the menu button did not take. tap: the Tap layout (no control but the menu). stickFree: no touch holds the left stick yet.
+ static inline DmPadHit dm_pad_hit(const DmPadGeo *g, BOOL full, BOOL sep, BOOL tap, BOOL stickFree, CGPoint p) {
+     if (tap) return (DmPadHit){DM_PAD_HIT_NONE, -1};
+     int key = dm_pad_locked_at(g, full, sep, p, NULL);
+     if (key >= 0) return (DmPadHit){DM_PAD_HIT_KEY, key};
+-    CGFloat best = 1, f = CGFLOAT_MAX; int kind = DM_PAD_HIT_NONE;
+-    if (g->faceSplit) for (int i = 0; i < 4; i++) f = fmin(f, dm_pad_dist(p, g->faceKey[i]) / MAX(g->faceR * 1.6, g->faceHitR));
+-    else f = dm_pad_dist(p, g->face) / (g->faceGap + MAX(g->faceR * 1.6, g->faceHitR));
++    CGFloat best = 1, f = dm_pad_face_distance(g, full, p); int kind = DM_PAD_HIT_NONE;
+     if (f <= best) { best = f; kind = DM_PAD_HIT_FACE; }
+     if (full) { CGFloat d = dm_pad_dist(p, g->dpad) / MAX(g->dpadR * DM_PAD_DPAD_GRAB, sep ? 22 : 0); if (d < best) { best = d; kind = DM_PAD_HIT_DPAD; } }
+     if (stickFree) { CGFloat s = dm_pad_dist(p, g->stick) / MAX(g->stickR * DM_PAD_STICK_GRAB, sep ? 22 : 0); if (s < best) { best = s; kind = DM_PAD_HIT_STICK; } }
+diff --git a/dm/ios/tests/pad_geometry/pad_geometry_check.m b/dm/ios/tests/pad_geometry/pad_geometry_check.m
+index 856ac21..8dfaaf0 100644
+--- a/dm/ios/tests/pad_geometry/pad_geometry_check.m
++++ b/dm/ios/tests/pad_geometry/pad_geometry_check.m
+@@ -280,6 +280,15 @@ int main(void) {
+         if (!NEAR(left, CGRectGetMaxX(l.controls) - w * (g.portrait ? 0.5 : 1.0 / 3))) FAIL("%s: the right stick starts at %.1f", s->name, left);
+         if (g.portrait ? r < 55 || r < 60 * g.u - 0.01 : !NEAR(r, 60 * g.u)) FAIL("%s: the right stick's radius is %.1f", s->name, r);
+         if (g.portrait && left < g.stick.x + g.stickR * DM_PAD_STICK_GRAB) FAIL("%s: the right stick's area reaches the left stick", s->name);
++        // The corners of the diamond, between two keys but on none: in portrait the right stick's while it is on (3D), else the diamond's, as always. Its middle and the ways between two keys are its own.
++        for (int c = 0; c < 9; c++) {
++            CGFloat at = c < 4 ? 1 : c < 8 ? 0.5 : 0; CGPoint p = CGPointMake(g.face.x + (c & 1 ? at : -at) * g.faceGap, g.face.y + (c & 2 ? at : -at) * g.faceGap);
++            for (int full = 0; full < 2; full++) {
++                int kind = dm_pad_hit(&g, full, l.separated, NO, YES, p).kind, want = c < 4 && full && g.portrait ? DM_PAD_HIT_NONE : DM_PAD_HIT_FACE;
++                if (kind != want) FAIL("%s %s: a touch in the diamond's %s goes to %d, not %d", s->name, full ? "3D" : "2D", c < 4 ? "corner" : "middle", kind, want);
++            }
++            if (g.portrait && p.x < left) FAIL("%s: a corner of the diamond is outside the right stick's area", s->name);
++        }
+     }
+ 
+     // Option parsing.

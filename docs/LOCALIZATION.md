@@ -21,6 +21,12 @@ The app speaks English (development language), French, Spanish, German, Italian,
 Not covered by these files: messages written by the Rust core (build, import, export, NAS errors and progress lines) stay in French whatever
 the app language.
 
+The name of a built game is its own title in the player's language, read in its `control.nacp` (`hc_core::nacp`: the plain table, and the compressed one of newer games). The languages asked
+for are iOS's list (`Locale.preferredLanguages`, which starts with the language chosen for the app), then the app's: a Traditional Chinese or Polish title shows although the app has no such
+translation. A build writes it (`title_langs` in `gameapp.config`), and the app looks at each game once per launch (`ibuilder_refresh_game_name`). `Documents/games/<id>/name.auto` says which name
+the app wrote, then the game's other titles, by which a file known by its name only, the search and the paused builds still find it. A `name.txt` that differs from it was chosen by somebody
+and stays. A game of a source that is not built yet keeps the name of its file.
+
 ## Words kept in English
 
 The player's own words win over a dictionary's. In French (the source) and Spanish, the technical terms players and the scene use in English stay in

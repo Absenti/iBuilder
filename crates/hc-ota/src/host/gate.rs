@@ -1,16 +1,13 @@
 //! La passerelle de compatibilité: ce qui doit être vrai **avant** qu'un moteur puisse devenir actif.
 //!
-//! Deux niveaux, parce que deux moments:
-//!
-//! * [`check_pack`]: à l'installation, sur le pack **et sur la dylib** (la dylib est l'autorité: chaîne, exports, plateforme sont
-//!   relus dans ses octets, le manifeste signé n'est qu'une affirmation qui doit leur être égale);
-//! * [`Compat::check_app`]: à chaque activation et à chaque lancement, sur ce que l'emplacement a retenu de l'installation
-//!   (une mise à jour de l'app change la chaîne, l'ABI ou la liste de symboles: un moteur installé avant elle peut ne plus convenir
-//!   et l'écran dit pourquoi au lieu de le laisser planter l'étape 5).
+//! * [`check_pack`]: à l'installation, sur le pack **et sur la dylib** (l'autorité: chaîne, exports et plateforme sont relus dans
+//!   ses octets, et le manifeste signé doit leur être égal);
+//! * [`Compat::check_app`]: à chaque activation et à chaque lancement, sur ce que l'emplacement a retenu: une mise à jour de l'app
+//!   change la chaîne, l'ABI ou la liste de symboles, et l'écran dit alors pourquoi le moteur ne convient plus.
 //!
 //! La règle de fond: **la chaîne de shaders de l'hôte est celle que produit l'étape 3 Rust de l'app** (`shader_chain` du
-//! `HyperBuild.plist`). Une autre chaîne veut dire des bibliothèques de shaders refusées pour **tous** les jeux: ce n'est pas un
-//! changement qu'un pack peut apporter, c'est une mise à jour de l'app.
+//! `HyperBuild.plist`). Une autre chaîne ferait refuser les bibliothèques de shaders de **tous** les jeux: c'est une mise à jour de
+//! l'app, pas d'un pack.
 
 use std::fmt;
 

@@ -3,7 +3,7 @@ import UIKit
 
 /// Stores up to `maxPerGame` recent in-game JPEG screenshots under `Documents/games/<TID>/captures/`.
 enum GameCaptures {
-    static let maxPerGame = 8
+    static let maxPerGame = 50   // about 20 MB; the oldest goes without a word
 
     static func directory(for titleID: String) -> URL {
         let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -54,12 +54,7 @@ enum GameCaptures {
             return nil
         }
 
-        let all = list(for: tid)
-        if all.count > maxPerGame {
-            for old in all.dropFirst(maxPerGame) {
-                try? FileManager.default.removeItem(at: old)
-            }
-        }
+        for old in list(for: tid).dropFirst(maxPerGame) { try? FileManager.default.removeItem(at: old) }
         return url
     }
 

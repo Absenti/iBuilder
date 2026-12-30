@@ -17,6 +17,10 @@ const U32_MAX: u64 = 0xFFFF_FFFF;
 /// Above this a file is stored, not deflated (compressing tens of GB of game data on a phone gains little and costs minutes).
 pub const DEFLATE_LIMIT: u64 = 16 << 20;
 
+/// What a reader that ends too soon came to.
+const SHORT: &str = "shorter than its size";
+const CHANGED: &str = "changed while it was read";
+
 /// Where an entry's bytes come from.
 pub enum Content<'a> {
     Bytes(&'a [u8]),
@@ -41,7 +45,6 @@ struct Central {
     dos_time: u16,
     dos_date: u16,
     external: u32,
-    zip64_local: bool,
 }
 
 pub struct ZipWriter<'c, W: Write> {
@@ -121,15 +124,7 @@ impl<'c, W: Write> ZipWriter<'c, W> {
         content: Content<'_>,
         progress: &mut dyn FnMut(u64),
     ) -> io::Result<()> {
-        if name.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("entry name too long: {name}"),
-            ));
-        }
-        let (dos_time, dos_date) = dos_datetime(mtime);
-        let offset = self.pos;
-        let external = unix_mode << 16;
+        let mut e = self.entry(name, unix_mode, mtime)?;
         match content {
             Content::Dir => {
                 let mut n = name.trim_end_matches('/').to_string();
@@ -140,62 +135,26 @@ impl<'c, W: Write> ZipWriter<'c, W> {
                         format!("directory entry name too long: {name}"),
                     ));
                 }
-                self.local(n.as_bytes(), 0, 0, 0, 0, dos_time, dos_date, false)?;
-                self.entries.push(Central {
-                    name: n.into_bytes(),
-                    method: 0,
-                    crc: 0,
-                    csize: 0,
-                    usize_: 0,
-                    offset,
-                    dos_time,
-                    dos_date,
-                    external: external | 0x10,
-                    zip64_local: false,
-                });
+                e.name = n.into_bytes();
+                e.external |= 0x10;
+                self.local(&e)?;
             }
             Content::Bytes(b) => {
-                let crc = crc32fast::hash(b);
-                let (method, data): (u16, std::borrow::Cow<'_, [u8]>) = if b.len() as u64
-                    <= DEFLATE_LIMIT
-                    && b.len() > 64
-                {
+                e.crc = crc32fast::hash(b);
+                let mut data: std::borrow::Cow<'_, [u8]> = b.into();
+                if b.len() as u64 <= DEFLATE_LIMIT && b.len() > 64 {
                     let mut enc =
                         flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
                     enc.write_all(b)?;
                     let z = enc.finish()?;
                     if z.len() < b.len() {
-                        (8, z.into())
-                    } else {
-                        (0, b.into())
+                        e.method = 8;
+                        data = z.into();
                     }
-                } else {
-                    (0, b.into())
-                };
-                let z64 = data.len() as u64 >= self.limit || b.len() as u64 >= self.limit;
-                self.local(
-                    name.as_bytes(),
-                    method,
-                    crc,
-                    data.len() as u64,
-                    b.len() as u64,
-                    dos_time,
-                    dos_date,
-                    z64,
-                )?;
+                }
+                (e.csize, e.usize_) = (data.len() as u64, b.len() as u64);
+                self.local(&e)?;
                 self.put(&data)?;
-                self.entries.push(Central {
-                    name: name.as_bytes().to_vec(),
-                    method,
-                    crc,
-                    csize: data.len() as u64,
-                    usize_: b.len() as u64,
-                    offset,
-                    dos_time,
-                    dos_date,
-                    external,
-                    zip64_local: z64,
-                });
             }
             Content::File { reader, len } => {
                 if len <= DEFLATE_LIMIT {
@@ -204,100 +163,109 @@ impl<'c, W: Write> ZipWriter<'c, W> {
                     if data.len() as u64 != len {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            format!("{name}: shorter than its size"),
+                            format!("{name}: {SHORT}"),
                         ));
                     }
                     progress(len);
                     return self.add(name, unix_mode, mtime, Content::Bytes(&data), &mut |_| {});
                 }
                 // Stored: hash pass, then copy pass.
-                let mut hasher = crc32fast::Hasher::new();
-                let mut left = len;
-                while left > 0 {
-                    self.check_cancel()?;
-                    let want = left.min(self.buf.len() as u64) as usize;
-                    let n = reader.read(&mut self.buf[..want])?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("{name}: shorter than its size"),
-                        ));
-                    }
-                    hasher.update(&self.buf[..n]);
-                    left -= n as u64;
-                }
-                let crc = hasher.finalize();
+                (e.csize, e.usize_) = (len, len);
+                e.crc = self.read_all(name, SHORT, reader, len, false, &mut |_| {})?;
                 reader.seek(SeekFrom::Start(0))?;
-                let z64 = len >= self.limit;
-                self.local(name.as_bytes(), 0, crc, len, len, dos_time, dos_date, z64)?;
-                let mut left = len;
-                while left > 0 {
-                    self.check_cancel()?;
-                    let want = left.min(self.buf.len() as u64) as usize;
-                    let n = reader.read(&mut self.buf[..want])?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("{name}: changed while it was read"),
-                        ));
-                    }
-                    self.w.write_all(&self.buf[..n])?;
-                    self.pos += n as u64;
-                    left -= n as u64;
-                    progress(n as u64);
-                }
-                self.entries.push(Central {
-                    name: name.as_bytes().to_vec(),
-                    method: 0,
-                    crc,
-                    csize: len,
-                    usize_: len,
-                    offset,
-                    dos_time,
-                    dos_date,
-                    external,
-                    zip64_local: z64,
-                });
+                self.local(&e)?;
+                self.read_all(name, CHANGED, reader, len, true, progress)?;
             }
         }
+        self.entries.push(e);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn local(
+    /// The record of an entry that starts here, empty until the caller says its CRC and sizes.
+    fn entry(&self, name: &str, unix_mode: u32, mtime: i64) -> io::Result<Central> {
+        if name.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("entry name too long: {name}"),
+            ));
+        }
+        let (dos_time, dos_date) = dos_datetime(mtime);
+        Ok(Central {
+            name: name.as_bytes().to_vec(),
+            method: 0,
+            crc: 0,
+            csize: 0,
+            usize_: 0,
+            offset: self.pos,
+            dos_time,
+            dos_date,
+            external: unix_mode << 16,
+        })
+    }
+
+    /// The CRC of the `len` bytes of `reader`, written to the archive as they come when `copy`. `short`: `SHORT` or `CHANGED`.
+    fn read_all(
         &mut self,
-        name: &[u8],
-        method: u16,
-        crc: u32,
-        csize: u64,
-        usize_: u64,
-        dos_time: u16,
-        dos_date: u16,
-        z64: bool,
-    ) -> io::Result<()> {
-        let mut h = Vec::with_capacity(30 + name.len() + 20);
+        name: &str,
+        short: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        copy: bool,
+        progress: &mut dyn FnMut(u64),
+    ) -> io::Result<u32> {
+        let mut hasher = crc32fast::Hasher::new();
+        let mut left = len;
+        while left > 0 {
+            self.check_cancel()?;
+            let want = left.min(self.buf.len() as u64) as usize;
+            let n = reader.read(&mut self.buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("{name}: {short}"),
+                ));
+            }
+            hasher.update(&self.buf[..n]);
+            if copy {
+                self.w.write_all(&self.buf[..n])?;
+                self.pos += n as u64;
+            }
+            left -= n as u64;
+            progress(n as u64);
+        }
+        Ok(hasher.finalize())
+    }
+
+    /// Whether the entry's sizes go in ZIP64 records.
+    fn big_sizes(&self, e: &Central) -> bool {
+        e.csize.max(e.usize_) >= self.limit
+    }
+
+    fn local(&mut self, e: &Central) -> io::Result<()> {
+        let z64 = self.big_sizes(e);
+        let mut h = Vec::with_capacity(30 + e.name.len() + 20);
         h.extend_from_slice(&LOCAL_SIG.to_le_bytes());
         h.extend_from_slice(&(if z64 { 45u16 } else { 20u16 }).to_le_bytes()); // version needed
         h.extend_from_slice(&0x0800u16.to_le_bytes()); // bit 11: UTF-8 names
-        h.extend_from_slice(&method.to_le_bytes());
-        h.extend_from_slice(&dos_time.to_le_bytes());
-        h.extend_from_slice(&dos_date.to_le_bytes());
-        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&e.method.to_le_bytes());
+        h.extend_from_slice(&e.dos_time.to_le_bytes());
+        h.extend_from_slice(&e.dos_date.to_le_bytes());
+        h.extend_from_slice(&e.crc.to_le_bytes());
         if z64 {
             h.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
             h.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         } else {
-            h.extend_from_slice(&(csize as u32).to_le_bytes());
-            h.extend_from_slice(&(usize_ as u32).to_le_bytes());
+            h.extend_from_slice(&(e.csize as u32).to_le_bytes());
+            h.extend_from_slice(&(e.usize_ as u32).to_le_bytes());
         }
-        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
         h.extend_from_slice(&(if z64 { 20u16 } else { 0 }).to_le_bytes()); // extra length
-        h.extend_from_slice(name);
+        h.extend_from_slice(&e.name);
         if z64 {
             h.extend_from_slice(&1u16.to_le_bytes()); // zip64 extended information
             h.extend_from_slice(&16u16.to_le_bytes());
-            h.extend_from_slice(&usize_.to_le_bytes());
-            h.extend_from_slice(&csize.to_le_bytes());
+            h.extend_from_slice(&e.usize_.to_le_bytes());
+            h.extend_from_slice(&e.csize.to_le_bytes());
         }
         self.put(&h)
     }
@@ -308,7 +276,7 @@ impl<'c, W: Write> ZipWriter<'c, W> {
         let entries = std::mem::take(&mut self.entries);
         for e in &entries {
             let big_off = e.offset >= self.limit;
-            let big_sizes = e.zip64_local;
+            let big_sizes = self.big_sizes(e);
             let mut extra = Vec::new();
             if big_sizes || big_off {
                 let mut x = Vec::new();
@@ -425,55 +393,18 @@ impl<'c, W: Write + Seek> ZipWriter<'c, W> {
         content: Content<'_>,
         progress: &mut dyn FnMut(u64),
     ) -> io::Result<()> {
-        if name.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("entry name too long: {name}"),
-            ));
-        }
         match content {
             Content::File { reader, len } if len > DEFLATE_LIMIT => {
-                let (dos_time, dos_date) = dos_datetime(mtime);
-                let offset = self.pos;
-                let external = unix_mode << 16;
-                let z64 = len >= self.limit;
-                self.local(name.as_bytes(), 0, 0, len, len, dos_time, dos_date, z64)?;
-                let mut hasher = crc32fast::Hasher::new();
-                let mut left = len;
-                while left > 0 {
-                    self.check_cancel()?;
-                    let want = left.min(self.buf.len() as u64) as usize;
-                    let n = reader.read(&mut self.buf[..want])?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("{name}: shorter than its size"),
-                        ));
-                    }
-                    hasher.update(&self.buf[..n]);
-                    self.w.write_all(&self.buf[..n])?;
-                    self.pos += n as u64;
-                    left -= n as u64;
-                    progress(n as u64);
-                }
-                let crc = hasher.finalize();
+                let mut e = self.entry(name, unix_mode, mtime)?;
+                (e.csize, e.usize_) = (len, len);
+                self.local(&e)?;
+                e.crc = self.read_all(name, SHORT, reader, len, true, progress)?;
                 self.w.flush()?;
                 // CRC32 sits at offset + 14 in the local file header.
-                self.w.seek(SeekFrom::Start(offset + 14))?;
-                self.w.write_all(&crc.to_le_bytes())?;
+                self.w.seek(SeekFrom::Start(e.offset + 14))?;
+                self.w.write_all(&e.crc.to_le_bytes())?;
                 self.w.seek(SeekFrom::Start(self.pos))?;
-                self.entries.push(Central {
-                    name: name.as_bytes().to_vec(),
-                    method: 0,
-                    crc,
-                    csize: len,
-                    usize_: len,
-                    offset,
-                    dos_time,
-                    dos_date,
-                    external,
-                    zip64_local: z64,
-                });
+                self.entries.push(e);
                 Ok(())
             }
             other => self.add(name, unix_mode, mtime, other, progress),

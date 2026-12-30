@@ -35,7 +35,8 @@ enum ShaderPackSync {
         let docs = Engine.documents.path
         let text = Engine.text { buf, cap in docs.withCString { d in tid.withCString { t in ibuilder_shader_pack_sync_key(d, t, buf, cap) } } }
         guard let k = ShaderPackSyncLogic.parseSyncKey(text) else { return nil }
-        return ShaderPackSyncLogic.key(titleID: tid, chain: chain, profile: Engine.cacheDir(word: flags), compilerFP: k.compilerFP, airEmit: k.airEmit)
+        let apple10 = ShaderPackSyncLogic.parseApple10Only(text)
+        return ShaderPackSyncLogic.key(titleID: tid, chain: chain, profile: Engine.cacheDir(word: flags), compilerFP: k.compilerFP, airEmit: k.airEmit, apple10Only: apple10)
     }
 
     /// `Documents/shaders/<cache profile>/<TitleID>`: the only pack the sync reads or sends (never the profile-less one).
@@ -50,7 +51,7 @@ enum ShaderPackSync {
         let dir = packDir(key)
         let fm = FileManager.default
         guard let txt = try? String(contentsOf: dir.appendingPathComponent("pack.txt"), encoding: .utf8),
-              fm.fileExists(atPath: dir.appendingPathComponent("shader_map.tsv").path),
+              ShaderPackSyncLogic.mapFiles.contains(where: { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }),
               let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return nil }
         var entries: [(name: String, size: Int64)] = []
         for name in names where !name.hasPrefix(".") {
@@ -102,10 +103,10 @@ enum ShaderPackSync {
         let dir: String
     }
 
-    private static func remote(_ src: GameSource, key: ShaderPackSyncLogic.Key) -> Remote? {
+    private static func remote(_ src: GameSource, key: ShaderPackSyncLogic.Key, dirComponents: [String]? = nil) -> Remote? {
         guard let cfg = src.sftp, cfg.isComplete, !cfg.hostKey.isEmpty,
               let secret = SFTPSecrets.get(source: src.id, field: "secret"),
-              let dir = ShaderPackSyncLogic.remotePath(base: cfg.folder, parts: ShaderPackSyncLogic.remoteDirComponents(key)) else { return nil }
+              let dir = ShaderPackSyncLogic.remotePath(base: cfg.folder, parts: dirComponents ?? ShaderPackSyncLogic.remoteDirComponents(key)) else { return nil }
         return Remote(source: src, cfg: cfg, secret: secret, passphrase: SFTPSecrets.get(source: src.id, field: "passphrase"), dir: dir)
     }
 
@@ -118,29 +119,12 @@ enum ShaderPackSync {
     }
 
     private static func list(_ r: Remote, key: ShaderPackSyncLogic.Key, stop: CancelFlag = CancelFlag()) async -> Listed {
-        guard !stop.isSet else { return .failed(SourceError.cancelledText) }
-        var cfg = r.cfg
-        cfg.folder = r.dir
-        let (secret, passphrase) = (r.secret, r.passphrase)
-        guard let result = await bounded(quickTimeout, stop: stop, { SFTP.list(cfg, secret: secret, passphrase: passphrase, cancel: stop) }) else {
-            return stop.isSet ? .failed(SourceError.cancelledText) : .timedOut
-        }
-        switch result {
-        case .success(let l):
-            return .files(meta: l.files.first { $0.rel == ShaderPackSyncLogic.metaFileName(key) },
-                          pack: l.files.first { $0.rel == ShaderPackSyncLogic.packFileName(key) })
-        case .failure(let e):
-            if e.isCancelled || stop.isSet { return .failed(SourceError.cancelledText) }
-            let text = e.text
-            if text.lowercased().contains("no such file") { return .empty }
-            // the servers word a missing folder their own way: when the source's own folder lists, the connection is fine and the key's folder is what is missing
-            guard !stop.isSet else { return .failed(SourceError.cancelledText) }
-            let base = r.cfg
-            guard let probe = await bounded(quickTimeout, stop: stop, { SFTP.listDirs(base, secret: secret, passphrase: passphrase) }) else {
-                return stop.isSet ? .failed(SourceError.cancelledText) : .timedOut
-            }
-            if case .success = probe { return .empty }
-            return .failed(text)
+        switch await listRemoteDir(cfgBase: r.cfg, remoteDir: r.dir, secret: r.secret, passphrase: r.passphrase, stop: stop) {
+        case .files(let files):
+            return .files(meta: files.first { $0.rel == ShaderPackSyncLogic.metaFileName(key) }, pack: files.first { $0.rel == ShaderPackSyncLogic.packFileName(key) })
+        case .empty: return .empty
+        case .failed(let why): return .failed(why)
+        case .timedOut: return .timedOut
         }
     }
 
@@ -149,21 +133,28 @@ enum ShaderPackSync {
         guard !stop.isSet, entry.size > 0, entry.size <= ShaderPackSyncLogic.maxMetaBytes else { return nil }
         let part = FileManager.default.temporaryDirectory.appendingPathComponent("shader-sync-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: part) }
+        let rc = await quick(priority: .userInitiated, stop: stop) {
+            SFTP.download(r.cfg, secret: r.secret, passphrase: r.passphrase, remote: entry.path, part: part.path, cancel: $0)
+        }
+        guard rc == 0, !stop.isSet, let data = try? Data(contentsOf: part) else { return nil }
+        return ShaderPackSyncLogic.decode(data)
+    }
+
+    /// The transfer of a small file, cancelled after `quickTimeout` or by `stop`: the core's code.
+    private static func quick(priority: TaskPriority = .utility, stop: CancelFlag = CancelFlag(),
+                              _ transfer: @escaping (UnsafeMutablePointer<Int32>) -> Int32) async -> Int32 {
         let cancel = CancelFlag()
-        let (cfg, secret, passphrase, path) = (r.cfg, r.secret, r.passphrase, entry.path)
         let timer = DispatchWorkItem { cancel.set() }
         DispatchQueue.global().asyncAfter(deadline: .now() + quickTimeout, execute: timer)
         defer { timer.cancel() }
-        let rc = await Task.detached(priority: .userInitiated) {
+        return await Task.detached(priority: priority) {
             cancel.bridgingToCore(partPath: nil, total: 0, progress: { _, _ in
                 if stop.isSet { cancel.set() }
             }) { flag in
                 if stop.isSet { hc_atomic_store_i32(flag, 1) }
-                return SFTP.download(cfg, secret: secret, passphrase: passphrase, remote: path, part: part.path, cancel: flag)
+                return transfer(flag)
             }
         }.value
-        guard rc == 0, !stop.isSet, let data = try? Data(contentsOf: part) else { return nil }
-        return ShaderPackSyncLogic.decode(data)
     }
 
     /// A blocking core call, bounded by both `seconds` and `stop`: nil when it has not answered in time or was cancelled.
@@ -223,9 +214,10 @@ enum ShaderPackSync {
         // and pass `wanted` so a stale remote pack with mismatched options is never pulled
         let local = isReady(key) ? localSummary(key) : nil
         let wanted = ShaderPackSyncLogic.optionSettings.mapValues { AppSettings.bool($0, default: false) ? "1" : "0" }
+        var activeRemote = r
         log("shader pack NAS: recherche de \(ShaderPackSyncLogic.packFileName(key)) sur \(src.name) (\(ShaderPackSyncLogic.modeFolder(key))/\(key.profile)/\(key.chain))…")
-        let metaEntry: SFTP.Entry?, packEntry: SFTP.Entry?
-        switch await list(r, key: key, stop: stop) {
+        var metaEntry: SFTP.Entry?, packEntry: SFTP.Entry?
+        switch await list(activeRemote, key: key, stop: stop) {
         case .files(let m, let p): (metaEntry, packEntry) = (m, p)
         case .empty: (metaEntry, packEntry) = (nil, nil)
         case .timedOut:
@@ -235,13 +227,26 @@ enum ShaderPackSync {
             if !stop.isSet { log("shader pack NAS: liste impossible (\(why)), synchronisation ignorée") }
             return false
         }
+        // Check candidate folders in order: current layout (and legacy `msl-<fp>` for `.metal` packs), plus shared folder on Apple10.
+        let candidates = ShaderPackSyncLogic.remoteDirCandidates(key)
+        for comps in candidates.dropFirst() where metaEntry == nil && packEntry == nil && !stop.isSet {
+            if let sr = remote(src, key: key, dirComponents: comps) {
+                switch await list(sr, key: key, stop: stop) {
+                case .files(let m, let p) where m != nil || p != nil:
+                    activeRemote = sr
+                    (metaEntry, packEntry) = (m, p)
+                default: break
+                }
+            }
+        }
         var meta: ShaderPackSyncLogic.Meta?
-        if let metaEntry { meta = await fetchMeta(r, entry: metaEntry, stop: stop) }
+        if let metaEntry { meta = await fetchMeta(activeRemote, entry: metaEntry, stop: stop) }
         if metaEntry != nil, meta == nil {
             log("[ORANGE] shader pack NAS: fiche \(ShaderPackSyncLogic.metaFileName(key)) illisible, pack ignoré")
             return false
         }
-        let decision = ShaderPackSyncLogic.pullDecision(key: key, local: local, remote: meta, remoteTarSize: packEntry?.size, gameChanged: gameChanged, wanted: wanted)
+        let rejected = Set(readRejectedHashes())
+        let decision = ShaderPackSyncLogic.pullDecision(key: key, local: local, remote: meta, remoteTarSize: packEntry?.size, gameChanged: gameChanged, wanted: wanted, rejectedHashes: rejected)
         switch decision {
         case .pull: break
         case .noRemote:
@@ -249,6 +254,9 @@ enum ShaderPackSync {
             return false
         case .incompatible:
             log("[ORANGE] shader pack NAS: la fiche du pack ne correspond pas à cette app (compilateur, chaîne ou profil), pack ignoré")
+            return false
+        case .rejected:
+            log("[ORANGE] shader pack NAS: pack de \(key.titleID) déjà refusé sur cet appareil, retéléchargement ignoré")
             return false
         case .badRemote:
             log("[ORANGE] shader pack NAS: le pack de \(key.titleID) est absent ou incomplet sur \(src.name), ignoré")
@@ -261,7 +269,16 @@ enum ShaderPackSync {
             return false
         }
         guard let meta, let packEntry, !stop.isSet else { return false }
-        guard ShaderPackSyncLogic.hasRoom(packBytes: meta.size, free: freeBytes()) else {
+        // Avoid re-downloading a legacy pack already quarantined by stage 3 as `<TID>.shaders.tar.bad`.
+        let badTar = Engine.documents.appendingPathComponent(ShaderPackSyncLogic.packFileName(key) + ".bad")
+        if fm.fileExists(atPath: badTar.path),
+           SourceStore.liveFileSize(atPath: badTar.path) == meta.size,
+           (try? ShaderPackTransfer.sha256Hex(of: badTar)) == meta.sha256.lowercased() {
+            recordRejectedHash(meta.sha256)
+            log("[ORANGE] shader pack NAS: pack de \(key.titleID) déjà refusé (fichier .bad identique), retéléchargement ignoré")
+            return false
+        }
+        guard ShaderPackSyncLogic.hasRoom(meta: meta, free: freeBytes()) else {
             log("[ORANGE] shader pack NAS: pas assez de place pour \(byteText(meta.size)) (et son installation), pack ignoré")
             return false
         }
@@ -271,22 +288,30 @@ enum ShaderPackSync {
         let cancel = CancelFlag()
         let watch = StallWatch(limit: stallTimeout)
         let (cfg, secret, passphrase, path, size) = (r.cfg, r.secret, r.passphrase, packEntry.path, meta.size)
-        let rc = await Task.detached(priority: .userInitiated) {
-            cancel.bridgingToCore(partPath: part.path, total: size, progress: { done, total in
+        let (rc, why) = await Task.detached(priority: .userInitiated) {
+            let rc = cancel.bridgingToCore(partPath: part.path, total: size, progress: { done, total in
                 if stop.isSet || total > ShaderPackSyncLogic.maxPackBytes || done > size || watch.stalled(at: done) { cancel.set() }
             }) { flag in
                 SFTP.download(cfg, secret: secret, passphrase: passphrase, remote: path, part: part.path, cancel: flag)
             }
+            return (rc, Engine.lastError())   // the core keeps it by thread: read on this one
         }.value
         guard rc == 0 else {
             log(stop.isSet ? "shader pack NAS: téléchargement arrêté avec la construction"
                 : rc == SFTP.cancelled ? "shader pack NAS: téléchargement interrompu (plus de données depuis \(Int(stallTimeout)) s), la construction continue"
-                : "shader pack NAS: téléchargement impossible (\(Engine.lastError())), la construction continue")
+                : "shader pack NAS: téléchargement impossible (\(why)), la construction continue")
             return false
         }
         let got = SourceStore.liveFileSize(atPath: part.path)
         guard got == meta.size, let sha = try? ShaderPackTransfer.sha256Hex(of: part), sha == meta.sha256 else {
             log("[RED] shader pack NAS: taille ou empreinte SHA-256 invalide pour \(key.titleID), pack ignoré")
+            return false
+        }
+        // Legacy NAS uploads may lack `apple10_only` in their `.json` sidecar while still marking `pack.txt`.
+        // Reject before moving into Documents so stage 3 never quarantines it to a `.bad` file and future pulls skip it.
+        if !key.apple10Only, ShaderPackSyncLogic.tarPackIsApple10Only(at: part) {
+            recordRejectedHash(meta.sha256)
+            log("[ORANGE] shader pack NAS: pack de \(key.titleID) réservé aux puces Apple10 (apple10_only), ignoré et mémorisé")
             return false
         }
         if fm.fileExists(atPath: dest.path) || stop.isSet { return false }
@@ -327,41 +352,16 @@ enum ShaderPackSync {
         }
     }
 
-    /// Runs `ibuilder_sftp_upload` with a stall watchdog on sent bytes (`prog[0]`): never caps total transfer duration on slow NAS links,
+    /// Runs `ibuilder_sftp_upload` with a stall watchdog on sent bytes: never caps total transfer duration on slow NAS links,
     /// while still cancelling stalled connections after `stallLimit` seconds with no progress.
     private static func uploadWithStallWatch(_ cfg: SFTPConfig, secret: String, passphrase: String?,
                                              local: String, remote: String, stallLimit: Double = uploadStallTimeout) async -> Int32 {
         await Task.detached(priority: .utility) {
-            let stop = CancelFlag()
-            let watcherGroup = DispatchGroup()
-            let flag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-            flag.initialize(to: 0)
-            let prog = UnsafeMutablePointer<Int64>.allocate(capacity: 2)
-            prog.initialize(repeating: 0, count: 2)
-            defer {
-                stop.set()
-                watcherGroup.wait()
-                flag.deallocate()
-                prog.deallocate()
-            }
+            let cancel = CancelFlag()
             let watch = StallWatch(limit: stallLimit)
-            watcherGroup.enter()
-            let watcher = Thread {
-                defer { watcherGroup.leave() }
-                while !stop.isSet {
-                    if watch.stalled(at: hc_atomic_load_i64(prog)) {
-                        hc_atomic_store_i32(flag, 1)
-                        break
-                    }
-                    for _ in 0..<5 {
-                        if stop.isSet { break }
-                        Thread.sleep(forTimeInterval: 0.05)
-                    }
-                }
+            return SFTPUpload.send(cfg, secret: secret, passphrase: passphrase, local: local, remote: remote, cancel: cancel) { sent, _ in
+                if watch.stalled(at: sent) { cancel.set() }
             }
-            watcher.start()
-            return SFTPUpload.send(cfg, secret: secret, passphrase: passphrase,
-                                   local: local, remote: remote, cancel: flag, progress: prog)
         }.value
     }
 
@@ -420,13 +420,11 @@ enum ShaderPackSync {
         guard let key = key(titleID: titleID, chain: chain, flags: flags) else { return nil }
         guard isReady(key), let local = localSummary(key) else { return nil }
         guard ShaderPackSyncLogic.pushDecision(key: key, local: local, remote: nil) == .push else { return nil }
-        guard local.bytes <= ShaderPackSyncLogic.maxPackBytes else {
-            await note("\(titleID) non envoyé : pack de \(byteText(local.bytes)), plus que la limite")
-            return nil
-        }
-        guard let r = remote(src, key: key) else { return nil }
+        // Non-LDTRAM games stay in the shared folder even when built on Apple10; apple10_only packs are isolated under -a10.
+        let pushKey = ShaderPackSyncLogic.withApple10Only(key, local.apple10Only)
+        guard let r = remote(src, key: pushKey) else { return nil }
         var remoteMeta: ShaderPackSyncLogic.Meta?
-        switch await list(r, key: key) {
+        switch await list(r, key: pushKey) {
         case .files(let m, _):
             if let m { remoteMeta = await fetchMeta(r, entry: m) }
         case .empty: remoteMeta = nil
@@ -437,14 +435,14 @@ enum ShaderPackSync {
             await note("liste impossible (\(why)), \(titleID) non envoyé")
             return nil
         }
-        switch ShaderPackSyncLogic.pushDecision(key: key, local: local, remote: remoteMeta) {
+        switch ShaderPackSyncLogic.pushDecision(key: pushKey, local: local, remote: remoteMeta) {
         case .push: break
         case .upToDate, .notShareable: return nil
         case .remoteNewer:
             await note("\(titleID) non envoyé : \(src.name) a un pack plus récent")
             return nil
         }
-        if let free = freeBytes(), free > 0, local.bytes + ShaderPackSyncLogic.freeMargin > free {
+        if let free = freeBytes(), free > 0, ShaderPackNames.roomToExport(local.bytes) > free {
             await note("\(titleID) non envoyé : pas assez de place pour l'archive (\(byteText(local.bytes)))")
             return nil
         }
@@ -467,13 +465,13 @@ enum ShaderPackSync {
         guard localSummary(key) == local else { return nil }
         let size = SourceStore.liveFileSize(atPath: tar.path)
         guard size > 0, size <= ShaderPackSyncLogic.maxPackBytes, let sha = try? ShaderPackTransfer.sha256Hex(of: tar) else { return nil }
-        let meta = ShaderPackSyncLogic.meta(for: key, summary: local, tarSize: size, sha256: sha)
-        let metaURL = folder.appendingPathComponent(ShaderPackSyncLogic.metaFileName(key))
+        let meta = ShaderPackSyncLogic.meta(for: pushKey, summary: local, tarSize: size, sha256: sha)
+        let metaURL = folder.appendingPathComponent(ShaderPackSyncLogic.metaFileName(pushKey))
         do { try ShaderPackSyncLogic.encode(meta).write(to: metaURL, options: .atomic) } catch { return nil }
-        let dir = ShaderPackSyncLogic.remoteDirComponents(key)
+        let dir = ShaderPackSyncLogic.remoteDirComponents(pushKey)
         keep = true
-        return PreparedPush(folder: folder, tar: tar, meta: metaURL, tarComponents: dir + [ShaderPackSyncLogic.packFileName(key)],
-                            metaComponents: dir + [ShaderPackSyncLogic.metaFileName(key)], shaders: local.shaders)
+        return PreparedPush(folder: folder, tar: tar, meta: metaURL, tarComponents: dir + [ShaderPackSyncLogic.packFileName(pushKey)],
+                            metaComponents: dir + [ShaderPackSyncLogic.metaFileName(pushKey)], shaders: local.shaders)
     }
 
     // MARK: - 6a: Differential CAS digest sync & multi-device pso_user.tsv merge
@@ -502,6 +500,7 @@ enum ShaderPackSync {
             if err.isCancelled || stop.isSet { return .failed(SourceError.cancelledText) }
             let text = err.text
             if text.lowercased().contains("no such file") { return .empty }
+            // the servers word a missing folder their own way: when the source's own folder lists, the connection is fine and the key's folder is what is missing
             guard !stop.isSet else { return .failed(SourceError.cancelledText) }
             guard let probe = await bounded(quickTimeout, stop: stop, { SFTP.listDirs(cfgBase, secret: secret, passphrase: passphrase) }) else {
                 return stop.isSet ? .failed(SourceError.cancelledText) : .timedOut
@@ -513,6 +512,32 @@ enum ShaderPackSync {
 
     /// Small dedicated lock for `cas-<chain>.applied-deltas.txt` (never uses `CasAccess`, which is held during builds; C2-G-1.26).
     private static let appliedDeltasLock = NSLock()
+    /// Small dedicated lock for `rejected-nas-packs.txt` (legacy `apple10_only` packs refused on pre-Apple10 devices; G2-07-1).
+    private static let rejectedHashesLock = NSLock()
+
+    private static var rejectedHashesURL: URL {
+        Engine.documents
+            .appendingPathComponent("shadercache", isDirectory: true)
+            .appendingPathComponent("rejected-nas-packs.txt")
+    }
+
+    private static func readRejectedHashes() -> [String] {
+        rejectedHashesLock.lock()
+        defer { rejectedHashesLock.unlock() }
+        return ShaderPackSyncLogic.parseRejectedHashes((try? String(contentsOf: rejectedHashesURL, encoding: .utf8)) ?? "")
+    }
+
+    private static func recordRejectedHash(_ sha256: String) {
+        rejectedHashesLock.lock()
+        defer { rejectedHashesLock.unlock() }
+        let casDir = Engine.documents.appendingPathComponent("shadercache", isDirectory: true)
+        let url = rejectedHashesURL
+        let current = ShaderPackSyncLogic.parseRejectedHashes((try? String(contentsOf: url, encoding: .utf8)) ?? "")
+        let updated = ShaderPackSyncLogic.recordRejectedHash(sha256, in: current)
+        guard updated != current else { return }
+        try? FileManager.default.createDirectory(at: casDir, withIntermediateDirectories: true)
+        try? Data(ShaderPackSyncLogic.formatRejectedHashes(updated).utf8).write(to: url, options: .atomic)
+    }
 
     private static func appliedDeltasURL(chain: String) -> URL {
         Engine.documents
@@ -565,18 +590,9 @@ enum ShaderPackSync {
                     log("pso_user NAS: fichier distant hors limites pour \(tid), synchronisation ignorée")
                     return true
                 }
-                let cancel = CancelFlag()
-                let timer = DispatchWorkItem { cancel.set() }
-                DispatchQueue.global().asyncAfter(deadline: .now() + quickTimeout, execute: timer)
-                defer { timer.cancel() }
-                let rc = await Task.detached(priority: .utility) {
-                    cancel.bridgingToCore(partPath: nil, total: entry.size, progress: { _, _ in
-                        if stop.isSet { cancel.set() }
-                    }) { flag in
-                        if stop.isSet { hc_atomic_store_i32(flag, 1) }
-                        return SFTP.download(cfgBase, secret: secret, passphrase: passphrase, remote: entry.path, part: tmp.path, cancel: flag)
-                    }
-                }.value
+                let rc = await quick(stop: stop) {
+                    SFTP.download(cfgBase, secret: secret, passphrase: passphrase, remote: entry.path, part: tmp.path, cancel: $0)
+                }
                 guard rc == 0, !stop.isSet, let text = try? String(contentsOf: tmp, encoding: .utf8) else {
                     if !stop.isSet { log("pso_user NAS: lecture impossible sur \(src.name) pour \(tid), écriture annulée") }
                     return false
@@ -603,18 +619,9 @@ enum ShaderPackSync {
             let outTmp = FileManager.default.temporaryDirectory.appendingPathComponent("shader-sync-pso-push-\(tid)-\(UUID().uuidString).tsv")
             defer { try? FileManager.default.removeItem(at: outTmp) }
             if (try? Data(merged.mergedText.utf8).write(to: outTmp, options: .atomic)) != nil {
-                let cancel = CancelFlag()
-                let timer = DispatchWorkItem { cancel.set() }
-                DispatchQueue.global().asyncAfter(deadline: .now() + quickTimeout, execute: timer)
-                defer { timer.cancel() }
-                let rc = await Task.detached(priority: .utility) {
-                    cancel.bridgingToCore(partPath: nil, total: Int64(merged.mergedText.utf8.count), progress: { _, _ in
-                        if stop.isSet { cancel.set() }
-                    }) { flag in
-                        if stop.isSet { hc_atomic_store_i32(flag, 1) }
-                        return SFTP.upload(cfgBase, secret: secret, passphrase: passphrase, local: outTmp.path, remote: remoteFile, cancel: flag)
-                    }
-                }.value
+                let rc = await quick(stop: stop) {
+                    SFTP.upload(cfgBase, secret: secret, passphrase: passphrase, local: outTmp.path, remote: remoteFile, cancel: $0)
+                }
                 if rc == 0 {
                     log("pso_user NAS: \(merged.totalRows) pipeline(s) envoyé(s) sur \(src.name) pour \(tid)")
                 }
@@ -758,40 +765,35 @@ enum ShaderPackSync {
             return
         }
 
-        var remoteDigests: Set<String> = []
-        switch await listRemoteDir(cfgBase: cfgBase, remoteDir: remoteDir, secret: secret, passphrase: passphrase) {
-        case .files(let files):
-            if let manifestEntry = files.first(where: { $0.rel == "digests.txt" }) {
+        /// What `digests.txt` holds now; nil, said in the log, when that cannot be read.
+        func readDigests() async -> Set<String>? {
+            switch await listRemoteDir(cfgBase: cfgBase, remoteDir: remoteDir, secret: secret, passphrase: passphrase) {
+            case .files(let files):
+                guard let manifestEntry = files.first(where: { $0.rel == "digests.txt" }) else { return [] }
                 guard manifestEntry.size > 0, manifestEntry.size <= 16 * 1024 * 1024 else {
                     log("CAS delta NAS: digests.txt distant hors limites sur \(src.name), envoi annulé")
-                    return
+                    return nil
                 }
                 let tmpM = FileManager.default.temporaryDirectory.appendingPathComponent("shader-sync-cas-digests-\(UUID().uuidString).txt")
                 defer { try? FileManager.default.removeItem(at: tmpM) }
-                let cancel = CancelFlag()
-                let timer = DispatchWorkItem { cancel.set() }
-                DispatchQueue.global().asyncAfter(deadline: .now() + quickTimeout, execute: timer)
-                defer { timer.cancel() }
-                let rc = await Task.detached(priority: .utility) {
-                    cancel.bridgingToCore(partPath: nil, total: manifestEntry.size, progress: nil) { flag in
-                        SFTP.download(cfgBase, secret: secret, passphrase: passphrase, remote: manifestEntry.path, part: tmpM.path, cancel: flag)
-                    }
-                }.value
+                let rc = await quick {
+                    SFTP.download(cfgBase, secret: secret, passphrase: passphrase, remote: manifestEntry.path, part: tmpM.path, cancel: $0)
+                }
                 guard rc == 0, let text = try? String(contentsOf: tmpM, encoding: .utf8) else {
                     log("CAS delta NAS: lecture de digests.txt impossible sur \(src.name), envoi annulé")
-                    return
+                    return nil
                 }
-                remoteDigests = ShaderDeltaSyncLogic.parseDigestManifest(text)
+                return ShaderDeltaSyncLogic.parseDigestManifest(text)
+            case .empty:
+                return []
+            case .timedOut:
+                log("CAS delta NAS: \(src.name) ne répond pas, envoi annulé")
+            case .failed(let why):
+                log("CAS delta NAS: liste impossible (\(why)), envoi annulé")
             }
-        case .empty:
-            remoteDigests = []
-        case .timedOut:
-            log("CAS delta NAS: \(src.name) ne répond pas, envoi annulé")
-            return
-        case .failed(let why):
-            log("CAS delta NAS: liste impossible (\(why)), envoi annulé")
-            return
+            return nil
         }
+        guard let remoteDigests = await readDigests() else { return }
 
         let localDigests = Set(localEntries.keys)
         let missing = ShaderDeltaSyncLogic.missingOnRemote(local: localDigests, remote: remoteDigests)
@@ -836,7 +838,9 @@ enum ShaderPackSync {
             recordAppliedDeltas(chain: chain, adding: [ShaderDeltaSyncLogic.deltaSignature(name: deltaName, size: exp.bytes)])
 
             // only what the delta really holds: an entry the export left out (unreadable, out of bounds) must be offered again next time
-            let announced = sent.union(exp.digests)
+            // added to what the manifest holds now: another device may have sent its own while this delta went up
+            guard let others = await readDigests() else { break }
+            let announced = others.union(sent).union(exp.digests)
             guard (try? Data(ShaderDeltaSyncLogic.formatDigestManifest(announced).utf8).write(to: manifestTmp, options: .atomic)) != nil else { break }
             let rcM = await uploadWithStallWatch(cfgBase, secret: secret, passphrase: passphrase,
                                                  local: manifestTmp.path, remote: remoteManifest)

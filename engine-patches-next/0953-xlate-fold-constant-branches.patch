@@ -1,0 +1,503 @@
+# 0953-xlate-fold-constant-branches
+#
+# Port upstream 45c10a737 (MIT, PR #4427): fold constant-condition
+# branches and prune unreachable blocks.
+#
+# Changes:
+# - PhiNode.cs: add ContainsBlock and RetainBlocks to drop dead
+#   predecessor entries cleanly.
+# - Optimizer.cs: pass TransformContext and BasicBlock[] by ref; add
+#   FoldConstantBranches to fold constant BranchIfTrue/BranchIfFalse,
+#   unlink/compact unreachable blocks, prune dead PhiNode inputs using
+#   pre-pruning dominators, recompute dominators, and turn trivial
+#   next-block branches into fallthroughs.
+# - TransformContext.cs: drop readonly on ref struct and Blocks field.
+# - TranslatorContext.cs, dm/gfx/tests/native_functions/Program.cs:
+#   pass context by ref to Optimizer.RunPass and build Function from
+#   context.Blocks.
+# - dm/gfx/tests/test_dmsh_ampere_alu.py: make STORE unpredicated (PT)
+#   and add ConstantBranchFold test suite.
+#
+# Deviations from upstream:
+# - Deferred dmsh_chain.h, dmsh_chain.lock, and dmsh_xlate_bin/dmsh_xlate
+#   chain bump until end of Lot 2.
+# - Skipped docs/ and dm/games/04007EF00011E001/README.md.
+#
+# Tests (BEFORE -> AFTER):
+# - test_dmsh_ampere_alu.py -k ConstantBranchFold (CHAIN_ANY=1):
+#   3 failures (if (false) leaked, constant diamond not folded) -> OK
+# - test_dmsh_ampere_alu.py full suite (Metal GPU): 122/122 OK
+#   (xlate sha ada3de84fe15f961)
+# - NativeFunctions.csproj: dotnet build Release OK
+# - Neighboring (ampere_mem, maxwell_branch_phi, control_flow, cs_lmem,
+#   txq_type, spirv_else_if): 150/150 OK
+
+diff --git a/dm/gfx/tests/native_functions/Program.cs b/dm/gfx/tests/native_functions/Program.cs
+--- a/dm/gfx/tests/native_functions/Program.cs
++++ b/dm/gfx/tests/native_functions/Program.cs
+@@ -121,9 +121,9 @@ static class Program
+             Ssa.Rename(cfg.Blocks);
+             TransformContext context = new(helpers, cfg.Blocks, definitions, resources, accessor,
+                 TargetApi.Vulkan, TargetLanguage.Spirv, ShaderStage.Compute, true, ref features);
+-            Optimizer.RunPass(context, hasGlobalWrite);
++            Optimizer.RunPass(ref context, hasGlobalWrite);
+             TransformPasses.RunPass(context);
+-            functions[i] = new(cfg.Blocks, $"function{i}", false, 0, 0);
++            functions[i] = new(context.Blocks, $"function{i}", false, 0, 0);
+         }
+         resources.UnifyArrayTypes(functions);
+         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram(functions, usage, definitions,
+diff --git a/dm/gfx/tests/test_dmsh_ampere_alu.py b/dm/gfx/tests/test_dmsh_ampere_alu.py
+--- a/dm/gfx/tests/test_dmsh_ampere_alu.py
++++ b/dm/gfx/tests/test_dmsh_ampere_alu.py
+@@ -7,7 +7,7 @@ from pathlib import Path
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ from test_dmsh_ampere_mem import EXIT, GuardedWrites, PixelCovered, Translated, inst
+ 
+-STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
++STORE = (0x000fe8000000c800, 0x0000080609007388)   # STS.U32 [R9 * 16 + 8], R6 (unpredicated PT): the sink, R9 the thread index
+ 
+ 
+ # The 64-bit address of storage buffer 0 in R8:R9, as agl's analysis shaders and Bananza's muck normal pass take theirs
+@@ -481,7 +481,7 @@ class Vote(Alu):
+         self.assertIn('simd_any', msl)
+         self.assertNotIn('if (false)', msl)   # an unwritten predicate reads false, so the uniform guard never held
+ 
+-    def test_voteu_leaves_the_lane_predicate(self):   # nothing reads UP0: the guards (the store's !P0 too) read the comparison, not the vote
++    def test_voteu_leaves_the_lane_predicate(self):   # nothing reads UP0: MOV_P0 reads the comparison, not the vote
+         self.assertNotIn('simd_any', self.kept(self.FSETP, self.VOTEU, self.MOV_P0, srcs=(6, 19, 20)))
+ 
+     def test_vote_writes_the_lane_predicate(self):
+@@ -1100,5 +1100,58 @@ class DeferredWrites(Alu):
+         self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
+ 
+ 
++class ConstantBranchFold(Alu):
++    """Constant-condition branch folding and unreachable-block pruning (Optimizer.FoldConstantBranches):
++    - Ampere's guard-band cull 0x80d (AGuardCull) sets Pd = false before @Pd EXIT. Previously that leaked an unreachable `if (false) { return out; }` into SPIR-V/MSL,
++      blocking dmsh_fetch.screen_varyings (BOTW Switch 2 decals, Back to the Dawn) and dmsh_reflect.far_plane / raster_facts across thousands of Switch 2 vertex shaders.
++    - Constant-folded taken/untaken conditional branches also prune dead paths and dead PhiNode sources."""
++    SPH_VS = struct.pack('<32I', *([0x000c0481] + [0] * 31))   # SPH v4, VertexB
++    CULL_PT = (0x000fc80003fe0000, 0xc43211110000780d)         # 0x80d PT, 0xc4321111
++    CULL_P0 = (0x000fe20003f06000, 0x800000000000780d)         # 0x80d P0, 0x80000000 (AGuardCull -> P0 = false)
++    EXIT_P0 = (0x000fea0003800000, 0x000000000000094d)         # @P0 EXIT
++    ALD_A0 = (0x001e280000000c00, 0x000080ffff007321)          # ALD.128 R0, [0x80] (in.m_0.xyzw)
++    MOV_R2_R3 = (0x000fe20000000f00, 0x0000000300027202)       # MOV R2, R3 (z = w -> far_plane)
++    FADD_X_W = (0x000fe20000000000, 0x0000000300047221)        # FADD R4, R0, R3
++    FADD_W_NY = (0x000fe20000000000, 0x8000000103057221)       # FADD R5, R3, -R1
++    FMUL_R4_HALF = (0x000fe20000400000, 0x3f00000004047820)    # FMUL R4, R4, 0.5
++    FMUL_R5_HALF = (0x000fe20000400000, 0x3f00000005057820)    # FMUL R5, R5, 0.5
++    MOV_R7_R3 = (0x000fe20000000f00, 0x0000000300077202)       # MOV R7, R3 (screen.w = gl_Position.w)
++    AST_POS = (0x000fe80000000cff, 0x00007000ff007322)         # AST.128 [0x70], R0 (gl_Position)
++    AST_LOC4 = (0x000fe80000000cff, 0x0000c004ff007322)        # AST.128 [0xc0], R4 (user(locn4))
++
++    def test_guard_cull_dead_exit_is_pruned(self):
++        import dmsh_entry, dmsh_fetch, dmsh_reflect
++        ops = (self.ALD_A0, self.CULL_PT, self.CULL_P0, self.EXIT_P0,
++               self.MOV_R2_R3, self.FADD_X_W, self.FADD_W_NY, self.FMUL_R4_HALF, self.FMUL_R5_HALF,
++               self.MOV_R7_R3, self.AST_POS, self.AST_LOC4, EXIT)
++        msl = self.translate(self.SPH_VS + b''.join(inst(*waiting(o)) for o in ops), stage='vs', reduced=True)
++        single, full = dmsh_entry.vs_depth(msl)
++        self.assertNotIn('if (false)', full)
++        self.assertEqual(single.count('return out;'), 1)
++        self.assertEqual(dmsh_fetch.screen_varyings(full), [4])
++        self.assertEqual(dmsh_reflect.raster_facts('vs', single).get('far'), 1)
++
++    @staticmethod
++    def bra(pred, skip_insts):
++        return (0x000fea0003800000, ((skip_insts * 4) << 34) | (pred << 12) | 0x947)
++
++    @staticmethod
++    def mov_r6(imm):
++        return (0x000fe20000000f00, (imm << 32) | 0x00000000ff067802)
++
++    def test_constant_taken_and_untaken_branches_prune_dead_paths_and_phis(self):
++        # ISETP.EQ.U32.AND P0, PT, RZ, RZ, PT (true) and ISETP.NE.U32.AND P0, PT, RZ, RZ, PT (false):
++        # diamond CFG writing 111 vs 222 into R6, then storing R6 to shared memory.
++        p0_true = (0x000fc20003f02070, 0x000000ffff00720c)
++        p0_false = (0x000fc20003f05070, 0x000000ffff00720c)
++        for pred_op, live, dead in ((p0_true, '222u', '111u'), (p0_false, '111u', '222u')):
++            with self.subTest(live=live):
++                msl = self.kept(pred_op, self.bra(0, 2), self.mov_r6(111), self.bra(7, 1), self.mov_r6(222))
++                self.assertNotIn('if (false)', msl)
++                self.assertNotIn('if (true)', msl)
++                self.assertIn(f'] = {live};', msl)
++                self.assertNotIn(dead, msl)
++
++
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs
+@@ -103,5 +103,59 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+ 
+             _sources[index].Operand = source;
+         }
++
++        // nxnative: constant-branch pruning removes unreachable predecessors from PhiNodes
++        public bool ContainsBlock(BasicBlock block)
++        {
++            return _blocks.Contains(block);
++        }
++
++        public bool RetainBlocks(HashSet<BasicBlock> liveBlocks)
++        {
++            bool removed = false;
++            List<Operand> removedOps = null;
++
++            for (int index = _sources.Count - 1; index >= 0; index--)
++            {
++                if (!liveBlocks.Contains(_sources[index].Block))
++                {
++                    Operand oldSrc = _sources[index].Operand;
++                    _blocks.Remove(_sources[index].Block);
++                    _sources.RemoveAt(index);
++
++                    if (oldSrc != null && oldSrc.Type == OperandType.LocalVariable)
++                    {
++                        removedOps ??= [];
++                        removedOps.Add(oldSrc);
++                    }
++
++                    removed = true;
++                }
++            }
++
++            if (removedOps != null)
++            {
++                foreach (Operand oldSrc in removedOps)
++                {
++                    bool stillUsed = false;
++
++                    for (int index = 0; index < _sources.Count; index++)
++                    {
++                        if (_sources[index].Operand == oldSrc)
++                        {
++                            stillUsed = true;
++                            break;
++                        }
++                    }
++
++                    if (!stillUsed)
++                    {
++                        oldSrc.UseOps.Remove(this);
++                    }
++                }
++            }
++
++            return removed;
++        }
+     }
+ }
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+@@ -9,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ {
+     static class Optimizer
+     {
+-        public static void RunPass(TransformContext context, bool hasGlobalWrite)
++        public static void RunPass(ref TransformContext context, bool hasGlobalWrite)
+         {
+             NarrowDirectedFmulRz(context.Blocks, context.Stage);
+ 
+@@ -18,12 +18,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
+             }
+ 
+-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
++            RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+ 
+             if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
+             {
+                 SampleMask.RunPass(context.Blocks, context.GpuAccessor);
+-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
++                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+             }
+ 
+             // nxnative: a hull shader's stores into the stage's circular buffer become its outputs, once the header words are constants and the addresses are folded
+@@ -31,11 +31,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             {
+                 if (DirectCbeWrites.AnswerHeader(context.Blocks, context.Definitions))
+                 {
+-                    RunOptimizationPasses(context.Blocks, context.ResourceManager);
++                    RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+                 }
+ 
+                 DirectCbeWrites.RunPass(context.Blocks, context.Definitions, context.GpuAccessor);
+-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
++                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+             }
+ 
+             // TODO: Some of those are not optimizations and shouldn't be here.
+@@ -83,10 +83,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             }
+ 
+             // Run optimizations one last time to remove any code that is now optimizable after above passes.
+-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
++            RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+         }
+ 
+-        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager)
++        private static void RunOptimizationPasses(ref BasicBlock[] blocks, ResourceManager resourceManager)
+         {
+             bool modified;
+ 
+@@ -163,10 +163,218 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                         modified = true;
+                     }
+                 }
++
++                if (FoldConstantBranches(ref blocks))
++                {
++                    modified = true;
++                }
+             }
+             while (modified);
+         }
+ 
++        // nxnative: fold constant-condition branches (such as AGuardCull 0x80d setting Pd = false before @Pd EXIT)
++        // into unconditional jumps or fallthroughs, prune unreachable blocks and dead phi entries, refresh dominators,
++        // and turn trivial jumps to the immediately following block into fallthroughs.
++        private static bool FoldConstantBranches(ref BasicBlock[] blocks)
++        {
++            if (blocks.Length == 0)
++            {
++                return false;
++            }
++
++            bool cfgChanged = false;
++
++            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
++            {
++                BasicBlock block = blocks[blkIndex];
++
++                if (block.GetLastOp() is not Operation branchOp ||
++                    branchOp.Inst is not (Instruction.BranchIfTrue or Instruction.BranchIfFalse) ||
++                    branchOp.GetSource(0).Type != OperandType.Constant)
++                {
++                    continue;
++                }
++
++                bool condTrue = branchOp.GetSource(0).Value != 0;
++                bool taken = (branchOp.Inst == Instruction.BranchIfTrue) == condTrue;
++
++                if (!taken)
++                {
++                    RemoveNode(block, block.Operations.Last);
++                    block.Branch = null;
++                    cfgChanged = true;
++                }
++                else if (block.Branch != null)
++                {
++                    Operand targetLabel = branchOp.Dest;
++                    RemoveNode(block, block.Operations.Last);
++                    block.Operations.AddLast(new Operation(Instruction.Branch, targetLabel));
++                    block.Next = null;
++                    cfgChanged = true;
++                }
++            }
++
++            if (!cfgChanged)
++            {
++                return false;
++            }
++
++            bool[] reachable = new bool[blocks.Length];
++            Stack<BasicBlock> worklist = new();
++
++            reachable[blocks[0].Index] = true;
++            worklist.Push(blocks[0]);
++
++            while (worklist.TryPop(out BasicBlock block))
++            {
++                if (block.Next != null && !reachable[block.Next.Index])
++                {
++                    reachable[block.Next.Index] = true;
++                    worklist.Push(block.Next);
++                }
++
++                if (block.Branch != null && !reachable[block.Branch.Index])
++                {
++                    reachable[block.Branch.Index] = true;
++                    worklist.Push(block.Branch);
++                }
++            }
++
++            int liveCount = 0;
++
++            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
++            {
++                BasicBlock block = blocks[blkIndex];
++
++                if (reachable[blkIndex])
++                {
++                    liveCount++;
++                    continue;
++                }
++
++                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
++                {
++                    INode value = node.Value;
++
++                    for (int index = 0; index < value.SourcesCount; index++)
++                    {
++                        Operand src = value.GetSource(index);
++
++                        if (src.Type == OperandType.LocalVariable)
++                        {
++                            src.UseOps.Remove(value);
++                        }
++                    }
++                }
++
++                block.Operations.Clear();
++                block.Next = null;
++                block.Branch = null;
++            }
++
++            // Prune dead PhiNode sources using pre-pruning ImmediateDominator links (every old dominator
++            // of a still-reachable predecessor is guaranteed to still be reachable).
++            HashSet<BasicBlock> livePhiBlocks = [];
++
++            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
++            {
++                if (!reachable[blkIndex])
++                {
++                    continue;
++                }
++
++                BasicBlock block = blocks[blkIndex];
++                LinkedListNode<INode> node = block.Operations.First;
++
++                while (node != null && node.Value is PhiNode phi)
++                {
++                    LinkedListNode<INode> nextNode = node.Next;
++
++                    if (block.Predecessors.Count == 0)
++                    {
++                        Operand undef = OperandHelper.Undef();
++                        INode[] uses = phi.Dest.UseOps.ToArray();
++
++                        foreach (INode useNode in uses)
++                        {
++                            for (int index = 0; index < useNode.SourcesCount; index++)
++                            {
++                                if (useNode.GetSource(index) == phi.Dest)
++                                {
++                                    useNode.SetSource(index, undef);
++                                }
++                            }
++                        }
++
++                        RemoveNode(block, node);
++                    }
++                    else
++                    {
++                        livePhiBlocks.Clear();
++
++                        foreach (BasicBlock pred in block.Predecessors)
++                        {
++                            for (BasicBlock dom = pred; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
++                            {
++                                if (phi.ContainsBlock(dom))
++                                {
++                                    livePhiBlocks.Add(dom);
++                                    break;
++                                }
++                            }
++                        }
++
++                        if (livePhiBlocks.Count > 0)
++                        {
++                            phi.RetainBlocks(livePhiBlocks);
++                        }
++                    }
++
++                    node = nextNode;
++                }
++            }
++
++            if (liveCount < blocks.Length)
++            {
++                BasicBlock[] compacted = new BasicBlock[liveCount];
++                int dst = 0;
++
++                for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
++                {
++                    if (reachable[blkIndex])
++                    {
++                        blocks[blkIndex].Index = dst;
++                        compacted[dst++] = blocks[blkIndex];
++                    }
++                }
++
++                blocks = compacted;
++            }
++
++            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
++            {
++                blocks[blkIndex].ImmediateDominator = null;
++            }
++
++            Dominance.FindDominators(new ControlFlowGraph(blocks));
++
++            for (int blkIndex = 0; blkIndex < blocks.Length - 1; blkIndex++)
++            {
++                BasicBlock block = blocks[blkIndex];
++
++                if (block.Next == null &&
++                    block.Branch == blocks[blkIndex + 1] &&
++                    block.GetLastOp() is Operation { Inst: Instruction.Branch })
++                {
++                    block.Operations.RemoveLast();
++                    block.Branch = null;
++                    block.Next = blocks[blkIndex + 1];
++                }
++            }
++
++            return true;
++        }
++
+         private static void PropagateCopy(Operation copyOp)
+         {
+             // Propagate copy source operand to all uses of
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TransformContext.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TransformContext.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TransformContext.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TransformContext.cs
+@@ -2,10 +2,10 @@ using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+ 
+ namespace Ryujinx.Graphics.Shader.Translation
+ {
+-    readonly ref struct TransformContext
++    ref struct TransformContext
+     {
+         public readonly HelperFunctionManager Hfm;
+-        public readonly BasicBlock[] Blocks;
++        public BasicBlock[] Blocks;
+         public readonly ShaderDefinitions Definitions;
+         public readonly ResourceManager ResourceManager;
+         public readonly IGpuAccessor GpuAccessor;
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -357,11 +357,15 @@ namespace Ryujinx.Graphics.Shader.Translation
+                         Options.Flags.HasFlag(TranslationFlags.Ampere),
+                         ref usedFeatures);
+ 
+-                    Optimizer.RunPass(context, hasGlobalWrite);
++                    Optimizer.RunPass(ref context, hasGlobalWrite);
+                     TransformPasses.RunPass(context);
+-                }
+ 
+-                funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
++                    funcs[i] = new Function(context.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
++                }
++                else
++                {
++                    funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
++                }
+             }
+ 
+             // nxnative: after the lowering passes, on the shared memory accesses the code generator will see, with every function translated (a call follows its callee)

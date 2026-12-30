@@ -1,0 +1,52 @@
+# 1024-ndve-barriers-order-device-memory
+#
+# Upstream: seedds/nxnative e3e0bac65 (MIT license), two lines of it only. Point G2-26-1.
+#
+# Defect. Two simdgroup_barrier calls (out_16 and resample) name mem_threadgroup only, for which AGX1 (A14 to A16) emits no instruction (upstream docs): possible corrupted
+# pixels in NDVE movies.
+#
+# Change. Both name mem_device too.
+#
+# Differences with upstream: the Winograd part is not taken; host_msl_gen.h is not delivered (rebuilt by the host build). The test is ours.
+#
+# Tests (dm/gfx/tests/test_ndve_engine.py). Before: the new EngineSource case fails. After: EngineSource 4 ok; EngineOnGpu 1 ok on this Mac; ndve_engine.metal compiles for iOS.
+# Not tried: no A14 to A16 device, the artefact itself was never reproduced.
+
+diff --git a/dm/gfx/msl/ndve_engine.metal b/dm/gfx/msl/ndve_engine.metal
+index 206030f..a9ce155 100644
+--- a/dm/gfx/msl/ndve_engine.metal
++++ b/dm/gfx/msl/ndve_engine.metal
+@@ -182,7 +182,7 @@ kernel void out_16(device const half *in [[buffer(0)]], device const half *w [[b
+     hmat acc[RY][2]; uint x0, y0;
+     if (!conv_acc<3, 16, 16, RY>(acc, in, w, a, tgi * nsg + sg, x0, y0)) return;
+     for (int r = 0; r < RY; r++) for (int q = 0; q < 2; q++) simdgroup_store(acc[r][q], &dd[sg][r][0][0], 16, ulong2(q * 8, 0));
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
++    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+     // 128 output pixels a tile (8 x RY packed pixels x 4 sub-pixels): a lane writes 4
+     for (int j = 0; j < 4; j++) {
+         const uint idx = j * 32 + lane, sub = idx & 3, px = (idx >> 2) & 7, r = idx >> 5;
+@@ -268,7 +268,7 @@ kernel void resample(device const half *luma [[buffer(0)]], device const half *w
+         const int y = min(max(0, int(6 * by) - 5 + r), cc.rin.w), x = min(max(0, int(6 * bx) - 5 + c), cc.rin.z);
+         win[sg][i] = luma[y * 1920 + x];
+     }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
++    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+     hmat X[2][2];   // [k block (rows)][n block (columns)]
+     for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) simdgroup_load(X[a][b], &win[sg][0], 16, ulong2(8 * b, 8 * a));
+     for (int blk = 0; blk < 5; blk++) rs_block(X, w + 1024 * blk);
+diff --git a/dm/gfx/tests/test_ndve_engine.py b/dm/gfx/tests/test_ndve_engine.py
+index eb6a6f0..cdec9d2 100644
+--- a/dm/gfx/tests/test_ndve_engine.py
++++ b/dm/gfx/tests/test_ndve_engine.py
+@@ -383,6 +383,11 @@ class EngineSource(unittest.TestCase):
+                 self.assertEqual(seen_keys & set(keys), set())
+                 seen_keys.update(keys)
+ 
++    def test_simdgroup_barriers_order_device_memory(self):   # AGX1 (A14 to A16) emits no instruction for a bare threadgroup barrier
++        args = re.findall(r'\bsimdgroup_barrier\(([^;]*)\);', ENGINE.read_text())
++        self.assertEqual(len(args), 2)
++        self.assertEqual([a for a in args if 'mem_flags::mem_device' not in a or 'mem_flags::mem_threadgroup' not in a], [])
++
+     def test_safe_math(self):   # the epilogues' additions in the game's order, nothing contracted: the pragma comes before anything else
+         self.assertTrue(ENGINE.read_text().split('\n#pragma METAL fp math_mode(safe)\n')[0].lstrip().startswith('//'))
+ 

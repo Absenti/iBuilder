@@ -1,0 +1,204 @@
+# 0921-nvn-defer-order-primitives-barrier
+#
+# Upstream: seedds/nxnative be4196e54 (MIT), NVN ORDER_PRIMITIVES deferral part only.
+# Host yield part belongs to Part D; shader chain/rewrite part belongs to Part F.
+#
+# Changes:
+# - Defer NVN_BARRIER_ORDER_PRIMITIVES_BIT across relaxed draw passes when only plain render targets were written since the last full barrier (!g_rp_wrote_buf), controlled by DM_NVN_BARRIER_PRIM (default 1, 0/1/ab).
+# - Flush a single pre-fragment barrier in ad_draw before any draw performing storage/TF writes or pre-fragment texture/image/unnamed reads, clearing g_rpw to avoid duplicate 0865 barriers.
+# - Track buffer-backed/sparse attachments (ad_note) and shader/TF writes (ad_draw) in g_rp_wrote_buf; reset new state in m4_end and mtl_bump_teardown.
+# - Document DM_NVN_BARRIER_PRIM in docs/env_switches.tsv.
+#
+# Deviations from upstream:
+# - Integrated cleanly with 0865 (g_rpw): g_prim_pend flush calls rpw_clear() and g_rpw check is gated by !g_prim_pend.
+# - enc_r_begin_pass_ex(d, clear_only) keeps clear_only=1 taking full barriers (tree has no c9518b4 clear-only transparency).
+# - Added teardown reset in mtl_bump_teardown().
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_alias_scope (game): 55 checks, 1 failed (ORDER_PRIMITIVES after plain target keeps relaxed pass entry).
+# - AFTER: t_alias_scope (game): 62/62, (DM_NVN_BARRIER_PRIM=0): 60/60, (DM_NVN_BARRIER=full): 3/3; t_mtl_teardown passed.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4571,6 +4571,8 @@ static inline int rpw_has(void *root) {
+     return 0;
+ }
+ static int g_last_end_relaxed, g_game_barrier;   // the last encoder ended was a draw pass with the relaxed end barrier (nothing else since); the bits of the game's nvnCommandBufferBarrier calls since the last draw pass began
++static int g_prim_pend, g_rp_wrote_buf;   // deferred ORDER_PRIMITIVES pre-fragment barrier; any draw pass since the last full barrier wrote a storage buffer/image, global memory, transform feedback or buffer-backed/sparse attachment
++static uint64_t g_prim_mid;   // deferred ORDER_PRIMITIVES barriers flushed before a pre-fragment texture/image/write draw (ad_draw)
+ #define GAME_BARRIER_FULL (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT)   // the bits that order earlier work before later vertex or indirect fetch: the next draw pass takes the full barrier (barrier_game)
+ static uint64_t g_bar_skip, g_bar_full;            // draw passes begun without / with the consumer barrier (DM_NVN_BARRIER=game)
+ static void gp_end(id e);
+@@ -4581,12 +4583,13 @@ static inline int rpw_has(void *root) {
+ // enc_c_begin, blit_open, and the scaler's own before MetalFX), which waits for all earlier work and then flushes the aliases, so the flush for an encoder's writes still comes before
+ // any later encoder reads them. A copy encoder that wrote through an aliased buffer address (g_blit_alias) keeps the alias flush on its end barrier as well
+ static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
++static int barrier_prim_on(void) { static int v = -1; if (v < 0) { v = sw_mode("DM_NVN_BARRIER_PRIM", 1); if (v != 1) MLOG("DM_NVN_BARRIER_PRIM=%s: ORDER_PRIMITIVES %s", getenv("DM_NVN_BARRIER_PRIM"), v ? "alternates with the DM_AB phases" : "always takes a full entry barrier"); } return sw_on(v); }
+ static __unsafe_unretained id g_cb_enc;   // currently open encoder on g_cb (nil when none); guards tex_zero_main against local encoders (nvn_geometry.inc, nvn_tess.inc, g_tf_enc)
+ static inline void m4_end(id e) {
+     gp_end(e);
+     MTL4VisibilityOptions vis = e == g_blit && g_blit_alias ? blit_vis() : MTL4VisibilityOptionDevice; if (e == g_blit) g_blit_alias = 0;
+     if ([e conformsToProtocol:@protocol(MTL4CommandEncoder)]) [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:vis];
+-    [e endEncoding]; if (e == g_cb_enc) g_cb_enc = nil; g_last_end_relaxed = 0; rpw_clear(); cm_enc_mark(-1);
++    [e endEncoding]; if (e == g_cb_enc) g_cb_enc = nil; g_last_end_relaxed = 0; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); cm_enc_mark(-1);
+ }
+ // DM_NVN_BARRIER=game (default): draw passes are ordered by the game's own barriers. A draw pass ends with a barrier from its vertex and fragment stages to the fragment, compute and copy stages of
+ // later work, so the next pass's vertex work can overlap this pass's fragments (with DM_NVN_BARRIER=full every pass waited for the previous one to finish completely: about 350 passes a frame in Breath of
+@@ -4635,7 +4638,7 @@ static void ad_note(MTL4RenderPassDescriptor *d) {
+         else if (k == 16) { t = d.depthAttachment.texture; sa = d.depthAttachment.storeAction; } else { t = d.stencilAttachment.texture; sa = d.stencilAttachment.storeAction; }
+         if (!t || sa == MTLStoreActionDontCare) continue;
+         { int bb = t.isSparse; id<MTLTexture> u = t; while (u && !bb) { bb = u.buffer != nil || u.isSparse; u = u.parentTexture; }
+-          if (bb) { g_ad_all = 1; g_ad_bufatt++; wrote = 1; continue; } }
++          if (bb) { g_ad_all = 1; g_rp_wrote_buf = 1; g_ad_bufatt++; wrote = 1; continue; } }
+         void *base = NULL, *o = ad_owner(t, &base); if (!o) continue;
+         int i = 0; for (; i < g_ad_n; i++) if (g_ad[i].owner == o) break;
+         if (i < g_ad_n) { if (g_ad[i].tex != base) g_ad[i].tex = NULL; }   // two textures of one heap written since the last flush: any access to it needs the flush
+@@ -4805,20 +4808,26 @@ static void gp_report(int slot, int heaps_used, int n, int dropped, gp_lab *lab,
+ static void fbd_written(id t);   // DM_NVN_FB_DEPTH_RECT: a GPU write into texture t not bounded by depth snapshot rectangles
+ static void fbd_pass_begin(MTL4RenderPassDescriptor *d, int main_pass);
+ static void tf_pass_end(void); static id<MTL4RenderCommandEncoder> g_tf_enc;   // the open transform feedback capture pass (nvn_feedback.inc): ended before any other encoder begins
+-static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass(MTL4RenderPassDescriptor *d) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 1);   // the draw passes (rp_begin_ex); see barrier_game
++static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass_ex(MTL4RenderPassDescriptor *d, int clear_only) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 1);   // the draw passes (rp_begin_ex); see barrier_game
+     id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; g_cb_enc = e; cm_enc_mark(0);
+     int bg = barrier_game();
+-    if (g_last_end_relaxed && !(g_game_barrier & GAME_BARRIER_FULL) && bg) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
++    // Defer ORDER_PRIMITIVES when only plain render targets were written since the last full barrier (!g_rp_wrote_buf):
++    // enc_r_end_pass already ordered all prior render-pass writes before Fragment/Dispatch/Blit, so a full MTLStageAll entry
++    // barrier is unnecessary unless a draw's pre-fragment stage actually reads a texture/image or performs shader/TF writes (ad_draw).
++    int defer_prim = !clear_only && !g_rp_wrote_buf && (g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT && barrier_prim_on();
++    if (g_last_end_relaxed && (!(g_game_barrier & GAME_BARRIER_FULL) || defer_prim) && bg) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
++        if (defer_prim) g_prim_pend = 1;
+         MTL4VisibilityOptions vis = resource_vis(); int need = ad_pass(d), sc = alias_scope(), on = sc && sw_on(sc);   // see ad_pass
+         ad_dump(d, need, 1);
+         if (need || !on) { g_ad_need += need; g_ad_free += !need; ad_clear(); } else g_ad_free++;
+         g_ad_relaxed = 1; g_ad_flushed = need || !on || !(vis & MTL4VisibilityOptionResourceAlias);
+-        if (vis & MTL4VisibilityOptionResourceAlias) { if (need || !on) { [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis]; rpw_clear(); } else g_ad_skipped++; } }
+-    else { if (bg) ad_dump(d, 0, 0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; g_bar_full++; ad_clear(); rpw_clear(); g_ad_relaxed = 0; g_ad_flushed = 1; }
++        if (vis & MTL4VisibilityOptionResourceAlias) { if (need || !on) { [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis]; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); } else g_ad_skipped++; } }
++    else { if (bg) ad_dump(d, 0, 0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; g_bar_full++; ad_clear(); rpw_clear(); g_ad_relaxed = 0; g_ad_flushed = 1; g_prim_pend = 0; g_rp_wrote_buf = 0; }
+     if (bg) { ad_note(d); g_ad_pd = d; } else g_ad_pd = nil;
+     g_game_barrier = 0;
+     [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e;
+ }
++static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass(MTL4RenderPassDescriptor *d) { return enc_r_begin_pass_ex(d, 0); }
+ static inline void enc_r_end_pass(id e) {
+     if (!barrier_game()) { m4_end(e); return; }
+     gp_end(e); [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+@@ -14786,7 +14795,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the copy encoder the shadows' blocks were moved in with (bcrt_attach)
+     g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar;
+     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
+-    g_enc = enc_r_begin_pass(pd);
++    g_enc = enc_r_begin_pass_ex(pd, clear_only);
+     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
+     args_dirty_all();
+     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
+@@ -36729,7 +36738,7 @@ static void ad_flush_mid(int why, NvShader *sh) {
+     if (why == 1) g_ad_mid++; else g_ad_mid_bl++;
+     PD("A %llu alias: mid-pass flush before a draw (%s), sh=%.16s", (unsigned long long)g_stat_pass, why == 1 ? "a slot texture on a heap another texture wrote" : "a texture or write the host cannot name", sh ? sh->key : "-");
+     [g_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+-    g_ad_flushed = 1; rpw_clear(); ad_clear(); if (g_ad_pd) ad_note(g_ad_pd);   // the pass's own stores are still to come
++    g_ad_flushed = 1; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); ad_clear(); if (g_ad_pd) ad_note(g_ad_pd);   // the pass's own stores are still to come
+ }
+ // Before each draw of a draw pass (after encode_args and any pass-reopen recovery): the writer kinds of the draw's program, and, in a relaxed pass whose flush is not encoded yet, any active stage's texture reads
+ static NvProg *g_ad_lp; static NvShader *g_ad_lts, *g_ad_lms, *g_ad_llean; static uint8_t g_ad_lw, g_ad_lbl; static uint16_t g_ad_ltex;   // ad_draw's last program and what it found (lw writes, lbl unnamed reads, ltex stages with slot textures)
+@@ -36755,7 +36764,11 @@ static void ad_draw(NvProg *pr) {
+             if (!flush && (g_ad_ltex & (1u << 8)) && lean && lean != pr->sh[2]) { flush = ad_scan_tex(lean, 2, &why); if (flush) hit = lean; }
+         }
+         if (flush) ad_flush_mid(why, hit); }
+-    if (g_enc && g_ad_relaxed && (g_rpw_n || g_rpw_all) && (g_ad_ltex & ~(1u << 1))) {
++    if (g_enc && g_prim_pend && (g_ad_lw || S.tf_on || (g_ad_lbl & 1) || (g_ad_ltex & ~(1u << 1)))) {
++        [g_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageVertex | MTLStageObject | MTLStageMesh visibilityOptions:MTL4VisibilityOptionDevice];
++        g_prim_pend = 0; rpw_clear(); g_prim_mid++;
++    }
++    if (g_enc && !g_prim_pend && g_ad_relaxed && (g_rpw_n || g_rpw_all) && (g_ad_ltex & ~(1u << 1))) {
+         int hit = g_rpw_all;
+         if (!hit && (g_ad_ltex & 1u) && pr->sh[0]) hit = rpw_scan(pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0);
+         for (int st = 2; st < 5 && !hit; st++) if ((g_ad_ltex >> st & 1u) && pr->sh[st]) hit = rpw_scan(pr->sh[st], st);
+@@ -36769,6 +36782,7 @@ static void ad_draw(NvProg *pr) {
+         }
+     }
+     if (g_ad_lw) g_ad_all = 1;   // and its own writes stay in the set past that flush (ad_clear emptied it)
++    if (g_ad_lw || S.tf_on) g_rp_wrote_buf = 1;
+ }
+ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+     if (__builtin_expect(g_fgc_watch, 0) && fgc_draw(dw, di)) { g_fgc_hide = 1; draw_body(dw, di); g_fgc_hide = 0; fgc_hidden(); }   // 0800: the picture without the HUD, then the draw as it is
+@@ -45258,6 +45272,7 @@ static void mtl_bump_teardown(void) {
+     memset(g_ad, 0, sizeof g_ad); g_ad_n = 0; g_ad_all = 1;
+     g_ad_need = g_ad_free = g_ad_wr = g_ad_imgw = g_ad_over = g_ad_skipped = g_ad_sbufw = g_ad_gmemw = g_ad_bufatt = g_ad_mid = g_ad_mid_bl = 0;
+     g_ad_relaxed = g_ad_flushed = 0; g_ad_pd = nil; rpw_clear(); g_rpw_bar = 0;
++    g_last_end_relaxed = g_game_barrier = g_prim_pend = g_rp_wrote_buf = 0; g_prim_mid = 0;
+     g_ad_pn = g_ad_pf = g_ad_pw = g_ad_pi = g_ad_po = g_ad_ps = g_ad_psb = g_ad_pgm = g_ad_pba = g_ad_pmi = g_ad_pmb = 0;
+     g_ad_lp = nil; g_ad_lts = nil; g_ad_lms = nil; g_ad_llean = nil; g_ad_lw = 0; g_ad_lbl = 0; g_ad_ltex = 0;
+     g_ad_seen_pass = 0; memset(g_ad_seen, 0, sizeof g_ad_seen); g_ad_nseen = 0;
+diff --git a/dm/gfx/tests/t_alias_scope.m b/dm/gfx/tests/t_alias_scope.m
+--- a/dm/gfx/tests/t_alias_scope.m
++++ b/dm/gfx/tests/t_alias_scope.m
+@@ -354,6 +354,55 @@ int main(void) { @autoreleasepool {
+         ad_draw(p_v);
+         CHECK("g_rpw_all triggers pre-fragment barrier and clears g_rpw", g_rpw_bar == rb0 + 1 && !g_rpw_all && g_rpw_n == 0);
+         rp_end();
++
++        // Passes 21-24 (ORDER_PRIMITIVES deferral, DM_NVN_BARRIER_PRIM): plain render target writes defer ORDER_PRIMITIVES
++        // until a pre-fragment texture/image/write/TF draw; buffer-backed targets, storage writes, ORDER_INDIRECT_DATA, and DM_NVN_BARRIER_PRIM=0 take a full barrier.
++        rpw_clear(); ad_clear(); g_last_end_relaxed = 1; g_game_barrier = 0; g_prim_pend = 0; g_rp_wrote_buf = 0;
++        g_stat_pass++; g_enc = enc_r_begin_pass(w); rp_end();
++        g_game_barrier = NVN_BARRIER_ORDER_PRIMITIVES_BIT;
++        uint64_t skip0 = g_bar_skip, full0 = g_bar_full, pmid0 = g_prim_mid, rb1 = g_rpw_bar;
++        g_stat_pass++; g_enc = enc_r_begin_pass(n);
++        if (barrier_prim_on()) {
++            CHECK("ORDER_PRIMITIVES after plain target keeps relaxed pass entry", g_bar_skip == skip0 + 1 && g_bar_full == full0 && g_ad_relaxed == 1 && g_prim_pend == 1);
++            S.tex[1][0] = 11;
++            ad_draw(p_f);
++            CHECK("fragment-only draw does not flush deferred ORDER_PRIMITIVES", g_prim_pend == 1 && g_prim_mid == pmid0);
++            S.tex[0][0] = 11;   // samples own (which is also in g_rpw)
++            ad_draw(p_v);
++            CHECK("vertex read flushes deferred ORDER_PRIMITIVES and clears g_rpw without duplicate barrier", g_prim_pend == 0 && g_prim_mid == pmid0 + 1 && g_rpw_bar == rb1 && g_rpw_n == 0);
++        } else {
++            CHECK("DM_NVN_BARRIER_PRIM=0 takes full pass entry on ORDER_PRIMITIVES", g_bar_full == full0 + 1 && g_bar_skip == skip0 && g_ad_relaxed == 0 && g_prim_pend == 0);
++        }
++        rp_end();
++        // ORDER_PRIMITIVES | ORDER_INDIRECT_DATA always takes a full barrier.
++        g_game_barrier = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
++        full0 = g_bar_full;
++        g_stat_pass++; g_enc = enc_r_begin_pass(n);
++        CHECK("ORDER_INDIRECT_DATA always takes full pass entry", g_bar_full == full0 + 1 && g_ad_relaxed == 0 && g_prim_pend == 0);
++        rp_end();
++        // Buffer-backed target sets g_rp_wrote_buf and forces a full barrier on ORDER_PRIMITIVES.
++        MTL4RenderPassDescriptor *d_btex = [MTL4RenderPassDescriptor new];
++        d_btex.colorAttachments[0].texture = btex; d_btex.colorAttachments[0].loadAction = MTLLoadActionClear; d_btex.colorAttachments[0].storeAction = MTLStoreActionStore;
++        g_stat_pass++; g_enc = enc_r_begin_pass(d_btex);
++        CHECK("buffer-backed target sets g_rp_wrote_buf", g_rp_wrote_buf == 1);
++        rp_end();
++        g_game_barrier = NVN_BARRIER_ORDER_PRIMITIVES_BIT;
++        full0 = g_bar_full;
++        g_stat_pass++; g_enc = enc_r_begin_pass(n);
++        CHECK("ORDER_PRIMITIVES after buffer-backed target takes full pass entry", g_bar_full == full0 + 1 && g_ad_relaxed == 0 && g_rp_wrote_buf == 0 && g_prim_pend == 0);
++        rp_end();
++        // Storage write in draw sets g_rp_wrote_buf and forces a full barrier on ORDER_PRIMITIVES.
++        NvProg *p_sw = [NvProg new]; NvShader *fsw = [NvShader new]; fsw->stage = 1;
++        fsw->rf.nb = 1; fsw->rf.b[0].kind = NVN_RB_IMGP; fsw->rf.b[0].rw = 1; p_sw->sh[1] = fsw;
++        g_stat_pass++; g_enc = enc_r_begin_pass(w);
++        ad_draw(p_sw);
++        CHECK("storage-writing draw sets g_rp_wrote_buf", g_rp_wrote_buf == 1);
++        rp_end();
++        g_game_barrier = NVN_BARRIER_ORDER_PRIMITIVES_BIT;
++        full0 = g_bar_full;
++        g_stat_pass++; g_enc = enc_r_begin_pass(n);
++        CHECK("ORDER_PRIMITIVES after storage write takes full pass entry", g_bar_full == full0 + 1 && g_ad_relaxed == 0 && g_rp_wrote_buf == 0);
++        rp_end();
+         S.tex[0][0] = saved0; S.tex[1][0] = saved1;
+     }
+ 
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -213,6 +213,7 @@ DM_NVN_ARENA_SHARE	diagnostic	`0` gives each submission per-frame arena blocks o
+ DM_NVN_ARENA_TRIM	diagnostic	`0` keeps every per-frame arena block of 32 MB or less for the rest of the run, as before; by default one the GPU is done with goes once no submission has used it for 600 submissions, down to 4 blocks
+ DM_NVN_B2T_SNAP	switch	`0` disables submit-time snapshots of CPU-accessible buffer-to-texture copies so `copy_b2t` reads live pool memory at replay time (on by default; falls back to live pool memory if the GPU wrote the range)
+ DM_NVN_BARRIER	switch	How draw passes are ordered: `game` (default) orders passes by the game's own barriers so vertex work can overlap the previous pass's fragments, `full` waits for all earlier GPU work, `ab` alternates with the `DM_AB` phases
++DM_NVN_BARRIER_PRIM	switch	`0` forces `NVN_BARRIER_ORDER_PRIMITIVES_BIT` to take a full pass-entry barrier instead of deferring until a pre-fragment texture/image/write draw (`1` default, `ab` alternates with `DM_AB`)
+ DM_NVN_BC_ALIAS	diagnostic	Set 0 to send copies to an uncompressed alias instead of its block-compressed storage, for an A/B check; default 1
+ DM_NVN_BF_WANT	diagnostic	`=<file>`: appends the key of each fragment shader whose passes could not be merged for lack of a readable-tile version to that file, once per key
+ DM_NVN_BIAS_CLAMP	switch	`0` leaves depth-clamped shadow passes on Apple's hardware `setDepthBias` (which clamps before bias); by default (`1`) color-less passes with `SetDepthClamp(1)` and non-zero fill polygon offset and a nil or no-op fragment shader apply polygon offset before clamping via `<key>_bd` and `bias_clamp.metal` (`ab` alternates with `DM_AB`)

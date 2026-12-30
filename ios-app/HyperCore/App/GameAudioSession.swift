@@ -94,7 +94,7 @@ enum GameAudioSession {
         generation &+= 1
         let session = AVAudioSession.sharedInstance()
         var problems = ""
-        let mix = Self.mixWanted(gameID: gameID)
+        let mix = Self.mixWanted(gameID: gameID) || Self.muteWanted(gameID: gameID) || Self.hostAudioMuted()
         do {
             try session.setCategory(.playback, mode: .default, options: mix ? [.mixWithOthers] : [])
         } catch { problems += " [ROUGE] catégorie : \(error.localizedDescription)" }
@@ -222,13 +222,33 @@ enum GameAudioSession {
         name.withCString { ibuilder_host_symbol($0) }
     }
 
+    /// Resolves a boolean audio flag in boot order: environment override, per-game row, then global preference.
+    static func resolveAudioFlag(env: String?, perGame: String?, global: Bool) -> Bool {
+        if let env { return atoi(env) != 0 }
+        if let perGame { return perGame == "1" }
+        return global
+    }
+
     private static func mixWanted(gameID: String?) -> Bool {
-        if let p = getenv("DM_AUDIO_MIX") { return atoi(p) != 0 }
-        if let gid = gameID, !gid.isEmpty,
-           let v = GameSettingsFile.effective(gid, "audio_mix")?.value {
-            return v == "1"
-        }
-        return false
+        resolveAudioFlag(
+            env: getenv("DM_AUDIO_MIX").map { String(cString: $0) },
+            perGame: gameID.flatMap { $0.isEmpty ? nil : GameSettingsFile.effective($0, "audio_mix")?.value },
+            global: GlobalPlayPrefsLogic.audioMix(global: AppSettings.string)
+        )
+    }
+
+    private static func muteWanted(gameID: String?) -> Bool {
+        resolveAudioFlag(
+            env: getenv("DM_AUDIO_MUTE").map { String(cString: $0) },
+            perGame: gameID.flatMap { $0.isEmpty ? nil : GameSettingsFile.effective($0, "audio_mute")?.value },
+            global: AppSettings.string(GlobalPlayPrefsLogic.audioMuteKey) == "1"
+        )
+    }
+
+    private static func hostAudioMuted() -> Bool {
+        guard ibuilder_host_torn_down() == 0,
+              let p = sym("dm_audio_muted") else { return false }
+        return unsafeBitCast(p, to: (@convention(c) () -> Int32).self)() != 0
     }
 
     private static func channelsSetting(gameID: String?) -> String? {
@@ -240,6 +260,6 @@ enum GameAudioSession {
            let v = GameSettingsFile.effective(gid, "audio_channels")?.value, !v.isEmpty {
             return v
         }
-        return nil
+        return GlobalPlayPrefsLogic.audioChannels(global: AppSettings.string)
     }
 }

@@ -1,0 +1,91 @@
+# iBuilderNX (Claude) 2026-12-26: PurgeOutputStream on a started stream stops the consumer before it frees the blocks, as FlushAudioOutBuffers does (au_flush_locked, one function for both), then the stream plays on. Before, the audio callback could be copying the very block that was freed.
+diff --git a/dm/host/hle_audio.c b/dm/host/hle_audio.c
+index 751bfba..2da3a3a 100644
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -1103,7 +1103,22 @@ static void au_stop_at(void *g, void *lr) {
+     pthread_mutex_unlock(&g_aos_lock);
+ }
+ HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "stop playback", void, h_au_Stop, void *g) { au_stop_at(g, dm_bigstack_caller(__builtin_return_address(0))); }
+-// audout flushes a started output. Quiesce its consumer before returning descriptors and dropping staged PCM, then resume with the same guest playback state.
++// Drops what is queued. Quiesce a started output's consumer before returning descriptors and dropping staged PCM, then resume with the same guest playback state. g_aos_lock held
++static bool au_flush_locked(aout *a) {
++    if (!queued_pcm_blocks(a)) return false;
++    int started = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED;
++    if (started) {
++        au_halt(a);
++        if (a->backend == BK_NULL) null_stop(a);
++    }
++    bool flushed = au_release_pending(a);
++    if (started && !g_paused) {
++        null_start(a);
++        au_request_start(a);
++    }
++    return flushed;
++}
++// audout flushes a started output
+ HLE_FORCE("_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE", "flush queued audio while playing", bool, h_au_Flush, void *g) {
+     pthread_mutex_lock(&g_aos_lock);
+     aout *a = ao_find_locked(g);
+@@ -1112,16 +1127,7 @@ HLE_FORCE("_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE", "flush queued au
+         if (!au_was_opened(g)) die("AudioOut %p was not created by the host", g);
+         return false;
+     }
+-    bool flushed = false;
+-    if (atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && queued_pcm_blocks(a)) {
+-        au_halt(a);
+-        if (a->backend == BK_NULL) null_stop(a);
+-        flushed = au_release_pending(a);
+-        if (!g_paused) {
+-            null_start(a);
+-            au_request_start(a);
+-        }
+-    }
++    bool flushed = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && au_flush_locked(a);
+     pthread_mutex_unlock(&g_aos_lock);
+     return flushed;
+ }
+@@ -1820,7 +1826,7 @@ HLE_FORCE("_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE", "drop the
+     os_reclaim(o);   // the released queue holds every block from here on, room for the pending ones too
+     pthread_mutex_lock(&g_aos_lock);
+     aout *a = ao_find_locked(o->key);
+-    if (a) au_release_pending(a);
++    if (a) au_flush_locked(a);
+     pthread_mutex_unlock(&g_aos_lock);
+     os_reclaim(o);
+     pthread_mutex_unlock(&o->m);
+diff --git a/dm/host/tests/t_output_stream.c b/dm/host/tests/t_output_stream.c
+index 669ba77..07da229 100644
+--- a/dm/host/tests/t_output_stream.c
++++ b/dm/host/tests/t_output_stream.c
+@@ -19,6 +19,7 @@ module_t *module_of(const void *p) { (void)p; return NULL; }
+ int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+ void dm_host_helper_qos(qos_class_t q) { (void)q; }
+ 
++static void *purge_stream(void *g) { h_os_Purge(g); return NULL; }
+ #define FAIL(...) do { printf("FAIL " __VA_ARGS__); puts(""); return 1; } while (0)
+ int main(void) {
+     enum { CAP = 4800, FRAMES = 960 };   // capacity 100 ms, writes of 20 ms
+@@ -119,6 +120,22 @@ int main(void) {
+     h_os_Purge(stream);
+     if (h_os_Free(stream) != CAP) FAIL("purge left %d frames queued", CAP - h_os_Free(stream));
+ 
++    // started, a purge drops them only once the callback that reads one is out of it, then the stream plays on
++    for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write before a purge while started");
++    if (h_os_Start(stream)) FAIL("start before a purge");
++    pthread_mutex_lock(&g_aos_lock); null_stop(a); a->backend = BK_AU; atomic_store(&a->hold_device, 0); atomic_store(&a->device_pulling, 1); pthread_mutex_unlock(&g_aos_lock);
++    uint32_t reading = atomic_load(&a->q_head); pthread_t th; void *early = NULL;
++    if (reading == atomic_load(&a->q_tail) || pthread_create(&th, NULL, purge_stream, stream)) FAIL("purge while started: no block left or no thread");
++    usleep(100000);
++    if (atomic_load(&a->q_head) != reading) early = a;
++    atomic_store(&a->device_pulling, 0); pthread_join(th, NULL);
++    if (early) FAIL("a purge while started freed the block the callback was reading");
++    if (h_os_State(stream) != OS_STARTED || a->backend != BK_NULL || h_os_Free(stream) != CAP) FAIL("purge while started: state %d, backend %d, free %d", h_os_State(stream), a->backend, h_os_Free(stream));
++    if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write after a purge while started");
++    for (t0 = now_ns(); h_os_Free(stream) != CAP && now_ns() - t0 < 5000000000ull; ) usleep(2000);
++    if (h_os_Free(stream) != CAP) FAIL("nothing plays after a purge while started");
++    h_os_Stop(stream); bound_signals = 0;
++
+     // Reclaim must not re-signal synchronously. The worker can still deliver release notifications from Stop and pull.
+     for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write for reclaim test %d", i);
+     atomic_store(&a->state, STATE_STARTED);

@@ -109,9 +109,8 @@ pub struct Profile {
 
 impl Profile {
     pub fn from_game(game: Game) -> Result<Profile, String> {
-        // A game that draws through the host's GL / Vulkan layer has no NVN shader to group (Hades: its profile has `shader_note` and no `shader_groups`):
-        // no groups, every file falls in "other", the split finds 0 NVN shaders and the pipeline makes the layer library (ibuilder_pipeline::layers).
-        // Upstream's build skips the split for such a game; failing here instead stopped stage 3 before the layer path ("has no key shader_groups", 2026-12-10).
+        // A game that draws through the host's GL / Vulkan layer has no NVN shader to group (Hades: its profile has `shader_note` and no `shader_groups`): no
+        // groups, every file falls in "other", the split finds 0 NVN shaders and the pipeline makes the layer library (ibuilder_pipeline::layers).
         let groups = if game.get("shader_groups").is_some() {
             game.pairs("shader_groups")?
         } else {

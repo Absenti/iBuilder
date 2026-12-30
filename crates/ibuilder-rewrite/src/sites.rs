@@ -280,18 +280,10 @@ pub fn site_pcrel(rw: &mut Rw, ins: &Ins) -> Res<i64> {
     Ok(start)
 }
 
-/// Jump table `br x18`: target = base + 4i. Stash x16 in the red zone, equally spaced landing pads, restore x16,
-/// original target.
-pub fn site_br(rw: &mut Rw, base: i64, count: i64) -> Res<i64> {
-    let start = rw.here();
-    rw.emit(asm::stur(16, 31, -16));
-    rw.emit(asm::stur(17, 31, -24));
-    rw.emit(asm::mrs_tpidrro(16));
-    rw.emit_slot_addr(16, 17, KEY_K18)?;
-    rw.emit(asm::ldrx(16, 16, 0));
-    rw.emit(asm::ldur(17, 31, -24));
-    let padbase = start + 4 * 24;
-    let delta = padbase - base;
+/// `x16 += delta`, then x17 back from the red zone (it held the thread slot's offset): the words of [`site_br`] between the load of the guest x18 and the `br`.
+/// Up to 12 `add` / `sub`, the words are `patch_nso.py`'s. Past that (175.96 MiB; `patch_nso.py` stops there) the distance goes through x17, which is loaded back after it.
+fn br_rebase(delta: i64) -> Vec<u32> {
+    let mut words = vec![asm::ldur(17, 31, -24)];
     let dl = delta.abs();
     let mut ops: Vec<u32> = Vec::new();
     let (mut hi, lo) = (dl >> 12, dl & 0xFFF);
@@ -312,10 +304,33 @@ pub fn site_br(rw: &mut Rw, base: i64, count: i64) -> Res<i64> {
         });
     }
     if ops.len() > 12 {
-        return Err(Fail::new("assert len(ops) <= 12"));
+        // `movz x17`, `movk x17, lsl #16`, `add` / `sub x16, x16, x17` (a hop joins 256 MiB at most: 32 bits hold the distance)
+        let by_x17 = if delta >= 0 {
+            asm::addr(16, 16, 17)
+        } else {
+            0xCB11_0210
+        };
+        let dl = dl as u32;
+        let movz = 0xD280_0000 | ((dl & 0xFFFF) << 5) | 17;
+        let movk = 0xF2A0_0000 | ((dl >> 16) << 5) | 17;
+        return vec![movz, movk, by_x17, asm::ldur(17, 31, -24)];
     }
-    for o in ops {
-        rw.emit(o);
+    words.extend(ops);
+    words
+}
+
+/// Jump table `br x18`: target = base + 4i. Stash x16 in the red zone, equally spaced landing pads, restore x16,
+/// original target.
+pub fn site_br(rw: &mut Rw, base: i64, count: i64) -> Res<i64> {
+    let start = rw.here();
+    rw.emit(asm::stur(16, 31, -16));
+    rw.emit(asm::stur(17, 31, -24));
+    rw.emit(asm::mrs_tpidrro(16));
+    rw.emit_slot_addr(16, 17, KEY_K18)?;
+    rw.emit(asm::ldrx(16, 16, 0));
+    let padbase = start + 4 * 24;
+    for w in br_rebase(padbase - base) {
+        rw.emit(w);
     }
     rw.emit(asm::br(16));
     while rw.here() < padbase {
@@ -683,11 +698,14 @@ pub(crate) mod tests {
             fromsoft_flipper: None,
             nlg_limit_ms: None,
             criterion_timing: None,
+            cryengine_fps: None,
             liquid_sites: None,
             level5_startup: None,
             monolith_interval: None,
             ue_fixed: None,
             unity: UnityFps::default(),
+            quality: Default::default(),
+            wide: String::new(),
             ue_malloc: None,
             ue3_malloc: None,
             ue_region: None,
@@ -829,6 +847,118 @@ pub(crate) mod tests {
                 text.iter().all(|l| !l.contains('!') && !l.contains("], #")),
                 "{text:?}"
             );
+        }
+    }
+
+    /// Runs the words of a `site_br` block from the load of the guest x18 to its `br x16` (only the instructions they may be)
+    fn run_br(words: &[u32], guest: u64, saved_x17: u64) -> (u64, u64) {
+        let mut x = [0u64; 32];
+        (x[16], x[17]) = (guest, 0xDEAD_0000); // x17: the thread slot's offset, left by the slot's address
+        for &w in words {
+            if w == asm::br(16) {
+                return (x[16], x[17]);
+            }
+            let (d, n, m) = (
+                (w & 31) as usize,
+                ((w >> 5) & 31) as usize,
+                ((w >> 16) & 31) as usize,
+            );
+            let imm12 = u64::from((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1));
+            let imm16 = u64::from((w >> 5) & 0xFFFF);
+            let at = 16 * ((w >> 21) & 3);
+            if w == asm::ldur(17, 31, -24) {
+                x[17] = saved_x17;
+            } else if w & 0xFF80_0000 == 0x9100_0000 {
+                x[d] = x[n].wrapping_add(imm12);
+            } else if w & 0xFF80_0000 == 0xD100_0000 {
+                x[d] = x[n].wrapping_sub(imm12);
+            } else if w & 0xFF80_0000 == 0xD280_0000 {
+                x[d] = imm16 << at; // movz
+            } else if w & 0xFF80_0000 == 0xF280_0000 {
+                x[d] = x[d] & !(0xFFFF << at) | imm16 << at; // movk
+            } else if w & 0xFFE0_FC00 == 0x8B00_0000 {
+                x[d] = x[n].wrapping_add(x[m]);
+            } else if w & 0xFFE0_FC00 == 0xCB00_0000 {
+                x[d] = x[n].wrapping_sub(x[m]);
+            } else {
+                panic!("unexpected word {w:08x}");
+            }
+        }
+        panic!("no br x16");
+    }
+
+    /// the longest distance 11 `add #imm, lsl #12` and one low `add` cover (175.96 MiB); distances are multiples of 4
+    const SHORT: i64 = 11 * 0xFFF000 + 0xFFC;
+
+    /// The block of `site_br` for a jump table `delta` bytes before (or after, negative) its landing pads
+    fn br_block(opts: &Options, delta: i64) -> (Vec<u32>, i64, i64) {
+        let mut rw = minimal_rw(opts);
+        rw.patch_off = 0x1000_0000;
+        let padbase = rw.patch_off + 4 * 24;
+        let base = padbase - delta;
+        // the way back to a table out of a `b`'s reach is a hop: one that is already there
+        rw.hops = (0..2).map(|i| (base + 4 * i, vec![rw.patch_off])).collect();
+        site_br(&mut rw, base, 2).unwrap_or_else(|e| panic!("{delta:#x}: {e}"));
+        let words = rw
+            .patch_front
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        (words, base, padbase)
+    }
+
+    /// A jump table as far from its patch block as `reach_via` can join them (two branches of 128 MiB): x16 lands on the pad of the entry, x17 has the guest's
+    /// value back, and the pads still start at the block's 24th word.
+    #[test]
+    fn site_br_reaches_every_distance_a_hop_joins() {
+        let opts = Options::default();
+        let reach = 2 * (1i64 << 27);
+        let mut distances = vec![0, 4, 0xFFC, 0x1000, 0xFFF000, 164 << 20];
+        // around the old limit, and around 12 `add` of whole 4 KiB pages (which did fit)
+        for d in [SHORT, 12 * 0xFFF000, reach - 0x2000] {
+            distances.extend([d - 4, d, d + 4, d + 8, d + 0x1000]);
+        }
+        for d in distances {
+            for delta in [d, -d] {
+                let (words, base, padbase) = br_block(&opts, delta);
+                assert_eq!(words.len(), 24 + 2 + 2 * 2, "{delta:#x}");
+                let guest_x18 = words.iter().position(|&w| w == asm::ldrx(16, 16, 0));
+                let after = &words[guest_x18.unwrap() + 1..24];
+                for i in [0i64, 1] {
+                    // where the module is loaded has nothing to do with the offsets
+                    let load = 0x3_4567_8000u64;
+                    let at = |off: i64| load.wrapping_add(off as u64);
+                    let (x16, x17) = run_br(after, at(base + 4 * i), 0x1122_3344_5566_7788);
+                    assert_eq!(x16, at(padbase + 4 * i), "{delta:#x}");
+                    assert_eq!(x17, 0x1122_3344_5566_7788, "{delta:#x}");
+                }
+            }
+        }
+    }
+
+    /// A distance that fitted before gives the words `patch_nso.py` writes (`ldur x17`, then the `add` / `sub` chain)
+    #[test]
+    fn site_br_keeps_the_words_of_every_distance_that_fitted() {
+        let opts = Options::default();
+        let mut distances: Vec<i64> = (0..=SHORT).step_by(0x7_FFFC).collect();
+        distances.extend([SHORT - 4, SHORT, 12 * 0xFFF000]);
+        for d in distances {
+            for delta in [d, -d] {
+                let mut want = vec![asm::ldur(17, 31, -24)];
+                let (mut hi, lo) = (d >> 12, d & 0xFFF);
+                let op = if delta >= 0 { asm::addi } else { asm::subi };
+                while hi != 0 {
+                    want.push(op(16, 16, hi.min(0xFFF) as u32, 1));
+                    hi -= hi.min(0xFFF);
+                }
+                if lo != 0 {
+                    want.push(op(16, 16, lo as u32, 0));
+                }
+                want.push(asm::br(16));
+                want.resize(24 - 7, NOP);
+                let words = br_block(&opts, delta).0;
+                assert_eq!(words[7..24], want[..], "{delta:#x}");
+            }
         }
     }
 }

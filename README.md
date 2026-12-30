@@ -38,14 +38,14 @@ Or download the latest `.ipa` directly from [Releases](https://github.com/Absent
 
 * **iPhone or iPad on iOS 26+** with an **A14 chip or newer** (Metal 4). Devices with 6 GB+ RAM and A17+ GPUs (native BC textures) give the best results.
 * **SideStore / AltStore** (or any signer preserving the `increased-memory-limit` entitlement).
-* **Experimental (v0.2.7)**: compatibility varies from game to game.
+* **Experimental (v0.2.8)**: compatibility varies from game to game.
 
 ## Build from source
 
 Requires macOS with Xcode 27 (Xcode 26.6 does not compile the app), Rust (`aarch64-apple-ios`), .NET 9 SDK, `cmake`, `xcodegen`, `ldid` and Python 3 (`brew install cmake ldid xcodegen`).
 
 ```bash
-./scripts/fetch-deps.sh device --app-only   # pinned third-party deps (zsign, OpenSSL, zstd, SPIRV-Cross, glslang)
+./scripts/fetch-deps.sh device --app-only   # pinned third-party deps (zsign, OpenSSL, SPIRV-Cross, glslang)
 ./scripts/fetch-engine-inputs.sh            # the prebuilt engine half of the app (host, shader bridge, game tables, fonts), checked by sha256
 export IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine
 ./scripts/package-ipa.sh device             # builds, signs ad hoc and verifies the .ipa in dist/
@@ -56,6 +56,6 @@ If the engine archive is not published for this version, build that half yoursel
 ## Credits & License
 
 Built on [nxnative](https://github.com/seedds/nxnative) (MIT), [NX2Apple](https://github.com/LNPANDY/NX2Apple) (MIT), Ryujinx's shader translator, SPIRV-Cross, glslang, zsign, OpenSSL and zstd — see [NOTICE.md](NOTICE.md).  
-iBuilderNX is licensed under the [MIT License](LICENSE). Contributions welcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
+iBuilderNX is licensed under the [GNU GPL v3 or later](LICENSE) (MIT up to 0.2.7). Contributions welcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 <sub>"Nintendo" and "Switch" are trademarks of Nintendo.</sub>

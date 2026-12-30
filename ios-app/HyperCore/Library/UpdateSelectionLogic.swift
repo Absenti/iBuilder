@@ -77,6 +77,14 @@ enum UpdateSelectionLogic {
         candidates.sorted(by: isNewer).first
     }
 
+    /// What a build takes when the game's own file holds an update too (a SuperXCI, a SuperNSP): the file's (`container`) when it is newer than every separate one, else the separate one.  With no
+    /// separate update there is nothing to choose: the build finds the file's by itself.  An unknown version of either says nothing, and the separate file, which the player added, wins.
+    static func withEmbedded(separate: Candidate?, container: Candidate?) -> Candidate? {
+        guard let separate, let container else { return separate }
+        let inside = effectiveRawVersion(container), beside = effectiveRawVersion(separate)
+        return inside > 0 && beside > 0 && inside > beside ? container : separate
+    }
+
     /// Formats `content=` for `gameapp.config` (and the `gameapp.framework` stamp):
     /// records both the update file and attached DLC files so content changes are visible in the stamp.
     static func contentSignature(update: URL?, dlcs: [URL]) -> String {
@@ -123,12 +131,10 @@ enum UpdateSelectionLogic {
             var size: Int64?
             var mtime: Int64?
             var version: UInt32 = 0
-            for raw in text.split(whereSeparator: \.isNewline) {
-                let line = raw.trimmingCharacters(in: .whitespaces)
+            for line in text.split(whereSeparator: \.isNewline) {
                 guard let eq = line.firstIndex(of: "=") else { continue }
-                let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-                let v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                switch k {
+                let v = String(line[line.index(after: eq)...])   // as `encode` wrote it: the name of a file may start with a space
+                switch line[..<eq] {
                 case "file": if !v.isEmpty { file = v }
                 case "size": size = Int64(v)
                 case "mtime": mtime = Int64(v)
@@ -152,6 +158,9 @@ enum UpdateSelectionLogic {
             guard let currentUpdate else { return false }
             guard let stampText else { return true }
             if let rec = parse(stampText) {
+                // the build holds a newer one (its own file's: `withEmbedded`): an older file beside it is no « Mise à jour »
+                let offered = effectiveRawVersion(currentUpdate)
+                if rec.version > 0 && offered > 0 && offered < rec.version { return false }
                 if rec.file.caseInsensitiveCompare(currentUpdate.name) != .orderedSame { return true }
                 if rec.size != currentUpdate.size { return true }
                 let curVer = effectiveRawVersion(currentUpdate)
@@ -189,6 +198,53 @@ enum UpdateSelectionLogic {
             let mod = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
             return needsRebuild(stampText: text, stampModifiedAt: mod, currentUpdate: currentUpdate)
         }
+
+        /// The update file `old` was converted into `file` (« U.nsz » into « U [blocs].nsz »): a stamp that names it names the new one, at the same version.
+        static func repoint(gameDir: URL, from old: String, to file: URL) {
+            guard let text = try? String(contentsOf: stampURL(gameDir: gameDir), encoding: .utf8), let rec = parse(text),
+                  rec.file.caseInsensitiveCompare(old) == .orderedSame,
+                  let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]), let size = vals.fileSize else { return }
+            record(gameDir: gameDir, update: Candidate(path: file.path, name: file.lastPathComponent, metaVersion: rec.version > 0 ? rec.version : nil,
+                                                       size: Int64(size), modifiedAt: vals.contentModificationDate))
+        }
+    }
+
+    /// `dlc.used`, beside `update.used`: the DLC files the last successful build was given.  A DLC enters a game only when it is built, and one added since (from a
+    /// source, or put in « games ») showed « 1 DLC » on the card while the game ran without it.
+    enum BuiltDLCStamp {
+        static func url(gameDir: URL) -> URL { gameDir.appendingPathComponent("dlc.used") }
+
+        /// The file names of `gameapp.config`'s `nsp_dlc=` row, what stage 1 was given.
+        static func names(inConfig text: String) -> [String] {
+            guard let row = text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("nsp_dlc=") }) else { return [] }
+            return row.dropFirst("nsp_dlc=".count).split(separator: "|").map { (String($0) as NSString).lastPathComponent }.filter { !$0.isEmpty }
+        }
+
+        static func record(gameDir: URL, names: [String]) {
+            try? FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+            try? Set(names).sorted().map { $0 + "\n" }.joined().write(to: url(gameDir: gameDir), atomically: true, encoding: .utf8)
+        }
+
+        /// One of `offered` was not given to the build that wrote `note`.
+        static func hasNew(_ note: String, offered: [String]) -> Bool {
+            let taken = Set(note.split(whereSeparator: \.isNewline).map { $0.lowercased() })
+            return offered.contains { !taken.contains($0.lowercased()) }
+        }
+
+        /// As the update's: the DLC file `old` is now called `new`.
+        static func repoint(gameDir: URL, from old: String, to new: String) {
+            guard let names = (try? String(contentsOf: url(gameDir: gameDir), encoding: .utf8))?.split(whereSeparator: \.isNewline).map(String.init),
+                  names.contains(where: { $0.caseInsensitiveCompare(old) == .orderedSame }) else { return }
+            record(gameDir: gameDir, names: names.map { $0.caseInsensitiveCompare(old) == .orderedSame ? new : $0 })
+        }
+    }
+
+    /// `old` was converted into `file`: the notes of the games built with it follow.
+    static func repointBuiltStamps(in gamesDir: URL, from old: String, to file: URL) {
+        for dir in (try? FileManager.default.contentsOfDirectory(at: gamesDir, includingPropertiesForKeys: nil)) ?? [] {
+            BuiltUpdateStamp.repoint(gameDir: dir, from: old, to: file)
+            BuiltDLCStamp.repoint(gameDir: dir, from: old, to: file.lastPathComponent)
+        }
     }
 
     /// « Mise à jour recommandée »: the base game is there without its update while its profile knows a newer version. A recommendation only: the
@@ -204,25 +260,68 @@ enum UpdateSelectionLogic {
     /// - `fileHasUpdate`: the game's own file carries an update (a merged XCI); nil when it could not be read. Unknown is never taken for « none »:
     ///   only a build the profile names as its base then recommends anything.
     /// - `sourceHasUpdate`: a NAS source holds an update of this game.
+    private static func dottedLabel(_ label: String) -> [Int] {
+        let trimmed = label.trimmingCharacters(in: .whitespaces)
+        let stripped = (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) ? trimmed.dropFirst() : trimmed[...]
+        guard stripped.contains(".") else { return [] }
+        let parts = stripped.split(separator: ".")
+        var nums: [Int] = []
+        nums.reserveCapacity(parts.count)
+        for p in parts {
+            guard let n = Int(p) else { return [] }
+            nums.append(n)
+        }
+        return nums
+    }
+
+    private static func compareBuildVersion(_ a: (raw: UInt32, label: String), _ b: (raw: UInt32, label: String)) -> Int {
+        let da = dottedLabel(a.label), db = dottedLabel(b.label)
+        if !da.isEmpty && !db.isEmpty {
+            let cmp = compareDotted(da, db)
+            if cmp != 0 { return cmp }
+        }
+        if a.raw != b.raw { return a.raw < b.raw ? -1 : 1 }
+        return 0
+    }
+
     static func recommendation(gameTsv: String?, buildIds: [String], hasUpdate: Bool, fileHasUpdate: Bool?, sourceHasUpdate: Bool) -> Recommendation? {
         guard !hasUpdate, fileHasUpdate != true else { return nil }
         let ids = buildIds.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
         var newest: (raw: UInt32, label: String)?
-        var runs: UInt32?
+        var oldest: (raw: UInt32, label: String)?
+        var runs: (raw: UInt32, label: String)?
         for line in (gameTsv ?? "").split(whereSeparator: \.isNewline) where line.hasPrefix("build\t") {
             let row = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
             let cols = row.split(separator: "\t", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
             guard cols.count >= 3, cols[1].hasPrefix("v"), let raw = UInt32(cols[1].dropFirst()) else { continue }
-            if raw >= (newest?.raw ?? 0) { newest = (raw, cols[2]) }
+            let entry = (raw: raw, label: cols[2])
+            if let cur = newest {
+                if compareBuildVersion(entry, cur) >= 0 { newest = entry }
+            } else {
+                newest = entry
+            }
+            if let cur = oldest {
+                if compareBuildVersion(entry, cur) < 0 { oldest = entry }
+            } else {
+                oldest = entry
+            }
             let mains = cols.dropFirst(3).flatMap { $0.split(separator: " ") }.filter { $0.hasPrefix("main=") }.map { $0.dropFirst(5).lowercased() }
-            if mains.contains(where: { m in !m.isEmpty && ids.contains { $0.hasPrefix(m) || m.hasPrefix($0) } }) { runs = max(runs ?? 0, raw) }
+            if mains.contains(where: { m in !m.isEmpty && ids.contains { $0.hasPrefix(m) || m.hasPrefix($0) } }) {
+                if let cur = runs {
+                    if compareBuildVersion(entry, cur) > 0 { runs = entry }
+                } else {
+                    runs = entry
+                }
+            }
         }
         if let runs {
-            guard runs == 0 else { return nil }   // an updated build the profile knows, whatever files are left
+            // an updated build the profile knows, or a build whose displayed version is at least newest (e.g. a v0 merged NUP like Ocarina 1.1.3)
+            guard runs.raw == 0, let newest, compareBuildVersion(runs, newest) < 0 else { return nil }
         } else if fileHasUpdate == nil {
             return nil
         }
-        if let newest, newest.raw > 0 {
+        let hasNewerBuild = newest.map { n in n.raw > 0 || (oldest.map { compareBuildVersion($0, n) < 0 } ?? false) } ?? false
+        if let newest, hasNewerBuild {
             // a label such as `v131072` is not a version a player can look for
             return Recommendation(version: newest.label.contains(".") ? newest.label : nil)
         }

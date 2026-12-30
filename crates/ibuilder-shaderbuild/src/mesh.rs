@@ -135,7 +135,8 @@ fn mesh_one(stored: &HashMap<String, Arc<Stored>>, vk: &str, gk: &str) -> One {
             .and_then(|r| r.ok())
     };
     let (vs, gs, gj) = (
-        read(vk, format!("{vk}_b.metal")).or_else(|| read(vk, format!("{vk}_b.meshsrc"))),
+        // the vertex shader's own source first: its `_b.metal` may be the unit, whose added entry points the composition cannot take
+        read(vk, format!("{vk}_b.meshsrc")).or_else(|| read(vk, format!("{vk}_b.metal"))),
         read(gk, format!("{gk}_bl3.metal")),
         read(gk, format!("{gk}_bl3.json")),
     );

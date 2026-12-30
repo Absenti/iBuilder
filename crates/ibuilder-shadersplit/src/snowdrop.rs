@@ -536,29 +536,7 @@ pub fn scan(cx: &Ctx<'_>, job: &SnowdropJob) -> Result<FileResult, String> {
         let found = extract_shaders(cx, &src, &job.file.rel, &job.items)?;
         finish(cx, &job.file.rel, found, std::iter::empty(), Trees::new())
     })();
-    match r {
-        Ok(res) => Ok(res),
-        Err(Failure::Unsupported(m)) => Err(m),
-        Err(e) => {
-            let rel = job.file.rel.clone();
-            let msg = e.to_string();
-            let why = if msg
-                .trim_start_matches('/')
-                .starts_with(rel.trim_start_matches('/'))
-            {
-                msg
-            } else {
-                format!("{rel}: {msg}")
-            };
-            cx.print(&format!("[RED] {why} (its shaders are left out)"));
-            Ok(FileResult {
-                rel,
-                uniq: vec![],
-                pairs: vec![],
-                extra: crate::scan_types::Extra::Unreadable { why, count: 1 },
-            })
-        }
-    }
+    crate::falcom::left_out(cx, &job.file.rel, r)
 }
 
 #[cfg(test)]

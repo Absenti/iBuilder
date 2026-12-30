@@ -134,7 +134,7 @@ fn a_full_chain_writes_every_stages_output_and_records_the_build() {
         "{}/DmGameProbe.framework/DmGameProbe\n",
         docs.display()
     )));
-    // the player starts the game: the chain did not (boot_after_build=0), and the marker is cleared
+    // the player starts the game: the chain did not, and the marker is cleared
     assert_eq!(c.boot.requests.lock().unwrap().len(), 0);
     assert!(!docs.join("gameapp.running").exists());
     assert!(c.fx.log.contains("stage 5 not started"));
@@ -329,7 +329,7 @@ fn a_failed_rewrite_stops_the_chain_and_a_failed_assembly_does_not() {
     );
 
     // the signer refuses (rc 12: no certificate in the Keychain): stage 4 fails; the chain says which, and returns 5 (it returned 0, as Python did, and the app said "Built: ready to play.")
-    let mut c = chain_fixture("boot_after_build=1\n");
+    let mut c = chain_fixture("");
     c.fx.ctx.adapters.signer = Arc::new(MockSigner { rc: 12 });
     let rep = run_chain(&mut c.fx.ctx);
     assert_eq!(rep.rc, RC_NO_FRAMEWORK, "{:?}", c.fx.log.lines());
@@ -372,8 +372,10 @@ fn a_failed_rewrite_stops_the_chain_and_a_failed_assembly_does_not() {
 
 #[test]
 fn a_failed_shader_stage_does_not_stop_the_chain_but_is_reported_as_a_failure() {
-    // review r3 §3.1: a translation that fails leaves the game with no library; the chain goes on (the assembly still runs) but the run is not "ok"
+    // G2-06-1: a failed stage 3 skips assembling/signing an unplayable framework, clears running(), and returns RC_NO_SHADER_LIBRARY
     let mut c = chain_fixture("");
+    c.fx.ctx.boot_enabled = true;
+    write(c.fx.ctx.docs.running(), "running\n");
     c.fx.ctx.adapters.shaders = Some(Arc::new(MockShaders {
         shaders: 5,
         fail_build: true,
@@ -391,8 +393,8 @@ fn a_failed_shader_stage_does_not_stop_the_chain_but_is_reported_as_a_failure() 
         rep.status
     );
     assert_eq!(
-        rep.status["assemble"], "ok",
-        "a failed stage 3 does not stop the chain"
+        rep.status["assemble"], "none (no shader library)",
+        "a failed stage 3 must skip stage 4 assembly"
     );
     assert_eq!(rep.result, "failed (shaders)");
     assert!(
@@ -409,13 +411,13 @@ fn a_failed_shader_stage_does_not_stop_the_chain_but_is_reported_as_a_failure() 
         "ExeFS is kept when the shaders are not there (the boot builds them from it)"
     );
     assert!(
-        c.fx.p("DmGameProbe.framework/DmGameProbe").is_file()
+        !c.fx.p("DmGameProbe.framework/DmGameProbe").exists()
             && !c.fx.p("gameapp.framework").exists(),
-        "assembled, but not stamped: the app must not read the game as ready"
+        "stage 4 must not assemble or stamp a framework without a shader library"
     );
     assert!(
-        c.fx.log
-            .contains("framework stamp: NOT written: stage 3 could not build the shader library")
+        !c.fx.ctx.docs.running().exists(),
+        "running() marker must be cleared even when stage 4 is skipped"
     );
 }
 
@@ -531,6 +533,75 @@ fn a_pack_that_cannot_be_installed_is_a_failure_and_leaves_no_part_folder() {
     );
 }
 
+/// The mock backend, recording the cuts of a cache left on the drive; `lose`: the build's image is not there, so the pack cannot be installed.
+struct Cuts {
+    mock: MockShaders,
+    lose: bool,
+    cuts: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+impl ShaderBackend for Cuts {
+    fn split_version(&self) -> String {
+        self.mock.split_version()
+    }
+    fn split(
+        &self,
+        req: &SplitRequest<'_>,
+        log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::error::Result<SplitResult> {
+        self.mock.split(req, log)
+    }
+    fn build(
+        &self,
+        req: &BuildRequest<'_>,
+        progress: &mut dyn FnMut(&str),
+    ) -> ibuilder_pipeline::error::Result<std::path::PathBuf> {
+        let img = self.mock.build(req, progress)?;
+        if self.lose {
+            fs::remove_file(&img)?;
+        }
+        Ok(img)
+    }
+    fn compact_left_cache(&self, cas: &std::path::Path, _chain: &str) {
+        self.cuts.lock().unwrap().push(cas.to_path_buf());
+    }
+    fn live_translate(
+        &self,
+        req: &LiveRequest<'_>,
+        log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::error::Result<LiveResult> {
+        self.mock.live_translate(req, log)
+    }
+}
+
+#[test]
+fn a_cache_that_stays_after_a_build_that_did_not_cut_it_is_cut_then() {
+    // (cfg, the pack is lost, another game's build is paused, cuts asked for)
+    for (cfg, lose, paused, want) in [
+        ("", false, false, 0),                     // removed: never cut
+        ("", true, false, 1),                      // the install fails: the cache stays
+        ("", false, true, 1),                      // kept for the other paused build
+        ("shader_cache_keep=1\n", true, false, 0), // a kept cache is cut by the build itself
+    ] {
+        let mut c = chain_fixture(cfg);
+        if paused {
+            write(c.fx.p("shaders/0100AAAA00000000.work/resume.json"), "{}");
+        }
+        let b = Arc::new(Cuts {
+            mock: MockShaders {
+                shaders: 5,
+                ..Default::default()
+            },
+            lose,
+            cuts: Default::default(),
+        });
+        c.fx.ctx.adapters.shaders = Some(b.clone());
+        let rep = run_chain(&mut c.fx.ctx);
+        assert_eq!(rep.rc == RC_OK, !lose, "{:?}", rep.status);
+        let cuts = b.cuts.lock().unwrap();
+        assert_eq!(cuts.len(), want, "{cfg:?} lose={lose} paused={paused}");
+    }
+}
+
 #[test]
 fn a_game_whose_split_finds_no_shader_is_none_and_the_run_is_ok() {
     // `none (...)` is kept for the honest case: the split read the game and found nothing to translate
@@ -551,11 +622,32 @@ fn a_game_whose_split_finds_no_shader_is_none_and_the_run_is_ok() {
 }
 
 #[test]
-fn the_boot_after_build_goes_in_process_or_is_handed_to_the_next_launch() {
-    // boot_after_build=1 with room: the guest is booted in this process, the marker cleared when it comes back
-    let mut c = chain_fixture("boot_after_build=1\nboot_seconds=45\n");
+fn a_boot_only_launch_boots_without_rerunning_stages() {
+    let mut c = chain_fixture("boot_seconds=45\n");
     let rep = run_chain(&mut c.fx.ctx);
     assert!(rep.all_ok(), "{:?}", c.fx.log.lines());
+    assert_eq!(c.boot.requests.lock().unwrap().len(), 0);
+    assert!(!c.fx.p("gameapp.running").exists());
+    // the NEXT launch (`gameapp.boot-only`) boots it without running a stage of the chain
+    let calls = c.rw.calls.lock().unwrap().len();
+    write(c.fx.p("gameapp.boot-only"), "boot\n");
+    write(c.fx.p("gameapp.running"), "marker\nbootonly=1\n");
+    let mut ctx = ibuilder_pipeline::Ctx::builder(c.fx.docs())
+        .env(c.fx.env.clone())
+        .log(c.fx.log.clone())
+        .mem(c.fx.mem.clone())
+        .adapters(c.fx.ctx.adapters.clone())
+        .boot_enabled(true)
+        .build();
+    let p = c.fx.p("gameapp.config");
+    load_config(&mut ctx, Some(&p));
+    let rep2 = run_chain(&mut ctx);
+    assert_eq!(rep2.rc, 0, "{:?}", c.fx.log.lines());
+    assert_eq!(
+        c.rw.calls.lock().unwrap().len(),
+        calls,
+        "boot-only runs no stage"
+    );
     assert_eq!(c.boot.requests.lock().unwrap().len(), 1);
     let r = c.boot.requests.lock().unwrap()[0].clone();
     assert!(
@@ -569,6 +661,7 @@ fn the_boot_after_build_goes_in_process_or_is_handed_to_the_next_launch() {
         c.fx.log
             .contains("the boot came back: interrupted-run marker cleared")
     );
+    assert!(!c.fx.p("gameapp.running").exists());
     assert_eq!(
         fs::read_to_string(c.fx.p("gameapp.stage")).unwrap().trim(),
         format!("stage 5/5: {}", ibuilder_pipeline::boot::BOOT_STAGE_TEXT)
@@ -577,54 +670,18 @@ fn the_boot_after_build_goes_in_process_or_is_handed_to_the_next_launch() {
         c.fx.env.get("DM_SAVE").is_some(),
         "the save folder the engine aborts without"
     );
-
-    // a device ceiling below the floor: the request for a fresh launch is written instead (trap 28)
-    let mut c = chain_fixture("boot_after_build=1\n");
-    c.fx.mem.set_available(1095 * MIB);
-    let rep = run_chain(&mut c.fx.ctx);
-    assert!(rep.rc == RC_OK || rep.rc == RESTART_RC);
-    if rep.rc == RC_OK {
-        assert_eq!(c.boot.requests.lock().unwrap().len(), 0);
-        let req = fs::read_to_string(c.fx.p("gameapp.boot-only")).unwrap();
-        assert!(
-            req.contains("in-process boot refused: 1095 MiB available < 2500 MiB"),
-            "{req}"
-        );
-        assert!(c.fx.log.contains("boot NOT STARTED IN THIS PROCESS"));
-        assert!(!c.fx.p("gameapp.running").exists());
-        // and the NEXT launch boots it without running a stage of the chain
-        c.fx.mem.set_available(3300 * MIB);
-        let calls = c.rw.calls.lock().unwrap().len();
-        let mut ctx = ibuilder_pipeline::Ctx::builder(c.fx.docs())
-            .env(c.fx.env.clone())
-            .log(c.fx.log.clone())
-            .mem(c.fx.mem.clone())
-            .adapters(c.fx.ctx.adapters.clone())
-            .boot_enabled(true)
-            .build();
-        let p = c.fx.p("gameapp.config");
-        load_config(&mut ctx, Some(&p));
-        let rep2 = run_chain(&mut ctx);
-        assert_eq!(rep2.rc, 0);
-        assert_eq!(
-            c.rw.calls.lock().unwrap().len(),
-            calls,
-            "boot-only runs no stage"
-        );
-        assert_eq!(c.boot.requests.lock().unwrap().len(), 1);
-        assert!(
-            !c.fx.p("gameapp.boot-only").exists(),
-            "consumed when the boot came back"
-        );
-        assert_eq!(
-            fs::read_to_string(c.fx.p("build_times.tsv"))
-                .unwrap()
-                .lines()
-                .count(),
-            2,
-            "a boot-only launch records no row"
-        );
-    }
+    assert!(
+        !c.fx.p("gameapp.boot-only").exists(),
+        "consumed when the boot came back"
+    );
+    assert_eq!(
+        fs::read_to_string(c.fx.p("build_times.tsv"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "a boot-only launch records no row"
+    );
 }
 
 #[test]
@@ -680,6 +737,22 @@ fn a_continued_build_adds_to_the_killed_ones_timings() {
         cols[9].parse::<f64>().unwrap() >= 120.0,
         "the earlier run's rewrite seconds are in the row: {cols:?}"
     );
+}
+
+/// A boot-only launch (another game is played while this build waits) builds nothing, so it leaves the note the waiting build is continued with.
+#[test]
+fn a_boot_only_launch_leaves_the_continue_note() {
+    let mut c = chain_fixture("");
+    let note = "game=Grizzy.nsp\nstage=3\nwhy=memory between the rewrite and the shaders\n";
+    for name in ["gameapp.continue", "gameapp.continue.run"] {
+        write(c.fx.p(name), note);
+    }
+    write(c.fx.p("gameapp.boot-only"), "boot the framework\n");
+    run_chain(&mut c.fx.ctx);
+    assert!(c.fx.log.contains("stage 5 only"), "{:?}", c.fx.log.lines());
+    for name in ["gameapp.continue", "gameapp.continue.run"] {
+        assert_eq!(fs::read_to_string(c.fx.p(name)).unwrap(), note, "{name}");
+    }
 }
 
 /// A Switch 2 reader that counts its calls and always fails: the test proves it was or was not asked.
@@ -826,8 +899,7 @@ fn a_placeholder_is_an_empty_file_not_a_missing_one() {
 
 #[test]
 fn a_build_with_no_shader_library_is_not_booted_here_nor_handed_to_the_next_launch() {
-    // with boot_after_build=1 the chain booted the guest with no library (it draws nothing) while the app read "Ready"
-    let mut c = chain_fixture("boot_after_build=1\nboot_seconds=45\n");
+    let mut c = chain_fixture("boot_seconds=45\n");
     c.fx.ctx.adapters.shaders = Some(Arc::new(MockShaders {
         shaders: 5,
         fail_build: true,
@@ -837,8 +909,8 @@ fn a_build_with_no_shader_library_is_not_booted_here_nor_handed_to_the_next_laun
     assert_eq!(rep.rc, RC_NO_SHADER_LIBRARY, "{:?}", c.fx.log.lines());
     assert_eq!(rep.result, "failed (shaders)");
     assert_eq!(
-        rep.status["assemble"], "ok",
-        "the chain still went on to the assembly"
+        rep.status["assemble"], "none (no shader library)",
+        "G2-06-1: stage 4 is skipped when stage 3 fails"
     );
     assert_eq!(
         c.boot.requests.lock().unwrap().len(),
@@ -863,8 +935,8 @@ fn a_build_with_no_shader_library_is_not_booted_here_nor_handed_to_the_next_laun
         !c.fx.p("gameapp.framework").exists(),
         "no stamp: the app reads the game as not built"
     );
-    // `none (...)` is not a failure: a game with nothing to build is booted as before
-    let mut c = chain_fixture("boot_after_build=1\nboot_seconds=45\nshader_build=0\n");
+    // `none (...)` is not a failure: a game with nothing to build is stamped and boots via boot-only
+    let mut c = chain_fixture("boot_seconds=45\nshader_build=0\n");
     let rep = run_chain(&mut c.fx.ctx);
     assert_eq!(rep.rc, RC_OK, "{:?}", rep.status);
     assert!(
@@ -872,8 +944,10 @@ fn a_build_with_no_shader_library_is_not_booted_here_nor_handed_to_the_next_laun
         "{:?}",
         rep.status
     );
-    assert_eq!(c.boot.requests.lock().unwrap().len(), 1);
     assert!(c.fx.p("gameapp.framework").exists());
+    write(c.fx.p("gameapp.boot-only"), "boot\n");
+    assert_eq!(ibuilder_pipeline::boot::boot_only(&mut c.fx.ctx), 0);
+    assert_eq!(c.boot.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1037,7 +1111,7 @@ fn the_timings_row_and_the_game_icon_do_not_use_a_fixed_temporary_name() {
 
 #[test]
 fn a_build_that_fails_at_stage_4_and_at_stage_3_returns_no_framework() {
-    // review r4 follow-up: 5 wins over 4 (the game has neither a framework nor a library); the status names both
+    // G2-06-1: when stage 3 fails, stage 4 is skipped so the run reports RC_NO_SHADER_LIBRARY (4)
     let mut c = chain_fixture("");
     c.fx.ctx.adapters.signer = Arc::new(MockSigner { rc: 12 });
     c.fx.ctx.adapters.shaders = Some(Arc::new(MockShaders {
@@ -1046,8 +1120,9 @@ fn a_build_that_fails_at_stage_4_and_at_stage_3_returns_no_framework() {
         ..Default::default()
     }));
     let rep = run_chain(&mut c.fx.ctx);
-    assert_eq!(rep.rc, RC_NO_FRAMEWORK, "{:?}", rep.status);
-    assert_eq!(rep.result, "failed (assemble, shaders)");
+    assert_eq!(rep.rc, RC_NO_SHADER_LIBRARY, "{:?}", rep.status);
+    assert_eq!(rep.result, "failed (shaders)");
+    assert_eq!(rep.status["assemble"], "none (no shader library)");
     assert!(rep.status["shaders"].starts_with("failed (no library: "));
     assert!(!rep.all_ok());
     assert!(!c.fx.p("gameapp.framework").exists());
@@ -1085,7 +1160,7 @@ fn the_ad_hoc_fallback_is_for_no_identity_only() {
 #[test]
 fn no_identity_signs_ad_hoc_stamps_export_only_and_boots_nothing() {
     for rc in [10, 12, 13] {
-        let mut c = chain_fixture("boot_after_build=1\nboot_seconds=45\n");
+        let mut c = chain_fixture("boot_seconds=45\n");
         let signer = Arc::new(MockAdhocSigner {
             rc,
             ..Default::default()
@@ -1217,16 +1292,20 @@ fn a_boot_only_launch_refuses_an_export_only_framework() {
 
 #[test]
 fn a_gpu_without_bc_boots_with_tex_bc_cpu_and_a_gpu_with_them_is_unchanged() {
-    use ibuilder_pipeline::boot::{BC_CPU_ENV, BC_CPU_LINE};
-    let mut with = chain_fixture("boot_after_build=1\nboot_seconds=45\n");
-    assert!(run_chain(&mut with.fx.ctx).all_ok());
-    assert_eq!(with.boot.requests.lock().unwrap().len(), 1);
+    use ibuilder_pipeline::boot::{BC_CPU_ENV, BC_CPU_LINE, boot_only};
+    let boot_after = |c: &mut Chain| {
+        assert!(run_chain(&mut c.fx.ctx).all_ok());
+        write(c.fx.p("gameapp.boot-only"), "boot\n");
+        assert_eq!(boot_only(&mut c.fx.ctx), 0, "{:?}", c.fx.log.lines());
+        assert_eq!(c.boot.requests.lock().unwrap().len(), 1);
+    };
+    let mut with = chain_fixture("boot_seconds=45\n");
+    boot_after(&mut with);
     assert_eq!(with.fx.env.get(BC_CPU_ENV), None, "a BC GPU: no switch");
     assert!(!with.fx.log.contains(BC_CPU_LINE));
-    let mut without = chain_fixture("boot_after_build=1\nboot_seconds=45\n");
+    let mut without = chain_fixture("boot_seconds=45\n");
     without.fx.ctx.gpu_without_bc = true;
-    assert!(run_chain(&mut without.fx.ctx).all_ok());
-    assert_eq!(without.boot.requests.lock().unwrap().len(), 1);
+    boot_after(&mut without);
     assert_eq!(without.fx.env.get(BC_CPU_ENV).as_deref(), Some("1"));
     assert_eq!(
         without
@@ -1245,10 +1324,10 @@ fn a_gpu_without_bc_boots_with_tex_bc_cpu_and_a_gpu_with_them_is_unchanged() {
         "the profile is the same: the switch is the boot's environment only"
     );
     // a 0 from env.txt (or anything else) cannot stop it: the host would stop at the first BC texture
-    let mut forced = chain_fixture("boot_after_build=1\nboot_seconds=45\n");
+    let mut forced = chain_fixture("boot_seconds=45\n");
     forced.fx.env.set(BC_CPU_ENV, "0");
     forced.fx.ctx.gpu_without_bc = true;
-    assert!(run_chain(&mut forced.fx.ctx).all_ok());
+    boot_after(&mut forced);
     assert_eq!(forced.fx.env.get(BC_CPU_ENV).as_deref(), Some("1"));
 }
 

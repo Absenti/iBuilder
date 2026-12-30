@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use hc_core::nacp::display_title_from_path as nacp_title;
 use ibuilder_pipeline::adapters::LauncherBase;
 use ibuilder_pipeline::chain::{load_config, run_chain};
 use ibuilder_pipeline::env::Env;
@@ -1204,6 +1205,14 @@ fn the_stamp_records_the_framework_id_beside_the_build() {
         "{text}"
     );
     assert!(fx.log.contains("framework_id=0123456789abcdef"));
+    assert!(!text.contains("shader_lib_pack"), "{text}");
+    fx.cfg(&format!(
+        "app_build={BUILD}\ngame=Grizzy.nsp\nshader_lib_pack=1"
+    ));
+    write_framework_stamp(&fx.ctx);
+    let stamp = fs::read_to_string(fx.p("gameapp.framework")).unwrap();
+    let read = ibuilder_pipeline::state::parse_framework_stamp(Some(&stamp)).unwrap();
+    assert!(read.reads_packed_library, "{stamp}");
     fx.cfg(&format!("app_build={BUILD}\ngame=Grizzy.nsp"));
     write_framework_stamp(&fx.ctx);
     assert!(
@@ -1371,7 +1380,6 @@ impl LauncherBase for Rows {
         _m: &Path,
         _c: &Path,
         _g: &str,
-        _d: Option<&Path>,
     ) -> ibuilder_pipeline::Result<serde_json::Value> {
         let t = |env: &str, default: &str| serde_json::json!({"env": env, "kind": "toggle", "section": "Game", "label": env, "note": "", "default": default, "on": "1", "off": "0"});
         let mut d = settings_doc(tid);
@@ -1579,6 +1587,24 @@ fn a_launcher_toggle_or_range_takes_only_its_values() {
 }
 
 #[test]
+fn the_game_quality_reaches_only_a_game_that_offers_it() {
+    // « Qualité du jeu »: the engine's catalogue offers DM_GAME_QUALITY when the rewriter found the settings (fixups:GAME_QUALITY). Another game keeps its values even with the row
+    // in its settings.tsv (a profile applied to several games)
+    let (fx, _doc, out) = launcher_fixture();
+    let rows = fx.p("games/0100B8E016F76000/settings.tsv");
+    write(&rows, "DM_GAME_QUALITY\t2\n");
+    fs::write(&out, r#"{"settings":[]}"#).unwrap();
+    assert!(apply_game_settings(&fx.ctx).is_empty());
+    let offered = r#"{"settings":[{"env":"DM_GAME_QUALITY","kind":"choice","options":[["0","Switch"],["1","High"],["2","Maximum"]],"default":"0"}]}"#;
+    fs::write(&out, offered).unwrap();
+    let got = apply_game_settings(&fx.ctx);
+    assert_eq!(got.get("DM_GAME_QUALITY").map(String::as_str), Some("2"));
+    fx.env.remove("DM_GAME_QUALITY");
+    write(&rows, "DM_GAME_QUALITY\t3\n");
+    assert!(apply_game_settings(&fx.ctx).is_empty());
+}
+
+#[test]
 fn the_games_graphics_api() {
     // py: "the game gfx API: vulkan without nvnBootstrapLoader, nvn when unreadable"
     let fx = Fx::new();
@@ -1725,6 +1751,26 @@ fn nacp_with(titles: &[(usize, &str)]) -> Vec<u8> {
     b
 }
 
+fn nacp_compressed(titles: &[(usize, &str)], set_flag: bool) -> Vec<u8> {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+    let mut table = vec![0u8; 0x6000];
+    for (i, t) in titles {
+        table[i * 0x300..i * 0x300 + t.len()].copy_from_slice(t.as_bytes());
+    }
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&table).unwrap();
+    let z = enc.finish().unwrap();
+    assert!(z.len() <= 0x2FFE);
+    let mut b = vec![0u8; 0x4000];
+    b[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
+    b[2..2 + z.len()].copy_from_slice(&z);
+    if set_flag {
+        b[0x3215] = 1;
+    }
+    b
+}
+
 #[test]
 fn the_nacp_title_is_american_english_else_the_first_language_that_has_one() {
     let d = ibuilder_pipeline::testutil::TempDir::new("nacp-title");
@@ -1742,6 +1788,227 @@ fn the_nacp_title_is_american_english_else_the_first_language_that_has_one() {
     fs::write(&p, b"short").unwrap();
     assert_eq!(nacp_title(&p), None);
     assert_eq!(nacp_title(&d.join("missing")), None);
+}
+
+#[test]
+fn nacp_title_decodes_format1_compressed_and_rejects_corrupt_or_invalid_utf8() {
+    let d = ibuilder_pipeline::testutil::TempDir::new("nacp-title-compressed");
+    let p = d.join("control.nacp");
+    let entries = [
+        (0, "Sample Adventure: Echoes of the Valley"),
+        (2, "サンプルアドベンチャー 谷の響き"),
+        (13, "範例冒險：山谷迴響"),
+        (14, "范例冒险：山谷回响"),
+        (16, "Przykładowa Przygoda"),
+    ];
+    for set_flag in [true, false] {
+        fs::write(&p, nacp_compressed(&entries, set_flag)).unwrap();
+        assert_eq!(
+            nacp_title(&p).as_deref(),
+            Some("Sample Adventure: Echoes of the Valley"),
+            "set_flag={set_flag}"
+        );
+    }
+    // Corrupt Format1 flagged as compressed fails closed (no U+FFFD garbage).
+    let mut bad = vec![0u8; 0x4000];
+    let garbage = b"Not deflated \xff\xfe\x80\x81\x99garbage!!!!";
+    bad[0..2].copy_from_slice(&(garbage.len() as u16).to_le_bytes());
+    bad[2..2 + garbage.len()].copy_from_slice(garbage);
+    bad[0x3215] = 1;
+    fs::write(&p, &bad).unwrap();
+    assert_eq!(nacp_title(&p), None);
+
+    // Invalid UTF-8 and literal U+FFFD in earlier entries fall back to later valid entries.
+    let mut mixed = vec![0u8; 0x4000];
+    mixed[0..4].copy_from_slice(b"\xff\xfe\x80\x81");
+    let rep = "Bad \u{FFFD} Name";
+    mixed[0x300..0x300 + rep.len()].copy_from_slice(rep.as_bytes());
+    let ok = "Valid Entry";
+    mixed[0x600..0x600 + ok.len()].copy_from_slice(ok.as_bytes());
+    fs::write(&p, &mixed).unwrap();
+    assert_eq!(nacp_title(&p).as_deref(), Some("Valid Entry"));
+}
+
+/// A game's folder and its `control.nacp` (compressed titles), for the names a build writes.
+fn named_game(titles: &[(usize, &str)]) -> (Fx, PathBuf, PathBuf) {
+    let mut fx = Fx::new();
+    fx.profile(&format!("title_id\t{TID}\nname\tProfile Fallback\n"));
+    fx.set_cfg("extract_out", &fx.p("extract").to_string_lossy());
+    fx.set_cfg("game", "Sample.nsp");
+    write(fx.p("extract/control.nacp"), nacp_compressed(titles, true));
+    let (name, auto) = (
+        fx.p(&format!("games/{TID}/name.txt")),
+        fx.p(&format!("games/{TID}/name.auto")),
+    );
+    (fx, name, auto)
+}
+
+const TITLES: &[(usize, &str)] = &[
+    (0, "Sample Adventure"),
+    (3, "Aventure Exemple"),
+    (13, "範例冒險"),
+    (14, "范例冒险"),
+];
+
+#[test]
+fn a_misread_name_is_put_right_and_a_chosen_one_stays() {
+    let (mut fx, name, _) = named_game(TITLES);
+    let text = |p: &Path| fs::read_to_string(p).unwrap();
+    // what 0.2.7 wrote for this very file, whatever it looks like, and any name with the replacement character
+    let nacp = fs::read(fx.p("extract/control.nacp")).unwrap();
+    let wrong = hc_core::nacp::title_before_0_2_8(&nacp).unwrap();
+    for old in [wrong.as_str(), "MS@\u{FFFD}garbled", " \n"] {
+        write(&name, old);
+        assert!(save_game_identity(&fx.ctx).0.is_some(), "{old:?}");
+        assert_eq!(text(&name), "Sample Adventure", "{old:?}");
+        let _ = fs::remove_file(fx.p(&format!("games/{TID}/name.auto")));
+    }
+    for chosen in [
+        "我的自定义名称™",
+        "Mon jeu \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "Super\u{00AD}Sample",
+        "Deux\nlignes",
+    ] {
+        write(&name, chosen);
+        assert!(save_game_identity(&fx.ctx).0.is_none(), "{chosen:?}");
+        assert_eq!(text(&name), chosen);
+    }
+    // a damaged control.nacp: the profile's name, else the file is left as it is
+    let mut bad = vec![0u8; 0x4000];
+    bad[0x3215] = 1;
+    write(fx.p("extract/control.nacp"), bad);
+    write(&name, "corrupt\u{FFFD}leftover");
+    assert!(save_game_identity(&fx.ctx).0.is_some());
+    assert_eq!(text(&name), "Profile Fallback");
+    fx.profile(&format!("title_id\t{TID}\n"));
+    write(&name, "corrupt\u{FFFD}leftover");
+    assert!(save_game_identity(&fx.ctx).0.is_none());
+    assert_eq!(text(&name), "corrupt\u{FFFD}leftover");
+}
+
+#[test]
+fn a_name_the_app_wrote_follows_the_language() {
+    let (mut fx, name, auto) = named_game(TITLES);
+    let text = |p: &Path| fs::read_to_string(p).unwrap();
+    // a game built before 0.2.8: its name is the English title, read right from a plain table, with no name.auto
+    write(fx.p("extract/control.nacp"), nacp_with(TITLES));
+    write(&name, "Sample Adventure");
+    for (langs, want) in [
+        ("fr-FR,en-US", "Aventure Exemple"),
+        ("zh-Hant-TW,en-US,en", "範例冒險"),
+        ("zh-Hans", "范例冒险"),
+        ("pl-PL,fr-FR", "Aventure Exemple"),
+        ("", "Sample Adventure"),
+    ] {
+        fx.set_cfg("title_langs", langs);
+        assert!(save_game_identity(&fx.ctx).0.is_some(), "{langs}");
+        assert_eq!(text(&name), want, "{langs}");
+        let lines: Vec<String> = text(&auto).lines().map(str::to_string).collect();
+        assert_eq!(lines[0], want, "{langs}");
+        assert_eq!(lines.len(), TITLES.len(), "{lines:?}");
+        assert!(
+            save_game_identity(&fx.ctx).0.is_none(),
+            "{langs}: written once"
+        );
+    }
+    // somebody prefers another of its titles: it stays, whatever the language
+    fx.set_cfg("title_langs", "fr");
+    write(&name, "范例冒险");
+    assert!(save_game_identity(&fx.ctx).0.is_none());
+    assert_eq!(text(&name), "范例冒险");
+    // an update renamed the game: the app's name follows
+    write(&name, "Sample Adventure");
+    write(
+        fx.p("extract/control.nacp"),
+        nacp_compressed(&[(0, "Sample Adventure Deluxe")], true),
+    );
+    assert!(save_game_identity(&fx.ctx).0.is_some());
+    assert_eq!(text(&name), "Sample Adventure Deluxe");
+}
+
+#[test]
+fn the_control_data_of_another_game_never_renames_this_one() {
+    let (fx, name, auto) = named_game(&[(0, "Other Game"), (3, "Autre jeu")]);
+    let dir = fx.p(&format!("games/{TID}"));
+    let nacp = fx.p("extract/control.nacp");
+    let refresh = || refresh_game_name(&dir, &nacp, "fr", false).unwrap();
+    for (now, marker) in [
+        ("Sample Adventure", None),
+        (
+            "Sample Adventure",
+            Some("Sample Adventure\nAventure Exemple\n"),
+        ),
+        ("bad\u{FFFD}name", None),
+        ("", None),
+    ] {
+        write(&name, now);
+        let _ = fs::remove_file(&auto);
+        if let Some(m) = marker {
+            write(&auto, m);
+        }
+        assert_eq!(refresh(), None, "{now:?}");
+        assert_eq!(fs::read_to_string(&name).unwrap(), now);
+        assert_eq!(auto.is_file(), marker.is_some());
+    }
+    // its own
+    write(&name, "Other Game");
+    write(&auto, "Other Game\n");
+    assert_eq!(refresh().as_deref(), Some("Autre jeu"));
+    assert_eq!(
+        refresh_game_name(&dir, &dir.join("missing"), "en", false).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_title_somebody_picked_without_name_auto_stays() {
+    let (fx, name, auto) = named_game(TITLES);
+    let dir = fx.p(&format!("games/{TID}"));
+    let nacp = fx.p("extract/control.nacp");
+    let text = |p: &Path| fs::read_to_string(p).unwrap();
+    let refresh = |langs: &str, own| refresh_game_name(&dir, &nacp, langs, own).unwrap();
+    for own in [false, true] {
+        // 0.2.7 showed a misread name, and somebody wrote the English title: not what the app wrote, nor what it would write on this phone
+        write(&name, "Sample Adventure");
+        assert_eq!(refresh("fr", own), None);
+        assert_eq!(text(&name), "Sample Adventure");
+        assert!(!auto.exists());
+        // the name is already right: the app's from now on (0.2.7 wrote it, or the app was killed before name.auto), so the title somebody picks next stays
+        assert_eq!(refresh("en", own), None);
+        assert_eq!(
+            text(&auto),
+            "Sample Adventure\nAventure Exemple\n範例冒險\n范例冒险\n"
+        );
+        write(&name, "范例冒险");
+        assert_eq!(refresh("en", own), None);
+        assert_eq!(text(&name), "范例冒险");
+        fs::remove_file(&auto).unwrap();
+    }
+    // the other titles follow the control data, even when the name does not change
+    write(&name, "Sample Adventure");
+    write(&auto, "Sample Adventure\n");
+    assert_eq!(refresh("en", true), None);
+    assert_eq!(text(&auto).lines().count(), TITLES.len());
+    // a misread name of an earlier version of the game: known as such only in this game's own control data
+    write(&name, "\u{FFFD}");
+    let _ = fs::remove_file(&auto);
+    assert_eq!(refresh("fr", false), None);
+    assert_eq!(refresh("fr", true).as_deref(), Some("Aventure Exemple"));
+}
+
+#[test]
+fn a_name_saved_in_another_encoding_stays() {
+    let (fx, name, auto) = named_game(TITLES);
+    let ansi = b"Pok\xe9mon perso"; // Windows-1252
+    fs::create_dir_all(name.parent().unwrap()).unwrap();
+    fs::write(&name, ansi).unwrap();
+    assert!(save_game_identity(&fx.ctx).0.is_none());
+    assert_eq!(fs::read(&name).unwrap(), ansi);
+    // nor by the profile's name when the control data has no title
+    fs::write(fx.p("extract/control.nacp"), vec![0u8; 0x4000]).unwrap();
+    assert!(save_game_identity(&fx.ctx).0.is_none());
+    assert_eq!(fs::read(&name).unwrap(), ansi);
+    assert!(!auto.exists());
 }
 
 #[test]
@@ -2178,34 +2445,7 @@ fn a_game_out_of_addresses_keeps_the_alias_region_it_uses() {
     assert!(is_file(&keep));
 }
 
-// ---- a library split by another version of the split is built again; the DLC set ------------------------------------------------------------------------------------------------------
-
-#[test]
-fn a_library_split_by_another_version_of_the_split_is_stale() {
-    // py: "a library made here before the split field is out of date", "one made by this split is not", "an imported pack is never second-guessed"
-    let fx = Fx::new();
-    let pack = fx.p("shaders/01008F2005154000");
-    write(
-        pack.join("pack.txt"),
-        "game\t01008F2005154000\nchain\tcc0f2129e1de\nmade\ton this device, 2026-11-18\nshaders\t623\n",
-    );
-    assert_eq!(stale_split(&pack, "abc123def456"), Some("none".to_string()));
-    write(
-        pack.join("pack.txt"),
-        "made\ton this device, x\nsplit\tabc123def456\n",
-    );
-    assert_eq!(stale_split(&pack, "abc123def456"), None);
-    assert_eq!(
-        stale_split(&pack, "-"),
-        None,
-        "an unknown split version never makes a library stale"
-    );
-    write(
-        pack.join("pack.txt"),
-        "game\t0100DFA027504000\nchain\tcc0f2129e1de\n",
-    );
-    assert_eq!(stale_split(&pack, "abc123def456"), None);
-}
+// ---- the DLC set a library was split with --------------------------------------------------------------------------------------------------------------------------------------------
 
 #[test]
 fn the_dlc_set_a_library_was_split_with() {
@@ -2940,15 +3180,7 @@ fn the_gzipped_seed_list_of_the_bundle_reaches_the_pack_and_is_the_one_counted()
         "its G row is a build input the library was made without: {:?}",
         fx.log.lines()
     );
-    // the head share counts the list the host reads: 2,001 data lines of the .gz, not the plain file's one
-    fx.env.set(
-        "DM_NVN_SHMAP",
-        &pack.join("shader_map.tsv").to_string_lossy(),
-    );
-    assert_eq!(
-        ibuilder_pipeline::profile::set_pso_prepare_percent(&fx.ctx),
-        ibuilder_pipeline::profile::pso_head_percent(2001)
-    );
+    // the list the host reads is counted: 2,001 data lines of the .gz, not the plain file's one
     assert_eq!(
         ibuilder_pipeline::profile::seed_list_lines(&pack.join("pso_manifest.tsv.gz")).unwrap(),
         2001
@@ -3182,7 +3414,6 @@ impl LauncherBase for NowaitRows {
         _m: &Path,
         _c: &Path,
         _g: &str,
-        _d: Option<&Path>,
     ) -> ibuilder_pipeline::Result<serde_json::Value> {
         let mut d = settings_doc(tid);
         d["settings"] = serde_json::json!([{"env": "DM_PSO_NOWAIT", "kind": "toggle", "section": "Performance", "label": "Skip draws while they compile", "note": "n", "default": "1", "on": "1", "off": "0"}]);

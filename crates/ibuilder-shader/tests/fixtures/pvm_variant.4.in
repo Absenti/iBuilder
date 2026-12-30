@@ -1,0 +1,40 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct spvDescriptorSetBuffer0
+{
+    constant _16* vp_c4 [[id(0)]];
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position, invariant]];
+    float gl_PointSize [[point_size]];
+    float4 m_30 [[user(locn1)]];
+};
+
+struct main0_in
+{
+    uint4 m_3 [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    main0_out out = {};
+    float _100 = in.m_3.x;
+    uint _110 = as_type<uint>(_100);
+    out.gl_Position.x = 0.0;
+    return out;
+}
+
+
+vertex main0_out main0_z(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    main0_out out = {};
+    float _100 = in.m_3.x;
+    uint _110 = as_type<uint>(_100);
+    out.gl_Position.x = 0.0;
+    return out;
+}

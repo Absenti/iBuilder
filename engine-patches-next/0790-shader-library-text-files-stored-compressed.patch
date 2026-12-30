@@ -1,0 +1,272 @@
+# iBuilderNX (Claude) 2026-12-24: a shader library's Metal sources and reflections may be stored as LZ4 records (index flag 4), read by msl_data; dm_lib_pack_version says the engine reads them
+diff --git a/dm/gfx/nvn/msl_image.h b/dm/gfx/nvn/msl_image.h
+--- a/dm/gfx/nvn/msl_image.h
++++ b/dm/gfx/nvn/msl_image.h
+@@ -3,6 +3,8 @@
+ #pragma once
+ #include "../../host/romfs_image.h"
+ #include <sys/mman.h>
++#include <compression.h>
++__asm__(".linker_option \"-lcompression\"");   // links itself, as in nvn_capture.c
+ 
+ // A file by name in the image's root, NULL when it has none. Read only: any thread
+ static const img_ent *msl_image_find(const romfs_img *m, const char *name) {
+@@ -29,3 +31,27 @@ static int msl_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
+     out->base = p; out->base_len = (size_t)(x->b + delta); out->data = (const char *)p + delta; out->size = (size_t)x->b;
+     return 1;
+ }
++
++// A text file of the library (a Metal source, a reflection) may be stored compressed (IMG_ENT_LZ4; written by the app's crates/ibuilder-libpack): "DMLZ4\0\0\1", the file's size (u32), four zero
++// bytes, one LZ4 block. The file's bytes, to free; NULL when it cannot be read or is damaged, why saying what is wrong. Every size is checked before memory is taken: at most 64 MiB, at most the 255
++// bytes a byte of an LZ4 block can give, and the block must give exactly the size announced
++#define MSL_LZ4_HEAD 16
++#define MSL_LZ4_MAX_RAW (64u << 20)
++static void *msl_image_unpack(const romfs_img *m, const img_ent *x, size_t *size, const char **why) {
++    static const uint8_t magic[8] = "DMLZ4\0\0\1";
++    *size = 0;
++    if (x->b <= MSL_LZ4_HEAD || x->b > MSL_LZ4_MAX_RAW) { *why = "a record of a size that cannot be"; return NULL; }
++    uint8_t *rec = malloc((size_t)x->b), *raw = NULL; uint32_t n, zero;
++    if (!rec) { *why = "no memory"; return NULL; }
++    if (!romfs_image_read(m->fd, rec, (size_t)x->b, (off_t)x->a)) { *why = "it cannot be read"; goto out; }
++    memcpy(&n, rec + 8, 4); memcpy(&zero, rec + 12, 4);
++    if (memcmp(rec, magic, 8) || zero) { *why = "not a record"; goto out; }
++    if (!n || n > MSL_LZ4_MAX_RAW || n > (x->b - MSL_LZ4_HEAD) * 255) { *why = "it announces a size that cannot be"; goto out; }
++    // one byte more than announced: a block that gives more is told from one that gives as much
++    if (!(raw = malloc((size_t)n + 1))) { *why = "no memory"; goto out; }
++    if (compression_decode_buffer(raw, (size_t)n + 1, rec + MSL_LZ4_HEAD, (size_t)x->b - MSL_LZ4_HEAD, NULL, COMPRESSION_LZ4_RAW) != n) { free(raw); raw = NULL; *why = "its LZ4 block is damaged"; goto out; }
++    *size = n;
++out:
++    free(rec);
++    return raw;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -13950,7 +13950,7 @@ static int msl_path_in_dir(NSString *path, NSString *dir) {
+     if (!m) {
+         pthread_mutex_lock(&sl->lock);
+         if (!(m = atomic_load_explicit(&sl->img, memory_order_acquire))) {
+-            m = romfs_image_open([dir stringByAppendingString:@".img"].fileSystemRepresentation);
++            m = romfs_image_open_library([dir stringByAppendingString:@".img"].fileSystemRepresentation);
+             if (m) atomic_store_explicit(&sl->img, m, memory_order_release);
+         }
+         pthread_mutex_unlock(&sl->lock);
+@@ -14041,10 +14041,28 @@ static void msl_image_reset(void) {
+     NSString *f = dir ? [dir stringByAppendingPathComponent:path.lastPathComponent] : nil;
+     return f && !access(f.fileSystemRepresentation, F_OK) ? f : nil;
+ }
++// 0790: the app compresses a library's sources and reflections (msl_image.h msl_image_unpack), never its .metallib. The app looks for this name before it starts a game whose library has such files
++int dm_lib_pack_version(void) { return 1; }
++// nil: damaged, said once a file. The callers then look where they look for a file the library lacks (the learned shaders, a live translation), so the shader is made again instead of missing
++static NSData *msl_image_text(const romfs_img *m, const img_ent *x, NSString *path) {
++    size_t n; const char *why = ""; void *p = msl_image_unpack(m, x, &n, &why);
++    if (p) return [NSData dataWithBytesNoCopy:p length:n freeWhenDone:YES];
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT; static NSMutableSet<NSString *> *said;
++    os_unfair_lock_lock(&lock);
++    if (!said) said = [NSMutableSet set];
++    int first = ![said containsObject:path] && said.count < 200; if (first) [said addObject:path];
++    os_unfair_lock_unlock(&lock);
++    if (first) MLOG("[RED] shader library: %s is damaged (%s): taken as missing; building the game's shaders again repairs the library", path.lastPathComponent.UTF8String, why);
++    return nil;
++}
+ static NSData *msl_data(NSString *path) {   // a file of the library, nil when it has none
+     NSData *d = [NSData dataWithContentsOfFile:path];
+     if (d) return d;
+     romfs_img *m; const img_ent *x = msl_image_file(path, &m);
++    if (x && x->flags & IMG_ENT_LZ4) {
++        if ((d = msl_image_text(m, x, path))) return d;
++        x = NULL;
++    }
+     if (x) {
+         NSMutableData *o = [NSMutableData dataWithLength:(NSUInteger)x->b];
+         if (romfs_image_read(m->fd, o.mutableBytes, (size_t)x->b, (off_t)x->a)) return o;
+@@ -14620,6 +14638,11 @@ static int lib_copy_mode(void) {
+     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
+         int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
+         if (x && slot >= 0) {
++            if (x->flags & IMG_ENT_LZ4) {   // 0790: no writer compresses a .metallib (Metal takes its bytes from the mapped image); one that is reads all the same
++                NSData *raw = msl_image_text(img, x, path);
++                dispatch_data_t rd = raw ? dispatch_data_create(raw.bytes, raw.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil;
++                return rd ? lib_mark_file(lib_tag_bytes([g_dev newLibraryWithData:rd error:err], raw.bytes, raw.length), path) : nil;
++            }
+             msl_img_slot_t *sl = &g_msl_slots[slot];
+             int ws = atomic_load_explicit(&sl->whole_state, memory_order_acquire);
+             if (ws == 0) ws = msl_image_whole_init_slot(slot, img);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -875,6 +875,8 @@ t_pso_admission: $(OBJ_DIR)/t/t_pso_admission.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ t_library_data: $(OBJ_DIR)/t/t_library_data.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++t_lib_pack: $(OBJ_DIR)/t/t_lib_pack.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ # engine-patches-next/0667: the host-level patches' reading of the library (host/0007, 0008). They change a copy of nvn_mtl.m only, so the test needs that copy:
+ # make t_msl_source GAME=... NVN_MTL=<absolute path of the patched nvn_mtl.m> (build-host.sh leaves it in <HOST_WORK>/out-ios/patched-src-ios/dm/gfx/nvn)
+ t_msl_source: t_msl_source.m $(NVN_MTL) $(MTL_T_OBJ)
+diff --git a/dm/gfx/tests/t_lib_pack.m b/dm/gfx/tests/t_lib_pack.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_lib_pack.m
+@@ -0,0 +1,99 @@
++// The text files the app compresses in a shader library image (msl_image.h msl_image_unpack, crates/ibuilder-libpack in the app's repository): read back whole, a damaged one refused with its reason
++// and then looked for where a missing file is, an image that has one refused by every reader that does not know them. No GPU, no game files.
++#import <Metal/Metal.h>
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { checks++; uint64_t w_ = (want), g_ = (got); if (w_ != g_) { failed++; fprintf(stderr, "%s: expected %llu, got %llu\n", name, (unsigned long long)w_, (unsigned long long)g_); } } while (0)
++
++typedef struct { const char *name; NSData *d; uint8_t flags; } one;
++// the files of o (in name order) as an image: header, data at 16-byte offsets, entries, names
++static void image(NSString *path, const one *o, int n) {
++    NSMutableData *f = [NSMutableData dataWithLength:32], *idx = [NSMutableData data], *names = [NSMutableData data];
++    img_ent root = {.a = 1, .b = (uint64_t)n}; [idx appendBytes:&root length:sizeof root];
++    for (int i = 0; i < n; i++) {
++        f.length = (f.length + 15) & ~15ull;
++        img_ent e = {.a = f.length, .b = o[i].d.length, .name = (uint32_t)names.length, .nlen = (uint16_t)strlen(o[i].name), .type = 1, .flags = o[i].flags};
++        [f appendData:o[i].d]; [idx appendBytes:&e length:sizeof e]; [names appendBytes:o[i].name length:e.nlen];
++    }
++    f.length = (f.length + 15) & ~15ull;
++    uint64_t h[3] = {f.length, idx.length + names.length, (uint64_t)n + 1};
++    memcpy(f.mutableBytes, "DMROMFS1", 8); memcpy((char *)f.mutableBytes + 8, h, sizeof h);
++    [f appendData:idx]; [f appendData:names]; [f writeToFile:path atomically:YES];
++}
++static NSData *hex(const char *s) {
++    NSMutableData *d = [NSMutableData data];
++    for (; *s; s += 2) { unsigned v; sscanf(s, "%2x", &v); uint8_t b = (uint8_t)v; [d appendBytes:&b length:1]; }
++    return d;
++}
++static NSData *record(NSData *raw) {
++    NSMutableData *r = [NSMutableData dataWithLength:16 + raw.length + 1024]; uint32_t n = (uint32_t)raw.length;
++    memcpy(r.mutableBytes, "DMLZ4\0\0\1", 8); memcpy((char *)r.mutableBytes + 8, &n, 4);
++    r.length = 16 + compression_encode_buffer((uint8_t *)r.mutableBytes + 16, raw.length + 1024, raw.bytes, raw.length, NULL, COMPRESSION_LZ4_RAW);
++    return r;
++}
++static NSData *with_byte(NSData *d, NSUInteger at, uint8_t v) { NSMutableData *m = [d mutableCopy]; ((uint8_t *)m.mutableBytes)[at] = v; return m; }
++static NSData *with_size(NSData *d, uint32_t v) { NSMutableData *m = [d mutableCopy]; memcpy((char *)m.mutableBytes + 8, &v, 4); return m; }
++
++int main(void) { @autoreleasepool {
++    char tmp[] = "/tmp/t_lib_pack.XXXXXX"; if (!mkdtemp(tmp)) return 2;
++    NSString *root = @(tmp), *folder = [root stringByAppendingPathComponent:@"msl"], *img = [folder stringByAppendingString:@".img"], *learned = [root stringByAppendingPathComponent:@"learned"];
++    setenv("DM_MSL_LEARNED", learned.fileSystemRepresentation, 1);
++    NSString *(^in)(const char *) = ^(const char *n) { return [folder stringByAppendingPathComponent:@(n)]; };
++    // the record the app's crate writes for this source (its test the_record_of_the_engines_test holds the same bytes)
++    NSData *app = hex("444d4c5a340000012003000000000000ff19667261676d656e7420666c6f617434206d61696e302829207b2072657475726e20312e303b207d0a2800ffffe1602e303b207d0a");
++    NSMutableString *src = [NSMutableString string]; for (int i = 0; i < 20; i++) [src appendString:@"fragment float4 main0() { return 1.0; }\n"];
++    NSMutableString *js = [NSMutableString stringWithString:@"{\"a\": ["]; for (int i = 0; i < 4000; i++) [js appendFormat:@"%d, ", i % 211]; [js appendString:@"0]}"];
++    NSData *json = [js dataUsingEncoding:NSUTF8StringEncoding], *rec = record(json), *lib = [NSMutableData dataWithLength:70000];
++    NSData *text = [src dataUsingEncoding:NSUTF8StringEncoding];
++    EXPECT("the fixture is a record", 1, rec.length < json.length / 2);
++    one good[] = {{"a_b.json", rec, 4}, {"a_b.metallib", lib, 0}, {"b_b.metal", app, 4}, {"c_b.metal", text, 0}};
++    image(img, good, 4); g_msl_dir = folder;
++    EXPECT("the app is told this engine reads them", 1, dm_lib_pack_version());
++    EXPECT("a compressed reflection is read whole", 1, [msl_data(in("a_b.json")) isEqual:json]);
++    EXPECT("a source the app compressed is read whole", 1, [msl_data(in("b_b.metal")) isEqual:text]);
++    EXPECT("a plain file beside them too", 1, [msl_data(in("c_b.metal")) isEqual:text]);
++    EXPECT("and a compiled library", 1, [msl_data(in("a_b.metallib")) isEqual:lib]);
++    EXPECT("a file the image lacks is missing", 1, msl_data(in("d_b.metal")) == nil);
++    EXPECT("a reader that does not know the records refuses the image", 1, romfs_image_open(img.fileSystemRepresentation) == NULL);
++    msl_image_reset();
++
++    // damage: every one a reason and no bytes, never a crash
++    struct { const char *what; NSData *d; } bad[] = {
++        {"no header", [rec subdataWithRange:NSMakeRange(0, 15)]}, {"a header alone", [rec subdataWithRange:NSMakeRange(0, 16)]}, {"cut in the middle", [rec subdataWithRange:NSMakeRange(0, rec.length / 2)]},
++        {"another magic", with_byte(rec, 7, 2)}, {"the reserved bytes set", with_byte(rec, 12, 1)}, {"size 0", with_size(rec, 0)}, {"size 4 GiB", with_size(rec, UINT32_MAX)}, {"size past the bound", with_size(rec, (64u << 20) + 1)},
++        {"one byte less than it gives", with_size(rec, (uint32_t)json.length - 1)}, {"one byte more", with_size(rec, (uint32_t)json.length + 1)}, {"a size no LZ4 block of its length gives", with_size(app, 60000)}, {"plain text under the flag", json}};
++    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
++        one o[] = {{"a_b.json", bad[i].d, 4}}; image(img, o, 1);
++        romfs_img *m = romfs_image_open_library(img.fileSystemRepresentation); size_t n = 1; const char *why = NULL;
++        void *p = m ? msl_image_unpack(m, msl_image_find(m, "a_b.json"), &n, &why) : NULL;
++        EXPECT(bad[i].what, 1, m && !p && !n && why && *why); free(p); romfs_image_close(m);
++        EXPECT("its reader finds nothing", 1, msl_data(in("a_b.json")) == nil); msl_image_reset();
++    }
++    int same = 0; one o1[] = {{"a_b.json", app, 4}};
++    for (NSUInteger at = 0; at < app.length; at++) for (int bit = 0; bit < 8; bit++) {   // any bit of a record: refused, or bytes of the size announced
++        o1[0].d = with_byte(app, at, ((const uint8_t *)app.bytes)[at] ^ (uint8_t)(1 << bit)); image(img, o1, 1);
++        romfs_img *m = romfs_image_open_library(img.fileSystemRepresentation); size_t n = 0; const char *why = NULL; void *p = msl_image_unpack(m, &m->e[1], &n, &why);
++        if (p ? n != text.length : !why) same++;
++        free(p); romfs_image_close(m);
++    }
++    EXPECT("no flipped bit gives a file of another size", 0, same);
++
++    // a damaged file is taken as missing: the copy learned in play then serves it
++    [NSFileManager.defaultManager createDirectoryAtPath:learned withIntermediateDirectories:YES attributes:nil error:nil];
++    [json writeToFile:[learned stringByAppendingPathComponent:@"a_b.json"] atomically:YES];
++    one o2[] = {{"a_b.json", with_byte(rec, 7, 2), 4}}; image(img, o2, 1);
++    EXPECT("a damaged file is read from the learned shaders", 1, [msl_data(in("a_b.json")) isEqual:json]); msl_image_reset();
++    one o3[] = {{"a_b.json", json, 8}}; image(img, o3, 1);
++    EXPECT("a flag of a later format refuses the image", 1, romfs_image_open_library(img.fileSystemRepresentation) == NULL && errno == EINVAL);
++    one o4[] = {{"a_b.json", json, 1}}; image(img, o4, 1); romfs_img *m4 = romfs_image_open(img.fileSystemRepresentation);
++    EXPECT("the damaged files of a game's image are counted as before", 1, m4 && m4->damaged == 1); romfs_image_close(m4);
++
++    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
++    printf("t_lib_pack: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }
+diff --git a/dm/host/romfs_image.h b/dm/host/romfs_image.h
+--- a/dm/host/romfs_image.h
++++ b/dm/host/romfs_image.h
+@@ -23,6 +23,7 @@ typedef struct { uint64_t a, b; uint32_t name; uint16_t nlen; uint8_t type, flag
+ _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
+ #define IMG_ENT_DAMAGED 1    // in the image: this file failed the NCA's hash check and was written as read (nx_extract --allow-damaged)
+ #define IMG_ENT_REPORTED 2   // in memory only: the host has named this damaged file in its log
++#define IMG_ENT_LZ4 4        // a shader library's text file, stored as an LZ4 record (msl_image.h): only romfs_image_open_library takes an image that has one, any other reader would hand its raw bytes out
+ /* DirectArchive: a DMROMFS2 image's file data lives in the container it names, not in the image.
+  * One segment per file: the image window and the container offset it is read from. */
+ typedef struct __attribute__((packed)) { uint64_t img_off, len, src_off; } img_seg;
+@@ -228,7 +229,8 @@ static inline int romfs_check_bounds_and_trailer(int fd, uint64_t file_size, uin
+ }
+ // Opens and validates a DMROMFS1 image located at [slice_off, slice_off + slice_size) inside fd.
+ // On success, takes ownership of fd (closed by romfs_image_close). On failure, leaves fd open for the caller to close.
+-static inline romfs_image *romfs_image_open_slice(int fd, uint64_t slice_off, uint64_t slice_size) {
++// flags: the entry flags the caller knows how to read; a file with any other refuses the image
++static inline romfs_image *romfs_image_open_slice_flags(int fd, uint64_t slice_off, uint64_t slice_size, uint8_t flags) {
+     uint8_t h[32]; romfs_img *m = NULL; uint64_t ioff, isz, n;
+     if (fd < 0) { errno = EBADF; return NULL; }
+     if (slice_size < sizeof h || slice_off > (uint64_t)INT64_MAX || slice_size > (uint64_t)INT64_MAX - slice_off) {
+@@ -248,8 +250,8 @@ static inline romfs_image *romfs_image_open_slice(int fd, uint64_t slice_off, ui
+     if (m->e[0].type || m->e[0].nlen) goto bad;
+     for (uint64_t k = 0; k < n; k++) {
+         const img_ent *x = &m->e[k];
+-        if ((uint64_t)x->name + x->nlen > pool || x->type > 1 || x->flags > (x->type ? IMG_ENT_DAMAGED : 0)) goto bad;
+-        m->damaged += x->flags;
++        if ((uint64_t)x->name + x->nlen > pool || x->type > 1 || x->flags & ~(x->type ? flags : 0)) goto bad;
++        m->damaged += x->flags & IMG_ENT_DAMAGED;
+         const char *name = m->names + x->name;
+         if (k && (!x->nlen || x->nlen > 0x300 || memchr(name, 0, x->nlen) || memchr(name, '/', x->nlen) || (x->nlen == 1 && name[0] == '.') || (x->nlen == 2 && !memcmp(name, "..", 2)))) goto bad;
+         if (x->type) { if (x->a < sizeof h || x->a > ioff || x->b > ioff - x->a) goto bad; }
+@@ -277,6 +279,17 @@ bad: {
+     errno = e; return NULL;
+     }
+ }
++static inline romfs_image *romfs_image_open_slice(int fd, uint64_t slice_off, uint64_t slice_size) {
++    return romfs_image_open_slice_flags(fd, slice_off, slice_size, IMG_ENT_DAMAGED);
++}
++// A shader library's image (b-<chain>.img), whose text files may be LZ4 records: read them with msl_image_unpack
++static inline romfs_image *romfs_image_open_library(const char *path) {
++    int fd = open(path, O_RDONLY); struct stat st;
++    if (fd < 0) return NULL;
++    romfs_image *m = !fstat(fd, &st) && st.st_size >= 32 ? romfs_image_open_slice_flags(fd, 0, (uint64_t)st.st_size, IMG_ENT_DAMAGED | IMG_ENT_LZ4) : NULL;
++    if (!m) { int e = errno ? errno : EINVAL; close(fd); errno = e; }
++    return m;
++}
+ // NULL for an incomplete or invalid image (errno EINVAL), an I/O error, or allocation failure. The caller owns the descriptor and index on success.
+ static inline romfs_img *romfs_image_open(const char *path) {
+     int fd = open(path, O_RDONLY); struct stat st; uint8_t h[32]; uint64_t ioff, isz;
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -192,7 +192,7 @@ DM_MOTION_GAIN	diagnostic	`=<gain>`: how fast the orientation is pulled toward t
+ DM_MOTION_HID	switch	On the Mac, `0` disables the passive HID motion fallback of a Switch Pro Controller, a DualShock 4 over Bluetooth, and an 8BitDo Ultimate 2 Wireless over Bluetooth (`motion_pro_mac.h`); enabled by default when exactly one physical pad and one GameController controller of a model can use the same player slot; usable GameController motion takes priority
+ DM_MOTION_LOG	diagnostic	`=1` logs player 1's mapped motion sample once a second per source (phone / GameController / controller HID; acceleration in G, gyro in revolutions/s), for checking the axes: flat and still reads acc 0 0 -1
+ DM_MOVIE_TRACE	diagnostic	When set, the movie decoder logs every call with its thread and decoder (by default the first 12 calls, then every 2^k-th)
+-DM_MSL_DIR	path	Parent folder of the shader libraries: NVN loads from `b-<chain version>/` or the one file `b-<chain version>.img` beneath it, Vulkan from `vk/`, GL from `gl/`; the app and the Mac launcher set it
++DM_MSL_DIR	path	Parent folder of the shader libraries: NVN loads from `b-<chain version>/` or the one file `b-<chain version>.img` beneath it, Vulkan from `vk/`, GL from `gl/`; the app and the Mac launcher set it. Its `.metal` and `.json` files may be stored as LZ4 records (`msl_image.h` `msl_image_unpack`, index flag 4; the app's `crates/ibuilder-libpack`); an engine without `dm_lib_pack_version` refuses such an image.
+ DM_MSL_LIB_COPY	diagnostic	`1` disables whole-image slicing and copies every `.metallib` mapping into allocator-owned `dispatch_data` on Mac and iOS (`nvn_mtl.m` `lib_from_map`); `0` borrows loose-file mappings on iOS too (packed `b-<chain>.img` images are mapped once and sliced by default when address space allows)
+ DM_MTL_MAX_CONCURRENT_COMPILE	switch	`=0` turns off `MTLDevice.shouldMaximizeConcurrentCompilation` on macOS 13.3+, enabled by default to speed up shader and pipeline compilation (unavailable on iOS)
+ DM_NDVE_ENGINE	switch	`0` runs the movie networks the host takes (Ocarina of Time's title and opening movies, Tears of the Kingdom – Switch 2 Edition's cutscenes, Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's cinematics) as the games' translated dispatches instead of the host's kernels (dm/gfx/msl/ndve_engine.metal, on by default: the network's own picture at about a quarter of a movie frame's GPU time on an M2 Pro, half on an M4 Pro); `ab` alternates with DM_AB; `check` runs the game's dispatches and the host's network beside them and logs every 300 frames how many texels of the two differ, and how many by more than 1/255. The host's kernels take only the models they were written for, bound by their shaders' keys and their weights' layout (docs/reference/shaders.md, The NDVE movie network by the host)

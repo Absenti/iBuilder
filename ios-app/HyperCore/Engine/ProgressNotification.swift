@@ -76,4 +76,10 @@ final class ProgressNotification {
         center.removePendingNotificationRequests(withIdentifiers: [id])
         center.removeDeliveredNotifications(withIdentifiers: [id])
     }
+
+    func clearAllProgressNotifications() {
+        for activity in Activity.allCases {
+            clear(activity)
+        }
+    }
 }

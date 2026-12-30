@@ -1,10 +1,11 @@
 //! Minecraft Dungeons II (0100A7C01B792000): `MATCH_STUBS` of `dm/games/0100A7C01B792000/patches.py` (two image-anchored `locate` rules).
 
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, adrp_of};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{b, beq, cbnzw, ldrx};
+use ibuilder_a64::bits::{add_imm, sx as signed};
 use ibuilder_a64::cs;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,15 +51,6 @@ fn cmpw(n: u32, m: u32) -> u32 {
     0x6b00001f | (m << 16) | (n << 5)
 }
 
-fn signed(v: u32, bits: u32) -> i64 {
-    let v = v as i64;
-    if v & (1 << (bits - 1)) != 0 {
-        v - (1 << bits)
-    } else {
-        v
-    }
-}
-
 fn rd_u32(img: &[u8], off: i64) -> Option<u32> {
     let o = usize::try_from(off).ok()?;
     let b = img.get(o..o.checked_add(4)?)?;
@@ -72,11 +64,7 @@ fn rd_u64(img: &[u8], off: i64) -> Option<u64> {
 }
 
 fn adrp_target(w: u32, pc: i64) -> Option<i64> {
-    if w & 0x9f000000 != 0x90000000 {
-        return None;
-    }
-    let imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
-    Some((pc & !0xfff) + (signed(imm, 21) << 12))
+    adrp_of(w, pc).map(|(_, page)| page)
 }
 
 fn adr_target(w: u32, pc: i64) -> Option<i64> {
@@ -85,14 +73,6 @@ fn adr_target(w: u32, pc: i64) -> Option<i64> {
     }
     let imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
     Some(pc + signed(imm, 21))
-}
-
-fn add_imm(w: u32) -> Option<(u32, u32, i64)> {
-    if w & 0xff800000 != 0x91000000 {
-        return None;
-    }
-    let sh = 12 * ((w >> 22) & 1);
-    Some((w & 31, (w >> 5) & 31, (((w >> 10) & 0xfff) as i64) << sh))
 }
 
 fn bl_target(w: u32, pc: i64) -> Option<i64> {

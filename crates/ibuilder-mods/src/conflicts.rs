@@ -2,7 +2,12 @@
 //! other mod is broken without a word. `overlaps` finds them (in application order, the order `patch_nso` applies), so the plan can log them
 //! and the mods sheet can say which mods collide (`Documents/games/<id>/mods-conflicts.tsv`, written by `chain::plan`).
 
+use crate::boot::{aoc_overlays, romfs_overlays};
+use crate::error::Result;
 use crate::patch::Patch;
+use crate::store::{files, mods_dir};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 /// One collision: `first` is applied before `second` (the bytes end up as `second` writes them).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +20,63 @@ pub struct Conflict {
     pub at: u64,
     /// how many bytes the two write differently
     pub bytes: u64,
+}
+
+/// RomFS or DLC files that two enabled mods both replace: `winner`'s copy is the one the game reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileConflict {
+    pub winner: String,
+    pub loser: String,
+    pub count: usize,
+    pub sample: String,
+}
+
+/// The same folders, in the same order, as the boot hands to the engine (`romfs_overlays`, `aoc_overlays`): nothing is removed or reordered.
+pub fn file_conflicts(docs: &Path, title_id: &str) -> Result<Vec<FileConflict>> {
+    let root = mods_dir(docs, title_id);
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new(); // (where the files land, the mod's folder for it), priority order
+    for d in romfs_overlays(docs, title_id)? {
+        dirs.push(("romfs".into(), d));
+    }
+    for (index, list) in aoc_overlays(docs, title_id)? {
+        dirs.extend(list.into_iter().map(|d| (format!("aoc/{index}"), d)));
+    }
+    let mut first: HashMap<String, String> = HashMap::new(); // file -> the mod the game reads it from
+    let mut pairs: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+    for (place, dir) in dirs {
+        let Some(name) = dir
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|p| p.iter().next())
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        for rel in files(&dir) {
+            let file = format!("{place}/{rel}");
+            match first.get(&file) {
+                None => {
+                    first.insert(file, name.clone());
+                }
+                Some(winner) if *winner != name => {
+                    let p = pairs
+                        .entry((winner.clone(), name.clone()))
+                        .or_insert((0, file));
+                    p.0 += 1;
+                }
+                Some(_) => {} // one mod with two folders for one DLC index
+            }
+        }
+    }
+    Ok(pairs
+        .into_iter()
+        .map(|((winner, loser), (count, sample))| FileConflict {
+            winner,
+            loser,
+            count,
+            sample,
+        })
+        .collect())
 }
 
 /// The pairs of patches (of different patch files) whose writes overlap with different values. Writing the same value twice is no conflict

@@ -1,0 +1,161 @@
+# 1040-host-cryengine-maxfps-and-render-period
+#
+# Port upstream commit 34487b961 (seedds/nxnative, MIT): host/fpslock: add structural CryEngine 60 fps support for Kingdom Come: Deliverance.
+#
+# The engine half. The rewriter (crates/ibuilder-rewrite, find_cryengine_fps) writes two offsets of main in the fixups: CRY_MAXFPS, the int32 of the console variable sys_MaxFPS, and
+# CRY_RENDER_PERIOD, the shortest frame Saber's render thread waits for (a float, in seconds). dm_fps_lock_tick writes both for the frame rate asked:
+#    - sys_MaxFPS as any other integer frame rate (30 -> 60, again after a scene of the game puts 30 back);
+#    - the period only when it is longer than a frame of the target (0.022 s -> 16.167 ms at 60, left alone at 30): the new kind CAP_SECS_F32.
+# Without the two rows (every other game, and a main rewritten before) nothing changes.
+#
+# Difference with upstream: our tree has no FPS_MODE_U8 (Katana's enumeration), so CAP_SECS_F32 follows VSYNCS_U8, and the test's cases 91..95 are 81..85.
+#
+# Tests BEFORE -> AFTER: t_fpslock (make -C dm/host/tests GAME=0100000000010000 build/t_fpslock): with the new cases on the old hle_fpslock.c, FAILED at case 81 ->
+#   86 of 86 cases pass. hle_fpslock.c: iOS arm64 -fsyntax-only -Wall OK. No real game: not tried on Kingdom Come.
+
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -135,6 +135,8 @@ typedef struct {
+     uint32_t fps_target_field;
+     int fps_target_f32;       // RE Engine MaxFps is float; earlier fixups name an int32 frame rate
+     uint64_t liquid_render_period;   // Liquid Engine's rewritten pre-present wait, a float in milliseconds
++    uint64_t cry_maxfps;             // CryEngine sys_MaxFPS int32 CVar in main's writable data (fps_target.py); 0 = none
++    uint64_t cry_render_period;      // Saber CryEngine render-thread minimum frame period float in seconds (fps_target.py); 0 = none
+     uint64_t monolith_interval; // Monolith's native frame interval, an int32 at main + this (monolith_fps.py); 0 = not found
+     struct { uint64_t off; uint8_t len, orig[16], cut[16]; } alias_cut[32];   // iOS-only alias cuts (patch_nso.py ALIAS_CUT rows), undone at load on Mac when alias >= DM_SWITCH_ALIAS
+     int n_alias_cut;
+diff --git a/dm/host/hle_fpslock.c b/dm/host/hle_fpslock.c
+--- a/dm/host/hle_fpslock.c
++++ b/dm/host/hle_fpslock.c
+@@ -23,11 +23,11 @@
+ // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
+ // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
+ // switch an engine reads before it takes those fields at all (written 1 at any target)
+-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8 };
++enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, CAP_SECS_F32 };
+ #define MS_MARGIN 0.5f
+ static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
+ typedef struct { const char *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none)
+-#define MAX_LOCKS 20   // target, NLG, Criterion (5), Monolith, four Unreal rows, two Unity rows, Frostbite frame regulator
++#define MAX_LOCKS 20   // target, NLG, CryEngine (2), Criterion (5), Monolith, four Unreal rows, two Unity rows, Frostbite frame regulator
+ 
+ static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
+ 
+@@ -429,7 +429,7 @@ static void fromsoft_flipper_tick(int target, const char *src) {
+ }
+ 
+ // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
+-static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock, nlg_lock, criterion[5]; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
++static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock, nlg_lock, criterion[5], cry[2]; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
+ static int g_fpslock_found; static pthread_mutex_t g_fpslock_mu = PTHREAD_MUTEX_INITIALIZER;
+ static void lock_find(void) {
+     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
+@@ -455,6 +455,14 @@ static void lock_find(void) {
+             nlg_lock = (lock_t){ "NLG frame limiter target", 0, (uint32_t)m->nlg_limit_ms, MS_F32, 1 };
+             rows[nrow++] = &nlg_lock; base = m->base;
+         }
++        if (m->cry_maxfps && (m->cry_maxfps & 3) == 0 && m->cry_maxfps >= m->data_off && m->cry_maxfps + 4 <= m->guest_size && m->cry_maxfps <= UINT32_MAX) {
++            cry[0] = (lock_t){ "CryEngine sys_MaxFPS", 0, (uint32_t)m->cry_maxfps, FPS_I32, 1, 0 };
++            rows[nrow++] = &cry[0]; base = m->base;
++        }
++        if (m->cry_render_period && (m->cry_render_period & 3) == 0 && m->cry_render_period >= m->data_off && m->cry_render_period + 4 <= m->guest_size && m->cry_render_period <= UINT32_MAX) {
++            cry[1] = (lock_t){ "CryEngine render period", 0, (uint32_t)m->cry_render_period, CAP_SECS_F32, 1, 0 };
++            rows[nrow++] = &cry[1]; base = m->base;
++        }
+         if (m->criterion_mode_off && m->criterion_step_ptr && m->criterion_ticks_off &&
+             m->criterion_mode_off >= m->data_off && m->criterion_mode_off + 4 <= m->guest_size &&
+             m->criterion_step_ptr >= m->data_off && m->criterion_step_ptr + 8 <= m->guest_size) {
+@@ -645,12 +653,16 @@ void dm_fps_lock_tick(void) {
+                 int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+                 if (cur == want || !(ms ? f >= 8 && f <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
+                 snprintf(was, sizeof was, ms ? "%.3f ms" : "%g", f);
+-            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
++            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
+                 // A verified fresh-stamp wait already waits once. At one vblank
+                 // per frame, the elapsed-time test can only reject an early wake.
+-                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f : 1.0f / (float)target;
++                // CAP_SECS_F32 only lowers an active render-thread period below the
++                // target (leaving stock values like 22 ms untouched at 30 fps).
++                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f
++                           : L->kind == CAP_SECS_F32 ? ms_want(target) * 1e-3f
++                           : 1.0f / (float)target;
+                 memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+-                if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f)) continue;   // not set yet (0 before the game's first frame)
++                if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f) || (L->kind == CAP_SECS_F32 && f <= w)) continue;   // not set yet (0 before the game's first frame), or already <= cap
+                 snprintf(was, sizeof was, "%.5f s", f);
+             } else if (L->kind == TICKS_U32) {
+                 want = L->scale / (uint32_t)target;
+@@ -671,7 +683,7 @@ void dm_fps_lock_tick(void) {
+             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+             if (nlog[r] < 8) { nlog[r]++; char now[24];
+                 if (L->kind == MS_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
+-                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
++                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
+                     float secs; memcpy(&secs, &want, sizeof secs);
+                     if (secs == 0) snprintf(now, sizeof now, "one vblank (%d fps)", target);
+                     else snprintf(now, sizeof now, "%.5f s (%d fps)", secs, target);
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -612,6 +612,8 @@ static void read_layout(module_t *m, const char *dir) {
+         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
+         else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
+         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
++        else if (!strcmp(key, "CRY_MAXFPS")) m->cry_maxfps = v;
++        else if (!strcmp(key, "CRY_RENDER_PERIOD")) m->cry_render_period = v;
+         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
+         else if (!strcmp(key, "ALIAS_CUT")) {
+             char ob[40], nb[40]; size_t n;
+diff --git a/dm/host/tests/t_fpslock.c b/dm/host/tests/t_fpslock.c
+--- a/dm/host/tests/t_fpslock.c
++++ b/dm/host/tests/t_fpslock.c
+@@ -159,6 +159,39 @@ static void check(int which) {
+     uint8_t object[0x500] = {0};
+     float *f = NULL; int32_t *sync = NULL;
+     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
++    if (which >= 81) {
++        // 81..85: CryEngine sys_MaxFPS (int32) + Saber render-thread minimum period (float s, CAP_SECS_F32):
++        // 81 = 60 fps (30 -> 60, 0.022 -> 16.167 ms; re-applies if cutscene resets sys_MaxFPS to 30);
++        // 82 = 30 fps (30 stays 30, 0.022 <= 33.333 ms untouched; 60 -> 30);
++        // 83 = 0 (leaves both untouched); 84 = pre-init (-1 / 0.0) untouched until initialized;
++        // 85 = out-of-range offsets ignored.
++        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
++        g_mod[0].cry_maxfps = which == 85 ? len : 0x6100;
++        g_mod[0].cry_render_period = which == 85 ? len + 4 : 0x6200;
++        int32_t *mx = (int32_t *)(base + 0x6100);
++        float *per = (float *)(base + 0x6200);
++        *mx = which == 84 ? -1 : which == 82 ? 60 : 30;
++        *per = which == 84 ? 0.0f : 0.022f;
++        if (which == 82) setenv("DM_FPS_TARGET", "30", 1);
++        else if (which == 83) setenv("DM_FPS_TARGET", "0", 1);
++        else setenv("DM_FPS_TARGET", "60", 1);
++        assert(dm_fps_lock_engine() == (which != 85));
++        dm_fps_lock_tick(); dm_fps_lock_tick();
++        if (which == 81) {
++            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
++            *mx = 30; dm_fps_lock_tick();
++            assert(*mx == 60 && writes == 3);
++        } else if (which == 82) {
++            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 1);
++        } else if (which == 83 || which == 85) {
++            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 0);
++        } else {
++            assert(*mx == -1 && *per == 0.0f && writes == 0);
++            *mx = 30; *per = 0.022f; dm_fps_lock_tick();
++            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
++        }
++        munmap(base, len); return;
++    }
+     if (which >= 76) {
+         check_frostbite_indirect(base, which);
+         munmap(base, len); return;
+@@ -528,7 +561,7 @@ int main(void) {
+     if (!bss) { check_frostbite_bss(); _exit(0); }
+     int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
+     // Each process starts the production one-time initialization with a fresh build and target.
+-    for (int i = 0; i < 81; i++) {
++    for (int i = 0; i < 86; i++) {
+         pid_t p = fork(); assert(p >= 0);
+         if (!p) { check(i); _exit(0); }
+         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

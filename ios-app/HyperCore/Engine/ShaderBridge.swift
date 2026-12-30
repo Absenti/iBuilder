@@ -5,19 +5,12 @@ import Foundation
 /// It is embedded in the app but NOT linked (project.yml: `link: false`), so dyld does not load
 /// .NET at launch: in a plain game session the process carries no .NET runtime, no GC and no managed
 /// signal handlers.  `dlclose` is not supported by NativeAOT: once opened it stays, as in a game played right after its build.
-/// Its GC works with segments on Apple systems (dotnet/runtime, gcpriv.h: no regions there), so it reserves 512 MB of addresses, not 256 GB, and 64 MB with the heap a game gets
-/// (`ShaderBridgeLogic`).
+/// Its GC works with segments on Apple systems (dotnet/runtime, gcpriv.h: no regions there), and `ShaderBridgeLogic` says how large: 555 MB of addresses for a build, 64 MB
+/// for a game.  Left to itself, with a heap a core, it would reserve 20 GB.
 final class ShaderBridge {
     static let shared = ShaderBridge()
 
     private typealias VersionFn = @convention(c) () -> UnsafePointer<CChar>?
-    private typealias FreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
-    private typealias TranslateFn = @convention(c) (
-        Int32,
-        UnsafeMutablePointer<UnsafePointer<CChar>?>?,
-        UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
-        UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
-    ) -> Int32
 
     private typealias TranslateMemRawFn = @convention(c) (
         UnsafePointer<UInt8>?,
@@ -34,8 +27,6 @@ final class ShaderBridge {
 
     private let lock = NSLock()
     private var handle: UnsafeMutableRawPointer?
-    private var freeFn: FreeFn?
-    private var translateFn: TranslateFn?
     private var rawTranslate: UnsafeMutableRawPointer?
     private nonisolated(unsafe) static var translateMemFn: TranslateMemRawFn?
     private nonisolated(unsafe) static var freeBlobFn: FreeBlobFn?
@@ -73,14 +64,13 @@ final class ShaderBridge {
         FileManager.default.fileExists(atPath: frameworkPath)
     }
 
-    /// Opens the framework.  Idempotent and thread-safe; returns whether it is usable.  `forGame`: with the small heap `prepareForGame` asked for; a build takes the runtime's own, twice as
-    /// fast with its several threads.
+    /// Opens the framework.  Idempotent and thread-safe; returns whether it is usable.  `forGame`: with the one small heap `prepareForGame` asked for; a build takes a heap a core
+    /// (`ShaderBridgeLogic.buildStart`).
     @discardableResult
     func load(forGame: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if _loaded { return true }
-        if !forGame { unsetenv(ShaderBridgeLogic.segmentVariable) }   // left by a game this process played (no build runs beside a game)
         guard Self.frameworkPresent else {
             _lastError = "RyujinxShaderBridge.framework absent du bundle"
             return false
@@ -93,27 +83,40 @@ final class ShaderBridge {
         handle = h
 
         guard let vsym = dlsym(h, "hyper_shader_bridge_version"),
-              let tsym = dlsym(h, "hc_ryujinx_translate"),
-              let fsym = dlsym(h, "hyper_shader_bridge_free")
+              let tsym = dlsym(h, "hc_ryujinx_translate")
         else {
             _lastError = "symboles hc_ryujinx_translate / hyper_shader_bridge_* manquants"
             return false
         }
         let versionFn = unsafeBitCast(vsym, to: VersionFn.self)
-        translateFn = unsafeBitCast(tsym, to: TranslateFn.self)
         rawTranslate = tsym
-        freeFn = unsafeBitCast(fsym, to: FreeFn.self)
         if let msym = dlsym(h, "hc_ryujinx_translate_mem"),
            let bsym = dlsym(h, "hc_ryujinx_free_blob") {
             Self.translateMemFn = unsafeBitCast(msym, to: TranslateMemRawFn.self)
             Self.freeBlobFn = unsafeBitCast(bsym, to: FreeBlobFn.self)
         }
+        let note = forGame ? nil : Self.noteBuildStart()
         _version = versionFn().map { String(cString: $0) }   // the runtime starts here
+        if let note { try? FileManager.default.removeItem(at: note) }
         var action = sigaction()
         if sigaction(SIGSEGV, nil, &action) == 0 { faultAction = action }
         _loaded = true
         _lastError = nil
         return true
+    }
+
+    /// What the runtime of a build is to read, in place of what a game this process played left (no build runs beside a game).  The note it leaves while the runtime starts is returned: a start
+    /// that ends the app leaves it there, and this version of the app does not try that start again.
+    private static func noteBuildStart() -> URL? {
+        let note = Engine.documents.appendingPathComponent(ShaderBridgeLogic.startNote)
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let failed = (try? String(contentsOf: note, encoding: .utf8)) == version
+        let start = ShaderBridgeLogic.buildStart(endedTheApp: failed)
+        for (name, value) in start {
+            if let value { setenv(name, value, 1) } else { unsetenv(name) }
+        }
+        if failed { RunJournal.app("shaders : traducteur démarré avec un seul tas, le démarrage normal a fermé l'app la dernière fois"); return nil }
+        return (try? version.write(to: note, atomically: true, encoding: .utf8)) == nil ? nil : note
     }
 
     /// A game's engine puts the handlers it found back when the player quits, and those are older than a runtime opened while it ran.  Without its own handler a null reference in the translator,
@@ -129,37 +132,6 @@ final class ShaderBridge {
     }
 
     private static func address(of action: sigaction) -> UInt { unsafeBitCast(action.__sigaction_u.__sa_sigaction, to: UInt.self) }
-
-    struct Translation {
-        let rc: Int32
-        let stdout: String
-        let stderr: String
-    }
-
-    /// Runs the engine's translator exactly as `dmsh_xlate <jobs.json> <out dir>` does.
-    /// Nothing here is allowed to trap: a missing bridge is an error value, not a crash.
-    func translate(arguments: [String]) -> Translation {
-        guard load(), let fn = translateFn else {
-            return Translation(rc: -3, stdout: "", stderr: lastError ?? "pont non chargé")
-        }
-        let cstrings: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
-        defer { cstrings.forEach { free($0) } }
-        var argv: [UnsafePointer<CChar>?] = cstrings.map { UnsafePointer($0) }
-        var out: UnsafeMutablePointer<CChar>?
-        var err: UnsafeMutablePointer<CChar>?
-        let rc = argv.withUnsafeMutableBufferPointer { buf in
-            fn(Int32(buf.count), buf.baseAddress, &out, &err)
-        }
-        defer {
-            if let out { freeFn?(out) }
-            if let err { freeFn?(err) }
-        }
-        return Translation(
-            rc: rc,
-            stdout: out.map { String(cString: $0) } ?? "",
-            stderr: err.map { String(cString: $0) } ?? ""
-        )
-    }
 
     /// The same entry as an `ibuilder_tool_fn`, for `ibuilder_options.xlate`.  NULL until `load()`.
     var toolPointer: ibuilder_tool_fn? {
@@ -179,7 +151,10 @@ final class ShaderBridge {
     /// Before the engine is loaded, on every start of a game: what a translator opened later finds.  The variable is set now because `setenv` is not safe beside the engine's threads; it is
     /// read only if the runtime starts.  The marker in the game's folder says that its last session had no room for the translator (`ShaderBridgeLogic.opening`).
     static func prepareForGame(gameDir: URL?) {
-        if !shared.loaded { setenv(ShaderBridgeLogic.segmentVariable, ShaderBridgeLogic.gameSegment, 1) }
+        if !shared.loaded {
+            setenv(ShaderBridgeLogic.segmentVariable, ShaderBridgeLogic.gameSegment, 1)
+            setenv(ShaderBridgeLogic.heapsVariable, "0", 1)
+        }
         sessionLock.lock()
         sessionMarker = gameDir?.appendingPathComponent("learned_shaders/translator_first.txt")
         sessionRefusals = .init()

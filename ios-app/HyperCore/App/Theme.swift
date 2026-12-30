@@ -52,13 +52,7 @@ enum Theme {
         content
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
-                    .fill(surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
-                            .strokeBorder(line))
-            )
+            .cardSurface()
     }
 
     /// The fallback cover colours, picked by the name's hash (`GameAppTheme.cs`, `NameColour`).
@@ -76,6 +70,14 @@ enum Theme {
         let words = name.split(separator: " ").filter { !skip.contains($0.lowercased()) }
         let picked = (words.isEmpty ? name.split(separator: " ") : words).prefix(2)
         return picked.compactMap { $0.first.map { String($0) } }.joined().uppercased()
+    }
+}
+
+extension View {
+    /// What a card is drawn on: Surface with a hairline, under the content.
+    func cardSurface(radius: CGFloat = Theme.cardRadius, border: Color = Theme.line) -> some View {
+        background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Theme.surface)
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(border)))
     }
 }
 
@@ -351,9 +353,31 @@ struct GroupCard<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(spacing: 0) { content }
-            .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+            .cardSurface()
             .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+    }
+}
+
+/// The header of a folded group of settings: its title, what is in it, and the chevron.
+struct DisclosureHeader: View {
+    let title: LocalizedStringKey
+    let subtitle: LocalizedStringKey
+    var tint = Theme.text
+    @Binding var open: Bool
+
+    var body: some View {
+        Button { withAnimation(.easeInOut(duration: 0.2)) { open.toggle() } } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(Theme.display(16, .medium)).foregroundStyle(tint)
+                    Text(subtitle).font(Theme.body(12)).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -366,6 +390,9 @@ struct InfoHintButton: View {
     let title: Text
     let message: Text
     @State private var open = false
+    /// The text's height and the title's: the sheet opens as tall as they need.
+    @State private var textHeight: CGFloat = 0
+    @State private var titleHeight: CGFloat = 28
 
     init(title: LocalizedStringKey, message: LocalizedStringKey) {
         self.title = Text(title)
@@ -420,6 +447,7 @@ struct InfoHintButton: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Fermer")
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { titleHeight = $0 }
 
                 ScrollView {
                     message
@@ -428,8 +456,9 @@ struct InfoHintButton: View {
                         .lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
                 }
-                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
 
                 CapsuleButton(title: "Compris", height: 42, font: 14) {
                     open = false
@@ -440,7 +469,7 @@ struct InfoHintButton: View {
             .preferredColorScheme(.dark)
             .environment(\.gameAccent, gameAccent)
             .environment(\.gameOnAccent, gameOnAccent)
-            .presentationDetents([.fraction(0.36), .medium])
+            .presentationDetents(textHeight > 0 ? [.height(titleHeight + textHeight + 28 + 42 + 40), .large] : [.fraction(0.36), .medium])
             .presentationDragIndicator(.visible)
         }
     }

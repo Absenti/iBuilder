@@ -381,6 +381,8 @@ struct Stub {
     cas: Mutex<Vec<PathBuf>>,
     jobs: Mutex<Vec<usize>>,
     carve: Mutex<Vec<bool>>,
+    /// the pipeline record each translation was given: its `.gz`, its `.tsv`
+    lists: Mutex<Vec<(Option<String>, Option<String>)>>,
     kill: bool,
 }
 impl ShaderBackend for Stub {
@@ -426,6 +428,11 @@ impl ShaderBackend for Stub {
         if self.kill {
             panic!("the process was killed");
         }
+        let record = |n: &str| fs::read_to_string(req.profile_dir.join(req.game_id).join(n)).ok();
+        self.lists
+            .lock()
+            .unwrap()
+            .push((record("pso_manifest.tsv.gz"), record("pso_manifest.tsv")));
         fs::create_dir_all(req.out_dir.join("_work/profile").join(req.game_id))?;
         let img = req.out_dir.join(format!("b-{}.img", req.chain));
         fs::write(&img, b"image")?;
@@ -442,28 +449,6 @@ impl ShaderBackend for Stub {
 
 const STID: &str = "0100AAAA00000000";
 const CHAIN: &str = "cc0f2129e1de";
-
-fn stage3_fixture() -> Fx {
-    let mut fx = Fx::new();
-    write(
-        fx.p(&format!("profile-derived/{STID}/game.tsv")),
-        format!("title_id\t{STID}\n"),
-    );
-    fx.profile(&format!("title_id\t{STID}\n"));
-    write(fx.p("extract/RomFS.img"), "rom");
-    write(fx.p("extract/ExeFS/main"), "main");
-    for (k, v) in [
-        ("shader_chain", CHAIN),
-        ("shader_free_gib", "0"),
-        ("shader_tables", "0"),
-    ] {
-        fx.set_cfg(k, v);
-    }
-    fx.set_cfg("romfs", &fx.p("extract/RomFS.img").to_string_lossy());
-    fx.set_cfg("exe_dir", &fx.p("extract/ExeFS").to_string_lossy());
-    fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
-    fx
-}
 
 fn with_stub(fx: &mut Fx, kill: bool) -> Arc<Stub> {
     let s = Arc::new(Stub {
@@ -571,7 +556,7 @@ impl ShaderBackend for PrevStub {
 #[test]
 fn a_stale_library_serves_its_rebuild_and_goes_once_the_new_one_is_in_place() {
     // speed-up B6: a re-split's build takes the unchanged shaders from the old library, which stays in place through a kill and a failure, and goes once the new one is installed
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let pack = fx.p(&format!("shaders/{STID}"));
     let work = fx.p(&format!("shaders/{STID}.work"));
     let lib = format!("b-{CHAIN}.img");
@@ -708,12 +693,19 @@ fn a_rebuild_that_does_not_finish_leaves_the_game_playable() {
         ("fail", "0"),
         ("ok", "1000000"),
     ] {
-        let mut fx = stage3_fixture();
+        let mut fx = Fx::stage3(STID, CHAIN);
         let pack = fx.p(&format!("shaders/{STID}"));
         let work = fx.p(&format!("shaders/{STID}.work"));
         fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "LIB-1", "ok"));
         build_shaders_on_device(&mut fx.ctx).expect("a library");
         assert_eq!(play(&mut fx), (0, 1), "{:?}", fx.log.lines());
+        if free_gib == "1000000" {
+            // Simulate a huge library so C2-17-1's size-based bound keeps the 1,000,000 GiB refusal active.
+            let ptxt = pack.join("pack.txt");
+            let mut t = fs::read_to_string(&ptxt).unwrap();
+            t.push_str("lib_plain_bytes\t1073741824000000\n");
+            write(&ptxt, &t);
+        }
         let before = ibuilder_pipeline::testutil::tree_listing(&pack);
 
         write(fx.p("extract/RomFS.img"), "the game's update");
@@ -747,7 +739,7 @@ fn a_rebuild_that_does_not_finish_leaves_the_game_playable() {
 /// The same for « this game holds no shader »: the marker goes once a library is there, and a library goes once the marker says there is none
 #[test]
 fn a_marker_and_a_library_are_replaced_not_removed_first() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let pack = fx.p(&format!("shaders/{STID}"));
     let marker = fx.p(&format!("shaders/{STID}.none"));
     let none = |fx: &mut Fx| {
@@ -780,7 +772,7 @@ fn a_marker_and_a_library_are_replaced_not_removed_first() {
 /// A library of another chain (an app update moved it): this host refuses it, the game's own engine still boots with it (`previous_engine`). It goes with the pack the new one replaces.
 #[test]
 fn a_library_of_another_chain_stays_until_the_new_one_is_installed() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let pack = fx.p(&format!("shaders/{STID}"));
     let old = pack.join("b-19d183a2b462.img");
     write(&old, "OLD");
@@ -799,10 +791,294 @@ fn a_library_of_another_chain_stays_until_the_new_one_is_installed() {
     );
 }
 
+#[test]
+fn waiting_pack_over_another_chain_stages_until_commit_library() {
+    for shader_build in ["1", "0"] {
+        let mut fx = Fx::stage3(STID, CHAIN);
+        fx.set_cfg("shader_build", shader_build);
+        let pack = fx.p(&format!("shaders/{STID}"));
+        let old = pack.join("b-19d183a2b462.img");
+        write(&old, "OLD");
+        write(pack.join("shader_map.tsv"), rows(3));
+
+        // Build a waiting `<STID>.shaders.tar` with the current chain's library.
+        let src = fx.p("incoming-pack");
+        write(src.join(format!("b-{CHAIN}.img")), "NEW");
+        write(src.join("shader_map.tsv"), rows(3));
+        write(
+            src.join("pack.txt"),
+            format!(
+                "game\t{STID}\nchain\t{CHAIN}\nmade\ton mac\nshaders\t3\nsplit\tsplit-1\ndlc\t-\n"
+            ),
+        );
+        let tar = fx.p(&format!("{STID}.shaders.tar"));
+        let opts = ibuilder_pipeline::packtar::WriteOpts {
+            compress: false,
+            cancelled: &|| false,
+            progress: &mut |_, _| {},
+        };
+        ibuilder_pipeline::packtar::write_pack(&src, STID, &tar, &opts).unwrap();
+
+        fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "LIB-1", "ok"));
+        let got = ibuilder_pipeline::shaders::stage_shaders(&mut fx.ctx).unwrap();
+        assert!(
+            got.is_some(),
+            "shader_build={shader_build}: {:?}",
+            fx.log.lines()
+        );
+        assert_eq!(
+            fs::read_to_string(&old).unwrap(),
+            "OLD",
+            "old engine library must stay intact before commit_library (shader_build={shader_build})"
+        );
+        let work = fx.p(&format!("shaders/{STID}.work"));
+        assert!(
+            work.join("staged").join(format!("b-{CHAIN}.img")).is_file(),
+            "waiting pack must be staged (shader_build={shader_build})"
+        );
+        assert!(
+            work.join("kept.split").is_file(),
+            "kept.split must sit beside staged so it is not treated as paused (shader_build={shader_build})"
+        );
+        assert!(fx.ctx.staged_library, "shader_build={shader_build}");
+        assert!(!tar.exists(), "tar should be removed once staged");
+
+        ibuilder_pipeline::shaders::commit_library(&mut fx.ctx).unwrap();
+        assert!(!old.exists(), "old library removed on commit");
+        assert_eq!(
+            fs::read_to_string(pack.join(format!("b-{CHAIN}.img"))).unwrap(),
+            "NEW"
+        );
+    }
+}
+
+#[test]
+fn same_chain_library_bounds_need_and_stays_for_prev_src() {
+    let mut fx = Fx::stage3(STID, CHAIN);
+    let pack = fx.p(&format!("shaders/{STID}"));
+    let lib = pack.join(format!("b-{CHAIN}.img"));
+    let digests = pack.join(format!("b-{CHAIN}.img.digests"));
+    write(&lib, "");
+    fs::File::options()
+        .write(true)
+        .open(&lib)
+        .unwrap()
+        .set_len(4 * G)
+        .unwrap();
+    write(&digests, "table");
+    write(pack.join("shader_map.tsv"), rows(3));
+    write(
+        pack.join("pack.txt"),
+        format!(
+            "game\t{STID}\nchain\t{CHAIN}\nmade\ton this device, 2026\nshaders\t3\nsplit\tsplit-1\ndlc\t-\n"
+        ),
+    );
+    let free_gib = ibuilder_pipeline::sys::free_bytes(fx.docs()) as u64 / G;
+    assert!(free_gib >= 12, "test requires >= 12 GiB free");
+    fx.set_cfg("shader_free_gib", &(free_gib + 2).to_string());
+    let stub = PrevStub::new("split-2", "LIB-2", "ok");
+    fx.ctx.adapters.shaders = Some(stub.clone());
+    let got = build_shaders_on_device(&mut fx.ctx);
+    assert!(
+        got.is_some(),
+        "expected bounded need to fit: {:?}",
+        fx.log.lines()
+    );
+    assert!(
+        stub.saw_prev.lock().unwrap().is_some(),
+        "same-chain library must not be removed before prev_src"
+    );
+}
+
+#[test]
+fn nothing_to_build_clears_stale_resume_work_folder_in_build_mode_only() {
+    let make_current = |fx: &mut Fx| {
+        let pack = fx.p(&format!("shaders/{STID}"));
+        write(pack.join(format!("b-{CHAIN}.img")), "CUR");
+        write(pack.join("shader_map.tsv"), rows(3));
+        write(
+            pack.join("pack.txt"),
+            format!(
+                "game\t{STID}\nchain\t{CHAIN}\nmade\ton this device, 2026\nshaders\t3\nsplit\tsplit-1\ndlc\t-\nair_emit\t1\n"
+            ),
+        );
+        fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "CUR", "ok"));
+    };
+
+    // BootOnly must keep <tid>.work/resume.json
+    let mut fx = Fx::stage3(STID, CHAIN);
+    make_current(&mut fx);
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    write(work.join("resume.json"), "{}");
+    assert!(
+        ibuilder_pipeline::shaders::ensure_shaders_for_boot(&mut fx.ctx)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        work.join("resume.json").is_file(),
+        "BootOnly must keep resume.json"
+    );
+
+    // Build without kept.split must clear <tid>.work
+    let mut fx = Fx::stage3(STID, CHAIN);
+    make_current(&mut fx);
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    write(work.join("resume.json"), "{}");
+    assert!(
+        ibuilder_pipeline::shaders::stage_shaders(&mut fx.ctx)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !work.exists(),
+        "Build must drop stale resume.json work folder"
+    );
+
+    // Build with kept.split must preserve <tid>.work
+    let mut fx = Fx::stage3(STID, CHAIN);
+    make_current(&mut fx);
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    write(work.join("resume.json"), "{}");
+    write(work.join("kept.split"), "2026");
+    assert!(
+        ibuilder_pipeline::shaders::stage_shaders(&mut fx.ctx)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        work.join("resume.json").is_file(),
+        "kept.split must preserve work folder"
+    );
+}
+
+#[test]
+fn fast_boot_is_ignored_when_a_full_current_pack_is_rebuilt() {
+    struct CaptureFastBoot {
+        inner: Arc<PrevStub>,
+        seen: Arc<Mutex<Option<u8>>>,
+    }
+    impl ibuilder_pipeline::adapters::ShaderBackend for CaptureFastBoot {
+        fn split_version(&self) -> String {
+            self.inner.split_version()
+        }
+        fn shader_chain(&self) -> Option<String> {
+            self.inner.shader_chain()
+        }
+        fn split(
+            &self,
+            req: &ibuilder_pipeline::adapters::SplitRequest<'_>,
+            log: &dyn ibuilder_pipeline::log::Log,
+        ) -> ibuilder_pipeline::Result<ibuilder_pipeline::adapters::SplitResult> {
+            self.inner.split(req, log)
+        }
+        fn build(
+            &self,
+            req: &ibuilder_pipeline::adapters::BuildRequest<'_>,
+            p: &mut dyn FnMut(&str),
+        ) -> ibuilder_pipeline::Result<PathBuf> {
+            *self.seen.lock().unwrap() = Some(ibuilder_pipeline::shaderpack::fast_boot_mode());
+            self.inner.build(req, p)
+        }
+        fn live_translate(
+            &self,
+            r: &ibuilder_pipeline::adapters::LiveRequest<'_>,
+            l: &dyn ibuilder_pipeline::log::Log,
+        ) -> ibuilder_pipeline::Result<ibuilder_pipeline::adapters::LiveResult> {
+            self.inner.live_translate(r, l)
+        }
+    }
+    let mut fx = Fx::stage3(STID, CHAIN);
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(pack.join(format!("b-{CHAIN}.img")), "FULL");
+    write(pack.join(format!("b-{CHAIN}.img.digests")), "table");
+    write(pack.join("shader_map.tsv"), rows(3));
+    write(
+        pack.join("pack.txt"),
+        format!(
+            "game\t{STID}\nchain\t{CHAIN}\nmade\ton this device, 2026\nshaders\t3\nsplit\tsplit-1\ndlc\t-\nair_emit\t1\n"
+        ),
+    );
+    write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
+    let seen = Arc::new(Mutex::new(None));
+    fx.ctx.adapters.shaders = Some(Arc::new(CaptureFastBoot {
+        inner: PrevStub::new("split-2", "FULL-2", "ok"),
+        seen: seen.clone(),
+    }));
+    assert!(build_shaders_on_device(&mut fx.ctx).is_some());
+    assert!(
+        !fx.log.contains("fast boot builds a partial library first"),
+        "fast_boot must be ignored when rebuilding a full current pack: {:?}",
+        fx.log.lines()
+    );
+    assert!(
+        fx.log.contains("ignored") || *seen.lock().unwrap() == Some(0),
+        "expected fast_boot=0: {:?}",
+        fx.log.lines()
+    );
+}
+
+#[test]
+fn kept_single_file_cas_does_not_log_zero_files() {
+    struct SingleFileCasStub {
+        inner: Arc<PrevStub>,
+        pack_path: PathBuf,
+    }
+    impl ibuilder_pipeline::adapters::ShaderBackend for SingleFileCasStub {
+        fn split_version(&self) -> String {
+            self.inner.split_version()
+        }
+        fn shader_chain(&self) -> Option<String> {
+            self.inner.shader_chain()
+        }
+        fn split(
+            &self,
+            req: &ibuilder_pipeline::adapters::SplitRequest<'_>,
+            log: &dyn ibuilder_pipeline::log::Log,
+        ) -> ibuilder_pipeline::Result<ibuilder_pipeline::adapters::SplitResult> {
+            self.inner.split(req, log)
+        }
+        fn build(
+            &self,
+            req: &ibuilder_pipeline::adapters::BuildRequest<'_>,
+            p: &mut dyn FnMut(&str),
+        ) -> ibuilder_pipeline::Result<PathBuf> {
+            write(&self.pack_path, "single-file-cas-bytes");
+            p("shader cache: single-file CAS holds 1234 entries, 0.50 GiB");
+            self.inner.build(req, p)
+        }
+        fn live_translate(
+            &self,
+            r: &ibuilder_pipeline::adapters::LiveRequest<'_>,
+            l: &dyn ibuilder_pipeline::log::Log,
+        ) -> ibuilder_pipeline::Result<ibuilder_pipeline::adapters::LiveResult> {
+            self.inner.live_translate(r, l)
+        }
+    }
+    let mut fx = Fx::stage3(STID, CHAIN);
+    fx.set_cfg("shader_cache_keep", "1");
+    let pack_path = fx.p(&format!("shadercache/cas-{CHAIN}.pack"));
+    fx.ctx.adapters.shaders = Some(Arc::new(SingleFileCasStub {
+        inner: PrevStub::new("split-1", "LIB-1", "ok"),
+        pack_path,
+    }));
+    assert!(build_shaders_on_device(&mut fx.ctx).is_some());
+    assert!(
+        !fx.log.contains("(0 files,"),
+        "must not log 0 files for a non-empty single-file CAS: {:?}",
+        fx.log.lines()
+    );
+    assert!(
+        fx.log.contains("1234 entries"),
+        "expected entry count in kept line: {:?}",
+        fx.log.lines()
+    );
+}
+
 /// The old library makes room only when the build fits thanks to it, and only once the game's shaders are read: a build stopped before that has cost the game nothing.
 #[test]
 fn an_old_library_makes_room_only_when_the_build_fits_without_it() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let old = fx.p(&format!("shaders/{STID}/b-19d183a2b462.img"));
     write(fx.p(&format!("shaders/{STID}/shader_map.tsv")), rows(3));
     let free = ibuilder_pipeline::sys::free_bytes(fx.docs()) as u64 / G;
@@ -825,6 +1101,75 @@ fn an_old_library_makes_room_only_when_the_build_fits_without_it() {
     }
 }
 
+/// N211 / C27-1: a resumed build counts what its own `work/` already holds (and clears `work/out` before the gate),
+/// without counting stale work that `resume.open()` will drop nor double-counting `work/prev` already in `old_libraries`.
+#[test]
+fn resumed_work_counts_toward_space_gate_without_stale_or_double_count() {
+    let mut fx = Fx::stage3(STID, CHAIN);
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    let free = ibuilder_pipeline::sys::free_bytes(fx.docs()) as u64 / G;
+
+    // 1. Interrupted run leaves matching resume.json + split in `work/`
+    fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "LIB-1", "stop"));
+    assert!(build_shaders(&mut fx.ctx).is_err());
+    let saved_resume = fs::read_to_string(work.join(ShaderResume::FILE)).unwrap();
+
+    // Put a 64 GiB sparse file in `work/pkg/` and a leftover `work/out/stale.bin` from a killed build.
+    let big_pkg = work.join("pkg/big.bin");
+    fs::File::create(&big_pkg).unwrap().set_len(64 * G).unwrap();
+    let stale_out = work.join("out/stale.bin");
+    write(&stale_out, "killed-out");
+
+    // 2. Resumed build with matching signature: `work/out` is cleared before the gate and `work/pkg` (64 GiB) counts.
+    fx.set_cfg("shader_free_gib", &(free + 32).to_string());
+    fx.log.clear();
+    fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "LIB-1", "stop"));
+    let e = build_shaders(&mut fx.ctx).unwrap_err().to_string();
+    assert!(
+        !e.contains("GB free"),
+        "resumed work must pass space gate: {e}"
+    );
+    assert!(
+        !stale_out.exists(),
+        "work/out must be cleared before the space gate"
+    );
+
+    // 3. Stale `work/` (signature mismatch, will be dropped by `resume.open()`): must NOT count toward the space gate.
+    write(
+        work.join(ShaderResume::FILE),
+        r#"{"sig":"stale-other-build"}"#,
+    );
+    write(&stale_out, "killed-out-2");
+    fx.log.clear();
+    fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "LIB-1", "stop"));
+    let e = build_shaders(&mut fx.ctx).unwrap_err().to_string();
+    assert!(
+        e.contains("GB free"),
+        "stale work must not count toward space gate: {e}"
+    );
+    assert!(
+        !stale_out.exists(),
+        "work/out is cleared even when the gate refuses"
+    );
+
+    // 4. `work/prev` is counted once via `old_libraries`, never double-counted in `resumed_work_bytes`.
+    write(work.join(ShaderResume::FILE), &saved_resume);
+    let _ = fs::remove_file(&big_pkg);
+    let prev_img = work.join(PREV_LIBRARY).join(format!("b-{CHAIN}.img"));
+    fs::create_dir_all(prev_img.parent().unwrap()).unwrap();
+    fs::File::create(&prev_img)
+        .unwrap()
+        .set_len(20 * G)
+        .unwrap();
+    fx.log.clear();
+    fx.ctx.adapters.shaders = Some(PrevStub::new("split-1", "LIB-1", "stop"));
+    let e = build_shaders(&mut fx.ctx).unwrap_err().to_string();
+    assert!(
+        e.contains("GB free"),
+        "20 GiB in work/prev must not double-count as 40 GiB against free+32: {e}"
+    );
+}
+
 /// C2-C-2.15: `extract/ExeFS` left by another game's build that ended early. A launch that has to make this game's library must not read it.
 #[test]
 fn a_launch_does_not_make_its_library_from_another_games_exefs() {
@@ -837,7 +1182,7 @@ fn a_launch_does_not_make_its_library_from_another_games_exefs() {
         (0x0100_AAAA_0000_0001, true),
         (0x0100_BBBB_0000_0000, false),
     ] {
-        let mut fx = stage3_fixture();
+        let mut fx = Fx::stage3(STID, CHAIN);
         npdm[0x90..0x98].copy_from_slice(&program.to_le_bytes());
         write(fx.p("extract/ExeFS/main.npdm"), &npdm);
         let stub = with_stub(&mut fx, false);
@@ -854,7 +1199,7 @@ fn a_launch_does_not_make_its_library_from_another_games_exefs() {
 /// C2-C-3.21: « Recherche générique de shaders » looks for shaders the split did not find: a game « without shaders » and a split kept from before are read again with it.
 #[test]
 fn the_generic_search_reads_the_game_again() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let s = Arc::new(ibuilder_pipeline::mock::MockShaders::default());
     fx.ctx.adapters.shaders = Some(s.clone());
     let splits = |fx: &mut Fx| {
@@ -873,7 +1218,7 @@ fn the_generic_search_reads_the_game_again() {
     set(&fx, 0);
     assert_eq!(splits(&mut fx), 0, "nothing with it is nothing without");
 
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     fx.set_cfg("shader_cache_keep", "1");
     let first = with_stub(&mut fx, false);
     build_shaders_on_device(&mut fx.ctx).expect("a library");
@@ -884,7 +1229,7 @@ fn the_generic_search_reads_the_game_again() {
     assert_eq!(*again.carve.lock().unwrap(), [true]);
 
     // turned on while a build runs (here from the translator's call): the pack says what it was made with, and the next build makes it again
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let settings = fx.ctx.docs.app_settings();
     let mut tools = ibuilder_pipeline::mock::mock_tools();
     tools.xlate = Arc::new(move |_: &[String]| {
@@ -902,7 +1247,7 @@ fn the_generic_search_reads_the_game_again() {
 #[test]
 fn stage_3_ended_twice_in_a_row_resumes_on_one_thread() {
     // speed-up B1: the first resume keeps half its threads; when it is ended too, the next one is on 1 thread, as before B1
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     with_stub(&mut fx, true);
     assert!(catch_unwind(AssertUnwindSafe(|| build_shaders_on_device(&mut fx.ctx))).is_err());
     fx.log.clear();
@@ -924,7 +1269,7 @@ fn stage_3_ended_twice_in_a_row_resumes_on_one_thread() {
 fn stage_3_ended_by_a_kill_resumes_without_reading_the_shaders_again() {
     // py: "stage 3 ended by a kill leaves its work folder, with the finished split", "and no library", "the next build does not read the game's shaders again", "it translates on 1 thread",
     //     "and builds the library", "the finished work folder is removed", "the translation cache is kept for a resume", "its numbers are recorded for the timings"
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let killed = with_stub(&mut fx, true);
     let died = catch_unwind(AssertUnwindSafe(|| build_shaders_on_device(&mut fx.ctx))).is_err();
     let work = fx.p(&format!("shaders/{STID}.work"));
@@ -1021,10 +1366,115 @@ fn stage_3_ended_by_a_kill_resumes_without_reading_the_shaders_again() {
     );
 }
 
+/// The game's list is downloaded, not in the app any more: a build paused by an app that carried it goes on (the same list says it is the same build), a list that arrives
+/// between a pause and the resume changes nothing, and stage 3 translates with the list, or with its mesh pairs alone when it is not on this device.
+#[test]
+fn a_paused_build_goes_on_when_its_list_is_downloaded() {
+    use ibuilder_pipeline::seedlist::{SEED_GZ, SEED_TSV};
+    let list = "S\taa_b\t0\nG\tv\tg\n";
+    for (at_pause, at_resume) in [
+        ("bundle", "downloaded"),
+        ("nothing", "downloaded"),
+        ("nothing", "nothing"),
+        ("downloaded", "nothing"),
+    ] {
+        let mut fx = Fx::stage3(STID, CHAIN);
+        fx.ctx.bundle = fx.p("Bundle.app");
+        fs::remove_dir_all(fx.p("profile-derived")).unwrap();
+        let games = fx.ctx.bundle.join("dm/games");
+        let (bundled, downloaded) = (
+            games.join(STID).join(SEED_GZ),
+            fx.p(&format!("seed-lists/{STID}/{SEED_GZ}")),
+        );
+        write(
+            games.join(STID).join("game.tsv"),
+            format!("title_id\t{STID}\n"),
+        );
+        let put = |what: &str| {
+            let _ = fs::remove_file(&bundled);
+            let _ = fs::remove_file(&downloaded);
+            let _ = fs::remove_file(games.join("pso_lists.tsv"));
+            match what {
+                "bundle" => write(&bundled, list),
+                _ => {
+                    write(games.join("pso_lists.tsv"), format!("G\t{STID}\tv\tg\n"));
+                    if what == "downloaded" {
+                        write(&downloaded, list);
+                    }
+                }
+            }
+        };
+        put(at_pause);
+        let killed = with_stub(&mut fx, true);
+        assert!(catch_unwind(AssertUnwindSafe(|| build_shaders_on_device(&mut fx.ctx))).is_err());
+        assert_eq!(killed.splits.load(Ordering::SeqCst), 1);
+        put(at_resume);
+        fx.log.clear();
+        let stub = with_stub(&mut fx, false);
+        let pack = build_shaders_on_device(&mut fx.ctx).expect("a library");
+        assert_eq!(
+            stub.splits.load(Ordering::SeqCst),
+            0,
+            "{at_pause} then {at_resume}: read again, {:?}",
+            fx.log.lines()
+        );
+        let read = stub.lists.lock().unwrap().clone();
+        let (gz, tsv) = &read[0];
+        if at_resume == "downloaded" {
+            assert_eq!((gz.as_deref(), tsv.as_deref()), (Some(list), None));
+            assert_eq!(fs::read_to_string(pack.join(SEED_GZ)).unwrap(), list);
+        } else {
+            assert_eq!((gz.as_deref(), tsv.as_deref()), (None, Some("G\tv\tg\n")));
+            assert!(pack.join(SEED_TSV).is_file() && !pack.join(SEED_GZ).exists());
+        }
+    }
+}
+
+/// A boot whose heap did not fit corrects the game's table: `profile-derived` then holds a copy of game.tsv alone, and is the game's table folder. A new build still gets what the BUILD
+/// reads of the app's own (without the mesh pairs the library has no mesh library at all, and deleting it to build again gave the same one).
+#[test]
+fn a_table_corrected_on_this_device_is_built_with_the_apps_other_tables() {
+    use ibuilder_pipeline::seedlist::SEED_GZ;
+    let list = "S\taa_b\t0\nG\tv\tg\n";
+    for downloaded in [true, false] {
+        let mut fx = Fx::stage3(STID, CHAIN);
+        fx.ctx.bundle = fx.p("Bundle.app");
+        let games = fx.ctx.bundle.join("dm/games");
+        write(
+            games.join(STID).join("game.tsv"),
+            format!("title_id\t{STID}\n"),
+        );
+        write(games.join(STID).join("geo_mesh.tsv"), "v2\tg2\n");
+        write(games.join("pso_lists.tsv"), format!("G\t{STID}\tv\tg\n"));
+        if downloaded {
+            write(fx.p(&format!("seed-lists/{STID}/{SEED_GZ}")), list);
+        }
+        assert!(fx.p(&format!("profile-derived/{STID}/game.tsv")).is_file());
+        let stub = with_stub(&mut fx, false);
+        let pack = build_shaders_on_device(&mut fx.ctx).expect("a library");
+        let read = stub.lists.lock().unwrap().clone();
+        let (gz, tsv) = &read[0];
+        if downloaded {
+            assert_eq!((gz.as_deref(), tsv.as_deref()), (Some(list), None));
+        } else {
+            assert_eq!((gz.as_deref(), tsv.as_deref()), (None, Some("G\tv\tg\n")));
+        }
+        assert_eq!(
+            fs::read_to_string(pack.join("geo_mesh.tsv")).unwrap(),
+            "v2\tg2\n"
+        );
+        assert!(
+            !fx.log.contains("[ORANGE]"),
+            "nothing is said to be missing from the library: {:?}",
+            fx.log.lines()
+        );
+    }
+}
+
 #[test]
 fn a_failing_translation_removes_its_work_folder() {
     // trap 74: "A split or translation that FAILS (an exception) still removes its folder, as before: only an end without a trace is resumed"
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let s = Arc::new(ibuilder_pipeline::mock::MockShaders {
         shaders: 3,
         fail_build: true,
@@ -1034,11 +1484,91 @@ fn a_failing_translation_removes_its_work_folder() {
     assert!(build_shaders_on_device(&mut fx.ctx).is_none());
     assert!(fx.log.contains("[RED] the translation failed"));
     assert!(!fx.p(&format!("shaders/{STID}.work")).exists());
+    assert!(!fx.p(&format!("shadercache/failed-{STID}")).exists());
+}
+
+struct FailWithMessage {
+    inner: ibuilder_pipeline::mock::MockShaders,
+    msg: &'static str,
+}
+
+impl ibuilder_pipeline::adapters::ShaderBackend for FailWithMessage {
+    fn split_version(&self) -> String {
+        self.inner.split_version()
+    }
+    fn shader_chain(&self) -> Option<String> {
+        self.inner.shader_chain()
+    }
+    fn split(
+        &self,
+        req: &ibuilder_pipeline::adapters::SplitRequest<'_>,
+        log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::Result<ibuilder_pipeline::adapters::SplitResult> {
+        self.inner.split(req, log)
+    }
+    fn build(
+        &self,
+        _req: &ibuilder_pipeline::adapters::BuildRequest<'_>,
+        _progress: &mut dyn FnMut(&str),
+    ) -> ibuilder_pipeline::Result<std::path::PathBuf> {
+        Err(ibuilder_pipeline::PipelineError::failed(self.msg))
+    }
+    fn live_translate(
+        &self,
+        req: &ibuilder_pipeline::adapters::LiveRequest<'_>,
+        log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::Result<ibuilder_pipeline::adapters::LiveResult> {
+        self.inner.live_translate(req, log)
+    }
+}
+
+#[test]
+fn a_disk_full_translation_marks_failed_and_preserves_cache_over_limit() {
+    for msg in [
+        "could not write b-x.img: No space left on device (os error 28)",
+        "could not write b-x.img: Disk quota exceeded (os error 69)",
+        "could not write b-x.img: StorageFull",
+    ] {
+        let mut fx = Fx::stage3(STID, CHAIN);
+        fx.ctx.cfg.set("shader_cache_gib", "0");
+        fx.ctx.adapters.shaders = Some(Arc::new(FailWithMessage {
+            inner: ibuilder_pipeline::mock::MockShaders {
+                shaders: 3,
+                ..Default::default()
+            },
+            msg,
+        }));
+        assert!(build_shaders_on_device(&mut fx.ctx).is_none());
+        assert!(!fx.p(&format!("shaders/{STID}.work")).exists(), "{msg}");
+        let marker = fx.p(&format!("shadercache/failed-{STID}"));
+        assert!(marker.is_file(), "marker missing for: {msg}");
+
+        // Over-limit cache file must survive the next build, and marker must be cleared on success.
+        let cached = fx.p(&format!("shadercache/cas-{CHAIN}.dmsb/keep.bin"));
+        write(&cached, "translated");
+        fx.log.clear();
+        fx.ctx.adapters.shaders = Some(Arc::new(ibuilder_pipeline::mock::MockShaders {
+            shaders: 3,
+            ..Default::default()
+        }));
+        assert!(build_shaders_on_device(&mut fx.ctx).is_some(), "{msg}");
+        assert!(
+            fx.log.contains("kept for now"),
+            "expected kept-for-now log for {msg}: {:?}",
+            fx.log.lines()
+        );
+        assert!(
+            !fx.log.contains("started again"),
+            "cache must not be wiped before build for {msg}: {:?}",
+            fx.log.lines()
+        );
+        assert!(!marker.exists(), "marker not cleared on success for: {msg}");
+    }
 }
 
 #[test]
 fn a_game_with_no_shader_the_split_reads_is_marked_and_not_tried_again() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let s = Arc::new(ibuilder_pipeline::mock::MockShaders {
         shaders: 0,
         ..Default::default()
@@ -1064,7 +1594,7 @@ fn a_game_with_no_shader_the_split_reads_is_marked_and_not_tried_again() {
 fn a_no_shader_marker_of_another_split_version_is_not_believed() {
     // Beach Buggy Racing 2: an older split found 0 shaders (it could not read Vector Unit's .apf archive) and wrote the marker; the app's newer split reads it,
     // so a marker written by another split version (or one without a version, written before it was recorded) is dropped and the game is split again
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let s = Arc::new(ibuilder_pipeline::mock::MockShaders {
         shaders: 0,
         ..Default::default()
@@ -1151,7 +1681,7 @@ fn a_continue_note_of_another_game_is_ignored() {
 #[test]
 fn the_chain_restarts_before_stage_3_only_when_stage_3_would_not_fit() {
     // py: the restart block
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     fx.set_cfg("game", "Grizzy.nsp");
     fx.set_cfg("app_build", "b1");
     fx.set_cfg("modules", "main");
@@ -1400,7 +1930,7 @@ fn the_device_model_of_a_row() {
 #[test]
 fn a_finished_build_with_a_kept_cache_keeps_its_split_and_the_next_build_reads_nothing() {
     // shader_cache_keep=1: the work folder of a FINISHED build holds the split only (and says so), the cache is kept, and the next build of the same inputs reads no shader, at full speed
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     fx.set_cfg("shader_cache_keep", "1");
     let work = fx.p(&format!("shaders/{STID}.work"));
     let first = with_stub(&mut fx, false);
@@ -1500,7 +2030,7 @@ fn a_finished_build_with_a_kept_cache_keeps_its_split_and_the_next_build_reads_n
         fx.log.lines()
     );
     // without the setting the finished work folder is removed, as it always was
-    let mut fx2 = stage3_fixture();
+    let mut fx2 = Fx::stage3(STID, CHAIN);
     with_stub(&mut fx2, false);
     build_shaders_on_device(&mut fx2.ctx).expect("a library");
     assert!(!fx2.p(&format!("shaders/{STID}.work")).exists());
@@ -1558,4 +2088,71 @@ fn continuation_is_refused_when_the_games_file_changed_under_its_name() {
     // « Optimiser le stockage » empties the file once it is read: nothing to compare with
     write(&nup, "");
     assert!(container_unchanged(&ctx, &extract));
+}
+
+/// The DLC attached beside an unpacked dump, and the player's own DLC images, are read by stage 1 too: one replaced under the same name is read again.
+#[test]
+fn continuation_is_refused_when_an_attached_dlc_or_an_own_image_changed_under_its_name() {
+    let d = ibuilder_pipeline::testutil::TempDir::new("cont-dlc");
+    let extract = d.join("extract");
+    fs::create_dir_all(&extract).unwrap();
+    let dump = d.join("games/My Dump");
+    write(dump.join("exefs/main"), "code");
+    let dlc = d.join("DLC [0100000000001001].nsp");
+    write(&dlc, "version one");
+    let images = d.join(".aoc-user");
+    write(images.join("1.img"), "image one");
+    let nup = d.join("Game.nup");
+    write(&nup, "game");
+    for (key, game) in [("dump", &dump), ("nup", &nup)] {
+        write(&dlc, "version one");
+        write(images.join("1.img"), "image one");
+        let mut ctx = ibuilder_pipeline::Ctx::builder(d.path()).build();
+        ctx.cfg.set(key, game.to_string_lossy());
+        ctx.cfg.set("nsp_dlc", dlc.to_string_lossy());
+        ctx.cfg.set("aoc_dir", images.to_string_lossy());
+        note_container(&ctx, &extract);
+        assert!(container_unchanged(&ctx, &extract), "{key}");
+        write(&dlc, "version two, longer");
+        assert!(!container_unchanged(&ctx, &extract), "{key}: the DLC");
+        note_container(&ctx, &extract);
+        write(images.join("1.img"), "image two, longer");
+        assert!(!container_unchanged(&ctx, &extract), "{key}: the image");
+        note_container(&ctx, &extract);
+        write(images.join(".stage-1.tmp"), "a copy under way");
+        assert!(
+            container_unchanged(&ctx, &extract),
+            "{key}: not an image of the game"
+        );
+    }
+}
+
+/// The same for an unpacked dump folder: an update put in it between the stop and the resume is part of the game.
+#[test]
+fn continuation_of_a_dump_folder_is_refused_when_a_file_was_added_to_it() {
+    let d = ibuilder_pipeline::testutil::TempDir::new("cont-dump");
+    let extract = d.join("extract");
+    fs::create_dir_all(&extract).unwrap();
+    let dump = d.join("games/My Dump");
+    write(dump.join("exefs/main"), "code");
+    write(dump.join("romfs/data.bin"), "data");
+    let mut ctx = ibuilder_pipeline::Ctx::builder(d.path()).build();
+    ctx.cfg.set("dump", dump.to_string_lossy());
+    assert!(container_unchanged(&ctx, &extract), "no stamp yet");
+    note_container(&ctx, &extract);
+    assert!(container_unchanged(&ctx, &extract));
+    write(dump.join(".DS_Store"), "x");
+    assert!(
+        container_unchanged(&ctx, &extract),
+        "not a file of the game"
+    );
+    write(dump.join("updates/v2.nsp"), "update");
+    assert!(!container_unchanged(&ctx, &extract));
+    note_container(&ctx, &extract);
+    assert!(container_unchanged(&ctx, &extract));
+    fs::remove_dir_all(&dump).unwrap();
+    assert!(
+        container_unchanged(&ctx, &extract),
+        "a folder taken away once read: nothing to compare"
+    );
 }

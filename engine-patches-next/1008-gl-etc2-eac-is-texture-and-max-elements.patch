@@ -1,0 +1,156 @@
+# 1008-gl-etc2-eac-is-texture-and-max-elements
+#
+# Upstream: seedds/nxnative b66379a3c (MIT), dm/gfx/gl/hle_gl.m and dm/gfx/tests/t_gl_imports.m.
+#
+# Adds the 10 ETC2/EAC compressed pixel formats (R11/RG11 signed/unsigned, RGB8/sRGB8/RGB8A1/sRGB8A1,
+# RGBA8/sRGBA8 EAC), glIsTexture (a generated name is not a texture until bound), and the
+# GL_MAX_ELEMENTS_VERTICES / GL_MAX_ELEMENTS_INDICES integer queries (1048576).
+#
+# Local differences: game profile, docs, tools, and scripts from b66379a3c are omitted.
+# The new test helper test_etc2_and_is_texture runs via --etc2 because t_gl_imports stops earlier
+# at test_lod_bias on this Mac; its glCompressedTexSubImage3D pointer uses uint64_t for the
+# 9th and 10th stack arguments to match GL_SPLIT_STACK in our hle_gl.m.
+#
+# Tests BEFORE -> AFTER: t_gl_imports --etc2 aborts ("hle_implements(glIsTexture)", RC=134) -> OK;
+# t_gl_imports --cpu RC=0 (302 -> 303 shared entries).
+
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+index d3cd727..2f8316d 100644
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -154,6 +154,7 @@
+     GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033, GL_UNSIGNED_SHORT_5_5_5_1, GL_POLYGON_OFFSET_FILL = 0x8037,
+     GL_RGB8 = 0x8051, GL_RGBA4 = 0x8056, GL_RGB5_A1, GL_RGBA8, GL_RGB10_A2, GL_RGBA16 = 0x805b,
+     GL_TEXTURE_WRAP_R = 0x8072, GL_COLOR_TABLE = 0x80d0, GL_BGRA = 0x80e1,
++    GL_MAX_ELEMENTS_VERTICES = 0x80e8, GL_MAX_ELEMENTS_INDICES = 0x80e9,
+     GL_CLAMP_TO_BORDER = 0x812d, GL_CLAMP_TO_EDGE = 0x812f, GL_TEXTURE_MIN_LOD = 0x813a, GL_TEXTURE_MAX_LOD, GL_TEXTURE_MAX_LEVEL = 0x813d,
+     GL_GENERATE_MIPMAP = 0x8191,
+     GL_DEPTH_COMPONENT16 = 0x81a5, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT32,
+@@ -181,6 +182,9 @@
+     GL_SHADER_BINARY_FORMATS = 0x8df8, GL_NUM_SHADER_BINARY_FORMATS, GL_SHADER_COMPILER,
+     GL_MAX_VERTEX_UNIFORM_VECTORS = 0x8dfb, GL_MAX_VARYING_VECTORS, GL_MAX_FRAGMENT_UNIFORM_VECTORS,
+     GL_COMPRESSED_RGBA_BPTC_UNORM = 0x8e8c, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
++    GL_COMPRESSED_R11_EAC = 0x9270, GL_COMPRESSED_SIGNED_R11_EAC, GL_COMPRESSED_RG11_EAC, GL_COMPRESSED_SIGNED_RG11_EAC,
++    GL_COMPRESSED_RGB8_ETC2, GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2, GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
++    GL_COMPRESSED_RGBA8_ETC2_EAC, GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC,
+     GL_COMPRESSED_RGBA_ASTC_4x4 = 0x93b0, GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 = 0x93d0,
+     GL_DEPTH_STENCIL_ATTACHMENT = 0x821a,
+     GL_BLEND_COLOR = 0x8005, GL_SAMPLE_MASK = 0x8e51, GL_MAX_SAMPLE_MASK_WORDS = 0x8e59,
+@@ -824,6 +828,7 @@ static void win_make(uint32_t w, uint32_t h) {
+ #define SW0 SWZ(Red, Green, Blue, Alpha)
+ enum { F_RGBA8, F_BGRA8, F_SRGBA8, F_R8, F_RG8, F_L8, F_A8, F_LA8, F_RGBA16F, F_RGBA32F, F_R16F, F_RG16F, F_R32F, F_RG32F, F_RG11B10F, F_RGB10A2, F_RGBA16,
+        F_D16, F_D32F, F_D32FS8, F_S8, F_BC1_RGB, F_BC1, F_BC2, F_BC3, F_BC1_SRGB, F_BC2_SRGB, F_BC3_SRGB, F_BC4, F_BC4S, F_BC5, F_BC5S, F_BC7, F_BC7_SRGB, F_BC6S, F_BC6U,
++       F_ETC2_RGB8, F_ETC2_SRGB8, F_ETC2_RGB8A1, F_ETC2_SRGB8A1, F_EAC_RGBA8, F_EAC_SRGBA8, F_EAC_R11, F_EAC_R11S, F_EAC_RG11, F_EAC_RG11S,
+        F_ASTC4, F_ASTC4_SRGB, F_R16UI, F_RG32UI, F_RGBA32UI, F_RG16, F_N };
+ static const fmt_t g_fmt[F_N] = {
+     [F_RGBA8] = {MTLPixelFormatRGBA8Unorm, 4, 1, 1, K_COL, SW0, "RGBA8"}, [F_BGRA8] = {MTLPixelFormatBGRA8Unorm, 4, 1, 1, K_COL, SW0, "BGRA8"},
+@@ -848,6 +853,11 @@ static void win_make(uint32_t w, uint32_t h) {
+     [F_BC7] = {MTLPixelFormatBC7_RGBAUnorm, 16, 4, 4, K_BLOCK, SW0, "BPTC"}, [F_BC7_SRGB] = {MTLPixelFormatBC7_RGBAUnorm_sRGB, 16, 4, 4, K_BLOCK, SW0, "BPTC sRGB"},
+     [F_BC6S] = {MTLPixelFormatBC6H_RGBFloat, 16, 4, 4, K_BLOCK, SW0, "BPTC signed float"},
+     [F_BC6U] = {MTLPixelFormatBC6H_RGBUfloat, 16, 4, 4, K_BLOCK, SW0, "BPTC unsigned float"},
++    [F_ETC2_RGB8] = {MTLPixelFormatETC2_RGB8, 8, 4, 4, K_BLOCK, SW0, "ETC2 RGB8"}, [F_ETC2_SRGB8] = {MTLPixelFormatETC2_RGB8_sRGB, 8, 4, 4, K_BLOCK, SW0, "ETC2 sRGB8"},
++    [F_ETC2_RGB8A1] = {MTLPixelFormatETC2_RGB8A1, 8, 4, 4, K_BLOCK, SW0, "ETC2 RGB8A1"}, [F_ETC2_SRGB8A1] = {MTLPixelFormatETC2_RGB8A1_sRGB, 8, 4, 4, K_BLOCK, SW0, "ETC2 sRGB8A1"},
++    [F_EAC_RGBA8] = {MTLPixelFormatEAC_RGBA8, 16, 4, 4, K_BLOCK, SW0, "EAC RGBA8"}, [F_EAC_SRGBA8] = {MTLPixelFormatEAC_RGBA8_sRGB, 16, 4, 4, K_BLOCK, SW0, "EAC sRGBA8"},
++    [F_EAC_R11] = {MTLPixelFormatEAC_R11Unorm, 8, 4, 4, K_BLOCK, SW0, "EAC R11"}, [F_EAC_R11S] = {MTLPixelFormatEAC_R11Snorm, 8, 4, 4, K_BLOCK, SW0, "EAC R11 signed"},
++    [F_EAC_RG11] = {MTLPixelFormatEAC_RG11Unorm, 16, 4, 4, K_BLOCK, SW0, "EAC RG11"}, [F_EAC_RG11S] = {MTLPixelFormatEAC_RG11Snorm, 16, 4, 4, K_BLOCK, SW0, "EAC RG11 signed"},
+     [F_ASTC4] = {MTLPixelFormatASTC_4x4_LDR, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4"}, [F_ASTC4_SRGB] = {MTLPixelFormatASTC_4x4_sRGB, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4 sRGB"},
+     [F_RG32UI] = {MTLPixelFormatRG32Uint, 8, 1, 1, K_COL, SW0, "RG32UI"}, [F_RGBA32UI] = {MTLPixelFormatRGBA32Uint, 16, 1, 1, K_COL, SW0, "RGBA32UI"},
+     [F_R16UI] = {MTLPixelFormatR16Uint, 2, 1, 1, K_COL, SW0, "R16UI"},
+@@ -916,6 +926,16 @@ static int fmt_pick(GLint ifmt, GLenum format, GLenum type, int *cv) {
+         case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return F_BC7_SRGB;
+         case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: return F_BC6S;
+         case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return F_BC6U;
++        case GL_COMPRESSED_R11_EAC: return F_EAC_R11;
++        case GL_COMPRESSED_SIGNED_R11_EAC: return F_EAC_R11S;
++        case GL_COMPRESSED_RG11_EAC: return F_EAC_RG11;
++        case GL_COMPRESSED_SIGNED_RG11_EAC: return F_EAC_RG11S;
++        case GL_COMPRESSED_RGB8_ETC2: return F_ETC2_RGB8;
++        case GL_COMPRESSED_SRGB8_ETC2: return F_ETC2_SRGB8;
++        case GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2: return F_ETC2_RGB8A1;
++        case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: return F_ETC2_SRGB8A1;
++        case GL_COMPRESSED_RGBA8_ETC2_EAC: return F_EAC_RGBA8;
++        case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: return F_EAC_SRGBA8;
+         case GL_COMPRESSED_RGBA_ASTC_4x4: return F_ASTC4;
+         case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4: return F_ASTC4_SRGB;
+     }
+@@ -2494,6 +2514,7 @@ static GLint framebuffer_component_bits(unsigned component) {
+         case GL_MAX_TEXTURE_BUFFER_SIZE: *v = (GLint)texture_buffer_limit(); return;
+         case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf.name; return;
+         case GL_MAX_VIEWPORT_DIMS: v[0] = v[1] = 16384; return;
++        case GL_MAX_ELEMENTS_VERTICES: case GL_MAX_ELEMENTS_INDICES: *v = 1048576; return;
+         case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: *v = NGL_COLORS; return;
+         case 0x0c01: case 0x8825: {   // GL_DRAW_BUFFER and GL_DRAW_BUFFER0
+             const fb_t *f = fb_of(S.fb);
+@@ -3120,6 +3141,7 @@ static void tex_env_mode(double mode) {
+ 
+ // ---------- Textures ----------
+ GL(glGenTextures, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = tex_new(); }
++GL(glIsTexture, uint32_t, GLuint t) { tex_t *x = tex_of(t); return x && x->target != 0; }
+ GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
+     int supported = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER;
+     int unimpl = target == 0x0de0 /* 1D */ || target == 0x8c18 /* 1D_ARRAY */ || target == 0x84f5 /* RECTANGLE */ ||
+diff --git a/dm/gfx/tests/t_gl_imports.m b/dm/gfx/tests/t_gl_imports.m
+index 5b3103a..edba4aa 100644
+--- a/dm/gfx/tests/t_gl_imports.m
++++ b/dm/gfx/tests/t_gl_imports.m
+@@ -313,6 +313,44 @@ static void test_compressed_arrays(void) {
+     h_glDeleteTextures(1, &name);
+ }
+ 
++static void test_etc2_and_is_texture(void) {
++    void (*sub)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, uint64_t, uint64_t, const void *) = import("glCompressedTexSubImage3D");
++    void (*tex_storage3d)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei) = import("glTexStorage3D");
++    void (*comp2d)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *) = import("glCompressedTexImage2D");
++    uint32_t (*is_tex)(GLuint) = import("glIsTexture");
++    GLuint etc_arr = 0;
++    h_glGenTextures(1, &etc_arr);
++    assert(!is_tex(0) && !is_tex(etc_arr));   // OpenGL 8.1: generated name is not a texture until bound
++    h_glBindTexture(GL_TEXTURE_2D_ARRAY, etc_arr);
++    assert(is_tex(etc_arr));
++    tex_storage3d(GL_TEXTURE_2D_ARRAY, 1, GL_COMPRESSED_RGBA8_ETC2_EAC, 8, 8, 2);
++    assert(h_glGetError() == GL_NO_ERROR);
++    uint8_t etc_layer[64], got[64] = {0};
++    for (unsigned i = 0; i < sizeof etc_layer; i++) etc_layer[i] = (uint8_t)(0xa0 + i);
++    sub(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 8, 8, 1, GL_COMPRESSED_RGBA8_ETC2_EAC, sizeof etc_layer, etc_layer);
++    assert(h_glGetError() == GL_NO_ERROR);
++    tex_t *et = tex_of(etc_arr);
++    assert(et && et->tex && et->tex.pixelFormat == MTLPixelFormatEAC_RGBA8 && et->tex.arrayLength == 2);
++    [et->tex getBytes:got bytesPerRow:32 bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:1];
++    assert(!memcmp(got, etc_layer, sizeof etc_layer));
++    // 2D ETC2 RGB8 upload and GL_MAX_ELEMENTS_* queries
++    GLuint etc2d = 0;
++    h_glGenTextures(1, &etc2d); h_glBindTexture(GL_TEXTURE_2D, etc2d);
++    assert(is_tex(etc2d));
++    uint8_t etc_rgb[32]; memset(etc_rgb, 0x5c, sizeof etc_rgb);
++    comp2d(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB8_ETC2, 8, 8, 0, sizeof etc_rgb, etc_rgb);
++    assert(h_glGetError() == GL_NO_ERROR);
++    tex_t *et2 = tex_of(etc2d); assert(tex_make(et2, 0) && et2->tex.pixelFormat == MTLPixelFormatETC2_RGB8);
++    GLuint del_etc[2] = {etc_arr, etc2d};
++    h_glDeleteTextures(2, del_etc);
++    assert(!is_tex(etc_arr) && !is_tex(etc2d));
++    GLint max_v = 0, max_i = 0;
++    h_glGetIntegerv(GL_MAX_ELEMENTS_VERTICES, &max_v);
++    h_glGetIntegerv(GL_MAX_ELEMENTS_INDICES, &max_i);
++    assert(max_v >= 1048576 && max_i >= 1048576 && h_glGetError() == GL_NO_ERROR);
++    puts("GL ETC2/EAC, glIsTexture and GL_MAX_ELEMENTS_*: OK");
++}
++
+ static void test_packed_uploads(void) {
+     static const struct { GLenum internal, format, type; MTLPixelFormat metal; } cases[] = {
+         {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, MTLPixelFormatRGB10A2Unorm},
+@@ -3556,6 +3594,7 @@ int main(int argc, char **argv) {
+     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
+     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
+     if (argc == 2 && !strcmp(argv[1], "--fixed-function")) { dev_init(); test_fixed_function(1); return 0; }
++    if (argc == 2 && !strcmp(argv[1], "--etc2")) { dev_init(); test_etc2_and_is_texture(); return 0; }
+     int stubs = 0, cpu = 0; const char *fixture = NULL;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--stubs")) stubs = 1;
+@@ -3688,6 +3727,7 @@ int main(int argc, char **argv) {
+     if (!cpu) test_literal_stride_fetch();
+     test_uniform_buffer();
+     test_compressed_arrays();
++    test_etc2_and_is_texture();
+     test_dsa();
+     test_doom3();
+     test_packed_uploads();

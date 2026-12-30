@@ -1,0 +1,708 @@
+# iBuilderNX (Claude) 2026-12-24: the replay thread keeps what it finds between draws (combined programs, the pages behind a sparse texture, a uniform address's pool); DM_NVN_MEMO=0 as before, 2 checks every kept answer
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -4664,9 +4664,12 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
+ enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
+ typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
+ struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np; uint8_t untracked; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only on GPU-written pages
+-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
++struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; uint64_t serial, chg, *lchg; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table; serial: one a pool, never reused; chg, lchg: the page table's changes counted, and the last of them in each 2 MB leaf (vpt_changed)
+ struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
+ enum { VLOG_N = 4096 };
++static uint64_t g_vp_serial;   // under g_vp_mu
++static _Atomic uint64_t g_vp_set_gen;   // moves after a pool with a range of its own came or went (nvn_sparse_set_gen)
++uint64_t nvn_sparse_set_gen(void) { return atomic_load_explicit(&g_vp_set_gen, memory_order_acquire); }
+ static struct vpool **g_vp; static int g_nvp, g_cvp, g_nvp_oversized;   // the pools with a range of their own, sorted by base, under g_vp_mu
+ static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path checks when no sparse virtual pools exist
+ static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -4748,15 +4751,15 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
+     if (a == MAP_FAILED) a = mmap(NULL, len, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+     if (a == MAP_FAILED) { LOG("[RED] virtual pool %p: cannot reserve %#llx bytes of address space (errno %d)", (const void *)o, (unsigned long long)len, errno); return NULL; }
+     struct vpool *v = calloc(1, sizeof *v);
+-    if (!v || !(v->pt = calloc((o->size + (2u << 20) - 1) >> 21, sizeof *v->pt))) die("sparse pool allocation failed");
++    if (!v || !(v->pt = calloc((o->size + (2u << 20) - 1) >> 21, sizeof *v->pt)) || !(v->lchg = calloc((o->size + (2u << 20) - 1) >> 21, sizeof *v->lchg))) die("sparse pool allocation failed");
+     v->pool = o; v->base = a; v->len = len; v->size = o->size;
+     pthread_mutex_lock(&g_vp_mu);
+     if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
+     int ins = vpool_first_ending_after((uint64_t)(uintptr_t)v->base);
+     memmove(g_vp + ins + 1, g_vp + ins, (size_t)(g_nvp - ins) * sizeof *g_vp);
+-    g_vp[ins] = v; g_nvp++; o->vp = v;
++    g_vp[ins] = v; g_nvp++; o->vp = v; v->serial = ++g_vp_serial;
+     if (v->size > v->len) g_nvp_oversized++;
+-    atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
++    atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release); atomic_fetch_add(&g_vp_set_gen, 1);
+     o->vmode = o->size > dm_prof()->app_pool ? 2 : 0;
+     pthread_mutex_unlock(&g_vp_mu);
+     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
+@@ -4781,9 +4784,9 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
+         for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { memmove(g_vp + i, g_vp + i + 1, (size_t)(g_nvp - 1 - i) * sizeof *g_vp); g_nvp--; break; }
+     }
+     if (v->size > v->len && g_nvp_oversized > 0) g_nvp_oversized--;
+-    atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
++    atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release); atomic_fetch_add(&g_vp_set_gen, 1);
+     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
+-    free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
++    free(v->pt); free(v->lchg); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
+ }
+ static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
+ // Pool finalize: the reservation goes (munmap) with its runs' buffers. The GPU finishes the work submitted so far first: the buffers' deferred release keeps them alive for that
+@@ -4878,7 +4881,12 @@ int nvn_vpool_unmapped(uint64_t a) {
+     }
+     pthread_mutex_unlock(&g_vp_mu); return r;
+ }
++static void vpt_changed(struct vpool *v, uint64_t voff, uint64_t size) {   // every change of a page's memory (phys, gen, shadow) in [voff, voff + size) goes through here: what a texture kept of its pages is taken again (nvn_sparse_since_kept)
++    if (!size) return;
++    v->chg++; for (uint64_t l = voff >> 21; l <= (voff + size - 1) >> 21; l++) v->lchg[l] = v->chg;
++}
+ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
++    vpt_changed(v, voff, size);
+     if (phys) vpool_note_backing((uint64_t)(uintptr_t)phys, (uint64_t)(uintptr_t)phys + size);
+     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+     if (phys && voff + size > v->page_top) v->page_top = voff + size;
+@@ -5031,6 +5039,7 @@ static void vshadow_drop_phys(const uint8_t *mem, uint64_t size) {   // physical
+         for (size_t k = 0; k < v->nsh; k++) { struct vshadow e = v->sh[k];
+             if ((uintptr_t)e.src + e.size <= plo || (uintptr_t)e.src >= phi) { v->sh[kept++] = e; continue; }
+             atomic_fetch_sub(&g_sh_bytes, e.size);
++            vpt_changed(v, e.voff, e.size);
+             for (uint64_t o = 0; o < e.size; o += 0x1000) { vpte *pt = (vpte *)vpt_get(v, e.voff + o); if (pt) pt->shadow = 0; }
+             vshadow_free(&e);
+         }
+@@ -6100,6 +6109,77 @@ static _Thread_local const void *t_rw_span;   // the dirty tracker's range of th
+ static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since_cached(&t_rw_span, p, n, stamp); }
+ static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
+ int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp); }
++// The same question for a texture that keeps what its pages are between looks (*keep, NvPkg): the runs of physical memory behind them, cut where one tracked range ends and the next begins, each with
++// its range, and the newest mapping among them. A frame of Plants vs Zombies: Battle for Neighborville asks 684 times, over 26,800 pages; each run was then looked up among 528 tracked ranges, and a run
++// that lies across two physical pools is in no single one of them, so the whole table was read again for each piece. Only what the pages ARE is kept, never an answer: the page generations are read at each
++// look, so a CPU write needs no rule here. The runs hold while the same pool has not changed a page of the 2 MB leaves they lie in (vpt_changed). Pages with a shadow copy have stamps of their own: no runs kept, walked
++struct nvn_sparse_runs { uint64_t serial, a, n, chg, newest; uint32_t nrun, walk; struct sp_run { uintptr_t lo; uint64_t len; const void *span; } run[]; };
++enum { SP_RUNS_MAX = 4096 };   // more pieces than that: walked, as without
++static struct { struct sp_run *r; uint32_t n, cap; int over; } g_srun;   // under g_vp_mu: the runs being gathered
++static int run_gather(const uint8_t *p, uint64_t n, uint64_t unused) {
++    (void)unused;
++    while (n) {
++        if (g_srun.n == g_srun.cap) { uint32_t c = g_srun.cap ? 2 * g_srun.cap : 64; struct sp_run *g = c > 2 * SP_RUNS_MAX ? NULL : realloc(g_srun.r, c * sizeof *g); if (!g) { g_srun.over = 1; return 1; } g_srun.r = g; g_srun.cap = c; }
++        size_t held; const void *span = nvn_dirty_prefix(p, n, &held);
++        g_srun.r[g_srun.n++] = (struct sp_run){(uintptr_t)p, held, span}; p += held; n -= held;
++    }
++    return 0;
++}
++static struct nvn_sparse_runs *sp_runs_take(const struct vpool *v, uint64_t a, uint64_t n) {   // caller holds g_vp_mu. NULL: no memory for them
++    uint64_t o = a - (uint64_t)(uintptr_t)v->base, newest = 0; int shadow = 0;
++    for (uint64_t at = o & ~0xFFFull; at < o + n && at < v->size; at += 0x1000) {
++        const vpte *e = vpt_get(v, at); if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }
++        if (e->gen > newest) newest = e->gen; if (e->phys && e->shadow) shadow = 1;
++    }
++    g_srun.n = 0; g_srun.over = 0;
++    if (!shadow) vpt_walk_locked(v, a, n, ~0ull, run_gather, 0);
++    int walk = shadow || g_srun.over || g_srun.n > SP_RUNS_MAX; uint32_t nr = walk ? 0 : g_srun.n;
++    struct nvn_sparse_runs *k = malloc(sizeof *k + nr * sizeof k->run[0]); if (!k) return NULL;
++    k->serial = v->serial; k->a = a; k->n = n; k->chg = v->chg; k->newest = newest; k->nrun = nr; k->walk = (uint32_t)walk;
++    if (nr) memcpy(k->run, g_srun.r, nr * sizeof k->run[0]);
++    return k;
++}
++static int sp_runs_hold(const struct nvn_sparse_runs *k, const struct vpool *v, uint64_t a, uint64_t n) {
++    if (!k || k->serial != v->serial || k->a != a || k->n != n) return 0;
++    uint64_t o = a - (uint64_t)(uintptr_t)v->base, end = n < v->size - o ? o + n : v->size;
++    for (uint64_t l = o >> 21; l <= (end - 1) >> 21; l++) if (v->lchg[l] > k->chg) return 0;
++    return 1;
++}
++static int sp_runs_written(struct nvn_sparse_runs *k, uint64_t gen, uint64_t stamp) {
++    if (k->newest > gen) return 1;
++    for (uint32_t i = 0; i < k->nrun; i++) {
++        struct sp_run *r = &k->run[i]; const void *had = r->span; int w = nvn_dirty_since_cached(&r->span, (const void *)r->lo, r->len, stamp);
++        if (r->span != had) k->serial = 0;   // its tracked range is another one now: cut again at the next look
++        if (w) return 1;
++    }
++    return 0;
++}
++static _Atomic uint64_t g_sp_bad;
++static __attribute__((noinline, cold)) int sp_runs_check(const struct vpool *v, struct nvn_sparse_runs *k, uint64_t gen, uint64_t stamp, int r) {   // DM_NVN_MEMO=2: caller holds g_vp_mu
++    struct nvn_sparse_runs *f = sp_runs_take(v, k->a, k->n); int same = !f || (f->newest == k->newest && f->walk == k->walk);
++    if (f && same) {   // the same bytes in the same order; where they are cut depends on the ranges tracked at each time
++        uint32_t i = 0, j = 0; uint64_t x = 0, y = 0;
++        while (same && i < f->nrun && j < k->nrun) { uint64_t m = f->run[i].len - x < k->run[j].len - y ? f->run[i].len - x : k->run[j].len - y; same = f->run[i].lo + x == k->run[j].lo + y; if ((x += m) == f->run[i].len) { i++; x = 0; } if ((y += m) == k->run[j].len) { j++; y = 0; } }
++        same = same && i == f->nrun && j == k->nrun;
++    }
++    free(f);
++    int full = vpt_walk_locked(v, k->a, k->n, gen, run_written, stamp), bad = !same;
++    if (full != r) { bad |= sp_runs_written(k, gen, stamp) != full; }   // a page written between the two looks: the kept runs must see it now
++    if (bad) { uint64_t c = atomic_fetch_add(&g_sp_bad, 1) + 1; if (c <= 8) LOG("[RED] DM_NVN_MEMO=2: sparse texture at %#llx+%#llx: its kept runs %s; written since: %d kept, %d walked (%llu so far)",
++        (unsigned long long)k->a, (unsigned long long)k->n, same ? "are its pages" : "are not its pages", r, full, (unsigned long long)c); }
++    return full;
++}
++int nvn_sparse_since_kept(struct nvn_sparse_runs **keep, const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) {
++    int memo = mtl_memo_mode(); if (!memo || !n) return nvn_sparse_since(pool, a, n, gen, stamp);
++    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); int r = 1;
++    if (v) {
++        if (!sp_runs_hold(*keep, v, a, n)) { free(*keep); *keep = sp_runs_take(v, a, n); }
++        struct nvn_sparse_runs *k = *keep;
++        if (!k || k->walk) r = vpt_walk_locked(v, a, n, gen, run_written, stamp);
++        else { r = sp_runs_written(k, gen, stamp); if (__builtin_expect(memo == 2, 0)) r = sp_runs_check(v, k, gen, stamp, r); }
++    }
++    pthread_mutex_unlock(&g_vp_mu); return r;
++}
+ // Diagnostic-only breakdown of why nvn_sparse_since returned dirty (DM_NVN_REUPLOADS=1): counts 4 KB guest pages mapped, remapped past gen, shadow-written, physically written, or untracked.
+ int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]) {
+     memset(out, 0, 5 * sizeof *out);
+diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
+--- a/dm/gfx/nvn/nvn_dirty.c
++++ b/dm/gfx/nvn/nvn_dirty.c
+@@ -544,6 +544,14 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
+ }
+ // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
+ const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
++// The tracked range that holds the most of [addr, addr+len) from its start, and in *held how much of it that is (NULL: none, and *held = len). A caller that keeps a stretch of memory cuts it so (hle_nvn.c
++// sp_runs_take): each piece then has one range to ask, where a stretch across two pools is in no range as a whole and had the table read twice and more at every question
++const void *nvn_dirty_prefix(const void *addr, size_t len, size_t *held) {
++    uintptr_t a = (uintptr_t)addr; range_t *r = find_span(a, len); *held = len;
++    if (r || !len || a + len < a || !(r = pin_prefix(a, a + len))) return r;
++    size_t n = re(r) - a; unpin(r); if (n < len) *held = n;
++    return r;
++}
+ static void mark_watch_locked(range_t *r, uintptr_t p, uintptr_t q, uint8_t bits) {
+     _Atomic uint8_t *w = atomic_load(&r->watch);
+     if (!w) { w = calloc(r->cap, 1); atomic_store_explicit(&r->watch, w, memory_order_release); }
+diff --git a/dm/gfx/nvn/nvn_dirty.h b/dm/gfx/nvn/nvn_dirty.h
+--- a/dm/gfx/nvn/nvn_dirty.h
++++ b/dm/gfx/nvn/nvn_dirty.h
+@@ -26,6 +26,7 @@ uint64_t nvn_dirty_now(void);                                      // Current ge
+ uint64_t nvn_dirty_span_gen(const void *span);                     // Per-range generation for one kept handle (nvn_dirty_span): moves on stamps/retirement/reuse of that range and on nvn_dirty_touch; 0 when span is NULL
+ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pages were written after the stamp -> 1
+ const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)
++const void *nvn_dirty_prefix(const void *addr, size_t len, size_t *held);   // the tracked range holding the most of the span from its start, and how much (NULL: untracked, *held = len)
+ int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since keeping the last range found in *span
+ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since through a kept handle (rechecked, scanned again only if it no longer holds the span)
+ // Pages of [addr, addr+len) written after the stamp that hold no byte of the ranges ex[0..nex) (a host write the caller accounts for): how many, the first one's address in *first
+diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
+--- a/dm/gfx/nvn/nvn_mtl.h
++++ b/dm/gfx/nvn/nvn_mtl.h
+@@ -48,6 +48,10 @@ int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off);   // 1 on
+ int mtl_addr_known(uint64_t addr, uint64_t len);   // 1 when the range lies in one memory pool (as mtl_addr finds it); does not make the pool resident
+ int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi);   // guest range [lo, hi) of the pool holding addr, making no buffer or chunk
+ 
++// DM_NVN_MEMO: what the replay keeps between draws instead of finding it again (combined programs, a sparse texture's pages, a uniform address's pool). 1 (default) keeps it, 0 finds it each time as before,
++// 2 finds it each time as well and compares, a red line at the first difference (slow: a check, not a way to play)
++int mtl_memo_mode(void);
++
+ // Submit-time uniform snapshots (DM_NVN_UB_SNAP): small CPU-written uniform ranges copied once at submit into pooled GPU buffers.
+ int mtl_ub_snap_mode(void);
+ typedef struct mtl_ubq mtl_ubq;
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -5105,6 +5105,14 @@ static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
+     if (free_slot >= 0) { g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
+     else if (fence > g_gw_all) g_gw_all = fence;
+ }
++static int g_memo_mode = -1;
++int mtl_memo_mode(void) {
++    if (__builtin_expect(g_memo_mode < 0, 0)) {
++        const char *e = getenv("DM_NVN_MEMO"); int v = e && *e ? atoi(e) : 1; g_memo_mode = v < 0 ? 0 : v > 2 ? 2 : v;
++        if (g_memo_mode != 1) MLOG("DM_NVN_MEMO=%d: %s", g_memo_mode, g_memo_mode ? "what the replay keeps between draws is found again at each use and compared (slow)" : "the replay keeps nothing of combined programs, sparse textures' pages and uniform pools between draws");
++    }
++    return g_memo_mode;
++}
+ // ---------- Submit-time uniform snapshots (DM_NVN_UB_SNAP) ----------
+ // On the Switch the GPU starts a submission immediately at QueueSubmitCommands; here nq_worker takes several milliseconds to translate and encode draws before Metal runs,
+ // so a game worker that compacts/reuses per-object uniform slots right after submit (Tears of the Kingdom's world-matrix pool, ~8-10 ms after submit, issue #678) overwrites
+@@ -5121,7 +5129,7 @@ int mtl_ub_snap_mode(void) {
+     return v;
+ }
+ int nvn_host_readable(uint64_t a, uint64_t n);
+-int nvn_sparse_alias(uint64_t lo, uint64_t hi);
++int nvn_sparse_alias(uint64_t lo, uint64_t hi); uint64_t nvn_sparse_set_gen(void);
+ enum { UBQ_SLAB_BYTES = 2u << 20, UBQ_SLAB_KEEP = 4, UBQ_TAB_INIT = 512, UBQ_TAB_POOL = 8, UBQ_MAX = 4096, UBWP_WIDE = 512 };
+ typedef struct ubq_slab {
+     struct ubq_slab *pool_next;
+@@ -7205,8 +7213,10 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
+ typedef struct vc_set vc_set;
+ static void vc_set_free(void *p);
+ @class NvWtAlias;
+-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t mip_skip; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
++struct nvn_sparse_runs;
++@interface NvPkg : NSObject { @public struct nvn_sparse_runs *runs; id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t mip_skip; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+ // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
++// runs: the physical memory behind it, kept between looks (nvn_sparse_since_kept)
+ // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
+ // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take); in eb from the first GPU store into its storage on (pkg_edges_gpu),
+ // where the store writes them too
+@@ -7227,7 +7237,7 @@ static void pkg_edge_heap_sub(size_t n) {
+     atomic_fetch_sub_explicit(&g_pkg_edge_bytes, (uint64_t)n, memory_order_relaxed);
+ }
+ @implementation NvPkg
+-- (void)dealloc { vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
++- (void)dealloc { free(runs); vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
+ @end
+ // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
+ static void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
+@@ -8539,7 +8549,7 @@ static void sp_store_wait(const tex_t *t) {
+     if (on_sub_thread()) rec_publish();   // a commit may still be a record in the encode thread's block (mtl_finish_gpu_at)
+     mtl_wait_at(f, UINT64_MAX, WS_UPALLOC);
+ }
+-int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
++int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); int nvn_sparse_since_kept(struct nvn_sparse_runs **keep, const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
+ static uint64_t g_up_cpu_count;   // CPU fallback uploads in pkg_upload_ (for DM_NVN_REUPLOADS=1 diagnostics)
+ // reuse: a texture of the same description, idle on the GPU, to upload into instead of a new one; keep: usage the texture it replaces was upgraded to (tex_upgrade), which the new one
+ // is made with: a texture drawn into and re-uploaded (a CPU write into one the game renders into) was made without render-target use again and upgraded at its next attachment, a
+@@ -12175,7 +12185,7 @@ static int lossy_eligible(const tex_t *t, MTLTextureDescriptor *d) {
+             if (kept) { now = pk->seen; g_pkg_kept = 1; } else if (!pk->sparse) { pk->sub = g_sub_serial; pk->own = own; }
+             // Checked already in this submission: seen and vseen stay those of that check, so a write or a mapping another thread makes during the replay is found at the next submission's
+             if (pk->sparse && sparse_checked(pk)) { if (now != pk->seen) g_pkg_kept = 1; clean = 1; now = pk->seen; }
+-            else if (pk->sparse) { uint64_t g = nvn_sparse_gen(); clean = (now == pk->seen && g == pk->vseen) || !nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, pk->vgen, pk->stamp); pk->vseen = g; pk->sub = g_sub_serial; pk->own = own; }
++            else if (pk->sparse) { uint64_t g = nvn_sparse_gen(); clean = (now == pk->seen && g == pk->vseen) || !nvn_sparse_since_kept(&pk->runs, t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, pk->vgen, pk->stamp); pk->vseen = g; pk->sub = g_sub_serial; pk->own = own; }
+             pk->seen = now;
+             // Images copied from a predecessor are only as good as its upload, and the report of a dropped batch comes after later uploads were encoded
+             int whole = pk->part && pk->lost_gen != atomic_load(&g_up_lost_gen);
+@@ -16160,12 +16170,12 @@ static void big_prepare_gmem(void) {
+     pthread_mutex_unlock(&g_mu);
+     for (int i = 0; i < nm; i++) big_promote(mems[i], "raw global memory's pool table");
+ }
+-static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int dpf, uint64_t *rid, uint32_t *bias) {
++static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, uint32_t lead, int dpf, uint64_t *rid, uint32_t *bias) {   // lead: tbuf_lead(tid, t)
+     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) return nil;
+     const tex_t *tt = &g_treg[tid].t; MTLPixelFormat vf = tbuf_view_format(t.pixelFormat, dpf);
+     // the texture's own offset and width: its view starts the elements of tbuf_lead before it
+     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
+-    int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), lead = tbuf_lead(tid, t), w, h, row;
++    int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), w, h, row;
+     id<MTLBuffer> buf = root.buffer;
+     uint64_t goff = root.bufferOffset + (uint64_t)lead * bpb, gn = t.width - lead, gvf = vf; void *gbuf = (__bridge void *)buf;
+     if (bias) { *bias = lead; goff = root.bufferOffset; gn = t.width; }   // live rows: the shader moves the linear coordinate before wrapping it
+@@ -16205,8 +16215,9 @@ static void big_prepare_gmem(void) {
+ static id<MTLTexture> tbuf_rows_binding(int tid, id<MTLTexture> t, const nvn_rbind *b, int k, uint32_t *tbias, uint64_t *rid) {
+     if (!t || t.textureType != MTLTextureTypeTextureBuffer || b->dtt != MTLTextureType2D || !(b->f1d || b->kind == NVN_RB_TEXU)) return t;
+     uint32_t *bias = tbias && b->tbx ? tbias + b->tbx - 1 + k : NULL;
+-    if (bias) bias[b->n ? b->n : 1] = (uint32_t)(t.width - tbuf_lead(tid, t));
+-    return tbuf_as_2d(tid, t, b->dpf, rid, bias);
++    uint32_t lead = tbuf_lead(tid, t);   // once: six runtime calls and more each time, and Plants vs Zombies: Battle for Neighborville binds hundreds of these a frame
++    if (bias) bias[b->n ? b->n : 1] = (uint32_t)(t.width - lead);
++    return tbuf_as_2d(tid, t, lead, b->dpf, rid, bias);
+ }
+ void mtl_tb2_stats(uint64_t *binds, uint64_t *made, uint64_t *fail, uint64_t *copy, uint64_t *copy_bytes) { *binds = g_tb2_binds; *made = g_tb2_made; *fail = g_tb2_fail; *copy = g_tb2_copy; *copy_bytes = g_tb2_copy_bytes; }
+ // The ID stays registered, as in the game's texture pool, but its storage is gone: nothing may make its texture until the game registers the ID again. A descriptor costs nothing
+@@ -18045,22 +18056,47 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
+ // the vertex slot, every draw had no vertex shader (pso_get_), and the screen stayed black. Fragment, geometry and tessellation still unbind when absent (Xenoblade Chronicles 2
+ // binds vertex-only programs with 0x1f after VS+FS; Mario Kart World and Ocarina of Time bind depth-only task/mesh programs with 0xff / 0xc3), NVN2 mesh programs still replace
+ // the vertex slot, and NULL, compute-only and partially unmapped programs stay as before.
+-static const prog_t *bind_stages(const prog_t *p, int stages) {
+-    if (p && (stages & 1)) {
+-        uint8_t m = prog_stage_mask(p);
+-        if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) stages &= ~1;
+-    }
+-    for (int st = 0; st < 5; st++) if (stages >> st & 1) S.bst[st] = p;
+-    const prog_t *v = S.bst[0] ? S.bst[0] : S.bst[4];   // a mesh program has no vertex stage
+-    if (!v) return NULL;
+-    int same = 1; for (int st = 1; st < 5; st++) if (S.bst[st] && S.bst[st] != v) same = 0;
+-    if (same && S.bst[1] == v) return v;
+-    enum { NCMP = 64 };
+-    static prog_t cp[NCMP]; static const prog_t *ck[NCMP][5]; static uint64_t cs[NCMP][5]; static int ncp, next;
+-    for (int i = 0; i < ncp; i++) {
+-        int hit = 1; for (int st = 0; st < 5 && hit; st++) hit = ck[i][st] == S.bst[st] && (!S.bst[st] || cs[i][st] == S.bst[st]->serial);
+-        if (hit) return &cp[i];
+-    }
++// The combined programs made so far. Horizon Chase 2 binds its vertex and pixel programs apart and draws a race frame with more than 64 combinations, all the ring held before: 117 to 126 of its
++// 230 binds a frame made the program again (an object, a serial, and all that is kept by serial made after it: argument layouts, the last pipeline), and each bind compared the 64 entries one by
++// one. They are found by a hash now (g_cmp_head, chained by g_cmp_link), CMP_MAX of them. An entry is used again when every stage names the program it was made of (its serial,
++// which names one program for good: a queue keeps copies of what is bound at the end of a job, at addresses of its own) and, once a serial's object changed since the entry was last looked at
++// (g_prog_ser_gen), when none of those programs gives another shader than the one it gave then (cmp_kept): a program can be made again, and one whose library was still being compiled gets its shaders
++// later, in the same object (paches/0007, on the iPhone). DM_NVN_MEMO=0: 64 entries, the same pointers asked for and the shaders not looked at, as before
++enum { CMP_MAX = 1024, CMP_OLD = 64, CMP_HEADS = 2048 };
++static prog_t g_cmp_p[CMP_MAX]; static const prog_t *g_cmp_st[CMP_MAX][5]; static uint64_t g_cmp_ser[CMP_MAX][5], g_cmp_gen[CMP_MAX]; static int g_ncmp, g_cmp_next;
++static uint32_t g_cmp_h[CMP_MAX]; static int g_cmp_link[CMP_MAX], g_cmp_head[CMP_HEADS];   // an entry's hash; the chains: an entry's index + 1, 0 none
++static NvShader *g_cmp_sh[CMP_MAX][5];   // the shader each stage's program gave when the entry was made (nil: none, or not there yet)
++static uint64_t g_cmp_made, g_cmp_bad;
++static void cmp_reset(void) {
++    memset(g_cmp_p, 0, sizeof g_cmp_p); memset(g_cmp_link, 0, sizeof g_cmp_link); memset(g_cmp_head, 0, sizeof g_cmp_head); g_ncmp = g_cmp_next = 0;
++    for (int e = 0; e < CMP_MAX; e++) for (int st = 0; st < 5; st++) g_cmp_sh[e][st] = nil;
++}
++static int cmp_kept(int e) {   // no stage's program gives another shader than the one entry e was made with. A program that is gone or whose shaders are on their way gives none: the entry's stay right (a serial's shaders are its keys')
++    uint64_t gen = g_prog_ser_gen; if (g_cmp_gen[e] == gen) return 1;
++    for (int st = 0; st < 5; st++) if (g_cmp_ser[e][st]) { __unsafe_unretained NvProg *src = serial_get(g_cmp_ser[e][st]); if (src && src->sh[st] && src->sh[st] != g_cmp_sh[e][st]) return 0; }
++    g_cmp_gen[e] = gen; return 1;
++}
++// Entry e's stages name the programs bound now. By another copy of a program, only once the entry has its shaders: until then its program asks its sources through the pointers it was made with (paches/0007 csrc),
++// and those copies may be gone
++static int cmp_same(int e, const uint64_t ser[5], int memo) {
++    int same = 1; for (int st = 0; st < 5; st++) { if (g_cmp_ser[e][st] != ser[st]) return 0; if (g_cmp_st[e][st] != S.bst[st]) { if (!memo || !ser[st]) return 0; same = 0; } }
++    if (same) return 1;
++    __unsafe_unretained NvProg *k = serial_get(g_cmp_p[e].serial); if (k) for (int st = 0; st < 5; st++) if (k->sh[st]) return 1;
++    return 0;
++}
++static __attribute__((noinline, cold)) int cmp_check(int e) {   // DM_NVN_MEMO=2: the stages' shaders put together again, compared with the entry's program. One with no shader at all waits for its libraries (paches/0007)
++    NvProg *o = [NvProg new]; for (int st = 0; st < 5; st++) if (S.bst[st]) { __unsafe_unretained NvProg *src = prog_get(S.bst[st]); o->sh[st] = src ? src->sh[st] : nil; }
++    prog_fold_gs(o); __unsafe_unretained NvProg *k = prog_get(&g_cmp_p[e]); int bad = 0, any = 0, all = 1;
++    for (int st = 0; st < 5; st++) { any |= k->sh[st] != nil; bad |= o->sh[st] != k->sh[st]; if (S.bst[st] && !o->sh[st] && g_cmp_sh[e][st]) all = 0; }
++    if (!bad || !any || !all) return 1;
++    if (g_cmp_bad++ < 8) MLOG("[RED] DM_NVN_MEMO=2: the combined program kept for vertex %s fragment %s is not the one its stages give (%llu so far)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-", (unsigned long long)g_cmp_bad);
++    return 0;
++}
++static void cmp_unlink(int e) { int *q = &g_cmp_head[g_cmp_h[e] & (CMP_HEADS - 1)]; while (*q && *q != e + 1) q = &g_cmp_link[*q - 1]; if (*q) *q = g_cmp_link[e]; g_cmp_link[e] = 0; }
++static const prog_t *cmp_make(const int NCMP) {   // the combination of S.bst, made in the next of NCMP entries
++    prog_t *const cp = g_cmp_p; const prog_t *(*const ck)[5] = g_cmp_st; uint64_t (*const cs)[5] = g_cmp_ser;
++    #define ncp g_ncmp
++    #define next g_cmp_next
+     int i = ncp < NCMP ? ncp++ : next++ % NCMP;
+     // Never the slot S.prog names: OP_BIND_PROGRAM tells a change by the pointer (np != S.prog), so a new combination returned in the bound slot would keep the last draw's state as
+     // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
+@@ -18072,6 +18108,30 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
+     memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); prog_serial_put(cp[i].serial, o);
+     { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
+     return &cp[i];
++    #undef ncp
++    #undef next
++}
++static const prog_t *bind_stages(const prog_t *p, int stages) {
++    if (p && (stages & 1)) {
++        uint8_t m = prog_stage_mask(p);
++        if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) stages &= ~1;
++    }
++    for (int st = 0; st < 5; st++) if (stages >> st & 1) S.bst[st] = p;
++    const prog_t *v = S.bst[0] ? S.bst[0] : S.bst[4];   // a mesh program has no vertex stage
++    if (!v) return NULL;
++    int same = 1; for (int st = 1; st < 5; st++) if (S.bst[st] && S.bst[st] != v) same = 0;
++    if (same && S.bst[1] == v) return v;
++    const int memo = mtl_memo_mode(); int e = -1; uint64_t ser[5], h = 0;
++    for (int st = 0; st < 5; st++) { ser[st] = S.bst[st] ? S.bst[st]->serial : 0; h = (h ^ ser[st]) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
++    for (int i = g_cmp_head[h & (CMP_HEADS - 1)]; i && e < 0; i = g_cmp_link[i - 1]) if (g_cmp_h[i - 1] == (uint32_t)h && cmp_same(i - 1, ser, memo)) e = i - 1;
++    if (e >= 0 && (!memo || (cmp_kept(e) && (memo < 2 || cmp_check(e))))) return &g_cmp_p[e];
++    if (e >= 0) cmp_unlink(e);   // a stage's program gives another shader now: left out of the table until its turn to be replaced
++    uint64_t gen = g_prog_ser_gen;   // before the look: a program changed meanwhile makes the next use of the entry look again
++    const prog_t *np = cmp_make(memo ? CMP_MAX : CMP_OLD); e = (int)(np - g_cmp_p); g_cmp_made++;
++    cmp_unlink(e);   // the combination that had this entry
++    for (int st = 0; st < 5; st++) { __unsafe_unretained NvProg *src = ser[st] ? serial_get(ser[st]) : nil; g_cmp_sh[e][st] = src ? src->sh[st] : nil; }
++    g_cmp_gen[e] = gen; g_cmp_h[e] = (uint32_t)h; g_cmp_link[e] = g_cmp_head[h & (CMP_HEADS - 1)]; g_cmp_head[h & (CMP_HEADS - 1)] = e + 1;
++    return np;
+ }
+ // S.prog after S was copied back from a saved state (the precompile prediction, the fusion probe and redraw, deferred draws). A combined program is a slot of the ring above, and binds
+ // replayed after the save can give the slot the saved pointer names to another combination. AI: THE SOMNIUM FILES (Unity 2017.4) binds its vertex and fragment programs apart; the
+@@ -28091,6 +28151,26 @@ static inline __attribute__((always_inline)) int cb_gpu_addr(int st, int reg, ui
+ enum { UBS_N = 4096, UBS_MAX = UBQ_MAX };
+ static uint64_t g_ubs_gen;
+ static struct { uint64_t addr, len, copy_len, sub, epoch, ubs_gen, gpu; __unsafe_unretained id<MTLBuffer> buf; } g_ubs[UBS_N];
++// The memory around a uniform address, kept while no memory pool (pool_gen_cur) and no sparse pool (nvn_sparse_set_gen) came or went: its pool's bounds, and whether a sparse pool's range meets them. A
++// submission whose ranges were not copied when the game submitted it (it waits on an event, mtl_ubq_take) asks at each bind, three locks and two searches a time. 0 when addr is in no pool or a
++// sparse range meets its pool: asked as before. Both generations are read before what they date, so an entry made while one moved is already out of date
++static struct { uint64_t lo, hi, pgen, vgen; int plain; } g_ubk[32];
++static uint64_t g_ubk_bad;
++static __attribute__((noinline)) int ub_pool_miss(uint64_t addr, uint64_t pgen, uint64_t vgen, unsigned k) {
++    uint64_t lo, hi; g_ubk[k].hi = 0;
++    if (!mtl_pool_span(addr, &lo, &hi) || addr < lo || addr >= hi) return 0;
++    g_ubk[k].lo = lo; g_ubk[k].hi = hi; g_ubk[k].pgen = pgen; g_ubk[k].vgen = vgen; g_ubk[k].plain = !nvn_sparse_alias(lo, hi); return 1;
++}
++static inline int ub_pool_plain(uint64_t addr, uint64_t *end) {   // 1: addr is in a pool no sparse range meets, which ends at *end
++    if (!mtl_memo_mode()) return 0;
++    unsigned k = (unsigned)(addr >> 21) & 31; uint64_t pgen = pool_gen_cur(), vgen = nvn_sparse_set_gen();
++    int had = addr >= g_ubk[k].lo && addr < g_ubk[k].hi && g_ubk[k].pgen == pgen && g_ubk[k].vgen == vgen;
++    if (!had && !ub_pool_miss(addr, pgen, vgen, k)) return 0;
++    if (__builtin_expect(g_memo_mode == 2 && had, 0)) { uint64_t lo = 0, hi = 0; int ok = mtl_pool_span(addr, &lo, &hi), plain = ok && !nvn_sparse_alias(lo, hi);
++        if ((!ok || plain != g_ubk[k].plain || lo != g_ubk[k].lo || hi != g_ubk[k].hi) && pgen == pool_gen_cur() && vgen == nvn_sparse_set_gen() && g_ubk_bad++ < 8) MLOG("[RED] DM_NVN_MEMO=2: the pool kept for uniform address %#llx is %#llx..%#llx, now %#llx..%#llx%s", (unsigned long long)addr,
++            (unsigned long long)g_ubk[k].lo, (unsigned long long)g_ubk[k].hi, (unsigned long long)lo, (unsigned long long)hi, plain == g_ubk[k].plain ? "" : plain ? ", which no sparse range meets" : ", which a sparse range meets"); }
++    *end = g_ubk[k].hi; return g_ubk[k].plain;
++}
+ static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, uint64_t u_size, uint64_t direct, __unsafe_unretained id<MTLBuffer> *use) {
+     uint64_t need = len < u_size ? len : ub_bound(u_size);
+     if (!len || need > UBS_MAX || g_sbw_over) { g_ubs_direct++; return direct; }
+@@ -28099,13 +28179,12 @@ static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, u
+         if (pend_hits(addr, qs->copy_len) || sbw_hits(addr, addr + qs->copy_len)) { g_ubs_direct++; return direct; }
+         g_ubs_sub++; *use = (__bridge id<MTLBuffer>)qs->buf; return qs->gpu;
+     }
+-    uint64_t copy_len = need;
++    uint64_t copy_len = need, plo, phi; const int plain = ub_pool_plain(addr, &phi);
+     if (need > u_size) {
+-        uint64_t plo, phi;
+-        if (mtl_pool_span(addr, &plo, &phi) && addr < phi) copy_len = MIN(need, phi - addr);
++        if ((plain || mtl_pool_span(addr, &plo, &phi)) && addr < phi) copy_len = MIN(need, phi - addr);
+         else copy_len = u_size;
+     }
+-    if (pend_hits(addr, copy_len) || sbw_hits(addr, addr + copy_len) || gw_live(addr, addr + copy_len) || nvn_sparse_alias(addr, addr + copy_len) || !nvn_host_readable(addr, copy_len)) {
++    if (pend_hits(addr, copy_len) || sbw_hits(addr, addr + copy_len) || gw_live(addr, addr + copy_len) || (!(plain && copy_len <= phi - addr) && (nvn_sparse_alias(addr, addr + copy_len) || !nvn_host_readable(addr, copy_len)))) {
+         g_ubs_direct++; return direct;
+     }
+     unsigned h = (unsigned)((addr >> 8) ^ (addr >> 21) ^ (need << 3)) & (UBS_N - 1);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -863,6 +863,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_edr_pot = g_edr_live = 0; g_edr_pushed = 0; g_hdr_cap = -1; g_hdr_cap_raw = 0; g_hdr_cap_since = 0; g_hdr_s = 0; g_hdr_s_at = 0;
+     pthread_mutex_unlock(&g_hdr_mu);
+     state_reset();
++    cmp_reset();   // the combined programs: their serials went with the table
++    memset(g_ubk, 0, sizeof g_ubk);
+     g_state_inited = 0;
+     memset(&R, 0, sizeof R);
+     g_pq_used_q4 = 1;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1551,6 +1551,10 @@ check_t_pool_typebridge: t_pool_typebridge
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_pool_typebridge
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_pool_typebridge
+ 
++# What the replay keeps between draws (DM_NVN_MEMO): kept answers against the searches they replace, 120,000 random steps, more combined programs than the table holds
++t_nvn_memo: $(OBJ_DIR)/t/t_nvn_memo.m.o $(MTL_T_NOHLE_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++check_t_nvn_memo: RUN_ENV = MTL_DEBUG_LAYER=1
+ # Sparse mappings reach texture ID views, pool tables and handle tables as notes of the textures they change (treg_sparse_notes), read back on the GPU
+ t_sparse_pool_cache: $(OBJ_DIR)/t/t_sparse_pool_cache.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_args_gen.m b/dm/gfx/tests/t_args_gen.m
+--- a/dm/gfx/tests/t_args_gen.m
++++ b/dm/gfx/tests/t_args_gen.m
+@@ -26,8 +26,8 @@ void svc_thread_dump(void) {}
+ static void bind_ubo(void *addr) { p_bind_buf b = {.stage = 2, .index = 0, .addr = (uint64_t)addr, .size = 16}; state_op(OP_BIND_UBO, &b); }
+ 
+ static void composite_slots(void) {
+-    // NCMP + 1 vertex programs and one fragment program: every vertex program with the fragment one is a combination of its own
+-    enum { N = 65 }; static prog_t pv[N], pf = {.serial = 930000};
++    // CMP_MAX + 1 vertex programs and one fragment program: every vertex program with the fragment one is a combination of its own
++    enum { N = CMP_MAX + 1 }; static prog_t pv[N], pf = {.serial = 930000};
+     NvShader *fs = [NvShader new]; fs->stage = 1; NvProg *fp = [NvProg new]; fp->sh[1] = fs; serial_put(pf.serial, fp);
+     NSMutableArray *keep = [NSMutableArray array];
+     for (int k = 0; k < N; k++) { pv[k].serial = 930001 + k; NvShader *vs = [NvShader new]; vs->stage = 0; NvProg *vp = [NvProg new]; vp->sh[0] = vs; serial_put(pv[k].serial, vp); [keep addObject:vs]; }
+diff --git a/dm/gfx/tests/t_nvn_memo.m b/dm/gfx/tests/t_nvn_memo.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_nvn_memo.m
+@@ -0,0 +1,157 @@
++// What the replay keeps between draws (DM_NVN_MEMO): the memory behind a sparse texture (nvn_sparse_since_kept), the combined programs (bind_stages) and a uniform address's pool (ub_pool_plain).
++// Each must answer as the search it replaces after everything that can change the answer: a page mapped elsewhere, unmapped or written, a pool gone and another in its place, a program whose
++// object was made again, more combinations than the table holds. A run of 60,000 random mappings, writes, pool changes and uploads compares every kept answer with the page table's walk.
++// The checking mode (2) must see an entry gone wrong. No picture is drawn
++#define nvn_game_fps nvn_game_fps_mtl_default
++#include "../nvn/nvn_mtl.m"
++#undef nvn_game_fps
++#define g_ft g_ft_hle
++#include "../nvn/hle_nvn.c"
++#undef g_ft
++uint64_t g_t0_ns;
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++
++enum { MB = 1 << 20, PHYS = 2 * MB };
++static uint8_t *g_mem; static pool_t g_ph[3];   // three physical pools of 2 MB; the first two adjoin, so a run of pages can lie across them
++static void phys_init(int i) { pool_builder_t pb = {.mem = g_mem + (i == 2 ? 3 : i) * PHYS, .size = PHYS, .flags = 0x24}; CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_ph[i], (NVNmemoryPoolBuilder *)&pb), "physical pool"); }
++static void virt_init(pool_t *v, uint64_t size) { memset(v, 0, sizeof *v); pool_builder_t pb = {.size = size, .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL}; CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)v, (NVNmemoryPoolBuilder *)&pb), "sparse pool"); }
++static int map(pool_t *virt, pool_t *phys, uint64_t voff, uint64_t poff, uint64_t size) {
++    map_req req = {.phys = (NVNmemoryPool *)phys, .voff = (int64_t)voff, .poff = (int64_t)poff, .size = size};
++    return h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)virt, 1, (const NVNmappingRequest *)&req);
++}
++// A texture as the replay keeps one (NvPkg): its place, what it keeps, and the mapping generation and page stamp of its last upload
++typedef struct { const pool_t *pool; uint64_t a, n, gen, stamp; struct nvn_sparse_runs *keep; } tx;
++static void upload(tx *t) { t->gen = nvn_sparse_gen(); t->stamp = nvn_dirty_now(); nvn_sparse_protect(t->pool, t->a, t->n); }
++static int g_differ;
++static int written(tx *t) {   // the kept answer, compared with the walk's; nothing else runs meanwhile
++    int k = nvn_sparse_since_kept(&t->keep, t->pool, t->a, t->n, t->gen, t->stamp), w = nvn_sparse_since(t->pool, t->a, t->n, t->gen, t->stamp);
++    if (k != w) { g_differ++; return -1; }
++    return k;
++}
++static void poke(uint8_t *p) { *(volatile uint32_t *)p += 1; }
++
++static void sparse_named(void) {
++    pool_t v; virt_init(&v, DM_GAME_APP_POOL + (1ull << 32)); uint64_t base = (uint64_t)(uintptr_t)v.mem; pool_t *p0 = &g_ph[0], *p1 = &g_ph[1], *p2 = &g_ph[2];
++    CHECK(map(&v, p0, 0x100000, 0x10000, 0x40000) && map(&v, p2, 0x140000, 0x80000, 0x40000), "two runs of pages mapped");
++    tx t = {&v, base + 0x100000, 0x80000}; upload(&t);
++    CHECK(written(&t) == 0, "an uploaded texture is clean");
++    CHECK(t.keep && t.keep->nrun == 2 && !t.keep->walk, "its two runs are kept");
++    poke(p0->mem + 0x60000); CHECK(written(&t) == 0, "a write to a page of the same pool behind no part of it leaves it clean");
++    poke(p2->mem + 0x80000 + 0x3FFFC); CHECK(written(&t) == 1, "a CPU write to its last page is seen"); upload(&t); CHECK(written(&t) == 0, "clean after its upload");
++    struct nvn_sparse_runs *had = t.keep; CHECK(written(&t) == 0 && t.keep == had, "the runs stay while nothing is mapped");
++    CHECK(map(&v, p0, 0x900000, 0x1C0000, 0x4000), "a mapping in another 2 MB leaf"); CHECK(written(&t) == 0 && t.keep == had, "a mapping elsewhere in the pool keeps them");
++    // One of its pages mapped elsewhere: written, and from the next upload on the new page counts and the old one does not
++    CHECK(map(&v, p2, 0x120000, 0x10000, 0x4000), "a page mapped over"); CHECK(written(&t) == 1, "a mapping over its pages is seen"); upload(&t); CHECK(written(&t) == 0, "clean after its upload");
++    poke(p0->mem + 0x30000); CHECK(written(&t) == 0, "a write to the page mapped before is not its write");
++    poke(p2->mem + 0x10000); CHECK(written(&t) == 1, "a write to the page mapped now is"); upload(&t);
++    CHECK(map(&v, NULL, 0x100000, 0, 0x4000), "a page unmapped"); CHECK(written(&t) == 1, "an unmap is seen"); upload(&t); CHECK(written(&t) == 0, "clean with a page unmapped");
++    poke(p0->mem + 0x10000); CHECK(written(&t) == 0, "a write to the unmapped page is not its write");
++    // A run across two physical pools that adjoin: in no tracked range as a whole
++    CHECK(map(&v, p0, 0x400000, PHYS - 0x20000, 0x20000) && map(&v, p1, 0x420000, 0, 0x20000), "pages of two pools that adjoin"); tx x = {&v, base + 0x400000, 0x40000}; upload(&x);
++    CHECK(written(&x) == 0 && x.keep->nrun == 2, "kept as one run a tracked range");
++    size_t held; const void *r0 = nvn_dirty_prefix(p0->mem + PHYS - 0x20000, 0x40000, &held); CHECK(r0 && held == 0x20000, "nvn_dirty_prefix stops where the range ends"); CHECK(nvn_dirty_prefix(p1->mem, 0x20000, &held) != r0 && held == 0x20000, "the rest is in the next one");
++    uint8_t *none = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); CHECK(!nvn_dirty_prefix(none, 4096, &held) && held == 4096, "memory of no pool is in no range"); munmap(none, 16384);
++    poke(p1->mem + 0x1C000); CHECK(written(&x) == 1, "a write in the second pool is seen"); upload(&x); CHECK(written(&x) == 0, "clean after its upload");
++    // The second pool goes and another takes its memory: what was written in between left no fault, so the texture counts as written once
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)p1); CHECK(written(&x) == 1, "with a pool gone its pages are in no tracked range: written"); poke(p1->mem); phys_init(1); CHECK(written(&x) == 1, "a pool registered over that memory since the upload: written"); upload(&x);
++    CHECK(written(&x) == 0, "clean after its upload"); poke(p1->mem + 0x4000); CHECK(written(&x) == 1, "the new pool's writes are seen"); upload(&x);
++    // A mapping 4 KB off the host's pages is a copy with stamps of its own: walked
++    CHECK(map(&v, p2, 0x600000, 0x101000, 0x8000), "a misaligned mapping"); tx s = {&v, base + 0x600000, 0x8000}; upload(&s); CHECK(written(&s) == 0 && s.keep->walk, "a shadow copy keeps no runs");
++    poke(p2->mem + 0x102000); nvn_shadow_sync(); CHECK(written(&s) == 1, "a write behind the shadow copy is seen"); upload(&s);
++    vshadow_drop_phys(p2->mem, PHYS); CHECK(written(&s) == 0 && !s.keep->walk, "its copy dropped, the pages are plain again and the runs are kept");
++    // The checking mode finds an entry gone wrong, answers right, and says so
++    g_memo_mode = 2; uint64_t bad = g_sp_bad; CHECK(written(&t) == 0 && written(&x) == 0 && g_sp_bad == bad, "mode 2 agrees with good entries");
++    t.keep->run[0].lo += 0x4000; CHECK(written(&t) == 0 && g_sp_bad == bad + 1, "mode 2 reports a run that is not the texture's"); t.keep->run[0].lo -= 0x4000;
++    x.keep->nrun--; poke(p1->mem); CHECK(written(&x) == 1 && g_sp_bad == bad + 2, "mode 2 reports a write the kept runs miss, and answers written"); x.keep->nrun++; upload(&x);
++    g_memo_mode = 1;
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v); CHECK(nvn_sparse_since_kept(&t.keep, &v, t.a, t.n, t.gen, t.stamp) == 1, "no pool any more: written");
++    // Another pool at the same place, with other pages there: the runs of the one before are not its
++    int same = 0; for (int i = 0; i < 64 && !same; i++) { virt_init(&v, DM_GAME_APP_POOL + (1ull << 32)); same = (uint64_t)(uintptr_t)v.mem == base; if (!same) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v); }
++    CHECK(same, "a new pool takes the same range"); if (same) { t.pool = &v; uint64_t g = nvn_sparse_gen(); t.gen = g + 100; t.stamp = nvn_dirty_now(); nvn_dirty_protect(p0->mem, PHYS); nvn_dirty_protect(p2->mem, PHYS);
++        CHECK(written(&t) == 0, "nothing mapped there yet: clean"); CHECK(t.keep->nrun == 0, "and nothing kept of the pool before"); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v); }
++    free(t.keep); free(x.keep); free(s.keep);
++}
++static uint32_t g_rng = 12345; static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }
++static void sparse_random(int mode) {
++    g_memo_mode = mode; g_differ = 0; uint64_t bad = g_sp_bad; enum { NT = 48, V = 16 * MB }; pool_t v; virt_init(&v, DM_GAME_APP_POOL + (1ull << 32)); uint64_t base = (uint64_t)(uintptr_t)v.mem;
++    tx t[NT]; for (int i = 0; i < NT; i++) { uint64_t n = 0x1000ull * (1 + rnd(200)), o = 0x1000ull * rnd((uint32_t)((V - n) >> 12)); t[i] = (tx){&v, base + o + (rnd(4) ? 0 : 0x200), n, 0, 0, NULL}; }
++    int dirty = 0, clean = 0, maps = 0;
++    for (int k = 0; k < 60000; k++) {
++        uint32_t w = rnd(1000);
++        if (w < 25) { pool_t *p = &g_ph[rnd(3)]; uint64_t n = 0x4000ull * (1 + rnd(24)), vo = 0x4000ull * rnd((uint32_t)((V - n) >> 14)), po = 0x4000ull * rnd((uint32_t)((PHYS - n) >> 14)); if (!rnd(12)) po += po + n < PHYS ? 0x1000 : 0; CHECK(map(&v, rnd(5) ? p : NULL, vo, po, n), "random mapping"); maps++; }
++        else if (w < 27) { int i = (int)rnd(3); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&g_ph[i]); poke(g_ph[i].mem ? g_ph[i].mem : g_mem); phys_init(i); }
++        else if (w < 300) { int i = (int)rnd(3); poke(g_mem + (i == 2 ? 3 : i) * PHYS + 4 * rnd(PHYS / 4)); if (!rnd(4)) nvn_shadow_sync(); }
++        else { tx *q = &t[rnd(NT)]; int r = written(q); if (r) { dirty++; if (rnd(4)) upload(q); } else clean++; }
++        if (failed > 20) break;
++    }
++    printf("random, mode %d: %d mappings, %d answers written, %d clean, %d unlike the walk\n", mode, maps, dirty, clean, g_differ);
++    CHECK(!g_differ, "every kept answer is the walk's"); CHECK(g_sp_bad == bad, "mode 2 has nothing to report"); CHECK(dirty > 3000 && clean > 3000, "both answers were asked for");
++    for (int i = 0; i < NT; i++) free(t[i].keep);
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v); g_memo_mode = 1;
++}
++
++static prog_t one_stage(int st, NvShader *__strong *out) { prog_t p = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = nvn_new_serial()}; NvProg *o = [NvProg new]; NvShader *s = [NvShader new]; s->stage = st; o->sh[st] = s; *out = s; prog_serial_put(p.serial, o); return p; }
++static void programs(void) {
++    enum { N = CMP_MAX + 40, F = 300 }; prog_t *pv = calloc(N, sizeof *pv); NvShader *__strong *vs = (NvShader *__strong *)calloc(N, sizeof *vs); NvShader *fs = nil, *fs2 = [NvShader new]; fs2->stage = 1;
++    for (int i = 0; i < N; i++) pv[i] = one_stage(0, &vs[i]); prog_t pf = one_stage(1, &fs); const prog_t **c = calloc(N, sizeof *c); int ok = 1;
++    memset(S.bst, 0, sizeof S.bst); S.prog = NULL; bind_stages(&pf, 2);
++    #define BIND(i) (S.prog = bind_stages(&pv[i], 1))
++    #define RIGHT(q, i, f) (prog_get(q)->sh[0] == vs[i] && prog_get(q)->sh[1] == (f))
++    for (int i = 0; i < F; i++) { c[i] = BIND(i); ok &= RIGHT(c[i], i, fs); } CHECK(ok, "300 combinations, each with its own stages");
++    uint64_t made = g_cmp_made; ok = 1; for (int k = 0; k < 3; k++) for (int i = 0; i < F; i++) ok &= BIND(i) == c[i]; CHECK(ok && g_cmp_made == made, "bound again, each is the one made before");
++    prog_t copy = pv[7]; CHECK(bind_stages(&copy, 1) == c[7], "another copy of a program (same serial) is the same program");
++    // The pixel program's object made again with another shader (finalized, then bound by a recording kept from before): no combination may keep the old one
++    NvProg *o2 = [NvProg new]; o2->sh[1] = fs2; prog_serial_put(pf.serial, o2); ok = 1; for (int i = 0; i < F; i++) { const prog_t *q = BIND(i); ok &= q != c[i] && RIGHT(q, i, fs2); c[i] = q; } CHECK(ok, "a program made again with another shader: every combination of it is made again");
++    made = g_cmp_made; ok = 1; for (int i = 0; i < F; i++) ok &= BIND(i) == c[i]; CHECK(ok && g_cmp_made == made, "and then used again");
++    NvProg *o3 = [NvProg new]; o3->sh[1] = fs2; prog_serial_put(pf.serial, o3); ok = 1; for (int i = 0; i < F; i++) ok &= BIND(i) == c[i]; CHECK(ok && g_cmp_made == made, "made again with the same shader, the combinations stay");
++    prog_serial_del(pv[3].serial); CHECK(BIND(3) == c[3] && RIGHT(c[3], 3, fs2), "a finalized program's combination keeps its shaders"); NvProg *o4 = [NvProg new]; o4->sh[0] = vs[3]; prog_serial_put(pv[3].serial, o4);
++    // A program whose library is still being compiled gives no shader yet, then gets it in the same object (paches/0007 prog_publish): what was made meanwhile is made again
++    NvShader *vl = nil; prog_t pl = one_stage(0, &vl); NvProg *late = prog_get(&pl); late->sh[0] = nil; atomic_fetch_add(&g_prog_ser_gen, 1); const prog_t *q0 = bind_stages(&pl, 1); S.prog = q0;
++    CHECK(!prog_get(q0)->sh[0] && prog_get(q0)->sh[1] == fs2, "a program without its shader yet: a combination without it");
++    NvProg *w = prog_get(q0); NvShader *aside = w->sh[1]; w->sh[1] = nil; prog_t pl2 = pl; const prog_t *q2 = bind_stages(&pl2, 1);   // a combination that waits has no shader at all (prog_hold), and holds its sources' addresses
++    CHECK(q2 != q0 && g_cmp_st[q2 - g_cmp_p][0] == &pl2, "one that still waits is not used for another copy of its program: it would ask through an address that may be gone"); w->sh[1] = aside; S.prog = NULL; bind_stages(&pl, 1); q0 = bind_stages(&pl, 1); S.prog = q0; late->sh[0] = vl; atomic_fetch_add(&g_prog_ser_gen, 1); BIND(1); const prog_t *q1 = bind_stages(&pl, 1); S.prog = q1;
++    CHECK(q1 != q0 && prog_get(q1)->sh[0] == vl && prog_get(q1)->sh[1] == fs2, "its shader there: a combination with it"); late->sh[0] = nil; atomic_fetch_add(&g_prog_ser_gen, 1); BIND(1); CHECK(bind_stages(&pl, 1) == q1 && prog_get(q1)->sh[0] == vl, "a program that gives nothing for a while keeps the combination made of it"); late->sh[0] = vl; BIND(1);
++    ok = 1; for (int i = 0; i < N; i++) { const prog_t *was = S.prog, *q = bind_stages(&pv[i], 1); ok &= q != was && RIGHT(q, i, fs2); S.prog = q; } CHECK(ok, "more combinations than the table holds: each right, never in the bound one's place");
++    ok = 1; for (int i = 0; i < N; i++) { const prog_t *q = BIND(i); ok &= RIGHT(q, i, fs2); } CHECK(ok, "and again once entries were replaced");
++    // The bound combination is the oldest, the next to be replaced, when a new one comes
++    int old = g_cmp_next % CMP_MAX, at = -1; for (int i = 0; i < N; i++) if (pv[i].serial == g_cmp_ser[old][0]) at = i; NvShader *vn = nil; prog_t pn = one_stage(0, &vn);
++    CHECK(at >= 0 && BIND(at) == &g_cmp_p[old] && g_cmp_next % CMP_MAX == old, "the oldest combination is bound"); const prog_t *nw = bind_stages(&pn, 1); CHECK(nw != S.prog && prog_get(nw)->sh[0] == vn && RIGHT(S.prog, at, fs2), "a new combination leaves the bound one alone");
++    g_memo_mode = 2; uint64_t bad = g_cmp_bad; const prog_t *q = BIND(N - 1); CHECK(g_cmp_bad == bad && RIGHT(q, N - 1, fs2), "mode 2 agrees with a good combination");
++    BIND(N - 2); prog_get(q)->sh[1] = fs; q = BIND(N - 1); CHECK(g_cmp_bad == bad + 1 && RIGHT(q, N - 1, fs2), "mode 2 reports a combination that is not its stages', and makes it again"); g_memo_mode = 1;
++    memset(S.bst, 0, sizeof S.bst); S.prog = NULL; for (int i = 0; i < N; i++) vs[i] = nil; free(vs); free(pv); free(c);
++}
++static void programs_as_before(void) {   // mode 0: the ring of 64 entries
++    cmp_reset(); g_memo_mode = 0; prog_t pv[65], pf; NvShader *s = nil; pf = one_stage(1, &s);
++    for (int i = 0; i < 65; i++) pv[i] = one_stage(0, &s); memset(S.bst, 0, sizeof S.bst); S.prog = NULL; bind_stages(&pf, 2); for (int i = 0; i < 64; i++) BIND(i);
++    uint64_t made = g_cmp_made; for (int i = 0; i < 64; i++) BIND(i); CHECK(g_cmp_made == made, "mode 0: 64 combinations are kept"); for (int i = 0; i < 260; i++) BIND(i % 65); CHECK(g_cmp_made >= made + 190, "mode 0: 65 in turn are made each time, as before");
++    memset(S.bst, 0, sizeof S.bst); S.prog = NULL; cmp_reset(); g_memo_mode = 1;
++}
++
++static void uniform_pool(void) {
++    uint8_t *m = g_mem + 5 * PHYS; uint64_t a = (uint64_t)(uintptr_t)m + 0x100, end = 0; mtl_pool_add(m, 0x10000);
++    CHECK(ub_pool_plain(a, &end) == 1 && end == (uint64_t)(uintptr_t)m + 0x10000, "a uniform address: its pool's end"); CHECK(ub_pool_plain(a + 0x40, &end) == 1 && end == (uint64_t)(uintptr_t)m + 0x10000, "again, kept");
++    mtl_pool_del(m); CHECK(ub_pool_plain(a, &end) == 0, "its pool gone: asked as before"); mtl_pool_add(m, 0x4000); CHECK(ub_pool_plain(a, &end) == 1 && end == (uint64_t)(uintptr_t)m + 0x4000, "a shorter pool in its place: its own end");
++    uint64_t g = nvn_sparse_set_gen(); pool_t v; virt_init(&v, 0x400000); CHECK(nvn_sparse_set_gen() != g, "a sparse pool made moves the set's generation"); CHECK(map(&v, &g_ph[2], 0, 0, 0x4000), "first page mapped");
++    uint64_t va = (uint64_t)(uintptr_t)v.mem; CHECK(ub_pool_plain(va + 16, &end) == 0 && ub_pool_plain(va + 32, &end) == 0, "an address of a sparse pool is never plain");
++    CHECK(ub_pool_plain(a, &end) == 1 && end == (uint64_t)(uintptr_t)m + 0x4000, "the other pool still is"); g = nvn_sparse_set_gen(); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v); CHECK(nvn_sparse_set_gen() != g, "a sparse pool gone moves it too");
++    // An entry dated before a sparse pool came is asked again: the answer kept says plain, the pool's range now meets one
++    CHECK(ub_pool_plain(a, &end) == 1, "kept again"); unsigned k = (unsigned)(a >> 21) & 31; g_ubk[k].hi = 0xdead0000dead0000ull; atomic_fetch_add(&g_vp_set_gen, 1); CHECK(ub_pool_plain(a, &end) == 1 && end == (uint64_t)(uintptr_t)m + 0x4000, "an entry of before a sparse pool came or went is not used");
++    g_memo_mode = 2; uint64_t bad = g_ubk_bad; CHECK(ub_pool_plain(a, &end) == 1 && g_ubk_bad == bad, "mode 2 agrees with a good entry"); g_ubk[k].hi += 0x100; ub_pool_plain(a, &end); CHECK(g_ubk_bad == bad + 1, "mode 2 reports a wrong one"); g_ubk[k].hi = 0;
++    g_memo_mode = 0; CHECK(ub_pool_plain(a, &end) == 0, "mode 0 keeps nothing"); g_memo_mode = 1; mtl_pool_del(m);
++}
++
++int main(void) { @autoreleasepool {
++    alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
++    crash_install();   // the CPU's writes into protected memory go through the page-fault hook, as in production
++    mtl_init(); g_memo_mode = 1; state_reset();
++    g_mem = mmap(NULL, 6 * PHYS, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (g_mem == MAP_FAILED) return 2;
++    for (int i = 0; i < 3; i++) phys_init(i);
++    sparse_named(); sparse_random(1); sparse_random(2); programs(); programs_as_before(); uniform_pool();
++    printf("t_nvn_memo: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }
+diff --git a/dm/gfx/tests/t_vc_lifetime.m b/dm/gfx/tests/t_vc_lifetime.m
+--- a/dm/gfx/tests/t_vc_lifetime.m
++++ b/dm/gfx/tests/t_vc_lifetime.m
+@@ -82,11 +82,11 @@ int main(void) { @autoreleasepool {
+         h_nvnTextureFinalize(&btex);
+         mtl_sub_begin(); os_unfair_lock_lock(&g_rmu);
+         id<MTLTexture> bt2 = tex_by_id(2); uint64_t rid = 0, made0 = g_tb2_made;
+-        id<MTLTexture> rows = bt2 ? tbuf_as_2d(2, bt2, NVN_DPF_FLOAT, &rid, NULL) : nil;
++        id<MTLTexture> rows = bt2 ? tbuf_as_2d(2, bt2, tbuf_lead(2, bt2), NVN_DPF_FLOAT, &rid, NULL) : nil;
+         id<MTLTexture> root = bt2; while (root.parentTexture) root = root.parentTexture;
+         uint64_t ra = vc_addr(root); vc_set *rs = nvn_hm_get(&g_vc, &ra);
+         int kept = rows && rs && rs->rows == (__bridge void *)rows;
+-        id<MTLTexture> rows2 = bt2 ? tbuf_as_2d(2, bt2, NVN_DPF_FLOAT, &rid, NULL) : nil;
++        id<MTLTexture> rows2 = bt2 ? tbuf_as_2d(2, bt2, tbuf_lead(2, bt2), NVN_DPF_FLOAT, &rid, NULL) : nil;
+         os_unfair_lock_unlock(&g_rmu); mtl_wait(mtl_sub_commit(), 5000000000ull);
+         CHECK(bt2 && holds(root), "the finalized buffer texture resolves, held by the owner");
+         CHECK(kept && g_tb2_made == made0 + 1, "its rows, first asked for after its finalization, are kept with the texture");
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1235,6 +1235,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - bright magenta patches on materials that sample block-compressed textures. The Metal texture can contain all-zero ASTC blocks while the corresponding CPU-visible pool holds texture data. → [Block-compressed textures with sparse layout in CPU-visible pools](../reference/nvn-objects.md#block-compressed-textures-with-sparse-layout-in-cpu-visible-pools)
+ - a sparse texture whose levels the game fills with buffer-to-texture copies stays magenta (ASTC's error colour) or black for good; with `DM_NVN_ZBLOCK=1` its `[zb] re-upload` lines show the copied levels all-zero at every upload. A copy into a level of a texture bound from a coarser level (`sampled from level N … (finer levels not mapped)`) went to the wrong level. → [GPU copies into a sparse pool's textures, stored through the page table](../reference/nvn-objects.md#gpu-copies-into-a-sparse-pools-textures-stored-through-the-page-table)
+ - the submit thread spends most of its time in `nvn_dirty_since` under `nvn_sparse_since`, called from `tex_mtl` (render-target and texture lookups of textures in a sparse pool). → [A sparse texture's CPU-write check at every lookup](../reference/nvn-objects.md#a-sparse-textures-cpu-write-check-at-every-lookup)
++- the submit thread spends 7 to 15 % of its time in `find_span` under `nvn_sparse_since`, although each texture is checked once per submission and hardly any is uploaded again. → [A sparse texture's pages found again at every check](../reference/nvn-objects.md#a-sparse-textures-pages-found-again-at-every-check)
+ - some textures are re-uploaded every frame (several MB per frame). → [Dirty-page ranges of pools that share a host page](../reference/nvn-objects.md#dirty-page-ranges-of-pools-that-share-a-host-page)
+ - a CPU-written texture stays stale although its storage changed while the host made a zero-copy pool buffer. → [A write missed while opening shared pool pages](../reference/nvn-objects.md#a-write-missed-while-opening-shared-pool-pages)
+ - the host repeatedly uploads packaged textures and may log `swizzled texture storage is not in a memory pool; falling back to the CPU`. On Grand Bazaar's title screen, the re-upload counter rose by about 531 per frame on an Apple M4 Pro. → [Sparse mip chains in short physical pools](../reference/nvn-objects.md#sparse-mip-chains-in-short-physical-pools)
+@@ -1498,6 +1499,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - `[RED] vertex stream N's buffer 0x… is in no memory pool; draw skipped` (`; its attributes read zeros` for a pulling pipeline, `; a geometry capture reads the buffer bound before` for one). Before the line existed: a draw whose vertices came from an earlier draw's buffer, with nothing in the log. → [A vertex stream in no memory pool](../reference/rendering.md#a-vertex-stream-in-no-memory-pool)
+ - South Park's character creator draws its backdrop, shadow and menus with the character missing. The loading screen is black and the title flickers between black and visible frames. The host may log only one skipped vertex stream, then silently skip later draws with the same problem. → [A vertex stream bound past its memory pool](../reference/rendering.md#a-vertex-stream-bound-past-its-memory-pool)
+ - scenes and characters black, only foliage, light shafts and the HUD drawn; pass dumps full of `Z … draw skipped: no program bound`. → [Programs bound per stage](../reference/rendering.md#programs-bound-per-stage)
++- in a game that binds its vertex and pixel programs apart, the submit thread spends 12 to 15 % of its time in `state_bind_program` (`bind_stages`, `prog_serial_del`, `prog_serial_put`), and the pipeline and argument lookups after a bind start over. → [More combined programs in a frame than the ring held](../reference/rendering.md#more-combined-programs-in-a-frame-than-the-ring-held)
+ - a black screen from boot while the game keeps running (its frame loop issues draws every frame); `[RED] program has no vertex shader (or it is not mapped)` once; GPU time 0.0 ms/s. → [Single-stage programs bound with every graphics bit](../reference/rendering.md#single-stage-programs-bound-with-every-graphics-bit)
+ - a draw disabled by `SetRenderEnable(false)` executes after an event or fence, or a conditional clear erases a target whose preceding timestamp report should make it skip. → [Conditional rendering survives queue continuations](../reference/rendering.md#conditional-rendering-survives-queue-continuations)
+ - `[RED] failed to create render pipeline (vertex 790573a52b9c5053_b fragment f39fb42850f50ecd_b): Fragment input(s) user(locn0),user(locn1) … not written by vertex shader`, once on entering the first investigation; `texture type mismatch: shader declares a cube, texture is 2D` (a pixel shader run with another pair's bindings). → [Composite program taken again after a replay state restore](../reference/rendering.md#composite-program-taken-again-after-a-replay-state-restore)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -275,6 +275,7 @@ DM_NVN_MEMLESS	switch	`=1` makes a depth or depth-stencil target memoryless (`MT
+ DM_NVN_MEMLESS_AB	diagnostic	`=<N>`: the A/B capture of `DM_NVN_MEMLESS` in one run: frame N is drawn as the run draws it (B, its promoted targets memoryless), N+1 to N+3 private (A1, A2, A3: each promoted target gets a private twin back for those frames); the present crop of each of the four goes to `ab_shot_<frame>.png` and a `[memless-ab]` line per shot (memless_passes, memless_depth_passes, memless_stencil_passes, depth_scope_passes, saved_bytes, rt_sig, crop, GPU time) to `log.txt`, both in `DM_NVN_MEMLESS_AB_DIR`, written at frame N+4 off the render path; `hc-validate`'s `ab-check --memless-ab <dir>` reads them (engine-patches/0544)
+ DM_NVN_MEMLESS_AB_DIR	path	`=<dir>`: where `DM_NVN_MEMLESS_AB` writes its shots and `log.txt` (default: `Documents` on iOS, the working directory elsewhere)
+ DM_NVN_MEMLESS_AB_PREMAKE	diagnostic	`0` makes the private twins of `DM_NVN_MEMLESS_AB`'s A frames at A1, as 0544 did (a residency commit in the A1 frame); by default a range already memoryless at the frame before B has its private twin made then, kept through A3, so the B -> A1 switch commits nothing (engine-patches/0547)
++DM_NVN_MEMO	switch	What the replay thread keeps between draws instead of finding it again: the combined programs of stages bound apart, the physical pages behind a sparse texture and the pool around a uniform address. `1` (default) keeps them. `0` finds them each time, as before (combined programs in a ring of 64). `2` (a check, slow) finds them each time as well, compares, answers with what it found and prints a red line `DM_NVN_MEMO=2: ...` at each of the first 8 differences
+ DM_NVN_MISSING_KEYS	diagnostic	`=<file>`: appends the key of each shader the library lacks to that file, once per key, for the next `--seen-shaders` build. The Mac launcher sets it to `shader_missing.txt` in the Application Support folder, the partial run command to `run/shader_missing.txt`; unset, nothing is written
+ DM_NVN_MS_FUSE	switch	`=1` resolves a multisample colour attachment (`nvnCommandBufferDownsample`) at the store of the pass that drew it when that resolve is the first work after the pass's opening draw (only state in between), instead of storing the samples and resolving them in a pass of their own; off by default, `ab` alternates it with the DM_AB phases; `[msf]` lines count what was fused and why the rest was not (engine-patches/0542)
+ DM_NVN_PARTIAL_UPLOAD	switch	`0` reads a texture whole from its storage at every re-upload; by default a re-upload reads only the images (a layer's level) with a page written since the last upload and copies the others from the texture it replaces
+diff --git a/docs/reference/nvn-objects.md b/docs/reference/nvn-objects.md
+--- a/docs/reference/nvn-objects.md
++++ b/docs/reference/nvn-objects.md
+@@ -1229,6 +1229,14 @@ Games read this count as a position in their own command memory and size their h
+ - **Fix:** a texture is checked once per submission: a submission sees the CPU writes and the mappings made before it, as NVN's (a map is a CPU call, not a command), so a second check in the same submission can only find writes the GPU work need not see. A skipped check leaves the write and mapping generations of the first, so what another thread writes or maps during the replay is found at the next submission's check. The walk keeps the last range it found (`nvn_dirty_since_cached`).
+ - **Found on:** Mario Kart World 1.0.0 (#900; its terrain render targets are sparse, up to 16384x16384): in a race on an M4 Pro, translation 9.7 → 6.25 ms a frame, frame time p50 18.2 → 16.66 ms and p95 23.4 → 17.0 ms. Measured on its fork, where those targets are Metal placement-sparse textures; the check and the walk are the same here.
+ 
++### A sparse texture's pages found again at every check
++
++- **Symptom:** the submit thread spends 7 to 15 % of its time in `find_span` under `nvn_sparse_since`, although each texture is checked once per submission and hardly any is uploaded again.
++- **Cause:** every check walked the texture's 4 KB pages again to gather its runs of physical memory, then looked each run up among all tracked ranges. A run that lies across two physical pools that adjoin is in no single range: the per-thread cache keeps no such failure, so the whole table was read at each check, and twice more for the pieces. In a frame of Plants vs Zombies: Battle for Neighborville that was 684 checks, 26,800 pages and 545 readings of 528 ranges.
++- **Fix:** a texture (`NvPkg`) keeps its runs, cut where one tracked range ends and the next begins, each with its range (`nvn_sparse_since_kept`, `sp_runs_take` in `hle_nvn.c`; `nvn_dirty_prefix`). Only what the pages are is kept, never an answer: the page generations are read at each check, so CPU writes need no rule. Every change of the page table goes through `vpt_changed`, which marks the 2 MB leaves it touches; runs older than one of their leaves, or of another pool at the same addresses (`serial`), are gathered again. Textures with a page kept as a shadow copy are walked as before.
++- **Found on:** [Plants vs Zombies: Battle for Neighborville](../../dm/games/0100C56010FD8000/README.md) (Mac): a replayed frame of 1,129 draws takes 37.3 -> 32.1 million instructions on the submit thread (uploads aside), cycles about -13 %. Played, the number of checks goes from 0 to 760 a frame with what the game writes: 5 % fewer instructions (± 3) over its flight through the town, 4 % (± 1) in the village, cycles -8 % and -5 %.
++- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_nvn_memo` compares 120,000 random steps with the walk; `DM_NVN_MEMO=2` does the same in a game and prints a red line at a difference, `DM_NVN_MEMO=0` goes back to the walk.
++
+ ### Dirty-page ranges of pools that share a host page
+ 
+ - **Symptom:** some textures are re-uploaded every frame (several MB per frame).
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -1746,6 +1746,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+ - **Found on:** [Metroid Dread](../../dm/games/010093801237C000/README.md): the combinations it uses are (program, 0x3), (null, 0x2), (null, 0x7). [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md) builds one program per GLSLC output and pairs them only through these composites ([Single-stage programs paired with a cover](shaders.md#single-stage-programs-paired-with-a-cover)).
+ - **Note:** pass dumps print a `Z` line wherever a draw is dropped (no program, no pipeline, empty scissor, both faces culled, no render pass). That is how this one was found: 144 `Z … draw skipped: no program bound` lines in a frame whose G-buffer pass had draws but stayed black.
+ 
++### More combined programs in a frame than the ring held
++
++- **Symptom:** in a game that binds its vertex and pixel programs apart, the submit thread spends 12 to 15 % of its time in `state_bind_program` (`bind_stages`, `prog_serial_del`, `prog_serial_put`), and the pipeline and argument lookups after a bind start over.
++- **Cause:** the composite programs ([Programs bound per stage](#programs-bound-per-stage)) lived in a ring of 64, compared one by one at each bind. A frame that uses more combinations than that finds none of them when its turn comes again: each was deleted and made again with a new serial, and everything kept by serial or by object with it. Horizon Chase 2 made 117 to 126 of its 230 a frame.
++- **Fix:** 1,024 entries found by a hash of the five stages' serials (`g_cmp_p`, `bind_stages`). A serial names one program for good, so the copies a queue keeps of what is bound at the end of a job (`queue_program_preserve`) are the same programs. An entry is used while no stage's program gives another shader than the one it gave when the entry was made, looked at again only when the program table changed (`g_prog_ser_gen`, `cmp_kept`). That also covers a program whose library is still being compiled, which gets its shaders later in the same object (host patch 0007, on the iPhone): what was combined meanwhile is made again; and an entry that still waits is only used for the very copies it was made of, whose addresses it keeps (`cmp_same`). The bound entry's place is still never given to another combination. The lines that make a combination (`cmp_make`) are the former ones word for word: host patch 0007 changes them.
++- **Found on:** [Horizon Chase 2](../../dm/games/0100001019F6E000/README.md) (Mac): in a race (545 draws a frame) the submit thread takes 6.69 -> 6.05 million instructions a frame, five runs each way in turn, and about 14 % fewer cycles.
++- **Check:** `check_t_nvn_memo`, `check_t_bind_stages`, `check_t_args_gen`; `DM_NVN_MEMO=0` is the ring of 64, `DM_NVN_MEMO=2` makes each combination again and compares.
++
+ ### Single-stage programs bound with every graphics bit
+ 
+ - **Symptom:** a black screen from boot while the game keeps running (its frame loop issues draws every frame); `[RED] program has no vertex shader (or it is not mapped)` once; GPU time 0.0 ms/s.

@@ -1,21 +1,11 @@
-//! Two small additive seams for the app's Réglages: profile packs (`.ibota`) and JKSV saves.
+//! Two small seams for the app's Réglages (contract: `ibuilder.h`).
 //!
-//! # Profile packs (`ibuilder_profiles_*`, `hc-ota`'s `trusted` module)
+//! Profile packs (`ibuilder_profiles_*`, `hc_ota::trusted`): a `.ibota` carries game profiles and is signed Ed25519. It is trusted against the user's
+//! list of publishers (`trusted`, as for the engine host; NULL or unreadable means nobody). The format has no publisher key of its own: a pack is
+//! recognised by the key of a trusted publisher that has one, and no other key is tried.
 //!
-//! A `.ibota` carries game profiles (`Documents/games/<TitleID>/game.tsv`) and is signed Ed25519. In the app a pack is trusted exactly as the engine
-//! host is: against the user's list of publishers (the Keychain JSON of `ibuilder_host_trust_*`, passed in `trusted` at every call; NULL or unreadable
-//! means nobody: fail closed). The format has no publisher key of its own, so a pack is recognised by the key of a trusted publisher that has one, and
-//! no other key is tried (`hc-ota` pins none). See `hc_ota::trusted` for the reasoning.
-//!
-//! * `ibuilder_profiles_assess`    what a pack is and what installing it would do, nothing written: JSON.
-//! * `ibuilder_profiles_install`   verifies again (the bytes installed are the bytes verified), installs atomically, records the install: JSON.
-//! * `ibuilder_profiles_installed` the installed-packs registry (`Documents/profile-packs.json`): JSON.
-//!
-//! # JKSV (`ibuilder_jksv_*`)
-//!
-//! JKSV, the Switch's save manager, backs a game's save up as a zip whose entries are the save's files at its root (or as a plain folder of them).
-//! `ibuilder_jksv_export` writes that zip from a save folder; `ibuilder_jksv_import` reads a JKSV zip or folder into a new folder (the caller
-//! swaps it in, after keeping the current save). Nothing here knows where a save lives.
+//! JKSV (`ibuilder_jksv_*`): JKSV, the Switch's save manager, backs a save up as a zip (or a plain folder) of the save's files. The import reads one
+//! into a new folder; the caller swaps it in, after keeping the current save.
 use crate::{E_BAD_ARG, E_IO, E_PANIC, cstr, fill, guard, set_error};
 use hc_ota::TrustedError;
 use hc_ota::host::{TrustList, fingerprint_short};
@@ -25,19 +15,12 @@ use std::ffi::{c_char, c_int};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// A profile pack was refused or could not be read or installed; the reason, in French, is in the caller's buffer and in `ibuilder_last_error()`.
 pub const E_PACK: c_int = -12;
 /// No publisher the user trusts signed the pack (or nobody is trusted yet). Nothing was written.
 pub const E_PACK_UNTRUSTED: c_int = -11;
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// Writes `reason` into `buf`, records it, and returns `code`.
 ///
@@ -141,8 +124,9 @@ pub unsafe extern "C" fn ibuilder_profiles_assess(
     })
 }
 
-/// Verifies `pack_path` against `trusted` again, installs it under `<docs>/profile-packs` (atomic, all or nothing: a profile already installed and newer refuses the whole pack) and records
-/// it in `Documents/profile-packs.json`. 0 and the JSON of the record in `buf`, or `IBUILDER_E_PACK_UNTRUSTED` / `IBUILDER_E_PACK` with the reason. Refused by the app while a build or a game runs.
+/// Verifies `pack_path` against `trusted` again, installs it under `<docs>/profile-packs` (all or nothing: a newer profile already installed refuses the whole
+/// pack) and records it in `Documents/profile-packs.json`. 0 and the JSON of the record in `buf`, or `IBUILDER_E_PACK_UNTRUSTED` / `IBUILDER_E_PACK` with the
+/// reason.
 ///
 /// # Safety
 /// Every string is NUL-terminated (`trusted` may be NULL); `buf` is NULL or valid for `cap` bytes.
@@ -169,7 +153,7 @@ pub unsafe extern "C" fn ibuilder_profiles_install(
             // SAFETY: `buf` is valid for `cap` bytes by contract.
             Err((code, why)) => return unsafe { refuse(buf, cap, code, why) },
         };
-        match hc_ota::install_trusted(Path::new(&docs), &ok, now()) {
+        match hc_ota::install_trusted(Path::new(&docs), &ok, crate::host::now()) {
             Ok(done) => {
                 let json = serde_json::to_string(&done.record).unwrap_or_default();
                 // SAFETY: as above.
@@ -224,7 +208,7 @@ fn files_under(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let rel = if rel.is_empty() {
-                name.clone()
+                name
             } else {
                 format!("{rel}/{name}")
             };
@@ -373,6 +357,14 @@ pub fn jksv_import(source: &Path, dest: &Path) -> io::Result<(u64, u64)> {
                 let name = zip.members[i].name.replace('\\', "/");
                 if name.ends_with('/') || skipped(&name) {
                     continue;
+                }
+                if name.contains('\u{fffd}') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ce zip a un nom de fichier illisible (il n'est pas en UTF-8), utilise un dossier : {name}"
+                        ),
+                    ));
                 }
                 let to = safe_target(dest, &name)?;
                 if let Some(p) = to.parent() {
@@ -544,12 +536,12 @@ pub unsafe extern "C" fn ibuilder_shader_pack_export(
     }
 }
 
-/// `ibuilder_shader_pack_export` for a person who waits (« Partager le pack de shaders », an export « sans les shaders »): the pack's big files are compressed (`packtar`: a tenth of the
-/// size, for this version of the app and later ones), `progress` (NULL, or two `int64`: bytes read, bytes in all) is kept up to date, and setting `*cancel` (NULL, or an `int` that stays
-/// valid for the call) to 1 stops it inside a file: `IBUILDER_E_CANCELLED`, no file left. A second export of the same archive while the first runs is refused.
+/// `ibuilder_shader_pack_export` for a person who waits: the pack's big files are compressed (`packtar`), `progress` (NULL, or two `int64`: bytes read, bytes
+/// in all) is kept up to date, and setting `*cancel` (NULL, or an `int`) to 1 stops it inside a file: `IBUILDER_E_CANCELLED`, no file left. A second export of
+/// the same archive while the first runs is refused.
 ///
 /// # Safety
-/// As `ibuilder_shader_pack_export`; `cancel` and `progress` as above.
+/// As `ibuilder_shader_pack_export`; `cancel` and `progress` as above, valid for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibuilder_shader_pack_share(
     documents_dir: *const c_char,
@@ -609,6 +601,41 @@ pub unsafe extern "C" fn ibuilder_shader_pack_unpacked_size(tar_path: *const c_c
                 set_error(format!("shader pack : {e}"));
                 E_IO as i64
             }
+        }
+    })
+}
+
+/// Whether installing the pack `tar_path` over the game's pack folder `pack_dir` is refused, for this app's `shader_chain`: 1 when it was made by another version of the app and the library in
+/// place is the one this app's engine reads (the reason is `ibuilder_last_error`'s), 0 when it can be installed, `IBUILDER_E_BAD_ARG` for a NULL.
+///
+/// # Safety
+/// The strings are NULL or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_shader_pack_refused(
+    tar_path: *const c_char,
+    pack_dir: *const c_char,
+    shader_chain: *const c_char,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: the contract above.
+        let (Some(tar), Some(dir), Some(chain)) =
+            (unsafe { (cstr(tar_path), cstr(pack_dir), cstr(shader_chain)) })
+        else {
+            return E_BAD_ARG;
+        };
+        if chain.is_empty() {
+            return 0;
+        }
+        match ibuilder_pipeline::shaderpack::replaces_library_of(
+            &chain,
+            Path::new(&tar),
+            Path::new(&dir),
+        ) {
+            Some(why) => {
+                set_error(format!("shader pack : {why}"));
+                1
+            }
+            None => 0,
         }
     })
 }
@@ -682,8 +709,8 @@ fn pack_ctx(
     Ok((ctx, log))
 }
 
-/// `ibuilder_shader_pack_state`: what a game's shader library is in this app's Documents, nothing written: `ready` (a library of the host's chain and its shader map in
-/// `Documents/shaders/<cache_profile>/<id>`), `tar` (a `<id>.shaders.tar` waits in Documents: `ibuilder_shader_pack_install` unpacks it) or `missing`. Returns 0 and the word in `buf`.
+/// What a game's shader library is in this app's Documents, nothing written: `ready`, `tar` (a `<id>.shaders.tar` waits for `ibuilder_shader_pack_install`) or
+/// `missing` (contract: `ibuilder.h`). Returns 0 and the word in `buf`.
 ///
 /// # Safety
 /// Every string is NUL-terminated (`cache_profile` and `shader_chain` may be NULL); `buf` is NULL or valid for `cap` bytes.
@@ -735,10 +762,9 @@ pub unsafe extern "C" fn ibuilder_shader_pack_state(
     })
 }
 
-/// `ibuilder_shader_pack_install`: unpacks the `<id>.shaders.tar` waiting in Documents into the player's own writable `Documents/shaders/<cache_profile>/<id>` (the same
-/// `install_shader_packs` the boot runs, so a player that is given its pack here and one that finds it at its boot end the same). The tar is removed once installed. Slow for a
-/// big library (11 GB for Ocarina of Time): call it off the main thread. Returns 0 when the library is there afterwards; `IBUILDER_E_IO` with the pipeline's reasons in `err` otherwise
-/// (a pack refused for its members, a pack of another chain, no room), the tar left in place.
+/// Unpacks the `<id>.shaders.tar` waiting in Documents into `Documents/shaders/<cache_profile>/<id>` (the same `install_shader_packs` the boot runs). Slow for
+/// a big library (11 GB for Ocarina of Time): call it off the main thread. Returns 0 when the library is there afterwards, else `IBUILDER_E_IO` with the
+/// reasons in `err`, the tar left in place.
 ///
 /// # Safety
 /// Every string is NUL-terminated (`cache_profile` and `shader_chain` may be NULL); `err` is NULL or valid for `err_cap` bytes.
@@ -828,16 +854,19 @@ fn linked_air_compiler_fp() -> &'static str {
     }
 }
 
-/// The text of `ibuilder_shader_pack_sync_key`: `air_fp TAB <fingerprint or empty> LF air_emit TAB <0|1> LF`.
+/// The text of `ibuilder_shader_pack_sync_key`: `air_fp TAB <fingerprint or empty> LF air_emit TAB <0|1> LF apple10_only TAB <0|1> LF`.
 fn sync_key_text(ctx: &ibuilder_pipeline::ctx::Ctx, tid: &str, fp: &str) -> String {
     let air = ibuilder_pipeline::shaderpack::air_emit_wanted_for(ctx, Some(tid));
-    format!("air_fp\t{fp}\nair_emit\t{}\n", air as u8)
+    let apple10_only = !ibuilder_pipeline::shaderpack::pv_fallback_wanted(ctx);
+    format!(
+        "air_fp\t{fp}\nair_emit\t{}\napple10_only\t{}\n",
+        air as u8, apple10_only as u8
+    )
 }
 
-/// `ibuilder_shader_pack_sync_key`: what makes a game's shader pack this app's, beyond its title, chain and cache profile: the AIR compiler fingerprint the library links
-/// (`air_fp`, empty without stage 3: the app then shares nothing) and whether stage 3 would build this game's library as AIR (`air_emit`, the very `air_emit_wanted`
-/// stage 3 asks). The app's NAS sync keys its folders on both, so that a pack made by another compiler, or in the other mode, is never fetched. Writes nothing.
-/// The usual buf/cap protocol: returns the length the text needs.
+/// What makes a game's shader pack this app's, beyond its title, chain and cache profile: the AIR compiler fingerprint (`air_fp`, empty without stage 3: the
+/// app then shares nothing) and whether stage 3 would build the library as AIR (`air_emit`, its own `air_emit_wanted`). The app's NAS sync keys its folders on
+/// both. Writes nothing.
 ///
 /// # Safety
 /// Every string is NUL-terminated; `buf` is NULL or valid for `cap` bytes.
@@ -957,16 +986,35 @@ mod shader_pack_sync_key_tests {
         assert_eq!(rc as usize, text.len());
         let (pctx, _) = pack_ctx(&root, "", "").unwrap();
         let want = ibuilder_pipeline::shaderpack::air_emit_wanted_for(&pctx, Some(tid));
-        assert_eq!(text, format!("air_fp\t{fp}\nair_emit\t{}\n", want as u8));
+        let apple10 = !ibuilder_pipeline::shaderpack::pv_fallback_wanted(&pctx);
+        assert_eq!(
+            text,
+            format!(
+                "air_fp\t{fp}\nair_emit\t{}\napple10_only\t{}\n",
+                want as u8, apple10 as u8
+            )
+        );
         // the game's own row wins (the first yes-or-no one, a comment and an `auto` skipped)
         fs::write(
             game.join("settings.tsv"),
             "# c\nair_emit\tauto\nair_emit\toff\nair_emit\t1\n",
         )
         .unwrap();
-        assert_eq!(key(&root, tid).1, format!("air_fp\t{fp}\nair_emit\t0\n"));
+        assert_eq!(
+            key(&root, tid).1,
+            format!(
+                "air_fp\t{fp}\nair_emit\t0\napple10_only\t{}\n",
+                apple10 as u8
+            )
+        );
         fs::write(game.join("settings.tsv"), "air_emit\tyes\n").unwrap();
-        assert_eq!(key(&root, tid).1, format!("air_fp\t{fp}\nair_emit\t1\n"));
+        assert_eq!(
+            key(&root, tid).1,
+            format!(
+                "air_fp\t{fp}\nair_emit\t1\napple10_only\t{}\n",
+                apple10 as u8
+            )
+        );
         // a title id that is not 16 hex digits never reaches a path
         let (rc, text) = key(&root, "../../etc/passwd");
         assert_eq!(rc, E_BAD_ARG);
@@ -1270,5 +1318,20 @@ mod shader_pack_export_tests {
         assert_eq!(jksv_checked_total([10, 20, 30]), 60);
         assert_eq!(jksv_checked_total([u64::MAX - 5, 10]), u64::MAX);
         assert!(jksv_checked_total([1u64 << 63, 1u64 << 63]) > (4 << 30));
+    }
+
+    #[test]
+    fn sync_key_text_exposes_apple10_only_line() {
+        let root = std::env::temp_dir().join(format!(
+            "ibffi-synckey-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ctx = ibuilder_pipeline::ctx::Ctx::builder(&root).build();
+        let key = super::sync_key_text(&ctx, "0100AAAA00000000", "abc");
+        assert!(key.contains("apple10_only\t"), "got: {key}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

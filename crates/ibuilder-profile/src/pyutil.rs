@@ -1,24 +1,6 @@
 //! Python string / number semantics shared by the ports.
 
-pub fn is_py_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n'
-            | '\u{b}'
-            | '\u{c}'
-            | '\r'
-            | '\u{1c}'
-            | '\u{1d}'
-            | '\u{1e}'
-            | '\u{1f}'
-            | ' '
-            | '\u{85}'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
-}
+pub use hc_core::text::{is_py_space, splitlines as py_splitlines};
 
 pub fn py_strip(s: &str) -> &str {
     s.trim_matches(is_py_space)
@@ -30,58 +12,6 @@ pub fn py_lstrip(s: &str) -> &str {
 
 pub fn py_split_ws(s: &str) -> Vec<&str> {
     s.split(is_py_space).filter(|p| !p.is_empty()).collect()
-}
-
-/// `s.splitlines()`.
-pub fn py_splitlines(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let b = s.as_bytes();
-    let mut start = 0;
-    let mut it = s.char_indices();
-    while let Some((i, c)) = it.next() {
-        if matches!(
-            c,
-            '\n' | '\r'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{1c}'
-                | '\u{1d}'
-                | '\u{1e}'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        ) {
-            out.push(&s[start..i]);
-            let mut next = i + c.len_utf8();
-            if c == '\r' && b.get(next) == Some(&b'\n') {
-                it.next();
-                next += 1;
-            }
-            start = next;
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
-/// Python's `str.isprintable()`, approximated: control characters, whitespace other than the ASCII space, the
-/// common format characters (Cf), private use (Co) and noncharacters are not printable. Unassigned code points
-/// (Cn) cannot be told from assigned ones without the Unicode tables and count as printable.
-pub fn py_isprintable(s: &str) -> bool {
-    s.chars().all(|c| {
-        if c == ' ' {
-            return true;
-        }
-        let u = c as u32;
-        !(c.is_control()
-            || c.is_whitespace()
-            || is_py_space(c)
-            || matches!(u, 0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB)
-            || matches!(u, 0xD800..=0xDFFF | 0xE000..=0xF8FF | 0xFDD0..=0xFDEF | 0xF0000..=0x10FFFF)
-            || (u & 0xFFFE) == 0xFFFE)
-    })
 }
 
 /// Python's `repr()` of a str.
@@ -127,7 +57,7 @@ pub fn py_int0(s: &str) -> Option<i128> {
     } else if let Some(r) = lower.strip_prefix("0b") {
         (2, r.to_string())
     } else {
-        (10, lower.clone())
+        (10, lower)
     };
     let digits = if radix == 10 {
         digits

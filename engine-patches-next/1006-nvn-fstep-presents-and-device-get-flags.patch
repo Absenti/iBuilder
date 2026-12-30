@@ -1,0 +1,180 @@
+# 1006-nvn-fstep-presents-and-device-get-flags
+#
+# Upstream: seedds/nxnative db126e849 (PR #4522) and 1ba89449b, MIT: their hle_nvn.c and tests.
+#
+# 1. db126e849 (nvn/fstep: number presents across windows as Metal does): with present snapshots (DM_PRESENT_SNAP) the frame step judges a frame by when the screen showed it. It asked for
+#    those times by the window's own count of presents, which starts over when the game makes its window again, while Metal's and g_hold_ring's go on. In the second window late frames
+#    were not seen, and dropped ones never. It now uses the frame count, g_frame + 1, as both do.
+# 2. 1ba89449b, in part: nvnDeviceGetFlags (NVN2) gives the flags of nvnDeviceInitialize. Unity's Switch 2 DLSS plugin asks for bit 10 and got 0, so the game left its picture upscaling off
+#    (Starsand Island). With it the two raster calls that path resets, SetConservativeRasterDilate and SetSubpixelPrecisionBias, no longer say "unimplemented".
+#
+# Local differences: the hunks of hle_nvn.c apply as they are; the one of t_dlss_scaler goes to the end of ours. Not taken: 1ba89449b's game profile, and the documentation.
+#
+# Tests BEFORE -> AFTER: t_link_ticks (its "snap" process) 2 of 13 checks fail -> 0; t_dlss_scaler fails ("nvnDeviceGetFlags ... exist") -> 33 checks, ok.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -268,6 +268,8 @@ NVN(nvnDeviceSetDepthMode, void, NVNdevice *d, NVNdepthMode m) { ((dev_t_ *)d)->
+ // Pokémon Sword sets neither mode and reads both, keeping NVN's defaults (lower-left origin, near = -w); the two were red stubs
+ NVN(nvnDeviceGetWindowOriginMode, NVNwindowOriginMode, const NVNdevice *d) { return ((const dev_t_ *)d)->origin; }
+ NVN(nvnDeviceGetDepthMode, NVNdepthMode, const NVNdevice *d) { return ((const dev_t_ *)d)->depth_mode; }
++// NVN2 getter returning the flags captured at nvnDeviceInitialize (e.g. Unity's Switch 2 DLSS plugin queries bit 10 in Starsand Island)
++NVN_NOPROTO(nvnDeviceGetFlags, int, const NVNdevice *d) { return (int)((const dev_t_ *)d)->flags; }
+ NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; (void)h; }
+ // A new ID for a debug domain's name, which only the debug groups take (empty implementations here): any distinct nonzero number serves. Sonic Frontiers Definitive Edition calls it once at boot
+ NVN(nvnDeviceGenerateDebugDomainId, NVNdebugDomainId, const NVNdevice *d, const char *name) { static atomic_int next; (void)d; (void)name; return atomic_fetch_add(&next, 1) + 1; }
+@@ -4335,8 +4337,10 @@ static void fstep_tick(const win_t *o, int c) {
+     uint64_t span = prev && st > prev ? st - prev : 0, raw = span;
+     int settled = prev && (f_at != seen_focus || s_at != seen_settle);
+     seen_focus = f_at; seen_settle = s_at;
++    // This present as Metal and g_hold_ring number it: the screen state kept from frame to frame outlives the window, whose own count (o->presents) starts over when the game makes it again
++    const uint64_t pres = g_frame + 1;
+     static uint64_t screen_since = 1;
+-    if (settled) screen_since = o->presents;
++    if (settled) screen_since = pres;
+     uint8_t *state = dm_fps_state;
+     int fixed = state ? (int)__atomic_load_n((uint32_t *)(state + 0x24), __ATOMIC_RELAXED) : 0;
+     span = nvn_fstep_drain_cut(span, (uint64_t)((g_fs.k ? g_fs.k : fstep_hz() / c) * v), fs_drain, drain_before, &pw);
+@@ -4362,8 +4366,8 @@ static void fstep_tick(const win_t *o, int c) {
+     // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30.
+     // Intervals at or before the hold-change present (pn <= g_fscr.k_at, including the straddling P − 1 → P interval) belong to the previous hold and count as on time until
+     // P → P + 1 reaches the screen (nvn_fstep_screen_verdict), preventing immediate 2 → 3 / 4 → 6 cascades from pre-step late frames.
+-    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && !mtl_link_screen_slow(c) && o->presents > 9) {   // (frames the stall fallback or a slower screen drops say nothing about the game: judged by cost then)
+-        uint64_t pn = o->presents - 8; int k = g_fs.k ? g_fs.k : kmin;
++    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && !mtl_link_screen_slow(c) && pres > 9) {   // (frames the stall fallback or a slower screen drops say nothing about the game: judged by cost then)
++        uint64_t pn = pres - 8; int k = g_fs.k ? g_fs.k : kmin;
+         double current, previous;
+         mtl_frame_pacing_times(pn, screen_since, &current, &previous);
+         g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, current, previous, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
+@@ -4379,7 +4383,7 @@ static void fstep_tick(const win_t *o, int c) {
+     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
+     g_fs.gpu_to = gto;
+     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
+-    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
++    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, pres);
+     if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
+     atomic_store(&g_fs_k, g_fs.k);
+     int fine = g_fs.fine && c == 30 && !fps_high(), fine0 = atomic_exchange(&g_fs_fine, fine);   // only a 30 fps cap's link runs slower than the vsyncs
+@@ -6829,6 +6833,8 @@ NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en,
+ NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_RAST_DISCARD, p_rast_discard)->on = (en & 0xff) != 0; }
+ NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { (void)c; if ((m & 0xffff) != 0xffff) ONCE_LOG("SetSampleMask %#x: ignored by the host for now", m); }
+ NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; if (en & 0xff) ONCE_LOG("SetConservativeRasterEnable on: ignored by the host for now"); }
++NVN(nvnCommandBufferSetConservativeRasterDilate, void, NVNcommandBuffer *c, float dilate) { (void)c; if (dilate != 0.0f) ONCE_LOG("SetConservativeRasterDilate %g: ignored by the host for now", dilate); }
++NVN(nvnCommandBufferSetSubpixelPrecisionBias, void, NVNcommandBuffer *c, int x, int y) { (void)c; if (x || y) ONCE_LOG("SetSubpixelPrecisionBias %d,%d: ignored by the host for now", x, y); }
+ NVN(nvnCommandBufferSetTiledCacheAction, void, NVNcommandBuffer *c, NVNtiledCacheAction a) { (void)c; (void)a; }        // Tegra tiled cache hint, no Metal equivalent
+ // A bound target's contents may be discarded: they are undefined afterwards, so keeping them is correct (The Great Ace Attorney Chronicles discards colour target 0)
+ NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { (void)c; (void)i; }
+diff --git a/dm/gfx/tests/t_dlss_scaler.m b/dm/gfx/tests/t_dlss_scaler.m
+--- a/dm/gfx/tests/t_dlss_scaler.m
++++ b/dm/gfx/tests/t_dlss_scaler.m
+@@ -149,6 +149,26 @@ int main(void) { @autoreleasepool {
+         char what[96]; snprintf(what, sizeof what, "method %d of a 1536x864 network: optimal, smallest and largest input", m);
+         check(!memcmp(v, want[m], sizeof v), what);
+     }
++    // Device flags getter (NVN2, queried by Unity's Switch 2 DLSS plugin for bit 10) and DLSS raster state resetters
++    void (*db_def)(NVNdeviceBuilder *) = (void (*)(NVNdeviceBuilder *))nvn_entry("nvnDeviceBuilderSetDefaults");
++    void (*db_set_f)(NVNdeviceBuilder *, int) = (void (*)(NVNdeviceBuilder *, int))nvn_entry("nvnDeviceBuilderSetFlags");
++    int (*dev_init)(NVNdevice *, const NVNdeviceBuilder *) = (int (*)(NVNdevice *, const NVNdeviceBuilder *))nvn_entry("nvnDeviceInitialize");
++    int (*dev_get_f)(const NVNdevice *) = (int (*)(const NVNdevice *))nvn_entry("nvnDeviceGetFlags");
++    void (*dev_fin)(NVNdevice *) = (void (*)(NVNdevice *))nvn_entry("nvnDeviceFinalize");
++    void (*cb_dilate)(NVNcommandBuffer *, float) = (void (*)(NVNcommandBuffer *, float))nvn_entry("nvnCommandBufferSetConservativeRasterDilate");
++    void (*cb_subpix)(NVNcommandBuffer *, int, int) = (void (*)(NVNcommandBuffer *, int, int))nvn_entry("nvnCommandBufferSetSubpixelPrecisionBias");
++    check(db_def && db_set_f && dev_init && dev_get_f && dev_fin && cb_dilate && cb_subpix, "nvnDeviceGetFlags and DLSS raster state resetters exist");
++    if (db_def && db_set_f && dev_init && dev_get_f && dev_fin) {
++        NVNdeviceBuilder db; NVNdevice dev;
++        db_def(&db); db_set_f(&db, 0x400); dev_init(&dev, &db);
++        check(dev_get_f(&dev) == 0x400, "nvnDeviceGetFlags returns the flags set on the device builder");
++        dev_fin(&dev);
++    }
++    if (cb_dilate && cb_subpix) {
++        cb_dilate(NULL, 0.0f);
++        cb_subpix(NULL, 0, 0);
++    }
++
+     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
+     return fails != 0;
+ } }
+diff --git a/dm/gfx/tests/t_link_ticks.m b/dm/gfx/tests/t_link_ticks.m
+--- a/dm/gfx/tests/t_link_ticks.m
++++ b/dm/gfx/tests/t_link_ticks.m
+@@ -11,6 +11,7 @@
+ static unsigned test_waits, test_spurious;
+ static int test_silent;
+ static uint64_t test_tick_delay;   // a callback the system moved: its tick comes this long after the wait began (0: 2 ms, as the others)
++static uint64_t test_refresh;      // the screen's refresh period: ticks come on its multiples (0: 2 ms after the wait began, as above)
+ static int test_clock_gettime(clockid_t clock, struct timespec *t) {
+     (void)clock;
+     *t = (struct timespec){.tv_sec = test_now / 1000000000ull, .tv_nsec = test_now % 1000000000ull};
+@@ -45,7 +46,7 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
+     if (cond != &g_link_cv || mutex != &g_link_mu) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
+     test_waits++;
+     if (test_spurious) { test_spurious--; return 0; }
+-    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_tick_delay ? test_tick_delay : 2000000ull;
++    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_refresh ? test_refresh - test_now % test_refresh : test_tick_delay ? test_tick_delay : 2000000ull;
+     if (test_silent || test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
+     test_now += delay; g_link_tick_n++;
+     return 0;
+@@ -134,6 +135,54 @@ static void deferred_acquire_sync(void) {
+     CHECK(h_nvnSyncWait(&s, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED && g_link_tick_n == t0 && test_waits == w0, "SyncWait after WindowFinalize is signaled with zero waits");
+     h_nvnSyncFinalize(&s);
+ }
++// The frame step with present snapshots judges a frame by when the screen showed it, 8 presents later. Those times go by Metal's present number, which counts on when the game
++// makes its window again, while the window's own count starts over. The real acquire, present and frame step run here against a 60 Hz screen: only the refreshes and the times
++// the drawables were shown are the test's. A present of image -1 records the frame without giving the GPU a picture
++#define REFRESH 16666667ull
++static uint64_t screen_n, screen_at;   // Metal's number of the last present, and when the screen showed it
++static int screen_long, screen_hold;   // frames that stayed on screen longer than their hold; the hold of the last present
++static void screen_frame(win_t *win, double work, int dropped) {   // work: refreshes from the frame's start to its present
++    int idx; h_nvnWindowAcquireTexture((NVNwindow *)win, NULL, &idx);
++    uint64_t t = test_now; test_now += (uint64_t)(work * REFRESH); g_link_tick_n += test_now / REFRESH - t / REFRESH;
++    h_nvnQueuePresentTexture(NULL, (NVNwindow *)win, -1);
++    uint64_t at = (test_now / REFRESH + 1) * REFRESH, due = screen_at + (uint64_t)screen_hold * REFRESH;
++    if (at < due) at = due;
++    screen_long += screen_n && at > due; screen_at = at; screen_hold = present_itv(win);
++    nvn_present_history_put(&g_present_history, ++screen_n, dropped ? -1 : at / 1e9);
++}
++static void screen_calm(win_t *win, int frames) { for (int i = 0; i < frames; i++) screen_frame(win, 0.6, 0); }
++// Frames until the frame step holds two refreshes (0: not within most). late: 5 of every 16 frames take 1.9 refreshes; else the queue drops 4 of every 16, each made on time
++static int screen_until_30(win_t *win, int late, int most) {
++    for (int i = 0; i < most; i++) {
++        screen_frame(win, late && i % 16 < 5 ? 1.9 : 0.6, !late && i % 16 < 4);
++        if (atomic_load(&g_fs_k) == 2) return i + 1;
++    }
++    return 0;
++}
++static void snap_new_window(void) {
++    _Alignas(8) float state[32] = {60}; dm_fps_state = (uint8_t *)state; g_present_cap = -1; test_screen_hz = 60; test_refresh = REFRESH; g_link_mode = 1;
++    setenv("DM_FPS_HOLD", "on", 1); nvn_present_config(60, 0); g_fs_start = g_fs_wait = 0;
++    NVNwindowBuilder wb = {0}; NVNtexture *tex[2] = {NULL, NULL}; win_t win; int late[2], dropped[2], shown_long = 0;
++    h_nvnWindowBuilderSetDefaults(&wb); h_nvnWindowBuilderSetTextures(&wb, 2, tex);
++    for (int w = 0; w < 2; w++) {
++        h_nvnWindowInitialize((NVNwindow *)&win, &wb);
++        screen_calm(&win, w ? 60 : 1500);
++        CHECK(atomic_load(&g_fs_k) == 1, "snapshots: frames of 10 ms hold 60 fps");
++        screen_long = 0; late[w] = screen_until_30(&win, 1, 4000); shown_long = screen_long;
++        screen_calm(&win, 1000);
++        CHECK(atomic_load(&g_fs_k) == 1, "  and do so again after late frames");
++        dropped[w] = screen_until_30(&win, 0, 4000);
++        screen_calm(&win, 1000);
++        CHECK(atomic_load(&g_fs_k) == 1, "  and after frames the screen never showed");
++        h_nvnWindowFinalize((NVNwindow *)&win);   // the game makes its window again
++    }
++    printf("snapshots: late frames hold 30 fps after %d frames in the first window, %d in the second (%d of them shown too long); dropped ones after %d and %d (0: never)\n",
++           late[0], late[1], shown_long, dropped[0], dropped[1]);
++    CHECK(late[0] && late[0] <= 16 && dropped[0] && dropped[0] <= 16, "snapshots: 16 frames with late or dropped ones among them step the hold up");
++    CHECK(late[1] && late[1] <= 16, "snapshots, a window made again: late frames step the hold up as soon");
++    CHECK(dropped[1] && dropped[1] <= 16, "snapshots, a window made again: dropped frames step the hold up as soon");
++    test_refresh = 0; test_screen_hz = 0; dm_fps_state = NULL;
++}
+ // Present snapshots (mtl_snap_on, fixed for the process: run as "t_link_ticks snap"): the acquire takes the display link's wait as without them, the ring slot wait only on top.
+ // It used to wait for a free slot alone, and the link frees slots by dropping frames, so a game ran ahead of its present interval (Donkey Kong Bananza at the 30 fps cap: 43-65 fps).
+ // While the link is stalled the slot time paces instead (no link wait)
+@@ -146,6 +195,7 @@ static int snap_case(void) {
+     g_stall_t0 = 1;
+     acquire_ticks(60, 0, 2, 0, "snapshots with the link stalled: no link wait");
+     g_stall_t0 = 0;
++    snap_new_window();
+     printf("t_link_ticks snap: %d checks, %d failed\n", checks, failed); return failed != 0;
+ }
+ // DM_FPS_HOLD=off at 120 fps (fstep_hold caches the setting once per process: run as "t_link_ticks hold-off"):

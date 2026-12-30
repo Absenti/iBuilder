@@ -50,7 +50,7 @@ fn enc_ldr64_imm(rt: u32, rn: u32, byte_off: u32) -> u32 {
 
 /// Minimal synthetic NSO image builder with valid MOD0, `.eh_frame_hdr`/`.eh_frame` FDEs,
 /// optional PLT/GOT/`DT_JMPREL` imports, and `.rodata` C strings.
-struct SynthImage {
+pub(crate) struct SynthImage {
     bytes: Vec<u8>,
     text_end: i64,
     functions: Vec<(i64, i64)>,
@@ -61,7 +61,7 @@ struct SynthImage {
 }
 
 impl SynthImage {
-    fn new(text_end: i64, total_len: usize) -> Self {
+    pub(crate) fn new(text_end: i64, total_len: usize) -> Self {
         assert!(text_end >= 0x1000 && (text_end as usize) + 0x2000 <= total_len);
         Self {
             bytes: vec![0u8; total_len],
@@ -94,7 +94,7 @@ impl SynthImage {
         self.bytes[o..o + 8].copy_from_slice(&w.to_le_bytes());
     }
 
-    fn add_function(&mut self, start: i64, words: &[u32]) {
+    pub(crate) fn add_function(&mut self, start: i64, words: &[u32]) {
         assert_eq!(start % 4, 0);
         for (i, &w) in words.iter().enumerate() {
             self.put_u32(start + (i as i64) * 4, w);
@@ -117,7 +117,7 @@ impl SynthImage {
     }
 
     /// Add an imported symbol and emit a standard 16-byte AArch64 PLT stub in `.text`.
-    fn add_import(&mut self, sym: &str) -> i64 {
+    pub(crate) fn add_import(&mut self, sym: &str) -> i64 {
         let plt = self.next_plt;
         let got = self.next_got;
         self.next_plt += 16;
@@ -132,7 +132,7 @@ impl SynthImage {
     }
 
     /// Emit MOD0, `.eh_frame_hdr`/`.eh_frame` (FDE table), and `.dynamic`/`DT_JMPREL` tables.
-    fn finish(mut self) -> (Vec<u8>, i64) {
+    pub(crate) fn finish(mut self) -> (Vec<u8>, i64) {
         let mod0: i64 = 0x10;
         self.put_u32(4, mod0 as u32);
         self.bytes[mod0 as usize..mod0 as usize + 4].copy_from_slice(b"MOD0");
@@ -896,6 +896,81 @@ fn rule5_mario_tennis_match_absent_and_truncated() {
 }
 
 // ============================================================================
+// REDengine 3's address reservation (The Witcher 3): _locate_redengine_va_reserve
+// ============================================================================
+
+/// The base game of 0100A0800E9C4000 (v0) has a pool of 69 MiB that its 4.04 update lacks: a reservation of 2.75 GiB ended 14.7 MiB too soon, and the game stopped on every boot
+/// with an iPhone's alias region.
+#[test]
+fn redengine_reservation_holds_every_pool_of_the_base_game() {
+    let (reserve, ranges, helper) = (0x200i64, 0x400i64, 0x800i64);
+    for (w48, w8, w32) in [
+        (0xd2c0_0181, 0xd2c0_0049, 0xd2c0_0109), // 4.04: movz
+        (0xb25e_07e1, 0xb25f_03e9, 0xb25d_03e8), // the base game: orr
+    ] {
+        let mut img = SynthImage::new(0x4000, 0x8000);
+        let alloc = img.add_import("_ZN2nn2os21AllocateAddressRegionEPmm");
+        img.add_function(
+            reserve,
+            &[
+                NOP,
+                enc_adrp(0, reserve + 4, 0x7000),
+                enc_add_imm(0, 0, 8),
+                w48,
+                enc_bl(reserve + 16, alloc),
+                0x3214_03e8, // mov w8, #0x1000
+                RET,
+            ],
+        );
+        img.add_function(
+            ranges,
+            &[
+                NOP,
+                w8,
+                enc_bl(ranges + 8, helper),
+                w32,
+                0x3200_07e8, // mov w8, #3
+                enc_bl(ranges + 20, helper),
+                RET,
+            ],
+        );
+        img.add_function(helper, &[RET]);
+        let (bytes, text_end) = img.finish();
+        let rule = Rule {
+            name: "REDengine 3 virtual address reservation",
+            multi: false,
+            functions: &[],
+            alias_only: true,
+            fps_60: false,
+            dynamic: Some(DynamicRule::Located {
+                locate: ("_locate_redengine_va_reserve", "14813843e482050f"),
+            }),
+        };
+        let mut logs = Vec::new();
+        let mut cuts = matching::resolve(
+            &bytes,
+            text_end,
+            &[rule],
+            &mut |l| logs.push(l),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        cuts.sort_by_key(|c| c.0);
+        let at: Vec<i64> = cuts.iter().map(|c| c.0).collect();
+        assert_eq!(at, [reserve + 12, ranges + 4, ranges + 12], "{logs:?}");
+        // each new instruction is a `movz xN, #imm, lsl #16`
+        let size = |k: usize| {
+            let w = u32::from_str_radix(&cuts[k].2, 16).unwrap().swap_bytes();
+            assert_eq!(w >> 21, 0xd2a0_0000 >> 21, "{w:#x}");
+            u64::from(w >> 5 & 0xffff) << 16
+        };
+        assert!(size(0) >= size(1) + size(2) + 0x21b_0000 + 0x450_0000 + 0x280_0000);
+    }
+}
+
+// ============================================================================
 // Python oracle equivalence tests against `target/engine-sync/base-next/dm`
 // ============================================================================
 
@@ -1147,17 +1222,25 @@ fn frostbite_rule() -> Rule {
         .expect("the Frostbite rule is engine-wide (extra_sdk_match_cuts), not tied to one title")
 }
 
+// `mov w1 / w20 / w2, #0x80000000` as ORR and as MOVZ
+const FROSTBITE_ORR: [u32; 3] = [0x3201_03e1, 0x3201_03f4, 0x3201_03e2];
+const FROSTBITE_MOVZ: [u32; 3] = [0x52b0_0001, 0x52b0_0014, 0x52b0_0002];
+
 fn build_frostbite_image() -> (Vec<u8>, i64, i64) {
+    build_frostbite_image_with(FROSTBITE_ORR)
+}
+
+fn build_frostbite_image_with(loads: [u32; 3]) -> (Vec<u8>, i64, i64) {
     let mut img = SynthImage::new(0x4000, 0x8000);
     let ctor = 0x1000i64;
     let callee = 0x1800i64;
     let words = vec![
         0x5280_0741, // mov w1, #0x3a (nvnDeviceGetInteger MEMORY_POOL_PAGE_SIZE)
         NOP,
-        0x3201_03e1, // mov w1, #0x80000000 (AllocateAddressRegion size)
+        loads[0], // mov w1, #0x80000000 (AllocateAddressRegion size)
         enc_bl(ctor + 12, callee),
-        0x3201_03f4, // mov w20, #0x80000000 (virtual NVN pool descriptor)
-        0x3201_03e2, // mov w2, #0x80000000 (range tracker)
+        loads[1], // mov w20, #0x80000000 (virtual NVN pool descriptor)
+        loads[2], // mov w2, #0x80000000 (range tracker)
         enc_bl(ctor + 24, callee),
         NOP,
         RET,
@@ -1236,4 +1319,120 @@ fn frostbite_arenas_shrink_in_any_game_and_stay_quiet_elsewhere() {
         .unwrap()
         .is_empty()
     );
+}
+
+#[test]
+fn frostbite_arenas_are_found_with_movz_loads_and_each_keeps_its_form() {
+    // the ORR words become ORR 512 MiB, the MOVZ ones `movz wN, #0x2000, lsl #16` (0x52a40000 | rd); a function may hold both
+    let mixes = [
+        (FROSTBITE_ORR, ["e1030332", "f4030332", "e2030332"]),
+        (FROSTBITE_MOVZ, ["0100a452", "1400a452", "0200a452"]),
+        (
+            [FROSTBITE_MOVZ[0], FROSTBITE_ORR[1], FROSTBITE_MOVZ[2]],
+            ["0100a452", "f4030332", "0200a452"],
+        ),
+        (
+            [FROSTBITE_ORR[0], FROSTBITE_MOVZ[1], FROSTBITE_ORR[2]],
+            ["e1030332", "1400a452", "e2030332"],
+        ),
+    ];
+    for (loads, new) in mixes {
+        let (bytes, text_end, ctor) = build_frostbite_image_with(loads);
+        let cuts = matching::resolve(
+            &bytes,
+            text_end,
+            &[frostbite_rule()],
+            &mut |_| {},
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let got: Vec<(i64, String, &str)> = cuts
+            .iter()
+            .map(|c| (c.0, c.1.clone(), c.2.as_str()))
+            .collect();
+        let old =
+            |w: u32| -> String { w.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            got,
+            vec![
+                (ctor + 8, old(loads[0]), new[0]),
+                (ctor + 16, old(loads[1]), new[1]),
+                (ctor + 20, old(loads[2]), new[2]),
+            ],
+            "{loads:08x?}"
+        );
+    }
+
+    // `movz wN, #0x4000, lsl #16` (1 GiB) is another size: no cut
+    let (bytes, text_end, _) =
+        build_frostbite_image_with([FROSTBITE_MOVZ[0], 0x52a8_0014, FROSTBITE_MOVZ[2]]);
+    assert!(
+        matching::resolve(
+            &bytes,
+            text_end,
+            &[frostbite_rule()],
+            &mut |_| {},
+            None,
+            false,
+            None
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+// Atelier Lydie & Suelle (original edition): the boot banner wait, for that profile only
+// ============================================================================
+
+#[test]
+fn atelier_lydie_original_gets_the_boot_banner_cut_and_dx_keeps_one() {
+    let boot = |profile: &str| -> Vec<Rule> {
+        ibuilder_rewrite::patches::profile_match_cuts(profile, "main")
+            .into_iter()
+            .filter(|r| r.name.contains("boot system-load banner"))
+            .collect()
+    };
+    assert_eq!(boot("01001A5014220000").len(), 1, "DX: exactly once");
+    assert_eq!(boot("0100512005AD2000").len(), 1, "the original edition");
+    assert!(boot("0100E2D015DEA000").is_empty(), "no other game");
+    assert!(
+        ibuilder_rewrite::patches::extra_sdk_match_cuts("main")
+            .iter()
+            .all(|r| !r.name.contains("boot system-load banner"))
+    );
+
+    // the boot scene's state 2, synthetic
+    let words = [
+        0x710f_9c1f, // cmp w0, #0x3e7
+        0x5400_0161, // b.ne <still loading>
+        0xbd40_3661, // ldr s1, [x19, #0x34]
+        0x1e2e_1000, // fmov s0, #1.0
+        0x1e20_2020, // fcmp s1, s0
+        0x5400_00a5, // b.pl +20
+        0x9000_0008, // adrp x8, ...
+        0xf940_0108, // ldr x8, [x8]
+        0x3940_0108, // ldrb w8, [x8]
+        0x3500_0088, // cbnz w8, <return>
+        0xf940_2260, // ldr x0, [x19, #0x40]
+        0x5280_0068, // mov w8, #3
+        0xb900_3268, // str w8, [x19, #0x30]
+        RET,
+    ];
+    let mut img = SynthImage::new(0x4000, 0x8000);
+    img.add_function(0x1000, &words);
+    let (bytes, text_end) = img.finish();
+    let cuts = matching::resolve(
+        &bytes,
+        text_end,
+        &boot("0100512005AD2000"),
+        &mut |_| {},
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    let got: Vec<(i64, &str)> = cuts.iter().map(|c| (c.0, c.2.as_str())).collect();
+    assert_eq!(got, vec![(0x1000 + 36, "1f2003d5")]);
 }

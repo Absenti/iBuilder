@@ -1,42 +1,29 @@
 //! Camelot's CRA archive and NARC containers (`cra.rs`): the synthetic NROs, archives and containers of tests/data/games/sync-cra and sync-cra2021 (tools/gen_sync_cra.py) damaged in
 //! 700 ways, against what the engine's own cra.py answered for each (tests/data/vectors-cra.jsonl.gz). No game data.
 
+use crate::common::{damaged, norm_v, sha16};
 use ibuilder_shadersplit::Ruzstd;
 use ibuilder_shadersplit::bytes::unhex;
 use ibuilder_shadersplit::cra::{self, CraErr, Entry};
 use ibuilder_shadersplit::source::MemSource;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 
-fn h16(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<String>()[..16]
-        .to_string()
-}
-
 /// the decoders' own words for a damaged stream (lz4, libzstd) are not the port's to copy
-fn norm(v: &Value) -> Value {
-    match v {
-        // the decoders' own words (since 715a9403 inside cra.Error's text: `an LZ4 member: <lz4>`, `a zstd member: <libzstd>`)
-        Value::String(s) => Value::String(if s.starts_with("LZ4BlockError: ") {
-            "LZ4BlockError".to_string()
-        } else if s.starts_with("ZstdError: ") {
-            "ZstdError".to_string()
-        } else if s.starts_with("Error: an LZ4 member: ") {
-            "Error: an LZ4 member".to_string()
-        } else if s.starts_with("Error: a zstd member: ") {
-            "Error: a zstd member".to_string()
-        } else {
-            s.clone()
-        }),
-        Value::Array(a) => Value::Array(a.iter().map(norm).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), norm(v))).collect()),
-        v => v.clone(),
+/// (since 715a9403 inside cra.Error's text: `an LZ4 member: <lz4>`, `a zstd member: <libzstd>`)
+fn norm(s: &str) -> String {
+    for kind in [
+        "LZ4BlockError",
+        "ZstdError",
+        "Error: an LZ4 member",
+        "Error: a zstd member",
+    ] {
+        if s.starts_with(&format!("{kind}: ")) {
+            return kind.to_string();
+        }
     }
+    s.to_string()
 }
 
 fn entry_json(e: &Entry) -> Value {
@@ -61,17 +48,6 @@ fn files_of(n: &[u8]) -> Value {
         Err((_, CraErr::Cra(_))) => json!({"crash": "Error"}),
         Err((_, CraErr::Other(t))) => json!({"crash": typ(&t)}),
     }
-}
-
-fn damaged(base: &[u8], r: &Value) -> Vec<u8> {
-    let mut b = base.to_vec();
-    for m in r["muts"].as_array().unwrap() {
-        b[m[0].as_u64().unwrap() as usize] = m[1].as_u64().unwrap() as u8;
-    }
-    if let Some(c) = r["cut"].as_u64() {
-        b.truncate(c as usize);
-    }
-    b
 }
 
 #[test]
@@ -125,11 +101,11 @@ fn damaged_tables_archives_and_containers_read_as_the_python_reads_them() {
                     ents.iter()
                         .map(|e| {
                             let hd = match cra::head(&src, e) {
-                                Ok(h) => h16(&h),
+                                Ok(h) => sha16(&h),
                                 Err(x) => x.text(),
                             };
                             match cra::read(&src, e) {
-                                Ok(x) => json!([hd, {"ok": h16(&x)}]),
+                                Ok(x) => json!([hd, {"ok": sha16(&x)}]),
                                 Err(x) => json!([hd, {"err": x.text()}]),
                             }
                         })
@@ -144,7 +120,7 @@ fn damaged_tables_archives_and_containers_read_as_the_python_reads_them() {
                     Ok(ms) => json!({"ok": ms
                         .iter()
                         .map(|m| match cra::undo(&Ruzstd, m) {
-                            Ok(u) => json!({"ok": h16(&u)}),
+                            Ok(u) => json!({"ok": sha16(&u)}),
                             Err(x) => json!({"err": x.text()}),
                         })
                         .collect::<Vec<_>>()}),
@@ -159,14 +135,14 @@ fn damaged_tables_archives_and_containers_read_as_the_python_reads_them() {
             }
             "member" => {
                 match cra::undo(&Ruzstd, &damaged(&members[r["base"].as_str().unwrap()], &r)) {
-                    Ok(u) => json!({"ok": h16(&u)}),
+                    Ok(u) => json!({"ok": sha16(&u)}),
                     Err(x) => json!({"err": x.text()}),
                 }
             }
             k => panic!("vector kind {k}"),
         };
         n += 1;
-        if norm(&got) != norm(&r["out"]) {
+        if norm_v(&got, norm) != norm_v(&r["out"], norm) {
             bad.push(format!(
                 "{} {} {:?} cut {:?}:\n  python {}\n  rust   {}",
                 r["kind"], r["base"], r["muts"], r["cut"], r["out"], got

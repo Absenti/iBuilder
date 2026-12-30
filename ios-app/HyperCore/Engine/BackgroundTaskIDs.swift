@@ -134,6 +134,11 @@ struct BackgroundBuildState: Equatable {
         return .continueUnpausableCompleteNow
     }
 
+    /// True when leaving the app while a build runs with no `BGContinuedProcessingTask` granted yet: one last attempt before iOS suspends the process.
+    var shouldResubmitOnResign: Bool {
+        buildRunning && currentTaskID == nil && !taskActive && !pausedByExpiry
+    }
+
     func shouldResubmitInForeground(inForeground: Bool, now: TimeInterval) -> Bool {
         guard buildRunning, inForeground, needsForegroundResubmit, currentTaskID == nil, !taskActive, !pausedByExpiry else {
             return false
@@ -148,6 +153,12 @@ struct BackgroundBuildState: Equatable {
         guard buildRunning, !inForeground, !pausedByExpiry, !stopAlreadyRequested else { return .ignore }
         pausedByExpiry = true
         return .pauseAndAutoResume
+    }
+
+    /// The player asked for a pause (or a cancel) while the one iOS had asked for was still ending: the build stays paused, it does not start again by itself.
+    mutating func playerStopped() {
+        pausedByExpiry = false
+        autoResumeOnEnd = false
     }
 
     mutating func cameBack() -> ComeBackAction {
@@ -201,6 +212,30 @@ struct BackgroundBuildState: Equatable {
 
     /// True while the `didBecomeActiveNotification` observer must remain installed (build running or awaiting foreground auto-resume).
     var needsForegroundObserver: Bool { buildRunning || pausedByExpiry }
+}
+
+/// A paused build keeps what it read of its game in `extract/`, and there is one `extract/`: another game's build takes its place (`BuildQueue.add`).  Whether the player is told first.
+enum PausedBuildLogic {
+    /// `paused`: the file of the paused build (`ChainRunner.pausedContainer`), or its title; `asked`: the one the player asks to build.  The same file goes on from where it was, nothing is lost.
+    static func asks(paused: String?, asked: String?) -> Bool {
+        guard let paused, let asked else { return false }
+        return paused.caseInsensitiveCompare(asked) != .orderedSame   // as `ChainRunner.sameContainer`
+    }
+
+    struct Question: Equatable {
+        /// the paused build: its file, or its title id when only the disk knows it (`fromDisk`)
+        var paused: String
+        var fromDisk: Bool
+    }
+
+    /// Whether this start asks, and about which build.  `paused` / `asked`: the files, known while the app that paused is still open.  Opened again since, only the files on disk
+    /// know the pause, by title (`diskOwner`, read only then), and the game asked for is compared by its title: none known, no question.  `running`: a build runs, and its own
+    /// files on disk look like a pause.
+    static func question(paused: String?, asked: String?, title: String?, running: Bool, diskOwner: () -> String?) -> Question? {
+        if let paused { return asks(paused: paused, asked: asked) ? Question(paused: paused, fromDisk: false) : nil }
+        guard !running, let title, let owner = diskOwner()?.uppercased(), asks(paused: owner, asked: title) else { return nil }
+        return Question(paused: owner, fromDisk: true)
+    }
 }
 
 /// What the build queue does when a run ends (`BuildQueue.chainEnded`): pure, tested on macOS.

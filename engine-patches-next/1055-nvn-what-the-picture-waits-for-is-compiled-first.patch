@@ -1,0 +1,406 @@
+# 1055-nvn-what-the-picture-waits-for-is-compiled-first
+#
+# iBuilderNX (Claude). Pictures that stand for seconds while pipelines are made, DM_PSO_NOWAIT on, iPhone 15 Pro: 13.1 and 15.5 s (Mario Kart World), 1.5 s for two pipelines (Super Mario Odyssey, with
+# no write of the archive in the session), 5.7 s (The Witcher 3). While they stood, four requests were in Metal's compiler service and up to nine waited for a place: libraries loaded ahead for programs the
+# game had only made (mtl_prog_prefetch; an app that converts the game's shaders itself has every pulling library as Metal text).
+#
+# Defect. The thread that replays the game's submissions waits without a bound where a draw must not be skipped (0554, 0590, 0891) and where it takes a shader's library (its argument buffer's
+# layout is a request to the compiler service too, counted nowhere and in no budget). Metal serves the requests that wait by QoS class, and that thread has none: it has the frame's deadline, a
+# time-constraint policy (nvn_rt_join; "this thread's QoS 0" in the log). So its request came after every one of the workers', those of user-initiated QoS that prefetch, as long as there were any.
+# Lending it the thread's class (dispatch_sync, an enforced block, a QoS override) lends nothing: measured, all three starve as well.
+#
+# Change.
+#   - mtl_ask: a thread with no class makes its requests from a thread at user-interactive QoS, and waits. Pipelines (MTLDevice, Metal 4, captured or not), specialized functions, libraries from source, the
+#     argument buffers' layouts. Any other thread asks as before, itself, at its own class.
+#   - While such a thread waits, for its own request or for a build a worker has begun (the prediction's, a base, a capture of the same shader function), the prefetch begins no library: the build has less in front
+#     of it. Only between two libraries: nothing begun is held back, so nothing the picture can wait for is. It goes on as soon as the picture does.
+# No draw is skipped that was not, none is drawn otherwise, no switch, no export; captures and writes of the archive keep their gate (#2513): the request is made inside it, as before.
+#
+# What stays. A draw that must not be skipped still waits for its own compile (0.4-0.65 s a base on that phone when hot), and a request waits until one of those in the service ends. A capture may still wait
+# up to 2 s for another one of the same vertex function (fn_claim).
+#
+# Measured, macOS 27.3, 12 workers that load libraries without a pause, Metal compiles 8 side by side: nine requests of such a thread had not come after 20 s; they take 0.2 s.
+#
+# host/0018 does the same for the libraries compiled from Metal source.
+#
+# Tests: t_pic_wait (new): 25 checks; on the engine before, 4 of the 14 it can run fail.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index f23b519..cfa64a2 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -145,6 +145,32 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
+ static void gpu_keep_init(void), gpu_keep_note(double period), gpu_keep_wake(void), gpu_keep_drain(void), gpu_keep_quit(void);   // the GPU clock keeper (after mtl_present_discard)
+ static void ser_compile_begin(void), ser_compile_end(void), plain_compile_begin(void), plain_compile_end(void);
+ static void arch_died(NSError *e);
++// 1055: what the thread that draws waits for. Metal's compiler service takes a few requests at a time (maximumConcurrentCompilationTaskCount: 4 on an iPhone 15 Pro) and, of those that wait, the one
++// of the highest QoS class first; within a class, in turn. The thread that replays the game's submissions has the frame's deadline (a time-constraint policy, nvn_rt_join), and a thread with that policy
++// has NO QoS class: its own requests came after every worker's. Measured on macOS 27.3 (M-series, 12 workers at user-initiated QoS that load libraries without a pause): an argument encoder or a
++// pipeline it asked for had not come after 25 s, and came in 0.4-0.6 s once asked for at user-interactive QoS. A dispatch_sync, a block with an enforced class or a QoS override of the thread do not
++// change what Metal sees (all three starved as well): the request has to be made by a thread of that class. So a thread with no class hands the call to one and waits
++static _Atomic int g_pic_waits; static pthread_mutex_t g_pic_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pic_cv = PTHREAD_COND_INITIALIZER;   // threads with no class that wait for a compile, their own or a worker's
++static int pic_thread(void) { return qos_class_self() == QOS_CLASS_UNSPECIFIED; }
++static int pic_wait_begin(void) { int w = pic_thread(); if (w) atomic_fetch_add(&g_pic_waits, 1); return w; }   // its result to pic_wait_end: the system may take the policy away meanwhile
++static void pic_wait_end(int w) { if (w && atomic_fetch_sub(&g_pic_waits, 1) == 1) { pthread_mutex_lock(&g_pic_mu); pthread_cond_broadcast(&g_pic_cv); pthread_mutex_unlock(&g_pic_mu); } }
++static void mtl_ask(dispatch_block_t call) {   // a call that asks Metal's compiler service for something
++    if (!pic_thread()) { call(); return; }
++    int w = pic_wait_begin();
++    dispatch_queue_t q = dispatch_queue_create("dm.nvn.compile-now", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++    dispatch_group_t g = dispatch_group_create(); dispatch_group_async(g, q, ^{ @autoreleasepool { call(); } }); dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
++    pic_wait_end(w);
++}
++// The bytes of f's argument buffer: Metal asks its compiler service for the function's reflection
++static NSUInteger fn_arg_len(id<MTLFunction> f, NSUInteger index) { __block NSUInteger n = 0; mtl_ask(^{ n = [f newArgumentEncoderWithBufferIndex:index].encodedLength; }); return n; }
++// Before a worker begins a library ahead of its draws (the prefetch): not while the picture waits for a compile, or its requests take their turn before the build the picture waits for, which a worker
++// began. Only between libraries: nothing that is begun waits here, so nothing the picture can wait for does. The prefetch goes on as soon as the picture does
++static void ahead_wait(void) {
++    if (!atomic_load(&g_pic_waits)) return;
++    pthread_mutex_lock(&g_pic_mu);
++    while (atomic_load(&g_pic_waits) && !atomic_load(&g_gfx_teardown)) { struct timespec rel = {0, 100 * NSEC_PER_MSEC}; pthread_cond_timedwait_relative_np(&g_pic_cv, &g_pic_mu, &rel); }
++    pthread_mutex_unlock(&g_pic_mu);
++}
+ // Every compile reports service death before leaving the serialization gate, even when its caller ignores the error. Archive lookups do not compile.
+ static id compile_done(id result, NSError *error, NSError **out) {
+     if (!result) { arch_died(error); if (out) *out = error; }
+@@ -196,13 +222,13 @@ static int pso_retry(id ps, NSError *e, int n) {
+ }
+ static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **out) {
+     for (int n = 0;; n++) {
+-        plain_compile_begin(); NSError *e = nil; id f = [lib newFunctionWithName:name constantValues:cv error:&e]; compile_done(f, n ? nil : e, NULL);   // one death of the service, however often this is tried again
++        plain_compile_begin(); __block NSError *e = nil; __block id f; mtl_ask(^{ f = [lib newFunctionWithName:name constantValues:cv error:&e]; }); compile_done(f, n ? nil : e, NULL);   // one death of the service, however often this is tried again
+         if (f || n == FN_DIED_RETRY_MAX || !err_compiler_died(e)) { if (!f && out) *out = e; return f; }
+         usleep(50000u << n);
+     }
+ }
+ static id<MTLLibrary> dev_lib(NSString *source, NSError **out) {
+-    plain_compile_begin(); NSError *e = nil; id lib = [g_dev newLibraryWithSource:source options:nil error:&e]; return compile_done(lib, e, out);
++    plain_compile_begin(); __block NSError *e = nil; __block id lib; mtl_ask(^{ lib = [g_dev newLibraryWithSource:source options:nil error:&e]; }); return compile_done(lib, e, out);
+ }
+ // ---- engine-patches/0414: the pipeline archive of the MTLDevice path, in the engine (DM_PSO_BINARY_ARCHIVE) ----
+ // On iOS the render, compute and mesh pipelines are built through the MTLDevice (pso4_on() is 0 there: no Metal 4 bases, so no arch_* archive, no compaction, no sweep) and were compiled
+@@ -828,11 +854,11 @@ static void dva_save(int wait_ms, int ending) {
+ static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
+     if (fn_unspecialized(f)) return missing_pipeline_function(@"specialized compute", out);
+     if (!f) return missing_pipeline_function(@"compute", out);   // upstream v1.5.3 (dev_cps's guard): this archive path replaces dev_cps and must keep it
+-    MTLComputePipelineDescriptor *cd = nil; id ps = nil;
++    MTLComputePipelineDescriptor *cd = nil; __block id ps = nil;
+     for (int n = 0;; n++) {
+-        plain_compile_begin(); NSError *e = nil;
++        plain_compile_begin(); __block NSError *e = nil;
+         if (!n && f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
+-        if (!ps) { ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; if (ps && cd) dva_offer(1, cd); }
++        if (!ps) { mtl_ask(^{ ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; }); if (ps && cd) dva_offer(1, cd); }
+         compile_done(ps, n ? nil : e, NULL);
+         if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
+     }
+@@ -841,8 +867,8 @@ static void dva_save(int wait_ms, int ending) {
+     if (fn_unspecialized(d.vertexFunction) || fn_unspecialized(d.fragmentFunction)) return missing_pipeline_function(@"specialized vertex or fragment", out);
+     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);   // upstream d0824312 (dev_rps's guard): this archive path replaces dev_rps and must keep it
+     for (int n = 0;; n++) {
+-        plain_compile_begin(); NSError *e = nil; id ps = !n && dva_on() ? dva_lookup(0, d) : nil;
+-        if (!ps) { ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; if (ps && DVA_ST() == 1) dva_offer(0, d); }
++        plain_compile_begin(); __block NSError *e = nil; __block id ps = !n && dva_on() ? dva_lookup(0, d) : nil;
++        if (!ps) { mtl_ask(^{ ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; }); if (ps && DVA_ST() == 1) dva_offer(0, d); }
+         compile_done(ps, n ? nil : e, NULL);
+         if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
+     }
+@@ -854,8 +880,8 @@ static void dva_save(int wait_ms, int ending) {
+     int arch = 0;
+     if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
+     for (int n = 0;; n++) {
+-        plain_compile_begin(); NSError *e = nil; id ps = !n && arch ? dva_lookup(2, d) : nil;
+-        if (!ps) { ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; if (ps && arch) dva_offer(2, d); }
++        plain_compile_begin(); __block NSError *e = nil; __block id ps = !n && arch ? dva_lookup(2, d) : nil;
++        if (!ps) { mtl_ask(^{ ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; }); if (ps && arch) dva_offer(2, d); }
+         compile_done(ps, n ? nil : e, NULL);
+         if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
+     }
+@@ -16831,7 +16857,7 @@ static int cs_fn_lazy(NvShader *cs) {
+     if (lib && !fn && fe) { MLOG("[RED] shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); fn = [lib newFunctionWithName:cs->ventry]; }
+     NSUInteger len = 0;
+     if (fn && cs->rf.nb) {
+-        id<MTLArgumentEncoder> ae = [fn newArgumentEncoderWithBufferIndex:cs->rf.abi]; len = ae.encodedLength;
++        len = fn_arg_len(fn, cs->rf.abi);
+         int max_aid = -1; for (int i = 0; i < cs->rf.nb; i++) max_aid = MAX(max_aid, cs->rf.b[i].aid + (cs->rf.b[i].n ? cs->rf.b[i].n - 1 : 0));
+         if (len != 8ul * (NSUInteger)(max_aid + 1) || (len & 7)) {
+             MLOG("[RED] shader %s has an unexpected argument buffer layout: encodedLength=%lu maxAid=%d (its dispatches are skipped)", cs->key, (unsigned long)len, max_aid); fn = nil; }
+@@ -16955,17 +16981,16 @@ static int cs_fn_lazy(NvShader *cs) {
+         o->u_alpha = [j[@"entry_u_alpha"] boolValue]; o->u_logic = [j[@"entry_u_logic"] boolValue]; o->u_dual = [j[@"entry_u_dual"] boolValue]; o->u_depth = [j[@"entry_u_depth"] boolValue];
+         if (!o->u_side) { o->ulib = lib; o->ulib_state = 1; if (![lib newFunctionWithName:o->u_name]) { MLOG("[RED] shader %s: no typed-output entry point %s in its library", pc.UTF8String, o->u_name.UTF8String); o->u_name = nil; } } }
+     if (o->rf.nb) {
+-        id<MTLArgumentEncoder> ae = [o->fn newArgumentEncoderWithBufferIndex:o->rf.abi];
+         int max_aid = -1;
+         for (int i = 0; i < o->rf.nb; i++) max_aid = MAX(max_aid, o->rf.b[i].aid + (o->rf.b[i].n ? o->rf.b[i].n - 1 : 0));   // an array takes n entries
+-        o->arg_len = ae.encodedLength;
++        o->arg_len = fn_arg_len(o->fn, o->rf.abi);
+         if (o->arg_len != 8ul * (NSUInteger)(max_aid + 1) || (o->arg_len & 7))
+             MDIE("shader %s has an unexpected argument buffer layout: encodedLength=%lu maxAid=%d", o->key, (unsigned long)o->arg_len, max_aid);
+     }
+     if (stage == 1 && [j[@"entry_early"] isKindOfClass:NSString.class]) {
+         NSError *early_error = nil;
+         id<MTLFunction> early = fn_load(lib, j[@"entry_early"], &early_error);
+-        if (early && (!o->rf.nb || [early newArgumentEncoderWithBufferIndex:o->rf.abi].encodedLength == o->arg_len)) {
++        if (early && (!o->rf.nb || fn_arg_len(early, o->rf.abi) == o->arg_len)) {
+             o->early_fn = early;
+             o->early_read_only = [j[@"early_read_only"] boolValue];
+         } else MLOG("[RED] shader %s: early depth entry unavailable (%s)", pc.UTF8String,
+@@ -20605,7 +20630,7 @@ static void vconv_elem(int f, const uint8_t *p, float o[4]) {
+         NSString *name = vs->vinentry ?: vs->ventry;   // the reflection's name for it in this library (shader_load)
+         NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); id<MTLFunction> f = fn_load(lib, name, &e);
+         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
+-        if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
++        if (f && vs->rf.nb && fn_arg_len(f, vs->rf.abi) != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
+         if (f) { vs->vfn = f; vs->vfn_state = 1; g_vin_loaded++; }
+         else if (g_vin_failed++ < 8) MLOG("[RED] shadow-input library of %s not usable (%s%s%s): its integer inputs keep the CPU conversion", vs->key, why, e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
+     }
+@@ -20628,7 +20653,7 @@ static void pull_load(NvShader *vs) {
+         NSString *name = vs->pentry ?: vs->ventry;
+         NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); id<MTLFunction> f = fn_load(lib, name, &e);
+         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
+-        if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
++        if (f && vs->rf.nb && fn_arg_len(f, vs->rf.abi) != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
+         id<MTLFunction> wl = f ? fn_load(lib, vs->wlentry ?: [NSString stringWithFormat:@"%@_wl", vs->ventry], &e) : nil;
+         pthread_mutex_lock(&g_pull_mu); int first = vs->pfn_state != PULL_READY && vs->pfn_state != PULL_BAD;
+         if (first) { vs->pfn = f; vs->wlfn = wl; vs->pfn_state = f ? PULL_READY : PULL_BAD; pthread_cond_broadcast(&g_pull_cv); }
+@@ -20654,7 +20679,7 @@ static int pull_state(NvShader *vs, id<MTLFunction> __strong *f) {
+ static int pull_ask(NvShader *vs, int draw) {
+     if (!vs->has_pull || vs->layer_out) return 1;
+     pthread_mutex_lock(&g_pull_mu); int st = vs->pfn_state; if (st == PULL_NONE) vs->pfn_state = PULL_ASKED; pthread_mutex_unlock(&g_pull_mu);
+-    if (st == PULL_NONE) bg_async(pp_queue(draw), ^{ pull_load(vs); });   // the block keeps vs
++    if (st == PULL_NONE) bg_async(pp_queue(draw), ^{ ahead_wait(); pull_load(vs); });   // the block keeps vs
+     return st == PULL_READY || st == PULL_BAD;
+ }
+ // The same for the draw itself (submit thread), which gives a load g_pull_wait_us, once a shader, out of the frame's budget (DM_PSO_NOWAIT_MS). Past it the draw has no stand-in, as when the pair's
+@@ -21312,7 +21337,7 @@ static int pso_cls_cfmt(const uint32_t cfmt[8], NvShader *fs, uint32_t *cls) {
+     return lib;
+ }
+ static int fn_args_match(NvShader *fs, id<MTLFunction> f) {   // a side entry point binds the base's argument buffer as the base encodes it
+-    return !fs->rf.nb || [f newArgumentEncoderWithBufferIndex:fs->rf.abi].encodedLength == fs->arg_len;
++    return !fs->rf.nb || fn_arg_len(f, fs->rf.abi) == fs->arg_len;
+ }
+ static os_unfair_lock g_u_lock = OS_UNFAIR_LOCK_INIT;
+ // The typed-output entry point specialized for the pipeline's target classes (cls, pso_cls), its alpha test (at), logic operation (lo, reading the attachments of targets),
+@@ -21594,7 +21619,7 @@ static void lo_bind(id<MTLCommandEncoder> en) {
+         id<MTLLibrary> lib = lib_from_file(path, &e);
+         id<MTLFunction> f = lib && vs->bcentry ? fn_load(lib, vs->bcentry, &e) : nil;
+         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
+-        if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
++        if (f && vs->rf.nb && fn_arg_len(f, vs->rf.abi) != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
+         if (f) {
+             vs->bdlib = lib; vs->bcfn = f;
+             if (vs->bcventry) vs->bcvfn = fn_load(lib, vs->bcventry, &e);
+@@ -23251,13 +23276,13 @@ static void arch_died(NSError *e) {
+ }
+ static id<MTLRenderPipelineState> plain_rps(MTL4PipelineDescriptor *d, NSError **out) {
+     for (int n = 0;; n++) {
+-        plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; compile_done(ps, n ? nil : e, NULL);
++        plain_compile_begin(); __block NSError *e = nil; __block id ps; mtl_ask(^{ ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; }); compile_done(ps, n ? nil : e, NULL);
+         if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
+     }
+ }
+ static id<MTLComputePipelineState> plain_cps(MTL4ComputePipelineDescriptor *d, NSError **out) {
+     for (int n = 0;; n++) {
+-        plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; compile_done(ps, n ? nil : e, NULL);
++        plain_compile_begin(); __block NSError *e = nil; __block id ps; mtl_ask(^{ ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; }); compile_done(ps, n ? nil : e, NULL);
+         if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
+     }
+ }
+@@ -23310,7 +23335,9 @@ static int fn_claim(const uint64_t *k, int n, int wait_ms) {
+     struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += wait_ms / 1000; until.tv_nsec += (long)(wait_ms % 1000) * 1000000;
+     if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+     if (fn_busy(k, n)) atomic_fetch_add(&g_fn_waits, 1);
++    int w = wait_ms > 0 && (fn_busy(k, n) || g_fn_nbusy + n > FN_BUSY_MAX) && pic_wait_begin();   // 1055
+     while ((fn_busy(k, n) || g_fn_nbusy + n > FN_BUSY_MAX) && wait_ms > 0 && pthread_cond_timedwait(&g_fn_cv, &g_fn_mu, &until) != ETIMEDOUT) {}
++    pic_wait_end(w);
+     int ok = !fn_busy(k, n) && g_fn_nbusy + n <= FN_BUSY_MAX;
+     if (ok) for (int i = 0; i < n; i++) g_fn_busy[g_fn_nbusy++] = k[i];
+     pthread_mutex_unlock(&g_fn_mu);
+@@ -23407,8 +23434,8 @@ static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
+         if (arch_pkg_on()) arch_pkg_note_fallback(d, vd, 0, ps != nil, nil, pe);
+         return ps;
+     }
+-    ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
+-    id<MTLRenderPipelineState> ps = [ep->comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
++    ser_compile_begin(); ArchEpoch *ep = ep_enter(); __block NSError *ce = nil;
++    __block id<MTLRenderPipelineState> ps; mtl_ask(^{ ps = [ep->comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce]; });
+     // The period may already belong to its writer. Mark it while still joined, before any fallback, even if the fallback also fails or its caller ignores the error.
+     if (!ps && err_compiler_died(ce)) { atomic_store(&ep->crashed, 1); arch_died(ce); }
+     fn_release(fk, fn);
+@@ -23446,8 +23473,8 @@ static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
+         if (arch_pkg_on()) arch_pkg_note_fallback(d, 0, 1, ps != nil, nil, pe);
+         return ps;
+     }
+-    ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
+-    id<MTLComputePipelineState> ps = [ep->comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
++    ser_compile_begin(); ArchEpoch *ep = ep_enter(); __block NSError *ce = nil;
++    __block id<MTLComputePipelineState> ps; mtl_ask(^{ ps = [ep->comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce]; });
+     if (!ps && err_compiler_died(ce)) { atomic_store(&ep->crashed, 1); arch_died(ce); }
+     fn_release(fk, fn);
+     int full = 0;
+@@ -24448,7 +24475,7 @@ static int pso_desc_formats_valid(MTLRenderPipelineDescriptor *d, int *bad_slot,
+         // to a compile of its own base on the submit thread: Ocarina of Time on an iPhone 17, first visits to Hyrule Field and Kakariko, one draw 0.3-1.8 s ("draws that waited:
+         // pulling base not made yet"), while every lookup the workers made found its base
+         if (!compile) { dispatch_group_wait(job->looked, DISPATCH_TIME_FOREVER); base = job->found; base_arch = job->found_arch; if (base) break; return nil; }
+-        dispatch_group_wait(job->done, DISPATCH_TIME_FOREVER); base = job->ps; base_arch = job->archived;
++        int w = pic_wait_begin(); dispatch_group_wait(job->done, DISPATCH_TIME_FOREVER); pic_wait_end(w); base = job->ps; base_arch = job->archived;
+         if (base) break;
+         if (job->compiled) { if (e) *e = job->error; return nil; }
+         // its owner only looked in the archive (compile 0) and found none: build it here
+@@ -24771,7 +24798,7 @@ static int pso_pend_demand(const pso_key *k, NvShader *vs, NvShader *fs) {
+     }
+     if (at >= 0) {
+         g_pp[at].taking = 1;   // lookup workers may admit/reclaim while the condition wait releases g_pp_mu
+-        while (!g_pp[at].done && !atomic_load(&g_gfx_teardown)) pthread_cond_wait(&g_pp_cv, &g_pp_mu);
++        int w = pic_wait_begin(); while (!g_pp[at].done && !atomic_load(&g_gfx_teardown)) pthread_cond_wait(&g_pp_cv, &g_pp_mu); pic_wait_end(w);
+         ps = g_pp[at].done ? g_pp[at].ps : nil;
+         if (archived_out) *archived_out = g_pp[at].done ? g_pp[at].archived : 0;
+         g_pp[at].ps = nil; g_pp[at].used = g_pp[at].taking = g_pp[at].archived = 0;
+@@ -39781,8 +39808,9 @@ void mtl_prog_prefetch(const prog_t *cp) {
+         NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
+         if (!progpf_first(ck)) continue;
+         bg_async(pp_lib_queue(), ^{ @autoreleasepool {
++            ahead_wait();
+             NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
+-            if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) pull_load(sh);   // its pulling entry too, as the prewarm does (warm_shader)
++            if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) { ahead_wait(); pull_load(sh); }   // its pulling entry too, as the prewarm does (warm_shader)
+             if (!sh) return;
+             WarmItem *item = [WarmItem new]; item->kind = 0; item->key = ck; item->shader = sh; warm_enqueue(item);
+             if (!g_progpf_loaded++) MLOG("shader prefetch at program creation: first library %s loaded in the background (DM_NVN_PREFETCH=0 turns it off)", pc.UTF8String);
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+index 5ff0491..e21315f 100644
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -137,7 +137,7 @@ static id<MTLFunction> pv_vs_fn(NvShader *vs) {
+             NSString *entry = vs->stage == 4 ? vs->fn.name : [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_pvm_z" : @"dm_pvm";   // the depth convention of the vertex entry (shader_load_z); a native mesh shader's keep their names
+             id<MTLFunction> f = lib ? fn_load(lib, entry, &e) : nil;
+             const char *why = folded ? "its geometry shader's layer is not in the mesh entry" : !lib ? "no _bm.metallib" : !f ? "no such entry" : NULL;
+-            if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) {
++            if (f && vs->rf.nb && fn_arg_len(f, vs->rf.abi) != vs->arg_len) {
+                 why = "argument buffer differs from base library"; f = nil;
+             }
+             if (f) { vs->pvm_lib = lib; vs->pvm_fn = f; vs->pvm_state = 1; }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index a0f076a..e606c32 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -934,6 +934,9 @@ check_t_pull: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_pull_ask: t_pull_ask.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_pull_ask.m $(MTL_T_SRC) $(FW)
+ check_t_pull_ask: RUN_ENV = MTL_DEBUG_LAYER=1
++t_pic_wait: t_pic_wait.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pic_wait.m $(MTL_T_SRC) $(FW)
++check_t_pic_wait: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_pull_inv: t_pull_inv.m ../tools/dmsh_pull.py ../tools/dmsh_pull.metal
+ 	clang -O1 -g -Wall -fobjc-arc -o $@ t_pull_inv.m -framework Metal -framework Foundation
+ check_t_pull_inv: RUN_ENV = MTL_DEBUG_LAYER=1
+diff --git a/dm/gfx/tests/t_pic_wait.m b/dm/gfx/tests/t_pic_wait.m
+new file mode 100644
+index 0000000..0bca9b3
+--- /dev/null
++++ b/dm/gfx/tests/t_pic_wait.m
+@@ -0,0 +1,105 @@
++// A compile the picture waits for is asked for first (engine-patches-next/1055). The thread that replays the game's submissions has a time-constraint policy and so no QoS class, and Metal's compiler service
++// serves the classes in order: while the prefetch's workers loaded libraries, an argument encoder or a pipeline that thread asked for did not come at all (an iPhone 15 Pro: images of 13.1 and 15.5 s,
++// Mario Kart World; 1.5 s for two pipelines, Super Mario Odyssey, with no write of the archive in the session). What it shows, with real Metal compiles and no archive:
++//  1 what that thread asks of Metal is asked at user-interactive QoS, and what any other thread asks at its own, on itself, as before;
++//  2 with more workers than Metal compiles side by side, all loading libraries, its requests come;
++//  3 while it waits, for its own compile or for a build a worker has begun, the prefetch begins no library; one that it needs itself it loads all the same; then the prefetch goes on;
++//  4 the teardown does not wait for the prefetch that waits.
++// With the host-level patches (HOST_SRC_TEARDOWN): the same for a library compiled from Metal source, by this thread or begun by a worker. -DBEFORE_1055 builds it on an engine without the patch
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++#ifdef BEFORE_1055
++static _Atomic int g_pic_waits; static NSUInteger fn_arg_len(id<MTLFunction> f, NSUInteger i) { return [f newArgumentEncoderWithBufferIndex:i].encodedLength; }
++#endif
++static int checks, failed;
++#define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); checks++; if (w_ != g_) { printf("FAIL %s: expected %lld, got %lld (line %d)\n", name, w_, g_, __LINE__); failed++; } } while (0)
++#define EXPECT_TRUE(name, cond) EXPECT(name, 1, (cond) ? 1 : 0)
++static int until(int (^cond)(void), double seconds) { uint64_t t0 = bp_now(); while (!cond()) { if (bp_now() - t0 > seconds * 1e9) return 0; usleep(500); } return 1; }
++
++// in front of Metal: the class of the thread each request came on, and how many libraries were loaded; a pipeline is held while hold is set
++static _Atomic int g_qlib, g_qps, g_qps4, g_loads, g_hold, g_held;
++static void held(void) { if (!atomic_load(&g_hold)) return; atomic_fetch_add(&g_held, 1); while (atomic_load(&g_hold)) usleep(500); atomic_fetch_sub(&g_held, 1); }
++@interface Gate : NSObject { @public id<MTLDevice> d; } @end
++@implementation Gate
++- (id)forwardingTargetForSelector:(SEL)s { return d; }
++- (BOOL)respondsToSelector:(SEL)s { return [(id)d respondsToSelector:s]; }
++- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)e { atomic_fetch_add(&g_loads, 1); return [d newLibraryWithData:data error:e]; }
++- (id<MTLLibrary>)newLibraryWithSource:(NSString *)t options:(MTLCompileOptions *)o error:(NSError **)e { atomic_fetch_add(&g_loads, 1); atomic_store(&g_qlib, (int)qos_class_self()); return [d newLibraryWithSource:t options:o error:e]; }
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)r error:(NSError **)e { atomic_store(&g_qps, (int)qos_class_self()); held(); return [d newRenderPipelineStateWithDescriptor:r error:e]; }
++@end
++@interface Gate4 : NSObject { @public id<MTL4Compiler> c; } @end
++@implementation Gate4
++- (id)forwardingTargetForSelector:(SEL)s { return c; }
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { atomic_store(&g_qps4, (int)qos_class_self()); return [c newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
++@end
++static Gate *g; static int g_salt; static _Atomic int g_id = 1; static NSString *g_dir;
++static NSString *text(int i, int n) {   // a library of its own each time: nothing comes from Metal's cache
++    NSMutableString *s = [NSMutableString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nstruct A { constant float4 *p [[id(0)]]; };\nvertex float4 v(uint n [[vertex_id]], constant A &a [[buffer(3)]]) { return a.p[n] + %d.5f; }\nfragment float4 f(float4 x [[position]], constant A &a [[buffer(3)]]) {\n", i + g_salt];
++    for (int k = 0; k < n; k++) [s appendFormat:@"x = fma(sin(x * %d.5f), a.p[%d + int(x.y) %% 7], x.wxyz) + exp(x.yzwx * %d.25f);\nif (x.x > %d.f) x = pow(abs(x), %d.75f);\n", k + i + g_salt, k, k + g_salt, k * 3 + i, k + g_salt];
++    [s appendString:@"return x; }\n"]; return s;
++}
++static id<MTLLibrary> plain(int n) { return [g->d newLibraryWithSource:text(g_id++, n) options:nil error:nil]; }
++static MTLRenderPipelineDescriptor *desc(id<MTLLibrary> l) { MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.vertexFunction = [l newFunctionWithName:@"v"]; d.fragmentFunction = [l newFunctionWithName:@"f"]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; return d; }
++static MTL4RenderPipelineDescriptor *desc4(id<MTLLibrary> l) { MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new]; MTL4LibraryFunctionDescriptor *v = [MTL4LibraryFunctionDescriptor new], *f = [MTL4LibraryFunctionDescriptor new]; v.library = f.library = l; v.name = @"v"; f.name = @"f"; d.vertexFunctionDescriptor = v; d.fragmentFunctionDescriptor = f; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; return d; }
++// a thread with the frame's deadline, as the queue replay thread has it (nvn_rt_join)
++static void *rt_main(void *x) { @autoreleasepool { void (^b)(void) = CFBridgingRelease(x); mach_timebase_info_data_t tb; mach_timebase_info(&tb); double k = (double)tb.denom / tb.numer; pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    thread_time_constraint_policy_data_t p = {(uint32_t)(33.3e6 * k), (uint32_t)(3e6 * k), (uint32_t)(33.3e6 * k), 1}; thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++    b(); } return NULL; }
++static pthread_t rt(void (^b)(void)) { pthread_t t; pthread_create(&t, NULL, rt_main, (void *)CFBridgingRetain([b copy])); return t; }
++static void rt_do(void (^b)(void)) { pthread_join(rt(b), NULL); }
++static NvShader *pulled(void) {   // a vertex shader with a pulling library
++    int i = g_id++; NvShader *v = [NvShader new]; snprintf(v->key, sizeof v->key, "%016x_b", 0xe0000000u + (unsigned)i); v->ventry = @"v"; v->pentry = @"v"; v->has_pull = 1;
++    NSString *m = [g_dir stringByAppendingFormat:@"/%016x_bp.metal", 0xe0000000u + (unsigned)i]; [text(i, 1) writeToFile:m atomically:YES encoding:NSUTF8StringEncoding error:nil];
++#ifndef HOST_SRC_TEARDOWN
++    NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; t.arguments = @[@"-sdk", @"macosx", @"metal", m, @"-o", [m stringByAppendingString:@"lib"]]; if (![t launchAndReturnError:nil]) abort(); [t waitUntilExit]; [NSFileManager.defaultManager removeItemAtPath:m error:nil];
++#endif
++    return v;
++}
++int main(void) { @autoreleasepool {
++    alarm(200); setvbuf(stdout, NULL, _IOLBF, 0); char tmpl[] = "/tmp/t_pic_wait.XXXXXX"; if (!mkdtemp(tmpl)) return 1; g_dir = @(tmpl); g_msl_dir = g_dir; g_salt = (int)(clock_gettime_nsec_np(CLOCK_REALTIME) / 1000000 % 50000);
++    setenv("DM_PSO_BINARY_ARCHIVE", "0", 1); setenv("DM_PSO_ARCHIVE", "off", 1); g = [Gate new]; g->d = MTLCreateSystemDefaultDevice(); if (!g->d) { printf("t_pic_wait: no Metal device\n"); return 0; } g_dev = (id<MTLDevice>)g;
++    Gate4 *g4 = [Gate4 new]; g4->c = [g->d newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil]; g_comp4 = (id<MTL4Compiler>)g4;
++    const int UI = QOS_CLASS_USER_INTERACTIVE, mc = (int)g->d.maximumConcurrentCompilationTaskCount; __block int cls = -1;
++
++    // ---- 1. the class of a request
++    id<MTLLibrary> l = plain(1);
++    rt_do(^{ cls = (int)qos_class_self(); EXPECT_TRUE("its library", dev_lib(text(g_id++, 1), NULL)); EXPECT_TRUE("its pipeline", dev_rps(desc(l), NULL)); EXPECT_TRUE("its Metal 4 pipeline", plain_rps(desc4(l), NULL)); EXPECT("its argument buffer", 8, fn_arg_len([l newFunctionWithName:@"f"], 3)); });
++    EXPECT("a thread with a deadline has no class", QOS_CLASS_UNSPECIFIED, cls); EXPECT("its library is asked for first", UI, g_qlib); EXPECT("its pipeline too", UI, g_qps); EXPECT("its Metal 4 pipeline too", UI, g_qps4);
++    rt_do(^{ NSError *e = nil; id b = dev_lib(@"no metal", &e); EXPECT_TRUE("an error comes back", !b && e.localizedDescription.length); });
++    dispatch_sync(dispatch_queue_create("u", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)), ^{});
++    dispatch_group_t gr = dispatch_group_create(); dispatch_group_async(gr, dispatch_queue_create("u", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)), ^{ dev_lib(text(g_id++, 1), NULL); dev_rps(desc(l), NULL); plain_rps(desc4(l), NULL); }); dispatch_group_wait(gr, DISPATCH_TIME_FOREVER);
++    EXPECT("a worker's library keeps its class", QOS_CLASS_UTILITY, g_qlib); EXPECT("its pipeline too", QOS_CLASS_UTILITY, g_qps); EXPECT("its Metal 4 pipeline too", QOS_CLASS_UTILITY, g_qps4); EXPECT("nothing waits any more", 0, g_pic_waits);
++
++    // ---- 3. the prefetch while the picture waits (before 2, which leaves workers in Metal)
++#ifndef BEFORE_1055
++    {   NvShader *a = pulled(), *b = pulled(); int n = atomic_load(&g_loads); atomic_store(&g_hold, 1); pthread_t t = rt(^{ dev_rps(desc(l), NULL); }); EXPECT_TRUE("the picture waits for its pipeline", until(^{ return (int)(atomic_load(&g_held) == 1); }, 10));
++        (void)pull_ask(a, 1); (void)pull_ask(b, 1); usleep(300000); EXPECT("the prefetch begins no library", n, atomic_load(&g_loads)); __block id<MTLFunction> f = nil; pthread_t t2 = rt(^{ f = pull_fn(a); }); pthread_join(t2, NULL); EXPECT_TRUE("one the picture needs is loaded all the same", f != nil); EXPECT("that one alone", n + 1, atomic_load(&g_loads));
++        atomic_store(&g_hold, 0); pthread_join(t, NULL); EXPECT_TRUE("then the prefetch goes on", until(^{ return (int)(pull_state(b, NULL) == PULL_READY); }, 10)); EXPECT("nothing waits any more", 0, g_pic_waits); }
++    {   pso_key k = {0}; k.samples = 1; NvShader *a = pulled(); int n = atomic_load(&g_loads); pthread_mutex_lock(&g_pp_mu); g_pp[0].k = k; g_pp[0].used = g_pp[0].run = 1; g_pp[0].done = 0; pthread_mutex_unlock(&g_pp_mu);
++        pthread_t t = rt(^{ (void)pso_pend_take(&k); }); EXPECT_TRUE("the picture waits for a worker's build", until(^{ return (int)(atomic_load(&g_pic_waits) == 1); }, 10)); (void)pull_ask(a, 1); usleep(200000); EXPECT("the prefetch begins no library then", n, atomic_load(&g_loads));
++        pthread_mutex_lock(&g_pp_mu); g_pp[0].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu); pthread_join(t, NULL); EXPECT_TRUE("and goes on after it", until(^{ return (int)(pull_state(a, NULL) == PULL_READY); }, 10)); EXPECT("nothing waits any more", 0, g_pic_waits); }
++#endif
++#ifdef HOST_SRC_TEARDOWN
++    {   // a library from Metal source: the class of its compile, by who asks for it
++        NSString *p = [g_dir stringByAppendingPathComponent:@"s_b.metallib"], *m = [g_dir stringByAppendingPathComponent:@"s_b.metal"]; [text(g_id++, 1) writeToFile:m atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        rt_do(^{ EXPECT_TRUE("source: the library the picture waits for", lib_from_file(p, NULL)); }); EXPECT("source: asked for first", UI, g_qlib); }
++#endif
++
++    // ---- 2. more workers than Metal compiles side by side, none of them stopping for the picture
++    {   __block _Atomic int stop = 0, made = 0, over = 0; int W = mc + mc / 2; dispatch_group_t w = dispatch_group_create();
++        for (int i = 0; i < W; i++) dispatch_group_async(w, dispatch_queue_create("w", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)), ^{ while (!atomic_load(&stop)) @autoreleasepool { (void)plain(30); atomic_fetch_add(&made, 1); } });
++        sleep(1); uint64_t t0 = bp_now(); static double ms[3];
++        pthread_t t = rt(^{ for (int i = 0; i < 3; i++) { uint64_t a = bp_now(); id<MTLLibrary> x = dev_lib(text(g_id++, 1), NULL); uint64_t b = bp_now(); (void)fn_arg_len([x newFunctionWithName:@"f"], 3); uint64_t c = bp_now(); (void)plain_rps(desc4(x), NULL); ms[0] += (b - a) / 3e6; ms[1] += (c - b) / 3e6; ms[2] += (bp_now() - c) / 3e6; } atomic_store(&over, 1); });
++        int came = until(^{ return (int)atomic_load(&over); }, 20); printf("-- %d workers, Metal compiles %d side by side: %s %.1f s (library %.0f, argument buffer %.0f, pipeline %.0f ms each); the workers made %d libraries\n", W, mc, came ? "9 requests of the picture took" : "the picture's requests had not come after", (bp_now() - t0) / 1e9, ms[0], ms[1], ms[2], (int)made);
++        EXPECT_TRUE("the picture's compiles come while the workers go on", came); atomic_store(&stop, 1); dispatch_group_wait(w, DISPATCH_TIME_FOREVER); pthread_join(t, NULL); }
++
++    // ---- 4. the teardown
++#ifndef BEFORE_1055
++    {   int n = atomic_load(&g_loads); atomic_fetch_add(&g_pic_waits, 1); (void)pull_ask(pulled(), 1); usleep(50000); uint64_t t0 = bp_now(); atomic_store(&g_gfx_teardown, 1); dispatch_group_wait(bg_group(), DISPATCH_TIME_FOREVER); EXPECT_TRUE("the teardown does not wait for the picture", bp_now() - t0 < 3 * NSEC_PER_SEC); (void)n; atomic_fetch_sub(&g_pic_waits, 1); }
++#endif
++    [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil]; printf("t_pic_wait: %d checks, %d failed\n", checks, failed); fflush(stdout); _exit(failed != 0);
++} }

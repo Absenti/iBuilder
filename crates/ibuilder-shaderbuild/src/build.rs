@@ -12,6 +12,7 @@
 //! 4. the tables (`c1_full.tsv`, `cb_extent.tsv`: rows came with each shader), the stamp (`inputs.tsv`) and the library image, streamed from the entries in name order.
 //!
 //! A shader that fails (translator, spirv-cross, `finish`) has no files and is counted by its status, as in the Python; the build still returns its image.
+use crate::air_opt::{self, AirOpt};
 use crate::cache::{Meta, Store, Stored, write_atomic};
 use crate::finish::{Finished, Finisher};
 use crate::game::{
@@ -22,6 +23,7 @@ use crate::key::{DigestBase, pair_keyed};
 use crate::library::{Source, write_image_dedup_with_origins, write_image_with_origins};
 use crate::mesh::{RecordPartners, build_mesh_libs};
 use crate::order::{self, Priority};
+use crate::pvmesh::{self, build_pvm_libs};
 use crate::pyjson::{Opts, dumps};
 use crate::records::Packages;
 use crate::rt_build;
@@ -83,6 +85,9 @@ pub struct BuildOptions {
     /// stage entries, a hit touches its entry so that `ibuilder_pipeline::shaderpack::prune_lru` can drop the least recently used, and the build says so. The digests, the entries' contents and the library are the same
     /// either way (`cache.rs`, "A cache that is kept"). Default: off, or what the pipeline set for this run (`ibuilder_pipeline::shaderpack::cache_keep`)
     pub cache_keep: bool,
+    /// the caller removes the cache once the build succeeds: the single-file pack is not rewritten down to its limit at the end. A caller that keeps it after all calls
+    /// `packcas::compact_left_pack`
+    pub discard_cache: bool,
     /// translate the shaders the game asked for first (`order`: `shader_seen.tsv`, then `pso_manifest.tsv`, then the rest), so that a build that stops early has the game's head done.
     /// No output depends on it. Default on, `IBUILDER_SHADER_PRIORITY=0` off; without those two tables in the profile folder it changes nothing
     pub priority: bool,
@@ -101,6 +106,8 @@ pub struct BuildOptions {
     pub lazy_variants: bool,
     /// Extent deduplication in `b-*.img`: identical files share one range. The pipeline turns it on (`shaderpack::lib_dedup_wanted`); alone, `IBUILDER_LIB_DEDUP=1` does.
     pub dedup_extents: bool,
+    /// The library's text files (sources and reflections) are stored compressed (`ibuilder_libpack`). The pipeline turns it on (`shaderpack::lib_pack_wanted`); alone, `IBUILDER_LIB_PACK=1` does. A live translation's are not.
+    pub lib_pack: bool,
     /// Opt-in single-file append-only CAS (`IBUILDER_SINGLE_FILE_CAS=1`).
     pub single_file_cas: bool,
     /// the single-file cache's bound in bytes (0 = unbounded): the pack is compacted, least recently used first, when it passes it by a quarter. Default: what the pipeline set (`shader_cache_gib`)
@@ -108,10 +115,24 @@ pub struct BuildOptions {
     /// The free space of a folder (-1: unknown), asked once the build knows what it has to make: a build that cannot fit is refused before the first translation (`space_need`).
     /// `None`: not checked (a live translation, the tools). Default: what the pipeline set for this run (`ibuilder_pipeline::shaderpack::space_gate`)
     pub free_space: Option<fn(&Path) -> i64>,
+    /// The same without the purgeable space, which the system may not give back in time: raw records are chosen on this one. Asked only along with `free_space`.
+    pub free_space_strict: Option<fn(&Path) -> i64>,
     /// On-device AIR (`.metallib`) emitter: translates eligible `vs`/`ps`/`cs` SPIR-V directly to iOS 18 AIR 2.7 `.metallib` with transparent `.metal` fallback.
     /// Part of the translation-cache key. The pipeline always sets it explicitly (stage 3: `BuildRequest::air_emit`; a live translation: the pack's `LiveRequest::air_emit`);
     /// `new` only gives the default of a build nothing configured: `IBUILDER_AIR_EMIT` from the process environment, else `shaderpack::AIR_EMIT_DEFAULT` (`default_air_emit`).
     pub air_emit: bool,
+    /// Shaders whose converted library Metal refused on this device (engine-patches-next/0996), made by this same AIR compiler: they are kept as Metal text ([`AIR_REFUSED`]). Their cache entries
+    /// are apart from the converted ones, and no other shader's entry changes.
+    pub air_refused: BTreeSet<String>,
+    /// Extra `user(locnN)` padding positions for live-translated vertex shaders of a single-stage
+    /// game (`# cover: single-stage` in `shader_pairs.tsv`). Empty for every normal build and for
+    /// games without a single-stage cover, changing neither digests nor outputs.
+    pub live_cover_locs: BTreeSet<u32>,
+    /// The libraries that draw per-vertex attributes (LDTRAM) on a GPU before Apple10 are made (`pvmesh`): `<key>_bpv` of each pixel shader that reads them, `<key>_bm` of the vertex shaders of a game
+    /// that has one. Default: whether this device's GPU may need them (`pvmesh::fallback_wanted`)
+    pub pv_fallback: bool,
+    /// The attributes the pixel shaders of the library a live translation adds to read per vertex: empty for every other build, and for a game without such shaders
+    pub live_pv_locs: BTreeSet<u32>,
 }
 
 fn env_bool(name: &str) -> bool {
@@ -186,6 +207,7 @@ impl BuildOptions {
             follow_stop: true,
             tool_memo: ibuilder_pipeline::shaderpack::tool_memo(),
             cache_keep: ibuilder_pipeline::shaderpack::cache_keep(),
+            discard_cache: false,
             priority: default_priority(),
             fast_boot: default_fast_boot(),
             minify_msl: env_bool("IBUILDER_MSL_MINIFY")
@@ -196,14 +218,24 @@ impl BuildOptions {
             lazy_variants: ibuilder_pipeline::shaderpack::lazy_variants(),
             dedup_extents: env_bool("IBUILDER_LIB_DEDUP")
                 || ibuilder_pipeline::shaderpack::lib_dedup(),
-            single_file_cas: env_bool("IBUILDER_SINGLE_FILE_CAS")
-                || ibuilder_pipeline::shaderpack::single_file_cas(),
+            lib_pack: env_bool("IBUILDER_LIB_PACK") || ibuilder_pipeline::shaderpack::lib_pack(),
+            single_file_cas: default_single_file_cas(),
             pack_limit_bytes: ibuilder_pipeline::shaderpack::pack_limit(),
             free_space: ibuilder_pipeline::shaderpack::space_gate()
                 .then_some(ibuilder_pipeline::sys::free_bytes),
+            free_space_strict: Some(ibuilder_pipeline::sys::free_bytes_strict),
             air_emit: default_air_emit(),
+            air_refused: BTreeSet::new(),
+            live_cover_locs: BTreeSet::new(),
+            pv_fallback: pvmesh::fallback_wanted(),
+            live_pv_locs: BTreeSet::new(),
         }
     }
+}
+
+/// What `BuildOptions::new` sets `single_file_cas` to: `IBUILDER_SINGLE_FILE_CAS=1`, or what the pipeline set for this run
+pub fn default_single_file_cas() -> bool {
+    env_bool("IBUILDER_SINGLE_FILE_CAS") || ibuilder_pipeline::shaderpack::single_file_cas()
 }
 
 /// What `BuildOptions::new` sets `air_emit` to: `IBUILDER_AIR_EMIT` when it says yes or no, else `shaderpack::AIR_EMIT_DEFAULT` (the default `shaderpack::air_emit_wanted` falls back to).
@@ -695,11 +727,21 @@ struct Shared<'a> {
     /// `struct_dedup`: (shader-relative output name, structural key, reflection digest) -> the first source built with that key (bounded)
     struct_sources: Mutex<StructDedupCache>,
     struct_dedup_hits: AtomicUsize,
+    /// `first_sample`: the game's `shader_first_sample_kill` says `drop`, and the pixel shaders whose discard left
+    first_sample_drop: bool,
+    first_sample_dropped: AtomicUsize,
     /// `fp16_relax`: the pixel-shader sources that had at least one temporary relaxed
     fp16_relaxed: AtomicUsize,
     /// the distinct shaders of this build, and how many took the files of one
     groups: Groups,
     shared: AtomicUsize,
+    /// this build appends raw records because they fitted when it began: asked again as it goes (`watch_space`)
+    raw_records: AtomicBool,
+    keys: &'a [String],
+    /// the split record's bytes of each of `keys`
+    code_sizes: &'a [u64],
+    /// shaders that were in the cache already
+    hit: usize,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -758,6 +800,14 @@ fn tally_reason(map: &Mutex<HashMap<String, (usize, String)>>, key: &str, reason
     if key < e.1.as_str() {
         e.1 = key.to_string(); // the same example whatever order the workers finish in
     }
+}
+
+/// Why a shader of `BuildOptions::air_refused` stayed `.metal`, in `air_fallback.tsv`
+pub const AIR_REFUSED: &str = "metal:refused";
+
+/// Whether the shader is to become a `.metallib` at all
+fn wants_air(o: &BuildOptions, key: &str) -> bool {
+    o.air_emit && !o.air_refused.contains(key)
 }
 
 fn record_air_fallback(sh: &Shared<'_>, key: &str, reason: String) {
@@ -908,6 +958,43 @@ impl Shared<'_> {
     fn finished_one(&self) {
         let n = self.done.fetch_add(1, Ordering::SeqCst) + 1;
         self.progress.step("compiling", n, self.total, false);
+        if (n - self.hit).is_multiple_of(MEASURE_MIN) {
+            self.watch_space();
+        }
+    }
+
+    /// The estimate the build began with can be far under what its shaders really take: the finished ones say what the rest will. When that no longer fits, the records
+    /// still to write are compressed (those in the cache stay raw, a pack holds both)
+    fn watch_space(&self) {
+        if !self.raw_records.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(have) = self
+            .o
+            .free_space
+            .and_then(|free| u64::try_from(free(&self.o.out_dir)).ok())
+            .map(|have| unpurged(self.o, &self.o.out_dir, have))
+        else {
+            return;
+        };
+        let (mut made, mut left) = (Made::default(), 0u64);
+        {
+            let stored = self.stored.lock().unwrap();
+            for (k, code) in self.keys.iter().zip(self.code_sizes) {
+                match stored.get(k) {
+                    Some(st) => made.add(*code, st.total_bytes()),
+                    None => left += code,
+                }
+            }
+        }
+        if raw_records_outgrow(&made, left, have) && self.raw_records.swap(false, Ordering::Relaxed)
+        {
+            self.store.compress_pack();
+            self.log(&format!(
+                "shader cache: {:.1} GB free is short for what is left of this build: the entries still to write are compressed, which takes longer and less space",
+                have as f64 / (1u64 << 30) as f64
+            ));
+        }
     }
 
     fn record_result(&self, key: &str, status: &str, detail: &str) {
@@ -1168,6 +1255,9 @@ fn identity(sh: &Shared, key: &str, job: &Map<String, Value>, code: &[u8]) -> Op
     if !matches!(stage, "vs" | "ps" | "cs" | "hs" | "ds") || job.contains_key("mesh_stage") {
         return None;
     }
+    if sh.o.air_emit && !wants_air(sh.o, key) {
+        return None; // its files are not those of the same program under another key
+    }
     let own = sh.env.finisher.own_facts(key)?;
     let pairs = sh.pairs.get(key);
     let settled = |ps: &BTreeSet<String>| ps.iter().all(|p| !sh.pairs.contains_key(p));
@@ -1321,6 +1411,19 @@ fn fin_copy(sh: &Shared, key: &str, c: SharedFiles) -> (String, String, Option<A
     commit(sh, key, &c.meta, &c.files, locs)
 }
 
+/// The translator's SPIR-V of a pixel shader (in memory, else its file) without the discard `first_sample` knows; `false`: the shader does not have it, and nothing was written
+fn drop_first_sample_kill(mem: Option<&mut Vec<u8>>, file: &Path) -> bool {
+    match mem {
+        Some(spv) => crate::first_sample::without_first_sample_kill(spv)
+            .map(|n| *spv = n)
+            .is_some(),
+        None => std::fs::read(file)
+            .ok()
+            .and_then(|b| crate::first_sample::without_first_sample_kill(&b))
+            .is_some_and(|n| std::fs::write(file, n).is_ok()),
+    }
+}
+
 /// `fin(key, wb)` for a miss. Returns what the others of its group need to take its files (`None`: it failed)
 fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
     let mut said = First {
@@ -1337,7 +1440,7 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
         if let Some(e) = b.xerr.get(key) {
             return ("translation failed".into(), e.clone(), None);
         }
-        let mem_item = b.mem_items.remove(key);
+        let mut mem_item = b.mem_items.remove(key);
         let mem_code = b.codes.remove(key);
         let spv = b.dir.join(format!("{key}.spv"));
         if mem_item.is_none() && !spv.exists() {
@@ -1346,7 +1449,19 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
         let Some((job, c1)) = b.jobs.remove(key) else {
             return ("translation failed".into(), "no job".into(), None);
         };
+        if sh.first_sample_drop
+            && job.get("stage").and_then(|v| v.as_str()) == Some("ps")
+            && drop_first_sample_kill(mem_item.as_mut().map(|m| &mut m.spv), &spv)
+        {
+            sh.first_sample_dropped.fetch_add(1, Ordering::Relaxed);
+        }
         let mut job = Value::Object(job);
+        if sh.mesh_vs_keys.contains(key) {
+            job[ibuilder_shader::finish::KEEP_PLAIN_VS] = Value::Bool(true);
+        }
+        if !sh.o.pv_fallback && job.get("stage").and_then(|v| v.as_str()) == Some("ps") {
+            job[ibuilder_shader::finish::NO_PV_PRIM] = Value::Bool(true);
+        }
         let package_of = |ps: &str| sh.map.loc.get(ps).map(|l| l.0.clone());
         let partners = RecordPartners {
             packs: sh.packs,
@@ -1355,7 +1470,7 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
         };
         let need_tables = sh.o.tables && sh.o.keys.is_none();
         let direct_inputs: Option<DirectInputs<'_>> =
-            if sh.o.air_emit && !sh.mesh_vs_keys.contains(key) {
+            if wants_air(sh.o, key) && !sh.mesh_vs_keys.contains(key) {
                 if let (Some(item), Some(code)) = (&mem_item, &mem_code) {
                     Some((
                         std::borrow::Cow::Borrowed(item.spv.as_slice()),
@@ -1492,7 +1607,9 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
             };
             if sh.o.air_emit {
                 let stage = job.get("stage").and_then(|v| v.as_str()).unwrap_or("");
-                if !matches!(stage, "vs" | "ps" | "cs" | "hs" | "ds") {
+                if !wants_air(sh.o, key) {
+                    fell_back(AIR_REFUSED.into());
+                } else if !matches!(stage, "vs" | "ps" | "cs" | "hs" | "ds") {
                     fell_back(format!("stage:{stage}"));
                 } else {
                     let spv_cow: Option<std::borrow::Cow<'_, [u8]>> = f
@@ -1511,7 +1628,11 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
                         .iter()
                         .find(|(n, _)| *n == metal_name)
                         .map(|(_, d)| d.as_slice());
-                    let mesh_msl: Option<Vec<u8>> = if sh.mesh_vs_keys.contains(key) {
+                    // the source the mesh library is composed from, kept beside the `.metallib`: `finish` already gave it when `_b.metal` is a unit
+                    let meshsrc_name = format!("{key}_b.meshsrc");
+                    let mesh_msl: Option<Vec<u8>> = if sh.mesh_vs_keys.contains(key)
+                        && !f.outputs.iter().any(|(n, _)| *n == meshsrc_name)
+                    {
                         metal_src.map(|d| d.to_vec())
                     } else {
                         None
@@ -1547,6 +1668,10 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) -> Option<First> {
                                 said.side_fallbacks = side_fallbacks;
                             }
                             Err(reason) => {
+                                for r in &side_fallbacks {
+                                    record_air_side_fallback(sh, key, r.clone());
+                                }
+                                said.side_fallbacks = side_fallbacks;
                                 fell_back(reason);
                             }
                         }
@@ -1647,7 +1772,12 @@ fn clean_failed_build(
 
 /// Library bytes per byte of split record when the build has nothing to measure it on (`space_need`): the least, and a usual value. Measured on whole libraries (2026-12-21): 12.1, 17.4 and
 /// 17.9 for three games of 544 to 20,956 shaders (10.4, 14.2 and 12.9 without their pulling libraries), about 10.4 for Pokopia's partial one (7.5 without), about 21 for Ocarina of Time.
-const LIBRARY_PER_CODE: (f64, f64) = (7.0, 13.0);
+/// 2026-12-29: 15.6 for HOGWARTS LEGACY and 16.0 for RESIDENT EVIL 4 GOLD, the usual value.
+const LIBRARY_PER_CODE: (f64, f64) = (7.0, 16.0);
+/// Bytes of files per byte of split record, what a cache that takes them as they are writes when the build has nothing to measure it on. Before the library shares identical files:
+/// 21.8 for HOGWARTS LEGACY (12.05 GB of 65,047 shaders, 2026-12-29; the side libraries that stay Metal source are the heavy ones), 23.6 for RESIDENT EVIL 4 GOLD (17.95 GB of 42,313),
+/// about 21 for Ocarina of Time, 15.5 for Super Mario Odyssey, 16 for DARKSIDERS
+const FILES_PER_CODE: f64 = 24.0;
 /// Below this many finished shaders their sizes say nothing about the rest
 const MEASURE_MIN: usize = 256;
 /// The least share of the files' bytes a deduplicated library keeps: measured whole, five libraries keep 0.17, 0.60, 0.61, 0.73 and 0.86 of them (`unique_share`, which sees each shader
@@ -1655,6 +1785,9 @@ const MEASURE_MIN: usize = 256;
 const LEAST_UNIQUE: f64 = 0.17;
 /// What a kept single-file cache takes for the files it packs (Pokopia: 2.11 GiB for 9.24)
 const CACHE_PACKED: f64 = 0.2;
+/// What the records take when a build that keeps nothing compresses them to fit and its libraries are AIR, which packs worse than Metal source: zstd-1 keeps 0.30 of the 2,038 shaders'
+/// `.metallib` and `.json` measured (Plants vs. Zombies, compiled by Apple's compiler), taken with a margin. Too low a share would start a build that fills the drive
+const RECORDS_PACKED_AIR: f64 = 0.4;
 
 /// The shaders this build already has (the cache's, the previous library's): how many, their split records' bytes, their library files' bytes
 #[derive(Default)]
@@ -1679,20 +1812,62 @@ impl Made {
 /// of split records. A shader's files follow the size of its record, so the rest of a game is told by the shaders it has (a partial library, a paused build), `at least` being 10 % under
 /// that; with none, by the range other games gave. `unique`: the share of the files' bytes the library keeps, `(at least, likely)`. `cache`: what the cache takes per byte of files.
 fn space_need(made: &Made, left: u64, unique: (f64, f64), cache: f64) -> (u64, u64) {
-    let need = |per_code: f64, unique: f64| {
-        let rest = left as f64 * per_code;
-        (made.files as f64 + rest) * unique + rest * cache
+    let need = |per_code: f64, unique: f64, cached_per_code: f64| {
+        (made.files as f64 + left as f64 * per_code) * unique
+            + left as f64 * cached_per_code * cache
     };
     let (least, likely) = if made.measured() {
         let per_code = made.files as f64 / made.code as f64;
-        (0.9 * need(per_code, unique.0), need(per_code, unique.1))
-    } else {
         (
-            need(LIBRARY_PER_CODE.0, unique.0),
-            need(LIBRARY_PER_CODE.1, unique.1),
+            0.9 * need(per_code, unique.0, per_code),
+            need(per_code, unique.1, per_code),
+        )
+    } else {
+        // a raw cache takes every file, the ones the library will share included
+        let cached = if cache == 1.0 {
+            FILES_PER_CODE
+        } else {
+            LIBRARY_PER_CODE.1
+        };
+        (
+            need(LIBRARY_PER_CODE.0, unique.0, LIBRARY_PER_CODE.0),
+            need(LIBRARY_PER_CODE.1, unique.1, cached),
         )
     };
     (least as u64, likely as u64)
+}
+
+/// `space_need` for a build whose cache takes `cache` per byte of files, unless its records can be compressed (`packed`: what they would then take) and it does not fit as it is: raw
+/// records cost less time, so they stay while there is room, purgeable space not counted (`have`: `unpurged`). `(at least, likely, compress)`
+fn space_plan(
+    made: &Made,
+    left: u64,
+    unique: (f64, f64),
+    cache: f64,
+    packed: Option<f64>,
+    have: u64,
+) -> (u64, u64, bool) {
+    let (least, likely) = space_need(made, left, unique, cache);
+    match packed {
+        Some(packed) if have < likely => {
+            let (least, likely) = space_need(made, left, unique, packed);
+            (least, likely, true)
+        }
+        _ => (least, likely, false),
+    }
+}
+
+/// `have` without the purgeable space in it (`free_space_strict`; `have` when that cannot be read)
+fn unpurged(o: &BuildOptions, dir: &Path, have: u64) -> u64 {
+    o.free_space_strict
+        .and_then(|free| u64::try_from(free(dir)).ok())
+        .map_or(have, |strict| strict.min(have))
+}
+
+/// Whether what is left of the build no longer fits with raw records: its library (every file, the finished shaders' too) and the records still to append, both told by the sizes of
+/// the finished shaders. `false` while too few are finished to say
+fn raw_records_outgrow(made: &Made, left: u64, have: u64) -> bool {
+    made.measured() && have < space_need(made, left, (1.0, 1.0), 1.0).1
 }
 
 /// The share of the files' bytes left when each shader's identical files are stored once, over a few hundred shaders spread over `made`. Files shared between shaders are not counted (they save
@@ -1725,8 +1900,10 @@ fn unique_share(made: &[&Arc<Stored>]) -> f64 {
 fn failed_build_hint(store: &Store, disk_full: bool) -> String {
     let reuse = if store.cache_full.load(Ordering::Relaxed) {
         "The shader cache filled up earlier in this build, so only the shaders cached before that will be reused"
-    } else {
+    } else if disk_full {
         "The shaders compiled so far are in the shader cache, and a build again takes them from there"
+    } else {
+        "The shaders compiled so far are in the shader cache (kept while it stays within its size limit)"
     };
     let action = if disk_full {
         "free space on the drive and build again"
@@ -1909,6 +2086,14 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     copy_tree(&src, &gdir).map_err(|e| format!("copy of the profile {}: {e}", src.display()))?;
     let game = Game::load(&gdir)?;
     let inputs = game.inputs_digest();
+    let first_sample_drop = crate::first_sample::wanted(&game).unwrap_or_else(|| {
+        log(&format!(
+            "{}/game.tsv: {} takes keep or drop; keep",
+            o.game_id,
+            crate::first_sample::KEY
+        ));
+        false
+    });
     let map = ShaderMap::load(&game.table("shader_map.tsv"))?;
     let facts_path = game.table("shader_facts.tsv");
     if !facts_path.exists() {
@@ -1987,7 +2172,8 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     let (mut tools_fp, cross_version) = tools_fingerprint(&counting);
     let mut rt_tools_fp = tools_fp.clone();
     if o.minify_msl {
-        tools_fp.push_str("\0minify=1");
+        // 2: 1 left the `template<...>` clause of a removed helper behind, and what it wrote does not compile
+        tools_fp.push_str("\0minify=2");
     }
     if o.lazy_variants {
         tools_fp.push_str("\0lazy_var=1");
@@ -2083,14 +2269,11 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     };
 
     // ---- digests ---------------------------------------------------------------------------------------------------------------------
-    let mesh_vs_keys: HashSet<String> = if o.air_emit {
-        game.mesh_pairs(Some(&o.pkg_dir))
-            .into_iter()
-            .map(|(vk, _)| vk)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut mesh_vs_keys: HashSet<String> = game
+        .mesh_pairs(Some(&o.pkg_dir))
+        .into_iter()
+        .map(|(vk, _)| vk)
+        .collect();
     let t_dig = Instant::now();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(nj)
@@ -2098,7 +2281,8 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         .build()
         .map_err(|e| e.to_string())?;
     // a shader's digest, and its record's size in the split (what `space_need` estimates from)
-    let plain = |k: &str| -> Result<(String, u64), String> {
+    let air_opt = o.air_emit.then(air_opt::wanted);
+    let plain = |k: &str, keep_vs: bool| -> Result<(String, u64, pvmesh::Kind), String> {
         if stop_asked(env, o) {
             return Err("cancelled".into()); // one read of the process-wide byte per shader: the 22,000 digests are a long loop too
         }
@@ -2112,22 +2296,71 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             facts.get(k).map(|v| (k, v)),
             pairs.get(k),
             bf_want.contains(k),
-            mesh_vs_keys.contains(k),
+            keep_vs,
         );
-        Ok((digest, rec.len() as u64))
+        let kind = pvmesh::kind_of(&rec);
+        let digest = if kind == pvmesh::Kind::PerVertexPixel && !o.pv_fallback {
+            pair_keyed(&digest, &["no_pv_prim".to_string()]) // its entry has no `_bpv`
+        } else {
+            digest
+        };
+        let digest = match air_opt {
+            Some(opt) => opt.key(digest, kind, &rec),
+            None => digest,
+        };
+        Ok((digest, rec.len() as u64, kind))
     };
-    let plain_digests: Vec<Result<(String, u64), String>> =
-        pool.install(|| keys.par_iter().map(|k| plain(k)).collect());
+    let mut plain_digests: Vec<Result<(String, u64, pvmesh::Kind), String>> = pool.install(|| {
+        keys.par_iter()
+            .map(|k| plain(k, mesh_vs_keys.contains(k)))
+            .collect()
+    });
+    // A game with an LDTRAM pixel shader, on a GPU before Apple10: a mesh library is composed from every vertex shader's own source too, once the shaders are finished
+    let mut pvm_vs: HashSet<String> = HashSet::new();
+    let mut pvm_ms: Vec<String> = Vec::new(); // its native mesh shaders: their `_b.metal` is always their own source
+    if o.pv_fallback
+        && (!o.live_pv_locs.is_empty()
+            || plain_digests
+                .iter()
+                .any(|r| matches!(r, Ok((_, _, pvmesh::Kind::PerVertexPixel)))))
+    {
+        pool.install(|| {
+            keys.par_iter()
+                .zip(plain_digests.par_iter_mut())
+                .filter(|(k, r)| {
+                    matches!(r, Ok((_, _, pvmesh::Kind::Vertex))) && !mesh_vs_keys.contains(*k)
+                })
+                .for_each(|(k, r)| *r = plain(k, true))
+        });
+        pvm_vs = keys
+            .iter()
+            .zip(&plain_digests)
+            .filter(|(_, r)| matches!(r, Ok((_, _, pvmesh::Kind::Vertex))))
+            .map(|(k, _)| k.clone())
+            .collect();
+        pvm_ms = keys
+            .iter()
+            .zip(&plain_digests)
+            .filter(|(_, r)| matches!(r, Ok((_, _, pvmesh::Kind::Mesh))))
+            .map(|(k, _)| k.clone())
+            .collect();
+    }
     if stop_asked(env, o) {
         log(
             "[stop] the shader build was asked to stop while the digests were made: nothing was translated yet",
         );
         return Err(stopped_build(o, &store, &tmp));
     }
+    let pv_pixel_keys: Vec<String> = keys
+        .iter()
+        .zip(&plain_digests)
+        .filter(|(_, r)| matches!(r, Ok((_, _, pvmesh::Kind::PerVertexPixel))))
+        .map(|(k, _)| k.clone())
+        .collect();
     let mut digests: HashMap<String, String> = HashMap::with_capacity(keys.len());
     let mut code_sizes: Vec<u64> = Vec::with_capacity(keys.len());
     for (k, d) in keys.iter().zip(plain_digests) {
-        let (digest, code) = d?;
+        let (digest, code, _) = d?;
         digests.insert(k.clone(), digest);
         code_sizes.push(code);
     }
@@ -2137,7 +2370,17 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             for p in ps {
                 pd.push(match digests.get(p) {
                     Some(d) => d.clone(),
-                    None if map.loc.contains_key(p) => plain(p)?.0, // a paired pixel shader that is not built this time
+                    None if map.loc.contains_key(p) => plain(p, mesh_vs_keys.contains(p))?.0, // a paired pixel shader that is not built this time
+                    None if p == crate::live::LIVE_COVER_KEY && !o.live_cover_locs.is_empty() => {
+                        format!(
+                            "cover:{}",
+                            o.live_cover_locs
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    }
                     None => "missing".to_string(),
                 });
             }
@@ -2145,6 +2388,15 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             digests.insert(k.clone(), d);
         }
     }
+    if o.air_emit {
+        for k in &o.air_refused {
+            if let Some(d) = digests.get_mut(k) {
+                *d = pair_keyed(d, &["air_refused".to_string()]); // after the pairs: a paired vertex shader does not change with its pixel shader's file type
+            }
+        }
+    }
+    mesh_vs_keys.extend(pvm_vs.iter().cloned()); // from here on: the vertex shaders whose own source a later step composes from
+    pvm_vs.extend(pvm_ms);
     let digest_s = t_dig.elapsed().as_secs_f64();
 
     // ---- the cache -------------------------------------------------------------------------------------------------------------------
@@ -2168,7 +2420,14 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         return Err(stopped_build(o, &store, &tmp));
     }
     let tables_wanted = o.tables && o.keys.is_none() && !is_partial;
-    let (stored, locs_map, hits) = collect_cache_hits(&keys, looked, tables_wanted, &mesh_vs_keys);
+    let (stored, mut locs_map, hits) =
+        collect_cache_hits(&keys, looked, tables_wanted, &mesh_vs_keys);
+    if !o.live_cover_locs.is_empty() {
+        locs_map.insert(
+            crate::live::LIVE_COVER_KEY.to_string(),
+            o.live_cover_locs.clone(),
+        );
+    }
     progress.step("cache check", keys.len(), keys.len(), true);
     let hit_set: BTreeSet<&String> = hits.iter().collect();
     let misses: Vec<String> = keys
@@ -2176,6 +2435,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         .filter(|k| !hit_set.contains(k))
         .cloned()
         .collect();
+    let mut raw_records = false;
     if let Some(have) = o
         .free_space
         .map(|free| free(&out_dir))
@@ -2204,8 +2464,23 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         } else {
             1.0
         };
-        let (least, likely) = space_need(&made, left, unique, cache);
+        // a cache that is not kept takes its records raw, at the files' size: compressed for this build if that is what it takes to fit
+        let packed = store.writes_raw_records().then_some(if o.air_emit {
+            RECORDS_PACKED_AIR
+        } else {
+            CACHE_PACKED
+        });
+        let strict = unpurged(o, &out_dir, have);
+        let (least, likely, compress) = space_plan(&made, left, unique, cache, packed, strict);
+        raw_records = packed.is_some() && !compress;
         let gb = |n: u64| n as f64 / (1u64 << 30) as f64;
+        if compress {
+            store.compress_pack();
+            log(&format!(
+                "shader cache: {:.1} GB free is short for this build: its entries are compressed, which takes longer and less space",
+                gb(strict)
+            ));
+        }
         log(&format!(
             "shader build: about {:.1} GB to write ({} shaders to translate of {}), {:.1} GB free",
             gb(likely),
@@ -2287,9 +2562,15 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         xlate_dedup_hits: AtomicUsize::new(0),
         struct_sources: Mutex::new(StructDedupCache::new()),
         struct_dedup_hits: AtomicUsize::new(0),
+        first_sample_drop,
+        first_sample_dropped: AtomicUsize::new(0),
         fp16_relaxed: AtomicUsize::new(0),
         groups: Groups::default(),
         shared: AtomicUsize::new(0),
+        raw_records: AtomicBool::new(raw_records),
+        keys: &keys,
+        code_sizes: &code_sizes,
+        hit: hits.len(),
     };
 
     // ---- translate and finish --------------------------------------------------------------------------------------------------------
@@ -2516,7 +2797,12 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
             "[RED] {n} finished shader(s) could not be written ({why}): is the drive full? {}",
             failed_build_hint(
                 &store,
-                why.contains("No space left") || why.contains("Disk quota")
+                why.contains("No space left")
+                    || why.contains("Disk quota")
+                    || why.contains("os error 28")
+                    || why.contains("os error 69")
+                    || why.contains("StorageFull")
+                    || why.contains("QuotaExceeded")
             )
         ));
     }
@@ -2538,14 +2824,41 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         &|l| log(l),
     );
     log(&mesh_stats.line());
+    // `pvm_finish`: the vertex shaders as mesh shaders for the GPUs before Apple10, in a game with LDTRAM pixel shaders (dmsh_build.py, `_bm`)
+    let pvm = build_pvm_libs(
+        &shared.stored.lock().unwrap(),
+        &pairs,
+        &pvm_vs,
+        &o.live_pv_locs,
+        &mesh_dir,
+        &pool,
+        &|l| log(l),
+    );
+    if let Some(l) = pvm.line() {
+        log(&l);
+    }
 
     // ---- tables, stamp, library ------------------------------------------------------------------------------------------------------
     let t_lib = Instant::now();
     let stored = shared.stored.into_inner().unwrap();
+    let has_apple10_only_pv = !o.pv_fallback
+        && pv_pixel_keys.iter().any(|k| {
+            !stored.get(k).is_some_and(|st| {
+                let bpv_m = format!("{k}_bpv.metal");
+                let bpv_l = format!("{k}_bpv.metallib");
+                st.files.iter().any(|(n, _, _)| n == &bpv_m || n == &bpv_l)
+            })
+        });
+    let apple10_marker = game.table("apple10_only.tsv");
+    if has_apple10_only_pv {
+        let _ = write_atomic(&apple10_marker, b"apple10_only\t1\n");
+    } else {
+        let _ = std::fs::remove_file(&apple10_marker);
+    }
     let mut entries: Vec<(&String, &Arc<Stored>)> = stored.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut files: Vec<(String, Source)> = Vec::new();
-    let precomputed_origins = if rt_digests.is_empty() {
+    let mut precomputed_origins = if rt_digests.is_empty() {
         collect_precomputed_origins(&entries, shared.digests)
     } else {
         let mut all_digests = shared.digests.clone();
@@ -2553,9 +2866,20 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         collect_precomputed_origins(&entries, &all_digests)
     };
     let mut total_names = 0usize;
-    for (_, st) in &entries {
+    for (key, st) in &entries {
+        if pvm.reflections.contains_key(*key) {
+            // its reflection in the library is not the entry's: a later build must not take the entry back from there
+            for (n, _, _) in &st.files {
+                precomputed_origins.remove(n);
+            }
+        }
         for (n, off, len) in &st.files {
             if n.ends_with(".meshsrc") {
+                continue;
+            }
+            if let Some(json) = pvm.reflections.get(*key).filter(|_| n.ends_with("_b.json")) {
+                files.push((n.clone(), Source::Bytes(json.clone())));
+                total_names += 1;
                 continue;
             }
             let (path, off, len) = (st.path.clone(), *off, *len);
@@ -2577,6 +2901,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     }
     let _ = total_names;
     files.extend(mesh_files);
+    files.extend(pvm.files);
     if !rt_built.is_empty() && rt_built.iter().any(|(k, _)| k != rt_compile::KEY) {
         let index = rt_compile::index_document(&rt_built, &o.chain);
         let index_bytes = dumps(&index, &Opts::INDENT1).into_bytes();
@@ -2644,8 +2969,8 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     // files, the mesh outputs and this build's two tables go) and stops with one red line that says what to do
     let (size, nfiles) = if o.dedup_extents {
         let (sz, nf, saved) =
-            write_image_dedup_with_origins(files, &img, Some(&precomputed_origins)).map_err(
-                |e| {
+            write_image_dedup_with_origins(files, &img, Some(&precomputed_origins), o.lib_pack)
+                .map_err(|e| {
                     let tables: Vec<PathBuf> = if tables_wanted {
                         vec![game.table("c1_full.tsv"), game.table("cb_extent.tsv")]
                     } else {
@@ -2657,8 +2982,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
                         img.display(),
                         failed_build_hint(&store, crate::cache::is_disk_full(&e))
                     )
-                },
-            )?;
+                })?;
         if saved > 0 {
             log(&format!(
                 "library dedup: shared identical extents saved {:.1} MiB",
@@ -2667,22 +2991,26 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         }
         (sz, nf)
     } else {
-        write_image_with_origins(files, &img, Some(&precomputed_origins)).map_err(|e| {
-            let tables: Vec<PathBuf> = if tables_wanted {
-                vec![game.table("c1_full.tsv"), game.table("cb_extent.tsv")]
-            } else {
-                Vec::new()
-            };
-            clean_failed_build(o, &store, &tmp, Some(&mesh_dir), &tables);
-            format!(
-                "[RED] could not write {}: {e}. {}",
-                img.display(),
-                failed_build_hint(&store, crate::cache::is_disk_full(&e))
-            )
-        })?
+        write_image_with_origins(files, &img, Some(&precomputed_origins), o.lib_pack).map_err(
+            |e| {
+                let tables: Vec<PathBuf> = if tables_wanted {
+                    vec![game.table("c1_full.tsv"), game.table("cb_extent.tsv")]
+                } else {
+                    Vec::new()
+                };
+                clean_failed_build(o, &store, &tmp, Some(&mesh_dir), &tables);
+                format!(
+                    "[RED] could not write {}: {e}. {}",
+                    img.display(),
+                    failed_build_hint(&store, crate::cache::is_disk_full(&e))
+                )
+            },
+        )?
     };
     drop(pin_guard);
-    store.compact_pack_if_over_limit();
+    if !o.discard_cache {
+        store.compact_pack_if_over_limit();
+    }
     let library_s = t_lib.elapsed().as_secs_f64();
     log(&format!(
         "{}: {nfiles} files, {size} bytes, {:.0} s",
@@ -2736,6 +3064,13 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         log(&format!(
             "fp16 relax: {} pixel shader source(s) relaxed",
             shared.fp16_relaxed.load(Ordering::Relaxed)
+        ));
+    }
+    if shared.first_sample_drop {
+        log(&format!(
+            "first-sample discard ({} drop): gone from {} pixel shader(s)",
+            crate::first_sample::KEY,
+            shared.first_sample_dropped.load(Ordering::Relaxed)
         ));
     }
     if o.struct_dedup {
@@ -2906,11 +3241,6 @@ fn air_ineligible_reason(
                 b"simdgroup_multiply_accumulate",
                 "msl:simdgroup_multiply_accumulate",
             ),
-            // A pixel shader reading per-vertex inputs (post.rs per_vertex, `dm_pvN_V`): see is_air_eligible
-            (b"vertex_value<", "msl:vertex_value"),
-            (b"dm_pv", "msl:dm_pv"),
-            // Metal 4 discard_unify workaround (blend.rs): AIR path does not apply MSL-level discard unification
-            (b"dm_disc", "msl:dm_disc"),
         ];
         for &(pat, label) in MSL_PATTERNS {
             // a hull kernel's [[buffer(25)]] / [[buffer(27)]] are the engine's capture records and patch outputs
@@ -2976,14 +3306,19 @@ fn air_ineligible_reason(
                     stage == "ps"
                 }
                 "entry_early" => stage == "ps" && is_str(v, "main0_early"),
+                // the attributes read per vertex (TranslateOptions::per_vertex), and whether there is a `<key>_bpv`
+                "per_vertex" | "per_vertex_lib" => stage == "ps",
                 "entry_u" => stage == "ps" && entry_u_side,
                 // post.rs viewport_mask: an MSL rewrite of the viewport index output
                 "viewport_mask" => v.as_bool() == Some(false),
                 // first_store: the host writes these words before the dispatch, the shader no longer stores them. Since 100a5f2 the translator takes the
                 // stores out (FirstStoreHoist) before the SPIR-V the AIR emitter reads, but that path was never checked on a device: such shaders keep the source
                 "first_store" => v.as_array().is_some_and(|a| a.is_empty()),
-                // post.rs tg_spill: threadgroup spill rewrite exists only in the MSL; loop_sites is lowered in AIR for cs
-                "tg_spill" => v.as_u64() == Some(0),
+                // shared memory past Metal's 32 KiB, in the host's dm_tg (cs.rs tg_spill): TranslateOptions::tg_spill; loop_sites is lowered in AIR for cs
+                "tg_spill" => {
+                    v.as_u64() == Some(0)
+                        || (stage == "cs" && v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()))
+                }
                 "loop_sites" => {
                     v.as_array().is_some_and(|a| a.is_empty()) || (stage == "cs" && v.is_array())
                 }
@@ -3298,8 +3633,13 @@ fn try_emit_air_direct(
         vs_layer_from: None,
         emit_vs_discard: false,
         enable_loop_guard: plan.flags.enable_loop_guard,
+        tg_spill: 0,
         enable_zsnap: false,
         enable_atomic_fadd: false,
+        discard_late: false,
+        discard_unify: None,
+        per_vertex: false,
+        typed_entry: None,
         flip_vert_y: false,
         fixup_clipspace: false,
         use_opname_for_user_attr: false,
@@ -3325,6 +3665,12 @@ fn try_emit_air_direct(
             enable_metalwa: false,
             enable_zsnap: false,
             enable_atomic_fadd: false,
+            discard_late: false,
+            discard_unify: None,
+            per_vertex: false,
+            // the direct plan leaves a shader whose early tests the build decides to the Metal path: here the SPIR-V says it
+            early_logic: false,
+            early_typed: false,
             expected_argbuf0_slots: plan.flags.expected_argbuf0_slots,
             argbuf0_layout: Some(layout),
         };
@@ -3394,6 +3740,30 @@ fn try_emit_air_for_shader(
     vs_pad_locs: &[u32],
     refl: Option<&Value>,
     outputs: &mut [(String, Vec<u8>)],
+    side_fallbacks: Option<&mut Vec<String>>,
+) -> Result<(), String> {
+    try_emit_air_on(
+        air_opt::wanted(),
+        key,
+        stage,
+        spv,
+        vs_pad_locs,
+        refl,
+        outputs,
+        side_fallbacks,
+    )
+}
+
+/// `opt`: which families the emitter may take (`air_opt::wanted`)
+#[allow(clippy::too_many_arguments)]
+fn try_emit_air_on(
+    opt: AirOpt,
+    key: &str,
+    stage: &str,
+    spv: &[u8],
+    vs_pad_locs: &[u32],
+    refl: Option<&Value>,
+    outputs: &mut [(String, Vec<u8>)],
     mut side_fallbacks: Option<&mut Vec<String>>,
 ) -> Result<(), String> {
     if !matches!(stage, "vs" | "ps" | "cs" | "hs" | "ds") {
@@ -3421,10 +3791,16 @@ fn try_emit_air_for_shader(
     let early_fragment_tests = stage == "ps"
         && !emit_ps_early_variant
         && memchr::memmem::find(metal_bytes, b"[[early_fragment_tests]]").is_some();
-    // a pixel shader with per-vertex inputs (post.rs per_vertex, `dm_pvN_V`): see is_air_eligible
-    if stage == "ps" && spv_names_with_prefix(spv, b"dm_pv") {
+    // 64-bit atomics on an image (post.rs, atomic.rs): no other text has a texture of `ulong`
+    if !opt.wide_atomics && memchr::memmem::find(metal_bytes, b"<ulong, access::").is_some() {
+        return Err("opt:wide_atomics".into());
+    }
+    // a pixel shader with per-vertex inputs (post.rs per_vertex, `dm_pvN_V`): Metal 4's vertex_value, in an AIR 2.8 library, which a system before 26 refuses
+    let per_vertex = memchr::memmem::find(metal_bytes, b"vertex_value<").is_some();
+    if per_vertex != (stage == "ps" && spv_names_with_prefix(spv, b"dm_pv")) {
         return Err("spv:dm_pv".into());
     }
+    let min_major = if per_vertex { 26 } else { 18 };
     let Ok(ArgbufInfo {
         border: enable_border_emu,
         slots: expected_argbuf0_slots,
@@ -3464,11 +3840,28 @@ fn try_emit_air_for_shader(
             .and_then(|r| r.get("loop_sites"))
             .and_then(|v| v.as_array())
             .is_some_and(|a| !a.is_empty());
+    let tg_spill = refl
+        .and_then(|r| r.get("tg_spill"))
+        .and_then(|v| v.as_u64())
+        .filter(|_| stage == "cs")
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
     let enable_zsnap = stage == "ps" && memchr::memmem::find(metal_bytes, b"dm_zsnap").is_some();
     let enable_atomic_fadd = memchr::memmem::find(metal_bytes, b"dm_atomic_add_f32").is_some();
+    let discard_late = stage == "ps" && memchr::memmem::find(metal_bytes, b"dm_late").is_some();
+    // Metal 4 / AGX discard_unify (#1723 / #4115 / #4513, blend.rs): the translator makes the same change of the shader's flow, and is held to the text's shape
+    let discard_unify = if memchr::memmem::find(metal_bytes, b"dm_disc").is_some() {
+        let shape = std::str::from_utf8(metal_bytes)
+            .ok()
+            .and_then(ibuilder_air::discard_shape)
+            .filter(|_| stage == "ps");
+        Some(shape.ok_or("msl:dm_disc")?)
+    } else {
+        None
+    };
     let opts = ibuilder_air::TranslateOptions {
         platform: ibuilder_air::TargetPlatform::IOS,
-        min_major: 18,
+        min_major,
         min_minor: 0,
         entry_name: "main0".into(),
         binding_mode: ibuilder_air::BindingMode::ArgumentBuffer,
@@ -3490,12 +3883,24 @@ fn try_emit_air_for_shader(
         vs_layer_from,
         emit_vs_discard,
         enable_loop_guard,
+        tg_spill,
         enable_zsnap,
         enable_atomic_fadd,
+        discard_late,
+        discard_unify: discard_unify.clone(),
+        per_vertex,
+        typed_entry: None,
         flip_vert_y: false,
         fixup_clipspace: false,
         use_opname_for_user_attr: false,
     };
+    if let (true, Some(why)) = (per_vertex, opt.vertex_value) {
+        // `_b` keeps its text; `_bpv` is a library of iOS 18 as any other
+        if let Some(r) = refl {
+            try_emit_air_bpv(key, spv, r, opts, outputs, side_fallbacks);
+        }
+        return Err(why.into());
+    }
     match ibuilder_air::translate_spirv(spv, &opts) {
         Ok(metallib) => {
             outputs[idx] = (format!("{key}_b.metallib"), metallib);
@@ -3540,15 +3945,63 @@ fn try_emit_air_for_shader(
                     has_metalwa,
                     enable_zsnap,
                     enable_atomic_fadd,
+                    discard_late,
+                    discard_unify.as_deref(),
+                    per_vertex,
                     expected_argbuf0_slots,
                     argbuf0_layout.as_deref(),
                     outputs,
-                    side_fallbacks,
+                    side_fallbacks.as_deref_mut(),
                 );
+                if per_vertex {
+                    try_emit_air_bpv(key, spv, r, opts, outputs, side_fallbacks);
+                }
             }
             Ok(())
         }
         Err(e) => Err(bucket_air_err(&e.to_string())),
+    }
+}
+
+/// `<key>_bpv`, the pixel shader with per-vertex inputs as a GPU before Apple10 draws it: the same module with its flat inputs (a mesh function gives them), so `opts` without
+/// `per_vertex`, and `main0_u` in the same library.
+fn try_emit_air_bpv(
+    key: &str,
+    spv: &[u8],
+    refl: &Value,
+    opts: ibuilder_air::TranslateOptions,
+    outputs: &mut [(String, Vec<u8>)],
+    side_fallbacks: Option<&mut Vec<String>>,
+) {
+    let name = format!("{key}_bpv.metal");
+    let Some(idx) = outputs.iter().position(|(n, _)| *n == name) else {
+        return;
+    };
+    let text = &outputs[idx].1;
+    let flag = |k: &str| refl.get(k).and_then(|v| v.as_bool()) == Some(true);
+    let typed_entry =
+        memchr::memmem::find(text, b" main0_u(")
+            .is_some()
+            .then(|| ibuilder_air::TypedEntry {
+                alpha: flag("entry_u_alpha"),
+                logic: flag("entry_u_logic"),
+                dual: flag("entry_u_dual"),
+                depth: flag("entry_u_depth"),
+                early: msl_entry_is_early(text, "main0_u"),
+            });
+    let opts = ibuilder_air::TranslateOptions {
+        min_major: 18,
+        per_vertex: false,
+        typed_entry,
+        ..opts
+    };
+    match ibuilder_air::translate_spirv(spv, &opts) {
+        Ok(metallib) => outputs[idx] = (format!("{key}_bpv.metallib"), metallib),
+        Err(e) => {
+            if let Some(sf) = side_fallbacks {
+                sf.push(format!("side_bpv:{}", bucket_air_err(&e)));
+            }
+        }
     }
 }
 
@@ -3642,6 +4095,18 @@ fn try_emit_air_vs_side(
     }
 }
 
+/// Whether the fragment function `name` of the Metal source `msl` runs its depth tests first (`[[early_fragment_tests]]` before its declaration). A side library's entry points
+/// take it from `main0` or leave it out (`main0_a`, a `main0_u` with an alpha test), so each one's own text says it
+fn msl_entry_is_early(msl: &[u8], name: &str) -> bool {
+    let call = format!(" {name}(");
+    memchr::memmem::find_iter(msl, call.as_bytes()).any(|at| {
+        let start = memchr::memrchr(b'\n', &msl[..at]).map_or(0, |n| n + 1);
+        let head = &msl[start..at];
+        memchr::memmem::find(head, b"fragment ").is_some()
+            && memchr::memmem::find(head, b"[[early_fragment_tests]]").is_some()
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // the shader's per-library options, as try_emit_air_for_shader resolved them
 fn try_emit_air_ps_side(
     key: &str,
@@ -3652,6 +4117,9 @@ fn try_emit_air_ps_side(
     enable_metalwa: bool,
     enable_zsnap: bool,
     enable_atomic_fadd: bool,
+    discard_late: bool,
+    discard_unify: Option<&str>,
+    per_vertex: bool,
     expected_argbuf0_slots: Option<u32>,
     argbuf0_layout: Option<&[ibuilder_air::ArgSlot]>,
     outputs: &mut [(String, Vec<u8>)],
@@ -3673,7 +4141,7 @@ fn try_emit_air_ps_side(
         if emit_alpha || emit_logic || emit_typed {
             let bx_opts = ibuilder_air::PsBxOptions {
                 platform: ibuilder_air::TargetPlatform::IOS,
-                min_major: 18,
+                min_major: if per_vertex { 26 } else { 18 },
                 min_minor: 0,
                 enable_border_emu,
                 enable_blend_zero,
@@ -3689,6 +4157,11 @@ fn try_emit_air_ps_side(
                 enable_metalwa,
                 enable_zsnap,
                 enable_atomic_fadd,
+                discard_late,
+                discard_unify: discard_unify.map(str::to_string),
+                per_vertex,
+                early_logic: msl_entry_is_early(&outputs[bx_idx].1, "main0_l"),
+                early_typed: msl_entry_is_early(&outputs[bx_idx].1, "main0_u"),
             };
             match ibuilder_air::translate_ps_bx(spv, &bx_opts) {
                 Ok(metallib) => outputs[bx_idx] = (format!("{key}_bx.metallib"), metallib),
@@ -3785,7 +4258,7 @@ fn try_emit_air_ps_side(
         if calls_ok && !fo_colors.is_empty() {
             let bf_opts = ibuilder_air::PsBfOptions {
                 platform: ibuilder_air::TargetPlatform::IOS,
-                min_major: 18,
+                min_major: if per_vertex { 26 } else { 18 },
                 min_minor: 0,
                 enable_border_emu,
                 enable_blend_zero,
@@ -3796,6 +4269,10 @@ fn try_emit_air_ps_side(
                 enable_metalwa,
                 enable_zsnap,
                 enable_atomic_fadd,
+                discard_late,
+                discard_unify: discard_unify.map(str::to_string),
+                per_vertex,
+                early_fragment_tests: msl_entry_is_early(&outputs[bf_idx].1, "main0_f"),
             };
             match ibuilder_air::translate_ps_bf(spv, &bf_opts) {
                 Ok(metallib) => outputs[bf_idx] = (format!("{key}_bf.metallib"), metallib),
@@ -4148,13 +4625,25 @@ mod order_tests {
             None,
             &mesh_vs
         ));
-        assert!(!is_air_eligible(
-            "cs_spill",
-            &json!({"stage": "cs"}),
-            Some(&json!({"tg_spill": 64})),
-            None,
-            &mesh_vs
-        ));
+        // tg_spill is an option of the AIR path, for a compute shader and a count the option holds
+        for (stage, n, ok) in [
+            ("cs", json!(33792), true),
+            ("ps", json!(33792), false),
+            ("cs", json!(1u64 << 32), false),
+            ("cs", json!("33792"), false),
+        ] {
+            assert_eq!(
+                is_air_eligible(
+                    "cs_spill",
+                    &json!({"stage": stage}),
+                    Some(&json!({"tg_spill": n})),
+                    None,
+                    &mesh_vs
+                ),
+                ok,
+                "{stage} {n}"
+            );
+        }
         assert!(is_air_eligible(
             "ps_pool",
             &json!({"stage": "ps"}),
@@ -4208,7 +4697,7 @@ mod order_tests {
             (
                 "cs_tg_fence",
                 "cs",
-                b"// dmsh_tg_fence\natomic_thread_fence(mem_flags::mem_threadgroup);" as &[u8],
+                b"// dmsh_tg_fence\natomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup);" as &[u8],
             ),
             (
                 "cs_max_threads",
@@ -4522,6 +5011,107 @@ mod order_tests {
         }
     }
 
+    /// A pixel killer that writes memory of its own runs its depth tests first: the build puts `[[early_fragment_tests]]` on `main0` in the Metal text (post.rs), and the side entry points
+    /// that take it there must have it in their metallib too, though the SPIR-V has no such execution mode
+    #[test]
+    fn side_libraries_keep_the_early_tests_of_their_metal_text() {
+        use serde_json::json;
+        let ins = |op: u32, a: &[u32]| [&[((a.len() as u32 + 1) << 16) | op], a].concat();
+        let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 16, 0];
+        for (op, a) in [
+            (17, &[1u32][..]),                // Shader
+            (14, &[0, 1]),                    // Logical GLSL450
+            (15, &[4, 1, 0x6E69_616D, 0, 7]), // Fragment "main"
+            (16, &[1, 7]),                    // OriginUpperLeft
+            (71, &[7, 30, 0]),                // Location 0
+            (19, &[2]),
+            (22, &[4, 32]),
+            (23, &[5, 4, 4]),
+            (32, &[6, 3, 5]),
+            (43, &[4, 8, 0x3F80_0000]),
+            (44, &[5, 9, 8, 8, 8, 8]),
+            (33, &[3, 2]),
+            (59, &[6, 7, 3]),
+            (54, &[2, 1, 0, 3]),
+            (248, &[10]),
+            (62, &[7, 9]),
+            (253, &[]),
+            (56, &[]),
+        ] {
+            w.extend(ins(op, a));
+        }
+        let spv: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let early = "[[early_fragment_tests]] ";
+        let logic = json!({"stage": "ps", "logic": {"entries": ["main0_l"]}});
+        let typed = json!({"stage": "ps", "entry_u": "main0_u", "entry_u_side": true});
+        let typed_alpha = json!({"stage": "ps", "entry_u": "main0_u", "entry_u_side": true, "entry_u_alpha": true});
+        let fetch = json!({"stage": "ps", "fetch": {"calls": [], "outputs": [{"color": 0}]}});
+        for (refl, lib, text, want) in [
+            (
+                &logic,
+                "bx",
+                format!("{early}fragment main0_out main0_l(main0_in in [[stage_in]])\n{{\n"),
+                true,
+            ),
+            (
+                &logic,
+                "bx",
+                "fragment main0_out main0_l(main0_in in [[stage_in]])\n{\n".into(),
+                false,
+            ),
+            (
+                &typed,
+                "bx",
+                format!("{early}fragment main0_out_u main0_u(main0_in in [[stage_in]])\n{{\n"),
+                true,
+            ),
+            // the text of main0 is not main0_u's: an alpha test keeps it from testing depth first
+            (
+                &typed_alpha,
+                "bx",
+                format!(
+                    "{early}fragment main0_out main0_l(int a)\n{{\n}}\nfragment main0_out_u main0_u(int a)\n{{\n"
+                ),
+                false,
+            ),
+            (
+                &fetch,
+                "bf",
+                format!("{early}fragment main0_out_f main0_f(int a)\n{{\n"),
+                true,
+            ),
+            (
+                &fetch,
+                "bf",
+                "fragment main0_out_f main0_f(int a)\n{\n".into(),
+                false,
+            ),
+        ] {
+            let mut outs = vec![(format!("k_{lib}.metal"), text.clone().into_bytes())];
+            let mut why = Vec::new();
+            try_emit_air_ps_side(
+                "k",
+                &spv,
+                refl,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                false,
+                None,
+                None,
+                &mut outs,
+                Some(&mut why),
+            );
+            assert_eq!(outs[0].0, format!("k_{lib}.metallib"), "{why:?}");
+            let has = memchr::memmem::find(&outs[0].1, b"early_fragment_tests").is_some();
+            assert_eq!(has, want, "{text}");
+        }
+    }
+
     /// SPIRV-Cross's MSL for OpArrayLength under finish/spv.rs `XC` (`--msl-argument-buffers`): the size comes from
     /// `spvBufferSizeConstants`, an argument-buffer member and a discrete `[[buffer(25)]]`. The reflection cannot name the
     /// member (kind "?", which the engine's nvn_refl.m refuses: it binds no size table) and the shader stays off AIR, so
@@ -4559,6 +5149,102 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         assert_eq!(kind("spvBufferSizeConstants").as_deref(), Some("?"));
     }
 
+    /// A pixel shader with per-vertex inputs: `_b` in AIR 2.8 for a system that takes it, its Metal text for an older one, and `_bpv` in the AIR of iOS 18
+    #[test]
+    fn per_vertex_inputs_are_translated_for_a_system_that_takes_them() {
+        let spv = include_bytes!("../../ibuilder-air/tests/fixtures/rules/pervertex.spv");
+        let msl = include_str!("../../ibuilder-air/tests/fixtures/rules/pervertex.metal");
+        let bpv = include_str!("../../ibuilder-air/tests/fixtures/rules/pervertex_bpv.metal");
+        let refl = serde_json::json!({
+            "bindings": [
+                {"msl_name": "fp_t0", "msl_type": "texture2d<float>", "arg_id": 0}, {"msl_name": "fp_t0Smplr", "msl_type": "sampler", "arg_id": 1},
+                {"msl_name": "fp_c1", "msl_type": "constant C*", "arg_id": 2}, {"msl_name": "fp_t0Smplr_w", "msl_type": "sampler", "arg_id": 3},
+                {"msl_name": "dm_border", "msl_type": "constant dm_border_t*", "arg_id": 4}
+            ],"per_vertex": [1, 3], "per_vertex_lib": true, "entry_u_alpha": true, "entry_u_logic": true, "entry_u_dual": true});
+        let files = |b: &str| {
+            vec![
+                ("k_b.json".to_string(), refl.to_string().into_bytes()),
+                ("k_b.metal".to_string(), b.as_bytes().to_vec()),
+                ("k_bpv.metal".to_string(), bpv.as_bytes().to_vec()),
+            ]
+        };
+        let names =
+            |o: &[(String, Vec<u8>)]| -> Vec<String> { o.iter().map(|x| x.0.clone()).collect() };
+        let on = AirOpt {
+            vertex_value: None,
+            wide_atomics: false,
+        };
+        let mut outs = files(msl);
+        let mut why = Vec::new();
+        try_emit_air_on(
+            on,
+            "k",
+            "ps",
+            spv,
+            &[],
+            Some(&refl),
+            &mut outs,
+            Some(&mut why),
+        )
+        .unwrap();
+        assert_eq!(
+            names(&outs),
+            ["k_b.json", "k_b.metallib", "k_bpv.metallib"],
+            "{why:?}"
+        );
+        let has = |b: &[u8], n: &[u8]| memchr::memmem::find(b, n).is_some();
+        assert!(
+            has(&outs[1].1, b"air.get_vertex_value") && !has(&outs[2].1, b"air.get_vertex_value")
+        );
+        assert!(has(&outs[2].1, b"main0_u"));
+
+        // off, or an older system: `_b` keeps its text, and `_bpv` is a library all the same
+        for why in ["opt:vertex_value", "os:vertex_value"] {
+            let off = AirOpt {
+                vertex_value: Some(why),
+                ..on
+            };
+            let mut outs = files(msl);
+            let e = try_emit_air_on(off, "k", "ps", spv, &[], Some(&refl), &mut outs, None);
+            assert_eq!(e.unwrap_err(), why);
+            assert_eq!(names(&outs), ["k_b.json", "k_b.metal", "k_bpv.metallib"]);
+            assert_eq!(outs[1].1, msl.as_bytes());
+        }
+        // a text and a SPIR-V that do not say the same
+        let mut outs = files(bpv);
+        let e = try_emit_air_on(on, "k", "ps", spv, &[], Some(&refl), &mut outs, None);
+        assert_eq!(e.unwrap_err(), "spv:dm_pv");
+    }
+
+    /// 64-bit atomics on an image follow the option, the other atomics do not
+    #[test]
+    fn wide_image_atomics_follow_the_option() {
+        const WIDE: (&[u8], &str) = (
+            include_bytes!("../../ibuilder-air/tests/fixtures/rules/tex_wide.spv"),
+            include_str!("../../ibuilder-air/tests/fixtures/rules/tex_wide.metal"),
+        );
+        const CAS: (&[u8], &str) = (
+            include_bytes!("../../ibuilder-air/tests/fixtures/rules/tex_cas.spv"),
+            include_str!("../../ibuilder-air/tests/fixtures/rules/tex_cas.metal"),
+        );
+        for (wide, spv, msl, name) in [
+            (false, WIDE.0, WIDE.1, "k_b.metal"),
+            (true, WIDE.0, WIDE.1, "k_b.metallib"),
+            (false, CAS.0, CAS.1, "k_b.metallib"),
+        ] {
+            let opt = AirOpt {
+                vertex_value: Some("opt:vertex_value"),
+                wide_atomics: wide,
+            };
+            let mut outs = vec![("k_b.metal".to_string(), msl.as_bytes().to_vec())];
+            let r = try_emit_air_on(opt, "k", "cs", spv, &[], None, &mut outs, None);
+            assert_eq!(outs[0].0, name, "{r:?}");
+            if name == "k_b.metal" {
+                assert_eq!(r.unwrap_err(), "opt:wide_atomics");
+            }
+        }
+    }
+
     #[test]
     fn air_keeps_msl_only_rewrites_on_the_msl() {
         use serde_json::json;
@@ -4593,7 +5279,6 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             &none
         ));
         for (k, v) in [
-            ("tg_spill", json!(16)),
             ("entry_layer", json!("main0_l")),
             ("layer_from", json!({"loc": 1, "comp": "x"})),
             ("tess", json!({})),
@@ -4649,22 +5334,17 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         ));
         assert!(!is_air_eligible("k", &vs, Some(&json!([])), None, &none));
 
-        // post.rs per_vertex: `vertex_value<float4> dm_pv1 [[user(locn1)]]` (fixtures/per_vertex.*.expect)
+        // post.rs per_vertex: `vertex_value<float4> dm_pv1 [[user(locn1)]]` (fixtures/per_vertex.*.expect) is translated, for the systems that take it
+        let vv = b"    vertex_value<float4> dm_pv1 [[user(locn1)]];";
+        assert!(is_air_eligible("k", &ps, None, Some(vv), &none));
         assert!(!is_air_eligible(
             "k",
-            &ps,
+            &vs,
+            Some(&json!({"per_vertex": [1]})),
             None,
-            Some(b"    vertex_value<float4> dm_pv1 [[user(locn1)]];"),
             &none
         ));
-        assert!(!is_air_eligible(
-            "k",
-            &ps,
-            None,
-            Some(b"float4 dm_pv2_0 [[user(locn70), flat]];"),
-            &none
-        ));
-        // and from the SPIR-V's names, whatever the MSL says
+        // its text and its SPIR-V have to say the same
         let ins = |op: u16, ops: &[u32]| -> Vec<u32> {
             let mut v = vec![((ops.len() as u32 + 1) << 16) | (op as u32)];
             v.extend_from_slice(ops);
@@ -4758,6 +5438,15 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             air_ineligible_reason("k", &ps, Some(&json!({"entry": "main0_early"})), None)
                 .as_deref(),
             Some("refl:entry")
+        );
+        // b8b5b5f32 (discard_late) and 3348825dc (discard_unify, simd_all too) are options of the AIR path
+        assert_eq!(
+            air_ineligible_reason("k", &ps, None, Some(b"bool dm_late = false;")).as_deref(),
+            None
+        );
+        assert_eq!(
+            air_ineligible_reason("k", &ps, None, Some(b"if (!simd_all(dm_disc))")).as_deref(),
+            None
         );
         assert_eq!(
             bucket_air_err("failed at 123 and 0xdeadbeef"),
@@ -5051,6 +5740,94 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         );
     }
 
+    /// The vertex shader's `_b.metal` may be the unit, which the composition cannot take (its buffers are used): its own source, `_b.meshsrc`, is composed from
+    #[test]
+    fn a_mesh_library_is_composed_from_the_vertex_shaders_own_source() {
+        // a vertex shader and a lean kernel that compose, from the differential cases of `ibuilder-shader`
+        let cases = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../ibuilder-shader/tests/data/tessmesh_cases.json"),
+        )
+        .unwrap();
+        let cases: Vec<serde_json::Value> = serde_json::from_slice(&cases).unwrap();
+        let (vs, gs, reads) = cases
+            .iter()
+            .filter(|c| c["step"] == "mesh_compose")
+            .find_map(|c| {
+                let (vs, gs) = (c["in"].as_str()?, c["args"]["gs"].as_str()?);
+                let reads: Vec<i64> = c["args"]["reads"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|x| x.as_i64())
+                    .collect();
+                ibuilder_shader::finish::mesh::compose(vs, gs, &reads).ok()?;
+                Some((vs, gs, reads))
+            })
+            .expect("a case that composes");
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder_meshsrc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("cache"), "test-chain", &dir.join("stage")).unwrap();
+        let meta = Meta {
+            c1: Vec::new(),
+            cb: None,
+            tables: true,
+            locs: Vec::new(),
+        };
+        let (vk, gk) = (
+            "aaaa1111aaaa1111".to_string(),
+            "bbbb2222bbbb2222".to_string(),
+        );
+        let unit = format!("{vs}\nstatic void dm_pull(constant int& lay [[buffer(16)]]) {{}}\n");
+        let st_v = Arc::new(
+            store
+                .commit(
+                    "d_vk",
+                    &meta,
+                    &[
+                        (format!("{vk}_b.metal"), unit.into_bytes()),
+                        (format!("{vk}_b.meshsrc"), vs.as_bytes().to_vec()),
+                    ],
+                    true,
+                )
+                .unwrap(),
+        );
+        let st_g = Arc::new(
+            store
+                .commit(
+                    "d_gk",
+                    &meta,
+                    &[
+                        (format!("{gk}_bl3.metal"), gs.as_bytes().to_vec()),
+                        (
+                            format!("{gk}_bl3.json"),
+                            serde_json::json!({"geometry": {"capture_reads": reads}})
+                                .to_string()
+                                .into_bytes(),
+                        ),
+                    ],
+                    true,
+                )
+                .unwrap(),
+        );
+        let stored: HashMap<String, Arc<Stored>> = [(vk.clone(), st_v), (gk.clone(), st_g)].into();
+        let pairs: BTreeSet<(String, String)> = [(vk, gk)].into();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (_, stats) = build_mesh_libs(
+            &stored,
+            &pairs,
+            &BTreeSet::new(),
+            &dir.join("mesh"),
+            &pool,
+            &|_| {},
+        );
+        assert_eq!(stats.built, 1, "{}", stats.line());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mesh_vs_emits_air_and_still_composes_mesh_library() {
         use serde_json::json;
@@ -5191,12 +5968,13 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         assert!(gib(least) > 8.0, "the fixed 8 GiB said nothing of it");
         // what shaders share between them is not in the 0.7: 30 GiB free are warned about, not refused (they were)
         assert!(gib(least) < 30.0, "{}", gib(least));
-        // its first build knew no shader of it: 11.35 GiB were written, and a phone that has them is not refused
+        // its first build knew no shader of it: 11.35 GiB were written, and a phone that has them is not refused. The likely size is well over (its libraries are
+        // light, 10.4 bytes per byte of split): better than under on the heavy games
         let none = Made::default();
         let (least, likely) =
             space_need(&none, (split * 27_046.0) as u64, (1.0, 1.0), CACHE_PACKED);
         assert!(
-            gib(least) < 11.35 && gib(likely) > 11.35 && gib(likely) < 14.0,
+            gib(least) < 11.35 && gib(likely) > 11.35 && gib(likely) < 17.5,
             "{} {}",
             gib(least),
             gib(likely)
@@ -5207,6 +5985,86 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         // a resumed build only adds what is left
         let (_, whole) = space_need(&made, 0, (1.0, 1.0), CACHE_PACKED);
         assert_eq!(whole, made.files);
+    }
+
+    #[test]
+    fn the_raw_estimate_is_near_what_hogwarts_legacy_wrote() {
+        // 2026-12-29, 65,047 shaders, cache not kept: "about 13.4 GB to write", that is 26 times 553 MB of split. The library took 8,615,535,052 bytes, and its files
+        // before the 3,279.0 MiB they share, which is what a raw cache holds, 12,053,815,756
+        let code = 553_400_000u64;
+        let wrote = (8_615_535_052u64 + 12_053_815_756) as f64;
+        let (_, likely) = space_need(&Made::default(), code, (LEAST_UNIQUE, 1.0), 1.0);
+        let off = likely as f64 / wrote;
+        assert!((0.9..1.15).contains(&off), "{off}");
+        // once its own shaders are there, too few say nothing, and enough say what the rest takes
+        let made = |n: usize| Made {
+            n,
+            code: code / 4,
+            files: 12_053_815_756 / 4,
+        };
+        let left = code - code / 4;
+        assert!(!raw_records_outgrow(&made(MEASURE_MIN - 1), left, 1));
+        assert!(raw_records_outgrow(
+            &made(MEASURE_MIN),
+            left,
+            wrote as u64 / 2
+        ));
+        assert!(!raw_records_outgrow(
+            &made(MEASURE_MIN),
+            left,
+            2 * wrote as u64
+        ));
+    }
+
+    #[test]
+    fn the_raw_estimate_is_not_under_what_the_measured_games_wrote() {
+        // (split bytes, library bytes, bytes of its files before they are shared: what a raw cache holds). 2026-12-29, the split of all but the first told by the
+        // estimate their build printed: HOGWARTS LEGACY, RESIDENT EVIL 4 GOLD, SUPER MARIO ODYSSEY, DARKSIDERS
+        for (code, library, files) in [
+            (553_400_000u64, 8_615_535_052u64, 12_053_815_756u64),
+            (760_800_000, 12_208_494_372, 17_946_826_532),
+            (160_000_000, 1_990_987_510, 2_486_240_000),
+            (55_000_000, 307_121_401, 897_600_000),
+        ] {
+            let (_, likely) = space_need(&Made::default(), code, (LEAST_UNIQUE, 1.0), 1.0);
+            let off = likely as f64 / (library + files) as f64;
+            assert!(off >= 0.97, "{code}: {off}");
+        }
+    }
+
+    #[test]
+    fn records_are_compressed_only_when_raw_ones_do_not_fit() {
+        let none = Made::default();
+        let (left, unique) = (1u64 << 20, (LEAST_UNIQUE, 1.0));
+        let raw = space_need(&none, left, unique, 1.0);
+        let packed = space_need(&none, left, unique, RECORDS_PACKED_AIR);
+        assert!(packed.0 < raw.0 && packed.1 < raw.1);
+        let plan = |packed, have| space_plan(&none, left, unique, 1.0, packed, have);
+        // room for the raw records: they stay
+        assert_eq!(plan(Some(RECORDS_PACKED_AIR), raw.1), (raw.0, raw.1, false));
+        // one byte short of the likely size: compressed, and counted so
+        assert_eq!(
+            plan(Some(RECORDS_PACKED_AIR), raw.1 - 1),
+            (packed.0, packed.1, true)
+        );
+        // too little even then: still compressed, and `least` says the build is refused
+        let (least, _, compress) = plan(Some(RECORDS_PACKED_AIR), 1);
+        assert!(compress && least == packed.0 && least > 1);
+        // a cache that cannot compress its records (kept, or the folder cache) is counted as it is
+        assert_eq!(plan(None, 1), (raw.0, raw.1, false));
+    }
+
+    #[test]
+    fn failed_build_hint_does_not_promise_over_limit_reuse_without_disk_full() {
+        let dir = std::env::temp_dir().join(format!("ibsb-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("cas"), "c1", &dir.join("stage")).unwrap();
+        let disk = failed_build_hint(&store, true);
+        let other = failed_build_hint(&store, false);
+        assert!(disk.contains("free space on the drive"));
+        assert!(other.contains("size limit"));
+        assert!(other.contains("fix the error"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

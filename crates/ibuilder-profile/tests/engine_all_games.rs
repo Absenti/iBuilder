@@ -1,11 +1,10 @@
-//! `render_profile` (the engine's `game.py profile <id>`) against the real `dm/games/game.py` on EVERY registered game table of the engine the app is built from. Written by the conformity
-//! audit (docs/CONFORMITY-AUDIT.md, row P-RENDER): the first port was checked on 179 tables, and the patched engine's tables have since gained values the port did not know
-//! (`screen_aspect wide|both`: Ocarina of Time, 0400486024DEC000, stopped the app's profile stage with "'wide' is not in list").
+//! `render_profile` (the engine's `game.py profile <id>`) against the real `dm/games/game.py` on EVERY registered game table of the engine the app is built
+//! from.
 //!
-//! Skipped unless both are named (nothing is read from a fixed place, nothing is written):
+//! Skipped unless both are named (nothing is written):
 //!   PROFILE_ORACLE_ALL  a folder of `<id>.tsv`, each the output of `python3 -B -I game.py profile <id> <out>` run in the engine's `dm/games`
 //!   PROFILE_GAMES       the engine's `dm/games` folder (`<id>/game.tsv`)
-//! The profile must be the same text from its second line on (the first names the table's path, which is spelled differently).
+//! The profile must be the same text from its second line on (the first names the table's path).
 use ibuilder_profile::game::{Game, render_profile};
 use std::path::PathBuf;
 

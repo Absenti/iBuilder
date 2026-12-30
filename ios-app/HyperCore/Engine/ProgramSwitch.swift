@@ -22,6 +22,8 @@ enum ProgramSwitch {
         let name: String?
         /// The engine cannot run it yet (`isUnsupported`): it would stop at its start.
         let unsupported: Bool
+        /// What program 0 is called: the collection itself.
+        var collection: String?
         var id: Int { index }
         var blocked: Bool { unsupported }
 
@@ -40,20 +42,14 @@ enum ProgramSwitch {
             guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
                 return nil
             }
-            guard let col = collectionName?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty else {
-                return raw
-            }
-            if raw.caseInsensitiveCompare(col) == .orderedSame {
-                return ""
-            }
-            if raw.count > col.count,
-               raw.prefix(col.count).caseInsensitiveCompare(col) == .orderedSame {
+            // the programs' own tables are in English, the library's name for the collection may not be
+            for col in [collectionName, collection].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }) where !col.isEmpty {
+                if raw.caseInsensitiveCompare(col) == .orderedSame { return "" }
+                guard raw.count > col.count, raw.prefix(col.count).caseInsensitiveCompare(col) == .orderedSame else { continue }
                 let tail = raw.dropFirst(col.count).trimmingCharacters(in: .whitespaces)
-                for sep in [":", "-", "–", "—"] {
-                    if tail.hasPrefix(sep) {
-                        let trimmed = tail.dropFirst(sep.count).trimmingCharacters(in: .whitespaces)
-                        if !trimmed.isEmpty { return trimmed }
-                    }
+                for sep in [":", "-", "–", "—"] where tail.hasPrefix(sep) {
+                    let trimmed = tail.dropFirst(sep.count).trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty { return trimmed }
                 }
             }
             return raw
@@ -247,8 +243,10 @@ enum ProgramSwitch {
         return options.map {
             // no profile of its own: the name read is the collection's
             let known = $0.index > 0 && $0.titleID == nil ? knownName(collection: upper, index: $0.index) : nil
-            return ProgramOption(index: $0.index, titleID: $0.titleID, name: known ?? $0.name,
-                                 unsupported: isUnsupported(index: $0.index, titleID: $0.titleID, extractDir: extractDir))
+            var option = ProgramOption(index: $0.index, titleID: $0.titleID, name: known ?? $0.name,
+                                       unsupported: isUnsupported(index: $0.index, titleID: $0.titleID, extractDir: extractDir))
+            option.collection = options.first { $0.index == 0 }?.name
+            return option
         }
     }
 
@@ -344,13 +342,20 @@ enum ProgramSwitch {
 
     nonisolated private static func readNameFromNACP(at url: URL) -> String? {
         guard let data = try? Data(contentsOf: url), data.count >= 0x3000 else { return nil }
-        // NACP has 16 title entries of 0x300 bytes each; first 0x200 bytes of each entry is the UTF-8 title.
-        for slot in 0..<16 {
+        // 16 title entries of 0x300 bytes each, whose first 0x200 bytes are the UTF-8 title; newer games compress 32 of them (`hc_core::nacp`: a u16 size, then raw deflate)
+        var table = Data(data.prefix(0x3000))
+        let size = Int(data[0]) | Int(data[1]) << 8
+        if size > 0, size <= 0x2FFE, let all = try? (Data(data[2..<(2 + size)]) as NSData).decompressed(using: .zlib) as Data, all.count == 0x6000 {
+            table = all
+        } else if data.count > 0x3215, data[0x3215] == 1 {
+            return nil
+        }
+        for slot in 0..<(table.count / 0x300) {
             let start = slot * 0x300
-            let slice = data[start..<(start + 0x200)]
+            let slice = table[start..<(start + 0x200)]
             let end = slice.firstIndex(of: 0) ?? slice.endIndex
             if end > slice.startIndex,
-               let s = String(data: data[slice.startIndex..<end], encoding: .utf8)?
+               let s = String(data: table[slice.startIndex..<end], encoding: .utf8)?
                    .trimmingCharacters(in: .whitespacesAndNewlines),
                !s.isEmpty {
                 return s

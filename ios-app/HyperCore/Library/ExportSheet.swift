@@ -26,6 +26,20 @@ struct ExportSheet: View {
     /// « Sauvegarde NAS »: the NAS the exported app sends its saves to ("" none), and whether its password or key goes into the IPA
     @State private var nasSourceId = ""
     @State private var nasWithSecret = false
+    /// True when this build patched hardcoded 16:9 constants (`ASPECT_SITES > 0`).
+    @State private var stretchedWide = false
+    /// True when enabled code mods have changes waiting for a rebuild (`Mods.rebuildNeeded`).
+    @State private var modsNeedRebuild = false
+    /// Uncompressed size announced by `pack.txt` (`lib_plain_bytes`) for the « Sans les shaders » import warning.
+    @State private var packPlainBytes: Int64 = 0
+    /// Editable app name for the exported IPA (pre-sanitized to avoid `&` breaking FlareStore's XML manifest).
+    @State private var appName = ""
+
+    private static var exportConjunction: String { String(localized: "et") }
+    private var defaultAppName: String { ExportCompanionLogic.defaultExportName(game.name, conjunction: Self.exportConjunction) }
+    private var resolvedAppName: String {
+        ExportCompanionLogic.resolvedExportName(custom: appName.isEmpty ? nil : appName, gameName: game.name, conjunction: Self.exportConjunction)
+    }
 
     private let embedDefaultLimit: Int64 = 4 << 30
     private let sideloadLimit: Int64 = 4 << 30
@@ -56,6 +70,9 @@ struct ExportSheet: View {
                     } else if export.planError == nil {
                         loadingCard
                     }
+                    appNameCard
+                        .disabled(export.running)
+                        .opacity(export.running ? 0.65 : 1)
                     signatureAndEntitlementsCard
                         .disabled(export.running)
                         .opacity(export.running ? 0.65 : 1)
@@ -84,6 +101,7 @@ struct ExportSheet: View {
                 .padding(.bottom, 96)
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
 
             bottomCTA
         }
@@ -91,6 +109,7 @@ struct ExportSheet: View {
         .environment(\.gameAccent, palette.bright)
         .environment(\.gameOnAccent, palette.onAccent)
         .task {
+            if appName.isEmpty { appName = defaultAppName }
             entitlements = .ofThisApp
             await reload()
         }
@@ -114,7 +133,7 @@ struct ExportSheet: View {
             Button("Annuler", role: .cancel) { }
         } message: {
             // the size question too, when it would be asked: one dialog, not two in a row
-            Text([export.plan?.unfinishedShadersText, totals.total > askAbove ? bigText : nil].compactMap { $0 }.joined(separator: "\n\n"))
+            Text([tooFew?.shortText, export.plan?.unfinishedShadersText, totals.total > askAbove ? bigText : nil].compactMap { $0 }.joined(separator: "\n\n"))
         }
         .interactiveDismissDisabled(export.running)
     }
@@ -180,7 +199,8 @@ struct ExportSheet: View {
         let romfsBytes = (withoutRomfs && plan.canOmitRomfs) ? 0 : (embed && plan.romfsKind == "descriptor2" ? plan.romfsImageLen : plan.romfs)
         let gameBytes = max(0, plan.game + romfsBytes + (withSystem ? plan.systemBytes : 0))
         let shadersBytes = withoutShaders ? 0 : max(0, plan.shaders)
-        let sum = max(1, appBytes + gameBytes + shadersBytes)
+        let pipelineBytes = withoutShaders ? 0 : max(0, plan.pipelineArchive)
+        let sum = max(1, appBytes + gameBytes + shadersBytes + pipelineBytes)
 
         let statusText: String
         let statusTone: Color
@@ -216,6 +236,7 @@ struct ExportSheet: View {
                 let appW = w * CGFloat(appBytes) / CGFloat(sum) * 0.72
                 let gameW = w * CGFloat(gameBytes) / CGFloat(sum) * 0.72
                 let shW = w * CGFloat(shadersBytes) / CGFloat(sum) * 0.72
+                let pipeW = w * CGFloat(pipelineBytes) / CGFloat(sum) * 0.72
                 ZStack(alignment: .leading) {
                     Capsule().fill(Theme.raised)
                     HStack(spacing: 2) {
@@ -234,6 +255,11 @@ struct ExportSheet: View {
                                 .fill(Color(hex: 0xA855F7))
                                 .frame(width: max(6, shW))
                         }
+                        if pipelineBytes > 0 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color(hex: 0x14B8A6))
+                                .frame(width: max(6, pipeW))
+                        }
                     }
                     .clipShape(Capsule())
                 }
@@ -246,6 +272,9 @@ struct ExportSheet: View {
                 if shadersBytes > 0 {
                     legendDot(color: Color(hex: 0xA855F7), label: "Shaders", value: byteText(shadersBytes))
                 }
+                if pipelineBytes > 0 {
+                    legendDot(color: Color(hex: 0x14B8A6), label: "Pipelines", value: byteText(pipelineBytes))
+                }
                 Spacer(minLength: 2)
                 Text("Libre : \(byteText(free))")
                     .font(Theme.body(11, .semibold))
@@ -253,13 +282,15 @@ struct ExportSheet: View {
             }
             .lineLimit(1)
             .minimumScaleFactor(0.8)
+            if pipelineBytes > 0 {
+                Text("Archive de pipelines de cet appareil (\(byteText(pipelineBytes))) : ignorée si tu installes l'IPA sur une autre puce.")
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
 
     private func legendDot(color: Color, label: LocalizedStringKey, value: String) -> some View {
@@ -268,6 +299,60 @@ struct ExportSheet: View {
             Text(label).font(Theme.body(11, .medium)).foregroundStyle(Theme.muted)
         }
         .accessibilityLabel(value)
+    }
+
+    // MARK: - App Name
+
+    private var appNameCard: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        let edited = !appName.isEmpty && appName != defaultAppName
+        let unsafeInput = ExportCompanionLogic.hasInstallerUnsafeChars(appName)
+        let autoSanitized = ExportCompanionLogic.hasInstallerUnsafeChars(game.name)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                SectionLabel(title: "Nom de l'app")
+                Spacer()
+                if edited {
+                    Button {
+                        appName = defaultAppName
+                    } label: {
+                        Label("Réinitialiser", systemImage: "arrow.counterclockwise")
+                            .font(Theme.body(11, .semibold))
+                            .foregroundStyle(palette.bright)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            TextField("Nom de l'app", text: $appName)
+                .font(Theme.body(14, .medium))
+                .foregroundStyle(Theme.text)
+                .textInputAutocapitalization(.words)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.raised))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(unsafeInput ? Theme.warn : Theme.line))
+                .accessibilityIdentifier("export-app-name")
+            if unsafeInput {
+                Text("Les caractères &, <, >, # et % sont retirés à l'export pour rester compatibles avec FlareStore.")
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if autoSanitized {
+                Text("Les caractères spéciaux (comme &) ont été remplacés automatiquement pour rester compatibles avec FlareStore.")
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Nom affiché sur l'écran d'accueil et utilisé pour le fichier .ipa.")
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .cardSurface()
     }
 
     // MARK: - Signature & Entitlements (Design 2)
@@ -295,11 +380,13 @@ struct ExportSheet: View {
                                 Text(mode == .adhoc ? "LiveContainer / SideStore" : (identity ? "Signé avec ton .p12" : "Aucun .p12 importé"))
                                     .font(Theme.body(10))
                                     .foregroundStyle(Theme.dim)
-                                    .lineLimit(1)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 0)
                         }
                         .padding(10)
+                        .frame(maxHeight: .infinity)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(selected ? palette.bright.opacity(0.12) : Theme.raised)
@@ -313,6 +400,7 @@ struct ExportSheet: View {
                     .accessibilityIdentifier("export-sheet-\(mode.rawValue)")
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)   // the two cards keep the height of the taller one
 
             if signing == .adhoc {
                 VStack(alignment: .leading, spacing: 8) {
@@ -367,11 +455,7 @@ struct ExportSheet: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
 
     private func entitlementChip(title: String, on: Binding<Bool>) -> some View {
@@ -452,11 +536,7 @@ struct ExportSheet: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(chosen != nil ? palette.bright.opacity(0.45) : Theme.line))
-        )
+        .cardSurface(border: chosen != nil ? palette.bright.opacity(0.45) : Theme.line)
     }
 
     // MARK: - Package Options (Design 2)
@@ -575,20 +655,21 @@ struct ExportSheet: View {
 
             Toggle(isOn: $withoutShaders) {
                 VStack(alignment: .leading, spacing: 2) {
+                    let plainBytes = packPlainBytes > 0 ? packPlainBytes : max(0, plan.shaders)
                     HStack(spacing: 6) {
                         Text("Sans les shaders")
                             .font(Theme.body(14, .medium))
                             .foregroundStyle(Theme.text)
                         InfoHintButton(
                             title: "Exporter sans les shaders",
-                            message: "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « \(game.id.uppercased()).shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › \(ExportedGame.companionFolderName(name: game.name, titleId: game.id)) : importe-le dans l'app exportée avant de jouer."
+                            message: "Exclut la bibliothèque de shaders de l'IPA pour passer sous 4 Go. Le pack « \(game.id.uppercased()).shaders.tar » est écrit dans Exports › \(ExportedGame.companionFolderName(name: resolvedAppName, titleId: game.id)) : à l'import, il demande environ \(byteText(plainBytes)) libres en clair."
                         )
                         if plan.shadersSaved > 0 {
                             badge("−\(byteText(plan.shadersSaved))", tint: Theme.ok)
                         }
                     }
                     Text(withoutShaders
-                         ? "IPA allégé (\(byteText(without)) au lieu de \(byteText(with))) : le pack .shaders.tar est écrit dans Exports/\(ExportedGame.companionFolderName(name: game.name, titleId: game.id))/, à importer dans l'app exportée."
+                         ? "IPA allégé (\(byteText(without)) au lieu de \(byteText(with))) : pack .shaders.tar dans Exports/\(ExportedGame.companionFolderName(name: resolvedAppName, titleId: game.id))/ (environ \(byteText(plainBytes)) en clair à l'import)."
                          : "Shaders inclus (\(byteText(plan.shadersSaved))) : le jeu se lance immédiatement.")
                         .font(Theme.body(11))
                         .foregroundStyle(Theme.dim)
@@ -606,23 +687,26 @@ struct ExportSheet: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
 
     /// The plan is asked as a reference export: with the game's image in the IPA, or written beside it (« Sans RomFS.img » for a .nsp/.xci game: the exported app then asks
     /// only for RomFS.img), its « importe le jeu » warning does not apply.
     private func shownWarnings(_ plan: ExportPlanInfo) -> [String] {
-        let unfinished = plan.unfinishedShadersText.map { [$0] } ?? []
+        var extra: [String] = []
+        if modsNeedRebuild {
+            extra.append(String(localized: "Des mods de code attendent une reconstruction : cet export part sans leurs derniers changements."))
+        }
+        if stretchedWide {
+            extra.append(String(localized: "Format large étiré actif dans ce build : l'image peut paraître étirée sur un autre écran ou une télé 16:9."))
+        }
+        let unfinished = [tooFew?.shortText, plan.unfinishedShadersText].compactMap { $0 }
         let gameGoes = plan.romfsKind == "descriptor2" && (withoutRomfs || embed)
-        return unfinished + plan.otherWarnings.filter { !(gameGoes && ExportPlanInfo.saysGameStaysOut($0)) }.map(ExportPlanInfo.shown)
+        return extra + unfinished + plan.otherWarnings.filter { !(gameGoes && ExportPlanInfo.saysGameStaysOut($0)) }.map(ExportPlanInfo.shown)
     }
 
     private func romfsToggleText(_ plan: ExportPlanInfo) -> String {
-        let folder = ExportedGame.companionFolderName(name: game.name, titleId: game.id)
+        let folder = ExportedGame.companionFolderName(name: resolvedAppName, titleId: game.id)
         switch (withoutRomfs, plan.romfsKind == "descriptor2") {
         case (true, true):
             return String(localized: "RomFS.img complet écrit dans Exports/\(folder)/ : importe-le dans l'app exportée, sans le jeu ni prod.keys.")
@@ -724,11 +808,7 @@ struct ExportSheet: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
 
     private func warningsCard(_ warnings: [String]) -> some View {
@@ -777,16 +857,7 @@ struct ExportSheet: View {
                         Button {
                             uploads.upload(file: url, kind: .export, title: url.lastPathComponent, to: target.id)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "icloud.and.arrow.up").font(.system(size: 13, weight: .semibold))
-                                Text("NAS").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
-                            }
-                            .foregroundStyle(Theme.text)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                            .background(Capsule().fill(Theme.raised))
-                            .overlay(Capsule().strokeBorder(Theme.edge))
-                            .opacity(isUploading ? 0.5 : 1)
+                            raisedLabel("NAS", symbol: "icloud.and.arrow.up").opacity(isUploading ? 0.5 : 1)
                         }
                         .buttonStyle(.plain)
                         .disabled(isUploading)
@@ -798,31 +869,13 @@ struct ExportSheet: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "icloud.and.arrow.up").font(.system(size: 13, weight: .semibold))
-                                Text("NAS").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
-                            }
-                            .foregroundStyle(Theme.text)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                            .background(Capsule().fill(Theme.raised))
-                            .overlay(Capsule().strokeBorder(Theme.edge))
-                            .opacity(isUploading ? 0.5 : 1)
+                            raisedLabel("NAS", symbol: "icloud.and.arrow.up").opacity(isUploading ? 0.5 : 1)
                         }
                         .disabled(isUploading)
                     }
 
                     Button { ask() } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold))
-                            Text("Ré-exporter").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
-                        }
-                        .foregroundStyle(Theme.text)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .background(Capsule().fill(Theme.raised))
-                        .overlay(Capsule().strokeBorder(Theme.edge))
-                        .opacity(canExport ? 1 : 0.45)
+                        raisedLabel("Ré-exporter", symbol: "arrow.clockwise").opacity(canExport ? 1 : 0.45)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canExport)
@@ -853,6 +906,19 @@ struct ExportSheet: View {
         .background(.ultraThinMaterial)
     }
 
+    /// The face of the buttons beside « Enregistrer ».
+    private func raisedLabel(_ title: LocalizedStringKey, symbol: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
+            Text(title).font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+        }
+        .foregroundStyle(Theme.text)
+        .frame(maxWidth: .infinity)
+        .frame(height: 50)
+        .background(Capsule().fill(Theme.raised))
+        .overlay(Capsule().strokeBorder(Theme.edge))
+    }
+
     // MARK: - Logic
 
     private var totals: (total: Int64, needed: Int64) {
@@ -866,8 +932,12 @@ struct ExportSheet: View {
         String(localized: "L'IPA fera environ \(byteText(totals.total)) et l'export en écrit jusqu'à \(byteText(totals.needed)) en comptant les fichiers temporaires.")
     }
 
+    private var tooFew: TooFewShaders? { DrawNothing.tooFew(titleID: game.id, flags: game.flags) }
+
     /// The export, after what it has to ask: an unfinished shader library no translator completes, a big IPA.
     private func ask() {
+        // shaders no reader found: the exported app's translator cannot make them either (it translates the ones the library knows of)
+        if tooFew != nil { confirmUnfinished = true; return }
         if let plan = export.plan, !plan.translates, plan.unfinishedShadersText != nil { confirmUnfinished = true } else if totals.total > askAbove { confirmBig = true } else { go() }
     }
 
@@ -888,14 +958,31 @@ struct ExportSheet: View {
             withoutRomfs: (export.plan?.canOmitRomfs ?? false) && withoutRomfs,
             withSystem: withSystem && (export.plan?.systemBytes ?? 0) > 0,
             entitlements: entitlements,
-            nasLink: nasSourceId.isEmpty ? nil : NASLink.make(sourceId: nasSourceId, withSecret: nasWithSecret)
+            nasLink: nasSourceId.isEmpty ? nil : NASLink.make(sourceId: nasSourceId, withSecret: nasWithSecret),
+            customName: resolvedAppName
         )
     }
 
     private func reload() async {
         identity = ExportSettings.identityPresent
         if signing == .certificate && !identity { signing = .adhoc }
-        await export.loadPlan(game: game, signing: signing)
+        await export.loadPlan(game: game, signing: signing, customName: resolvedAppName)
+        let packDir = IPAExport.shaderPack(for: game)
+        let titleId = game.id
+        let (plainBytes, rebuildMods, isStretchedWide) = await Task.detached(priority: .userInitiated) {
+            let txt = (try? String(contentsOf: packDir.appendingPathComponent("pack.txt"), encoding: .utf8)) ?? ""
+            var plain: Int64 = 0
+            for line in txt.split(whereSeparator: \.isNewline) where line.hasPrefix("lib_plain_bytes\t") {
+                if let n = Int64(line.dropFirst("lib_plain_bytes\t".count).trimmingCharacters(in: .whitespaces)), n > 0 {
+                    plain = n
+                    break
+                }
+            }
+            return (plain, Mods.rebuildNeeded(titleId: titleId), GameSettingsFile.wideBuild(titleId) == .stretched)
+        }.value
+        packPlainBytes = plainBytes
+        modsNeedRebuild = rebuildMods
+        stretchedWide = isStretchedWide
         if !(export.plan?.canOmitRomfs ?? false) {
             withoutRomfs = false
         }
@@ -928,8 +1015,8 @@ struct ExportSheet: View {
     }
 }
 
-/// Simple wrapping horizontal layout for entitlement chips.
-private struct FlowLayout: Layout {
+/// A row of chips or small buttons that goes on to the next line when it is too wide.
+struct FlowLayout: Layout {
     var spacing: CGFloat = 8
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -951,20 +1038,29 @@ private struct FlowLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
         var y = bounds.minY
+        var row: [(LayoutSubviews.Element, CGSize)] = []
+        var rowW: CGFloat = 0
         var rowH: CGFloat = 0
+        func flush() {
+            var x = bounds.minX
+            for (view, sz) in row {
+                view.place(at: CGPoint(x: x, y: y + (rowH - sz.height) / 2), proposal: ProposedViewSize(sz))
+                x += sz.width + spacing
+            }
+            y += rowH + spacing
+            row.removeAll(keepingCapacity: true)
+            rowW = 0
+            rowH = 0
+        }
         for s in subviews {
             let sz = s.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + sz.width > bounds.maxX {
-                x = bounds.minX
-                y += rowH + spacing
-                rowH = 0
-            }
-            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
-            x += sz.width + spacing
+            if !row.isEmpty && rowW + sz.width > bounds.width { flush() }
+            row.append((s, sz))
+            rowW += sz.width + spacing
             rowH = max(rowH, sz.height)
         }
+        if !row.isEmpty { flush() }
     }
 }
 
@@ -1009,21 +1105,5 @@ private final class ExportDocumentPresenter: NSObject, UIDocumentPickerDelegate,
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         completion = nil
         presented = nil
-    }
-}
-
-/// The small export button laid over a built game's card (Library).
-struct ExportBadge: View {
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "square.and.arrow.up.circle.fill")
-                .font(.system(size: 26))
-                .foregroundStyle(.white, Theme.tint)
-                .padding(6)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Exporter en IPA")
-        .accessibilityIdentifier("export-badge")
     }
 }

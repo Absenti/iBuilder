@@ -1,0 +1,211 @@
+# iBuilderNX (Claude) 2026-12-28: nvn_mtl.m (the copy, after host/0016): a converted shader (AIR) that Metal refused (engine-patches-next/0996) is asked of the app again as Metal text, while the game
+# runs. The question goes through paches/0008's handler, with "text" in its stage argument (an in-out argument from here on; an app that does not know it never sets DM_NVN_AIR_REFUSED, so it is never
+# asked). The game does not wait for the answer, whatever DM_LIVE_SHADERS says: the program is pending until the text is there and compiled in the background, a compute shader's too in that play.
+# A pipeline refused after its libraries were taken (what a bad conversion most often gives) is mended in the same play as well: its program lets go of its two shaders and takes them again from their
+# texts; programs with a geometry or tessellation stage do so at the next start. Once a shader and a play; an app without a translator says no, and the converted library stays.
+# Tests: t_air_refused (0996) in a tree with this series: 42 more checks, real frames (HOST_AIR_TEXT); 20 of the 89 fail when the question is not asked.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -15883,7 +15883,7 @@ @implementation NvBfFn @end
+ @class NvRayProgram;
+ enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
+ @interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub, pre_tex; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags;
+-    uint8_t pend, comb; NvShader *psh[6]; const prog_t *csrc[5]; uint64_t cser[5], pend_gen; } @end   // paches/0007, a library compiled in the background (prog_get): pend, the stages still to come (bits: the program's stage index; a combined program's (comb) stage), psh what came so far, sh empty until all have; csrc / cser, a combined program's source programs   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pre_tex: prog_pre_tex; pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
++    uint8_t pend, comb; int air_seen; NvShader *psh[6]; const prog_t *csrc[5]; uint64_t cser[5], pend_gen; } @end   // paches/0007, a library compiled in the background (prog_get): pend, the stages still to come (bits: the program's stage index; a combined program's (comb) stage), psh what came so far, sh empty until all have; csrc / cser, a combined program's source programs   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pre_tex: prog_pre_tex; pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+ static void ad_draw(NvProg *pr);
+ @implementation NvProg @end
+ // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
+@@ -17236,6 +17236,42 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
+     MLOG("shader %s (%s) translated while the game ran%s (%llu so far)", k.UTF8String, st, r == 1 ? [NSString stringWithFormat:@", the game paused %.0f ms for it", (now_ns() - t0) / 1e6].UTF8String : "", g_live_done);
+     return g_live_map[k];
+ }
++// iBuilderNX host/0017: a converted shader Metal refused (engine-patches-next/0996) is asked of the app again, as text ("text" in the stage argument), with the bytes the game holds. The game never
++// waits for that one, whatever DM_LIVE_SHADERS says: the program is pending until the app says the text is there, once a shader and a play. An app that cannot (it was exported without
++// the translator) answers -1, and the converted library is used as it is: another pipeline may take it. All of it on the submit thread
++#define HOST_AIR_TEXT 1
++static NSMutableDictionary<NSString *, NSNumber *> *g_air_asked; static NSMutableSet<NSString *> *g_air_denied, *g_air_renewed;   // g_air_asked: with the g_src_gen of the last question
++static NSMutableArray<NvShader *> *g_air_old;   // the shaders replaced, whose addresses pipeline keys hold
++static int air_ask(prog_t *p, unsigned i, NSString *k) {   // 1: the text of refused shader k, stage i of p, is on its way
++    uint64_t gen = atomic_load(&g_src_gen); NSNumber *at = g_air_asked[k];
++    if (at && at.unsignedLongLongValue == gen) return 1;   // no answer has come since: a pending program asks at every draw (prog_again)
++    if (!air_wants_text(k) || [g_air_denied containsObject:k]) return 0;
++    if (!g_air_asked) { g_air_asked = [NSMutableDictionary dictionary]; g_air_denied = [NSMutableSet set]; }
++    nvn_live_fn fn = atomic_load(&g_live_fn); const void *ctl = p->sd[i].control, *code = (const void *)(uintptr_t)p->sd[i].data; uint32_t nctl = 0, ncode = 0; int r = -1;
++    if (fn && ctl) nvn_ctl_lens(ctl, &nctl, &ncode);
++    if (nctl && nctl <= 0x4000 && code && ncode && ncode < (1u << 22)) { char st[32] = "text"; r = fn(k.UTF8String, ctl, nctl, code, ncode, st, (int)sizeof st); }
++    // a system that refuses them all: 32 lines, then at each doubling
++    if (r < 0) { [g_air_denied addObject:k]; NSUInteger n = g_air_denied.count; if (n <= 32 || !(n & (n - 1))) MLOG("[RED] shader %s: no Metal text for it, its converted library is used as it is (%lu in this play)", k.UTF8String, (unsigned long)n); }
++    else if (!r) { g_air_asked[k] = @(gen); NSUInteger n = g_air_asked.count; if (!at && (n <= 32 || !(n & (n - 1)))) MLOG("shader %s: its Metal text is asked for, its draws are skipped meanwhile (%lu in this play)", k.UTF8String, (unsigned long)n); }
++    return !r;
++}
++static int air_text_here(NSString *k) { return air_text_path([NSString stringWithFormat:@"%@/%@_b.metallib", msl_dir_at(msl_lib_index(k)), k]) != nil; }
++static void air_renew(NSString *k, int st, int zero) {   // the shader made of k's converted library gives way in the cache, once, now that its text is there
++    NSString *pc = [k stringByAppendingString:@"_b"], *ck = st >= 0 ? shcache_key(pc, st, zero) : nil; NvShader *o = ck ? g_shcache[ck] : nil;
++    if (!o || o->air_text || !air_text_here(k) || [g_air_renewed containsObject:ck]) return;
++    if (!g_air_old) { g_air_old = [NSMutableArray array]; g_air_renewed = [NSMutableSet set]; }
++    [g_air_old addObject:o]; [g_air_renewed addObject:ck]; [g_shcache removeObjectForKey:ck];
++}
++typedef struct { const prog_t *p; uint64_t ser; } air_prog;
++static air_prog g_air_hit[6]; static int g_air_hit_on;   // the program whose pipeline was refused last ([5]), and a combined one's source programs (air_prog_renew)
++static void air_hit_forget(const prog_t *p) {   // p is finalized (NULL: any may be); submission lock held
++    if (!p) memset(g_air_hit, 0, sizeof g_air_hit);
++    else for (int i = 0; i < 6; i++) if (g_air_hit[i].p == p) g_air_hit[i] = (air_prog){0};
++    if (!g_air_hit[5].p) g_air_hit_on = 0;
++}
++static void air_ask_teardown(void) { g_air_asked = nil; g_air_denied = g_air_renewed = nil; g_air_old = nil; air_hit_forget(NULL); }
++#undef HOST_LIVE_TEARDOWN
++#define HOST_LIVE_TEARDOWN() do { live_map_teardown(); air_ask_teardown(); } while (0)
+ static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
+     for (unsigned i = 0; i < p->nstage; i++) {
+         if (!(mask >> i & 1)) continue;
+@@ -17262,10 +17298,13 @@ static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
+         int st = stage_of(stage);
+         if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
+         o->stages |= prog_stage_bit(stage);
+-        t_src_budget = st >= 0 && st < 5 && pso_nowait_on() && !live_waited; t_src_pending = 0;   // paches/0007: a graphics stage's library compiled from source may be left pending (compute waits); paches/0008: not one the player already paused for
++        int air = want_any(&g_air_refused) && want_has(&g_air_refused, k.UTF8String);   // host/0017
++        if (air && air_ask(p, i, k)) { o->pend |= (uint8_t)(1u << i); continue; }
++        if (air) air_renew(k, st, zero);
++        t_src_budget = st >= 0 && (st < 5 || g_air_asked[k]) && pso_nowait_on() && !live_waited; t_src_pending = 0;   // paches/0007: a graphics stage's library compiled from source may be left pending (compute waits); paches/0008: not one the player already paused for
+         NvShader *sh = st >= 0 ? shader_get_z([k stringByAppendingString:@"_b"], st, zero) : nil;
+         int pend = t_src_pending; t_src_budget = t_src_pending = 0;
+-        if (pend) { o->pend |= (uint8_t)(1u << i); continue; }
++        if (pend || (!sh && air_ask(p, i, k))) { o->pend |= (uint8_t)(1u << i); continue; }   // host/0017: Metal refused its converted library just now
+         o->pend &= (uint8_t)~(1u << i);
+         if (sh) o->sh[st] = sh; else { MLOG("[RED] shader %s (%s) failed to load: build the shaders with dm/gfx/tools/dmsh_build.py first", k.UTF8String, stage.UTF8String); shader_missing_note(k.UTF8String); }
+         if (sh && st == 5) up_mfx_read_color(sh, p, i);
+@@ -20554,6 +20593,7 @@ void mtl_queue_forget(uint64_t serial) {   // caller holds the submission lock
+     if (g_active_queue == q) { g_active_queue = NULL; state_reset(); memset(&R, 0, sizeof R); }
+     for(int i=0;i<7;i++) if(q->programs[i].serial) mtl_prog_unpin(&q->programs[i]);
+     for(int i=0;i<9;i++) mtl_tex_unpin(q->rt_pins[i]);
++    air_hit_forget(NULL);   // host/0017: it may name one of q->programs
+     free(q);
+ }
+ // A finalized program leaves the bindings of every queue: NVN reads a program only when it is bound, so a game may finalize one that a queue still has bound and reuse its memory.
+@@ -20570,6 +20610,7 @@ static int prog_unbind(typeof(S) *s, const prog_t *p) {
+ void mtl_prog_forget(const prog_t *p) {   // caller holds the submission lock
+     const prog_t *prog = S.prog, *cprog = S.cprog, *rprog = S.rprog;
+     const prog_t *host = p && p->serial ? own_prog_find(p->serial) : NULL;
++    if (p) air_hit_forget(p); if (host) air_hit_forget(host);   // host/0017
+     int active = prog_unbind(&S, p) > 0, inactive = 0;
+     if (host && host != p && prog_unbind(&S, host) > 0) active = 1;
+     if (active) S.prog = bind_stages(NULL, 0);   // a composite of p's stage and another program's: taken again from the stages left (a saved queue's is at its activation, prog_resolve)
+@@ -25576,6 +25617,51 @@ static dispatch_queue_t nw_queue(void) {
+     if (v == g_nw_failed) { *fresh = -1; return nil; }
+     return v == NSNull.null ? nil : v;
+ }
++// host/0017: a pipeline Metal refused (0996 air_refuse_pipe). Its program asks for the text of its converted shaders at the next draw, and is pending until it is there: the picture gets its
++// object back in this play. Both shaders of the pair are asked for, since Metal does not say which it was; the text of a shader whose pipeline fails all the same changes nothing more.
++// A program with a geometry or tessellation stage takes its text at the next start
++static void air_prog_hit(const prog_t *p) {
++    if (!p || !p->serial || !atomic_load(&g_air_refused_n)) return;
++    memset(g_air_hit, 0, sizeof g_air_hit); g_air_hit[5] = (air_prog){p, p->serial}; g_air_hit_on = 1;
++    if (!p->nstage) for (int st = 0; st < 5; st++) if (S.bst[st]) g_air_hit[st] = (air_prog){S.bst[st], S.bst[st]->serial};
++}
++static int air_stages_only(NvProg *o) {   // vertex, pixel and compute (a combined program has no stages of its own: a vertex shader that writes the layer may stand for a geometry shader, prog_fold_gs)
++    return !(o->stages & (uint8_t)~(1u << 0 | 1u << 1 | 1u << 5)) && !o->sh[2] && !o->sh[3] && !o->sh[4] && !o->tess_raster && !o->geo_raster && !o->geo_lean_raster && !(!o->stages && o->sh[0] && o->sh[0]->layer_out);
++}
++static void air_hold(NvProg *o, unsigned bits) {   // the stages of bits come again (prog_again)
++    o->pend = (uint8_t)bits; o->pend_gen = ~0ull; o->pso_c_ps = NULL; prog_hold(o); atomic_fetch_add(&g_prog_ser_gen, 1);
++}
++static void air_reload(const air_prog *a) {   // the refused shaders program a loads by itself
++    prog_t *p = (prog_t *)a->p; if (!p || p->serial != a->ser || !p->nstage) return;
++    __unsafe_unretained NvProg *o = prog_get(p); if (!o || o->pend || !air_stages_only(o)) return;
++    unsigned bits = 0; int zero = program_depth_zero(p);
++    for (unsigned i = 0; i < p->nstage && i < 6; i++) {
++        uint8_t md[8]; if (!prog_key(p, i, md)) continue;
++        NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]], *stage = want_has(&g_air_refused, k.UTF8String) ? shader_stage(k) ?: g_live_map[k] : nil;
++        int st = stage ? stage_of(stage) : -1; NvShader *sh = st >= 0 && st < 6 ? o->sh[st] : nil;
++        if (!sh || sh->air_text) continue;
++        NSString *ck = shcache_key([k stringByAppendingString:@"_b"], st, zero);
++        if (g_shcache[ck] == sh && [g_air_renewed containsObject:ck]) continue;   // its text did not compile
++        if (!air_ask(p, i, k) && !air_text_here(k)) continue;   // it has none
++        if (!g_air_old) { g_air_old = [NSMutableArray array]; g_air_renewed = [NSMutableSet set]; }
++        [g_air_old addObject:sh]; o->sh[st] = nil; bits |= 1u << i;
++    }
++    if (bits) air_hold(o, bits);
++}
++static __attribute__((noinline, cold)) void air_prog_renew(void) {
++    g_air_hit_on = 0; const air_prog *a = &g_air_hit[5]; int seen = atomic_load(&g_air_refused_n);
++    if (!a->p || a->p->serial != a->ser) return;
++    __unsafe_unretained NvProg *o = prog_get(a->p); unsigned bits = 0; if (!o || o->pend || o->air_seen == seen) return;
++    o->air_seen = seen;   // looked at once for each new refusal: its pipeline may go on failing at every draw
++    if (a->p->nstage) { air_reload(a); return; }
++    if (!air_stages_only(o)) return;
++    for (int st = 0; st < 5; st++) { const air_prog *b = &g_air_hit[st]; if (!b->p || b->p->serial != b->ser || !o->sh[st]) continue;
++        air_reload(b); __unsafe_unretained NvProg *src = prog_get(b->p);
++        if (!src || (!src->pend && src->sh[st] == o->sh[st])) continue;
++        o->csrc[st] = b->p; o->cser[st] = b->ser; o->sh[st] = nil; bits |= 1u << st;
++    }
++    if (bits) { o->comb = 1; air_hold(o, bits); }
++}
+ static int g_pso_skip_safe_m = -1;
+ static _Atomic uint64_t g_nw_unsafe_waits;
+ static int pso_skip_safe_on(void) {
+@@ -25620,11 +25706,11 @@ static int pso_skip_safe(NvProg *pr) {
+         k.fsfn = DISCARD_MARK;
+         void *cached = nvn_hm_get(&g_pso, &k);
+         if (cached) return cached;
+-        if (nvn_hm_get(&g_pso_fail, &k)) return NULL;
++        if (nvn_hm_get(&g_pso_fail, &k)) { air_prog_hit(S.prog); return NULL; }   // host/0017
+         NSError *error = nil;
+         id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, nil, nil, 0), pso_off(&k, nil, 0), &error);
+         if (ps) hm_put_id(&g_pso, &k, ps);
+-        else { air_refuse_pipe(vs, nil, error); MLOG("[RED] rasterizer-discard pipeline (vertex %s): %s", vs->key, error.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
++        else { air_refuse_pipe(vs, nil, error); air_prog_hit(S.prog); MLOG("[RED] rasterizer-discard pipeline (vertex %s): %s", vs->key, error.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
+         return (__bridge void *)ps;
+     }
+     if (g_pso_lmap) { memcpy(k.lmap, g_pso_lmap, 8); k.fsfn = (__bridge void *)g_pso_fsfn; }
+@@ -25640,7 +25726,7 @@ static int pso_skip_safe(NvProg *pr) {
+     PD("J pipeline source=draw pass=%llu key=%016llx cache=%d vs=%s fs=%s depth=%u stencil=%u samples=%u", g_pass.serial,
+        (unsigned long long)nvn_hm_hash(&k, sizeof k), cached != NULL, vs->key, fs ? fs->key : "-", k.dfmt, k.sfmt, k.samples);
+     if (cached) return cached;
+-    if (nvn_hm_get(&g_pso_fail, &k)) return NULL;
++    if (nvn_hm_get(&g_pso_fail, &k)) { air_prog_hit(S.prog); return NULL; }   // host/0017: another program of the same shaders
+     id<MTLRenderPipelineState> ps = nil; int took = 0, fast = 0, archived = 0;
+     NSError *e = nil; uint64_t bt = bp_now(), pred0 = g_pt_pred_ns;
+     g_pso_pull = 0; int why = g_pso_lmap ? 1 : 0;
+@@ -25706,7 +25792,7 @@ static int pso_skip_safe(NvProg *pr) {
+         if (lg > 0 && w > 20000000) { lg--; MLOG("pipeline wait %.1f ms (%s): vertex %s fragment %s, %u samples", w / 1e6, g_pw_why[why], vs->key, fs ? fs->key : "-", k.samples); }
+     }
+     g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+-    if (!ps) air_refuse_pipe(vs, fs, e);   // 0996
++    if (!ps) { air_refuse_pipe(vs, fs, e); air_prog_hit(S.prog); }   // 0996, host/0017
+     if (!ps) { char hint[200]; MLOG("[RED] failed to create render pipeline (vertex %s fragment %s): %s%s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, pso_fout_hint(fs, g_pass.cfmt, hint, sizeof hint));
+                hm_put_id(&g_pso_fail, &k, NSNull.null); return NULL; }
+     { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
+@@ -38613,6 +38699,7 @@ static void prog_pend_wait(prog_t *p, __unsafe_unretained NvProg *pr) {
+ // paches/0007: a draw whose program still waits for a library compiled in the background (prog_get, DM_PSO_NOWAIT) is skipped, as one whose pipeline is (pso_get_);
+ // host/0014: unless skipping it is not safe (prog_pend_safe): then the draw waits for its libraries and is drawn
+ static int prog_pend_skip(void) {
++    if (__builtin_expect(g_air_hit_on, 0)) air_prog_renew();   // host/0017
+     if (g_geo_program || !S.prog) return 0;
+     __unsafe_unretained NvProg *pr = prog_get(S.prog);
+     if (pr && pr->pend && !prog_pend_safe(pr)) prog_pend_wait((prog_t *)S.prog, pr);
+@@ -39945,7 +40032,7 @@ static uint64_t loop_state(NvShader *cs) {
+     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
+     id<MTLComputePipelineState> ps = (__bridge id<MTLComputePipelineState>)pso_gen_get(&g_cps, &g_cps_evict, &g_cps_warm, &k);
+     if (!ps) {
+-        if (cs->cps_failed) return nil;   // asked again at every dispatch, Mario Kart World's refused shaders took 3,138 pipeline builds in 60 s
++        if (cs->cps_failed) { if (!cs->builtin) air_prog_hit(S.cprog); return nil; }   // host/0017   // asked again at every dispatch, Mario Kart World's refused shaders took 3,138 pipeline builds in 60 s
+         if (cs->fn_lazy && !cs_fn_lazy(cs)) return nil;   // engine-patches-next/0591: an NDVE convolution's library, now that the game's dispatch runs
+         NSError *e = nil; uint64_t bt = bp_now(); int archived = 0; ps = cps_new_b_a(cs->fn, off, &e, &archived);
+         g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+@@ -39953,7 +40040,7 @@ static uint64_t loop_state(NvShader *cs) {
+             int interrupted = err_compiler_died(e);
+             int retry = interrupted && ++cs->cps_died_retries < CPS_DIED_RETRY_MAX;
+             if (!retry) cs->cps_failed = 1;
+-            if (!cs->builtin) air_refuse_pipe(cs, nil, e);   // 0996
++            if (!cs->builtin) { air_refuse_pipe(cs, nil, e); air_prog_hit(S.cprog); }   // 0996, host/0017
+             MLOG("[RED] failed to create compute pipeline for %s: %s (%s)", cs->key, e.localizedDescription.UTF8String,
+                  retry ? "this dispatch is skipped, a later dispatch can retry"
+                        : interrupted ? "compiler service died repeatedly, its dispatches are skipped" : "its dispatches are skipped");
+@@ -39980,6 +40067,7 @@ static void dispatch_(const p_dispatch *dp) {
+     if (!dp->ind && (!dp->x || !dp->y || !dp->z)) return;
+     g_wr_epoch++; g_mdx_epoch++;
+     if (!S.cprog) { RED_ONCE(27, "no program bound before the dispatch"); return; }
++    if (__builtin_expect(g_air_hit_on, 0)) air_prog_renew();   // host/0017
+     // DispatchComputeIndirect: the group counts {x, y, z} at ind (MTLDispatchThreadgroupsIndirectArguments) are usually written by the GPU earlier in the frame; Metal reads them when the dispatch runs
+     void *ib = NULL; uint64_t io = 0, ig = 0;
+     if (dp->ind && !mtl_gpu_addr(dp->ind, 12, &ib, &io, &ig)) { RED_ONCE(94, "indirect dispatch skipped: argument address %#llx is in no memory pool", (unsigned long long)dp->ind); return; }

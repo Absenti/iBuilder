@@ -562,7 +562,8 @@ pub fn storage_subword_msl(src: &str) -> Cow<'_, str> {
         regex::Regex::new(concat!(
             r"(?m)^(?P<i> *)uint (?P<word>_\d+) = uint\(int\(uint\((?P<offset>\w+)\) >> uint\(2\)\)\);\n",
             r"(?P<i2> *)int (?P<lane>_\d+) = (?P<offset2>\w+) & 3;\n",
-            r"(?P<i3> *)int (?P<shift>_\d+) = (?P<lane2>_\d+) << 3;\n",
+            // the shift plain or wrapped (`finish::spv::wrap_signed_integers`)
+            r"(?P<i3> *)int (?P<shift>_\d+) = (?:int\(uint\()?(?P<lane2>_\d+)(?:\) << uint\(3\)\)| << 3);\n",
             r"(?P<i4> *)bool (?P<again>_\d+);\n",
             r"(?P<i5> *)do\n",
             r"(?P<i6> *)\{\n",

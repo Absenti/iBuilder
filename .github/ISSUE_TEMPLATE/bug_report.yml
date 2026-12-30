@@ -91,7 +91,7 @@ body:
       label: Diagnostics
       description: |
         The app keeps a hidden diagnostics folder: [docs/DIAGNOSTICS.md](https://github.com/Absenti/iBuilder/blob/main/docs/DIAGNOSTICS.md) explains how to get it.
-        Attach `gameapp.ui.log` and `gameapp.chain.log` (drag the files here) **after removing personal information** (name, device name, account, file paths you do not want to share).
+        Attach `gameapp.chain.log` (drag the file here) **after removing personal information** (name, device name, account, file paths you do not want to share).
         Paste only the few relevant lines here if the files are large.
     validations:
       required: false

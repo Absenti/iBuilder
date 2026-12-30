@@ -51,6 +51,7 @@ typedef struct {
     uint32_t text_size;
     uint32_t cur_off;      // current guest .text byte offset
     uint32_t n_lowered, n_fallback;
+    int thumb;             // the words being translated are Thumb instructions (translate_thumb)
     int oom;
 } emit_t;
 
@@ -259,6 +260,16 @@ static int read_reg(emit_t *e, int r, int scratch, int pc_bias) {
 static void emit_indirect_branch(emit_t *e, int reg_with_target) {
     if (reg_with_target != REG_X17) emit(e, a64_mov_w(REG_X17, reg_with_target));
     emit(e, a64_br(REG_DISP));
+}
+
+// In Thumb state a data-processing write of the PC (ADD, MOV) stays in Thumb state (ARM ARM, ALUWritePC: BranchWritePC), and the dispatcher knows a
+// Thumb address by its bit 0: set it on the target in w17. The host's own addresses (0x08xxxxxx: the HLE slots and ARM32_RETURN_SENTINEL, arm32.h)
+// are compared as they are. NZCV is kept.
+static void emit_thumb_pc_target(emit_t *e) {
+    emit(e, a64_ubfm(0, REG_X16, REG_X17, 24, 31));       // w16 = target >> 24
+    emit(e, a64_sub_imm(0, 0, REG_X16, REG_X16, 8, 0));
+    emit(e, a64_cbz(0, REG_X16, 2));
+    emit(e, 0x32000000u | (REG_X17 << 5) | REG_X17);      // orr w17, w17, #1
 }
 
 static void emit_fallback(emit_t *e, uint32_t raw_word) {
@@ -569,7 +580,9 @@ static int translate_vfp(emit_t *e, uint32_t w) {
                 emit(e, a64_sub_imm(0, 0, REG_X15, rn, bytes, 0));
                 if (W) emit(e, a64_mov_w(rn, REG_X15));
             } else { // IA (VPOP / VLDMIA / VSTMIA)
-                emit(e, a64_mov_w(REG_X15, rn));
+                // the base may be the PC (VLDMIA from a literal pool, ARM state): w15 is no guest register
+                int rn_reg = read_reg(e, rn, REG_X15, 8);
+                if (rn_reg != REG_X15) emit(e, a64_mov_w(REG_X15, rn_reg));
                 if (W) emit(e, a64_add_imm(0, 0, rn, rn, bytes, 0));
             }
             emit(e, a64_add_uxtw(REG_X15, REG_BASE, REG_X15));
@@ -2002,6 +2015,8 @@ static void translate_insn(emit_t *e, uint32_t w) {
                 int rm = (int)(w & 0xF);
                 int sht = (int)((w >> 5) & 3), sh = (int)((w >> 7) & 0x1F);
                 emit_shift_reg(e, rm, sht, 0, sh, 0); // w16 = offset
+                // RRX goes through w15, where a PC base was just read
+                if (rn == 15 && sht == 3 && sh == 0) read_reg(e, rn, REG_X15, 8);
                 if (P) {
                     if (U) emit(e, a64_add_reg(0, 0, REG_X15, rn_reg, REG_X16, 0, 0));
                     else   emit(e, a64_sub_reg(0, 0, REG_X15, rn_reg, REG_X16, 0, 0));
@@ -2497,7 +2512,10 @@ static void translate_insn(emit_t *e, uint32_t w) {
                          if (S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // MVN
                 }
                 if (want_c) emit_merge_nz_with_cv_in_x25(e);
-                if (!is_cmp && rd == 15) emit_indirect_branch(e, REG_X17);
+                if (!is_cmp && rd == 15) {
+                    if (e->thumb) emit_thumb_pc_target(e);
+                    emit_indirect_branch(e, REG_X17);
+                }
                 ok = 1;
             }
         }
@@ -2568,6 +2586,7 @@ static int thumb_compare(const void *a, const void *b) {
 static int translate_thumb(emit_t *e, thumb_entry **index, size_t *count) {
     uint32_t rec[4];
     size_t cap = 0;
+    e->thumb = 1;
     while (fread(rec, sizeof rec, 1, stdin)) {
         uint32_t pc = rec[0], kind = rec[1], arg = rec[2], w = rec[3];
         if ((pc & 1) || pc >= e->text_size || (*count && (pc | 1) < (*index)[*count-1].pc)) return -1;

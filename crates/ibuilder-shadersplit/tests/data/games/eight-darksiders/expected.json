@@ -1,0 +1,21 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_main.bin": "fb43d2ebbaa5c603ce8cb20bce3827cc3e0ae48f94b24e0f6e313d98d81d9d1d",
+  "pkg/ps_main.bin": "480845e753cbff7a1171a9e804e8e8c0da847f57d299a82a2e6c17cef4d0df4a",
+  "pkg/ps_other.bin": "7e328a0931a5c0e20379d8368f2729ea0bce70f4e0a031182fff819c3c71e8f6",
+  "pkg/vs_main.bin": "f3f2f8c48a016b0be61b1b87aebce69d54a9ff17d9a98728181a23d9c02005cc",
+  "pkg/vs_other.bin": "6ba61c1828a6d40ff169be5031d938b2f23e7ab3c0e0df686a01e8af37008fed",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "f8d59eccd59370652b59d5c6535c9ca6bf5b6616311566b0c82ab1e5f03a149d",
+  "tables/shader_map.tsv": "242e0f701404a10c4d5ddaaf790dddfad6d25d44f9dec0ea518c744ac3743806",
+  "tables/shader_pairs.tsv": "4100808440563dcd0405e6d73fe63feafd725bcf9e1d9909287035359fc4f57f"
+ },
+ "log": [
+  "shaders: 5 (compute 1, pixel 2, vertex 2); sources main 3, other 2; compute shader answers 1 rows; variation pairs 2"
+ ],
+ "shaders": 5,
+ "updates": []
+}

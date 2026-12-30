@@ -16,15 +16,12 @@ pub fn single_normal_component(s: &str) -> bool {
 
 /// `fs::remove_dir_all(p)`, seulement si `p` est **strictement sous** `root` une fois les liens symboliques résolus.
 ///
-/// - `root` et le dossier parent de `p` sont canonicalisés ; un échec (absent, illisible) est rendu tel quel, sans repli sur
-///   le chemin non canonicalisé.
-/// - Refus (`InvalidInput`, rien n'est effacé) : `p` qui finit par `..` ou n'a pas de nom, `p` égal à `root`, ou un parent
-///   qui sort de `root` (un `..`, un lien symbolique vers ailleurs au milieu du chemin).
-/// - Un `p` qui est lui-même un lien symbolique : seul le lien est retiré, pas sa cible (`remove_dir_all` ne suit pas le
-///   dernier lien).
+/// - `root` et le dossier parent de `p` sont canonicalisés; un échec est rendu tel quel.
+/// - Refus (`InvalidInput`, rien n'est effacé): `p` qui finit par `..` ou n'a pas de nom, `p` égal à `root`, ou un parent
+///   qui sort de `root`.
+/// - Un `p` qui est lui-même un lien symbolique: seul le lien est retiré, pas sa cible.
 ///
-/// Ne protège pas d'un dossier remplacé entre la vérification et l'effacement : les dossiers concernés sont ceux de
-/// l'app, pas ceux d'un autre processus.
+/// Ne protège pas d'un dossier remplacé entre la vérification et l'effacement.
 pub fn remove_dir_all_under(root: &Path, p: &Path) -> io::Result<()> {
     let refuse = |why: &str| {
         io::Error::new(

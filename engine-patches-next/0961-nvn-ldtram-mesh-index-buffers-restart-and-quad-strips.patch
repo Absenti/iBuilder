@@ -1,0 +1,420 @@
+# 0961-nvn-ldtram-mesh-index-buffers-restart-and-quad-strips
+#
+# Upstream: seedds/nxnative ae5904586 (MIT license), with the nvn_pv_mesh.inc part of
+# aa25ab17f (quad strips, whose other half is our 0872).
+#
+# - An indirect indexed draw through the LDTRAM mesh shader looked up its index buffer as if
+#   it were one index long: on a sparse pool or a large pool in chunks the address stopped at
+#   the end of the first part, and later indices were read out of bounds (triangles across
+#   the screen in Resident Evil 4). It is resolved as an ordinary indirect draw's now.
+# - A restart index wider than the draw's indices is none (0xffffffff on 16-bit indices hid
+#   vertex 0xffff); a strip with one is cut into its pieces.
+# - A pass with a barrier before vertex work ends before the mesh draw.
+# - Quad strips are assembled on the CPU, as ordinary draws' are.
+#
+# Deviations from upstream:
+# - A list, fan or quads with a restart index among their indices are assembled on the CPU
+#   too: the mesh shader only drops the triangles that touch the index and takes the ones
+#   after it from the wrong three.
+# - Before the CPU reads indices, only what waits to be written over them is written
+#   (pv_index_view). Upstream lands every deferred update for each strip with restart on.
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1, M1 Pro):
+# - t_sparse_seg: BEFORE 229 checks, 3 failed; AFTER 229/0 (encode thread 1 / 0).
+# - t_pv_draw: BEFORE 5 failed (quad strips, triangles and quads with a restart index, an
+#   index too wide); AFTER 71/0 in 3 modes, 69/0 with DM_NVN_PV_MESH=0.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -38031,7 +38031,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     if (rt_sampled) { static int once; if (!once++) MLOG("same-target continuation: a draw in the continued pass samples an attachment; split here (first case pass %llu)", g_stat_pass);
+         PD("M %llu a draw in the continued pass samples an attachment (%s); split here", g_stat_pass, g_dsr_why ?: "?"); { static int nw; if (nw++ < 6) MLOG("continued pass split: %s (pass %llu)", g_dsr_why ?: "?", g_stat_pass); } rp_end(); }
+     if (pr && __builtin_expect(prog_pre_tex(pr) != 0 || g_mtk.on || g_geo_mesh.on, 0)) vtx_feedback_split(pr);   // before order_draw: a split leaves nothing to order in the pass
+-    if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_pass_order || g_pass_vdraws), 0)) order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on);   // a write after an ordering barrier or earlier draws in the pass
++    if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_pass_order || g_pass_vdraws), 0)) order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
+     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
+     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
+     if (R.has_rt && __builtin_expect(g_enc ? g_pass.dup_omit != 0 : rt_dup_has(&R.rt), 0)) {
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -3,7 +3,7 @@
+ // Apple7-9 GPUs (M1-M4, A14-A18) compile vertex_value<T> silently without error but return garbage at runtime (verified on Apple M4 Pro / macOS 27.3
+ // across Metal 3, Metal 4, and offline metal-tt archives).
+ //
+-// On GPUs without MTLGPUFamilyApple10 (or when DM_NVN_PV_MESH=1 forces the fallback for A/B verification on Apple10+), any triangle/strip/fan/quad draw
++// On GPUs without MTLGPUFamilyApple10 (or when DM_NVN_PV_MESH=1 forces the fallback for A/B verification on Apple10+), any triangle/strip/fan/quad/quad-strip draw
+ // whose pixel shader reads Ampere LDTRAM per-vertex attributes (fs->rf.pv_mask != 0) runs as a single-pass Metal 3 mesh draw inside the game's own render pass:
+ //   - Mesh stage: <vs>_bm.metallib (`dm_pvm` / `dm_pvm_z`, dmsh_pvm.py) runs the vertex shader once per triangle corner (3 * P threads for P triangles/group),
+ //     pulls streams via buffer 16 when needed, stages requested attributes through threadgroup uint4 memory, and emits them as per-primitive `dm_pv<L>_0/1/2`.
+@@ -219,7 +219,8 @@ static id<MTLRenderPipelineState> pv_mesh_pso(NvProg *pr) {
+ static int pv_mesh_wanted(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+     if (!pr || !pr->sh[0] || !pr->sh[1] || !pr->sh[1]->rf.pv_mask || pv_hw()) return 0;
+     if (pr->sh[2] || pr->sh[3] || pr->sh[4] || S.rast_discard || S.tf_on) return 0;
+-    return pvm_prim_ok(dw ? dw->prim : di->prim);
++    int prim = dw ? dw->prim : di->prim;
++    return pvm_prim_ok(prim) || prim == 8;
+ }
+ 
+ // High bits packed into mdx.metal's `words` for GPU-driven indirect pv_mesh draws (0 when not a pv_mesh draw).
+@@ -260,6 +261,16 @@ static int pv_mdx_next(const p_draw *dw, const p_draw_idx *di) {
+     return 1;
+ }
+ 
++// The CPU is about to read a direct draw's indices: what still waits to be written over them (a clear, an inline update, a CPU-readable target) is written first, and only that
++static const uint8_t *pv_index_view(const p_draw_idx *di) {
++    uint64_t bytes = (uint64_t)di->count << di->itype, end = di->ibuf + bytes;
++    if (di->count <= 0 || !di->ibuf || end < di->ibuf) return NULL;
++    if (__builtin_expect(g_nlc != 0, 0)) lc_land_storage_range(di->ibuf, end);
++    if (g_nubd && ubd_overlaps_phys(di->ibuf, end)) ubd_land();
++    if (g_nrtmd && rtmd_hits_range(di->ibuf, end)) rt_mirror_drain();
++    return index_cpu_view_(di, 1);
++}
++
+ // 1: handled (drawn or empty); 0: fell through (caller logs / draws natively)
+ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+@@ -274,39 +285,93 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+     uint32_t P = vs->rf.pvm_prims;
+     int prim = dw ? dw->prim : di->prim;
+     uint32_t isz = di ? (1u << di->itype) : 0u;
+-    int restart = di && S.restart.on;
++    int restart = di && S.restart.on && (uint64_t)S.restart.index < (1ull << (8u * isz));
++    // Indexed triangle strip with primitive restart needs strip-parity reset at restarts: split on CPU when direct and host-readable.
++    if (di && prim == 5 && restart && !di->ind) {
++        const uint8_t *raw = pv_index_view(di);
++        if (raw && tri_restart_present(di, raw, (int)isz, S.restart.index)) {
++            // Re-run each restart-free sub-strip cleanly through pv_mesh_draw with restart off
++            const uint32_t ri_val = S.restart.index;
++            int save_r = S.restart.on; S.restart.on = 0;
++            int run0 = 0;
++            for (int k = 0; k <= di->count; k++) {
++                uint32_t v = k < di->count ? (isz == 1 ? raw[k] : isz == 2 ? ((const uint16_t *)(const void *)raw)[k] : ((const uint32_t *)(const void *)raw)[k]) : ri_val;
++                if (v == ri_val) {
++                    if (k - run0 >= 3) { p_draw_idx sub = *di; sub.ibuf = di->ibuf + (uint64_t)run0 * isz; sub.count = k - run0; pv_mesh_draw(pr, NULL, &sub); }
++                    run0 = k + 1;
++                }
++            }
++            S.restart.on = save_r;
++            return 1;
++        }
++    }
++    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
+     uint64_t ia = dw ? dw->ind : di->ind;
+     uint64_t mdx_cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
+     uint32_t extra = ((uint32_t)prim << 4) | (P << 8) | (mdx_cnt ? 0u : 8u);
+     if (ia && mdx_cnt && pv_mdx_next(dw, di)) return 1;
+     g_pvm_mdxc.next = NULL;
+ 
++    uint32_t draw_cnt = (uint32_t)(dw ? dw->count : di->count);
+     uint64_t ib_gpu = 0;
+-    if (di) {
+-        void *mb; uint64_t mo;
+-        uint64_t ib_len = ia ? 0 : (uint64_t)di->count * isz;
++    // Assembled on the CPU into a triangle list: a quad strip, whose indirect arguments draw_body has read already, and a list, fan or quads with a restart index among their indices, which
++    // ends a primitive there and starts the next one after it (the mesh shader only drops the triangles that touch it, and would take the ones after it from the wrong three indices)
++    const uint8_t *src = NULL; int strip = prim == 8, list = strip;
++    if (strip && di) {
++        // The mesh shader accepts triangle lists. It needs the exact group count here, so finish pending index writes before CPU assembly.
++        src = pv_index_view(di);
++        if (!src) {
++            int drained = 0; uint64_t bytes = (uint64_t)di->count << di->itype;
++            if (!di->ibuf || bytes > UINT64_MAX - di->ibuf) PVM_NO("quad strip index address out of range");
++            if (geo_index_wait(di->ibuf, bytes) && !geo_sync_cpu(&drained)) PVM_NO("quad strip indices still pending");
++            if (!nvn_host_readable(di->ibuf, bytes)) PVM_NO("quad strip indices not host-readable");
++            src = (const uint8_t *)(uintptr_t)di->ibuf;
++        }
++    } else if (di && restart && !ia && prim != 5) {
++        src = pv_index_view(di);
++        list = src && tri_restart_present(di, src, (int)isz, S.restart.index);
++    }
++    if (list) {
++        size_t cap = strip ? trst_capacity(8, draw_cnt) : (size_t)draw_cnt * 3;   // a fan of n vertices has n - 2 triangles, the others fewer
++        if (cap) {
++            __unsafe_unretained id<MTLBuffer> lb; arena_at lat = arena_take_u((cap * 4 + 15) & ~(size_t)15, &lb); (void)lb;
++            draw_cnt = nvn_expand_primitive((uint32_t *)(void *)lat.cpu, src, draw_cnt, di ? isz : 0, (unsigned)prim, restart, S.restart.index); ib_gpu = lat.gpu;
++        } else draw_cnt = 0;
++        isz = 4; prim = 4; restart = 0;
++    }
++    uint32_t groups_x = 0, instances = 0;
++    if (!ia) {
++        uint32_t nprims = pvm_nprims(prim, draw_cnt);
++        instances = (uint32_t)(dw ? dw->instances : di->instances);
++        if (strip && !instances) instances = 1;
++        if (!nprims || !instances) return 1;
++        groups_x = (nprims + P - 1u) / P;
++    }
++    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
++
++    if (di && !list) {
+         if (ia) {
+-            // Indirect indexed draw: resolve the pool containing di->ibuf (firstIndex is added in dm_pvm).
+-            if (!mtl_gpu_addr(di->ibuf, isz, &mb, &mo, &ib_gpu)) PVM_NO("indirect index buffer not in GPU memory");
++            // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
++            // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
++            if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer")) PVM_NO("indirect index buffer not in GPU memory");
+         } else {
+-            if (!mtl_gpu_addr(di->ibuf, ib_len, &mb, &mo, &ib_gpu)) PVM_NO("index buffer not in GPU memory");
++            uint64_t ib_len = (uint64_t)di->count * isz;
++            if (!ib_gpu_addr(di->ibuf, ib_len, &ib_gpu, NULL)) PVM_NO("index buffer not in GPU memory");
+         }
+     }
+-    uint32_t ri_mask = isz == 1 ? UINT8_MAX : isz == 2 ? UINT16_MAX : UINT32_MAX;
+     pvm_block blk = {
+         .ib = ib_gpu,
+         .ind = 0,
+         .itype = isz,
+         .prim = (uint32_t)prim,
+-        .first = dw ? (uint32_t)dw->first : 0u,
+-        .count = (uint32_t)(dw ? dw->count : di->count),
+-        .base_vertex = di ? di->base_vertex : 0,
++        .first = dw && !list ? (uint32_t)dw->first : 0u,
++        .count = draw_cnt,
++        .base_vertex = di ? di->base_vertex : list ? dw->first : 0,
+         .base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance),
+         .restart = (uint32_t)restart,
+-        .ri = S.restart.index & ri_mask,
++        .ri = restart ? S.restart.index : 0u,
+     };
+     uint64_t ind_grid = 0;
+-    uint32_t groups_x = 0, instances = 0;
+     if (ia) {
+         uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
+         uint64_t out = 0;
+@@ -317,11 +382,6 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+         if (!out) PVM_NO("indirect draw arguments not in GPU memory");
+         blk.ind = out;
+         ind_grid = out + 32;
+-    } else {
+-        uint32_t nprims = pvm_nprims(prim, blk.count);
+-        instances = (uint32_t)(dw ? dw->instances : di->instances);
+-        if (!nprims || !instances) return 1;
+-        groups_x = (nprims + P - 1u) / P;
+     }
+     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
+     memcpy(at.cpu, &blk, sizeof blk);
+diff --git a/dm/gfx/tests/t_pv_draw.m b/dm/gfx/tests/t_pv_draw.m
+--- a/dm/gfx/tests/t_pv_draw.m
++++ b/dm/gfx/tests/t_pv_draw.m
+@@ -18,7 +18,7 @@ void svc_thread_dump(void) {}
+ uint64_t now_ns(void) { return bp_now(); }
+ static int checks, failed, g_native;   // g_native: this run draws with vertex_value on a GPU that has not got it: a picture is counted, not checked
+ #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+-enum { W = 32, POOL = 1 << 20 };
++enum { W = 32, POOL = 4 << 20 };
+ #define SIDE 0.75f
+ typedef struct { float pos[4], v[4]; } vtx;
+ static float g_px[W][W][4];
+@@ -57,9 +57,10 @@ static void result(const char *name, int want) {
+     else if (wrong || stray) { failed++; fprintf(stderr, "FAIL: %s: %d of %d pixels wrong, %d stray\n", name, wrong, in, stray); }
+ }
+ static void arrays(int prim, int first, int count) { p_draw d = {.prim = prim, .first = first, .count = count, .instances = 1}; draw(&d, NULL); }
++// A page of the pool no draw has read: the engine write-protects the pages whose indices it has looked at (nvn_dirty.c), and only the app has the handler that opens them again
++static uint8_t *put(const void *p, size_t n) { static size_t at = 0x8000; at += 0x4000; memcpy(g_mem + at, p, n); return g_mem + at; }
+ static void indexed(int prim, const void *idx, int itype, int count, int base) {
+-    memcpy(g_mem + 0x8000, idx, (size_t)count << itype);
+-    p_draw_idx d = {.prim = prim, .itype = itype, .count = count, .instances = 1, .ibuf = g_base + 0x8000, .base_vertex = base}; draw(NULL, &d);
++    p_draw_idx d = {.prim = prim, .itype = itype, .count = count, .instances = 1, .ibuf = (uint64_t)(uintptr_t)put(idx, (size_t)count << itype), .base_vertex = base}; draw(NULL, &d);
+ }
+ static void load(int zero) {
+     g_pr = [NvProg new];
+@@ -94,15 +95,21 @@ int main(int argc, char **argv) { @autoreleasepool {
+     begin(); indexed(4, i32, 2, 6, 0); result("triangles, 32-bit indices", ALL);
+     begin(); indexed(4, (uint16_t[6]){4, 5, 6, 7, 8, 9}, 1, 6, 4); result("triangles, base vertex 4", ALL);
+     begin(); indexed(4, b16, 1, 6, 0); result("triangles, indices 8 to 13", ALL);
++    begin(); arrays(8, 0, 4); result("quad strip", ALL);
++    begin(); indexed(8, (uint16_t[4]){1, 2, 3, 4}, 1, 4, -1); result("quad strip, base vertex -1", ALL);
++    // a restart index: two triangles as two strips, two fans, a list and quads whose next primitive starts after it; an index past the width of the indices is none
++    begin(); S.restart = (p_prim_restart){1, 0xffff}; indexed(5, (uint16_t[7]){0, 1, 3, 0xffff, 0, 3, 2}, 1, 7, 0); result("strip with a restart index", ALL);
++    begin(); S.restart = (p_prim_restart){1, 0xff}; indexed(6, (uint8_t[7]){0, 1, 3, 0xff, 0, 3, 2}, 0, 7, 0); result("fan with a restart index", ALL);
++    begin(); S.restart = (p_prim_restart){1, 0xffff}; indexed(4, (uint16_t[8]){0, 0xffff, 0, 1, 3, 0, 3, 2}, 1, 8, 0); result("triangles with a restart index", ALL);
++    begin(); S.restart = (p_prim_restart){1, 0xffffffff}; indexed(7, (uint32_t[6]){0, 0xffffffff, 0, 1, 3, 2}, 2, 6, 0); result("quads with a restart index", ALL);
++    begin(); S.restart = (p_prim_restart){1, 0xffffffff}; indexed(8, (uint16_t[4]){0, 1, 2, 3}, 1, 4, 0); result("a restart index too wide", ALL);
+     // indirect: {count, instances, first, base instance} and {count, instances, first index, base vertex, base instance}
+-    begin(); { memcpy(g_mem + 0x9000, (uint32_t[4]){6, 1, 8, 0}, 16); p_draw d = {.prim = 4, .instances = 1, .ind = g_base + 0x9000}; draw(&d, NULL); } result("indirect triangles", ALL);
+-    begin(); { memcpy(g_mem + 0x8000, i16, sizeof i16); memcpy(g_mem + 0x9000, (uint32_t[5]){6, 1, 0, 0, 0}, 20);
+-               p_draw_idx d = {.prim = 4, .itype = 1, .instances = 1, .ibuf = g_base + 0x8000, .ind = g_base + 0x9000}; draw(NULL, &d); } result("indirect indexed triangles", ALL);
+-    begin(); { memcpy(g_mem + 0x9000, (uint32_t[4]){4, 1, 4, 0}, 16); p_draw d = {.prim = 7, .instances = 1, .ind = g_base + 0x9000}; draw(&d, NULL); } result("indirect quads", ALL);
++    begin(); { p_draw d = {.prim = 4, .instances = 1, .ind = (uint64_t)(uintptr_t)put((uint32_t[4]){6, 1, 8, 0}, 16)}; draw(&d, NULL); } result("indirect triangles", ALL);
++    begin(); { p_draw_idx d = {.prim = 4, .itype = 1, .instances = 1, .ibuf = (uint64_t)(uintptr_t)put(i16, sizeof i16), .ind = (uint64_t)(uintptr_t)put((uint32_t[5]){6, 1, 0, 0, 0}, 20)}; draw(NULL, &d); } result("indirect indexed triangles", ALL);
++    begin(); { p_draw d = {.prim = 7, .instances = 1, .ind = (uint64_t)(uintptr_t)put((uint32_t[4]){4, 1, 4, 0}, 16)}; draw(&d, NULL); } result("indirect quads", ALL);
+     // a multi-draw with its count in memory: the second record is past it
+-    begin(); { uint32_t rec[8] = {6, 1, 8, 0, 6, 1, 8, 0}; memcpy(g_mem + 0x9000, rec, 16); memcpy(g_mem + 0x9010, rec + 4, 16); *(uint32_t *)(void *)(g_mem + 0xa000) = 1;
+-               uint64_t d0 = g_pvm_ind_draws;
+-               for (int i = 0; i < 2; i++) { p_draw d = {.prim = 4, .instances = 1, .ind = g_base + 0x9000 + 16u * (unsigned)i, .mdi_cnt = g_base + 0xa000, .mdi_i = i}; draw(&d, NULL); }
++    begin(); { uint64_t rec = (uint64_t)(uintptr_t)put((uint32_t[8]){6, 1, 8, 0, 6, 1, 8, 0}, 32), cnt = (uint64_t)(uintptr_t)put((uint32_t[1]){1}, 4), d0 = g_pvm_ind_draws;
++               for (int i = 0; i < 2; i++) { p_draw d = {.prim = 4, .instances = 1, .ind = rec + 16u * (unsigned)i, .mdi_cnt = cnt, .mdi_i = i}; draw(&d, NULL); }
+                CHECK("both records reach the GPU through the fallback", !fallback || g_pvm_ind_draws - d0 == 2); } result("indirect-count triangles", ALL);
+     // beside an ordinary draw of the same vertex shader, before and after it in one pass
+     { NvProg *pp = [NvProg new]; pp->sh[0] = g_pr->sh[0]; pp->sh[1] = shader_load(@"7777777777777777_b", 1, 0); pp->stages = 3; CHECK("the ordinary shader loads", pp->sh[1] && !pp->sh[1]->rf.pv_mask);
+diff --git a/dm/gfx/tests/t_sparse_seg.m b/dm/gfx/tests/t_sparse_seg.m
+--- a/dm/gfx/tests/t_sparse_seg.m
++++ b/dm/gfx/tests/t_sparse_seg.m
+@@ -863,6 +863,166 @@ int main(void) { @autoreleasepool {
+         mtl_drain(); munmap(m, MB);
+     }
+ 
++    // 5. pv_mesh_draw indirect indexed draw on a multi-segment sparse virtual pool, 32-bit restart index on 16-bit draw,
++    //    in-pass vertex barrier (g_pass_vbar) pass split, and chunked big pool promotion (GitHub issue #4199).
++    {
++        MTLCompileOptions *opts = [MTLCompileOptions new];
++        opts.languageVersion = MTLLanguageVersion3_2;
++        NSError *err = nil;
++        NSString *pvmSrc =
++            @"#include <metal_stdlib>\nusing namespace metal;\n"
++             "struct dm_vstream { device const uchar *base; uint stride; uint divisor; };\n"
++             "struct dm_vlayout { dm_vstream s[16]; uint attr[32]; };\n"
++             "struct dm_pv_draw { device const uchar *ib; device const uint *ind; uint itype, prim, first, count; int base_vertex; uint base_instance, restart, ri; };\n"
++             "struct dm_pv_vout { float4 pos [[position]]; };\n"
++             "struct dm_pv_prim { bool culled [[primitive_culled]]; float4 pv0 [[user(locn70)]]; float4 pv1 [[user(locn71)]]; float4 pv2 [[user(locn72)]]; };\n"
++             "[[mesh]] void dm_pvm(metal::mesh<dm_pv_vout, dm_pv_prim, 96, 32, metal::topology::triangle> m,\n"
++             "                     constant dm_vlayout &lay [[buffer(16)]], constant dm_pv_draw &d [[buffer(12)]],\n"
++             "                     uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
++             "    threadgroup uint4 s[96]; threadgroup uchar cut[96];\n"
++             "    uint cnt = d.ind ? d.ind[0] : d.count;\n"
++             "    uint first = d.ind ? d.ind[2] : d.first;\n"
++             "    int bv = d.ind ? int(d.ind[3]) : d.base_vertex;\n"
++             "    uint np = min(32u, cnt / 3u - tg.x * 32u);\n"
++             "    if (t < np * 3u) {\n"
++             "        uint raw = uint(((device const ushort *)d.ib)[first + tg.x * 96u + t]);\n"
++             "        bool r = d.restart != 0u && raw == d.ri;\n"
++             "        cut[t] = uchar(r);\n"
++             "        uint vid = r ? 0u : (raw + uint(bv));\n"
++             "        device const uint *v = (device const uint *)(lay.s[0].base + vid * 32u);\n"
++             "        m.set_vertex(t, dm_pv_vout{float4(as_type<float>(v[0]), as_type<float>(v[1]), as_type<float>(v[2]), as_type<float>(v[3]))});\n"
++             "        s[t] = uint4(v[4], v[5], v[6], v[7]);\n"
++             "    }\n"
++             "    if (t == 0u) m.set_primitive_count(np);\n"
++             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++             "    if (t < np) {\n"
++             "        uint b = t * 3u;\n"
++             "        bool c0 = (cut[b] | cut[b + 1u] | cut[b + 2u]) != 0u;\n"
++             "        m.set_index(b, b); m.set_index(b + 1u, b + 1u); m.set_index(b + 2u, b + 2u);\n"
++             "        m.set_primitive(t, dm_pv_prim{c0, as_type<float4>(s[b]), as_type<float4>(s[b + 1u]), as_type<float4>(s[b + 2u])});\n"
++             "    }\n"
++             "}\n"
++             "struct fs_in { float4 pos [[position]]; float4 pv0 [[user(locn70), flat]]; float4 pv1 [[user(locn71), flat]]; float4 pv2 [[user(locn72), flat]]; };\n"
++             "fragment float4 main0(fs_in in [[stage_in]]) {\n"
++             "    bool ok = as_type<uint4>(in.pv0).x == 0x00123456u && as_type<uint4>(in.pv1).x == 0x007fffffu && as_type<uint4>(in.pv2).x == 0x80123456u;\n"
++             "    return ok ? float4(0.0f, 1.0f, 0.0f, 1.0f) : float4(1.0f, 0.0f, 0.0f, 1.0f);\n"
++             "}\n";
++        id<MTLLibrary> pvLib = [g_dev newLibraryWithSource:pvmSrc options:opts error:&err];
++        id<MTLFunction> mfn = pvLib ? [pvLib newFunctionWithName:@"dm_pvm"] : nil;
++        id<MTLFunction> ffn = pvLib ? [pvLib newFunctionWithName:@"main0"] : nil;
++        CHECK("pv_mesh synthetic MSL 3.2 library compiles", pvLib != nil && mfn != nil && ffn != nil);
++
++        NvShader *vs = [NvShader new]; vs->stage = 0; strlcpy(vs->key, "pvm_vs_test", sizeof vs->key);
++        vs->rf.pvm_prims = 32; vs->rf.pvm_mask = 1u << 2; vs->rf.pvm_pull = 1; vs->rf.nv = 1; vs->rf.v[0].nvn = 0;
++        vs->pvm_lib = pvLib; vs->pvm_fn = mfn; vs->pvm_state = 1;
++        NvShader *fs = [NvShader new]; fs->stage = 1; strlcpy(fs->key, "pvm_fs_test", sizeof fs->key);
++        fs->rf.pv_mask = 1u << 2; fs->rf.pv_lib = 1; fs->rf.color_known = 1; fs->rf.color_mask = 1;
++        fs->fn = ffn; fs->pv_lib = pvLib; fs->pv_lib_state = 1;
++        NvProg *npr = [NvProg new]; npr->sh[0] = vs; npr->sh[1] = fs; npr->stages = 3;
++        prog_t prog = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = nvn_new_serial()};
++        prog_serial_put(prog.serial, npr);
++
++        MTLTextureDescriptor *rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
++        rtd.storageMode = MTLStorageModeShared; rtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        id<MTLTexture> rtTex = [g_dev newTextureWithDescriptor:rtd];
++        res_add(rtTex);
++        tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(),
++                    .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 1, .samples = 1}};
++        serial_put(rt.serial, rtTex);
++
++        // 5a. Multi-segment 8 MiB sparse virtual pool index buffer (indices live in seg1 at 4 MiB + 0x1000)
++        uint8_t *pm0 = pages(SEG), *pm1 = pages(SEG);
++        pool_t p0, p1, virt;
++        pool_init_sz(&p0, pm0, SEG, PHYS);
++        pool_init_sz(&p1, pm1, SEG, PHYS);
++        pool_init_sz(&virt, NULL, 2 * SEG, VIRT_GPU);
++        CHECK("map pv_mesh sparse seg0 and seg1", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG));
++        NVNbuffer ibBuf; buf_builder_t ibb = {.pool = &virt, .off = 0, .size = 2 * SEG};
++        CHECK("init 8 MiB sparse NVNbuffer for indirect index buffer", h_nvnBufferInitialize(&ibBuf, (const NVNbufferBuilder *)&ibb));
++        uint64_t ibVa = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
++        // Fullscreen CCW triangle vertices in p0 at +0x1000
++        typedef struct { float pos[4]; uint32_t pv[4]; } PvVert;
++        PvVert *verts = (PvVert *)(pm0 + 0x1000);
++        verts[0] = (PvVert){{-1.0f, -1.0f, 0.5f, 1.0f}, {0x00123456u, 0, 0, 0}};
++        verts[1] = (PvVert){{ 3.0f, -1.0f, 0.5f, 1.0f}, {0x007fffffu, 0, 0, 0}};
++        verts[2] = (PvVert){{-1.0f,  3.0f, 0.5f, 1.0f}, {0x80123456u, 0, 0, 0}};
++        // Indices in seg1 (p1 + 0x1000): first draw {0, 1, 2}, second draw {65533, 65534, 65535} with baseVertex=-65533
++        uint16_t *idx1 = (uint16_t *)(pm1 + 0x1000);
++        idx1[0] = 0; idx1[1] = 1; idx1[2] = 2;
++        idx1[3] = 65533u; idx1[4] = 65534u; idx1[5] = 65535u;
++        // Indirect records in p0 at +0x2000 and +0x2020
++        uint32_t *rec0 = (uint32_t *)(pm0 + 0x2000);
++        rec0[0] = 3u; rec0[1] = 1u; rec0[2] = (uint32_t)((SEG + 0x1000u) / 2u); rec0[3] = 0u; rec0[4] = 0u;
++        uint32_t *rec1 = (uint32_t *)(pm0 + 0x2020);
++        rec1[0] = 3u; rec1[1] = 1u; rec1[2] = (uint32_t)((SEG + 0x1000u) / 2u) + 3u; rec1[3] = (uint32_t)(int32_t)-65533; rec1[4] = 0u;
++
++        int save_pv_hw = g_pv_hw; g_pv_hw = 0; g_pv_any = 1;
++        state_reset(); memset(&R, 0, sizeof R);
++        S.prog = &prog; S.bst[0] = &prog; S.bst[1] = &prog;
++        S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x2e, .offset = 0, .stream = 0};
++        S.stream[0].stride = 32; S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x1000, .size = 96};
++        R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++
++        mtl_sub_begin();
++        p_draw_idx di0 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2000};
++        CHECK("pv_mesh_draw handles multi-segment sparse indirect indexed draw", pv_mesh_draw(npr, NULL, &di0) == 1);
++        CHECK("pv_mesh_draw builds 8 MiB REACH_SPAN for indirect index buffer", count_span_entries() == 1);
++        finish();
++        uint8_t px[4] = {0};
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("pv_mesh_draw reads indices past 4 MiB segment boundary (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++
++        // 5b. 32-bit restart index 0xffffffff on 16-bit indirect draw must NOT cull vertex 0xffff,
++        //     and an open render pass with g_pass_vbar=1 must split before MTLStageMesh draws.
++        S.restart = (p_prim_restart){.on = 1, .index = 0xffffffffu};
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        void *open_enc = rp_begin_ex_ref(0);
++        CHECK("open render pass before g_pass_vbar test", open_enc != NULL);
++        uint64_t pass_before = g_stat_pass;
++        g_pass_vbar = 1;
++        p_draw_idx di1 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2020};
++        CHECK("pv_mesh_draw handles 16-bit draw with 0xffffffff restart and g_pass_vbar", pv_mesh_draw(npr, NULL, &di1) == 1);
++        CHECK("pv_mesh_draw splits render pass after in-pass vertex barrier", g_stat_pass > pass_before);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("0xffffffff restart index does not mask to 0xffff on 16-bit draw (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++        S.restart.on = 0;
++
++        // 5c. Chunked 256 MiB big pool: pv_mesh_draw must promote via big_prepare_draw before resolving di->ibuf,
++        //     so indices at +48 MiB (past the 16-32 MiB stride-0 chunk) draw cleanly instead of reading out-of-bounds/retired chunks.
++        uint8_t *bigMem = pages(BIG_MIN);
++        pool_t bigPool; pool_init_sz(&bigPool, bigMem, BIG_MIN, PHYS);
++        uint64_t bigVa = (uint64_t)(uintptr_t)bigMem;
++        // Touch stride 0 with a small lookup so bigPool starts chunked (g_big_chunked_n > 0)
++        void *cb = NULL; uint64_t co = 0, cg = 0;
++        CHECK("small lookup creates stride-0 chunk on 256 MiB pool", mtl_gpu_addr(bigVa, 4096, &cb, &co, &cg) && atomic_load(&g_big_chunked_n) > 0);
++        memcpy(bigMem + 0x1000, verts, sizeof(PvVert) * 3);
++        uint16_t *bigIdx = (uint16_t *)(bigMem + 48 * MB);
++        bigIdx[0] = 0; bigIdx[1] = 1; bigIdx[2] = 2;
++        uint32_t *bigRec = (uint32_t *)(bigMem + 0x2000);
++        bigRec[0] = 3u; bigRec[1] = 1u; bigRec[2] = (uint32_t)((48 * MB) / 2u); bigRec[3] = 0u; bigRec[4] = 0u;
++        S.vbuf[0] = (NVNbufferRange){.address = bigVa + 0x1000, .size = 96};
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        p_draw_idx di2 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = bigVa, .ind = bigVa + 0x2000};
++        CHECK("pv_mesh_draw handles chunked 256 MiB big pool indirect index buffer", pv_mesh_draw(npr, NULL, &di2) == 1);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("pv_mesh_draw reads indices at +48 MiB after big-pool promotion (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++
++        g_pv_hw = save_pv_hw; g_pv_any = 0;
++        memset(&R, 0, sizeof R); state_reset();
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bigPool);
++        h_nvnBufferFinalize(&ibBuf);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
++        mtl_drain(); munmap(bigMem, BIG_MIN); munmap(pm0, SEG); munmap(pm1, SEG);
++    }
++
+     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }

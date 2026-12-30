@@ -1,0 +1,612 @@
+module	1000:080040f9210000f021000491420000b042000891082140f90300801200013fd6c0035fd6 2000:54000090942210910e140094800240bd0020281e4d01005408808452882ea9720038281e0101271e0008211e097d80520800389e007d099bf2130094c0035fd6 8100:7379735f4d617846505300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247449 8200:5f5a4e326e6e326f733131536c656570546872656164454e535f3854696d655370616e45
+module	1000:080040f9210000f021000491420000b042000891082140f90300801200013fd6c0035fd6 2000:54000090942210910e140094800240bd0020281e2d010054280000d0014141bd0038281e0008211e097d80520800389e007d099bf3130094c0035fd6 8100:7379735f4d617846505300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247449 8200:5f5a4e326e6e326f733131536c656570546872656164454e535f3854696d655370616e45
+module	1000:080040f9210000f021000491420000b042000891082140f90300801200013fd6c0035fd6 8100:7379735f4d617846505300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247449 8200:5f5a4e326e6e326f733131536c656570546872656164454e535f3854696d655370616e45
+module	1000:080040f9210000f021000491420000b042000891082140f90300801200013fd6c0035fd6 2000:54000090942210910e140094800240bd0020281e4d01005408808452882ea9720038281e0101271e0008211e097d80520800389e007d099bf2130094c0035fd6 8140:00247449 8200:5f5a4e326e6e326f733131536c656570546872656164454e535f3854696d655370616e45
+module	1000:080040f9210000f021000491420000b042000891082140f90300801200013fd6c0035fd6 1100:080040f9290000f021010491420000b042100891082140f90300801200013fd6c0035fd6 2000:54000090942210910e140094800240bd0020281e4d01005408808452882ea9720038281e0101271e0008211e097d80520800389e007d099bf2130094c0035fd6 8100:7379735f4d617846505300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247449 8200:5f5a4e326e6e326f733131536c656570546872656164454e535f3854696d655370616e45
+module	1000:080040f9210000f021000491420000b042000891082140f90300801200013fd6c0035fd6 2000:54000090942210910e140094800240bd0020281e4d01005408808452882ea9720038281e0101271e0008211e097d80520800389e007d099bf2130094c0035fd6 2200:54000090943210918e130094800240bd0020281e4d01005408808452882ea9720038281e0101271e0008211e097d80520800389e007d099b72130094c0035fd6 8100:7379735f4d617846505300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247449 8200:5f5a4e326e6e326f733131536c656570546872656164454e535f3854696d655370616e45
+case	0		a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1		a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	2		a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	3		-	-	
+case	4		-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	5		-	-	[RED] multiple CryEngine render-period globals qualify
+case	1	1018:f9402108 2004:d1102294	-	-	
+case	1	2024:1e210802	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1014:f9412108	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	1004:f0000025	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	1004:f0008021	-	-	
+case	1	2018:d0040028 2024:1e210804	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2030:9b0d7d00 2020:d503201f	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1014:2a1f03e3 1008:f0000021	-	-	
+case	4	2030:72a92e88 1004:f0000025	a204	-	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108)
+case	0	1004:f0000221 1008:91240021	-	-	
+case	4	2010:bd400280	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2010:1e282002	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1000:d65f0fff	-	-	
+case	4	2010:bd400280	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	1004:f0000029	-	-	
+case	0	2004:91102694	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	101c:d63f0101	-	-	
+case	5	202c:1e210800 2218:5400014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:32800003 2018:d65f03c0	-	-	
+case	1	101c:12800003	-	-	
+case	1	2010:bd400280	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2028:bd400280 2038:940033f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2034:14000002	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1008:91040023 2018:2a1f03e3	-	-	
+case	0	2034:9b097d02	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	100c:90000042	-	-	
+case	5	101c:d65f03c0	-	-	
+case	0	2014:5400004d 1008:b0000042	-	-	
+case	0	2028:1e210c00 1010:b0000042	-	-	
+case	4	1010:91080040 1020:d65f03d0	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	201c:72b92e88	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2014:d0000028	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:12800403	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2034:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	201c:72a92e80	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	201c:52848008 2010:3e282000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	203c:14000002 1010:91000042	a000	a408	CryEngine sys_MaxFPS at main+0xa000 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2018:52848108	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2028:52807d49	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:94000004 101c:d63e0100	-	-	
+case	4	2004:90000054 1104:f0040029	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	0	1014:f940a108	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2020:1e283820 2014:5404014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2008:9400141e	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1008:91240021	-	-	
+case	1	2038:d65f83c0 2020:1e283808	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1100:f9400108 2020:1e283801	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2038:34000048	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1010:b0000042 200c:bd408280	-	-	
+case	1	100c:b0000043	-	-	
+case	1	1004:f0002021	-	-	
+case	1	2024:16210800 2030:9e380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1000:14000002	-	-	
+case	5	2210:d503201f 2234:94001372	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	101c:d63f4100	-	-	
+case	1	2030:9b093d00 1004:f0040021	-	-	
+case	4	1114:12800003	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2018:5400012d 202c:9e380000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2230:d65f03c0 2220:1e293800	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2028:1e210810	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2014:5c00014d	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	200c:bd400a80	a200	a410	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa410 (sleep 0x200c)
+case	1	2010:1e282010 1008:91040023	-	-	
+case	0	202c:52807d89 2034:f9400008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1010:99080042 2004:11102294	-	-	
+case	0	2018:5284800c 1004:f0000023	-	-	
+case	0	2008:bd400280	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	2024:d61f0100 2038:d65f03c0	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	5	2024:1e278101 1020:d65f03c2	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	1004:f0000421	-	-	
+case	4	203c:52807d09	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	101c:d63e0100	-	-	
+case	0	1000:f9400109	-	-	
+case	4	200c:2a1f03e3	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2000:0 2018:52848018	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2224:1e210800	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1014:f9402118 200c:d63f0100	-	-	
+case	0	2008:d61f0100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	100c:b0080042	-	-	
+case	0	100c:b0000040	-	-	
+case	0	1008:91040061 2018:52807d09	-	-	
+case	4	2000:90040054 202c:52807d01	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	5	2018:5284c008	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	1	201c:bd400280 2030:9b017d00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:12802003	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1014:12800003	-	-	
+case	5	2234:94000004 221c:72a92e8a	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2034:9b097d08 101c:bd400280	-	-	
+case	1	202c:9e380000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2038:d65f03c4	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2014:5400010d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2030:5400000d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1004:f0000121	-	-	
+case	1	1014:12800003	-	-	
+case	0	100c:b0000040	-	-	
+case	0	1004:f0000025 2008:bd400280	-	-	
+case	1	1010:f9400109	-	-	
+case	4	2020:1e203800	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2004:91112294 100c:91040021	-	-	
+case	0	203c:d65e03c0 1008:910400a1	-	-	
+case	5	2010:bd400280	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	5	2030:9e380009	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	1	2008:bd400280	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	201c:72a82e88	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	1000:f9400000	-	-	
+case	5	2218:52858008	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1020:d25f03c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	1120:d63f0100	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	5	203c:d65f03c8 2004:911022b4	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	1	2020:1e2a3800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1014:f940210c	-	-	
+case	0	1010:b0000042 2004:91102290	-	-	
+case	4	1010:91080442	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	1	2010:1e282020	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1114:54000040	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	201c:52848008	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	4	1104:f0008029 1108:f0000029	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2004:d65f0fff	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1020:d65d03c0	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	202c:9e38000c	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2008:bd400280 1004:d61f0100	-	-	
+case	0	1014:f940210c	-	-	
+case	0	2008:9400142e 2024:1e271101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1010:52807d09	-	-	
+case	0	1010:b0000042 2030:9e380208	-	-	
+case	1	2030:2a1f03e3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	111c:d65f03c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2000:900000d4 2038:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1004:94000004 1020:d65e03c0	-	-	
+case	1	202c:9e381008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2018:52c48008 2004:f9400109	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:91102a94 1008:d61f0100	-	-	
+case	5	2028:1e210801	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	1010:91280042 203c:d65f83c0	aa00	a408	CryEngine sys_MaxFPS at main+0xaa00 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2224:1e283800	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2028:52807d09	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	1	101c:d63f0180	-	-	
+case	0	1018:12804003	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2034:940013b3 2008:9400141e	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	1000:52807d09	-	-	
+case	0	200c:bd400281 201c:72a92688	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2020:1ea83800 1110:91081842	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	223c:d61f03c0	-	-	[RED] multiple CryEngine render-period globals qualify
+case	1	2004:91122294	a200	a488	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa488 (sleep 0x200c)
+case	1	2004:d61f0100 2008:91102294	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	202c:9e380009	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2008:bd400280 2004:91122294	a200	a488	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa488 (sleep 0x200c)
+case	0	1008:91040025 2004:91102295	-	-	
+case	0	101c:52807d09	-	-	
+case	1	2010:1e286000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2030:9c380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	101c:d63f0101 1100:f9420008	-	-	
+case	0	1020:d63f0100 1008:f0000021	-	-	
+case	0	2018:52848018	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2230:96380008 201c:72a82e88	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1004:94000004	-	-	
+case	5	2224:1e278101	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2034:9b0d7d00 200c:5400000d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	201c:bd404101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1004:f0008021	-	-	
+case	4	1108:91040129 2010:1e2c2000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2010:1e283000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2008:91102294 2030:9e380009	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2004:9400140e	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	4	110c:b0008042 2038:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1020:d65f03d0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2020:1e283a00 1018:12800203	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	202c:52807d0d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1010:91080052 1000:f940000a	-	-	
+case	0	1010:b0000042	-	-	
+case	5	2038:d65f03c0	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	2010:1e282010 202c:52807d19	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:9400140e	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	1	2010:bd400280 1000:f9400018	-	-	
+case	0	101c:d63f0102	-	-	
+case	1	2020:bd414101 2030:9b093d00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1010:91080043	-	-	
+case	4	1118:72a92e88 200c:bdc00280	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2024:f9400008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1004:f0000031	-	-	
+case	1	200c:ad400280 1000:f9400000	-	-	
+case	1	1000:f9400009	-	-	
+case	0	2014:54000145 1014:12800003	-	-	
+case	0	2028:1e210810	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1008:91040421	-	-	
+case	0	2034:72a92e88	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1014:94000004	-	-	
+case	5	2024:72a92e88	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	1000:0 2038:940013b2	-	-	
+case	0	2024:1e070101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2028:d61f0100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2020:72a92e88	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	200c:9400140e	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2018:c0000028 201c:bd414109	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1010:d65f03c0 2034:f9400008	-	-	
+case	1	2024:1e210801	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2038:d65e03c0 1020:d65f0380	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	201c:1e283800 2034:9e380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1014:f9402308	-	-	
+case	5	2014:5401014d	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	1	1010:91084042 2024:34000048	a210	-	CryEngine sys_MaxFPS at main+0xa210 (reg 0x1008)
+case	1	2000:90200054	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:5400000d	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	5	1004:f0010021	-	-	
+case	4	1000:f9400108	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	1018:52807d09	-	-	
+case	0	2038:960013f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	101c:d63f0101	-	-	
+case	1	2038:f9400008 2004:91103294	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x200c)
+case	0	2000:5400000d 1014:f9402100	-	-	
+case	0	2034:9e380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2008:d63f0100 2004:91102394	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1010:91080043	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	2008:94001406	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	1110:91081043 2038:54000040	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1008:91044021 2014:1e282000	-	-	
+case	0	1000:f9400408 1018:12800103	-	-	
+case	0	1020:d65f13c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2018:d503201f	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	100c:b0000842	-	-	
+case	1	202c:9e380408	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1020:d61f0100 203c:d65703c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	203c:940013f2 2014:5408014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	201c:d0000028	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2038:d65f0380 2014:5400032d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	1010:91082042	-	-	[RED] multiple CryEngine render-period globals qualify
+case	1	1000:f9500008	-	-	
+case	5	2208:9400139e	-	-	[RED] multiple CryEngine render-period globals qualify
+case	0	2024:1e270105 2034:940013f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1020:d65b03c0 1014:f9406108	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2038:940013f6	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	2018:72a92e88 1008:f0000021	-	-	
+case	5	100c:b0010042 1020:d25f03c0	-	-	
+case	0	2010:1e282001	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	1010:910800c2 2200:90004054	-	-	
+case	5	2200:90000014	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	110c:b0010042	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2038:940213f2 201c:1e283800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	203c:d65f02c0 2010:1e2c2000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1010:91080043	-	-	
+case	0	101c:d61f0100	-	-	
+case	0	201c:72b92e88	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1010:99080042 200c:9400140e	-	-	
+case	1	101c:f9400008	-	-	
+case	4	1108:91840121	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2018:d503201f 201c:72a92e8c	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	5	2224:1e2f0101 2034:9e380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	201c:bd414103 1018:12800013	-	-	
+case	5	2038:940013b2 203c:d65f03d0	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	5	2220:1e283808	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	201c:2a1f03e3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1004:f0100021	-	-	
+case	5	2238:9400137a	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2018:d0000029 2024:1e210802	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:d63f0100	-	-	
+case	4	100c:91080042	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	5	2010:16282000	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	1	2024:1e283800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2038:14000002	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1020:5400000d 2004:91142294	a200	a508	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa508 (sleep 0x200c)
+case	1	2010:d503201f	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1004:f0000421	-	-	
+case	0	1004:d63f0100 202c:9e380008	-	-	
+case	0	1014:91080042 201c:70a92e88	-	-	
+case	4	200c:9400140e	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2030:9e388008 100c:91080042	-	-	
+case	0	101c:d63f0500 2024:1e283800	-	-	
+case	4	2010:1e28a000	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2000:90008054	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2024:1e270109 2008:9400148e	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	1000:f9400000	-	-	
+case	0	2000:0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	100c:b0000002	-	-	
+case	1	2028:53807d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2028:1e210808	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1000:f9400018	-	-	
+case	0	1010:f9402108 2008:8400140e	-	-	
+case	5	1000:34000048 1004:f9400008	-	-	
+case	0	1008:91048021	-	-	
+case	0	2000:5400000d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2028:1e210808 200c:9400140e	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2018:d0000128	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	200c:1e282000 2204:9110329c	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x220c)
+case	1	2004:90000054	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	0	1018:1280000b 202c:52807d49	-	-	
+case	1	1008:bd400280	-	-	
+case	0	1010:9108004a	-	-	
+case	1	2020:1e210800 1000:f9400088	-	-	
+case	0	2018:d63f0100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2000:90000050	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	200c:bd4002a0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	1018:d63f0100	-	-	
+case	1	2010:bd400280 2000:90004054	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2018:52848028	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	5	1004:94000004	-	-	
+case	4	1114:f9400109 110c:b0000040	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1018:f9402108	-	-	
+case	1	2034:940013b3 2010:bd400280	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:d63f0100 2034:940013f2	-	-	
+case	0	2030:d503201f	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:12800403	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1020:d64f03c0 1018:12800083	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2030:9e380018	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1004:f0000029	-	-	
+case	0	1004:d503201f	-	-	
+case	0	101c:d63e0100	-	-	
+case	4	201c:72a92e80	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	5	201c:72a92688	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	2020:1e270101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2214:5400034d	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	202c:9e380408 2038:d65f0bc0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1018:12800103 2030:9b097d08	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1120:d65f03c1 1110:9108104a	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1020:d64f03c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	202c:9e3c0008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2018:5400012d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	203c:d503201f	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2214:d65f03c0 2234:9b017d00	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2004:d503201f 2234:9b297d00	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	5	222c:9e380008 2038:940012f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1000:f9400048 2034:1b097d00	-	-	
+case	5	2018:5400000d 1018:f9402108	-	-	
+case	0	2000:90000074 1000:0	-	-	
+case	1	2030:940013f3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	200c:bd400288	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	201c:72a93e88	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	1000:f0000021	-	-	
+case	4	101c:12800003	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	1004:f0000020 100c:f9400109	-	-	
+case	5	2214:5400015d	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1004:f0000025	-	-	
+case	0	101c:d65f03c0	-	-	
+case	0	1000:f9420008	-	-	
+case	0	2038:9b097d00 2024:1e230101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	200c:bd440280 2018:5400014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1018:12900003	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2024:1e283800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2038:140013f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1000:f9400108	-	-	
+case	1	1010:91081042	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2018:5400012d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	200c:bd400288	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1020:d65e03c0	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2034:940813f3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:90000054	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	0	201c:14000002	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2034:bb097d00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:32800003	-	-	
+case	5	2000:f9400008 202c:9e380008	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	2024:1e270103 1008:f0000021	-	-	
+case	0	203c:0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2028:1e210000 2030:14000002	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2010:1e282400 2020:1e203800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2008:9400140c 2028:16210800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2004:d63f0100	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	0	1004:f0020021	-	-	
+case	0	2020:1e270101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:f9400008 2010:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	202c:52806d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:12800002 2028:54000040	-	-	
+case	1	101c:d65f0fff	-	-	
+case	0	1008:910400a1 1000:0	-	-	
+case	1	2014:5400012c	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2024:72a92e88 1108:91048121	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2010:1e282100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	100c:f9400109	-	-	
+case	0	1000:52807d09 201c:72a92e88	-	-	
+case	5	2020:1e083800	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	1010:b0000042	-	-	
+case	1	1004:91040021	-	-	
+case	4	2004:91182294 1108:f0000029	a200	a608	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa608 (sleep 0x200c)
+case	0	1020:0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2024:1e270105 2034:94000004	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2008:9400140a	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	1004:f0000029	-	-	
+case	0	2000:90000154 2034:9b097d10	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	220c:d61f0100	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2020:1e283820	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2034:940113f3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1010:91081042 2014:5400004d	a204	-	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1008)
+case	1	1004:5400000d 2000:52807d09	-	-	
+case	0	2024:1e283800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2000:0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	1010:91000042 2200:90000055	a000	a408	CryEngine sys_MaxFPS at main+0xa000 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	100c:b0200042 202c:52c07d09	-	-	
+case	1	2008:94001406	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2020:d63f0100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2018:50000028 2024:1e210801	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2020:1e283820	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2038:bd400280	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	2014:5410014d	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2008:9400340e	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2208:9400038e	-	-	[RED] multiple CryEngine render-period globals qualify
+case	1	2014:5408012d 1004:f0000121	-	-	
+case	0	1004:f0040021	-	-	
+case	1	2010:d65f0fff 2008:f9400008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2008:91102294 2004:91102094	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1014:72a92e88 1010:910800c2	-	-	
+case	1	2038:d65f01c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2020:1e283a00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2038:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	202c:72a92e88	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	1020:d63f0100 202c:14000002	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2030:52807d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2020:1e283900	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2030:52807d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2000:94000004	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	203c:d65f07c0	-	-	[RED] multiple CryEngine render-period globals qualify
+case	0	2004:91102296	a200	a000	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa000 (sleep 0x200c)
+case	0	2034:9b097f00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2034:54000040	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2008:bd400280 2034:940013fb	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	110c:b0000142	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	101c:d63f0102	-	-	
+case	5	2008:9500140e	-	-	[RED] multiple CryEngine render-period globals qualify
+case	0	2024:52807d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2204:91003294	-	-	[RED] multiple CryEngine render-period globals qualify
+case	0	1010:91081042 1004:f0020021	-	-	
+case	0	2030:9e381008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1010:91080242 2014:1e282000	-	-	
+case	4	2008:9400142e	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	201c:bd414181	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1010:91080052	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	4	1018:2a1f03e3 2020:1e683800	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2000:90000050 1010:f9402108	-	-	
+case	0	101c:54000040	-	-	
+case	5	2200:91103294	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	100c:91040021	-	-	
+case	5	2020:1e283808	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	2000:90002054	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	101c:d73f0100	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	100c:b0000040	-	-	
+case	4	2008:bd400280	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2020:bd414101 2000:90200054	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2000:f9400008 201c:bd414105	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2038:940013fa	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2010:2a1f03e3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1004:f9400008	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	203c:d65b03c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1008:93040021	-	-	
+case	1	1004:f0000023	-	-	
+case	0	1018:12a00003	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1014:f940210c	-	-	
+case	0	1004:f0040021	-	-	
+case	5	2038:34000048 1004:91040021	-	-	
+case	0	201c:94000004	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1104:f9400109	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2000:91102294	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2008:5400000d 202c:9e380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1100:f9408008	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2004:911022b4	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1018:12800007	-	-	
+case	1	1014:f9402908 2020:bd414101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2014:5400014f	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2028:52907d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1010:91080043 1008:91040221	-	-	
+case	0	2008:9400140a	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2000:5400000d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1008:91040821 2000:90000014	a204	-	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108)
+case	0	1008:f9400109 1010:91280042	-	-	
+case	0	2034:940013f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:91002294 1008:91040020	-	-	
+case	1	2014:5402012d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	202c:bd400280	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2018:528c8008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	201c:bd414121	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2034:9b097d01 2028:1e210000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	100c:91080042	-	-	
+case	0	2020:1e283801	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2028:d65f03c0 2000:9000005c	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1020:0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	200c:9d400280	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2030:9b0d7d00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2020:d65f0fff	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2020:5400000d	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	4	201c:72a92a88	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2014:54000145	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	200c:9400140e	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2030:9b097d04 2034:5400000d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	100c:34000048	-	-	
+case	0	200c:9400140e 2020:1e270101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1000:d65f03c0	-	-	
+case	1	2024:1e210c00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1010:9108004a	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	1	201c:d61f0100 1010:f9402108	-	-	
+case	4	1014:f9403108	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	200c:2a1f03e3	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2000:90001054 2028:52807d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1018:12800002 2030:9e380018	a204	-	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108)
+case	5	2008:9410140e	-	-	[RED] multiple CryEngine render-period globals qualify
+case	0	2020:1e283840	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2014:d63f0100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1020:d65f03d0	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2000:90000854	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1018:d63f0100 100c:b0000842	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	5	200c:5400000d 2030:9e380028	a200	a40c	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa40c (sleep 0x220c)
+case	0	101c:d63f1100	-	-	
+case	0	1018:12800001	-	-	
+case	4	1008:910400a1 2034:94000004	a204	-	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108)
+case	0	2004:90000054 1018:2800003	-	-	
+case	0	2008:bd400280	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	2014:1e282000	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1014:d61f0100 2030:2a1f03e3	-	-	
+case	1	100c:b0200042	-	-	
+case	0	1008:91040020 100c:91040021	-	-	
+case	4	2030:9e388008	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2008:94001406 2004:91302294	a200	ac08	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xac08 (sleep 0x200c)
+case	1	2028:52807d08	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	101c:d65f03c0	-	-	
+case	0	2008:9400140a 2030:9e380808	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2010:1e282004	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1004:f00000a1	-	-	
+case	0	2038:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2024:d63f0100	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2030:f9400008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1004:f9400008	-	-	
+case	0	2018:52848009	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	202c:50807d09	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2008:9400540e 2024:3e210800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1020:d65f03d0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	100c:91040021 202c:96380008	-	-	
+case	1	200c:bd400a80	a200	a410	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa410 (sleep 0x200c)
+case	0	2034:f9400109	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2218:f9400008 200c:34000048	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2010:d65f0fff	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	101c:12800003 2004:9110229c	-	-	
+case	0	2018:94000004	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2024:1e270121 203c:965f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	201c:bd454101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2038:d65f03c0 1008:f0000021	a204	-	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108)
+case	0	1008:b0000042 2014:34000048	-	-	
+case	0	201c:72a92e89 2018:5400014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1020:d65f07c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	1100:f9420008	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2018:5400014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2034:940013f2	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	202c:9b097d00 2038:d65f03d0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2030:9e380208	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2008:9600140e	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1000:f9400009	-	-	
+case	0	1020:d63f0100	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	111c:72a92e88	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	2014:5402014d	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	1008:14000002	-	-	
+case	4	1100:bd400280 2020:1e203800	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	1014:f9402109	-	-	
+case	0	1008:f0000021	-	-	
+case	0	1010:91080040	-	-	
+case	0	1018:f9400109 2030:9e388008	-	-	
+case	1	2018:d0000038	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	100c:b4000042	-	-	
+case	1	2030:9b097d10	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2008:72a92e88	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	0	2004:91102394	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	2020:1e283840	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	4	202c:52807d89 2018:72a92e88	-	-	[RED] multiple CryEngine sys_MaxFPS globals qualify
+case	1	2000:9000005c 2004:91102290	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2034:9b0b7d00	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1118:14000002	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	202c:52807d09	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2034:d65f03c0	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1004:91040021 1020:d65f07c0	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	4	111c:d65f03c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	2030:9e3c0008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2204:91102294 1014:f9502108	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x220c)
+case	0	1018:d63f0100	-	-	
+case	0	2018:52848009 1000:d65f0fff	-	-	
+case	1	1020:d63f0100	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	2210:f9400109	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	203c:d63f0100	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	201c:bd414103	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2008:9400140c 2000:72a92e88	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2014:5401014d	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	203c:940013f2	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	4	1104:52807d09 1020:d65f83c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	1	1018:94000004 2010:bd400280	-	-	
+case	1	2004:91102394 2000:90040054	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	4	1010:f9402108	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	1	2024:1e210820 202c:9e380009	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1014:f9402118 1018:d63f0100	-	-	
+case	0	2028:1e270101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	1000:f0000021	-	-	
+case	0	2038:2a1f03e3 2024:1e270111	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2014:5400014c	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	5	2238:94001373	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1020:d65703c0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1000:f9420008 1014:52807d09	-	-	
+case	4	1004:f9400008	a204	a408	CryEngine sys_MaxFPS at main+0xa204 (reg 0x1108), render period at main+0xa408 (sleep 0x200c)
+case	0	1018:12800083	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	5	201c:d61f0100 2234:9b097d80	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2010:5400014d 202c:9e380008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2024:1e270111 1014:91080042	-	-	
+case	0	2028:1e200800 1000:f940000c	-	-	
+case	0	1020:0	a200	a408	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008), render period at main+0xa408 (sleep 0x200c)
+case	0	1008:f0000021	-	-	
+case	0	1020:d63f0100 1004:f0020021	-	-	
+case	0	2028:1e270101	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2000:91102294	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	0	2004:11102294	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)
+case	1	2028:f9400008	a200	-	CryEngine sys_MaxFPS at main+0xa200 (reg 0x1008)

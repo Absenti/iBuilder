@@ -305,7 +305,7 @@ pub fn build_manifest(
     };
     let mut d = Json::obj();
     d.set("schema", Json::Int(SCHEMA));
-    d.set("title_id", Json::str(title_id.clone()));
+    d.set("title_id", Json::str(title_id));
     d.set("name", Json::str(name));
     d.set("display_version", Json::str(display_version));
     d.set("package_version", Json::str(package_version));

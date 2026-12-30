@@ -1,0 +1,441 @@
+# iBuilderNX (Claude) 2026-12-23: a load the game draws at present interval 0 no longer waits for the screen under a frame cap (its announced loading screens too with DM_LOAD_PACE=2)
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -18,6 +18,7 @@
+ #include "../tex/nvn_deswizzle.h"
+ #include "nvn_mtl.h"
+ #include "nvn_pace.h"
++#include "nvn_load_pace.h"
+ #include "nvn_fstep.h"
+ #include "nvn_fps40.h"   // engine-patches-next 0607: DM_FPS40_GENERIC
+ #include "nvn_rt.h"
+@@ -2831,6 +2832,11 @@ static uint64_t present_period(const win_t *o);
+ static uint64_t rt_period_ns(const win_t *o, uint64_t period);
+ static int present_itv(const win_t *o);
+ static int present_unpaced(const win_t *o);
++// Loading without the screen (nvn_load_pace.h): while the game says that it loads, its acquires wait for no tick either, whatever cap the host holds, for at most LOAD_PACE_FASTER times the
++// game's own rate (g_load_slot). The present queue then keeps the newest frame alone (nvn_mtl.m present_enqueue) and shows it at the next tick, so a texture is free again without waiting for
++// the screen, and the display link runs at 60 Hz for a 30 fps game (nvn_game_fps). Sound, the guest clock and the vi vsync event are the console's all along
++static _Atomic uint64_t g_load_since;   // when the loading screen in progress began (hle_sdk16.c dm_load_screen), 0 without one
++static _Atomic uint64_t g_load_slot;   // the earliest time of the next acquire while they are
+ static int link_ready(const win_t *o);
+ static int link_wait(const win_t *o, uint64_t timeout_ns);
+ __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
+@@ -2935,7 +2941,7 @@ static int link_paces(const win_t *o) {
+ static int acq_pace_ready(const win_t *o, uint64_t at) {
+     if (!dm_detclock_enabled()) {
+         int snap = mtl_snap_on();
+-        if (present_unpaced(o)) {}
++        if (present_unpaced(o)) { if (mtl_load_free() && atomic_load(&g_load_slot) > now_ns()) return 0; }
+         else if (snap && mtl_link_active() && mtl_link_stalled()) { if (at > now_ns()) return 0; }
+         else if (link_paces(o)) { if (!link_ready(o)) return 0; }
+         else { if (at > now_ns()) return 0; }
+@@ -2957,7 +2963,11 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
+     int follow = 1;
+     if (!dm_detclock_enabled()) {
+         uint64_t period = present_period(o), p0 = now_ns(); int snap = mtl_snap_on();
+-        if (present_unpaced(o)) {}   // present interval 0: no vsync wait (below); only the free texture the ticket wait below gives
++        if (present_unpaced(o)) {   // present interval 0, or a load: no vsync wait (below); only the free texture the ticket wait below gives
++            uint64_t slot = mtl_load_free() ? atomic_load(&g_load_slot) : 0;
++            if (slot > p0) { *waited = 1; if (deadline < slot) { sleep_until_ns(deadline); return 0; } sleep_until_ns(slot); }
++            if (mtl_load_free()) atomic_store(&g_load_slot, now_ns() + period / LOAD_PACE_FASTER);
++        }
+         else if (snap && mtl_link_active() && mtl_link_stalled()) {   // present snapshots (nvn_mtl.m) while the display link is silent (the window in the background or covered):
+             // frames are dropped as fast as they come and nothing frees a ring slot later, so the texture's slot time paces the game: unpaced, Breath of the Wild ran 3 to 4.5 times real time there.
+             // Otherwise snapshots take the display link's wait below like any present. The wait for a free ring slot (mtl_snap_acquire_wait) alone did not pace: the link takes frames in
+@@ -4009,6 +4019,7 @@ static int game_itv(const win_t *o) {
+     return ticks ? (int)((ticks + 1) / 2) : (o->interval > 0 ? o->interval : 1);   // whole 60 Hz vsyncs, rounding up
+ }
+ int nvn_game_fps(void) {
++    if (mtl_load_free()) return 60;
+     int c = fps_present_cap();
+     if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c;
+     if (native_120()) return 120;
+@@ -4038,7 +4049,8 @@ static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fp
+ // wait, so the loading screen took about 5 minutes. Presentation keeps one frame per display tick (the display link drops the older frames waiting, nvn_mtl.m: there Ori made
+ // 446 frames in 315 ticks, 146 dropped), and the acquire's ticket wait still holds a texture until the frame it showed is taken or dropped. A host frame cap (fps_target, the
+ // frame step), display mode or an active VRR rate decides the pacing itself and keeps it
+-static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !atomic_load_explicit(&g_ext_ticks, memory_order_relaxed) && !g_display_mode && !fps_present_cap() && !nvn_vrr_fps(); }
++static int own_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !atomic_load_explicit(&g_ext_ticks, memory_order_relaxed) && !g_display_mode && !fps_present_cap() && !nvn_vrr_fps(); }
++static int present_unpaced(const win_t *o) { return mtl_load_free() || own_unpaced(o); }   // or a load, under a cap too (nvn_load_pace.h)
+ // The present interval the game reads back (nvnWindowGetPresentInterval): the one it set, except in display mode, where the window presents at the interval above (1, or the cap's)
+ // whatever the game set, and answering the game's own let it pace for that interval itself. Luigi's Mansion 3 (30 fps on the Switch, interval 2) reads the newest frame-history entry
+ // and the interval before each present (main+0xb7a4b8): while that frame is not shown it sleeps 16.67 ms per vsync of the interval, and once shown it waits until (interval - 1)
+@@ -4293,6 +4305,34 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
+     return lc;
+ }
+ static uint64_t g_movie_presents;
++void nvn_load_signal(int on) {   // hle_sdk16.c dm_load_screen, any thread. The next present decides (load_pace_present); the end counts at once
++    atomic_store(&g_load_since, on ? now_ns() | 1 : 0);
++    if (!on && mtl_load_free() == LOAD_SCREEN) mtl_load_free_set(0);
++}
++static int g_load_upto = -1;   // DM_LOAD_PACE: 0 never, 1 (default) the game's own present interval 0, 2 its loading screens too
++static int load_pace_upto(void) {
++    if (g_load_upto < 0) { const char *e = getenv("DM_LOAD_PACE"); g_load_upto = e && e[0] >= '0' && e[0] <= '2' && !e[1] ? e[0] - '0' : LOAD_WARM; }
++    return g_load_upto;
++}
++static void load_pace_present(const win_t *o, uint64_t draws) {   // once a present; draws: so far
++    static load_pace s; static uint64_t t0, p0; static int was, nlog, cores;
++    if (!load_pace_upto()) return;
++    if (!cores) { long n = sysconf(_SC_NPROCESSORS_ONLN); cores = n > 0 ? (int)n : 1; }
++    uint64_t lib, pso, now = now_ns(), since = atomic_load(&g_load_since); mtl_create_stats(&lib, &pso);
++    int th = dm_thermal_script(); if (th < 0) th = dm_thermal_now();
++    load_pace_in in = {.now = now, .since = since, .made = lib + pso, .draws = draws, .cpu = since ? clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) : 0, .cores = cores,
++                       .upto = load_pace_upto(), .interval = o->interval, .stepped = dm_fps_state || fps_high(), .movie = dm_movie_hz() != 0, .hot = th >= 2};
++    int f = dm_detclock_enabled() ? LOAD_PACED : load_pace_step(&s, &in);
++    if (f == LOAD_WARM && own_unpaced(o)) f = LOAD_PACED;   // no cap: it waits for nothing already
++    mtl_load_free_set(f);
++    if (f == LOAD_SCREEN && !atomic_load(&g_load_since)) { mtl_load_free_set(0); f = 0; }   // taken back meanwhile (nvn_load_signal)
++    if (f == was) return;
++    static const char *const why[] = {"it is over", "the time limit", "it draws a scene", "a movie plays", "the device is hot", "the load needs the processor"};
++    if (was && nlog <= 40) LOG("[nvn] load: the frames wait for the screen again (%s): %llu frames in %.2f s%s", why[f ? 0 : s.why], (unsigned long long)(g_frame - p0), (now - t0) / 1e9, nlog == 40 ? "; further loads are not written" : "");
++    if (f && nlog++ < 40) LOG("[nvn] load: the frames no longer wait for the screen: %s (frame %llu, interval %d; at most %d times the game's rate, %d s; DM_LOAD_PACE=0 turns this off)",
++                              f == LOAD_SCREEN ? "the game shows a loading screen" : "the game set present interval 0 and makes its pipelines", (unsigned long long)g_frame, o->interval, LOAD_PACE_FASTER, f == LOAD_SCREEN ? LOAD_SCREEN_S : LOAD_WARM_S);
++    was = f; t0 = now; p0 = g_frame;   // the frame count: a game that makes its window again starts its presents over
++}
+ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+     win_t *o = (win_t *)w; o->presents++;
+     if (o->offscreen) return;   // dropped (nvnWindowInitialize)
+@@ -4342,7 +4382,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+             const dev_t_ *dev = (const dev_t_ *)queue->dev;
+             origin_ll = dev && dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+         }
+-        uint64_t new_tk = nvn_queue_present(queue, t, present_period(o) / 1e9, crop, origin_ll);
++        double held = present_period(o) / 1e9; if (mtl_load_free() && held > 1.0 / 60) held = 1.0 / 60;   // a load's frame gives way at the next tick
++        uint64_t new_tk = nvn_queue_present(queue, t, held, crop, origin_ll);
+         uint64_t drop[3] = {0}; int nd = 0;
+         int used_ref = 0;
+         nvn_queue_present_ref(new_tk);   // speculatively retain a reference for the previous image's next_ticket
+@@ -4367,6 +4408,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+       if (fin) nvn_queue_finish((queue_t *)q); }
+     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
+     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
++    load_pace_present(o, dr);
+     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
+         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+         if (isub == ~0u) for (isub = 0; isub < NVN_NFUNC && strcmp(nvn_names[isub], "nvnQueueSubmitCommands"); isub++) {}
+diff --git a/dm/gfx/nvn/nvn_load_pace.h b/dm/gfx/nvn/nvn_load_pace.h
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_load_pace.h
+@@ -0,0 +1,50 @@
++// Whether the game's acquires may stop waiting for the screen for a while: it loads (hle_nvn.c load_pace_present asks once a present; pure functions, unit test tests/t_load_pace.c).
++// An engine that loads on its main thread does a slice of the load each frame, and between two slices the host made it wait for a vsync. Two ways a game says that it loads:
++//  - its own present interval 0 for a while, after it presented at 1 or more: Ori draws every shader variant once behind its loading screen that way. Without a host cap that already
++//    waits for nothing (present_unpaced); under a cap or in display mode it counts only while pipelines and shader libraries keep being made, which play does not do: a game may as well
++//    play at interval 0, and the cap is then the only thing that holds it. Not longer than LOAD_WARM_S
++//  - its loading screen: nn::oe::SetCpuBoostMode FastLoad (hle_sdk16.c dm_load_screen). The console then runs the GPU at a tenth of its clock, so no game plays in that mode. Only with
++//    DM_LOAD_PACE=2: the three real loads measured (docs/reference/frame-rate.md) took the same time with it. Not longer than LOAD_SCREEN_S from the signal, for a game that never takes
++//    it back, and only while the load leaves the processor half idle: an engine that loads on many threads gains nothing from more frames, and on a phone those would take the fast
++//    cores from it. It begins under half of the cores busy (looked at five times a second, so not in the first 200 ms) and, begun, ends for that load when all but one are
++// Either is over for good as soon as a few frames in a row draw what no loading screen does. Never for a game the host steps by the frame (a frame step page, 120 fps: its clock is the
++// frames, so more of them is a faster game), during a movie, or on a hot device
++#pragma once
++#include <stdint.h>
++enum { LOAD_PACED = 0, LOAD_WARM = 1, LOAD_SCREEN = 2 };   // DM_LOAD_PACE: up to which of them the frames may be free (0, 1 by default, or 2)
++enum { LOAD_WHY_OVER = 0, LOAD_WHY_LIMIT, LOAD_WHY_SCENE, LOAD_WHY_MOVIE, LOAD_WHY_HOT, LOAD_WHY_CPU };   // why it ended, for the log
++#define LOAD_WARM_S 300             // an empty pipeline archive took Ori 5 minutes on an M6 while each acquire waited
++#define LOAD_SCREEN_S 60
++#define LOAD_PACE_FASTER 4          // at most this many times the game's own rate: past it the frame loop only takes the CPU from the threads that load
++#define LOAD_PACE_DRAWS 1000        // a frame with more draws is a scene (loading screens seen: under 100)
++#define LOAD_PACE_SCENE 3           // that many of them in a row
++#define LOAD_PACE_MADE 4            // pipelines and libraries made in the last one to two seconds
++#define LOAD_PACE_SEC 1000000000ull
++#define LOAD_PACE_LOOK 200000000ull
++typedef struct { uint64_t now, since, made, draws, cpu; int upto, interval, stepped, movie, hot, cores; } load_pace_in;   // since: when the loading screen began, 0 without one; made, draws, cpu (the process's CPU time in ns): totals
++typedef struct { uint64_t seen, made, draws, win, zero, look, cpu; unsigned cur, prev; int run, scene, paced, room, full, why; } load_pace;   // room: the processor has some; full: it had, and the load took it all
++static inline int load_pace_step(load_pace *s, const load_pace_in *in) {
++    if (in->now - s->win >= LOAD_PACE_SEC) { s->prev = in->now - s->win < 2 * LOAD_PACE_SEC ? s->cur : 0; s->cur = 0; s->win = in->now; }
++    if (in->made > s->made) s->cur += (unsigned)(in->made - s->made);
++    s->run = in->draws > s->draws && in->draws - s->draws > LOAD_PACE_DRAWS ? s->run + 1 : 0;
++    s->made = in->made; s->draws = in->draws;
++    if (in->interval > 0) { s->paced = 1; s->zero = 0; } else if (s->paced && !s->zero) s->zero = in->now;
++    uint64_t since = in->upto >= LOAD_SCREEN ? in->since : 0, load = since ? since : s->zero;
++    if (load != s->seen) { s->seen = load; s->scene = s->room = s->full = 0; s->look = 0; }
++    if (s->run >= LOAD_PACE_SCENE) s->scene = 1;
++    if (since && (!s->look || in->now - s->look >= LOAD_PACE_LOOK)) {
++        double busy = s->look && in->now - s->look < 10 * LOAD_PACE_LOOK ? (double)(in->cpu - s->cpu) / (double)(in->now - s->look) : -1;
++        if (busy >= 0) { if (!s->room) s->room = !s->full && busy * 2 < in->cores; else if (busy > in->cores - 1) { s->room = 0; s->full = 1; } }
++        s->look = in->now; s->cpu = in->cpu;
++    }
++    s->why = LOAD_WHY_OVER;
++    if (in->upto < LOAD_WARM || in->stepped || !load) return LOAD_PACED;
++    if (in->movie) { s->why = LOAD_WHY_MOVIE; return LOAD_PACED; }
++    if (in->hot) { s->why = LOAD_WHY_HOT; return LOAD_PACED; }
++    if (s->scene) { s->why = LOAD_WHY_SCENE; return LOAD_PACED; }
++    if (s->zero && s->cur + s->prev >= LOAD_PACE_MADE) { if (in->now - s->zero < LOAD_WARM_S * LOAD_PACE_SEC) return LOAD_WARM; s->why = LOAD_WHY_LIMIT; }
++    if (since && in->now - since >= LOAD_SCREEN_S * LOAD_PACE_SEC) { s->why = LOAD_WHY_LIMIT; return LOAD_PACED; }
++    if (since && s->room) return LOAD_SCREEN;
++    if (since && s->full) s->why = LOAD_WHY_CPU;
++    return LOAD_PACED;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -41902,6 +41902,9 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+     if (out_tex) *out_tex = dst;
+     return g_snap[k].serial;
+ }
++static _Atomic int g_load_free;   // hle_nvn.c load_pace_present: the game loads and its frames wait for no tick
++void mtl_load_free_set(int on) { atomic_store_explicit(&g_load_free, on, memory_order_relaxed); }
++int mtl_load_free(void) { return atomic_load_explicit(&g_load_free, memory_order_relaxed); }
+ // copy (may be NULL): the g_snap_ev value of the snapshot copy this present took, 0 when it took none (mtl_present_wait_texture)
+ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy) {
+     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
+@@ -41946,7 +41949,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+     slow_screen_note(slow_screen, slow_rate);
+     if (t->serial < EXT_SERIAL) mtl_tex_pin(t->serial);   // an external texture is the present path's until mtl_ext_tex_release, which waits for its presents (the unpins find no pin)
+     pthread_mutex_lock(&g_pq_mu);
+-    if (slow_screen && g_pq_read < g_pq_in) {
++    // Slower than the game, or a load whose frames wait for no tick (g_load_free): the newest frame alone waits for the next tick. The two older ones the callback would have
++    // dropped held their textures until then, so a load made two frames a tick at the most
++    if ((slow_screen || mtl_load_free()) && g_pq_read < g_pq_in) {
+         fg_owe_clear_locked();
+         drop_queued_presents_locked();
+         pq_done_catchup_locked();
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -382,6 +382,7 @@ void mtl_pkg_edge_stats(uint64_t *allocs, uint64_t *bytes, uint64_t *peak_bytes,
+ uint64_t mtl_pkg_miss(void);
+ uint64_t mtl_upload_ns_take(void);   // Take and zero: time spent uploading packaged textures on the submit thread since last time   // DM_NVN_DIRTYCHECK diagnostic: number of missed detections   // Packaged textures: number of first uploads, number of re-uploads due to pool content changes
+ uint64_t mtl_upload_gpu_ns_take(void);   // Take and zero: GPU execution time of upload command buffers (sum of GPUEndTime − GPUStartTime)
++void mtl_load_free_set(int on); int mtl_load_free(void);   // LOAD_SCREEN or LOAD_WARM (nvn_load_pace.h) while the game loads and its frames wait for no tick: the present queue then keeps the newest one alone; 0 otherwise
+ void mtl_create_stats(uint64_t *lib, uint64_t *pso);   // Cumulative: number of shader libraries loaded synchronously on the submit thread, number of render + compute pipelines created synchronously (those taken from warm-up do not count)
+ // CPU texture read: starting at level / layer0, written into dst with row / img byte strides
+ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -348,6 +348,8 @@ t_gpu_stretch: t_gpu_stretch.c ../nvn/nvn_gpu_stretch.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ t_load_boost: t_load_boost.c ../nvn/nvn_load_boost.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
++t_load_pace: t_load_pace.c ../nvn/nvn_load_pace.h
++	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
+ 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+ $(OBJ_DIR)/t/t_counter_clock.m.o: ../../host/dm.h
+diff --git a/dm/gfx/tests/t_link_ticks.m b/dm/gfx/tests/t_link_ticks.m
+--- a/dm/gfx/tests/t_link_ticks.m
++++ b/dm/gfx/tests/t_link_ticks.m
+@@ -193,6 +193,38 @@ int main(int argc, char **argv) { @autoreleasepool {
+     acquire_ticks(60, 1, 0, 2, "display mode paces interval 0 at 60 Hz: two ticks of a 120 Hz link");
+     acquire_ticks(60, 1, 2, 2, "display 60 Hz ignores the game's interval");
+     acquire_ticks(240, 1, 1, 1, "a rate above the link's waits one tick");
++    // A load that the game itself draws at interval 0, making its pipelines (nvn_load_pace.h), under a host cap
++    {
++        win_t w = {.interval = 1}; setenv("DM_FPS_TARGET", "30", 1); g_present_cap = -1; nvn_present_config(60, 0); load_pace_present(&w, 0); acquire_ticks(60, 0, 0, 4, "play at interval 0 under a 30 fps cap: paced");
++        w.interval = 0; for (int i = 0; i < 30; i++) { test_now += 33333333ull; g_bp_pso_n++; load_pace_present(&w, 3 * (uint64_t)i); }
++        CHECK(mtl_load_free() == LOAD_WARM, "interval 0 that makes pipelines under a cap frees the frames"); acquire_ticks(60, 0, 0, 0, "  and the acquire waits for no tick");
++        test_now += 3000000000ull; load_pace_present(&w, 90); CHECK(!mtl_load_free(), "  until the pipelines are made"); acquire_ticks(60, 0, 0, 4, "  then the cap is back");
++        setenv("DM_FPS_TARGET", "0", 1); g_present_cap = -1; w.interval = 1; load_pace_present(&w, 90); w.interval = 0;
++        for (int i = 0; i < 30; i++) { test_now += 33333333ull; g_bp_pso_n++; load_pace_present(&w, 90 + 3 * (uint64_t)i); }
++        CHECK(!mtl_load_free() && present_unpaced(&w), "without a cap interval 0 is unpaced by itself and nothing else changes");
++        nvn_load_signal(1); w.interval = 1; for (int i = 0; i < 30; i++) { test_now += 33333333ull; load_pace_present(&w, 200 + 40 * (uint64_t)i); }
++        CHECK(!mtl_load_free(), "a loading screen changes nothing by default"); nvn_load_signal(0);
++    }
++    // DM_LOAD_PACE=2: a loading screen, as the game's SetCpuBoostMode says it: one second of presents, then the acquires of a game at 30 fps, of display mode, and under a cap
++    {
++        setenv("DM_LOAD_PACE", "2", 1); g_load_upto = -1;
++        win_t w = {.interval = 2}; nvn_present_config(60, 0);
++        nvn_load_signal(1); for (int i = 0; i < 30; i++) { test_now += 33333333ull; load_pace_present(&w, 40 * (uint64_t)i); }
++        CHECK(mtl_load_free() == LOAD_SCREEN, "a loading screen frees the frames");
++        acquire_ticks(60, 0, 2, 0, "a load: game interval 2 waits for no tick"); acquire_ticks(60, 1, 2, 0, "a load: nor does display mode");
++        CHECK(nvn_game_fps() == 60, "a load: the display link runs at 60 Hz");
++        nvn_present_config(60, 0); int idx; test_now += 1000000000ull; h_nvnWindowAcquireTexture((NVNwindow *)&w, NULL, &idx);
++        CHECK(atomic_load(&g_load_slot) == test_now + 33333333ull / 4 && !acq_pace_ready(&w, 0), "a load: the next acquire waits a quarter of the game's period"); test_now += 8333334ull;
++        CHECK(acq_pace_ready(&w, 0), "  and no longer");
++        setenv("DM_FPS_TARGET", "30", 1); g_present_cap = -1; acquire_ticks(120, 1, 1, 0, "a load under a 30 fps cap waits for no tick");
++        CHECK(nvn_game_fps() == 60, "  on a 60 Hz link");
++        nvn_load_signal(0); CHECK(!mtl_load_free(), "the game takes the loading screen back: paced at once, before the next present");
++        test_now += 16666666ull; load_pace_present(&w, 1200); CHECK(!mtl_load_free(), "  and after it");
++        setenv("DM_FPS_TARGET", "0", 1); g_present_cap = -1; acquire_ticks(60, 0, 2, 4, "after the load: game interval 2 is two vsyncs again");
++        _Alignas(8) float step[32] = {60}; dm_fps_state = (uint8_t *)step; nvn_load_signal(1);
++        for (int i = 0; i < 60; i++) { test_now += 16666666ull; load_pace_present(&w, 1200 + 40 * (uint64_t)i); }
++        CHECK(!mtl_load_free(), "a game the host steps by the frame stays paced while it loads"); dm_fps_state = NULL; nvn_load_signal(0); unsetenv("DM_LOAD_PACE"); g_load_upto = -1;
++    }
+     setenv("DM_FPS_TARGET", "30", 1); g_present_cap = -1;
+     acquire_ticks(120, 1, 1, 4, "native 30 fps cap waits four 120 Hz ticks");
+     CHECK(nvn_game_fps() == 30, "native 30 fps cap configures the display link");
+diff --git a/dm/gfx/tests/t_load_pace.c b/dm/gfx/tests/t_load_pace.c
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_load_pace.c
+@@ -0,0 +1,46 @@
++// When a load's frames stop waiting for the screen (nvn_load_pace.h), with a fake clock and fake counters
++#include "../nvn/nvn_load_pace.h"
++#include <stdio.h>
++static int checks, fails;
++#define CHECK(name, ok) do { int ok_ = !!(ok); checks++; fails += !ok_; if (!ok_) printf("FAIL %s (line %d)\n", name, __LINE__); } while (0)
++#define MS 1000000ull
++typedef struct { load_pace s; load_pace_in in; double busy; } sim;
++static sim begin(void) { return (sim){.in = {.now = 5000 * MS, .upto = LOAD_SCREEN, .interval = 1, .cores = 6}, .busy = 1}; }
++static int run(sim *m, int ms, unsigned draws, unsigned made) {   // frames of 10 ms, each drawing `draws` and making `made` pipelines; the last answer
++    int f = 0; for (int i = 0; i < ms; i += 10) { m->in.now += 10 * MS; m->in.cpu += (uint64_t)(m->busy * 10e6); m->in.draws += draws; m->in.made += made; f = load_pace_step(&m->s, &m->in); } return f;
++}
++static void signal_on(sim *m) { m->in.since = m->in.now | 1; }
++int main(void) {
++    { sim m = begin(); CHECK("play: paced", run(&m, 2000, 40, 1) == LOAD_PACED);
++      signal_on(&m); CHECK("the loading screen's first 150 ms: the processor is not known yet", run(&m, 150, 40, 0) == LOAD_PACED);
++      CHECK("then its frames are free", run(&m, 100, 40, 0) == LOAD_SCREEN); CHECK("as long as it lasts", run(&m, 30000, 40, 0) == LOAD_SCREEN);
++      m.in.since = 0; CHECK("over: paced at the next present", run(&m, 10, 40, 0) == LOAD_PACED && m.s.why == LOAD_WHY_OVER);
++      CHECK("and it stays paced", run(&m, 5000, 40, 0) == LOAD_PACED); }
++    { sim m = begin(); signal_on(&m); CHECK("a signal never taken back: free at 59 s", run(&m, 59000, 40, 0) == LOAD_SCREEN);
++      CHECK("not after the limit", run(&m, 2000, 40, 0) == LOAD_PACED && m.s.why == LOAD_WHY_LIMIT); CHECK("nor later", run(&m, 60000, 40, 0) == LOAD_PACED);
++      m.in.since = 0; run(&m, 10, 40, 0); signal_on(&m); CHECK("the next load has its own limit", run(&m, 1000, 40, 0) == LOAD_SCREEN); }
++    { sim m = begin(); signal_on(&m); run(&m, 1000, 40, 0); CHECK("two frames of a scene: a hitch", run(&m, 20, 2500, 0) == LOAD_SCREEN);
++      run(&m, 10, 40, 0); CHECK("three in a row: the game draws a scene", run(&m, 30, 2500, 0) == LOAD_PACED && m.s.why == LOAD_WHY_SCENE);
++      CHECK("over for this load, whatever comes", run(&m, 3000, 40, 0) == LOAD_PACED); }
++    { sim m = begin(); signal_on(&m); run(&m, 1000, 40, 0); m.in.movie = 1; CHECK("a movie plays: paced", run(&m, 10, 40, 0) == LOAD_PACED && m.s.why == LOAD_WHY_MOVIE);
++      m.in.movie = 0; CHECK("after it: free again", run(&m, 10, 40, 0) == LOAD_SCREEN); m.in.hot = 1; CHECK("a hot device: paced", run(&m, 10, 40, 0) == LOAD_PACED && m.s.why == LOAD_WHY_HOT); }
++    { sim m = begin(); m.in.stepped = 1; signal_on(&m); CHECK("a game the host steps by the frame: never", run(&m, 5000, 40, 0) == LOAD_PACED);
++      m.in.stepped = 0; m.in.upto = LOAD_WARM; CHECK("DM_LOAD_PACE=1: not for a loading screen", run(&m, 5000, 40, 1) == LOAD_PACED);
++      m.in.interval = 0; CHECK("  but for interval 0 under it", run(&m, 1000, 40, 1) == LOAD_WARM); m.in.upto = 0; CHECK("DM_LOAD_PACE=0: never", run(&m, 5000, 40, 1) == LOAD_PACED); }
++    { sim m = begin(); m.busy = 4; signal_on(&m); CHECK("a load on four threads of six cores: paced", run(&m, 5000, 40, 0) == LOAD_PACED);
++      m.busy = 1; CHECK("it calms down: free", run(&m, 500, 40, 0) == LOAD_SCREEN); m.busy = 4; CHECK("the free frames' own work does not end it", run(&m, 2000, 40, 0) == LOAD_SCREEN);
++      m.busy = 5.6; CHECK("every core busy: paced", run(&m, 500, 40, 0) == LOAD_PACED && m.s.why == LOAD_WHY_CPU); m.busy = 1; CHECK("and no going back and forth", run(&m, 5000, 40, 0) == LOAD_PACED);
++      m.in.since = 0; run(&m, 10, 40, 0); signal_on(&m); CHECK("the next load is looked at afresh", run(&m, 1000, 40, 0) == LOAD_SCREEN); }
++    { sim m = begin(); run(&m, 2000, 40, 0); m.in.interval = 0; CHECK("interval 0 that makes nothing (play): paced", run(&m, 10000, 40, 0) == LOAD_PACED);
++      CHECK("interval 0 that makes its pipelines: free", run(&m, 1000, 3, 1) == LOAD_WARM); CHECK("for as long as it makes some", run(&m, 20000, 3, 1) == LOAD_WARM);
++      CHECK("2 s after the last one: paced", run(&m, 2000, 3, 0) == LOAD_PACED); m.in.interval = 1; CHECK("back to interval 1: paced", run(&m, 1000, 3, 1) == LOAD_PACED);
++      m.in.interval = 0; CHECK("the next time: free", run(&m, 1000, 3, 1) == LOAD_WARM); CHECK("still at 299 s", run(&m, 297900, 3, 1) == LOAD_WARM);
++      CHECK("five minutes at the most", run(&m, 2000, 3, 1) == LOAD_PACED && m.s.why == LOAD_WHY_LIMIT); }
++    { sim m = begin(); run(&m, 1000, 40, 0); m.in.interval = 0; m.busy = 5.6; CHECK("interval 0 with every core busy: free, the game itself asks for it", run(&m, 1000, 3, 1) == LOAD_WARM);
++      CHECK("three frames of a scene: play at interval 0, paced", run(&m, 30, 2500, 1) == LOAD_PACED && m.s.why == LOAD_WHY_SCENE); CHECK("  for good", run(&m, 5000, 40, 1) == LOAD_PACED);
++      m.in.interval = 1; run(&m, 100, 40, 0); m.in.interval = 0; m.in.hot = 1; CHECK("hot: paced", run(&m, 1000, 3, 1) == LOAD_PACED && m.s.why == LOAD_WHY_HOT);
++      m.in.hot = 0; m.in.movie = 1; CHECK("a movie: paced", run(&m, 100, 3, 1) == LOAD_PACED && m.s.why == LOAD_WHY_MOVIE); }
++    { sim m = begin(); m.in.interval = 0; CHECK("a game at interval 0 from its start has none to go back to: paced", run(&m, 5000, 3, 1) == LOAD_PACED); }
++    printf("== %d checks, %d failed ==\n", checks, fails);
++    return fails != 0;
++}
+diff --git a/dm/gfx/tests/t_present_queue.m b/dm/gfx/tests/t_present_queue.m
+--- a/dm/gfx/tests/t_present_queue.m
++++ b/dm/gfx/tests/t_present_queue.m
+@@ -11,6 +11,9 @@
+ // 4. Snapshot presents run on g_pq4 directly from g_snap with no g_pring copy ring allocated; a game submission runs while
+ //    a snapshot present is held; reusing a g_snap slot waits on g_pres_ev until its held present finishes, and resizing a
+ //    slot while its present is held keeps the old texture resident until the replacement completes.
++// Loading (nvn_load_pace.h), non-snapshot mode:
++// 5. While the game loads, a new present takes the place of the one that waits for the tick: that one's texture is free at once, the tick shows the newest picture, and a present
++//    already on its way to the screen is still waited for.
+ // Every wait here is bounded, so a present that holds the queue fails a check instead of hanging the test.
+ #include "../nvn/nvn_mtl.m"
+ @interface FakeLinkUpdate : NSObject
+@@ -279,6 +282,23 @@ int main(int argc, char **argv) { @autoreleasepool {
+     bad = bad_pixels(first_dr.texture, 100, 100); printf("first held drawable: %d of 64 pixels wrong\n", bad);
+     CHECK("the first held present shows its own picture, not the fourth's", bad == 0);
+ 
++    // 5. A load: three textures between two ticks
++    uint64_t ta = present_enqueue(&a, 1. / 60, NULL, 0, 0, NULL), tb = present_enqueue(&b, 1. / 60, NULL, 0, 0, NULL);
++    CHECK("paced: a texture waits for the tick that takes its present", !mtl_present_texture_ready(ta, 0) && !mtl_present_texture_ready(tb, 0));
++    tick(); tick(); CHECK("  and is free after it", presents_done() && mtl_present_texture_ready(tb, 0));
++    mtl_load_free_set(1); uint64_t dropped = g_link_dropped;
++    ta = present_enqueue(&a, 1. / 60, NULL, 0, 0, NULL); tb = present_enqueue(&b, 1. / 60, NULL, 0, 0, NULL); uint64_t tc = present_enqueue(&c, 1. / 60, NULL, 0, 0, NULL);
++    CHECK("a load: the textures of the two older presents are free before any tick", mtl_present_texture_ready(ta, 0) && mtl_present_texture_ready(tb, 0));
++    CHECK("  the newest still waits for the screen", !mtl_present_texture_ready(tc, 0) && g_link_dropped == dropped + 2);
++    id<CAMetalDrawable> newest = tick(); CHECK("  and the tick shows it", presents_done() && mtl_present_texture_ready(tc, 0) && bad_pixels(newest.texture, 200, 200) == 0);
++    ev = hold_presents(); present_enqueue(&a, 1. / 60, NULL, 0, 0, NULL); id<CAMetalDrawable> going = tick();
++    tb = present_enqueue(&b, 1. / 60, NULL, 0, 0, NULL); tc = present_enqueue(&c, 1. / 60, NULL, 0, 0, NULL);
++    CHECK("a load: a present on its way to the screen holds the ones dropped behind it", !mtl_present_texture_ready(tb, 0));
++    release_presents(ev); CHECK("  until it is done", presents_done() && mtl_present_texture_ready(tb, 0) && !mtl_present_texture_ready(tc, 0) && bad_pixels(going.texture, 220, 220) == 0);
++    mtl_load_free_set(0); ta = present_enqueue(&a, 1. / 60, NULL, 0, 0, NULL);
++    CHECK("the load is over: nothing is dropped at the present any more", g_link_dropped == dropped + 3 && !mtl_present_texture_ready(tc, 0));
++    tick(); tick(); CHECK("  and the ticks take both", presents_done() && mtl_present_texture_ready(ta, 0));
++
+     printf("t_present_queue (encode thread %s, DM_PRESENT_QUEUE %s): %d checks, %d failed\n", rec_on() ? "on" : "off", g_pq4 ? "on" : "off", checks, failed);
+     return failed != 0;
+ } }
+diff --git a/dm/host/hle_sdk16.c b/dm/host/hle_sdk16.c
+--- a/dm/host/hle_sdk16.c
++++ b/dm/host/hle_sdk16.c
+@@ -14,9 +14,10 @@
+ 
+ // ---------- oe ----------
+ // CpuBoostMode 1 (FastLoad): the game shows a loading screen. The console then raises its CPU clock and drops the GPU's to a tenth, so a game says it at the start of a load and takes it back
+-// (Normal, 0) before it draws again. The host scales no clocks; it uses the time to build the pipelines the game will draw with after the load (nvn_mtl.m mtl_load_boost), and logs how
+-// long each load took. Repeated calls with the mode in force are no new load
++// (Normal, 0) before it draws again. The host scales no clocks; it uses the time to build the pipelines the game will draw with after the load (nvn_mtl.m mtl_load_boost), lets the game's
++// frames follow each other without waiting for the screen with DM_LOAD_PACE=2 (hle_nvn.c nvn_load_signal), and logs how long each load took. Repeated calls with the mode in force are no new load
+ __attribute__((weak)) void mtl_load_boost(int on) { (void)on; }   // nvn_mtl.m; host unit tests have no graphics
++__attribute__((weak)) void nvn_load_signal(int on) { (void)on; }   // hle_nvn.c, the same
+ void dm_load_screen(int on) {   // also DM_OE_SCRIPT load=1 / load=0 (hle_oe.c)
+     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t t0, total; static unsigned n;
+     pthread_mutex_lock(&mu);
+@@ -24,11 +25,11 @@ void dm_load_screen(int on) {   // also DM_OE_SCRIPT load=1 / load=0 (hle_oe.c)
+     if (on && !t0) {
+         t0 = now | 1; n++;
+         LOG("oe: loading screen %u: the game asks for a faster CPU (SetCpuBoostMode FastLoad), %.1f s after launch", n, (now - g_t0_ns) / 1e9);
+-        mtl_load_boost(1);
++        mtl_load_boost(1); nvn_load_signal(1);
+     } else if (!on && t0) {
+         total += now - t0;
+         LOG("oe: loading screen %u over after %.1f s (%.1f s in all)", n, (now - t0) / 1e9, total / 1e9);
+-        t0 = 0; mtl_load_boost(0);
++        t0 = 0; nvn_load_signal(0); mtl_load_boost(0);
+     }
+     pthread_mutex_unlock(&mu);
+ }
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -255,6 +255,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - a sanitizer build reports `global-buffer-overflow` in `t_time.c`'s `section_fn`, immediately after `hle_lib_memcpy`; other linker-collected registration tables can fail the same way. → [Registration section layout under ASan](../reference/memory.md#registration-section-layout-under-asan)
+ - on the Mac, a game crashes once its address regions pass the profile's alias region: at launch (Trails in the Sky 1st Chapter: `sig=11 addr=0x1` at `sdk+0x15576c`, after an 11.27 GB region at alias +1.00 GB) or a little later (Just Dance: a null allocation past 4.375 GB after about 40 s, then a crash at `main+0x639ab0`), though the build's address region check reports a larger reach. A provisional profile's red line `past the profile's … alias region, the iPhone layout` says the same. Tears of the Kingdom's long-session memory-shortage Blood Moon (`[game] MSF / R / Rf` after about 87 minutes at +2.25 of 2.38 GB, issue #639) may be this too: not confirmed by a long session, and a mark near the top alone is not exhaustion. → [The Mac's alias region is the Switch's 64 GB](../reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb)
+ - some cold boots crash in `sdk+0x581764` from `main+0x30b150`, after five `VA base: 0 … Success: 0` lines. Other boots of the same build reach gameplay. → [An allocator needs a fixed alias base alignment](../reference/memory.md#an-allocator-needs-a-fixed-alias-base-alignment)
++- on an iPhone without the memory entitlements (LiveContainer), Super Mario Sunshine loads its shaders and quits by itself: `SVC 0x2c at alias +3.56 GB (+0x4000) exceeded backed alias region`, then `nnMain returned`. → [An alias region with holes](../reference/memory.md#an-alias-region-with-holes)
+ - an iPhone build from a provisional profile of an Unreal game stops at launch, before the game runs any code: `FATAL reserve guest AS` right after `>>> nnosInitialize`, from `mem_init_once`. → [Provisional Unreal profiles asked an iPhone for 64 GB](../reference/memory.md#provisional-unreal-profiles-asked-an-iphone-for-64-gb)
+ - a build with `--platform mac-app` or `mac` shows `✗ address regions` and `[RED] address regions: … past the profile's 0.50 GB alias region, the iPhone layout` for a game whose regions fit the alias region the Mac reserves. → [A Mac-only pack failed its address region step](../reference/memory.md#a-mac-only-pack-failed-its-address-region-step)
+ - a game whose `patches.py` shrinks its own allocator's virtual address reservation to fit an iPhone's alias region runs short of virtual space on the Mac too: a null allocation and a crash in a later scene, though the Mac's alias region is the Switch's 64 GB and has room for the original layout. → [Cuts that only fit an iPhone's alias region](../reference/memory.md#cuts-that-only-fit-an-iphones-alias-region)
+@@ -370,6 +371,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - after `#3940`'s sparse segmentation and residency-budget trim, a 33-minute Resident Evil Requiem session on a 16 GB M5 MacBook Air (`ed1830f`) still climbed to `11,524 MB` residency set (`12,418 MB` GPU allocated vs `12,124 MB` recommended working set, `12,015 MB` wired) and hit `kIOGPUCommandBufferCallbackErrorOutOfMemory` / exit 70 after 51 budget trims (`residency budget critical` trims freed only 0–6 MB of uploaded textures while skipping 6,138–6,191 of 6,557–6,655 packages). → [Idle sparse textures, unmapped virtual-pool render targets, and `REACH_SPAN` double residency](../reference/memory.md#idle-sparse-textures-unmapped-virtual-pool-render-targets-and-reach_span-double-residency)
+ - submit-thread CPU spikes (`124–226 ms` frames with `pso = 0` and normal `up_ms`), high `residency churn` from `gmem_map`'s 256 KB raw-pool-table allocations (`line 22461`: hundreds of rebuilds per 300 frames even when zero memory pools are added or removed), and tens of thousands of stale raw-pool-table words patched at commit (`gmem_commit_patch`) during streaming bursts in virtual-pool games. → [Virtual-pool buffer and texture churn rebuilding `gmem_map` and sorting `vrange_tab`](../reference/memory.md#virtual-pool-buffer-and-texture-churn-rebuilding-gmem_map-and-sorting-vrange_tab)
+ - while residency stays ≥85% of `recommendedMaxWorkingSetSize`, periodic `memory pressure trim (residency budget)` calls stall the NVN submit thread for 181–223 ms every 30 s (`[longframe]` spikes of 208–297 ms with zero shader compilation), compared with 4.5–14.2 ms (median 7.0 ms) for trims that do not run a census. → [Synchronous pressure-census stalls in `mem_trim`](../reference/memory.md#synchronous-pressure-census-stalls-in-mem_trim)
++- a game that makes and ends buffers all the time on several threads loses half its frame rate (Ocarina of Time: 30 fps) with no slow draw or pass to show for it: the queue replay's pool lookups and Metal's completion handlers wait for a mutex. → [Every `NVNbuffer` in an ordinary pool took the pool lock](../reference/memory.md#every-nvnbuffer-in-an-ordinary-pool-took-the-pool-lock)
+ - transient `>100 ms` `[RED] slow residency commit` stalls during scene loads, resolution switches, or slight GPU frame overruns (`adds 3, 338.7 MB` from `geo_big_take`, and `adds 59, 439.3 MB` from `gmem_map`), alongside hundreds of megabytes of `gmem_map-only` duplicate zero-copy `MTLBuffer`s over dedicated render-target pools and multi-hundred-MB geometry scratch bursts (up to 7 blocks / 753 MB). → [Texture-only ordinary pools in `gmem_map` and unbounded hoisted geometry scratch](../reference/memory.md#texture-only-ordinary-pools-in-gmem_map-and-unbounded-hoisted-geometry-scratch)
+ 
+ ## Threads
+@@ -977,6 +979,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - with the display link driving presents, a presented frame comes out black when three presents are on the GPU at once, or two after a dropped frame; on an M6 the same reuse also logs `[RED] display command buffer error` with `kIOGPUCommandBufferCallbackErrorPageFault`. → [A present command allocator is reused only after its own present completes](../reference/frame-rate.md#a-present-command-allocator-is-reused-only-after-its-own-present-completes)
+ - "sometimes the speed increases when jumping" (Mario 1.2.1 on the iPhone): in `display` mode interval-2 frames were shown for 16.7 ms and the game visibly jumped ahead. "When pressing B, Link's move pace is speeding up" (Breath of the Wild on the iPhone); `old frames dropped by merging`. → [Frames of a dynamic present interval held on screen and at the acquire](../reference/frame-rate.md#frames-of-a-dynamic-present-interval-held-on-screen-and-at-the-acquire)
+ - a loading screen that should take seconds runs for minutes at 60 fps with a few long frames of new pipelines; the log has `the game sets present interval 1 → 0` before it and `0 → 1` after it, and the graphics worker thread spends most of its time in `nvnWindowAcquireTexture` → `mtl_link_wait_ticks`. → [Present interval 0 waits for no vsync](../reference/frame-rate.md#present-interval-0-waits-for-no-vsync)
++- a loading screen that draws the game's shaders at present interval 0 (Ori and the Blind Forest, the entry above) takes minutes as soon as a frame cap is chosen (`DM_FPS_TARGET` 30, 40 or 60) or the profile paces by display mode. → [A load drawn at present interval 0 waited for the screen under a frame cap](../reference/frame-rate.md#a-load-drawn-at-present-interval-0-waited-for-the-screen-under-a-frame-cap)
+ - a game the profile upgrades to 60 fps (`fps_target 60`, `present_interval display`) drops to about 25 fps in a window on an M2 Pro, from the first frames and in every scene, with no red line, once `nn::vi::ListFrameHistory` lists the presents (Layer frame history). On an M6 it runs at 54–58 fps with 33 ms frames and empty display-link ticks. The `present interval set by the game` in the `interval mode display` line is 2. → [A game's own present pacing reads the interval the window presents at](../reference/frame-rate.md#a-games-own-present-pacing-reads-the-interval-the-window-presents-at)
+ - a few minutes of a game's log are megabytes of two lines, `the game sets present interval 1 → 2` (or `2 → 1`) and `present thread time-constraint policy (period … ms, computation … ms) set`, a pair for almost every frame. Mario Kart World 1.8.0 on an iPhone, a 7-minute race: 11,614 changes, and the two lines were 23,307 of the log's 27,529 lines and 1.9 of its 2.8 MB. Nearly all of them came after the frame rate had fallen from 60 to 42 to 48 fps; the first 200 s of the run had 92. → [A game that changes its present interval every frame filled the log](../reference/frame-rate.md#a-game-that-changes-its-present-interval-every-frame-filled-the-log)
+ - a game that asks NVN for fewer active swap chain textures than it gave the window gets one frame more queued between its rendering and the screen than it chose (input latency), with a log line `WindowBuilderSetNumActiveTextures n (the host rotates through the SetTextures count)`. → [Swap chain textures a game leaves inactive](../reference/frame-rate.md#swap-chain-textures-a-game-leaves-inactive)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -165,6 +165,7 @@ DM_LAUNCHER_BUNDLE_ID	switch	`=<bundle id>`: the launcher the Mac's Home menu sh
+ DM_LAUNCH_PARAM	path	File whose bytes `oe::TryPopLaunchParameter` returns once; `oe::ExecuteProgram` sets it for the program it starts; a relaunch removes it
+ DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
+ DM_LOAD_BOOST	switch	`=<seconds>` (0 to 600, default 60; `0`: off): the longest time the pipeline prewarm tail runs with more workers at utility QoS (`nvn_load_boost.h`: half of what Metal compiles side by side at most, fewer beside a load that uses the CPU) while the game shows a loading screen, which it says with `nn::oe::SetCpuBoostMode` FastLoad; none at thermal state serious or above (engine-patches-next/0712)
++DM_LOAD_PACE	switch	`0` keeps a frame cap or display mode on a load the game draws at present interval 0; `1` (default) lets its frames follow each other without waiting for the screen while it makes its pipelines, five minutes at most; `2`: also while the game shows a loading screen, which it says with `nn::oe::SetCpuBoostMode` FastLoad, a minute at most (`nvn_load_pace.h`). Never during a movie, at thermal state serious or above, or for a game with a frame step (engine-patches-next/0760)
+ DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
+ DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO` only in native fullscreen on a mirrored display to work around macOS Direct-to-Display purple-band flicker (`front_mac.m`, issue #1821); `1` forces non-opaque (WindowServer composited) on every display; `0` forces opaque
+ DM_MAC_MENU_L10N	path	`=<file>` overrides the bundled `mac_menu_l10n.json` catalog used by the Mac host for its 10-language menu bar, Cheats panel, Amiibo picker and Controller Mapping panel
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -626,10 +626,19 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ 
+ - **Symptom:** a loading screen that should take seconds runs for minutes at 60 fps with a few long frames of new pipelines; the log has `the game sets present interval 1 → 0` before it and `0 → 1` after it, and the graphics worker thread spends most of its time in `nvnWindowAcquireTexture` → `mtl_link_wait_ticks`.
+ - **Cause:** at present interval 0 Horizon's swap does not wait for a vsync: the acquire waits only for a texture the display has let go of, the display shows the newest frame at each vsync, and the game paces itself (the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The host took 0 as 1 (`present_itv`) and waited a display tick at every acquire. Ori and the Blind Forest: Definitive Edition sets Unity's `vSyncCount` to 0 only while its `UberShaderPrewarmer` draws every shader variant behind the first loading screen, and back to 1 after it. `UpdateStream` (`main+0x625b40`, 1.0.2) draws shaders until a per-frame time budget runs out, and when it drew 2 or fewer it waits 15 frames. Each draw waits for Unity's graphics worker, which sat in the tick wait, so the budget mostly ran out after one or two shaders.
+-- **Fix:** at interval 0 the acquire waits for no tick (`present_unpaced` in `hle_nvn.c`), unless a host frame cap (`fps_target`, the frame step) or display mode decides the pacing, which keep their own. The display link still takes one frame per tick and drops the older waiting ones, and the acquire's ticket wait still holds a texture until its frame is taken or dropped.
++- **Fix:** at interval 0 the acquire waits for no tick (`present_unpaced` in `hle_nvn.c`), unless a host frame cap (`fps_target`, the frame step) or display mode decides the pacing, which keep their own ([but for a load](#a-load-drawn-at-present-interval-0-waited-for-the-screen-under-a-frame-cap)). The display link still takes one frame per tick and drops the older waiting ones, and the acquire's ticket wait still holds a texture until its frame is taken or dropped.
+ - **Found on:** [Ori and the Blind Forest: Definitive Edition](../../dm/games/010061D00DB74000/README.md) 1.0.2 on an Apple M6 with the pipeline archive already filled: from boot to the end of the prewarm 187 → 12 s (the first boot, with an empty archive, took about 5 minutes); during the prewarm frames p50 9.7–14.5 ms, 446 frames in its first 315 display ticks, 146 of them dropped. [Portal 2](../../dm/games/0100ABD01785C000/README.md) starts at interval 0 and sets 1 in its first frames: a 60 s boot reaches frame 3,000 with the same frame times with and without the change.
+ - **Check:** `t_link_ticks` (`game interval 0 waits for no tick`, display mode and the 60 fps frame step still pace it).
+ 
++### A load drawn at present interval 0 waited for the screen under a frame cap
++
++- **Symptom:** a loading screen that draws the game's shaders at present interval 0 (Ori and the Blind Forest, the entry above) takes minutes as soon as a frame cap is chosen (`DM_FPS_TARGET` 30, 40 or 60) or the profile paces by display mode.
++- **Cause:** a cap or display mode decides the pacing itself, at interval 0 too, and has to: a game may play at interval 0, and the cap is then the only thing that holds it. Nothing told such play from a load.
++- **Fix:** `load_pace_step` (`nvn_load_pace.h`, asked once a present). Interval 0 after an interval of 1 or more counts as a load while at least four pipelines and shader libraries were made in the last one to two seconds and no three frames in a row draw more than 1,000 times. The acquires then wait for no tick, at four times the game's rate at most; the present queue keeps the newest frame alone, so the older ones let go of their textures before the tick (`present_enqueue` in `nvn_mtl.m`); and the display link runs at 60 Hz. The cap is back at the first present after the last pipeline's two seconds, after five minutes, when the game sets its interval again, during a movie and at thermal state serious or above. Sound, the guest clock and the vi vsync event do not change. Never for a game with a frame step page or at 120 fps, whose clock is the frames. Without a cap nothing changes.
++- **The loading screens a game announces** (`nn::oe::SetCpuBoostMode` FastLoad, [The load boost](rendering.md#the-load-boost)) can free the frames in the same way with `DM_LOAD_PACE=2`, for a minute at most and only while the load leaves half of the cores idle. It is off by default because no load measured got shorter: on an M1 Pro without a window, Pokémon Pokopia's first load takes 14.2 to 14.4 s with and without it (702 and 703 frames: they wait for the load, not for the screen), Plants vs. Zombies: Battle for Neighborville's 1.5 s, and Hogwarts Legacy presents almost no frame in its 12.6 s. These engines load on other threads. It could only help one that loads a slice each frame on its main thread and is not held by the 60 Hz vsync event, as Unity is.
++- **Not measured:** Ori with a cap, before and after. The wait removed is the one of the entry above, which was measured without a cap.
++- **Check:** `t_load_pace` (the rule), `t_link_ticks` (`interval 0 that makes pipelines under a cap frees the frames`; it fails with `DM_LOAD_PACE=0`), `t_present_queue` (a load: the textures of the older presents are free before any tick). `DM_OE_SCRIPT=load=1@10,load=0@20` with `DM_LOAD_PACE=2` frees any game's frames; the log's `[nvn] load:` lines say when and why it ended.
++
+ ### A game's own present pacing reads the interval the window presents at
+ 
+ - **Symptom:** a game the profile upgrades to 60 fps (`fps_target 60`, `present_interval display`) drops to about 25 fps in a window on an M2 Pro, from the first frames and in every scene, with no red line, once `nn::vi::ListFrameHistory` lists the presents ([Layer frame history](services.md#layer-frame-history)). On an M6 it runs at 54–58 fps with 33 ms frames and empty display-link ticks. The `present interval set by the game` in the `interval mode display` line is 2.

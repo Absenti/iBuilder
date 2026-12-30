@@ -1,14 +1,11 @@
-//! Ce que le binaire dit de lui-même: plateforme, symboles exportés, identifiant de chaîne de shaders.
-//!
-//! Le manifeste d'un pack est une **affirmation** du producteur; la passerelle de compatibilité
-//! ([`super::gate`]) ne s'y fie pas: elle relit ces trois faits dans la dylib elle-même.
+//! Ce que le binaire dit de lui-même: plateforme, symboles exportés, identifiant de chaîne de shaders. La passerelle
+//! ([`super::gate`]) relit ces faits dans la dylib au lieu de croire le manifeste.
 //!
 //! * **plateforme**: `LC_BUILD_VERSION` (2 = iOS, 7 = simulateur iOS);
 //! * **exports**: l'arbre d'exports de dyld (`LC_DYLD_EXPORTS_TRIE`, ou `LC_DYLD_INFO[_ONLY]`), parcouru avec un budget de
-//!   nœuds (un arbre hostile, qui se référence lui-même ou partage ses fils, ne peut pas boucler ni exploser);
+//!   nœuds (un arbre hostile ne peut pas boucler ni exploser);
 //! * **chaîne de shaders**: le premier jeton de 12 chiffres hexadécimaux minuscules qui soit à lui seul une chaîne imprimable
-//!   (`strings -a | grep -xE '[0-9a-f]{12}' | head -1`, ce que fait `scripts/bundle-data.sh` pour l'app: la chaîne est une
-//!   propriété de l'hôte livré, pas de l'en-tête du moteur).
+//!   (ce que fait `scripts/bundle-data.sh` pour l'app).
 //!
 //! Seul le Mach-O arm64 mince est lu: un binaire universel, 32 bits ou autre que `MH_DYLIB` est refusé par son nom.
 
@@ -32,6 +29,8 @@ pub const PLATFORM_IOS_SIMULATOR: u32 = 7;
 /// Budget de nœuds de l'arbre d'exports (l'hôte en a ~3 500 symboles, un peu plus de nœuds).
 const MAX_NODES: usize = 1_000_000;
 const MAX_SYMBOL: usize = 4096;
+/// Tous les noms ensemble: la borne des nœuds et celle d'un nom laissent quelques Ko d'arbre écrire des centaines de Mo (des fils partagés font un nom par chemin), et ce parcours se fait avant qu'on demande si l'éditeur est de confiance.
+const MAX_NAMES: usize = 16 << 20;
 
 /// Les faits lus dans une dylib.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +189,7 @@ fn walk_trie_measured(t: &[u8]) -> (Result<BTreeSet<String>, String>, usize) {
     // Track only active ancestors on the current DFS path so legitimate shared nodes (DAG) are accepted while true cycles are rejected immediately.
     let mut on_path: HashSet<usize> = HashSet::new();
     let mut pushed = 1usize;
+    let mut named = 0usize;
     while let Some(frame) = stack.pop() {
         let (node, parent_len, label_start, label_len) = match frame {
             TrieFrame::Leave { node, parent_len } => {
@@ -230,8 +230,14 @@ fn walk_trie_measured(t: &[u8]) -> (Result<BTreeSet<String>, String>, usize) {
         if term > 0 {
             let s = String::from_utf8_lossy(&prefix);
             let name = s.strip_prefix('_').unwrap_or(&s);
-            if !name.is_empty() {
-                out.insert(name.to_string());
+            if !name.is_empty() && out.insert(name.to_string()) {
+                named += name.len();
+                if named > MAX_NAMES {
+                    return (
+                        Err("arbre d'exports trop grand ou cyclique".into()),
+                        peak_prefix_cap,
+                    );
+                }
             }
         }
         let mut pos = after_term;
@@ -497,6 +503,33 @@ mod tests {
             peak_prefix_cap <= MAX_SYMBOL * 2,
             "shared prefix buffer grew unexpectedly to {peak_prefix_cap} bytes"
         );
+    }
+
+    /// A few KB of trie, one long edge then `layers` layers of two shared children: a name of 4 KB for every path. 2^16 names are 256 MB, and far under the node budget.
+    #[test]
+    fn a_small_trie_of_long_names_is_refused_by_their_total() {
+        let trie = |layers: usize| {
+            // the root: one edge of 4 000 bytes to the node right after it (its offset takes two bytes)
+            let mut t = vec![0u8, 1];
+            t.extend(std::iter::repeat_n(b'n', 4000));
+            t.push(0);
+            let first = t.len() + 2;
+            t.extend_from_slice(&[(first & 0x7f) as u8 | 0x80, (first >> 7) as u8]);
+            for _ in 0..layers {
+                // no terminal, two children "a" and "b", both the next node
+                let next = t.len() + 10;
+                let at = [(next & 0x7f) as u8 | 0x80, (next >> 7) as u8];
+                t.extend_from_slice(&[0, 2, b'a', 0, at[0], at[1], b'b', 0, at[0], at[1]]);
+            }
+            t.extend_from_slice(&[2, 0, 0, 0]);
+            t
+        };
+        // under the ceiling: every path is a name
+        assert_eq!(walk_trie(&trie(10)).unwrap().len(), 1 << 10);
+        let bomb = trie(16);
+        assert!(bomb.len() < 5000, "{}", bomb.len());
+        let err = walk_trie(&bomb).expect_err("256 MB of names");
+        assert!(err.contains("trop grand"), "{err}");
     }
 
     #[test]

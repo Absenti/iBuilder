@@ -26,7 +26,6 @@ enum OverlayFocusItem: Equatable {
 }
 
 enum OverlayGamepadInput: Equatable {
-    case chordToggle
     case up
     case down
     case left
@@ -146,19 +145,12 @@ struct OverlayGamepadState: Equatable {
     }
 
     mutating func handle(_ input: OverlayGamepadInput, caps: OverlayGamepadCapabilities) -> OverlayGamepadAction? {
-        if input == .chordToggle {
-            isOpen.toggle()
-            if isOpen { focusedIndex = 0 }
-            return .setOpen(isOpen)
-        }
         guard isOpen else { return nil }
 
         let list = items(caps: caps)
         let count = list.count
 
         switch input {
-        case .chordToggle:
-            return nil
         case .back:
             isOpen = false
             return .setOpen(false)
@@ -238,6 +230,9 @@ import GameController
 ///   (Note: suppressing direct polling inside the prebuilt host requires a host-side mute symbol.)
 @MainActor
 final class OverlayGamepadMonitor: ObservableObject {
+    /// Posted (main thread) when the game's screen has let the controllers go.
+    static let released = Notification.Name("ibuildernx.gamepadReleased")
+
     @Published var state = OverlayGamepadState()
     var onAction: ((OverlayGamepadAction) -> Void)?
     var capabilitiesProvider: (() -> OverlayGamepadCapabilities)?
@@ -394,7 +389,7 @@ final class OverlayGamepadMonitor: ObservableObject {
 
     private func dispatch(_ input: OverlayGamepadInput) {
         guard canOpenOverlay?() != false else { return }   // a sheet or a question over the menu takes the controller's place
-        guard state.isOpen || input == .chordToggle else { return }
+        guard state.isOpen else { return }
         let caps = capabilitiesProvider?() ?? OverlayGamepadCapabilities()
         if let act = state.handle(input, caps: caps) {
             onAction?(act)

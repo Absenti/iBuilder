@@ -8,27 +8,67 @@ import SwiftUI
 /// Mario Kart 8 Deluxe in a freshly installed app, device logs of 2026-11-19), and a black screen with « 0 fps »
 /// looks like a hang.  So a panel says what is going on: the time since the game view came up, the number of shader
 /// libraries compiled so far (the host's line `shader libraries from source: N compiled on this device`, logged
-/// every 500) and how far the pipelines are (`pipeline prepare: X of N lines done after …`, and the closing
-/// `pipeline prepare: N lines (…) in … s`): « X / N pipelines préparés » with a bar. Without such a line (the log has
-/// none yet, or the game has no seed list) there is no bar and no number: the panel never invents a progress.
-/// The line `pipeline prepare: head X of Y lines done` is the first part of the list on its own (its Y is not the
-/// whole list's N): it is not shown as progress.
+/// every 500) and the step the engine is at (`BootStepLogic`): the pipeline lists, the shader pairs, each with its count
+/// and a bar, or the write of the archive. Without such a line (the log has none yet, or the game has no seed list)
+/// there is no bar and no number: the panel never invents a progress. Once the steps are over it says that the game
+/// starts, with no bar left standing at its end.
+///
+/// A step that lasts (`BootStepLogic.skipAfter`) can be skipped, with an engine that knows how (`mtl_prepare_skip`):
+/// the game starts and builds the rest while it runs.
 ///
 /// It goes away at the first picture (the host's `[bootprof] ... present #1:` line in `gameapp.guest.log`), or
-/// after 30 minutes.  It takes no touch (a tap still reaches the game view and its controls), except when the run ended WITHOUT booting (`fail`): the spinner is gone, the
+/// after 30 minutes.  It takes no touch (a tap still reaches the game view and its controls), except for the skip and when the run ended WITHOUT booting (`fail`): the spinner is gone, the
 /// card says why in plain words and has a button to leave (device log of 2026-11-30: a stale config made every launch fail while the panel kept saying « démarrage »).
 /// Nor does it imply that shaders are compiling before the log has said so: with no `pipeline prepare` / `shader libraries` line it says « démarrage », and after
 /// `quietAfter` seconds without such a line it says that nothing points to a preparation.
+/// Tracks foreground-active elapsed time for `BootProgress` so iOS suspension does not trip the timeout.
+struct BootActiveClock {
+    static let maxTickStep: TimeInterval = 5
+    static let timeoutSeconds = 1800
+
+    private(set) var elapsed: TimeInterval = 0
+    private var lastTick: Date?
+
+    var seconds: Int { Int(elapsed) }
+    var timedOut: Bool { seconds > Self.timeoutSeconds }
+
+    mutating func reset(at now: Date = Date()) {
+        elapsed = 0
+        lastTick = now
+    }
+
+    /// Adds the wall-clock step since the previous tick, clamped to `maxTickStep` so a background jump counts as at most one tick window.
+    @discardableResult
+    mutating func advance(to now: Date = Date()) -> Int {
+        if let prev = lastTick {
+            let dt = now.timeIntervalSince(prev)
+            elapsed += min(max(0, dt), Self.maxTickStep)
+        }
+        lastTick = now
+        return seconds
+    }
+
+    /// Clears the anchor while the timer is stopped so time spent paused is not added on resume.
+    mutating func pause() {
+        lastTick = nil
+    }
+}
+
 @MainActor
 final class BootProgress: ObservableObject {
     @Published private(set) var seconds = 0
     @Published private(set) var compiled = 0
-    @Published private(set) var lines = 0
-    /// pipelines prepared so far, of `lines`; both 0 until a `pipeline prepare: X of N lines` line was read
-    @Published private(set) var prepared = 0
+    /// what the engine does before the first picture; nil until its log has said it
+    @Published private(set) var step: BootStep?
+    /// the player asked to skip the steps
+    @Published private(set) var skipped = false
+    /// this engine can skip them; asked once a step is known (the engine is loaded by then)
+    @Published private(set) var engineCanSkip = false
     @Published private(set) var visible = true
     /// the guest log has said something about the shader libraries or the pipelines (`shader libraries from source`, `pipeline prepare`): only then is the host known to be preparing them
     @Published private(set) var sawPreparation = false
+    /// true when pipeline preparation before frame 0 is disabled (`pipeline_prepare_mode=none` or engine logged `DM_PSO_PREPARE=0`)
+    @Published private(set) var noPrepare = false
     /// why the run ended without a game, in plain French; nil while the boot is under way
     @Published private(set) var failure: String?
 
@@ -38,7 +78,8 @@ final class BootProgress: ObservableObject {
     private var timer: Timer?
     private var presented = false
     private var scanInFlight = false
-    private var started = Date()
+    private var clock = BootActiveClock()
+    private var stepsBegan: Date?   // the first step the log spoke of
     private var offset: UInt64 = 0
     private let logURL: URL
 
@@ -48,6 +89,7 @@ final class BootProgress: ObservableObject {
     init(logURL: URL = RunJournal.guestLog) {
         self.logURL = logURL
         offset = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? UInt64) ?? 0
+        noPrepare = !demo && PipelinePrebuildLogic.prepareMode(raw: AppSettings.string(PipelinePrebuildLogic.prepareModeKey)) == .none
     }
 
     func start() {
@@ -58,7 +100,11 @@ final class BootProgress: ObservableObject {
         tick()
     }
 
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        clock.pause()
+    }
 
     /// The chain's run ended without a game on screen: no spinner, no timer, the reason shown.
     func fail(_ reason: String) {
@@ -72,25 +118,27 @@ final class BootProgress: ObservableObject {
     func retry() {
         guard failure != nil else { return }
         failure = nil
-        started = Date()
+        clock.reset()
+        seconds = 0
         compiled = 0
-        lines = 0
-        prepared = 0
+        step = nil
+        stepsBegan = nil
+        skipped = false
         sawPreparation = false
+        noPrepare = !demo && PipelinePrebuildLogic.prepareMode(raw: AppSettings.string(PipelinePrebuildLogic.prepareModeKey)) == .none
         offset = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? UInt64) ?? 0
         visible = true
         start()
     }
 
     private func tick() {
-        seconds = Int(Date().timeIntervalSince(started))
+        seconds = clock.advance()
         if demo {
             compiled = min(2400, seconds * 37)
-            lines = 5012
-            prepared = min(lines, seconds * 41)
+            show(.lists(done: min(5012, seconds * 41), total: 5012))
             return
         }
-        if seconds > 1800 { hide(); return }
+        if clock.timedOut { hide(); return }
         guard !scanInFlight else { return }
         scanInFlight = true
         let url = logURL
@@ -102,12 +150,12 @@ final class BootProgress: ObservableObject {
                 self.scanInFlight = false
                 guard !self.presented, self.failure == nil else { return }
                 self.offset = delta.nextOffset
+                if delta.noPrepare { self.noPrepare = true }
                 if delta.sawPreparation && !self.sawPreparation { self.sawPreparation = true }
                 if delta.maxCompiled > self.compiled { self.compiled = delta.maxCompiled }
-                if let p = delta.progress {
-                    if p.total != self.lines { self.prepared = 0; self.lines = p.total }
-                    let nextPrep = max(self.prepared, min(p.done, p.total))
-                    if nextPrep != self.prepared { self.prepared = nextPrep }
+                if let s = delta.step {
+                    if s.blocks { self.noPrepare = false }
+                    self.show(s)
                 }
                 if delta.firstPresent {
                     self.presented = true
@@ -115,6 +163,24 @@ final class BootProgress: ObservableObject {
                 }
             }
         }
+    }
+
+    private func show(_ said: BootStep) {
+        let s = BootStepLogic.next(step, said)
+        if s != step { step = s }
+        if stepsBegan == nil { stepsBegan = Date(); engineCanSkip = demo || InGameLiveBridge.canSkipPreparation }
+    }
+
+    var offersSkip: Bool {
+        failure == nil && BootStepLogic.offersSkip(step: step, seconds: stepsBegan.map { Int(Date().timeIntervalSince($0)) } ?? 0, engineCan: engineCanSkip, asked: skipped)
+    }
+
+    /// The game does not wait any longer. An answer of « no step under way » is as good: the game is starting by itself.
+    func skip() {
+        guard !skipped else { return }
+        skipped = true
+        let cut = !demo && InGameLiveBridge.skipPreparation()
+        RunJournal.app("préparation avant la première image : passée par le joueur après \(seconds) s (\(cut ? "le moteur l'arrête" : "déjà finie"))")
     }
 
     private func hide() {
@@ -125,8 +191,9 @@ final class BootProgress: ObservableObject {
     private struct ScanDelta: Sendable {
         var nextOffset: UInt64
         var sawPreparation = false
+        var noPrepare = false
         var maxCompiled = 0
-        var progress: (done: Int, total: Int)?
+        var step: BootStep?
         var firstPresent = false
     }
 
@@ -167,37 +234,25 @@ final class BootProgress: ObservableObject {
                 }
             }
         }
-        delta.progress = pipelineProgress(in: text)
+        delta.noPrepare = BootStepLogic.hasNoPrepare(in: text)
+        delta.step = BootStepLogic.last(in: text)
         delta.firstPresent = text.contains("present #1:") || text.contains("present #1 ")
         return delta
     }
 
     nonisolated private static let compiledRegex = try? NSRegularExpression(pattern: #"shader libraries from source: (\d+) compiled"#)
-    nonisolated private static let progressRegex = try? NSRegularExpression(pattern: #"pipeline prepare: (\d+) of (\d+) lines"#)
-    nonisolated private static let finishedRegex = try? NSRegularExpression(pattern: #"pipeline prepare: (\d+) lines \("#)
-
-    /// The last pipeline progress in `text`: `pipeline prepare: X of N lines done after …` gives (X, N), the closing `pipeline prepare: N lines (…) in … s` gives (N, N). `head X of Y lines done` has
-    /// no `pipeline prepare: <digit>` and is not matched. nil when the text has neither.
-    nonisolated static func pipelineProgress(in text: String) -> (done: Int, total: Int)? {
-        var best: (at: Int, done: Int, total: Int)?
-        let whole = NSRange(text.startIndex..., in: text)
-        func int(_ m: NSTextCheckingResult, _ i: Int) -> Int? { Range(m.range(at: i), in: text).flatMap { Int(text[$0]) } }
-        for m in progressRegex?.matches(in: text, range: whole) ?? [] {
-            if let x = int(m, 1), let n = int(m, 2), n > 0, m.range.location >= (best?.at ?? 0) { best = (m.range.location, x, n) }
-        }
-        for m in finishedRegex?.matches(in: text, range: whole) ?? [] {
-            if let n = int(m, 1), n > 0, m.range.location >= (best?.at ?? 0) { best = (m.range.location, n, n) }
-        }
-        return best.map { ($0.done, $0.total) }
-    }
 
     var title: String {
         if failure != nil { return String(localized: "Le jeu n'a pas démarré") }
+        if noPrepare { return String(localized: "Démarrage du jeu  \(seconds / 60):\(String(format: "%02d", seconds % 60))") }
         return String(localized: "Préparation du jeu  \(seconds / 60):\(String(format: "%02d", seconds % 60))")
     }
 
     var detail: String {
         if let failure { return failure }
+        if noPrepare { return String(localized: "démarrage.") }
+        if skipped { return String(localized: "Le jeu démarre, le reste se prépare pendant la partie.") }
+        if step == .starting { return String(localized: "démarrage.") }
         // whole sentences, full stop included: the punctuation is the translator's (a Chinese full stop is not a Latin one)
         if compiled == 1 { return String(localized: "1 bibliothèque compilée pour l'instant.") }
         if compiled > 0 { return String(localized: "\(compiled) bibliothèques compilées pour l'instant.") }
@@ -206,14 +261,25 @@ final class BootProgress: ObservableObject {
     }
 
     /// The pipelines' progress, only once the log has said it.
-    var pipelineFraction: Double? { lines > 0 ? min(1, Double(prepared) / Double(lines)) : nil }
-    var pipelineLine: String? { lines > 0 ? String(localized: "\(grouped(prepared)) / \(grouped(lines)) pipelines préparés") : nil }
+    var stepFraction: Double? { (skipped || noPrepare) ? nil : step?.count.map { min(1, Double($0.done) / Double($0.total)) } }
+    var stepLine: String? {
+        guard !skipped, !noPrepare else { return nil }
+        switch step {
+        case .lists(let done, let total)?: return String(localized: "\(grouped(done)) / \(grouped(total)) pipelines préparés")
+        case .pairs(let done, let total)?: return String(localized: "\(grouped(done)) / \(grouped(total)) paires de shaders préparées")
+        case .writing(1)?: return String(localized: "Enregistrement d'un pipeline sur l'appareil…")
+        case .writing(let n)?: return String(localized: "Enregistrement de \(grouped(n)) pipelines sur l'appareil…")
+        case .starting?, nil: return nil
+        }
+    }
 
     /// The first-launch explanation, only once the log has shown the host preparing shaders: before that it would be a guess.
-    var showsNote: Bool { failure == nil && (sawPreparation || compiled > 0 || lines > 0) }
+    var showsNote: Bool { failure == nil && !noPrepare && !skipped && step != .starting && (sawPreparation || compiled > 0 || step != nil) }
 
     var note: String {
-        String(localized: "Le jeu prépare ses shaders avant la première image. C'est plus long la première fois, quelques secondes ensuite.")
+        offersSkip
+            ? String(localized: "Tu peux passer : le jeu démarre et prépare le reste pendant la partie, avec des saccades ou des objets en retard.")
+            : String(localized: "Le jeu prépare ses shaders avant la première image. C'est plus long la première fois, quelques secondes ensuite.")
     }
 }
 
@@ -226,46 +292,73 @@ struct BootOverlay: View {
     let onClose: () -> Void
     @StateObject private var progress = BootProgress()
 
-    var body: some View {
-        Group {
-            if progress.visible {
-                VStack(spacing: 8) {
-                    if progress.failure == nil {
-                        ProgressView().progressViewStyle(.circular).tint(.white)
-                    } else {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 26)).foregroundStyle(.yellow)
-                    }
-                    Text(progress.title).font(Theme.display(17, .bold)).foregroundStyle(.white)
-                        .monospacedDigit()
-                    Text(progress.detail).font(Theme.body(13)).foregroundStyle(Color.white.opacity(0.85))
-                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    if let f = progress.pipelineFraction, let line = progress.pipelineLine {
-                        ProgressView(value: f).progressViewStyle(.linear).tint(.white).padding(.horizontal, 8)
-                        Text(verbatim: line).font(Theme.body(13, .semibold)).monospacedDigit().foregroundStyle(Color.white.opacity(0.85))
-                    }
-                    if progress.showsNote {
-                        Text(progress.note).font(Theme.body(13)).foregroundStyle(Color.white.opacity(0.85))
-                            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    }
-                    if progress.failure != nil {
-                        Button(action: onClose) {
-                            Text("Fermer").font(Theme.body(15, .semibold)).padding(.horizontal, 22).padding(.vertical, 8)
-                        }
-                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
-                        .accessibilityIdentifier("boot-overlay-leave")
-                    }
-                }
-                .padding(16)
-                .frame(maxWidth: 380)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.72)))
-                .padding(24)
-                .transition(.opacity)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("boot-overlay")
+    @ViewBuilder private var cardInfo: some View {
+        VStack(spacing: 8) {
+            if progress.failure == nil {
+                ProgressView().progressViewStyle(.circular).tint(.white)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 26)).foregroundStyle(.yellow)
+            }
+            Text(progress.title).font(Theme.display(17, .bold)).foregroundStyle(.white)
+                .monospacedDigit()
+            Text(progress.detail).font(Theme.body(13)).foregroundStyle(Color.white.opacity(0.85))
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            if let f = progress.stepFraction {
+                ProgressView(value: f).progressViewStyle(.linear).tint(.white).padding(.horizontal, 8)
+            }
+            if let line = progress.stepLine {
+                Text(verbatim: line).font(Theme.body(13, .semibold)).monospacedDigit().foregroundStyle(Color.white.opacity(0.85))
+            }
+            if progress.showsNote {
+                Text(progress.note).font(Theme.body(13)).foregroundStyle(Color.white.opacity(0.85))
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: onDisplay ? .bottom : .center)
-        .allowsHitTesting(progress.failure != nil)
+        .frame(maxWidth: .infinity)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            Group {
+                if progress.visible {
+                    VStack(spacing: 8) {
+                        // Scroll only when the body exceeds the remaining height so short cards stay compact
+                        // while action buttons stay pinned and reachable on SE / AX3+.
+                        ViewThatFits(in: .vertical) {
+                            cardInfo
+                            ScrollView(.vertical, showsIndicators: true) {
+                                cardInfo
+                            }
+                        }
+                        if progress.offersSkip {
+                            Button { progress.skip() } label: {
+                                Text("Passer").font(Theme.body(15, .semibold)).padding(.horizontal, 22).padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                            .layoutPriority(1)
+                            .accessibilityIdentifier("boot-overlay-skip")
+                        }
+                        if progress.failure != nil {
+                            Button(action: onClose) {
+                                Text("Fermer").font(Theme.body(15, .semibold)).padding(.horizontal, 22).padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                            .layoutPriority(1)
+                            .accessibilityIdentifier("boot-overlay-leave")
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: 380, maxHeight: max(120, geo.size.height - 48))
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.72)))
+                    .padding(24)
+                    .transition(.opacity)
+                    .accessibilityElement(children: progress.failure == nil && !progress.offersSkip ? .combine : .contain)   // « Fermer » and « Passer » stay buttons of their own
+                    .accessibilityIdentifier("boot-overlay")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: onDisplay ? .bottom : .center)
+        }
+        .allowsHitTesting(progress.failure != nil || progress.offersSkip)
         .onAppear { progress.start(); if let failure { progress.fail(failure) } }
         .onChange(of: failure) { _, reason in if let reason { progress.fail(reason) } else { progress.retry() } }
         .onDisappear { progress.stop() }

@@ -1,0 +1,18 @@
+# iBuilderNX (Claude) 2026-12-26: nvn_mtl.m (the copy, after host/0014): prog_pend_safe asks engine-patches-next/0891's rt_new_target too: a draw whose shader library is still compiling from Metal source is not skipped when
+# it draws into a 2D target whose passes have just begun (a map a game draws once when a place loads). Tests: t_pso_skip_safe with PSS_PEND.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -38038,10 +38038,10 @@ static int prog_pend_safe(__unsafe_unretained NvProg *pr) {
+     if (S.tf_on) return 0;
+     for (int st = 0; st < 6; st++) if (sh_swrites(pr->psh[st])) return 0;
+     if (pr->psh[0] && pr->psh[0]->layer_out) return 0;
+-    if (g_enc && (g_pass.bare || ((g_pass.hd || g_pass.hs) && !g_pass.has_color) || g_pass.once_target || g_pass.layered)) return 0;
++    if (g_enc && (g_pass.bare || ((g_pass.hd || g_pass.hs) && !g_pass.has_color) || g_pass.once_target || g_pass.layered || g_pass.new_target)) return 0;   // new_target: engine-patches-next/0891
+     if (!R.has_rt) return 1;   // no target: the draw draws nothing (rp_begin_ex)
+     int color = 0;
+-    for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { color = 1; if (nvn_once_target((int)R.rt.color[i]->d.target)) return 0; }
++    for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { color = 1; if (nvn_once_target((int)R.rt.color[i]->d.target) || rt_new_target(R.rt.color[i], 0)) return 0; }
+     return color;
+ }
+ // host/0014: the pending libraries of pr are waited for (lib_from_source without a budget, as with DM_PSO_NOWAIT=0; a combined program's through its source programs) and pr is published

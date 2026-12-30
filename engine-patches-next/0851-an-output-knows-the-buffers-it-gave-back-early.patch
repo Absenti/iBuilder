@@ -1,0 +1,55 @@
+# iBuilderNX (Claude) 2026-12-26: ContainsAudioOutBuffer looks where the descriptors are: pending, played, given back early. With large callbacks (iOS, Bluetooth, AirPlay) a descriptor is given back as soon as its samples are copied (au_append): one the game had not taken back yet was not found, one it had could still be, and the search grew with every early release.
+diff --git a/dm/host/hle_audio.c b/dm/host/hle_audio.c
+index 2da3a3a..56358ed 100644
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -1315,18 +1315,21 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
+     if (!a && !au_was_opened(g)) die("AudioOut %p was not created by the host", g);
+     return ok;
+ }
+-// The SDK queries its audout session. For a host output the append ring still holds every
+-// descriptor until the game reclaims it, including released descriptors awaiting that call.
++// The SDK queries its audout session: the output has a descriptor until the game reclaims it. Here it is pending, played, or given back early (au_append). The pending queue is searched
++// first: a block played meanwhile is published in rel before it leaves q
++static bool au_ring_has(aout_buf *const *ring, uint32_t i, uint32_t end, const aout_buf *b) {
++    while (i != end && ring[i & (QMAX - 1)] != b) i++;
++    return i != end;
++}
+ HLE_FORCE("_ZN2nn5audio22ContainsAudioOutBufferEPKNS0_8AudioOutEPKNS0_14AudioOutBufferE", "whether the output still owns this descriptor", bool, h_au_Contains, const void *g, const aout_buf *b) {
+     pthread_mutex_lock(&g_aos_lock);
+     aout *a = ao_find_locked(g);
+     bool found = false;
+     if (a) {
+         pthread_mutex_lock(&a->m);
+-        uint32_t i = atomic_load_explicit(&a->rel_head, memory_order_relaxed);
+-        uint32_t end = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
+-        while (i != end && a->q[i & (QMAX - 1)] != b) i++;
+-        found = i != end;
++        found = au_ring_has(a->q, atomic_load_explicit(&a->q_head, memory_order_acquire), atomic_load_explicit(&a->q_tail, memory_order_relaxed), b)
++             || au_ring_has(a->rel, atomic_load_explicit(&a->rel_head, memory_order_relaxed), atomic_load_explicit(&a->rel_tail, memory_order_acquire), b)
++             || au_ring_has(a->early_rel, a->early_head, a->early_tail, b);
+         pthread_mutex_unlock(&a->m);
+     }
+     pthread_mutex_unlock(&g_aos_lock);
+diff --git a/dm/host/tests/t_audio.c b/dm/host/tests/t_audio.c
+index 70b6e9c..ff7941c 100644
+--- a/dm/host/tests/t_audio.c
++++ b/dm/host/tests/t_audio.c
+@@ -332,6 +332,17 @@ static int test_inflight_limit(void) {
+     }
+     if (h_au_Released(out) != NULL) { puts("FAIL inflight: extra descriptor after stop drain"); h_au_Close(out); return 1; }
+ 
++    // With large callbacks a descriptor is given back as soon as its samples are copied (target_bytes): the output has it until the game takes it back, and neither it nor one taken back
++    // from the pending queue is found in the slots they left
++    atomic_store(&a->state, STATE_STARTED); atomic_store(&a->target_bytes, 1u << 20);
++    if (!h_au_Append(out, &b[0]) || a->early_head == a->early_tail) { puts("FAIL membership: no early release"); return 1; }
++    if (!h_au_Contains(out, &b[0])) { puts("FAIL membership: a descriptor given back early and not taken back yet is not found"); return 1; }
++    if (h_au_Released(out) != &b[0] || h_au_Contains(out, &b[0])) { puts("FAIL membership: a descriptor given back early and taken back is still found"); return 1; }
++    atomic_store(&a->target_bytes, 0);
++    if (!h_au_Append(out, &b[1])) { puts("FAIL membership: append"); return 1; }
++    pull(a, (uint8_t *)played, 2 * sizeof pcm[0]);
++    if (h_au_Released(out) != &b[1] || h_au_Contains(out, &b[1])) { puts("FAIL membership: a descriptor taken back after an early release is still found"); return 1; }
++
+     // Second pass: exercise full playback drain of 64 descriptors split across two 32-buffer pulls without reclaim.
+     atomic_store(&a->state, STATE_STARTED);
+     for (int i = 0; i < QMAX / 2; i++) if (!h_au_Append(out, &b[i])) { puts("FAIL inflight: half1 append"); h_au_Close(out); return 1; }

@@ -96,12 +96,6 @@ enum HostStore {
 
     // MARK: - The app's side of the contract
 
-    private static var shaderChain: String {
-        guard let url = Bundle.main.url(forResource: "HyperBuild", withExtension: "plist"),
-              let d = NSDictionary(contentsOf: url) as? [String: String] else { return "" }
-        return d["shader_chain"] ?? ""
-    }
-
     private static var buildNumber: UInt64 {
         UInt64(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
     }
@@ -109,7 +103,7 @@ enum HostStore {
     private static var bundledHost: String { "\(Bundle.main.bundlePath)/host-prebuilt.dylib" }
 
     private static func withApp<R>(_ body: (UnsafePointer<ibuilder_host_app>) -> R) -> R {
-        shaderChain.withCString { chain in
+        FrameworkCheck.appShaderChain.withCString { chain in
             #if targetEnvironment(simulator)
             let platform: UInt32 = 1
             #else
@@ -155,6 +149,11 @@ enum HostStore {
     static func frameworkId(base: String) -> String {
         let r = base.withCString { b in docs.withCString { d in text { ibuilder_host_framework_id(d, b, $0, $1) } } }
         return r.rc >= 0 && !r.text.isEmpty ? r.text : base
+    }
+
+    /// Whether the framework stamped `frameworkId` by the app `base` holds an engine the automatic rollback set aside.
+    static func isRolledBack(frameworkId: String, base: String) -> Bool {
+        ibuilder_host_is_rolled_back(docs, base, frameworkId) != 0
     }
 
     // MARK: - The card

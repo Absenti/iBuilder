@@ -168,7 +168,7 @@ fn run_scenario(op: &Value) -> Value {
                 Ok(()) => ok(Value::Null),
                 Err(e) => err(&e),
             },
-            "patches" => match exefs_patches(&docs, &tid, None) {
+            "patches" => match exefs_patches(&docs, &tid) {
                 Ok((ps, sk)) => ok(
                     json!({"patches": ps.iter().map(patch_json).collect::<Vec<_>>(), "skipped": sk}),
                 ),

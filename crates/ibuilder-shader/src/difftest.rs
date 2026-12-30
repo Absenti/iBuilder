@@ -54,8 +54,10 @@ pub const STEPS: &[&str] = &[
     "metalwa", "include_guards", "pool_names",
     // nxnative 2b67b381: blend::discard_outputs (the returns cleaned in the meta), pool::pool_early_variant, fold's screen_uv_vars (over main0's body as given)
     "discard_outputs", "pool_early_variant", "screen_uv",
-    // nxnative 100a5f2: blend::discard_unify (the discards unified in the meta), steps::sparse_storage_inline (args `stage`)
-    "discard_unify", "sparse_storage_inline",
+    // nxnative 100a5f2 + b8b5b5f32: blend::discard_unify, blend::discard_late, steps::sparse_storage_inline (args `stage`)
+    "discard_unify", "discard_late", "sparse_storage_inline",
+    // nxnative a659a750: dmsh_rewrite.per_vertex_prim, dmsh_pvm.select_locs (args `game`, `pair`), dmsh_pvm.variant (args `locs`), dmsh_pvm.mesh_variant (args `game`, `pair`)
+    "per_vertex_prim", "pvm_select", "pvm_variant", "pvm_mesh",
 ];
 
 /// `crc32` as zlib computes it (the analysis text's checksum in the chain's meta)
@@ -150,8 +152,10 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
             step!(n);
             // 2b67b381: `if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]`, after blend_zero (dmsh_build.py l.940)
             step!(blend::discard_outputs(&cur).0);
-            // 100a5f2: `src = dmsh_rewrite.discard_unify(src)[0]`, after discard_outputs
+            // 100a5f2 + 3348825dc: `src = dmsh_rewrite.discard_unify(src)[0]`, after discard_outputs
             step!(blend::discard_unify(&cur).0);
+            // b8b5b5f32: `src = dmsh_rewrite.discard_late(src)[0]`, after discard_unify
+            step!(blend::discard_late(&cur).0);
         }
         // the Metal compiler workarounds for every stage but a vertex or domain shader (dmsh_build.py finish, after blend_zero and a hull shader's tessellation)
         if stage != "vs" && stage != "ds" {
@@ -218,6 +222,10 @@ fn chain(msl: &str, args: &Value) -> Option<Outcome> {
         partner_locs: partner.as_ref(),
         res: Some(&res),
         mesh: false,
+        early_killer: args
+            .get("early_killer")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     };
     match post_rewrites(msl, &job) {
         Ok(o) => {
@@ -497,6 +505,10 @@ pub fn run(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
             let (t, n) = crate::blend::discard_unify(msl);
             ok(t.into_owned(), json!({"n": n}))
         }
+        "discard_late" => {
+            let (t, n) = crate::blend::discard_late(msl);
+            ok(t.into_owned(), json!({"n": n}))
+        }
         "sparse_storage_inline" => ok(
             steps::sparse_storage_inline(
                 msl,
@@ -552,6 +564,42 @@ pub fn run(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
             Ok(t) => ok(t.into_owned(), json!({})),
             Err(e) => err(e),
         },
+        "per_vertex_prim" => match pervertex::per_vertex_prim(msl) {
+            Ok(Some((t, locs))) => ok(t, json!({"none": false, "locs": locs})),
+            Ok(None) => ok("", json!({"none": true, "locs": []})),
+            Err(e) => msg(e),
+        },
+        "pvm_select" | "pvm_mesh" => {
+            let set = |k: &str| -> std::collections::BTreeSet<u32> {
+                args.get(k)
+                    .and_then(|a| a.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect()
+            };
+            if step == "pvm_mesh" {
+                return match crate::finish::pvm::mesh_variant(msl, &set("game"), &set("pair")) {
+                    Ok((t, info)) => ok(t, json!({"info": info.to_value(), "why": null})),
+                    Err(e) => ok("", json!({"info": null, "why": e})),
+                };
+            }
+            match crate::finish::pvm::select_locs(msl, &set("game"), &set("pair")) {
+                Ok(l) => ok("", json!({"locs": l})),
+                Err(e) => msg(e),
+            }
+        }
+        "pvm_variant" => {
+            let locs: Vec<u32> = args["locs"]
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u32))
+                .collect();
+            match crate::finish::pvm::variant(msl, &locs) {
+                Ok((t, info)) => ok(t, json!({"info": info.to_value(), "why": null})),
+                Err(e) => ok("", json!({"info": null, "why": e})),
+            }
+        }
         "constant_reads" => ok(
             wide::constant_reads(msl, &read_only(args), mode(args)).into_owned(),
             json!({}),

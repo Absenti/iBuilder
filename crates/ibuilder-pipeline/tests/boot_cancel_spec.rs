@@ -1,9 +1,10 @@
 //! The player's Quit while the game is still starting: a cancel asked for around the dlopen ends the launch before the engine is used (`sys::boot::launch_cancelled`), leaves nothing the next
-//! launch would judge or retry, and the same process still boots the game afterwards. The host is built by clang here, as in `boot_spec.rs`; one test function, for the same reason.
-//! Skipped when clang is not installed.
+//! launch would judge or retry, and the same process still boots the game afterwards. So does the refusal of an engine from before the compressed shader libraries. The host is built by
+//! clang here, as in `boot_spec.rs`; one test function, for the same reason. Skipped when clang is not installed.
 
 mod common;
 
+use common::library_image;
 use ibuilder_pipeline::boot::boot_only;
 use ibuilder_pipeline::ctx::Ctx;
 use ibuilder_pipeline::env::ProcessEnv;
@@ -144,6 +145,25 @@ fn a_launch_cancelled_around_the_dlopen_runs_no_game_and_leaves_the_process_able
         assert!(!boot_refused_reload());
         assert!(std::env::var_os("PROBE_MODE").is_none());
     }
+
+    // an engine from before the compressed libraries (no `dm_lib_pack_version`) is refused: no game runs in this process, so the app still lets the player go back to the built-in
+    // engine (the OTA store) and prepare shaders, which both wait for a game that is over
+    let library = docs.join(format!("shaders/{tid}/b-cc0f2129e1de.img"));
+    std::fs::write(&library, library_image(true)).unwrap();
+    assert_ne!(launch(None), 0);
+    let c = chain_log.lines().join("\n");
+    assert!(
+        c.contains("stage 5 boot REFUSED: les shaders de ce jeu sont compress"),
+        "{c}"
+    );
+    assert!(!c.contains("dm_host_probe_boot(patched="), "{c}");
+    assert!(
+        host_handle().is_null() && !game_in_process() && !host_spent(),
+        "the refused engine reads as a game running in this process"
+    );
+    assert!(!docs.join("engine/boot.marker").exists());
+    assert!(std::env::var_os("PROBE_MODE").is_none());
+    std::fs::write(&library, "LIBRARY").unwrap();
 
     // a pause (iOS taking the background time back) is not the player's Quit, and the image mapped by the cancelled launch boots as a new one
     assert_eq!(

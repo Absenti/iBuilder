@@ -1,0 +1,242 @@
+# iBuilderNX (Claude) 2026-12-24: direct present (0770): a frame's ticket is done when the GPU has drawn it, its last picture keeps its shape until the game shows another, a TV of the game's size keeps it
+diff --git a/dm/gfx/nvn/nvn_direct.inc b/dm/gfx/nvn/nvn_direct.inc
+--- a/dm/gfx/nvn/nvn_direct.inc
++++ b/dm/gfx/nvn/nvn_direct.inc
+@@ -212,9 +212,24 @@ static void dr_tex_op(const tex_t *t, int why) {
+ 
+ // ---------- The layer (main thread) ----------
+ // At the game's size, the system enlarges it: to the picture's rectangle with bars around it, as present_viewport does (kCAGravityResizeAspect), or, when the front end already gave the
+-// layer the picture's shape (its stretched picture), as the front end shows it. What the front end had set comes back when the frames stop being direct, the gravity a little later: the
+-// last frames of the game's size are still on screen then, and the two show the front end's own size alike
+-static struct { int on; CGSize was, set; NSString *gravity; CGColorRef back; } g_dl;
++// layer the picture's shape (its stretched picture), as the front end shows it. What the front end had set comes back when the frames stop being direct, the gravity later: the last frame
++// of the game's size stays on the screen until the game shows another, seconds later when it loads, and with the front end's gravity it would be stretched over its bars; the two show the
++// front end's own size alike
++static struct { int on; CGSize was, set, bounds; NSString *gravity; CGColorRef back; } g_dl;
++enum { DR_BACK = 8 };         // frames through the copy before the gravity goes back: the layer's three drawables made before the change come first, and the queue may drop some
++static _Atomic int g_dr_back;  // those still to come (dr_copied)
++// The front end gave the layer a size of its own since the change, which stays. A TV's can be the very one the frames are direct at (1920x1080, a docked game's): the view then tells
++static int dr_laid(CAMetalLayer *l) { return !CGSizeEqualToSize(l.drawableSize, g_dl.set) || !CGSizeEqualToSize(l.bounds.size, g_dl.bounds); }
++static void dr_layer_gravity(void) {
++    CAMetalLayer *l = (__bridge CAMetalLayer *)front_metal_layer(); if (!l || g_dl.on || !g_dl.gravity) return;
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    l.contentsGravity = g_dl.gravity; l.backgroundColor = g_dl.back; g_dl.gravity = nil; CGColorRelease(g_dl.back); g_dl.back = NULL;
++    [CATransaction commit];
++}
++static void dr_copied(void) {   // replay thread: a frame goes to the queue through the copy
++    if (atomic_load(&g_dr_back) > 0 && atomic_fetch_sub(&g_dr_back, 1) == 1)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ dr_layer_gravity(); });   // the last of them on the screen
++}
+ static void dr_layer_apply(void) {
+     CAMetalLayer *l = (__bridge CAMetalLayer *)front_metal_layer(); if (!l) return;
+     const uint64_t v = atomic_load(&g_dr_size); const CGSize set = CGSizeMake((uint32_t)v, (uint32_t)(v >> 32));
+@@ -224,23 +239,17 @@ static void dr_layer_apply(void) {
+         if (vp.width < set.width - 0.5 || vp.height < set.height - 0.5) atomic_store(&g_dr_lost, 1);   // it changed since dr_look: too small
+         else {
+             if (!g_dl.gravity) { g_dl.gravity = l.contentsGravity; g_dl.back = CGColorRetain(l.backgroundColor); }
+-            g_dl.on = 1; g_dl.was = f; g_dl.set = set;
++            g_dl.on = 1; g_dl.was = f; g_dl.set = set; g_dl.bounds = l.bounds.size; atomic_store(&g_dr_back, 0);
+             if (vp.width < f.width || vp.height < f.height) { l.contentsGravity = kCAGravityResizeAspect; l.backgroundColor = CGColorGetConstantColor(kCGColorBlack); }
+             l.drawableSize = set;
+             MLOG("direct present: the layer has the game's size %.0fx%.0f, enlarged to %.0fx%.0f by the system (it was %.0fx%.0f)", set.width, set.height, vp.width, vp.height, f.width, f.height);
+         }
+     } else if (!v && g_dl.on) {
+-        if (CGSizeEqualToSize(l.drawableSize, g_dl.set)) l.drawableSize = g_dl.was;   // (else the front end laid out since: its size stays)
+-        g_dl.on = 0;
+-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+-            if (g_dl.on || !g_dl.gravity) return;
+-            [CATransaction begin]; [CATransaction setDisableActions:YES];
+-            l.contentsGravity = g_dl.gravity; l.backgroundColor = g_dl.back; g_dl.gravity = nil; CGColorRelease(g_dl.back); g_dl.back = NULL;
+-            [CATransaction commit];
+-        });
++        if (!dr_laid(l)) l.drawableSize = g_dl.was;
++        g_dl.on = 0; atomic_store(&g_dr_back, DR_BACK);
+     }
+     [CATransaction commit];
+-    const CGSize f = g_dl.on ? g_dl.was : l.drawableSize;
++    const CGSize f = g_dl.on && !dr_laid(l) ? g_dl.was : l.drawableSize;
+     atomic_store(&g_dr_front, (uint64_t)(uint32_t)f.width | (uint64_t)(uint32_t)f.height << 32);
+ }
+ static void dr_layer_want(uint32_t w, uint32_t h) {
+@@ -285,7 +294,8 @@ static void *dr_frame(const tex_t *t, id<MTLTexture> src, const int crop[4], uin
+     *skip = 0;
+     if (g_dr_mode < 0) { g_dr_mode = sw_mode("DM_PRESENT_DIRECT", 0);
+         if (g_dr_mode) MLOG("direct present: the game may draw into the screen's image once %d frames in a row allow it (DM_PRESENT_DIRECT)", DIRECT_NEED); }
+-    if (!g_dr_mode || !on_sub_thread() || ev_val || t->serial >= EXT_SERIAL || (g_dr_st.over && !g_dr_watch)) return NULL;
++    if (!g_dr_mode || !on_sub_thread() || ev_val || t->serial >= EXT_SERIAL) return NULL;
++    if (g_dr_st.over && !g_dr_watch) { dr_copied(); return NULL; }
+     static uint64_t n; dr_win *w = dr_find(t);
+     if (!w || !dr_same(t, &w->t)) {
+         if (!w) { w = &g_dr_w[0]; for (int i = 1; i < DR_WINS; i++) if (g_dr_w[i].last < w->last) w = &g_dr_w[i]; }
+@@ -316,8 +326,16 @@ static void *dr_frame(const tex_t *t, id<MTLTexture> src, const int crop[4], uin
+         char b[900]; if (nvn_direct_report(&g_dr_st, b, sizeof b, snprintf)) MLOG("direct present: %s", b);
+         if (g_dr_st.over && !g_dr_cur && !out) g_dr_watch = 0;
+     }
++    if (!out && !*skip) dr_copied();
+     return out;
+ }
++// The GPU has drawn a frame that was presented from its drawable: its ticket is done, as at the end of a present pass (present_completed)
++static void dr_drawn(uint64_t ticket) {
++    pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pq_done_catchup_locked(); pthread_cond_broadcast(&g_pq_cv);
++    NSArray *retire = nil; if (!g_pq_inflight && g_ext_retire.count) { retire = g_ext_retire; g_ext_retire = nil; }
++    pthread_mutex_unlock(&g_pq_mu);
++    if (retire) ext_retire(retire);
++}
+ // The callback (or, once the link is gone, the present thread) shows a frame that is in its drawable already
+ static int dr_present(pq_item *it, uint64_t ticket, double target_ts) {
+     NvDirect *o = CFBridgingRelease(it->direct); it->direct = NULL;
+@@ -335,8 +353,15 @@ static int dr_present(pq_item *it, uint64_t ticket, double target_ts) {
+ #endif
+     }
+     dr_free(o);
+-    pthread_mutex_lock(&g_pq_mu); g_present_gpu_s *= 0.75; pthread_mutex_unlock(&g_pq_mu);
+-    return ok;   // the ticket: done with the presents before it (pq_done_catchup_locked), as nothing of this one reads the game's texture
++    // Nothing of this present reads the game's texture, but the game takes it back as the sign that the GPU is done with the frame (mtl_present_wait_texture): done at the tick, a frame the GPU still
++    // had to draw let the game write over that frame's data. g_ev reaches the submission's fence when it completes, failed ones too (fence_ev_raise). Drawn already: done with the presents before it
++    const uint64_t drawn = it->sub_v; const int busy = ok && drawn > atomic_load(&g_done);
++    pthread_mutex_lock(&g_pq_mu); g_present_gpu_s *= 0.75; g_pq_inflight += busy; pthread_mutex_unlock(&g_pq_mu);
++    if (busy) {
++        static MTLSharedEventListener *listener; if (!listener) listener = [MTLSharedEventListener new];
++        [g_ev notifyListener:listener atValue:drawn block:^(id<MTLSharedEvent> ev, uint64_t v) { (void)ev; (void)v; dr_drawn(ticket); }];
++    }
++    return ok;
+ }
+ static void dr_drop(void *direct) { dr_free((NvDirect *)CFBridgingRelease(direct)); }   // pq_drop_item: the frame is not shown
+ // The end of a callback that counted as a tick (it returns in many places: a cleanup). Its drawable is kept for the next frame when nothing was shown with it and no other is kept
+@@ -359,6 +384,7 @@ static void dr_tick_end(dr_tick *k) {
+ static void dr_teardown(void) {   // dm_gfx_teardown, the GPU idle and no callback left
+     dr_ready_drop(); dr_free(g_dr_cur); g_dr_cur = nil;
+     if (atomic_load(&g_dr_size)) dr_layer_want(0, 0);
++    if (g_dr_mode > 0) dispatch_async(dispatch_get_main_queue(), ^{ dr_layer_gravity(); });   // no frame comes any more
+     void *rs = atomic_exchange(&g_dr_res, NULL); if (rs) CFRelease(rs);
+     memset(&g_dr_st, 0, sizeof g_dr_st); memset(g_dr_w, 0, sizeof g_dr_w); g_dr_cv_in = g_dr_cv_out = 0; g_dr_vis = nil;
+     for (int i = 0; i < 4; i++) { g_dr_land_ps[i].f = MTLPixelFormatInvalid; g_dr_land_ps[i].ps = nil; }
+diff --git a/dm/gfx/tests/t_present_direct_cb.m b/dm/gfx/tests/t_present_direct_cb.m
+--- a/dm/gfx/tests/t_present_direct_cb.m
++++ b/dm/gfx/tests/t_present_direct_cb.m
+@@ -9,6 +9,7 @@
+ //   5  presented again without being drawn: nothing new on the screen, no stale picture
+ //   6  a picture its first draw does not cover: never settles; from a direct frame on, given back, the second time for the run
+ //   7  frames dropped by the queue, a suspend, another size of the game's picture, the front end changing the layer's size: no drawable kept
++//   8  the view goes to a TV of the game's own size while direct: its size stays when the layer is given back
+ // make GAME=<id> check_t_present_direct_cb (under MTL_DEBUG_LAYER=1, with and without the encode thread)
+ #include "../nvn/nvn_mtl.m"
+ @interface FakeLinkUpdate : NSObject
+@@ -54,6 +55,7 @@ static void clear_part(void) {   // a clear in the middle of the pass, of three
+ }
+ enum { F_PLAIN = 0, F_SRGB = 1, F_COPY = 2, F_LATE = 4, F_CLEAR = 8, F_HALF = 16, F_EMPTY = 32, F_COUNT = 64 };
+ static uint64_t g_frame = 10;
++static int g_unwaited;   // frame returns while the GPU has it still to draw
+ static uint64_t *g_report;   // where a frame with F_COUNT has its samples written, as an engine's occlusion queries do
+ static void frame(tex_t *t, int what) {   // one frame's submission: the picture into t
+     mtl_set_frame(g_frame++); used = 0;
+@@ -66,8 +68,8 @@ static void frame(tex_t *t, int what) {   // one frame's submission: the picture
+     }
+     if (what & F_COUNT) emit(OP_REPORT_COUNTER, rep, 16);
+     emit(OP_END, NULL, 0);
+-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end();
+-    CHECK("the submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end(); const uint64_t fence = mtl_sub_commit(); if (g_unwaited) return;
++    CHECK("the submission completes", mtl_wait(fence, 5000000000ull) && !mtl_last_commit_error());
+ }
+ static uint64_t show(tex_t *t) { return present_enqueue(t, 1. / 60, NULL, 0, 0, NULL); }
+ static NSData *pixels(id<MTLTexture> t) {   // BGRA order whatever the format
+@@ -89,6 +91,7 @@ static int near(NSData *a, NSData *b) {   // the copy samples the texture throug
+     return !bad;
+ }
+ static void pump(void) { while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true) == kCFRunLoopRunHandledSource) {} }   // the main queue: the layer's changes
++static void pump_for(double s) { const double t = CACurrentMediaTime(); while (CACurrentMediaTime() < t + s) pump(); }
+ static NvMetalDisplayLinkDelegate *g_delegate;
+ static id<MTLTexture> tick_(int main) {   // one callback; the drawable it was given. main: the main thread ran before it
+     static double last; while (CACurrentMediaTime() < last + 0.004) usleep(200);
+@@ -117,6 +120,14 @@ static int settle(void) {   // frames through the copy until the layer has the g
+     return 0;
+ }
+ static void enc_done(void) { mtl_finish_gpu(); }
++// A frame the screen's tick takes while the GPU is still busy with it: whether its texture stays the display's until the GPU has drawn it. A game that keeps the data of as many frames as its window has
++// textures writes over what the GPU reads when it gets one back before (mtl_present_wait_texture: Xenoblade Chronicles 3)
++static int held_until_drawn(tex_t *t, int *direct) {
++    id<MTLSharedEvent> hold = [g_dev newSharedEvent]; [g_q4 waitForEvent:hold value:1];
++    g_unwaited = 1; frame(t, F_PLAIN); g_unwaited = 0; const uint64_t tk = show(t); *direct = is_direct(); tick(); const int early = mtl_present_texture_ready(tk, 0);
++    hold.signaledValue = 1; const double t0 = CACurrentMediaTime(); while (!mtl_present_texture_ready(tk, 0) && CACurrentMediaTime() < t0 + 3) usleep(500);
++    CHECK("  and is the game's once it has", mtl_present_texture_ready(tk, 0)); mtl_finish_gpu(); return !early;
++}
+ int main(void) { @autoreleasepool {
+     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1);
+@@ -153,6 +164,7 @@ int main(void) { @autoreleasepool {
+ 
+     // ---- 0. off: the frames as they are today
+     for (int i = 0; i < 4; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++    int through; CHECK("0. off: a texture is not the game's again before the GPU has drawn its frame", held_until_drawn(&g_win[0], &through) && !through);
+     CHECK("0. off: nothing followed", !g_dr_mode && !g_dr_watch && !g_dr_st.n && atomic_load(&g_dr_held) == 0);
+     CHECK("0. off: the layer keeps its size", g_test_layer.drawableSize.width == FW_);
+     static const int kinds[] = {F_PLAIN, F_SRGB, F_COPY, F_LATE, F_CLEAR, F_CLEAR | F_COPY};
+@@ -177,6 +189,7 @@ int main(void) { @autoreleasepool {
+     CHECK("1. their ticket is done at the tick", done);
+     frame(&g_win[0], F_PLAIN); tick(); CHECK("1. a tick while a frame is being drawn keeps no second drawable: the layer has three", atomic_load(&g_dr_held) == 1 && !g_dr_ready && g_dr_cur);
+     show(&g_win[0]); CHECK("1. and that frame goes to the screen as the others", is_direct()); tick();
++    CHECK("1. nor is it when the frame is in a drawable", held_until_drawn(&g_win[1], &through) && through);
+     CHECK("1. no present pass was encoded", allocs == g_present_alloc_fence[0] + g_present_alloc_fence[1] + g_present_alloc_fence[2]);
+     enc_done();
+ 
+@@ -219,9 +232,8 @@ int main(void) { @autoreleasepool {
+     tick(); pump();
+     CHECK("4. the layer has the front end's size again", g_test_layer.drawableSize.width == FW_ && g_test_layer.drawableSize.height == FH);
+     CHECK("4. no drawable is kept", atomic_load(&g_dr_held) == 0);
+-    { double t = CACurrentMediaTime(); while (CACurrentMediaTime() < t + 0.4) pump(); }
+-    CHECK("4. and its gravity, once its last frames are gone", [g_test_layer.contentsGravity isEqualToString:kCAGravityResize]);
+-    for (int i = 0; i < 4; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++    g_dr_st.need = 1000; for (int i = 0; i < 12; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++    pump_for(0.4); CHECK("4. and its gravity, once frames of that size took the place of its last ones", !g_dr_st.on && [g_test_layer.contentsGravity isEqualToString:kCAGravityResize]);
+ 
+     if (!g_dr_st.on) settle(); else { tick(); tick(); }
+     frame(&g_win[0], F_PLAIN); const int before_it = g_dr_cur != nil; mtl_present_aa_set(1); show(&g_win[0]);
+@@ -238,6 +250,11 @@ int main(void) { @autoreleasepool {
+     frame(&g_win[0], F_EMPTY); uint64_t in0 = g_pq_in;
+     CHECK("5. again without a draw: not presented (the screen shows it)", show(&g_win[0]) == 0 && g_pq_in == in0);
+     pump(); CHECK("5. and the frames go through the copy again", !g_dr_st.on);
++    // A load: the game's next frame takes its time. What the screen shows until then has the game's size, on a layer that has the front end's again: stretched to the layer it would fill the bars
++    for (int i = 0; i < 20; i++) { frame(&g_win[0], F_EMPTY); show(&g_win[0]); tick(); } pump_for(0.5);
++    CHECK("5. the last direct frame keeps its shape as long as it is on the screen", g_test_layer.drawableSize.width == FW_ && [g_test_layer.contentsGravity isEqualToString:kCAGravityResizeAspect]);
++    g_dr_st.over = DRX_READ; for (int i = 0; i < 12; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }   // (over: nothing is followed any more, the frames still count)
++    pump_for(0.4); CHECK("5. the game draws again: the front end's gravity is back", !g_dr_watch && [g_test_layer.contentsGravity isEqualToString:kCAGravityResize]); g_dr_st.over = 0; g_dr_watch = 1;
+ 
+     // ---- 6. the first draw does not cover the picture
+     g_dr_st = (nvn_direct_state){.need = NEED}; for (int i = 0; i < 4 * NEED; i++) { frame(&g_win[i & 1], F_HALF); show(&g_win[i & 1]); tick(); }
+@@ -270,8 +287,20 @@ int main(void) { @autoreleasepool {
+     g_test_layer.drawableSize = CGSizeMake(FH, FW_);   // the phone turns: the front end lays out
+     for (int i = 0; i < 80 && g_dr_st.on; i++) { frame(&little[i & 1], F_PLAIN); show(&little[i & 1]); tick(); }
+     pump(); CHECK("7. the front end changes the layer: the copy again, at its size", !g_dr_st.on && g_test_layer.drawableSize.width == FH && atomic_load(&g_dr_held) == 0);
++
++    // ---- 8. the picture's view goes to a TV whose drawable has the game's very size, while the frames are direct: nothing tells it from the engine's own change but the view
++    g_test_layer.bounds = CGRectMake(0, 0, FW_ / 2., FH / 2.); g_test_layer.drawableSize = CGSizeMake(FW_, FH); g_dr_st = (nvn_direct_state){0};
++    settle(); CHECK("8. direct on the phone", g_dr_st.on && g_test_layer.drawableSize.width == TW);
++    g_test_layer.bounds = CGRectMake(0, 0, TW, TH); g_test_layer.drawableSize = CGSizeMake(TW, TH);
++    for (int i = 0; i < 70; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++    CHECK("8. and on the TV", g_dr_st.on); gw = gh = 0; mtl_grab_next_present(^(CGImageRef img) { gw = CGImageGetWidth(img); gh = CGImageGetHeight(img); });
++    frame(&g_win[0], F_PLAIN); show(&g_win[0]); tick(); { double t = CACurrentMediaTime(); while (!gw && CACurrentMediaTime() < t + 3) usleep(1000); }
++    CHECK("8. a picture of the whole window has the TV's size", gw == TW && gh == TH);
++    pump(); CHECK("8. given back: the TV keeps its size, not the phone's", !g_dr_st.on && g_test_layer.drawableSize.width == TW && g_test_layer.drawableSize.height == TH);
++    settle(); tick(); g_test_layer.contentsGravity = kCAGravityResizeAspect; const int went = g_dl.gravity != nil;
+     enc_done(); dr_teardown();
+     CHECK("7. torn down: nothing kept", !g_dr_cur && !g_dr_ready && !atomic_load(&g_dr_res) && atomic_load(&g_dr_held) == 0);
++    pump_for(0.4); CHECK("8. and the layer has the front end's gravity", went && [g_test_layer.contentsGravity isEqualToString:kCAGravityResize]);
+     printf("t_present_direct_cb: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -1005,9 +1005,9 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ 
+ - **Symptom:** on an iPhone the present pass, which only enlarges the finished picture to the screen's size, costs 0.8 to 1.5 ms of GPU a frame (`present command buffer GPU time`, iPhone 15 Pro, 1920×1080 to 2096×1179), and the system reads and scales the layer once more to compose the screen.
+ - **Cause:** the game draws its window texture and the host copies it into the layer's drawable. `CAMetalDisplayLink` owns the layer and gives the drawable at its tick, after the game has drawn.
+-- **Fix:** `DM_PRESENT_DIRECT=1` (off by default; `nvn_direct.h`, `nvn_direct.inc`). The callback keeps the drawable of a tick that shows nothing with it; the next frame's passes into the window texture get that drawable instead, and its present is a `signalDrawable:` and a `present` with no command buffer. The layer has the game's size meanwhile and `kCAGravityResizeAspect` (the front end's own gravity when the layer already has the picture's shape).
++- **Fix:** `DM_PRESENT_DIRECT=1` (off by default; `nvn_direct.h`, `nvn_direct.inc`). The callback keeps the drawable of a tick that shows nothing with it; the next frame's passes into the window texture get that drawable instead, and its present is a `signalDrawable:` and a `present` with no command buffer; its ticket is done once the GPU has drawn the frame, as a present pass's is (`dr_drawn`), since a game may count on it for the data of its frames. The layer has the game's size meanwhile and `kCAGravityResizeAspect` (the front end's own gravity when the layer already has the picture's shape).
+   - Before the layer is touched, 300 presents in a row must meet every condition: a 60 or 30 Hz display link, no present snapshots, late latch, frame generation or present queue of its own, no HDR, MetalFX, filter, sharpness, crop, lower-left origin or capture, a single 8-bit RGBA / BGRA texture whose passes the CPU does not see, shown at least at its own size.
+-  - A frame that meets something the path does not take (a copy, a clear the engine draws, a mesh, tessellated or tile-read draw, a pipeline that is not built yet) is moved back from the drawable in one tile pass (`dr_land`) and presented as before. The layer goes back to the front end's size, and the next try waits twice as long, eight tries at most.
++  - A frame that meets something the path does not take (a copy, a clear the engine draws, a mesh, tessellated or tile-read draw, a pipeline that is not built yet) is moved back from the drawable in one tile pass (`dr_land`) and presented as before. The layer goes back to the front end's size (or keeps the one the front end gave it meanwhile: a TV's can be the game's own), its gravity once eight frames went through the copy: the last frame of the game's size stays on the screen while the game loads, and the front end's gravity would stretch it over the bars. The next try waits twice as long, eight tries at most.
+   - The drawable starts empty. A frame that clears nothing must cover it with its first draw: the GPU counts that draw's samples, beside the game's own occlusion queries. A frame that does not is found a few frames late, black where nothing was drawn, and the second one turns the path off for the run. So does a read of a picture that is only on the screen.
+   - `CAMetalLayer` takes no RGBA8, so the passes into the drawable have BGRA8 pipelines, built in the background while the frames settle.
+   - One drawable is kept at a time: with the one on screen and the one on its way, that is the layer's three. If the link skips more ticks (`DIRECT_SLACK`) than in the last window without, the layer is given back.

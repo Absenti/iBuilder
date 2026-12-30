@@ -87,5 +87,54 @@ fn the_mounts_a_spent_host_left_open_are_closed() {
         "a handle of a cleared mount reads nothing"
     );
     assert_eq!(clear_mounts(), 0, "nothing left open");
+
+    // a chain that is over holds the container open no more either: deleted, it frees its space at once
+    let img_path = root.join("extract/RomFS.img");
+    let keys_loaded = std::sync::Arc::new(hc_keys::Keys::parse(&g::keys_text()).unwrap());
+    let registered =
+        ibuilder_nup::image_data::register_in(&root, &img_path, &|| Ok(keys_loaded.clone()))
+            .unwrap();
+    assert!(
+        registered.is_some(),
+        "RomFS.img should register its DirectArchive reader"
+    );
+    let docs_c = c(&root.to_string_lossy());
+    let bundle_c = c(&root.to_string_lossy());
+    let opts = ibuilder_ffi::IbuilderOptions {
+        struct_size: std::mem::size_of::<ibuilder_ffi::IbuilderOptions>() as u32,
+        documents_dir: docs_c.as_ptr(),
+        bundle_dir: bundle_c.as_ptr(),
+        log: None,
+        log_user: std::ptr::null_mut(),
+        progress: None,
+        progress_user: std::ptr::null_mut(),
+        sign: None,
+        sign_user: std::ptr::null_mut(),
+        xlate: None,
+        spirv_cross: None,
+        live_notify: None,
+        live_notify_user: std::ptr::null_mut(),
+        flags: 0,
+        sign_adhoc: None,
+        glslang: None,
+        fetch: None,
+        fetch_user: std::ptr::null_mut(),
+    };
+    let mut create_err = 0;
+    // SAFETY: opts points to valid NUL-terminated paths for the duration of ibuilder_create.
+    let handle = unsafe { ibuilder_ffi::ibuilder_create(&opts, &mut create_err) };
+    assert!(
+        !handle.is_null() && create_err == 0,
+        "ibuilder_create failed: {create_err}"
+    );
+    // SAFETY: handle is live; NULL config_path uses the default Documents/gameapp.config (missing -> chain returns cleanly).
+    let _rc = unsafe { ibuilder_ffi::ibuilder_run_chain(handle, std::ptr::null()) };
+    // SAFETY: handle is destroyed once.
+    unsafe { ibuilder_ffi::ibuilder_destroy(handle) };
+    assert_eq!(
+        ibuilder_nup::image_data::clear_image_data(),
+        0,
+        "ibuilder_run_chain must release all DirectArchive chain readers before returning"
+    );
     std::fs::remove_dir_all(&root).ok();
 }

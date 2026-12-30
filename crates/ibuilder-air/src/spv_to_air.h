@@ -38,7 +38,7 @@ struct AirArgSlotC {
 //   bit 2 (0x04): enable_blend_zero (dm_blend [[buffer(28)]] + function_constant(217) dm_blend_off)
 //   bit 3 (0x08): emit_vs_geometry_capture (append main0_gs for vertex shaders)
 //   bit 4 (0x10): rewrite_vp_base_instance (rewrite (*vp_c0)._m0[100].y to [[base_instance]])
-//   bit 5 (0x20): early_fragment_tests (mark main0 fragment metadata with early_fragment_tests)
+//   bit 5 (0x20): early_fragment_tests (mark main0 fragment metadata with early_fragment_tests; ps_bx: main0_l, ps_bf: main0_f)
 //   bit 6 (0x40): emit_ps_early_variant (emit main0_early twin in fragment shaders)
 //   bit 7 (0x80): enable_metalwa (Apple AGX workarounds KK3/KK9)
 //   bit 8 (0x100): emit_vs_discard (append main0_discard for vertex shaders)
@@ -48,6 +48,13 @@ struct AirArgSlotC {
 //   bit 12 (0x1000): flip_vert_y (negate gl_Position.y in vertex shaders, for Vulkan --flip-vert-y)
 //   bit 13 (0x2000): fixup_clipspace (gl_Position.z = 0.5*z + 0.5*w on entry_name without _z, for OpenGL --fixup-clipspace)
 //   bit 14 (0x4000): use_opname_for_user_attr (emit user(<OpName>) instead of user(locn<N>) for vertex outputs and fragment inputs, for OpenGL)
+//   bit 15 (0x8000): discard_late (a fragment shader's discards set a flag, and its return discards once)
+//   bit 16 (0x10000): ps_bx: mark main0_u with early_fragment_tests
+//   bit 17 (0x20000): per_vertex (a pixel shader's dm_pv<L>_<v> inputs are vertex_value<float4>; min_major 26)
+// tg_spill: the reflection's `tg_spill`, the bytes of shared memory each workgroup of a compute shader takes in the host's
+// dm_tg [[buffer(30)]] instead of threadgroup memory (0: threadgroup memory). Any other count than the shader's own fails.
+// discard_shape (here, in ps_bx and in ps_bf): null, or what the MSL's discard_unify made of the shader (unify_discards)
+// typed_mask: a fragment shader's main0_u in the same library, as bits 2 to 6 of bx_mask below (0: none)
 int air_ffi_translate_spirv_ex(
     const uint32_t *words, size_t word_count,
     uint8_t platform, uint16_t min_major, uint16_t min_minor,
@@ -57,6 +64,7 @@ int air_ffi_translate_spirv_ex(
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
     const uint32_t *vs_pad_locs, size_t vs_pad_count,
+    uint32_t tg_spill, const char *discard_shape, uint8_t typed_mask,
     uint8_t **out_buf, size_t *out_len,
     char *err_buf, size_t err_cap);
 
@@ -75,6 +83,7 @@ int air_ffi_translate_ps_bx(
     uint8_t bx_mask,
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
+    const char *discard_shape,
     uint8_t **out_buf, size_t *out_len,
     char *err_buf, size_t err_cap);
 
@@ -92,6 +101,7 @@ int air_ffi_translate_ps_bf(
     uint32_t flags,
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
+    const char *discard_shape,
     const AirFetchCallC *calls, size_t call_count,
     const uint32_t *fo_colors, size_t fo_count,
     uint8_t **out_buf, size_t *out_len,

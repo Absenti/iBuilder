@@ -15,28 +15,6 @@ use std::sync::atomic::Ordering;
 const STID: &str = "0100AAAA00000000";
 const CHAIN: &str = "cc0f2129e1de";
 
-fn stage3_fixture() -> Fx {
-    let mut fx = Fx::new();
-    write(
-        fx.p(&format!("profile-derived/{STID}/game.tsv")),
-        format!("title_id\t{STID}\n"),
-    );
-    fx.profile(&format!("title_id\t{STID}\n"));
-    write(fx.p("extract/RomFS.img"), "rom");
-    write(fx.p("extract/ExeFS/main"), "main");
-    for (k, v) in [
-        ("shader_chain", CHAIN),
-        ("shader_free_gib", "0"),
-        ("shader_tables", "0"),
-    ] {
-        fx.set_cfg(k, v);
-    }
-    fx.set_cfg("romfs", &fx.p("extract/RomFS.img").to_string_lossy());
-    fx.set_cfg("exe_dir", &fx.p("extract/ExeFS").to_string_lossy());
-    fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
-    fx
-}
-
 /// readers `(name, rev, claims)`; the legacy revisions: every reader at 1 except those named in `new`
 fn revs(readers: &[(&str, u32, &[&str])], new: &[&str]) -> SplitRevisions {
     SplitRevisions {
@@ -179,6 +157,28 @@ fn files_a_reader_left_out_without_a_word_are_asked_of_the_game() {
 }
 
 #[test]
+fn a_reader_may_have_a_second_family_of_files_left_out() {
+    // the library already knows `phyre-late`, which found nothing: `phyre-late-xor` is asked all the same
+    const V: &[(&str, u32, &[&str])] = &[
+        ("generic", 1, &[]),
+        ("phyre", 1, &["#52594850"]),
+        ("phyre-late", 1, &[]),
+        ("phyre-late-xor", 1, &[]),
+    ];
+    let pack = "split\tmocksplit001\nsplit-revs\tgeneric=1 phyre=1 phyre-late=1\nsplit-uses\tgeneric phyre\nsplit-unknown\t\n";
+    let now = |probe| backend(revs(V, &["phyre-late", "phyre-late-xor"]), None, probe);
+    let masked = now(Some("uses\tgeneric phyre phyre-late-xor\nunknown\t\n"));
+    assert!(
+        matches!(verdict(&masked, pack), SplitVerdict::Stale(w) if w.contains("reader phyre-late-xor"))
+    );
+    let plain = now(Some("uses\tgeneric phyre\nunknown\t\n"));
+    assert!(matches!(verdict(&plain, pack), SplitVerdict::Kept(_)));
+    let other = pack.replace("generic phyre\n", "generic\n");
+    assert!(matches!(verdict(&plain, &other), SplitVerdict::Kept(_)));
+    assert_eq!(plain.probes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_library_from_before_records_is_probed_once() {
     // legacy: no split-revs row; the backend classifies the game's files again
     let pack = "made\ton this device, x\nsplit\tmocksplit001\n";
@@ -211,7 +211,7 @@ fn a_library_from_before_records_is_probed_once() {
 
 #[test]
 fn stage_3_keeps_a_library_whose_readers_did_not_change_and_rebuilds_one_whose_did() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let pack_txt = fx.p(&format!("shaders/{STID}/pack.txt"));
     // the first build records what the split used
     let v1 = backend(
@@ -264,7 +264,7 @@ fn stage_3_keeps_a_library_whose_readers_did_not_change_and_rebuilds_one_whose_d
 
 #[test]
 fn a_legacy_library_is_classified_once_and_its_record_kept() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let old = Arc::new(MockShaders {
         shaders: 3,
         ..Default::default()
@@ -297,7 +297,7 @@ fn a_legacy_library_is_classified_once_and_its_record_kept() {
 
 #[test]
 fn a_no_shader_marker_carries_the_record_and_is_kept_or_dropped_by_it() {
-    let mut fx = stage3_fixture();
+    let mut fx = Fx::stage3(STID, CHAIN);
     let marker = fx.p(&format!("shaders/{STID}.none"));
     let v1 = Arc::new(MockShaders {
         shaders: 0,
@@ -340,4 +340,98 @@ fn a_no_shader_marker_carries_the_record_and_is_kept_or_dropped_by_it() {
     assert!(build_shaders_on_device(&mut fx.ctx).is_none());
     assert_eq!(v3.splits.load(Ordering::SeqCst), 1);
     assert!(fx.log.contains("reader falcom"));
+}
+
+/// Format readers installed over the air (docs/OTA-READERS.md): a game is split again for the one it needs, once; without the config's `format_readers` nobody is asked.
+#[test]
+fn a_format_reader_installed_over_the_air_splits_the_game_that_needs_it_again() {
+    const RECORD: &str = "revs\tapf=1\nuses\tgeneric\nunknown\t.arc#58585858\n";
+    let with = |shaders: usize, reader: Option<&str>, record: String| {
+        Arc::new(MockShaders {
+            shaders,
+            revisions: Some(revs(&[("apf", 1, &[])], &[])),
+            record: Some(record),
+            format_reader: reader.map(String::from),
+            unknown: vec!["/a.arc (9 bytes) starts with 58 58".into()],
+            ..Default::default()
+        })
+    };
+    let mut fx = Fx::stage3(STID, CHAIN);
+    let blind = with(0, None, RECORD.into());
+    fx.ctx.adapters.shaders = Some(blind);
+    assert!(build_shaders_on_device(&mut fx.ctx).is_none());
+    assert!(
+        fx.log
+            .contains("no reader for /a.arc (9 bytes) starts with 58 58"),
+        "{:?}",
+        fx.log.lines()
+    );
+    let split = |fx: &mut Fx, b: &Arc<MockShaders>| {
+        fx.ctx.adapters.shaders = Some(b.clone());
+        fx.log.clear();
+        let will = shaders_will_build(&fx.ctx);
+        let made = build_shaders_on_device(&mut fx.ctx).is_some();
+        (will, b.splits.swap(0, Ordering::SeqCst), made)
+    };
+    // the reader is there, no pack of readers in the config: the marker stands
+    let one = with(3, Some("arc@1"), format!("{RECORD}ota\tarc@1\n"));
+    assert_eq!(split(&mut fx, &one), (false, 0, false));
+    fx.set_cfg("format_readers", "ed25519:aa");
+    assert_eq!(split(&mut fx, &one), (true, 1, true));
+    assert!(fx.log.contains("split without format reader arc@1"));
+    let t = std::fs::read_to_string(fx.p(&format!("shaders/{STID}/pack.txt"))).unwrap();
+    assert!(
+        t.contains("split-unknown\t.arc#58585858\nsplit-ota\tarc@1\n"),
+        "{t}"
+    );
+    assert_eq!(split(&mut fx, &one), (false, 0, true));
+    // the reader changes: once more; then it is taken away: the library stays
+    let two = with(3, Some("arc@2"), format!("{RECORD}ota\tarc@2\n"));
+    assert_eq!(split(&mut fx, &two), (true, 1, true));
+    assert_eq!(split(&mut fx, &two), (false, 0, true));
+    let gone = with(3, None, RECORD.into());
+    assert_eq!(split(&mut fx, &gone), (false, 0, true));
+    // one that recognises none of its files: the library stays and remembers the answer, so the files are not opened at every check
+    let none = with(3, Some("arc@3-"), RECORD.into());
+    assert_eq!(split(&mut fx, &none), (false, 0, true));
+    let text =
+        |fx: &Fx| std::fs::read_to_string(fx.p(&format!("shaders/{STID}/pack.txt"))).unwrap();
+    let t = text(&fx);
+    assert_eq!(t.matches("split-ota\t").count(), 1, "{t}");
+    assert!(t.contains("split-ota\tarc@3-\n"), "{t}");
+    assert!(t.contains("split-unknown\t.arc#58585858\n"), "{t}");
+    assert_eq!(split(&mut fx, &none), (false, 0, true));
+    assert!(!fx.log.contains("-- kept"), "asked again");
+    assert_eq!(text(&fx), t);
+}
+
+/// A build killed after its split is not continued from that split when a format reader the game needs came since.
+#[test]
+fn a_split_left_by_an_earlier_run_is_not_reused_for_a_game_a_new_reader_reads() {
+    let mut fx = Fx::stage3(STID, CHAIN);
+    fx.set_cfg("format_readers", "ed25519:aa");
+    let killed = ibuilder_pipeline::adapters::ShaderTools {
+        xlate: Arc::new(|_: &[String]| panic!("the process was killed")),
+        ..ibuilder_pipeline::mock::mock_tools()
+    };
+    let mut run = |tools: ShaderTools, reader: Option<&str>| {
+        let ota = reader.map_or(String::new(), |r| format!("ota\t{r}\n"));
+        let b = Arc::new(MockShaders {
+            shaders: 3,
+            record: Some(format!("revs\tapf=1\nunknown\t.arc#58585858\n{ota}")),
+            format_reader: reader.map(String::from),
+            ..Default::default()
+        });
+        fx.ctx.adapters.shaders = Some(b.clone());
+        fx.ctx.adapters.tools = Some(tools);
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_shaders_on_device(&mut fx.ctx).is_some()
+        }));
+        (b.splits.load(Ordering::SeqCst), made.is_ok_and(|m| m))
+    };
+    assert_eq!(run(killed.clone(), None), (1, false));
+    assert_eq!(run(killed.clone(), None), (0, false), "the split is reused");
+    assert_eq!(run(killed, Some("arc@1")), (1, false));
+    let tools = ibuilder_pipeline::mock::mock_tools();
+    assert_eq!(run(tools, Some("arc@1")), (0, true));
 }

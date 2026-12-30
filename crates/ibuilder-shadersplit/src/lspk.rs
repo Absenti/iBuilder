@@ -5,6 +5,7 @@
 //! its own range (the sound and video parts are never read). A BSHD record is a big-endian length (its top bit: zlib), then a version, a stage count and {u8 stage, u32 offset,
 //! u32 length} rows; an NX stage is one GLSLC output, the other platforms' stages are left alone.
 
+use crate::bytes::range;
 use crate::error::{Failure, Res};
 use crate::glslc::glslc_shaders;
 use crate::scan::FileRef;
@@ -99,15 +100,6 @@ pub fn utf8(b: &[u8]) -> Result<String, String> {
             })
         }
     }
-}
-
-fn range(offset: u64, size: u64, end: u64, what: &str) -> Result<(), String> {
-    if offset > end || size > end - offset {
-        return Err(format!(
-            "{what}: range {offset:#x}+{size:#x} exceeds {end:#x} bytes"
-        ));
-    }
-    Ok(())
 }
 
 /// `lz4.block.decompress(data, uncompressed_size=size)`: at most `size` bytes (fewer when the block holds fewer); the buffer is bounded by what the block can hold (255 to 1)
@@ -410,8 +402,8 @@ pub fn plan(
         }
         if !cur.is_empty() {
             jobs.push(LspkJob {
-                file: f.clone(),
-                parts: parts.clone(),
+                file: f,
+                parts,
                 entries: cur,
                 error: None,
             });

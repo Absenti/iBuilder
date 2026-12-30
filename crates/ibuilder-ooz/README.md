@@ -1,8 +1,8 @@
 # ibuilder-ooz
 
-A vendored copy of [oozextract](https://crates.io/crates/oozextract) 0.5.7 from crates.io, under the MIT license. Its upstream readme is in `UPSTREAM-README.md`. The library name stays `oozextract`.
+A vendored copy of [oozextract](https://crates.io/crates/oozextract) 0.5.7 from crates.io, which declares the MIT license. Its upstream readme is in `UPSTREAM-README.md`. The library name stays `oozextract`.
 
-oozextract is a Rust port of [powzix/ooz](https://github.com/powzix/ooz), which is GPL-3.0-or-later.
+oozextract is a Rust port of [powzix/ooz](https://github.com/powzix/ooz), which is GPL-3.0-or-later: this copy is taken under that license, and so is iBuilderNX.
 
 ## Changes from upstream
 

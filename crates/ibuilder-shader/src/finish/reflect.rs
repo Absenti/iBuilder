@@ -884,6 +884,12 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
             }
         } else if nm == abi::TEX_QUERY_MEMBER {
             e.set("kind", abi::KIND_TEX_QUERY);
+        } else if let Some(slot_s) = nm
+            .strip_prefix(abi::TEX_META_PREFIX)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            e.set("kind", abi::KIND_TEX_META);
+            e.set("reg", dec(slot_s));
         } else if nm == "support_buffer" {
             e.set("kind", abi::KIND_SUPPORT);
         } else if let Some(c) = RE_C_N.captures(&nm) {
@@ -1672,6 +1678,8 @@ fn row_offset(index: i128) -> i64 {
 
 /// `drv_reads(src)`: {"0": {vec4_offsets, dynamic}, "2": {...}} (a bank without a read is absent)
 pub fn drv_reads(src: &str) -> J {
+    // index expressions are bounded on the arithmetic without the wrap
+    let src = &*crate::text::plain_signed(src);
     let mut out = J::obj();
     let mut idx_ctx: Option<IndexCtx<'_>> = None;
     for (bank, re) in [(0, &*RE_FP0), (2, &*RE_FP2)] {
@@ -1822,6 +1830,41 @@ mod tests {
         assert_eq!(binds[1].get("off").and_then(|v| v.as_i64()), Some(0x10 * 4));
         assert_eq!(binds[1].get("tbx").and_then(|v| v.as_i64()), Some(3));
         assert_eq!(binds[1].get("atomic").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn reflect_decodes_tex_meta_slots() {
+        let msl = concat!(
+            "struct spvDescriptorSetBuffer0\n{\n",
+            "    const device _10* nvn_texq_131 [[id(0)]];\n",
+            "    const device _10* nvn_texq_32 [[id(1)]];\n",
+            "    const device _10* nvn_texq_bad [[id(2)]];\n",
+            "};\n",
+            "kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]) {}\n",
+        );
+        let res = serde_json::json!({
+            "cbufs": [],
+            "sbufs": [],
+            "textures": [],
+            "images": [],
+        });
+        let binds = reflect("k", "cs", msl, &res).expect("reflect");
+        assert_eq!(binds.len(), 3);
+        assert_eq!(
+            binds[0].get("kind").and_then(|v| v.as_str()),
+            Some(abi::KIND_TEX_META)
+        );
+        assert_eq!(binds[0].get("reg").and_then(|v| v.as_i64()), Some(131));
+        assert_eq!(
+            binds[1].get("kind").and_then(|v| v.as_str()),
+            Some(abi::KIND_TEX_META)
+        );
+        assert_eq!(binds[1].get("reg").and_then(|v| v.as_i64()), Some(32));
+        assert_eq!(
+            binds[2].get("kind").and_then(|v| v.as_str()),
+            Some(abi::KIND_UNKNOWN)
+        );
+        assert_eq!(binds[2].get("reg"), None);
     }
 
     #[test]

@@ -52,10 +52,10 @@ Temporary files go in `ibuilder_testkit::temp_dir()`, removed when the test prog
 CI (`.github/workflows/ci.yml`) runs the same suite with `cargo nextest run --profile ci` (`.config/nextest.toml`) plus `cargo test --doc`,
 and counts the skips from the same log; it also runs the C tests of `app/c` (`app/c/test/run.sh`) and a self-test of the no-spawn gate.
 
-Building the app (`scripts/package-ipa.sh device`, see [docs/BUILDING.md](docs/BUILDING.md)) needs Xcode, XcodeGen, a
-.NET SDK (for the NativeAOT shader bridge), and running `./scripts/fetch-deps.sh` once to fetch and verify the
-third-party build inputs (`zsign`, `OpenSSL.xcframework`, `zstd`, `SPIRV-Cross`, `glslang`, the pinned engine tree, and
-the prebuilt engine host + freely licensed shared fonts). A build whose font stand-ins come from the engine's defaults
+Building the app (`scripts/package-ipa.sh device`, see [docs/BUILDING.md](docs/BUILDING.md), "Configure") needs Xcode,
+XcodeGen, a .NET SDK (for the NativeAOT shader bridge), and fetching the third-party build inputs plus the engine half
+(`scripts/fetch-deps.sh device --app-only`, then `scripts/fetch-engine-inputs.sh` or building the engine host from
+source). A build whose font stand-ins come from the engine's defaults
 embeds fonts derived from macOS's: it is for your own phone and must never be shared (see [NOTICE.md](NOTICE.md), "Fonts").
 
 ## Pull requests
@@ -118,4 +118,4 @@ embeds fonts derived from macOS's: it is for your own phone and must never be sh
 
 Use the issue forms for bugs and feature requests. For a vulnerability, follow [SECURITY.md](SECURITY.md): privately,
 never in a public issue. By contributing you agree that your contribution is released under the project's
-[MIT license](LICENSE).
+[GPL-3.0-or-later license](LICENSE). Engine patches (`engine-patches*/`) stay under the MIT license of the engine they change.

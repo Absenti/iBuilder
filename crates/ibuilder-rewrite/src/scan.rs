@@ -3,7 +3,7 @@
 //! observation gates, the frame step / stubs and the spin waits.
 
 use crate::ins::{is_cond_branch_or_b, last_imm, num};
-use crate::jump_solver::{self, Solved};
+use crate::jump_solver::{self, Callees, Pending, Solved};
 use crate::jumps;
 use crate::pyset::PySet;
 use crate::rewriter::{KEY_K18, Kind, ObsRow, Rw};
@@ -12,7 +12,7 @@ use crate::{Fail, Res};
 use ibuilder_a64::bits::rd32;
 use ibuilder_a64::cs::{self, Ins, OP_MEM, OP_REG, REG_SP};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 pub const SPIN_WIN: i64 = 512;
 
@@ -357,8 +357,9 @@ fn scan_piece(img: &[u8], lo: i64, hi: i64) -> ScanChunk {
         } else if w & 0xFFFFFFE0 == 0xD53B0020 {
             // mrs xN, ctr_el0 (cache type): the Apple kernel does not expose it to user mode (SIGILL)
             Some(Kind::Ctr(w & 31))
-        } else if w & 0xFFE0FFFF == 0xCB2063FF && (w >> 16) & 31 != 18 {
-            // sub sp, sp, xN (extended register, LSL #0): sp may end up misaligned (site_sp_align); with x18 it is an x18 site
+        } else if w & 0xFFE0FFFF == 0xCB2063FF && !matches!((w >> 16) & 31, 18 | 31) {
+            // sub sp, sp, xN (extended register, LSL #0): sp may end up misaligned (site_sp_align); with x18 it is an x18 site, and with xzr
+            // it keeps sp (rounding "register 31" up would add to sp itself, then clear it)
             Some(Kind::SpAlign((w >> 16) & 31))
         } else if cs::may_name_x18(w) && cs::names_x18(w, o) == Some(true) {
             Some(Kind::X18)
@@ -402,14 +403,14 @@ fn func_of(rw: &Rw, a: i64) -> (i64, i64) {
     }
 }
 
-const BIG_FN: i64 = 0x40000;
+pub(crate) const BIG_FN: i64 = 0x40000;
 const PIECE: i64 = 0x40000;
 const PIECE_B: i64 = 0x10000;
 
 /// [(start, end)] covering [fa, fb), and the far b / bl in it as [(site, target)]
-type Pairs = Vec<(i64, i64)>;
+pub(crate) type Pairs = Vec<(i64, i64)>;
 
-fn pieces(img: &[u8], fa: i64, fb: i64) -> (Pairs, Pairs) {
+pub(crate) fn pieces(img: &[u8], fa: i64, fb: i64) -> (Pairs, Pairs) {
     let n = ((fb - fa) / 4) as usize;
     let w = |i: usize| rd32(img, fa as usize + 4 * i);
     let mut cross = vec![0i32; n + 2];
@@ -481,8 +482,104 @@ fn pieces(img: &[u8], fa: i64, fb: i64) -> (Pairs, Pairs) {
 /// 4 MB of `Ins` (a function bigger than that is a batch of its own)
 const DECODE_BATCH_WORDS: i64 = 1 << 14;
 
-/// A function's instructions. Capstone stops at the first word it cannot decode, so go on after it
-fn disasm_fn(img: &[u8], fa: i64, fb: i64) -> Vec<Ins> {
+/// Words one worker decodes at a time of a function too big for one
+const DECODE_SHARE_WORDS: i64 = 1 << 11;
+
+/// A function's instructions: by one worker, or by all of them when it is a piece of tens of thousands of words (a word
+/// decodes the same whatever comes before it)
+pub(crate) fn disasm_fn(img: &[u8], fa: i64, fb: i64) -> Vec<Ins> {
+    let workers = rayon::current_num_threads() as i64;
+    if workers < 2 || fb - fa <= 8 * DECODE_SHARE_WORDS {
+        return disasm_run(img, fa, fb);
+    }
+    let mut out: Vec<Ins> = Vec::with_capacity(((fb - fa) / 4) as usize);
+    let mut a = fa;
+    while a < fb {
+        // a few shares each, then into place: the shares in flight stay a few megabytes
+        let end = (a + 4 * DECODE_SHARE_WORDS * 4 * workers).min(fb);
+        let shares: Vec<i64> = (a..end).step_by(4 * DECODE_SHARE_WORDS as usize).collect();
+        let decoded: Vec<Vec<Ins>> = shares
+            .into_par_iter()
+            .map(|s| disasm_run(img, s, (s + 4 * DECODE_SHARE_WORDS).min(end)))
+            .collect();
+        decoded.into_iter().for_each(|d| out.extend(d));
+        a = end;
+    }
+    out
+}
+
+/// Whether the function loop has anything to find in [fa, fb): a `br x18`, a conditional select of x18 (when `selects`: it
+/// is only looked at where unwind entries describe the function) or an exclusive window that names x18. Everything else
+/// the loop looks at depends on one of these, so the instructions of a range without any need not be decoded. Text
+/// without unwind entries is analysed by pieces of 256 KB, of which one in ten holds something.
+fn worth_decoding(img: &[u8], fa: i64, fb: i64, selects: bool) -> bool {
+    img[fa as usize..fb as usize]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .any(|(i, w)| {
+            let w = u32::from_le_bytes(*w);
+            w == 0xD61F0240
+                || (w & 0x3FC00000 == 0x08400000 && window_near(img, fa, fb, fa + 4 * i as i64))
+                || (selects
+                    && w & 0x7FE00C00 == 0x1A800000
+                    && ((w >> 5) & 31 == 18 || (w >> 16) & 31 == 18))
+        })
+}
+
+/// Whether [`windows::find_windows`] may make a window of the exclusive load at `at` that names x18: false only when it
+/// does not. Its windows run to the store-exclusive at most 15 instructions further (and the branch after it), or go on at
+/// the target of a `b` met on the way, or start with the store a `b.eq` goes back to; words that are not instructions do
+/// not count.
+fn window_near(img: &[u8], fa: i64, fb: i64, at: i64) -> bool {
+    let named = |a: i64| {
+        let w = rd32(img, a as usize);
+        cs::may_name_x18(w) && cs::names_x18(w, a) == Some(true)
+    };
+    // whether one of the `n` instructions from `a` on names x18
+    let near = |mut a: i64, mut n: u32| {
+        while a < fb && n > 0 {
+            if named(a) {
+                return true;
+            }
+            n -= cs::decodes(rd32(img, a as usize), a) as u32;
+            a += 4;
+        }
+        false
+    };
+    // stxr, stlxr, their byte and halfword forms; stxp, stlxp
+    let store = |w: u32| w & 0x3FE00000 == 0x08000000 || w & 0xBFE00000 == 0x88200000;
+    let (mut a, mut n, mut seen) = (at, 0, false);
+    while a < fb && n < 17 {
+        let w = rd32(img, a as usize);
+        if !cs::decodes(w, a) {
+            a += 4;
+            continue;
+        }
+        seen |= named(a);
+        if store(w) {
+            return seen || near(a + 4, 1);
+        }
+        if w >> 26 == 0x05 {
+            let t = a + (((w << 6) as i32) >> 4) as i64;
+            if fa <= t && t < fb && (seen || near(t, 17)) {
+                return true;
+            }
+        } else if w & 0xFF00001F == 0x54000000 {
+            let t = a + ((((w << 8) as i32) >> 11) & !3) as i64;
+            if fa <= t && t < fb && store(rd32(img, t as usize)) && (seen || near(t, 2)) {
+                return true;
+            }
+        }
+        a += 4;
+        n += 1;
+    }
+    false
+}
+
+/// Capstone stops at the first word it cannot decode, so go on after it
+fn disasm_run(img: &[u8], fa: i64, fb: i64) -> Vec<Ins> {
     // one vector for the whole function (at most one instruction per word), decoded in runs: a run of n instructions
     // from `a` ends at an undecodable word, and decoding goes on after it, at a + 4 n + 4
     let mut out: Vec<Ins> = Vec::with_capacity(((fb - fa).max(0) / 4) as usize);
@@ -501,7 +598,7 @@ fn disasm_fn(img: &[u8], fa: i64, fb: i64) -> Vec<Ins> {
 /// solves, and a range's set does not depend on the others' (which range holds a target is decided against all of
 /// `ranges`; the windows of the wanted ranges cover every conditional branch that can reach them, and visit them in the
 /// same ascending order)
-fn branch_entries(
+pub(crate) fn branch_entries(
     img: &[u8],
     code_ranges: &[(i64, i64)],
     ranges: &[(i64, i64)],
@@ -587,8 +684,11 @@ struct Solver {
     fde_starts: HashSet<i64>,
     solved: HashMap<(i64, i64), Result<Solved, String>>,
     /// answers computed ahead, in parallel, for ranges the loop is likely to ask about (several workers only): taken
-    /// into `solved` when the loop first asks, as the Python's lazy solve would have computed them then
-    pre: HashMap<(i64, i64), Result<Solved, String>>,
+    /// into `solved` when the loop first asks, as the Python's lazy solve would have computed them then, once
+    /// `Callees::commit` says they stand
+    pre: HashMap<(i64, i64), Pending>,
+    /// the module's `CalleeAnalyzer`, the same for every solve, asked in the order the Python solves
+    callees: Callees,
     /// None until the first solve: (the direct entries of the ranges [`may_solve`] picks, by index in `funcs`, landing
     /// pads) or the error that stopped them
     init: Option<Result<SolverInit, String>>,
@@ -602,10 +702,6 @@ struct SolveArgs<'a> {
     entries: &'a PySet,
     landing: Vec<(i64, Vec<(i64, i64)>)>,
     unwound: bool,
-}
-
-fn solve_with(img: &[u8], insl: &[Ins], a: &SolveArgs, outside: &PySet) -> Result<Solved, String> {
-    jump_solver::solve(insl, img, a.entries, outside, &a.landing, a.unwound)
 }
 
 /// Whether the function loop may solve [fa, fb): it holds a `br x18` that is not, as far as its words show, a byte table
@@ -745,11 +841,18 @@ impl Solver {
             .map(|&(_, (fa, fb))| self.args(rw, fa, fb))
             .collect();
         let empty = PySet::new();
-        let out: Vec<Result<Solved, String>> = cand
+        let callees = &self.callees;
+        let out: Vec<Pending> = cand
             .par_iter()
             .zip(args.par_iter())
-            .map(|(&(bi, _), a)| solve_with(img, &batch_ins[bi], a, &empty))
+            .map(|(&(bi, _), a)| {
+                let insl = &batch_ins[bi];
+                jump_solver::solve_ahead(
+                    callees, insl, img, a.entries, &empty, &a.landing, a.unwound,
+                )
+            })
             .collect();
+        drop(args);
         for ((_, ab), r) in cand.into_iter().zip(out) {
             self.pre.insert(ab, r);
         }
@@ -766,10 +869,27 @@ impl Solver {
     ) -> Res<&Solved> {
         self.prepare(rw)?;
         self.need_entries(rw, fa, fb);
-        let r = match (outside.is_empty(), self.pre.remove(&(fa, fb))) {
-            (true, Some(r)) => r,
-            _ => solve_with(&rw.img.b, insl, &self.args(rw, fa, fb), outside),
-        };
+        let img = &rw.img.b[..];
+        let ahead = self
+            .pre
+            .remove(&(fa, fb))
+            .filter(|_| outside.is_empty())
+            .and_then(|p| self.callees.commit(img, p));
+        // the callees are asked while the arguments, borrowed from `self`, are read
+        let mut callees = std::mem::take(&mut self.callees);
+        let r = ahead.unwrap_or_else(|| {
+            let a = self.args(rw, fa, fb);
+            jump_solver::solve(
+                &mut callees,
+                insl,
+                img,
+                a.entries,
+                outside,
+                &a.landing,
+                a.unwound,
+            )
+        });
+        self.callees = callees;
         self.solved.insert((fa, fb), r);
         match &self.solved[&(fa, fb)] {
             Ok(s) => Ok(s),
@@ -900,13 +1020,12 @@ pub fn run(rw: &mut Rw) -> Res<()> {
             .map(|&(lo, hi)| scan_piece(img, lo, hi))
             .collect()
     };
-    let mut spin_cand: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut spin_cand: Vec<(i64, i64)> = Vec::new();
     for (k, s) in results {
         rw.kinds.extend(k);
-        for (head, be) in s {
-            spin_cand.entry(head).or_default().push(be);
-        }
+        spin_cand.extend(s);
     }
+    spin_cand.par_sort_unstable();
 
     crate::mark("linear scan");
     // Take the instruction table per function, find the windows and jump tables
@@ -953,6 +1072,7 @@ pub fn run(rw: &mut Rw) -> Res<()> {
         fde_starts: rw.starts.iter().copied().collect(),
         solved: HashMap::new(),
         pre: HashMap::new(),
+        callees: Callees::new(rw.code_ranges.clone()),
         init: None,
         late: HashMap::new(),
     };
@@ -984,13 +1104,18 @@ pub fn run(rw: &mut Rw) -> Res<()> {
                 end += 1;
             }
             let img = &rw.img.b[..];
+            let decode = |&(a, b): &(i64, i64)| {
+                let selects = function_ends.contains_key(&a);
+                if worth_decoding(img, a, b, selects) {
+                    disasm_fn(img, a, b)
+                } else {
+                    Vec::new()
+                }
+            };
             let batch_vec: Vec<Vec<Ins>> = if end - k == 1 {
-                vec![disasm_fn(img, fa, fb)]
+                vec![decode(&(fa, fb))]
             } else {
-                funcs[k..end]
-                    .par_iter()
-                    .map(|&(a, b)| disasm_fn(img, a, b))
-                    .collect()
+                funcs[k..end].par_iter().map(decode).collect()
             };
             solver.presolve_batch(rw, k, &funcs[k..end], &batch_vec);
             decoded = batch_vec.into();
@@ -1345,7 +1470,8 @@ pub fn run(rw: &mut Rw) -> Res<()> {
 }
 
 /// Emission: windows, retry windows, every site, observation gates, address region gates, frame step, stubs, spin waits
-fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
+fn emit_all(rw: &mut Rw, spin_cand: Vec<(i64, i64)>) -> Res<()> {
+    rw.balance_gap_split();
     let name = rw.name.clone();
     let windows = std::mem::take(&mut rw.windows);
     for wseg in &windows {
@@ -1623,7 +1749,7 @@ fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::function_starts;
+    use super::*;
 
     fn put32(buf: &mut [u8], off: usize, v: u32) {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -1727,5 +1853,188 @@ mod tests {
         assert!(
             exclusive_swap_spill_sites(&branch_mid, &[(0, branch_mid.len() as i64)]).is_empty()
         );
+    }
+
+    /// xorshift64: the same words on every machine
+    fn random(seed: &mut u64) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 16) as u32
+    }
+
+    /// A range is left undecoded only when the loop would find nothing in it: whatever the words around an exclusive load,
+    /// a window that names x18 is announced; and most ranges without one are told apart
+    #[test]
+    fn a_range_with_a_window_of_x18_is_always_decoded() {
+        let (mut seed, mut windows, mut skipped) = (0x1234_5678_9abc_def1u64, 0, 0);
+        for _ in 0..60_000 {
+            let n = 6 + random(&mut seed) % 40;
+            let ws: Vec<u32> = (0..n)
+                .map(|i| {
+                    let r = random(&mut seed);
+                    let near =
+                        |bits: u32| ((r >> 12) % 24).wrapping_sub(12.min(i)) & ((1 << bits) - 1);
+                    // x18 now and then, among a few registers
+                    let reg = |k: u32| [0, 1, 8, 9, 10, 18][((r >> (3 * k)) % 48).min(5) as usize];
+                    let size = r >> 30 << 30;
+                    match random(&mut seed) % 24 {
+                        0..3 => size | 0x085F_FC00 | reg(1) << 5 | reg(2), // ldaxr
+                        3 => 0xC87F_0000 | reg(3) << 10 | reg(1) << 5 | reg(2), // ldxp
+                        4..7 => size | 0x0800_FC00 | reg(4) << 16 | reg(1) << 5 | reg(2), // stlxr
+                        7 => 0xC820_0000 | reg(4) << 16 | reg(3) << 10 | reg(1) << 5 | reg(2), // stxp
+                        8..10 => 0x1400_0000 | near(26),
+                        10..12 => 0x5400_0000 | near(19) << 5 | [0, 0, 1][(r % 3) as usize],
+                        12..14 => 0x3500_0000 | near(19) << 5 | reg(2), // cbnz
+                        14 => 0xD503_3F5F,                              // clrex
+                        15 => [0xD65F_03C0, 0xD61F_0100, 0x9400_0010][(r % 3) as usize],
+                        16 => 0xFFFF_FFFF, // not an instruction
+                        17..20 => 0x9100_0400 | reg(1) << 5 | reg(2), // add
+                        20 => 0xEB00_001F | reg(1) << 16 | reg(2) << 5, // cmp
+                        21 => r,
+                        _ => 0xD503_201F,
+                    }
+                })
+                .collect();
+            let img = words_bytes(&ws);
+            let (out, splits) = windows::find_windows(&disasm_fn(&img, 0, img.len() as i64));
+            let found = !out.is_empty() || !splits.is_empty();
+            let worth = worth_decoding(&img, 0, img.len() as i64, false);
+            assert!(worth || !found, "{ws:08x?}");
+            windows += found as u32;
+            skipped += !worth as u32;
+        }
+        assert!(windows > 1000 && skipped > 5000, "{windows} {skipped}");
+    }
+
+    /// What several workers decode is what one does, words that are not instructions included
+    #[test]
+    fn a_big_range_is_decoded_the_same_by_all_workers() {
+        let mut seed = 0x9876_5432_1234_5671u64;
+        let ws: Vec<u32> = (0..60_000).map(|_| random(&mut seed)).collect();
+        let img = words_bytes(&ws);
+        let (a, b) = (8, img.len() as i64 - 4);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let (one, all) = (
+            disasm_run(&img, a, b),
+            pool.install(|| disasm_fn(&img, a, b)),
+        );
+        assert!(one.len() > 20_000 && one.len() < 59_000, "{}", one.len());
+        assert_eq!(one.len(), all.len());
+        for (p, q) in one.iter().zip(&all) {
+            assert_eq!((p.address, p.word, p.mn()), (q.address, q.word, q.mn()));
+            assert_eq!(p.op_str, q.op_str);
+        }
+    }
+
+    #[test]
+    fn gap_sites_split_between_front_and_back_padding_words() {
+        // Mirrors Street Fighter 6 main: TWO + GAP where all gap sites sent to patch_back
+        // exhaust the back padding words while front padding words remain plentiful.
+        let opts = crate::rewriter::Options::default();
+        let mut rw = crate::sites::tests::minimal_rw(&opts);
+        let text_end: i64 = 0x920_0000;
+        let mut buf = vec![0u8; text_end as usize];
+        // Place 8 front padding words (two 4-word runs after `ret`, before 32-byte aligned starts)
+        // in [0, PATCH_OFF + REACH] and 2 back padding words (one 2-word run) in [BACK_MIN - 0x100000, text_end).
+        const RET: u32 = 0xD65F_03C0;
+        const NOP_W: u32 = 0xD503_201F;
+        let mut place_run = |start: i64, nwords: i64| {
+            let ret_at = start - (nwords + 1) * 4;
+            put32(&mut buf, ret_at as usize, RET);
+            for k in 0..nwords {
+                put32(&mut buf, (start - (k + 1) * 4) as usize, NOP_W);
+            }
+            rw.starts.push(start);
+        };
+        place_run(0x100_0020, 4); // 4 front holes (align = 0x20, 16 < 32)
+        place_run(0x100_0060, 4); // 4 front holes -> 8 front holes total
+        place_run(0x908_0020, 2); // 2 back holes (align = 0x20, 8 < 32)
+
+        // 5 `mrs x0, tpidr_el0` sites inside the branch gap [0x6f00000, 0x9100000):
+        // each site needs 2 hops (site -> stub, stub -> site+4), so 5 sites need 10 hops total.
+        // Without gap balancing, all 5 go to patch_back and exhaust the 2 back holes.
+        // With proportional balancing (8 front / 2 back), 4 go to patch_front (8 holes) and 1 to patch_back (2 holes).
+        const MRS_X0_TPIDR: u32 = 0xD53B_D040;
+        let sites = [
+            0x700_0000i64,
+            0x740_0000,
+            0x780_0000,
+            0x7c0_0000,
+            0x800_0000,
+        ];
+        for &a in &sites {
+            put32(&mut buf, a as usize, MRS_X0_TPIDR);
+            rw.kinds.push((a, Kind::TpidrR));
+        }
+
+        rw.text_end = text_end;
+        rw.ro_off = text_end;
+        rw.data_off = text_end;
+        rw.data_end = text_end;
+        rw.img = crate::rewriter::Img::new(buf, text_end as usize);
+        rw.far = true;
+        rw.big_text = true;
+        rw.two = true;
+        rw.gap = true;
+        rw.front = 0x100_0000;
+        rw.patch_off = -0x100_0000;
+        rw.back_off = 0x1100_0000;
+        rw.back_min = 0x910_0000;
+        rw.split = Some(0x6f0_0000);
+
+        emit_all(&mut rw, Vec::new()).expect("gap split should balance front and back hop holes");
+        assert_eq!(rw.split, Some(0x800_0000));
+        assert!(
+            rw.log.iter().any(|l| l.contains(
+                "5 sites in the branch gap, split at 0x8000000 (8 front and 2 back padding words)"
+            )),
+            "unexpected log: {:?}",
+            rw.log
+        );
+        assert!(!rw.patch_front.is_empty());
+        assert!(!rw.patch_back.is_empty());
+    }
+
+    #[test]
+    fn gap_split_handles_zero_back_or_zero_front_holes() {
+        let opts = crate::rewriter::Options::default();
+        let mut rw = crate::sites::tests::minimal_rw(&opts);
+        let text_end: i64 = 0x920_0000;
+        let mut buf = vec![0u8; text_end as usize];
+        const RET: u32 = 0xD65F_03C0;
+        const NOP_W: u32 = 0xD503_201F;
+        put32(&mut buf, 0x100_000c, RET);
+        for k in 1..=4 {
+            put32(&mut buf, (0x100_0020 - k * 4) as usize, NOP_W);
+        }
+        rw.starts.push(0x100_0020); // 4 front holes, 0 back holes
+        rw.kinds.push((0x700_0000, Kind::TpidrR));
+        rw.kinds.push((0x740_0000, Kind::TpidrR));
+        rw.text_end = text_end;
+        rw.ro_off = text_end;
+        rw.data_off = text_end;
+        rw.data_end = text_end;
+        rw.img = crate::rewriter::Img::new(buf, text_end as usize);
+        rw.two = true;
+        rw.gap = true;
+        rw.front = 0x100_0000;
+        rw.patch_off = -0x100_0000;
+        rw.back_off = 0x1100_0000;
+        rw.back_min = 0x910_0000;
+        rw.split = Some(0x6f0_0000);
+
+        // Zero back holes -> all gap sites move to patch_front (split = back_min)
+        rw.balance_gap_split();
+        assert_eq!(rw.split, Some(0x910_0000));
+
+        // Zero front holes -> split stays untouched, no division by zero
+        rw.starts.clear();
+        rw.split = Some(0x6f0_0000);
+        rw.balance_gap_split();
+        assert_eq!(rw.split, Some(0x6f0_0000));
     }
 }

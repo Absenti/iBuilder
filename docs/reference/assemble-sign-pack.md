@@ -147,6 +147,14 @@ Fixture-dependent oracle tests print `SKIP ... : reason` and pass when their inp
 * macho: only the Grizzy modules (one FAR-layout main, two normal-layout modules, no NROs, no back area) were compared
   with the Python; other layouts rest on unit tests. The Rust-assembled framework was not itself booted in this
   repository's tests. Host segments other than `__TEXT`/`__DATA_CONST`/`__DATA`/`__LINKEDIT` are dropped, as in Python.
+* macho, one difference with the Python since December 24, 2026: a host with an `__objc_imageinfo` gets a page of its own, `__DATA_OBJCINFO`, right after `__TEXT`, with a copy of it.
+  The dyld of iOS 26 reads the first `__objc_imageinfo` of a `__DATA*` segment at its vm address in the file as it lies, before it maps the segments; the host's own is 800 MB up in memory
+  and 100 MB into the file, so the `dlopen` faulted (iPhone 15 Plus on iOS 26.7.1, every start; the simulator of iOS 26.5 too, not that of 27.2). `scripts/macho-verify.sh` and
+  `tests/oracle.rs`, which compare whole files with the Python, therefore differ for such a host.
+  A framework assembled before that still boots with the engine it holds (`previous_engine.rs`), so on iOS 26 the app looks first (`fwload::loads_on_ios_26`, `Shelf.renewOldEngine`): a game of
+  this app's shader chain gets its engine assembled again, one of another chain a question before it starts. An app exported before has to be exported again.
+* sign: the certificate has to be one that the app's own profile lists; the team alone is not enough. The app asks before a build when it is not (`CertProfileCheck`,
+  `gameapp_certificate_in_profile`).
 * sign: ad-hoc only (no entitlements, requirements or CMS), 64-bit thin Mach-O only. Acceptance by a physical iPhone's
   kernel is not covered by these tests (the simulator does not re-hash pages).
 * pack: integers beyond 128 bits in JSON are refused; directory metadata is not copied; the Swift package verifier

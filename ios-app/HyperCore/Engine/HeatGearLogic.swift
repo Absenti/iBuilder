@@ -25,3 +25,23 @@ enum HeatGearLogic {
         }
     }
 }
+
+/// « Réduire la chauffe » (the game page's last session): the rows it writes, from the values in force. It only ever lightens:
+/// restores thermal protections if the player disabled them, and applies light GPU relief (shadows 1/2 + bilinear) when supported.
+enum HeatReduceLogic {
+    static func rows(
+        thermalCap: String?,
+        heatGears: String?,
+        skipShadows: String?,
+        noTrilinear: String?,
+        shadows: Bool,
+        trilinear: Bool
+    ) -> [(key: String, value: String)] {
+        var out: [(key: String, value: String)] = []
+        if thermalCap == "0" { out.append(("thermal_cap", "1")) }
+        if heatGears == "0" { out.append(("heat_gears", "1")) }
+        if shadows, [nil, "0"].contains(skipShadows) { out.append(("skip_shadows", "rate2")) }   // only what this game has
+        if trilinear, noTrilinear != "1" { out.append(("no_trilinear", "1")) }
+        return out
+    }
+}

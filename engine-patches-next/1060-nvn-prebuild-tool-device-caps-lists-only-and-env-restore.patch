@@ -1,0 +1,704 @@
+# 1060-nvn-prebuild-tool-device-caps-lists-only-and-env-restore
+#
+# Ours (iBuilderNX: post-build pipeline prebuild with mtl_pso_prebuild_tool).
+#
+# Defect. When mtl_pso_prebuild_tool() runs directly into the device archive (DM_PSO_PREBUILD_OUT unset): (1) pre_full() returned 0 unconditionally for g_pre_tool and pre_warm_lists() never checked pre_full(), so large pair lists could exceed PRE_ROOM (2 GiB), g_arch_room (arch_admit) or PRE_DISK_FREE (2 GiB) and get the entire Metal 4 archive refused on the next boot; (2) pre_warm_lists() did not wait on prepare_away() when the app moved to the background (neither in the main loop nor in its final WarmLater drain), and ran arch_sweep() even after a partial walk cut by pre_full(); (3) arch_pkg_recover() ignored g_warm_stop, prepare_away() and pre_full() on device; (4) DM_PSO_PREBUILD=0 (Éco / Mémoire and 8 Go presets) could not ask for prewarm lists without guessed pairs because DM_PSO_PREBUILD=tool occupies the same variable; (5) setenv("DM_PSO_MANIFEST", "off", 1) was never restored before returning, leaking into later builds or shader preps in the same process; (6) pre_at_load_lib() and pre_at_save() ignored prebuild_at.tsv for g_pre_tool even when !g_pre_out; (7) the UI had no lock-free progress reader to display "x / y pipelines préparés" across pairs and prewarm lists without stalling during archive writes.
+#
+# Change. In dm/gfx/nvn/nvn_mtl.m: pre_full(), pre_at_load_lib(), and pre_at_save() skip device caps/resume only for offline packaging (g_pre_out != nil); pre_warm_lists_parsed() checks prepare_away() and (!g_pre_out && pre_full()) in both its main loop and its final WarmLater drain loop, records whether the walk was cut or left WarmLater items behind, and skips g_sweep_warm / arch_sweep() unless the entire list was walked; arch_pkg_recover() pauses on prepare_away() and stops between captures on g_warm_stop or pre_full() when !g_pre_out (offline packaging unchanged); mtl_pso_prebuild_tool() accepts DM_PSO_PREBUILD=tool-lists, parses pairs and prewarm lists upfront so the combined total is known immediately, restores DM_PSO_MANIFEST before returning, and updates lock-free atomics read by the new exported mtl_pso_prebuild_progress(int *done, int *total) (monotonic CAS high-water mark, finishes at y / y on normal completion).
+#
+# Test. dm/gfx/tests/t_pso_tool_device.m (make -C dm/gfx/tests GAME=0100000000010000 check_t_pso_tool_device): verifies pre_full() cap (!g_pre_out vs g_pre_out), DM_PSO_PREBUILD=tool-lists, DM_PSO_MANIFEST restore, mtl_pso_prebuild_progress across pairs only (4/4), lists only (3/3), combined pairs+lists with concurrent monotonic polling (8/8), resume after prebuilt.tsv (3/3), partial resume via prebuild_at.tsv (6/6), no arch_sweep when cut by pre_full (main loop and WarmLater drain even if pre_full flips back to 0), WarmLater drain pause on prepare_away(), and arch_pkg_recover device stop/pause vs offline packaging unchanged.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index d5eda3d..3294358 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -24200,11 +24200,19 @@ void mtl_arch_save(int wait_ms, int ending) {
+ // Known-buildable lost pipelines are retried in batched fresh periods first so an unconfirmed/poison pipeline cannot
+ // repeatedly discard innocent captures; unconfirmed compiler-death failures are then retried one per isolated period.
+ // Returns the count of keys still uncaptured (excluding permanently rejected pipelines).
++static int prepare_away(void);
++static int pre_full(void);
++// On-device tool recovery (!g_pre_out): pause while the app is away, and stop between captures on g_warm_stop or pre_full(). Offline packaging (g_pre_out != nil) is unchanged.
++static int arch_pkg_device_stop(void) {
++    if (g_pre_out) return 0;
++    while (prepare_away() && !atomic_load(&g_warm_stop)) usleep(20000);
++    return atomic_load(&g_warm_stop) || pre_full();
++}
+ static int arch_pkg_recover(void) {
+     if (!arch_pkg_on()) return 0;
+     arch_flush_wait();
+     int rounds = 0;
+-    while (arch_capturing()) {
++    while (arch_capturing() && !arch_pkg_device_stop()) {
+         NSMutableArray<ArchPkgItem *> *buildable = [NSMutableArray array], *unconfirmed = [NSMutableArray array];
+         os_unfair_lock_lock(&g_pkg_lock);
+         for (ArchPkgItem *it in g_pkg_items.allValues) {
+@@ -24219,7 +24227,7 @@ static int arch_pkg_recover(void) {
+              rounds, g_arch_pkg_max_retries, (unsigned long)buildable.count, (unsigned long)unconfirmed.count);
+         if (buildable.count) {
+             for (ArchPkgItem *it in buildable) {
+-                if (!arch_capturing()) break;
++                if (!arch_capturing() || arch_pkg_device_stop()) break;
+                 MTL4PipelineDescriptor *d = nil; int vd = 0, compute = 0;
+                 os_unfair_lock_lock(&g_pkg_lock);
+                 if (it->state == ARCH_PKG_LOST_BUILDABLE && it->desc && it->retries < g_arch_pkg_max_retries) {
+@@ -24236,7 +24244,7 @@ static int arch_pkg_recover(void) {
+             arch_flush_wait();
+         }
+         for (ArchPkgItem *it in unconfirmed) {
+-            if (!arch_capturing()) break;
++            if (!arch_capturing() || arch_pkg_device_stop()) break;
+             MTL4PipelineDescriptor *d = nil; int vd = 0, compute = 0;
+             os_unfair_lock_lock(&g_pkg_lock);
+             if (it->state == ARCH_PKG_LOST_UNCONFIRMED && it->desc && it->retries < g_arch_pkg_max_retries) {
+@@ -25210,7 +25218,7 @@ static int compile_tasks(void) {
+ static NSString *pre_at_head(void) { return [NSString stringWithFormat:@"%@%@gpu\t%@\n", PRE_ORDER_ID, arch_os_build(), g_dev.architecture.name ?: @""]; }   // after want and the library's line
+ static int pre_at_load_lib(NSString *want, NSString *of, NSString **nolib) {
+     if (nolib) *nolib = nil;
+-    NSString *t = g_arch_dir && !g_pre_tool ? pre_after_lib([NSString stringWithContentsOfFile:pre_at_path() encoding:NSUTF8StringEncoding error:nil], want, of) : nil, *head = pre_at_head();
++    NSString *t = g_arch_dir && !g_pre_out ? pre_after_lib([NSString stringWithContentsOfFile:pre_at_path() encoding:NSUTF8StringEncoding error:nil], want, of) : nil, *head = pre_at_head();
+     if (![t hasPrefix:head]) return 0;
+     int next = 0; NSString *lib = nil;
+     for (NSString *l in [[t substringFromIndex:head.length] componentsSeparatedByString:@"\n"]) {
+@@ -25226,7 +25234,7 @@ static int pre_at_load_lib(NSString *want, NSString *of, NSString **nolib) {
+ }
+ static int pre_at_load(NSString *want, NSString **nolib) { return pre_at_load_lib(want, lib_line(), nolib); }
+ static void pre_at_save(NSString *want, int next) {   // a .tmp renamed over the file
+-    if (g_pre_tool || next <= 0) return;
++    if (g_pre_out || next <= 0) return;
+     NSString *t = [NSString stringWithFormat:@"%@%@%@next\t%d\n%@", want, lib_line(), pre_at_head(), next, g_pre_nolib_file ? [NSString stringWithFormat:@"libs\tmissing\t%@\n", g_pre_nolib_file] : @""];
+     NSString *tmp = [pre_at_path() stringByAppendingString:@".tmp"];
+     if ([t writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) rename(tmp.fileSystemRepresentation, pre_at_path().fileSystemRepresentation);
+@@ -25322,7 +25330,7 @@ static void pre_pairs_end(PrePairs *P, int done0) {
+ static uint64_t g_pre_room = PRE_ROOM, g_pre_base_bytes = PRE_BASE_BYTES, g_pre_full_ns = 2 * NSEC_PER_SEC;   // tests lower them
+ static int pre_full(void) {
+     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT; static uint64_t at; static int full, walk;
+-    if (g_pre_tool || !g_arch_dir) return 0;
++    if (g_pre_out || !g_arch_dir) return 0;
+     os_unfair_lock_lock(&lock); uint64_t now = bp_now(); int same = at && walk == g_pre_walks;   // what an earlier walk was told is not this one's (another game, another start)
+     if (same && now - at < g_pre_full_ns) { int f = full; os_unfair_lock_unlock(&lock); return f; }
+     @autoreleasepool {
+@@ -27312,39 +27320,59 @@ static void prepare_prebuild(void) {
+ // The prewarm lists' pipelines, captured into the archive and nothing kept: the lines a prepare step builds before the first frame (warm_parse, warm_task: the same decode, the same
+ // libraries, the same descriptor pso_desc makes from a row's pso_skey and the shader's reflection, which only this code knows), as the R rows' bases, the C rows' compute pipelines
+ // and the M rows' mesh pipelines. No specialization (pso_build: none is archived). Returns the lines
+-static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
+-    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_order(warm_parse(paths, &lines));
++static _Atomic int g_tool_lists_cut;
++static long pre_warm_lists_parsed(NSArray<NSString *> *paths, NSArray<WarmTask *> *parsed, long lines, int threads) {
++    NSArray<WarmTask *> *tasks = warm_order(parsed);
+     MLOG("pipeline prebuild: %ld prewarm lines of %s in %lu tasks, %d workers", lines, [paths componentsJoinedByString:@" and "].UTF8String, (unsigned long)tasks.count, threads);
+-    uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived; __block _Atomic long next = 0; long n = (long)tasks.count;
++    uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived; __block _Atomic long next = 0; __block _Atomic int cut = 0; long n = (long)tasks.count;
++    atomic_store(&g_tool_lists_cut, 0);
+     warm_later_reset();
+     atomic_store(&g_warm_defer_on, 1);
+     dispatch_group_t g = dispatch_group_create();
+     for (int w = 0; w < threads; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+         for (;;) {
+-            if (atomic_load(&g_warm_stop)) break;
++            while (prepare_away() && !atomic_load(&g_warm_stop)) usleep(20000);
++            if (atomic_load(&g_warm_stop) || (!g_pre_out && pre_full())) { atomic_store(&cut, 1); break; }
+             WarmLater *wl = warm_later_take(0, NULL);
+             if (wl) { warm_run_later(wl); continue; }
+             long i = atomic_fetch_add(&next, 1);
+             if (i >= n) break;
+             warm_task(tasks[(NSUInteger)i]);
+         }
+-        for (WarmLater *wl; (wl = warm_later_take(1, NULL)) != nil; ) warm_run_later(wl);
++        for (;;) {
++            while (prepare_away() && !atomic_load(&g_warm_stop)) usleep(20000);
++            if (atomic_load(&g_warm_stop) || (!g_pre_out && pre_full())) { atomic_store(&cut, 1); break; }
++            WarmLater *wl = warm_later_take(1, NULL);
++            if (!wl) break;
++            while (prepare_away() && !atomic_load(&g_warm_stop)) usleep(20000);
++            if (atomic_load(&g_warm_stop) || (!g_pre_out && pre_full())) { atomic_store(&cut, 1); warm_later_put(wl); break; }
++            warm_run_later(wl);
++        }
+     });
+     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC))) {
+         MLOG("pipeline prebuild: %ld of %ld prewarm lines, %llu bases compiled, %llu already archived, %d failed, %.0f s", (long)g_warm_done, lines, (unsigned long long)(g_pb_built - built0),
+              (unsigned long long)((g_pb_archived - arch0) + atomic_load(&g_warm_arch_hits)), (int)atomic_load(&g_pre_warm_failed), (bp_now() - t0) / 1e9);
+     }
++    pthread_mutex_lock(&g_fn_mu);
++    int later_left = g_warm_later.count != 0;
++    pthread_mutex_unlock(&g_fn_mu);
+     atomic_store(&g_warm_defer_on, 0);
+     warm_later_reset();
+     arch_flush_wait();   // with the C and M rows' captures, which the harvest queue makes after g: nothing is left for mtl_arch_save at exit
+     warm_dict_clear();
+     os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
+-    if (g_warm_rps + g_warm_cps + g_warm_mps) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }
++    int walked_all = !atomic_load(&cut) && !atomic_load(&g_warm_stop) && !atomic_load(&g_warm_budget_stop) && !later_left && atomic_load(&next) >= n;
++    if (!walked_all) atomic_store(&g_tool_lists_cut, 1);
++    if (walked_all && (g_warm_rps + g_warm_cps + g_warm_mps)) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }
+     MLOG("pipeline prebuild: the prewarm lists' %ld lines in %.1f s: %llu render pipelines (bases %llu compiled, %llu already archived), %llu compute, %llu mesh, %d failed",
+          lines, (bp_now() - t0) / 1e9, (unsigned long long)g_warm_rps, (unsigned long long)(g_pb_built - built0), (unsigned long long)((g_pb_archived - arch0) + atomic_load(&g_warm_arch_hits)),
+          (unsigned long long)g_warm_cps, (unsigned long long)g_warm_mps, (int)atomic_load(&g_pre_warm_failed));
+     return lines;
+ }
++static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
++    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *parsed = warm_parse(paths, &lines);
++    return pre_warm_lists_parsed(paths, parsed, lines, threads);
++}
+ // The bundle form's output (DM_PSO_PREBUILD_OUT): recovers any interrupted captures in fresh periods first, then copies every valid file the work folder (DM_PSO_ARCHIVE) holds
+ // into the output folder as <GPU>-prewarm-<NN>.mtl4a, with its index (<GPU>-prewarm-<NN>.keys) and its period's pipelines script (prewarm-<NN>.mtl4-json), and prewarm.tsv,
+ // and compares the published key set against the requested captures (excluding permanently rejected pipelines). Returns 1, or 2 when the output is incomplete
+@@ -27822,10 +27850,48 @@ static int pre_export_lists(NSArray<NSString *> *paths, int threads, NSString *o
+ // pso_offline.py left to the device (rest_pairs.tsv: function constants).
+ // DM_PSO_PREBUILD=export: resolves the prewarm lists' descriptors and arch_key values without compiling any pipeline, writing prewarm_export.json + prewarm.tsv into DM_PSO_PREBUILD_OUT
+ // for pso_offline.py to compile in cached metal-tt batches. Returns 0 when not asked for, 1 done, 2 failed
++static _Atomic int g_tool_prog_phase, g_tool_prog_total, g_tool_prog_pairs_n, g_tool_prog_pairs_done0, g_tool_prog_pairs_final, g_tool_prog_lists_n, g_tool_prog_high;
++// Lock-free progress reader for mtl_pso_prebuild_tool() (pairs + prewarm lists): returns 0 / 0 until
++// the combined total is known, climbs monotonically without blocking on archive flushes, and ends at y / y on normal completion.
++void mtl_pso_prebuild_progress(int *done, int *total) {
++    int phase = atomic_load_explicit(&g_tool_prog_phase, memory_order_acquire);
++    int tot = atomic_load_explicit(&g_tool_prog_total, memory_order_acquire);
++    if (phase <= 0 || tot <= 0) {
++        if (done) *done = 0;
++        if (total) *total = 0;
++        return;
++    }
++    int raw = 0;
++    if (phase == 1) {
++        int pn = atomic_load_explicit(&g_tool_prog_pairs_n, memory_order_relaxed);
++        int p0 = atomic_load_explicit(&g_tool_prog_pairs_done0, memory_order_relaxed);
++        raw = (int)atomic_load_explicit(&g_pre_done, memory_order_relaxed) - p0;
++        if (raw < 0) raw = 0;
++        if (raw > pn) raw = pn;
++    } else if (phase == 2) {
++        int pf = atomic_load_explicit(&g_tool_prog_pairs_final, memory_order_relaxed);
++        int ln = atomic_load_explicit(&g_tool_prog_lists_n, memory_order_relaxed);
++        long wd = atomic_load_explicit(&g_warm_done, memory_order_relaxed);
++        int w = wd < 0 ? 0 : (wd > ln ? ln : (int)wd);
++        raw = pf + w;
++    } else {
++        raw = tot;
++    }
++    if (raw < 0) raw = 0;
++    if (raw > tot) raw = tot;
++    int hi = atomic_load_explicit(&g_tool_prog_high, memory_order_relaxed);
++    while (raw > hi && !atomic_compare_exchange_weak_explicit(&g_tool_prog_high, &hi, raw, memory_order_relaxed, memory_order_relaxed)) {}
++    if (done) *done = (raw > hi) ? raw : hi;
++    if (total) *total = tot;
++}
+ int mtl_pso_prebuild_tool(void) {
+     const char *e = getenv("DM_PSO_PREBUILD");
+     int is_export = e && !strcmp(e, "export");
+-    if (!e || (!is_export && strcmp(e, "tool"))) return 0;
++    int lists_only = e && !strcmp(e, "tool-lists");
++    if (!e || (!is_export && !lists_only && strcmp(e, "tool"))) return 0;
++    atomic_store_explicit(&g_tool_prog_phase, 0, memory_order_release);
++    atomic_store_explicit(&g_tool_prog_total, 0, memory_order_release);
++    atomic_store_explicit(&g_tool_prog_high, 0, memory_order_relaxed);
+     g_pre_tool = 1; g_pre_export = is_export; arch_pkg_reset();
+     const char *m = getenv("DM_PSO_MANIFEST"), *oc = getenv("DM_PSO_PREBUILD_OUT"), *ac = getenv("DM_PSO_ARCHIVE");
+     char *manifest = m ? strdup(m) : NULL;
+@@ -27849,14 +27915,46 @@ int mtl_pso_prebuild_tool(void) {
+     int threads = getenv("DM_PSO_PREBUILD_THREADS") ? atoi(getenv("DM_PSO_PREBUILD_THREADS")) : 0;
+     if (threads <= 0) threads = compile_tasks();
+     arch_batch_begin();
+-    if (pso_prebuild(threads, 1, QOS_CLASS_USER_INITIATED) < 0) MLOG("pipeline prebuild: no pairs to build (no archive, no shader_pairs.tsv, prebuilt.tsv says it is done, or the archive bundled with the app holds every base)");
+-    NSArray<NSString *> *lists = warm_paths(manifest); free(manifest);
++    shmap_load(); pso4_init();
++    PrePairs *P = lists_only ? nil : pre_pairs_load();
++    NSArray<NSString *> *lists = warm_paths(manifest);
++    long list_lines = 0;
++    NSArray<WarmTask *> *list_tasks = (lists && g_comp4 && g_arch_cap) ? warm_parse(lists, &list_lines) : nil;
++    int pairs_n = P ? (P->n - P->from) : 0;
++    int lists_n = list_lines > INT_MAX ? INT_MAX : (int)list_lines;
++    int total_n = pairs_n > INT_MAX - lists_n ? INT_MAX : (pairs_n + lists_n);
++    atomic_store_explicit(&g_tool_prog_pairs_n, pairs_n, memory_order_relaxed);
++    atomic_store_explicit(&g_tool_prog_pairs_done0, (int)atomic_load(&g_pre_done), memory_order_relaxed);
++    atomic_store_explicit(&g_tool_prog_pairs_final, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_tool_prog_lists_n, lists_n, memory_order_relaxed);
++    atomic_store_explicit(&g_tool_prog_high, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_tool_prog_total, total_n, memory_order_release);
++    atomic_store_explicit(&g_tool_prog_phase, total_n > 0 ? 1 : 0, memory_order_release);
++    if (P) {
++        pre_pairs_run(P, threads, 1, QOS_CLASS_USER_INITIATED);
++    } else if (!lists_only) {
++        MLOG("pipeline prebuild: no pairs to build (no archive, no shader_pairs.tsv, prebuilt.tsv says it is done, or the archive bundled with the app holds every base)");
++    }
++    int p_done = (int)atomic_load(&g_pre_done) - atomic_load_explicit(&g_tool_prog_pairs_done0, memory_order_relaxed);
++    if (p_done < 0) p_done = 0;
++    if (p_done > pairs_n) p_done = pairs_n;
++    atomic_store_explicit(&g_tool_prog_pairs_final, p_done, memory_order_relaxed);
+     long lines = 0;
+-    if (lists && g_comp4 && g_arch_cap) lines = pre_warm_lists(lists, threads);
+-    else if (lists) MLOG("pipeline prebuild: no Metal 4 compiler or no archive to capture into: the prewarm lists are left to the first start");
++    if (list_tasks) {
++        warm_load_begin();
++        atomic_store_explicit(&g_tool_prog_phase, 2, memory_order_release);
++        lines = pre_warm_lists_parsed(lists, list_tasks, list_lines, threads);
++    } else if (lists) {
++        MLOG("pipeline prebuild: no Metal 4 compiler or no archive to capture into: the prewarm lists are left to the first start");
++    }
++    if (total_n > 0 && !atomic_load(&g_warm_stop) && !atomic_load(&g_pre_cut) && !atomic_load(&g_tool_lists_cut) && (g_pre_out || !pre_full())) {
++        atomic_store_explicit(&g_tool_prog_phase, 3, memory_order_release);
++    }
+     arch_batch_end();
+     MLOG("pipeline prebuild: %d captures found another of the same shader function under way (fn_claim); %d of them waited %d ms in vain and were built without the archive",
+          (int)atomic_load(&g_fn_waits), (int)atomic_load(&g_fn_plain), fn_wait_ms());
++    if (manifest) setenv("DM_PSO_MANIFEST", manifest, 1); else unsetenv("DM_PSO_MANIFEST");
++    free(manifest);
+     if (!g_pre_out) {
+         if (g_comp4 && g_arch_cap) (void)arch_pkg_recover();
+         return 1;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index e606c32..ccf9af7 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1024,6 +1024,11 @@ t_warm_head: t_warm_head.c ../nvn/nvn_warm_head.h
+ 	clang -O1 -Wall -Wextra -Werror -pthread -o $@ t_warm_head.c
+ t_pso_head: t_pso_head.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_head.m $(MTL_T_SRC) $(FW)
++t_pso_tool_device: t_pso_tool_device.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_tool_device.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_pso_tool_device
++check_t_pso_tool_device: t_pso_tool_device
++	./t_pso_tool_device
+ .PHONY: check_t_pso_head
+ check_t_pso_head: t_pso_head
+ 	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_head
+diff --git a/dm/gfx/tests/t_pso_tool_device.m b/dm/gfx/tests/t_pso_tool_device.m
+new file mode 100644
+index 0000000..796b956
+--- /dev/null
++++ b/dm/gfx/tests/t_pso_tool_device.m
+@@ -0,0 +1,435 @@
++// Patch 1060: mtl_pso_prebuild_tool on-device caps (pre_full when !g_pre_out),
++// DM_PSO_PREBUILD=tool-lists (lists without guessed pairs), DM_PSO_MANIFEST restore,
++// and lock-free monotonic mtl_pso_prebuild_progress(done, total) across pairs, lists,
++// both combined, and resume (prebuild_at.tsv and prebuilt.tsv).
++#include "../nvn/nvn_mtl.m"
++#include <assert.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++typedef struct {
++    _Atomic int stop;
++    int expected_total;
++    int saw_monotonic_violation;
++    int saw_bad_total;
++    int saw_out_of_range;
++    int samples;
++} PollState;
++
++static void *poll_thread(void *arg) {
++    PollState *ps = (PollState *)arg;
++    int prev_d = 0;
++    while (!atomic_load_explicit(&ps->stop, memory_order_acquire)) {
++        int d = -1, t = -1;
++        mtl_pso_prebuild_progress(&d, &t);
++        ps->samples++;
++        if (d < 0 || t < 0 || (t > 0 && d > t) || (t == 0 && d != 0)) {
++            ps->saw_out_of_range = 1;
++        }
++        if (t > 0 && t != ps->expected_total) {
++            ps->saw_bad_total = 1;
++        }
++        if (d < prev_d) {
++            ps->saw_monotonic_violation = 1;
++        }
++        prev_d = d;
++        usleep(100);
++    }
++    return NULL;
++}
++
++static void remove_tree_files(NSString *dir) {
++    NSFileManager *fm = NSFileManager.defaultManager;
++    for (NSString *n in [fm contentsOfDirectoryAtPath:dir error:nil]) {
++        [fm removeItemAtPath:[dir stringByAppendingPathComponent:n] error:nil];
++    }
++}
++
++int main(void) {
++    char dir_tmpl[] = "/tmp/ibnx-1060-XXXXXX";
++    char *dir = mkdtemp(dir_tmpl);
++    assert(dir != NULL);
++    NSString *nsdir = @(dir);
++    NSString *archdir = [nsdir stringByAppendingPathComponent:@"archive"];
++    assert(mkdir(archdir.fileSystemRepresentation, 0755) == 0);
++
++    // 1. pre_full() must enforce archive size caps in tool mode when !g_pre_out (device prebuild),
++    //    while staying unlimited when g_pre_out is set (offline Mac packaging).
++    NSString *dummy = [archdir stringByAppendingPathComponent:@"00000-1.mtl4a"];
++    NSMutableData *blob = [NSMutableData dataWithLength:8192];
++    assert([blob writeToFile:dummy atomically:YES]);
++    g_arch_dir = archdir;
++    g_arch_room = 4096;
++    g_pre_room = 4096;
++    g_pre_full_ns = 0;
++    g_pre_tool = 1;
++    g_pre_out = nil;
++    g_pre_walks++;
++    assert(pre_full() == 1);
++    g_pre_out = @"/tmp/ibnx-1060-pkg-out";
++    g_pre_walks++;
++    assert(pre_full() == 0);
++    g_pre_out = nil;
++    g_pre_tool = 0;
++    g_arch_dir = nil;
++    g_arch_room = 2ull << 30;
++    g_pre_room = PRE_ROOM;
++    unlink(dummy.fileSystemRepresentation);
++
++    // Progress before any run must report 0 / 0.
++    int d = -1, t = -1;
++    mtl_pso_prebuild_progress(&d, &t);
++    assert(d == 0 && t == 0);
++
++    // Prepare a valid shader_map.tsv (package\tidx\tstage\tkey) so warm_parse accepts compute rows
++    // and pre_pairs_load accepts shader_pairs.tsv.
++    NSString *shmap = [nsdir stringByAppendingPathComponent:@"shader_map.tsv"];
++    NSString *shmap_txt =
++        @"package\tidx\tstage\tkey\n"
++         "p0\t0\tvertex\t1111\n"
++         "p0\t1\tpixel\t2222\n"
++         "p0\t2\tvertex\t1112\n"
++         "p0\t3\tpixel\t2223\n"
++         "p0\t4\tvertex\t1113\n"
++         "p0\t5\tcompute\t3333\n"
++         "p0\t6\tcompute\t4444\n"
++         "p0\t7\tcompute\t5555\n";
++    assert([shmap_txt writeToFile:shmap atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++
++    NSString *pairs_path = [nsdir stringByAppendingPathComponent:@"shader_pairs.tsv"];
++    NSString *pairs_4 =
++        @"# pairs\n"
++         "1111_b\t2222_b\n"
++         "1112_b\t2222_b\n"
++         "1111_b\t2223_b\n"
++         "1112_b\t2223_b\n";
++    NSString *pairs_5 =
++        @"# pairs\n"
++         "1111_b\t2222_b\n"
++         "1112_b\t2222_b\n"
++         "1111_b\t2223_b\n"
++         "1112_b\t2223_b\n"
++         "1113_b\t2222_b\n";
++    NSString *manifest_path = [nsdir stringByAppendingPathComponent:@"pso_manifest.tsv"];
++    NSString *manifest_3 =
++        @"C\t3333_b\n"
++         "C\t4444_b\n"
++         "C\t5555_b\n";
++
++    setenv("DM_NVN_SHMAP", shmap.fileSystemRepresentation, 1);
++    setenv("DM_MSL_DIR", nsdir.fileSystemRepresentation, 1);
++    setenv("DM_PSO_ARCHIVE", archdir.fileSystemRepresentation, 1);
++    setenv("DM_PSO_BUNDLE", "off", 1);
++    setenv("DM_PSO_PREBUILD_THREADS", "2", 1);
++
++    // 2. Pairs only (4 pairs, no manifest) -> total == 4, ends at 4 / 4, unset DM_PSO_MANIFEST stays unset.
++    assert([pairs_4 writeToFile:pairs_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    unlink(manifest_path.fileSystemRepresentation);
++    unsetenv("DM_PSO_MANIFEST");
++    setenv("DM_PSO_PREBUILD", "tool", 1);
++    int r_pairs = mtl_pso_prebuild_tool();
++    assert(r_pairs == 1);
++    assert(getenv("DM_PSO_MANIFEST") == NULL);
++    // Require real Metal 4 compiler + archive on this host so progress tests are never vacuous.
++    assert(g_comp4 != nil && g_arch_cap != 0);
++    mtl_pso_prebuild_progress(&d, &t);
++    assert(t == 4 && d == 4);
++
++    // 3. Lists only (DM_PSO_PREBUILD=tool-lists, 3 compute lines, pairs file still on disk)
++    //    -> pairs are skipped, total == 3, ends at 3 / 3, DM_PSO_MANIFEST is restored.
++    assert([manifest_3 writeToFile:manifest_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    setenv("DM_PSO_MANIFEST", manifest_path.fileSystemRepresentation, 1);
++    setenv("DM_PSO_PREBUILD", "tool-lists", 1);
++    int r_lists = mtl_pso_prebuild_tool();
++    assert(r_lists == 1);
++    const char *m_after = getenv("DM_PSO_MANIFEST");
++    assert(m_after != NULL && strcmp(m_after, manifest_path.fileSystemRepresentation) == 0);
++    mtl_pso_prebuild_progress(&d, &t);
++    assert(t == 3 && d == 3);
++
++    // 4. Both pairs (5) + lists (3) = 8 total, polled concurrently from another thread for monotonicity.
++    remove_tree_files(archdir);
++    assert([pairs_5 writeToFile:pairs_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    setenv("DM_PSO_MANIFEST", manifest_path.fileSystemRepresentation, 1);
++    setenv("DM_PSO_PREBUILD", "tool", 1);
++    PollState ps = { .expected_total = 8 };
++    atomic_store(&ps.stop, 0);
++    pthread_t th;
++    assert(pthread_create(&th, NULL, poll_thread, &ps) == 0);
++    int r_both = mtl_pso_prebuild_tool();
++    atomic_store_explicit(&ps.stop, 1, memory_order_release);
++    pthread_join(th, NULL);
++    assert(r_both == 1);
++    assert(ps.saw_monotonic_violation == 0);
++    assert(ps.saw_bad_total == 0);
++    assert(ps.saw_out_of_range == 0);
++    mtl_pso_prebuild_progress(&d, &t);
++    assert(t == 8 && d == 8);
++
++    // 5. Resume after prebuilt.tsv already marks all 5 pairs done -> only the 3 list lines remain (total == 3, ends at 3 / 3).
++    int r_resume_done = mtl_pso_prebuild_tool();
++    assert(r_resume_done == 1);
++    mtl_pso_prebuild_progress(&d, &t);
++    assert(t == 3 && d == 3);
++
++    // 6. Resume from partial progress (prebuild_at.tsv at pair 2 of 5) + 3 list lines -> total == (5 - 2) + 3 == 6, ends at 6 / 6.
++    unlink([[archdir stringByAppendingPathComponent:@"prebuilt.tsv"] fileSystemRepresentation]);
++    NSString *want5 = pre_stamp(pairs_5, atomic_load(&g_depth_zero));
++    g_pre_tool = 0;
++    pre_at_save(want5, 2);
++    g_pre_tool = 1;
++    int r_resume_part = mtl_pso_prebuild_tool();
++    assert(r_resume_part == 1);
++    mtl_pso_prebuild_progress(&d, &t);
++    assert(t == 6 && d == 6);
++
++    int extra_fails = 0;
++    #define CHECK(msg, cond) do { if (!(cond)) { printf("FAIL %s (line %d)\n", msg, __LINE__); extra_fails++; } } while (0)
++
++    // Real compute shader for tests 7, 8, 9 (exercises real Metal 4 compilation, fn_claim -> WarmLater, and arch_pkg_recover).
++    NSError *cs_err = nil;
++    id<MTLLibrary> cs_lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void main0(device uint *out [[buffer(0)]]) { out[0] = 1; }\n" options:nil error:&cs_err];
++    assert(cs_lib != nil);
++    id<MTLFunction> cs_fn = fn4_note([cs_lib newFunctionWithName:@"main0"], cs_lib, @"main0", nil);
++    assert(cs_fn != nil);
++
++    // 7. Point 1 (reunion32): pre_warm_lists_parsed must NOT set g_sweep_warm or run arch_sweep()
++    //    when cut short by pre_full() (either in the main loop OR in the WarmLater drain loop),
++    //    even if pre_full() becomes 0 again before the function exits.
++    {
++        remove_tree_files(archdir);
++        NSString *keep = [archdir stringByAppendingPathComponent:@"00000-keep.mtl4a"];
++        assert([blob writeToFile:keep atomically:YES]);
++        ArchUse *u = [ArchUse new];
++        u->path = keep; u->pf = 0; u->gone = 0; u->hits = 0; u->keys = 1;
++        g_arch_use = [NSMutableArray arrayWithObject:u];
++        g_arch_dir = archdir;
++        g_pre_tool = 1;
++        g_pre_out = nil;
++        atomic_store(&g_warm_stop, 0);
++        atomic_store(&g_warm_budget_stop, 0);
++        atomic_store(&g_sweep_pairs, 1);
++        atomic_store(&g_sweep_warm, 0);
++        g_warm_rps = 1; g_warm_cps = 0; g_warm_mps = 0;
++        g_arch_room = 1; g_pre_room = 1; g_pre_full_ns = 0; g_pre_walks++;
++
++        long parsed_n = 0;
++        NSArray<WarmTask *> *parsed3 = warm_parse(@[manifest_path], &parsed_n);
++        assert(parsed3.count == 3);
++        warm_load_begin();
++        (void)pre_warm_lists_parsed(@[manifest_path], parsed3, parsed_n, 1);
++        CHECK("point 1a: pre_full cut must not set g_sweep_warm", atomic_load(&g_sweep_warm) == 0);
++        CHECK("point 1a: pre_full cut must preserve existing .mtl4a", u->gone == 0 && access(keep.fileSystemRepresentation, F_OK) == 0);
++
++        // 7b. Cut during WarmLater drain (all tasks claimed, next >= n, WarmLater left behind),
++        //     and flip pre_full() back to 0 right after the worker breaks so an after-the-fact pre_full() check would be fooled!
++        if (access(keep.fileSystemRepresentation, F_OK) != 0) assert([blob writeToFile:keep atomically:YES]);
++        u->gone = 0; u->hits = 0;
++        g_arch_use = [NSMutableArray arrayWithObject:u];
++        atomic_store(&g_sweep_pairs, 1);
++        atomic_store(&g_sweep_warm, 0);
++        g_warm_rps = 1; g_warm_cps = 0; g_warm_mps = 0;
++        g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 0; g_pre_walks++;
++
++        NSString *m1_path = [nsdir stringByAppendingPathComponent:@"pso_manifest_1.tsv"];
++        assert([@"C\t3333_b\n" writeToFile:m1_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++        long m1_lines = 0;
++        NSArray<WarmTask *> *m1_tasks = warm_parse(@[m1_path], &m1_lines);
++        assert(m1_tasks.count == 1);
++        warm_load_begin();
++        NvShader *cs = [NvShader new];
++        cs->stage = 5; cs->fn = cs_fn;
++        g_warm_dict[shcache_key(@"3333_b", 5, atomic_load(&g_depth_zero))] = cs;
++        // Force fn_claim busy so the compute task defers into g_warm_later while main loop finishes (next >= n).
++        pthread_mutex_lock(&g_fn_mu);
++        g_fn_nbusy = FN_BUSY_MAX;
++        pthread_mutex_unlock(&g_fn_mu);
++
++        dispatch_group_t hg7 = dispatch_group_create();
++        dispatch_group_async(hg7, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            uint64_t wait0 = bp_now();
++            while (bp_now() - wait0 < 2 * NSEC_PER_SEC) {
++                pthread_mutex_lock(&g_fn_mu);
++                NSUInteger cnt = g_warm_later.count;
++                pthread_mutex_unlock(&g_fn_mu);
++                if (cnt > 0) break;
++                usleep(2000);
++            }
++            // Wait until the worker exits the main loop (next >= n) and is blocked inside the final WarmLater drain loop.
++            usleep(30000);
++            // Trigger pre_full() while the worker waits in WarmLater drain, then unblock fn_cv so it exits on pre_full().
++            g_arch_room = 1; g_pre_room = 1; g_pre_full_ns = 0; g_pre_walks++;
++            pthread_mutex_lock(&g_fn_mu);
++            g_fn_nbusy = 0;
++            pthread_cond_broadcast(&g_fn_cv);
++            pthread_mutex_unlock(&g_fn_mu);
++            // Immediately restore room so a naive post-loop pre_full() check sees 0!
++            usleep(30000);
++            g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_walks++;
++        });
++        (void)pre_warm_lists_parsed(@[m1_path], m1_tasks, m1_lines, 1);
++        dispatch_group_wait(hg7, DISPATCH_TIME_FOREVER);
++        CHECK("point 1b: WarmLater cut must not set g_sweep_warm even if pre_full flips back to 0", atomic_load(&g_sweep_warm) == 0);
++        CHECK("point 1b: WarmLater cut must preserve existing .mtl4a", u->gone == 0 && access(keep.fileSystemRepresentation, F_OK) == 0);
++
++        g_arch_use = nil;
++        g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 2 * NSEC_PER_SEC; g_pre_walks++;
++    }
++
++    // 8. Point 3 (reunion32): pre_warm_lists_parsed final WarmLater drain loop must wait while prepare_away() is set.
++    {
++        remove_tree_files(archdir);
++        g_arch_dir = archdir;
++        g_pre_tool = 1;
++        g_pre_out = nil;
++        atomic_store(&g_warm_stop, 0);
++        atomic_store(&g_warm_budget_stop, 0);
++        atomic_store(&g_present_suspended, 0);
++        g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 0; g_pre_walks++;
++
++        NSString *m1_path = [nsdir stringByAppendingPathComponent:@"pso_manifest_1.tsv"];
++        long m1_lines = 0;
++        NSArray<WarmTask *> *m1_tasks = warm_parse(@[m1_path], &m1_lines);
++        assert(m1_tasks.count == 1);
++        warm_load_begin();
++        NvShader *cs = [NvShader new];
++        cs->stage = 5; cs->fn = cs_fn;
++        g_warm_dict[shcache_key(@"3333_b", 5, atomic_load(&g_depth_zero))] = cs;
++        long done_before = atomic_load(&g_warm_done);
++
++        pthread_mutex_lock(&g_fn_mu);
++        g_fn_nbusy = FN_BUSY_MAX;
++        pthread_mutex_unlock(&g_fn_mu);
++
++        __block int ran_while_away = 0;
++        uint64_t t_test8 = bp_now();
++        dispatch_group_t hg8 = dispatch_group_create();
++        dispatch_group_async(hg8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            uint64_t wait0 = bp_now();
++            while (bp_now() - wait0 < 2 * NSEC_PER_SEC) {
++                pthread_mutex_lock(&g_fn_mu);
++                NSUInteger cnt = g_warm_later.count;
++                pthread_mutex_unlock(&g_fn_mu);
++                if (cnt > 0) break;
++                usleep(2000);
++            }
++            // Wait until the single worker has exited the main loop (next >= n) and is blocked inside warm_later_take(1, NULL).
++            usleep(30000);
++            // App goes to background BEFORE releasing fn_busy so WarmLater drain becomes runnable while away.
++            atomic_store(&g_present_suspended, 1);
++            pthread_mutex_lock(&g_fn_mu);
++            g_fn_nbusy = 0;
++            pthread_cond_broadcast(&g_fn_cv);
++            pthread_mutex_unlock(&g_fn_mu);
++            usleep(220000);
++            if (atomic_load(&g_warm_done) != done_before) ran_while_away = 1;
++            atomic_store(&g_present_suspended, 0);
++        });
++        (void)pre_warm_lists_parsed(@[m1_path], m1_tasks, m1_lines, 1);
++        uint64_t test8_ms = (bp_now() - t_test8) / 1000000ull;
++        dispatch_group_wait(hg8, DISPATCH_TIME_FOREVER);
++        CHECK("point 3: WarmLater drain must stay paused while prepare_away() is 1", ran_while_away == 0 && test8_ms >= 180);
++        CHECK("point 3: WarmLater drain completes after returning to foreground", atomic_load(&g_warm_done) > done_before);
++        atomic_store(&g_present_suspended, 0);
++    }
++
++    // 9. Point 4 (reunion32): arch_pkg_recover() on device (!g_pre_out) stops on g_warm_stop or pre_full(),
++    //    and pauses on prepare_away(); offline packaging (g_pre_out != nil) stays unchanged.
++    {
++        remove_tree_files(archdir);
++        NSString *dummy_pkg = [archdir stringByAppendingPathComponent:@"00000-pkg.mtl4a"];
++        assert([blob writeToFile:dummy_pkg atomically:YES]);
++        g_arch_dir = archdir;
++        g_pre_tool = 1;
++        g_pre_out = nil;
++        atomic_store(&g_arch_cap_off, 0);
++
++        MTL4ComputePipelineDescriptor *cd = [MTL4ComputePipelineDescriptor new];
++        cd.computeFunctionDescriptor = fn4_of(cs_fn);
++        ArchPkgItem *(^seed_lost)(void) = ^{
++            arch_pkg_reset();
++            ArchPkgItem *it = [ArchPkgItem new];
++            it->key = 0x123456789abcdef0ull;
++            it->desc = cd;
++            it->compute = 1;
++            it->state = ARCH_PKG_LOST_BUILDABLE;
++            it->retries = 0;
++            os_unfair_lock_lock(&g_pkg_lock);
++            if (!g_pkg_items) g_pkg_items = [NSMutableDictionary dictionary];
++            g_pkg_items[@(it->key)] = it;
++            os_unfair_lock_unlock(&g_pkg_lock);
++            return it;
++        };
++
++        // 9a. Device + g_warm_stop == 1 -> must not run any recovery round or retry.
++        ArchPkgItem *it_stop = seed_lost();
++        g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 0; g_pre_walks++;
++        atomic_store(&g_present_suspended, 0);
++        atomic_store(&g_warm_stop, 1);
++        int r0 = g_pkg_last_rounds;
++        int miss_stop = arch_pkg_recover();
++        CHECK("point 4a: arch_pkg_recover stops on g_warm_stop (no round)", g_pkg_last_rounds == r0 && it_stop->retries == 0 && miss_stop >= 1);
++
++        // 9b. Device + pre_full() == 1 -> must not run any recovery round or retry.
++        ArchPkgItem *it_full = seed_lost();
++        atomic_store(&g_warm_stop, 0);
++        atomic_store(&g_present_suspended, 0);
++        g_arch_room = 1; g_pre_room = 1; g_pre_full_ns = 0; g_pre_walks++;
++        r0 = g_pkg_last_rounds;
++        int miss_full = arch_pkg_recover();
++        CHECK("point 4b: arch_pkg_recover stops on pre_full() (no round)", g_pkg_last_rounds == r0 && it_full->retries == 0 && miss_full >= 1);
++
++        // 9c. Device + prepare_away() == 1 -> waits while away, then stops cleanly when g_warm_stop is set.
++        ArchPkgItem *it_away = seed_lost();
++        g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 0; g_pre_walks++;
++        atomic_store(&g_warm_stop, 0);
++        atomic_store(&g_present_suspended, 1);
++        __block int retried_while_away = 0;
++        uint64_t t_away0 = bp_now();
++        dispatch_group_t hg9 = dispatch_group_create();
++        dispatch_group_async(hg9, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            usleep(200000);
++            if (it_away->retries > 0) retried_while_away = 1;
++            atomic_store(&g_warm_stop, 1);
++        });
++        int miss_away = arch_pkg_recover();
++        uint64_t away_ms = (bp_now() - t_away0) / 1000000ull;
++        dispatch_group_wait(hg9, DISPATCH_TIME_FOREVER);
++        CHECK("point 4c: arch_pkg_recover waits while prepare_away() is 1", retried_while_away == 0 && away_ms >= 150 && it_away->retries == 0 && miss_away >= 1);
++
++        // 9d. Offline packaging (g_pre_out != nil) -> unchanged (runs recovery despite g_warm_stop / prepare_away / small cap).
++        ArchPkgItem *it_off = seed_lost();
++        g_pre_out = @"/tmp/ibnx-1060-pkg-out";
++        g_arch_room = 1; g_pre_room = 1; g_pre_full_ns = 0; g_pre_walks++;
++        atomic_store(&g_warm_stop, 1);
++        atomic_store(&g_present_suspended, 1);
++        r0 = g_pkg_last_rounds;
++        (void)arch_pkg_recover();
++        CHECK("point 4d: offline packaging (g_pre_out != nil) still runs arch_pkg_recover", g_pkg_last_rounds > r0 && it_off->retries > 0);
++
++        g_pre_out = nil;
++        atomic_store(&g_warm_stop, 0);
++        atomic_store(&g_present_suspended, 0);
++        g_arch_room = 2ull << 30; g_pre_room = PRE_ROOM; g_pre_full_ns = 2 * NSEC_PER_SEC; g_pre_walks++;
++        arch_pkg_reset();
++    }
++
++    assert(extra_fails == 0);
++
++    remove_tree_files(archdir);
++    rmdir(archdir.fileSystemRepresentation);
++    remove_tree_files(nsdir);
++    rmdir(dir);
++
++    printf("t_pso_tool_device: OK (pairs=4/4, lists=3/3, both=8/8, resume_done=3/3, resume_partial=6/6, sweep+away+recover, samples=%d)\n", ps.samples);
++    return 0;
++}

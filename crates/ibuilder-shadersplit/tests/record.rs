@@ -9,7 +9,7 @@ use ibuilder_shadersplit::{NoGate, Ruzstd, SplitOptions, split, split_version};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-struct Real;
+pub(crate) struct Real;
 impl ShaderBackend for Real {
     fn split_version(&self) -> String {
         split_version()
@@ -104,7 +104,7 @@ fn split_with_record(g: &Path) -> (String, PathBuf) {
     )
 }
 
-fn rows_of(record: &str) -> BTreeMap<String, String> {
+pub(crate) fn rows_of(record: &str) -> BTreeMap<String, String> {
     let mut m: BTreeMap<String, String> = BTreeMap::new();
     m.insert("split".into(), split_version());
     for (k, v) in ibuilder_pipeline::shaders::record_rows(record) {
@@ -194,6 +194,8 @@ fn which_synthetic_games_a_new_app_splits_again() {
                 // (tools/gen_sync154.py, docs/SHADER-SPLIT-PORT-v154.md)
                 || n.starts_with("sync154-")
                 // nxnative 12809b7d: diesel, fromsoft (new), bethesda 2, kpka 2, pak2 2, ttdat 4, unity 4, unreal-pak 7
+                // eight games that had a profile and no reader (tools/gen_eight.py)
+                || n.starts_with("eight-")
                 || *n == "kpka"
                 || *n == "misc"
                 || *n == "plain"
@@ -250,6 +252,91 @@ fn which_synthetic_games_a_new_app_splits_again() {
     for keep in ["sync-registered", "linkdata"] {
         assert!(!names.contains(&keep), "{keep}: {legacy_stale:?}");
     }
+}
+
+/// An add-on's own Unreal shader archives were not read before: the libraries made then are split again, once, those of Unreal games with such an add-on only
+#[test]
+fn an_unreal_game_with_an_add_on_container_is_split_again_once() {
+    let b = Real;
+    let games = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/games");
+    let empty = ibuilder_testkit::temp_dir().join(format!(
+        "ibuilder-shadersplit-record-no-dlc-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&empty).unwrap();
+    // the game, its add-on, does the add-on hold an Unreal container of an Unreal game
+    for (tag, base, dlc, late) in [
+        ("pak", "ue-v8-kakarot", games.join("ue-v11/RomFS"), true),
+        (
+            "iostore",
+            "ue-v8-kakarot",
+            games.join("ue-io-lib/RomFS"),
+            true,
+        ),
+        ("no-container", "ue-v8-kakarot", empty.clone(), false),
+        ("no-unreal", "linkdata", empty.clone(), false),
+    ] {
+        let g = games.join(base);
+        let out = ibuilder_testkit::temp_dir().join(format!(
+            "ibuilder-shadersplit-record-late-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out);
+        let (romfs, main, prof) = (g.join("RomFS"), g.join("main"), g.join("profile"));
+        let (pkg, tables, rec) = (out.join("pkg"), out.join("tables"), out.join("record"));
+        let mut o = SplitOptions::single(&romfs, &main, &pkg, &tables, &prof, "0100TESTTEST0000");
+        o.dlc = vec![dlc.as_path()];
+        o.record = Some(&rec);
+        split(&o, &Ruzstd, &NoGate, &|_| {}).unwrap();
+        let rows = rows_of(&std::fs::read_to_string(&rec).unwrap());
+        let dlcs = [dlc.clone()];
+        let verdict = |rows: &BTreeMap<String, String>| {
+            split_verdict(
+                Some(&b),
+                rows,
+                &split_version(),
+                &romfs,
+                &dlcs,
+                Some(&tables.join("shader_map.tsv")),
+            )
+        };
+        let uses = |rows: &BTreeMap<String, String>| {
+            rows["split-uses"]
+                .split(' ')
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            uses(&rows).contains(&"unreal-pak-late".to_string()),
+            late,
+            "{tag}: {rows:?}"
+        );
+        // made by this version: current
+        assert_eq!(verdict(&rows), SplitVerdict::Current, "{tag}");
+        // the same library as the version before wrote it: no such family
+        let mut before = rows.clone();
+        before.insert(
+            "split-revs".into(),
+            rows["split-revs"].replace(" unreal-pak-late=1", ""),
+        );
+        assert_ne!(before["split-revs"], rows["split-revs"]);
+        let mut had = uses(&rows);
+        had.retain(|u| u != "unreal-pak-late");
+        before.insert("split-uses".into(), had.join(" "));
+        match verdict(&before) {
+            SplitVerdict::Stale(why) => assert!(late && why.contains("unreal-pak-late"), "{why}"),
+            SplitVerdict::Kept(kept) => {
+                assert!(!late, "{tag}");
+                // written down: the game is not asked again
+                let mut after = before.clone();
+                after.extend(kept);
+                assert_eq!(verdict(&after), SplitVerdict::Current, "{tag}");
+            }
+            v => panic!("{tag}: {v:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 /// A real game on this machine, read only: `RECORD_ROMFS=<RomFS image or folder> [RECORD_MAP=<its library's shader_map.tsv>] cargo test --release --test all record:: -- --ignored`.

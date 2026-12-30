@@ -1,17 +1,15 @@
-//! Stage 1 of the chain on the game's own container: a `.nsp` and a `.xci` read by `hc-vfs` into the `extract/` layout the rest of the chain reads, with no `.nup` and no C# in
-//! between. Two things are proved here:
+//! Stage 1 of the chain on the game's own container: a `.nsp` and a `.xci` read by `hc-vfs` into the `extract/` layout.
 //!
-//! * the real files (the fixtures are not in the repo, so those tests are `#[ignore]`d and skip when absent):
+//! * the real files (`#[ignore]`d, skipped when absent): each test writes the minimal `gameapp.config` the app would write, runs stage 1, and asserts the size
+//!   of `RomFS.img`;
 //!
 //!   ```
 //!   IBUILDER_NSP=/path/game.nsp IBUILDER_XCI=/path/game.xci IBUILDER_PROD_KEYS=/path/prod.keys \
 //!     cargo test --release -p ibuilder-cli --test all nsp_stage1:: -- --ignored --nocapture
 //!   ```
 //!
-//!   Each one writes the minimal `gameapp.config` the app would write (`extract_out`, `nsp`, `keys`, no `nup`), runs stage 1, and prints the files it left, the `stage 1/5`
-//!   line and the size of `RomFS.img`; the size is asserted against the one the extraction is known to give.
-//! * the refusals (always run, on synthetic containers of a few hundred bytes): a compressed `.nsz` is named before any key is read, and a missing or incomplete `prod.keys`
-//!   says what to give it.
+//! * the refusals (always run, on synthetic containers): a compressed `.nsz` is named before any key is read, and a missing or incomplete `prod.keys` says what
+//!   to give it.
 
 use ibuilder_cli::adapters::real_adapters;
 use ibuilder_pipeline::chain::{NspStage, load_config};
@@ -397,5 +395,148 @@ fn a_collection_builds_the_title_asked_with_its_own_update() {
     assert!(
         msg.contains("01000000000C0000") && msg.contains("01000000000A0000"),
         "{msg}"
+    );
+}
+
+/// A program's offline pages are its own: stage 1 puts each sibling's in `program/<n>/html` (the launcher here has none). Pages that cannot be read (here sealed with a
+/// ticket the container lacks) cost the pages, never the program. Synthetic (test keys).
+#[test]
+fn a_collection_s_programs_get_their_own_offline_pages() {
+    use hc_vfs::testgen as g;
+    const APP: u64 = 0x0100_0000_000A_0000;
+    let pages = [("/html-document/pause.html", b"<html>pause</html>".to_vec())];
+    for (tag, page, got) in [
+        ("pages", g::data_nca(3, APP + 1, &pages), true),
+        (
+            "sealed",
+            g::data_nca_ticketed(3, APP + 1, [0x5a; 16], &[0x21; 16], &pages),
+            false,
+        ),
+    ] {
+        let dir = scratch(tag);
+        let mut entries = g::title_set(APP, "c0", "Collection", 1_000, 0x30000, true).entries();
+        entries.push((format!("{:032x}.nca", 0xfeed_u32), page));
+        let nsp = dir.join("Collection.nsp");
+        std::fs::write(&nsp, g::pfs0_owned(&entries)).unwrap();
+        let keys = dir.join("prod.keys");
+        std::fs::write(&keys, g::keys_text()).unwrap();
+        let out = dir.join("extract");
+        let (mut ctx, log) = ctx_for(&nsp, &keys, &out);
+        NspStage
+            .run(&mut ctx)
+            .unwrap_or_else(|e| panic!("{e:?} {}", log.text()));
+        assert_eq!(
+            std::fs::read(out.join("program/1/ExeFS/main")).unwrap(),
+            b"SUB-PROGRAMME",
+            "{}",
+            log.text()
+        );
+        assert_eq!(
+            out.join("program/1/html/html0/html-document/pause.html")
+                .is_file(),
+            got,
+            "{}",
+            log.text()
+        );
+        assert_eq!(
+            log.any(|l| l.contains("read again without its offline pages")),
+            !got,
+            "{}",
+            log.text()
+        );
+        assert!(!out.join("html").exists(), "{}", log.text());
+    }
+}
+
+/// A sibling program never runs on the launcher's RomFS: one that has none gets an empty image, and one whose RomFS cannot be written (damaged here, a full phone the same) stops the
+/// build with its name, as the launcher's own does. Synthetic (test keys).
+#[test]
+fn a_collection_s_program_never_goes_without_a_romfs() {
+    use hc_vfs::testgen as g;
+    const APP: u64 = 0x0100_0000_000A_0000;
+    let (plain, hash) = g::hashed_exefs(b"SUB-PROGRAMME");
+    let exefs = g::Section {
+        fs_type: 1,
+        encryption: 3,
+        upper: 0,
+        ivfc: Some(hash),
+        patch_info: None,
+        compression: None,
+        plain,
+    };
+    let bare = g::nca_titled(0, APP + 1, None, &[exefs], 0xC00, &|_, start, b| {
+        hc_vfs::ctr::Ctr::decrypt(&g::CONTENT_KEY, 0, start, b)
+    });
+    let mut damaged = g::title_set(APP, "c0", "Collection", 1_000, 0x30000, true)
+        .sub
+        .unwrap()
+        .1;
+    let tables = damaged.len() - 0x400;
+    damaged[tables..].fill(0xA5);
+    for (tag, program) in [("bare", bare), ("damaged", damaged)] {
+        let dir = scratch(tag);
+        let mut set = g::title_set(APP, "c0", "Collection", 1_000, 0x30000, true);
+        set.sub.as_mut().unwrap().1 = program;
+        let nsp = dir.join("Collection.nsp");
+        std::fs::write(&nsp, g::pfs0_owned(&set.entries())).unwrap();
+        let keys = dir.join("prod.keys");
+        std::fs::write(&keys, g::keys_text()).unwrap();
+        let out = dir.join("extract");
+        let (mut ctx, log) = ctx_for(&nsp, &keys, &out);
+        let r = NspStage.run(&mut ctx);
+        if tag == "bare" {
+            r.unwrap_or_else(|e| panic!("{e:?} {}", log.text()));
+            assert_eq!(romfs_data_len(&out.join("program/1/RomFS.img")), 0);
+        } else {
+            let Err(PipelineError::Failed(why)) = r else {
+                panic!("{r:?} {}", log.text());
+            };
+            assert!(
+                why.contains("sibling program 1 (01000000000A0001): RomFS.img: "),
+                "{why}"
+            );
+        }
+    }
+}
+
+/// A program the update adds on its own (XCOM 2: War of the Chosen) is a CTR-Ex programme with no base: it is read as the update's merge reads it, with its
+/// RomFS. Synthetic (test keys).
+#[test]
+fn a_program_the_update_adds_keeps_its_romfs() {
+    use hc_vfs::testgen as g;
+    const APP: u64 = 0x0100_0000_000A_0000;
+    let image = g::romfs(&[("wotc.bin", b"STANDALONE-UPDATE-PROGRAM".to_vec())], &[]);
+    let (plain, hash) = g::hashed_exefs(b"SUB-PROGRAMME");
+    let exefs = g::Section {
+        fs_type: 1,
+        encryption: 3,
+        upper: 0,
+        ivfc: Some(hash),
+        patch_info: None,
+        compression: None,
+        plain,
+    };
+    let dir = scratch("standalone");
+    let mut set = g::title_set(APP, "c0", "Collection", 1_000, 0x30000, true);
+    set.sub.as_mut().unwrap().1 = g::retitled(g::standalone_patch_nca(exefs, &image), APP + 1);
+    let nsp = dir.join("Collection.nsp");
+    std::fs::write(&nsp, g::pfs0_owned(&set.entries())).unwrap();
+    let keys = dir.join("prod.keys");
+    std::fs::write(&keys, g::keys_text()).unwrap();
+    let out = dir.join("extract");
+    let (mut ctx, log) = ctx_for(&nsp, &keys, &out);
+    NspStage
+        .run(&mut ctx)
+        .unwrap_or_else(|e| panic!("{e:?} {}", log.text()));
+    assert_eq!(
+        std::fs::read(out.join("program/1/ExeFS/main")).unwrap(),
+        b"SUB-PROGRAMME",
+        "{}",
+        log.text()
+    );
+    assert!(
+        romfs_data_len(&out.join("program/1/RomFS.img")) > 0,
+        "{}",
+        log.text()
     );
 }

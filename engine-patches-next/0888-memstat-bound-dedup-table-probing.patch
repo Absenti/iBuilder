@@ -1,0 +1,71 @@
+# iBuilderNX (Gemini) 2026-12-26: dm_memstat_dedup_mark bounds open-addressing probing in memstat.m to the table capacity (65536) and preserves existing slots when full, preventing an infinite loop in memstat_thread (and a hung Quit join).
+diff --git a/dm/host/memstat.m b/dm/host/memstat.m
+index b52b15f..7d5d528 100644
+--- a/dm/host/memstat.m
++++ b/dm/host/memstat.m
+@@ -203,6 +203,18 @@ int dm_memstat_should_dump(int dump_at, double elapsed_s) {
+     return dump_at >= 0 && elapsed_s + 0.5 >= (double)dump_at;
+ }
+ 
++// Open-addressing dedup table (cap must be a power of 2): returns 1 if k is new in this generation (recording it when a slot is free), 0 if already seen.
++int dm_memstat_dedup_mark(uint32_t *seen, uint64_t *key, uint32_t cap, uint32_t gen, uint64_t k) {
++    uint32_t mask = cap - 1;
++    uint32_t h = (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 48) & mask;
++    for (uint32_t probe = 0; probe < cap && seen[h] == gen; probe++) {
++        if (key[h] == k) return 0;
++        h = (h + 1) & mask;
++    }
++    if (seen[h] != gen) { seen[h] = gen; key[h] = k; }
++    return 1;
++}
++
+ void dm_memstat_sample(FILE *f, double t, id<MTLDevice> dev, int walk) {
+     task_vm_info_data_t vi = {0}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+     uint64_t fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS ? vi.phys_footprint : 0;
+@@ -224,9 +236,7 @@ void dm_memstat_sample(FILE *f, double t, id<MTLDevice> dev, int walk) {
+             if (!in.external_pager) {                             // File pages are reclaimable and do not count toward footprint
+                 static uint64_t key[1 << 16];                     // Key = (object id, offset within the object): the pieces of one object split apart by mprotect cover different pages and must not be merged
+                 uint64_t k = (uint64_t)in.object_id << 32 ^ (in.offset >> 14);
+-                uint32_t h = (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 48), dup = 0;
+-                while (seen[h] == gen) { if (key[h] == k) { dup = 1; break; } h = (h + 1) & 0xFFFF; }
+-                if (!dup) { seen[h] = gen; key[h] = k; bill[c] += ((uint64_t)in.pages_dirtied + in.pages_swapped_out) * pg; }
++                if (dm_memstat_dedup_mark(seen, key, 1u << 16, gen, k)) bill[c] += ((uint64_t)in.pages_dirtied + in.pages_swapped_out) * pg;
+             }
+             a += sz;
+         }
+diff --git a/dm/host/tests/t_memstat.m b/dm/host/tests/t_memstat.m
+index c8f0742..d3549cd 100644
+--- a/dm/host/tests/t_memstat.m
++++ b/dm/host/tests/t_memstat.m
+@@ -15,6 +15,7 @@
+ int dm_memstat_dump_at(const char *s);
+ int dm_memstat_should_dump(int dump_at, double elapsed_s);
+ int dm_memstat_dump_regions(const char *path);
++int dm_memstat_dedup_mark(uint32_t *seen, uint64_t *key, uint32_t cap, uint32_t gen, uint64_t k);
+ void dm_memstat_sample(FILE *f, double t, id<MTLDevice> dev, int walk);
+ void dm_diag_samplers_start(void); void dm_diag_samplers_teardown(void);
+ 
+@@ -100,6 +101,23 @@ int main(void) { @autoreleasepool {
+     expect_int("should_dump 20 at 20.0", 1, dm_memstat_should_dump(20, 20.0));
+     expect_int("should_dump 20 at 25.0", 1, dm_memstat_should_dump(20, 25.0));
+ 
++    // 1b2. Dedup table probing terminates when full and preserves existing entries
++    {
++        uint32_t seen4[4] = {0};
++        uint64_t key4[4] = {0};
++        for (uint64_t i = 1; i <= 4; i++) expect_int("dedup4 insert", 1, dm_memstat_dedup_mark(seen4, key4, 4, 1, i * 100));
++        for (uint64_t i = 1; i <= 4; i++) expect_int("dedup4 dup", 0, dm_memstat_dedup_mark(seen4, key4, 4, 1, i * 100));
++        expect_int("dedup4 full absent", 1, dm_memstat_dedup_mark(seen4, key4, 4, 1, 999));
++        for (uint64_t i = 1; i <= 4; i++) expect_int("dedup4 preserved after full", 0, dm_memstat_dedup_mark(seen4, key4, 4, 1, i * 100));
++        expect_int("dedup4 next gen", 1, dm_memstat_dedup_mark(seen4, key4, 4, 2, 100));
++
++        static uint32_t seen64k[1 << 16];
++        static uint64_t key64k[1 << 16];
++        for (uint32_t i = 0; i < (1u << 16); i++) { seen64k[i] = 7; key64k[i] = (uint64_t)i + 1; }
++        expect_int("dedup64k full absent terminates", 1, dm_memstat_dedup_mark(seen64k, key64k, 1u << 16, 7, 0xdeadbeefull));
++        expect_int("dedup64k full present still dup", 0, dm_memstat_dedup_mark(seen64k, key64k, 1u << 16, 7, 42));
++    }
++
+     // 1c. dm_memstat_dump_regions includes clean >=1 MiB file/anon mappings and classifies dyld shared-cache submaps as system
+     {
+         const char *rtmp = getenv("TMPDIR");

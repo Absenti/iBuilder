@@ -1,83 +1,7 @@
-//! Zero-allocation fast AArch64 instruction classifier and LSE atomic encoder.
+//! Zero-allocation AArch64 instruction masks and LSE atomic encoder.
 //!
 //! Used on hot paths (`spin.rs`, `turbo.rs`) to avoid Capstone heap allocations
 //! when inspecting millions of 32-bit instruction words.
-
-/// Coarse instruction class decoded purely from the 32-bit opcode bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FastKind {
-    BranchImm,
-    CondBranch,
-    CbzCbnz,
-    TbzTbnz,
-    Call,
-    IndBranch,
-    Ret,
-    Svc,
-    Sys,
-    MrsMsr,
-    Barrier,
-    Ldxr,
-    Stxr,
-    LseAtomic,
-    Adrp,
-    LoadStore,
-    Other,
-}
-
-/// Classifies a single AArch64 instruction word without allocating.
-#[inline]
-pub fn classify(w: u32) -> FastKind {
-    if (w & 0xFC00_0000) == 0x1400_0000 {
-        return FastKind::BranchImm;
-    }
-    if (w & 0xFC00_0000) == 0x9400_0000 {
-        return FastKind::Call;
-    }
-    if (w & 0xFF00_0010) == 0x5400_0000 {
-        return FastKind::CondBranch;
-    }
-    if (w & 0x7E00_0000) == 0x3400_0000 {
-        return FastKind::CbzCbnz;
-    }
-    if (w & 0x7E00_0000) == 0x3600_0000 {
-        return FastKind::TbzTbnz;
-    }
-    if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
-        return FastKind::Ret;
-    }
-    if (w & 0xFFDF_FC1F) == 0xD61F_0000 {
-        return FastKind::IndBranch;
-    }
-    if (w & 0xFFE0_001F) == 0xD400_0001 {
-        return FastKind::Svc;
-    }
-    if (w & 0xFFF8_0000) == 0xD508_0000 {
-        return FastKind::Sys;
-    }
-    if (w & 0xFFD0_0000) == 0xD510_0000 {
-        return FastKind::MrsMsr;
-    }
-    if (w & 0xFFFF_F01F) == 0xD503_301F {
-        return FastKind::Barrier;
-    }
-    if (w & 0xBFFF_FC00) == 0x885F_7C00 || (w & 0xBFFF_FC00) == 0x885F_FC00 {
-        return FastKind::Ldxr;
-    }
-    if (w & 0xBFE0_FC00) == 0x8800_7C00 || (w & 0xBFE0_FC00) == 0x8800_FC00 {
-        return FastKind::Stxr;
-    }
-    if (w & 0x3F20_0C00) == 0x3820_0000 || (w & 0x3FA0_7C00) == 0x08A0_7C00 {
-        return FastKind::LseAtomic;
-    }
-    if (w & 0x9F00_0000) == 0x9000_0000 {
-        return FastKind::Adrp;
-    }
-    if (w & 0x0A00_0000) == 0x0800_0000 {
-        return FastKind::LoadStore;
-    }
-    FastKind::Other
-}
 
 /// Fast-path equivalent of `SPIN_STOP` mask matching.
 #[inline]
@@ -201,16 +125,7 @@ mod tests {
     use crate::cs;
 
     #[test]
-    fn fast_classifier_and_lse_encoders_match_capstone() {
-        assert_eq!(classify(0x9400_0001), FastKind::Call);
-        assert_eq!(classify(0xD61F_0000), FastKind::IndBranch); // BR X0
-        assert_eq!(classify(0xD63F_0000), FastKind::IndBranch); // BLR X0
-        assert_ne!(classify(0xD71F_0000), FastKind::IndBranch); // not BR/BLR
-        assert_eq!(classify(0xD65F_03C0), FastKind::Ret);
-        assert_eq!(classify(0xD400_0001), FastKind::Svc);
-        assert_eq!(classify(0xC85F_FC20), FastKind::Ldxr);
-        assert_eq!(classify(0xC803_FC22), FastKind::Stxr);
-
+    fn lse_encoders_match_capstone() {
         let ldaddal = encode_ldaddal(1, 0, 2, true);
         let ins = cs::decode(ldaddal, 0x1000).unwrap();
         assert_eq!(ins.mn(), "ldaddal");
@@ -220,8 +135,6 @@ mod tests {
         assert_eq!(ins.mn(), "swpal");
 
         let casal = encode_casal(1, 0, 2, true);
-        assert_eq!(classify(casal), FastKind::LseAtomic);
-        assert_eq!(classify(encode_casal(1, 0, 2, false)), FastKind::LseAtomic);
         let ins = cs::decode(casal, 0x1000).unwrap();
         assert_eq!(ins.mn(), "casal");
 

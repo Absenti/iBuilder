@@ -13,7 +13,10 @@ pub mod fde;
 pub mod frame;
 pub mod ins;
 pub mod jump_solver;
+#[cfg(test)]
+mod jump_solver_ref;
 pub mod jumps;
+mod katana_wake;
 pub mod layout;
 pub mod matching;
 pub mod output;

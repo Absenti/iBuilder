@@ -229,8 +229,8 @@ pub fn guards(src: &str) -> Vec<String> {
 }
 
 pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, MeshErr> {
-    if reads.contains(&2) || reads.is_empty() {
-        return value("mesh: the kernel reads clip z or nothing");
+    if reads.is_empty() {
+        return value("mesh: the kernel reads nothing");
     }
     let (pulled, info) = match pull_variant(vs_src) {
         Ok(x) => x,
@@ -245,16 +245,25 @@ pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, Mesh
             });
         }
     };
+    let entry_main = info
+        .get("entry")
+        .and_then(|e| e.as_str())
+        .unwrap_or("main0")
+        .to_string();
+    let entry_z = info
+        .get("entry_z")
+        .and_then(|e| e.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_z = reads.contains(&2) && words.contains_key(&2);
+    if raw_z && entry_z.is_none() {
+        return value("mesh: clip z requires main0_z");
+    }
     let mut pulled = pulled.replace(" [[point_size]];", ";");
     let p_count = prims_for(out_bytes(&pulled)?)?;
-    let mut entry_names = vec![
-        info.get("entry")
-            .and_then(|e| e.as_str())
-            .unwrap_or("main0")
-            .to_string(),
-    ];
-    if let Some(z) = info.get("entry_z").and_then(|e| e.as_str()) {
-        entry_names.push(z.to_string());
+    let mut entry_names = vec![entry_main.clone()];
+    if let Some(z) = &entry_z {
+        entry_names.push(z.clone());
     }
     let mut entries: Vec<(String, Vec<String>)> = Vec::new();
     let mut res: Option<Vec<String>> = None;
@@ -422,6 +431,18 @@ pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, Mesh
         "metal::mesh<main0_out, dm_mesh_prim, {}, {p_count}, metal::topology::triangle> dm_m",
         3 * p_count
     );
+    // When the kernel reads clip z (word 2), the GL entry (main0) runs main0_z first so the kernel sees the raw
+    // guest gl_Position.z (as main0_gs captures it) before the GL [-w, w] -> [0, w] depth remap reaches set_vertex.
+    let z_fix = if raw_z {
+        let z_field = &words[&2][4..];
+        let Some(w_full) = words.get(&3) else {
+            return Err(MeshErr::Crash("KeyError: 3".into()));
+        };
+        let w_field = &w_full[4..];
+        format!("\n        dm_o.{z_field} = fma(dm_o.{z_field}, 0.5, dm_o.{w_field} * 0.5);")
+    } else {
+        String::new()
+    };
     for (name, args) in &entries {
         let sfx = format!(
             "{}{}",
@@ -432,10 +453,23 @@ pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, Mesh
                 format!("_p{p_count}")
             }
         );
+        let is_gl = raw_z && *name == entry_main;
+        let (call_name, call_args) = if is_gl {
+            let zn = entry_z.as_deref().unwrap();
+            let za = entries
+                .iter()
+                .find(|(n, _)| n == zn)
+                .map(|(_, a)| a.as_slice())
+                .unwrap();
+            (zn, za)
+        } else {
+            (name.as_str(), args.as_slice())
+        };
+        let fix = if is_gl { z_fix.as_str() } else { "" };
         let body = format!(
-            "\n    threadgroup float dm_rec[{}];\n    uint dm_p0 = dm_tg * {p_count}u, dm_np = min({p_count}u, dm_d.count / 3u - dm_p0);\n    if (dm_t < dm_np * 3u) {{\n        uint dm_i = dm_d.first + dm_p0 * 3u + dm_t;\n        uint dm_ix = dm_d.itype == 0u ? dm_i : dm_d.itype == 1u ? uint(dm_d.ib[dm_i]) : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i]) : ((device const uint*)dm_d.ib)[dm_i];\n        uint dm_vid = dm_ix + uint(dm_d.base_vertex), dm_bv = uint(dm_d.base_vertex), dm_bi = dm_d.base_instance, dm_iid = dm_bi;\n        main0_out dm_o = dm_vs_{name}({});\n        dm_m.set_vertex(dm_t, dm_o);\n        {stores}\n    }}\n    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (dm_t < dm_np) {{\n        uint dm_mask = 0u;\n        dm_g::dm_gs({}, dm_rec, dm_p0 * {}u, dm_mask);\n        dm_m.set_index(dm_t * 3u, dm_t * 3u); dm_m.set_index(dm_t * 3u + 1u, dm_t * 3u + 1u); dm_m.set_index(dm_t * 3u + 2u, dm_t * 3u + 2u);\n        dm_m.set_primitive(dm_t, dm_mesh_prim{{(dm_mask & 1u) == 0u}});\n    }}\n}}",
+            "\n    threadgroup float dm_rec[{}];\n    uint dm_p0 = dm_tg * {p_count}u, dm_np = min({p_count}u, dm_d.count / 3u - dm_p0);\n    if (dm_t < dm_np * 3u) {{\n        uint dm_i = dm_d.first + dm_p0 * 3u + dm_t;\n        uint dm_ix = dm_d.itype == 0u ? dm_i : dm_d.itype == 1u ? uint(dm_d.ib[dm_i]) : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i]) : ((device const uint*)dm_d.ib)[dm_i];\n        uint dm_vid = dm_ix + uint(dm_d.base_vertex), dm_bv = uint(dm_d.base_vertex), dm_bi = dm_d.base_instance, dm_iid = dm_bi;\n        main0_out dm_o = dm_vs_{call_name}({});\n        {stores}{fix}\n        dm_m.set_vertex(dm_t, dm_o);\n    }}\n    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (dm_t < dm_np) {{\n        uint dm_mask = 0u;\n        dm_g::dm_gs({}, dm_rec, dm_p0 * {}u, dm_mask);\n        dm_m.set_index(dm_t * 3u, dm_t * 3u); dm_m.set_index(dm_t * 3u + 1u, dm_t * 3u + 1u); dm_m.set_index(dm_t * 3u + 2u, dm_t * 3u + 2u);\n        dm_m.set_primitive(dm_t, dm_mesh_prim{{(dm_mask & 1u) == 0u}});\n    }}\n}}",
             3 * p_count * n,
-            args.join(", "),
+            call_args.join(", "),
             gargs.join(", "),
             3 * n
         );
@@ -450,4 +484,104 @@ pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, Mesh
         out.push(format!("[[mesh]] void dm_mesh_run{sfx}({head}, constant dm_mesh_rec* dm_run [[buffer({DRAW_SLOT})]],\n    uint dm_t [[thread_index_in_threadgroup]], uint dm_tgr [[threadgroup_position_in_grid]], uint dm_sg [[thread_index_in_simdgroup]])\n{{\n    uint dm_lo = 0u, dm_hi = dm_run[0].n - 1u;   // the draw this threadgroup belongs to: the first whose group_end is past it\n    while (dm_lo < dm_hi) {{ uint dm_mid = (dm_lo + dm_hi) / 2u; if (dm_run[dm_mid].group_end <= dm_tgr) dm_lo = dm_mid + 1u; else dm_hi = dm_mid; }}\n    constant dm_mesh_rec& dm_r = dm_run[dm_lo];\n    uint dm_tg = dm_tgr - (dm_lo ? dm_run[dm_lo - 1u].group_end : 0u);\n    constant dm_mesh_draw& dm_d = dm_r.d;\n    constant dm_g::spvDescriptorSetBuffer0& dm_gset = *(constant dm_g::spvDescriptorSetBuffer0*)dm_r.slot[{GS_SLOT}];{takes}{body}"));
     }
     Ok(out.join("\n") + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MESH_VS: &str = r#"#include <metal_stdlib>
+using namespace metal;
+struct main0_out
+{
+    float4 m_1 [[user(locn5)]];
+    float4 gl_Position [[position]];
+};
+struct main0_in
+{
+    float4 m_0 [[attribute(0)]];
+};
+struct spvDescriptorSetBuffer0
+{
+    constant uint* c0 [[id(0)]];
+};
+vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    main0_out out = {};
+    out.m_1 = in.m_0;
+    out.gl_Position = in.m_0;
+    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);
+    return out;
+}
+vertex main0_out main0_z(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    main0_out out = {};
+    out.m_1 = in.m_0;
+    out.gl_Position = in.m_0;
+    return out;
+}
+"#;
+
+    const LEAN_GS: &str = r#"#include <metal_stdlib>
+using namespace metal;
+struct _v { float _m0[1]; };
+struct _g { uint _m0[1]; };
+struct spvDescriptorSetBuffer0
+{
+    const device _v* vertex_output [[id(0)]];
+    device _g* geometry_vb_output [[id(1)]];
+    constant uint* trb_data [[id(2)]];
+};
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _0 = gl_GlobalInvocationID.x;
+    uint _1 = spvDescriptorSet0.trb_data[_0 * 3u];
+    float _2 = (*spvDescriptorSet0.vertex_output)._m0[_1];
+    uint _3 = _2 > 0.0 ? 1u : 0u;
+    (*spvDescriptorSet0.geometry_vb_output)._m0[_0] = _3;
+}
+"#;
+
+    #[test]
+    fn compose_clip_z_captures_raw_z_before_gl_remap() {
+        let src = compose(MESH_VS, LEAN_GS, &[2]).expect("clip z must compose");
+        for gl_name in ["dm_mesh", "dm_mesh_run"] {
+            let pat = format!("[[mesh]] void {gl_name}(");
+            let start = src.find(&pat).expect(gl_name);
+            let body = &src[start..src[start..].find("\n}\n").unwrap() + start];
+            assert!(
+                body.contains("main0_out dm_o = dm_vs_main0_z("),
+                "{gl_name}"
+            );
+            let store_at = body
+                .find("dm_rec[dm_t * 1u + 0u] = as_type<float>(dm_o.gl_Position.z);")
+                .expect("store");
+            let fma_at = body
+                .find(
+                    "dm_o.gl_Position.z = fma(dm_o.gl_Position.z, 0.5, dm_o.gl_Position.w * 0.5);",
+                )
+                .expect("fma");
+            let set_at = body
+                .find("dm_m.set_vertex(dm_t, dm_o);")
+                .expect("set_vertex");
+            assert!(store_at < fma_at && fma_at < set_at, "{gl_name}");
+        }
+        for z_name in ["dm_mesh_z", "dm_mesh_run_z"] {
+            let pat = format!("[[mesh]] void {z_name}(");
+            let start = src.find(&pat).expect(z_name);
+            let body = &src[start..src[start..].find("\n}\n").unwrap() + start];
+            assert!(body.contains("main0_out dm_o = dm_vs_main0_z("), "{z_name}");
+            assert!(body.contains("dm_rec[dm_t * 1u + 0u] = as_type<float>(dm_o.gl_Position.z);"));
+            assert!(!body.contains("fma(dm_o.gl_Position.z"));
+        }
+        assert_eq!(
+            compose(MESH_VS, LEAN_GS, &[]),
+            Err(MeshErr::Value("mesh: the kernel reads nothing".into()))
+        );
+        let no_z = &MESH_VS[..MESH_VS.find("vertex main0_out main0_z(").unwrap()];
+        assert_eq!(
+            compose(no_z, LEAN_GS, &[2]),
+            Err(MeshErr::Value("mesh: clip z requires main0_z".into()))
+        );
+    }
 }

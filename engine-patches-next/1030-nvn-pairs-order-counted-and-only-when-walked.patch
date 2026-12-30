@@ -1,0 +1,123 @@
+# 1030-nvn-pairs-order-counted-and-only-when-walked
+#
+# Ours. Point C2-11-1.
+#
+# Defect. At each start of a very large game the prepare step read and sorted every shader pair, saw that there were too many for the first frame, and threw the order away; the walk behind the
+# frame sorted them again. The sort looked both vertex shaders up in a dictionary at each comparison: 0.6 to 0.7 s for Dragon's Dogma 2's 203,135 pairs on an M1 Pro, twice, at every start
+# (its archive never holds them all, so the stamp that ends this never comes).
+#
+# Change. pre_order counts the pairs of each vertex shader once, sorts the shaders, then lays the pairs out in list order: the same permutation, which prebuild_at.tsv's position depends on.
+# It is called by the walks that take the pairs (pre_pairs_run, pre_behind_start), no longer by pre_pairs_load.
+#
+# Test: t_pso_behind, part 1b (2 of its 5 checks fail without this: the time, and the order made for a list that is only counted).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -24896,16 +24896,25 @@ static int compile_tasks(void) {
+ // (pre_later_take). So each shader's pairs follow one another from the start, the longest run first, within few flush periods. Ocarina of Time's tool prebuild on an M4 Pro (34,649
+ // pairs, 14 workers, a cold archive): 493-496 s and 8.5 GB of archive, against 644-664 s and 9.2 GB in list order without fn_claim (which crashed 1 run of 6 there), and 707-713 s
+ // and 10 GB with the pairs spread across the list (each period then had nearly every shader, and wrote its own copy of each)
++// Counted, then only the shaders are sorted: a sort of the pairs looked both shaders up at each comparison (0.7 s for Dragon's Dogma 2's 203,135 pairs on an M1 Pro, 0.08 so)
+ static NSArray<NSNumber *> *pre_order(NSArray<NSArray<NSString *> *> *pairs) {
+-    NSMutableDictionary<NSString *, NSNumber *> *c = [NSMutableDictionary dictionary];
+-    for (NSArray<NSString *> *p in pairs) c[p[0]] = @(c[p[0]].intValue + 1);
+-    NSMutableArray<NSNumber *> *ord = [NSMutableArray arrayWithCapacity:pairs.count];
+-    for (NSUInteger i = 0; i < pairs.count; i++) [ord addObject:@(i)];
+-    [ord sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {   // stable: list order within a shader
+-        NSString *va = pairs[a.unsignedIntegerValue][0], *vb = pairs[b.unsignedIntegerValue][0]; int na = c[va].intValue, nb = c[vb].intValue;
+-        return na != nb ? (na > nb ? NSOrderedAscending : NSOrderedDescending) : [va compare:vb];
+-    }];
+-    return ord;
++    NSUInteger n = pairs.count; if (!n) return @[];
++    NSMutableDictionary<NSString *, NSNumber *> *ix = [NSMutableDictionary dictionary]; NSMutableArray<NSString *> *keys = [NSMutableArray array];
++    uint32_t *g = malloc(n * sizeof *g), *cnt = calloc(n, sizeof *cnt), *by = malloc(n * sizeof *by), *at = malloc(n * sizeof *at), *out = malloc(n * sizeof *out);   // g: a pair's shader; cnt, at: a shader's pairs, where they begin
++    if (!g || !cnt || !by || !at || !out) abort();
++    for (NSUInteger i = 0; i < n; i++) {
++        NSString *k = pairs[i][0]; NSNumber *x = ix[k]; if (!x) { x = @(keys.count); ix[k] = x; [keys addObject:k]; }
++        g[i] = x.unsignedIntValue; cnt[g[i]]++;
++    }
++    uint32_t m = (uint32_t)keys.count, off = 0; for (uint32_t j = 0; j < m; j++) by[j] = j;
++    qsort_b(by, m, sizeof *by, ^int(const void *a, const void *b) {
++        uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; int c = cnt[x] == cnt[y] ? (int)[keys[x] compare:keys[y]] : cnt[x] > cnt[y] ? -1 : 1;
++        return c ?: (x > y) - (x < y);
++    });
++    for (uint32_t j = 0; j < m; j++) { at[by[j]] = off; off += cnt[by[j]]; }
++    for (NSUInteger i = 0; i < n; i++) out[at[g[i]]++] = (uint32_t)i;   // list order within a shader
++    NSMutableArray<NSNumber *> *ord = [NSMutableArray arrayWithCapacity:n]; for (NSUInteger i = 0; i < n; i++) [ord addObject:@(out[i])];
++    free(g); free(cnt); free(by); free(at); free(out); return ord;
+ }
+ // 0995: how far the prebuild got (pso_archive/prebuild_at.tsv), so a start goes on where the last one stopped. What it belongs to: the stamp's pair lists, chain and depth mode, the order the
+ // pairs are taken in, the system build and the GPU (a pair whose base failed is tried again on another system build, and an archive opens on neither). next: the pairs before it, in
+@@ -24935,7 +24944,7 @@ static void pre_at_save(NSString *want, int next) {   // a .tmp renamed over the
+     NSString *tmp = [pre_at_path() stringByAppendingString:@".tmp"];
+     if ([t writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) rename(tmp.fileSystemRepresentation, pre_at_path().fileSystemRepresentation);
+ }
+-// The pairs of one prebuild: from: where it goes on; done: per rank (the pair's place in ord), set once the pair is built, found or left to the draws
++// The pairs of one prebuild: ord: their order, made by the walk that takes them (pre_pairs_run, pre_behind_start); from: where it goes on; done: per rank (the pair's place in ord), set once the pair is built, found or left to the draws
+ @interface PrePairs : NSObject { @public NSArray<NSArray<NSString *> *> *pairs; NSArray<NSNumber *> *ord; NSString *want, *stamp, *failp, *files; int n, from, zero; uint64_t t0, disc0; _Atomic uint8_t *done; } @end
+ @implementation PrePairs
+ - (void)dealloc { free(done); }
+@@ -24984,7 +24993,7 @@ static void pre_fails_save(PrePairs *P) {   // the pairs that failed, on an earl
+     // done, unless its failures were found on another system build: then they are tried again (the rest are taken from the archive)
+     if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 2); arch_sweep(); return nil; }
+     PrePairs *P = [PrePairs new]; NSString *nolib = nil; g_pre_walks++;
+-    P->pairs = pairs; P->ord = pre_order(pairs); P->want = want; P->stamp = stamp; P->failp = failp; P->n = (int)pairs.count; P->zero = zero; P->t0 = bp_now(); P->disc0 = atomic_load(&g_arch_discarded);
++    P->pairs = pairs; P->want = want; P->stamp = stamp; P->failp = failp; P->n = (int)pairs.count; P->zero = zero; P->t0 = bp_now(); P->disc0 = atomic_load(&g_arch_discarded);
+     P->from = MIN(other ? 0 : pre_at_load(want, &nolib), P->n); g_pre_nolib = 0; g_pre_nolib_file = P->from ? nolib : nil;
+     P->files = [NSString stringWithFormat:@"%@%@%@", pp, txt2 ? @" and " : @"", txt2 ? pp2 : @""];
+     if (!(P->done = calloc((size_t)P->n, sizeof *P->done))) abort();
+@@ -25035,6 +25044,7 @@ static int pre_full(void) {
+     int f = full; os_unfair_lock_unlock(&lock); return f;
+ }
+ static void pre_pairs_run(PrePairs *P, int threads, int wait, dispatch_qos_class_t qos) {
++    P->ord = pre_order(P->pairs);
+     int n = P->n, zero = P->zero, done0 = g_pre_done; uint64_t t0 = P->t0; NSArray<NSArray<NSString *> *> *pairs = P->pairs; NSArray<NSNumber *> *ord = P->ord;
+     MLOG("pipeline prebuild: %d shader pairs of %s, %d workers (%s)", n - P->from, P->files.UTF8String, threads, wait ? "tool" : prepare_on() ? "prepare step, before the first frame" : "background");
+     void (^pre_done)(int) = ^(int rank) {
+@@ -27971,6 +27981,7 @@ static void pre_behind_start(void) {
+         while (atomic_load(&g_pre_running) && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // a last compile of the prepare step
+         if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown)) return;
+         PrePairs *P = pre_pairs_load(); if (!P) return;
++        P->ord = pre_order(P->pairs);
+         int done0 = g_pre_done; WarmTailRun *r = [WarmTailRun new]; PreBehind *b = [PreBehind new];
+         r->low_lock = OS_UNFAIR_LOCK_INIT; r->helpers = dispatch_group_create();
+         b->P = P; b->r = r; b->back = [NSMutableArray array]; b->later = [NSMutableArray array]; b->src = [NSMutableSet set]; b->low = b->saved = b->cand = P->from; b->cand_h = atomic_load(&g_arch_handed); b->saved_ns = b->said_ns = bp_now(); int bad_h = 0; b->hot_ok = dm_env_flag("DM_PSO_TAIL_HOT", 0, &bad_h);
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+--- a/dm/gfx/tests/t_pso_behind.m
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -13,6 +13,7 @@
+ //  - a vertex shader another capture keeps: the pairs of the others are built, its own wait behind them, and the walk ends if it never comes free;
+ //  - an archive that is not this shader chain's (another's name, or none) is emptied by the first start and kept by the next, also where chain.tsv cannot be written; this chain's is left whole;
+ //  - a game that never stops asking: one of its compiles waits for one write, never for two;
++//  - the pairs' order (pre_order) is the one a sort of every pair gave, and it is made only by the walk that takes them (1030);
+ //  - DM_PSO_PREPARE_TAIL=0 / user: none is built beside the game; DM_PSO_PREBUILD=0: nothing at all, and a prebuild under way keeps its files; DM_PSO_PREBUILD_HEAD=all: all before the frame.
+ // With the host-level patches (HOST_SRC_TEARDOWN) the pulling libraries are Metal source, and the walk keeps few of those it compiled.
+ // Built against the engine before 0995 (no PRE_ORDER_ID there), the first part runs alone and fails
+@@ -145,6 +146,12 @@ static void restart(int fresh) {
+     NvShader *vs = [NvShader new], *fs = [NvShader new]; strcpy(vs->key, [vkey(v) stringByAppendingString:@"_b"].UTF8String); strcpy(fs->key, [fkey(f) stringByAppendingString:@"_b"].UTF8String); fs->stage = 1;
+     pso_key k = {0}; k.cfmt[0] = MTLPixelFormatRGBA8Unorm; k.samples = 1; k.chmask = 15; pso_skey sk; char hex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex); return [NSString stringWithFormat:@"R\t%s\n", hex];
+ }
++static NSArray<NSNumber *> *pairs_sorted(NSArray<NSArray<NSString *> *> *pairs) {   // pre_order as it was: every pair, by the number of pairs of its vertex shader, then by its key
++    NSMutableDictionary<NSString *, NSNumber *> *c = [NSMutableDictionary dictionary]; for (NSArray<NSString *> *p in pairs) c[p[0]] = @(c[p[0]].intValue + 1);
++    NSMutableArray<NSNumber *> *ord = [NSMutableArray array]; for (NSUInteger i = 0; i < pairs.count; i++) [ord addObject:@(i)];
++    [ord sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { NSString *va = pairs[a.unsignedIntegerValue][0], *vb = pairs[b.unsignedIntegerValue][0]; int na = c[va].intValue, nb = c[vb].intValue; return na != nb ? (na > nb ? NSOrderedAscending : NSOrderedDescending) : [va compare:vb]; }];
++    return ord;
++}
+ static double boot(void) { uint64_t t0 = bp_now(); pso4_init(); warm_start(); return (bp_now() - t0) / 1e9; }
+ 
+ int main(void) { uint64_t began = bp_now(); @autoreleasepool {
+@@ -195,6 +202,13 @@ static void restart(int fresh) {
+     EXPECT_TRUE("many: the same draw's lookup finds it in this session", arch_lookup(d0, 0, NULL) != nil);
+     restart(0); t = boot(); (void)idle(10); EXPECT("many: the next start builds none", 0, atomic_load(&g_caps)); EXPECT_NOLOG("many: nor walks the pairs", log_since(), "behind the game");
+ 
++    // ---- 1b. the order of a long list, and a list that is only counted is not sorted
++    {   NSMutableArray *l = [NSMutableArray array]; uint32_t r = 1; for (int i = 0; i < 60000; i++) { r = r * 1664525 + 1013904223; [l addObject:@[vkey((int)(r >> 8) % 12000), fkey(i)]]; }
++        uint64_t a = bp_now(); NSArray *was = pairs_sorted(l); uint64_t b = bp_now(), best = UINT64_MAX; NSArray *now = nil; for (int i = 0; i < 3; i++) { uint64_t c = bp_now(); now = pre_order(l); best = MIN(best, bp_now() - c); }
++        printf("-- the order of 60,000 pairs of 12,000 vertex shaders: %.0f ms, %.0f ms with every pair sorted\n", best / 1e6, (b - a) / 1e6); EXPECT_TRUE("order: the same as before", [now isEqualToArray:was]); EXPECT_TRUE("order: a third of the time at most", best * 3 < b - a);
++        EXPECT("order: of nothing", 0, pre_order(@[]).count); EXPECT_TRUE("order: of one", [pre_order(@[l[0]]) isEqualToArray:@[@0]]);
++        restart(1); pso4_init(); PrePairs *P = pre_pairs_load(); EXPECT_TRUE("order: not made where the pairs are only counted", P && P->n == NP && !P->ord); g_pre_running = 0; }
++
+     // ---- 2. a write beside the game: not while it compiles, and it holds none of those compiles; the workers that build ahead stop for it
+     restart(1); atomic_store(&g_slow, 1000); (void)boot(); __block _Atomic int stop = 0; __block _Atomic int games = 0; __block _Atomic uint64_t worst = 0; dispatch_group_t gg = dispatch_group_create();
+     dispatch_group_async(gg, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ while (!atomic_load(&stop)) { uint64_t a = bp_now(); plain_compile_begin(); uint64_t w = bp_now() - a; if (w > atomic_load(&worst)) atomic_store(&worst, w); usleep(4000); plain_compile_end(); atomic_fetch_add(&games, 1); usleep(4000); } });

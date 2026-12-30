@@ -132,7 +132,7 @@ pub fn parse_int_auto(s: &str) -> Result<i128, String> {
     } else if let Some(r) = lower.strip_prefix("0b") {
         (2, r.to_string())
     } else {
-        (10, lower.clone())
+        (10, lower)
     };
     if digits.is_empty()
         || digits.starts_with('_')

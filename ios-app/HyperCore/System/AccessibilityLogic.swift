@@ -2,14 +2,10 @@ import Foundation
 
 /// Pure accessibility logic (Point 9):
 /// - VoiceOver description builders for SwiftUI screens (Library, Build, Game Sheet, Settings).
-/// - One-handed mode and hold-to-toggle state machine for physical gamepads (`GCController`) and the app layer.
-/// - Explicit boundary: touch-screen button layout/remapping during gameplay is drawn by the prebuilt host
-///   (`dm_front_pad_*`), so one-handed / hold-to-toggle on the touch pad requires host support.
+/// - One-handed mode and hold-to-toggle for physical gamepads (`GCController`): in the in-game menu (the app reads the controller) and in the game (the engine does, `engineEnv`).
+/// - Explicit boundary: the touch pad is drawn and read by the host (`dm_front_pad_*`), so neither applies to it.
 enum AccessibilityLogic {
     static let settingsKey = "accessibility_prefs_v1"
-
-    /// Honest boundary shown in the Settings UI and tests.
-    static let hostTouchPadBoundary = "Le jeu à une main et l'appui maintenu en interrupteur fonctionnent sur les manettes physiques et les menus de l'app. Sur la manette tactile dessinée par le moteur (dm_front_pad_*), ils dépendent du moteur."
 
     enum OneHandedMode: String, CaseIterable, Codable, Identifiable {
         case off = "off"
@@ -68,60 +64,14 @@ enum AccessibilityLogic {
         }
     }
 
-    /// Stateful hold-to-toggle processor for physical controllers and app actions:
-    /// when a button is enabled in `configured`, each rising edge (false -> true) flips its logical latched state.
-    struct HoldToToggleState: Equatable {
-        private var latched: Set<PhysicalButton> = []
-        private var lastPhysical: Set<PhysicalButton> = []
-
-        mutating func update(
-            button: PhysicalButton,
-            physicalPressed: Bool,
-            configured: Set<PhysicalButton>
-        ) -> Bool {
-            guard configured.contains(button) else {
-                latched.remove(button)
-                if physicalPressed { lastPhysical.insert(button) } else { lastPhysical.remove(button) }
-                return physicalPressed
-            }
-            let wasPressed = lastPhysical.contains(button)
-            if physicalPressed && !wasPressed {
-                if latched.contains(button) {
-                    latched.remove(button)
-                } else {
-                    latched.insert(button)
-                }
-            }
-            if physicalPressed {
-                lastPhysical.insert(button)
-            } else {
-                lastPhysical.remove(button)
-            }
-            return latched.contains(button)
-        }
-
-        func isActive(_ button: PhysicalButton) -> Bool {
-            latched.contains(button)
-        }
-
-        mutating func reset() {
-            latched.removeAll()
-            lastPhysical.removeAll()
-        }
-    }
-
-    // MARK: - VoiceOver Helpers
-
-    static func libraryGameAccessibilityLabel(name: String, status: String, detail: String? = nil) -> String {
-        if let detail, !detail.isEmpty {
-            return "\(name), \(status), \(detail)"
-        }
-        return "\(name), \(status)"
-    }
-
-    static func buildProgressAccessibilityValue(fraction: Double, stageText: String) -> String {
-        let pct = max(0, min(100, Int((fraction * 100).rounded())))
-        if stageText.isEmpty { return "\(pct) %" }
-        return "\(pct) %, \(stageText)"
+    /// What the engine is told of them at a game's launch: its controllers send the game what these choices say.  The names are the engine's (`L`, `ZL`); a button the one-hand mode moves is
+    /// named by what it sends, which is what the engine sees when it keeps a press.  Empty: nothing chosen.
+    static func engineEnv(_ prefs: Prefs) -> [(String, String)] {
+        var env: [(String, String)] = []
+        if prefs.oneHandedMode != .off { env.append(("DM_PAD_ONE_HAND", prefs.oneHandedMode.rawValue)) }
+        let names: [PhysicalButton: String] = [.l1: "L", .r1: "R", .l2: "ZL", .r2: "ZR"]
+        let kept = Set(prefs.holdToToggle.map { remapPhysicalButton($0, mode: prefs.oneHandedMode) }).map { names[$0] ?? $0.rawValue }.sorted()
+        if !kept.isEmpty { env.append(("DM_PAD_HOLD_TOGGLE", kept.joined(separator: ","))) }
+        return env
     }
 }

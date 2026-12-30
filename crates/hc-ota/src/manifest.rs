@@ -1,13 +1,6 @@
-//! Le manifeste signé: ce que le pack *dit* contenir, et les seules règles qui décident si un
-//! chemin peut être écrit sur le disque.
-//!
-//! Le manifeste est du JSON, sérialisé de façon déterministe (ordre des champs du `struct`,
-//! `profiles` dans l'ordre de l'index) pour que deux packs des mêmes octets et de la même clé
-//! soient identiques à l'octet près. Il est signé **tel quel**: [`crate::verify`] vérifie la
-//! signature sur les octets bruts avant de désérialiser, donc un JSON hostile n'est jamais
-//! interprété avant d'être authentifié.
-//!
-//! # Forme
+//! Le manifeste signé: ce que le pack *dit* contenir, et les seules règles qui décident si un chemin
+//! peut être écrit sur le disque. Le JSON est sérialisé de façon déterministe: deux packs des mêmes
+//! octets et de la même clé sont identiques.
 //!
 //! ```json
 //! {
@@ -23,15 +16,12 @@
 //! ```
 //!
 //! Le `version` du manifeste est la révision du pack, la seule comparée à l'installation; celui d'un
-//! profil est la version du JEU que son premier rang `build` nomme (`v0` pour un jeu jamais mis à
-//! jour, `v65536`...), et `display_version` sa forme lisible: tous deux pour l'affichage.
+//! profil est la version du JEU que son premier rang `build` nomme, et `display_version` sa forme
+//! lisible: tous deux pour l'affichage.
 //!
-//! # Chemins
-//!
-//! Un profil ne peut être que `<TitleID>/game.tsv`, `TitleID` = 16 chiffres hexadécimaux
-//! majuscules — la disposition de `Documents/games/<TitleID>/game.tsv` que l'app attend. Tout
-//! le reste (`..`, chemin absolu, `\`, NUL, sous-dossier en plus, autre nom de fichier) est
-//! refusé par [`Manifest::validate`], et [`crate::install`] la rappelle avant d'écrire.
+//! Un profil ne peut être que `<TitleID>/game.tsv`, `TitleID` = 16 chiffres hexadécimaux majuscules.
+//! Tout le reste (`..`, chemin absolu, `\`, NUL, sous-dossier en plus, autre nom de fichier) est
+//! refusé par [`Manifest::validate`], que [`crate::install`] rappelle avant d'écrire.
 
 use serde::{Deserialize, Serialize};
 
@@ -81,12 +71,6 @@ impl ProfileEntry {
             sha256: hex_lower(&sha256(&bytes)),
             bytes,
         }
-    }
-
-    /// Le `TitleID` du chemin, si le chemin est de la forme acceptée.
-    pub fn path_title_id(&self) -> Option<&str> {
-        let (id, file) = split_profile_path(&self.path)?;
-        (file == PROFILE_FILE).then_some(id)
     }
 }
 

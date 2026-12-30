@@ -15,6 +15,7 @@ import dmsh_rewrite as rw, dmsh_entry as en, dmsh_wide, dmsh_atomic, dmsh_reflec
 import dmsh_tess, dmsh_meshstage as dms, dmsh_mesh  # noqa: E402  (round 3: tools/tessmesh/)
 import dmsh_metalwa  # noqa: E402  (nxnative 34a7b06)
 import dmsh_fetch  # noqa: E402  (nxnative 2b67b381: _screen_uv_vars)
+import dmsh_pvm  # noqa: E402  (nxnative a659a750)
 import zlib as _z
 
 def _extract(names):   # functions / constants of dmsh_build.py by name, executed alone (the module itself runs a whole build at import)
@@ -74,7 +75,8 @@ def head_rewrites(msl, stage, read_only, mode, local, mesh_kind):
     blend0 = 0
     if stage == 'ps': src, blend0 = rw.blend_zero(src)
     if stage == 'ps': src = rw.discard_outputs(src)[0]   # 2b67b381: after blend_zero (dmsh_build.py l.940)
-    if stage == 'ps' and hasattr(rw, 'discard_unify'): src = rw.discard_unify(src)[0]   # 100a5f2: after discard_outputs (dmsh_build.py l.958)
+    if stage == 'ps' and hasattr(rw, 'discard_unify'): src = rw.discard_unify(src)[0]   # 100a5f2 + 3348825dc: after discard_outputs (dmsh_build.py l.998)
+    if stage == 'ps' and hasattr(rw, 'discard_late'): src = rw.discard_late(src)[0]   # b8b5b5f32: after discard_unify (dmsh_build.py l.999)
     if stage not in ('vs', 'ds'): src = dmsh_metalwa.apply(src)[0]   # Metal compiler workarounds (34a7b06), before mesh wrapping and the compute tail
     first, spill, loop_sites = [], 0, []
     if not mesh_kind and stage == 'cs':
@@ -187,7 +189,13 @@ STEPS = {
     'screen_uv': lambda m, a: ('', {'vars': sorted(dmsh_fetch._screen_uv_vars(m))}),
     # nxnative 100a5f2: discard_unify (the discards unified in the meta), sparse_storage_inline (args `stage`)
     'discard_unify': lambda m, a: (lambda r: (r[0], {'n': r[1]}))(rw.discard_unify(m)),
+    'discard_late': lambda m, a: (lambda r: (r[0], {'n': r[1]}))(rw.discard_late(m)),
     'sparse_storage_inline': lambda m, a: (rw.sparse_storage_inline(m, a.get('stage', 'cs')), {}),
+    # nxnative a659a750: per-vertex attributes before Apple10
+    'per_vertex_prim': lambda m, a: (lambda r: (r[0] or '', {'none': r[0] is None, 'locs': r[1]}))(rw.per_vertex_prim(m)),
+    'pvm_select': lambda m, a: ('', {'locs': dmsh_pvm.select_locs(m, a['game'], a.get('pair'))}),
+    'pvm_mesh': lambda m, a: (lambda r: (r[0] or '', {'info': r[1] if r[0] else None, 'why': None if r[0] else r[1]}))(dmsh_pvm.mesh_variant(m, a['game'], a.get('pair'))),
+    'pvm_variant': lambda m, a: (lambda r: (r[0] or '', {'info': r[1] if r[0] else None, 'why': None if r[0] else r[1]}))(dmsh_pvm.variant(m, a['locs'])),
 }
 
 # ---- round 3 (tools/tessmesh/): tessellation, task / mesh shaders, passthrough geometry -----------------------------------------------------------------------------

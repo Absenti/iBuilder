@@ -25,11 +25,8 @@ enum DLCStore {
         guard !id.isEmpty else { return [] }
         let aocDir = Engine.gameDir(id).appendingPathComponent("aoc")
         let items = (try? FileManager.default.contentsOfDirectory(at: aocDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return items.filter { u in
-            u.pathExtension.lowercased() == "img"
-                && !u.deletingPathExtension().lastPathComponent.isEmpty
-                && u.deletingPathExtension().lastPathComponent.allSatisfy(\.isNumber)
-        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        return items.filter { isImageName($0.lastPathComponent) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     /// The player's own images (« Dossier DLC (.img)… »), kept apart from `aoc/`: a build prunes from `aoc/` every image that no attached container makes, then stages these
@@ -149,33 +146,36 @@ enum DLCStore {
         FileManager.default.fileExists(atPath: listURL(id).path)
     }
 
-    /// The entries `discoveredFiles` looks through: `dir` (and `Engine.importsDir` when using default `Engine.gamesDir`), in that order.  Listed once
-    /// by a caller that asks for many games (`Shelf.items`, at every render).
-    static func listing(in dir: URL = Engine.gamesDir) -> [URL] {
-        let dirs = dir == Engine.gamesDir ? [Engine.gamesDir, Engine.importsDir] : [dir]
-        return dirs.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] }
+    /// A DLC file that lies where the build looks for one, and the game it belongs to.
+    typealias Lying = (file: URL, application: String)
+
+    /// The DLC files of the folders an update is looked for in (`SourceStore.localFileDirs`), by the `[ID]` of their name, else by what they hold: the Library
+    /// counts those too.  Listed once by a caller that asks for many games (`Shelf.items`, at every render).
+    static func listing() -> [Lying] {
+        SourceStore.localFileDirs
+            .flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] }
+            .compactMap { u in
+                // `nsp_dlc=` separates its files with "|": such a name would be cut in two and stop the build
+                guard ["nsp", "xci", "nsz", "xcz"].contains(u.pathExtension.lowercased()), !u.lastPathComponent.contains("|") else { return nil }
+                var kind = ContentKind.of(titleId: FolderScan.titleId(in: u.lastPathComponent))
+                if kind == .base { kind = LibraryStore.contentKind(of: u) }
+                guard case .dlc(let of) = kind else { return nil }
+                return (u, of)
+            }
     }
 
-    /// The files of `dir` (and `Engine.importsDir` when using default `Engine.gamesDir`) whose filename's `[ID]` says they are DLCs of `id` (`.nsp`/`.xci`/`.nsz`/`.xcz`), sorted by name.
-    /// `listing`: those folders' entries already listed (`listing(in:)`).
-    static func discoveredFiles(for id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [URL] {
+    /// The files of `listing` that are DLCs of `id`, sorted by name.
+    static func discoveredFiles(for id: String, listing: [Lying]? = nil) -> [URL] {
         guard !id.isEmpty else { return [] }
         var seen = Set<String>()
-        var found: [URL] = []
-        for u in listing ?? Self.listing(in: dir) where ["nsp", "xci", "nsz", "xcz"].contains(u.pathExtension.lowercased()) {
-            // `nsp_dlc=` separates its files with "|": such a name would be cut in two and stop the build
-            guard !u.lastPathComponent.contains("|"), let tid = FolderScan.titleId(in: u.lastPathComponent),
-                  case .dlc(let of) = ContentKind.of(titleId: tid),
-                  matches(application: of, game: id) else { continue }
-            if seen.insert(u.lastPathComponent.lowercased()).inserted {
-                found.append(u)
-            }
-        }
-        return found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+        return (listing ?? Self.listing())
+            .filter { matches(application: $0.application, game: id) && seen.insert($0.file.lastPathComponent.lowercased()).inserted }
+            .map(\.file)
+            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
     }
 
-    private static func discoveredEntries(for id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [DLCListLogic.DiscoveredFile] {
-        discoveredFiles(for: id, in: dir, listing: listing).map { url in
+    private static func discoveredEntries(for id: String, listing: [Lying]? = nil) -> [DLCListLogic.DiscoveredFile] {
+        discoveredFiles(for: id, listing: listing).map { url in
             let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             return DLCListLogic.DiscoveredFile(storedPath: stored(path: url), modifiedAt: mod)
         }
@@ -189,20 +189,25 @@ enum DLCStore {
     }
 
     /// Stored paths for `id`: merges `dlc.list` with newly arrived DLCs in `dir` that were not manually removed.
-    static func effectiveStored(_ id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [String] {
+    static func effectiveStored(_ id: String, listing: [Lying]? = nil) -> [String] {
         let (text, mod) = readListWithMtime(id)
-        return DLCListLogic.effectiveStored(listText: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, in: dir, listing: listing))
+        return DLCListLogic.effectiveStored(listText: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, listing: listing))
+    }
+
+    /// The names the player took out with « Retirer ».
+    static func removedNames(_ id: String) -> [String] {
+        DLCListLogic.parse(readListWithMtime(id).text ?? "").removed.map { ($0 as NSString).lastPathComponent }
     }
 
     /// The files of the list that are still there, as absolute paths.
-    static func files(_ id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [URL] {
-        effectiveStored(id, in: dir, listing: listing).map(url(forStored:)).filter { FileManager.default.fileExists(atPath: $0.path) }
+    static func files(_ id: String, listing: [Lying]? = nil) -> [URL] {
+        effectiveStored(id, listing: listing).map(url(forStored:)).filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// What the chain's config key `nsp_dlc` says: the files, `|`-separated (`ibuilder_pipeline::config::NSP_DLC_SEP`); empty for none.
-    static func configValue(for id: String?, extra: [URL] = [], in dir: URL = Engine.gamesDir) -> String {
+    static func configValue(for id: String?, extra: [URL] = []) -> String {
         var all: [URL] = []
-        if let id, !id.isEmpty { all.append(contentsOf: files(id, in: dir)) }
+        if let id, !id.isEmpty { all.append(contentsOf: files(id)) }
         all.append(contentsOf: extra)
         var seen = Set<String>()
         var out: [String] = []
@@ -225,20 +230,20 @@ enum DLCStore {
 
     /// Explicit user addition (Files, `DLCSheet`, or explicit NAS choice): attaches `file` and clears any manual removal for it.
     @discardableResult
-    static func add(_ id: String, file: URL, in dir: URL = Engine.gamesDir) -> Bool {
+    static func add(_ id: String, file: URL) -> Bool {
         listLock.lock()
         defer { listLock.unlock() }
         let (text, mod) = readListWithMtime(id)
-        let next = DLCListLogic.adding(stored(path: file), to: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, in: dir))
+        let next = DLCListLogic.adding(stored(path: file), to: text, listModifiedAt: mod, discovered: discoveredEntries(for: id))
         return writeList(id, next, had: text)
     }
 
     /// Automatic arrival from a source (NAS / LAN / folder): attaches `file` unless the player previously removed it by hand.
-    static func addFromSource(_ id: String, file: URL, in dir: URL = Engine.gamesDir) {
+    static func addFromSource(_ id: String, file: URL) {
         listLock.lock()
         defer { listLock.unlock() }
         let (text, mod) = readListWithMtime(id)
-        guard let next = DLCListLogic.addingFromSource(stored(path: file), to: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, in: dir)) else {
+        guard let next = DLCListLogic.addingFromSource(stored(path: file), to: text, listModifiedAt: mod, discovered: discoveredEntries(for: id)) else {
             return
         }
         _ = writeList(id, next, had: text)
@@ -247,7 +252,7 @@ enum DLCStore {
     /// Resolves the target base game(s) of a newly landed DLC (by `hintTitleId` / filename `[ID]`, falling back to CNMT
     /// inspection when keys are loaded) and registers it in `dlc.list`. When `explicitChoice` is `false`, a DLC previously
     /// removed by the player stays excluded.
-    static func registerArrivedDLC(file: URL, hintTitleId: String? = nil, explicitChoice: Bool, in dir: URL = Engine.gamesDir) {
+    static func registerArrivedDLC(file: URL, hintTitleId: String? = nil, explicitChoice: Bool) {
         guard !file.lastPathComponent.contains("|") else { return }
         var bases: [String] = []
         if let tid = hintTitleId ?? FolderScan.titleId(in: file.lastPathComponent),
@@ -263,9 +268,9 @@ enum DLCStore {
         }
         for base in bases {
             if explicitChoice {
-                add(base, file: file, in: dir)
+                add(base, file: file)
             } else {
-                addFromSource(base, file: file, in: dir)
+                addFromSource(base, file: file)
             }
         }
     }
@@ -273,11 +278,11 @@ enum DLCStore {
     /// Manual removal in `DLCSheet`: removes `s` from the active list and records `# removed:` so auto-discovery
     /// and automatic source arrivals do not re-enable it.
     @discardableResult
-    static func remove(_ id: String, stored s: String, in dir: URL = Engine.gamesDir) -> Bool {
+    static func remove(_ id: String, stored s: String) -> Bool {
         listLock.lock()
         defer { listLock.unlock() }
         let (text, mod) = readListWithMtime(id)
-        let next = DLCListLogic.removing(s, from: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, in: dir))
+        let next = DLCListLogic.removing(s, from: text, listModifiedAt: mod, discovered: discoveredEntries(for: id))
         return writeList(id, next, had: text)
     }
 
@@ -311,11 +316,26 @@ enum DLCStore {
             || application.caseInsensitiveCompare(appId) == .orderedSame
     }
 
+    /// Whether an add-on check failed for want of keys (no `prod.keys`, or one too old or incomplete) and so says nothing about the file: `error`
+    /// is `inspect`'s, `statuses` those of this game's add-ons in the file that could not be read. Both of the core's wordings for a key name it.
+    static func failedForKeys(error: String?, statuses: [String]) -> Bool {
+        func namesKeys(_ s: String) -> Bool { (s.contains("prod.keys") || s.contains("clé absente")) && !s.hasPrefix("no ticket") }
+        if let error { return namesKeys(error) }
+        return !statuses.isEmpty && statuses.allSatisfy(namesKeys)
+    }
+
+    /// Whether `check` cannot judge `file` for the game `id` for want of keys.
+    static func cannotCheck(_ file: URL, for id: String) -> Bool {
+        let r = inspect(file)
+        return failedForKeys(error: r.error, statuses: r.found.filter { matches(application: $0.application, game: id) && !$0.ok }.map(\.status))
+    }
+
     /// Whether `file` may be attached to the game `id`: the add-ons of it that belong to the game, or the reason it is refused (by name).
     static func check(_ file: URL, for id: String) -> (found: [Found], refusal: String?) {
         let name = file.lastPathComponent
+        if name.contains("|") { return ([], String(localized: "\(name) (le nom contient « | »)")) }   // as in `discoveredFiles`: a file of the library is not renamed
         let r = inspect(file)
-        if let e = r.error { return ([], "\(name) : \(e)") }
+        if let e = r.error { return ([], String(localized: "\(name) : \(e)")) }
         if r.found.isEmpty { return ([], String(localized: "\(name) : aucun contenu additionnel dedans (ce n'est pas un fichier de DLC).")) }
         let mine = r.found.filter { matches(application: $0.application, game: id) }
         if mine.isEmpty {
@@ -326,15 +346,70 @@ enum DLCStore {
         return (mine, nil)
     }
 
-    /// The summary of the game's row: « aucun », « 1 fichier · 3 DLC ».
-    static func summary(_ id: String) -> String {
-        let files = files(id)
-        if files.isEmpty { return String(localized: "aucun") }
-        var n = 0
-        for f in files {
-            n += inspect(f).found.filter { matches(application: $0.application, game: id) }.count
+    private struct InspectCacheKey: Hashable {
+        let path: String
+        let size: Int64
+        let mtime: TimeInterval
+        /// what reads there depends on the `prod.keys` in place: an add-on refused for want of a key is read again with a newer one
+        let keys: Engine.KeysStamp?
+    }
+
+    private static let inspectCacheLock = NSLock()
+    private static var inspectCache: [InspectCacheKey: [Found]] = [:]
+
+    /// Cached `inspect` keyed by `(path, size, mtime)` and `prod.keys`' stamp so `DLCRow` / `DLCSheet` do not re-read a large SuperXCI on every view refresh.
+    static func cachedInspect(_ file: URL) -> (found: [Found], error: String?) {
+        guard let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = vals.fileSize,
+              let mtime = vals.contentModificationDate?.timeIntervalSince1970 else {
+            return inspect(file)
         }
-        return files.count == 1 ? String(localized: "1 fichier · \(n) DLC") : String(localized: "\(files.count) fichiers · \(n) DLC")
+        let key = InspectCacheKey(path: file.standardizedFileURL.path, size: Int64(size), mtime: mtime, keys: Engine.keysStamp())
+        inspectCacheLock.lock()
+        if let hit = inspectCache[key] {
+            inspectCacheLock.unlock()
+            return (hit, nil)
+        }
+        inspectCacheLock.unlock()
+        let res = inspect(file)
+        if res.error == nil {
+            inspectCacheLock.lock()
+            inspectCache[key] = res.found
+            inspectCacheLock.unlock()
+        }
+        return res
+    }
+
+    /// Add-on contents embedded inside the game's own container (SuperXCI / SuperNSP), unless excluded via `# removed:<filename>`.
+    static func embeddedFound(in container: URL?, for id: String) -> [Found] {
+        guard let container, !id.isEmpty,
+              ["nsp", "xci", "nsz", "xcz"].contains(container.pathExtension.lowercased()),
+              FileManager.default.fileExists(atPath: container.path) else { return [] }
+        if let text = Engine.readCappedString(at: listURL(id), maxBytes: 1_048_576) {
+            let name = container.lastPathComponent.lowercased()
+            let removed = DLCListLogic.parse(text).removed
+            if removed.contains(where: { ($0 as NSString).lastPathComponent.lowercased() == name }) {
+                return []
+            }
+        }
+        return cachedInspect(container).found.filter { matches(application: $0.application, game: id) }
+    }
+
+    /// The summary of the game's row: « aucun », « 1 fichier · 3 DLC », or « Inclus dans le fichier du jeu · 2 DLC ».
+    static func summary(_ id: String, container: URL? = nil) -> String {
+        let files = files(id)
+        if !files.isEmpty {
+            var n = 0
+            for f in files {
+                n += cachedInspect(f).found.filter { matches(application: $0.application, game: id) }.count
+            }
+            return files.count == 1 ? String(localized: "1 fichier · \(n) DLC") : String(localized: "\(files.count) fichiers · \(n) DLC")
+        }
+        let embedded = embeddedFound(in: container, for: id).count
+        if embedded > 0 {
+            return String(localized: "Inclus dans le fichier du jeu · \(embedded) DLC")
+        }
+        return String(localized: "aucun")
     }
 }
 
@@ -357,7 +432,8 @@ struct DLCRow: View {
     private func loadLine() async {
         guard !id.isEmpty else { line = "—"; return }
         let id = id
-        line = await Task.detached(priority: .userInitiated) { DLCStore.summary(id) }.value
+        let own = item.importEntry.map { URL(fileURLWithPath: $0.id) }
+        line = await Task.detached(priority: .userInitiated) { DLCStore.summary(id, container: own) }.value
     }
 }
 
@@ -370,6 +446,8 @@ struct DLCSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.gameAccent) private var gameAccent
     @State private var attached: [Row] = []
+    @State private var embeddedFound: [DLCStore.Found] = []
+    @State private var embeddedFileName: String?
     @State private var reloadCount = 0
     @State private var stagedImgs: [URL] = []
     @State private var hasUserImgs = false
@@ -419,11 +497,15 @@ struct DLCSheet: View {
 
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(attached.isEmpty ? String(localized: "Aucun DLC attaché") : (attached.count == 1 ? String(localized: "1 fichier DLC attaché") : String(localized: "\(attached.count) fichiers DLC attachés")))
+                            Text(attached.isEmpty
+                                 ? (embeddedFound.isEmpty
+                                    ? String(localized: "Aucun DLC attaché")
+                                    : String(localized: "Inclus dans le fichier du jeu · \(embeddedFound.count) DLC"))
+                                 : (attached.count == 1 ? String(localized: "1 fichier DLC attaché") : String(localized: "\(attached.count) fichiers DLC attachés")))
                                 .font(Theme.body(13, .semibold))
-                                .foregroundStyle(attached.isEmpty && stagedImgs.isEmpty ? Theme.muted : gameAccent)
+                                .foregroundStyle(attached.isEmpty && stagedImgs.isEmpty && embeddedFound.isEmpty ? Theme.muted : gameAccent)
                             if !stagedImgs.isEmpty {
-                                Text(String(localized: "\(stagedImgs.count) image(s) DLC (.img) prête(s) dans aoc/"))
+                                Text(stagedImgs.count == 1 ? String(localized: "1 image DLC (.img) prête dans aoc/") : String(localized: "\(stagedImgs.count) images DLC (.img) prêtes dans aoc/"))
                                     .font(Theme.body(11))
                                     .foregroundStyle(Theme.dim)
                             }
@@ -441,11 +523,23 @@ struct DLCSheet: View {
                         }
                     }
                     .padding(14)
-                    .background(
-                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                            .fill(Theme.surface)
-                            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-                    )
+                    .cardSurface()
+
+                    if !embeddedFound.isEmpty, let embeddedFileName {
+                        GroupCard {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(String(localized: "Inclus dans le fichier du jeu · \(embeddedFound.count) DLC"))
+                                        .font(Theme.body(13, .semibold)).foregroundStyle(Theme.text)
+                                    Text(verbatim: embeddedFileName).font(Theme.body(12)).foregroundStyle(Theme.muted).lineLimit(2)
+                                    Text(embeddedFound.map { "\($0.titleId.suffix(4)) v\($0.version)" }.joined(separator: " · "))
+                                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.dim).lineLimit(2)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 11)
+                        }
+                    }
 
                     if !attached.isEmpty {
                         SectionLabel(title: "Attachés")
@@ -491,10 +585,10 @@ struct DLCSheet: View {
                     }
                     .accessibilityIdentifier("dlc-from-nas")
                 }
-                CapsuleButton(title: "Dossier DLC (.img)…", symbol: "folder", kind: .secondary, height: 44, font: 14) {
+                CapsuleButton(title: "Dossier DLC (.img)…", symbol: "folder", kind: .secondary, height: 44, font: 14,
+                              enabled: !copying && !chain.running) {
                     pickingAocDir = true
                 }
-                .disabled(copying)
                 CapsuleButton(title: "Ajouter depuis Fichiers…", symbol: "folder.badge.plus", height: 50) {
                     picking = true
                 }
@@ -566,31 +660,41 @@ struct DLCSheet: View {
         }
         reloadCount += 1
         let turn = reloadCount, id = id
+        let own = item.importEntry.map { URL(fileURLWithPath: $0.id) }
         // every file's headers are read: off the main thread, like the row of the game's page
         Task {
-            let r = await Task.detached(priority: .userInitiated) { Self.read(id, candidates: candidates) }.value
+            let r = await Task.detached(priority: .userInitiated) { Self.read(id, candidates: candidates, own: own) }.value
             guard turn == reloadCount else { return }   // a later reload is under way
             stagedImgs = r.imgs
             hasUserImgs = !DLCStore.userImages(id).isEmpty
             attached = r.attached
+            embeddedFound = r.embedded
+            embeddedFileName = r.embedded.isEmpty ? nil : own?.lastPathComponent
             offers = r.offers
         }
     }
 
-    nonisolated private static func read(_ id: String, candidates: [(file: URL, own: Bool)]) -> (imgs: [URL], attached: [Row], offers: [Offer]) {
+    nonisolated private static func read(_ id: String, candidates: [(file: URL, own: Bool)], own: URL?) -> (imgs: [URL], attached: [Row], embedded: [DLCStore.Found], offers: [Offer]) {
         let attached: [Row] = DLCStore.effectiveStored(id).compactMap { s in
             let f = DLCStore.url(forStored: s)
             guard FileManager.default.fileExists(atPath: f.path) else { return nil }
-            let mine = DLCStore.inspect(f).found.filter { DLCStore.matches(application: $0.application, game: id) }
+            let mine = DLCStore.cachedInspect(f).found.filter { DLCStore.matches(application: $0.application, game: id) }
             return Row(stored: s, file: f, found: mine)
         }
-        let have = Set(attached.map(\.file.path))
+        let have = Set(attached.map(\.file.standardizedFileURL.path))
+        let embedded: [DLCStore.Found]
+        if let own, !have.contains(own.standardizedFileURL.path) {
+            embedded = DLCStore.embeddedFound(in: own, for: id)
+        } else {
+            embedded = []
+        }
         var out: [Offer] = []
-        for c in candidates where !have.contains(c.file.path) {
+        for c in candidates where !have.contains(c.file.standardizedFileURL.path) {
+            if c.own && !embedded.isEmpty { continue }
             let r = DLCStore.check(c.file, for: id)
             if r.refusal == nil, !r.found.isEmpty { out.append(Offer(file: c.file, found: r.found, own: c.own)) }
         }
-        return (DLCStore.stagedImgFiles(id), attached, out)
+        return (DLCStore.stagedImgFiles(id), attached, embedded, out)
     }
 
     /// Files picked in Files: copied (cloned when it can be) into a hidden folder of `games/` (`.dlc-import-<UUID>/`), checked there, and moved to
@@ -634,14 +738,14 @@ struct DLCSheet: View {
             }, check: { DLCStore.check($0, for: id) })
             if let why = r.refusal { refused.append(why); continue }
             let found = r.found
-            guard DLCStore.add(id, file: dest) else { refused.append(name + " : " + String(localized: "Le réglage n'a pas pu être écrit : rien n'a changé.")); continue }
+            guard DLCStore.add(id, file: dest) else { refused.append(String(localized: "\(name) : \(String(localized: "Le réglage n'a pas pu être écrit : rien n'a changé."))")); continue }
             ok.append("\(name) (\(found.count) DLC)")
         }
         return (ok, refused)
     }
 
     private func importAocFolder(_ folder: URL) {
-        guard !id.isEmpty, !copying else { return }
+        guard !id.isEmpty, !copying, !chain.running else { return }
         copying = true
         message = ""
         let gameId = id
@@ -653,9 +757,9 @@ struct DLCSheet: View {
                 copying = false
                 reload()
                 if let why = res.failure {
-                    message = String(localized: "\(res.failed) image(s) DLC (.img) pas copiée(s) : \(why)")
+                    message = res.failed == 1 ? String(localized: "1 image DLC (.img) pas copiée : \(why)") : String(localized: "\(res.failed) images DLC (.img) pas copiées : \(why)")
                 } else if res.copied > 0 {
-                    message = String(localized: "\(res.copied) image(s) DLC (.img) copiée(s) dans aoc/.")
+                    message = res.copied == 1 ? String(localized: "1 image DLC (.img) copiée dans aoc/.") : String(localized: "\(res.copied) images DLC (.img) copiées dans aoc/.")
                 } else {
                     message = String(localized: "Aucun fichier <index>.img valide trouvé dans ce dossier.")
                 }

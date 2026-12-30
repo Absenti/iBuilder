@@ -1,0 +1,105 @@
+# iBuilderNX (Claude) 2026-12-24: a game that ends or restarts by itself right after a save sends it to the cloud before the process ends, as the player's quit does
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -15,6 +15,12 @@ __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_even
+ // run for with SIGTERM), and before, the exit waited for it and ended at a 1.5 s fallback with nothing written: every SIGTERM run of Ocarina of Time without a window lost 400-500
+ // pipelines, built again at the next start (PR #2625). The drain runs beside the rest now and is waited for EXIT_DRAIN_MS; the archive's write goes on either way
+ enum { EXIT_DRAIN_MS = 1500, EXIT_LATE_MS = 500 };
++// 0821: a game that ends or restarts itself right after a save (a change of language, back to a collection's menu) ended the process before the save had left for the cloud: the sync waits
++// a few seconds without a new commit, and only the player's own quit asked it to send at once. Sent beside the drain now, and waited for within EXIT_SAVE_MS of the start; nothing to send
++// returns at once. The save on this device was never at risk
++enum { EXIT_SAVE_MS = 5000 };
++_Static_assert(EXIT_SAVE_MS < DM_QUIT_ARCH_MS, "the save's time is within the exit's");
++__attribute__((weak)) int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }   // save_sync.c provides the strong definition
+ static _Atomic int g_exit_taken;   // the one path that ends the process: the exit itself, or the deadline if the exit is stuck
+ static void exit_end(void (*then)(void *), void *arg) {
+     if (atomic_exchange(&g_exit_taken, 1)) for (;;) pause();   // the other path is ending the process (then may be execve under way: one runs it)
+@@ -60,12 +66,15 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
+     dm_rec_finish();                                // DM_REC: the held state and the buffered steps (hle_hid.c)
+     dm_cheats_exit();                               // a clean exit: no safe mode for the cheats at the next launch (atexit does not run either)
+     dm_audio_suspend(1);
++    dispatch_semaphore_t sent = dispatch_semaphore_create(0);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ if (!save_sync_flush(EXIT_SAVE_MS)) LOG("graceful exit: the save did not reach the cloud, it goes at the next start"); dispatch_semaphore_signal(sent); });
+     dm_gfx_quit_begin();                            // no more prewarm compiles; what the pipeline archive holds starts writing now, beside the drain
+     dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ dm_gfx_suspend(1); dispatch_semaphore_signal(drained); });
+     if (dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms_left(t0, EXIT_DRAIN_MS) * NSEC_PER_MSEC)))
+         LOG("[RED] graceful exit: graphics not suspended in %.1f seconds (a draw under way, most often one compiling its pipeline): the pipeline archive is written all the same", EXIT_DRAIN_MS / 1e3);
+     dm_gfx_quit(ms_left(t0, DM_QUIT_ARCH_MS));      // what the archive has not written yet, within the time a quit gives it
++    dispatch_semaphore_wait(sent, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms_left(t0, EXIT_SAVE_MS) * NSEC_PER_MSEC));
+     LOG("graceful exit done (%.3f s)", (now_ns() - t0) / 1e9);
+     exit_end(then, arg);
+ }
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -113,6 +113,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
+ 	$(B)/t_front_role
+ 	$(B)/t_front_input
+ 	$(B)/t_input_map
++	$(B)/t_exit_save $(QUIET)
+ 	$(B)/t_front_present
+ 	$(B)/t_front_hdr
+ 	$(B)/t_mac_menu_l10n
+@@ -516,6 +517,10 @@ run: $(B)/t_front_input
+ $(B)/t_front_input: t_front_input.c ../front_mac_input.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_input.c
+ 
++# The save goes out before a game that ends by itself ends the process (hle_lifecycle.c, 0821)
++run: $(B)/t_exit_save
++$(B)/t_exit_save: t_exit_save.c ../hle_lifecycle.c ../hle.h ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_exit_save.c ../hle_lifecycle.c
+ run: $(B)/t_input_map
+ $(B)/t_input_map: t_input_map.c ../input_map.h ../dm_input.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_input_map.c
+diff --git a/dm/host/tests/t_exit_save.c b/dm/host/tests/t_exit_save.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_exit_save.c
+@@ -0,0 +1,45 @@
++// engine-patches-next 0821: a graceful exit sends the save that was committed and not sent before the process ends (hle_lifecycle.c), and never waits past its time for it.
++#include "../hle.h"
++#include <stdio.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <pthread.h>
++
++static int fails, checks;
++#define CHECK(cond, what) do { checks++; if (!(cond)) { fails++; printf("FAIL: %s\n", what); } } while (0)
++static struct { _Atomic int asked, ms, sent; } *g;
++static int g_takes_ms;
++
++int save_sync_flush(int timeout_ms) {   // save_sync.c's: the strong definition
++    g->asked++; g->ms = timeout_ms;
++    int ms = g_takes_ms < timeout_ms ? g_takes_ms : timeout_ms;
++    usleep((useconds_t)ms * 1000);
++    if (g_takes_ms >= timeout_ms) return 0;
++    g->sent = 1; return 1;
++}
++void hlecount_flush(void) {} void dm_rec_finish(void) {} void dm_cheats_exit(void) {} void dm_audio_suspend(int on) { (void)on; }
++void dm_gfx_quit_begin(void) {} void dm_gfx_suspend(int on) { (void)on; } void dm_gfx_quit(int ms) { (void)ms; }
++void dm_bigstack_teardown(void) {} uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
++int dm_teardown_is_guest_thread(void) { return 0; } void dm_teardown_park_self(void) { for (;;) pause(); }
++
++static double run(int takes_ms) {   // the exit in a process of its own; seconds until it ended, -1 when its code is not 0
++    g->asked = g->ms = g->sent = 0;
++    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); pid_t p = fork();
++    if (!p) { g_takes_ms = takes_ms; dm_host_shutdown("svcExitProcess"); _exit(9); }
++    int st = 0; waitpid(p, &st, 0);
++    return WIFEXITED(st) && !WEXITSTATUS(st) ? (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1e9 : -1;
++}
++
++int main(void) {
++    g = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
++    double s = run(0);
++    CHECK(s >= 0 && s < 1, "nothing to send: the exit is as quick as before");
++    CHECK(g->asked == 1 && g->sent, "the save is asked for once");
++    s = run(800);
++    CHECK(s >= 0.8 && s < 3 && g->sent, "a save on its way is waited for");
++    s = run(60000);
++    CHECK(s >= 4 && s < 7 && !g->sent, "a cloud that does not answer: the process ends all the same");
++    printf("exit save: %d checks, %d failed\n", checks, fails);
++    return fails != 0;
++}

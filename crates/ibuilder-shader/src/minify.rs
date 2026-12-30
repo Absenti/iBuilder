@@ -192,6 +192,42 @@ fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
 }
 
+/// Where the `template<...>` clauses directly before the declaration at `at` begin (`at` when there is none). The cut of a dead helper takes them too: left behind, they would end up in
+/// front of the next declaration and the source would not compile.
+fn before_template_clauses(src: &str, at: usize) -> usize {
+    let mut start = at;
+    loop {
+        let head = src[..start].trim_end();
+        if !head.ends_with('>') {
+            return start;
+        }
+        // back to the `<` this `>` closes; a `;` or a brace first says it is no parameter list
+        let mut depth = 0usize;
+        let mut open = None;
+        for (i, c) in head.bytes().enumerate().rev() {
+            match c {
+                b'>' => depth += 1,
+                b'<' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                b';' | b'{' | b'}' => break,
+                _ => {}
+            }
+        }
+        let Some(before) = open.and_then(|i| head[..i].trim_end().strip_suffix("template")) else {
+            return start;
+        };
+        if before.bytes().next_back().is_some_and(is_ident_byte) {
+            return start;
+        }
+        start = before.len();
+    }
+}
+
 fn strip_unused_dm_helpers(src: &str) -> String {
     let pasted = pasted_fragments(src);
     let b = src.as_bytes();
@@ -273,7 +309,7 @@ fn strip_unused_dm_helpers(src: &str) -> String {
         });
         helpers.push(Helper {
             name,
-            start,
+            start: before_template_clauses(src, start),
             end: close_brace + 1,
             reachable_by_paste,
             removed: false,
@@ -713,6 +749,101 @@ fragment float4 main0(float3 n) {
 
         let half_ps = "fragment half4 main0(half x) { return half4(sin(x)); }\n";
         assert_eq!(promote_ps_fast_math(half_ps), half_ps);
+    }
+
+    /// The pool helpers are templates: a dead one goes with its `template<...>` clause, or the next declaration inherits it and the source does not compile.
+    #[test]
+    fn a_dead_templated_helper_goes_with_its_template_clause() {
+        use crate::templates::{BUFFER_POOL_READ, POOL_MARK, ROW_POOL_READ};
+        let buffer_names = [
+            "dm_buffer_read(",
+            "dm_buffer_write(",
+            "dm_buffer_coord(",
+            "dm_buffer_width(",
+        ];
+        let buffer = |body: &str| {
+            format!(
+                "#include <metal_stdlib>\nusing namespace metal;\nstruct spvPool_t\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<float, access::read_write>, 1> e;\n}};\n{BUFFER_POOL_READ}kernel void main0(constant spvPool_t* p [[buffer(0)]], device float4* o [[buffer(1)]])\n{{\n{body}\n}}\n"
+            )
+        };
+        let one = buffer("    o[0] = dm_buffer_read(p, 0u, 0u);");
+        let none = buffer("    o[0] = float4(0.0);");
+        let all = buffer(
+            "    dm_buffer_write(p, 0u, o[0], 0u);\n    o[0] = dm_buffer_read(p, 0u, 0u) + float4(float(dm_buffer_coord(p, 0u, 0u) + dm_buffer_width(p, 0u)));",
+        );
+        for (src, kept) in [(&one, 1usize), (&none, 0), (&all, 4)] {
+            let min = minify_msl(src);
+            assert_eq!(min.matches("template<").count(), kept, "{min}");
+            assert_eq!(
+                buffer_names
+                    .iter()
+                    .filter(|n| min.contains(&format!(" {n}constant P* p")))
+                    .count(),
+                kept,
+                "{min}"
+            );
+            // what stands before and after the helpers is whole
+            assert!(min.contains("e;\n};\n"), "{min}");
+            assert!(min.contains("\nkernel void main0("), "{min}");
+        }
+
+        let row = |body: &str| {
+            format!(
+                "#include <metal_stdlib>\nusing namespace metal;\n{POOL_MARK}struct spvRows\n{{\n    uint n;\n    ulong seen;\n    array<texture2d<float>, 1> e;\n}};\nstruct spvBuffers\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<float>, 1> e;\n}};\nstruct spvPools\n{{\n    constant spvRows* rows;\n    constant spvBuffers* buffers;\n    constant spvBuffers* ubuffers;\n    constant spvBuffers* sbuffers;\n}};\n{ROW_POOL_READ}kernel void main0(constant spvPools* p [[buffer(0)]], device float4* o [[buffer(1)]])\n{{\n{body}\n}}\n"
+            )
+        };
+        let row_used = row("    o[0] = dm_pool_read_1d(p, 0u, uint2(0), 0u);");
+        let row_unused = row("    o[0] = float4(0.0);");
+        let min = minify_msl(&row_used);
+        assert_eq!(min.matches("template<").count(), 2, "{min}"); // the read and the mark it calls
+        let min = minify_msl(&row_unused);
+        assert_eq!(min.matches("template<").count(), 0, "{min}");
+        assert!(
+            !min.contains("dm_pool_read_1d") && !min.contains("dm_pool_mark("),
+            "{min}"
+        );
+
+        // two clauses before one helper, and a `>` that closes no template
+        let two = "#include <x>\nstatic inline float dm_dead() { return 0.0; }\ntemplate<typename T>\n template <typename U = vec<float, 2>>\nstatic inline T dm_two(U u) { return T(u.x); }\nfragment float4 main0() { return float4(1.0); }\n";
+        assert_eq!(
+            minify_msl(two),
+            "#include <x>\nfragment float4 main0() { return float4(1.0); }\n"
+        );
+
+        // the Metal compiler takes what the minifier writes (Macs with the iOS toolchain only)
+        let has_metal = std::process::Command::new("xcrun")
+            .args(["--sdk", "iphoneos", "--find", "metal"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_metal {
+            return;
+        }
+        for (tag, src) in [
+            ("one", &one),
+            ("none", &none),
+            ("all", &all),
+            ("row_used", &row_used),
+            ("row_unused", &row_unused),
+        ] {
+            let base =
+                std::env::temp_dir().join(format!("minify_template_{tag}_{}", std::process::id()));
+            let (p, air) = (base.with_extension("metal"), base.with_extension("air"));
+            std::fs::write(&p, minify_msl(src)).unwrap();
+            let res = std::process::Command::new("xcrun")
+                .args(["-sdk", "iphoneos", "metal", "-c"])
+                .arg(&p)
+                .arg("-o")
+                .arg(&air)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&air);
+            assert!(
+                res.status.success(),
+                "xcrun metal failed for {tag}: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
     }
 
     /// Found by random inputs: a non-ASCII character right before a name.

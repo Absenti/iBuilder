@@ -1,0 +1,25 @@
+#version 450
+// The translator's dmsh_tg_fence() in a loop inside another one. A fence is no execution barrier: the text's guard counts the turns of both loops in the function's one counter, and reads the abort
+// word every 1024 of them. Both loops end by themselves (400,000 turns in all), past the guard's 262,144
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std430) buffer S { uint r[64]; } cp_s0;
+shared uint m[64];
+void dmsh_tg_fence() { memoryBarrierShared(); }
+void main()
+{
+    uint i = gl_LocalInvocationID.x, turns = 0u, outer = 0u;
+    do
+    {
+        uint inner = 0u;
+        do
+        {
+            m[i] = inner;
+            dmsh_tg_fence();
+            turns += 1u + (m[i] ^ inner);
+            inner++;
+        } while (inner < 100000u);
+        outer++;
+    } while (outer < 4u);
+    cp_s0.r[i] = turns;
+    cp_s0.r[i + 8u] = outer;
+}

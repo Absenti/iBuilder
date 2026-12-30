@@ -1,0 +1,87 @@
+The gear's menu had no way to the app's save checkpoint and guide, whose bar button is now hidden with the gear shown: load/front_pad.m dm_game_menu adds « Point de sauvegarde » (GameAppCheckpointRequested) and « Guide et carte » (GameAppGuideRequested) after Capture, each only if the app announced it for this game (DMAppCheckpoint / DMAppGuide in the defaults' registration domain). Each is a plain row with its icon and name: in one row of two small elements both names were cut, so with both « Quit game » may need a scroll in portrait; « Point de sauvegarde » breaks before its last word in French and Italian, not inside it.
+
+diff --git a/load/front_pad.m b/load/front_pad.m
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -449,6 +449,32 @@ static BOOL hud_wanted(void)
+     return NO;
+ }
+ 
++// The app's own actions on the running game, each only if the app has announced it for this game (PlayerView): an older app announces
++// none, and a row nothing answers would do nothing. The registration domain lives in memory: each game's screen says both again.
++// Plain rows with their name: in a row of two small elements both names are cut (« Point de sau... »). With both, « Quit game » may need a
++// scroll in a portrait menu.
++static NSString *app_menu_title(NSString *title)   // French and Italian broke inside their last word (« sauve-garde », « salvatag-gio »)
++{
++    for (NSString *last in @[@"sauvegarde", @"salvataggio"])
++        title = [title stringByReplacingOccurrencesOfString:[@" " stringByAppendingString:last] withString:[@"\n" stringByAppendingString:last]];
++    return title;
++}
++
++static NSArray<UIMenuElement *> *app_menu_elements(void)
++{
++    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
++    void (^add)(NSString *, NSString *, NSString *, NSNotificationName) = ^(NSString *announced, NSString *title, NSString *image, NSNotificationName name) {
++        if (![NSUserDefaults.standardUserDefaults boolForKey:announced]) return;
++        [items addObject:[UIAction actionWithTitle:title image:[UIImage systemImageNamed:image] identifier:nil handler:^(UIAction *x) {
++            (void) x;
++            [NSNotificationCenter.defaultCenter postNotificationName:name object:nil];
++        }]];
++    };
++    add(@"DMAppCheckpoint", app_menu_title(front_l10n(@"Point de sauvegarde", @"Save checkpoint")), @"bookmark.fill", @"GameAppCheckpointRequested");
++    add(@"DMAppGuide", front_l10n(@"Guide et carte", @"Guide and map"), @"map.fill", @"GameAppGuideRequested");
++    return items;
++}
++
+ // The gear's menu (GameMenu.swift in the official front end): the controller layout, the game's live settings, then Quit game.
+ DM_EXPORT void *dm_game_menu(void)
+ {
+@@ -491,6 +517,7 @@ static BOOL hud_wanted(void)
+         [top addObjectsFromArray:front_edit_menu_elements()];       // Edit controls (load/front_edit.m)
+         [top addObjectsFromArray:front_pads_menu_elements()];       // Controllers (load/front_pads.m)
+         [top addObjectsFromArray:front_capture_menu_elements()];    // Capture (load/front_capture.m)
++        [top addObjectsFromArray:app_menu_elements()];              // Save checkpoint, Guide and map
+         [top addObjectsFromArray:with_cheats_menu(@[fps, hudToggle, amiibo, game_settings_menu()])];   // + Cheats (load/cheats_menu.m), when the game has a cheat file
+         done(@[[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:top],
+                [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[quit]]]);
+diff --git a/load/tests/ui_front_pad.m b/load/tests/ui_front_pad.m
+--- a/load/tests/ui_front_pad.m
++++ b/load/tests/ui_front_pad.m
+@@ -84,6 +84,29 @@ static void save_unseen(void) {
+     g_alert = nil;
+ }
+ 
++static void app_actions(void) {   // a row only for what the app announced, and each posts its own notification
++    NSArray<NSString *> *titles = @[@"Save checkpoint", @"Guide and map"], *names = @[@"GameAppCheckpointRequested", @"GameAppGuideRequested"];
++    __block NSString *posted = nil;
++    for (int k = 0; k < 2; k++)
++        [NSNotificationCenter.defaultCenter addObserverForName:names[k] object:nil queue:nil usingBlock:^(NSNotification *n) { posted = n.name; }];
++    if (app_menu_elements().count) FAIL("rows before the app announced anything");
++    if (![app_menu_title(@"Point de sauvegarde") isEqualToString:@"Point de\nsauvegarde"] || ![app_menu_title(@"Punto di salvataggio") isEqualToString:@"Punto di\nsalvataggio"]
++        || ![app_menu_title(@"Save checkpoint") isEqualToString:@"Save checkpoint"])
++        FAIL("the French and Italian titles break before their last word, no other title changes");
++    for (int said = 3; said >= 0; said--) {   // the last game's announcement goes with the next game's
++        [NSUserDefaults.standardUserDefaults registerDefaults:@{@"DMAppCheckpoint": @((said & 1) != 0), @"DMAppGuide": @((said & 2) != 0)}];
++        NSArray<UIMenuElement *> *rows = app_menu_elements();
++        NSUInteger n = 0;
++        for (int k = 0; k < 2; k++) {
++            if (!(said & (1 << k))) continue;
++            if (n >= rows.count || ![rows[n].title isEqualToString:titles[k]]) { FAIL("announced %d: no '%s' row", said, titles[k].UTF8String); n++; continue; }
++            posted = nil; [(UIAction *) rows[n++] performWithSender:nil target:nil];
++            if (![posted isEqualToString:names[k]]) FAIL("'%s' posts %s", titles[k].UTF8String, posted.UTF8String ?: "nothing");
++        }
++        if (rows.count != n) FAIL("announced %d: %lu rows", said, (unsigned long) rows.count);
++    }
++}
++
+ int main(void) {
+     @autoreleasepool {
+         alarm(60); g_layer = [CAMetalLayer layer]; NSString *dir = @(getenv("FRONT_TEST_DIR") ?: "/nonexistent");
+@@ -96,6 +119,7 @@ int main(void) {
+         ask((ask_t){"Sub", "", "Link", 3}, @"Sub", @"Li", YES, NO);
+         live_shader();
+         save_unseen();
++        app_actions();
+         if (!g_fail) printf("ok: front pad with UIKit\n");
+     }
+     return g_fail > 100 ? 100 : g_fail;

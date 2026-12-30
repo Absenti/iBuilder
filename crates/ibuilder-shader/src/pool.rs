@@ -1007,12 +1007,7 @@ fn buffer_pool_operations(mut src: String, pools: &[Pool]) -> Result<String, Pos
     Ok(src)
 }
 
-/// `dmsh_reflect.pool_early_variant` (v1.5.3): whether a fragment shader with host texture read tracking can also get a `[[early_fragment_tests]]` entry point
-/// (`main0_early`): `None`, `Some("read_only")` (it discards: the test may run early only against a read-only depth) or `Some("standard")`
-pub fn pool_early_variant(src: &str) -> Option<&'static str> {
-    if !src.contains(t::POOL_MARK) || src.contains("[[early_fragment_tests]]") {
-        return None;
-    }
+fn strip_pool_and_check_writes(src: &str) -> (String, bool, bool) {
     let own = src
         .replace(t::POOL_MARK, "")
         .replace(t::BUFFER_POOL_READ, "")
@@ -1038,8 +1033,25 @@ pub fn pool_early_variant(src: &str) -> Option<&'static str> {
         || count_word(&own, "dm_buffer_write") > 0
         || has_atomic_explicit(&own)
         || has_atomic_member(&own)
-        || device_at_line_start(&own);
-    if writes || dv.is_match(&cd.replace_all(&own, "")) {
+        || device_at_line_start(&own)
+        || dv.is_match(&cd.replace_all(&own, ""));
+    (own, removed, writes)
+}
+
+/// `dmsh_reflect.fragment_stores` (upstream 1ac400bca): true when a fragment shader writes memory of its own (an image, a buffer, an atomic) or exports depth, coverage or stencil;
+/// host texture read tracking (`POOL_MARK`, `BUFFER_POOL_READ`, `ROW_POOL_READ`, and the template's unused device array accessor) is not counted.
+pub fn fragment_stores(src: &str) -> bool {
+    strip_pool_and_check_writes(src).2
+}
+
+/// `dmsh_reflect.pool_early_variant` (v1.5.3): whether a fragment shader with host texture read tracking can also get a `[[early_fragment_tests]]` entry point
+/// (`main0_early`): `None`, `Some("read_only")` (it discards: the test may run early only against a read-only depth) or `Some("standard")`
+pub fn pool_early_variant(src: &str) -> Option<&'static str> {
+    if !src.contains(t::POOL_MARK) || src.contains("[[early_fragment_tests]]") {
+        return None;
+    }
+    let (own, removed, writes) = strip_pool_and_check_writes(src);
+    if writes {
         return None;
     }
     if count_word(&own, "discard_fragment") > 0 {
@@ -1051,6 +1063,29 @@ pub fn pool_early_variant(src: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_stores_plain_pool_mark_and_own_writes() {
+        assert!(!fragment_stores(
+            "fragment float4 main0() { discard_fragment(); return float4(1); }"
+        ));
+        assert!(!fragment_stores(&format!(
+            "{}\nfragment float4 main0() {{ discard_fragment(); return float4(1); }}",
+            t::POOL_MARK
+        )));
+        assert!(!fragment_stores(
+            "const device float* buf;\nfragment float4 main0() { return float4(buf[0]); }"
+        ));
+        assert!(fragment_stores(
+            "device uint* out;\nfragment float4 main0() { out[0] = 1; return float4(1); }"
+        ));
+        assert!(fragment_stores(
+            "fragment float4 main0() { atomic_fetch_min_explicit(p, 1u, memory_order_relaxed); return float4(1); }"
+        ));
+        assert!(fragment_stores(
+            "fragment float4 main0() { img.write(float4(1), uint2(0)); return float4(1); }"
+        ));
+    }
 
     #[test]
     fn wrapped_1d_pool_emits_float_uint_and_int_buffer_tables() {

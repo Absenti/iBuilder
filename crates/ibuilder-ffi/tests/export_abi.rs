@@ -195,6 +195,23 @@ fn plan_then_adhoc_ipa_with_callbacks() {
         }],
     };
     std::fs::write(f.docs.join("extract/RomFS.img.src"), sc.encode().unwrap()).unwrap();
+    // the same descriptor tells the app which files of Documents the built game reads (« Retirer le téléchargement », Stockage, « Jouer »)
+    {
+        let (docs, src) = (
+            CString::new(f.docs.to_str().unwrap()).unwrap(),
+            CString::new(f.docs.join("extract/RomFS.img.src").to_str().unwrap()).unwrap(),
+        );
+        let mut out = [0 as c_char; 256];
+        let n = unsafe {
+            ibuilder_ffi::export::ibuilder_image_containers(
+                docs.as_ptr(),
+                src.as_ptr(),
+                out.as_mut_ptr(),
+                256,
+            )
+        };
+        assert_eq!((n, text(&out).as_str()), (17, "games/Grizzy.nsp\n"));
+    }
     let mut keep = Strings(vec![]);
     let log: Mutex<Vec<String>> = Mutex::new(vec![]);
     let prog: Mutex<Vec<(String, f64)>> = Mutex::new(vec![]);

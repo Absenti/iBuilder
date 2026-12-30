@@ -1,15 +1,14 @@
-//! Stage 5: dlopen the signed framework in THIS process and call the host's `dm_host_probe_boot` (`boot_framework`, `term_after`, `py_boot`, `gameapp_quit_game`, the host-side
-//! half of the live shaders and the touch pad lookups of `gameapp_shim.c`; `oneproc/chain_shim.c`'s shape). The guest runs inside this process: iOS reaps a UI-less app the moment the
-//! host returns, and the guest's own SIGTERM ends the process, so `boot` may never come back -- which is fine: the evidence is already in the logs on disk.
+//! Stage 5: dlopen the signed framework in THIS process and call the host's `dm_host_probe_boot`, with the ways to quit a game and the host-side half of the
+//! live shaders. The guest runs inside this process and its SIGTERM ends it, so `boot` may never come back: the evidence is already in the logs on disk.
 //!
-//! The host's C entry points this file uses (all looked up with `dlsym`, so an older host without one still boots, with the feature missing and a log line saying so):
-//! `dm_host_probe_boot(patched, modules, profile) -> int`, `dm_front_set_layer(layer)` (the game view's CAMetalLayer: without it the engine reads "no window" and draws nothing),
-//! `nvn_live_set(handler)` / `nvn_live_ready()` (live shaders, paches/0008), `dm_front_pad_create` / `dm_front_pad_layout` (the touch gamepad, looked up by the app's view),
-//! `dm_lan_apply_saved_peers()` / `dm_lan_discovery_start()` (local multiplayer, engine-patches-next/0566: what the engine's own front end calls and the host's stand-in does not).
+//! The host's C entry points this file uses (all looked up with `dlsym`: an older host without one still boots, with a log line saying what is missing):
+//! `dm_host_probe_boot(patched, modules, profile) -> int`, `dm_front_set_layer(layer)` (the game view's CAMetalLayer: without it the engine draws nothing),
+//! `nvn_live_set(handler)` / `nvn_live_ready()` (live shaders), `dm_front_pad_create` / `dm_front_pad_layout` (the touch gamepad, looked up by the app's view),
+//! `dm_lan_apply_saved_peers()` / `dm_lan_discovery_start()` (local multiplayer, engine-patches-next/0566).
 
 use crate::adapters::{BootHost, BootRequest, BootResult};
 use crate::ctx::View;
-use crate::env::{Env, RealEnv};
+use crate::env::RealEnv;
 use crate::live::LiveQueue;
 use crate::log::Log;
 use crate::sys::{self, fwload, redirect, vm};
@@ -49,9 +48,8 @@ static BOOT_CV: Condvar = Condvar::new();
 /// The host of this process was torn down by an in-process quit: its writable data still holds the last game's state, so it is never booted again in this process (a new launch of the app
 /// boots it fresh). The app checks it first ([`host_torn_down`]) and tells the player; the boot refuses as well.
 static TORN_DOWN: AtomicBool = AtomicBool::new(false);
-/// The host's boot ended in this process without the player's quit, after the dlopen: its entry point returned, or was never called ([`host_spent_after_boot`]). Its image and
-/// writable data stay (dyld never unloads a framework), so, as after a quit, it is not booted again in this process ([`host_spent`]). Apart from [`TORN_DOWN`]: the app reads
-/// that one as « the player quit » (`ibuilder_host_torn_down`), which this is not.
+/// The host's boot ended in this process without the player's quit, after the dlopen ([`host_spent_after_boot`]). Its image and writable data stay (dyld never
+/// unloads a framework), so it is not booted again in this process ([`host_spent`]). Apart from [`TORN_DOWN`], which the app reads as « the player quit ».
 static ENDED: AtomicBool = AtomicBool::new(false);
 /// The last boot was refused because only a new process can boot: another build of the framework is already loaded in this process (sys::fwload), or this process's host is
 /// spent ([`host_spent`]), or a build left this process too little address space ([`vm::needs_new_process`]). The app tells the player to close and reopen it.
@@ -160,9 +158,9 @@ extern "C" fn exit_request_done() {
     BOOT_CV.notify_all();
 }
 
-/// Asks the game to leave, as Horizon does when the player closes it, and waits until it says it is done, its boot returns or `limit` passes. Kingdom Hearts II Final Mix and The Wolf Among
-/// Us Remastered write their save only then: ended without a word, they lost it. `request`: the host's `dm_oe_request_exit`, null for a host without it. False when there is nothing to wait
-/// for: the game holds no exit lock.
+/// Asks the game to leave, as Horizon does when the player closes it, and waits until it says it is done, its boot returns or `limit` passes: Kingdom Hearts II
+/// Final Mix and The Wolf Among Us Remastered write their save only then. `request`: the host's `dm_oe_request_exit`, null for a host without it. False when
+/// there is nothing to wait for: the game holds no exit lock.
 ///
 /// # Safety
 /// `request` must be null or the host's `int dm_oe_request_exit(void (*done)(void))`.
@@ -249,9 +247,9 @@ pub fn fs_ops() -> *const c_void {
     FS_OPS.load(Ordering::SeqCst)
 }
 
-/// `dm_romfs_set_fs_ops(ops)` on the loaded host, through `lookup` (`host_symbol` in the boot; a test passes its own). A host without the symbol (a prebuilt older than engine-patches/0550)
-/// is logged and the boot goes on: a game whose RomFS.img is a DMSRC002 descriptor then meets the host's own refusal (ENOSYS, `[RED] ... needs the app's file-system seam`), which is what
-/// the player must see -- not a crash here. Returns whether the host took the table.
+/// `dm_romfs_set_fs_ops(ops)` on the loaded host, through `lookup` (`host_symbol` in the boot; a test passes its own). A host without the symbol (older than
+/// engine-patches/0550) is logged and the boot goes on: a game whose RomFS.img is a DMSRC002 descriptor then meets the host's own refusal, not a crash here.
+/// Returns whether the host took the table.
 ///
 /// # Safety
 /// `ops` must be either null or a valid pointer to a `'static` `hyper_fs_ops_t` table as expected by `dm_romfs_set_fs_ops`.
@@ -280,11 +278,9 @@ pub unsafe fn register_fs_ops(
     }
 }
 
-/// Local multiplayer (`DM_NETWORK=lan`, the game sheet's `lan_play` row): the typed peer addresses, then the Wi-Fi discovery (Bonjour, and the system's local
-/// network prompt), before the boot -- what the engine's own front end does in its `front_run` (front_ios.m / front_mac.m), which the loadable host replaces with a
-/// stand-in that only runs the guest. The engine registers its LAN hooks itself (`host_preload`) and would start the discovery on the game's first socket; starting it
-/// here asks for local network access before the game is running, as the engine's front end does. Any other `DM_NETWORK`: nothing. A host without the functions
-/// (the shipped series, before 0566) is logged and the game plays alone. Returns whether the discovery was started.
+/// Local multiplayer (`DM_NETWORK=lan`, the game sheet's `lan_play` row): the typed peer addresses, then the Wi-Fi discovery (Bonjour). The engine would start
+/// the discovery on the game's first socket; here iOS asks for local network access before the game is running. Any other `DM_NETWORK`: nothing. A host without
+/// the functions (before 0566) is logged and the game plays alone. Returns whether the discovery was started.
 ///
 /// # Safety
 /// `lookup` must return null or the host's `void (void)` function of that name.
@@ -348,12 +344,14 @@ fn raw_host_symbol(name: &str) -> *mut c_void {
     unsafe { libc::dlsym(h, c.as_ptr()) }
 }
 
-/// The host's callback for a shader its library lacks (`nvn_live_set(handler)`): `int handler(key, ctl, nctl, code, ncode, stage, cap)`. Returns -1 refused, 0 not yet (ask again), 1 translated by
-/// this ask, 2 by an earlier one; `stage` receives the stage name for 1 and 2.
+/// The host's callback for a shader its library lacks (`nvn_live_set(handler)`): `int handler(key, ctl, nctl, code, ncode, stage, cap)`. Returns -1 refused, 0
+/// not yet (ask again), 1 translated by this ask, 2 by an earlier one; `stage` receives the stage name for 1 and 2. A host that has
+/// [`crate::live::TEXT_STAGE`] in `stage` asks for the Metal text of a shader it has as a converted library that Metal refused. A panic is caught and
+/// answered -1: it must not unwind into the C caller.
 ///
 /// # Safety
-/// The host's contract: `key` is NULL or NUL-terminated, `ctl` / `code` are NULL or valid for `nctl` / `ncode` bytes, `stage` is NULL or writable for `cap` bytes, all for the duration of the call.
-/// (This function is `unsafe` because it dereferences those pointers; it is the one the host is handed, so it never unwinds into the C caller: a panic is caught and answered -1.)
+/// `key` is NULL or NUL-terminated, `ctl` / `code` are NULL or valid for `nctl` / `ncode` bytes, `stage` is NULL or writable for `cap` bytes, all for the
+/// duration of the call.
 pub unsafe extern "C" fn live_handler(
     key: *const c_char,
     ctl: *const c_void,
@@ -370,8 +368,8 @@ pub unsafe extern "C" fn live_handler(
     r.unwrap_or(-1)
 }
 
-/// `live_handler` without the `catch_unwind`: for a caller that has its own guard AND wants the panic's message (the C ABI's `ibuilder_live_handler` runs it under `guard`, which records the
-/// message for `ibuilder_last_error()`; the guarded form above swallows the panic and leaves no trace).
+/// `live_handler` without the `catch_unwind`: for a caller that has its own guard AND wants the panic's message
+/// (the guarded form above swallows the panic and leaves no trace).
 ///
 /// # Safety
 /// As [`live_handler`].
@@ -406,7 +404,17 @@ pub unsafe fn live_handler_unguarded(
             },
         )
     };
-    let (r, st) = q.handler(&key, ctl, code);
+    let want = crate::live::TEXT_STAGE.as_bytes();
+    // SAFETY: `stage` can be read for `cap` bytes, and no more than that is.
+    let text = !stage.is_null()
+        && usize::try_from(cap).is_ok_and(|n| n > want.len())
+        && unsafe { std::slice::from_raw_parts(stage as *const u8, want.len() + 1) }
+            == [want, &[0]].concat();
+    let (r, st) = if text {
+        q.handler_text(&key, ctl, code)
+    } else {
+        q.handler(&key, ctl, code)
+    };
     if r > 0
         && !stage.is_null()
         && cap > 0
@@ -461,11 +469,11 @@ fn launch_cancelled(docs: &Path, log: &dyn Log, at: &str) -> bool {
     true
 }
 
-/// The in-process quit (`ibuilder_quit_game_in_process`): the player leaves the game and stays in the app. The host's own teardown for a shell (`dm_host_teardown_for_shell`, the engine's
-/// NX2Apple 0041: audio, graphics, the guest's threads and its address space, in that order) runs on THIS thread, then the boot's wait ends as if the host had returned, so the chain comes back
-/// to the app normally. Returns false, having done nothing, when there is no boot under way, when a quit is already done, or when the host has no teardown (an older host): the caller then takes
-/// [`quit_game`]'s way (SIGTERM, the app closes). A game that must write its save before it ends is asked to first ([`ask_game_to_leave`]). Call it off the main thread: it waits up to
-/// 20 s for that game and its save, then for the GPU and for the guest's threads.
+/// The in-process quit (`ibuilder_quit_game_in_process`): the player leaves the game and stays in the app. The host's own teardown
+/// (`dm_host_teardown_for_shell`: audio, graphics, the guest's threads and its address space, in that order) runs on THIS thread, then the boot's wait ends as
+/// if the host had returned. Returns false, having done nothing, when there is no boot under way, when a quit is already done, or when the host has no
+/// teardown: the caller then takes [`quit_game`]'s way. Call it off the main thread: it waits up to 20 s for a game that must write its save
+/// ([`ask_game_to_leave`]), then for the GPU and for the guest's threads.
 pub fn quit_game_in_process(docs: &Path, chain_log: &dyn Log) -> bool {
     let closing = QUIT.lock().unwrap_or_else(|e| e.into_inner());
     if *closing {
@@ -544,11 +552,23 @@ pub fn host_spent() -> bool {
     host_torn_down() || ENDED.load(Ordering::SeqCst)
 }
 
-/// The loaded host's boot ended in this process without the player's quit: its entry point returned, or the boot stopped after the dlopen. dyld keeps the image and its writable
-/// data (the last game's state, guest threads the return may have left behind), so the host is spent as after [`quit_game_in_process`]: no second boot in this process (the boot
-/// refuses and the app says to close and reopen it), `game_in_process()` false (the shader preparation and the OTA engine store no longer wait for a game that is over), the
-/// live-shader queue let go, local multiplayer's discovery stopped (it would keep announcing the game on the network) and the boot's DM_* put back. Nothing when the player's quit
-/// already did it.
+/// Marks `h` as the loaded host while `mtl_pso_prebuild_tool()` runs (`game_in_process()` becomes
+/// true, keeping `ShaderPrep` out of the environment and Metal compiler).
+pub(crate) fn begin_host_for_prebuild(h: *mut c_void) {
+    HOST.store(h, Ordering::Release);
+}
+
+/// Marks the loaded host spent after `mtl_pso_prebuild_tool()` returns: `host_spent()` becomes
+/// true (so the next Play prompts to close and reopen the app and subsequent builds skip prebuild),
+/// `game_in_process()` becomes false, and every environment variable committed for the tool
+/// (including `DM_PSO_MANIFEST`) is restored.
+pub(crate) fn finish_host_after_prebuild(log: &dyn Log, why: &str) {
+    host_spent_after_boot(log, why);
+}
+
+/// The loaded host's boot ended without the player's quit: its entry point returned, or the boot stopped after the dlopen. dyld keeps the image and the last
+/// game's state, so the host is spent as after [`quit_game_in_process`]: no second boot in this process, `game_in_process()` false, the live-shader queue let
+/// go, local multiplayer's discovery stopped (it would keep announcing the game) and the boot's DM_* put back. Nothing when the player's quit already did it.
 fn host_spent_after_boot(log: &dyn Log, why: &str) {
     let lan_stop = raw_host_symbol("dm_lan_discovery_stop");
     let web_close = raw_host_symbol("front_web_close");
@@ -605,9 +625,9 @@ enum ProbeEnd {
     Quit,
 }
 
-/// `dm_host_probe_boot` on a thread of its own (64 MB of stack, as the engine's own iOS shell gives its boot thread), waited for here. The guest's main thread is that thread, never the
-/// caller's: the in-process quit ends every guest thread with `pthread_exit`, which must not happen to the chain's thread (the app's, with Rust and Swift frames on it). When the thread cannot
-/// be started, the entry point runs on this thread as before (and the in-process quit is then not offered: the app closes on Quit).
+/// `dm_host_probe_boot` on a thread of its own (64 MB of stack, as the engine's own iOS shell), waited for here. That thread is the guest's main thread: the
+/// in-process quit ends every guest thread with `pthread_exit`, which must not happen to the chain's. When the thread cannot be started, the entry point runs
+/// on this one (and the in-process quit is not offered).
 fn run_probe_boot(call: ProbeCall, log: &dyn Log) -> ProbeEnd {
     {
         let mut st = BOOT_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,10 +700,9 @@ fn run_probe_boot(call: ProbeCall, log: &dyn Log) -> ProbeEnd {
     end
 }
 
-/// `gameapp_quit_game`: the player's own way out of a game that has no time limit: SIGTERM to self, which the host answers with its graceful exit -- the same end as the time limit's, and the same
-/// honoured boot, but its own line, so the next launch can tell a player who left from a process that died (`classify_previous_run` reads "the player ended the game").
-/// As in [`quit_game_in_process`], a game that writes its save when it is asked to leave is asked first, then the saves are sent out: call it off the main thread, it may wait 20 s, or for
-/// the quit already under way.
+/// The player's own way out of a game: SIGTERM to self, which the host answers with its graceful exit, with a line of its own so the next launch can tell a
+/// player who left from a process that died. As in [`quit_game_in_process`], a game that writes its save when asked to leave is asked first: call it off the
+/// main thread, it may wait 20 s, or for the quit already under way.
 pub fn quit_game(docs: &Path, chain_log: &dyn Log) {
     // SAFETY: `host_symbol` answers null (no host, or one torn down) or the loaded host's function of that name.
     unsafe {
@@ -858,9 +877,9 @@ fn marker_host(docs: &Path, over: Option<&'static str>) -> String {
     over.map_or_else(|| active_host_id(docs), str::to_string)
 }
 
-/// `Documents/engine/boot.marker`, written BEFORE the dlopen: which host this boot is about to run (`host=`), by which process (`pid=`). A game usually ends by killing the process
-/// (`quit_game`), so nothing in this process can say how the boot ended; the NEXT launch reads this marker with `ibuilder_classify_previous_run_exit`'s verdict and decides whether the host
-/// is confirmed or counts a failed start (`hc_ota::host::Store::reconcile`). Written aside and renamed: a torn marker would only read as "nothing to judge".
+/// `Documents/engine/boot.marker`, written BEFORE the dlopen: which host this boot is about to run (`host=`), by which process (`pid=`). A game usually ends by
+/// killing the process, so the NEXT launch reads this marker with `ibuilder_classify_previous_run_exit`'s verdict and confirms the host or counts a failed
+/// start (`hc_ota::host::Store::reconcile`). Written aside and renamed.
 pub fn host_marker_begin(docs: &Path) {
     let dir = docs.join("engine");
     let host = marker_host(docs, *MARKER_HOST.lock().unwrap_or_else(|e| e.into_inner()));
@@ -949,9 +968,9 @@ impl DlopenBoot {
         } else {
             log.line("[gameapp] could not open Documents/gameapp.guest.log: the guest's output has nowhere to go");
         }
-        // The host reads its runtime profile lazily, at its first `dm_profile()` call, from DM_PROFILE; a call that comes before the variable is set loads the compiled generic profile for good
-        // (reserve 0x100000000, alias 0, stack 0x1000000: the guest then died right after nnosInitialize). Anything between the dlopen and the boot can make that call (`dm_front_set_layer`, the
-        // touch pad's lookups of the host), so the host's variables are set BEFORE the framework is loaded, not after, as the Python shim did.
+        // The host reads its runtime profile once, at its first `dm_profile()` call, from DM_PROFILE; without the variable it keeps the compiled generic
+        // profile for good and the guest dies after nnosInitialize. Anything after the dlopen can make that call (`dm_front_set_layer`, the touch pad's
+        // lookups), so the host's variables are set BEFORE the framework is loaded.
         for k in ["PROBE_MODE", "DM_PROFILE", "DM_ROMFS"] {
             crate::env::note_before_boot(k); // put back after an in-process quit (env::restore_boot_env)
         }
@@ -1001,8 +1020,13 @@ impl DlopenBoot {
             "[gameapp] engine host: {} (Documents/engine/boot.marker written)",
             active_host_id(&docs_root)
         ));
+        if fwload::loads_on_ios_26(req.framework) == Some(false) {
+            log.line("[gameapp] this framework was assembled before the fix for iOS 26 (its __objc_imageinfo is out of the file's reach): under iOS 26 the next line may be a crash inside dyld -- re-assemble the game's engine, or rebuild and export it again");
+        }
+        let watch = crate::sys::signals::watch_this_thread(); // a fault in there says where, whoever owns the signal
         // SAFETY: dlopen of a NUL-terminated path.
         let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        drop(watch);
         if h.is_null() {
             host_marker_end(&docs_root, "dlopen-failed");
             let raw = dlerror_text();
@@ -1033,6 +1057,27 @@ impl DlopenBoot {
             crate::env::restore_boot_env();
             redirect::restore_output();
             return (STAGE_CANCELLED, -1);
+        }
+        // An engine from before 0790 finds no shader at all in a library whose sources are compressed: said here, before any of it has run. Asked of the handle
+        // itself, before HOST is set: a refused engine is no game in this process (`game_in_process`), which would keep the player from the built-in engine the
+        // message offers.
+        let lookup = |name: &str| {
+            CString::new(name).map_or(std::ptr::null_mut(), |c| {
+                // SAFETY: `h` is the live handle dlopen has just returned; `c` is a NUL-terminated string that outlives the call.
+                unsafe { libc::dlsym(h, c.as_ptr()) }
+            })
+        };
+        if lookup("dm_lib_pack_version").is_null()
+            && std::env::var_os("DM_MSL_DIR")
+                .is_some_and(|d| crate::shaderpack::library_is_packed(Path::new(&d)))
+        {
+            log.line(
+                "[gameapp] stage 5 boot REFUSED: les shaders de ce jeu sont compressés et le moteur choisi, plus ancien, ne sait pas les lire : reconstruis le jeu (rien n'est retraduit), ou reviens au moteur intégré (Réglages)",
+            );
+            let _ = std::fs::remove_file(docs_root.join("engine").join("boot.marker")); // the engine host was not tried: nothing to judge at the next launch
+            crate::env::restore_boot_env();
+            redirect::restore_output();
+            return (3, -1);
         }
         HOST.store(h, Ordering::Release); // the managed side may now ask it for the touch gamepad
         let mut do_reserve = RESERVE_LATER.swap(false, Ordering::SeqCst);
@@ -1236,9 +1281,6 @@ fn dlerror_text() -> String {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _assert_env_is_object_safe(_: &dyn Env) {}
 
 #[cfg(test)]
 mod tests {

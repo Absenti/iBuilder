@@ -11,7 +11,7 @@
 #   * every Mach-O is signed; in `adhoc` mode with an ad hoc CodeDirectory, the memory entitlement on the executable, the
 #     resource seal and `codesign --verify --strict --deep` clean; in `identity` mode with an Authority (a certificate);
 #   * nothing that must not leave the device: no prod.keys / title.keys, no save folder, no embedded.mobileprovision,
-#     no stale _CodeSignature of a nested bundle.
+#     no stale _CodeSignature of a nested bundle (`adhoc`: a certificate seals each framework again).
 # Exit 0 when every claim holds.
 set -euo pipefail
 
@@ -58,6 +58,11 @@ check "the executable is arm64" "file -b \"\$APP/\$EXE_NAME\" | grep 'Mach-O 64-
 nm -gU "$APP/$EXE_NAME" >"$WORK/exe.syms" 2>/dev/null || true   # a missing or non-Mach-O executable: the checks below FAIL, the run goes on
 check "Rust core is linked in the player (ibuilder_version)" "grep -q ' _ibuilder_version$' \"\$WORK/exe.syms\""
 check "engine host is embedded (host-prebuilt.dylib)" "[ -f \"\$APP/host-prebuilt.dylib\" ]"
+if LICENCES="$(python3 -I "$ROOT/scripts/licenses.py" check "$APP/Licenses" 2>&1)"; then
+  ok "the licence texts of what it embeds travel with it (Licenses/)"
+else
+  bad "the licence texts of what it embeds travel with it ($(printf '%s' "$LICENCES" | head -3 | tr '\n' ' '))"
+fi
 
 # ---- the game ------------------------------------------------------------------------------------------------------
 FW="$APP/Frameworks/DmGameProbe.framework"
@@ -84,7 +89,6 @@ check "no prod.keys / title.keys in the archive" "[ \"\$(unzip -Z1 \"\$IPA\" | g
 check "no save folder in the archive" "[ \"\$(unzip -Z1 \"\$IPA\" | grep -Ec '/games/[^/]+/(save|saves|save_device|snapshots|captures)/|/games/[^/]+/save(_device)?\\.size$')\" = 0 ]"
 check "no dotfiles or sessions.json in exported game folder" "[ \"\$(unzip -Z1 \"\$IPA\" | grep -Ec '/games/[^/]+/(\\.|sessions\\.json$)')\" = 0 ]"
 check "no embedded.mobileprovision (an installer brings its own)" "[ ! -e \"\$APP/embedded.mobileprovision\" ]"
-check "no stale _CodeSignature in a nested bundle" "[ -z \"\$(/usr/bin/find \"\$APP/Frameworks\" -name _CodeSignature)\" ]"
 if [ -n "$(/usr/bin/find "$APP" \( -name '*.dll' -o -name 'libmonosgen*' -o -name 'libcoreclr*' -o -name '*.pdb' \) -print -quit)" ]; then
   bad "no .NET / Mono runtime or managed assembly in the bundle"
 else
@@ -136,7 +140,9 @@ if [ "$MODE" = adhoc ]; then
   check "the Info.plist is bound (Info.plist entries=... not 'not bound')" "! codesign -dv \"\$APP/\$EXE_NAME\" 2>&1 | grep 'Info.plist=not bound'"
   check "the resource seal is there (_CodeSignature/CodeResources)" "[ -f \"\$APP/_CodeSignature/CodeResources\" ]"
   check "codesign --verify --strict --deep on the .app" "codesign --verify --strict --deep \"\$APP\""
+  check "no stale _CodeSignature in a nested bundle" "[ -z \"\$(/usr/bin/find \"\$APP/Frameworks\" -name _CodeSignature)\" ]"
 else
+  check "the signer sealed the game's framework (_CodeSignature/CodeResources)" "[ -f \"\$FW/_CodeSignature/CodeResources\" ]"
   AUTH="$(codesign -dvv "$APP/$EXE_NAME" 2>&1 || true)"
   case "$AUTH" in
     *$'\nAuthority='*) ok "the executable carries an Authority (a certificate)" ;;

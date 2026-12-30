@@ -21,17 +21,15 @@ final class UpstreamRefresh: ObservableObject {
 
     struct Status: Equatable {
         var lastChecked: Date?
-        var lastChanged: Date?
         /// the commit the newest refreshed table came from; else the commit the last index was read at
         var commit = ""
         var indexCommit = ""
-        var indexGames = 0
         var refreshedGames = 0
         var refreshedIds: Set<String> = []
         /// the engine's shader chain at the index's commit
         var chain = ""
 
-        var chainDiffers: Bool { !chain.isEmpty && !UpstreamRefresh.ownChain.isEmpty && chain.lowercased() != UpstreamRefresh.ownChain.lowercased() }
+        var chainDiffers: Bool { !chain.isEmpty && !FrameworkCheck.appShaderChain.isEmpty && chain.lowercased() != FrameworkCheck.appShaderChain.lowercased() }
     }
 
     struct PassResult {
@@ -41,7 +39,6 @@ final class UpstreamRefresh: ObservableObject {
         var rateLimited = false
         var error: String?
         var commit = ""
-        var chainMatches: Bool?
         var log: [String] = []
     }
 
@@ -58,13 +55,6 @@ final class UpstreamRefresh: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: autoKey) }
     }
 
-    /// This app's host's shader chain (`HyperBuild.plist`, from scripts/rust-shader-chain.txt's build).
-    nonisolated static var ownChain: String {
-        guard let url = Bundle.main.url(forResource: "HyperBuild", withExtension: "plist"),
-              let d = NSDictionary(contentsOf: url) as? [String: String] else { return "" }
-        return d["shader_chain"] ?? ""
-    }
-
     // MARK: - What the last passes left
 
     func reload() {
@@ -78,15 +68,9 @@ final class UpstreamRefresh: ObservableObject {
         let raw = Engine.text { buf, cap in Engine.documents.path.withCString { ibuilder_upstream_status($0, buf, cap) } }
         guard let j = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return Status() }
         var s = Status()
-        func date(_ k: String) -> Date? {
-            let v = (j[k] as? NSNumber)?.doubleValue ?? 0
-            return v > 0 ? Date(timeIntervalSince1970: v) : nil
-        }
-        s.lastChecked = date("last_checked_unix")
-        s.lastChanged = date("last_changed_unix")
+        if let v = (j["last_checked_unix"] as? NSNumber)?.doubleValue, v > 0 { s.lastChecked = Date(timeIntervalSince1970: v) }
         if let i = j["index"] as? [String: Any] {
             s.indexCommit = i["commit"] as? String ?? ""
-            s.indexGames = (i["games"] as? NSNumber)?.intValue ?? 0
             s.chain = i["chain"] as? String ?? ""
         }
         let changed = j["last_changed_commit"] as? String ?? ""
@@ -173,7 +157,7 @@ final class UpstreamRefresh: ObservableObject {
             Engine.documents.path.withCString { d in
                 Bundle.main.bundlePath.withCString { b in
                     joined.withCString { i in
-                        ownChain.withCString { c in
+                        FrameworkCheck.appShaderChain.withCString { c in
                             ibuilder_upstream_refresh(d, b, i, c, flags, 0, Int32(titles), upstreamFetch, nil, buf.baseAddress!, Int32(buf.count))
                         }
                     }
@@ -190,7 +174,6 @@ final class UpstreamRefresh: ObservableObject {
         r.error = j["error"] as? String
         r.rateLimited = j["rate_limited"] as? Bool ?? false
         r.commit = j["commit"] as? String ?? ""
-        r.chainMatches = j["chain_matches"] as? Bool
         r.log = (j["log"] as? [String] ?? []).map { "refresh: " + $0 }
         for g in (j["games"] as? [[String: Any]]) ?? [] {
             switch g["status"] as? String {

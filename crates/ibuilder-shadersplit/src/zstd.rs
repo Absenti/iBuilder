@@ -7,9 +7,9 @@
 use std::io::Read;
 
 pub trait Zstd: Send + Sync {
-    /// All the frames of `data` (concatenated frames give their concatenated output), decoded with `dict` (a zstd dictionary file) when given.
-    /// `max_length`: stop after this many output bytes (the Python's `ZstdDecompressor.decompress(data, max_length)`). `Err` carries the reason (`ZstdError`).
-    /// With no `max_length` the pure-Rust decoder refuses output past [`crate::inflate::MAX_DECODED`] (review r2, 4.1); another implementation should do the same.
+    /// All the frames of `data`, one after the other, decoded with `dict` (a zstd dictionary file) when given. `max_length`: stop after this many output bytes.
+    /// `Err` carries the reason (`ZstdError`). With no `max_length` the pure-Rust decoder refuses output past [`crate::inflate::MAX_DECODED`]; another
+    /// implementation should do the same.
     fn decompress(
         &self,
         data: &[u8],

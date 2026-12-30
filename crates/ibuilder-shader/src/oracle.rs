@@ -14,6 +14,7 @@ pub struct Case {
     pub has_tf: bool,
     pub tf: Option<serde_json::Value>,
     pub res: serde_json::Value,
+    pub early_killer: bool,
 }
 
 /// `<dir>/<key>/{raw.metal, job.json, res.json}`
@@ -73,6 +74,10 @@ fn case(k: &str, raw: String, job: &serde_json::Value, res: serde_json::Value) -
         })
         .unwrap_or(false);
     let tf = if has_tf { job.get("tf").cloned() } else { None };
+    let early_killer = job
+        .get("early_killer")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Case {
         key: k.to_string(),
         raw,
@@ -81,6 +86,7 @@ fn case(k: &str, raw: String, job: &serde_json::Value, res: serde_json::Value) -
         has_tf,
         tf,
         res,
+        early_killer,
     }
 }
 
@@ -121,6 +127,7 @@ pub fn run_cases(
             partner_locs: partner,
             res: Some(&c.res),
             mesh: false,
+            early_killer: c.early_killer,
         };
         post_rewrites(&c.raw, &job).map(|o| o.out)
     };

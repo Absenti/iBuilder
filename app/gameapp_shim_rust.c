@@ -5,7 +5,7 @@
  * library (libibuilder_ffi.a, include/ibuilder.h). What stays here is what only Apple frameworks, C# or third-party code can do:
  *
  *   * the signing identity (Keychain item / protected file) and the zsign call, offered to the chain as the ibuilder_sign_fn callback;
- *   * gameapp_nsz (nsz_decompress.c), the touch-pad and TV entries (dlsym on the loaded host, through ibuilder_host_symbol);
+ *   * the touch-pad and TV entries (dlsym on the loaded host, through ibuilder_host_symbol);
  *   * the managed shader translator's entry (gameapp_set_xlate), SPIRV-Cross (spvc_cli.c) and glslang (glslang_cli.cpp), as the ibuilder_tool_fn callbacks;
  *   * the "GameAppLiveShader" notification (ibuilder_live_notify_fn).
  *
@@ -70,50 +70,6 @@ static void logln(const char *fmt, ...)
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) { dprintf(fd, "%s\n", line); close(fd); }
     fprintf(stderr, "%s\n", line);
-}
-
-/* ---- memory and address space: the kernel's numbers, read by the Rust library ---------------------------------------------------------------- */
-
-int gameapp_memline(char *buf, int n)
-{
-    char docs[PATH_MAX];
-    documents_dir(docs, sizeof docs);
-    return ibuilder_mem_line(docs, buf, n);
-}
-
-/* -1 where there is no ceiling (the simulator, a Mac): the Rust side maps os_proc_available_memory() == 0 to -1 too. */
-long long gameapp_available(void) { return ibuilder_available_bytes(); }
-
-void gameapp_address_space(long long *free_total, long long *largest)
-{
-    ibuilder_address_space a;
-    if (ibuilder_address_space_info(&a) != 0) { if (free_total) *free_total = 0; if (largest) *largest = 0; return; }
-    if (free_total) *free_total = (long long) a.free_total;
-    if (largest) *largest = (long long) a.largest;
-}
-
-int gameapp_extended_va(void)
-{
-    ibuilder_address_space a;
-    return ibuilder_address_space_info(&a) == 0 ? a.extended : 0;
-}
-
-/* The RAM entitlement read from this app's own signature: 1 / 0, or -1 when the signature could not be read. */
-int gameapp_increased_memory(void)
-{
-    ibuilder_address_space a;
-    return ibuilder_address_space_info(&a) == 0 ? a.increased_memory : -1;
-}
-
-/* get-task-allow: 1 a development signature, 0 a distribution one, -1 unreadable -- and -1 on the simulator, as before (its build carries no entitlements). */
-int gameapp_get_task_allow(void)
-{
-#if TARGET_OS_SIMULATOR
-    return -1;
-#else
-    ibuilder_address_space a;
-    return ibuilder_address_space_info(&a) == 0 ? a.get_task_allow : -1;
-#endif
 }
 
 /* ---- where the signing identity lives: this app's Keychain, or (only when the Keychain refuses) a protected file -----------------------------
@@ -200,21 +156,45 @@ static CFDataRef identity_blob_copy(int *where)
     return data;
 }
 
+/* Error code base for protected-file write failures, kept distinct from Security OSStatus codes (e.g. -34018). */
+#define IDENTITY_FILE_ERR_BASE (-100000)
+
 static int identity_file_write(CFDataRef blob)
 {
     char path[PATH_MAX], tmp[PATH_MAX + 8];
     if (identity_file_path(path, sizeof path) != 0) return -1;
     snprintf(tmp, sizeof tmp, "%s.part", path);
+    errno = 0;
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        int err = errno;
+        return err > 0 ? (IDENTITY_FILE_ERR_BASE - err) : -1;
+    }
     /* class A: complete protection, unreadable while locked. Set BEFORE the first byte goes in; its result used to be dropped and is logged now. When it is refused the file is KEPT (it is mode 0600): an install whose
      * Keychain refused the identity (the reason for this file) may have no data protection either, and then there would be no identity at all. */
     if (fcntl(fd, F_SETPROTECTIONCLASS, 1) != 0)
         logln("[gameapp] identity: complete data protection is not available on this install (errno %d): the identity file is kept at mode 0600 without it", errno);
     CFIndex len = CFDataGetLength(blob);
-    int ok = write(fd, CFDataGetBytePtr(blob), (size_t) len) == len && fsync(fd) == 0;
+    errno = 0;
+    ssize_t wrote = write(fd, CFDataGetBytePtr(blob), (size_t) len);
+    int err = 0;
+    if (wrote != len) {
+        err = (wrote < 0 && errno > 0) ? errno : ENOSPC;
+    } else {
+        errno = 0;
+        if (fsync(fd) != 0) err = errno > 0 ? errno : EIO;
+    }
     close(fd);
-    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    if (err != 0) {
+        unlink(tmp);
+        return IDENTITY_FILE_ERR_BASE - err;
+    }
+    errno = 0;
+    if (rename(tmp, path) != 0) {
+        err = errno > 0 ? errno : EIO;
+        unlink(tmp);
+        return IDENTITY_FILE_ERR_BASE - err;
+    }
     unsigned char one = 1;
     setxattr(path, "com.apple.MobileBackup", &one, 1, 0, 0);   /* not in an iCloud or computer backup */
     return 0;
@@ -330,8 +310,8 @@ static void live_container_profile_path(char *out, size_t n)
 }
 #endif
 
-/* The profile iOS checks this process against: this bundle's, else (a LiveContainer guest has none) the one beside the executable the kernel started,
- * when it is of the process's team. *from says which, for the log. NULL: none. */
+/* The profile iOS checks this process against: this bundle's, else (a LiveContainer guest has none, or keeps another account's) the one beside the executable
+ * the kernel started, when it is of the process's team. *from says which, for the log. NULL: none. */
 static uint8_t *signing_profile_copy(const char *team, size_t *len, const char **from)
 {
     char path[PATH_MAX];
@@ -362,14 +342,9 @@ static uint8_t *signing_profile_copy(const char *team, size_t *len, const char *
             }
             logln("[gameapp] identity: the profile of %s is not of team %s: not used", *from, team);
             free(prov);
-            *len = 0;
         }
     }
-    if (bundleProv != NULL) {
-        *from = "this bundle";
-        *len = bundleLen;
-        return bundleProv;
-    }
+    free(bundleProv);
     *len = 0;
     return NULL;
 #else
@@ -377,6 +352,20 @@ static uint8_t *signing_profile_copy(const char *team, size_t *len, const char *
     *len = bundleLen;
     return bundleProv;
 #endif
+}
+
+/* Whether the profile lists this certificate: 1, 0 (iOS refuses what it signs), -1 when the profile does not say. */
+static int profile_lists_certificate(const uint8_t *prov, size_t provLen, const unsigned char *der, int derLen)
+{
+    CFDictionaryRef d = prov ? profile_dict_copy(prov, provLen) : NULL;
+    CFTypeRef certs = d ? CFDictionaryGetValue(d, CFSTR("DeveloperCertificates")) : NULL;
+    CFDataRef mine = CFDataCreate(NULL, der, derLen);
+    int r = -1;
+    if (mine && certs && CFGetTypeID(certs) == CFArrayGetTypeID())
+        r = CFArrayContainsValue((CFArrayRef) certs, CFRangeMake(0, CFArrayGetCount((CFArrayRef) certs)), mine) ? 1 : 0;
+    if (mine) CFRelease(mine);
+    if (d) CFRelease(d);
+    return r;
 }
 
 /* What decides whether iOS will accept the signature, in one line of public facts: the certificate's short fingerprint, and whether the profile lists it. */
@@ -392,16 +381,9 @@ static void log_certificate(const uint8_t *p12, size_t p12Len, const char *pass,
     unsigned char sha[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(der, (CC_LONG) derLen, sha);
     snprintf(hex, sizeof hex, "%02x%02x%02x%02x", sha[0], sha[1], sha[2], sha[3]);
-    const char *listed = "no profile";
-    CFDictionaryRef d = prov ? profile_dict_copy(prov, provLen) : NULL;
-    CFTypeRef certs = d ? CFDictionaryGetValue(d, CFSTR("DeveloperCertificates")) : NULL;
-    CFDataRef mine = CFDataCreate(NULL, der, derLen);
-    if (prov) listed = "unknown";
-    if (mine && certs && CFGetTypeID(certs) == CFArrayGetTypeID())
-        listed = CFArrayContainsValue((CFArrayRef) certs, CFRangeMake(0, CFArrayGetCount((CFArrayRef) certs)), mine) ? "yes" : "NO (iOS will refuse the game)";
+    int in = profile_lists_certificate(prov, provLen, der, derLen);
+    const char *listed = !prov ? "no profile" : in < 0 ? "unknown" : in ? "yes" : "NO (iOS will refuse the game)";
     logln("[gameapp] identity: process team %s, certificate %s, listed in the profile: %s", team[0] ? team : "?", hex, listed);
-    if (mine) CFRelease(mine);
-    if (d) CFRelease(d);
 }
 
 static int export_cancel_cb(void *user)
@@ -410,9 +392,9 @@ static int export_cancel_cb(void *user)
     return ibuilder_export_is_cancelled();
 }
 
-/* device_identity_sign once the profile or the entitlements are known: reads the .p12 and signs. */
+/* device_identity_sign once the profile or the entitlements are known: reads the .p12 and signs. `why` gets zsign's reason when it refuses. */
 static int device_identity_sign_with(const char *framework, const char *exe, const char *identifier, const uint8_t *prov, size_t provLen,
-                                     const uint8_t *ent, size_t entLen, const char *team)
+                                     const uint8_t *ent, size_t entLen, const char *team, char *why, int why_cap)
 {
     int where = 0;
     CFTypeRef item = identity_blob_copy(&where);
@@ -460,6 +442,8 @@ static int device_identity_sign_with(const char *framework, const char *exe, con
                                                     ent, (int) entLen, framework, exe, identifier,
                                                     export_cancel_cb, NULL, err, (int) sizeof err);
     logln("[gameapp] nxpocket_zsign_sign_memory -> %d%s%s", rc, err[0] ? ": " : "", err);
+    /* the chain writes it in the build's own log, which is where the app reads why a build failed (a full volume is not a bad certificate) */
+    if (why && why_cap > 0) snprintf(why, (size_t) why_cap, "%s", err);
     if (pl) CFRelease(pl);
     memset_s(pass, sizeof pass, 0, sizeof pass);
     if (rc == NXPOCKET_SIGN_CANCELLED) return 21;
@@ -472,7 +456,7 @@ static int device_identity_sign_with(const char *framework, const char *exe, con
  * process's own entitlements from the kernel. With none of them zsign signs with the .p12 alone, which only a relaxed environment accepts.
  * rc: 0 signed, 11 unreadable profile or OOM, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not
  * fit the buffer or is not a string, 20 zsign refused, 21 cancelled. */
-static int device_identity_sign(const char *framework, const char *exe, const char *identifier)
+static int device_identity_sign(const char *framework, const char *exe, const char *identifier, char *why, int why_cap)
 {
     char team[32] = {0}, profPath[4096];
     size_t entLen = 0, provLen = 0;
@@ -481,16 +465,16 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
     uint8_t *prov = signing_profile_copy(team, &provLen, &from);
     struct stat pst;
     provision_path(profPath, sizeof profPath);
-    if (prov == NULL && profPath[0] != 0 && stat(profPath, &pst) == 0) { free(ent); return 11; }
+    if (prov == NULL && ent == NULL && profPath[0] != 0 && stat(profPath, &pst) == 0) return 11;
     if (prov != NULL) {
         free(ent); ent = NULL; entLen = 0;   /* the profile's own rights are written */
         logln("[gameapp] identity: embedded.mobileprovision of %s, %zu bytes, in memory (never a file)", from, provLen);
     } else if (ent != NULL) {
-        logln("[gameapp] identity: no embedded.mobileprovision, signing with this process's entitlements (%zu bytes)", entLen);
+        logln("[gameapp] identity: no embedded.mobileprovision of this team, signing with this process's entitlements (%zu bytes)", entLen);
     } else {
         logln("[gameapp] identity: no embedded.mobileprovision and no entitlements to read, signing framework with .p12 only");
     }
-    int rc = device_identity_sign_with(framework, exe, identifier, prov, provLen, ent, entLen, team);
+    int rc = device_identity_sign_with(framework, exe, identifier, prov, provLen, ent, entLen, team, why, why_cap);
     free(ent);
     free(prov);
     return rc;
@@ -521,6 +505,36 @@ int gameapp_identity_status(size_t *p12Len)
     CFRelease(item);
     ibuilder_set_has_signing_cert(holding);
     return holding;
+}
+
+/* gameapp_shim.h: the certificate in the Keychain against the profile the signature uses (signing_profile_copy). Read in memory, nothing of it is logged. */
+int gameapp_certificate_in_profile(void)
+{
+    int where = 0, r = -1;
+    CFTypeRef item = identity_blob_copy(&where);
+    if (item == NULL) return -1;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, (CFDataRef) item, 0, NULL, NULL);
+    CFRelease(item);
+    if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+        CFTypeRef p12 = CFDictionaryGetValue((CFDictionaryRef) pl, CFSTR("p12")), pw = CFDictionaryGetValue((CFDictionaryRef) pl, CFSTR("passphrase"));
+        char pass[512] = {0}, team[32] = {0}, err[256] = {0};
+        unsigned char der[16384];
+        int derLen = 0;
+        int readable = p12 && CFGetTypeID(p12) == CFDataGetTypeID() && CFDataGetLength((CFDataRef) p12) > 0 &&
+                       (pw == NULL || (CFGetTypeID(pw) == CFStringGetTypeID() && CFStringGetCString((CFStringRef) pw, pass, sizeof pass, kCFStringEncodingUTF8)));
+        if (readable && nxpocket_p12_certificate(CFDataGetBytePtr((CFDataRef) p12), (int) CFDataGetLength((CFDataRef) p12), pass, der, (int) sizeof der, &derLen, err, (int) sizeof err) == 0) {
+            size_t entLen = 0, provLen = 0;
+            const char *from = "";
+            uint8_t *ent = process_entitlements_copy(&entLen, team, sizeof team);
+            uint8_t *prov = signing_profile_copy(team, &provLen, &from);
+            r = profile_lists_certificate(prov, provLen, der, derLen);
+            free(ent);
+            free(prov);
+        }
+        memset_s(pass, sizeof pass, 0, sizeof pass);
+    }
+    if (pl) CFRelease(pl);
+    return r;
 }
 
 /* Store {p12, passphrase} as a binary plist in this app's own Keychain, unlocked-this-device-only. Neither the bytes nor the password are written
@@ -574,7 +588,15 @@ int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *pas
         return 0;
     }
     /* errSecMissingEntitlement: this install has no Keychain access group. The identity goes into the protected file instead; 1 tells the app where. */
-    int rc = (status == errSecMissingEntitlement && identity_file_write(blob) == 0) ? 1 : (int) status;
+    int rc = (int) status;
+    if (status == errSecMissingEntitlement) {
+        int file_rc = identity_file_write(blob);
+        if (file_rc == 0) {
+            rc = 1;
+        } else if (file_rc <= IDENTITY_FILE_ERR_BASE) {
+            rc = file_rc;
+        }
+    }
     if (rc == 1) identity_remember(blob, 2);
     CFRelease(blob);
     if (rc == 1) ibuilder_set_has_signing_cert(1);
@@ -639,10 +661,10 @@ const char *gameapp_relaxed_signing_env(void)
 #endif
 }
 
-static int sign_cb(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap, char *identifier, int identifier_cap,
-                   char *err, int err_cap)
+/* `relaxed_ok`: where iOS asks for no certificate (JIT, TrollStore, a Mac), one that is missing or refused gives an ad hoc signature. */
+static int sign_with(int relaxed_ok, const char *framework_dir, const char *exe, char *mode, int mode_cap, char *identifier, int identifier_cap,
+                     char *err, int err_cap)
 {
-    (void) user;
     char ident[256] = {0};
     if (identifier && identifier_cap > 1 && identifier[0] != 0) {
         snprintf(ident, sizeof ident, "%.*s", identifier_cap - 1, identifier);
@@ -656,10 +678,10 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
     ibuilder_set_has_signing_cert(has_identity ? 1 : 0);
     if (has_identity) {
         fill(mode, mode_cap, "device(zsign, in-memory .p12)");   /* where the rights come from is in the log */
-        int rc = device_identity_sign(framework_dir, exe, ident);
+        int rc = device_identity_sign(framework_dir, exe, ident, err, err_cap);
 #if !TARGET_OS_SIMULATOR
         if (rc == 11 || rc == 13 || rc == 14 || rc == 15 || rc == 20) {
-            const char *relaxed = detect_relaxed_signing_env();
+            const char *relaxed = relaxed_ok ? detect_relaxed_signing_env() : NULL;
             if (relaxed != NULL) {
                 logln("[gameapp] identity sign failed (rc=%d), falling back to ad hoc in relaxed environment (%s)", rc, relaxed);
                 char m[128];
@@ -681,7 +703,7 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
     fill(err, err_cap, e);
     return rc == NXPOCKET_SIGN_CANCELLED ? 21 : rc;
 #else
-    const char *relaxed = detect_relaxed_signing_env();
+    const char *relaxed = relaxed_ok ? detect_relaxed_signing_env() : NULL;
     if (relaxed != NULL) {
         char m[128];
         snprintf(m, sizeof m, "adhoc(zsign, no certificate, relaxed: %s)", relaxed);
@@ -705,13 +727,21 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
 int gameapp_sign(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
                  char *identifier, int identifier_cap, char *err, int err_cap)
 {
-    return sign_cb(user, framework_dir, exe, mode, mode_cap, identifier, identifier_cap, err, err_cap);
+    (void) user;
+    return sign_with(1, framework_dir, exe, mode, mode_cap, identifier, identifier_cap, err, err_cap);
+}
+
+int gameapp_sign_identity(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
+                          char *identifier, int identifier_cap, char *err, int err_cap)
+{
+    (void) user;
+    return sign_with(0, framework_dir, exe, mode, mode_cap, identifier, identifier_cap, err, err_cap);
 }
 
 int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
                        char *identifier, int identifier_cap, char *err, int err_cap);
 
-/* Stage 4b's fallback (ibuilder_options.sign_adhoc): the chain calls it when sign_cb found no identity on this install (rc 12 no certificate,
+/* Stage 4b's fallback (ibuilder_options.sign_adhoc): the chain calls it when gameapp_sign found no identity on this install (rc 12 no certificate,
  * 13 the item holds no .p12). The same zsign ad hoc mode as the simulator's branch above: the framework is then built for EXPORT ONLY (the stamp says signature=adhoc-export), because
  * iOS does not map an ad hoc framework from Documents on a device; an installer re-signs every executable of an exported IPA, so "Export as its own app" works without a .p12. */
 static int sign_adhoc_cb(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap, char *identifier, int identifier_cap,
@@ -742,14 +772,17 @@ int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, c
 
 /* "Sign again to play": a framework a build signed ad hoc because no .p12 was here (export only) is signed again with the identity the player has imported since, the way stage 4b
  * signs (device_identity_sign: the profile + the Keychain .p12, in memory). No rebuild: the Mach-O, its Info.plist and its rewritten modules stay as they are. rc as
- * device_identity_sign: 0 signed, 11 unreadable, 12 no certificate, 13 no .p12, 14 the passphrase does not fit, 20 zsign refused, 21 cancelled. The app rewrites the stamp on 0. */
+ * device_identity_sign: 0 signed, 11 unreadable, 12 no certificate, 13 no .p12, 14 the passphrase does not fit, 20 zsign refused, 21 cancelled, and 22 when what zsign
+ * met is a full volume (the app has the code alone here). The app rewrites the stamp on 0. */
 int gameapp_sign_framework_again(const char *framework_dir, const char *exe)
 {
     if (framework_dir == NULL || exe == NULL || framework_dir[0] == 0 || exe[0] == 0) return 11;
     char ident[256] = {0};
     ibuilder_self_identifier(ident, (int) sizeof ident);
     if (ident[0] == 0) snprintf(ident, sizeof ident, "dev.ibuilder.app");
-    int rc = device_identity_sign(framework_dir, exe, ident);
+    char why[1024] = {0};
+    int rc = device_identity_sign(framework_dir, exe, ident, why, (int) sizeof why);
+    if (rc == 20 && strstr(why, strerror(ENOSPC)) != NULL) rc = 22;
     logln("[gameapp] sign again with this app's identity (an export-only build): %s/%s -> %d", framework_dir, exe, rc);
     return rc;
 }
@@ -794,58 +827,6 @@ void gameapp_set_game_layer(void *layer)
     if (layer != NULL && layer != prev) CFRetain(layer);
     ibuilder_set_game_layer(layer);
     logln("[gameapp] the game view's layer is %p: it goes to the host right after the framework is dlopen'd", layer);
-}
-
-/* The player's own "Quit game": the Rust library logs the cause, consumes the boot request and sends SIGTERM to this process. */
-void gameapp_quit_game(void)
-{
-    char docs[PATH_MAX];
-    documents_dir(docs, sizeof docs);
-    ibuilder_quit_game(docs);
-}
-
-/* An NSZ before the extraction (gameapp/nsz_decompress.c, CommonCrypto + a standard zstd decoder): the lines go to the chain log, which the screen tails. */
-int gameapp_nsz_to_nsp(const char *src, const char *dst, char *err, int errlen, void (*log)(const char *));
-static void nsz_log(const char *line) { logln("%s", line); }
-
-int gameapp_nsz(const char *src, const char *dst, char *err, int errlen)
-{
-    logln("[nsz] %s: rebuilding the NSP (zstd + AES-CTR, as `nsz -D`) into %s", src, dst);
-    int rc = gameapp_nsz_to_nsp(src, dst, err, errlen, nsz_log);
-    if (rc == 0) logln("[nsz] done: every NCA's SHA-256 matches its name");
-    else logln("[nsz] FAILED: %s", err != NULL ? err : "?");
-    return rc;
-}
-
-/* A Switch 2 package's cover before any build (crates/ibuilder-nup icon.rs, through ibuilder_nup_icon): the icon of the .nup at `path` and the title it is named by, read from the HEAD of the
- * file only (the table of contents and the meta block: no game file, no keys). Off the main thread like the other icon reads; one call at a time per file.
- *   Returns the icon's length in bytes: > 0 the icon (copied into buf when it fits, i.e. the result is <= cap; when it is larger nothing is written and the caller calls again with a buffer of that
- *   size), 0 the package carries no icon, < 0 not a readable package (IBUILDER_E_NUP; the reason is in the chain log) or a bad argument.
- *   *title_id (may be NULL) is the program ID the build names the game by (Documents/games/<id>/), 0 when the file does not say; it is set whenever the result is >= 0.
- * C#: [DllImport("__Internal")] static extern int gameapp_nup_icon(string path, byte[] buf, int cap, out ulong titleId); */
-int gameapp_nup_icon(const char *path, uint8_t *buf, int cap, uint64_t *title_id)
-{
-    int rc = ibuilder_nup_icon(path, buf, cap, title_id);
-    if (rc < 0) {
-        char why[512] = {0};
-        ibuilder_last_error(why, (int) sizeof why);
-        logln("[nup] cover of %s: not read (%d): %s", path != NULL ? path : "(null)", rc, why);
-    }
-    return rc;
-}
-
-/* The same cover for a .nup that is not a local file (a game on the NAS, before its download: app patch 0084): the head is read through the caller's `read` (the C# reads the SFTP
- * stream at the offset asked), on this thread, inside this call; `size` is the package's length.  Same results as gameapp_nup_icon (crates/ibuilder-ffi ibuilder_nup_icon_read).
- * C#: [DllImport("__Internal")] static extern unsafe int gameapp_nup_icon_read(delegate* unmanaged<IntPtr, ulong, byte*, int, long> read, IntPtr ctx, ulong size, byte[] buf, int cap, out ulong titleId); */
-int gameapp_nup_icon_read(ibuilder_nup_read_fn read, void *ctx, uint64_t size, uint8_t *buf, int cap, uint64_t *title_id)
-{
-    int rc = ibuilder_nup_icon_read(read, ctx, size, buf, cap, title_id);
-    if (rc < 0) {
-        char why[512] = {0};
-        ibuilder_last_error(why, (int) sizeof why);
-        logln("[nup] cover of a remote package (%llu bytes): not read (%d): %s", (unsigned long long) size, rc, why);
-    }
-    return rc;
 }
 
 /* The loaded host (the framework the boot dlopen'd): dm_host_probe_boot is in every host, so its absence means "not loaded yet". */
@@ -942,13 +923,6 @@ static int glslang_tool(int argc, const char **argv, char **out_stdout, char **o
     return gameapp_glslang(argc, argv, out_stdout, out_stderr);   /* argv[0] is the program name, as main() takes it */
 }
 
-/* The build screen's Mode (patch 0103): 1 Fast, 0 Cool, for the build that runs now (the app saves fast_build in gameapp.settings.tsv for the next ones). */
-void gameapp_set_fast_build(int on)
-{
-    ibuilder_set_fast_build(on);
-    logln("[gameapp] chain: build mode %s (from the build screen)", on ? "Fast" : "Cool");
-}
-
 /* ---- the live-shader view hook: a "GameAppLiveShader" notification (busy 1 while the first game thread waits for a translation, then 0) ---- */
 static void live_notify_cb(void *user, int busy)
 {
@@ -1033,34 +1007,11 @@ static void preset_profile_env(const char *docs, const char *cfg)
     logln("[gameapp] chain: DM_PROFILE=%s set before any host is loaded", path);
 }
 
-/* ---- stopping a chain from another thread --------------------------------------------------------------------------------------------------------
- * The C# never asked for this (the interpreter had no way to stop a stage), so it is not among the 19 imports; it is here so that a C# patch needs nothing more than a
- * P/Invoke. Both calls are thread-safe and may be made from the UI thread while gameapp_run_chain is on the stack of the worker thread; the chain stops between modules, between
- * stages, after each shader of stage 3, and wherever a worker polls its flag (the Switch 2 package reader of stage 1, a streaming zstd of tens of GB, is one of them).
- *
- *   int gameapp_request_stop(int kind)   kind 1 = PAUSE, 2 = CANCEL, anything else withdraws the request; returns the request in effect (0, 1, 2). A cancel overrides a pause, a
- *                                        pause never overrides a cancel. The run then returns 131 (paused: everything kept, run the chain again to continue) or 130 (cancelled).
- *                                        A request is cleared when a run STARTS: raise it only while gameapp_run_chain is running, and keep a Pause pressed earlier yourself.
- *   void gameapp_cancel_chain(void)      gameapp_request_stop(2), kept for the symbol; a cancel with no chain running is cleared when the next run starts.
- *
- * Neither touches a handle: gameapp_cancel_chain used to load the running chain's handle and ibuilder_cancel it, racing gameapp_run_chain's ibuilder_destroy (a use after free). */
-int gameapp_request_stop(int kind)
-{
-    int in_effect = ibuilder_request_stop(kind);
-    logln("[gameapp] chain: stop requested (kind %d: %s) -> %d", kind, kind == IBUILDER_STOP_PAUSE ? "pause" : kind == IBUILDER_STOP_CANCEL ? "cancel" : "withdrawn", in_effect);
-    return in_effect;
-}
-
-void gameapp_cancel_chain(void)
-{
-    (void) gameapp_request_stop(IBUILDER_STOP_CANCEL);
-}
-
-/* ---- the entry the managed app P/Invokes: gameapp_run_chain() -------------------------------------------------------------------------------------
+/* ---- the entry the app calls for the player path: gameapp_run_chain() -----------------------------------------------------------------------------
  * The whole chain (profile -> rewrite -> shaders -> assemble -> sign -> boot) on the Rust library, on the caller's thread. Returns what
  * gameapp_run_chain returned: 0 ran, 1 NUP/profile/rewrite failed, 2 no extract_out (or no bundle, or the library could not be created), 3 boot-only had nothing to boot, 4 the game has
  * no shader library (IBUILDER_RC_NO_SHADER_LIBRARY: a build's stage 3 could not make it, so the game was assembled but neither booted nor stamped; or a boot-only launch's stage 3 could
- * not make a missing one, so the boot was refused), 5 no framework (IBUILDER_RC_NO_FRAMEWORK: the assembly or the signature failed, nothing to play), 75 ended on purpose before stage 3, 130 cancelled, 131 paused by the user (gameapp_request_stop(1)). The library's own code is
+ * not make a missing one, so the boot was refused), 5 no framework (IBUILDER_RC_NO_FRAMEWORK: the assembly or the signature failed, nothing to play), 75 ended on purpose before stage 3, 130 cancelled, 131 paused by the user (ibuilder_request_stop(1)). The library's own code is
  * returned unchanged (nothing here maps it to 0, or reads the status text to decide: the library decides, review r4 §4.1). The boot runs inside this call, and the guest's own SIGTERM
  * may end the process without it returning. */
 /* The C# reads 4 as "no shader library" and 5 as "no framework" (app/patches/0078, ChainResult.NoShaderLibrary / NoFramework): the header's values are pinned here, so a change of one
@@ -1083,7 +1034,7 @@ int gameapp_run_chain(void)
     o.struct_size = sizeof o;
     o.documents_dir = docs;
     o.bundle_dir = bundle;
-    o.sign = sign_cb;
+    o.sign = gameapp_sign;
     o.xlate = xlate_tool;
     o.spirv_cross = spirv_cross_tool;
     o.glslang = glslang_tool;                  /* OpenGL games' GLSL (ibuilder_options' appended field) */

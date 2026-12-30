@@ -60,6 +60,7 @@ enum ShaderPackSyncLogic {
         let profile: String
         let compilerFP: String
         let airEmit: Bool
+        var apple10Only: Bool = false
     }
 
     /// The AIR compiler fingerprint: hexadecimal digits (`{:016x}` today), lower case.
@@ -68,11 +69,26 @@ enum ShaderPackSyncLogic {
     }
 
     /// A key whose every part is safe as one path component, or nil.  The title id is upper-cased, the fingerprint lower-cased.
-    static func key(titleID: String, chain: String, profile: String, compilerFP: String, airEmit: Bool) -> Key? {
+    static func key(titleID: String, chain: String, profile: String, compilerFP: String, airEmit: Bool, apple10Only: Bool = false) -> Key? {
         let tid = titleID.uppercased()
         let fp = compilerFP.lowercased()
         guard ShaderPackNames.isTitleID(tid), ShaderPackNames.isChainName(chain), ShaderPackNames.isChainName(profile), isCompilerFP(fp) else { return nil }
-        return Key(titleID: tid, chain: chain, profile: profile, compilerFP: fp, airEmit: airEmit)
+        return Key(titleID: tid, chain: chain, profile: profile, compilerFP: fp, airEmit: airEmit, apple10Only: apple10Only)
+    }
+
+    static func withApple10Only(_ key: Key, _ apple10Only: Bool) -> Key {
+        Key(titleID: key.titleID, chain: key.chain, profile: key.profile, compilerFP: key.compilerFP, airEmit: key.airEmit, apple10Only: apple10Only)
+    }
+
+    /// Optional `apple10_only TAB 1` line in `ibuilder_shader_pack_sync_key`: true only on Apple10 devices (`pv_fallback = false`).
+    static func parseApple10Only(_ text: String) -> Bool {
+        for line in text.split(separator: "\n") {
+            let f = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 2, f[0] == "apple10_only" {
+                return f[1].trimmingCharacters(in: .whitespaces) == "1"
+            }
+        }
+        return false
     }
 
     /// `ibuilder_shader_pack_sync_key`'s text (`air_fp TAB <fp> LF air_emit TAB <0|1> LF`): nil when the library has no AIR compiler fingerprint (a build without stage 3:
@@ -93,10 +109,32 @@ enum ShaderPackSyncLogic {
         return (fp, air)
     }
 
-    static func modeFolder(_ key: Key) -> String { (key.airEmit ? "air-" : "msl-") + key.compilerFP }
+    /// `.metal` packs (`airEmit == false`) do not depend on `COMPILER_FP`; only AIR packs are keyed by it.
+    static func modeFolder(_ key: Key) -> String { (key.airEmit ? "air-\(key.compilerFP)" : "msl") + (key.apple10Only ? "-a10" : "") }
+
+    /// Previous folder name for `.metal` packs (`msl-<fp>`) so existing NAS uploads stay reachable during migration.
+    static func legacyModeFolder(_ key: Key) -> String? {
+        key.airEmit ? nil : "msl-\(key.compilerFP)" + (key.apple10Only ? "-a10" : "")
+    }
 
     /// The folders of a key under the source's folder.
     static func remoteDirComponents(_ key: Key) -> [String] { [rootFolder, modeFolder(key), key.profile, key.chain] }
+
+    static func legacyRemoteDirComponents(_ key: Key) -> [String]? {
+        legacyModeFolder(key).map { [rootFolder, $0, key.profile, key.chain] }
+    }
+
+    /// Candidate NAS folders to check on pull, newest layout first.
+    static func remoteDirCandidates(_ key: Key) -> [[String]] {
+        var dirs = [remoteDirComponents(key)]
+        if let legacy = legacyRemoteDirComponents(key) { dirs.append(legacy) }
+        if key.apple10Only {
+            let shared = withApple10Only(key, false)
+            dirs.append(remoteDirComponents(shared))
+            if let legacyShared = legacyRemoteDirComponents(shared) { dirs.append(legacyShared) }
+        }
+        return dirs
+    }
     static func packFileName(_ key: Key) -> String { "\(key.titleID).shaders.tar" }
     static func metaFileName(_ key: Key) -> String { "\(key.titleID).shaders.json" }
 
@@ -132,6 +170,8 @@ enum ShaderPackSyncLogic {
         var stamp: String
         /// what stage 3 compares before it keeps the pack (`stageRows`)
         var rows: [String: String] = [:]
+        /// true when `pack.txt` marks `apple10_only\t1` (LDTRAM shaders built without `_bpv`/`_bm` fallback)
+        var apple10Only: Bool = false
     }
 
     /// `pack.txt`'s `key TAB value` rows, the first of each key (as `pack_rows` reads them).
@@ -145,14 +185,18 @@ enum ShaderPackSyncLogic {
         return rows
     }
 
+    /// Manifest files marking a usable shader pack (NVN, Vulkan layer, OpenGL layer).
+    static let mapFiles = ["shader_map.tsv", "vk/vk_shaders.tsv", "gl/gl_shaders.tsv"]
+
     /// The option rows of `pack.txt` stage 3 compares with the settings, and the setting of each.  Not `lib_dedup`: it only changes how the library is stored, so a pack that
     /// differs there is as good, and its default is not the same in every version of the app.
-    static let optionSettings = ["msl_minify": "shader_minify", "fp16_relax": "shader_fp16_relax", "struct_dedup": "shader_struct_dedup"]
+    static let optionSettings = ["msl_minify": "shader_minify", "fp16_relax": "shader_fp16_relax", "struct_dedup": "shader_struct_dedup",
+                                 "xlate_optimized": "xlate_optimized", "shader_carve": "shader_carve"]
 
     /// The rows that follow the game's own files.
     static let gameRows: Set<String> = ["romfs_fp", "main_fp", "siblings_fp", "dlc"]
 
-    /// The rows of `pack.txt` stage 3 compares before it keeps a pack (`stale_split`, `stale_dlc`, `stale_build_options`, `stale_inputs` of crates/ibuilder-pipeline), a missing
+    /// The rows of `pack.txt` stage 3 compares before it keeps a pack (`split_verdict`, `stale_dlc`, `stale_build_options`, `stale_inputs` of crates/ibuilder-pipeline), a missing
     /// one written as those functions read it.  Only what they judge: a pack that was not made on a device has its game files alone compared, a missing file fingerprint is not.
     static func stageRows(_ rows: [String: String]) -> [String: String] {
         var out: [String: String] = ["captures_fp": rows["captures_fp"] ?? "-"]
@@ -161,11 +205,13 @@ enum ShaderPackSyncLogic {
         if rows["made"]?.hasPrefix("on this device") == true {
             out["split"] = rows["split"] ?? "none"
             out["dlc"] = rows["dlc"].flatMap { $0.isEmpty ? nil : $0 } ?? "-"
+            if let layer = rows["layer"], !layer.isEmpty { out["layer"] = layer }
             // OpenGL / Vulkan layer packs built by `layers.rs` do not record NVN build options (`shaders.rs: layer_of(pack).is_some()`).
             if rows["layer"] == nil {
                 for k in optionSettings.keys { out[k] = rows[k] == "1" ? "1" : "0" }
             }
         }
+        if rows["apple10_only"] == "1" { out["apple10_only"] = "1" }
         // the DLC row names every image of the game: kept short, a sidecar has a size limit
         return out.mapValues { v in
             guard v.utf8.count > 128 else { return v }
@@ -182,11 +228,6 @@ enum ShaderPackSyncLogic {
         return local.rows.keys.sorted().first { k in !except.contains(k) && theirs[k].map { $0 != local.rows[k] } ?? false }
     }
 
-    /// Whether stage 3 keeps this local pack as far as the settings go (`wanted`: `optionSettings`' rows): one it is about to build again must not hold a fetch back.
-    static func hasWantedOptions(_ s: PackSummary, wanted: [String: Bool]) -> Bool {
-        wanted.allSatisfy { k, on in s.rows[k].map { ($0 == "1") == on } ?? true }
-    }
-
     /// The summary of a pack folder: its `pack.txt` text and its top-level entries (a folder counted with the bytes it holds).  Nil without a `pack.txt` that names a count.
     static func summary(packTxt: String, entries: [(name: String, size: Int64)]) -> PackSummary? {
         let rows = packRows(packTxt)
@@ -194,12 +235,16 @@ enum ShaderPackSyncLogic {
         let made = rows["made"] ?? ""
         let madeDate = made.range(of: ", ", options: .backwards).map { String(made[$0.upperBound...]) } ?? made
         let air = rows["air_emit"].map { ["1", "on", "yes", "true"].contains($0.lowercased()) } ?? false
-        let sorted = entries.filter { !$0.name.hasPrefix(".") }.sorted { $0.name < $1.name }
+        // counted as it travels: a compressed library goes as the plain image it stands for, whose size its `pack.txt` says (ibuilder-pipeline packtar.rs).  Counted once compressed and once plain,
+        // the same pack was sent back and forth between two devices at every build
+        let image = "b-\(rows["chain"] ?? "").img", plain = rows["lib_plain_bytes"].flatMap { Int64($0) }.flatMap { (1...(1 << 50)).contains($0) ? $0 : nil }
+        let sorted = entries.filter { !$0.name.hasPrefix(".") }.map { (name: $0.name, size: $0.name == image ? plain ?? $0.size : $0.size) }.sorted { $0.name < $1.name }
         var h = FNV64()
         h.add(packTxt)
         for e in sorted { h.add("\n\(e.name)\t\(e.size)") }
         return PackSummary(chain: rows["chain"], made: madeDate, shaders: shaders, files: sorted.count, bytes: sorted.reduce(0) { $0 + max(0, $1.size) },
-                           partial: rows["partial"] == "1", airEmit: air, airFP: rows["air_emit_fp"]?.lowercased(), stamp: h.hex, rows: stageRows(rows))
+                           partial: rows["partial"] == "1", airEmit: air, airFP: rows["air_emit_fp"]?.lowercased(), stamp: h.hex, rows: stageRows(rows),
+                           apple10Only: rows["apple10_only"] == "1")
     }
 
     /// Whether a local pack is one this key would build: the same chain (when `pack.txt` names one), the same mode, and for an AIR pack the same compiler.  A pack stage 3
@@ -208,6 +253,7 @@ enum ShaderPackSyncLogic {
         if let c = s.chain, c != key.chain { return false }
         if s.airEmit != key.airEmit { return false }
         if key.airEmit, s.airFP != key.compilerFP { return false }
+        if s.apple10Only && !key.apple10Only { return false }
         return true
     }
 
@@ -230,11 +276,14 @@ enum ShaderPackSyncLogic {
         var sha256: String
         /// `PackSummary.rows`; nil in a sidecar from before them
         var rows: [String: String]?
+        /// true when the pack omits `_bpv`/`_bm` LDTRAM fallbacks (Apple10 only); omitted when false
+        var apple10Only: Bool?
     }
 
     static func meta(for key: Key, summary s: PackSummary, tarSize: Int64, sha256: String) -> Meta {
         Meta(format: metaFormat, titleID: key.titleID, chain: key.chain, profile: key.profile, compilerFP: key.compilerFP, airEmit: key.airEmit,
-             made: s.made, shaders: s.shaders, files: s.files, bytes: s.bytes, stamp: s.stamp, size: tarSize, sha256: sha256.lowercased(), rows: s.rows)
+             made: s.made, shaders: s.shaders, files: s.files, bytes: s.bytes, stamp: s.stamp, size: tarSize, sha256: sha256.lowercased(), rows: s.rows,
+             apple10Only: s.apple10Only ? true : nil)
     }
 
     static func encode(_ m: Meta) -> Data {
@@ -259,8 +308,9 @@ enum ShaderPackSyncLogic {
 
     /// A sidecar that describes a pack of exactly this key, whole and within bounds.  Anything else is never fetched.
     static func metaMatches(_ m: Meta, key: Key) -> Bool {
-        m.format == metaFormat && m.titleID.uppercased() == key.titleID && m.chain == key.chain && m.profile == key.profile
-            && m.compilerFP.lowercased() == key.compilerFP && m.airEmit == key.airEmit
+        if ((m.apple10Only ?? false) || m.rows?["apple10_only"] == "1") && !key.apple10Only { return false }
+        return m.format == metaFormat && m.titleID.uppercased() == key.titleID && m.chain == key.chain && m.profile == key.profile
+            && (!key.airEmit || m.compilerFP.lowercased() == key.compilerFP) && m.airEmit == key.airEmit
             && m.shaders > 0 && m.files > 0 && m.bytes >= 0 && (1...maxPackBytes).contains(m.size) && isSHA256(m.sha256)
             && isPlainText(m.made, max: 64) && isPlainText(m.stamp, max: 64) && !m.stamp.isEmpty
     }
@@ -285,12 +335,90 @@ enum ShaderPackSyncLogic {
 
     // MARK: The decisions
 
+    /// Maximum number of refused NAS pack SHA-256 hashes remembered across launches.
+    static let maxRejectedHashes = 64
+
+    /// Parses a newline-separated list of lowercased SHA-256 hashes, deduplicated and capped to `maxRejectedHashes`.
+    static func parseRejectedHashes(_ text: String) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let h = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard isSHA256(h), seen.insert(h).inserted else { continue }
+            out.append(h)
+        }
+        return out.count > maxRejectedHashes ? Array(out.suffix(maxRejectedHashes)) : out
+    }
+
+    /// Appends `sha256` to `existing` (deduplicating and keeping the most recent `maxRejectedHashes`).
+    static func recordRejectedHash(_ sha256: String, in existing: [String]) -> [String] {
+        let h = sha256.trimmingCharacters(in: .whitespaces).lowercased()
+        guard isSHA256(h) else { return existing }
+        var out = existing.filter { $0.lowercased() != h }
+        out.append(h)
+        return out.count > maxRejectedHashes ? Array(out.suffix(maxRejectedHashes)) : out
+    }
+
+    static func formatRejectedHashes(_ hashes: [String]) -> String {
+        hashes.isEmpty ? "" : hashes.joined(separator: "\n") + "\n"
+    }
+
+    /// Reads `<TID>/pack.txt` from an uncompressed POSIX/USTAR tar without loading the whole archive into memory.
+    /// Returns true when `pack.txt` contains `apple10_only\t1`, matching `crates/ibuilder-pipeline/src/shaderpack.rs`.
+    static func tarPackIsApple10Only(at url: URL) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        func cString(_ bytes: ArraySlice<UInt8>) -> String {
+            let trimmed = bytes.prefix { $0 != 0 }
+            return String(bytes: trimmed, encoding: .utf8) ?? ""
+        }
+        func parseOctal(_ bytes: ArraySlice<UInt8>) -> UInt64? {
+            let s = cString(bytes).trimmingCharacters(in: .whitespaces)
+            guard !s.isEmpty else { return 0 }
+            return UInt64(s, radix: 8)
+        }
+        var offset: UInt64 = 0
+        while let header = try? fh.read(upToCount: 512), header.count == 512 {
+            let h = [UInt8](header)
+            if h.allSatisfy({ $0 == 0 }) { return false }
+            let name = cString(h[0..<100])
+            let prefix = cString(h[345..<500])
+            let fullPath = prefix.isEmpty ? name : "\(prefix)/\(name)"
+            guard let size = parseOctal(h[124..<136]) else { return false }
+            let typeflag = h[156]
+            let isRegular = typeflag == 0 || typeflag == 0x30 /* '0' */
+            let parts = fullPath.split(separator: "/", omittingEmptySubsequences: false)
+            if isRegular, parts.count == 2, parts[1] == "pack.txt", size <= 64 * 1024 {
+                guard let data = try? fh.read(upToCount: Int(size)),
+                      let text = String(data: data, encoding: .utf8) else { return false }
+                return text.split(whereSeparator: \.isNewline).contains {
+                    $0.trimmingCharacters(in: .whitespaces) == "apple10_only\t1"
+                }
+            }
+            let (rounded, ov1) = size.addingReportingOverflow(511)
+            guard !ov1 else { return false }
+            let padded = (rounded / 512) * 512
+            let (afterHeader, ov2) = offset.addingReportingOverflow(512)
+            let (nextOffset, ov3) = afterHeader.addingReportingOverflow(padded)
+            guard !ov2, !ov3 else { return false }
+            offset = nextOffset
+            do {
+                try fh.seek(toOffset: offset)
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
     enum PullDecision: Equatable {
         case pull
         /// nothing on the NAS for this key
         case noRemote
         /// a sidecar that is not this key's (another compiler, chain, profile, mode, title) or out of bounds: never fetched
         case incompatible
+        /// this exact pack SHA-256 was already rejected on this device (e.g. legacy `apple10_only` pack without sidecar flag)
+        case rejected
         /// the listed pack is missing or not the size its sidecar says
         case badRemote
         /// the same pack as the local one
@@ -311,9 +439,10 @@ enum ShaderPackSyncLogic {
     /// `local`: the installed pack (nil: none, or one stage 3 would not take); `remoteTarSize`: the size the listing shows for the pack (nil: not listed).
     /// `gameChanged`: this build takes another update than the local pack's: stage 3 builds that pack again whatever the NAS holds, so its game files (`gameRows`) are not compared.
     /// `wanted`: option rows (`optionSettings` keys -> `"1"`/`"0"`) that stage 3 requires of on-device NVN packs.
-    static func pullDecision(key: Key, local: PackSummary?, remote: Meta?, remoteTarSize: Int64?, gameChanged: Bool = false, wanted: [String: String] = [:]) -> PullDecision {
+    static func pullDecision(key: Key, local: PackSummary?, remote: Meta?, remoteTarSize: Int64?, gameChanged: Bool = false, wanted: [String: String] = [:], rejectedHashes: Set<String> = []) -> PullDecision {
         guard let remote else { return .noRemote }
         guard metaMatches(remote, key: key) else { return .incompatible }
+        if rejectedHashes.contains(remote.sha256.lowercased()) { return .rejected }
         guard let remoteTarSize, remoteTarSize == remote.size else { return .badRemote }
         let usableLocal = local.flatMap { localMatches($0, key: key) && !$0.partial ? $0 : nil }
         if let usableLocal, usableLocal.stamp == remote.stamp { return .upToDate }
@@ -348,6 +477,16 @@ enum ShaderPackSyncLogic {
     static func hasRoom(packBytes: Int64, free: Int64?) -> Bool {
         guard let free, free > 0 else { return true }
         return packBytes <= (free - freeMargin) / 2
+    }
+
+    /// Room for a compressed shader pack: the archive itself, its unpacked copy (at least `meta.size` when `bytes` is missing/smaller), and `freeMargin`.
+    static func hasRoom(meta: Meta, free: Int64?) -> Bool {
+        guard let free, free > 0 else { return true }
+        let unpacked = max(meta.bytes, meta.size)
+        let (sum, ov1) = meta.size.addingReportingOverflow(unpacked)
+        let (need, ov2) = sum.addingReportingOverflow(freeMargin)
+        guard !ov1, !ov2 else { return false }
+        return need <= free
     }
 
     /// FNV-1a 64: a stable, dependency-free content identity (not a security check: the pack itself is verified by its SHA-256).

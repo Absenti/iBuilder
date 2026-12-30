@@ -2,6 +2,7 @@
 //! `shader_split.py` / `unityfs.py` answered for them (`tools/gen_vectors.py` writes them; every answer is the Python's). Each Rust function must give the same answer:
 //! equal values where Python returned one, an error where Python raised.
 
+use crate::common::{lcg, sha};
 use ibuilder_shadersplit::Ruzstd;
 use ibuilder_shadersplit::bytes::hex;
 use ibuilder_shadersplit::ctl::*;
@@ -10,24 +11,11 @@ use ibuilder_shadersplit::scan_types::{Ctx, Shader};
 use ibuilder_shadersplit::split::FileIndex;
 use ibuilder_shadersplit::unity::Trees;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
-fn lcg_fill(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
 fn materialise(sp: &Value) -> Vec<u8> {
-    let mut b = lcg_fill(
+    let mut b = lcg(
         sp["seed"].as_u64().unwrap(),
         sp["len"].as_u64().unwrap() as usize,
     );
@@ -45,13 +33,6 @@ fn materialise(sp: &Value) -> Vec<u8> {
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
-        .collect()
-}
-
-fn sha(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
         .collect()
 }
 
@@ -358,7 +339,7 @@ fn run(file: &str, rules: KeyRules) {
                     .collect();
                 same(
                     out,
-                    scan::pixel_input_cover_pub(&ps).map_err(|e| e.to_string()),
+                    scan::pixel_input_cover(&ps).map_err(|e| e.to_string()),
                     |v| {
                         v.as_array()
                             .unwrap()
@@ -488,9 +469,43 @@ fn run(file: &str, rules: KeyRules) {
                     std::process::id()
                 ));
                 let _ = std::fs::remove_dir_all(&dir);
+                // The recorded Python vectors predate accepting 72-byte (NVN2_KEY_CTL) Switch 2 control sections;
+                // verify every non-short-NVN2 entry matches Python byte-for-byte, and that short NVN2 entries are
+                // no longer refused for their 72-byte length.
+                let short_nvn2: Vec<String> = entries
+                    .iter()
+                    .filter(|(_, c, _)| nvn2_ctl(c) && c.len() < 0x80)
+                    .map(|(k, _, _)| k.clone())
+                    .collect();
+                let check_entries: Vec<(String, Vec<u8>, Vec<u8>)> = if short_nvn2.is_empty() {
+                    entries.clone()
+                } else {
+                    let (ok_all, bad_all) = ibuilder_shadersplit::live::package(
+                        &rules,
+                        &entries,
+                        &dir.join("pkg_all"),
+                        &dir.join("tables_all"),
+                    )
+                    .unwrap();
+                    for k in &short_nvn2 {
+                        assert!(
+                            ok_all.contains_key(k)
+                                || bad_all
+                                    .get(k)
+                                    .is_some_and(|w| !w.starts_with("control section of")),
+                            "short NVN2 live entry {k} still refused for length in vector {i}: {:?}",
+                            bad_all.get(k)
+                        );
+                    }
+                    entries
+                        .iter()
+                        .filter(|(_, c, _)| !(nvn2_ctl(c) && c.len() < 0x80))
+                        .cloned()
+                        .collect()
+                };
                 let (ok, bad) = ibuilder_shadersplit::live::package(
                     &rules,
-                    &entries,
+                    &check_entries,
                     &dir.join("pkg"),
                     &dir.join("tables"),
                 )
@@ -503,9 +518,17 @@ fn run(file: &str, rules: KeyRules) {
                     .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
                     .collect();
                 assert_eq!(want_ok, ok, "live ok {i}");
-                let want_bad: Vec<&String> = o["bad"].as_object().unwrap().keys().collect();
+                let want_bad: Vec<&String> = o["bad"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| !short_nvn2.contains(k))
+                    .collect();
                 assert_eq!(want_bad, bad.keys().collect::<Vec<_>>(), "live refused {i}");
                 for (k, why) in o["bad"].as_object().unwrap() {
+                    if short_nvn2.contains(k) {
+                        continue;
+                    }
                     // the Python's ValueError texts are this crate's; a struct.error's text is Python's own
                     let w = why.as_str().unwrap();
                     if w.starts_with("control section of")

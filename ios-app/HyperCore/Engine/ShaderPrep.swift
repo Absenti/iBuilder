@@ -30,7 +30,6 @@ final class ShaderPrep: ObservableObject {
     /// `ibuilder_prepare_plan`, decoded.
     struct Plan: Equatable {
         var total = 0
-        var inPack = 0
         var airCount = 0
         var played = 0, seen = 0, seed = 0, learned = 0, rest = 0
         var pipelines = 0
@@ -40,9 +39,8 @@ final class ShaderPrep: ObservableObject {
         var startTotal = 0
         /// a « Début du jeu » run finished and covered them all: the cap in MiB it finished under (0: no cap hit), else nil
         var startDoneCapMiB: Int? = nil
-        /// libraries over 1 MiB that no list names: left out of `total`, never compiled; their MiB
+        /// libraries over 1 MiB that no list names: left out of `total`, never compiled
         var hugeSkipped = 0
-        var hugeSkippedMiB = 0
         var nothing: String?
 
         var policyState: ShaderPrepPlanState {
@@ -75,7 +73,6 @@ final class ShaderPrep: ObservableObject {
         var startBegin = 0
         var startEnd = 0
         var hugeSkipped = 0
-        var serviceDeaths = 0
 
         var fraction: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
     }
@@ -106,7 +103,7 @@ final class ShaderPrep: ObservableObject {
     private var dequeuedCurrent = false
     /// Games of the queue under way that are finished (for the continued task's bar: reset when the queue is empty)
     private var batchDone = 0
-    /// The game a timed-out `quiesceForEnvironmentChange` cancelled: it goes back to the head of the queue when its run ends
+    /// The game whose run is stopped to start again later (`quiesceRun`, a cache clear): `finish` puts it back at the head of the queue, unless the player took it out meanwhile
     private var reinsertAfterFinish: QueueItem?
     /// The boot refill (`BootRefill`) is under way: no queued run starts until `endRefill`.
     private var refillHold = false
@@ -245,7 +242,7 @@ final class ShaderPrep: ObservableObject {
             overnight = overnight.filter { o in !left.contains { $0.id == o.id } } + left
         }
         t.setTaskCompleted(success: success)
-        if reschedule, !queue.isEmpty || !overnightWaiting.isEmpty { scheduleOvernightWarmup() }
+        if reschedule, hasGamesWaiting { scheduleOvernightWarmup() }
     }
 
     /// The app leaves the front (Control Center, Face ID, the Home gesture all say so) with a run under way and « Continuer quand je quitte l'app » on: only when no task is held yet, ask for one. The normal
@@ -395,7 +392,11 @@ final class ShaderPrep: ObservableObject {
     func enqueue(_ id: String, name: String, scope: Scope? = nil, refused: ((String) -> Void)? = nil) {
         let key = id.uppercased()
         guard !isQueued(key) else {
-            refused?(String(localized: "Ce jeu est déjà dans la file de shaders."))
+            if ShaderPrepPolicy.resumesQueued(stopped: stopped, underWay: current != nil || starting) {
+                resumeQueue()
+            } else {
+                refused?(String(localized: "Ce jeu est déjà dans la file de shaders."))
+            }
             return
         }
         let resolvedScope: Scope
@@ -421,7 +422,7 @@ final class ShaderPrep: ObservableObject {
 
     /// Why a plan gives nothing to queue, or nil when there is work to do.
     private func refusal(_ p: Plan) -> String? {
-        if let nothing = p.nothing { return String(localized: "Rien à préparer pour ce jeu : \(nothing)") }
+        if let nothing = p.nothing.map({ StageTextLogic.nothingToPrepare($0) }) { return String(localized: "Rien à préparer pour ce jeu : \(nothing)") }
         if p.total <= 0 { return String(localized: "Ce jeu n'a aucun shader à préparer.") }
         if isComplete(p) { return String(localized: "Les shaders de ce jeu sont déjà tous préparés.") }
         return nil
@@ -435,6 +436,8 @@ final class ShaderPrep: ObservableObject {
     }
     private static let overnightKey = "shaderPrepOvernight"
     private var overnightWaiting: [QueueItem] { AppSettings.bool("auto_overnight_prep", default: false) ? overnight : [] }
+    /// Something for the task of the charger to do.
+    var hasGamesWaiting: Bool { !queue.isEmpty || !overnightWaiting.isEmpty }
     /// Those the task held now put in the queue.
     private var tonight: Set<String> = []
 
@@ -460,7 +463,7 @@ final class ShaderPrep: ObservableObject {
     func dequeue(_ id: String) {
         let key = id.uppercased()
         if heldPause == key { heldPause = nil }
-        if isCurrent(key) { dequeuedCurrent = true; ibuilder_prepare_cancel() }
+        if isCurrent(key) { dequeuedCurrent = true; reinsertAfterFinish = nil; ibuilder_prepare_cancel() }
         overnight.removeAll { $0.id == key }
         queue.removeAll { $0.id.uppercased() == key }
         saveQueue()
@@ -469,6 +472,7 @@ final class ShaderPrep: ObservableObject {
     func clearQueue() {
         if current != nil { ibuilder_prepare_cancel() }
         heldPause = nil
+        reinsertAfterFinish = nil
         overnight = []
         queue.removeAll()
         saveQueue()
@@ -575,7 +579,7 @@ final class ShaderPrep: ObservableObject {
         while starting, waitedStart < 1200 { try? await Task.sleep(nanoseconds: 100_000_000); waitedStart += 1 }
         if starting { return false }
         guard let id = current else { return true }
-        let item = queue.first { $0.id == id }
+        reinsertAfterFinish = queue.first { $0.id == id }
         dequeuedCurrent = true   // `finish`: no « annulée » notice, and the queue is not stopped
         if userPaused { heldPause = id }   // `finish` forgets the pause, and the run would go on by itself after the game or the build
         ibuilder_prepare_cancel()
@@ -587,13 +591,8 @@ final class ShaderPrep: ObservableObject {
             waited += 1
         }
         if current != nil {
-            reinsertAfterFinish = item
             log("la préparation n'a pas pu être arrêtée en 2 minutes : l'environnement du moteur n'est pas modifié")
             return false
-        }
-        if let item, !queue.contains(where: { $0.id == id }) {
-            queue.insert(item, at: 0)
-            saveQueue()
         }
         return true
     }
@@ -688,10 +687,10 @@ final class ShaderPrep: ObservableObject {
         let g = o["groups"] as? [String: Any] ?? [:]
         let start = o["start"] as? [String: Any] ?? [:]
         func n(_ d: [String: Any], _ k: String) -> Int { (d[k] as? NSNumber)?.intValue ?? 0 }
-        return Plan(total: n(o, "total"), inPack: n(o, "in_pack"), airCount: n(o, "air_count"), played: n(g, "played"), seen: n(g, "seen"), seed: n(g, "seed"), learned: n(g, "learned"), rest: n(g, "rest"),
+        return Plan(total: n(o, "total"), airCount: n(o, "air_count"), played: n(g, "played"), seen: n(g, "seen"), seed: n(g, "seed"), learned: n(g, "learned"), rest: n(g, "rest"),
                     pipelines: n(o, "pipelines"), prepared: n(o, "prepared"), doneCapMiB: (o["done_cap_mib"] as? NSNumber)?.intValue,
                     startTotal: n(start, "total"), startDoneCapMiB: (start["done_cap_mib"] as? NSNumber)?.intValue,
-                    hugeSkipped: n(o, "huge_skipped"), hugeSkippedMiB: n(o, "huge_skipped_mib"), nothing: o["nothing"] as? String)
+                    hugeSkipped: n(o, "huge_skipped"), nothing: o["nothing"] as? String)
     }
 
     // MARK: Running
@@ -803,7 +802,7 @@ final class ShaderPrep: ObservableObject {
             log("\(id) : \(why.isEmpty ? "la préparation n'a pas démarré (code \(rc))" : why)")
             // in the chain log too (the one the diagnostic bundle carries): a game deleted from the library leaves the queue here (`prepare.rs` `load`)
             RunJournal.app("préparation des shaders (\(id)) retirée de la file : \(why.isEmpty ? "code \(rc)" : why)")
-            notice = String(localized: "Préparation impossible : \(why)")
+            notice = String(localized: "Préparation impossible : \(StageTextLogic.nothingToPrepare(why))")
             queue.removeAll { $0.id == id }
             saveQueue()
             plans[id] = nil
@@ -836,7 +835,7 @@ final class ShaderPrep: ObservableObject {
         let l = Live(state: o["state"] as? String ?? "idle", title: o["title"] as? String ?? "", total: n("total"), done: n("done"), compiled: n("compiled"), hit: n("hit"),
                      skipped: n("skipped"), failed: n("failed"), ms: d("ms"), elapsed: d("elapsed"), pipelines: n("pipelines"), workers: n("workers"),
                      message: o["message"] as? String ?? "", compiler: o["compiler"] as? String ?? "", log: o["log"] as? [String] ?? [], logSeq: n("log_seq"), startBegin: n("start_begin"), startEnd: n("start_end"),
-                     hugeSkipped: n("huge_skipped"), serviceDeaths: n("service_deaths"))
+                     hugeSkipped: n("huge_skipped"))
         // the core keeps the last 60 lines with a monotonic log_seq: emit every unseen line even past line 60
         if l.logSeq < seenLogSeq { seenLogSeq = 0 }
         let unread = max(0, l.logSeq - seenLogSeq)

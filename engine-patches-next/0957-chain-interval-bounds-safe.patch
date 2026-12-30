@@ -1,0 +1,470 @@
+# 0957-chain-interval-bounds-safe
+#
+# Port upstream 1e8feb895 (MIT, gfx/chain: make shader interval bounds overflow- and narrowing-safe) for c1_guard and cb_extent.
+#
+# Changes:
+# - dm/gfx/tools/c1_guard.py: make Interval type- and width-aware across MSL integer types (bool, char/uchar, short/ushort, int/uint, long/ulong) with wrap-safe _fit, _promote, _common_type, arithmetic, shifts, unary, ternary, casts, as_type_<type>, and u?char in DEFINITION.
+# - dm/gfx/tools/cb_extent.py: drop unused known import and check low is None or top is None.
+# - dm/tools/lint_python_baseline.tsv: remove the 7 pyright baseline lines fixed in c1_guard.py and cb_extent.py.
+# - dm/gfx/tests/test_table_scans.py: add upstream overflow/narrowing rejection tests plus direct Interval tests covering all 13 unsafe and 4 safe cases from upstream test_dmsh_bounded_uniform.py.
+# - dm/gfx/tests/test_dmsh_compute_loops.py: add upstream test_overflow_and_narrowing_bounds_keep_loop_guard.
+#
+# Deviations from upstream:
+# - dmsh_chain.h is left untouched until the Lot 2 coordinator bumps the chain once.
+# - dmsh_rewrite.py (_SafeInterval / bounded_uniform_reads) and test_dmsh_bounded_uniform.py are not present in base-0899 (they belong to Part H commit be4196e54).
+#
+# Tests:
+# - BEFORE: test_table_scans.py FAILED (18 failures across all 4 c1_guard/cb_extent cases, all 13 unsafe Interval cases, and unsigned_min).
+# - AFTER: test_table_scans.py 5/5 OK; test_dmsh_compute_loops.py 9/9 OK (1 GPU test skipped).
+
+diff --git a/dm/gfx/tests/test_dmsh_compute_loops.py b/dm/gfx/tests/test_dmsh_compute_loops.py
+--- a/dm/gfx/tests/test_dmsh_compute_loops.py
++++ b/dm/gfx/tests/test_dmsh_compute_loops.py
+@@ -145,6 +145,36 @@ class ComputeLoops(unittest.TestCase):
+         self.assertIn('for (uint j=0u;(j<2u) && dm_lg_go', out)
+         self.assertIn('// for (;;) is a comment', out)
+ 
++    def test_overflow_and_narrowing_bounds_keep_loop_guard(self):
++        tmpl = HEADER + ARGS + '''
++kernel void main0(constant Args& a [[buffer(0)]], uint tid [[thread_position_in_grid]])
++{
++%(setup)s
++    int _13 = 0;
++    do
++    {
++        a.buf[1] += uint(_13);
++        int _14 = _13 + 1;
++        _13 = _14;
++        bool _15 = uint(_14) >= uint(_12);
++        if (_15)
++        {
++            break;
++        }
++    } while (true);
++}
++'''
++        cases = (
++            ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 64);'),
++            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 64);'),
++            ('uint_to_int_min', '    uint _10 = a.buf[0];\n    int _11 = int(_10);\n    int _12 = min(_11, 64);'),
++            ('max_add_overflow_min', '    int _10 = max(int(tid), 0);\n    int _11 = _10 + 1;\n    int _12 = min(_11, 64);'),
++        )
++        for name, setup in cases:
++            with self.subTest(name):
++                _, sites = rewrite.compute_loops(tmpl % {'setup': setup})
++                self.assertEqual(len(sites), 1)
++
+     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1')
+     def test_gpu_host_attribution_and_legitimate_budgets(self):
+         with tempfile.TemporaryDirectory() as tmp:
+diff --git a/dm/gfx/tests/test_table_scans.py b/dm/gfx/tests/test_table_scans.py
+--- a/dm/gfx/tests/test_table_scans.py
++++ b/dm/gfx/tests/test_table_scans.py
+@@ -71,6 +71,61 @@ class Scans(unittest.TestCase):
+                 self.assertEqual(cb_extent.uses_of(source, name), want)
+         self.assertEqual(cb_extent.uses_of(source, 'vp_c1'), (6, 3))
+ 
++    def test_interval_overflow_and_narrowing_rejected_for_c1_and_cb_extent(self):
++        tmpl = '''#include <metal_stdlib>
++using namespace metal;
++struct _cb { float4 _m0[4096]; };
++struct spvDescriptorSetBuffer0 { constant _cb* cp_c1 [[id(0)]]; constant _cb* cp_c4 [[id(1)]]; };
++kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint tid [[thread_position_in_grid]])
++{
++%s
++    float4 v = (*spvDescriptorSet0.cp_c1)._m0[_12] + (*spvDescriptorSet0.cp_c4)._m0[_12];
++}
++'''
++        bindings = [{'kind': dmsh_abi.KIND_CBUF, 'reg': 4, 'msl_name': 'cp_c4'}]
++        for name, setup in (
++            ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 15);'),
++            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 15);'),
++            ('uint_to_int_min', '    uint _10 = tid;\n    int _11 = int(_10);\n    int _12 = min(_11, 15);'),
++            ('uint_sub_underflow', '    uint _10 = tid & 15u;\n    uint _12 = ((_10 - 1u) >> 1u) + 1u;'),
++        ):
++            with self.subTest(name):
++                src = tmpl % setup
++                self.assertTrue(c1_guard.unproven_in(src, b'{"c1": ""}'))
++                self.assertEqual(cb_extent.extents(src, bindings), {})
++
++    def test_interval_overflow_narrowing_and_safe_cases_direct(self):
++        # Covers the remaining c1_guard.Interval cases exercised by upstream test_dmsh_bounded_uniform.py
++        unsafe_cases = (
++            ('mul_overflow_min', 'int _10 = int(tid) & 65535; int _11 = _10 * 65536; int _12 = min(_11, 255);', '_12'),
++            ('short_cast_min', 'int _10 = int(tid) & 65535; int _11 = int(short(_10)); int _12 = min(_11, 255);', '_12'),
++            ('short_decl_min', 'int _10 = int(tid) & 65535; short _11 = _10; int _12 = min(int(_11), 255);', '_12'),
++            ('uint_to_int_min', 'uint _10 = tid; int _11 = int(_10); int _12 = min(_11, 255);', '_12'),
++            ('as_type_uint_to_int_min', 'uint _10 = as_type<uint>(out[tid]); int _11 = int(_10); int _12 = min(_11, 255);', '_12'),
++            ('max_add_overflow_min', 'int _10 = max(int(tid), 0); int _11 = _10 + 1; int _12 = min(_11, 255);', '_12'),
++            ('unary_neg_int_min', 'int _10 = min(int(tid), 0); int _11 = -_10; int _12 = min(_11, 255);', '_12'),
++            ('lshift_overflow_min', 'int _10 = int(tid) & 65535; int _11 = _10 << 16; int _12 = min(_11, 255);', '_12'),
++            ('lshift_uint_count_overflow_min', 'int _10 = int(tid) & 65535; int _11 = _10 << 16u; int _12 = min(_11, 255);', '_12'),
++            ('rshift_ge_width', 'int _10 = (int(tid) & 1000) >> 32;', '_10'),
++            ('uint_sub_underflow_rshift', 'uint _10 = tid & 15u; uint _11 = ((_10 - 1u) >> 1u) + 1u;', '_11'),
++            ('ternary_signed_to_uint', 'int _10 = (int(tid) & 15) - 1; uint _11 = ((tid != 0u ? _10 : 0u) >> 1u) + 1u;', '_11'),
++            ('inverted_clamp', 'int _10 = clamp(int(tid), 10, 5);', '_10'),
++        )
++        for name, setup, idx in unsafe_cases:
++            with self.subTest(name):
++                lo, hi = c1_guard.Interval(c1_guard.Definitions(setup)).expression(idx)
++                self.assertFalse(lo is not None and hi is not None and 0 <= lo and hi < 4096, (lo, hi))
++
++        safe_cases = (
++            ('signed_clamp', 'int _10 = clamp(int(tid), 0, 255);', '_10', (0, 255)),
++            ('signed_max_min', 'int _10 = min(max(int(tid), 0), 255);', '_10', (0, 255)),
++            ('unsigned_min', 'uint _10 = min(tid, 255u);', '_10', (0, 255)),
++            ('short_in_range', 'int _10 = int(tid) & 255; int _11 = int(short(_10));', '_11', (0, 255)),
++        )
++        for name, setup, idx, want in safe_cases:
++            with self.subTest(name):
++                self.assertEqual(c1_guard.Interval(c1_guard.Definitions(setup)).expression(idx), want)
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/dm/gfx/tools/c1_guard.py b/dm/gfx/tools/c1_guard.py
+--- a/dm/gfx/tools/c1_guard.py
++++ b/dm/gfx/tools/c1_guard.py
+@@ -21,19 +21,34 @@ import shader_lib   # noqa: E402
+ 
+ 
+ ACCESS = re.compile(r"\b[a-z]+_c1\)\._m0\[([^\]]+)\]")
+-DEFINITION = re.compile(r"\b(u?int|u?short|u?long|bool)\s+(_\d+)\s*=\s*([^;]+);")
++DEFINITION = re.compile(r"\b(u?int|u?short|u?long|u?char|bool)\s+(_\d+)\s*=\s*([^;]+);")
+ ASSIGNMENT = re.compile(r"(?<![\w.])(_\d+)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?<![\w.])(_\d+)\s*(?:\+\+|--)|(?:\+\+|--)\s*(_\d+)\b")
+ ASSIGNED = re.compile(r"(_(?<![\w.]_)\d+)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)")   # ASSIGNMENT's first form, its literal first (the scan stops only at a `_`): all ASSIGNMENT can match in a text without ++ and --
+ TOKEN = re.compile(r"\s*(0[xX][0-9a-fA-F]+[uU]?|\d+\.\d*(?:[eE][-+]?\d+)?f?|\d+[uU]?|[A-Za-z_]\w*(?:\.\w+)*|\.\w+|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!?:(),<>\[\]])")
+ UNBOUNDED = (None, None)
+-CASTS = {"int", "uint", "short", "ushort", "long", "ulong"}
++_UNBOUNDED = (None, None, None)
++TYPE_RANGE = {
++    "bool": (0, 1),
++    "char": (-(1 << 7), (1 << 7) - 1),
++    "uchar": (0, (1 << 8) - 1),
++    "short": (-(1 << 15), (1 << 15) - 1),
++    "ushort": (0, (1 << 16) - 1),
++    "int": (-(1 << 31), (1 << 31) - 1),
++    "uint": (0, (1 << 32) - 1),
++    "long": (-(1 << 63), (1 << 63) - 1),
++    "ulong": (0, (1 << 64) - 1),
++}
++TYPE_BITS = {"int": 32, "uint": 32, "long": 64, "ulong": 64}
++TYPE_RANK = {"int": 0, "uint": 1, "long": 2, "ulong": 3}
++SAFE_UNTYPED = (0, (1 << 31) - 1)   # fits without wrap in int, uint, long and ulong
++CASTS = set(TYPE_RANGE)
+ OUTPUT = re.compile(r"[0-9a-f]{16}_b\w*\.(metal|json)")   # what dmsh_build.py writes: <key>_b.metal, <key>_bg0.json ... (as its OUT_KEY); nothing else in the folder is a shader
+ BINARY = {"||": 1, "&&": 2, "|": 3, "^": 4, "&": 5, "==": 6, "!=": 6, "<": 7, ">": 7, "<=": 7, ">=": 7, "<<": 8, ">>": 8, "+": 9, "-": 9, "*": 10, "/": 10, "%": 10}
+ 
+ 
+ def tokens(text):
+-    # A reinterpreting cast: an unsigned result is only known to be non-negative, a signed one is unbounded
+-    text = re.sub(r"\bas_type<u(?:int|short|long)>\s*\(", "as_type_u(", text)
++    # A reinterpreting cast preserves only the target integer type's full representable range; any other type is unbounded
++    text = re.sub(r"\bas_type<(u?(?:char|short|int|long)|bool)>\s*\(", r"as_type_\1(", text)
+     text = re.sub(r"\bas_type<\w+>\s*\(", "as_type(", text)
+     out, i = [], 0
+     while i < len(text):
+@@ -49,32 +64,58 @@ def known(*values):
+     return all(v is not None for v in values)
+ 
+ 
++def _promote(kind):
++    if kind is None: return None
++    return kind if kind in TYPE_RANK else "int"
++
++
++def _common_type(a, b):
++    pa, pb = _promote(a), _promote(b)
++    if pa is None or pb is None: return None
++    return pa if TYPE_RANK[pa] >= TYPE_RANK[pb] else pb
++
++
++def _fit(lo, hi, kind):
++    """Wrap-safe conversion of mathematical interval [lo, hi] to MSL integer type `kind` (or None when unknown)."""
++    if kind is None:
++        if lo is not None and hi is not None and SAFE_UNTYPED[0] <= lo <= hi <= SAFE_UNTYPED[1]:
++            return (lo, hi, None)
++        return _UNBOUNDED
++    tlo, thi = TYPE_RANGE[kind]
++    if lo is not None and hi is not None and tlo <= lo <= hi <= thi:
++        return (lo, hi, kind)
++    return (tlo, thi, kind)
++
++
+ class Interval:
+-    """Bounds of integer expressions in one shader's MSL; definitions are evaluated once each, at most 32 deep."""
++    """Overflow- and narrowing-safe bounds of integer expressions in one shader's MSL; definitions are evaluated once each, at most 32 deep."""
+     def __init__(self, definitions):
+         self.definitions, self.memo, self.depth = definitions, {}, 0
+ 
+     def variable(self, name):
+         if name in self.memo: return self.memo[name]
+-        if name not in self.definitions or self.depth > 32: return UNBOUNDED
+-        self.memo[name] = UNBOUNDED   # a cycle is unbounded
++        if name not in self.definitions or self.depth > 32: return _UNBOUNDED
++        self.memo[name] = _UNBOUNDED   # a cycle is unbounded
+         self.depth += 1
+         kind, text = self.definitions[name]
+-        try: value = self.expression(text)
++        try: lo, hi, _ = self._eval(text)
+         finally: self.depth -= 1
+-        if kind == "bool": value = (0, 1)
+-        elif kind.startswith("u") and not (known(value[0]) and value[0] >= 0): value = (0, None)   # an unsigned variable: a possibly negative value wraps to a huge one
++        value = _fit(lo, hi, kind)
+         self.memo[name] = value
+         return value
+ 
+-    def expression(self, text):
++    def _eval(self, text):
+         try:
+             self.toks, self.pos = tokens(text), 0
+             value = self.ternary()
+-            if self.pos != len(self.toks): return UNBOUNDED
++            if self.pos != len(self.toks): return _UNBOUNDED
+             return value
+         except (ValueError, IndexError, RecursionError):
+-            return UNBOUNDED
++            return _UNBOUNDED
++
++    def expression(self, text):
++        lo, hi, _ = self._eval(text)
++        return (lo, hi)
+ 
+     def peek(self): return self.toks[self.pos] if self.pos < len(self.toks) else None
+ 
+@@ -88,7 +129,11 @@ class Interval:
+         cond = self.binary(1)
+         if self.peek() != "?": return cond
+         self.take("?"); a = self.ternary(); self.take(":"); b = self.ternary()
+-        return (min(a[0], b[0]) if known(a[0], b[0]) else None, max(a[1], b[1]) if known(a[1], b[1]) else None)
++        t = _common_type(a[2], b[2])
++        al, ah, _ = _fit(a[0], a[1], t)
++        bl, bh, _ = _fit(b[0], b[1], t)
++        return (min(al, bl) if al is not None and bl is not None else None,
++                max(ah, bh) if ah is not None and bh is not None else None, t)
+ 
+     def binary(self, level):
+         left = self.unary()
+@@ -99,41 +144,72 @@ class Interval:
+ 
+     @staticmethod
+     def combine(op, a, b):
+-        (al, ah), (bl, bh) = a, b
+-        if op in ("||", "&&", "==", "!=", "<", ">", "<=", ">="): return (0, 1)
+-        if op == "+": return (al + bl if known(al, bl) else None, ah + bh if known(ah, bh) else None)
+-        if op == "-": return (al - bh if known(al, bh) else None, ah - bl if known(ah, bl) else None)
++        (al, ah, at), (bl, bh, bt) = a, b
++        if op in ("||", "&&", "==", "!=", "<", ">", "<=", ">="): return (0, 1, "bool")
++        if op in ("<<", ">>"):
++            t = _promote(at)
++            bits = TYPE_BITS.get(t, 32) if t is not None else 32
++            if al is None or ah is None or bl is None or bh is None or bl != bh or bl < 0 or bl >= bits:
++                return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
++            if op == "<<":
++                if al < 0: return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
++                return _fit(al << bl, ah << bl, t)
++            if al < 0 and t not in ("int", "long"):
++                return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
++            return _fit(al >> bl, ah >> bl, t)
++        t = _common_type(at, bt)
++        al, ah, _ = _fit(al, ah, t)
++        bl, bh, _ = _fit(bl, bh, t)
++        fallback = (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
++        if op == "+":
++            if al is None or ah is None or bl is None or bh is None: return fallback
++            return _fit(al + bl, ah + bh, t)
++        if op == "-":
++            if al is None or ah is None or bl is None or bh is None: return fallback
++            return _fit(al - bh, ah - bl, t)
+         if op == "*":
+-            if not known(al, ah, bl, bh): return UNBOUNDED
+-            p = [al * bl, al * bh, ah * bl, ah * bh]; return (min(p), max(p))
+-        if op in ("/", ">>", "<<"):
+-            if not known(al, ah, bl, bh) or bl != bh or bl < 0 or (op == "/" and bl == 0): return UNBOUNDED
+-            if op == "<<": return (al << bl, ah << bl)
+-            if op == ">>": return (al >> bl, ah >> bl)
+-            return (al // bl, ah // bl) if al >= 0 else UNBOUNDED
++            if al is None or ah is None or bl is None or bh is None: return fallback
++            p = (al * bl, al * bh, ah * bl, ah * bh)
++            return _fit(min(p), max(p), t)
++        if op == "/":
++            if al is None or ah is None or bl is None or bh is None or bl != bh or bl <= 0 or al < 0: return fallback
++            return _fit(al // bl, ah // bl, t)
+         if op == "%":
+-            if not known(bl, bh) or bl != bh or bl <= 0: return UNBOUNDED
+-            return (0, bl - 1) if known(al) and al >= 0 else (-(bl - 1), bl - 1)
+-        if op == "&":   # x & K with K >= 0 lies in [0, K], whatever the sign of x
+-            caps = [h for l, h in (a, b) if known(l, h) and l >= 0]
+-            return (0, min(caps)) if caps else UNBOUNDED
++            if bl is None or bh is None or bl != bh or bl <= 0: return fallback
++            if al is not None and al >= 0:
++                return _fit(0, min(ah, bl - 1) if ah is not None else bl - 1, t)
++            return _fit(-(bl - 1), bl - 1, t)
++        if op == "&":   # x & K with 0 <= K fits in [0, K] (when t is None, _fit requires K <= 2^31 - 1)
++            caps = [h for l, h in ((al, ah), (bl, bh)) if l is not None and h is not None and l >= 0]
++            return _fit(0, min(caps), t) if caps else fallback
+         if op in ("|", "^"):
+-            if not known(al, ah, bl, bh) or al < 0 or bl < 0: return UNBOUNDED
+-            return (0, (1 << max(ah, bh).bit_length()) - 1)
+-        return UNBOUNDED
++            if al is None or ah is None or bl is None or bh is None or al < 0 or bl < 0: return fallback
++            return _fit(0, (1 << max(ah, bh).bit_length()) - 1, t)
++        return _UNBOUNDED
+ 
+     def unary(self):
+         t = self.peek()
+-        if t == "-": self.take(); l, h = self.unary(); return (-h if known(h) else None, -l if known(l) else None)
+-        if t == "+": self.take(); return self.unary()
+-        if t == "!": self.take(); self.unary(); return (0, 1)
+-        if t in ("~", "*"): self.take(); self.unary(); return UNBOUNDED   # complement; a dereference reads memory
++        if t == "-":
++            self.take()
++            lo, hi, kind = self.unary()
++            pt = _promote(kind)
++            if lo is None or hi is None:
++                return (*TYPE_RANGE[pt], pt) if pt is not None else _UNBOUNDED
++            return _fit(-hi, -lo, pt)
++        if t == "+":
++            self.take()
++            lo, hi, kind = self.unary()
++            return _fit(lo, hi, _promote(kind))
++        if t == "!": self.take(); self.unary(); return (0, 1, "bool")
++        if t in ("~", "*"): self.take(); self.unary(); return _UNBOUNDED   # complement; a dereference reads memory
+         return self.postfix(self.primary())
+ 
+     def postfix(self, value):
+-        while self.peek() is not None and (self.peek() == "[" or self.peek().startswith(".")):   # an array element or a member: unbounded
++        p = self.peek()
++        while p is not None and (p == "[" or p.startswith(".")):   # an array element or a member: unbounded
+             if self.take() == "[": self.ternary(); self.take("]")
+-            value = UNBOUNDED
++            value = _UNBOUNDED
++            p = self.peek()
+         return value
+ 
+     def primary(self):
+@@ -141,8 +217,20 @@ class Interval:
+         if t == "(":
+             v = self.ternary(); self.take(")"); return v
+         if re.fullmatch(r"0[xX][0-9a-fA-F]+[uU]?|\d+[uU]?", t):
+-            v = int(t.rstrip("uU"), 0); return (v, v)
+-        if re.fullmatch(r"\d+\.\d*(?:[eE][-+]?\d+)?f?", t): return UNBOUNDED
++            u = t[-1] in "uU"
++            raw = t[:-1] if u else t
++            v = int(raw, 0)
++            if u:
++                if v <= 0xffffffff: return (v, v, "uint")
++                if v <= 0xffffffffffffffff: return (v, v, "ulong")
++                return _UNBOUNDED
++            is_hex_oct = raw.startswith(("0x", "0X")) or (len(raw) > 1 and raw.startswith("0"))
++            if v <= 0x7fffffff: return (v, v, "int")
++            if is_hex_oct and v <= 0xffffffff: return (v, v, "uint")
++            if v <= 0x7fffffffffffffff: return (v, v, "long")
++            if is_hex_oct and v <= 0xffffffffffffffff: return (v, v, "ulong")
++            return _UNBOUNDED
++        if re.fullmatch(r"\d+\.\d*(?:[eE][-+]?\d+)?f?", t): return _UNBOUNDED
+         if not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", t): raise ValueError(t)
+         if self.peek() == "(":
+             self.take("(")
+@@ -156,27 +244,40 @@ class Interval:
+             save = (self.toks, self.pos)
+             try: return self.variable(t)
+             finally: self.toks, self.pos = save
+-        if t in ("true", "false"): return (0, 1)
+-        return UNBOUNDED   # inputs, uniforms, vector components, constants we do not track
++        if t == "true": return (1, 1, "bool")
++        if t == "false": return (0, 0, "bool")
++        return _UNBOUNDED   # inputs, uniforms, vector components, constants we do not track
+ 
+     @staticmethod
+     def call(name, args):
+-        if name == "as_type_u" and len(args) == 1: return (0, None)
++        if name.startswith("as_type_") and len(args) == 1:
++            t = name[8:]
++            return (*TYPE_RANGE[t], t) if t in TYPE_RANGE else _UNBOUNDED
+         if name in CASTS and len(args) == 1:
+-            l, h = args[0]
+-            if name.startswith("u") and not (known(l) and l >= 0): return (0, None)   # a negative value wraps to a huge unsigned one
+-            return (l, h)
+-        if name == "min" and len(args) == 2:
+-            (al, ah), (bl, bh) = args
+-            hs = [h for h in (ah, bh) if h is not None]
+-            return (min(al, bl) if known(al, bl) else None, min(hs) if hs else None)
+-        if name == "max" and len(args) == 2:
+-            (al, ah), (bl, bh) = args
++            lo, hi, _ = args[0]
++            return _fit(lo, hi, name)
++        if name in ("min", "max") and len(args) == 2:
++            (al, ah, at), (bl, bh, bt) = args
++            if at is not None and bt is not None and at != bt: return _UNBOUNDED
++            t = at or bt
++            al, ah, _ = _fit(al, ah, t)
++            bl, bh, _ = _fit(bl, bh, t)
++            if name == "min":
++                hs = [h for h in (ah, bh) if h is not None]
++                return (min(al, bl) if al is not None and bl is not None else None, min(hs) if hs else None, t)
+             ls = [l for l in (al, bl) if l is not None]
+-            return (max(ls) if ls else None, max(ah, bh) if known(ah, bh) else None)
++            return (max(ls) if ls else None, max(ah, bh) if ah is not None and bh is not None else None, t)
+         if name == "clamp" and len(args) == 3:
+-            return (args[1][0], args[2][1])
+-        return UNBOUNDED
++            (_, _, xt), (ll, lh, lt), (hl, hh, ht) = args
++            types = {k for k in (xt, lt, ht) if k is not None}
++            if len(types) > 1: return _UNBOUNDED
++            t = next(iter(types), None)
++            ll, lh, _ = _fit(ll, lh, t)
++            hl, hh, _ = _fit(hl, hh, t)
++            if lh is None or hl is None or lh > hl:
++                return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
++            return (ll, hh, t)
++        return _UNBOUNDED
+ 
+ 
+ def c1_span(json_path):
+@@ -213,7 +314,7 @@ class Definitions:
+ 
+ def proven(index, definitions, span):
+     low, high = Interval(definitions).expression(index)
+-    return span is not None and known(low, high) and low >= 0 and 16 * (high + 1) <= span
++    return span is not None and low is not None and high is not None and low >= 0 and 16 * (high + 1) <= span
+ 
+ 
+ def outputs(version_dir, ext):
+diff --git a/dm/gfx/tools/cb_extent.py b/dm/gfx/tools/cb_extent.py
+--- a/dm/gfx/tools/cb_extent.py
++++ b/dm/gfx/tools/cb_extent.py
+@@ -12,7 +12,7 @@ import re
+ import sys
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from c1_guard import Definitions, Interval, known, memo_answer, memo_map, memo_reflection, outputs, read_bytes, text_of, write_table   # noqa: E402  (memo_map: DMSH_TABLE_MEMO, see c1_guard.py)
++from c1_guard import Definitions, Interval, memo_answer, memo_map, memo_reflection, outputs, read_bytes, text_of, write_table   # noqa: E402  (memo_map: DMSH_TABLE_MEMO, see c1_guard.py)
+ import dmsh_abi as abi   # noqa: E402
+ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+ import shader_lib   # noqa: E402
+@@ -51,7 +51,7 @@ def extents(source, bindings):
+         for index in set(reads):
+             if definitions is None: definitions = Definitions(source)
+             low, top = Interval(definitions).expression(index)
+-            if not known(low, top) or low < 0: high = None; break
++            if low is None or top is None or low < 0: high = None; break
+             high = max(high, top)
+         if high is None or 16 * (high + 1) >= MAX: continue
+         out[b["reg"]] = 16 * (high + 1)
+diff --git a/dm/tools/lint_python_baseline.tsv b/dm/tools/lint_python_baseline.tsv
+--- a/dm/tools/lint_python_baseline.tsv
++++ b/dm/tools/lint_python_baseline.tsv
+@@ -1,12 +1,5 @@
+ # tool	file	rule	count	message   (dm/tools/lint_python.py; shrink with --update, never edit by hand to add)
+ pyright	dm/games/profile_guess.py	reportArgumentType	1	Argument of type "set[Unknown]" cannot be assigned to parameter "nro_imports" of type "frozenset[Unknown]" in function "shader_sources" "set[Unknown]" is not assignable to "frozenset[Unknown]"
+-pyright	dm/gfx/tools/c1_guard.py	reportOptionalMemberAccess	1	"startswith" is not a known attribute of "None"
+-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	1	Operator "+" not supported for "None"
+-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	1	Operator "-" not supported for "None"
+-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	2	Operator ">=" not supported for "None"
+-pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "SupportsRichComparison" Type "Unknown | None" is not assignable to type "SupportsRichComparison" Type "None" is not assignable to type "SupportsRichComparison" "None" is incompatible with protocol "SupportsDunderLT[Any]" "__lt__" is not present "None" is incompatible with protocol "SupportsDunderGT[Any]" "__gt__" is not present
+-pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
+-pyright	dm/gfx/tools/cb_extent.py	reportOptionalOperand	1	Operator "<" not supported for "None"
+ pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	1	Argument of type "str | None" cannot be assigned to parameter "file" of type "FileDescriptorOrPath" in function "open" Type "str | None" is not assignable to type "FileDescriptorOrPath" Type "None" is not assignable to type "FileDescriptorOrPath" "None" is not assignable to "int" "None" is not assignable to "str" "None" is not assignable to "bytes" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present "None" is incompatible with protocol "PathLike[bytes]" ...
+ pyright	dm/gfx/tools/dmsh_build.py	reportAttributeAccessIssue	1	Cannot access attribute "items" for class "str" Attribute "items" is unknown
+ pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	1	No overloads for "open" match the provided arguments

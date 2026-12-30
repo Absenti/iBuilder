@@ -3,10 +3,11 @@
 //! with a 60 Hz update, run at the original 30 fps until confirm or cancel. Structurally located across updates.
 
 use crate::Res;
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, adrp_add_target};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::GamePort;
+use crate::stubs_games::{GamePort, u32_at};
 use ibuilder_a64::asm::{self, b, bl, ldrx};
+use ibuilder_a64::bits::sx;
 use std::collections::BTreeSet;
 
 pub static PORT: GamePort = GamePort {
@@ -25,43 +26,10 @@ pub static PORT: GamePort = GamePort {
     )],
 };
 
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
 fn u64_at(img: &[u8], off: i64) -> Option<u64> {
     let o = usize::try_from(off).ok()?;
     let bytes: [u8; 8] = img.get(o..o.checked_add(8)?)?.try_into().ok()?;
     Some(u64::from_le_bytes(bytes))
-}
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
-    let w0 = u32_at(img, at)?;
-    let w1 = u32_at(img, at + 4)?;
-    if (w0 & 0x9f000000) != 0x90000000 || (w1 & 0xff800000) != 0x91000000 {
-        return None;
-    }
-    let rd = w0 & 0x1f;
-    if (w1 & 0x1f) != rd || ((w1 >> 5) & 0x1f) != rd {
-        return None;
-    }
-    let imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3);
-    let page = (at & !0xfff) + (signed(imm as i64, 21) << 12);
-    let mut off = ((w1 >> 10) & 0xfff) as i64;
-    if (w1 >> 22) & 1 != 0 {
-        off <<= 12;
-    }
-    Some(page + off)
 }
 
 fn bl_target(img: &[u8], pc: i64) -> Option<i64> {
@@ -70,23 +38,12 @@ fn bl_target(img: &[u8], pc: i64) -> Option<i64> {
     if op != 0x94000000 && op != 0x14000000 {
         return None;
     }
-    Some(pc + signed((w & 0x3ffffff) as i64, 26) * 4)
+    Some(pc + sx(w & 0x3ffffff, 26) * 4)
 }
 
 fn locate_storm_connections_60fps(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
     let text_end = module.text_end;
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
-
-    let fn_of = |addr: i64| -> Option<i64> {
-        let i = starts.partition_point(|&s| s <= addr);
-        if i == 0 {
-            return None;
-        }
-        let s = starts[i - 1];
-        (addr < module.functions[&s]).then_some(s)
-    };
 
     let fns_with_string = |needle: &[u8]| -> Vec<i64> {
         let mut hits = BTreeSet::new();
@@ -104,7 +61,7 @@ fn locate_storm_connections_60fps(module: &mut Image) -> Result<(i64, Found), Ma
                     && img[start..start + rel]
                         .windows(needle.len())
                         .any(|w| w == needle)
-                    && let Some(fn_start) = fn_of(off)
+                    && let Some((fn_start, _)) = module.fn_of(off)
                 {
                     hits.insert(fn_start);
                 }
@@ -306,16 +263,11 @@ fn locate_storm_connections_60fps(module: &mut Image) -> Result<(i64, Found), Ma
         )));
     }
     let clock = logo_hits[0] + 12;
-    let Some(logo) = fn_of(clock) else {
+    let Some((logo, _)) = module.fn_of(clock).filter(|&(_, e)| clock + 0x48 <= e) else {
         return Err(MatchError(
             "boot logo clock site outside unwind function".into(),
         ));
     };
-    if clock + 0x48 > module.functions[&logo] {
-        return Err(MatchError(
-            "boot logo clock site outside unwind function".into(),
-        ));
-    }
     if u32_at(img, clock + 0x10) != Some(0x6b09015f)
         || u32_at(img, clock + 0x44) != Some(0x6b09011f)
     {

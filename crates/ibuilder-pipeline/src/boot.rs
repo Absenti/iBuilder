@@ -1,9 +1,6 @@
-//! Stage 5: the boot, and `boot_only`: stage 5 by itself, in a process that has run NO stage of the chain.
-//!
-//! Why this exists, measured (docs/DECISIONS.md trap 17): the chain's footprint at the boot is what it PEAKED at, not its live set -- releasing after every module collects real garbage
-//! and the footprint does not move, because `malloc_zone_pressure_relief` hands back 0 MiB every time. So an in-process boot asks the guest to fit into what is left of the device's
-//! 3365 MiB ceiling: `available 520 MiB` on the 2026-11-17 device run, and the app was killed inside the boot. A launch that has rewritten nothing has ~3.3 GiB free, which is the whole point
-//! of running the boot there. The chain asks for this (`Documents/gameapp.boot-only`) whenever the margin it sees is smaller than `boot_floor_mib`.
+//! Stage 5: the boot, and `boot_only`: stage 5 by itself, in a process that has run NO stage of the chain. Why it exists (docs/DECISIONS.md trap 17): the
+//! footprint at the boot is what the chain PEAKED at (freed memory is not handed back), and the guest then does not fit under the device's ceiling (3365 MiB).
+//! A launch that has rewritten nothing has ~3.3 GiB free.
 
 use crate::adapters::BootRequest;
 use crate::ctx::Ctx;
@@ -26,7 +23,7 @@ use crate::shaderpack::{set_shader_map, set_shader_pack};
 use crate::shaders::{LiveShaders, ensure_shaders_for_boot};
 use crate::stage::write_stage;
 use crate::state::framework_matches;
-use crate::util::{is_dir, is_file};
+use crate::util::{is_dir, is_file, list_names};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -44,12 +41,12 @@ pub fn prepare_boot(ctx: &Ctx) {
     apply_default_language(ctx); // a language nobody chose: the one the settings sheet shows (an exported game too: its launcher.json travels with it)
     apply_preset(ctx); // the settings' Profile (Memory saver): its values for what the settings and env.txt left unset
     apply_mods(ctx); // the enabled mods' RomFS files and cheats: DM_ROMFS_OVERLAY, DM_CHEATS (a failure never stops the boot)
-    crate::romfs_defaults::apply_overlay(ctx); // staged native RomFS defaults (*_defaults.tsv / romfs_defaults/) after user mods
     set_shader_pack(ctx);
     crate::glcapture::prepare(ctx); // an NVN game that compiles OpenGL shaders (its profile's gl_capture.tsv): gl/ from the last boots' captures, and this boot captures
     set_shader_map(ctx);
     set_game_env(ctx);
     set_programs_env(ctx);
+    crate::romfs_defaults::apply_overlay(ctx); // staged native RomFS defaults (*_defaults.tsv / romfs_defaults/) of the program that starts, after user mods
     set_active_profile_env(ctx); // after the program is chosen: its profile, its start parameter
     apply_fps40_generic(ctx); // and what its profile says of 40 fps
     crate::jit::set_jit_env(ctx); // the nn::jit image the build embedded (DM_JIT_SERVE), or a capture run (the setting jit_capture, on the Mac)
@@ -163,13 +160,31 @@ fn parse_programs_tsv_rows(tsv: &Path) -> std::collections::BTreeMap<u16, Progra
     rows
 }
 
-/// Export `DM_PROGRAMS` pointing to `<extract_out>/programs.tsv` and `DM_EXEC_OUT` pointing to
-/// `<docs>/program.bin` when a multi-program manifest exists on disk and `DM_PROGRAMS` is not
-/// already set in the environment. If `<docs>/program.bin` is present (from `oe::ExecuteProgram`
-/// or a manual pick in the app), consume it once, write any trailing launch parameter bytes to
-/// `<docs>/launch_param.bin` (`DM_LAUNCH_PARAM`), and select that program's `DM_PROGRAM`,
-/// `DM_EMBED_TAG`, `DM_ROMFS`, `DM_PROFILE`, and `DM_JIT_SERVE` from `programs.tsv`.
-/// Single-program games have no `programs.tsv` and stay unchanged.
+/// Another program's own offline pages (`extract/program/<n>/html`, stage 1) in `DM_HTML`, which `set_game_env` set to the launcher's. A folder the player named stays.
+fn set_program_pages(ctx: &Ctx, extract_out: &Path, program: u16) {
+    let own = extract_out
+        .join("program")
+        .join(program.to_string())
+        .join("html");
+    if !is_dir(&own) || list_names(&own).is_empty() {
+        return;
+    }
+    let launchers: Vec<PathBuf> = std::iter::once(extract_out.join("html"))
+        .chain(ctx.title_id().map(|t| ctx.docs.game_dir(&t).join("html")))
+        .collect();
+    if ctx.env.get("DM_HTML").is_none_or(|v| {
+        v.trim().is_empty() || launchers.iter().any(|d| d.as_path() == Path::new(&v))
+    }) {
+        ctx.env.set("DM_HTML", &own.to_string_lossy());
+        ctx.log(&format!("game env: DM_HTML={}", own.display()));
+    }
+}
+
+/// Exports `DM_PROGRAMS` (`<extract_out>/programs.tsv`) and `DM_EXEC_OUT` (`<docs>/program.bin`)
+/// for a multi-program game, unless `DM_PROGRAMS` is already set. A `<docs>/program.bin` (from
+/// `oe::ExecuteProgram` or a pick in the app) is consumed once: its trailing launch parameter goes
+/// to `<docs>/launch_param.bin` (`DM_LAUNCH_PARAM`), and that program's `DM_PROGRAM`,
+/// `DM_EMBED_TAG`, `DM_ROMFS`, `DM_PROFILE` and `DM_JIT_SERVE` come from `programs.tsv`.
 pub fn set_programs_env(ctx: &Ctx) -> Option<PathBuf> {
     if ctx
         .env
@@ -269,6 +284,10 @@ pub fn set_programs_env(ctx: &Ctx) -> Option<PathBuf> {
             .is_none_or(|v| v.trim().is_empty())
     {
         ctx.env.set(crate::assemble::DM_EMBED_TAG_ENV, &tag);
+    }
+
+    if chosen > 0 {
+        set_program_pages(ctx, &extract_out, chosen);
     }
 
     if chosen > 0
@@ -375,11 +394,12 @@ pub fn set_programs_env(ctx: &Ctx) -> Option<PathBuf> {
     Some(tsv)
 }
 
-/// Three rows of the started program's profile (`DM_PROFILE`, else the config's) a host built for every game may not read from it, sent as the switches every host reads:
-/// - `invalidate_wait on` (Donkey Kong Bananza: grass missing without it) as `DM_NVN_INVALIDATE_WAIT=1` (C-3.5);
-/// - `launch_param`, what the collection's menu hands a program: started from the game's sheet it gets nothing, and Super Mario Sunshine / 64 quit at the start without it (C-3.3).
-///   Only when no parameter came with the request (`DM_LAUNCH_PARAM` unset);
-/// - `program_id`, which another program of a collection has as its table writes it, hexadecimal without `0x`: the host (hle_profile.c, `strtoull` in base 0) took it for octal.
+/// Three rows of the started program's profile (`DM_PROFILE`, else the config's) that a host built for every game may not read from it, sent as switches every
+/// host reads:
+/// - `invalidate_wait on` (Donkey Kong Bananza: grass missing without it) as `DM_NVN_INVALIDATE_WAIT=1`;
+/// - `launch_param`, what the collection's menu hands a program, when no parameter came with the request: Super Mario Sunshine / 64 quit at the start without
+///   it;
+/// - `program_id`, hexadecimal without `0x` in a collection's tables: the host (hle_profile.c, `strtoull` in base 0) takes it for octal.
 pub fn set_active_profile_env(ctx: &Ctx) {
     let Ok(text) = crate::util::read_text(&active_profile(ctx)) else {
         return;
@@ -615,8 +635,6 @@ pub fn run_boot(ctx: &mut Ctx, framework: &Path, flat: &Path, modules: &str) -> 
 }
 
 const BOOT_RETURN_NOTE: &str = "(stage 0 = the guest ran and came back; 3 = dlopen failed, 4 = dm_host_probe_boot not found, guest -1 = it was never called)";
-/// The in-process boot of `_chain` words it differently from `boot_only` (the Python has two texts).
-const BOOT_RETURN_NOTE_IN_PROCESS: &str = "(stage 0 = the guest ran in this process and came back; 3 = dlopen failed, 4 = dm_host_probe_boot not found, guest -1 = never called)";
 
 /// The framework on disk against `crate::previous_engine`, with the game's pack of this config.
 fn previous_engine_of(ctx: &Ctx) -> previous_engine::Verdict {
@@ -645,9 +663,8 @@ fn use_previous_engine(ctx: &mut Ctx, chain: &str) {
     crate::sys::boot::set_marker_host(Some(previous_engine::PREVIOUS_ENGINE_MARKER));
 }
 
-/// `boot_only`: stage 5 by itself. Returns the chain's result (0 the boot ran and came back, 1 the boot did not run: the dlopen failed or the host has no entry point, 2 no boot host,
-/// 3 nothing to boot, 4 the boot was refused: the game has no shader library and this launch could not build it, 131 / 130 a pause / a cancel during that stage 3: not booted). The Python returned 0 for a boot that did not run (review r3 §5.2): a
-/// caller that decides on the code took it for a game that ran.
+/// Stage 5 by itself: 0 the boot ran and came back, 1 it did not run (the dlopen failed, or no entry point), 2 no boot host, 3 nothing to boot, 4 no shader
+/// library and this launch could not build it, 131 / 130 a pause / a cancel during that stage 3.
 pub fn boot_only(ctx: &mut Ctx) -> i32 {
     crate::sys::boot::set_marker_host(None); // this boot's engine is decided below
     if ctx.adapters.boot.is_none() {
@@ -769,9 +786,9 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
         ctx.cfg.get_or("romfs", "")
     ));
     release_memory("before-boot", &*ctx.log, &*ctx.mem);
-    // A framework built before stage 3 could translate (or a stage 3 that did not finish) leaves a game with no library: build it here, in this launch that rewrote nothing, rather than boot
-    // a game that draws nothing. A library that cannot be built refuses the boot (review r4 §4.1: its result was not looked at, and the guest started with no library).
-    // Fast-boot partial packs (or packs built under earlier split/DLC/AIR settings) are playable as-is and must not be rebuilt here because ExeFS is removed after build.
+    // A framework built before stage 3 could translate, or a stage 3 that did not finish, leaves a game with no library: build it here, in this launch that
+    // rewrote nothing. A library that cannot be built refuses the boot. Packs built under earlier split/DLC/AIR settings (or fast-boot partial ones) are
+    // playable as-is and must not be rebuilt here: ExeFS is removed after a build.
     let built = ensure_shaders_for_boot(ctx);
     // A pause or cancel asked for during that stage 3 ends it early with no library (`Ok(None)`, or an error the stop caused): the game is not booted either (review r4 follow-up H1: it
     // was, with no library, rc 0, the request consumed). Looked at before the error, as `chain::timed_stage` does.
@@ -852,63 +869,15 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
     }
 }
 
-/// What the chain does at its end with a built and signed framework (`PIPELINE_BOOT=1`): the player starts the game (trap 49): a build ends in the library, with the game ready. The boot also
-/// needs a process that built nothing -- right after Grizzy's 13-minute build the guest stalled before its first frame (0 fps, a black screen), while a fresh launch played at 60 fps. Unless
-/// `boot_after_build=1` (the harness), stage 5 is not started; if the memory left is below `boot_floor_mib` the boot is handed to the next launch (`gameapp.boot-only`); otherwise it runs here.
-pub fn boot_after_build(ctx: &mut Ctx, framework: &Path, flat: &Path) {
+/// What the chain does at its end with a built and signed framework (`PIPELINE_BOOT=1`): the player starts the game (trap 49): a build ends in the library, with the game ready. The boot
+/// always runs in its own fresh launch (`boot_only`) -- right after Grizzy's 13-minute build an in-process boot stalled before its first frame (0 fps, a black screen), while a fresh launch played at 60 fps.
+pub fn boot_after_build(ctx: &mut Ctx) {
     // the framework was just built by this app: its marker names the active host, never a `previous` left by a boot-only of this process (review of 16f4fa1, bug 5)
     crate::sys::boot::set_marker_host(None);
-    let avail = ctx.mem.mem().available;
-    let floor = crate::util::mib_bytes(ctx.cfg.int_or("boot_floor_mib", 2500));
-    let modules = ctx.cfg.get_or("modules", "main subsdk0 sdk").to_string();
-    if ctx.cfg.get_or("boot_after_build", "0") != "1" {
-        ctx.log("stage 5 not started: the game is built and signed; it starts when you tap Play (boot_after_build=0)");
-        release_memory("build-done", &*ctx.log, &*ctx.mem);
-        if fs::remove_file(ctx.docs.running()).is_ok() {
-            ctx.log("the chain finished (marker cleared): the run ends here, and the boot is its own launch");
-        }
-    } else if avail > 0 && avail < floor {
-        let text = format!(
-            "boot {} in a fresh process (in-process boot refused: {:.0} MiB available < {} MiB)\n",
-            framework.display(),
-            avail as f64 / 1048576.0,
-            floor / 1048576
-        );
-        let written = crate::util::write_atomic(&ctx.docs.boot_only(), text.as_bytes());
-        ctx.log(&format!("stage 5 boot NOT STARTED IN THIS PROCESS: {:.0} MiB available for the guest, below the {} MiB floor", avail as f64 / 1048576.0, floor / 1048576));
-        ctx.log("  the guest commits about 2 GB of its alias region before the first frames (measured: \"alias region mapped up to +1.00 ... +2.01 GB\" around \">>> nnMain\"), so this process cannot host it with what is left");
-        ctx.log(&format!("  the framework is built and SIGNED ({}): this run did all the work, and the guest is the one that needs the machine", framework.display()));
-        match written {
-            Ok(()) => ctx.log("  wrote Documents/gameapp.boot-only: close the app and reopen it -- the next launch boots it in a process that has rewritten nothing (~3.3 GiB free) and starts by itself"),
-            Err(e) => ctx.log(&format!("  could not write {}: {e} -- the next launch will NOT boot it by itself; tap Play to boot the framework that is already built", ctx.docs.boot_only().display())),
-        }
-        release_memory("at-refusal", &*ctx.log, &*ctx.mem);
-        if fs::remove_file(ctx.docs.running()).is_ok() {
-            ctx.log("the chain finished (marker cleared): the run ends here, and the boot is its own launch");
-        }
-    } else {
-        let seconds = ctx.cfg.int_or("boot_seconds", 45);
-        ctx.log(&format!(
-            "stage 5 boot (in-process): boot({}, {}, '{modules}', {}, {}, {seconds})",
-            framework.display(),
-            flat.display(),
-            ctx.cfg.get_or("profile", ""),
-            ctx.cfg.get_or("romfs", "")
-        ));
-        release_memory("before-boot", &*ctx.log, &*ctx.mem);
-        prepare_boot(ctx);
-        write_stage(&ctx.docs, 5, 5, BOOT_STAGE_TEXT, Some(&*ctx.log));
-        let (rc, guest) = run_boot(ctx, framework, flat, &modules).unwrap_or((3, -1));
-        // The boot RETURNING is the only in-process evidence of an end that let the chain finish. A run whose process is killed while the guest runs (jetsam, watchdog) never gets here, so the
-        // interrupted-run marker must STILL BE THERE: the next launch has to say "the guest was running when this process ended, and here is how much memory it had", not start the chain over
-        // (trap 18).
-        ctx.log(&format!(
-            "stage 5 boot returned {rc}, the guest returned {guest} {BOOT_RETURN_NOTE_IN_PROCESS}"
-        ));
-        note_boot_result(ctx, rc);
-        if fs::remove_file(ctx.docs.running()).is_ok() {
-            ctx.log("the boot came back: interrupted-run marker cleared (this run did not end by a kill)");
-        }
+    ctx.log("stage 5 not started: the game is built and signed; it starts when you tap Play");
+    release_memory("build-done", &*ctx.log, &*ctx.mem);
+    if fs::remove_file(ctx.docs.running()).is_ok() {
+        ctx.log("the chain finished (marker cleared): the run ends here, and the boot is its own launch");
     }
 }
 

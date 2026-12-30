@@ -1,21 +1,17 @@
-//! nn::jit: code a game generates at run time (Super Mario 64 of Super Mario 3D All-Stars translates the N64 code its precompiled NRO lacks through the game's JIT plugin).
+//! nn::jit: code a game generates at run time (Super Mario 64 of 3D All-Stars translates the N64 code its NRO lacks through the game's JIT plugin).
 //!
-//! iOS runs no code made at run time. The engine (`host/hle_jit.c`) runs the plugin there all the same, as it is ordinary signed code of the game, and interprets what it writes; an image
-//! holds that code signed, for the CPU to run (never needed, only faster: [`device`]). The Mac host runs the plugin's code as it is, and captures it (`DM_JIT_CAPTURE=<dir>`: one
-//! `<key>.jit` file, format DMJ5, per request). An image is three files: `jit.img` (the code memory's first part, which iOS takes from the game image's signed `__TEXT,__dm<tag>_jit`
-//! section, not from the file), `jit.tsv` (the layout and the requests) and `jit.out` (the outputs, for a host that does not run the plugin; empty in an image made on the device), read
-//! from the serve folder (`DM_JIT_SERVE`, or on iOS the folder `jit` beside the RomFS).
+//! iOS runs no code made at run time. The engine (`host/hle_jit.c`) runs the plugin, ordinary signed code of the game, and interprets what it writes; an image
+//! holds that code signed, for the CPU to run (never needed, only faster: [`device`]). The Mac host runs the plugin's code as it is, and captures it
+//! (`DM_JIT_CAPTURE=<dir>`: one `<key>.jit` file, format DMJ5, per request). An image is three files, read from the serve folder (`DM_JIT_SERVE`, or on iOS the
+//! folder `jit` beside the RomFS): `jit.img` (the code; iOS takes it from the game image's signed `__TEXT,__dm<tag>_jit` section), `jit.tsv` (the layout and
+//! the requests) and `jit.out` (the outputs, for a host that does not run the plugin).
 //!
 //! Here:
-//! - [`build`]: the port of nxnative's `dm/tools/jit_capture.py` (9f59267e): captures of two Mac runs in different layouts make one position-independent image (address
-//!   sequences become `adrp` / `add` to a canonical layout, requests moved off their captured offset keep their branches out of the block, output words that are host addresses
-//!   become relocations); the files it writes are the script's, byte for byte.
-//! - the build's staging ([`stage_image`]): `Documents/games/<id>/jit/` holds the game's image (`jit.img`, `jit.tsv`, `jit.out`, copied from a Mac or built here) and its captures
-//!   (`jit/capture/<run>/*.jit`, one folder per run); the image is (re)built from the captures when they are newer, checked, and copied into the program's `flat/jit/`, where the
-//!   assembler embeds `jit.img` as `__TEXT,__dm<tag>_jit` (`ibuilder_macho::assemble::jit_piece`).
-//! - [`device`]: the image an iPhone makes of its own captures.
-//! - the boot ([`set_jit_env`]): `DM_JIT_SERVE=<flat>/jit` when an image was staged, and on iOS `DM_JIT_CAPTURE`, where the engine keeps the code its interpreter spends its time in;
-//!   on the Mac the per-game setting `jit_capture` (`Documents/games/<id>/settings.tsv`) sets `DM_JIT_CAPTURE` to a new `jit/capture/<run>/` instead.
+//! - [`build`]: the port of `dm/tools/jit_capture.py`, byte for byte: captures of two Mac runs in different layouts make one position-independent image;
+//! - [`stage_image`]: `Documents/games/<id>/jit/` holds the game's image and its captures (`jit/capture/<run>/*.jit`); the image is rebuilt when the captures
+//!   are newer, checked, and copied into the program's `flat/jit/`, where the assembler embeds it (`ibuilder_macho::assemble::jit_piece`);
+//! - [`device`]: the image an iPhone makes of its own captures;
+//! - [`set_jit_env`]: the boot's variables.
 
 use crate::ctx::Ctx;
 use crate::util::{is_dir, is_file, list_names, parse_int0, read_text};
@@ -459,9 +455,9 @@ pub struct Built {
     pub disagree: Vec<String>,
 }
 
-/// `build`: the image of the captures in `dirs`, written to `out_dir` (`jit.img`, `jit.tsv`, `jit.out`; `None`: only the check). A run whose code calls into code memory it did
-/// not capture itself (one that started after an in-process program switch, or a second run in the same folder: the host skips a request already there) is left out, and the rest
-/// builds. `Err` for what the script stops on (`sys.exit` / an assertion).
+/// The image of the captures in `dirs`, written to `out_dir` (`jit.img`, `jit.tsv`, `jit.out`; `None`: only the check). A run whose code calls into code memory
+/// it did not capture itself (one that started after an in-process program switch, or a second run in the same folder) is left out, and the rest builds. `Err`
+/// for what the script stops on.
 pub fn build(
     dirs: &[PathBuf],
     out_dir: Option<&Path>,
@@ -944,9 +940,9 @@ fn profile_words(ctx: &Ctx, tid: &str) -> (Vec<String>, Vec<String>) {
     (w("jit_key_data"), w("jit_out_code"))
 }
 
-/// The image of `<jit>` built from its captures when it has none, or when the captures or the profile's words are not those it was built from (`jit.from`; an image without that
-/// file: when a capture is newer than its `jit.tsv`). An image kept as it is repeats the [RED] lines of its build. A build that fails leaves the image there as it was. Then the captures
-/// this device made itself go in ([`device::merge_runs`]). Returns what to log.
+/// The image of `<jit>` built from its captures when it has none, or when the captures or the profile's words changed since (`jit.from`; without that file: a
+/// capture newer than its `jit.tsv`). A build that fails leaves the image there as it was. Then this device's own captures go in ([`device::merge_runs`]).
+/// Returns what to log.
 pub fn refresh_from_captures(
     jit_dir: &Path,
     key_data: &[String],
@@ -1204,10 +1200,10 @@ pub fn new_capture_run(jit_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(p)
 }
 
-/// `prepare_boot`'s nn::jit step for the program that boots: `DM_JIT_SERVE=<flat>/jit` when the build staged an image (a program > 0 has it from its row of `programs.tsv`, boot.rs). On iOS
-/// also `DM_JIT_CAPTURE`, the folder for what the image lacks: one for each image ([`device::folder_name`]), used again until a build has taken it in, so nothing is captured twice. On the
-/// Mac the setting `jit_capture` sets `DM_JIT_CAPTURE=<a new capture run>` instead of the image (a served image never runs the plugin there, so it would capture nothing). A variable
-/// already set (env.txt, a harness) wins. Returns the variable it set for the image or the Mac's capture.
+/// The nn::jit variables of the program that boots: `DM_JIT_SERVE=<flat>/jit` when the build staged an image (a program > 0 has it from its row of
+/// `programs.tsv`). On iOS also `DM_JIT_CAPTURE`, one folder for each image ([`device::folder_name`]), so nothing is captured twice. On the Mac the setting
+/// `jit_capture` sets a new capture run INSTEAD of the image: a served image never runs the plugin there. A variable already set wins. Returns the variable it
+/// set for the image or the Mac's capture.
 pub fn set_jit_env(ctx: &Ctx) -> Option<(&'static str, String)> {
     let extract_out = ctx
         .cfg

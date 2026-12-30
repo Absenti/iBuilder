@@ -15,15 +15,20 @@ static GLOBAL: ibuilder_alloc::BigBlocks = ibuilder_alloc::BigBlocks;
 #[global_allocator]
 static GLOBAL: ibuilder_alloc::prof::Prof = ibuilder_alloc::prof::Prof;
 
-const USAGE: &str = "usage: ibuilder (--exefs <ExeFS dir> | --nup <game.nup> | --nsp <game.nsp|game.xci>) --out <dir> [options]
+const USAGE: &str = "usage: ibuilder (--exefs <ExeFS dir> | --nup <game.nup> | --nsp <game.nsp|game.xci> | --dump <dir>) --out <dir> [options]
 
   --exefs DIR       the game's ExeFS (main, sdk, subsdk0, ...): read only
   --nup FILE        a Switch 2 game in a .nup container (read only) instead of --exefs: stage 1 reads it into <out>/extract (ExeFS, RomFS.img written straight from the container,
                     control.nacp, icon.jpg; its DLC into <out>/games/<title id>/aoc), every file checked against its SHA-256, then the rest of the chain runs
+  --package VER     the version of --nup to read: base, v<N> or <N>    [default: the newest update]
+  --program N       the program of --nup or --dump to build (0: the Switch 1 program of a Switch 2 Edition)    [default: the highest]
+  --dump DIR        an unpacked dump or KaiDump folder (read only) instead of --exefs: stage 1 packs it into <out>/extract
+  --dump-version N  the update version of --dump to build (0: the base)    [default: the newest update]
   --nsp FILE        a .nsp or .xci game (read only) instead of --exefs: stage 1 detects the container (a .nsz/.xcz is refused with its reason) and reads the program NCA into
                     <out>/extract -- ExeFS/, RomFS.img, control.nacp, icon.jpg, the same layout a .nup read leaves -- by extents (never whole in memory), then the rest runs.
                     The container is detected, so a .xci is given the same way
   --keys FILE       the prod.keys the console keys come from for --nsp     [default: $IBUILDER_PROD_KEYS, else ~/.switch/prod.keys]
+  --allow-damaged   with --nsp only: write what fails an ExeFS or RomFS hash as it was read, instead of stopping
   --update FILE     an update to superpose on --nsp (another .nsp, or the same .xci again for a SuperXCI): the RomFS is the merged one, the ExeFS the update's
   --title ID        the application to build when --nsp holds several (a collection's SuperNSP: one base CNMT per game), 16 hex digits: its own base
                     programme, merged with its own update when the container (or --update) holds it -- never another title's. Without it such a container
@@ -61,9 +66,6 @@ const USAGE: &str = "usage: ibuilder (--exefs <ExeFS dir> | --nup <game.nup> | -
        ibuilder air-census FILE|DIR...
                     why shaders stay .metal across games: packs' air_fallback.tsv and pipeline.stages.log files (a folder is searched),
                     each reason with its count, the games it holds back and one shader key to reproduce it with
-       ibuilder replay-decisions FILE...
-                    a device's decisions journal (Documents/gameapp.decisions.tsv, its .1 first): each launch decision taken again from the facts
-                    it recorded; exit 1 when this code would decide one of them otherwise
 
 exit codes: 0 every stage ok, 1 a stage failed (stage 3 with no library included; the chain still ran to the end), 2 usage, 75 ended to be run again (memory before stage 3),
             130 cancelled, 131 paused";
@@ -262,30 +264,6 @@ fn main() -> ExitCode {
         let (c, games) = ibuilder_cli::air_census::census(&sources);
         print!("{}", ibuilder_cli::air_census::report(&c, &games));
         return ExitCode::SUCCESS;
-    }
-    // `ibuilder replay-decisions FILE...`: a device's decisions journal, its launch decisions taken again by this code
-    if std::env::args().nth(1).as_deref() == Some("replay-decisions") {
-        let files: Vec<String> = std::env::args().skip(2).collect();
-        if files.is_empty() {
-            eprintln!(
-                "usage: ibuilder replay-decisions gameapp.decisions.tsv.1 gameapp.decisions.tsv"
-            );
-            return ExitCode::from(2);
-        }
-        let mut texts = Vec::with_capacity(files.len());
-        for f in &files {
-            match std::fs::read_to_string(f) {
-                Ok(t) => texts.push(t),
-                Err(e) => {
-                    eprintln!("ibuilder: {f}: {e}");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        let text = ibuilder_cli::join_journal_files(&texts);
-        let (report, differ) = ibuilder_cli::replay_decisions_report(&text);
-        print!("{report}");
-        return ExitCode::from(if differ > 0 { 1 } else { 0 });
     }
     let args = match parse() {
         Ok(a) => a,

@@ -1,0 +1,109 @@
+# 1063-nvn-prewarm-tail-thermal-pause-reason
+#
+# Ours (iBuilderNX: distinguish CoolBoost thermal pause from background graphics suspend).
+#
+# Defect. DynamicScaleGovernor paused the prewarm tail through mtl_warm_pause(1/0), the same single boolean
+# flag used by dm_gfx_suspend(1/0). Logs misleadingly reported "paused (graphics suspended: the app is in the
+# background)" and "goes on (graphics resumed)" on thermal throttle/teardown, and resuming from background
+# overwrote the governor's pause state.
+#
+# Change. Turn g_warm_pause into a two-bit mask (WARM_PAUSE_SUSPEND = 1, WARM_PAUSE_THERMAL = 2), add
+# mtl_warm_thermal_pause(int on) with dedicated thermal governor log messages, keep existing log messages for
+# mtl_warm_pause(int on) (and note when the other bit still holds), and clear g_warm_pause on teardown.
+#
+# Test. dm/gfx/tests/t_pso_tail_resume.m (make -C dm/gfx/tests GAME=0100000000010000 check_t_pso_tail_resume):
+# section 10 verifies thermal pause logs, overlap with mtl_warm_pause(1)/(0), and resume on both MTLDevice and Metal 4.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
+--- a/dm/gfx/nvn/nvn_mtl.h
++++ b/dm/gfx/nvn/nvn_mtl.h
+@@ -124,6 +124,7 @@
+ void mtl_arch_save(int wait_ms, int ending);         // The pipeline archive's unwritten captures, written now even during the prewarm (going to the background, quitting); ending: the process ends after waiting up to wait_ms
+ enum { MTL_QUIT_ARCH_MS = 10000 };   // what quitting gives the archive's write (atexit; the graceful exit: dm.h DM_QUIT_ARCH_MS, the same): a file of 900 bases took 1.8-4 s on Macs
+ void mtl_warm_pause(int on);   // engine-patches/0415: dm_gfx_suspend(1) pauses the pipeline prewarm's tail (no new task), (0) lets it go on
++void mtl_warm_thermal_pause(int on);   // engine-patches-next/1063: CoolBoost thermal governor pause bit, distinct from graphics suspend
+ int mtl_prepare_skip(void);   // 0995: the player does not wait for the steps before the first frame any longer (the app's button): → 1 when one is under way; it takes nothing more and the game starts within a few seconds
+ void mtl_warm_stop(void);   // the process is ending: the pipeline prewarm takes no more lines, and what it has not built is left to the next start (no compiles beside the archive's write)
+ // External producers (the Vulkan layer, dm/gfx/vk): the shared Metal device; a serial for one of their textures; present it once their event reaches ev_val (ticket for mtl_present_wait)
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -28024,13 +28024,30 @@
+ static int g_warm_seed_src = -1;   // the seed list's index in the paths warm_parse read (warm_start), -1: none
+ static NSString *g_warm_seed_path;
+ static int g_warm_tail_poll_ms = 250;   // how often a hot or paused tail looks again (tests lower it): a stop or a teardown waits at most that (the review's L3; was 2 s)
+-// Graphics suspended (dm_gfx_suspend(1): the app went to the background): the tail takes no new task until they resume, so the archive's write is not beside its compiles and
+-// the process does no speculative work in the background (the review's M2)
++// Graphics suspended (dm_gfx_suspend(1): bit 0) or thermal governor critical heat (mtl_warm_thermal_pause(1): bit 1):
++// the tail takes no new task until every active pause bit clears, so the archive's write is not beside its compiles and
++// the log distinguishes background suspension from CoolBoost thermal throttling (engine-patches-next/1063)
++enum { WARM_PAUSE_SUSPEND = 1, WARM_PAUSE_THERMAL = 2 };
+ static _Atomic int g_warm_pause;
+ #define DM_MTL_WARM_PAUSE 1   // hle_nvn.c's weak stand-in is left out when a test includes both files
++static void warm_pause_set_bit(int bit, int on, const char *on_msg, const char *off_msg, const char *still_msg) {
++    int prev = on ? atomic_fetch_or(&g_warm_pause, bit) : atomic_fetch_and(&g_warm_pause, ~bit);
++    int changed = on ? !(prev & bit) : (prev & bit) != 0;
++    if (!changed || !atomic_load(&g_warm_running) || !atomic_load(&g_warm_bg)) return;
++    if (on) MLOG("pipeline prewarm tail: %s", on_msg);
++    else MLOG("pipeline prewarm tail: %s", (prev & ~bit) ? still_msg : off_msg);
++}
+ void mtl_warm_pause(int on) {
+-    if (atomic_exchange(&g_warm_pause, on != 0) != (on != 0) && atomic_load(&g_warm_running) && atomic_load(&g_warm_bg))
+-        MLOG("pipeline prewarm tail: %s", on ? "paused (graphics suspended: the app is in the background)" : "goes on (graphics resumed)");
++    warm_pause_set_bit(WARM_PAUSE_SUSPEND, on != 0,
++        "paused (graphics suspended: the app is in the background)",
++        "goes on (graphics resumed)",
++        "graphics resumed (still paused by thermal governor)");
++}
++void mtl_warm_thermal_pause(int on) {
++    warm_pause_set_bit(WARM_PAUSE_THERMAL, on != 0,
++        "paused (thermal governor: device critical)",
++        "goes on (thermal governor)",
++        "thermal governor cleared (still paused: graphics suspended)");
+ }
+ static NSString *warm_tail_state_path(void) { NSString *u = pso_user_path(); return u ? [u.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_tail.tsv"] : nil; }
+ // engine-patches/0545: the seed's order when shader_seen.tsv reordered it (warm_seen_first: "\tseen-first\t<its size>\t<its time>"), nil in the seed's own order. Part of the position's
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -815,7 +815,7 @@
+     g_ft_valid = 0; memset(g_ft_addr, 0, sizeof g_ft_addr);
+     g_vt_valid = 0; memset(g_vt_addr, 0, sizeof g_vt_addr);
+     g_warm_started = 0;
+-    atomic_store(&g_warm_bg, 0); atomic_store(&g_warm_stop, 0); atomic_store(&g_warm_ready, 0); atomic_store(&g_warm_running, 0); atomic_store(&g_warm_done, 0);
++    atomic_store(&g_warm_bg, 0); atomic_store(&g_warm_stop, 0); atomic_store(&g_warm_pause, 0); atomic_store(&g_warm_ready, 0); atomic_store(&g_warm_running, 0); atomic_store(&g_warm_done, 0);
+     atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
+     atomic_store(&g_ep_t0, 0); g_warm_flush_ms = -1; atomic_store(&g_warm_flushes, 0);
+     g_arch_use = nil; g_arch_cap = 0; atomic_store(&g_arch_cap_off, 0);
+diff --git a/dm/gfx/tests/t_pso_tail_resume.m b/dm/gfx/tests/t_pso_tail_resume.m
+--- a/dm/gfx/tests/t_pso_tail_resume.m
++++ b/dm/gfx/tests/t_pso_tail_resume.m
+@@ -284,6 +284,28 @@
+         setenv("DM_PSO_PREPARE_TAIL", "off", 1); log = start(0); usleep(200000); log = [log stringByAppendingString:log_since()]; unsetenv("DM_PSO_PREPARE_TAIL");
+         EXPECT_LOG("words: TAIL=off skips the tail", log, "SKIPPED (DM_PSO_PREPARE_TAIL=0)");
+         EXPECT("words: only the head", 1, [built() isEqualToSet:head]);
++    }
++    // ---- 10. thermal governor pause (mtl_warm_thermal_pause, 1063): distinct log reason and independent bit from dm_gfx_suspend
++    {
++        [fm removeItemAtPath:g_state error:nil]; [fm removeItemAtPath:g_user error:nil];
++        NSString *log = start(libs_upto(10) + 1);
++        EXPECT("thermal pause: tail reached first library", 0, dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
++        mtl_warm_thermal_pause(1); dispatch_semaphore_signal(g_gate->release);
++        usleep(400000); unsigned c1 = atomic_load(&g_gate->calls); usleep(400000);
++        EXPECT("thermal pause: no new library while paused", c1, atomic_load(&g_gate->calls));
++        EXPECT("thermal pause: still running", 1, atomic_load(&g_warm_running));
++        // Overlap with background suspend: resuming graphics alone must keep thermal pause active
++        mtl_warm_pause(1); mtl_warm_pause(0);
++        usleep(400000);
++        EXPECT("thermal pause: graphics resume does not clear thermal pause", c1, atomic_load(&g_gate->calls));
++        mtl_warm_thermal_pause(0);
++        EXPECT("thermal pause: cleared, tail finishes", 1, wait_idle(60));
++        log = [log stringByAppendingString:log_since()]; show("thermal pause and overlap", log);
++        EXPECT_LOG("thermal pause: paused reason", log, "pipeline prewarm tail: paused (thermal governor: device critical)");
++        EXPECT_LOG("thermal pause: still paused after graphics resume", log, "pipeline prewarm tail: graphics resumed (still paused by thermal governor)");
++        EXPECT_LOG("thermal pause: resumed reason", log, "pipeline prewarm tail: goes on (thermal governor)");
++        EXPECT_NOLOG("thermal pause: never falsely logs plain graphics resumed", log, "pipeline prewarm tail: goes on (graphics resumed)");
++        EXPECT("thermal pause: then everything", 1, [built() isEqualToSet:tasks_set(0, NT, nil)]);
+     }
+     g_dev = g_gate->device; g_warm_thermal = NULL;
+     [fm removeItemAtPath:g_dir error:nil];

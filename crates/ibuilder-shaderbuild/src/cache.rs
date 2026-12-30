@@ -151,7 +151,7 @@ impl Stored {
             let f = File::open(&self.path)?;
             let mut v = vec![0u8; *len as usize];
             f.read_exact_at(&mut v, *off)?;
-            Ok(v)
+            ibuilder_libpack::plain(v) // a file of an earlier library may lie compressed in it
         };
         Some(go())
     }
@@ -185,7 +185,7 @@ impl Stored {
         for (n, off, len) in &self.files {
             let mut v = vec![0u8; *len as usize];
             f.read_exact_at(&mut v, *off)?;
-            out.push((n.clone(), v));
+            out.push((n.clone(), ibuilder_libpack::plain(v)?));
         }
         Ok(out)
     }
@@ -314,6 +314,7 @@ pub fn unpack_raw(b: &[u8]) -> Option<PackedManifest> {
 }
 
 /// A packed entry read back whole (`None`: see [`unpack_raw`])
+#[cfg(test)]
 pub fn decode_packed(b: &[u8]) -> Option<DecodedPack> {
     let (meta, table, raw) = unpack_raw(b)?;
     let mut files = Vec::with_capacity(table.len());
@@ -615,6 +616,18 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this is a single-file cache whose records may be written compressed or raw (`compress_pack`): not a kept one, which packs them anyway
+    pub fn writes_raw_records(&self) -> bool {
+        !self.keep && self.pack_cas.is_some()
+    }
+
+    /// The records this build appends are compressed: a build that would not fit with raw ones (`build`'s space check). Those already in the pack stay as they are
+    pub fn compress_pack(&self) {
+        if let Some(pack) = &self.pack_cas {
+            pack.set_compress(true);
+        }
+    }
+
     fn note_pack_error(&self, e: &crate::packcas::PackError) {
         if e.is_disk_full() {
             self.cache_full.store(true, Ordering::Relaxed);
@@ -647,17 +660,6 @@ impl Store {
         if let Some(pack) = &self.pack_cas {
             let _ = pack.compact_if_over_limit();
         }
-    }
-
-    /// `(shaders in the previous library's table, lookups, lookups it served)`; `None` when no previous library was used
-    pub fn previous_counts(&self) -> Option<(usize, usize, usize)> {
-        self.prev.as_ref().map(|p| {
-            (
-                p.len(),
-                self.lookups.load(Ordering::Relaxed),
-                self.prev_hits.load(Ordering::Relaxed),
-            )
-        })
     }
 
     fn cache_path(&self, digest: &str) -> PathBuf {

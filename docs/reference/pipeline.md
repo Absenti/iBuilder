@@ -66,7 +66,7 @@ guard the first rule and the repository content.
 | 4 | The game has no shader library: stage 3 had to build one and could not (`shaders=failed (no library: ...)`). The chain still assembles, but boots nothing and writes no framework stamp, so the app reads the build as not built. A boot-only launch whose stage 3 cannot build the missing library refuses the boot, consumes the request and keeps the framework. |
 | 5 | No framework: stage 4 failed (assembly or signature). Nothing is stamped or booted. 5 wins over 4 when both failed. |
 | 75 | The chain ended on purpose before stage 3 for memory: close the app, the next launch continues. |
-| 130 | Cancelled (`ibuilder_cancel`, `ibuilder_request_stop(IBUILDER_STOP_CANCEL)`). |
+| 130 | Cancelled (`ibuilder_request_stop(IBUILDER_STOP_CANCEL)`). |
 | 131 | Paused by the user (`IBUILDER_STOP_PAUSE`); everything is kept (shader cache, rewrite cache, split jobs). Run the chain again to continue. |
 
 `shaders=none` means nothing was due (no host chain in the config, `shader_build=0`, or a split that finds no shader);
@@ -77,16 +77,14 @@ not parse the status text.
 ## Run markers and resume
 
 State lives in files in the Documents folder; names and formats are the contract with the app (`src/state.rs` has the
-table: `gameapp.running`, `.args` and `.args.done`, `.boot-only` armed or attempted, `.stage`, `.killed`,
+table: `gameapp.running`, `.boot-only` armed or attempted, `.stage`, `.killed`,
 `.continue` and `.continue.run`, `.framework` stamp, `.load-blocked`, `.thermal`, `.timing.partial`,
-`build_times.tsv`, ...). The logic that decides what the next launch does is a tested state machine:
+`build_times.tsv`, ...). What the next launch does with them is the app's (`RunJournal.swift`, `ResumeBuild.swift`):
 
 - `begin_run` / `clear_run_marker` write and remove the interrupted-run marker (`gameapp.running`).
-- `report_interrupted_run` classifies a previous run that never finished.
-- `decide_launch` chooses: interrupted (start nothing), args request, continue, boot-only armed / attempted / withdrawn.
-- `resume_plan`, `prepare_continued_build`, `restart_end_by_design` handle the restart before stage 3: the chain
-  writes `gameapp.continue` and returns 75; the app closes; the next launch continues and merges the earlier run's
-  timings (`take_continue`).
+- `classify_previous_run_exit` says how a previous run that never finished ended.
+- Restart before stage 3: the chain writes `gameapp.continue` and returns 75; the app closes; the next launch continues
+  and merges the earlier run's timings (`take_continue`).
 - Stage 3 has its own resumable work folder (`ShaderResume`: signature of the inputs, the split's job memo,
   `splitjobs/`). Every finished shader is one immutable cache file renamed into place, so a kill leaves whole entries
   only; a stray `.tmp-*` entry is never read and is swept later. After a killed stage 3 the next run uses one thread
@@ -101,7 +99,7 @@ and `keep_exefs`.
 
 ## C ABI (`crates/ibuilder-ffi/include/ibuilder.h`)
 
-`IBUILDER_ABI_VERSION` is 1 (`ibuilder_abi_version()`); 29 exported `ibuilder_*` functions (plus `ibuilder_test_panic`
+`IBUILDER_ABI_VERSION` is 1 (`ibuilder_abi_version()`); exported `ibuilder_*` functions (plus `ibuilder_test_panic`
 under `IBUILDER_TESTING`). Opaque handle `ibuilder_t*`; `ibuilder_options` starts with `struct_size` so it can grow.
 It carries the Documents and bundle directories, log callback (stream 0 `pipeline.stages.log`, 1 `gameapp.chain.log`),
 progress callback (stage k/n, text, bar fraction), a sign callback, the tool callbacks (`xlate`, `spirv_cross`, and
@@ -114,11 +112,11 @@ Function groups:
 | group | functions |
 |---|---|
 | lifecycle | `ibuilder_abi_version`, `ibuilder_version`, `ibuilder_last_error`, `ibuilder_create`, `ibuilder_destroy` |
-| run | `ibuilder_run_chain(h, config_path_or_NULL)`, `ibuilder_chain_status`, `ibuilder_cancel`, `ibuilder_request_stop(kind)`, `ibuilder_stop_requested` |
-| memory / platform | `ibuilder_mem_info`, `ibuilder_mem_line`, `ibuilder_available_bytes`, `ibuilder_address_space_info`, `ibuilder_self_identifier`, `ibuilder_early_init` |
-| game host | `ibuilder_set_game_layer`, `ibuilder_host_symbol`, `ibuilder_quit_game`, `ibuilder_live_handler` |
-| launch state | `ibuilder_classify_boot_request`, `ibuilder_classify_framework`, `ibuilder_classify_framework_id`, `ibuilder_classify_previous_run`, `ibuilder_parse_stage`, `ibuilder_is_boot_stage`, `ibuilder_decide_launch` (JSON), `ibuilder_begin_run`, `ibuilder_finish_run`, `ibuilder_logs_mark`, `ibuilder_log_trim` |
-| container | `ibuilder_nup_icon`, `ibuilder_nup_icon_read` (title icon of a `.nup`, error `IBUILDER_E_NUP`) |
+| run | `ibuilder_run_chain(h, config_path_or_NULL)`, `ibuilder_chain_status`, `ibuilder_request_stop(kind)`, `ibuilder_stop_requested` |
+| memory / platform | `ibuilder_mem_line`, `ibuilder_available_bytes`, `ibuilder_address_space_info`, `ibuilder_self_identifier` |
+| game host | `ibuilder_set_game_layer`, `ibuilder_host_symbol`, `ibuilder_quit_game` |
+| launch state | `ibuilder_classify_framework_id`, `ibuilder_classify_previous_run_exit`, `ibuilder_parse_stage`, `ibuilder_begin_run`, `ibuilder_finish_run`, `ibuilder_logs_mark`, `ibuilder_log_trim` |
+| container | `ibuilder_nup_icon` (title icon of a `.nup`, error `IBUILDER_E_NUP`) |
 
 Error codes: `IBUILDER_E_BAD_ARG` -1, `E_BUSY` -2, `E_NUP` -3, `E_IO` -4, `E_PANIC` -99.
 
@@ -130,16 +128,16 @@ Linking into an app: `scripts/build-ios-ffi.sh <out>` builds `libibuilder_ffi` f
 `aarch64-apple-ios-sim` (with `--features real-stages`), checks the exported symbols against the header and makes an
 xcframework; link with force-load (the exports are reached through `__Internal`). The app keeps what depends on Apple
 frameworks: the Keychain identity and zsign behind `ibuilder_sign_fn`, and the shader translator and SPIRV-Cross behind
-the tool callbacks. `ibuilder_early_init(documents)` (or, on iOS, a Mach-O initializer) reserves address space for the
-guest early. The config text is not exported; keys and order are in `crates/ibuilder-pipeline/src/configtext.rs`.
+the tool callbacks. On iOS, a Mach-O initializer (`early_init`) reserves address space for the
+guest early. The config text is written by the app (`ChainRunner.writeConfig`) and parsed by `crates/ibuilder-pipeline/src/config.rs`.
 
 ## CLI
 
 ```
 cargo build --release -p ibuilder-cli
-target/release/ibuilder (--exefs <ExeFS> | --nup <game.nup> | --nsp <game.nsp|game.xci> --keys <prod.keys>) --out <dir> \
+target/release/ibuilder (--exefs <ExeFS> | --nup <game.nup> [--package VER] | --nsp <game.nsp|game.xci> --keys <prod.keys> [--allow-damaged] | --dump <dir> [--dump-version N]) --out <dir> \
     [--bundle <engine dir: dm/games, dm/host>] [--host <host-prebuilt.dylib>] [--romfs <RomFS.img|manifest|dir>] \
-    [--control <nacp>] [--modules "main subsdk0 sdk"] [--threads N] [--app-build ID] [--identifier ID] \
+    [--program N (--nup, --dump)] [--control <nacp>] [--modules "main subsdk0 sdk"] [--threads N] [--app-build ID] [--identifier ID] \
     [--shaders --shader-chain ID --engine <engine dir> [--shader-jobs N]] [--set KEY=VALUE]... \
     [--report f.tsv] [-v] [--mock]
 ```
@@ -212,6 +210,12 @@ Tests that need game files are `#[ignore]` or skip when the files are absent; th
 checkout (read only). Example: `cargo test --release -p ibuilder-cli --test grizzy_e2e -- --ignored --nocapture`
 (add `--features shader-host-tools` and the test name `grizzy_end_to_end_with_shaders` for stage 3). The FFI builds for
 `aarch64-apple-ios` and `aarch64-apple-ios-sim`; the symbol check of `scripts/build-ios-ffi.sh` uses `nm -gU --no-llvm-bc`.
+
+## Your own games: `scripts/test-real-games.sh`
+
+`scripts/test-real-games.sh <folder of .nsp / .xci> <prod.keys>` builds, on the Mac, every game of the folder that `scripts/real-games.tsv` lists, and checks that the build ends well, that it
+finds and translates at least the shaders the table gives, and that the framework is one iOS 26 loads. The games are only read; the output is removed after each. A game that once failed
+without a word goes in the table (title id, fewest shaders, why).
 
 ## End-to-end check: `scripts/e2e-grizzy.sh`
 

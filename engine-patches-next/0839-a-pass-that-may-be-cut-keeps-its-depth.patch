@@ -1,0 +1,145 @@
+# iBuilderNX (Claude) 2026-12-25: with « Mémoire GPU économisée », « 2× Caméra » and « Affichage direct » no longer lose the depth of a pass they cut, which could break the 3D picture.
+diff --git a/dm/gfx/nvn/nvn_fgcam.inc b/dm/gfx/nvn/nvn_fgcam.inc
+index 41aa276..589ba85 100644
+--- a/dm/gfx/nvn/nvn_fgcam.inc
++++ b/dm/gfx/nvn/nvn_fgcam.inc
+@@ -187,6 +187,11 @@ static int fgc_draw(const p_draw *dw, const p_draw_idx *di) {
+ 
+ // ---------- The depth ----------
+ static int fgc_keeps(const tex_t *t) { return t && g_fgc.dpool && ((t->pool == g_fgc.dpool && t->off == g_fgc.doff) || t->serial == g_fgc.dser); }   // 0543, 0611: the scene's depth is read after the frame
++// 0543: whether a draw of the pass being opened may cut it for a copy (fgc_keep, fgc_keep_mix): a pass into the window's texture, or into the one the HUD is drawn in before the window takes it
++static int fgc_cuts(void) {
++    const tex_t *c = R.has_rt && R.rt.n > 0 ? R.rt.color[0] : NULL;
++    return g_fgc.live && c && (fgc_window(c) || (g_fgc.comp.on == 2 && g_fgc.comp.pool == c->pool && g_fgc.comp.off == c->off));
++}
+ static int fgc_depth_ok(id<MTLTexture> t) { MTLPixelFormat f = t.pixelFormat; return t && (f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth16Unorm) && (t.textureType == MTLTextureType2D || t.textureType == MTLTextureType2DMultisample) && t.storageMode != MTLStorageModeMemoryless && (t.usage & MTLTextureUsageShaderRead); }
+ static id<MTLTexture> fgc_depth_tex(id<MTLTexture> old, id<MTLTexture> src, const float rect[4], int *wide) {   // about half as wide and high as the scene is drawn, and as it is shown
+     *wide = src.sampleCount == 2 && src.width * rect[2] * 1.3 < src.height * rect[3] * (double)g_fgc.ww / g_fgc.wh;   // two samples side by side: a scene drawn at half its width
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index a34d399..5dc9272 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -43134,6 +43134,8 @@ static int msf_ends(uint32_t op, const void *a, uint32_t size) {
+ // place (an inline update, a dispatch, a counter, an event, a clear in the pass, a SET_RT that continues it); 0 when it provably runs to an op that ends it, or to the submission's
+ // end. pass_split_try never splits such a pass (g_mlz_att). The same reading as msf_scan's (op_next from the opening draw, at most MSF_SCAN_MAX ops, S put back exactly)
+ static int msf_cut(void) {
++    // 0770, 0800: the direct present moves a pass of the window's back to its texture, and the camera copies the picture before the HUD: both cut the pass at a draw, which nothing here reads
++    if (g_dr_pass || (g_fgc_watch && fgc_cuts())) return 1;
+     if (!g_exec_next || !g_exec_cur || g_ret_n > 8) return 1;
+     op_hdr h0; memcpy(&h0, g_exec_cur, sizeof h0); if (h0.op != OP_DRAW && h0.op != OP_DRAW_IDX) return 1;
+     msf_ctx x = {.n = 0};
+diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
+index 361711b..9821e37 100644
+--- a/dm/gfx/tests/t_memless.m
++++ b/dm/gfx/tests/t_memless.m
+@@ -111,6 +111,19 @@ static void scene(tex_t *c, tex_t *c2, tex_t *d, tex_t *e, int kind, int at) {
+         if (kind == 6 && f == at) { copy(d, e, 0); submit(NULL, e); g_cp[f] = g_extra; }
+     }
+ }
++// 0800, «2× Caméra»: a scene drawn straight into the window's texture, and from frame 4 a HUD over it that tests the depth without writing it. The camera keeps the picture as it is before the
++// HUD's first draw, which cuts the pass (fgc_keep); fgc_frame at each frame's end, as mtl_present. Without the camera (g_fg_engine) the same records
++static void hud_scene(tex_t *c, tex_t *d) {
++    g_fgc = (typeof(g_fgc)){0}; g_fgc_watch = 0;
++    for (int f = 0; f < NF; f++) {
++        frame((uint64_t)f);
++        set_rt(c, d); clear_c(); clear_ds(1, 0); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(0, 12);
++        if (f >= 4) { ds_state(1, 0, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(12, 3); }   // the big triangle (z 0.5) where the scene is farther
++        g_out[f] = submit(c, NULL);
++        fgc_frame(c); g_fgc.live = g_fg_engine == FG_ENGINE_CAMERA;   // as fgc_slot at two ticks a frame
++    }
++    g_fgc_watch = 0;
++}
+ static void same(NSData *const *a, NSData *const *b, int from, const char *label) {
+     int ok = 1; for (int f = from; f < NF; f++) ok &= [a[f] isEqualToData:b[f]];
+     char l[200]; snprintf(l, sizeof l, "%s: frames %d-%d memcmp == 0 against the switch off", label, from, NF - 1); CHECK(ok, l);
+@@ -300,6 +313,26 @@ int main(int argc, char **argv) { @autoreleasepool {
+         }
+         unsetenv("DM_NVN_MS_FUSE"); g_msf_mode = -1;
+     }
++    // ---- 5. the camera's cut of the window's pass
++    {   setenv("DM_FRAMEGEN", "1", 1); mtl_snap_on();
++        NSData *ref[NF]; g_mlz_mode = 0; g_fg_engine = FG_ENGINE_CAMERA;
++        { tex_t c = target(985300, NVN_FORMAT_RGBA8, 1), d = target(985301, NVN_FORMAT_DEPTH32F, 1); hud_scene(&c, &d); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
++        CHECK(![ref[3] isEqualToData:ref[4]], "5. the HUD's depth test decides part of the picture");
++        g_mlz_mode = 1; uint64_t lo0 = g_mlz_lossy;
++        { tex_t c = target(985302, NVN_FORMAT_RGBA8, 1), d = target(985303, NVN_FORMAT_DEPTH32F, 1); hud_scene(&c, &d); same(ref, g_out, 0, "5. the camera on: a window pass it cuts");
++          mlz_rec *r = rec_of(&d, 0); CHECK(g_mlz_lossy == lo0, "5. nothing lost"); CHECK(r && r->state != MLZ_MEMLESS && r->passes == 0, "5. the depth of a window pass the camera may cut is never memoryless"); }
++        // Another target's depth, which the camera does not cut, is memoryless as ever
++        { tex_t c = target(985304, NVN_FORMAT_RGBA8, 1), d = target(985305, NVN_FORMAT_DEPTH32F, 1), w = target(985306, NVN_FORMAT_RGBA8, 1), wd = target(985307, NVN_FORMAT_DEPTH32F, 1);
++          g_fgc = (typeof(g_fgc)){0}; g_fgc_watch = 0;
++          for (int f = 0; f < NF; f++) { frame((uint64_t)f); set_rt(&c, &d); clear_c(); clear_ds(1, 0); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(0, 12);
++              set_rt(&w, &wd); clear_c(); clear_ds(1, 0); tdraw(0, 12); submit(&w, NULL); fgc_frame(&w); g_fgc.live = 1; }
++          g_fgc_watch = 0; mlz_rec *r = rec_of(&d, 0), *q = rec_of(&wd, 0);
++          CHECK(r && r->state == MLZ_MEMLESS && r->passes > 0, "5. an offscreen pass with the camera on: its depth is memoryless"); CHECK(q && q->state != MLZ_MEMLESS, "5. the window's is not"); }
++        // Without the camera the window's depth is memoryless, the pictures as ever
++        g_fg_engine = FG_ENGINE_AUTO;
++        { tex_t c = target(985308, NVN_FORMAT_RGBA8, 1), d = target(985309, NVN_FORMAT_DEPTH32F, 1); hud_scene(&c, &d); same(ref, g_out, 0, "5. without the camera");
++          mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_MEMLESS && r->passes > 0 && g_mlz_lossy == lo0, "5. without the camera the window's depth is memoryless"); }
++    }
+     {   pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu); CHECK(ok, why); }   // the sharing table's invariants after the releases
+     // 0547: memless_passes split by plane. The depth and stencil planes of the cases above: D24S8 (case 3) puts both, a Depth32Float target only depth, and the fused 4x colour of case 4 is a memoryless pass of neither
+     CHECK(g_mlz_dp >= 1 && g_mlz_sp >= 1 && g_mlz_sp <= g_mlz_dp, "(0547) memoryless depth planes and stencil planes counted (a stencil plane is a pass of a D24S8 target: never more than the depth planes)");
+diff --git a/dm/gfx/tests/t_present_direct_cb.m b/dm/gfx/tests/t_present_direct_cb.m
+index 454b280..fabc122 100644
+--- a/dm/gfx/tests/t_present_direct_cb.m
++++ b/dm/gfx/tests/t_present_direct_cb.m
+@@ -53,7 +53,8 @@ static void tdraw(int prog, int first, int count) {
+ static void clear_part(void) {   // a clear in the middle of the pass, of three channels: drawn as a triangle
+     p_clear_color cl = {.index = 0, .mask = 7, .rgba = {0, 1, 0, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl);
+ }
+-enum { F_PLAIN = 0, F_SRGB = 1, F_COPY = 2, F_LATE = 4, F_CLEAR = 8, F_HALF = 16, F_EMPTY = 32, F_COUNT = 64 };
++enum { F_PLAIN = 0, F_SRGB = 1, F_COPY = 2, F_LATE = 4, F_CLEAR = 8, F_HALF = 16, F_EMPTY = 32, F_COUNT = 64, F_DEPTH = 128, F_BLEND = 256 };
++static tex_t *g_depth;   // F_DEPTH: cleared, written by the first draw, tested (all at one depth) by the second
+ static uint64_t g_frame = 10;
+ static int g_unwaited;   // frame returns while the GPU has it still to draw
+ static uint64_t *g_report;   // where a frame with F_COUNT has its samples written, as an engine's occlusion queries do
+@@ -61,7 +62,12 @@ static void frame(tex_t *t, int what) {   // one frame's submission: the picture
+     mtl_set_frame(g_frame++); used = 0;
+     const uint64_t passed = NVN_COUNTER_TYPE_SAMPLES_PASSED, rep[2] = {passed, (uint64_t)(uintptr_t)g_report}; if (what & F_COUNT) { *g_report = 7; emit(OP_RESET_COUNTER, &passed, 8); }
+     if (!(what & F_EMPTY)) {
+-        set_rt(t, what & F_SRGB); vp(); tdraw(what & F_HALF ? P_HALF : P_FULL, 0, 3);
++        if (what & F_DEPTH) {
++            p_set_rt rt = {.n = 1}; rt.color[0] = t; rt.depth = g_depth; emit(OP_SET_RT, &rt, sizeof rt); p_clear_ds c = {.depth = 1, .depth_mask = 1}; emit(OP_CLEAR_DS, &c, sizeof c);
++            ds_st d = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LEQUAL, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS, .fail_f = 1, .zfail_f = 1, .zpass_f = 1, .fail_b = 1, .zfail_b = 1, .zpass_b = 1}; p_bind_state b = {.kind = 5}; memcpy(b.bytes, &d, sizeof d); emit(OP_BIND_STATE, &b, 8 + sizeof d);
++        } else set_rt(t, what & F_SRGB);
++        if (what & F_BLEND) { color_st c = {1, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; p_bind_state b = {.kind = 1}; memcpy(b.bytes, &c, sizeof c); emit(OP_BIND_STATE, &b, 8 + sizeof c); }   // replaces (ONE, ZERO), but not for a drawable's first draw
++        vp(); tdraw(what & F_HALF ? P_HALF : P_FULL, 0, 3);
+         if (what & F_COPY) { copy(t, &g_copy); set_rt(t, what & F_SRGB); }
+         if (what & F_CLEAR) clear_part();
+         tdraw(what & F_LATE ? P_LATE : P_PART, 3, 6);
+@@ -90,6 +96,10 @@ static int near(NSData *a, NSData *b) {   // the copy samples the texture throug
+     if (bad) fprintf(stderr, "  %d of %lu bytes differ (first pixel %02x%02x%02x / %02x%02x%02x)\n", bad, (unsigned long)a.length, p[2], p[1], p[0], q[2], q[1], q[0]);
+     return !bad;
+ }
++static void fill(id<MTLTexture> t) {   // a picture no frame here draws, so that a draw that does not happen shows
++    mtl_finish_gpu(); static id<MTLCommandQueue> q; if (!q) q = [g_dev newCommandQueue]; id<MTLBuffer> b = [g_dev newBufferWithLength:TW * TH * 4 options:MTLResourceStorageModeShared]; memset(b.contents, 0x7f, TW * TH * 4);
++    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:TW * 4 sourceBytesPerImage:TW * TH * 4 sourceSize:MTLSizeMake(TW, TH, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++}
+ static void pump(void) { while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true) == kCFRunLoopRunHandledSource) {} }   // the main queue: the layer's changes
+ static void pump_for(double s) { const double t = CACurrentMediaTime(); while (CACurrentMediaTime() < t + s) pump(); }
+ static NvMetalDisplayLinkDelegate *g_delegate;
+@@ -297,6 +307,24 @@ int main(void) { @autoreleasepool {
+     frame(&g_win[0], F_PLAIN); show(&g_win[0]); tick(); { double t = CACurrentMediaTime(); while (!gw && CACurrentMediaTime() < t + 3) usleep(1000); }
+     CHECK("8. a picture of the whole window has the TV's size", gw == TW && gh == TH);
+     pump(); CHECK("8. given back: the TV keeps its size, not the phone's", !g_dr_st.on && g_test_layer.drawableSize.width == TW && g_test_layer.drawableSize.height == TH);
++    // ---- 9. with DM_NVN_MEMLESS: the direct present may move a pass of the window's back to its texture in the middle (here at the frame's first draw), so such a pass takes no memoryless depth
++    g_test_layer.bounds = CGRectMake(0, 0, FW_ / 2., FH / 2.); g_test_layer.drawableSize = CGSizeMake(FW_, FH); g_dr_st = (nvn_direct_state){.need = NEED}; g_dr_watch = 1; pump();
++    { tex_t depth[2]; for (int i = 0; i < 2; i++) { depth[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = 987010 + (uint64_t)i, .pool = &g_pool, .off = g_next_off};
++          depth[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_DEPTH32F, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = TW, .height = TH, .depth = 1, .levels = 1, .samples = 1};
++          nvn_tex_layout(&depth[i].d, &depth[i].L); depth[i].mem = g_pool.mem + depth[i].off; g_next_off += (int64_t)((depth[i].L.size + 0xffff) & ~0xffffull); mtl_tex_init(&depth[i]); }
++      g_mlz_mode = 1; g_depth = &depth[1];
++      for (int i = 0; i < 8; i++) frame(&g_copy, F_DEPTH);   // a pass the direct present does not follow
++      const int off_screen = mlz_find(&depth[1], 0); CHECK("9. a depth of a pass it does not follow is memoryless as ever", off_screen >= 0 && g_mlz[off_screen].state == MLZ_MEMLESS);
++      g_depth = &depth[0]; const uint64_t lossy = g_mlz_lossy;
++      for (int i = 0; i < 6 * NEED && !g_dr_st.on; i++) { frame(&g_win[i & 1], F_DEPTH); show(&g_win[i & 1]); tick(); usleep(2000); }
++      CHECK("9. frames with a depth test settle", g_dr_st.on); tick(); tick(); tick();
++      int ok = 1, direct = 0; for (int i = 0; i < 8; i++) { frame(&g_win[i & 1], F_DEPTH); show(&g_win[i & 1]); id<MTLTexture> d = queued_tex(); direct += d != nil; ok &= near(pixels(d ? d : own(&g_win[i & 1])), g_want[F_PLAIN]); tick(); usleep(3000); }
++      CHECK("9. and are drawn into drawables, the same pixels", ok && direct >= 6);
++      fill(own(&g_win[0])); frame(&g_win[0], F_DEPTH | F_BLEND); show(&g_win[0]); CHECK("9. a frame moved back at its first draw goes through the copy", !is_direct());
++      CHECK("9. with the same pixels: its depth is kept", near(pixels(own(&g_win[0])), g_want[F_PLAIN])); CHECK("9. nothing lost", g_mlz_lossy == lossy);
++      const int r = mlz_find(&depth[0], 0); CHECK("9. a depth of a pass it follows is never memoryless", r >= 0 && g_mlz[r].state != MLZ_MEMLESS && !g_mlz[r].passes);
++      tick(); g_mlz_mode = 0; g_depth = NULL; }
++
+     settle(); tick(); g_test_layer.contentsGravity = kCAGravityResizeAspect; const int went = g_dl.gravity != nil;
+     enc_done(); dr_teardown();
+     CHECK("7. torn down: nothing kept", !g_dr_cur && !g_dr_ready && !atomic_load(&g_dr_res) && atomic_load(&g_dr_held) == 0);

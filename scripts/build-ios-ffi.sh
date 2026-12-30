@@ -27,10 +27,10 @@ TARGETS="${TARGETS:-aarch64-apple-ios aarch64-apple-ios-sim}"
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-14.0}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
-# Nothing of the machine that builds may end up in the binary: panic locations carry the source paths of the crate and of every dependency. The home directory, the cargo registry and this checkout
-# are mapped to neutral prefixes (the later, more specific flags win). The exported API and the code are the same; only these strings change.
-# CARGO_ENCODED_RUSTFLAGS (flags separated by 0x1f) instead of RUSTFLAGS (split on blanks): a HOME, CARGO_HOME or checkout whose path holds a space would break the --remap-path-prefix pairs (review r5 M5).
-# The flags the caller already gave (CARGO_ENCODED_RUSTFLAGS, else RUSTFLAGS split on blanks) stay in front; cargo ignores RUSTFLAGS when the encoded variable is set, so it is unset here.
+# Nothing of the machine that builds may end up in the binary: panic locations carry source paths, so the home directory, the cargo registry and this checkout
+# are mapped to neutral prefixes (the later, more specific flags win).
+# CARGO_ENCODED_RUSTFLAGS (flags separated by 0x1f) because RUSTFLAGS splits on blanks: a path that holds a space would break the pairs. The flags the caller
+# gave stay in front; cargo ignores RUSTFLAGS when the encoded variable is set, so it is unset here.
 _flags=()
 if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
   IFS=$'\x1f' read -r -a _flags <<< "$CARGO_ENCODED_RUSTFLAGS"
@@ -51,11 +51,10 @@ cd "$ROOT"
 feat=()
 [ -n "$FEATURES" ] && feat=(--features "$FEATURES")
 
-# ---- the cache (lever 17): the library of the previous build is reused ONLY when everything that goes into it is exactly the same ------------------------------------------------------
-# The key, one line per ingredient so a MISS can say which one changed: the sha256 of each of the crates' sources (src/, include/, c/, vendor/, Cargo.toml, build.rs: the same fingerprints build-app.sh
-# prints as the tree id), contracts/host-surface.tsv, Cargo.lock, the workspace Cargo.toml (profiles) and any .cargo/config*, `rustc -vV` and `cargo -V`, RUSTFLAGS (which carry the path remaps), the cargo features,
-# the target, the build-related environment (CARGO_*, RUSTC*, CC/CFLAGS, IPHONEOS_*, SDKROOT), the iPhoneOS/simulator SDK and the C compiler (the crates compile C), and the sha256 of this
-# script and of scripts/lib-hash.sh. A key that differs by one byte is a miss and cargo runs. FFI_CACHE=0 never looks at the cache and never writes to it.
+# ---- the cache: the library of the previous build is reused ONLY when everything that goes into it is exactly the same ------------------------------------------------------
+# The key, one line per ingredient so a MISS can say which one changed: the crates' sources (lib-hash.sh), contracts/host-surface.tsv, Cargo.lock, the workspace
+# Cargo.toml and any .cargo/config*, `rustc -vV` and `cargo -V`, the flags, the cargo features, the target, the build-related environment, the SDK and the C
+# compiler, this script and scripts/lib-hash.sh. FFI_CACHE=0 never looks at the cache and never writes to it.
 . "$ROOT/scripts/lib-hash.sh"
 CACHE_DIR="${FFI_CACHE_DIR:-$TARGET_DIR/ffi-cache}"
 sha_of() { shasum -a 256 | cut -d' ' -f1; }

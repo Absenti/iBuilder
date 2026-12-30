@@ -1,0 +1,1231 @@
+# iBuilderNX (Claude) 2026-12-26: upstream seedds/nxnative 4cf671e2d + 2e11b2fa5: the rules crates/ibuilder-rewrite/tools/overlay/ carried beside the engine (Kirby and the Forgotten Land start order, Unity 2018.1 ThreadedStreamBuffer) are in it, with the stub scratch bytes patch_nso.py needs for the first one, so the overlay is empty again.
+diff --git a/dm/tools/engine_patches.py b/dm/tools/engine_patches.py
+index e474000..312ae30 100644
+--- a/dm/tools/engine_patches.py
++++ b/dm/tools/engine_patches.py
+@@ -1487,89 +1487,73 @@ def locate_monolith_region_lock_s2(module):
+ 
+ 
+ def locate_unity_2018_threaded_stream_buffer(module):
+-    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.3/2018.4 variants."""
++    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.1/2018.3/2018.4 variants, whatever registers and stack slots the compiler chose."""
+     img = module.image
+-    fn_of, scan_words = locator_searches(module)
+-
+-    # 1. reader going to sleep: spin 999 iterations, then stlr "reader sleeping" (+0x118) + ldr write_pos (+0x80).
+-    fn1_hits = scan_words((0x91046268, 0x889ffd19, 0x91020268, 0xb9400108))
+-    fn1_fn = fn_of(fn1_hits[0]) if len(fn1_hits) == 1 else None
+-    if fn1_fn is None:
+-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader sleep site, found {len(fn1_hits)}')
+-    fn1_s, _ = fn1_fn
+-    fn1_at = fn1_hits[0] + 12
+-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
+-               for q in range(max(fn1_s, fn1_hits[0] - 0x40), fn1_hits[0], 4)):
+-        raise MatchError('ThreadedStreamBuffer reader sleep missing spin limit check')
+-
+-    # 2. reader: two inline (+0xd8) checks + one tail (stack slot [sp, #0x18]) check after stlr read_pos (+0x40).
+-    fn2_by_fn = {}
+-    for p in scan_words((0x91010269, 0x889ffd28, 0x91036268, 0xb9400108)):
+-        fn = fn_of(p)
+-        if fn is not None:
+-            fn2_by_fn.setdefault(fn, []).append(p + 12)
+-    fn2_cands = []
+-    for (s2, e2), pair_sites in fn2_by_fn.items():
+-        if len(pair_sites) != 2:
+-            continue
+-        tail_sites = [
+-            q + 20 for q in range(s2, e2 - 24, 4)
+-            if struct.unpack_from('<3I', img, q) == (0x91010269, 0x889ffd28, 0x7100069f)
+-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
+-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400fe8, 0xb9400108)
+-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
+-        ]
+-        if len(tail_sites) == 1:
+-            fn2_cands.append((s2, pair_sites + tail_sites))
+-    if len(fn2_cands) != 1:
+-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader, found {len(fn2_cands)}')
+-    fn2_s, fn2_sites = fn2_cands[0]
+-
+-    # 3. writer: two inline (+0x118) checks + one tail (stack slot [sp, #0x10]) check after stlr write_pos (+0x80).
+-    fn3_by_fn = {}
+-    for p in scan_words((0x91020269, 0x889ffd28, 0x91046268, 0xb9400108)):
+-        fn = fn_of(p)
+-        if fn is not None:
+-            fn3_by_fn.setdefault(fn, []).append(p + 12)
+-    fn3_cands = []
+-    for (s3, e3), pair_sites in fn3_by_fn.items():
+-        if len(pair_sites) != 2:
+-            continue
+-        tail_sites = [
+-            q + 20 for q in range(s3, e3 - 24, 4)
+-            if struct.unpack_from('<3I', img, q) == (0x91020269, 0x889ffd28, 0x7100069f)
+-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
+-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400be8, 0xb9400108)
+-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
+-        ]
+-        if len(tail_sites) == 1:
+-            fn3_cands.append((s3, pair_sites + tail_sites))
+-    if len(fn3_cands) != 1:
+-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer, found {len(fn3_cands)}')
+-    fn3_s, fn3_sites = fn3_cands[0]
+-
+-    # 4. writer going to sleep: spin 999 iterations, then stlr "writer sleeping" (+0xd8) + ldr read_pos (+0x40).
+-    fn4_hits = scan_words((0x91036289, 0x889ffd39, 0x91010289, 0xb9400129))
+-    fn4_fn = fn_of(fn4_hits[0]) if len(fn4_hits) == 1 else None
+-    if fn4_fn is None:
+-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer sleep site, found {len(fn4_hits)}')
+-    fn4_s, _ = fn4_fn
+-    fn4_at = fn4_hits[0] + 12
+-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
+-               for q in range(max(fn4_s, fn4_hits[0] - 0x40), fn4_hits[0], 4)):
+-        raise MatchError('ThreadedStreamBuffer writer sleep missing spin limit check')
++    fn_of, _ = locator_searches(module)
++
++    def words(at, n):
++        return struct.unpack_from(f'<{n}I', img, at) if at + 4 * n <= module.text_end else (0,) * n
++
++    def store_release(at):
++        """add xA, xB, #off; stlr wV, [xA] at `at` → (xB, off)"""
++        add, stlr = words(at, 2)
++        if add & 0xffc00000 == 0x91000000 and stlr & 0xfffffc00 == 0x889ffc00 and stlr >> 5 & 31 == add & 31:
++            return add >> 5 & 31, add >> 10 & 0xfff
++        return None
++
++    # Each site by (word stored, word loaded): "add; stlr" followed at once by "add xC, xB, #off; ldr wD, [xC]" (direct), or by "cmp wN, #1; b.eq; ldr xC, [sp, #slot]; ldr wD, [xC]; cbz wD"
++    # (tail: the flag's address comes from the stack).
++    direct, tail = {}, {}
++    pos = img.find(b'\x9f\x88', 0, module.text_end)
++    while pos >= 0:
++        p = pos - 6
++        pos = img.find(b'\x9f\x88', pos + 1, module.text_end)
++        if p < 0 or p % 4 or (stored := store_release(p)) is None or stored[1] not in (0x40, 0x80, 0xd8, 0x118):
++            continue
++        base, off = stored
++        w2, w3, w4, w5, w6 = words(p + 8, 5)
++        if w2 & 0xffc003e0 == 0x91000000 | base << 5 and w3 & 0xfffffc00 == 0xb9400000 and w3 >> 5 & 31 == w2 & 31:
++            direct.setdefault((off, w2 >> 10 & 0xfff), []).append(p + 12)
++        elif (w2 & 0xfffffc1f == 0x7100041f and w3 & 0xff00001f == 0x54000000 and w4 & 0xffc003e0 == 0xf94003e0
++              and w5 & 0xfffffc00 == 0xb9400000 and w5 >> 5 & 31 == w4 & 31 and w6 & 0xff00001f == 0x34000000 | w5 & 31):
++            tail.setdefault(off, []).append(p + 20)
++
++    def sleep(name, stored, loaded):
++        # A side going to sleep spins about 1,000 times first (cmp #999 or #1000), then sets its flag and loads the other side's position again.
++        hits = direct.get((stored, loaded), [])
++        fn = fn_of(hits[0]) if len(hits) == 1 else None
++        if fn is None:
++            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name} sleep site, found {len(hits)}')
++        if not any(words(q, 1)[0] & 0xfffffc1f in (0x710f9c1f, 0x710fa01f) for q in range(fn[0], hits[0], 4)):
++            raise MatchError(f'ThreadedStreamBuffer {name} sleep missing spin limit check')
++        return fn[0], hits
++
++    def wake(name, stored, loaded):
++        # A side that moved its position checks the other side's flag: two inline checks and one tail check in one function.
++        by_fn = {}
++        for at in direct.get((stored, loaded), []):
++            if (fn := fn_of(at)) is not None:
++                by_fn.setdefault(fn, []).append(at)
++        cands = [(fn[0], sorted(sites + tails)) for fn, sites in by_fn.items()
++                 for tails in [[at for at in tail.get(stored, []) if fn[0] <= at < fn[1]]] if len(sites) == 2 and len(tails) == 1]
++        if len(cands) != 1:
++            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name}, found {len(cands)}')
++        return cands[0]
++
++    def cuts(found, why):
++        start, sites = found
++        out = []
++        for at in sites:
++            ldr = words(at, 1)[0]
++            ldar = 0x88dffc00 | ldr & 0x3ff
++            out.append((at - start, struct.pack('<I', ldr).hex(), struct.pack('<I', ldar).hex(), f'{why[0]}: ldr w{ldr & 31},[x{ldr >> 5 & 31}] → ldar ({why[1]})'))
++        return start, out
+ 
+     return [
+-        (fn1_s, [(fn1_at - fn1_s, '080140b9', '08fddf88',
+-                  'stream reader going to sleep: ldr w8,[x8] → ldar (write position after the store-release of "reader sleeping")')]),
+-        (fn2_s, [(at - fn2_s, '080140b9', '08fddf88',
+-                  'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)')
+-                 for at in sorted(fn2_sites)]),
+-        (fn3_s, [(at - fn3_s, '080140b9', '08fddf88',
+-                  'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)')
+-                 for at in sorted(fn3_sites)]),
+-        (fn4_s, [(fn4_at - fn4_s, '290140b9', '29fddf88',
+-                  'stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of "writer sleeping")')]),
++        cuts(sleep('reader', 0x118, 0x80), ('stream reader going to sleep', 'write position after the store-release of "reader sleeping"')),
++        cuts(wake('reader', 0x40, 0xd8), ('stream reader', '"writer sleeping" after the store-release of the read position')),
++        cuts(wake('writer', 0x80, 0x118), ('stream writer', '"reader sleeping" after the store-release of the write position')),
++        cuts(sleep('writer', 0xd8, 0x40), ('stream writer going to sleep', 'read position after the store-release of "writer sleeping"')),
+     ]
+ 
+ 
+@@ -1700,6 +1684,9 @@ MATCH_CUTS = {'main': [
+     # the store: 14 of 14 runs booted and kept presenting (the game's note). The cause is in the engine's code, which the rewriter changes deliberately.
+     # Checked 2026-11-09: FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition 1.0.3 (Unity 2018.4.2f1) and 1.0.0, and Raging Loop 1.0.0 (Unity 2018.3.10f1).
+     # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1) and Thronebreaker 1.0.2 (Unity 2018.4.2f1).
++    # Checked 2026-12-23: Katamari Damacy REROLL 1.2 (Unity 2018.1.2f1): the same four functions with other registers, the two stack slots swapped and a spin limit of 1,000; without
++    # the load-acquires it stopped before its first frame in 3 of 6 starts on an M2 Max, with them it started 4 of 4 times. The same rule finds all eight loads in R-Type Dimensions EX 1.2.0
++    # (Unity 2018.1.9f1) and Bad North 2.00 (Unity 2018.4.0f1), which the earlier instruction words missed too; those two were not seen to stop.
+     # Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES, RS3) and Ori 1.2.1 have other code there, cleanly skipped (MatchError).
+     {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases',
+      'locate': locate_unity_2018_threaded_stream_buffer},
+@@ -2750,18 +2737,28 @@ def unity_wait_before_renderer_release(ctx):
+ # Buffet, Kirby's Return to Dream Land Deluxe): Scn.Step.Modules.Initialize
+ # queues InitializeBaseSystem, InitializeInfo and InitializeDecor in one
+ # parallel batch. InitializeInfo dereferences managers that InitializeBaseSystem
+-# creates (_sfxManager, GamePauseManager, etc.) without a barrier. Wrap
+-# Parallel.Manager.Add so that adding Scn.Step.Modules.InitializeBaseSystem
+-# immediately drains the queue via ExecuteAndWait before the caller queues Info
+-# and Decor (which still run in parallel).
++# creates (_sfxManager, GamePauseManager, etc.), while InitializeBaseSystem's
++# Advice.Manager constructor creates AdviceWindow.MasterImpl whose OnSetup reads
++# Scn.Step.Info.Manager.__bf_ReplaceTextureMaster (created at the start of
++# InitializeInfo). Wrap Parallel.Manager.Add so adding
++# Scn.Step.Modules.InitializeBaseSystem drains it immediately via ExecuteAndWait,
++# wrap the task runner and CreateMaster's OnSetup call so any UiSys.Master
++# created on the InitializeBaseSystem worker defers OnSetup, and wrap
++# Parallel.Manager.ExecuteAndWait to flush those deferred OnSetup calls right
++# after the subsequent InitializeInfo/InitializeDecor batch completes.
+ #
+ # Structural anchor: locate Parallel.Manager.Add (hash 0x8d9bcd82) and
+ # ExecuteAndWait (hash 0x0b8ea035) in Basil's native-method registration
+ # function, derive args_offset (0x80 / 0x88 / ...) and prologues directly from
+-# Add and ExecuteAndWait, follow Add's task vtable (+0x18) to the task runner,
+-# and verify the runner's [instance - 8] -> [type + 8] class-name layout.
++# Add, ExecuteAndWait and the task runner, verify the runner's
++# [instance - 8] -> [type + 8] class-name layout, and locate UiSys.Master's
++# "%s.OnSetup(UiSys.Master)" helper and its single call site inside
++# UiSys.Manager.CreateMaster (hash 0xf5f9771c).
+ _hal_basil_add_hash = 0x8d9bcd82
+ _hal_basil_exec_hash = 0x0b8ea035
++_hal_basil_create_master_hash = 0xf5f9771c
++_hal_basil_onsetup_fmt = b'%s.OnSetup(UiSys.Master)\0'
++_hal_basil_defer_cap = 12
+ 
+ 
+ def _hal_basil_hash_refs(module, hash_val):
+@@ -2857,10 +2854,13 @@ def _hal_basil_parse_execute(module, exec_fn, expected_args_offset):
+ 
+ 
+ def _hal_basil_verify_runner(module, runner_fn):
+-    """Verify task runner reads [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] (class name)."""
++    """Verify task runner prologue and [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] class-name load."""
+     end = module.functions[runner_fn]
+     words = module.text
+     lo, hi = runner_fn // 4, end // 4
++    runner_prologue = words[lo]
++    if (runner_prologue & 0xff8003ff) != 0xd10003ff:  # sub sp, sp, #imm
++        raise MatchError(f'HAL Basil task runner {runner_fn:#x} prologue is not sub sp, sp, #imm')
+     self_reg = None
+     for idx in range(lo, min(hi, lo + 16)):
+         w = words[idx]
+@@ -2882,12 +2882,53 @@ def _hal_basil_verify_runner(module, runner_fn):
+         if (w1 & 0xffffffe0) == (0xf85f8000 | (inst_reg << 5)):  # ldur xType, [xInst, #-8]
+             type_reg = w1 & 31
+             if type_reg != 31 and (w2 & 0xffffffe0) == (0xf9400400 | (type_reg << 5)):  # ldr xCls, [xType, #8]
+-                return
++                return runner_prologue
+     raise MatchError(f'HAL Basil task runner {runner_fn:#x} missing [instance - 8] -> [type + 8] class-name load')
+ 
+ 
++def _hal_basil_locate_ui_onsetup(module):
++    """Locate UiSys.Master's OnSetup dispatcher and its single call site inside UiSys.Manager.CreateMaster."""
++    str_va = module.image.find(_hal_basil_onsetup_fmt)
++    if str_va < 0 or module.image.find(_hal_basil_onsetup_fmt, str_va + 1) >= 0:
++        raise MatchError('HAL Basil "%s.OnSetup(UiSys.Master)" string not found uniquely')
++    starts = sorted(module.functions)
++    ends = [module.functions[s] for s in starts]
++
++    def fn_of(addr):
++        pos = bisect.bisect_right(starts, addr) - 1
++        return starts[pos] if pos >= 0 and starts[pos] <= addr < ends[pos] else None
++
++    words = module.text
++    onsetup_fns = set()
++    for i in range(len(words) - 1):
++        if adrp_add_target(module.image, i * 4) == str_va:
++            fn = fn_of(i * 4)
++            if fn is not None:
++                onsetup_fns.add(fn)
++    if len(onsetup_fns) != 1:
++        raise MatchError(f'expected 1 HAL Basil UiSys.Master OnSetup function, found {len(onsetup_fns)}')
++    onsetup_fn, = onsetup_fns
++
++    call_sites = []
++    for i, w in enumerate(words):
++        if (w & 0xfc000000) == 0x94000000:
++            tgt = i * 4 + (_signed(w & 0x3ffffff, 26) << 2)
++            if tgt == onsetup_fn:
++                cfn = fn_of(i * 4)
++                if cfn is not None:
++                    call_sites.append((cfn, i * 4))
++    if len(call_sites) != 1:
++        raise MatchError(f'expected 1 HAL Basil OnSetup call site, found {len(call_sites)}')
++    create_master_fn, call_site = call_sites[0]
++
++    cm_targets = sorted({tgt for _, _, tgt in _hal_basil_hash_refs(module, _hal_basil_create_master_hash)})
++    if cm_targets != [create_master_fn]:
++        raise MatchError(f'HAL Basil CreateMaster hash (0xf5f9771c) does not match OnSetup caller {create_master_fn:#x}')
++    return create_master_fn, onsetup_fn, call_site - create_master_fn
++
++
+ def _locate_hal_basil_init(module):
+-    """Locate HAL Basil's Parallel.Manager.Add, ExecuteAndWait, and task runner structurally."""
++    """Locate HAL Basil's Parallel.Manager Add/ExecuteAndWait, task runner, and UiSys OnSetup structurally."""
+     add_hits = _hal_basil_hash_refs(module, _hal_basil_add_hash)
+     if not add_hits:
+         raise MatchError('HAL Basil Parallel.Manager.Add hash (0x8d9bcd82) not found')
+@@ -2906,83 +2947,248 @@ def _locate_hal_basil_init(module):
+     relocs = got_values(module.image)
+     add_prologue, args_offset, runner_fn = _hal_basil_parse_add(module, add_fn, relocs)
+     exec_prologue = _hal_basil_parse_execute(module, exec_fn, args_offset)
+-    _hal_basil_verify_runner(module, runner_fn)
++    runner_prologue = _hal_basil_verify_runner(module, runner_fn)
++    create_master_fn, onsetup_fn, onsetup_call_off = _hal_basil_locate_ui_onsetup(module)
+     return (
+         add_fn,
+         {
+             'args_offset': args_offset,
+             'add_prologue': struct.pack('<I', add_prologue).hex(),
+             'execute_prologue': struct.pack('<I', exec_prologue).hex(),
++            'runner_prologue': struct.pack('<I', runner_prologue).hex(),
++            'onsetup_call_off': onsetup_call_off,
++        },
++        {
++            'execute and wait': exec_fn,
++            'task runner': runner_fn,
++            'create master': create_master_fn,
++            'ui onsetup': onsetup_fn,
+         },
+-        {'execute and wait': exec_fn, 'task runner': runner_fn},
+     )
+ 
+ 
+-def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue='ff0302d1'):
+-    """Complete BaseSystem before the caller queues dependent Info setup."""
++def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue, runner_prologue, onsetup_call_off):
++    """Complete BaseSystem before Info/Decor, deferring BaseSystem's UiSys.Master::OnSetup until Info finishes."""
+     execute = ctx.others.get('execute and wait')
+-    if execute is None or ctx.others.get('task runner') is None:
+-        return  # The matcher already reported the missing companion; install nothing.
++    runner = ctx.others.get('task runner')
++    create_master = ctx.others.get('create master')
++    onsetup = ctx.others.get('ui onsetup')
++    scratch = getattr(ctx, 'scratch', 0)
++    if None in (execute, runner, create_master, onsetup) or not scratch:
++        return  # Missing companion or scratch slot; install nothing.
+     add = ctx.base
++    onsetup_call = create_master + onsetup_call_off
+     ctx.site(add, add_prologue)
+     ctx.site(execute, execute_prologue)
++    ctx.site(runner, runner_prologue)
++    ctx.site(onsetup_call, struct.pack('<I', nso_asm.BL(onsetup_call, onsetup)).hex())
+     start, words, labels = ctx.here(), [], {}
+ 
+     def label(name):
+         labels[name] = start + 4 * len(words)
+ 
+-    def address(register, name):
+-        words.append(lambda pc: nso_asm.ADRP(register, pc, labels[name]))
+-        words.append(lambda pc: nso_asm.ADDI(register, register, labels[name] & 0xfff))
++    def addr_label(reg, name):
++        words.append(lambda pc, r=reg, n=name: nso_asm.ADRP(r, pc, labels[n]))
++        words.append(lambda pc, r=reg, n=name: nso_asm.ADDI(r, r, labels[n] & 0xfff))
+ 
+-    def match_string(name):
+-        address(10, name)
+-        label(name + ' loop')
+-        words.extend((0x3840152b, 0x3840154c, 0x6b0c017f))  # ldrb w11,[x9],#1; ldrb w12,[x10],#1; cmp w11,w12
+-        words.append(lambda pc: nso_asm.BEQ(pc, labels['return']) | 1)  # b.ne return
+-        words.append(lambda pc: nso_asm.CBNZW(11, pc, labels[name + ' loop']))
++    def addr_abs(reg, target):
++        words.append(lambda pc, r=reg, t=target: nso_asm.ADRP(r, pc, t))
++        words.append(lambda pc, r=reg, t=target: nso_asm.ADDI(r, r, t & 0xfff))
++
++    def cbz_x(reg, target_label):
++        words.append(lambda pc, r=reg, n=target_label: nso_asm.CBNZW(r, pc, labels[n]) ^ 0x81000000)
++
++    def cbnz_x(reg, target_label):
++        words.append(lambda pc, r=reg, n=target_label: nso_asm.CBNZW(r, pc, labels[n]) ^ 0x80000000)
+ 
+-    # Keep the original native-call context across Add, whose x0 result is not
+-    # the context. Its argument slots remain {queue, instance, method name}.
++    def match_string(str_name, fail_label, loop_name):
++        addr_label(10, str_name)
++        label(loop_name)
++        words.extend((0x3840152b, 0x3840154c, 0x6b0c017f))  # ldrb w11,[x9],#1; ldrb w12,[x10],#1; cmp w11,w12
++        words.append(lambda pc, fl=fail_label: nso_asm.BEQ(pc, labels[fl]) | 1)  # b.ne fail_label
++        words.append(lambda pc, ln=loop_name: nso_asm.CBNZW(11, pc, labels[ln]))
++
++    # Scratch layout at `scratch` (128 bytes, zero-initialized on TIMING_PAGE):
++    #   +0x00 defer_active  (1 while InitializeBaseSystem drains inside Add)
++    #   +0x08 worker_sp     (sp of the InitializeBaseSystem worker inside task runner)
++    #   +0x10 pending_queue (Parallel.Manager* awaiting deferred OnSetup flush)
++    #   +0x18 count         (number of deferred UiSys.Master* in slots[0..11])
++    #   +0x20 slots[12]     (deferred UiSys.Master* pointers)
++    dmb_ish = 0xd5033bbf
++
++    # 1) Parallel.Manager.Add wrapper: drain InitializeBaseSystem before Info/Decor are added.
++    label('add_wrapper')
+     words.extend((nso_asm.STP_PRE(29, 30, 31, -0x20), 0x910003fd, nso_asm.STRX(0, 31, 2)))
+-    words.append(lambda pc: nso_asm.BL(pc, labels['original']))
++    words.append(lambda pc: nso_asm.BL(pc, labels['add_original']))
+     words.extend((nso_asm.LDRX(0, 31, 2), nso_asm.LDRX(8, 0), nso_asm.LDRX(8, 8, args_offset // 8), nso_asm.LDRX(9, 8, 2)))
+-    # Null names/instances are not the Modules task; compare the full names,
+-    # including NUL, so unrelated tasks and similarly named classes keep Add.
+-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
+-    match_string('method')
++    cbz_x(9, 'add_return')
++    match_string('method', 'add_return', 'add_method_loop')
+     words.append(nso_asm.LDRX(9, 8, 1))
+-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
++    cbz_x(9, 'add_return')
+     words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
+-    match_string('class')
+-    words.append(nso_asm.LDRX(0, 31, 2))
+-    words.append(lambda pc: nso_asm.ADRP(16, pc, execute))
+-    words.extend((nso_asm.ADDI(16, 16, execute & 0xfff), nso_asm.BLR(16)))
+-    label('return')
++    cbz_x(9, 'add_return')
++    match_string('class', 'add_return', 'add_class_loop')
++    addr_abs(10, scratch)
++    words.extend((
++        nso_asm.STRX(31, 10, 1),  # worker_sp = 0
++        nso_asm.STRX(31, 10, 2),  # pending_queue = 0
++        nso_asm.STRX(31, 10, 3),  # count = 0
++        0x5280002b,               # mov w11, #1
++        dmb_ish,
++        nso_asm.STRX(11, 10, 0),  # defer_active = 1
++        dmb_ish,
++        nso_asm.LDRX(0, 31, 2),
++    ))
++    words.append(lambda pc: nso_asm.BL(pc, labels['exec_original']))
++    addr_abs(10, scratch)
++    words.extend((
++        nso_asm.STRX(31, 10, 0),  # defer_active = 0
++        nso_asm.STRX(31, 10, 1),  # worker_sp = 0
++        dmb_ish,
++        nso_asm.LDRX(11, 10, 3),  # count
++    ))
++    cbz_x(11, 'add_return')
++    words.extend((
++        nso_asm.LDRX(0, 31, 2),
++        nso_asm.LDRX(8, 0),
++        nso_asm.LDRX(8, 8, args_offset // 8),
++        nso_asm.LDRX(8, 8, 0),    # Parallel.Manager* queue
++        nso_asm.STRX(8, 10, 2),   # pending_queue = queue
++    ))
++    label('add_return')
+     words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
+-    label('original')
+-    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))  # original sub sp,sp,#imm
++    label('add_original')
++    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))
+     words.append(lambda pc: nso_asm.B(pc, add + 4))
++
++    # 2) Task runner wrapper: record worker_sp while Scn.Step.Modules runs under defer_active.
++    label('runner_wrapper')
++    addr_abs(16, scratch)
++    words.append(nso_asm.LDRX(17, 16, 0))  # defer_active
++    cbnz_x(17, 'runner_defer')
++    label('runner_original')
++    words.append(int.from_bytes(bytes.fromhex(runner_prologue), 'little'))
++    words.append(lambda pc: nso_asm.B(pc, runner + 4))
++    label('runner_defer')
++    words.append(nso_asm.LDRX(9, 0, 2))    # [task + 0x10] = instance
++    cbz_x(9, 'runner_original')
++    words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
++    cbz_x(9, 'runner_original')
++    match_string('class', 'runner_original', 'runner_class_loop')
++    words.extend((
++        nso_asm.STP_PRE(29, 30, 31, -0x10),
++        0x910003fd,
++        nso_asm.ADDI(17, 31, 0),  # mov x17, sp
++        nso_asm.STRX(17, 16, 1),  # worker_sp = sp
++        dmb_ish,
++    ))
++    words.append(lambda pc: nso_asm.BL(pc, labels['runner_original']))
++    addr_abs(16, scratch)
++    words.extend((
++        nso_asm.STRX(31, 16, 1),  # worker_sp = 0
++        dmb_ish,
++        nso_asm.LDP_POST(29, 30, 31, 0x10),
++        0xd65f03c0,
++    ))
++
++    # 3) CreateMaster -> UiSys.Master::OnSetup call wrapper: defer only on the BaseSystem worker stack.
++    label('onsetup_wrapper')
++    addr_abs(16, scratch)
++    words.append(nso_asm.LDRX(17, 16, 1))  # worker_sp
++    cbz_x(17, 'onsetup_run')
++    words.extend((
++        nso_asm.ADDI(9, 31, 0),            # mov x9, sp
++        0xcb090229,                        # sub x9, x17, x9
++        0xf140213f,                        # cmp x9, #0x8000 (32 KiB)
++    ))
++    words.append(lambda pc: nso_asm.BEQ(pc, labels['onsetup_run']) | 2)  # b.hs onsetup_run
++    cbz_x(9, 'onsetup_run')
++    words.extend((
++        nso_asm.LDRX(10, 16, 3),           # count
++        0xf100001f | (_hal_basil_defer_cap << 10) | (10 << 5),  # cmp x10, #12
++    ))
++    words.append(lambda pc: nso_asm.BEQ(pc, labels['onsetup_run']) | 2)  # b.hs onsetup_run
++    words.extend((
++        nso_asm.ADDI(11, 16, 0x20),        # &slots[0]
++        0xf82a7960,                        # str x0, [x11, x10, lsl #3]
++        nso_asm.ADDI(10, 10, 1),
++        nso_asm.STRX(10, 16, 3),           # count = count + 1
++        0xd65f03c0,                        # ret (deferred)
++    ))
++    label('onsetup_run')
++    addr_abs(16, onsetup)
++    words.append(nso_asm.BR(16))
++
++    # 4) Parallel.Manager.ExecuteAndWait wrapper: flush deferred OnSetup calls after Info/Decor finish.
++    label('exec_wrapper')
++    addr_abs(16, scratch)
++    words.append(nso_asm.LDRX(17, 16, 2))  # pending_queue
++    cbnz_x(17, 'exec_check')
++    label('exec_original')
++    words.append(int.from_bytes(bytes.fromhex(execute_prologue), 'little'))
++    words.append(lambda pc: nso_asm.B(pc, execute + 4))
++    label('exec_check')
++    words.extend((
++        nso_asm.LDRX(8, 0),
++        nso_asm.LDRX(8, 8, args_offset // 8),
++        nso_asm.LDRX(8, 8, 0),             # queue
++        nso_asm.CMPR(8, 17),
++    ))
++    words.append(lambda pc: nso_asm.BEQ(pc, labels['exec_original']) | 1)  # b.ne exec_original
++    words.extend((
++        nso_asm.STP_PRE(29, 30, 31, -0x30),
++        0x910003fd,
++        nso_asm.STP(19, 20, 31, 0x10),
++        nso_asm.STRX(21, 31, 4),
++    ))
++    words.append(lambda pc: nso_asm.BL(pc, labels['exec_original']))
++    addr_abs(19, scratch)
++    words.extend((
++        nso_asm.STRX(31, 19, 2),           # pending_queue = 0
++        nso_asm.LDRX(20, 19, 3),           # total = count
++        nso_asm.STRX(31, 19, 3),           # count = 0
++        nso_asm.MOVX(21, 31),              # i = 0
++    ))
++    label('flush_loop')
++    words.append(nso_asm.CMPR(21, 20))
++    words.append(lambda pc: nso_asm.BEQ(pc, labels['flush_done']) | 2)  # b.hs flush_done
++    words.extend((
++        nso_asm.ADDI(8, 19, 0x20),
++        0xf8757900,                        # ldr x0, [x8, x21, lsl #3]
++        nso_asm.ADDI(21, 21, 1),
++    ))
++    addr_abs(16, onsetup)
++    words.append(nso_asm.BLR(16))
++    words.append(lambda pc: nso_asm.B(pc, labels['flush_loop']))
++    label('flush_done')
++    words.extend((
++        nso_asm.LDRX(21, 31, 4),
++        nso_asm.LDP(19, 20, 31, 0x10),
++        nso_asm.LDP_POST(29, 30, 31, 0x30),
++        0xd65f03c0,
++    ))
++
+     for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
+         label(name)
+         value += b'\0' * (-len(value) % 4)
+         words.extend(struct.unpack('<' + 'I' * (len(value) // 4), value))
+     for word in words:
+         ctx.emit(word(ctx.here()) if callable(word) else word)
+-    ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
++    ctx.put(add, [nso_asm.B(add, labels['add_wrapper'])],
++            'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
++    ctx.put(runner, [nso_asm.B(runner, labels['runner_wrapper'])],
++            'HAL Basil: track InitializeBaseSystem worker stack for deferred UiSys OnSetup')
++    ctx.put(onsetup_call, [nso_asm.BL(onsetup_call, labels['onsetup_wrapper'])],
++            'HAL Basil: defer UiSys.Master::OnSetup during InitializeBaseSystem until Info completes')
++    ctx.put(execute, [nso_asm.B(execute, labels['exec_wrapper'])],
++            'HAL Basil: flush deferred UiSys.Master::OnSetup after Info/Decor complete')
+ 
+ 
+ def hal_basil_initialize_base_system(ctx):
+-    f = getattr(ctx, 'found', None) or {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'}
+-    _hal_basil_initialize_base_system(ctx, f['args_offset'], f['execute_prologue'], f.get('add_prologue', 'ff0302d1'))
+-
+-
+-def hal_basil_initialize_base_system_80(ctx):
+-    _hal_basil_initialize_base_system(ctx, 0x80, 'f657bda9')  # stp x22,x21,[sp,#-0x30]!
+-
+-
+-def hal_basil_initialize_base_system_88(ctx):
+-    _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
++    f = ctx.found
++    _hal_basil_initialize_base_system(
++        ctx, f['args_offset'], f['execute_prologue'], f['add_prologue'], f['runner_prologue'], f['onsetup_call_off'],
++    )
+ 
+ 
+ _ktgl_flag_only_ops = frozenset(('cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn'))
+@@ -4301,13 +4507,14 @@ MATCH_STUBS = {'main': [
+          {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
+      ]},
+     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
+-     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
++     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes, task runner, and UiSys.Master OnSetup',
+      'locate': _locate_hal_basil_init,
+      'stub': hal_basil_initialize_base_system,
+-     'others': ['execute and wait', 'task runner'],
++     'others': ['execute and wait', 'task runner', 'create master', 'ui onsetup'],
++     'scratch': 128,
+      'reviewed': [
+-         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'},  # Kirby and the Forgotten Land
+-         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9'},  # Kirby's Dream Buffet / RTDLD
++         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby and the Forgotten Land
++         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby's Dream Buffet / RTDLD
+      ]},
+     {'name': 'Unity renderer cleanup after culling',
+      'anchor': 'Unity 2019.3 SRP render-cameras wrapper, cleanup_frame cull-results array, and fence drain',
+diff --git a/dm/tools/nso_match.py b/dm/tools/nso_match.py
+index ed1add0..ea77df1 100644
+--- a/dm/tools/nso_match.py
++++ b/dm/tools/nso_match.py
+@@ -408,8 +408,8 @@ def validate_stub(rule):
+     """
+     if 'locate' in rule:
+         required = {'name', 'locate', 'stub', 'reviewed'}
+-        if not required <= rule.keys() <= required | {'others', 'anchor'}:
+-            raise ValueError('an image-anchored stub rule needs name, locate, stub and reviewed (and may name anchor or others)')
++        if not required <= rule.keys() <= required | {'others', 'anchor', 'scratch'}:
++            raise ValueError('an image-anchored stub rule needs name, locate, stub and reviewed (and may name anchor, others or scratch)')
+         if not isinstance(rule['reviewed'], (list, tuple)) or not rule['reviewed']:
+             raise ValueError('an image-anchored stub rule lists what locate returned on the reviewed builds')
+         if not rule['name']: raise ValueError('an image-anchored stub rule needs a name')
+@@ -417,6 +417,8 @@ def validate_stub(rule):
+             raise ValueError('an image-anchored stub rule\'s locate and stub must be functions')
+         if 'anchor' in rule and (not isinstance(rule['anchor'], str) or not rule['anchor']):
+             raise ValueError('an image-anchored stub rule anchor must be a non-empty string')
++        if 'scratch' in rule and (isinstance(rule['scratch'], bool) or not isinstance(rule['scratch'], int) or not 0 < rule['scratch'] <= 0x3f00):
++            raise ValueError('an image-anchored stub rule scratch must be an integer in 1..0x3f00')
+         if 'others' in rule:
+             labels = rule['others']
+             if (not isinstance(labels, (list, tuple)) or not labels or len(set(labels)) != len(labels)
+diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
+index d9d3a3c..1427c5a 100644
+--- a/dm/tools/patch_nso.py
++++ b/dm/tools/patch_nso.py
+@@ -266,7 +266,10 @@ if FPS_CUTS and (HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP):
+ if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
+     print(f'[RED] {NAME}: fps_60 timing page is out of range; keeping the original timing')
+     FPS_CUTS = []
+-if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS:
++HAS_STUB_SCRATCH = any(r.get('scratch') for r, *_ in STUB_MATCHES + SHARED_STUB_MATCHES)
++if HAS_STUB_SCRATCH and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
++    sys.exit(f'[RED] {NAME}: stub scratch page is out of range')
++if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS or HAS_STUB_SCRATCH:
+     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
+     elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
+ ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
+@@ -1961,12 +1964,20 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those
+ # A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
+ # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
+ STUBS = PATCHES['STUBS']
++STUB_SCRATCH_CUR = TIMING_PAGE + 0x100
++def alloc_stub_scratch(size):
++    global STUB_SCRATCH_CUR
++    if not size: return 0
++    off = STUB_SCRATCH_CUR
++    STUB_SCRATCH_CUR += (size + 15) & ~15
++    assert STUB_SCRATCH_CUR <= TIMING_PAGE + 0x4000, f'{NAME}: stub scratch overflow ({STUB_SCRATCH_CUR - TIMING_PAGE:#x} > 0x4000)'
++    return off
+ if BUILD_ID in STUBS:
+     use_area(0)
+     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
+                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+-                               base=0, others={}, found=None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
++                               base=0, others={}, found=None, scratch=0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+     STUBS[BUILD_ID](st)
+     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+@@ -1979,7 +1990,8 @@ elif STUB_MATCHES:
+         st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                    put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                    address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+-                                   base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
++                                   base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
++                                   fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                    state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+         rule['stub'](st)
+         assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+@@ -1991,7 +2003,8 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
+     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+-                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
++                               base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
++                               fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
+     rule['stub'](st)
+ if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
+ 
+diff --git a/dm/tools/tests/test_hal_basil_init.py b/dm/tools/tests/test_hal_basil_init.py
+index 8945e9b..8b3dec5 100644
+--- a/dm/tools/tests/test_hal_basil_init.py
++++ b/dm/tools/tests/test_hal_basil_init.py
+@@ -1,4 +1,4 @@
+-"""Replay the emitted HAL Basil engine patch at its native Add/ExecuteAndWait boundary."""
++"""Replay the emitted HAL Basil engine patch across Add, task runner, CreateMaster OnSetup, and ExecuteAndWait."""
+ import importlib
+ from pathlib import Path
+ import struct
+@@ -14,23 +14,26 @@ except ImportError:
+ ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(ROOT / 'dm/tools'))
+ import engine_patches  # noqa: E402
++import nso_asm  # noqa: E402
+ 
+-CODE, ADD, EXECUTE, STOP = 0x100000, 0x110000, 0x120000, 0x130000
+-DATA, STACK = 0x200000, 0x300000
++CODE, ADD, EXECUTE, RUNNER, CREATE, ONSETUP, STOP = 0x100000, 0x110000, 0x120000, 0x130000, 0x140000, 0x150000, 0x160000
++DATA, SCRATCH, STACK, WORKER_STACK, OTHER_STACK = 0x200000, 0x208000, 0x300000, 0x320000, 0x340000
++ONSETUP_CALL_OFF = 0x20
++RUNNER_PROLOGUE = 'ff4307d1'  # sub sp, sp, #0x1d0
+ 
+ VARIANTS = [
+-    ('forgotten_land_args_0x80', engine_patches.hal_basil_initialize_base_system_80, 0x80, 'f657bda9'),
+-    ('dream_buffet_args_0x88', engine_patches.hal_basil_initialize_base_system_88, 0x88, 'fd7bbda9'),
++    ('forgotten_land_args_0x80', 0x80, 'f657bda9'),
++    ('dream_buffet_args_0x88', 0x88, 'fd7bbda9'),
+ ]
+ 
+ 
+ @unittest.skipIf(uc is None, 'instruction replay needs unicorn')
+ class Initialization(unittest.TestCase):
+-    def run_variant(self, stub, args_offset, execute_prologue):
++    def run_variant(self, args_offset, execute_prologue):
+         assert uc is not None
+         arm = importlib.import_module('unicorn.arm64_const')
+         vm = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+-        for address, size in ((CODE, 0x40000), (DATA, 0x10000), (STACK, 0x10000)):
++        for address, size in ((CODE, 0x70000), (DATA, 0x10000), (STACK, 0x60000)):
+             vm.mem_map(address, size)
+ 
+         def put(address, value):
+@@ -40,6 +43,7 @@ class Initialization(unittest.TestCase):
+             return bytes(vm.mem_read(address, 128)).split(b'\0', 1)[0].decode()
+ 
+         context, args, owner, instance = DATA + 0x1000, DATA + 0x2000, DATA + 0x3000, DATA + 0x4020
++        task_obj = DATA + 0x4800
+         put(DATA, context)
+         put(context + args_offset, args)
+         put(args, owner)
+@@ -47,16 +51,38 @@ class Initialization(unittest.TestCase):
+         put(args + 16, DATA + 0x7000)
+         put(instance - 8, DATA + 0x5000)
+         put(DATA + 0x5008, DATA + 0x6000)
+-        vm.mem_write(ADD, bytes.fromhex('ff0302d1'))  # original first instruction: sub sp,sp,#0x80
++        put(task_obj + 0x10, instance)
++
++        vm.mem_write(ADD, bytes.fromhex('ff0302d1'))  # sub sp, sp, #0x80
+         vm.mem_write(EXECUTE, bytes.fromhex(execute_prologue))
++        vm.mem_write(RUNNER, bytes.fromhex(RUNNER_PROLOGUE))
++        onsetup_call = CREATE + ONSETUP_CALL_OFF
++        vm.mem_write(onsetup_call - 4, struct.pack('<I', nso_asm.STP_PRE(29, 30, 31, -0x10)))
++        vm.mem_write(onsetup_call, struct.pack('<I', nso_asm.BL(onsetup_call, ONSETUP)))
++        vm.mem_write(onsetup_call + 4, struct.pack('<II', nso_asm.LDP_POST(29, 30, 31, 0x10), 0xd65f03c0))
++
+         words = []
+ 
+         def put_site(address, instructions, reason):
+             vm.mem_write(address, struct.pack('<' + 'I' * len(instructions), *instructions))
+ 
++        found = {
++            'args_offset': args_offset,
++            'add_prologue': 'ff0302d1',
++            'execute_prologue': execute_prologue,
++            'runner_prologue': RUNNER_PROLOGUE,
++            'onsetup_call_off': ONSETUP_CALL_OFF,
++        }
+         ctx = SimpleNamespace(
+             base=ADD,
+-            others={'execute and wait': EXECUTE, 'task runner': 0x140000},
++            others={
++                'execute and wait': EXECUTE,
++                'task runner': RUNNER,
++                'create master': CREATE,
++                'ui onsetup': ONSETUP,
++            },
++            found=found,
++            scratch=SCRATCH,
+             here=lambda: CODE + 4 * len(words),
+             emit=words.append,
+             site=lambda address, original: self.assertEqual(
+@@ -64,33 +90,80 @@ class Initialization(unittest.TestCase):
+             ),
+             put=put_site,
+         )
+-        stub(ctx)
++        engine_patches.hal_basil_initialize_base_system(ctx)
+         if words:
+             vm.mem_write(CODE, struct.pack('<' + 'I' * len(words), *words))
+-        pending, executed = [], []
+-        base_ready = False
++
++        pending, executed, onsetup_ran = [], [], []
++        state = {'base_ready': False, 'replace_tex_ready': False, 'create_in_base': False, 'other_thread_master': 0}
++
++        def invoke_in_vm(entry, x0_val, stack_top):
++            saved_regs = {r: vm.reg_read(r) for r in (
++                arm.UC_ARM64_REG_X0, arm.UC_ARM64_REG_X8, arm.UC_ARM64_REG_X9, arm.UC_ARM64_REG_X10,
++                arm.UC_ARM64_REG_X11, arm.UC_ARM64_REG_X16, arm.UC_ARM64_REG_X17,
++                arm.UC_ARM64_REG_X19, arm.UC_ARM64_REG_X20, arm.UC_ARM64_REG_X21, arm.UC_ARM64_REG_X29,
++                arm.UC_ARM64_REG_X30, arm.UC_ARM64_REG_SP, arm.UC_ARM64_REG_PC,
++            )}
++            vm.reg_write(arm.UC_ARM64_REG_X0, x0_val)
++            vm.reg_write(arm.UC_ARM64_REG_SP, stack_top)
++            vm.reg_write(arm.UC_ARM64_REG_LR, STOP)
++            vm.emu_start(entry, STOP, count=4000)
++            self.assertEqual(vm.reg_read(arm.UC_ARM64_REG_PC), STOP)
++            self.assertEqual(vm.reg_read(arm.UC_ARM64_REG_SP), stack_top)
++            for r, val in saved_regs.items():
++                vm.reg_write(r, val)
+ 
+         def native_call(emu, pc, size, user):
+-            nonlocal base_ready
+-            if pc not in (ADD + 4, EXECUTE):
+-                return
+-            self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_SP) % 16, 0)
+-            self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_X0), DATA)
+             if pc == ADD + 4:
+-                pending.append(string(DATA + 0x7000))
++                self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_SP) % 16, 0)
++                self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_X0), DATA)
++                pending.append((string(DATA + 0x7000), bytes(vm.mem_read(DATA + 0x6000, 64)).split(b'\0', 1)[0].decode()))
+                 emu.reg_write(arm.UC_ARM64_REG_SP, emu.reg_read(arm.UC_ARM64_REG_SP) + 0x80)
+-                emu.reg_write(arm.UC_ARM64_REG_X0, 0xdead)  # Add does not return its original context.
+-            else:
+-                # An allowed adverse schedule: Info consumes its dependency first
+-                # if both jobs were incorrectly left in the same parallel batch.
+-                for task in sorted(pending, key=lambda name: name != 'InitializeInfo'):
+-                    if task == 'InitializeInfo':
+-                        self.assertTrue(base_ready, 'Info read a BaseSystem manager before BaseSystem finished')
+-                    if task == 'InitializeBaseSystem':
+-                        base_ready = True
+-                    executed.append(task)
++                emu.reg_write(arm.UC_ARM64_REG_X0, 0xdead)
++                emu.reg_write(arm.UC_ARM64_REG_PC, emu.reg_read(arm.UC_ARM64_REG_LR))
++            elif pc == EXECUTE + 4:
++                self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_SP) % 16, 0)
++                self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_X0), DATA)
++                # Adverse schedule: run InitializeInfo before any other queued task.
++                batch = sorted(pending, key=lambda item: item[0] != 'InitializeInfo')
+                 pending.clear()
+-            emu.reg_write(arm.UC_ARM64_REG_PC, emu.reg_read(arm.UC_ARM64_REG_LR))
++                for task_name, klass_name in batch:
++                    vm.mem_write(DATA + 0x6000, klass_name.encode() + b'\0')
++                    vm.mem_write(DATA + 0x7000, task_name.encode() + b'\0')
++                    state['cur_task'] = task_name
++                    invoke_in_vm(RUNNER, task_obj, WORKER_STACK + 0xfff0)
++                emu.reg_write(arm.UC_ARM64_REG_SP, emu.reg_read(arm.UC_ARM64_REG_SP) + 0x30)
++                emu.reg_write(arm.UC_ARM64_REG_PC, emu.reg_read(arm.UC_ARM64_REG_LR))
++            elif pc == RUNNER + 4:
++                self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_SP) % 16, 0)
++                task_name = state['cur_task']
++                if task_name == 'InitializeBaseSystem':
++                    state['base_ready'] = True
++                    if state['create_in_base']:
++                        # Call CreateMaster's OnSetup site on the SAME worker stack (offset -0x300).
++                        cur_sp = emu.reg_read(arm.UC_ARM64_REG_SP)
++                        invoke_in_vm(onsetup_call - 4, 0xaaaa0001, cur_sp - 0x300)
++                        if state['other_thread_master']:
++                            # Unrelated thread on a disjoint stack must NOT be deferred.
++                            invoke_in_vm(onsetup_call - 4, state['other_thread_master'], OTHER_STACK + 0xfff0)
++                elif task_name == 'InitializeInfo':
++                    self.assertTrue(state['base_ready'], 'Info read BaseSystem manager before BaseSystem finished')
++                    state['replace_tex_ready'] = True
++                    cur_sp = emu.reg_read(arm.UC_ARM64_REG_SP)
++                    invoke_in_vm(onsetup_call - 4, 0xbbbb0002, cur_sp - 0x300)
++                executed.append(task_name)
++                emu.reg_write(arm.UC_ARM64_REG_SP, emu.reg_read(arm.UC_ARM64_REG_SP) + 0x1d0)
++                emu.reg_write(arm.UC_ARM64_REG_PC, emu.reg_read(arm.UC_ARM64_REG_LR))
++            elif pc == ONSETUP:
++                self.assertEqual(emu.reg_read(arm.UC_ARM64_REG_SP) % 16, 0)
++                master = emu.reg_read(arm.UC_ARM64_REG_X0)
++                if master == 0xaaaa0001:
++                    self.assertTrue(
++                        state['replace_tex_ready'],
++                        'AdviceWindow.MasterImpl OnSetup ran before InitializeInfo created ReplaceTextureMaster',
++                    )
++                onsetup_ran.append(master)
++                emu.reg_write(arm.UC_ARM64_REG_PC, emu.reg_read(arm.UC_ARM64_REG_LR))
+ 
+         vm.hook_add(uc.UC_HOOK_CODE, native_call)
+ 
+@@ -101,7 +174,7 @@ class Initialization(unittest.TestCase):
+             vm.reg_write(arm.UC_ARM64_REG_X0, DATA)
+             vm.reg_write(arm.UC_ARM64_REG_SP, STACK + 0xfff0)
+             vm.reg_write(arm.UC_ARM64_REG_LR, STOP)
+-            vm.emu_start(address, STOP, count=2000)
++            vm.emu_start(address, STOP, count=8000)
+             self.assertEqual(vm.reg_read(arm.UC_ARM64_REG_PC), STOP)
+             self.assertEqual(vm.reg_read(arm.UC_ARM64_REG_SP), STACK + 0xfff0)
+             for index, value in saved.items():
+@@ -112,23 +185,39 @@ class Initialization(unittest.TestCase):
+             vm.mem_write(DATA + 0x7000, method.encode() + b'\0')
+             call(ADD)
+ 
+-        return add, call, pending, executed, put, args
++        return add, call, pending, executed, onsetup_ran, state, put, args, owner
+ 
+-    def test_dependent_setup_waits_but_independent_jobs_stay_queued(self):
+-        for name, stub, args_offset, execute_prologue in VARIANTS:
++    def test_dependent_setup_waits_and_defers_base_system_ui_onsetup_until_info_finishes(self):
++        for name, args_offset, execute_prologue in VARIANTS:
+             with self.subTest(variant=name):
+-                add, call, pending, executed, _, _ = self.run_variant(stub, args_offset, execute_prologue)
++                add, call, pending, executed, onsetup_ran, state, put, args, owner = self.run_variant(
++                    args_offset, execute_prologue
++                )
++                state['create_in_base'] = True
++                state['other_thread_master'] = 0xcccc0003
+                 add('InitializeBaseSystem')
++                # BaseSystem finished, other thread's master ran immediately, AdviceWindow (0xaaaa0001) is deferred.
++                self.assertEqual(executed, ['InitializeBaseSystem'])
++                self.assertEqual(onsetup_ran, [0xcccc0003])
++
++                # An unrelated Parallel.Manager queue calling ExecuteAndWait must NOT flush our deferred OnSetup.
++                put(args, owner + 0x400)
++                call(EXECUTE)
++                self.assertEqual(onsetup_ran, [0xcccc0003])
++                put(args, owner)
++
+                 add('InitializeInfo')
+                 add('InitializeDecor')
+-                self.assertEqual(pending, ['InitializeInfo', 'InitializeDecor'])
++                self.assertEqual([t for t, _ in pending], ['InitializeInfo', 'InitializeDecor'])
+                 call(EXECUTE)
+                 self.assertEqual(executed, ['InitializeBaseSystem', 'InitializeInfo', 'InitializeDecor'])
++                # Info's own OnSetup ran during InitializeInfo, then deferred AdviceWindow flushed after ExecuteAndWait.
++                self.assertEqual(onsetup_ran, [0xcccc0003, 0xbbbb0002, 0xaaaa0001])
+ 
+     def test_other_methods_and_classes_do_not_drain_the_queue(self):
+-        for name, stub, args_offset, execute_prologue in VARIANTS:
++        for name, args_offset, execute_prologue in VARIANTS:
+             with self.subTest(variant=name):
+-                add, _, pending, executed, _, _ = self.run_variant(stub, args_offset, execute_prologue)
++                add, _, pending, executed, _, _, _, _, _ = self.run_variant(args_offset, execute_prologue)
+                 for method, klass in [('OnUpdate', 'Scn.Step.Modules'),
+                                       ('InitializeBaseSystemExtra', 'Scn.Step.Modules'),
+                                       ('InitializeBaseSystem', 'Scn.Step.ModulesExtra'),
+@@ -138,9 +227,9 @@ class Initialization(unittest.TestCase):
+                 self.assertFalse(executed)
+ 
+     def test_null_instance_or_method_name_does_not_drain_or_fault(self):
+-        for name, stub, args_offset, execute_prologue in VARIANTS:
++        for name, args_offset, execute_prologue in VARIANTS:
+             with self.subTest(variant=name):
+-                _, call, pending, executed, put, args = self.run_variant(stub, args_offset, execute_prologue)
++                _, call, pending, executed, _, _, put, args, _ = self.run_variant(args_offset, execute_prologue)
+                 put(args + 16, 0)
+                 call(ADD)
+                 put(args + 16, DATA + 0x7000)
+@@ -151,53 +240,67 @@ class Initialization(unittest.TestCase):
+ 
+ 
+ class Emission(unittest.TestCase):
+-    def _check_variant(self, stub, args_offset, execute_prologue):
++    def _check_variant(self, args_offset, execute_prologue):
+         words, sites, puts = [], [], []
++        onsetup_call = CREATE + ONSETUP_CALL_OFF
+         ctx = SimpleNamespace(
+             base=ADD,
+-            others={'execute and wait': EXECUTE, 'task runner': 0x140000},
++            others={
++                'execute and wait': EXECUTE,
++                'task runner': RUNNER,
++                'create master': CREATE,
++                'ui onsetup': ONSETUP,
++            },
++            found={
++                'args_offset': args_offset,
++                'add_prologue': 'ff0302d1',
++                'execute_prologue': execute_prologue,
++                'runner_prologue': RUNNER_PROLOGUE,
++                'onsetup_call_off': ONSETUP_CALL_OFF,
++            },
++            scratch=SCRATCH,
+             here=lambda: CODE + 4 * len(words),
+             emit=words.append,
+             site=lambda address, original: sites.append((address, original)),
+             put=lambda address, insns, reason: puts.append((address, insns, reason)),
+         )
+-        stub(ctx)
+-        self.assertEqual(sites, [(ADD, 'ff0302d1'), (EXECUTE, execute_prologue)])
+-        self.assertEqual(len(puts), 1)
+-        self.assertEqual(puts[0][0], ADD)
+-        self.assertEqual(puts[0][1], [0x14000000 | (((CODE - ADD) >> 2) & 0x3ffffff)])
+-        # Verify ldr x8, [x8, #args_offset] is emitted.
++        engine_patches.hal_basil_initialize_base_system(ctx)
++        expected_bl = struct.pack('<I', nso_asm.BL(onsetup_call, ONSETUP)).hex()
++        self.assertEqual(sites, [(ADD, 'ff0302d1'), (EXECUTE, execute_prologue), (RUNNER, RUNNER_PROLOGUE), (onsetup_call, expected_bl)])
++        self.assertEqual(len(puts), 4)
++        self.assertEqual([p[0] for p in puts], [ADD, RUNNER, onsetup_call, EXECUTE])
+         expected_ldr = 0xf9400108 | ((args_offset // 8) << 10)
+         self.assertIn(expected_ldr, words)
+ 
+-        for missing in ({'execute and wait': None, 'task runner': 0x140000},
+-                        {'execute and wait': EXECUTE, 'task runner': None}):
+-            self._check_missing_companion(stub, missing)
++        for key in ('execute and wait', 'task runner', 'create master', 'ui onsetup'):
++            missing = dict(ctx.others)
++            missing[key] = None
++            self._check_missing_companion(ctx.found, missing, SCRATCH)
++        self._check_missing_companion(ctx.found, ctx.others, 0)
+ 
+-    def _check_missing_companion(self, stub, missing):
++    def _check_missing_companion(self, found, others, scratch):
+         skip_words, skip_puts = [], []
+         skip_ctx = SimpleNamespace(
+-            base=ADD, others=missing, here=lambda: CODE,
++            base=ADD, others=others, found=found, scratch=scratch, here=lambda: CODE,
+             emit=skip_words.append, site=lambda a, o: None,
+             put=lambda a, i, r: skip_puts.append((a, i)),
+         )
+-        stub(skip_ctx)
++        engine_patches.hal_basil_initialize_base_system(skip_ctx)
+         self.assertFalse(skip_words)
+         self.assertFalse(skip_puts)
+ 
+     def test_emits_stub_for_both_variants_and_skips_missing_companions(self):
+-        for name, stub, args_offset, execute_prologue in VARIANTS:
++        for name, args_offset, execute_prologue in VARIANTS:
+             with self.subTest(variant=name):
+-                self._check_variant(stub, args_offset, execute_prologue)
++                self._check_variant(args_offset, execute_prologue)
+ 
+ 
+ class Locator(unittest.TestCase):
+     def test_structural_locator_and_fail_closed_checks(self):
+-        import nso_asm
+         from nso_match import MatchError
+ 
+-        reg_fn, reg_fn2, add_fn, exec_fn, runner_fn = 0x200, 0x300, 0x400, 0x500, 0x600
+-        vt_va, dyn_va, rela_va = 0x2200, 0x1100, 0x1200
++        reg_fn, reg_fn2, add_fn, exec_fn, runner_fn, create_fn, onsetup_fn = 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800
++        vt_va, dyn_va, rela_va, str_va = 0x2200, 0x1100, 0x1200, 0x1500
+ 
+         def mov_const32(reg, val):
+             return [0x52800000 | ((val & 0xffff) << 5) | reg, 0x72a00000 | (((val >> 16) & 0xffff) << 5) | reg]
+@@ -214,6 +317,7 @@ class Locator(unittest.TestCase):
+             exec_args_offset=None,
+             add_frame=0x80,
+             exec_prologue=0xa9bd57f6,
++            runner_prologue=0xd10743ff,
+             hash_reg=22,
+             fn_reg=23,
+             ctx_reg=8,
+@@ -221,10 +325,13 @@ class Locator(unittest.TestCase):
+             use_ldr_in_runner=False,
+             drop_add_hash=False,
+             drop_exec_hash=False,
++            drop_cm_hash=False,
+             split_reg_fns=False,
+             drop_ldr10=False,
+             drop_vt_reloc=False,
+             bad_runner_layout=False,
++            drop_onsetup_str=False,
++            extra_onsetup_call=False,
+         ):
+             if exec_args_offset is None:
+                 exec_args_offset = args_offset
+@@ -235,6 +342,9 @@ class Locator(unittest.TestCase):
+             if not drop_exec_hash and not split_reg_fns:
+                 r1_words.extend(mov_const32(hash_reg, engine_patches._hal_basil_exec_hash))
+                 r1_words.extend(adrp_add(fn_reg, reg_fn + len(r1_words) * 4, exec_fn))
++            if not drop_cm_hash:
++                r1_words.extend(mov_const32(hash_reg, engine_patches._hal_basil_create_master_hash))
++                r1_words.extend(adrp_add(fn_reg, reg_fn + len(r1_words) * 4, create_fn))
+             r1_words.append(0xd65f03c0)
+ 
+             r2_words = [0xd65f03c0]
+@@ -243,45 +353,58 @@ class Locator(unittest.TestCase):
+                 r2_words.extend(adrp_add(fn_reg, reg_fn2 + len(r2_words) * 4, exec_fn))
+                 r2_words.append(0xd65f03c0)
+ 
+-            # Add: sub sp, sp, #add_frame; ldr xCtx, [x0]; adrp+add x11, vt_va; ldr xArgs, [xCtx, #args_offset]; ldp x19, x9, [xArgs]; ldr x10, [xArgs, #0x10]
+             add_pro = 0xd10003ff | (add_frame << 10)
+             a_words = [add_pro, ldr_x(ctx_reg, 0, 0)]
+             a_words.extend(adrp_add(11, add_fn + len(a_words) * 4, vt_va))
+             a_words.extend([
+                 ldr_x(args_reg, ctx_reg, args_offset),
+-                0xa9402413 | (args_reg << 5),  # ldp x19, x9, [xArgs]
++                0xa9402413 | (args_reg << 5),
+                 0xd503201f if drop_ldr10 else ldr_x(10, args_reg, 0x10),
+             ])
+             a_words += [0xd503201f] * (16 - len(a_words))
+             a_words[-1] = 0xd65f03c0
+ 
+-            # ExecuteAndWait: exec_prologue; ldr xCtx, [x0]; ldr xArgs, [xCtx, #exec_args_offset]; ldr x19, [xArgs]
+             e_words = [exec_prologue, ldr_x(ctx_reg, 0, 0), ldr_x(args_reg, ctx_reg, exec_args_offset), ldr_x(19, args_reg, 0)]
+             e_words += [0xd503201f] * (16 - len(e_words))
+             e_words[-1] = 0xd65f03c0
+ 
+-            # task runner: mov x19, x0; ldp/ldr x8, [x19, #0x10]; ldur x8, [x8, #-8]; ldr x1, [x8, #8]; ret
+-            load_inst = ldr_x(8, 19, 0x10) if use_ldr_in_runner else (0xa9410a68)  # ldp x8, x2, [x19, #0x10]
++            load_inst = ldr_x(8, 19, 0x10) if use_ldr_in_runner else 0xa9410a68
+             ru_words = [
++                runner_prologue,
+                 0xaa0003f3,  # mov x19, x0
+                 load_inst,
+-                0xd503201f if bad_runner_layout else 0xf85f8108,  # ldur x8, [x8, #-8]
+-                0xf9400501,  # ldr x1, [x8, #8]
++                0xd503201f if bad_runner_layout else 0xf85f8108,
++                0xf9400501,
+                 0xd65f03c0,
+             ]
+ 
++            cm_words = [0xd503201f, 0xd503201f, nso_asm.BL(create_fn + 8, onsetup_fn), 0xd65f03c0]
++            if extra_onsetup_call:
++                cm_words.insert(3, nso_asm.BL(create_fn + 12, onsetup_fn))
++
++            os_words = [0xd10703ff]
++            os_words.extend(adrp_add(0, onsetup_fn + 4, str_va))
++            os_words.append(0xd65f03c0)
++
+             funcs = {
+                 reg_fn: reg_fn + len(r1_words) * 4,
+                 reg_fn2: reg_fn2 + len(r2_words) * 4,
+                 add_fn: add_fn + len(a_words) * 4,
+                 exec_fn: exec_fn + len(e_words) * 4,
+                 runner_fn: runner_fn + len(ru_words) * 4,
++                create_fn: create_fn + len(cm_words) * 4,
++                onsetup_fn: onsetup_fn + len(os_words) * 4,
+             }
+             img = bytearray(0x4000)
+             struct.pack_into('<I', img, 4, 0x20)
+             img[0x20:0x24] = b'MOD0'
+             struct.pack_into('<i', img, 0x24, dyn_va - 0x20)
+-            for start, words in ((reg_fn, r1_words), (reg_fn2, r2_words), (add_fn, a_words), (exec_fn, e_words), (runner_fn, ru_words)):
++            if not drop_onsetup_str:
++                img[str_va:str_va + len(engine_patches._hal_basil_onsetup_fmt)] = engine_patches._hal_basil_onsetup_fmt
++            for start, words in (
++                (reg_fn, r1_words), (reg_fn2, r2_words), (add_fn, a_words),
++                (exec_fn, e_words), (runner_fn, ru_words), (create_fn, cm_words), (onsetup_fn, os_words),
++            ):
+                 struct.pack_into('<' + 'I' * len(words), img, start, *words)
+             relas = [] if drop_vt_reloc else [(vt_va + 0x18, runner_fn)]
+             if relas:
+@@ -293,43 +416,49 @@ class Locator(unittest.TestCase):
+             text_words = memoryview(bytes(img[:0x1000])).cast('I')
+             return SimpleNamespace(image=bytes(img), text_end=0x1000, functions=funcs, text=text_words)
+ 
+-        # Positive 1: Forgotten Land layout (args_offset=0x80, ldp in runner).
+         add1, f1, oth1 = engine_patches._locate_hal_basil_init(build())
+         self.assertEqual(add1, add_fn)
+-        self.assertEqual(f1, {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'})
+-        self.assertEqual(oth1, {'execute and wait': exec_fn, 'task runner': runner_fn})
++        self.assertEqual(f1, {
++            'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9',
++            'runner_prologue': 'ff4307d1', 'onsetup_call_off': 8,
++        })
++        self.assertEqual(oth1, {'execute and wait': exec_fn, 'task runner': runner_fn, 'create master': create_fn, 'ui onsetup': onsetup_fn})
+ 
+-        # Positive 2: Shifted args_offset=0x90, custom add_frame=0x90, reallocated regs, ldr in runner.
+         add2, f2, oth2 = engine_patches._locate_hal_basil_init(build(
+-            args_offset=0x90, add_frame=0x90, exec_prologue=0xa9bd7bfd,
++            args_offset=0x90, add_frame=0x90, exec_prologue=0xa9bd7bfd, runner_prologue=0xd10783ff,
+             hash_reg=24, fn_reg=25, ctx_reg=9, args_reg=10, use_ldr_in_runner=True,
+         ))
+         self.assertEqual(add2, add_fn)
+-        self.assertEqual(f2, {'args_offset': 0x90, 'add_prologue': 'ff4302d1', 'execute_prologue': 'fd7bbda9'})
+-        self.assertEqual(oth2, {'execute and wait': exec_fn, 'task runner': runner_fn})
+-        # Verify stub emits the dynamic args_offset (0x90) and add_prologue (0xd10243ff).
++        self.assertEqual(f2, {
++            'args_offset': 0x90, 'add_prologue': 'ff4302d1', 'execute_prologue': 'fd7bbda9',
++            'runner_prologue': 'ff8307d1', 'onsetup_call_off': 8,
++        })
+         emitted, sites = [], []
+         ctx = SimpleNamespace(
+-            base=add2, others=oth2, found=f2,
++            base=add2, others=oth2, found=f2, scratch=SCRATCH,
+             here=lambda: CODE + 4 * len(emitted),
+             emit=emitted.append,
+             site=lambda a, o: sites.append((a, o)),
+             put=lambda a, w, r: None,
+         )
+         engine_patches.hal_basil_initialize_base_system(ctx)
+-        self.assertEqual(sites, [(add2, 'ff4302d1'), (exec_fn, 'fd7bbda9')])
++        self.assertEqual(sites[:3], [(add2, 'ff4302d1'), (exec_fn, 'fd7bbda9'), (runner_fn, 'ff8307d1')])
+         self.assertIn(0xf9400108 | ((0x90 // 8) << 10), emitted)
+         self.assertIn(0xd10243ff, emitted)
++        self.assertIn(0xd10783ff, emitted)
+ 
+-        # Fail-closed rejections on every broken invariant.
+         bad_cases = [
+             ('drop_add_hash', build(drop_add_hash=True)),
+             ('drop_exec_hash', build(drop_exec_hash=True)),
++            ('drop_cm_hash', build(drop_cm_hash=True)),
+             ('split_reg_fns', build(split_reg_fns=True)),
+             ('args_offset_mismatch', build(exec_args_offset=0x88)),
+             ('drop_ldr10', build(drop_ldr10=True)),
+             ('drop_vt_reloc', build(drop_vt_reloc=True)),
++            ('bad_runner_prologue', build(runner_prologue=0xd503201f)),
+             ('bad_runner_layout', build(bad_runner_layout=True)),
++            ('drop_onsetup_str', build(drop_onsetup_str=True)),
++            ('extra_onsetup_call', build(extra_onsetup_call=True)),
+         ]
+         for label, bad_mod in bad_cases:
+             with self.subTest(label=label):
+diff --git a/dm/tools/tests/test_patches.py b/dm/tools/tests/test_patches.py
+index ec09605..d9a0bd7 100644
+--- a/dm/tools/tests/test_patches.py
++++ b/dm/tools/tests/test_patches.py
+@@ -2247,6 +2247,52 @@ class Registry(unittest.TestCase):
+         for bad_kw in ({'drop_spin': True}, {'drop_tail': True}, {'dup_sleep': True}, {'drop_ws': True}):
+             self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None, red=False), [])
+ 
++        # Unity 2018.1.2f1 (Katamari Damacy REROLL 1.2): other registers, the two stack slots swapped, a spin limit of 1,000 checked further from the store.
++        def img_2018_1(**changed):
++            fns = {
++                0x200: [NOP, 0x710fa33f] + [NOP] * 22 + [0x91046288, 0x889ffd17, 0x91020288, 0xb9400108, 0xd65f03c0],
++                0x300: [
++                    NOP,
++                    0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
++                    0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
++                    0x91010269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400be8, 0xb9400108, 0x34000048,
++                    0xd65f03c0,
++                ],
++                0x500: [
++                    NOP,
++                    0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
++                    0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
++                    0x91020269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400fe8, 0xb9400108, 0x34000048,
++                    0xd65f03c0,
++                ],
++                0x700: [NOP, 0x710fa13f] + [NOP] * 22 + [0x91036269, 0x889ffd37, 0x91010269, 0xb9400129, 0xd65f03c0],
++            }
++            for at, word in changed.items():
++                start = int(at[1:4], 16)
++                fns[start][int(at[5:])] = word
++            return self._make_fde_image(fns)
++
++        cuts = resolve(img_2018_1(), 0x2000, [rule], lambda _: None, red=False)
++        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
++            (0x26c, '080140b9', '08fddf88'),
++            (0x310, '080140b9', '08fddf88'),
++            (0x324, '080140b9', '08fddf88'),
++            (0x340, '080140b9', '08fddf88'),
++            (0x510, '080140b9', '08fddf88'),
++            (0x524, '080140b9', '08fddf88'),
++            (0x540, '080140b9', '08fddf88'),
++            (0x76c, '290140b9', '29fddf88'),
++        ])
++        for name, bad in (
++            ('the store goes to another address', {'f200_25': 0x889ffd37}),
++            ('the second address is off another register', {'f200_26': 0x91020268}),
++            ('the load reads another address', {'f700_27': 0xb9400109}),
++            ('no spin limit', {'f700_1': NOP}),
++            ('the tail tests another register', {'f300_17': 0x34000049}),
++        ):
++            with self.subTest(name=name):
++                self.assertEqual(resolve(img_2018_1(**bad), 0x2000, [rule], lambda _: None, red=False), [])
++
+     def test_bf2_camera_step_locator(self):
+         import struct
+         import engine_patches

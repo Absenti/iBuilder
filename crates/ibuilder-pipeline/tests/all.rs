@@ -7,6 +7,8 @@
 
 #[path = "chain_spec.rs"]
 mod chain_spec;
+#[path = "collection_spec.rs"]
+mod collection_spec;
 #[path = "config_arith.rs"]
 mod config_arith;
 #[path = "default_language.rs"]

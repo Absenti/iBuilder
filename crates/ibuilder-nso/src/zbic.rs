@@ -220,12 +220,10 @@ fn parse_desc_std(buf: &[u8], max_log: u32, max_sym: usize) -> R<(Vec<i16>, u32,
 }
 
 /// The state of a description is topped up, a byte at a time from the end of the description toward its start, while it is below `2^40` (`REFILL_LOW`), and
-/// never when it is at `2^40 + 2^24` (`REFILL_HIGH`) or above. Between the two, a state of `[2^40, 2^40 + 2^24)`, the format does not say by itself:
-/// the `zbic` compressor flushes a byte there (it keeps its state below `2^48 + 2^32`), the compressor of the real modules does not (below `2^48`), and
-/// both streams decode with the one decoder. So the decoder tries both: [`parse_desc_zbic`] runs the description with every choice for the states
-/// that fall in that window (a few in 100,000 descriptions have one) and takes the first that ends with a valid table and no byte or state left over.
-/// Measured on 1,324,246 descriptions of the `zbic` compressor and the 4,881 of the three segments of Ocarina of Time's `main`: every one has
-/// exactly such a decode; `2^40` alone fails 1 in 25,000 of the compressor's, `2^40 + 2^24` alone fails one of `main`'s.
+/// never when it is at `2^40 + 2^24` (`REFILL_HIGH`) or above. Between the two, the format does not say by itself: the `zbic` compressor flushes a byte
+/// there, the compressor of the real modules does not. So [`parse_desc_zbic`] runs the description with every choice for the states that fall in that
+/// window (a few in 100,000 descriptions have one) and takes the first that ends with a valid table and no byte or state left over. Every one of the 1.3
+/// million descriptions measured has exactly such a decode; either bound alone fails some.
 const REFILL_LOW: u64 = 1 << 40;
 const REFILL_HIGH: u64 = (1 << 40) + (1 << 24);
 /// the choices tried in the window: 2^this masks at most

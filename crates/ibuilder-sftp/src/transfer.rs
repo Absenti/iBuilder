@@ -1,4 +1,4 @@
-//! Upload (a file to the NAS: `<name>.part`, then renamed) and random reads (the head of a game file, for its cover, without downloading it).
+//! Upload (a file to the NAS: [`part_name`], then renamed) and random reads (the head of a game file, for its cover, without downloading it).
 //!
 //! Both are what the rest of the crate is: blocking, one pinned host key, no credential before the key is checked.
 
@@ -14,7 +14,9 @@ use russh_sftp::client::fs::File as RemoteFile;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use super::{Error, Login, Pin, Result, STEP_TIMEOUT, runtime, session, write_err};
+use super::{
+    CancelOrTimeout, Error, Login, Pin, Result, STEP_TIMEOUT, runtime, session, write_err,
+};
 
 /// Bytes sent per write call (the library cuts them to the server's packet size and keeps several unacknowledged).
 const CHUNK: usize = 512 * 1024;
@@ -147,15 +149,21 @@ pub fn never_leaves(local: &Path) -> Option<String> {
     secret.then_some(name)
 }
 
-/// Sends `local` to `remote` (a full remote path; the folders above it are created). The bytes go to `<remote>.part`; once they are all there (and the size
-/// checked) the old file, if any, is replaced by the part: a cut connection or a cancel leaves the part, which the next call continues where it stops after
-/// checking its last 64 KB against the local file (a part that does not match starts again). `progress(done, total)` is called about four times a second.
-/// Errors name what went wrong: [`Error::Permission`], [`Error::NoSpace`] (the server's free space is checked first when it tells it), [`Error::Cancelled`].
-/// Returns the size sent.
+/// Where the bytes sent to `remote` go until they are all there. The name holds `install`, this installation's own id: two devices that sent the same file at
+/// once wrote into one part, and the first to end put the mix in place.
+pub fn part_name(remote: &str, install: &str) -> String {
+    format!("{remote}.{install}.part")
+}
+
+/// Sends `local` to `remote` (a full remote path; the folders above it are created). The bytes go to [`part_name`]; once they are all there (and the size
+/// checked) the old file, if any, is replaced by the part. A part left by a cut connection or a cancel is continued after its last 64 KB were checked
+/// against the local file. `progress(done, total)` is called about four times a second. The server's free space is checked first when it tells it. Returns
+/// the size sent.
 pub fn upload(
     login: &Login<'_>,
     local: &Path,
     remote: &str,
+    install: &str,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64> {
@@ -171,7 +179,7 @@ pub fn upload(
     let mut src = std::fs::File::open(local)
         .map_err(|e| Error::Io(format!("lecture impossible : {} ({e})", local.display())))?;
     let total = src.metadata().map_err(io_err)?.len();
-    let part = format!("{remote}.part");
+    let part = part_name(remote, install);
     let dir = remote
         .rsplit_once('/')
         .map(|(d, _)| if d.is_empty() { "/" } else { d })
@@ -237,6 +245,33 @@ pub fn upload(
         let mut done = have;
         let mut checkpoint = have;
         let mut last = Instant::now();
+        type Step = std::result::Result<std::io::Result<()>, CancelOrTimeout>;
+        // Gives the file back when a step (a write, a flush, or the close: `closing`) passed. Otherwise closes it, cuts the part back and says what went wrong.
+        let passed = async |mut out: RemoteFile, checkpoint: u64, closing: bool, step: Step| {
+            let (why, patience) = match step {
+                Ok(Ok(())) => return Ok(out),
+                Ok(Err(e)) => {
+                    if !closing {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
+                    }
+                    drop(out);
+                    let need = total - checkpoint;
+                    let why = write_failed(&sftp, dir, remote, need, &e.to_string()).await;
+                    (why, STEP_TIMEOUT)
+                }
+                Err(stop) => {
+                    drop(out);
+                    let why = match stop {
+                        CancelOrTimeout::Cancelled => Error::Cancelled,
+                        CancelOrTimeout::TimedOut if closing => Error::Timeout("fin de l'écriture"),
+                        CancelOrTimeout::TimedOut => Error::Timeout("écriture"),
+                    };
+                    (why, CANCEL_CLEANUP_TIMEOUT)
+                }
+            };
+            cut_back(&sftp, &part, checkpoint, patience).await;
+            Err(why)
+        };
         progress(done, total);
         while done < total {
             if cancel.load(Ordering::Relaxed) {
@@ -256,51 +291,13 @@ pub fn upload(
                 out.write_all(&buf[..want]),
             )
             .await;
-            match sent {
-                Err(crate::CancelOrTimeout::Cancelled) => {
-                    drop(out);
-                    cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
-                    return Err(Error::Cancelled);
-                }
-                Err(crate::CancelOrTimeout::TimedOut) => {
-                    drop(out);
-                    cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
-                    return Err(Error::Timeout("écriture"));
-                }
-                Ok(Err(e)) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
-                    drop(out);
-                    let err =
-                        write_failed(&sftp, dir, remote, total - checkpoint, &e.to_string()).await;
-                    cut_back(&sftp, &part, checkpoint, STEP_TIMEOUT).await;
-                    return Err(err);
-                }
-                Ok(Ok(())) => {}
-            }
+            out = passed(out, checkpoint, false, sent).await?;
             done += want as u64;
             if done - checkpoint >= CHECKPOINT {
-                match crate::run_cancellable(Duration::from_secs(120), cancel, out.flush()).await {
-                    Err(crate::CancelOrTimeout::Cancelled) => {
-                        drop(out);
-                        cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
-                        return Err(Error::Cancelled);
-                    }
-                    Err(crate::CancelOrTimeout::TimedOut) => {
-                        drop(out);
-                        cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
-                        return Err(Error::Timeout("écriture"));
-                    }
-                    Ok(Err(e)) => {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
-                        drop(out);
-                        let err =
-                            write_failed(&sftp, dir, remote, total - checkpoint, &e.to_string())
-                                .await;
-                        cut_back(&sftp, &part, checkpoint, STEP_TIMEOUT).await;
-                        return Err(err);
-                    }
-                    Ok(Ok(())) => checkpoint = done,
-                }
+                let sent =
+                    crate::run_cancellable(Duration::from_secs(120), cancel, out.flush()).await;
+                out = passed(out, checkpoint, false, sent).await?;
+                checkpoint = done;
             }
             if last.elapsed() >= Duration::from_millis(250) {
                 last = Instant::now();
@@ -308,27 +305,8 @@ pub fn upload(
             }
         }
         // the acknowledgements still in flight: a write the server refused shows here
-        match crate::run_cancellable(Duration::from_secs(120), cancel, out.shutdown()).await {
-            Err(crate::CancelOrTimeout::Cancelled) => {
-                drop(out);
-                cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
-                return Err(Error::Cancelled);
-            }
-            Err(crate::CancelOrTimeout::TimedOut) => {
-                drop(out);
-                cut_back(&sftp, &part, checkpoint, CANCEL_CLEANUP_TIMEOUT).await;
-                return Err(Error::Timeout("fin de l'écriture"));
-            }
-            Ok(Err(e)) => {
-                drop(out);
-                let err =
-                    write_failed(&sftp, dir, remote, total - checkpoint, &e.to_string()).await;
-                cut_back(&sftp, &part, checkpoint, STEP_TIMEOUT).await;
-                return Err(err);
-            }
-            Ok(Ok(())) => {}
-        }
-        drop(out);
+        let closed = crate::run_cancellable(Duration::from_secs(120), cancel, out.shutdown()).await;
+        drop(passed(out, checkpoint, true, closed).await?);
         let there = tokio::time::timeout(STEP_TIMEOUT, sftp.metadata(part.as_str()))
             .await
             .map_err(|_| Error::Timeout("contrôle"))?

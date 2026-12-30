@@ -1,14 +1,14 @@
-//! The files that decide how the next launch resumes (`gameapp.running`, `gameapp.framework`, `gameapp.boot-only`, `gameapp.continue.run`, `gameapp.timing.partial`) are replaced with
-//! `util::write_atomic` (a `.tmp` beside, then a rename), not written in place: a process killed in the middle of an in-place write leaves a half file that the next launch reads as an answer
-//! (review finding 4.3). The test makes the folder read only, so no `.tmp` can be made beside the file, while the real file stays writable: an atomic writer fails and leaves the old content; an
-//! in-place one would overwrite it. (The temporary name is each writer's own since review r3 §5.5, so a folder in the place of `<file>.tmp` no longer blocks it.)
+//! The files that decide how the next launch resumes (`gameapp.running`, `gameapp.framework`, `gameapp.boot-only`, `gameapp.continue.run`,
+//! `gameapp.timing.partial`) are replaced with `util::write_atomic`, not written in place: a process killed in the middle would leave a half file that the next
+//! launch reads as an answer. The test makes the folder read only while the real file stays writable: an atomic writer fails and leaves the old content, an
+//! in-place one would overwrite it.
 
 mod common;
 
 use common::Fx;
 use ibuilder_pipeline::layout::Docs;
 use ibuilder_pipeline::markers::{boot_only_mark_attempted, write_framework_stamp};
-use ibuilder_pipeline::state::{prepare_continued_build, write_run_marker};
+use ibuilder_pipeline::state::write_run_marker;
 use ibuilder_pipeline::timings::Timings;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -111,15 +111,8 @@ fn the_framework_stamp_and_the_attempted_boot_request_are_replaced_whole_or_not_
 }
 
 #[test]
-fn the_continue_request_and_the_timing_partial_are_replaced_whole_or_not_at_all() {
+fn the_timing_partial_is_replaced_whole_or_not_at_all() {
     let fx = Fx::new();
-    let docs = Docs::new(fx.docs());
-    let Some(_blocked4) = seeded_and_blocked(&docs.continue_run()) else {
-        return;
-    };
-    assert!(prepare_continued_build(&docs, "game.nsp", 3, "memory").is_err());
-    assert_eq!(fs::read_to_string(docs.continue_run()).unwrap(), "OLD");
-
     let partial = fx.p("gameapp.timing.partial");
     let Some(_blocked5) = seeded_and_blocked(&partial) else {
         return;
@@ -263,43 +256,6 @@ fn log_marks_that_cannot_be_written_are_said_in_the_diagnostics() {
         }) // this test's folder (the writer is one per process: the other test of this file that blocks the marks lands its line here too)
         .collect();
     assert_eq!(said.len(), 1, "{said:?}");
-}
-
-#[test]
-fn a_boot_request_that_cannot_be_written_is_not_reported_as_written() {
-    // the chain refuses the in-process boot (little memory left) and hands it to the next launch through `Documents/gameapp.boot-only`; when that file cannot be written the log must say so
-    // instead of "wrote Documents/gameapp.boot-only: close the app and reopen it" (nothing would start by itself, and the player was told it would)
-    let mut fx = Fx::new();
-    fx.set_cfg("boot_after_build", "1");
-    fx.mem.set_available(1095 * (1 << 20));
-    let Some(_blocked11) = seeded_and_blocked(&fx.ctx.docs.boot_only()) else {
-        return;
-    };
-    ibuilder_pipeline::boot::boot_after_build(
-        &mut fx.ctx,
-        Path::new("/f/framework"),
-        Path::new("/f/flat"),
-    );
-    let lines = fx.log.lines();
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("boot NOT STARTED IN THIS PROCESS")),
-        "the refusal itself is still said: {lines:?}"
-    );
-    assert_eq!(fs::read_to_string(fx.ctx.docs.boot_only()).unwrap(), "OLD");
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("could not write") && l.contains("gameapp.boot-only")),
-        "{lines:?}"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|l| l.contains("wrote Documents/gameapp.boot-only")),
-        "it must not claim a file it could not write: {lines:?}"
-    );
 }
 
 #[test]

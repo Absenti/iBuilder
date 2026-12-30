@@ -1,0 +1,724 @@
+# 0922-nvn-lazy-shaderwrite-nvn2-compression
+#
+# Upstream: seedds/nxnative 35a2ca5a4 + 5df832123 (MIT).
+#
+# Changes:
+# - Defer MTLTextureUsageShaderWrite / ShaderAtomic on non-IMAGE NVN2 textures by default (DM_NVN_LAZY_SW=1, 0 opt-out) so Apple Silicon hardware lossless compression stays active until a writable bindless image pool (NVN_RB_IMGP) latches their (target, class, atom) class.
+# - Grant ShaderWrite / ShaderAtomic directly in sparse_make() for compatible NVN2 placement sparse textures.
+# - Extend fam_decompress() with add_usage to upgrade single-sample NvImageHeap siblings while preserving offset-0 aliasing.
+# - Align NVN_DPF_FLOAT (SUST.P Unknown) latch matching with img_needs_class_view_pf() so integer formats are covered when FLOAT latches while UINT/SINT and atomic latches stay isolated; sweep both g_treg and g_alias on latch and guard serial-less tex_upgrade().
+# - Document DM_NVN_LAZY_SW in docs/env_switches.tsv and add GPU coverage in t_img_pool.m.
+#
+# Deviations from upstream:
+# - Adapted to Part A 0904 (os_unfair_lock g_smu, g_image_desc_pool) and 0908 (compact nvn_refl.b in t_img_pool.m).
+# - Preserved 0770 dr_tex_op in image_prepare_one and our two-argument tex_zero_fill(zero, 0) in fam_decompress.
+# - image_prepare_shader uses our rebuild path (img_pool_ids) rather than upstream's REG_LOG delta (Part H); resets g_nvn2_sw_* and frees g_img_upgrade_ids in mtl_bump_teardown().
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_img_pool: 111 checks, 1 failed (unlatched NVN2 2D/FLOAT starts without ShaderWrite).
+# - AFTER: t_img_pool: 162/162 (ENC=1), 162/162 (ENC=0), 109/109 (DM_NVN_LAZY_SW=0); t_image_alias: 1427/1427; t_image_usage: 56/56; t_upgrade_alias: 46/46; t_mtl_teardown passed.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -8115,11 +8115,66 @@ static int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages w
+ static inline int pf_atomic(MTLPixelFormat pf) { return pf_r32i(pf) || (pf == MTLPixelFormatRG32Uint && dev_atomic64()); }
+ int dm_sdk_ounce(void);
+ static int img_pool_writable_format(MTLPixelFormat pf, int target);
++// Lazy ShaderWrite for non-IMAGE NVN2 textures (DM_NVN_LAZY_SW=0|1, default 1): keep Apple Silicon hardware
++// lossless compression until a writable bindless image pool (NVN_RB_IMGP) latches their (target, class, atom) class.
++static int lazy_sw_on(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("DM_NVN_LAZY_SW");
++        v = e ? atoi(e) != 0 : 1;
++        if (!v) MLOG("DM_NVN_LAZY_SW=0: non-IMAGE NVN2 textures receive MTLTextureUsageShaderWrite at creation");
++    }
++    return v;
++}
++static _Atomic uint64_t g_nvn2_sw_latched_mask;
++static _Atomic int g_nvn2_sw_unlatched_made;
++static inline int nvn2_sw_class_bit(int dtt, int dpf, int atom) {
++    if (dtt < 0 || dtt >= 10 || dpf < 0 || dpf >= 3) return -1;
++    return (dtt * 3 + dpf) * 2 + (atom ? 1 : 0);
++}
++static int pool_bridge_pair(int have, int want);
++static MTLTextureType ttype(int target, int fallback);
++static int mtl_pf_dpf(MTLPixelFormat pf);
++static inline int nvn2_sw_tex_latched(const tex_t *t, MTLPixelFormat pf) {
++    uint64_t m = atomic_load_explicit(&g_nvn2_sw_latched_mask, memory_order_acquire);
++    if (!m) return 0;
++    int dtt = t->d.target == NVN_TEXTURE_TARGET_BUFFER ? (int)MTLTextureTypeTextureBuffer : (int)ttype(t->d.target, MTLTextureType2D);
++    int dpf = mtl_pf_dpf(pf);
++    int pfv = pf == MTLPixelFormatRGB9E5Float;   // tex_desc always grants PixelFormatView to RGB9E5Float render targets
++    int atom_ok = pf_atomic(pf);
++    for (int wd = 0; wd < 10; wd++) {
++        if (wd != dtt && !pool_bridge_pair(dtt, wd)) continue;
++        if (pfv) {
++            for (int k = 0; k < 3; k++) {
++                int b0 = nvn2_sw_class_bit(wd, k, 0);
++                if (b0 >= 0 && (m & (1ull << b0))) return 1;
++            }
++        } else {
++            // Formatted bindless image stores (SUST.P) emit TextureFormat.Unknown -> NVN_DPF_FLOAT; img_needs_class_view_pf
++            // returns 0 for NVN_DPF_FLOAT on all non-buffer formats, so a FLOAT latch covers FLOAT, UINT, and SINT alike.
++            int bf = nvn2_sw_class_bit(wd, NVN_DPF_FLOAT, 0);
++            if (bf >= 0 && (m & (1ull << bf))) return 1;
++            int b0 = nvn2_sw_class_bit(wd, dpf, 0);
++            if (b0 >= 0 && (m & (1ull << b0))) return 1;
++        }
++        if (atom_ok) {
++            int b1 = nvn2_sw_class_bit(wd, dpf, 1);
++            if (b1 >= 0 && (m & (1ull << b1))) return 1;
++        }
++    }
++    return 0;
++}
+ static MTLTextureUsage img_usage(const tex_t *t, MTLPixelFormat pf) {
+-    // NVN2 shaders can store through a texture descriptor with no IMAGE flag. Give compatible Metal textures write usage at creation, without changing the path
+-    // that resolves CPU-backed storage. A late preparation policy that narrowed the descriptor pool left Cyberpunk's intro black and recorded fewer CPU uploads.
++    // NVN2 shaders can store through a texture descriptor with no IMAGE flag. Keep compatible non-IMAGE Metal textures
++    // compressed until a writable bindless image pool (NVN_RB_IMGP) latches their class, without changing CPU-backed resolution.
+     if (!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && (!dm_sdk_ounce() || t->d.samples > 1 || (t->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE) ||
+         fmt_compressed(t->d.format) || fmt_depth(t->d.format) || !img_pool_writable_format(pf, t->d.target))) return 0;
++    if (!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && lazy_sw_on() &&
++        t->d.target != NVN_TEXTURE_TARGET_BUFFER && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && !nvn2_sw_tex_latched(t, pf)) {
++        if (!atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_relaxed))
++            atomic_store_explicit(&g_nvn2_sw_unlatched_made, 1, memory_order_release);
++        return 0;
++    }
+     return MTLTextureUsageShaderWrite | (pf_atomic(pf) ? MTLTextureUsageShaderAtomic : 0);
+ }
+ // Metal leaves MTLTextureUsageShaderAtomic out of a texture's usage property (0x3 for a texture made with 0x23), so it cannot be read back: every shader-writable R32Uint / R32Sint
+@@ -8373,7 +8428,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
+ static id<MTLTexture> zp_take(id<MTLTexture> a);
+ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextureUsage add, MTLPixelFormat view_pf) {
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(t)) rt_mirror_drain();
+-    id holder = tex_get(t->serial);
++    id holder = t->serial ? tex_get(t->serial) : nil;
+     // A serial may hold a storage-sharing view of the asked texture, or the asked texture may be that view. Rebuild the view on the upgraded parent with its original mip range.
+     id<MTLTexture> view = ![holder isKindOfClass:[NvPkg class]] && obj_is_tex(holder) && ((id<MTLTexture>)holder).parentTexture
+         && (holder == asked || ((id<MTLTexture>)holder).parentTexture == asked) ? holder : nil;
+@@ -8435,7 +8490,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
+             static int nview; if (nview++ < 4) MLOG("storage-sharing view ser=%llu made again on its upgraded parent (%d so far)", (unsigned long long)t->serial, nview);
+             if (!upgraded_view) RED_ONCE(151, "cannot make the storage-sharing view ser=%llu again on its upgraded parent: it keeps the old storage", (unsigned long long)t->serial);
+         }
+-        own_upgrade(base, upgraded, t->serial, view ? upgraded_view : upgraded);   // the serial tables, the pins and the sharing table, a new epoch (nvn_owner.m)
++        own_upgrade(base, upgraded, t->serial, view ? upgraded_view : (t->serial ? upgraded : nil));   // the serial tables, the pins and the sharing table, a new epoch (nvn_owner.m)
+         ua_upgrade(base, upgraded);
+         tu_upgrade(base, upgraded);
+         defer_obj_release(base);
+@@ -10010,6 +10065,9 @@ static size_t sp_pidx_collect(const NvSparse *s, const uint64_t *blks, int nblks
+     // and without optimized contents no metadata for the whole texture either (184 MB for an 8192x8192x68 RGBA8 array on an M6)
+     d.placementSparsePageSize = psz; d.allowGPUOptimizedContents = NO;
+     d.usage |= MTLTextureUsagePixelFormatView | (fmt_compressed(t->d.format) ? 0 : MTLTextureUsageRenderTarget);
++    if (dm_sdk_ounce() && !fmt_compressed(t->d.format) && !fmt_depth(t->d.format) && !(t->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE) &&
++        img_pool_writable_format(d.pixelFormat, t->d.target))
++        d.usage |= MTLTextureUsageShaderWrite | (pf_atomic(d.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
+     id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+     if (!mt) { RED_ONCE(145, "cannot make a placement sparse texture %ux%ux%u format %#x", t->d.width, t->d.height, t->d.depth, t->d.format); return nil; }
+     if (s->ntiled < s->levels) {   // with no tail (every level tiled) Metal's tail lies past the last level
+@@ -12451,12 +12509,16 @@ static void fam_prepare_write(id<MTLTexture> t, int full) {
+ // A resolution family exposed through a writable bindless image pool (NVN_RB_IMGP) lets the GPU select which resolution sibling to write at runtime.
+ // The CPU cannot know that sibling ahead of dispatch to clear/transition Metal's lossless compression blocks or update valid_wh, so migrate the family
+ // once to an uncompressed heap while preserving the currently valid sibling's pixels. All other resolution families keep lossless compression.
+-static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
++// Also used to add usage (such as MTLTextureUsageShaderWrite) to every single-sample sibling while keeping offset-0 heap aliasing intact.
++static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage add_usage) {
+     if (!t || !t->pool || !base0) return;
+     id<MTLTexture> base = base0;
+     while (base.parentTexture) base = base.parentTexture;
+     NvImageHeap *o = fam_owner(base, NULL);
+-    if (!o || !o->compressed) return;
++    if (!o) return;
++    MTLTextureUsage check_usage = add_usage & ~MTLTextureUsageShaderAtomic;
++    int need_atomic = (add_usage & MTLTextureUsageShaderAtomic) && !tex_atomic_capable(base);
++    if (!o->compressed && (!check_usage || (base.usage & check_usage) == check_usage) && !need_atomic) return;
+     rp_end();
+     NSMutableArray<id<MTLTexture>> *old_list = [NSMutableArray new];
+     __block MTLTextureDescriptor *largest = nil;
+@@ -12474,7 +12536,8 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+         d.arrayLength = mt.arrayLength; d.mipmapLevelCount = mt.mipmapLevelCount; d.sampleCount = mt.sampleCount;
+         d.storageMode = mt.storageMode; d.cpuCacheMode = mt.cpuCacheMode; d.hazardTrackingMode = mt.hazardTrackingMode;
+         d.resourceOptions = mt.resourceOptions;
+-        d.usage = mt.usage | (tex_atomic_capable(mt) ? MTLTextureUsageShaderAtomic : 0);
++        MTLTextureUsage uadd = mt.sampleCount <= 1 ? add_usage : 0;
++        d.usage = mt.usage | uadd | (tex_atomic_capable(mt) || ((uadd & MTLTextureUsageShaderWrite) && pf_atomic(mt.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
+         d.allowGPUOptimizedContents = NO;
+         MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
+         if (sz.size > capacity) { capacity = sz.size; largest = d; }
+@@ -12484,6 +12547,7 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+           const tex_t *other = &e->t;
+           if (other->off != t->off || other->d.format != t->d.format) continue;
+           MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
++          if (other->d.samples <= 1) od.usage |= add_usage | (((add_usage & MTLTextureUsageShaderWrite) && pf_atomic(od.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
+           od.allowGPUOptimizedContents = NO;
+           MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
+           if (sz.size > capacity) { capacity = sz.size; largest = od; }
+@@ -12507,7 +12571,8 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+         d.arrayLength = old_mt.arrayLength; d.mipmapLevelCount = old_mt.mipmapLevelCount; d.sampleCount = old_mt.sampleCount;
+         d.storageMode = old_mt.storageMode; d.cpuCacheMode = old_mt.cpuCacheMode; d.hazardTrackingMode = old_mt.hazardTrackingMode;
+         d.resourceOptions = old_mt.resourceOptions;
+-        d.usage = old_mt.usage | (tex_atomic_capable(old_mt) ? MTLTextureUsageShaderAtomic : 0);
++        MTLTextureUsage uadd = old_mt.sampleCount <= 1 ? add_usage : 0;
++        d.usage = old_mt.usage | uadd | (tex_atomic_capable(old_mt) || ((uadd & MTLTextureUsageShaderWrite) && pf_atomic(old_mt.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
+         d.allowGPUOptimizedContents = NO;
+         id<MTLTexture> new_mt = [no->heap newTextureWithDescriptor:d offset:0];
+         if (!new_mt) return;
+@@ -12519,9 +12584,20 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+         res_add(new_mt);
+         [new_list addObject:new_mt];
+     }
++    NSUInteger copy_only = NSNotFound;
++    if (!o->compressed) {
++        copy_only = [old_list indexOfObjectIdenticalTo:base];
++        if (copy_only == NSNotFound) {
++            NSUInteger best_sz = 0;
++            for (NSUInteger i = 0; i < old_list.count; i++) {
++                NSUInteger s = old_list[i].allocatedSize;
++                if (copy_only == NSNotFound || s > best_sz) { best_sz = s; copy_only = i; }
++            }
++        }
++    }
+     for (NSUInteger i = 0; i < old_list.count; i++) {
+         id<MTLTexture> old_mt = old_list[i], new_mt = new_list[i];
+-        if (!fam_is_valid(old_mt)) continue;
++        if (o->compressed ? !fam_is_valid(old_mt) : i != copy_only) continue;
+         id<MTL4ComputeCommandEncoder> b = blit();
+         NSUInteger slices = old_mt.textureType == MTLTextureType3D ? 1 : old_mt.arrayLength * (old_mt.textureType == MTLTextureTypeCube || old_mt.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+         for (NSUInteger l = 0; l < old_mt.mipmapLevelCount; l++) {
+@@ -29177,10 +29253,11 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
+     int reinterpret = b->atom == 1 && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
+     int upgrade = base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret);
+     os_unfair_lock_unlock(&g_rmu);
+-    if (bindless_pool && base) {
++    if (base) {
+         NvImageHeap *o = fam_owner(base, NULL);
+-        if (o && o->compressed) {
+-            fam_decompress(&image, base);
++        if (o && ((bindless_pool && o->compressed) || (upgrade && !reinterpret))) {
++            MTLTextureUsage add = (upgrade && !reinterpret) ? img_usage(&image, base.pixelFormat) : 0;
++            fam_decompress(&image, base, add);
+             os_unfair_lock_lock(&g_rmu);
+             if (tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
+                 if (g_dr_watch) dr_tex_op(&image, MLZ_W_COPY_DST);
+@@ -29227,13 +29304,167 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
+ static img_prep_ent g_iprep[IMG_POOLS]; static int g_iprep_next;
+ static int *g_img_prep_ids; static int g_img_prep_cap;
+ static int *g_img_decomp_ids; static int g_img_decomp_cap;
++static int *g_img_upgrade_ids; static int g_img_upgrade_cap;
++static inline id<MTLTexture> nvn2_sw_treg_base(const treg_t *r) {
++    id<MTLTexture> mt = tex_made(&r->t);
++    if (!mt && r->view && r->view_ser == treg_ep()) mt = (__bridge id<MTLTexture>)r->view;
++    while (mt.parentTexture) mt = mt.parentTexture;
++    return mt;
++}
++static int nvn2_sw_treg_needs_upgrade(const treg_t *r, const nvn_rbind *b) {
++    if (!r->ok || r->gone || (r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || r->t.d.target == NVN_TEXTURE_TARGET_BUFFER) return 0;
++    if (!img_pool_matches(r, b)) return 0;
++    // Never call tex_mtl_resolve here: unmaterialized CPU-backed textures stay lazy and receive ShaderWrite via the latch bit on first upload.
++    id<MTLTexture> base = nvn2_sw_treg_base(r);
++    if (!base || (base.usage & MTLTextureUsageShaderWrite)) return 0;
++    if (!b->atom) {
++        uint32_t base_pf = 0, view_pf = 0;
++        if (!nvn_fmt_to_mtl(r->t.d.format, &base_pf, NULL)) return 0;
++        if (r->has_v && r->v.set_format && !nvn_fmt_to_mtl(r->v.format, &view_pf, NULL)) return 0;
++        MTLPixelFormat eff_pf = (MTLPixelFormat)(view_pf ? view_pf : base_pf);
++        if (img_needs_class_view_pf(base.textureType, eff_pf, b->dpf) && !(base.usage & MTLTextureUsagePixelFormatView)) return 0;
++    }
++    return 1;
++}
++static void nvn2_sw_upgrade_ids(const int *ids, int nids, int *out_sa, int *out_fam) {
++    if (nids <= 0) return;
++    rp_end();
++    int n_sa = 0, n_fam = 0;
++    for (int k = 0; k < nids; k++) {
++        int tid = ids[k];
++        tex_t image = {0}; id<MTLTexture> base = nil;
++        os_unfair_lock_lock(&g_rmu);
++        if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
++            image = g_treg[tid].t;
++            base = nvn2_sw_treg_base(&g_treg[tid]);
++        }
++        os_unfair_lock_unlock(&g_rmu);
++        if (!base || (base.usage & MTLTextureUsageShaderWrite)) continue;
++        MTLTextureUsage add = MTLTextureUsageShaderWrite | (pf_atomic(base.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
++        if (fam_owner(base, NULL)) {
++            fam_decompress(&image, base, add);
++            n_fam++;
++        } else {
++            tex_upgrade(&image, base, add, base.pixelFormat);
++            args_dirty_all();
++            n_sa++;
++        }
++    }
++    if (out_sa) *out_sa += n_sa;
++    if (out_fam) *out_fam += n_fam;
++}
++// Upgrade any already-materialized GPU texture in g_alias matching this latched class (standalone or NvImageHeap, compressed or
++// uncompressed) even if not registered in g_treg yet, so post-latch serials aliasing the same storage or joining the same family
++// never receive un-upgraded storage or split a resolution-family heap.
++typedef struct { alias_key ak; tex_t t; } nvn2_sw_alias_ent;
++static void nvn2_sw_sweep_alias(const nvn_rbind *b, int *out_sa, int *out_fam) {
++    __block nvn2_sw_alias_ent *ents = NULL;
++    __block int nents = 0, cap = 0;
++    NSMutableArray<id<MTLTexture>> *bases = [NSMutableArray new];
++    NSMutableArray *owners = [NSMutableArray new];
++    os_unfair_lock_lock(&g_smu);
++    own_alias_each_locked(^(const alias_key *k, id shared) {
++        if (![shared conformsToProtocol:@protocol(MTLTexture)]) return;
++        if (k->d.target == NVN_TEXTURE_TARGET_BUFFER || k->d.samples > 1 || (k->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE) ||
++            fmt_compressed(k->d.format) || fmt_depth(k->d.format)) return;
++        int have = (int)ttype(k->d.target, MTLTextureType2D);
++        if (have != b->dtt && !pool_bridge_pair(have, b->dtt)) return;
++        id<MTLTexture> base = shared;
++        while (base.parentTexture) base = base.parentTexture;
++        if (base.isSparse || base.sampleCount > 1 || (base.usage & MTLTextureUsageShaderWrite)) return;
++        MTLPixelFormat pf = base.pixelFormat;
++        if (!img_pool_writable_format(pf, k->d.target)) return;
++        if (b->atom) {
++            if (pf != img_atomic_pf(b->dpf, b->atom)) return;
++        } else if (img_needs_class_view_pf(base.textureType, pf, b->dpf) && !(base.usage & MTLTextureUsagePixelFormatView)) {
++            return;
++        }
++        NvImageHeap *owner = objc_getAssociatedObject(base, &g_image_heap_owner_key);
++        if (owner) {
++            if ([owners indexOfObjectIdenticalTo:owner] != NSNotFound) return;
++            [owners addObject:owner];
++        } else if ([bases indexOfObjectIdenticalTo:base] != NSNotFound) {
++            return;
++        }
++        if (nents == cap) {
++            cap = cap ? cap * 2 : 32;
++            ents = realloc_or_die(ents, (size_t)cap * sizeof *ents, "nvn2 lazy sw alias sweep");
++        }
++        nvn2_sw_alias_ent *e = &ents[nents++];
++        memset(e, 0, sizeof *e);
++        e->ak = *k;
++        e->t.pool = (pool_t *)(uintptr_t)k->pool;
++        e->t.off = k->off;
++        e->t.d = k->d;
++        if (e->t.pool && e->t.pool->mem) e->t.mem = (uint8_t *)e->t.pool->mem + k->off;
++        nvn_tex_layout(&e->t.d, &e->t.L);
++        [bases addObject:base];
++    });
++    os_unfair_lock_unlock(&g_smu);
++    if (nents > 0) rp_end();
++    int n_sa = 0, n_fam = 0;
++    for (int i = 0; i < nents; i++) {
++        id<MTLTexture> base = bases[(NSUInteger)i];
++        if (base.usage & MTLTextureUsageShaderWrite) continue;
++        id cur = own_alias_peek(&ents[i].ak);
++        id<MTLTexture> cur_base = [cur conformsToProtocol:@protocol(MTLTexture)] ? cur : nil;
++        while (cur_base.parentTexture) cur_base = cur_base.parentTexture;
++        if (cur_base != base) continue;
++        MTLTextureUsage add = MTLTextureUsageShaderWrite | (pf_atomic(base.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
++        if (fam_owner(base, NULL)) {
++            fam_decompress(&ents[i].t, base, add);
++            n_fam++;
++        } else {
++            ents[i].t.pool = NULL;
++            tex_upgrade(&ents[i].t, base, add, base.pixelFormat);
++            args_dirty_all();
++            n_sa++;
++        }
++    }
++    free(ents);
++    if (out_sa) *out_sa += n_sa;
++    if (out_fam) *out_fam += n_fam;
++}
++static int nvn2_sw_latch_and_sweep(const nvn_rbind *b) {
++    if (!dm_sdk_ounce() || !lazy_sw_on() || (!b->rw && !b->atom) || b->dtt == MTLTextureTypeTextureBuffer) return 0;
++    int bit = nvn2_sw_class_bit(b->dtt, b->dpf, b->atom != 0);
++    if (bit < 0) return 0;
++    uint64_t mask = 1ull << bit;
++    if (atomic_load_explicit(&g_nvn2_sw_latched_mask, memory_order_acquire) & mask) return 0;
++    int *sweep_ids = NULL, sweep_n = 0, sweep_cap = 0;
++    os_unfair_lock_lock(&g_rmu);
++    if (atomic_fetch_or_explicit(&g_nvn2_sw_latched_mask, mask, memory_order_acq_rel) & mask) {
++        os_unfair_lock_unlock(&g_rmu);
++        return 0;
++    }
++    if (atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire)) {
++        for (int tid = 0; tid < g_ntreg; tid++) {
++            if (!nvn2_sw_treg_needs_upgrade(&g_treg[tid], b)) continue;
++            if (sweep_n == sweep_cap) {
++                sweep_cap = sweep_cap ? sweep_cap * 2 : 32;
++                sweep_ids = realloc_or_die(sweep_ids, (size_t)sweep_cap * sizeof *sweep_ids, "nvn2 lazy sw latch sweep");
++            }
++            sweep_ids[sweep_n++] = tid;
++        }
++    }
++    os_unfair_lock_unlock(&g_rmu);
++    int n_sa = 0, n_fam = 0;
++    nvn2_sw_upgrade_ids(sweep_ids, sweep_n, &n_sa, &n_fam);
++    if (atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire)) nvn2_sw_sweep_alias(b, &n_sa, &n_fam);
++    free(sweep_ids);
++    MLOG("DM_NVN_LAZY_SW: latched class (dtt=%d dpf=%d atom=%d); swept %d materialized tex (%d standalone, %d family)",
++         b->dtt, b->dpf, b->atom != 0, sweep_n, n_sa, n_fam);
++    return 1;
++}
+ static void image_prepare_shader(NvShader *sh, int st) {
+     if (!sh) return;
+     for (int i = 0; i < sh->rf.nb; i++) {
+         const nvn_rbind *b = &sh->rf.b[i];
+         if (!b->rw && !b->atom) continue;
+         if (b->kind == NVN_RB_IMGP) {
+-            int nprep = 0;
++            int latched_now = nvn2_sw_latch_and_sweep(b);
++            int lazy_check = dm_sdk_ounce() && lazy_sw_on() && b->dtt != MTLTextureTypeTextureBuffer && atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire);
++            int nprep = 0, nupgrade = 0;
+             os_unfair_lock_lock(&g_rmu);
+             img_pool_note_bound(st);
+             uint64_t rg = atomic_load(&g_reg_gen), sg = atomic_load(&g_ser_gen);
+@@ -29267,6 +29498,16 @@ static void image_prepare_shader(NvShader *sh, int st) {
+                     pe->bcp_ids[pe->nbcp++] = tid;
+                 }
+             }
++            if (lazy_check && !latched_now) {
++                img_pool_ids();
++                for (int k = 0; k < g_ipool_nids; k++) {
++                    int tid = g_ipool_ids[k];
++                    if (tid < S.tex_base || tid >= g_ntreg) continue;
++                    if (!nvn2_sw_treg_needs_upgrade(&g_treg[tid], b)) continue;
++                    if (nupgrade == g_img_upgrade_cap) { g_img_upgrade_cap = g_img_upgrade_cap ? g_img_upgrade_cap * 2 : 32; g_img_upgrade_ids = realloc_or_die(g_img_upgrade_ids, (size_t)g_img_upgrade_cap * sizeof *g_img_upgrade_ids, "nvn2 lazy sw rebuild upgrade"); }
++                    g_img_upgrade_ids[nupgrade++] = tid;
++                }
++            }
+             int ndecomp = 0;
+             if (dm_sdk_ounce() && !b->atom && atomic_load_explicit(&g_image_heap_comp_n, memory_order_relaxed) &&
+                 (b->dtt == MTLTextureType2D || pool_bridge_pair(MTLTextureType2D, b->dtt))) {
+@@ -29295,7 +29536,8 @@ static void image_prepare_shader(NvShader *sh, int st) {
+                         if (tid < S.tex_base || tid >= g_ntreg) continue;
+                         const treg_t *r = &g_treg[tid];
+                         if (!r->ok || r->gone || r->t.d.format != fe->format || (r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || !image_shape(&r->t) || !img_pool_matches(r, b)) continue;
+-                        id<MTLTexture> mt = r->view ? (__bridge id<MTLTexture>)r->view : tex_made(&r->t);
++                        id<MTLTexture> mt = tex_made(&r->t);
++                        if (!mt && r->view && r->view_ser == treg_ep()) mt = (__bridge id<MTLTexture>)r->view;
+                         if (!mt) continue;
+                         NvImageHeap *o = fam_owner(mt, NULL);
+                         if (!o || !o->compressed || (__bridge void *)o != fe->owner_id) continue;
+@@ -29307,6 +29549,8 @@ static void image_prepare_shader(NvShader *sh, int st) {
+                 if (fams != fams_stack) free(fams);
+             }
+             os_unfair_lock_unlock(&g_rmu);
++            uint64_t sg_before = atomic_load(&g_ser_gen);
++            nvn2_sw_upgrade_ids(g_img_upgrade_ids, nupgrade, NULL, NULL);
+             for (int k = 0; k < nprep; k++) image_prepare_one(g_img_prep_ids[k], b, 1);
+             for (int k = 0; k < ndecomp; k++) {
+                 int tid = g_img_decomp_ids[k];
+@@ -29314,12 +29558,16 @@ static void image_prepare_shader(NvShader *sh, int st) {
+                 os_unfair_lock_lock(&g_rmu);
+                 if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
+                     image = g_treg[tid].t;
+-                    mt = g_treg[tid].view ? (__bridge id<MTLTexture>)g_treg[tid].view : tex_made(&image);
++                    mt = tex_made(&image);
++                    if (!mt && g_treg[tid].view && g_treg[tid].view_ser == treg_ep()) mt = (__bridge id<MTLTexture>)g_treg[tid].view;
+                 }
+                 os_unfair_lock_unlock(&g_rmu);
+-                if (mt) fam_decompress(&image, mt);
++                if (mt) {
++                    MTLTextureUsage add = dm_sdk_ounce() ? (MTLTextureUsageShaderWrite | (pf_atomic(mt.pixelFormat) ? MTLTextureUsageShaderAtomic : 0)) : 0;
++                    fam_decompress(&image, mt, add);
++                }
+             }
+-            pe->rg = rg; pe->sg = atomic_load(&g_ser_gen); pe->sub = g_sub_serial;
++            pe->rg = rg; pe->sg = (sg_before == sg) ? atomic_load(&g_ser_gen) : sg; pe->sub = g_sub_serial;
+             continue;
+         }
+         if (b->kind != NVN_RB_IMGU && b->kind != NVN_RB_IMGQ && (b->kind != NVN_RB_IMG || b->reg >= 32)) continue;
+@@ -45304,6 +45552,8 @@ static void mtl_bump_teardown(void) {
+         g_pp[i].off = 0; g_pp[i].gen = 0; g_pp[i].order = 0;
+     }
+     free(g_img_decomp_ids); g_img_decomp_ids = NULL; g_img_decomp_cap = 0;
++    free(g_img_upgrade_ids); g_img_upgrade_ids = NULL; g_img_upgrade_cap = 0;
++    atomic_store(&g_nvn2_sw_latched_mask, 0); atomic_store(&g_nvn2_sw_unlatched_made, 0);
+     g_tso_sgen = UINT64_MAX;
+     memset(g_tso_ser, 0, sizeof g_tso_ser);
+     memset(g_tso_mem, 0, sizeof g_tso_mem);
+diff --git a/dm/gfx/tests/t_img_pool.m b/dm/gfx/tests/t_img_pool.m
+--- a/dm/gfx/tests/t_img_pool.m
++++ b/dm/gfx/tests/t_img_pool.m
+@@ -166,6 +166,10 @@ int main(void) { @autoreleasepool {
+         "    uint i = min(d.ids[tid] & 0xfffffu, d.img->n);\n"
+         "    (&d.img->e[0])[i].write(float4(1), uint2(0));\n"
+         "}\n"
++        "struct ArgsDirect2d { texture2d<float, access::write> img [[id(0)]]; };\n"
++        "kernel void write_direct_2d(constant ArgsDirect2d& d [[buffer(0)]], uint tid [[thread_position_in_grid]]) {\n"
++        "    if (tid == 0) d.img.write(float4(1), uint2(0));\n"
++        "}\n"
+         options:nil error:&err];
+     if (!lib) fprintf(stderr, "%s\n", err.localizedDescription.UTF8String);
+     require(lib != nil, "test Metal shaders compile");
+@@ -624,6 +628,260 @@ int main(void) { @autoreleasepool {
+         P(nvnTexturePoolRegisterTexture)(&textures, 345, NULL, NULL);
+     }
+ 
++    // 7. Default-on lazy ShaderWrite for non-IMAGE NVN2 textures (DM_NVN_LAZY_SW=1):
++    // - Non-IMAGE NVN2 textures start without ShaderWrite (preserving Apple Silicon lossless compression).
++    // - Writable NVN_RB_IMGP latches its (target, class, atom) class, sweeps materialized matching g_treg entries
++    //   and g_alias entries (including unregistered standalone textures and NvImageHeap families), and never materializes unmaterialized textures.
++    // - Non-buffer NVN_DPF_FLOAT (SUST.P Unknown) latches cover FLOAT, UINT, and SINT formats (matching img_needs_class_view_pf),
++    //   while NVN_DPF_UINT/SINT latches keep ordinary FLOAT textures compressed and atomic latches stay scoped to pf_atomic formats.
++    // - Direct NVN_RB_IMG writes to a non-IMAGE NvImageHeap family upgrade all siblings via fam_decompress without latching the class.
++    if (lazy_sw_on()) {
++        P(nvnQueueFinish)(&queue);
++        atomic_store_explicit(&test_switch2, 1, memory_order_relaxed);
++        atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_release);
++        atomic_store_explicit(&g_nvn2_sw_unlatched_made, 0, memory_order_release);
++        os_unfair_lock_lock(&g_rmu);
++        for (int j = 0; j < IMG_POOLS; j++) g_iprep[j].valid = 0;
++        os_unfair_lock_unlock(&g_rmu);
++
++        NVNtexture lz_f = {0}, lz_u = {0}, lz_r32u = {0}, lz_post = {0}, lz_post_alias = {0}, lz_unmat = {0};
++        NVNtexture fam_hi = {0}, fam_lo = {0}, dir_hi = {0}, dir_lo = {0};
++        {
++            NVNtextureBuilder tb = {0};
++            P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
++            P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
++            P(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R8);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A0000);
++            require(P(nvnTextureInitialize)(&lz_f, &tb), "lazy 2D/FLOAT texture initializes");
++            P(nvnTexturePoolRegisterTexture)(&textures, 346, &lz_f, NULL);
++
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8UI);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A2000);
++            require(P(nvnTextureInitialize)(&lz_u, &tb), "lazy 2D/RGBA8UI texture initializes");
++            P(nvnTexturePoolRegisterTexture)(&textures, 347, &lz_u, NULL);
++
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R32UI);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A4000);
++            require(P(nvnTextureInitialize)(&lz_r32u, &tb), "lazy 2D/R32UI texture initializes");
++            P(nvnTexturePoolRegisterTexture)(&textures, 348, &lz_r32u, NULL);
++
++            // Pre-latch texture materialized BEFORE latch and aliased AFTER latch.
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R8);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A6000);
++            require(P(nvnTextureInitialize)(&lz_post, &tb), "pre-latch unregistered 2D/FLOAT texture initializes");
++
++            // Unmaterialized CPU-backed texture registered before latch (must stay unmaterialized during latch sweep).
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A8000);
++            require(P(nvnTextureInitialize)(&lz_unmat, &tb), "unmaterialized CPU-backed texture initializes");
++            P(nvnTexturePoolRegisterTexture)(&textures, 349, &lz_unmat, NULL);
++
++            // Unregistered compressed NvImageHeap resolution family (32x32 + 16x16) to verify g_alias sweep on latch.
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
++            P(nvnTextureBuilderSetSize2D)(&tb, 32, 32);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1B0000);
++            require(P(nvnTextureInitialize)(&fam_hi, &tb), "lazy family hi texture initializes");
++            P(nvnTextureBuilderSetSize2D)(&tb, 16, 16);
++            require(P(nvnTextureInitialize)(&fam_lo, &tb), "lazy family lo texture initializes");
++
++            // Second compressed NvImageHeap family for direct NVN_RB_IMG test (7a).
++            P(nvnTextureBuilderSetSize2D)(&tb, 32, 32);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1C0000);
++            require(P(nvnTextureInitialize)(&dir_hi, &tb), "direct family hi texture initializes");
++            P(nvnTextureBuilderSetSize2D)(&tb, 16, 16);
++            require(P(nvnTextureInitialize)(&dir_lo, &tb), "direct family lo texture initializes");
++            P(nvnTexturePoolRegisterTexture)(&textures, 351, &dir_hi, NULL);
++            P(nvnTexturePoolRegisterTexture)(&textures, 352, &dir_lo, NULL);
++        }
++
++        // Materialize standalone textures before any NVN_RB_IMGP latch.
++        id<MTLTexture> mt_f0 = tex_mtl((const tex_t *)&lz_f);
++        id<MTLTexture> mt_u0 = tex_mtl((const tex_t *)&lz_u);
++        id<MTLTexture> mt_r32u0 = tex_mtl((const tex_t *)&lz_r32u);
++        id<MTLTexture> mt_post0 = tex_mtl((const tex_t *)&lz_post);
++        CHECK(mt_f0 && !(mt_f0.usage & MTLTextureUsageShaderWrite), "unlatched NVN2 2D/FLOAT starts without ShaderWrite");
++        CHECK(mt_u0 && !(mt_u0.usage & MTLTextureUsageShaderWrite), "unlatched NVN2 2D/RGBA8UI starts without ShaderWrite");
++        CHECK(mt_r32u0 && !(mt_r32u0.usage & MTLTextureUsageShaderWrite), "unlatched NVN2 2D/R32UI starts without ShaderWrite");
++        CHECK(mt_post0 && !(mt_post0.usage & MTLTextureUsageShaderWrite), "pre-latch unregistered 2D/FLOAT starts without ShaderWrite");
++        CHECK(!tex_made((const tex_t *)&lz_unmat), "unmaterialized CPU texture is not materialized before latch");
++
++        // Build an unregistered compressed NvImageHeap family pair without ShaderWrite.
++        {
++            MTLTextureDescriptor *fd_hi = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
++            fd_hi.storageMode = MTLStorageModePrivate; fd_hi.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++            fd_hi.allowGPUOptimizedContents = YES;
++            MTLTextureDescriptor *fd_lo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
++            fd_lo.storageMode = MTLStorageModePrivate; fd_lo.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++            fd_lo.allowGPUOptimizedContents = YES;
++            MTLSizeAndAlign fsz = [g_dev heapTextureSizeAndAlignWithDescriptor:fd_hi];
++            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
++            hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = fsz.size ? fsz.size : 65536;
++            id<MTLHeap> fheap = [g_dev newHeapWithDescriptor:hd];
++            require(fheap != nil, "lazy family MTLHeap created");
++            NvImageHeap *fo = [NvImageHeap new]; fo->heap = fheap; fo->compressed = 1;
++            id<MTLTexture> mt_hi = [fheap newTextureWithDescriptor:fd_hi offset:0];
++            id<MTLTexture> mt_lo = [fheap newTextureWithDescriptor:fd_lo offset:0];
++            require(mt_hi && mt_lo, "lazy family textures created on heap");
++            objc_setAssociatedObject(mt_hi, &g_image_heap_owner_key, fo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            objc_setAssociatedObject(mt_lo, &g_image_heap_owner_key, fo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            tex_t *t_hi = (tex_t *)&fam_hi, *t_lo = (tex_t *)&fam_lo;
++            comp_fam_add((__bridge void *)fo, t_hi->pool, t_hi->off, t_hi->d.format);
++            atomic_fetch_add(&g_image_heap_n, 1);
++            atomic_fetch_add(&g_image_heap_comp_n, 1);
++            alias_key ak_hi = tex_alias_key(t_hi), ak_lo = tex_alias_key(t_lo);
++            tex_put(t_hi->serial, mt_hi);
++            tex_put(t_lo->serial, mt_lo);
++            os_unfair_lock_lock(&g_smu);
++            own_alias_put_locked(&ak_hi, mt_hi, 0);
++            own_alias_put_locked(&ak_lo, mt_lo, 0);
++            os_unfair_lock_unlock(&g_smu);
++            CHECK(!(mt_hi.usage & MTLTextureUsageShaderWrite) && !(mt_lo.usage & MTLTextureUsageShaderWrite), "unregistered compressed family starts without ShaderWrite");
++        }
++
++        // 7a. Direct NVN_RB_IMG write to a non-IMAGE compressed NvImageHeap family (before any NVN_RB_IMGP latch):
++        // must upgrade both siblings via fam_decompress preserving offset-0 aliasing, without latching the 2D/FLOAT class.
++        NVNprogram prog_dir_2d = {0};
++        {
++            nvn_rbind rb_dir = {.kind = NVN_RB_IMG, .reg = 0, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .aid = 0};
++            nvn_refl rf = {0}; rf.nb = 1; rf.b = &rb_dir; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
++            make_program(&prog_dir_2d, lib, @"write_direct_2d", "imgp2d0000000008", rf);
++
++            MTLTextureDescriptor *dd_hi = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
++            dd_hi.storageMode = MTLStorageModePrivate; dd_hi.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++            dd_hi.allowGPUOptimizedContents = YES;
++            MTLTextureDescriptor *dd_lo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
++            dd_lo.storageMode = MTLStorageModePrivate; dd_lo.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++            dd_lo.allowGPUOptimizedContents = YES;
++            MTLSizeAndAlign dsz = [g_dev heapTextureSizeAndAlignWithDescriptor:dd_hi];
++            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
++            hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = dsz.size ? dsz.size : 65536;
++            id<MTLHeap> dheap = [g_dev newHeapWithDescriptor:hd];
++            require(dheap != nil, "direct family MTLHeap created");
++            NvImageHeap *dfo = [NvImageHeap new]; dfo->heap = dheap; dfo->compressed = 1;
++            id<MTLTexture> mt_dhi = [dheap newTextureWithDescriptor:dd_hi offset:0];
++            id<MTLTexture> mt_dlo = [dheap newTextureWithDescriptor:dd_lo offset:0];
++            require(mt_dhi && mt_dlo, "direct family textures created on heap");
++            objc_setAssociatedObject(mt_dhi, &g_image_heap_owner_key, dfo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            objc_setAssociatedObject(mt_dlo, &g_image_heap_owner_key, dfo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            tex_t *t_dhi = (tex_t *)&dir_hi, *t_dlo = (tex_t *)&dir_lo;
++            comp_fam_add((__bridge void *)dfo, t_dhi->pool, t_dhi->off, t_dhi->d.format);
++            atomic_fetch_add(&g_image_heap_n, 1);
++            atomic_fetch_add(&g_image_heap_comp_n, 1);
++            alias_key ak_dhi = tex_alias_key(t_dhi), ak_dlo = tex_alias_key(t_dlo);
++            tex_put(t_dhi->serial, mt_dhi);
++            tex_put(t_dlo->serial, mt_dlo);
++            os_unfair_lock_lock(&g_smu);
++            own_alias_put_locked(&ak_dhi, mt_dhi, 0);
++            own_alias_put_locked(&ak_dlo, mt_dlo, 0);
++            os_unfair_lock_unlock(&g_smu);
++
++            NVNimageHandle ih_dir = P(nvnDeviceGetImageHandle)(&device, 351);
++            P(nvnCommandBufferBeginRecording)(&command);
++            P(nvnCommandBufferSetTexturePool)(&command, &textures);
++            P(nvnCommandBufferBindProgram)(&command, &prog_dir_2d, NVN_SHADER_STAGE_COMPUTE_BIT);
++            P(nvnCommandBufferBindImages)(&command, NVN_SHADER_STAGE_COMPUTE, 0, 1, &ih_dir);
++            P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
++            submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
++
++            id<MTLTexture> up_dhi = tex_made(t_dhi), up_dlo = tex_made(t_dlo);
++            CHECK(up_dhi && up_dlo && (up_dhi.usage & MTLTextureUsageShaderWrite) && (up_dlo.usage & MTLTextureUsageShaderWrite), "direct NVN_RB_IMG upgrades both family siblings with ShaderWrite");
++            NvImageHeap *dfo_hi = fam_owner(up_dhi, NULL), *dfo_lo = fam_owner(up_dlo, NULL);
++            CHECK(dfo_hi && dfo_hi == dfo_lo && !dfo_hi->compressed && up_dhi.heap == up_dlo.heap && up_dhi.heapOffset == 0 && up_dlo.heapOffset == 0, "direct NVN_RB_IMG preserves offset-0 NvImageHeap aliasing");
++            CHECK(atomic_load_explicit(&g_nvn2_sw_latched_mask, memory_order_acquire) == 0, "direct NVN_RB_IMG does not latch the NVN_RB_IMGP class bitmask");
++            CHECK(!(tex_made((const tex_t *)&lz_f).usage & MTLTextureUsageShaderWrite), "unrelated 2D/FLOAT texture stays compressed after direct NVN_RB_IMG");
++        }
++
++        // 7b. End-to-end writable NVN_RB_IMGP (2D/FLOAT) dispatch latches 2D/FLOAT, upgrades materialized lz_f,
++        // integer textures lz_u/lz_r32u (img_needs_class_view_pf admits all non-buffer classes under NVN_DPF_FLOAT),
++        // unregistered fam_hi/fam_lo and lz_post in g_alias, writes lz_f on the GPU, and does not prematurely upgrade lz_unmat.
++        uint64_t up0 = g_pfv_upgrades;
++        memory[READBACK_OFF + 0x8000] = 0;
++        ssbo_words[0] = 346; ssbo_words[1] = 346;
++        P(nvnMemoryPoolFlushMappedRange)(&pool, SSBO_OFF, 64);
++        P(nvnCommandBufferBeginRecording)(&command);
++        P(nvnCommandBufferSetTexturePool)(&command, &textures);
++        P(nvnCommandBufferBindProgram)(&command, &prog_r8, NVN_SHADER_STAGE_COMPUTE_BIT);
++        P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
++        P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
++        P(nvnCommandBufferCopyTextureToBuffer)(&command, &lz_f, NULL, &reg2d, base + READBACK_OFF + 0x8000, 0);
++        submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
++        CHECK(memory[READBACK_OFF + 0x8000] == 255, "NVN_RB_IMGP latch sweep upgrades pre-materialized 2D/FLOAT texture and lands GPU store");
++        CHECK((tex_made((const tex_t *)&lz_f).usage & MTLTextureUsageShaderWrite) != 0, "pre-materialized 2D/FLOAT texture now has ShaderWrite");
++        CHECK((tex_made((const tex_t *)&lz_u).usage & MTLTextureUsageShaderWrite) != 0, "2D/RGBA8UI is upgraded when 2D/FLOAT (SUST.P Unknown) latches");
++        CHECK((tex_made((const tex_t *)&lz_r32u).usage & MTLTextureUsageShaderWrite) != 0, "2D/R32UI is upgraded when 2D/FLOAT (SUST.P Unknown) latches");
++        CHECK(nvn2_sw_tex_latched((const tex_t *)&lz_u, MTLPixelFormatRGBA8Uint), "post-latch 2D/UINT matches latched 2D/FLOAT class");
++        CHECK(nvn2_sw_tex_latched((const tex_t *)&lz_u, MTLPixelFormatRGBA8Sint), "post-latch 2D/SINT matches latched 2D/FLOAT class");
++        {
++            os_unfair_lock_lock(&g_rmu);
++            uint64_t u_rid = 0, r32_rid = 0; int fl = 0, dd = 0;
++            int u_ok = img_pool_elem(347, &float_pool, &u_rid, NULL, &fl, &dd);
++            int r32_ok = img_pool_elem(348, &float_pool, &r32_rid, NULL, &fl, &dd);
++            os_unfair_lock_unlock(&g_rmu);
++            CHECK(u_ok && u_rid != 0, "2D/FLOAT writable image pool admits upgraded 2D/RGBA8UI texture");
++            CHECK(r32_ok && r32_rid != 0, "2D/FLOAT writable image pool admits upgraded 2D/R32UI texture");
++        }
++        {
++            id<MTLTexture> up_hi = tex_made((const tex_t *)&fam_hi), up_lo = tex_made((const tex_t *)&fam_lo);
++            CHECK(up_hi && up_lo && (up_hi.usage & MTLTextureUsageShaderWrite) && (up_lo.usage & MTLTextureUsageShaderWrite), "latch sweep upgrades unregistered compressed NvImageHeap siblings with ShaderWrite");
++            NvImageHeap *fo_hi = fam_owner(up_hi, NULL), *fo_lo = fam_owner(up_lo, NULL);
++            CHECK(fo_hi && fo_hi == fo_lo && !fo_hi->compressed && up_hi.heap == up_lo.heap && up_hi.heapOffset == 0 && up_lo.heapOffset == 0, "latch-upgraded family siblings alias offset 0 of the same MTLHeap");
++        }
++        CHECK((tex_made((const tex_t *)&lz_post).usage & MTLTextureUsageShaderWrite) != 0, "latch g_alias sweep upgrades unregistered pre-latch standalone GPU texture");
++        CHECK(g_pfv_upgrades - up0 == 4, "latch sweep upgrades only the 4 pre-materialized standalone textures (not lz_unmat)");
++        CHECK(tex_made((const tex_t *)&lz_unmat) && (tex_made((const tex_t *)&lz_unmat).usage & MTLTextureUsageShaderWrite) != 0, "lz_unmat receives ShaderWrite directly at post-latch materialization");
++
++        // 7c. Initialize and register a brand-new NVNtexture aliasing pre-latch lz_post's storage AFTER the 2D/FLOAT latch:
++        // because g_alias was swept on latch, the very first NVN_RB_IMGP dispatch resolves to writable storage and lands the GPU store.
++        {
++            NVNtextureBuilder tb = {0};
++            P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
++            P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
++            P(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R8);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A6000);
++            require(P(nvnTextureInitialize)(&lz_post_alias, &tb), "post-latch alias of pre-latch storage initializes");
++        }
++        P(nvnTexturePoolRegisterTexture)(&textures, 350, &lz_post_alias, NULL);
++        memory[READBACK_OFF + 0x9000] = 0;
++        ssbo_words[0] = 350; ssbo_words[1] = 350;
++        P(nvnMemoryPoolFlushMappedRange)(&pool, SSBO_OFF, 64);
++        P(nvnCommandBufferBeginRecording)(&command);
++        P(nvnCommandBufferSetTexturePool)(&command, &textures);
++        P(nvnCommandBufferBindProgram)(&command, &prog_r8, NVN_SHADER_STAGE_COMPUTE_BIT);
++        P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
++        P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
++        P(nvnCommandBufferCopyTextureToBuffer)(&command, &lz_post_alias, NULL, &reg2d, base + READBACK_OFF + 0x9000, 0);
++        submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
++        CHECK((tex_made((const tex_t *)&lz_post_alias).usage & MTLTextureUsageShaderWrite) != 0, "post-latch alias over pre-latch storage resolves to upgraded writable texture");
++        CHECK(memory[READBACK_OFF + 0x9000] == 255, "GPU store lands on first dispatch for post-latch alias of pre-latch storage");
++
++        // 7d. Atomic latch isolation and RGB9E5Float cross-class matching.
++        atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_release);
++        int bit_2du_atom = nvn2_sw_class_bit(MTLTextureType2D, NVN_DPF_UINT, 1);
++        require(bit_2du_atom >= 0, "valid atomic class bit for 2D/UINT");
++        atomic_fetch_or_explicit(&g_nvn2_sw_latched_mask, 1ull << bit_2du_atom, memory_order_acq_rel);
++        CHECK(nvn2_sw_tex_latched((const tex_t *)&lz_r32u, MTLPixelFormatR32Uint), "2D/UINT atomic latch matches R32Uint");
++        CHECK(!nvn2_sw_tex_latched((const tex_t *)&lz_u, MTLPixelFormatRGBA8Uint), "2D/UINT atomic latch does not strip compression from non-atomic RGBA8Uint");
++        int bit_2du = nvn2_sw_class_bit(MTLTextureType2D, NVN_DPF_UINT, 0);
++        atomic_store_explicit(&g_nvn2_sw_latched_mask, 1ull << bit_2du, memory_order_release);
++        CHECK(nvn2_sw_tex_latched((const tex_t *)&lz_f, MTLPixelFormatRGB9E5Float), "RGB9E5Float (PixelFormatView) matches non-atomic 2D/UINT latch across classes");
++        CHECK(!nvn2_sw_tex_latched((const tex_t *)&lz_f, MTLPixelFormatRGBA8Unorm), "ordinary 2D/FLOAT stays unlatched when only 2D/UINT is latched");
++        atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_release);
++
++        P(nvnTexturePoolRegisterTexture)(&textures, 346, NULL, NULL);
++        P(nvnTexturePoolRegisterTexture)(&textures, 347, NULL, NULL);
++        P(nvnTexturePoolRegisterTexture)(&textures, 348, NULL, NULL);
++        P(nvnTexturePoolRegisterTexture)(&textures, 349, NULL, NULL);
++        P(nvnTexturePoolRegisterTexture)(&textures, 350, NULL, NULL);
++        P(nvnTexturePoolRegisterTexture)(&textures, 351, NULL, NULL);
++        P(nvnTexturePoolRegisterTexture)(&textures, 352, NULL, NULL);
++        P(nvnProgramFinalize)(&prog_dir_2d);
++        P(nvnTextureFinalize)(&lz_f); P(nvnTextureFinalize)(&lz_u); P(nvnTextureFinalize)(&lz_r32u);
++        P(nvnTextureFinalize)(&lz_post); P(nvnTextureFinalize)(&lz_post_alias); P(nvnTextureFinalize)(&lz_unmat);
++        P(nvnTextureFinalize)(&fam_hi); P(nvnTextureFinalize)(&fam_lo);
++        P(nvnTextureFinalize)(&dir_hi); P(nvnTextureFinalize)(&dir_lo);
++    }
++
+     P(nvnQueueFinish)(&queue);
+     P(nvnProgramFinalize)(&prog3d); P(nvnProgramFinalize)(&prog2d); P(nvnProgramFinalize)(&progbuf);
+     P(nvnProgramFinalize)(&prog_r8); P(nvnProgramFinalize)(&prog_atomic); P(nvnProgramFinalize)(&prog_atomic_direct);
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -268,6 +268,7 @@ DM_NVN_IXCLOG	diagnostic	`=<n>` logs the first n indirect draw and dispatch conv
+ DM_NVN_KEYDUMP	diagnostic	`=<fs key>[:n[:every]]`: for up to n draws of that fragment shader (default 6), logs the pass dump binding lines plus vertex formats, vertex streams and uniform values; meant for devices
+ DM_NVN_KEYSNAP	diagnostic	`=<fs key>[:<fmt>[:<count>]]:<dir>`: snapshots bound fragment source textures/images and color attachments of up to `count` (default 1) matching draws into raw files (`<w> <h> <Metal format> <row>\n` + bytes) on the replay stream while transient sources are still alive; non-zero `fmt` filters by Metal pixel format on any bound source or color attachment
+ DM_NVN_LAZY_CLEAR	switch	`0` makes clears with no draw after them open a pass of their own; `legacy` uses the former 8-slot flush-all rule; `ab` alternates legacy and selective with `DM_AB`; default (`1`) selectively keeps unrelated waiting clears queued across passes, dispatches, copies and geometry-compute draws until a later pass adopts them or a conflicting access lands them
++DM_NVN_LAZY_SW	switch	`0` grants `MTLTextureUsageShaderWrite` / `ShaderAtomic` at creation to all compatible non-`IMAGE` NVN2 textures; by default (`1`) non-`IMAGE` NVN2 textures keep Apple Silicon hardware lossless compression until a writable bindless image pool (`NVN_RB_IMGP`) latches their `(target, class, atom)` class (and upgrades materialized matching textures incrementally on registration)
+ DM_NVN_LEVEL_GROUP	switch	`0` keeps a run of one-draw passes into the levels and faces of one cube or array texture in the game's order (face by face); by default it is replayed level by level so each level's faces become one slice-merged pass (`rg_plan`); `ab` alternates with `DM_AB`
+ DM_NVN_LOG	diagnostic	`=1` logs the creation of NVN objects
+ DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) trigger a trim (`mem_trim`: waiting recycled render-target heaps, packaged-texture spares, idle uploaded textures, idle upload staging blocks): `0` logs only, `1` trims at warn and critical (default on iOS), `2` trims at critical only (default on macOS)

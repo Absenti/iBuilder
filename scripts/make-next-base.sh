@@ -4,8 +4,8 @@
 #      in this repository: engine-patches-next/fork/*.patch (the 44 patches of LNPANDY/NX2Apple v1.5.5 c2a619b3 rebased on 9f59267e + the commit of NX2Apple's generated files), applied in name
 #      order with `git am -3`; the tree that gives is checked against FORK_TREE (the git tree id of the rebase, `fork` d70893f6), so a base that is not the one the series was cut on stops here;
 #   2. engine-patches-next/base/*.patch (the four base engine patches that are not upstream: 0202, 0203, 0206, 0301, re-cut) applied with patch -p1;
-#   3. the shader chain id of the result checked against EXPECT_CHAIN (default: scripts/lib-engine-next.sh's, bfe61e92d46e; CHAIN_ANY=1 to go on anyway; with NX2APPLE_REF only when set).
-# The result is a tree WITHOUT .git: NXPOCKET_ENGINE_BASE for scripts/build-host-next.sh. It needs the network (GitHub; NXNATIVE_URL may name a mirror or a local clone that has the commit),
+#   3. the shader chain id of the result checked against EXPECT_CHAIN (default: nxnative 9f59267e's, bfe61e92d46e; CHAIN_ANY=1 to go on anyway; with NX2APPLE_REF only when set).
+# The result is a tree WITHOUT .git: NXPOCKET_ENGINE_BASE for scripts/build-host.sh (IBUILDER_ENGINE_NEXT=1). It needs the network (GitHub; NXNATIVE_URL may name a mirror or a local clone that has the commit),
 # about 1.2 GB, and never touches the engine checkouts of scripts/local.env. Defaults: DEST = target/engine-sync/base-next.
 #
 # NX2APPLE_REF set (the engine-bump workflow, `release-local.sh --next` against a new NX2Apple): the previous way instead of step 1: LNPANDY/NX2Apple at that commit cloned into
@@ -21,7 +21,7 @@ UP_REF="${NXNATIVE_REF:-9f59267eda5fd6016e9987ccd9efe05566e543d0}"   # nxnative 
 UP_URL="${NXNATIVE_URL:-https://github.com/seedds/nxnative.git}"
 FORK="${NEXT_FORK_DIR:-$ROOT/engine-patches-next/fork}"
 FORK_TREE="${FORK_TREE-dd6e075dbe176634eb4f1a577fdd18ad320d9557}"   # git tree of 9f59267e + engine-patches-next/fork (empty: not checked)
-want_chain="${EXPECT_CHAIN:-$(sed -n 's/.*EXPECT_CHAIN="\${EXPECT_CHAIN:-\([0-9a-f]*\)}".*/\1/p' "$ROOT/scripts/lib-engine-next.sh")}"
+want_chain="${EXPECT_CHAIN:-bfe61e92d46e}"   # the base's own: engine-patches-next/0993 gives the patched tree its number (EXPECT_CHAIN of scripts/lib-engine-next.sh)
 say() { printf '\033[1m%s\033[0m\n' "$*" >&2; }
 command -v git >/dev/null && command -v python3 >/dev/null || { echo "git and python3 are needed" >&2; exit 2; }
 free_gb="$(df -g "$ROOT" | awk 'NR==2 {print $4}')"; [ "${free_gb:-0}" -ge 12 ] || { echo "FAIL: ${free_gb:-?} GB free: this needs about 3 GB and the owner's rule is to keep 10 GB free" >&2; exit 1; }
@@ -82,7 +82,7 @@ for p in "$ROOT"/engine-patches-next/base/*.patch; do
 done
 chain="$(grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$DEST/dm/gfx/nvn/dmsh_chain.h" | cut -d'"' -f2)"
 if [ -n "$want_chain" ] && [ "$chain" != "$want_chain" ]; then
-  [ "${CHAIN_ANY:-0}" = 1 ] || { echo "FAIL: the base's shader chain is $chain, engine-patches-next/ and scripts/lib-engine-next.sh expect $want_chain (CHAIN_ANY=1 to keep it anyway)" >&2; exit 1; }
+  [ "${CHAIN_ANY:-0}" = 1 ] || { echo "FAIL: the base's shader chain is $chain, engine-patches-next/ is cut on $want_chain (CHAIN_ANY=1 to keep it anyway)" >&2; exit 1; }
   say "WARNING: shader chain $chain, expected $want_chain (CHAIN_ANY=1)"
 fi
 say "next base: $DEST (shader chain $chain, nvn_mtl.m $(wc -l < "$DEST/dm/gfx/nvn/nvn_mtl.m" | tr -d ' ') lines)"

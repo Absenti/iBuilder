@@ -1,0 +1,201 @@
+# 1011-vk-failed-submit-event-and-count-ops-in-query
+#
+# Upstream: seedds/nxnative 14cfb0372 (G2-23-6) and 1a27bc2b7 (G2-21-6), MIT.
+#
+# 1. 14cfb0372: done_advance takes a failed flag; when a Metal command buffer completes with an
+#    error (encodeSignalEvent may not have executed), g_ev.signaledValue is raised monotonically
+#    under g_done_mu before waking waiters so presentation and suspend waits cannot hang.
+# 2. 1a27bc2b7: count_ops tracks active occlusion query nesting (*in_q) across primary and
+#    secondary command buffers and counts C_DRAW, C_DRAWI and C_DRAWIND splits only while a query
+#    is active, preventing visibility-buffer slot exhaustion on secondary indexed fans.
+#
+# Local differences: reconciled cleanly with 1041 (HEAD 469ac89). Our tree has no C_BREND opcode
+# so only C_BRP is counted. VkFakeCmdBuf in t_vk_cmds also implements GPUStartTime (0).
+#
+# Tests BEFORE -> AFTER: t_vk_cmds 124 checks / 2 failed -> 125 checks / 0 failed;
+# t_vk_fan 623 checks / 1 failed (secondary 5..7 = 0 vs 196) -> 623 checks / 0 failed.
+
+diff --git a/dm/gfx/tests/t_vk_cmds.m b/dm/gfx/tests/t_vk_cmds.m
+index 0c354e5..01db513 100644
+--- a/dm/gfx/tests/t_vk_cmds.m
++++ b/dm/gfx/tests/t_vk_cmds.m
+@@ -18,6 +18,20 @@ void svc_thread_dump(void) {}
+ static VkDevice dev; static VkQueue queue; static VkCommandPool pool; static VkDeviceMemory mem; static VkDeviceSize mem_top;
+ static id<MTLLibrary> lib;
+ 
++@interface VkFakeCmdBuf : NSObject
++@property (nonatomic) MTLCommandBufferStatus status;
++@property (nonatomic, strong) NSError *error;
++@property (nonatomic) uint64_t encodedVal;
++@property (nonatomic, copy) MTLCommandBufferHandler handler;
++@end
++@implementation VkFakeCmdBuf
++- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value { (void)event; self.encodedVal = value; }
++- (void)addCompletedHandler:(MTLCommandBufferHandler)block { self.handler = block; }
++- (void)commit { if (self.handler) self.handler((id<MTLCommandBuffer>)self); }
++- (CFTimeInterval)GPUStartTime { return 0; }
++- (CFTimeInterval)GPUEndTime { return 0; }
++@end
++
+ static VkBuffer new_buf(VkDeviceSize size, int fill) {   // host-visible memory, its bytes set to `fill`
+     VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+@@ -1114,6 +1128,38 @@ int main(void) {
+         }
+         CHECK(all_sampled, "ETC2/EAC and non-square/large ASTC formats advertise SAMPLED_IMAGE_BIT");
+     }
++    // ---- Failed command buffer raises g_ev.signaledValue so presentation/suspend waits cannot hang ----
++    @autoreleasepool {
++        h_vkQueueWaitIdle(queue);
++        uint64_t base_ev = g_ev.signaledValue;
++        // 1. Positive control: non-error completion does not prematurely raise g_ev from the CPU.
++        VkFakeCmdBuf *ok_cb = [VkFakeCmdBuf new];
++        ok_cb.status = MTLCommandBufferStatusCompleted;
++        subq_t *sq_ok = zalloc(sizeof *sq_ok);
++        uint64_t v_ok = submit_segment((id<MTLCommandBuffer>)ok_cb, sq_ok, NULL, 1);
++        CHECK(ok_cb.encodedVal == v_ok && atomic_load(&g_done) >= v_ok && g_ev.signaledValue == base_ev,
++              "non-error completion leaves g_ev to the GPU signal (ev=%llu, base=%llu)",
++              (unsigned long long)g_ev.signaledValue, (unsigned long long)base_ev);
++        // 2. Failed command buffer whose GPU encodeSignalEvent did not run raises g_ev and wakes waiters.
++        uint64_t target_v = g_ev_val + 1;
++        dispatch_semaphore_t woke = dispatch_semaphore_create(0);
++        MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
++        [g_ev notifyListener:listener atValue:target_v block:^(id<MTLSharedEvent> e, uint64_t val) { (void)e; (void)val; dispatch_semaphore_signal(woke); }];
++        VkFakeCmdBuf *err_cb = [VkFakeCmdBuf new];
++        err_cb.status = MTLCommandBufferStatusError;
++        err_cb.error = [NSError errorWithDomain:@"VkTest" code:1 userInfo:@{NSLocalizedDescriptionKey: @"synthetic GPU fault"}];
++        subq_t *sq_err = zalloc(sizeof *sq_err);
++        uint64_t v_err = submit_segment((id<MTLCommandBuffer>)err_cb, sq_err, NULL, 1);
++        CHECK(v_err == target_v && err_cb.encodedVal == v_err && g_ev.signaledValue == v_err && atomic_load(&g_done) >= v_err,
++              "failed command buffer raises g_ev.signaledValue (%llu == %llu) and advances g_done",
++              (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
++        CHECK(dispatch_semaphore_wait(woke, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
++              "MTLSharedEvent waiter on failed submission value wakes up");
++        // 3. Monotonicity: an older failed value never lowers g_ev.signaledValue.
++        done_advance(base_ev, 1);
++        CHECK(g_ev.signaledValue == v_err, "older failed value does not lower g_ev.signaledValue (%llu == %llu)",
++              (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
++    }
+     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
+     return fails != 0;
+ }
+diff --git a/dm/gfx/tests/t_vk_fan.m b/dm/gfx/tests/t_vk_fan.m
+index 93c563e..e5b3a39 100644
+--- a/dm/gfx/tests/t_vk_fan.m
++++ b/dm/gfx/tests/t_vk_fan.m
+@@ -121,6 +121,36 @@ static uint64_t render_pair(int fan, int mid_copy, const uint32_t *a, uint32_t n
+     h_vkFreeCommandBuffers(dev, pool, 1, &cb); h_vkDestroyPipeline(dev, p, NULL); return samples;
+ }
+ 
++// One indexed draw in each of NSEC secondary command buffers, with a query of its own there. A fan's indices are converted before the encoder starts, up to vkCmdExecuteCommands only, so each
++// secondary's fan splits the encoder once more, and each new encoder needs a place in the submit's visibility buffer
++enum { NSEC = 8 };
++static void render_secondaries(int fan, const uint32_t *data, uint32_t n, uint64_t samples[NSEC]) {
++    VkPipeline p = pipeline(fan, 0, VK_CULL_MODE_NONE);
++    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = NSEC}; VkQueryPool q; h_vkCreateQueryPool(dev, &qi, NULL, &q);
++    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1}, si = ai;
++    si.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; si.commandBufferCount = NSEC;
++    VkCommandBuffer cb, sec[NSEC]; h_vkAllocateCommandBuffers(dev, &ai, &cb); h_vkAllocateCommandBuffers(dev, &si, sec);
++    memset(bytes(indices), 0, 512); memcpy(bytes(indices), data, n * 4); memset(bytes(instances), 0, 8 + 2 * 8);
++    VkCommandBufferInheritanceInfo inherit = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = rp, .framebuffer = fb};
++    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}, sbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++        .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, .pInheritanceInfo = &inherit};
++    for (uint32_t i = 0; i < NSEC; i++) {
++        VkBuffer vb[2] = {vertices, instances}; VkDeviceSize offsets[2] = {8, 8};
++        h_vkBeginCommandBuffer(sec[i], &sbi);
++        h_vkCmdBindVertexBuffers(sec[i], 0, 2, vb, offsets); h_vkCmdBindPipeline(sec[i], VK_PIPELINE_BIND_POINT_GRAPHICS, p); h_vkCmdBindIndexBuffer(sec[i], indices, 0, VK_INDEX_TYPE_UINT32);
++        h_vkCmdBeginQuery(sec[i], q, i, VK_QUERY_CONTROL_PRECISE_BIT); h_vkCmdDrawIndexed(sec[i], n, 1, 0, 0, 0); h_vkCmdEndQuery(sec[i], q, i);
++        h_vkEndCommandBuffer(sec[i]);
++    }
++    VkClearValue clear = {.color.float32 = {0, 0, 0, 1}};
++    VkRenderPassBeginInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = 1, .pClearValues = &clear};
++    h_vkBeginCommandBuffer(cb, &bi); h_vkCmdResetQueryPool(cb, q, 0, NSEC);
++    h_vkCmdBeginRenderPass(cb, &ri, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS); h_vkCmdExecuteCommands(cb, NSEC, sec); h_vkCmdEndRenderPass(cb); h_vkEndCommandBuffer(cb);
++    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
++    CHECK(h_vkQueueSubmit(&g_queue, 1, &submit, NULL) == VK_SUCCESS, "submit succeeded"); h_vkQueueWaitIdle(&g_queue);
++    CHECK(h_vkGetQueryPoolResults(dev, q, 0, NSEC, NSEC * 8, samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS, "queries completed");
++    h_vkFreeCommandBuffers(dev, pool, 1, &cb); h_vkFreeCommandBuffers(dev, pool, NSEC, sec); h_vkDestroyQueryPool(dev, q, NULL); h_vkDestroyPipeline(dev, p, NULL);
++}
++
+ static void check_indices(unsigned isz, int restart, const uint32_t *input, uint32_t count, const uint32_t *expected, uint32_t n) {
+     NSError *err = nil; id<MTLLibrary> lib = host_msl_lib(g_dev, nil, "vk_fan", &err);
+     id<MTLFunction> fn = [lib newFunctionWithName:@"vk_fan"];
+@@ -238,6 +268,12 @@ int main(void) {
+             CHECK(rf == (uint64_t)mid_copy && rl == (uint64_t)mid_copy, "fans split the pass only where its copy does");
+             if (rf != (uint64_t)mid_copy) fprintf(stderr, "  mid_copy=%d: the fans resumed the pass %llu times\n", mid_copy, (unsigned long long)rf);
+         }
++        {
++            uint32_t fan[] = {7,8,9,10}, list[] = {8,9,7, 9,10,7}; uint64_t got_n[NSEC], want_n[NSEC];
++            render_secondaries(0, list, 6, want_n); render_secondaries(1, fan, 4, got_n);
++            CHECK(want_n[0] > 0 && !memcmp(got_n, want_n, sizeof got_n), "a query around a fan in each secondary command buffer counts what its list does");
++            for (int i = 0; i < NSEC; i++) if (got_n[i] != want_n[i]) fprintf(stderr, "  secondary %d: %llu samples, the list's %llu\n", i, (unsigned long long)got_n[i], (unsigned long long)want_n[i]);
++        }
+         VkBuffer buffers[] = {vertices, instances, indices, source, output};
+         for (int i = 0; i < 5; i++) { h_vkDestroyBuffer(dev, buffers[i], NULL); h_vkFreeMemory(dev, memories[i], NULL); }
+         h_vkDestroyQueryPool(dev, query, NULL); h_vkDestroyCommandPool(dev, pool, NULL); h_vkDestroyFramebuffer(dev, fb, NULL);
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index c0583a4..fe68c5e 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -4101,22 +4101,28 @@ static void replay(rs_t *s, VkCommandBuffer cb) {
+     end_blit(s); end_comp(s);
+     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
+ }
+-// Per command buffer, before it is replayed: occlusion queries begun, encoders a query may span (a pass, or what splits a pass's encoder), and timestamp markers, secondary buffers included
+-static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int depth) {
++// Per command buffer, before it is replayed: occlusion queries begun, encoders an active query may span (passes and commands that split a pass's encoder between C_QBEGIN and C_QEND),
++// and timestamp markers, secondary buffers included. A command splits the encoder once at most. A draw may, whatever its pipeline: with a geometry shader or tessellation each does,
++// and an indexed fan does where fan_prepare did not see it. Splits outside any active query consume no visibility slot.
++static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int *in_q, int depth) {
+     for (size_t o = 0; o < c->n; o += ((const chdr *)(c->buf + o))->size) {
+         const chdr *h = (const chdr *)(c->buf + o); uint32_t op = h->op;
+-        *cap += op == C_QBEGIN;
++        if (op == C_QBEGIN) { (*cap)++; *in_q = 1; }
++        else if (op == C_QEND) *in_q = 0;
+         *nts += op == C_QTS;
+-        *nsplit += op == C_BRP || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
+-                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
+-        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, depth + 1); }
++        if (*in_q)
++            *nsplit += op == C_BRP || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
++                       op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_EXEC || op == C_BARRIER || op == C_CLEARA ||
++                       op == C_DRAW || op == C_DRAWI || op == C_DRAWIND;
++        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, in_q, depth + 1); }
+     }
+ }
+ 
+ // ---------- Queue, fences, semaphores ----------
+ static int fence_done(VkFence f) { uint64_t v = atomic_load(&f->val); return v != FENCE_NONE && atomic_load(&g_done) >= v; }
+-static void done_advance(uint64_t v) {
++static void done_advance(uint64_t v, int failed) {
+     pthread_mutex_lock(&g_done_mu);
++    if (failed && g_ev && g_ev.signaledValue < v) g_ev.signaledValue = v;   // Metal may complete a failed command buffer without executing encodeSignalEvent
+     if (v > atomic_load(&g_done)) atomic_store(&g_done, v);
+     pthread_cond_broadcast(&g_done_cv);
+     pthread_mutex_unlock(&g_done_mu);
+@@ -4129,6 +4135,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
+     [cb encodeSignalEvent:g_ev value:v];
+     if (fence) atomic_store(&fence->val, v);
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
++        int failed = c.status == MTLCommandBufferStatusError || c.error != nil;
+         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
+         uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
+         if (c.GPUEndTime > c.GPUStartTime && c.GPUStartTime > 0) atomic_fetch_add_explicit(&g_gpu_busy_ns, (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9), memory_order_relaxed);   // the heat gearbox's measure
+@@ -4147,7 +4154,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
+             else w->q->val[w->idx] += visibility[w->slot];
+         }
+         if (last) { q->vis = nil; q->ts_buf = nil; free(q->writes); free(q); }
+-        done_advance(v);   // publish completion only after the query writes
++        done_advance(v, failed);   // publish completion only after the query writes
+     }];
+     [cb commit];
+     return v;
+@@ -4304,7 +4311,7 @@ static int try_host_submit(uint32_t n, const VkSubmitInfo *si, VkFence f) {
+             id<MTLCommandBuffer> cb = [g_q commandBuffer];
+             subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
+             for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
+-                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
++                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) { int in_q = 0; count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, &in_q, 0); }
+             if (sq->cap) {
+                 sq->cap += nsplit;
+                 sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);

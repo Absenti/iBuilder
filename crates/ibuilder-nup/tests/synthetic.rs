@@ -92,10 +92,10 @@ fn pack_tree(t: &mut Toc, name: &str, kids: &[Node], file_base: usize) -> u32 {
                     while !t.blob.len().is_multiple_of(16) {
                         t.blob.push(0);
                     }
-                    let stored = if *codec == 1 {
-                        zstd::bulk::compress(data, 3).unwrap()
-                    } else {
-                        data.clone()
+                    let stored = match *codec {
+                        1 => zstd::bulk::compress(data, 3).unwrap(),
+                        2 => lz4b(data),
+                        _ => data.clone(),
                     };
                     let o = t.blob.len() as u64;
                     t.blob.extend_from_slice(&stored);
@@ -302,7 +302,11 @@ fn romfs_tree() -> Vec<Node> {
         dir(
             "Pack",
             vec![
-                file("ZsDic.pack.zs", &bytes(2, 70_000)),
+                // a `.zs` starts with a zstd frame: one that does not is a damaged file, and stops the extraction
+                file(
+                    "ZsDic.pack.zs",
+                    &[&[0x28, 0xb5, 0x2f, 0xfd][..], &bytes(2, 69_996)].concat(),
+                ),
                 zfile("big.dat", &text(3_000_000)),
                 zfile("zero", &[]),
                 file(".listing", b"an artifact: left out"),
@@ -467,8 +471,14 @@ fn a_base_with_an_update_and_a_dlc_is_scanned_and_extracted_like_the_python() {
     )
     .unwrap();
     assert_eq!(
-        (x.title_id.as_str(), x.version, x.has_base, x.dlc, x.how),
-        ("0400486024DEC000", 131072, true, 1, How::Packed)
+        (
+            x.title_id.as_str(),
+            x.version,
+            x.has_base,
+            x.dlc.as_slice(),
+            x.how
+        ),
+        ("0400486024DEC000", 131072, true, &[3][..], How::Packed)
     );
     // ExeFS: the files that do not start with a dot, byte for byte
     let mut names: Vec<String> = std::fs::read_dir(out.join("ExeFS"))
@@ -725,7 +735,7 @@ fn a_no_base_container_takes_its_standalone_update_as_the_game_and_a_two_program
         .to_string();
     assert!(e.contains("no base game: pack the base game"), "{e}");
     // a Switch 2 Edition: programs 0 and 1 of one application; the highest is packed, the other's RomFS goes beside it
-    let p0 = APP;
+    let p0 = switch1(APP);
     let p1 = APP | 1;
     let a = Pkg {
         title_id: p0,
@@ -1121,7 +1131,7 @@ fn a_base_with_no_icon_takes_the_icon_the_build_writes_from_its_update() {
 fn a_two_program_container_is_named_by_the_program_the_build_packs_and_a_missing_npdm_falls_back_to_the_meta_record()
  {
     let d = tmp("cover-programs");
-    let (p0, p1) = (APP, APP | 1);
+    let (p0, p1) = (switch1(APP), APP | 1);
     let mk = |pid: u64, meta: MetaList| Pkg {
         title_id: pid,
         kind: 0,
@@ -1617,10 +1627,9 @@ fn folders_only(slots: &[Vec<u32>]) -> Vec<u8> {
     out
 }
 
-/// Review 2026-11-20 §4.1: a folder listed by two slots is not a cycle, so the cycle check let it through, and every walk of the tree visits it once
-/// per path. 40 folders, each listing the next one twice, is a TOC of ~1.3 KB whose `tree_bytes` (what the cover reads, through `scan`) or
-/// `romfs::entries` would visit 2^40 folders. It is refused when the container is opened, like the `DMROMFS1` index's "listed by more than one
-/// directory"; the same chain with one slot per folder opens and walks.
+/// A folder listed by two slots is not a cycle, but every walk of the tree visits it once per path: 40 folders, each listing the next one twice, is
+/// a TOC of ~1.3 KB that `tree_bytes` or `romfs::entries` would visit 2^40 times. It is refused when the container is opened, like the `DMROMFS1`
+/// index's; the same chain with one slot per folder opens and walks.
 #[test]
 fn a_folder_listed_by_two_slots_is_refused_before_any_walk_could_go_exponential() {
     const K: u32 = 40;
@@ -1656,6 +1665,67 @@ fn a_folder_listed_by_two_slots_is_refused_before_any_walk_could_go_exponential(
     );
     // and the path the review names, the cover (icon_of -> app_package -> scan -> tree_bytes), is an error, not 2^39 steps
     assert!(cover_of(folders_only(&chain(true))).is_err());
+}
+
+/// `nd` folders that all name the same range of `nf` slots, each an empty file: the folder records alone say how many entries there are.
+fn shared_range(nd: usize, nf: usize) -> Vec<u8> {
+    let pool = b"d";
+    let need = 0x30 + 0x40 + nd * 0x18 + nf * 0x50;
+    let pool_off = need + 4 * nf;
+    let toc_size = pool_off + pool.len();
+    let mut toc = vec![0u8; toc_size];
+    toc[..4].copy_from_slice(b"TOC\x01");
+    toc[4..8].copy_from_slice(&1u32.to_le_bytes());
+    toc[8..16].copy_from_slice(&(nd as u64).to_le_bytes());
+    toc[16..24].copy_from_slice(&(nf as u64).to_le_bytes());
+    toc[24..32].copy_from_slice(&(pool_off as u64).to_le_bytes());
+    toc[32..40].copy_from_slice(&(pool.len() as u64).to_le_bytes());
+    let pk = 0x30;
+    toc[pk..pk + 8].copy_from_slice(&APP.to_le_bytes());
+    toc[pk + 12..pk + 16].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // no ExeFS
+    toc[pk + 16..pk + 20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // no RomFS
+    let mut p = 0x70;
+    for _ in 0..nd {
+        toc[p + 4..p + 8].copy_from_slice(&1u32.to_le_bytes()); // name "d" at 0
+        toc[p + 12..p + 16].copy_from_slice(&(nf as u32).to_le_bytes()); // slots 0..nf
+        p += 0x18;
+    }
+    for _ in 0..nf {
+        toc[p + 4..p + 8].copy_from_slice(&1u32.to_le_bytes());
+        p += 0x50;
+    }
+    for i in 0..nf {
+        toc[p..p + 4].copy_from_slice(&((nd + i) as u32).to_le_bytes());
+        p += 4;
+    }
+    toc[p..].copy_from_slice(pool);
+    let blob = (0x80 + toc_size + 15) & !15;
+    let mut out = vec![0u8; 0x80];
+    out[..4].copy_from_slice(b"NUP\x01");
+    out[4..6].copy_from_slice(&0x80u16.to_le_bytes());
+    out[8..16].copy_from_slice(&0x80u64.to_le_bytes());
+    out[16..24].copy_from_slice(&(toc_size as u64).to_le_bytes());
+    out[24..56].copy_from_slice(&Sha256::digest(&toc));
+    out[56..64].copy_from_slice(&(blob as u64).to_le_bytes());
+    out[64..72].copy_from_slice(&(blob as u64).to_le_bytes());
+    out[72..76].copy_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&toc);
+    out.resize(blob, 0);
+    out
+}
+
+/// Folders sharing one range of file slots: an index of a few hundred KB (2 MB for 4e8 entries) would expand to folders x files entries in
+/// every walk. Refused past 4,000,000 entries listed (or the number of slots, when a tree really holds more), accepted up to there.
+#[test]
+fn folders_sharing_a_range_of_slots_are_refused_past_the_allowance() {
+    let open = |b: Vec<u8>| Nup::from_source(Box::new(MemSource(b)), Path::new("wide.nup"));
+    let n = open(shared_range(4000, 1000)).expect("4,000,000 entries are within the allowance");
+    assert_eq!(n.dir_count(), 4000);
+    let e = open(shared_range(4001, 1000))
+        .err()
+        .expect("4,001,000 entries for 1000 slots were accepted")
+        .to_string();
+    assert!(e.contains("far more entries than the index holds"), "{e}");
 }
 
 /// Review 2026-11-20 §5.15: an ExeFS folder that differs is replaced by a rename of the new one, the old one moved aside first, never deleted
@@ -1825,7 +1895,7 @@ fn pack_dlc_keeps_direct_archive_sidecar_and_repacks_when_missing() {
     assert_eq!(PathBuf::from(resolved), nup_path);
     assert_eq!(segs.len(), 1);
 
-    // Plant stale DLC files for an index no longer in the container, then run pass 2.
+    // Plant the files of an index the container does not hold (a DLC attached from another file, or a stale one), then run pass 2: they are the caller's to sweep.
     std::fs::write(aoc.join("9.img"), b"stale").unwrap();
     std::fs::write(aoc.join("9.img.src"), b"stale").unwrap();
     std::fs::write(aoc.join("9.img.inputs.json"), b"stale").unwrap();
@@ -1833,6 +1903,9 @@ fn pack_dlc_keeps_direct_archive_sidecar_and_repacks_when_missing() {
     ibuilder_nup::pack_dlc(&n, &sc, &aoc, &o).unwrap();
     assert!(sidecar.is_file(), "pass 2 must keep 1.img.src");
     assert!(img.is_file() && stamp.is_file());
+    assert!(aoc.join("9.img").is_file() && aoc.join("9.img.inputs.json").is_file());
+    assert_eq!(ibuilder_nup::dlc::prune(&aoc, &[1]), [9]);
+    assert!(sidecar.is_file() && img.is_file() && stamp.is_file());
     assert!(
         !aoc.join("9.img").exists()
             && !aoc.join("9.img.src").exists()
@@ -1894,5 +1967,851 @@ fn pack_dlc_keeps_direct_archive_sidecar_and_repacks_when_missing() {
     );
     assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
 
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- what pack_nup.py reads beyond the first form of a NUP -------------------------------------------------------------------------
+
+/// Codec 2: `LZ4B`, block size 1 << 12, the offset table, then the blocks. A block of one repeated byte is an LZ4 block (a literal, a match
+/// that overlaps itself, the five last literals), any other is stored as it is.
+fn lz4b(data: &[u8]) -> Vec<u8> {
+    let blocks: Vec<Vec<u8>> = data
+        .chunks(1 << 12)
+        .map(|b| {
+            if b.len() < 32 || b.iter().any(|&c| c != b[0]) {
+                return b.to_vec();
+            }
+            let mut left = b.len() - 1 - 5 - 4;
+            let mut v = vec![0x10 | left.min(15) as u8, b[0], 1, 0];
+            if left >= 15 {
+                left -= 15;
+                while left >= 255 {
+                    v.push(255);
+                    left -= 255;
+                }
+                v.push(left as u8);
+            }
+            v.push(0x50);
+            v.extend_from_slice(&[b[0]; 5]);
+            v
+        })
+        .collect();
+    let mut out = b"LZ4B".to_vec();
+    out.extend_from_slice(&12u32.to_le_bytes());
+    out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut at = 16 + 8 * (blocks.len() as u64 + 1);
+    out.extend_from_slice(&at.to_le_bytes());
+    for b in &blocks {
+        at += b.len() as u64;
+        out.extend_from_slice(&at.to_le_bytes());
+    }
+    for b in &blocks {
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+fn lz4file(n: &str, d: &[u8]) -> Node {
+    Node::File(n.into(), d.to_vec(), 2)
+}
+
+/// The container with its table of contents written after the data, as The Witcher 3's: the data stays where it was, and 0x38 / 0x40 hold
+/// what that packer writes there (the file's length, the sum of the files' sizes).
+fn toc_last(mut image: Vec<u8>) -> Vec<u8> {
+    let size = u64::from_le_bytes(image[16..24].try_into().unwrap()) as usize;
+    let toc = image[0x80..0x80 + size].to_vec();
+    image[0x80..0x80 + size].fill(0);
+    let off = image.len() as u64;
+    image.extend_from_slice(&toc);
+    let len = image.len() as u64;
+    image[8..16].copy_from_slice(&off.to_le_bytes());
+    image[56..64].copy_from_slice(&len.to_le_bytes());
+    image[64..72].copy_from_slice(&123_456u64.to_le_bytes());
+    image
+}
+
+/// A one-package container whose whole tree was given as its `romfs`: the package's root becomes that folder, `exefs` and `romfs` the folders
+/// at those paths under it (None: not indexed).
+fn reroot(image: Vec<u8>, exefs: &[&str], romfs: Option<&[&str]>) -> Vec<u8> {
+    let n = Nup::from_source(Box::new(MemSource(image.clone())), Path::new("g.nup")).unwrap();
+    let top = n.packages[0].romfs;
+    let find = |path: &[&str]| -> u32 {
+        path.iter().fold(top, |d, name| {
+            n.children(d)
+                .iter()
+                .find(|c| c.is_dir && c.name == name.as_bytes())
+                .unwrap()
+                .index as u32
+        })
+    };
+    let (e, r) = (find(exefs), romfs.map_or(NO_DIR, find));
+    resign(image, |toc| {
+        toc[0x30 + 8..0x30 + 12].copy_from_slice(&top.to_le_bytes());
+        toc[0x30 + 12..0x30 + 16].copy_from_slice(&e.to_le_bytes());
+        toc[0x30 + 16..0x30 + 20].copy_from_slice(&r.to_le_bytes());
+    })
+}
+
+fn code(pid: u64) -> Vec<Node> {
+    vec![file("main", b"code"), file("main.npdm", &npdm(pid))]
+}
+
+fn extract(d: &Path, image: Vec<u8>, o: &Options) -> Result<(PathBuf, Extracted)> {
+    let nup = d.join("g.nup");
+    std::fs::write(&nup, image).unwrap();
+    let out = d.join("extract");
+    let x = extract_application(
+        &nup,
+        &out,
+        Some(&{
+            let a = d.join("aoc");
+            move |_: &str| a.clone()
+        }),
+        None,
+        None,
+        None,
+        o,
+    )?;
+    Ok((out, x))
+}
+
+fn said() -> (Options, Arc<std::sync::Mutex<Vec<String>>>) {
+    let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let l = lines.clone();
+    let mut o = opts_with(2);
+    o.say = Some(Arc::new(move |s| l.lock().unwrap().push(s.to_string())));
+    (o, lines)
+}
+
+#[test]
+fn lz4b_files_are_read_block_by_block() {
+    let d = tmp("lz4b");
+    let mut mixed = bytes(5, 4096);
+    mixed.extend_from_slice(&[7u8; 4096 * 3]);
+    mixed.extend_from_slice(b"the tail");
+    let files = vec![lz4file("mixed.bin", &mixed), lz4file("one.bin", b"x")];
+    let image = build(&[base_with(APP, vec![], files)], None);
+    let n = Nup::from_source(Box::new(MemSource(image.clone())), Path::new("g.nup")).unwrap();
+    let i = n.child(n.packages[0].romfs, b"mixed.bin").unwrap();
+    assert!(n.file_extent(i).1 < n.file_size(i), "compressed blocks");
+    assert_eq!(n.read(i).unwrap(), mixed);
+    assert_eq!(n.head(i, 4100).unwrap(), mixed[..4100]);
+    let (out, _) = extract(&d, image.clone(), &opts_with(2)).unwrap();
+    let want = BTreeMap::from([
+        ("mixed.bin".into(), mixed.clone()),
+        ("one.bin".into(), b"x".to_vec()),
+    ]);
+    check_image(&out.join("RomFS.img"), &want);
+    // damaged blocks are refused by name, never a panic: the block size, the count, the first and last offsets, a block's bounds
+    let at = n.file_extent(i).0 as usize;
+    for (off, value) in [(4, 17u32), (8, 1), (12, 1), (16, 0), (24, 16)] {
+        let mut b = image.clone();
+        b[at + off..at + off + 4].copy_from_slice(&value.to_le_bytes());
+        let n = Nup::from_source(Box::new(MemSource(b)), Path::new("g.nup")).unwrap();
+        let e = n.read(i).unwrap_err().to_string();
+        assert!(e.contains("mixed.bin"), "{off}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A container with compressed files is read in place all the same: the image is the full one's without its data, every byte asked for is the one a full image holds, and
+/// only the very container it was written for is read.
+#[test]
+fn a_container_with_compressed_files_is_read_in_place() {
+    use ibuilder_nup::romfs_nup::{self, NupFiles};
+    let d = tmp("direct-compressed");
+    let mut mixed = bytes(5, 4096);
+    mixed.extend_from_slice(&[7u8; 4096 * 100]);
+    mixed.extend_from_slice(b"the tail");
+    let files = |text: &[u8]| {
+        vec![
+            file("a.pak", &bytes(6, 5000)),
+            dir(
+                "b",
+                vec![lz4file("mixed.bin", &mixed), file("none.bin", b"")],
+            ),
+            zfile("runtime.args", text),
+        ]
+    };
+    let nup_path = container(&d, "g.nup", &[base(APP, files(&bytes(8, 3000)))]);
+    let open = |p: &Path| {
+        let src = ibuilder_nup::FileSource::open(p).unwrap();
+        Nup::from_source(Box::new(src), Path::new(p.file_name().unwrap())).unwrap()
+    };
+    let n = open(&nup_path);
+    let romfs = n.packages[0].romfs;
+    let (full, img) = (d.join("full.img"), d.join("RomFS.img"));
+    let sidecar = d.join("RomFS.img.src");
+    let mut o = opts_with(2);
+    ibuilder_nup::extract::pack(&n, romfs, &full, &o).unwrap();
+    o.romfs_source = true;
+    let pack = |n: &Nup, o: &Options| ibuilder_nup::extract::pack(n, romfs, &img, o);
+    assert_eq!(pack(&n, &o).unwrap(), How::Packed);
+    assert_eq!(pack(&n, &o).unwrap(), How::Kept);
+
+    let (full, image) = (std::fs::read(&full).unwrap(), std::fs::read(&img).unwrap());
+    assert_eq!((full.len(), &image[..8]), (image.len(), &b"DMROMFS2"[..]));
+    assert!(romfs_nup::is_sidecar(&sidecar));
+    // an older app says so, instead of reading it for something else
+    let e = ibuilder_nup::romfs_nca::read_sidecar(&sidecar).unwrap_err();
+    assert!(e.to_string().contains("written by a newer build"), "{e}");
+    let (at, stored) = romfs_nup::container_of(&d, &sidecar).unwrap();
+    assert_eq!((at, stored.as_str()), (nup_path.clone(), "g.nup"));
+
+    let x = NupFiles::open(&d, &sidecar).unwrap();
+    let index = ibuilder_nup::romfs_nca::image_index(&img).unwrap();
+    assert_eq!(index.iter().filter(|e| !e.1).count(), 4);
+    let mut end = 0;
+    for (path, _, off, len) in index.iter().filter(|e| !e.1) {
+        assert!(
+            x.covers(*off, *len) && !x.covers(*off, len + 1) || *len == 0,
+            "{path}"
+        );
+        end = end.max(off + len);
+        // whole, then in pieces across the blocks, then past the end of the file
+        for (from, ask) in [
+            (0, *len),
+            (1, 4096),
+            (4090, 9000),
+            (len / 2, 1),
+            (len.saturating_sub(3), 64),
+        ] {
+            if from >= *len {
+                continue;
+            }
+            let mut buf = vec![0xeeu8; ask as usize];
+            let got = x.read_image_at(off + from, &mut buf).unwrap();
+            assert_eq!(got as u64, ask.min(len - from), "{path} {from}+{ask}");
+            let want = (off + from) as usize;
+            assert_eq!(buf[..got], full[want..want + got], "{path} {from}+{ask}");
+        }
+    }
+    assert_eq!(x.image_end(), end);
+    assert!(x.read_image_at(0, &mut [0; 4]).is_err() && x.read_image_at(end, &mut [0; 4]).is_err());
+    assert!(x.trim(0) > 0 && x.trim(0) == 0);
+    // eight readers of the same ten blocks at once: each block is kept once, and a trim lets go of the zstd file too
+    let of = |leaf: &str| index.iter().find(|e| e.0.ends_with(leaf)).unwrap().2;
+    let parts = [(of("mixed.bin"), 10 * 4096), (of("args"), 3000)];
+    for _ in 0..50 {
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    for (off, len) in parts {
+                        let mut buf = vec![0; len];
+                        assert_eq!(x.read_image_at(off, &mut buf).unwrap(), len);
+                        assert_eq!(buf, full[off as usize..off as usize + len]);
+                    }
+                });
+            }
+        });
+        assert_eq!(x.trim(0), 10 * 4096 + 3000);
+    }
+    romfs_nup::fits(&d, &sidecar).unwrap();
+    // what the build writes for it: the image's head and index
+    let index_only = |n: &Nup| ibuilder_nup::game_bytes(n).unwrap() < 4096;
+    assert!(index_only(&n));
+    // the chain's own readers, with no key
+    let no_keys = || Err(ibuilder_nup::Error::Msg("no keys".into()));
+    let (data, what) = ibuilder_nup::image_data::open_in(&d, &img, &no_keys)
+        .unwrap()
+        .unwrap();
+    assert!(what.contains("4 files read in place"), "{what}");
+    let (_, _, off, len) = index.iter().find(|e| e.0.ends_with("args")).unwrap();
+    let mut text = vec![0; *len as usize];
+    assert_eq!(data.read_at(*off, &mut text).unwrap() as u64, *len);
+    assert_eq!(text, bytes(8, 3000));
+
+    // another file at the same path is refused
+    std::fs::rename(&nup_path, d.join("was.nup")).unwrap();
+    container(&d, "g.nup", &[base(APP, files(&bytes(9, 3000)))]);
+    let e = NupFiles::open(&d, &sidecar).err().unwrap().to_string();
+    assert!(e.contains("another file at that path"), "{e}");
+    assert!(romfs_nup::fits(&d, &sidecar).is_err());
+    // and so is a sidecar cut short or whose files overlap
+    let raw = std::fs::read(&sidecar).unwrap();
+    let mut twice = raw.clone();
+    let seg = raw.len() - 24;
+    twice.copy_within(seg - 24..seg, seg);
+    for bad in [&raw[..raw.len() - 1], &twice[..]] {
+        std::fs::write(&sidecar, bad).unwrap();
+        assert!(NupFiles::open(&d, &sidecar).is_err());
+    }
+    // no container path, one too long, a field this version does not know: refused before anything is opened
+    let mut unnamed = raw.clone();
+    unnamed.drain(0x60..0x65);
+    unnamed[0x34] = 0;
+    let mut long = raw[..0x60].to_vec();
+    long[0x34..0x38].copy_from_slice(&5000u32.to_le_bytes());
+    long.extend([b'a'; 5000]);
+    long.extend_from_slice(&raw[0x65..]);
+    let (mut head, mut tail) = (raw.clone(), raw.clone());
+    head[0x5f] = 1;
+    *tail.last_mut().unwrap() = 1;
+    for (bad, why) in [
+        (unnamed, "path is 0 bytes"),
+        (long, "path is 5000 bytes"),
+        (head, "written by a newer build"),
+        (tail, "written by a newer build"),
+    ] {
+        std::fs::write(&sidecar, bad).unwrap();
+        let e = romfs_nup::container_of(&d, &sidecar).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    }
+
+    // zstd frames too large to keep in memory: the data is unpacked as before, and the log says why
+    let big = container(
+        &d,
+        "big.nup",
+        &[base(APP, vec![zfile("big.bin", &vec![1; (16 << 20) + 1])])],
+    );
+    assert_eq!(
+        ibuilder_nup::game_bytes(&open(&big)).unwrap(),
+        (16 << 20) + 1
+    );
+    let (mut o, lines) = said();
+    o.romfs_source = true;
+    assert_eq!(pack(&open(&big), &o).unwrap(), How::Packed);
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS1");
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("stored as zstd frames"))
+    );
+    assert!(!sidecar.exists());
+
+    // a container of raw files only: its descriptor records no identity, but where each file is
+    let raw = |seed: u8, len: usize| vec![base(APP, vec![file("a.pak", &bytes(seed.into(), len))])];
+    let plain = container(&d, "raw.nup", &raw(1, 5000));
+    assert_eq!(pack(&open(&plain), &o).unwrap(), How::Packed);
+    assert!(sidecar.exists() && !romfs_nup::is_sidecar(&sidecar) && index_only(&open(&plain)));
+    romfs_nup::fits(&d, &sidecar).unwrap();
+    container(&d, "raw.nup", &raw(1, 5001));
+    let e = romfs_nup::fits(&d, &sidecar).unwrap_err().to_string();
+    assert!(e.contains("not the container"), "{e}");
+    std::fs::remove_file(&plain).unwrap();
+    assert!(romfs_nup::fits(&d, &sidecar).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_table_of_contents_written_after_the_data_is_read() {
+    let d = tmp("toclast");
+    let image = toc_last(build(&[base(APP, romfs_tree())], None));
+    let (out, _) = extract(&d, image.clone(), &opts_with(2)).unwrap();
+    let mut want = BTreeMap::new();
+    expected_romfs(&romfs_tree(), "", &mut want);
+    check_image(&out.join("RomFS.img"), &want);
+    // a cut copy has no end of its table of contents
+    let p = d.join("cut.nup");
+    std::fs::write(&p, &image[..image.len() - 7]).unwrap();
+    let e = Nup::open(&p).err().unwrap().to_string();
+    assert!(e.contains("table of contents ends at"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_romfs_the_index_leaves_out_is_found_under_program() {
+    let d = tmp("unindexed");
+    let tree = vec![dir(
+        "program",
+        vec![dir(
+            "1",
+            vec![
+                dir("exefs", code(APP | 1)),
+                dir("romfs", vec![file("a.bin", b"abc")]),
+            ],
+        )],
+    )];
+    let image = reroot(
+        build(&[base_with(APP | 1, vec![], tree)], None),
+        &["program", "1", "exefs"],
+        None,
+    );
+    let (out, _) = extract(&d, image, &opts_with(2)).unwrap();
+    check_image(
+        &out.join("RomFS.img"),
+        &BTreeMap::from([("a.bin".into(), b"abc".to_vec())]),
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_control_nacp_beside_exefs_and_romfs_fills_a_meta_block_without_one() {
+    let d = tmp("rootnacp");
+    // an add-on content base of its own: only this NACP says the DLC is the game's
+    let control = nacp(APP, APP + 0x9000);
+    let tree = vec![
+        file("control.nacp", &control),
+        dir("exefs", code(APP)),
+        dir("romfs", vec![file("a.bin", b"abc")]),
+    ];
+    let image = reroot(
+        build(&[base_with(APP, vec![], tree)], None),
+        &["exefs"],
+        Some(&["romfs"]),
+    );
+    let n = Nup::from_source(Box::new(MemSource(image.clone())), Path::new("g.nup")).unwrap();
+    assert_eq!(scan(&n, None).unwrap().aoc_base, APP + 0x9000);
+    let (out, _) = extract(&d, image, &opts_with(2)).unwrap();
+    assert_eq!(std::fs::read(out.join("control.nacp")).unwrap(), control);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn meta_types_one_too_low_are_read_one_type_up() {
+    let d = tmp("shifted");
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    jpeg.extend(bytes(3, 20_000));
+    let control = nacp(APP, APP + 0x1000);
+    let dlc = Pkg {
+        title_id: APP + 0x1001,
+        kind: 2,
+        version: 0,
+        flags: 0,
+        meta: vec![],
+        exefs: None,
+        romfs: Some(vec![file("dlc.bin", b"dlc")]),
+    };
+    // nup PR #20: NPDM 0, NACP 1, icon 2, display version 3
+    let shifted = vec![
+        (1, control.clone()),
+        (2, jpeg.clone()),
+        (3, b"1.0.0".to_vec()),
+    ];
+    let image = build(&[base_with(APP, shifted, small_tree()), dlc], None);
+    let (o, lines) = said();
+    let (out, x) = extract(&d, image, &o).unwrap();
+    assert_eq!(x.dlc, [1]);
+    assert_eq!(std::fs::read(out.join("control.nacp")).unwrap(), control);
+    assert_eq!(std::fs::read(out.join("icon.jpg")).unwrap(), jpeg);
+    assert!(d.join("aoc/1.img").is_file());
+    let lines = lines.lock().unwrap();
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("one too low")).count(),
+        1,
+        "{lines:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_nacp_record_of_another_size_is_left_out() {
+    let d = tmp("badnacp");
+    let meta = vec![(2, b"not a nacp".to_vec()), (3, b"I".to_vec())];
+    let (o, lines) = said();
+    let (out, _) = extract(&d, build(&[base_with(APP, meta, small_tree())], None), &o).unwrap();
+    assert!(!out.join("control.nacp").exists());
+    assert_eq!(std::fs::read(out.join("icon.jpg")).unwrap(), b"I");
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("is not a NACP"))
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_update_without_an_icon_takes_the_base_games() {
+    let d = tmp("baseicon");
+    let image = build(
+        &[
+            base_with(APP, vec![(3, b"BASE-ICON".to_vec())], small_tree()),
+            update(131072, APP, None, vec![(2, nacp(APP, APP + 0x1000))]),
+        ],
+        None,
+    );
+    let (out, x) = extract(&d, image, &opts_with(2)).unwrap();
+    assert_eq!(x.version, 131072);
+    assert_eq!(std::fs::read(out.join("icon.jpg")).unwrap(), b"BASE-ICON");
+    // the NACP stays the package's own
+    assert_eq!(
+        std::fs::read(out.join("control.nacp")).unwrap(),
+        nacp(APP, APP + 0x1000)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `.zs` files that are what their names promise: a zstd frame (stored or compressed by the container) and a skippable frame.
+fn sound_zs() -> Vec<Node> {
+    // the writer shares the extent of equal contents, whatever its codec: three different frames
+    let frame = zstd::bulk::compress(&text(9000), 3).unwrap();
+    let zframe = zstd::bulk::compress(&text(9001), 3).unwrap();
+    let lframe = zstd::bulk::compress(&text(9002), 3).unwrap();
+    let mut skippable = vec![0x5Au8, 0x2A, 0x4D, 0x18, 4, 0, 0, 0];
+    skippable.extend_from_slice(b"note");
+    vec![dir(
+        "Model",
+        vec![
+            file("a.bfres.zs", &frame),
+            zfile("b.bfres.zs", &zframe),
+            lz4file("c.bfres.zs", &lframe),
+            file("d.pack.zs", &skippable),
+            file("empty.zs", &[]),
+            file(".zs", b"no name, no promise"),
+        ],
+    )]
+}
+
+#[test]
+fn a_zs_file_that_is_no_zstd_stream_stops_the_extraction_by_name() {
+    let d = tmp("zs");
+    let (out, _) = extract(&d, build(&[base(APP, sound_zs())], None), &opts_with(2)).unwrap();
+    assert!(out.join("RomFS.img").is_file(), "sound files never trip it");
+    let mut zeros = vec![0u8; 12_288];
+    zeros.extend(bytes(8, 500));
+    let mut tree = sound_zs();
+    tree.push(file("Tex.ZS", &zeros));
+    tree.push(zfile("short.zs", &[0x28, 0xb5, 0x2f]));
+    let d2 = tmp("zs-damaged");
+    let e = extract(&d2, build(&[base(APP, tree)], None), &opts_with(2))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("damaged"), "{e}");
+    assert!(e.contains("Tex.ZS (12,788 bytes, starts 00000000)"), "{e}");
+    assert!(e.contains("short.zs (3 bytes, starts 28b52f)"), "{e}");
+    assert!(!e.contains("bfres") && !e.contains("d.pack"), "{e}");
+    assert!(!d2.join("extract/RomFS.img").exists(), "nothing is packed");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
+/// The id of the Switch 1 game a Switch 2 Edition is of (04xx... -> 01xx...)
+fn switch1(app: u64) -> u64 {
+    app & !(0xFF << 56) | 0x01 << 56
+}
+
+// ---- programs of their own ----------------------------------------------------------------------------------------------------------
+
+/// Super Mario Party Jamboree (program 0, a Switch 1 ID) and Jamboree TV (program 1, a Switch 2 ID), one application by their NACPs.
+const GAME: u64 = 0x0100_9650_1733_8000;
+const TV: u64 = 0x0400_9650_1733_8001;
+
+fn program(pid: u64, kind: u8, version: u32, marker: &str) -> Pkg {
+    Pkg {
+        title_id: pid,
+        kind,
+        version,
+        flags: 0,
+        meta: vec![(2, nacp(GAME, GAME + 0x1000))],
+        exefs: Some(vec![
+            file("main", marker.as_bytes()),
+            file("main.npdm", &npdm(pid)),
+        ]),
+        romfs: Some(vec![file(marker, marker.as_bytes())]),
+    }
+}
+
+/// what the two profiles say: program 0 lists program 1 (`programs`), program 1 names program 0 (`program_of`)
+fn jamboree_keys() -> ProgramKeysFn {
+    Arc::new(|pid| match pid {
+        GAME => ProgramKeys {
+            program_of: None,
+            programs: vec![TV],
+        },
+        TV => ProgramKeys {
+            program_of: Some(GAME),
+            programs: vec![],
+        },
+        _ => ProgramKeys::default(),
+    })
+}
+
+fn one(name: &str) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([(name.to_string(), name.as_bytes().to_vec())])
+}
+
+#[test]
+fn a_profiles_second_program_is_packed_as_a_program_of_its_own() {
+    let d = tmp("own");
+    let nup = container(
+        &d,
+        "g.nup",
+        &[
+            program(GAME, 0, 0, "board"),
+            program(GAME, 1, 65536, "board2"),
+            program(TV, 0, 0, "tv"),
+        ],
+    );
+    let out = d.join("extract");
+    // without the profiles: the highest program, the other's RomFS beside it
+    let x = extract_application(&nup, &out, None, None, None, None, &opts_with(2)).unwrap();
+    assert_eq!(x.program_id, TV);
+    assert!(out.join("romfs_programs/0.img").is_file());
+    // with them: the game starts in program 0, and program 1 goes into the app with its own code and RomFS
+    let mut o = opts_with(2);
+    o.program_keys = Some(jamboree_keys());
+    let x = extract_application(&nup, &out, None, None, None, None, &o).unwrap();
+    assert_eq!((x.program_id, x.version), (GAME, 65536));
+    assert_eq!(std::fs::read(out.join("ExeFS/main")).unwrap(), b"board2");
+    check_image(&out.join("RomFS.img"), &one("board2"));
+    assert_eq!(
+        std::fs::read(out.join("program/1/ExeFS/main")).unwrap(),
+        b"tv"
+    );
+    check_image(&out.join("program/1/RomFS.img"), &one("tv"));
+    assert_eq!(
+        std::fs::read_to_string(out.join("programs.txt")).unwrap(),
+        format!("# index\ttitle_id\n0\t{GAME:016X}\n1\t{TV:016X}\n")
+    );
+    assert!(!out.join("romfs_programs").exists());
+    // the images there are not asked for again
+    o.free_bytes = Some(Arc::new(|_| Some(0)));
+    extract_application(&nup, &out, None, None, None, None, &o).unwrap();
+    // the player's own pick of program 0 packs both too; of program 1, that program alone, program 0's RomFS beside it
+    o.free_bytes = None;
+    extract_application(&nup, &out, None, Some(0), None, None, &o).unwrap();
+    assert!(out.join("program/1/RomFS.img").is_file());
+    let x = extract_application(&nup, &out, None, Some(1), None, None, &o).unwrap();
+    assert_eq!(x.program_id, TV);
+    // program 1 is at its base: program 0's RomFS of no higher version
+    check_image(&out.join("romfs_programs/0.img"), &one("board"));
+    assert!(!out.join("program").exists() && !out.join("programs.txt").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A collection the profiles do not know: programs of one family start in the first, and each is a program of its own.
+#[test]
+fn a_collection_starts_in_its_first_program() {
+    let d = tmp("family");
+    let app: u64 = 0x0100_AAAA_0000_0000;
+    let of = |i: u64, name: &str| Pkg {
+        meta: vec![],
+        ..program(app + i, 0, 0, name)
+    };
+    let nup = container(&d, "g.nup", &[of(2, "two"), of(0, "menu"), of(1, "one")]);
+    let out = d.join("extract");
+    let x = extract_application(&nup, &out, None, None, None, None, &opts_with(2)).unwrap();
+    assert_eq!((x.program_id, x.siblings), (app, vec![app + 1, app + 2]));
+    check_image(&out.join("RomFS.img"), &one("menu"));
+    check_image(&out.join("program/1/RomFS.img"), &one("one"));
+    check_image(&out.join("program/2/RomFS.img"), &one("two"));
+    assert!(!out.join("romfs_programs").exists());
+    assert_eq!(
+        application_icon(&nup).unwrap().title_id,
+        Some(app),
+        "the card is the game the build makes"
+    );
+    // the player's own pick of another one: that program alone
+    let x = extract_application(&nup, &out, None, Some(2), None, None, &opts_with(2)).unwrap();
+    assert_eq!(x.program_id, app + 2);
+    assert!(!out.join("program").exists() && !out.join("romfs_programs").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- the flattened upgrade pack -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_flattened_upgrade_pack_gets_back_its_two_programs() {
+    let d = tmp("upgrade");
+    let pid: u64 = 0x0400_7EF0_0011_E001;
+    let romfs = || {
+        vec![
+            dir(
+                ".nrr",
+                vec![
+                    file("b.nrr", b"NRR0 b"),
+                    file("a.nrr", b"NRR0 a"),
+                    file("notes.txt", b"not an nrr"),
+                ],
+            ),
+            dir("System", vec![file("Version.txt", b"1.9.0")]),
+            dir("Model", vec![file("Tex.bin", &bytes(3, 5000))]),
+        ]
+    };
+    let pkgs = |mark: &str| {
+        vec![
+            Pkg {
+                title_id: pid,
+                kind: 0,
+                version: 0,
+                flags: 0,
+                meta: vec![],
+                exefs: Some(vec![file("main", b"m"), file("main.npdm", &npdm(pid))]),
+                romfs: Some(romfs()),
+            },
+            Pkg {
+                // the add-ons of a Switch 2 Edition keep the Switch 1 game's id
+                title_id: 0x0100_7EF0_0011_F003,
+                kind: 2,
+                version: 0,
+                flags: 0,
+                meta: vec![],
+                exefs: None,
+                romfs: Some(vec![dir("System", vec![file(mark, b"1")])]),
+            },
+        ]
+    };
+    let nup = container(&d, "g.nup", &pkgs("AoCUpgradeVersion.txt"));
+    let out = d.join("extract");
+    let aoc = d.join("aoc");
+    let aoc_of = {
+        let a = aoc.clone();
+        move |_: &str| a.clone()
+    };
+    let mut whole = BTreeMap::new();
+    expected_romfs(&romfs(), "", &mut whole);
+    let stub = BTreeMap::from([
+        (".nrr/a.nrr".to_string(), b"NRR0 a".to_vec()),
+        (".nrr/b.nrr".to_string(), b"NRR0 b".to_vec()),
+    ]);
+    let run =
+        |o: &Options| extract_application(&nup, &out, Some(&aoc_of), None, None, None, o).unwrap();
+    run(&opts_with(2));
+    check_image(&out.join("RomFS.img"), &stub);
+    check_image(&out.join("romfs_programs/0.img"), &whole);
+    assert!(out.join("romfs_programs/0.img.staged").is_file());
+    assert!(aoc.join("3.img").is_file());
+    let sha = |p: &str| {
+        Sha256::digest(std::fs::read(out.join(p)).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let source = |p: &str| {
+        let s = std::fs::read_to_string(out.join(p)).unwrap();
+        s.split("\"source\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    // the first form's output, byte for byte as before the second one was added
+    assert_eq!(
+        [sha("RomFS.img"), sha("romfs_programs/0.img")],
+        [
+            "1a803a4812b5f37398124b21453d6b0f8b58c8e3b0fda439fa7630efce46147c",
+            "71be355bbf7a786dbba44eecb277bcfd5967f3d57350f55fc30fd19e5c7216d6",
+        ]
+    );
+    assert_eq!(
+        std::fs::read(out.join("romfs_programs/0.img.staged")).unwrap(),
+        b"upgrade split\n"
+    );
+    assert_eq!(
+        source("RomFS.img.inputs.json"),
+        "upgrade stub ac19024e40505fcefe9c50ec406e3af6b161bf04e73585263014a7a1c888edac"
+    );
+    // a repeat run keeps both, whatever the free space
+    let (mut o, lines) = said();
+    o.free_bytes = Some(Arc::new(|_| Some(0)));
+    assert_eq!(run(&o).how, How::Kept);
+    let lines = lines.lock().unwrap().clone();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("packing ") || l.contains(".zs files")),
+        "{lines:?}"
+    );
+    // an add-on that is no upgrade pack: one image, and nothing staged is left behind
+    container(&d, "g.nup", &pkgs("Other.txt"));
+    run(&opts_with(2));
+    check_image(&out.join("RomFS.img"), &whole);
+    assert!(!out.join("romfs_programs").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_flattened_upgrade_pack_with_new_tables_keeps_the_whole_image_for_the_shaders() {
+    let d = tmp("upgrade2");
+    let pid: u64 = 0x0400_1510_0B51_4001;
+    let romfs = || {
+        vec![
+            dir(
+                "System",
+                vec![
+                    file("RegionLangMask.txt", b"mask"),
+                    dir("AddressTable", vec![file("old.bin", b"old")]),
+                ],
+            ),
+            dir("Effect", vec![file("e.bin", &bytes(5, 5000))]),
+        ]
+    };
+    let upgrade = |mark: &str, table: &str, name: &str| {
+        vec![dir(
+            "System",
+            vec![file(mark, b"1"), dir(table, vec![file(name, b"new")])],
+        )]
+    };
+    let pkgs = |dlc: Vec<Node>| {
+        vec![
+            Pkg {
+                title_id: pid,
+                kind: 0,
+                version: 0,
+                flags: 0,
+                meta: vec![],
+                exefs: Some(vec![file("main", b"m"), file("main.npdm", &npdm(pid))]),
+                romfs: Some(romfs()),
+            },
+            Pkg {
+                title_id: 0x0100_1510_0B51_5001,
+                kind: 2,
+                version: 0,
+                flags: 0,
+                meta: vec![],
+                exefs: None,
+                romfs: Some(dlc),
+            },
+        ]
+    };
+    let nup = d.join("g.nup");
+    let out = d.join("extract");
+    let aoc = d.join("aoc");
+    let aoc_of = {
+        let a = aoc.clone();
+        move |_: &str| a.clone()
+    };
+    let run =
+        |o: &Options| extract_application(&nup, &out, Some(&aoc_of), None, None, None, o).unwrap();
+    let mut whole = BTreeMap::new();
+    expected_romfs(&romfs(), "", &mut whole);
+    let stub = BTreeMap::from([("System/RegionLangMask.txt".to_string(), b"mask".to_vec())]);
+    let mark = out.join("romfs_programs/0.img.staged");
+    // a mark left by an earlier build goes: the shader split reads program 0's image
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    std::fs::write(&mark, b"upgrade split\n").unwrap();
+    for (table, name) in [("AddressTable", "new.bin"), ("HeapSize", "h.bin")] {
+        container(
+            &d,
+            "g.nup",
+            &pkgs(upgrade("AocUpgradeVersion.txt", table, name)),
+        );
+        run(&opts_with(2));
+        check_image(&out.join("RomFS.img"), &stub);
+        check_image(&out.join("romfs_programs/0.img"), &whole);
+        assert!(!mark.exists(), "{table}: program 0's image must be read");
+        assert!(aoc.join("1.img").exists() || aoc.read_dir().unwrap().count() > 0);
+    }
+    // a repeat run keeps both, whatever the free space
+    let (mut o, lines) = said();
+    o.free_bytes = Some(Arc::new(|_| Some(0)));
+    assert_eq!(run(&o).how, How::Kept);
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("packing "))
+    );
+    // no upgrade pack: no marker file, a table the game already has, or the first form's spelling of the marker
+    for (version, table, name) in [
+        ("Other.txt", "AddressTable", "new.bin"),
+        ("AocUpgradeVersion.txt", "AddressTable", "old.bin"),
+        ("AoCUpgradeVersion.txt", "AddressTable", "new.bin"),
+    ] {
+        container(&d, "g.nup", &pkgs(upgrade(version, table, name)));
+        run(&opts_with(2));
+        check_image(&out.join("RomFS.img"), &whole);
+        assert!(!out.join("romfs_programs").exists(), "{version} {name}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

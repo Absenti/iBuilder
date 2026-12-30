@@ -11,7 +11,6 @@ final class GamesFolder: ObservableObject {
     static let shared = GamesFolder()
 
     @Published private(set) var files: [URL] = []
-    private(set) var lastScan = "jamais"
     /// Paused while a game is actively playing so the 2 s timer does not wake the CPU mid-frame.
     var pollingPaused = false
 
@@ -27,12 +26,20 @@ final class GamesFolder: ObservableObject {
     @Published private(set) var preparingFailure: String?
     /// A file made usable but that is not a whole game on its own (a bare `.ncz` wrapped into a `.nsz`): the name of the made file.
     @Published private(set) var preparingNotice: String?
+    /// Where the other files of the archives unpacked went, or why an archive stayed: one sentence a line, until dismissed.
+    @Published private(set) var othersNotice: String?
     /// "name|folder" of what was already looked at: a file is handled once per state of the folder, a failure is not retried in a
     /// loop, but it is once the folder changes (the volume that was missing has arrived).
     private var looked: Set<String> = []
     /// "name|size|mtime" of cancelled sources: a cancel is not undone by the next scan, while a source that itself
     /// changes is tried again.
     private var skippedSources: Set<String> = []
+    /// "name|size|mtime" of the archives whose game came out but not all of their other files: they stay, and are not unpacked again.  On the disk (`keptKey`):
+    /// `looked` is gone with the app, and the next launch would make `Game (2).nsp`.
+    private static let keptKey = "games.keptArchives"
+    private var keptArchives = Set(UserDefaults.standard.stringArray(forKey: keptKey) ?? []) {
+        didSet { UserDefaults.standard.set(Array(keptArchives), forKey: Self.keptKey) }
+    }
     /// Snapshot of loose-NCA folder entries taken right before running `importNormalize`, so we only delete
     /// the folder if its exact files/sizes/mtimes are still unchanged after packing.
     private var runningDirSnapshot: [String: (Int64, TimeInterval)]?
@@ -40,6 +47,10 @@ final class GamesFolder: ObservableObject {
     private var lastFolder = ""
     /// A preparation runs (the banner only shows once it reports progress: a file that needs nothing does not flash it).
     private var running: String?
+    /// Resolved path of the file currently being normalized (set before the first progress callback so deletes can see it immediately).
+    @Published private(set) var runningPath: String?
+    /// Detached normalization task, awaited by `cancelPreparingAndWait(forPath:)`.
+    private var prepareTask: Task<Void, Never>?
     /// Source fingerprint ("name|size|mtime") of the currently running item.
     private var runningSourceKey: String?
     /// Read by the core between blocks: 1 stops the preparation that runs.
@@ -212,7 +223,6 @@ final class GamesFolder: ObservableObject {
                 if self.files != snapshot.nextFiles {
                     self.files = snapshot.nextFiles
                 }
-                self.lastScan = Self.formatter.string(from: Date())
                 self.prepareNext(snapshot)
             }
         }
@@ -266,9 +276,16 @@ final class GamesFolder: ObservableObject {
             }
             // those still there are inputs: not converted again below
         }
-        guard running == nil, folder == lastFolder, Date().timeIntervalSince(snapshot.newestDate) > 10 else { return }
+        // a date in the future is no write under way: a dump copied from a machine whose clock was ahead would stop every preparation
+        guard running == nil, folder == lastFolder, abs(snapshot.newestDate.timeIntervalSinceNow) > 10 else { return }
+        // a kept archive is forgotten once no file of its name is there: the same one put back later is unpacked
+        let there = keptArchives.filter { key in
+            let name = key.split(separator: "|", omittingEmptySubsequences: false).dropLast(2).joined(separator: "|")
+            return FileManager.default.fileExists(atPath: url.appendingPathComponent(name).path)
+        }
+        if there.count != keptArchives.count { keptArchives = there }
         let state = folder.hashValue
-        let open = snapshot.candidates.filter { !looked.contains("\($0.name)|\(state)") && !skippedSources.contains($0.sourceKey) }
+        let open = snapshot.candidates.filter { !looked.contains("\($0.name)|\(state)") && !skippedSources.contains($0.sourceKey) && !keptArchives.contains($0.sourceKey) }
         guard !open.isEmpty else { return }
         let inputs = buildInputs()   // a file a build reads (or will read again when resumed) waits
         guard let candidate = open.first(where: { !Self.isInput([$0.url.path], inputs) }) else { return }
@@ -282,12 +299,14 @@ final class GamesFolder: ObservableObject {
         cancelFlag = flag
         let flagBits = Int(bitPattern: flag)
         let path = candidate.url.path
-        Task.detached(priority: .utility) {
+        runningPath = candidate.url.resolvingSymlinksInPath().standardizedFileURL.path
+        let task = Task.detached(priority: .utility) {
             let result = Engine.importNormalize(path: path, cancel: UnsafeMutablePointer<Int32>(bitPattern: flagBits)) { f in
                 Task { @MainActor in GamesFolder.shared.progressed(name, f) }
             }
             await MainActor.run { GamesFolder.shared.prepared(name, result) }
         }
+        prepareTask = task
     }
 
     /// Moves regular `.xcz` files dropped in `Documents/` or `Documents/imports/` into `Documents/games/`
@@ -324,6 +343,21 @@ final class GamesFolder: ObservableObject {
         if let cancelFlag { hc_atomic_store_i32(cancelFlag, 1) }
     }
 
+    /// True while `Engine.importNormalize` is running for the file at `path`
+    /// (checks `runningPath`, not just `preparing`, which stays nil until the first progress callback).
+    func isPreparing(path: String) -> Bool {
+        guard let runningPath else { return false }
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        return target == runningPath
+    }
+
+    /// Cancels normalization of `path` (if currently running) and waits until `importNormalize` and `prepared(...)` finish.
+    func cancelPreparingAndWait(forPath path: String) async {
+        guard isPreparing(path: path), let task = prepareTask else { return }
+        cancelPreparing()
+        await task.value
+    }
+
     nonisolated private static func directorySnapshot(_ dir: URL) -> [String: (Int64, TimeInterval)] {
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
@@ -341,7 +375,7 @@ final class GamesFolder: ObservableObject {
         let fm = FileManager.default
         var out = session ?? []
         // the notes of a killed or paused build name its file even when gameapp.config was written again without it (a re-assembly)
-        for note in [ResumeBuild.killedURL, ResumeBuild.continueRunURL, Engine.documents.appendingPathComponent("gameapp.continue")] {
+        for note in [ResumeBuild.killedURL] + ResumeBuild.continueURLs {
             guard let text = try? String(contentsOf: note, encoding: .utf8) else { continue }
             for line in text.split(whereSeparator: \.isNewline) where line.hasPrefix("game=") {
                 let name = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
@@ -376,6 +410,9 @@ final class GamesFolder: ObservableObject {
         return path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path
     }
 
+    /// The file `relative` noted.
+    private func noted(_ path: String) -> URL { path.hasPrefix("/") ? URL(fileURLWithPath: path) : url.appendingPathComponent(path) }
+
     /// Notes `sources` for later; what is outside the games folder is not ours to remove.
     private func hold(_ sources: [String], dirSnap: [String: (Int64, TimeInterval)]?, made: [String], target: String?) {
         let root = url.resolvingSymlinksInPath().standardizedFileURL.path + "/"
@@ -394,18 +431,24 @@ final class GamesFolder: ObservableObject {
     /// The build is over: its converted sources go, unless another file took the name meanwhile.
     private func removeHeld(_ h: Held) {
         // the converted file was deleted meanwhile (taken for a duplicate): the original is the only copy left
-        let missing = (h.made ?? []).contains { !FileManager.default.fileExists(atPath: $0.hasPrefix("/") ? $0 : url.appendingPathComponent($0).path) }
+        let missing = (h.made ?? []).contains { !FileManager.default.fileExists(atPath: noted($0).path) }
         guard !missing else { return }
         let same = h.files.filter { f in
             guard let v = try? url.appendingPathComponent(f.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return false }
             return f.isFolder || (Int64(v.fileSize ?? 0) == f.size && v.contentModificationDate?.timeIntervalSince1970 == f.date)
         }
         removeSources(same.map { url.appendingPathComponent($0.path).path }, dirSnap: h.folder.map { $0.mapValues { ($0.size, $0.date) } })
-        if let target = h.target { for f in same { replaced(url.appendingPathComponent(f.path).path, by: target) } }
+        if let target = h.target {
+            for f in same { replaced(url.appendingPathComponent(f.path).path, by: noted(h.made?.first ?? target)) }
+        }
     }
 
-    private func replaced(_ source: String, by target: String) {
-        onReplaced?((source as NSString).lastPathComponent, target, !FileManager.default.fileExists(atPath: source))
+    private func replaced(_ source: String, by target: URL) {
+        let old = (source as NSString).lastPathComponent
+        let gone = !FileManager.default.fileExists(atPath: source)
+        // a built game's notes name the files it was given: the same one under its new name is no update and no DLC to add
+        if gone { UpdateSelectionLogic.repointBuiltStamps(in: Engine.gamesDir, from: old, to: target) }
+        onReplaced?(old, target.lastPathComponent, gone)
     }
 
     /// Only what is inside the games folder; a folder only while it holds what was converted.
@@ -441,6 +484,8 @@ final class GamesFolder: ObservableObject {
         let dirSnap = runningDirSnapshot
         preparing = nil
         running = nil
+        runningPath = nil
+        prepareTask = nil
         runningSourceKey = nil
         runningDirSnapshot = nil
         cancelFlag?.deallocate()
@@ -452,32 +497,44 @@ final class GamesFolder: ObservableObject {
             break   // usable as it is
         case .success(let out):
             let made = out.made.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
-            if out.made.count == 1 {
-                let target = URL(fileURLWithPath: out.made[0])
-                for source in out.sources {
-                    Self.repointDLCLists(from: URL(fileURLWithPath: source), to: target)
+            if let why = out.kept {
+                // the archive still holds the only copy of some of its files: it stays as it is
+                if let srcKey { keptArchives.insert(srcKey) }
+                tellOthers(String(localized: "Le jeu est sorti de \(name), mais pas tous ses autres fichiers : l'archive est gardée dans games. (\(why))"))
+            } else {
+                if out.made.count == 1 {
+                    let target = URL(fileURLWithPath: out.made[0])
+                    for source in out.sources {
+                        Self.repointDLCLists(from: URL(fileURLWithPath: source), to: target)
+                    }
+                }
+                // a held archive whose file was converted in its turn (unpacked, then recut) now stands on the new one
+                let gone = Set(out.sources.map(relative))
+                for i in heldSources.indices where !gone.isDisjoint(with: heldSources[i].made ?? []) {
+                    heldSources[i].made = (heldSources[i].made ?? []).filter { !gone.contains($0) } + out.made.map(relative)
+                    if heldSources[i].target != nil { heldSources[i].target = out.made.count == 1 ? made : nil }
+                }
+                if Self.isInput(out.sources, buildInputs()) {
+                    hold(out.sources, dirSnap: dirSnap, made: out.made, target: out.made.count == 1 ? made : nil)
+                } else {
+                    removeSources(out.sources, dirSnap: dirSnap)
+                }
+                // after the removal: a paused build's place in the queue takes the new name only when the old file is gone
+                if out.made.count == 1 { for source in out.sources { replaced(source, by: URL(fileURLWithPath: out.made[0])) } }
+                if let others = out.others {
+                    let folder = (others as NSString).lastPathComponent
+                    tellOthers(String(localized: "Les autres fichiers de \(name) sont rangés dans « Autres fichiers/\(folder) » (app Fichiers)."))
                 }
             }
-            // a held archive whose file was converted in its turn (unpacked, then recut) now stands on the new one
-            let gone = Set(out.sources.map(relative))
-            for i in heldSources.indices where !gone.isDisjoint(with: heldSources[i].made ?? []) {
-                heldSources[i].made = (heldSources[i].made ?? []).filter { !gone.contains($0) } + out.made.map(relative)
-                if heldSources[i].target != nil { heldSources[i].target = out.made.count == 1 ? made : nil }
-            }
-            if Self.isInput(out.sources, buildInputs()) {
-                hold(out.sources, dirSnap: dirSnap, made: out.made, target: out.made.count == 1 ? made : nil)
-            } else {
-                removeSources(out.sources, dirSnap: dirSnap)
-            }
-            // after the removal: a paused build's place in the queue takes the new name only when the old file is gone
-            if out.made.count == 1 { for source in out.sources { replaced(source, by: made) } }
             preparingFailure = nil
             // a bare .ncz is one NCA: wrapped, it has no CNMT / other NCAs, so it cannot be built or played by itself
             if (name as NSString).pathExtension.lowercased() == "ncz" {
                 preparingNotice = made
             }
-            PickerLog.shared.add("import préparé : \(name) -> \(made) (source retirée)")
-            RunJournal.app("import préparé : \(name) -> \(made)")
+            let after = out.kept.map { "archive gardée : \($0)" } ?? "source retirée"
+            PickerLog.shared.add("import préparé : \(name) -> \(made) (\(after))")
+            let others = out.others.map { ", autres fichiers : \(($0 as NSString).lastPathComponent)" } ?? ""
+            RunJournal.app("import préparé : \(name) -> \(made)\(others)" + (out.kept.map { " (archive gardée : \($0))" } ?? ""))
             scan()
         case .failure(.cancelled):
             if let srcKey { skippedSources.insert(srcKey) }
@@ -493,6 +550,11 @@ final class GamesFolder: ObservableObject {
 
     func clearPreparingFailure() { preparingFailure = nil }
     func clearPreparingNotice() { preparingNotice = nil }
+    func clearOthersNotice() { othersNotice = nil }
+
+    private func tellOthers(_ sentence: String) {
+        othersNotice = [othersNotice, sentence].compactMap { $0 }.joined(separator: "\n")
+    }
 
     /// A DLC attached by hand is named by its path in `<TITLE ID>/dlc.list`: the made file takes the place of the one it replaces.
     private static func repointDLCLists(from old: URL, to new: URL) {
@@ -508,13 +570,6 @@ final class GamesFolder: ObservableObject {
             }
             DLCStore.remove(id, stored: oldStored)
         }
-    }
-
-    /// A file in this folder is ours: `startAccessingSecurityScopedResource` is not needed and would
-    /// return false.  A plain URL is enough for the chain.
-    static func isInGames(_ url: URL) -> Bool {
-        url.resolvingSymlinksInPath().standardizedFileURL.path
-            .hasPrefix(Engine.gamesRootDir.resolvingSymlinksInPath().standardizedFileURL.path + "/")
     }
 
     /// The Files app opens the folder itself; the path is percent-encoded (spaces, accents).
@@ -548,12 +603,6 @@ final class GamesFolder: ObservableObject {
             }
         }
     }
-
-    private static let formatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f
-    }()
 }
 
 /// The copies iOS leaves behind: `Documents/Inbox/` (a share that was copied), our own
@@ -638,6 +687,13 @@ enum TemporaryImportCleanup {
             PickerLog.shared.add("adoption impossible : \(error.localizedDescription)")
             return nil
         }
+    }
+
+    /// An adopted copy nobody wants: it goes, with the folder made for it.
+    static func discard(_ adopted: URL) {
+        let box = adopted.deletingLastPathComponent()
+        guard box.deletingLastPathComponent().standardizedFileURL == tmpRoot.standardizedFileURL else { return }
+        try? FileManager.default.removeItem(at: box)
     }
 
     /// The archive stays (DirectArchive reads the RomFS out of it while the game runs): a rename into

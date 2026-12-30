@@ -1,8 +1,6 @@
-//! The environment the engine's host reads (`getenv("DM_SAVE")`, `DM_NVN_SHMAP`, ...). The Python chain mutated `os.environ`; here every
-//! read and write goes through `Env`, so the chain is testable and thread-safe, and the process environment is touched exactly once, by
-//! `ProcessEnv::commit()` right before the boot (the host is C code in this process and only sees the real environment).
-//! `std::env::set_var` is `unsafe` in edition 2024 (it races with `getenv` on other threads); `commit` runs where the app is not
-//! multi-threaded in the host's sense -- before the guest starts -- and is the one place that does it (`sys::setenv`).
+//! The environment the engine's host reads (`getenv("DM_SAVE")`, `DM_NVN_SHMAP`, ...). Every read and write goes through `Env`, so the
+//! chain is testable and thread-safe; the process environment is touched once, by `ProcessEnv::commit()` right before the boot:
+//! `std::env::set_var` races with `getenv` on other threads, and the guest has not started yet (`sys::setenv`).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -13,7 +11,6 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildConfig {
     pub romfs_source: bool,
-    pub build_gentle: bool,
     pub build_gentle_live: bool,
     pub adaptive_thermal: bool,
     pub fast_boot: String,
@@ -27,13 +24,12 @@ pub struct BuildConfig {
 }
 
 impl BuildConfig {
-    /// Returns the typed value for one of the 12 Rust-internal `IBUILDER_*` keys, or `None`
+    /// Returns the typed value for one of the 11 Rust-internal `IBUILDER_*` keys, or `None`
     /// when that key is explicitly unset (e.g. `romfs_source = false` or `air_emit = None`).
     pub fn get(&self, name: &str) -> Option<String> {
         let bit = |b: bool| Some(if b { "1" } else { "0" }.to_string());
         match name {
             "IBUILDER_ROMFS_SOURCE" => self.romfs_source.then(|| "1".to_string()),
-            "IBUILDER_BUILD_GENTLE" => bit(self.build_gentle),
             "IBUILDER_BUILD_GENTLE_LIVE" => bit(self.build_gentle_live),
             "IBUILDER_ADAPTIVE_THERMAL" => bit(self.adaptive_thermal),
             "IBUILDER_FAST_BOOT" => Some(self.fast_boot.clone()),
@@ -52,7 +48,6 @@ impl BuildConfig {
         matches!(
             name,
             "IBUILDER_ROMFS_SOURCE"
-                | "IBUILDER_BUILD_GENTLE"
                 | "IBUILDER_BUILD_GENTLE_LIVE"
                 | "IBUILDER_ADAPTIVE_THERMAL"
                 | "IBUILDER_FAST_BOOT"
@@ -103,6 +98,12 @@ pub fn rust_option(name: &str) -> Option<String> {
         return cfg.get(name);
     }
     std::env::var(name).ok()
+}
+
+/// An `IBUILDER_*` option of a run: its environment, else the process's ([`rust_option`]). The app's [`ProcessEnv`] answers for both; the command line's environment is a
+/// map of its own, which holds none of what the process was given.
+pub fn run_option(env: &dyn Env, name: &str) -> Option<String> {
+    env.get(name).or_else(|| rust_option(name))
 }
 
 pub trait Env: Send + Sync {
@@ -212,15 +213,6 @@ impl ProcessEnv {
     pub fn new() -> ProcessEnv {
         ProcessEnv::default()
     }
-    /// What the chain changed so far (`None` = removed).
-    pub fn changes(&self) -> Vec<(String, Option<String>)> {
-        self.overlay
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    }
     /// Apply the overlay to the process environment (what `os.environ[...] = ...` did immediately). Call before the guest boots.
     /// Rust-internal `BuildConfig` keys (`IBUILDER_*`) are never committed to POSIX `environ`.
     pub fn commit(&self) {
@@ -325,7 +317,6 @@ mod tests {
     fn build_config_supplies_rust_options_without_mutating_posix_environ() {
         let cfg = BuildConfig {
             romfs_source: true,
-            build_gentle: true,
             build_gentle_live: true,
             adaptive_thermal: true,
             fast_boot: "seen".into(),
@@ -340,7 +331,7 @@ mod tests {
         set_build_config(cfg);
         let e = ProcessEnv::new();
         assert_eq!(e.get("IBUILDER_ROMFS_SOURCE").as_deref(), Some("1"));
-        assert_eq!(e.get("IBUILDER_BUILD_GENTLE").as_deref(), Some("1"));
+        assert_eq!(e.get("IBUILDER_BUILD_GENTLE_LIVE").as_deref(), Some("1"));
         assert_eq!(e.get("IBUILDER_FAST_BOOT").as_deref(), Some("seen"));
         assert_eq!(e.get("IBUILDER_SHADER_CARVE").as_deref(), Some("fallback"));
         assert_eq!(e.get("IBUILDER_LIB_DEDUP").as_deref(), Some("0"));

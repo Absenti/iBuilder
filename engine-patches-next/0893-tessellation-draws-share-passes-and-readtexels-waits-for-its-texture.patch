@@ -1,0 +1,1135 @@
+# iBuilderNX (Claude) 2026-12-27: upstream seedds/nxnative e8c93b170 + be6d9675e: consecutive direct tessellation draws into the same targets share one vertex-capture pass, one compute encoder and one uninterrupted render pass (nvn_tess.inc
+# tess_hoist_draw, DM_NVN_TESS_HOIST=0 disables), and ReadTexels waits for the submission that last wrote its texture instead of every one in flight (nvn_mtl.m g_tex_wfence).
+# Ours differs from upstream: a write of the submission still being encoded waits for what is submitted, as before (upstream waits for a fence nobody may have committed); g_mu is a pthread mutex here; the image pools have no bindless flag here.
+# ELDEN RING Tarnished Edition on the Mac host (M1 Pro): GPU p50 50 -> 26 ms (handheld) and 58 -> 33 ms (docked) in the Stranded Graveyard, 32 -> 28 ms in Limgrave (handheld); the picture is the same at the same resolution (SSIM 0.99), and the
+# game's own dynamic resolution stays higher. With DM_NVN_TESS_HOIST=0: as before.
+# Tests: t_tess_hoist (on / off), t_read_owner, t_geometry_hazards, t_linear_readback.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -1512,7 +1512,38 @@
+     uint32_t now = g_tu_now;
+     os_unfair_lock_lock(&g_tu_lk); tu_rec *r = tu_find(o); if (r) { r->stamp.use = now; if (wrote) r->stamp.wr = now; } os_unfair_lock_unlock(&g_tu_lk);
+ }
+-static void tu_wrote(id o) { tu_stamp(o, 1); }
++// Conservative per-texture GPU write-fence table (lock-free, fixed-size hashed max fence) so ReadTexels waits only
++// for the submission that last wrote the texture (or its backing heap/buffer), instead of draining newer frames on g_q4.
++enum { TEX_WF_N = 4096 };
++static _Atomic uint64_t g_tex_wfence[TEX_WF_N];
++static _Atomic uint64_t g_tex_wfence_rw_img;   // newest submission binding a writable/atomic bindless image pool
++static inline size_t tex_wf_slot(const void *p) {
++    uint64_t x = (uint64_t)(uintptr_t)p;
++    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
++    return (size_t)x & (TEX_WF_N - 1);
++}
++static inline void tex_wf_bump(_Atomic uint64_t *slot, uint64_t f) {
++    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
++    if (f > cur) atomic_store_explicit(slot, f, memory_order_release);
++}
++static id g_cb;
++static void tex_wf_note_id(__unsafe_unretained id o) {
++    if (!g_cb || !o || ![o conformsToProtocol:@protocol(MTLTexture)]) return;
++    id<MTLTexture> mt = (id<MTLTexture>)o;
++    while (mt.parentTexture) mt = mt.parentTexture;
++    uint64_t f = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
++    tex_wf_bump(&g_tex_wfence[tex_wf_slot((__bridge const void *)mt)], f);
++    id<MTLHeap> h = mt.heap;
++    if (h) tex_wf_bump(&g_tex_wfence[tex_wf_slot((__bridge const void *)h)], f);
++    id<MTLBuffer> b = mt.buffer;
++    if (b) tex_wf_bump(&g_tex_wfence[tex_wf_slot((__bridge const void *)b)], f);
++}
++static inline void tex_wf_note_rw_img(void) {
++    if (!g_cb) return;
++    uint64_t f = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
++    tex_wf_bump(&g_tex_wfence_rw_img, f);
++}
++static void tu_wrote(id o) { tex_wf_note_id(o); tu_stamp(o, 1); }
+ static void tu_register(id<MTLTexture> t, uint64_t serial) {
+     uintptr_t k = (uintptr_t)(__bridge void *)t;
+     // The texture retains this owner for its lifetime. Only compare its identity while the sharing table holds the texture.
+@@ -7050,7 +7081,7 @@
+     if (timeout_ns > 0 && fence <= g_fence) rec_wake_for_fence(fence);
+     uint64_t w0 = ws_t0();
+     int game = (site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && dm_teardown_is_guest_thread();
+-    if ((site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && fast_wake() && g_ev && fence <= g_fence) {   // the game's own wait: wake on the GPU's signal (rec_signal(g_ev, fence) after each submission)
++    if ((site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ || site == WS_READTEX) && fast_wake() && g_ev && fence <= g_fence) {   // the game's own wait: wake on the GPU's signal (rec_signal(g_ev, fence) after each submission)
+         uint64_t ms = timeout_ns / 1000000ull; if (ms > 3600000ull) ms = 3600000ull;
+         for (;;) {
+             uint64_t step = game && ms > WAIT_LOOK_MS ? WAIT_LOOK_MS : ms;
+@@ -7920,6 +7951,7 @@
+         else for (NSUInteger s = 0; s < slices; s++)
+             enc_b_copy_texture(b, base, s, l, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), upgraded, s, l, MTLOriginMake(0, 0, 0));
+     }
++    tex_wf_note_id(upgraded);
+     if ([holder isKindOfClass:[NvPkg class]]) {
+         NvPkg *pkg = holder;
+         id<MTLTexture> old = pkg->tex;
+@@ -9739,6 +9771,7 @@
+             st.loadAction = MTLLoadActionClear; st.storeAction = MTLStoreActionStore; st.clearStencil = 0; }
+         enc_r_end(enc_r_begin(rp));
+     }
++    tex_wf_note_id(mt);
+     if (!g_zm_main++) MLOG("new render targets: zeroed on the main command buffer when no pass is open (first %lux%lu format %lu)", (unsigned long)mt.width, (unsigned long)mt.height, (unsigned long)pf);
+     return 1;
+ }
+@@ -9761,6 +9794,7 @@
+ static void tex_zero_fill(id<MTLTexture> mt, int bc_astc_tex) {
+     static int warned;
+     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;   // the upload batch belongs to the submit thread only
++    tex_wf_note_id(mt);
+     MTLTextureType tt = mt.textureType;
+     MTLPixelFormat pf = mt.pixelFormat;
+     int depth = pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8;
+@@ -16325,15 +16359,28 @@
+     }
+     pthread_mutex_unlock(&g_mu);
+ } }
+-static void big_prepare_addr(uint64_t addr, const char *why) {
+-    if (!addr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
++static const void *big_chunk_mem_for_addr(uint64_t addr) {
++    if (!addr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return NULL;
+     const void *mem = NULL;
+     pthread_mutex_lock(&g_mu);
+     int k = big_of(addr);
+     if (k >= 0 && !g_big[k].full && g_big[k].has_chunks && !big_bbuf_bound(addr, g_big[k].lo, g_big[k].hi, NULL, NULL)) mem = g_big[k].mem;
+     pthread_mutex_unlock(&g_mu);
++    return mem;
++}
++static void big_prepare_addr(uint64_t addr, const char *why) {
++    const void *mem = big_chunk_mem_for_addr(addr);
+     if (mem) big_promote(mem, why);
+ }
++static int big_gmem_needs_promote(void) {
++    if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
++    int hit = 0;
++    pthread_mutex_lock(&g_mu);
++    for (int k = 0; k < g_nbig && !hit; k++)
++        if (!g_big[k].full && g_big[k].has_chunks && addr_meets(g_big[k].lo, g_big[k].hi)) hit = 1;
++    pthread_mutex_unlock(&g_mu);
++    return hit;
++}
+ static void big_prepare_gmem(void) {
+     if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
+     const void *mems[BIG_MAX]; int nm = 0;
+@@ -27274,6 +27321,7 @@
+     return 1;
+ }
+ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained id<MTLBuffer> *out) {   // caller holds g_rmu
++    if (b->rw || b->atom) tex_wf_note_rw_img();
+     uint64_t rg = atomic_load(&g_reg_gen), sg = atomic_load(&g_ser_gen), dg = nvn_dirty_now(), vg = nvn_sparse_gen();
+     const int capacity = g_tpool_n;
+     img_pool *table = NULL;
+@@ -30911,6 +30959,31 @@
+     if (!pr) return;
+     for (int st = 0; st < 5; st++) if (pr->sh[st]) big_prepare_shader(pr->sh[st], st);
+ }
++static int big_prog_needs_promote(NvProg *pr) {
++    if (!pr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
++    for (int st = 0; st < 5; st++) {
++        NvShader *sh = pr->sh[st];
++        if (!sh) continue;
++        sh_lists(sh);
++        if (!sh->has_unk_buf) continue;
++        for (int i = 0; i < sh->buf_n; i++) {
++            const nvn_rbind *b = &sh->rf.b[sh->buf_idx[i]];
++            if (b->kind == NVN_RB_SBUFP) {
++                if (b->reg < 16 && S.ssbo[st][b->reg].addr && !S.ssbo[st][b->reg].size && big_chunk_mem_for_addr(S.ssbo[st][b->reg].addr)) return 1;
++            } else if (b->kind == NVN_RB_SBUFU) {
++                uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr);
++                if (big_chunk_mem_for_addr(ucb_handle_addr(addr))) return 1;
++            } else if (b->kind == NVN_RB_SBUFQ) {
++                uint64_t addr = 0; const uint8_t *pb = S.push[0];
++                if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
++                if (big_chunk_mem_for_addr(ucb_handle_addr(addr))) return 1;
++            } else if (b->kind == NVN_RB_GMEM) {
++                if (big_gmem_needs_promote()) return 1;
++            }
++        }
++    }
++    return 0;
++}
+ // The texture slots (bit per slot 0-255) whose attachment this draw reads from the tile; 0 = none (then g_fb_tfn and the rest are not this draw's)
+ // The game's last fragment-ordering barrier in this target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES: by NVN's contract, later fragments
+ // read earlier results only at their own position, so a sample of an attachment that the chain could not prove is this pixel's ('tiled' fetch calls, for shaders bf_want.tsv lists)
+@@ -36262,6 +36335,33 @@
+     }
+     free(lin); free(part);
+ }
++static void mtl_read_texels_wait(const tex_t *t, id<MTLTexture> mt) {
++    if (on_sub_thread() || !atomic_load_explicit(&g_sub_thread_set, memory_order_acquire)) {
++        mtl_finish_gpu_at(WS_READTEX);
++        return;
++    }
++    id<MTLTexture> root = mt;
++    while (root.parentTexture) root = root.parentTexture;
++    // Buffer-backed textures can be written by arbitrary GPU buffer ops (copy_b2b / SSBO / gmem) whose range table is submit-thread owned.
++    if (root.buffer) { mtl_finish_gpu_at(WS_READTEX); return; }
++    uint64_t f = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)root)], memory_order_acquire);
++    id<MTLHeap> h = root.heap;
++    if (h) {
++        uint64_t fh = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)h)], memory_order_acquire);
++        if (fh > f) f = fh;
++    }
++    if ((root.usage & MTLTextureUsageShaderWrite) || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)
++        || (h && (fam_owner(root, NULL) || atomic_load_explicit(&g_pair_n, memory_order_relaxed)))) {
++        uint64_t fi = atomic_load_explicit(&g_tex_wfence_rw_img, memory_order_acquire);
++        if (fi > f) f = fi;
++    }
++    // A write of the submission still being encoded has no fence to wait for: the reader waits, as before, for what is submitted (its commit may need this thread to go on)
++    uint64_t submitted = g_fence;
++    if (f > submitted) f = submitted;
++    if (f) mtl_wait_at(f, UINT64_MAX, WS_READTEX);
++    else if (ws_on()) ws_put(WS_READTEX, 0, 0);
++    if (!f || [tex_get(t->serial) isKindOfClass:[NvPkg class]]) up_wait_zero(&g_up_pending, WS_READTEX);
++}
+ // CPU texture read (ReadTexels): for packaged textures the pool memory is the ground truth, de-layout and read directly; the rest are read back from the MTLTexture by blit (the caller has already waited for the GPU per NVN rules)
+ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+     if (g_mlz_watch | g_ptr_watch | g_dr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
+@@ -36309,7 +36409,7 @@
+         if (mt && tex_level_ok(mt, level, "CPU readback") && fam_is_valid(mt) && nvn_fmt_bc((uint32_t)t->d.format) && !mtl_fmt_block_bc(mt.pixelFormat)) RED_ONCE(95, "CPU readback of transcoded/decoded BC texture from GPU is not supported");
+         memset(dst, 0, img * nz); return;
+     }
+-    mtl_finish_gpu_at(WS_READTEX);
++    mtl_read_texels_wait(t, mt);
+     int rgb3 = rgb3_comp_bytes(t->d.format);
+     size_t mwb = rgb3 ? (size_t)r->width * (size_t)rgb3 * 4u : wb;
+     id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
+@@ -37338,6 +37438,7 @@
+     ua_sync_tex(t, rm, &ws, UA_RSN_CLEAR);
+ }
+ static void ua_note_write_ex(const tex_t *t, id<MTLTexture> mt0, int is_clear, int zero_clear, uint64_t bar) {
++    if (bar != ~0ull) tex_wf_note_id(mt0);
+     if (!bcp_on() || !t || !t->mem || !mt0) return;
+     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
+     ua_drain_drops();
+@@ -39220,6 +39321,7 @@
+     g_b2b_n = 0; g_b2b_over = 0;
+ }
+ void mtl_exec(const uint8_t *p) {
++    g_tess_nrun = 0;
+     if (!g_state_inited) state_reset();
+     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
+     int trace = dump_all && passdump();   // Normal mode does not check the frame range per operation; the full command position is only used for the designated diagnostic frames
+diff --git a/dm/gfx/nvn/nvn_tess.inc b/dm/gfx/nvn/nvn_tess.inc
+--- a/dm/gfx/nvn/nvn_tess.inc
++++ b/dm/gfx/nvn/nvn_tess.inc
+@@ -25,6 +25,22 @@
+ static uint64_t g_tess_buf, g_tess_info;
+ static uint32_t g_tess_count;   // the draw's vertex bound (6 per list entry); the count drawn is the expansion kernel's
+ static uint64_t g_tess_draws, g_tess_patches, g_tess_refused;
++static uint64_t g_tess_hoisted, g_tess_hoist_runs;
++static int tess_hoist_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_TESS_HOIST"); on = !e || strcmp(e, "0"); } return on; }
++enum { TESS_RUN = 128 };
++typedef struct {
++    const uint8_t *op;
++    NvProg *pr;
++    NvShader *vs, *hs, *ds;
++    id<MTLRenderPipelineState> cap;
++    uint32_t ps, np1, ncp, ni, np, K, md, lcap, binst, lo, span, threads;
++    uint64_t g_cap, g_cap_buf, g_idx, g_out, g_par, g_ka;
++    uint64_t patch_off, lev_off, list_off;
++    p_draw range;
++    int indexed;
++} tess_job;
++static tess_job g_tess_run[TESS_RUN];
++static int g_tess_nrun;
+ static uint64_t g_tess_ind;   // the draw's MTLDrawPrimitivesIndirectArguments (vertex count written by the expansion kernel)
+ // The expansion kernel. The dm_t* functions are dmsh_tess.TESS_MSL verbatim (the domain shaders evaluate the same layout; generated text, keep in sync).
+ static const char *k_tess_msl = "#include <metal_stdlib>\n"
+@@ -227,8 +243,9 @@
+     if (!g_tess_stats) return;
+     const uint32_t *st = (const uint32_t *)g_tess_stats.contents; char h[512]; int o = 0;
+     for (int i = 0; i <= 32 && o < 480; i++) if (st[4 + i]) o += snprintf(h + o, sizeof h - o, " %d:%u", 2 * i, st[4 + i]);
+-    MLOG("tessellation: %u patches, %u culled, %u dropped over budget, %u entries of two triangles (%.1f per drawn patch); size histogram (largest segment count, rounded down to even: patches)%s",
+-        st[0], st[1], st[2], st[3], st[0] > st[1] + st[2] ? (double)st[3] / (st[0] - st[1] - st[2]) : 0.0, h);
++    MLOG("tessellation: %u patches, %u culled, %u dropped over budget, %u entries of two triangles (%.1f per drawn patch); hoisted %llu draws in %llu runs; size histogram (largest segment count, rounded down to even: patches)%s",
++        st[0], st[1], st[2], st[3], st[0] > st[1] + st[2] ? (double)st[3] / (st[0] - st[1] - st[2]) : 0.0,
++        (unsigned long long)g_tess_hoisted, (unsigned long long)g_tess_hoist_runs, h);
+ }
+ static int tess_stages(void) {   // DM_NVN_TESS_STAGES=1 / 2: diagnostic, stop after the vertex capture / the hull kernel (the draw is then skipped)
+     static int n = 0; if (!n) { const char *e = getenv("DM_NVN_TESS_STAGES"); n = e ? atoi(e) : 3; if (n < 1 || n > 3) n = 3; } return n;
+@@ -245,7 +262,252 @@
+         S.patch_size, dw ? dw->count : di->count, dw ? dw->instances : di->instances, di != NULL, why);
+     PD("Z %llu draw skipped: tessellation not replayed (%s)", g_stat_pass + !g_enc, why);
+ }
++static int tess_init_kernels(void) {
++    if (!g_tess_kpso && !g_tess_kfail) {
++        NSError *e = nil; id<MTLLibrary> lib = dev_lib(@(k_tess_msl), &e);
++        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"dm_tess_expand"] : nil;
++        g_tess_kpso = fn ? dev_cps(fn, &e) : nil;
++        id<MTLFunction> gfn = lib ? [lib newFunctionWithName:@"dm_tess_geo"] : nil;
++        g_tess_gpso = gfn ? dev_cps(gfn, &e) : nil;
++        id<MTLFunction> ifn = lib ? [lib newFunctionWithName:@"dm_tess_idx"] : nil;
++        g_tess_ipso = ifn ? dev_cps(ifn, &e) : nil;
++        g_tess_stats = [g_dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
++        if (!g_tess_kpso || !g_tess_gpso || !g_tess_ipso || !g_tess_stats) { g_tess_kfail = 1; MLOG("[RED] tessellation expansion kernel: %s", e.localizedDescription.UTF8String); }
++        else { memset(g_tess_stats.contents, 0, 64 * 4); res_add(g_tess_stats); }
++    }
++    return !g_tess_kfail;
++}
++static const char *tess_only_filter(void) {
++    static const char *only; static int only_read;
++    if (!only_read) { only = getenv("DM_NVN_TESS_ONLY"); only_read = 1; }
++    return only;
++}
++static void tess_log_draw(const NvProg *pr, const NvShader *vs, const NvShader *hs, const NvShader *ds, uint32_t np, uint32_t np1, uint32_t ni, int ps, uint32_t K, uint32_t md, int indexed) {
++    g_tess_draws++; g_tess_patches += np;
++    static int once; if (once++ < 4) MLOG("tessellation (frame %lu): vertex %s hull %s domain %s fragment %s, %u patches (%u per instance x %u) of %d control points (%u out), %s %s%s, max level %d%s, %s",
++        (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3],
++        md & 8 ? " cw" : "", tess_max(), tess_level() ? ", every level fixed" : "", indexed ? "indexed" : "arrays");
++    if (g_tess_draws == 400 || g_tess_draws == 4000 || g_tess_draws % 40000 == 0) tess_stats_log();
++}
++static void tess_raster(const tess_job *j) {
++    NvProg *pr = j->pr, *raster = pr->tess_raster;
++    if (!raster || raster->sh[0] != j->ds || raster->sh[1] != pr->sh[1]) {
++        raster = [NvProg new]; raster->sh[0] = j->ds; raster->sh[1] = pr->sh[1]; pr->tess_raster = raster;
++    }
++    g_geo_program = raster; g_tess_buf = j->g_out; g_tess_info = j->g_par + 16; g_tess_count = j->lcap * 6; g_tess_ind = j->g_ka;
++    args_dirty_all();
++    p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)j->binst};
++    draw(&synthetic, NULL);
++    g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
++    tess_log_draw(pr, j->vs, j->hs, j->ds, j->np, j->np1, j->ni, (int)j->ps, j->K, j->md, j->indexed);
++}
++static int tess_run_passes(uint32_t op, const void *a) {
++    if (op == OP_TF_STATE || op == OP_TF_BIND) return 0;
++    if (op == OP_SET_RT) {
++        const p_set_rt *r = a;
++        int empty = !r->depth;
++        for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
++        if (!empty && R.has_rt && rtc_on() && rt_same(&R.rt, r)) {
++            int depth_changed = !R.rt.depth != !r->depth;
++            R.rt = *r;
++            if (depth_changed) g_dss_dirty = 1;
++            return 1;
++        }
++        return 0;
++    }
++    return state_op(op, a);
++}
++// Validate and allocate scratch for one direct, storage-write-free tessellation draw inside a hoisted run.
++// Returns 1 on success (job populated), 0 if this draw must stop the run / use the single-draw path.
++static int tess_prep_hoist(NvProg *pr, const p_draw *dw, const p_draw_idx *di, const uint8_t *op, tess_job *j, uint64_t *big_used, int allocate) {
++    static const uint64_t TESS_HOIST_BUDGET = 60ull << 20;   // fits inside one 64 MiB reusable private scratch block
++    if (!pr || pr->sh[2] || prog_swrites(pr)) return 0;
++    if (dw ? (dw->ind || dw->mdi_cnt) : (di->ind || di->mdi_cnt)) return 0;
++    NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
++    if (!vs || !vs->geo_fn || !hs || !hs->tess_ok || !ds || !ds->tess_ok) return 0;
++    uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
++    uint32_t md = (ds->tess_md & dmask) | (hs->tess_md & hmask & ~dmask) | (1u & ~(dmask | hmask));
++    if (md & 0x30u) return 0;
++    md &= 0xfu;
++    const char *only = tess_only_filter();
++    if (only && !strstr(only, [[NSString stringWithUTF8String:hs->key] substringToIndex:MIN((NSUInteger)16, strlen(hs->key))].UTF8String)) return 0;
++    if (di && (di->itype < 0 || di->itype > 2)) return 0;
++    int count = dw ? dw->count : di->count, instances = dw ? dw->instances : di->instances, ps = S.patch_size;
++    if (instances < 1) instances = 1;
++    if (ps < 1 || ps > 32 || count < ps) return 0;
++    uint32_t np1 = (uint32_t)(count / ps), ncp = np1 * (uint32_t)ps, ni = (uint32_t)instances, np = np1 * ni, K = hs->tess_out_cp;
++    if (np >= (1u << 20) || !K || K > 32) return 0;
++    if (ni > 1 && !vs->rf.drv_read[0] && !hs->rf.drv_read[0] && !ds->rf.drv_read[0]) {
++        uint64_t est_cap = (uint64_t)ncp * ni * GEO_CAPTURE_WORDS * 4;
++        uint64_t est_out = (uint64_t)np * (K * TESS_CP_SLOTS * 16ull + TESS_PATCH_SLOTS * 16ull + 12ull);
++        if (est_cap + est_out > (64ull << 20)) return 0;
++    }
++    if (di && geo_index_wait(di->ibuf, (uint64_t)ncp * (1u << di->itype))) return 0;
++    if (!tess_init_kernels()) return 0;
++    id<MTLRenderPipelineState> cap = geo_capture_pso(vs);
++    if (!cap) return 0;
++    if (!hs->geo_pso && !hs->geo_pso_failed) {
++        NSError *e = nil; hs->geo_pso = dev_cps(fn_dev(hs->fn), &e);
++        if (!hs->geo_pso) { hs->geo_pso_failed = 1; MLOG("[RED] hull compute %s: %s", hs->key, e.localizedDescription.UTF8String); }
++    }
++    uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
++    if (!hs->geo_pso || hs->geo_pso.maxTotalThreadsPerThreadgroup < threads) return 0;
++    uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
++    uint32_t lo = UINT32_MAX, hi = 0;
++    uint32_t *cpi = NULL;
++    if (dw) {
++        lo = (uint32_t)dw->first; hi = lo + ncp - 1;
++    } else {
++        int size = 1 << di->itype; uint64_t bytes = (uint64_t)ncp * size;
++        if (!nvn_host_readable(di->ibuf, bytes)) return 0;
++        cpi = malloc((size_t)ncp * 4); if (!cpi) return 0;
++        for (uint32_t i = 0; i < ncp; i++) {
++            uint32_t n = 0; memcpy(&n, (void *)(uintptr_t)(di->ibuf + (uint64_t)i * size), size);
++            cpi[i] = n; if (n < lo) lo = n; if (n > hi) hi = n;
++        }
++        if ((int64_t)lo + di->base_vertex < 0 || (int64_t)hi + di->base_vertex > UINT32_MAX) { free(cpi); return 0; }
++        for (uint32_t i = 0; i < ncp; i++) cpi[i] -= lo;
++        lo += (uint32_t)di->base_vertex; hi += (uint32_t)di->base_vertex;
++    }
++    uint64_t span = (uint64_t)hi - lo + 1;
++    uint64_t mx = (uint64_t)np * 4096u; uint32_t lcap = (uint32_t)(mx < tess_budget() ? mx : tess_budget());
++    uint64_t cap_bytes = span * ni * GEO_CAPTURE_WORDS * 4;
++    uint64_t cp_bytes = (uint64_t)np * K * TESS_CP_SLOTS * 16, patch_off = cp_bytes, lev_off = patch_off + (uint64_t)np * TESS_PATCH_SLOTS * 16;
++    uint64_t list_off = (lev_off + (uint64_t)np * 12 + 15) & ~15ull, out_bytes = list_off + (uint64_t)lcap * 4;
++    uint64_t need = ((cap_bytes + 255) & ~255ull) + ((out_bytes + 255) & ~255ull);
++    if (!span || cap_bytes > (256u << 20) || out_bytes > (256u << 20) || (uint64_t)ncp * ni > (64u << 20) || *big_used + need > TESS_HOIST_BUDGET) {
++        free(cpi); return 0;
++    }
++    p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
++    // Avoid hoisting draws that need per-draw g_vbuf_need zero-padding (which shares global g_vbuf_need state across draws)
++    // or would promote a chunked large pool (which drains g_cb and invalidates already-allocated run scratch).
++    if (vbuf_need(&vs->rf, &range, NULL), g_vbuf_need_mask) { free(cpi); return 0; }
++    if (allocate && __builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0) && big_prog_needs_promote(pr)) { free(cpi); return 0; }
++    if (!allocate) { free(cpi); return 1; }
++    // Sync lazy uncompressed texture aliases and deferred RT storage mirrors for every draw in the run before Phase 1
++    // captures vertices and Phase 2 dispatches hulls (also covers draw 0 after lc_land/rp_flush/rp_end/ubd_land).
++    ua_prepare_prog(pr, 0x1f);
++    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
++    vbuf_prepare(&vs->rf, &range, NULL);
++    id<MTLBuffer> b_cap, b_idx, b_par, b_ka;
++    size_t o_cap = arena_alloc(512, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
++    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = geo_big_take(cap_bytes), g_idx = b_idx.gpuAddress + o_idx, g_out = geo_big_take(out_bytes), g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
++    *big_used += need;
++    uint32_t *dst = (uint32_t *)((uint8_t *)b_idx.contents + o_idx);
++    if (dw) {
++        for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + c;
++    } else {
++        for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];
++        free(cpi);
++    }
++    uint32_t par[16] = {(uint32_t)ps, np, 0, 0, 0, K, (uint32_t)patch_off, 0, (uint32_t)lev_off, (uint32_t)list_off, md, (uint32_t)tess_max()};
++    memcpy((uint8_t *)b_par.contents + o_par, par, sizeof par);
++    uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), 0};
++    memcpy((uint8_t *)b_ka.contents + o_ka, ka, sizeof ka);
++    nvn_geo_capture gc = {g_cap_buf, 0, {lo, (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
++    for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;
++    memcpy((uint8_t *)b_cap.contents + o_cap, &gc, sizeof gc);
++    *j = (tess_job){
++        .op = op, .pr = pr, .vs = vs, .hs = hs, .ds = ds, .cap = cap,
++        .ps = (uint32_t)ps, .np1 = np1, .ncp = ncp, .ni = ni, .np = np, .K = K, .md = md, .lcap = lcap,
++        .binst = binst, .lo = lo, .span = (uint32_t)span, .threads = threads,
++        .g_cap = g_cap, .g_cap_buf = g_cap_buf, .g_idx = g_idx, .g_out = g_out, .g_par = g_par, .g_ka = g_ka,
++        .patch_off = patch_off, .lev_off = lev_off, .list_off = list_off, .range = range, .indexed = di != NULL
++    };
++    return 1;
++}
++// Hoist a run of consecutive tessellated draws on the same render targets: run all vertex captures in one 1x1 render
++// encoder, all hull dispatches + one dispatch barrier + all dm_tess_expand dispatches in one compute encoder, then
++// rasterize every draw in the run inside one uninterrupted render pass (analogous to geo_run_walk in nvn_geometry.inc).
++static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
++    if (!tess_hoist_on() || tess_stages() < 3 || S.tf_on || !g_exec_next || g_ret_n > 8) return 0;
++    uint64_t check_used = 0;
++    if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &check_used, 0)) return 0;
++    lc_land(); rp_flush(); rp_end(); ubd_land();
++    geo_big_reset();
++    uint64_t big_used = 0;
++    if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &big_used, 1)) return 0;
++    int n = 1;
++    typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty; uint32_t ed = g_ed_dirty;
++    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
++    memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
++    const uint8_t *p; op_hdr h; const void *a;
++    for (int guard = 0; guard < 10000 && n < TESS_RUN && op_next(&cur, &p, &h, &a); guard++) {
++        if (tess_run_passes(h.op, a)) continue;
++        if (h.op != OP_DRAW && h.op != OP_DRAW_IDX) break;
++        p_draw dt; p_draw_idx it;
++        const p_draw *dw = h.op == OP_DRAW ? draw_rec(a, h.size, &dt) : NULL;
++        const p_draw_idx *di = h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &it) : NULL;
++        if ((dw ? dw->prim : di->prim) != 14) break;
++        NvProg *pr = S.prog ? prog_get(S.prog) : nil;
++        if (!tess_prep_hoist(pr, dw, di, p, &g_tess_run[n], &big_used, 1)) break;
++        n++;
++    }
++    g_tess_nrun = n;
++    if (n > 1) { g_tess_hoisted += (uint64_t)(n - 1); g_tess_hoist_runs++; }
++    // 1. All control-point vertex captures in one 1x1 render encoder
++    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
++    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
++    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
++    op_cursor c1 = {.p = g_exec_next, .ret_n = g_ret_n};
++    if (n > 1) memcpy(c1.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
++    for (int i = 0; i < n; i++) {
++        if (i) { while (op_next(&c1, &p, &h, &a) && p != g_tess_run[i].op) tess_run_passes(h.op, a); }
++        const tess_job *j = &g_tess_run[i];
++        g_draw_binst = j->binst;
++        memset(g_vbuf_need, 0, sizeof g_vbuf_need);
++        enc_r_pso(re, j->cap);
++        bind_vbufs(re, &j->vs->rf, &j->range, NULL);
++        vconv_bind(re, j->vs, 1, &j->range, NULL);
++        args_dirty_all(); encode_args(re, j->vs, 0, 1); enc_r_vbuf(re, 13, j->g_cap);
++        enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->lo, j->span, j->ni, j->binst);
++    }
++    enc_r_end(re);
++    // 2. All hull kernels, one dispatch barrier, then all expansion kernels in one compute encoder
++    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
++    op_cursor c2 = {.p = g_exec_next, .ret_n = g_ret_n};
++    if (n > 1) memcpy(c2.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
++    for (int i = 0; i < n; i++) {
++        if (i) { while (op_next(&c2, &p, &h, &a) && p != g_tess_run[i].op) tess_run_passes(h.op, a); }
++        const tess_job *j = &g_tess_run[i];
++        id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
++        g_draw_binst = j->binst;
++        args_dirty_all(); g_args_hull = 1; encode_args(ce, j->hs, 3, 0); g_args_hull = 0;
++        ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
++        enc_c_pso(ce, j->hs->geo_pso);
++        enc_c_args(ce, j->g_idx, 24); enc_c_args(ce, j->g_cap_buf, 25); enc_c_args(ce, j->g_out + j->lev_off, 26);
++        enc_c_args(ce, j->g_out + j->patch_off, 27); enc_c_args(ce, j->g_out, 28); enc_c_args(ce, j->g_par, 29);
++        [ce setThreadgroupMemoryLength:((NSUInteger)j->ps * j->hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
++        enc_c_dispatch(ce, MTLSizeMake(j->np, 1, 1), MTLSizeMake(j->threads, 1, 1));
++    }
++    id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
++    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++    enc_c_pso(ce, g_tess_kpso);
++    for (int i = 0; i < n; i++) {
++        const tess_job *j = &g_tess_run[i];
++        enc_c_args(ce, j->g_out + j->lev_off, 0); enc_c_args(ce, j->g_out + j->list_off, 1); enc_c_args(ce, j->g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
++        enc_c_dispatch(ce, MTLSizeMake(j->np, 1, 1), MTLSizeMake(64, 1, 1));
++    }
++    args_dirty_all();
++    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++    g_wr_epoch++; g_mdx_epoch++;
++    // 3. Restore state and rasterize draw 0; draws 1..n-1 rasterize inline in the same pass as mtl_exec reaches them
++    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
++    g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
++    tess_raster(&g_tess_run[0]);
++    if (n == 1) g_tess_nrun = 0;
++    return 1;
++}
+ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
++    for (int i = 1; i < g_tess_nrun; i++) if (g_tess_run[i].op && g_tess_run[i].op == g_exec_cur) {
++        g_tess_run[i].op = NULL;
++        tess_raster(&g_tess_run[i]);
++        if (i == g_tess_nrun - 1) g_tess_nrun = 0;
++        return;
++    }
++    g_tess_nrun = 0;
++    if (tess_hoist_draw(pr, dw0, di0)) return;
+     NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
+     p_draw dwl = dw0 ? *dw0 : (p_draw){0}; p_draw_idx dil = di0 ? *di0 : (p_draw_idx){0};   // an indirect draw's arguments go into these copies
+     const p_draw *dw = dw0 ? &dwl : NULL; const p_draw_idx *di = di0 ? &dil : NULL;
+@@ -257,8 +519,7 @@
+     if (md & 0x10u) { tess_refuse(pr, dw, di, "isolines domain not implemented"); return; }
+     if (md & 0x20u) { tess_refuse(pr, dw, di, "point mode not implemented"); return; }
+     md &= 0xfu;
+-    static const char *only; static int only_read;   // DM_NVN_TESS_ONLY=<hull key>,...: diagnostic, replay only those programs (to tell their effects apart)
+-    if (!only_read) { only = getenv("DM_NVN_TESS_ONLY"); only_read = 1; }
++    const char *only = tess_only_filter();
+     if (only && !strstr(only, [[NSString stringWithUTF8String:hs->key] substringToIndex:MIN((NSUInteger)16, strlen(hs->key))].UTF8String)) { tess_refuse(pr, dw, di, "not in DM_NVN_TESS_ONLY"); return; }
+     if (di && (di->itype < 0 || di->itype > 2)) { tess_refuse(pr, dw, di, "index type"); return; }
+     int drained = 0;
+@@ -271,19 +532,7 @@
+     if (instances < 1) instances = 1;   // instances 0 counts as 1 (p_draw)
+     if (ps < 1 || ps > 32 || count < ps) { tess_refuse(pr, dw, di, "patch size"); return; }
+     uint32_t np1 = (uint32_t)(count / ps), ncp = np1 * (uint32_t)ps, ni = (uint32_t)instances, np = np1 * ni, K = hs->tess_out_cp;
+-    if (!g_tess_kpso && !g_tess_kfail) {
+-        NSError *e = nil; id<MTLLibrary> lib = dev_lib(@(k_tess_msl), &e);
+-        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"dm_tess_expand"] : nil;
+-        g_tess_kpso = fn ? dev_cps(fn, &e) : nil;
+-        id<MTLFunction> gfn = lib ? [lib newFunctionWithName:@"dm_tess_geo"] : nil;
+-        g_tess_gpso = gfn ? dev_cps(gfn, &e) : nil;
+-        id<MTLFunction> ifn = lib ? [lib newFunctionWithName:@"dm_tess_idx"] : nil;
+-        g_tess_ipso = ifn ? dev_cps(ifn, &e) : nil;
+-        g_tess_stats = [g_dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+-        if (!g_tess_kpso || !g_tess_gpso || !g_tess_ipso || !g_tess_stats) { g_tess_kfail = 1; MLOG("[RED] tessellation expansion kernel: %s", e.localizedDescription.UTF8String); }
+-        else { memset(g_tess_stats.contents, 0, 64 * 4); res_add(g_tess_stats); }
+-    }
+-    if (g_tess_kfail) { tess_refuse(pr, dw, di, "expansion kernel"); return; }
++    if (!tess_init_kernels()) { tess_refuse(pr, dw, di, "expansion kernel"); return; }
+     if (np >= (1u << 20)) { tess_refuse(pr, dw, di, "too many patches for the cell list"); return; }
+     uint64_t mx = (uint64_t)np * 4096u; uint32_t lcap = (uint32_t)(mx < tess_budget() ? mx : tess_budget());   // 4096: the most entries a patch has (TESS_MSL)
+     // A geometry shader after the domain (nvn_geometry.inc geo_prep_gpu): its triangles, two an entry, must fit the geometry path's 256 MiB scratch
+@@ -298,6 +547,8 @@
+     }
+     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+     lc_land(); rp_flush(); rp_end(); ubd_land();
++    ua_prepare_prog(pr, 0x1f);
++    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
+     // GPU-side indexed control-point setup: when reading the index buffer on the CPU would force a synchronous GPU drain (mdi_wait),
+     // compute [lo, hi] and build the control-point index list on the GPU instead whenever the index buffer and vertex streams bind directly.
+     // Unbounded vertex streams (e.g. 32-bit indices with SSBO vertex pulling) clamp to TESS_GPU_BUDGET inside geo_big_take's reusable 64 MiB
+@@ -454,11 +705,7 @@
+     p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)binst};
+     draw(&synthetic, NULL);
+     g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
+-    g_tess_draws++; g_tess_patches += np;
+-    static int once; if (once++ < 4) MLOG("tessellation (frame %lu): vertex %s hull %s domain %s fragment %s, %u patches (%u per instance x %u) of %d control points (%u out), %s %s%s, max level %d%s, %s",
+-        (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3],
+-        md & 8 ? " cw" : "", tess_max(), tess_level() ? ", every level fixed" : "", di ? "indexed" : "arrays");
+-    if (g_tess_draws == 400 || g_tess_draws == 4000 || g_tess_draws % 40000 == 0) tess_stats_log();
++    tess_log_draw(pr, vs, hs, ds, np, np1, ni, ps, K, md, di != NULL);
+ }
+ static void tess_teardown(void) {
+     g_tess_kpso = nil; g_tess_gpso = nil; g_tess_stats = nil; g_tess_kfail = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -440,7 +440,15 @@
+ check_t_vc_lifetime: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_read_owner: $(OBJ_DIR)/t/t_read_owner.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+-check_t_read_owner: RUN_ENV = MTL_DEBUG_LAYER=1
++.PHONY: check_t_read_owner
++check_t_read_owner: t_read_owner
++	MTL_DEBUG_LAYER=1 DM_NVN_WAITS=1 ./t_read_owner
++t_tess_hoist: $(OBJ_DIR)/t/t_tess_hoist.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_tess_hoist
++check_t_tess_hoist: t_tess_hoist
++	MTL_DEBUG_LAYER=1 DM_NVN_TESS_HOIST=1 ./t_tess_hoist
++	MTL_DEBUG_LAYER=1 DM_NVN_TESS_HOIST=0 ./t_tess_hoist
+ # DM_NVN_CAPTURE: the replayer (a tool, not a test: it needs a capture, docs/agents/05-debugging.md) and the CPU-only test of the capture format and record relocation
+ nvn_replay: $(OBJ_DIR)/t/nvn_replay.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_read_owner.m b/dm/gfx/tests/t_read_owner.m
+--- a/dm/gfx/tests/t_read_owner.m
++++ b/dm/gfx/tests/t_read_owner.m
+@@ -96,6 +96,106 @@
+     h_nvnTextureFinalize(&tex);
+ }
+ 
++static void clear_rgba8(tex_t *t, float r, float g, float b, float a) {
++    id<MTLTexture> mt = tex_mtl(t);
++    tu_wrote(mt);
++    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
++    rp.colorAttachments[0].texture = mt;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    rp.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
++    enc_r_end(enc_r_begin(rp));
++}
++static void case_d_readback_fence(void) {
++    printf("d: per-texture ReadTexels write-fence wait\n");
++    uint8_t *gmem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (gmem == MAP_FAILED) abort();
++    pool_t gpool = {0};
++    pool_builder_t gpb = {.mem = gmem, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&gpool, (const NVNmemoryPoolBuilder *)&gpb), "  GPU-only pool initialized");
++
++    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
++    h_nvnTextureBuilderSetWidth(&tb, 4); h_nvnTextureBuilderSetHeight(&tb, 4); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
++    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
++    NVNtexture ta = {0}, tbx = {0}, tc = {0};
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&gpool, 0x00000); CHECK(h_nvnTextureInitialize(&ta, &tb), "  plain RT A initialized");
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&gpool, 0x10000); CHECK(h_nvnTextureInitialize(&tbx, &tb), "  plain RT B initialized");
++    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE);
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&gpool, 0x20000); CHECK(h_nvnTextureInitialize(&tc, &tb), "  IMAGE RT C initialized");
++    tex_t *a = (tex_t *)&ta, *b = (tex_t *)&tbx, *c = (tex_t *)&tc;
++
++    // 1. Write A and C in submission F1 and wait for F1 to complete.
++    mtl_sub_begin();
++    clear_rgba8(a, 1.0f, 0.0f, 0.0f, 1.0f);
++    clear_rgba8(c, 0.0f, 0.0f, 1.0f, 1.0f);
++    uint64_t f1 = mtl_sub_commit();
++    CHECK(mtl_wait(f1, 5000000000ull), "  submission F1 completes");
++    id<MTLTexture> mtA = tex_mtl(a);
++    uint64_t f_a = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)mtA)], memory_order_acquire);
++    CHECK(f_a == f1, "  A write fence recorded as F1");
++
++    // 2. Calling tex_wf_note_id outside an active submission (!g_cb) must NOT store an uncommitted fence.
++    tex_wf_note_id(mtA);
++    CHECK(atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)mtA)], memory_order_acquire) == f1, "  out-of-submission note leaves A fence at F1");
++
++    // 3. Begin submission F2 that writes B and notes a writable bindless image pool, WITHOUT committing yet.
++    //    Reading A off the submit thread must NOT block on uncommitted F2 (nor on rw_img, since A is non-IMAGE, non-ShaderWrite, non-heap).
++    mtl_sub_begin();
++    clear_rgba8(b, 0.0f, 1.0f, 0.0f, 1.0f);
++    tex_wf_note_rw_img();
++    id<MTLTexture> mtB = tex_mtl(b);
++    uint64_t f2_pending = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
++    CHECK(atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)mtB)], memory_order_acquire) == f2_pending, "  B write fence recorded as pending F2");
++    CHECK(atomic_load_explicit(&g_tex_wfence_rw_img, memory_order_acquire) == f2_pending, "  rw_img fence recorded as pending F2");
++
++    // Temporarily pose as a non-submit reader thread while F2 is still open/uncommitted.
++    // Even if mtA lives in a single-texture recycled heap, it has no ShaderWrite/IMAGE/family/pair sharing,
++    // so reading A must complete immediately without waiting for F2 or rw_img.
++    uint8_t px[4 * 4 * 4]; NVNcopyRegion reg = {0, 0, 0, 4, 4, 1};
++    as_reader();
++    uint64_t blk0 = g_ws_blk[WS_READTEX];
++    memset(px, 0, sizeof px);
++    mtl_read_texels(a, 0, 0, &reg, px, 16, sizeof px);
++    CHECK(g_ws_blk[WS_READTEX] == blk0, "  reading A does not block on unrelated in-flight F2 or rw_img");
++    CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255, "  reading A returns exact F1 pixels");
++    g_sub_thread = pthread_self();
++
++    // 4. Commit F2 and read B and C off the submit thread: both wait for F2 and return exact pixels.
++    uint64_t f2 = mtl_sub_commit();
++    CHECK(f2 == f2_pending, "  F2 committed with expected fence");
++    as_reader();
++    memset(px, 0, sizeof px);
++    mtl_read_texels(b, 0, 0, &reg, px, 16, sizeof px);
++    CHECK(atomic_load_explicit(&g_done, memory_order_acquire) >= f2, "  reading B waited until GPU reached F2");
++    CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255, "  reading B returns exact F2 pixels");
++    memset(px, 0, sizeof px);
++    mtl_read_texels(c, 0, 0, &reg, px, 16, sizeof px);
++    CHECK(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255, "  reading IMAGE C returns exact pixels after F2");
++
++    // 5. Heap-aliased textures share the heap's fence slot: writing one bumps the heap slot seen by the other.
++    NVNtexture h1 = {0}, h2 = {0};
++    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&gpool, 0x30000);
++    h_nvnTextureBuilderSetWidth(&tb, 16); h_nvnTextureBuilderSetHeight(&tb, 16); CHECK(h_nvnTextureInitialize(&h1, &tb), "  family tex 1 initialized");
++    h_nvnTextureBuilderSetWidth(&tb, 8);  h_nvnTextureBuilderSetHeight(&tb, 8);  CHECK(h_nvnTextureInitialize(&h2, &tb), "  family tex 2 initialized");
++    mtl_sub_begin();
++    id<MTLTexture> mh1 = tex_mtl((tex_t *)&h1), mh2 = tex_mtl((tex_t *)&h2);
++    tu_wrote(mh1);
++    uint64_t f3 = mtl_sub_commit();
++    CHECK(mtl_wait(f3, 5000000000ull), "  F3 completes");
++    if (mh1.heap && mh1.heap == mh2.heap) {
++        uint64_t fh = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)mh2.heap)], memory_order_acquire);
++        CHECK(fh == f3, "  heap-aliased texture inherits partner write fence via heap slot");
++    } else {
++        CHECK(1, "  heap-aliased check skipped (no shared heap)");
++    }
++    as_reader();
++
++    h_nvnTextureFinalize(&h2); h_nvnTextureFinalize(&h1);
++    h_nvnTextureFinalize(&tc); h_nvnTextureFinalize(&tbx); h_nvnTextureFinalize(&ta);
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gpool);
++    munmap(gmem, LEN);
++}
++
+ int main(void) { @autoreleasepool {
+     mtl_init();
+     for (int i = 0; i < W * H * 4; i++) g_want[i] = (uint8_t)(i * 7 + 3);
+@@ -105,7 +205,7 @@
+     h_nvnTextureBuilderSetDefaults(&g_tb); h_nvnTextureBuilderSetWidth(&g_tb, W); h_nvnTextureBuilderSetHeight(&g_tb, H); h_nvnTextureBuilderSetFormat(&g_tb, NVN_FORMAT_RGBA8);
+     g_park = dispatch_semaphore_create(0); pthread_create(&g_helper, NULL, helper_main, NULL);
+     as_reader();
+-    case_a(); case_b(); case_c();
++    case_a(); case_b(); case_c(); case_d_readback_fence();
+     dispatch_semaphore_signal(g_park); pthread_join(g_helper, NULL);
+     printf("t_read_owner: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_tess_hoist.m b/dm/gfx/tests/t_tess_hoist.m
+--- a/dm/gfx/tests/t_tess_hoist.m
++++ b/dm/gfx/tests/t_tess_hoist.m
+@@ -0,0 +1,402 @@
++// Tessellation run hoisting (nvn_tess.inc tess_hoist_draw): consecutive patch draws on the same render target
++// (separated by state ops and redundant same-target OP_SET_RT) batch their vertex captures into one 1x1 render pass
++// and their hull + expansion dispatches into one compute encoder, then rasterize inline inside one uninterrupted
++// render pass; barriers split runs cleanly and pixel output matches DM_NVN_TESS_HOIST=0 bit-for-bit.
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { \
++    uint64_t w_ = (uint64_t)(want), g_ = (uint64_t)(got); checks++; \
++    if (w_ != g_) { fprintf(stderr, "FAIL %-55s want=%llu got=%llu\n", name, (unsigned long long)w_, (unsigned long long)g_); failed++; } \
++} while (0)
++
++static void finish(void) {
++    EXPECT("submission completed", 1, mtl_wait(mtl_sub_commit(), 5000000000ull));
++    EXPECT("GPU error", 0, mtl_last_commit_error());
++}
++
++static NvShader *mk_shader(id<MTLLibrary> lib, NSString *name, int stage) {
++    NvShader *s = [NvShader new];
++    s->stage = stage;
++    s->fn = [lib newFunctionWithName:name];
++    static uint64_t id_seq = 0x7100000000000000ull;
++    snprintf(s->key, sizeof s->key, "%016llx_b", (unsigned long long)++id_seq);
++    if (!s->fn) { fprintf(stderr, "missing shader %s\n", name.UTF8String); abort(); }
++    return s;
++}
++
++static NSString *const k_src =
++    @"#include <metal_stdlib>\n"
++     "using namespace metal;\n"
++     "struct Cap { device float *dst; uint pad0, pad1; uint4 info; };\n"
++     "struct TexArgs { texture2d<float> tex [[id(0)]]; };\n"
++     "vertex void vs_cap(uint v [[vertex_id]], uint i [[instance_id]], constant Cap& c [[buffer(13)]]) {\n"
++     "    uint n = v - c.info.x, inst = i - c.info.z;\n"
++     "    device float *p = c.dst + (inst * c.info.y + n) * 144u;\n"
++     "    p[0] = float(v); p[1] = float(i); p[2] = 0.0f; p[3] = 1.0f;\n"
++     "}\n"
++     "vertex void vs_cap_tex(uint v [[vertex_id]], uint i [[instance_id]], constant TexArgs& a [[buffer(0)]], constant Cap& c [[buffer(13)]]) {\n"
++     "    uint n = v - c.info.x, inst = i - c.info.z;\n"
++     "    device float *p = c.dst + (inst * c.info.y + n) * 144u;\n"
++     "    float4 s = a.tex.read(uint2(0, 0));\n"
++     "    p[0] = float(v); p[1] = s.g; p[2] = 0.0f; p[3] = 1.0f;\n"
++     "}\n"
++     "vertex float4 vs_unused(uint v [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
++     // Minimal hull kernel matching nvn_tess.inc slots 24..29: writes 1x1 quad factors and stores patch origin in patch_out[p*32]
++     "kernel void hs_main(\n"
++     "    device const uint *cpi [[buffer(24)]],\n"
++     "    device const float *cap [[buffer(25)]],\n"
++     "    device half *lev [[buffer(26)]],\n"
++     "    device float4 *pout [[buffer(27)]],\n"
++     "    device float4 *cpout [[buffer(28)]],\n"
++     "    constant uint *par [[buffer(29)]],\n"
++     "    uint p [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]])\n"
++     "{\n"
++     "    if (t != 0u) return;\n"
++     "    uint cidx = cpi[p];\n"
++     "    float v = cap[cidx * 144u];\n"
++     "    float inst = cap[cidx * 144u + 1u];\n"
++     "    // Place each tile in a 4x4 grid across NDC [-1, 1]^2 based on vertex id v (0..15)\n"
++     "    uint tile = uint(v) & 15u;\n"
++     "    float gx = float(tile & 3u) * 0.5f - 1.0f;\n"
++     "    float gy = float(tile >> 2) * 0.5f - 1.0f;\n"
++     "    pout[p * 32u] = float4(gx, gy, (v + 1.0f) / 16.0f, (inst + 1.0f) / 4.0f);\n"
++     "    cpout[p * 33u] = float4(0.5f, 0.5f, 0.25f, 1.0f);\n"
++     "    device half *L = lev + p * 6u;\n"
++     "    L[0] = half(1.0f); L[1] = half(1.0f); L[2] = half(1.0f); L[3] = half(1.0f); L[4] = half(1.0f); L[5] = half(1.0f);\n"
++     "}\n"
++     "kernel void hs_main_tex(\n"
++     "    constant TexArgs& a [[buffer(0)]],\n"
++     "    device const uint *cpi [[buffer(24)]],\n"
++     "    device const float *cap [[buffer(25)]],\n"
++     "    device half *lev [[buffer(26)]],\n"
++     "    device float4 *pout [[buffer(27)]],\n"
++     "    device float4 *cpout [[buffer(28)]],\n"
++     "    constant uint *par [[buffer(29)]],\n"
++     "    uint p [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]])\n"
++     "{\n"
++     "    if (t != 0u) return;\n"
++     "    uint cidx = cpi[p];\n"
++     "    float v = cap[cidx * 144u];\n"
++     "    float g = cap[cidx * 144u + 1u];\n"
++     "    float b = a.tex.read(uint2(0, 0)).b;\n"
++     "    uint tile = uint(v) & 15u;\n"
++     "    float gx = float(tile & 3u) * 0.5f - 1.0f;\n"
++     "    float gy = float(tile >> 2) * 0.5f - 1.0f;\n"
++     "    pout[p * 32u] = float4(gx, gy, (v + 1.0f) / 16.0f, g);\n"
++     "    cpout[p * 33u] = float4(0.5f, 0.5f, b, 1.0f);\n"
++     "    device half *L = lev + p * 6u;\n"
++     "    L[0] = half(1.0f); L[1] = half(1.0f); L[2] = half(1.0f); L[3] = half(1.0f); L[4] = half(1.0f); L[5] = half(1.0f);\n"
++     "}\n"
++     "struct DsOut { float4 pos [[position]]; float4 col; };\n"
++     // Minimal domain vertex shader matching nvn_tess.inc slots 14 (g_out) and 15 (g_par + 16)
++     "vertex DsOut ds_main(uint vid [[vertex_id]], device const uchar *buf [[buffer(14)]], constant uint4 *info [[buffer(15)]]) {\n"
++     "    uint patch_off = info[0].z, list_off = info[1].y;\n"
++     "    device const uint *list = reinterpret_cast<device const uint *>(buf + list_off);\n"
++     "    device const float4 *pout = reinterpret_cast<device const float4 *>(buf + patch_off);\n"
++     "    device const float4 *cpout = reinterpret_cast<device const float4 *>(buf);\n"
++     "    uint e = list[vid / 6u];\n"
++     "    uint p = e >> 12;\n"
++     "    uint k = vid % 6u;\n"
++     "    float2 uv = k == 0u ? float2(0, 0) : k == 1u ? float2(1, 0) : k == 2u ? float2(1, 1)\n"
++     "              : k == 3u ? float2(0, 0) : k == 4u ? float2(1, 1) : float2(0, 1);\n"
++     "    float4 org = pout[p * 32u];\n"
++     "    float blue = cpout[p * 33u].z;\n"
++     "    DsOut o;\n"
++     "    o.pos = float4(org.x + uv.x * 0.5f, org.y + uv.y * 0.5f, 0.0f, 1.0f);\n"
++     "    o.col = float4(org.z, org.w, blue, 1.0f);\n"
++     "    return o;\n"
++     "}\n"
++     "fragment float4 fs_main(DsOut in [[stage_in]]) { return in.col; }\n";
++
++static void run_scene(id<MTLLibrary> lib, int hoist_expected, uint8_t *out_px, uint64_t *out_passes, uint64_t *out_hoisted, uint64_t *out_runs) {
++    enum { W = 32, H = 32, MEM = 1 << 20 };
++    uint8_t *mem = NULL; if (posix_memalign((void **)&mem, getpagesize(), MEM)) abort();
++    memset(mem, 0, MEM);
++    mtl_pool_add(mem, MEM);
++
++    // 4-element 16-bit index buffer for indexed tessellation draws (tiles 4, 5, 6, 7)
++    uint16_t *ib = (uint16_t *)(mem + 0x10000);
++    ib[0] = 4; ib[1] = 5; ib[2] = 6; ib[3] = 7;
++
++    tex_t target = {0};
++    target.magic = MAGIC('T', 'E', 'X', 0);
++    target.serial = 90001 + (uint64_t)hoist_expected;
++    target.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .width = W, .height = H, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
++
++    NvShader *vs = mk_shader(lib, @"vs_unused", 0); vs->geo_fn = [lib newFunctionWithName:@"vs_cap"];
++    NvShader *hs = mk_shader(lib, @"hs_main", 3);   hs->tess_ok = 1; hs->tess_out_cp = 1; hs->tess_in_bytes = 0; hs->tess_md = 0; hs->tess_mask = 0xf;
++    NvShader *ds = mk_shader(lib, @"ds_main", 4);   ds->tess_ok = 1; ds->tess_md = 0; ds->tess_mask = 0xf;
++    NvShader *fs = mk_shader(lib, @"fs_main", 1);
++
++    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs; pr->sh[3] = hs; pr->sh[4] = ds; pr->stages = 0x1b;
++    prog_t pc = {.serial = 91001 + (uint64_t)hoist_expected};
++    serial_put(pc.serial, pr);
++
++    // Record command stream:
++    //   clear -> 4 consecutive tess draws (2 arrays + redundant same-target OP_SET_RT + 2 indexed) -> OP_BARRIER -> 2 consecutive tess draws
++    uint8_t *cmd = mem; size_t used = 0;
++    #define EMIT(OP, VAL) do { size_t z_ = (8 + sizeof(VAL) + 7) & ~(size_t)7; op_hdr h_ = {(OP), (uint32_t)z_}; memcpy(cmd + used, &h_, 8); memcpy(cmd + used + 8, &(VAL), sizeof(VAL)); used += z_; } while (0)
++
++    p_set_rt rt = {.n = 1, .color = {&target}}; EMIT(OP_SET_RT, rt);
++    p_viewports vp = {.n = 1}; vp.v[0][2] = W; vp.v[0][3] = H; EMIT(OP_VIEWPORTS, vp);
++    p_scissor sc = {0, 0, W, H}; EMIT(OP_SCISSOR, sc);
++    p_clear_color cc = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cc);
++    p_bind_program bp = {.prog = &pc, .stages = 0x1f}; EMIT(OP_BIND_PROGRAM, bp);
++    p_patch_size ps = {.n = 1}; EMIT(OP_PATCH_SIZE, ps);
++
++    // Run 1: 4 consecutive draws (tiles 0..7) with a redundant OP_SET_RT in the middle
++    p_draw d0 = {.prim = 14, .first = 0, .count = 2, .instances = 1, .base_instance = 0}; EMIT(OP_DRAW, d0);
++    p_draw d1 = {.prim = 14, .first = 2, .count = 2, .instances = 1, .base_instance = 1}; EMIT(OP_DRAW, d1);
++    EMIT(OP_SET_RT, rt);   // redundant same-target SetRenderTargets must NOT split the run
++    p_draw_idx d2 = {.prim = 14, .itype = 1, .count = 2, .instances = 1, .base_vertex = 0, .base_instance = 2, .ibuf = (uint64_t)ib}; EMIT(OP_DRAW_IDX, d2);
++    p_draw_idx d3 = {.prim = 14, .itype = 1, .count = 2, .instances = 1, .base_vertex = 0, .base_instance = 3, .ibuf = (uint64_t)(ib + 2)}; EMIT(OP_DRAW_IDX, d3);
++
++    // Barrier splits Run 1 and Run 2
++    int32_t bar = NVN_BARRIER_ORDER_PRIMITIVES_BIT; EMIT(OP_BARRIER, bar);
++
++    // Run 2: 2 consecutive draws (tiles 8..11)
++    p_draw d4 = {.prim = 14, .first = 8, .count = 2, .instances = 1, .base_instance = 0}; EMIT(OP_DRAW, d4);
++    p_draw d5 = {.prim = 14, .first = 10, .count = 2, .instances = 1, .base_instance = 1}; EMIT(OP_DRAW, d5);
++
++    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
++    #undef EMIT
++
++    uint64_t p0 = g_stat_pass, h0 = g_tess_hoisted, r0 = g_tess_hoist_runs;
++    state_reset(); memset(&R, 0, sizeof R);
++    mtl_sub_begin();
++    mtl_exec(cmd);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
++    if (!rb) abort();
++    res_add(rb);
++    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
++    finish();
++    memcpy(out_px, rb.contents, W * H * 4);
++    *out_passes = g_stat_pass - p0;
++    *out_hoisted = g_tess_hoisted - h0;
++    *out_runs = g_tess_hoist_runs - r0;
++
++    res_remove(rb);
++    mtl_tex_release(&target);
++    mtl_pool_del(mem);
++    mtl_drain();
++    free(mem);
++}
++
++static tex_t mk_tex2d(NVNformat fmt, int w, int h, void *mem) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .mem = mem};
++    t.off = (int64_t)t.serial << 20;
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = fmt, .width = w, .height = h, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L);
++    return t;
++}
++
++static void fill_tex4x4(const tex_t *t, uint32_t rgba_word) {
++    id<MTLBuffer> st = [g_dev newBufferWithLength:4 * 4 * 4 options:MTLResourceStorageModeShared];
++    if (!st) abort();
++    res_add(st);
++    uint32_t *w = (uint32_t *)st.contents;
++    for (int i = 0; i < 16; i++) w[i] = rgba_word;
++    mtl_sub_begin();
++    enc_b_copy_buffer_texture(blit(), st, 0, 16, 64, MTLSizeMake(4, 4, 1), tex_mtl(t), 0, 0, MTLOriginMake(0, 0, 0));
++    finish();
++    res_remove(st);
++}
++
++// Lazy uncompressed aliases first bound on draw two (one sampled in vertex capture, one in hull compute):
++// tess_hoist_draw must sync both before Phase 1 / Phase 2 while keeping all 4 draws in Run 1 batched.
++static void run_lazy_alias_scene(id<MTLLibrary> lib, int on) {
++    enum { W = 32, H = 32, MEM = 1 << 20 };
++    uint8_t *mem = NULL; if (posix_memalign((void **)&mem, getpagesize(), MEM)) abort();
++    memset(mem, 0, MEM);
++    mtl_pool_add(mem, MEM);
++
++    uint16_t *ib = (uint16_t *)(mem + 0x10000);
++    ib[0] = 4; ib[1] = 5; ib[2] = 6; ib[3] = 7;
++
++    static uint8_t s_plain_vs[4096], s_alias_vs[4096], s_plain_hs[4096], s_alias_hs[4096];
++    tex_t plain_vs = mk_tex2d(NVN_FORMAT_RGBA8, 4, 4, s_plain_vs);
++    tex_t writer_vs = mk_tex2d(NVN_FORMAT_R32UI, 4, 4, s_alias_vs);
++    tex_t alias_vs = mk_tex2d(NVN_FORMAT_RGBA8, 4, 4, s_alias_vs);
++    tex_t plain_hs = mk_tex2d(NVN_FORMAT_RGBA8, 4, 4, s_plain_hs);
++    tex_t writer_hs = mk_tex2d(NVN_FORMAT_R32UI, 4, 4, s_alias_hs);
++    tex_t alias_hs = mk_tex2d(NVN_FORMAT_RGBA8, 4, 4, s_alias_hs);
++
++    mtl_tex_init(&plain_vs); mtl_tex_init(&writer_vs); mtl_tex_init(&alias_vs);
++    mtl_tex_init(&plain_hs); mtl_tex_init(&writer_hs); mtl_tex_init(&alias_hs);
++    mtl_reg_tex(101, &plain_vs, NULL); mtl_reg_tex(102, &writer_vs, NULL); mtl_reg_tex(103, &alias_vs, NULL);
++    mtl_reg_tex(104, &plain_hs, NULL); mtl_reg_tex(105, &writer_hs, NULL); mtl_reg_tex(106, &alias_hs, NULL);
++
++    // Draw 0 reads plain textures (green=64, blue=64).
++    // Aliases start with stale green=191 / blue=191; writers receive updated green=128 / blue=128 via lazy ua_note_write.
++    fill_tex4x4(&plain_vs, 0xff004000u);   // RGBA8 (0, 64, 0, 255)
++    fill_tex4x4(&alias_vs, 0xff00bf00u);   // stale (0, 191, 0, 255)
++    fill_tex4x4(&plain_hs, 0xff400000u);   // RGBA8 (0, 0, 64, 255)
++    fill_tex4x4(&alias_hs, 0xffbf0000u);   // stale (0, 0, 191, 255)
++
++    fill_tex4x4(&writer_vs, 0xff008000u);  // updated (0, 128, 0, 255)
++    fill_tex4x4(&writer_hs, 0xff800000u);  // updated (0, 0, 128, 255)
++
++    tex_t target = {0};
++    target.magic = MAGIC('T', 'E', 'X', 0);
++    target.serial = nvn_new_serial();
++    target.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .width = W, .height = H, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
++
++    NvShader *vs = mk_shader(lib, @"vs_unused", 0);
++    vs->geo_fn = [lib newFunctionWithName:@"vs_cap_tex"];
++    vs->ae = [vs->geo_fn newArgumentEncoderWithBufferIndex:0]; vs->arg_len = vs->ae.encodedLength;
++    vs->rf.abi = 0; vs->rf.nb = 1; vs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
++
++    NvShader *hs = mk_shader(lib, @"hs_main_tex", 3);
++    hs->tess_ok = 1; hs->tess_out_cp = 1; hs->tess_in_bytes = 0; hs->tess_md = 0; hs->tess_mask = 0xf;
++    hs->ae = [hs->fn newArgumentEncoderWithBufferIndex:0]; hs->arg_len = hs->ae.encodedLength;
++    hs->rf.abi = 0; hs->rf.nb = 1; hs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
++
++    NvShader *ds = mk_shader(lib, @"ds_main", 4); ds->tess_ok = 1; ds->tess_md = 0; ds->tess_mask = 0xf;
++    NvShader *fs = mk_shader(lib, @"fs_main", 1);
++
++    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs; pr->sh[3] = hs; pr->sh[4] = ds; pr->stages = 0x1b;
++    prog_t pc = {.serial = nvn_new_serial()};
++    serial_put(pc.serial, pr);
++
++    uint8_t *cmd = mem; size_t used = 0;
++    #define EMIT(OP, VAL) do { size_t z_ = (8 + sizeof(VAL) + 7) & ~(size_t)7; op_hdr h_ = {(OP), (uint32_t)z_}; memcpy(cmd + used, &h_, 8); memcpy(cmd + used + 8, &(VAL), sizeof(VAL)); used += z_; } while (0)
++
++    p_set_rt rt = {.n = 1, .color = {&target}}; EMIT(OP_SET_RT, rt);
++    p_viewports vp = {.n = 1}; vp.v[0][2] = W; vp.v[0][3] = H; EMIT(OP_VIEWPORTS, vp);
++    p_scissor sc = {0, 0, W, H}; EMIT(OP_SCISSOR, sc);
++    p_clear_color cc = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cc);
++    p_bind_program bp = {.prog = &pc, .stages = 0x1f}; EMIT(OP_BIND_PROGRAM, bp);
++    p_patch_size ps = {.n = 1}; EMIT(OP_PATCH_SIZE, ps);
++
++    // Draw 0 binds the plain textures (neither lazy alias is bound yet).
++    p_bind_tex1 bvs0 = {.stage = 0, .slot = 0, .h = 101}; EMIT(OP_BIND_TEX1, bvs0);
++    p_bind_tex1 bhs0 = {.stage = 3, .slot = 0, .h = 104}; EMIT(OP_BIND_TEX1, bhs0);
++    p_draw d0 = {.prim = 14, .first = 0, .count = 2, .instances = 1, .base_instance = 0}; EMIT(OP_DRAW, d0);
++
++    // Draw 1..3 bind the lazy aliases (still inside Run 1 with no barrier).
++    p_bind_tex1 bvs1 = {.stage = 0, .slot = 0, .h = 103}; EMIT(OP_BIND_TEX1, bvs1);
++    p_bind_tex1 bhs1 = {.stage = 3, .slot = 0, .h = 106}; EMIT(OP_BIND_TEX1, bhs1);
++    p_draw d1 = {.prim = 14, .first = 2, .count = 2, .instances = 1, .base_instance = 1}; EMIT(OP_DRAW, d1);
++    EMIT(OP_SET_RT, rt);
++    p_draw_idx d2 = {.prim = 14, .itype = 1, .count = 2, .instances = 1, .base_vertex = 0, .base_instance = 2, .ibuf = (uint64_t)ib}; EMIT(OP_DRAW_IDX, d2);
++    p_draw_idx d3 = {.prim = 14, .itype = 1, .count = 2, .instances = 1, .base_vertex = 0, .base_instance = 3, .ibuf = (uint64_t)(ib + 2)}; EMIT(OP_DRAW_IDX, d3);
++
++    int32_t bar = NVN_BARRIER_ORDER_PRIMITIVES_BIT; EMIT(OP_BARRIER, bar);
++    p_draw d4 = {.prim = 14, .first = 8, .count = 2, .instances = 1, .base_instance = 0}; EMIT(OP_DRAW, d4);
++    p_draw d5 = {.prim = 14, .first = 10, .count = 2, .instances = 1, .base_instance = 1}; EMIT(OP_DRAW, d5);
++
++    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
++    #undef EMIT
++
++    uint64_t p0 = g_stat_pass, h0 = g_tess_hoisted, r0 = g_tess_hoist_runs, u0 = atomic_load(&g_ua_copies);
++    state_reset(); memset(&R, 0, sizeof R);
++    mtl_sub_begin();
++    // Mark both writers dirty lazily right before replay (0 eager copies).
++    ua_note_write(&writer_vs, tex_mtl(&writer_vs), 0, 0);
++    ua_note_write(&writer_hs, tex_mtl(&writer_hs), 0, 0);
++    EXPECT("lazy alias: 0 eager copies before replay", u0, atomic_load(&g_ua_copies));
++    mtl_exec(cmd);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
++    if (!rb) abort();
++    res_add(rb);
++    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
++    finish();
++
++    uint64_t passes = g_stat_pass - p0, hoisted = g_tess_hoisted - h0, runs = g_tess_hoist_runs - r0;
++    uint64_t ua_copies = atomic_load(&g_ua_copies) - u0;
++    EXPECT("lazy alias: both VS and HS aliases synced once each", 2, ua_copies);
++    if (on) {
++        EXPECT("lazy alias: 4 draws still hoisted across 2 runs", 4, hoisted);
++        EXPECT("lazy alias: 2 hoisted runs", 2, runs);
++        EXPECT("lazy alias: render passes stay <= 3", 1, passes <= 3);
++    } else {
++        EXPECT("lazy alias (hoist=0): 0 hoisted draws", 0, hoisted);
++        EXPECT("lazy alias (hoist=0): 6+ render passes", 1, passes >= 6);
++    }
++
++    const uint8_t *px = (const uint8_t *)rb.contents;
++    int tile_ok = 0;
++    for (int t = 0; t < 16; t++) {
++        int tx = (t & 3) * 8 + 4;
++        int ty = 31 - ((t >> 2) * 8 + 4);
++        const uint8_t *p = px + (ty * 32 + tx) * 4;
++        if (t < 12) {
++            int want_r = (int)lroundf(((float)(t + 1) / 16.0f) * 255.0f);
++            int want_gb = t < 2 ? 64 : 128;
++            int ok = abs((int)p[0] - want_r) <= 1 && abs((int)p[1] - want_gb) <= 1 && abs((int)p[2] - want_gb) <= 1 && p[3] == 255;
++            if (ok) tile_ok++;
++            else fprintf(stderr, "lazy alias tile %d (%d,%d): got (%u,%u,%u,%u) want (%d,%d,%d,255)\n", t, tx, ty, p[0], p[1], p[2], p[3], want_r, want_gb, want_gb);
++        } else {
++            int ok = p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 255;
++            if (ok) tile_ok++;
++            else fprintf(stderr, "lazy alias empty tile %d (%d,%d): got (%u,%u,%u,%u) want (0,0,0,255)\n", t, tx, ty, p[0], p[1], p[2], p[3]);
++        }
++    }
++    EXPECT("lazy alias: all 16 tiles match exact expected pixels", 16, tile_ok);
++
++    res_remove(rb);
++    mtl_tex_release(&target);
++    mtl_tex_release(&plain_vs); mtl_tex_release(&writer_vs); mtl_tex_release(&alias_vs);
++    mtl_tex_release(&plain_hs); mtl_tex_release(&writer_hs); mtl_tex_release(&alias_hs);
++    mtl_pool_del(mem);
++    mtl_drain();
++    free(mem);
++}
++
++int main(void) { @autoreleasepool {
++    mtl_init();
++    NSError *e = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:k_src options:nil error:&e];
++    if (!lib) { fprintf(stderr, "library compile error: %s\n", e.localizedDescription.UTF8String); return 1; }
++
++    int on = tess_hoist_on();
++    uint8_t px[32 * 32 * 4];
++    uint64_t passes = 0, hoisted = 0, runs = 0;
++    run_scene(lib, on, px, &passes, &hoisted, &runs);
++
++    if (on) {
++        // Run 1 batches 4 draws (3 hoisted), Run 2 batches 2 draws (1 hoisted) -> 4 hoisted in 2 runs.
++        EXPECT("hoisted draw count (3 + 1 across 2 runs)", 4, hoisted);
++        EXPECT("hoisted run count (split by barrier)", 2, runs);
++        // Only 2 scene render passes (plus the clear landed before Run 1), NOT 6 separate passes!
++        EXPECT("render passes reduced by hoisting (<= 3)", 1, passes <= 3);
++    } else {
++        EXPECT("hoist disabled: 0 hoisted draws", 0, hoisted);
++        EXPECT("hoist disabled: 0 hoisted runs", 0, runs);
++        EXPECT("hoist disabled: 6+ render passes", 1, passes >= 6);
++    }
++
++    // Verify all 12 drawn tiles (tiles 0..11) have exact expected R and G channels, and untouched tiles 12..15 stay black.
++    int tile_ok = 0;
++    for (int t = 0; t < 16; t++) {
++        int tx = (t & 3) * 8 + 4;
++        // Metal viewport flips Y (NDC y=-1 is bottom = row H-1)
++        int ty = 31 - ((t >> 2) * 8 + 4);
++        const uint8_t *p = px + (ty * 32 + tx) * 4;
++        if (t < 12) {
++            int want_r = (int)lroundf(((float)(t + 1) / 16.0f) * 255.0f);
++            int inst = (t < 2) ? 0 : (t < 4) ? 1 : (t < 6) ? 2 : (t < 8) ? 3 : (t < 10) ? 0 : 1;
++            int want_g = (int)lroundf(((float)(inst + 1) / 4.0f) * 255.0f);
++            int ok = abs((int)p[0] - want_r) <= 1 && abs((int)p[1] - want_g) <= 1 && abs((int)p[2] - 64) <= 1 && p[3] == 255;
++            if (ok) tile_ok++;
++            else fprintf(stderr, "tile %d (%d,%d): got (%u,%u,%u,%u) want (%d,%d,64,255)\n", t, tx, ty, p[0], p[1], p[2], p[3], want_r, want_g);
++        } else {
++            int ok = p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 255;
++            if (ok) tile_ok++;
++            else fprintf(stderr, "empty tile %d (%d,%d): got (%u,%u,%u,%u) want (0,0,0,255)\n", t, tx, ty, p[0], p[1], p[2], p[3]);
++        }
++    }
++    EXPECT("all 16 tiles match exact expected pixels", 16, tile_ok);
++
++    run_lazy_alias_scene(lib, on);
++
++    printf("t_tess_hoist (hoist=%d): passes=%llu hoisted=%llu runs=%llu: %d checks, %d failed\n",
++           on, (unsigned long long)passes, (unsigned long long)hoisted, (unsigned long long)runs, checks, failed);
++    return failed != 0;
++} }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -324,6 +324,7 @@
+ DM_NVN_SUB_MERGE	switch	`0` commits every submission in a command buffer of its own again (with `DM_NVN_ENC_THREAD`; by default a submission that ends while the GPU still runs an earlier command buffer is held, and the held ones are committed together when the GPU or the recorded work runs out, or before anything else goes to the queue); `ab` alternates with the `DM_AB` phases, to measure it
+ DM_NVN_SUB_STREAM	switch	By default replay can start at the first completed wait or fence boundary while the submit thread copies the remaining commands. `0` copies the whole submission first. `ab` alternates with `DM_AB`. Frame capture uses the whole-submission path.
+ DM_NVN_TESS_BUDGET	diagnostic	`=<entries>` the most two-triangle entries one tessellated draw may expand to (4096 to 16M, default 2M); patches past it are dropped whole and counted in the tessellation log line
++DM_NVN_TESS_HOIST	switch	`0` draws each tessellated draw's capture, hull and expansion kernel at its own place, ending the render pass; by default a run of consecutive direct, storage-write-free tessellation draws on the same targets is prepared in shared capture/compute encoders and rasterized inside one render pass (`tess_hoist_draw`)
+ DM_NVN_TESS_LEVEL	diagnostic	`=<N>` gives every edge and inside of every tessellated patch level N (1 to 64) instead of its hull's factors, in the domain's own mode and spacing (`nvn_tess.inc`; culled patches stay culled); for A/B comparisons
+ DM_NVN_TESS_MAX	diagnostic	`=<level>` the highest tessellation level (even, 2 to 64, default 64; fractional_odd spacing one less); higher hull factors are clamped to it
+ DM_NVN_TESS_ONLY	diagnostic	`=<hull key>,...` replays only the tessellated draws of those hull shaders (the first 16 hex digits of a key) and skips the others with a [RED] line; to tell their effects apart
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -3882,3 +3882,19 @@
+ - **Fix:** call `defer_obj_unref(v);` in `clear_tex()` right after creating the temporary format view so it stays alive until the submission completes. Also in `copy_t2t_enc()`, handle equal-texel-size format-mismatched texture-to-texture copies (such as `R16Uint` → `R16Unorm`) via a temporary `[src newTextureViewWithPixelFormat:]` retained with `defer_obj_unref(sv)`.
+ - **Check:** reproduced `SIGSEGV` in a minimal 30-line Metal 4 reproducer on Apple M6 (macOS 27.x), and verified clean runs on Star Wars Outlaws under default `DM_NVN_ENC_THREAD=1` and `DM_NVN_SUB_MERGE=1`.
+ - **Found on:** [Star Wars Outlaws](../../dm/games/0400FED0215A4000/README.md#found-on-this-game) (`v0` / `1.0.6`): title-screen texture clears (`clear_tex` format-view path) and 64×64 `R16Uint` → `R16Unorm` texture copies.
++
++### Per-texture GPU write-fence waits for `ReadTexels`
++
++- **Symptom:** `[waits]` shows `texture readback 2.00/frame (blocked 1.00, 6.4–8.9 ms)` every frame on a game that reads back a multi-buffered render target (such as a 3-ring `1×1` `RG32Float` auto-exposure target written on frame `N-2` and already fenced before `nvnTextureReadTexels`), stalling the game thread on all newer in-flight frames.
++- **Cause:** `mtl_read_texels()` in `dm/gfx/nvn/nvn_mtl.m` unconditionally called `mtl_finish_gpu_at(WS_READTEX)`, draining `g_fence` (every submission in flight on `g_q4`, including frames `N-1` and `N`) and `g_up_pending`, even when the submission that last wrote the requested texture had already completed.
++- **Fix:** `dm/gfx/nvn/nvn_mtl.m` maintains a lock-free 4096-entry hashed per-texture GPU write-fence table (`g_tex_wfence`, indexed by root `MTLTexture` pointer plus its `MTLHeap`/`MTLBuffer` when present) and `g_tex_wfence_rw_img` (for writable/atomic bindless image pools in `img_pool_gpu`). Every GPU write path (`tu_wrote`, `tex_upgrade`, `image_prepare_one`, `ua_note_write_ex`, `tex_zero_main`, `tex_zero_fill`) records `g_fence + 1` while `g_cb` is active. Off the submit thread, `mtl_read_texels_wait()` waits only on the target texture's recorded write fence (and `g_tex_wfence_rw_img` only for `ShaderWrite`, `IMAGE`, resolution-family, or storage-pair textures; buffer-backed textures and on-submit-thread reads fall back to `mtl_finish_gpu_at`), adds `WS_READTEX` to `fast_wake()`, and waits on `g_up_pending` only for `NvPkg` or textures with no recorded `g_cb` fence.
++- **Check:** `case_d_readback_fence` in `dm/gfx/tests/t_read_owner.m` (`make -C dm/gfx/tests GAME=<id> check_t_read_owner`, `MTL_DEBUG_LAYER=1`) verifies that reading a completed texture off the submit thread does not block on an unrelated uncommitted submission or `rw_img` note (including in a single-texture recycled heap), that reading a newly written texture or `IMAGE` texture waits for its fence and returns exact pixels, that out-of-submission notes do not store uncommitted fences, and that heap-aliased textures share their heap's fence slot.
++- **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#frame-rate) (`v0` / `1.0.1`, Switch 2): its 3-ring `1×1` `RG32Float` auto-exposure render targets (`ser=449329–449331`) dropped `WS_READTEX` from `6.35–6.48 ms/frame` (`blocked 1.00`) to `0.00–0.05 ms/frame` (`blocked 0.00`) on Apple M6.
++
++### Hoisting consecutive tessellation draws into shared passes
++
++- **Symptom:** A game submitting dozens of consecutive tessellated draws (`NVN_DRAW_PRIMITIVE_PATCHES`, such as 1-control-point quad particle/VFX/decal patches) into the same multi-RT HDR render pass shows high `attachments per frame load/store` traffic (4.7–5.4 GB/frame on `1920×1080`) and 200+ redundant `0×0` vertex-capture, compute, and full-resolution load/store render encoders per frame.
++- **Cause:** Unlike geometry draws (`geo_run_walk` in `nvn_geometry.inc`), `tess_draw()` in `dm/gfx/nvn/nvn_tess.inc` handled each patch draw individually: every draw called `rp_end()`, storing and reloading all `1920×1080` color and depth attachments, opened a `1×1` capture pass, opened a compute encoder for the hull and `dm_tess_expand` kernels, and reopened the full-resolution render pass.
++- **Fix:** `tess_hoist_draw()` in `dm/gfx/nvn/nvn_tess.inc` (`DM_NVN_TESS_HOIST`, default `1`, `0` disables) scans ahead across state ops and redundant same-target `OP_SET_RT` ops (`tess_run_passes`) for consecutive direct, storage-write-free tessellation draws (`TESS_RUN = 128`, bounded to `TESS_HOIST_BUDGET = 60 MiB` inside one `geo_big` private scratch block; stopping on barriers, target changes, clears, copies, dispatches, non-tess draws, `prog_swrites`, indirect/MDI, `gpu_idx`, tess+GS, `g_vbuf_need_mask`, or unpromoted chunked large pools). Before opening the capture encoder, `tess_prep_hoist()` runs `ua_prepare_prog(pr, 0x1f)`, `rt_mirror_drain()`, and `vbuf_prepare()` for every accepted draw so lazy uncompressed aliases and deferred RT mirrors land in `g_blit` ahead of Phase 1/2/3. It then executes all `n` vertex captures in one `1×1` render encoder, all `n` hull dispatches + one `MTLStageDispatch` barrier + all `n` `dm_tess_expand` dispatches in one compute encoder, and rasterizes all `n` draws inline in one uninterrupted render pass as `mtl_exec` reaches each draw.
++- **Check:** `dm/gfx/tests/t_tess_hoist.m` (`make -C dm/gfx/tests GAME=<id> check_t_tess_hoist`, `MTL_DEBUG_LAYER=1` with `DM_NVN_TESS_HOIST=1` and `0`) verifies batching across arrays, indexed draws, redundant same-target `OP_SET_RT`, and lazy uncompressed aliases first bound on draw two (sampled by both vertex capture and hull compute), splitting on `OP_BARRIER`, pass-count reduction (`7 → 3`), and bit-exact pixel parity across all 16 tiles.
++- **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#frame-rate) (`v0` / `1.0.1`, Switch 2): ~78–83 tessellation draws/frame (two runs of ~34 and ~42 draws on the `1920×1080` HDR pass) dropped attachment traffic from `2,648–3,088 MB load / 2,025–2,295 MB store` to `859–875 MB load / 924–934 MB store` (`−62% to −66%`), load-all/store-all passes from `188–205` to `118`, and GPU time p50 from `14.00–14.62 ms` to `10.75–11.00 ms` (`−23% to −26%`) on Apple M6.

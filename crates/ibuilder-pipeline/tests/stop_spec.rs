@@ -233,7 +233,7 @@ fn a_cancel_overrides_a_pause_and_a_pause_never_overrides_a_cancel() {
     );
 }
 
-/// The context and the views the adapters get see the request, and its kind (the run's own token, `ibuilder_cancel`, is a cancel).
+/// The context and the views the adapters get see the request, and its kind (the run's own cancel token is a cancel).
 #[test]
 fn the_context_and_its_views_see_the_request() {
     let _g = serial();
@@ -896,7 +896,7 @@ fn a_stop_during_the_signature_of_a_rebuild_and_the_games_library() {
 #[test]
 fn a_pause_during_the_signature_leaves_the_finished_build() {
     let _g = serial();
-    let mut c = chain("boot_after_build=1", plain_rw(), plain_shaders());
+    let mut c = chain("", plain_rw(), plain_shaders());
     let boot = Arc::new(MockBoot::default());
     c.fx.ctx.adapters.boot = Some(boot.clone());
     c.fx.ctx.adapters.signer = Arc::new(StoppingSigner(stop::PAUSE));
@@ -906,6 +906,12 @@ fn a_pause_during_the_signature_leaves_the_finished_build() {
     assert!(rep.all_ok());
     assert!(c.fx.p("gameapp.framework").is_file() && c.fx.p("pipeline.boot").is_file());
     assert!(!c.fx.p("gameapp.running").exists());
+    assert!(
+        c.fx.log
+            .contains("[stop] a pause was asked for while the framework was being signed"),
+        "{:?}",
+        c.fx.log.lines()
+    );
     assert!(
         !c.fx.log.contains("booting the guest"),
         "{:?}",
@@ -922,4 +928,254 @@ fn a_pause_during_the_signature_leaves_the_finished_build() {
         assert!(!c.fx.p(f).exists(), "{f}");
     }
     assert!(!c.fx.p(&format!("games/{TID}/source.txt")).exists());
+}
+
+// ---- a pause while the GL / Vulkan library is made ------------------------------------------------------------------------------------------------------------------------------------------
+
+/// A game with no NVN shader: the split finds none and the layer builder makes the library. `during_split` / `during_library` raise that request from inside each step; the
+/// builder answers as the app's does (a cancel stops it, a pause lets it finish).
+struct Layered {
+    during_split: u8,
+    during_library: u8,
+    libraries: AtomicUsize,
+}
+impl Layered {
+    fn new(during_split: u8, during_library: u8) -> Arc<Layered> {
+        Arc::new(Layered {
+            during_split,
+            during_library,
+            libraries: AtomicUsize::new(0),
+        })
+    }
+}
+impl ShaderBackend for Layered {
+    fn split_version(&self) -> String {
+        "mocksplit001".into()
+    }
+    fn layer_version(&self) -> String {
+        "lv".into()
+    }
+    fn split(
+        &self,
+        req: &SplitRequest<'_>,
+        log: &dyn Log,
+    ) -> ibuilder_pipeline::Result<SplitResult> {
+        let r = MockShaders {
+            shaders: 0,
+            ..Default::default()
+        }
+        .split(req, log);
+        if self.during_split != stop::NONE {
+            stop::request(self.during_split);
+        }
+        r
+    }
+    fn build_layer(
+        &self,
+        req: &LayerRequest<'_>,
+        _: &dyn Log,
+    ) -> ibuilder_pipeline::Result<Option<LayerResult>> {
+        self.libraries.fetch_add(1, Ordering::SeqCst);
+        write(req.out_dir.join("vk/vk_shaders.tsv"), "# table\nk\tvert\n");
+        if self.during_library != stop::NONE {
+            stop::request(self.during_library);
+        }
+        if self.during_library == stop::CANCEL {
+            return Err(PipelineError::Cancelled);
+        }
+        Ok(Some(LayerResult {
+            api: "vk".into(),
+            shaders: 1,
+            ..Default::default()
+        }))
+    }
+    fn build(
+        &self,
+        _: &BuildRequest<'_>,
+        _: &mut dyn FnMut(&str),
+    ) -> ibuilder_pipeline::Result<PathBuf> {
+        unreachable!("no NVN shader to translate")
+    }
+    fn live_translate(
+        &self,
+        _: &LiveRequest<'_>,
+        _: &dyn Log,
+    ) -> ibuilder_pipeline::Result<LiveResult> {
+        unreachable!()
+    }
+}
+
+/// What the app reads after a restart (`BuildSlots.pausedOwner`): no stamp, and a `<id>.work` folder without `kept.split`
+fn reads_as_paused(docs: &std::path::Path) -> bool {
+    let work = docs.join(format!("shaders/{TID}.work"));
+    !docs.join("gameapp.framework").exists() && work.is_dir() && !work.join("kept.split").exists()
+}
+
+#[test]
+fn a_pause_while_the_layer_library_is_made_keeps_it_and_still_reads_as_paused() {
+    let _g = serial();
+    let first = Layered::new(stop::NONE, stop::PAUSE);
+    let mut c = chain("keep_exefs=1\n", plain_rw(), first.clone());
+    assert_eq!(
+        run_chain(&mut c.fx.ctx).rc,
+        RC_PAUSED,
+        "{:?}",
+        c.fx.log.lines()
+    );
+    let docs = c.fx.docs().to_path_buf();
+    let table = docs.join(format!("shaders/{TID}/vk/vk_shaders.tsv"));
+    assert!(table.is_file(), "the library is kept");
+    assert!(reads_as_paused(&docs), "{:?}", c.fx.log.lines());
+
+    let next = Layered::new(stop::NONE, stop::NONE);
+    let (mut ctx, log) = rerun(&c, plain_rw(), next.clone());
+    assert!(run_chain(&mut ctx).all_ok(), "{:?}", log.lines());
+    assert_eq!(next.libraries.load(Ordering::SeqCst), 0, "not made again");
+    assert!(docs.join("gameapp.framework").is_file());
+    assert!(!docs.join(format!("shaders/{TID}.work")).exists());
+}
+
+/// The same for a game that already had a library: the new one waits in the work folder, and a resume that cannot make its framework is a failure, not a pause.
+#[test]
+fn a_pause_while_a_layer_library_is_rebuilt_reads_as_paused_until_the_build_goes_on() {
+    let _g = serial();
+    let first = Layered::new(stop::NONE, stop::PAUSE);
+    let mut c = chain("keep_exefs=1\n", plain_rw(), first);
+    let docs = c.fx.docs().to_path_buf();
+    let pack = docs.join(format!("shaders/{TID}"));
+    write(pack.join("vk/vk_shaders.tsv"), "OLD");
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device\nlayer\tvk old\n",
+    );
+    assert_eq!(
+        run_chain(&mut c.fx.ctx).rc,
+        RC_PAUSED,
+        "{:?}",
+        c.fx.log.lines()
+    );
+    let work = docs.join(format!("shaders/{TID}.work"));
+    assert!(work.join("staged/vk/vk_shaders.tsv").is_file());
+    assert_eq!(fs::read(pack.join("vk/vk_shaders.tsv")).unwrap(), b"OLD");
+    assert!(reads_as_paused(&docs), "{:?}", c.fx.log.lines());
+
+    // the resume ends before the framework (not signed): the library still waits, and nothing reads as paused
+    let next = Layered::new(stop::NONE, stop::NONE);
+    let (mut ctx, log) = rerun(&c, plain_rw(), next.clone());
+    ctx.adapters.signer = Arc::new(MockSigner { rc: 7 });
+    assert!(!run_chain(&mut ctx).all_ok(), "{:?}", log.lines());
+    assert!(work.join("staged").is_dir() && !reads_as_paused(&docs));
+
+    let (mut ctx, log) = rerun(&c, plain_rw(), next.clone());
+    assert!(run_chain(&mut ctx).all_ok(), "{:?}", log.lines());
+    assert_eq!(next.libraries.load(Ordering::SeqCst), 0, "not made again");
+    assert_ne!(fs::read(pack.join("vk/vk_shaders.tsv")).unwrap(), b"OLD");
+    assert!(!work.exists());
+}
+
+#[test]
+fn a_cancel_while_the_layer_library_is_made_keeps_nothing_of_it() {
+    let _g = serial();
+    let mut c = chain(
+        "keep_exefs=1\n",
+        plain_rw(),
+        Layered::new(stop::NONE, stop::CANCEL),
+    );
+    assert_eq!(run_chain(&mut c.fx.ctx).rc, RC_CANCELLED);
+    let docs = c.fx.docs().to_path_buf();
+    for gone in ["", ".part", ".work"] {
+        assert!(
+            !docs.join(format!("shaders/{TID}{gone}")).exists(),
+            "{gone}"
+        );
+    }
+}
+
+/// A pause already asked when the split ends: the library, which takes minutes, is not started under it.
+#[test]
+fn a_pause_asked_during_the_split_does_not_start_the_layer_library() {
+    let _g = serial();
+    let first = Layered::new(stop::PAUSE, stop::NONE);
+    let mut c = chain("keep_exefs=1\n", plain_rw(), first.clone());
+    assert_eq!(run_chain(&mut c.fx.ctx).rc, RC_PAUSED);
+    assert_eq!(first.libraries.load(Ordering::SeqCst), 0);
+    let docs = c.fx.docs().to_path_buf();
+    assert!(reads_as_paused(&docs), "{:?}", c.fx.log.lines());
+    let next = Layered::new(stop::NONE, stop::NONE);
+    let (mut ctx, log) = rerun(&c, plain_rw(), next.clone());
+    assert!(run_chain(&mut ctx).all_ok(), "{:?}", log.lines());
+    assert_eq!(next.libraries.load(Ordering::SeqCst), 1);
+    assert!(!docs.join(format!("shaders/{TID}.work")).exists());
+}
+
+/// The usual game: the pause comes after the last shader, while the library is put together, which nothing stops.
+struct Late(AtomicUsize);
+impl ShaderBackend for Late {
+    fn split_version(&self) -> String {
+        "mocksplit001".into()
+    }
+    fn split(
+        &self,
+        req: &SplitRequest<'_>,
+        log: &dyn Log,
+    ) -> ibuilder_pipeline::Result<SplitResult> {
+        plain_shaders().split(req, log)
+    }
+    fn build(
+        &self,
+        req: &BuildRequest<'_>,
+        progress: &mut dyn FnMut(&str),
+    ) -> ibuilder_pipeline::Result<PathBuf> {
+        let made = plain_shaders().build(req, progress);
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            stop::request(stop::PAUSE);
+        }
+        made
+    }
+    fn live_translate(
+        &self,
+        _: &LiveRequest<'_>,
+        _: &dyn Log,
+    ) -> ibuilder_pipeline::Result<LiveResult> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_pause_after_the_last_shader_reads_as_paused_and_the_library_is_not_made_again() {
+    let _g = serial();
+    for keep in [false, true] {
+        stop::clear();
+        let shaders = Arc::new(Late(AtomicUsize::new(0)));
+        let extra = format!("keep_exefs=1\nshader_cache_keep={}\n", u8::from(keep));
+        let mut c = chain(&extra, plain_rw(), shaders.clone());
+        assert_eq!(
+            run_chain(&mut c.fx.ctx).rc,
+            RC_PAUSED,
+            "{:?}",
+            c.fx.log.lines()
+        );
+        let docs = c.fx.docs().to_path_buf();
+        let work = docs.join(format!("shaders/{TID}.work"));
+        assert!(reads_as_paused(&docs), "keep {keep}");
+        let split_kept = work.join("split.ok").is_file();
+
+        // the resume ends before the framework: nothing reads as paused, and what the library kept is kept
+        let (mut ctx, log) = rerun(&c, plain_rw(), shaders.clone());
+        ctx.adapters.signer = Arc::new(MockSigner { rc: 7 });
+        assert!(!run_chain(&mut ctx).all_ok(), "{:?}", log.lines());
+        assert!(!reads_as_paused(&docs), "keep {keep}: {:?}", log.lines());
+        assert_eq!(work.join("split.ok").is_file(), split_kept, "keep {keep}");
+        assert_eq!(work.join("kept.split").is_file(), split_kept, "keep {keep}");
+
+        let (mut ctx, log) = rerun(&c, plain_rw(), shaders.clone());
+        assert!(run_chain(&mut ctx).all_ok(), "{:?}", log.lines());
+        assert_eq!(
+            shaders.0.load(Ordering::SeqCst),
+            1,
+            "keep {keep}: made once"
+        );
+        assert!(!work.join("paused.after.library").exists());
+        assert!(!work.join("stopped.by.user").exists());
+    }
 }

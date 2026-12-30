@@ -9,21 +9,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::{USER, attrs, real, start};
 use ibuilder_sftp::{Auth, DownloadStats, Error, Login, download, download_with_stats};
-use russh::keys::{Algorithm, HashAlg, PrivateKey};
-use russh::server::{self, Auth as SAuth, Msg, Server as _, Session};
-use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
 };
 
-const USER: &str = "nas";
 const PASSWORD: &str = "download test password";
 /// What one SFTP read carries with the client's 256 KiB packet limit (packet header 13 bytes).
 const CHUNK: usize = 256 * 1024 - 13;
@@ -62,91 +59,9 @@ struct Knobs {
 }
 
 #[derive(Clone)]
-struct Srv {
-    root: PathBuf,
-    knobs: Knobs,
-}
-
-impl server::Server for Srv {
-    type Handler = Sess;
-    fn new_client(&mut self, _: Option<SocketAddr>) -> Sess {
-        Sess {
-            srv: self.clone(),
-            channels: HashMap::new(),
-        }
-    }
-}
-
-struct Sess {
-    srv: Srv,
-    channels: HashMap<ChannelId, Channel<Msg>>,
-}
-
-impl server::Handler for Sess {
-    type Error = russh::Error;
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<SAuth, Self::Error> {
-        if user == USER && password == PASSWORD {
-            Ok(SAuth::Accept)
-        } else {
-            Ok(SAuth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            })
-        }
-    }
-    async fn channel_open_session(
-        &mut self,
-        channel: Channel<Msg>,
-        reply: russh::server::ChannelOpenHandle,
-        _s: &mut Session,
-    ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), channel);
-        reply.accept().await;
-        Ok(())
-    }
-    async fn subsystem_request(
-        &mut self,
-        id: ChannelId,
-        name: &str,
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        if name == "sftp" {
-            let channel = self.channels.remove(&id).expect("channel");
-            session.channel_success(id)?;
-            let sftp = Files {
-                root: self.srv.root.clone(),
-                knobs: self.srv.knobs.clone(),
-            };
-            tokio::spawn(async move { russh_sftp::server::run(channel.into_stream(), sftp).await });
-        } else {
-            session.channel_failure(id)?;
-        }
-        Ok(())
-    }
-}
-
 struct Files {
     root: PathBuf,
     knobs: Knobs,
-}
-
-impl Files {
-    fn real(&self, p: &str) -> PathBuf {
-        self.root.join(p.trim_start_matches('/'))
-    }
-    fn attrs(path: &Path) -> Option<FileAttributes> {
-        let md = fs::metadata(path).ok()?;
-        let mut a = FileAttributes {
-            size: Some(md.len()),
-            ..Default::default()
-        };
-        if md.is_dir() {
-            a.set_dir(true)
-        } else {
-            a.set_regular(true)
-        }
-        Some(a)
-    }
 }
 
 fn ok(id: u32) -> Status {
@@ -180,7 +95,7 @@ impl russh_sftp::server::Handler for Files {
         Ok(ok(id))
     }
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        Self::attrs(&self.real(&path))
+        attrs(&real(&self.root, &path))
             .map(|attrs| Attrs { id, attrs })
             .ok_or(StatusCode::NoSuchFile)
     }
@@ -191,7 +106,7 @@ impl russh_sftp::server::Handler for Files {
         _f: OpenFlags,
         _a: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        if !self.real(&filename).is_file() {
+        if !real(&self.root, &filename).is_file() {
             return Err(StatusCode::NoSuchFile);
         }
         Ok(Handle {
@@ -205,7 +120,7 @@ impl russh_sftp::server::Handler for Files {
         handle: russh_sftp::protocol::SftpHandle,
     ) -> Result<Attrs, Self::Error> {
         let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        Self::attrs(&self.real(h.trim_start_matches("f:")))
+        attrs(&real(&self.root, h.trim_start_matches("f:")))
             .map(|attrs| Attrs { id, attrs })
             .ok_or(StatusCode::NoSuchFile)
     }
@@ -227,7 +142,7 @@ impl russh_sftp::server::Handler for Files {
             flag.store(true, Ordering::Relaxed);
         }
         let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let mut f = fs::File::open(self.real(h.trim_start_matches("f:")))
+        let mut f = fs::File::open(real(&self.root, h.trim_start_matches("f:")))
             .map_err(|_| StatusCode::NoSuchFile)?;
         f.seek(SeekFrom::Start(offset))
             .map_err(|_| StatusCode::Failure)?;
@@ -254,10 +169,8 @@ impl Fixture {
             std::env::temp_dir().join(format!("ibuilder-sftp-dl-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let reads = Arc::new(Mutex::new(Vec::new()));
-        let srv = Srv {
+        let files = Files {
             root: root.clone(),
             knobs: Knobs {
                 cap,
@@ -265,29 +178,10 @@ impl Fixture {
                 cancel_after,
             },
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                tx.send(listener.local_addr().unwrap().port()).unwrap();
-                let config = server::Config {
-                    keys: vec![key],
-                    auth_rejection_time: Duration::from_millis(5),
-                    auth_rejection_time_initial: Some(Duration::from_millis(0)),
-                    ..Default::default()
-                };
-                let mut srv = srv;
-                let _ = srv.run_on_socket(Arc::new(config), &listener).await;
-            });
-        });
+        let (port, fp, _) = start(PASSWORD, move || files.clone());
         Fixture {
             root,
-            port: rx.recv().unwrap(),
+            port,
             fp,
             reads,
         }

@@ -1,0 +1,227 @@
+# 1035-host-switch2-joycon-remap-and-capture
+#
+# Local fix (C2-23-1): dm/host/dm_input.h, hle_hid.c (dm_joy_hold_type getter only), switch2_proto.h, pad_switch2_apple.h, pad_switch2_apple.m,
+# controllers_mac.m, and tests/t_switch2.c (plus updated engine-patches-next/host/0013-controllers-players-remap.patch for DmGamepad.m).
+#
+# On Switch 2 Joy-Cons read separately (dm_joy_set), player button remaps, one-hand/hold-toggle assists, and button-capture suppression were only applied to the
+# merged pad state (dm_pad_set_player). Adds an optional last field joy_buttons(pad, right, horiz, &jb) on dm_switch2_front (NULL in controllers_mac.m), the
+# dm_joy_hold_type() getter so pad_switch2_apple.m knows the horizontal hold orientation, pure-C sideways/upright rotation helpers in switch2_proto.h (stripping
+# DM_BTN_L | DM_BTN_R before rail mapping), and s2_joy_map_buttons in pad_switch2_apple.h: pairs keep raw rail buttons intact, single horizontal Joy-Cons preserve
+# physical DM_BTN_L/DM_BTN_R while rotating -> remapping/assisting -> rotating back, and capture returns 0 so dm_joy_set sends 0 buttons and centered sticks.
+# No remap or assist state is placed in hle_hid.c.
+#
+# Tests BEFORE -> AFTER: t_switch2 fails to compile (undeclared s2_joy_to_sideways / s2_joy_to_upright / s2_joy_map_buttons) and 3 failed for physical L/R under
+# non-default maps -> 213 checks, 0 failed; t_hid 952 checks, 0 failed.
+
+diff --git a/dm/host/controllers_mac.m b/dm/host/controllers_mac.m
+index 8052205..533b890 100644
+--- a/dm/host/controllers_mac.m
++++ b/dm/host/controllers_mac.m
+@@ -1340,7 +1340,7 @@ void front_controllers_start(void) {
+     controllers_changed(nil);
+     hidpad_start();
+     gippad_start();
+-    static const dm_switch2_front s2front={s2pad_attach,s2pad_detach,s2pad_read,s2pad_player,s2pad_blocked,&g_button_map};
++    static const dm_switch2_front s2front={s2pad_attach,s2pad_detach,s2pad_read,s2pad_player,s2pad_blocked,&g_button_map,NULL};
+     dm_switch2_start(&s2front);
+     dm_motion_pro_start(controller_pro_changed, pro_gc_sticks, pro_stick_changed);
+     dm_motion_pro_active(g_focus);
+diff --git a/dm/host/dm_input.h b/dm/host/dm_input.h
+index 0f2d392..7aff6cf 100644
+--- a/dm/host/dm_input.h
++++ b/dm/host/dm_input.h
+@@ -76,6 +76,7 @@ void dm_joy_attach(int pad, uint32_t sides);   // sides | DM_JOY_2: they are Joy
+ #define DM_JOY_2 4u
+ #define DM_JOY_ALONE 8u   // with one side: the player chose to play that Joy-Con on its own (SL + SR held), so it is a single Joy-Con, not a pair that lost a half
+ void dm_joy_set(int pad, int side, uint64_t buttons, int32_t sx, int32_t sy);   // side 0 left, 1 right
++int dm_joy_hold_type(void);   // 0 vertical, 1 horizontal (SetNpadJoyHoldType)
+ void dm_motion_set_joy(int pad, int side, const float acc[3], const float rot[3], uint64_t sample_ns);   // like dm_motion_set_hid, for one Joy-Con's sensor
+ void dm_motion_clear_joy(int pad, int side);
+ // A Joy-Con's mouse sensor (the Joy-Con 2's, on its rail side): the movement since the last report, in sensor counts (x right, y toward the player), and its state (DM_JOYMOUSE_*).
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index b527979..6c12557 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -2537,6 +2537,7 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Co
+ 
+ static uint32_t g_comm_mode, g_hh_mode;
+ HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { dm_game_quality_poll(); return (int)atomic_load(&g_hold_type); }
++int dm_joy_hold_type(void) { return (int)atomic_load(&g_hold_type); }
+ HLE_FORCE("_ZN2nn3hid24GetSupportedNpadStyleSetEv", "supported controller styles: all", uint32_t, h_hid_GetStyles, void) { return atomic_load(&g_styles_supported); }
+ HLE_FORCE("_ZN2nn3hid24GetNpadCommunicationModeEv", "wireless communication mode: returns the value that was set", int, h_hid_GetComm, void) { return (int)g_comm_mode; }
+ HLE_FORCE("_ZN2nn3hid24SetNpadCommunicationModeENS0_21NpadCommunicationModeE", "wireless communication mode; the host only records it", void, h_hid_SetComm, int m) { g_comm_mode = (uint32_t)m; }
+diff --git a/dm/host/pad_switch2_apple.h b/dm/host/pad_switch2_apple.h
+index 8bc578c..89808f3 100644
+--- a/dm/host/pad_switch2_apple.h
++++ b/dm/host/pad_switch2_apple.h
+@@ -33,8 +33,32 @@ typedef struct {
+     int (*player)(s2_pad *p);    // 0-based player, -1 without one
+     int (*blocked)(void);        // the game takes no controller input now (focus lost, the Home quit prompt open); NULL: never
+     const pad_map *padmap;       // optional DM_PAD_MAP (input_map.h): resolves GL / GR on separate Joy-Con device states (dm_joy_set); NULL leaves them unassigned
++    int (*joy_buttons)(s2_pad *p, int right, int horiz, uint64_t *buttons);   // optional: maps *buttons for dm_joy_set (player remap, assists); 0 during capture (host sends 0 and centered stick). NULL uses padmap for GL / GR only
+ } dm_switch2_front;
+ 
++// Maps one Joy-Con's own buttons (s2_joy_buttons, upright frame with rails and GL/GR) through the player's map and assists.
++// A default map with no assists leaves every bit except unassigned GL/GR intact; a single horizontal Joy-Con rotates into held orientation,
++// applies the map and assists, then rotates back; a pair or vertical single Joy-Con maps upright while preserving raw rail buttons.
++static inline uint64_t s2_joy_map_buttons(const pad_map *map, const pad_assist *assist, pad_assist_state *st, uint64_t jb, int right, int paired, int horiz) {
++    int has_map = map && !pad_map_is_default(map);
++    int has_assist = assist && pad_assist_on(assist);
++    if (!has_map && !has_assist) return jb & ~(DM_BTN_GL | DM_BTN_GR);
++    if (!paired && horiz) {
++        uint64_t phys_lr = jb & (DM_BTN_L | DM_BTN_R);
++        uint64_t m = s2_joy_to_sideways(jb, right);
++        if (map) m = pad_map_apply(map, m);
++        if (has_assist && st) m = pad_assist_apply(assist, st, m);
++        return s2_joy_to_upright(m, right) | phys_lr;
++    }
++    const uint64_t rail_mask = DM_BTN_LSL | DM_BTN_LSR | DM_BTN_RSL | DM_BTN_RSR;
++    uint64_t rails = jb & rail_mask;
++    uint64_t m = jb & ~rail_mask;
++    if (map) m = pad_map_apply(map, m);
++    else m &= ~(DM_BTN_GL | DM_BTN_GR);
++    if (has_assist && st) m = pad_assist_apply(assist, st, m);
++    return m | rails;
++}
++
+ int dm_switch2_start(const dm_switch2_front *front);   // 1: started; 0: off (DM_SW2 is not 1, or the Info.plist has no Bluetooth usage description)
+ void dm_switch2_teardown(void);                         // stops scanning and disconnects sessions, safe to call multiple times
+ void dm_switch2_active(int on);                         // focus lost (0): the sensors stop driving the game's; back (1): they continue
+diff --git a/dm/host/pad_switch2_apple.m b/dm/host/pad_switch2_apple.m
+index 5a60aa7..5b060d3 100644
+--- a/dm/host/pad_switch2_apple.m
++++ b/dm/host/pad_switch2_apple.m
+@@ -451,8 +451,12 @@ - (void)report:(NSData *)d {
+     if (!blocked) {   // the Joy-Con's own buttons, stick and sensor, in its own frame (upright: the pair's map)
+         int32_t st[2]; s2_joy_stick(dev, right, st);
+         uint64_t jb = s2_joy_buttons(r.buttons, right);
+-        jb = g_front.padmap ? pad_map_apply_back(g_front.padmap, jb) : (jb & ~(DM_BTN_GL | DM_BTN_GR));
+-        dm_joy_set(player, right, jb, st[0], st[1]);
++        int paired = _pad->st.left.have && _pad->st.right.have;
++        int ok = 1;
++        if (g_front.joy_buttons) ok = g_front.joy_buttons(_pad, right, !paired && dm_joy_hold_type() == 1, &jb);
++        else jb = g_front.padmap ? pad_map_apply_back(g_front.padmap, jb) : (jb & ~(DM_BTN_GL | DM_BTN_GR));
++        if (ok) dm_joy_set(player, right, jb, st[0], st[1]);
++        else dm_joy_set(player, right, 0, 0, 0);
+         if (g_motion) { float acc[3], rot[3]; s2_motion(r.raw, g_map_set ? g_map : s2_map_pair, _rest.have ? _rest.bias : NULL, g_gyro, acc, rot); dm_motion_set_joy(player, right, acc, rot, ts); }
+         // The mouse sensor, once it is on and reporting: the movement since the last report, none while lifted (the counters drift with no surface under them)
+         if (_mouseOn && s2_mouse_present(&r)) {
+diff --git a/dm/host/switch2_proto.h b/dm/host/switch2_proto.h
+index 5042497..de854d0 100644
+--- a/dm/host/switch2_proto.h
++++ b/dm/host/switch2_proto.h
+@@ -449,6 +449,34 @@ static inline uint64_t s2_joy_buttons(uint32_t b, int right) {
+     }
+     return m;
+ }
++// Rotate a single Joy-Con's upright buttons into horizontal hold orientation (matching hle_hid.c joy_sideways_buttons) and back,
++// so a player's button remap and assists act on the buttons as the player holds them before hle_hid.c rotates the state sideways.
++static inline uint64_t s2_joy_to_sideways(uint64_t b, int right) {
++    static const uint64_t from_l[4] = {DM_BTN_DOWN, DM_BTN_LEFT, DM_BTN_RIGHT, DM_BTN_UP};
++    static const uint64_t from_r[4] = {DM_BTN_X, DM_BTN_A, DM_BTN_Y, DM_BTN_B};
++    static const uint64_t to[4] = {DM_BTN_A, DM_BTN_B, DM_BTN_X, DM_BTN_Y};
++    const uint64_t *from = right ? from_r : from_l;
++    uint64_t m = b & ~(uint64_t)(DM_BTN_LEFT | DM_BTN_UP | DM_BTN_RIGHT | DM_BTN_DOWN | DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y |
++                                 DM_BTN_L | DM_BTN_R | DM_BTN_LSL | DM_BTN_LSR | DM_BTN_RSL | DM_BTN_RSR | DM_BTN_LS | DM_BTN_RS);
++    for (int i = 0; i < 4; i++) if (b & from[i]) m |= to[i];
++    if (b & (DM_BTN_LSL | DM_BTN_RSL)) m |= DM_BTN_L;
++    if (b & (DM_BTN_LSR | DM_BTN_RSR)) m |= DM_BTN_R;
++    if (b & (DM_BTN_LS | DM_BTN_RS)) m |= DM_BTN_LS;
++    return m;
++}
++static inline uint64_t s2_joy_to_upright(uint64_t b, int right) {
++    static const uint64_t from[4] = {DM_BTN_A, DM_BTN_B, DM_BTN_X, DM_BTN_Y};
++    static const uint64_t to_l[4] = {DM_BTN_DOWN, DM_BTN_LEFT, DM_BTN_RIGHT, DM_BTN_UP};
++    static const uint64_t to_r[4] = {DM_BTN_X, DM_BTN_A, DM_BTN_Y, DM_BTN_B};
++    const uint64_t *to = right ? to_r : to_l;
++    uint64_t m = b & ~(uint64_t)(DM_BTN_LEFT | DM_BTN_UP | DM_BTN_RIGHT | DM_BTN_DOWN | DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y |
++                                 DM_BTN_L | DM_BTN_R | DM_BTN_LS | DM_BTN_RS);
++    for (int i = 0; i < 4; i++) if (b & from[i]) m |= to[i];
++    if (b & DM_BTN_L) m |= right ? DM_BTN_RSL : DM_BTN_LSL;
++    if (b & DM_BTN_R) m |= right ? DM_BTN_RSR : DM_BTN_LSR;
++    if (b & DM_BTN_LS) m |= right ? DM_BTN_RS : DM_BTN_LS;
++    return m;
++}
+ static inline void s2_joy_stick(const s2_dev *d, int right, int32_t out[2]) {
+     float x, y;
+     s2_cal_apply_dead(&d->cal[0], right ? d->r.rx : d->r.lx, right ? d->r.ry : d->r.ly,
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index e206eca..2ce16af 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -792,7 +792,7 @@ $(B)/t_pad_pro: t_pad_pro.c ../pad_pro.h ../stick_deadzone.h ../dm_input.h | $(B
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_pro.c
+ $(B)/t_stick_deadzone: t_stick_deadzone.c ../stick_deadzone.h ../pad_hid.h ../pad_gip.h ../pad_xusb.h ../pad_pro.h ../pad_jc1.h ../switch2_proto.h ../dm_input.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_stick_deadzone.c
+-$(B)/t_switch2: t_switch2.c ../switch2_proto.h ../stick_deadzone.h ../dm_input.h | $(B)
++$(B)/t_switch2: t_switch2.c ../switch2_proto.h ../pad_switch2_apple.h ../input_map.h ../hle_haptics.h ../stick_deadzone.h ../dm_input.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_switch2.c
+ 
+ # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
+diff --git a/dm/host/tests/t_switch2.c b/dm/host/tests/t_switch2.c
+index 6607bc4..8098295 100644
+--- a/dm/host/tests/t_switch2.c
++++ b/dm/host/tests/t_switch2.c
+@@ -3,6 +3,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "../switch2_proto.h"
++#include "../pad_switch2_apple.h"
+ 
+ static int checks, fails;
+ #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
+@@ -419,6 +420,54 @@ int main(void) {
+         CHECK(s2_side_to_common(s1, 0x2C, 1, 0, grad, NULL, c) && s2_report_parse(c, 63, &rr) && rr.raw[0] == 0);   // cut short: buttons and stick, no motion
+         CHECK(s2_clamp16(NAN) == 0 && s2_clamp16(50000.f) == 32767 && s2_clamp16(-50000.f) == -32767);
+     }
++    {   // C2-23-1: separate Joy-Con button remap, sideways round-trip, raw rails preserved on a pair, and one-hand / hold-toggle assists
++        CHECK(s2_joy_to_sideways(DM_BTN_DOWN | DM_BTN_LEFT | DM_BTN_RIGHT | DM_BTN_UP | DM_BTN_LSL | DM_BTN_LSR | DM_BTN_LS, 0) ==
++              (DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y | DM_BTN_L | DM_BTN_R | DM_BTN_LS));
++        CHECK(s2_joy_to_upright(DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y | DM_BTN_L | DM_BTN_R | DM_BTN_LS, 0) ==
++              (DM_BTN_DOWN | DM_BTN_LEFT | DM_BTN_RIGHT | DM_BTN_UP | DM_BTN_LSL | DM_BTN_LSR | DM_BTN_LS));
++        CHECK(s2_joy_to_sideways(DM_BTN_X | DM_BTN_A | DM_BTN_Y | DM_BTN_B | DM_BTN_RSL | DM_BTN_RSR | DM_BTN_RS, 1) ==
++              (DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y | DM_BTN_L | DM_BTN_R | DM_BTN_LS));
++        CHECK(s2_joy_to_upright(DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y | DM_BTN_L | DM_BTN_R | DM_BTN_LS, 1) ==
++              (DM_BTN_X | DM_BTN_A | DM_BTN_Y | DM_BTN_B | DM_BTN_RSL | DM_BTN_RSR | DM_BTN_RS));
++        pad_map swap_ab; pad_map_default(&swap_ab); pad_map_parse(&swap_ab, "A=B,B=A,GL=A,GR=X");
++        pad_assist none = {0}; pad_assist_state st = {0};
++        // Pair: remaps A<->B and GL/GR while leaving rail buttons untouched
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_A | DM_BTN_RSL | DM_BTN_GR, 1, 1, 0) == (DM_BTN_B | DM_BTN_X | DM_BTN_RSL));
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_L | DM_BTN_LSL | DM_BTN_GL, 0, 1, 0) == (DM_BTN_L | DM_BTN_A | DM_BTN_LSL));
++        // Default map with no assists drops unassigned GL/GR and keeps physical L vs rail LSL intact
++        pad_map def; pad_map_default(&def);
++        CHECK(s2_joy_map_buttons(&def, &none, &st, DM_BTN_L | DM_BTN_LSL | DM_BTN_GL, 0, 0, 1) == (DM_BTN_L | DM_BTN_LSL));
++        // Single horizontal left Joy-Con: physical A (DOWN upright) swaps to sideways B (LEFT upright); GL maps to sideways A (DOWN upright)
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_DOWN, 0, 0, 1) == DM_BTN_LEFT);
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_LEFT, 0, 0, 1) == DM_BTN_DOWN);
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_GL, 0, 0, 1) == DM_BTN_DOWN);
++        // Physical L/R stay DM_BTN_L/DM_BTN_R even under a non-default map, while rail LSL still remaps as sideways L
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_L, 0, 0, 1) == DM_BTN_L);
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_R, 1, 0, 1) == DM_BTN_R);
++        pad_map l_to_x; pad_map_default(&l_to_x); pad_map_parse(&l_to_x, "L=X");
++        CHECK(s2_joy_map_buttons(&l_to_x, &none, &st, DM_BTN_LSL, 0, 0, 1) == DM_BTN_RIGHT);
++        CHECK(s2_joy_map_buttons(&l_to_x, &none, &st, DM_BTN_L | DM_BTN_LSL, 0, 0, 1) == (DM_BTN_L | DM_BTN_RIGHT));
++        // Single horizontal right Joy-Con: physical A (X upright) swaps to sideways B (A upright); physical B (A upright) swaps to sideways A (X upright)
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_X, 1, 0, 1) == DM_BTN_A);
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_A, 1, 0, 1) == DM_BTN_X);
++        // Single vertical Joy-Con: upright remap without rotation
++        CHECK(s2_joy_map_buttons(&swap_ab, &none, &st, DM_BTN_A | DM_BTN_RSL, 1, 0, 0) == (DM_BTN_B | DM_BTN_RSL));
++        // One-hand assist (ZL -> R): single horizontal left turns ZL into LSR (sideways R); pair turns ZL into R directly
++        pad_assist left_hand; pad_assist_parse(&left_hand, "left", NULL); st = (pad_assist_state){0};
++        CHECK(s2_joy_map_buttons(&def, &left_hand, &st, DM_BTN_ZL, 0, 0, 1) == DM_BTN_LSR);
++        CHECK(s2_joy_map_buttons(&def, &left_hand, &st, DM_BTN_ZL | DM_BTN_LSL, 0, 1, 0) == (DM_BTN_R | DM_BTN_LSL));
++        // Hold-toggle assist on a single horizontal right Joy-Con: tap sideways A (X upright) stays latched after release, second tap clears
++        pad_assist tog_a; pad_assist_parse(&tog_a, NULL, "A"); st = (pad_assist_state){0};
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st, DM_BTN_X, 1, 0, 1) == DM_BTN_X);
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st, 0, 1, 0, 1) == DM_BTN_X);
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st, DM_BTN_X, 1, 0, 1) == 0);
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st, 0, 1, 0, 1) == 0);
++        // Hold-toggle assist on a pair: each side's state stays independent
++        pad_assist_state st_side[2] = {0};
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st_side[1], DM_BTN_A, 1, 1, 0) == DM_BTN_A);
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st_side[0], 0, 0, 1, 0) == 0);
++        CHECK(s2_joy_map_buttons(&def, &tog_a, &st_side[1], 0, 1, 1, 0) == DM_BTN_A);
++    }
+     printf("t_switch2: %d checks, %d failed\n", checks, fails);
+     return fails != 0;
+ }

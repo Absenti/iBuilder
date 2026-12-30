@@ -1,24 +1,13 @@
-//! `ibuilder_host_*`: the engine host's over-the-air update (docs/HOST-OTA.md). Additive: nothing here changes an existing entry point.
+//! `ibuilder_host_*`: the engine host's over-the-air update (docs/HOST-OTA.md; contract: `ibuilder.h`). The logic is `hc_ota::host`; this file is the C seam.
 //!
-//! The logic is `hc_ota::host` (pack format, compatibility gate, slots, history, the crash-marker state machine); this file is the C seam:
-//!
-//! Who may provide an engine is the USER's choice (trust on first use, like SSH): a pack carries its publisher's Ed25519 key, the app keeps the list of trusted publishers in the Keychain and
-//! passes it, as JSON, to every call that needs it (`trusted`; NULL or unreadable means nobody is trusted: fail closed). This library persists no key and pins none.
-//!
-//! * `ibuilder_host_assess`: what a pack is, without writing anything: authentic, compatible, and whose publisher (trusted or not): the data of the question "Faire confiance à cet éditeur ?";
-//! * `ibuilder_host_trust_list` / `_trust_add` / `_trust_remove`: the trusted-publishers JSON, validated and edited here (fingerprints are computed here, never in Swift);
-//! * `ibuilder_host_state`: the whole card as JSON (active host, every kept version with its status and why it is or is not usable, the disk used, the last rollback, the history log);
-//! * `ibuilder_host_resolve`: the host a build must graft the game onto (`host_dylib=` of the config), re-checked at every call, falling back by itself when the active one no longer fits;
-//! * `ibuilder_host_framework_id`: the framework identity with the active host folded in (a different host means built games are re-assembled, never re-translated);
-//! * `ibuilder_host_install` / `_activate` / `_pin` / `_delete` / `_set_max_kept`: refused while a build or a game runs;
-//! * `ibuilder_host_reconcile`: at launch, with the verdict of `ibuilder_classify_previous_run_exit`, judges the previous boot (confirm, count, roll back).
-//!
-//! The signer is the app's (`gameapp_sign`: zsign and the Keychain `.p12`): this library never sees a certificate.
-use crate::{E_BAD_ARG, E_PANIC, SignCFn, c_string, cstr, fill, guard, set_error};
+//! Who may provide an engine is the USER's choice (trust on first use, like SSH): a pack carries its publisher's Ed25519 key, the app keeps the trusted
+//! publishers in the Keychain and passes them, as JSON, to every call that needs them (`trusted`; NULL or unreadable means nobody: fail closed). Fingerprints
+//! are computed here, never in Swift; no key is persisted or pinned here. The signer is the app's (`gameapp_sign`).
+use crate::{E_BAD_ARG, E_PANIC, SignCFn, call_sign, cstr, fill, guard, set_error};
 use hc_ota::host::{
     AppContract, HostError, HostSigner, InstallRequest, Platform, Store, TrustList, framework_id,
 };
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -38,7 +27,7 @@ pub struct HostApp {
     pub chain: *const c_char,
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -102,38 +91,11 @@ fn sign_refusal(rc: c_int, err: &str) -> String {
 
 impl HostSigner for CSigner {
     fn sign(&self, dir: &Path, exe: &str) -> Result<String, String> {
-        let (fd, ex) = (c_string(&dir.to_string_lossy()), c_string(exe));
-        let (mut mode, mut ident, mut err) =
-            ([0 as c_char; 256], [0 as c_char; 256], [0 as c_char; 1024]);
-        // SAFETY: the app's sign callback with valid NUL-terminated inputs and writable buffers of the stated sizes.
-        let rc = unsafe {
-            (self.f)(
-                self.user,
-                fd.as_ptr(),
-                ex.as_ptr(),
-                mode.as_mut_ptr(),
-                256,
-                ident.as_mut_ptr(),
-                256,
-                err.as_mut_ptr(),
-                1024,
-            )
-        };
-        for b in [&mut mode[..], &mut err[..]] {
-            if let Some(last) = b.last_mut() {
-                *last = 0;
-            }
-        }
-        // SAFETY: the buffers were NUL-terminated just above.
-        let s = |b: &[c_char]| {
-            unsafe { CStr::from_ptr(b.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        if rc != 0 {
-            Err(sign_refusal(rc, &s(&err)))
+        let r = call_sign(self.f, self.user, dir, exe, "");
+        if r.rc != 0 {
+            Err(sign_refusal(r.rc, &r.err))
         } else {
-            Ok(s(&mode))
+            Ok(r.mode)
         }
     }
 }
@@ -237,7 +199,7 @@ pub unsafe extern "C" fn ibuilder_host_state(
             Err(_) => return E_BAD_ARG,
         };
         v["trusted_count"] = serde_json::Value::from(t.len());
-        v["app_chain"] = serde_json::Value::String(c.chain.clone());
+        v["app_chain"] = serde_json::Value::String(c.chain);
         // SAFETY: the buffer contract above.
         unsafe { fill(buf, cap, &v.to_string()) }
     })
@@ -306,10 +268,28 @@ pub unsafe extern "C" fn ibuilder_host_framework_id(
     })
 }
 
-/// What the `.ibhost` at `pack_path` is, WITHOUT writing anything: it is authentic (signed by the key it carries), passes the gate for this app and is not already kept. `buf` gets the JSON
-/// of `hc_ota::host::Assessment` (publisher fingerprint in three forms and key, `trusted` and the name given to it, how many other publishers are trusted, a lookalike warning, the engine's title / chain /
-/// size...). A pack with an unknown publisher is not an error here: the caller asks the user, adds the publisher to its list on a yes, then installs. `IBUILDER_E_HOST` with the reason for a refused pack
-/// (bad signature, the old key-less IBHOST01 format, a chain that needs an app update, ...).
+/// 1 when the framework stamped `framework_id` by the app `base_framework_id` holds an engine the automatic rollback set aside, else 0.
+///
+/// # Safety
+/// The three strings are NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_host_is_rolled_back(
+    docs: *const c_char,
+    base_framework_id: *const c_char,
+    framework_id: *const c_char,
+) -> c_int {
+    guard(0, || {
+        // SAFETY: the contract above.
+        let (d, base, id) = unsafe { (cstr(docs), cstr(base_framework_id), cstr(framework_id)) };
+        let (Some(d), Some(base), Some(id)) = (d, base, id) else {
+            return 0;
+        };
+        c_int::from(Store::new(Path::new(&d)).is_rolled_back(&base, &id))
+    })
+}
+
+/// What the `.ibhost` at `pack_path` is, WITHOUT writing anything: the JSON of `hc_ota::host::Assessment` in `buf`. An unknown publisher is not an error here:
+/// the caller asks the user, adds it to its list on a yes, then installs. `IBUILDER_E_HOST` with the reason for a refused pack.
 ///
 /// # Safety
 /// As `ibuilder_host_state`; `pack_path` is NUL-terminated.
@@ -343,9 +323,8 @@ pub unsafe extern "C" fn ibuilder_host_assess(
     })
 }
 
-/// Verify the `.ibhost` at `pack_path`, check it against this app, require its publisher to be in `trusted_json`, sign it with `sign` (the app's `gameapp_sign`) and keep it; `activate` makes it the
-/// active host (on trial). 0 and a message in `buf`, or `IBUILDER_E_HOST_UNTRUSTED` (unknown publisher: nothing written, ask first), or `IBUILDER_E_HOST` with the reason (a bad signature, a chain that
-/// needs an app update, a missing symbol, no certificate, a build running...).
+/// Verifies the `.ibhost` at `pack_path`, requires its publisher to be in `trusted_json`, signs it with `sign` and keeps it; `activate` makes it the active
+/// host (on trial). 0 and a message in `buf`, `IBUILDER_E_HOST_UNTRUSTED` (nothing written, ask first), or `IBUILDER_E_HOST` with the reason.
 ///
 /// # Safety
 /// `docs`, `pack_path` NUL-terminated, `app` a `HostApp`, `trusted_json` NULL or NUL-terminated, `sign` the app's signer, `buf` NULL or valid for `cap` bytes.
@@ -575,8 +554,8 @@ pub unsafe extern "C" fn ibuilder_host_trust_list(
     })
 }
 
-/// Add a trusted publisher: `name` (given by the user), `key_or_fingerprint` (the 64 hex of its public key, or its full `ed25519:` + 64 hex fingerprint; an abbreviated fingerprint is refused). On success `buf` gets the
-/// new list JSON (the app stores it in the Keychain) and 0 is returned; otherwise `IBUILDER_E_HOST` with the reason (already trusted, not a key, bad name...).
+/// Adds a trusted publisher: `name`, and `key_or_fingerprint` (the 64 hex of its public key, or its full `ed25519:` + 64 hex fingerprint; an abbreviated one is
+/// refused). `buf` gets the new list JSON (0), else `IBUILDER_E_HOST` with the reason.
 ///
 /// # Safety
 /// `list_json` NULL or NUL-terminated, `name` and `key_or_fingerprint` NUL-terminated, `buf` NULL or valid for `cap` bytes.
@@ -640,9 +619,8 @@ pub unsafe extern "C" fn ibuilder_host_trust_remove(
     })
 }
 
-/// What the app asks of the engine (`contracts/host-surface.tsv`, built in) against what the dylib at `dylib_path` exports, read from its export trie without loading
-/// it: one line per contract symbol, `symbol TAB live(0/1) TAB exported(0/1) TAB note LF`. Exported is not "works" (a symbol can be a stub): the caller says "exported by this
-/// engine", nothing more. Returns the length the whole text needs, or `E_HOST` (the file is unreadable or not an arm64 dylib; the reason is in `ibuilder_last_error()`).
+/// What the app asks of the engine (`contracts/host-surface.tsv`, built in) against what the dylib at `dylib_path` exports, read from its export trie without
+/// loading it: `symbol TAB live(0/1) TAB exported(0/1) TAB note LF` each. Exported is not "works": a symbol can be a stub.
 ///
 /// # Safety
 /// `dylib_path` is NUL-terminated; `buf` is NULL or valid for `cap` bytes.

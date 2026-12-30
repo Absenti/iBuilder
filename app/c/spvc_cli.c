@@ -14,6 +14,7 @@
  *              --rename-entry-point <old> <new> <stage>  --fixup-clipspace  --reflect [json]  --version <glsl n>
  *              --msl-argument-buffer-tier <n>  --flip-vert-y  --msl-discrete-descriptor-set <set>  --msl-dynamic-buffer <set> <binding>
  *              (the last four: vk_shaders.py and gl_shaders.py, ported in crates/ibuilder-glvk; at most MAX_SETS of each list)
+ *              --msl-multi-patch-workgroup  --msl-raw-buffer-tese-input  --msl-vertex-for-tessellation   (vk_shaders.py's tessellation stages)
  *              --revision  and a bare --version (which, as in the CLI, is a usage error: the help text, exit 1).
  * Without --msl and --reflect the target is plain GLSL, as upstream's default: combined image samplers built, the
  * dummy sampler, `--version 450` setting the #version.
@@ -187,6 +188,7 @@ typedef struct {
 	const char *input, *output, *reflect;
 	int msl, fixup, set_version, set_msl_version;
 	int msl_argbuf, msl_texbuf, msl_pad, msl_decbind, msl_1d2d;
+	int msl_multi_patch, msl_raw_tese, msl_vertex_tess;
 	uint32_t version, msl_version;
 	const char *ren_old, *ren_new;
 	int ren_model, have_ren;
@@ -271,9 +273,9 @@ static int spvc_run_common(const args_t *a, const uint32_t *words, size_t nwords
 			opt_u(o, SPVC_COMPILER_OPTION_MSL_ENABLE_FRAG_STENCIL_REF_BUILTIN, 1);
 			opt_u(o, SPVC_COMPILER_OPTION_MSL_ENABLE_FRAG_OUTPUT_MASK, 0xffffffffu);
 			opt_u(o, SPVC_COMPILER_OPTION_MSL_ENABLE_CLIP_DISTANCE_USER_VARYING, 1);
-			opt_u(o, SPVC_COMPILER_OPTION_MSL_RAW_BUFFER_TESE_INPUT, 0);
-			opt_u(o, SPVC_COMPILER_OPTION_MSL_MULTI_PATCH_WORKGROUP, 0);
-			opt_u(o, SPVC_COMPILER_OPTION_MSL_VERTEX_FOR_TESSELLATION, 0);
+			opt_u(o, SPVC_COMPILER_OPTION_MSL_RAW_BUFFER_TESE_INPUT, a->msl_raw_tese);
+			opt_u(o, SPVC_COMPILER_OPTION_MSL_MULTI_PATCH_WORKGROUP, a->msl_multi_patch);
+			opt_u(o, SPVC_COMPILER_OPTION_MSL_VERTEX_FOR_TESSELLATION, a->msl_vertex_tess);
 			opt_u(o, SPVC_COMPILER_OPTION_MSL_ARRAYED_SUBPASS_INPUT, 0);
 			opt_u(o, SPVC_COMPILER_OPTION_MSL_R32UI_LINEAR_TEXTURE_ALIGNMENT, 4);
 			opt_u(o, SPVC_COMPILER_OPTION_MSL_R32UI_ALIGNMENT_CONSTANT_ID, 65535);
@@ -404,6 +406,9 @@ static int spvc_parse_args(int argc, const char **argv, args_t *a, sbuf *se, int
 		else if (!strcmp(f, "--msl-pad-fragment-output")) a->msl_pad = 1;
 		else if (!strcmp(f, "--msl-decoration-binding")) a->msl_decbind = 1;
 		else if (!strcmp(f, "--msl-texture-1d-as-2d")) a->msl_1d2d = 1;
+		else if (!strcmp(f, "--msl-multi-patch-workgroup")) a->msl_multi_patch = 1;
+		else if (!strcmp(f, "--msl-raw-buffer-tese-input")) a->msl_raw_tese = 1;
+		else if (!strcmp(f, "--msl-vertex-for-tessellation")) a->msl_vertex_tess = 1;
 		else if (!strcmp(f, "--fixup-clipspace")) a->fixup = 1;
 		else if (!strcmp(f, "--flip-vert-y")) a->yflip = 1;
 		else if (!strcmp(f, "--msl-argument-buffer-tier")) {

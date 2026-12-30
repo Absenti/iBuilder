@@ -1,18 +1,15 @@
 //! The game files DirectArchive cannot mount, turned once (at import) into one it can.
 //!
-//! * a `.nsz` whose `.ncz` entries are **solid** zstd streams (no random access, refused by
-//!   [`crate::direct`]): the same `.nsz`, each solid entry re-cut as `NCZBLOCK` (1 MiB blocks, the
-//!   layout `nsz -B` writes, proven on real files);
-//! * a `.xcz` (an XCI whose `secure` HFS0 holds `.ncz` entries, an envelope only proven on synthetic
-//!   images): a `.nsz` — a PFS0 of that partition's entries, the inner `.ncz` streams copied as they
-//!   are (they are byte-identical to a `.nsz -B`'s), solid ones re-cut;
+//! * a `.nsz` whose `.ncz` entries are **solid** zstd streams (no random access): the same `.nsz`,
+//!   each solid entry re-cut as `NCZBLOCK` (1 MiB blocks, the layout `nsz -B` writes);
+//! * a `.xcz` (an XCI whose `secure` HFS0 holds `.ncz` entries): a `.nsz` of that partition's
+//!   entries, the inner streams copied as they are, solid ones re-cut;
 //! * a dump split for FAT32 (`.xc0`/`.xc1`…, `.ns0`…, `name.xci.00`/`.001`…, or a folder `name.nsp/`
 //!   holding `00`, `01`…): the parts joined, in order, into one file.
 //!
-//! Nothing is decrypted: an `.ncz` stream already holds the NCA's plaintext ([`crate::ncz`]), and a
-//! re-cut entry keeps the original's first 0x4000 bytes and section table byte for byte, so the
-//! NCA it stands for is unchanged.  The output is written to `<dest>.part` and renamed when whole;
-//! the source is never touched (the caller decides what to do with it).
+//! Nothing is decrypted, and a re-cut entry keeps the original's first 0x4000 bytes and section
+//! table, so the NCA it stands for is unchanged. The output is written to `<dest>.part` and renamed
+//! when whole; the source is never touched.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -24,8 +21,8 @@ use crate::{Pfs0, container, hfs0};
 /// The block size a re-cut entry gets (2^20, what `nsz -B` writes by default).
 pub const BLOCK_EXP: u8 = 20;
 const BLOCK: usize = 1 << BLOCK_EXP;
-/// Blocks read and compressed per batch (one batch in RAM: 2 × 32 MiB).
-const BATCH: usize = 32;
+/// Blocks read and compressed per batch (two rotating 16 MiB buffers overlap decode and compress).
+const BATCH: usize = 16;
 /// zstd level of a re-cut block: speed first, the size is close to `nsz`'s default.
 const LEVEL: i32 = 3;
 /// Copy chunk of a plain entry or a split part.
@@ -647,38 +644,74 @@ fn reblock(
         .map(|n| n.get())
         .unwrap_or(2)
         .clamp(1, 6);
-    let mut input = vec![0u8; BATCH * BLOCK];
-    let mut pos = 0u64; // in the body
-    while pos < body {
-        let n = ((body - pos) as usize).min(input.len());
-        // the stream is read forward only: a solid `.ncz` never restarts
-        z.read_at(ncz::HEADER_LEN as u64 + pos, &mut input[..n])?;
-        let chunks: Vec<&[u8]> = input[..n].chunks(BLOCK).collect();
-        let mut packed: Vec<Option<Vec<u8>>> = vec![None; chunks.len()];
-        let per = chunks.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            for (cs, outs) in chunks.chunks(per).zip(packed.chunks_mut(per)) {
-                s.spawn(move || {
-                    for (c, out) in cs.iter().zip(outs.iter_mut()) {
-                        *out = zstd::bulk::compress(c, LEVEL)
-                            .ok()
-                            .filter(|zz| zz.len() < c.len());
+    let buf_cap = (BATCH * BLOCK).min(body as usize);
+
+    // Overlap single-threaded solid zstd decoding with multi-threaded block compression + disk
+    // writes using two rotating 16 MiB buffers. Channels are created inside `thread::scope` so
+    // any early return (cancel or I/O error) drops `full_rx` and `free_tx` before the scope joins
+    // the reader thread, preventing deadlock.
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let (full_tx, full_rx) =
+            std::sync::mpsc::sync_channel::<Result<(Vec<u8>, usize), Error>>(1);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+        let _ = free_tx.send(vec![0u8; buf_cap]);
+        if body > buf_cap as u64 {
+            let _ = free_tx.send(vec![0u8; buf_cap]);
+        }
+
+        scope.spawn(move || {
+            let mut pos = 0u64;
+            while pos < body {
+                let Ok(mut buf) = free_rx.recv() else {
+                    break;
+                };
+                let n = ((body - pos) as usize).min(buf.len());
+                // the stream is read forward only: a solid `.ncz` never restarts
+                match z.read_at(ncz::HEADER_LEN as u64 + pos, &mut buf[..n]) {
+                    Ok(()) => {
+                        pos += n as u64;
+                        if full_tx.send(Ok((buf, n))).is_err() {
+                            break;
+                        }
                     }
-                });
+                    Err(err) => {
+                        let _ = full_tx.send(Err(err.into()));
+                        break;
+                    }
+                }
             }
         });
-        for (c, p) in chunks.iter().zip(packed) {
-            let data: &[u8] = p.as_deref().unwrap_or(c);
-            o.write_all_at(data, cursor)?;
-            cursor += data.len() as u64;
-            sizes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+
+        while let Ok(batch) = full_rx.recv() {
+            let (buf, n) = batch?;
+            let chunks: Vec<&[u8]> = buf[..n].chunks(BLOCK).collect();
+            let mut packed: Vec<Option<Vec<u8>>> = vec![None; chunks.len()];
+            let per = chunks.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                for (cs, outs) in chunks.chunks(per).zip(packed.chunks_mut(per)) {
+                    s.spawn(move || {
+                        for (c, out) in cs.iter().zip(outs.iter_mut()) {
+                            *out = zstd::bulk::compress(c, LEVEL)
+                                .ok()
+                                .filter(|zz| zz.len() < c.len());
+                        }
+                    });
+                }
+            });
+            for (c, p) in chunks.iter().zip(packed) {
+                let data: &[u8] = p.as_deref().unwrap_or(c);
+                o.write_all_at(data, cursor)?;
+                cursor += data.len() as u64;
+                sizes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            }
+            *done += n as u64;
+            if !progress(*done, total) {
+                return Err(Error::Cancelled);
+            }
+            let _ = free_tx.send(buf);
         }
-        pos += n as u64;
-        *done += n as u64;
-        if !progress(*done, total) {
-            return Err(Error::Cancelled);
-        }
-    }
+        Ok(())
+    })?;
     o.write_all_at(&sizes, sizes_at)?;
     *done += ncz::HEADER_LEN as u64;
     Ok(cursor)
@@ -1048,6 +1081,63 @@ mod tests {
             Err(Error::Cancelled)
         ));
         assert!(!out.exists() && !part_path(&out).exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reblock_multi_batch_overlapped_matches_bytes_cancels_and_propagates_read_errors() {
+        let d = tmp("reblock_overlap");
+        // 34 MiB body (> 2 * 16 MiB batches) exercises both rotating buffers across 3 batches.
+        let body_len = 2 * BATCH * BLOCK + 2 * BLOCK;
+        let a = nca(0x4000 + body_len);
+        let solid_ncz = g::ncz(&a, None);
+        let src = d.join("big.nsz");
+        fs::write(&src, g::pfs0(&[("a.ncz", solid_ncz.clone())])).unwrap();
+
+        let p = plan(&src).unwrap();
+        assert_eq!(p, Plan::Reblock { solid: 1 });
+        let out = output_path(&src, &p).unwrap();
+        let mut batches = 0usize;
+        run(&src, &p, &out, &mut |_, _| {
+            batches += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            batches, 3,
+            "expected 3 batches for 34 MiB with 16 MiB batch"
+        );
+        assert_eq!(plan(&out).unwrap(), Plan::Ready);
+        assert_eq!(virtual_nca(&out, ncz::Envelope::Pfs0, false), vec![a]);
+
+        // Cancel after the first batch while the reader thread is already prefetching the second:
+        // must exit cleanly without deadlocking and leave no output file.
+        let out_cancel = d.join("cancel.nsz");
+        let mut seen = 0usize;
+        let err = run(&src, &p, &out_cancel, &mut |_, _| {
+            seen += 1;
+            seen < 1
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(!out_cancel.exists() && !part_path(&out_cancel).exists());
+
+        // Truncated solid zstd stream: reader thread hits an NCZ decode error and must propagate
+        // it to the caller without hanging.
+        let mut bad_ncz = solid_ncz;
+        let keep = (0x4000 + 0x10 + 0x40 + 64).min(bad_ncz.len().saturating_sub(1));
+        bad_ncz.truncate(keep);
+        let bad_src = d.join("bad.nsz");
+        fs::write(&bad_src, g::pfs0(&[("a.ncz", bad_ncz)])).unwrap();
+        let p_bad = plan(&bad_src).unwrap();
+        let out_bad = d.join("bad_out.nsz");
+        let err = run(&bad_src, &p_bad, &out_bad, &mut |_, _| true).unwrap_err();
+        assert!(
+            matches!(err, Error::Ncz(_)),
+            "expected Error::Ncz, got {err}"
+        );
+        assert!(!out_bad.exists() && !part_path(&out_bad).exists());
+
         let _ = fs::remove_dir_all(&d);
     }
 

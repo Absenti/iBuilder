@@ -1,9 +1,9 @@
-//! A damaged or truncated module is an `Err` (or an empty answer where the Python's reader is lenient), never a panic: `ibuilder-nso` promises "a damaged or truncated file is an error, never a
-//! wrong image", and the readers of `.eh_frame`, the dynamic symbols and the relocations (`fde.rs`) sit right behind it (review finding 3.3). Release builds are `panic = "abort"`, so a panic
-//! there is the app dying, not an error line.
+//! A damaged or truncated module is an `Err` (or an empty answer where the Python's reader is lenient), never a panic: release builds are `panic = "abort"`, so
+//! a panic there is the app dying.
 //!
-//! The image below is built by hand (MOD0, dynamic section, eh_frame_hdr + CIE + FDE, a symbol, two RELA entries and a RELR one), a positive control proves every reader gives the right answer
-//! on it, and then every reader is run on every truncation of it and on every byte / word of its metadata overwritten with an extreme value: none may panic. This runs on every machine (no fixture).
+//! The image below is built by hand (MOD0, dynamic section, eh_frame_hdr + CIE + FDE, a symbol, two RELA entries and a RELR one), a positive control proves
+//! every reader gives the right answer on it, and then every reader is run on every truncation of it and on every byte / word of its metadata overwritten with
+//! an extreme value.
 
 use ibuilder_rewrite::fde;
 use std::panic::{AssertUnwindSafe, catch_unwind};

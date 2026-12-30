@@ -1,6 +1,8 @@
 //! The SPIR-V side of `finish`: `dmsh_build.spv_single_lane` (one-lane subgroups, SPIR-V words rewritten), `dmsh_build.XC` (the spirv-cross arguments),
-//! `dmsh_geometry.flatten_sets` (auxiliary descriptor sets into the ordinary set-0 ABI).
-use std::collections::HashMap;
+//! `dmsh_geometry.flatten_sets` (auxiliary descriptor sets into the ordinary set-0 ABI), `dmsh_wrap.wrap_signed_integers` (signed arithmetic that wraps in MSL text).
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 /// `dmsh_build.XC`: `dmsh_chain.CROSS_MSL` (MSL 3.2 for every shader) and the padded fragment outputs
 pub const XC: [&str; 6] = [
@@ -29,6 +31,176 @@ fn bytes(w: &[u32]) -> Vec<u8> {
 /// The spirv-cross arguments for a module (without the program name and without the files): `XC` for every shader, whatever the module holds
 pub fn cross_args(_data: &[u8], _name: &str) -> Result<Vec<String>, String> {
     Ok(XC.iter().map(|s| s.to_string()).collect())
+}
+
+/// The opcodes `dmsh_wrap` names: the types it reads and writes, and the signed arithmetic it lowers
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_CONSTANT_NULL: u32 = 46;
+const OP_FUNCTION: u32 = 54;
+const OP_BITCAST: u32 = 124;
+const OP_SNEGATE: u32 = 126;
+const OP_IADD: u32 = 128;
+const OP_ISUB: u32 = 130;
+const OP_IMUL: u32 = 132;
+const OP_SHIFT_LEFT: u32 = 196;
+
+fn instruction(op: u32, operands: &[u32]) -> impl Iterator<Item = u32> {
+    std::iter::once(((operands.len() as u32 + 1) << 16) | op).chain(operands.iter().copied())
+}
+
+/// `dmsh_wrap.wrap_signed_integers`: signed `+`, `-`, `*`, `<<` and negation run on the unsigned bit pattern and are cast back to the signed type.
+///
+/// The Switch's GPUs and SPIR-V wrap on overflow, while in MSL a signed overflow is undefined and Metal's compiler folds around it: a half-word sign extension written as
+/// `w * 65536` followed by shifts takes its sign from the wrong bits. The engine's Mac compiles with `-fwrapv`; a source compiled on the device has no such option, so
+/// every module that becomes MSL text goes through here first. The AIR translator needs nothing: its `add` / `mul` / `shl` carry no `nsw`.
+///
+/// Bytes that are not a SPIR-V module come back as they are, for spirv-cross to say what is wrong with them.
+pub fn wrap_signed_integers(data: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    if !data.starts_with(&0x0723_0203u32.to_le_bytes()) || !data.len().is_multiple_of(4) {
+        return Ok(Cow::Borrowed(data));
+    }
+    let words = words(data)?;
+    if words.len() < 5 {
+        return Ok(Cow::Borrowed(data));
+    }
+    let mut module: Vec<(u32, &[u32])> = Vec::new();
+    // width -> the integer type of that width; (component type, count) -> the vector type
+    let mut signed: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut unsigned: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vectors: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut at = 5;
+    while at < words.len() {
+        let (size, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+        if size == 0 || at + size > words.len() {
+            return Err("invalid SPIR-V instruction span".into());
+        }
+        let operands = &words[at + 1..at + size];
+        module.push((op, operands));
+        match (op, operands) {
+            (OP_TYPE_INT, &[id, width, 0]) => {
+                unsigned.insert(width, id);
+            }
+            (OP_TYPE_INT, &[id, width, _]) => {
+                signed.insert(width, id);
+            }
+            (OP_TYPE_VECTOR, &[id, component, count]) => {
+                vectors.insert((component, count), id);
+            }
+            _ => {}
+        }
+        at += size;
+    }
+    // signed type -> (width, components)
+    let mut signed_types: HashMap<u32, (u32, u32)> =
+        signed.iter().map(|(&w, &id)| (id, (w, 1))).collect();
+    for (&width, &component) in &signed {
+        for (&(element, count), &id) in &vectors {
+            if element == component {
+                signed_types.insert(id, (width, count));
+            }
+        }
+    }
+    let mut bound = words[3];
+    let mut fresh = || -> Result<u32, String> {
+        let id = bound;
+        bound = bound.checked_add(1).ok_or("SPIR-V id bound overflow")?;
+        Ok(id)
+    };
+    // the new types and constants, declared before the first function
+    let mut additions: Vec<u32> = Vec::new();
+    let mut code: Vec<u32> = Vec::with_capacity(words.len());
+    // unsigned type -> its null constant
+    let mut zeroes: HashMap<u32, u32> = HashMap::new();
+    let mut first_function = None;
+    let mut lowered = false;
+    for (op, operands) in module {
+        if op == OP_FUNCTION && first_function.is_none() {
+            first_function = Some(code.len());
+        }
+        let shape = matches!(op, OP_IADD | OP_ISUB | OP_IMUL | OP_SHIFT_LEFT | OP_SNEGATE)
+            .then(|| operands.first().and_then(|t| signed_types.get(t)))
+            .flatten();
+        let Some(&(width, count)) = shape else {
+            code.extend(instruction(op, operands));
+            continue;
+        };
+        if operands.len() != if op == OP_SNEGATE { 3 } else { 4 } {
+            return Err("invalid SPIR-V arithmetic instruction".into());
+        }
+        lowered = true;
+        let (signed_type, result, lhs) = (operands[0], operands[1], operands[2]);
+        let scalar = match unsigned.get(&width) {
+            Some(&id) => id,
+            None => {
+                let id = fresh()?;
+                unsigned.insert(width, id);
+                additions.extend(instruction(OP_TYPE_INT, &[id, width, 0]));
+                id
+            }
+        };
+        let bits = if count == 1 {
+            scalar
+        } else if let Some(&id) = vectors.get(&(scalar, count)) {
+            id
+        } else {
+            let id = fresh()?;
+            vectors.insert((scalar, count), id);
+            additions.extend(instruction(OP_TYPE_VECTOR, &[id, scalar, count]));
+            id
+        };
+        let (left, value) = (fresh()?, fresh()?);
+        code.extend(instruction(OP_BITCAST, &[bits, left, lhs]));
+        match op {
+            OP_SNEGATE => {
+                let zero = match zeroes.get(&bits) {
+                    Some(&z) => z,
+                    None => {
+                        let z = fresh()?;
+                        zeroes.insert(bits, z);
+                        additions.extend(instruction(OP_CONSTANT_NULL, &[bits, z]));
+                        z
+                    }
+                };
+                code.extend(instruction(OP_ISUB, &[bits, value, zero, left]));
+            }
+            // the shift count keeps its own type
+            OP_SHIFT_LEFT => code.extend(instruction(op, &[bits, value, left, operands[3]])),
+            _ => {
+                let right = fresh()?;
+                code.extend(instruction(OP_BITCAST, &[bits, right, operands[3]]));
+                code.extend(instruction(op, &[bits, value, left, right]));
+            }
+        }
+        code.extend(instruction(OP_BITCAST, &[signed_type, result, value]));
+    }
+    if !lowered {
+        return Ok(Cow::Borrowed(data));
+    }
+    let Some(first_function) = first_function else {
+        return Err("SPIR-V arithmetic outside a function".into());
+    };
+    let mut out = Vec::with_capacity(5 + code.len() + additions.len());
+    out.extend_from_slice(&words[..3]);
+    out.push(bound);
+    out.push(words[4]);
+    out.extend_from_slice(&code[..first_function]);
+    out.extend(additions);
+    out.extend_from_slice(&code[first_function..]);
+    Ok(Cow::Owned(bytes(&out)))
+}
+
+/// The file spirv-cross reads for the module of the file `spv`, whose bytes are `data`: `spv` itself when [`wrap_signed_integers`] changes nothing, else
+/// `<spv's name>.wrap.spv` beside it. `spv` keeps the translator's words, which the AIR translator reads.
+pub fn wrapped_file(spv: &Path, data: &[u8]) -> Result<PathBuf, String> {
+    match wrap_signed_integers(data)? {
+        Cow::Borrowed(_) => Ok(spv.to_path_buf()),
+        Cow::Owned(wrapped) => {
+            let out = spv.with_extension("wrap.spv");
+            std::fs::write(&out, wrapped).map_err(|e| format!("{}: {e}", out.display()))?;
+            Ok(out)
+        }
+    }
 }
 
 fn sg_op(op: u32) -> Option<&'static str> {
@@ -314,6 +486,60 @@ mod tests {
         // OpDecorate %MAX BuiltIn SubgroupSize, then an OpLoad of only 3 words: `g(x, 3)` is u32::MAX, a key of `bvar`
         let d = module(100, &[4 << 16 | 71, u32::MAX, 11, 36, 3 << 16 | 61, 1, 2]);
         let _ = spv_single_lane(&d);
+    }
+
+    #[test]
+    fn signed_arithmetic_wraps_as_dmsh_wrap_writes_it() {
+        // a made-up module (32-bit, 16-bit and vector signed types, one unsigned type) and what `dmsh_wrap.wrap_signed_integers` answers for it: `+`, `*`, `<<`, two
+        // negations of one type and a `-` are lowered, the unsigned `+` is not
+        let given: &[u32] = &[
+            0x07230203, 0x00010300, 0x00000000, 0x00000028, 0x00000000, 0x00040015, 0x00000001,
+            0x00000020, 0x00000001, 0x00040017, 0x00000002, 0x00000001, 0x00000003, 0x00040015,
+            0x00000003, 0x00000010, 0x00000001, 0x00040015, 0x00000004, 0x00000020, 0x00000000,
+            0x00050036, 0x00000005, 0x00000006, 0x00000000, 0x00000007, 0x00050080, 0x00000001,
+            0x0000000a, 0x0000000b, 0x0000000c, 0x00050084, 0x00000002, 0x0000000d, 0x0000000e,
+            0x0000000f, 0x000500c4, 0x00000001, 0x00000010, 0x0000000a, 0x00000011, 0x0004007e,
+            0x00000001, 0x00000012, 0x0000000a, 0x0004007e, 0x00000001, 0x00000013, 0x00000010,
+            0x00050082, 0x00000003, 0x00000014, 0x00000015, 0x00000016, 0x00050080, 0x00000004,
+            0x00000017, 0x00000018, 0x00000019, 0x00050080, 0x00000002, 0x0000001a, 0x0000000d,
+            0x0000000d, 0x00010038,
+        ];
+        let expected: &[u32] = &[
+            0x07230203, 0x00010300, 0x00000000, 0x0000003d, 0x00000000, 0x00040015, 0x00000001,
+            0x00000020, 0x00000001, 0x00040017, 0x00000002, 0x00000001, 0x00000003, 0x00040015,
+            0x00000003, 0x00000010, 0x00000001, 0x00040015, 0x00000004, 0x00000020, 0x00000000,
+            0x00040017, 0x0000002b, 0x00000004, 0x00000003, 0x0003002e, 0x00000004, 0x00000033,
+            0x00040015, 0x00000036, 0x00000010, 0x00000000, 0x00050036, 0x00000005, 0x00000006,
+            0x00000000, 0x00000007, 0x0004007c, 0x00000004, 0x00000028, 0x0000000b, 0x0004007c,
+            0x00000004, 0x0000002a, 0x0000000c, 0x00050080, 0x00000004, 0x00000029, 0x00000028,
+            0x0000002a, 0x0004007c, 0x00000001, 0x0000000a, 0x00000029, 0x0004007c, 0x0000002b,
+            0x0000002c, 0x0000000e, 0x0004007c, 0x0000002b, 0x0000002e, 0x0000000f, 0x00050084,
+            0x0000002b, 0x0000002d, 0x0000002c, 0x0000002e, 0x0004007c, 0x00000002, 0x0000000d,
+            0x0000002d, 0x0004007c, 0x00000004, 0x0000002f, 0x0000000a, 0x000500c4, 0x00000004,
+            0x00000030, 0x0000002f, 0x00000011, 0x0004007c, 0x00000001, 0x00000010, 0x00000030,
+            0x0004007c, 0x00000004, 0x00000031, 0x0000000a, 0x00050082, 0x00000004, 0x00000032,
+            0x00000033, 0x00000031, 0x0004007c, 0x00000001, 0x00000012, 0x00000032, 0x0004007c,
+            0x00000004, 0x00000034, 0x00000010, 0x00050082, 0x00000004, 0x00000035, 0x00000033,
+            0x00000034, 0x0004007c, 0x00000001, 0x00000013, 0x00000035, 0x0004007c, 0x00000036,
+            0x00000037, 0x00000015, 0x0004007c, 0x00000036, 0x00000039, 0x00000016, 0x00050082,
+            0x00000036, 0x00000038, 0x00000037, 0x00000039, 0x0004007c, 0x00000003, 0x00000014,
+            0x00000038, 0x00050080, 0x00000004, 0x00000017, 0x00000018, 0x00000019, 0x0004007c,
+            0x0000002b, 0x0000003a, 0x0000000d, 0x0004007c, 0x0000002b, 0x0000003c, 0x0000000d,
+            0x00050080, 0x0000002b, 0x0000003b, 0x0000003a, 0x0000003c, 0x0004007c, 0x00000002,
+            0x0000001a, 0x0000003b, 0x00010038,
+        ];
+        assert_eq!(
+            *wrap_signed_integers(&bytes(given)).unwrap(),
+            bytes(expected)
+        );
+        // nothing to lower, or not a SPIR-V module: the same bytes
+        let quiet = module(9, &[4 << 16 | 21, 1, 32, 0, 5 << 16 | 128, 1, 2, 3, 4]);
+        assert!(matches!(wrap_signed_integers(&quiet), Ok(Cow::Borrowed(_))));
+        assert!(matches!(
+            wrap_signed_integers(b"FIRST-MODULE"),
+            Ok(Cow::Borrowed(_))
+        ));
+        assert!(wrap_signed_integers(&module(9, &[0])).is_err());
     }
 
     #[test]

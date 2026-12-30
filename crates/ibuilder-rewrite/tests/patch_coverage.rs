@@ -183,3 +183,27 @@ fn the_engine_tree_registers_nothing_the_rewriter_cannot_rewrite() {
     );
     eprintln!("{}", text.trim());
 }
+
+/// Tears of the Kingdom Switch 2 Edition takes the ScreenPicker fix of the original edition, and nothing else of it
+#[test]
+fn totk_switch_2_edition_has_the_screen_pick_fix_and_no_frame_step() {
+    use ibuilder_rewrite::patches::{match_frame_step_rules, match_stub_rules};
+    const S1: &str = "0100F2C0115B6000";
+    const S2: &str = "0400F2C0115B6001";
+    let names =
+        |p: &str| -> Vec<&str> { match_stub_rules(p, "main").iter().map(|r| r.name).collect() };
+    assert_eq!(names(S2), ["screen-pick model finalization lifetime"]);
+    assert_eq!(names(S2), names(S1));
+    assert!(
+        stubs_games::match_rules(S2, "main", true).is_some(),
+        "ported"
+    );
+    assert!(match_frame_step_rules(S2, "main").is_empty());
+    assert!(stubs_games::match_rules(S2, "main", false).is_none());
+    let with_it: Vec<&str> = tables::MATCH_STUBS
+        .iter()
+        .filter(|(_, _, r)| r.iter().any(|r| r.name == names(S1)[0]))
+        .map(|(p, _, _)| *p)
+        .collect();
+    assert_eq!(with_it, [S1, S2], "no other game");
+}

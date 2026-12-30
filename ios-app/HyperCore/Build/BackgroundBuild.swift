@@ -45,13 +45,17 @@ final class BackgroundBuild {
     private var provider: (() -> Snapshot)?
     /// Set by `BuildQueue`: true when `autostart` is on and another game is queued behind the one finishing now.
     var shouldKeepTaskForQueue: (() -> Bool)?
+    /// Set by `BuildQueue`: called when an automatic resume after an iOS background pause (`rc == 131`) cannot restart.
+    var onAutoResumeFailed: ((_ container: String?, _ note: String) -> Void)?
     private var lastUnits: Int64 = 0
     private var lastAdvance = Date()
     private var lastSubtitle = ""
     private var currentTitle = ""
     private var submittedAt = Date()
+    private var cpuAtSubmit: Double = 0
     private var resumeHandler: (() -> Void)?
     private var observer: NSObjectProtocol?
+    private var resignObserver: NSObjectProtocol?
     /// Held as `Any`: `BGContinuedProcessingTask` exists from iOS 26 only.
     private var task: Any?
     /// An expired `BGContinuedProcessingTask` kept briefly while stage 3 finishes its shader in hand and flushes its cache (`end()` completes it immediately; `expiryDeadline` caps the wait).
@@ -86,9 +90,13 @@ final class BackgroundBuild {
         handoffDeadline?.invalidate(); handoffDeadline = nil
         completePendingExpiredTask()
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver); self.resignObserver = nil }
         let beginAction = state.beginForBuild()
         observer = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.cameBack() }
+        }
+        resignObserver = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.appWillResign() }
         }
         lastUnits = 0
         lastAdvance = Date()
@@ -111,7 +119,7 @@ final class BackgroundBuild {
             tick()
             return
         }
-        submitTask(title: title, now: Date().timeIntervalSinceReferenceDate, retryOnFailure: false)
+        submitTask(title: title, now: Date().timeIntervalSinceReferenceDate, retryOnFailure: true)
     }
 
     @available(iOS 26.0, *)
@@ -133,6 +141,7 @@ final class BackgroundBuild {
         request.strategy = .fail
         state.submitted(id: id, now: now)
         submittedAt = Date()
+        cpuAtSubmit = Self.cpuSeconds()
         status = String(localized: "demandée au système")
         RunJournal.app("arrière-plan : tâche \(id) demandée")
         do {
@@ -201,6 +210,20 @@ final class BackgroundBuild {
         }
     }
 
+    /// The processor time of this process so far, in seconds.
+    private static func cpuSeconds() -> Double {
+        var u = rusage()
+        guard getrusage(RUSAGE_SELF, &u) == 0 else { return 0 }
+        return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1_000_000
+    }
+
+    /// iOS does not say why it takes a task back: what it may have looked at, for the journal.
+    private static func conditions(since cpu: Double, seconds: Int) -> String {
+        let used = seconds > 0 ? Int((cpuSeconds() - cpu) / Double(seconds) * 100) : 0
+        let low = ProcessInfo.processInfo.isLowPowerModeEnabled ? "oui" : "non"
+        return "processeur \(used) % d'un cœur en moyenne, \(BuildHeat.shortLabel(BuildHeat.state)), économie d'énergie : \(low)"
+    }
+
     /// Where the stage in progress ends, in units (the cap of the heartbeat).
     static func stageEndUnits(index: Int, count: Int) -> Int64 {
         guard count > 0, index >= 1 else { return units / 50 }
@@ -232,7 +255,8 @@ final class BackgroundBuild {
             heartbeat?.invalidate(); heartbeat = nil
             ChainRunner.requestSystemPause()
             status = String(localized: "iOS a terminé la tâche : le build se met en pause après le shader en cours")
-            RunJournal.app("arrière-plan : iOS a expiré la tâche \(id) \(after) s après sa demande (\(snap?.text ?? "")) : pause demandée, rien n'est jeté")
+            RunJournal.app("arrière-plan : iOS a expiré la tâche \(id) \(after) s après sa demande (\(snap?.text ?? "")) : pause demandée, rien n'est jeté ; \(Self.conditions(since: cpuAtSubmit, seconds: after))")
+            BuildQueue.postPausedBySystem(name: currentTitle)
             if let expiredTask {
                 expiredTask.expirationHandler = nil
                 pendingExpiredTask = expiredTask
@@ -266,9 +290,13 @@ final class BackgroundBuild {
             return false
         }
         ChainRunner.requestSystemPause()
+        BuildQueue.postPausedBySystem(name: currentTitle)
         status = String(localized: "iOS a terminé la tâche : le build se met en pause après le shader en cours")
         return true
     }
+
+    /// « Pause » or « Annuler » from the player (`ChainRunner.stop`).
+    func playerStopped() { state.playerStopped() }
 
     private func completePendingExpiredTask() {
         expiryDeadline?.invalidate()
@@ -282,9 +310,21 @@ final class BackgroundBuild {
         }
     }
 
+    /// One last attempt to obtain a continued-processing task right before leaving the app when a transfer or earlier refusal left the build without one.
+    private func appWillResign() {
+        guard #available(iOS 26.0, *), task == nil, state.shouldResubmitOnResign else { return }
+        submitTask(title: currentTitle, now: Date().timeIntervalSinceReferenceDate, retryOnFailure: true)
+    }
+
+    private func removeObservers() {
+        if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver); self.resignObserver = nil }
+    }
+
     /// Back in the app: once `expired()` has asked the Rust workers to pause, do NOT clear the stop flag
     /// while they are unwinding with `"cancelled"`, or `shaders.rs` would mistake it for a failure.
     private func cameBack() {
+        BuildQueue.clearPausedBySystem()
         switch state.cameBack() {
         case .none:
             return
@@ -292,7 +332,7 @@ final class BackgroundBuild {
             RunJournal.app("arrière-plan : de retour dans l'app pendant la pause demandée par iOS : reprise automatique dès l'arrêt propre")
             status = String(localized: "de retour dans l'app : reprise automatique…")
         case .resumeNow:
-            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            removeObservers()
             let resume = resumeHandler
             resumeHandler = nil
             RunJournal.app("arrière-plan : de retour dans l'app après pause iOS : reprise automatique")
@@ -312,8 +352,26 @@ final class BackgroundBuild {
         }
         task = nil
         if !state.needsForegroundObserver {
-            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            removeObservers()
             resumeHandler = nil
+        }
+    }
+
+    /// Keeps a handed-off queue task alive while `HeatGate` waits for cooldown, releasing it once no waiter remains.
+    private func tickQueueHandoff() {
+        guard !HeatGate.shared.waiters.isEmpty else {
+            releaseQueuedTask()
+            return
+        }
+        guard #available(iOS 26.0, *), let continued = task as? BGContinuedProcessingTask else { return }
+        if lastUnits + 1 < Self.units {
+            lastUnits += 1
+            continued.progress.completedUnitCount = lastUnits
+        }
+        let heat = BuildHeat.shortLabel(BuildHeat.state)
+        if heat != lastSubtitle {
+            lastSubtitle = heat
+            continued.updateTitle(continued.title, subtitle: heat)
         }
     }
 
@@ -329,10 +387,8 @@ final class BackgroundBuild {
         let endAction = state.end(success: success, inForeground: UIApplication.shared.applicationState == .active, keepTaskForQueue: keepForQueue)
         if endAction == .handoffToQueue {
             handoffDeadline?.invalidate()
-            handoffDeadline = Timer.scheduledTimer(withTimeInterval: Self.queueHandoffTimeoutSeconds, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    if HeatGate.shared.waiters.isEmpty { self?.releaseQueuedTask() }
-                }
+            handoffDeadline = Timer.scheduledTimer(withTimeInterval: Self.queueHandoffTimeoutSeconds, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tickQueueHandoff() }
             }
             return false
         }
@@ -349,7 +405,7 @@ final class BackgroundBuild {
         task = nil
         completePendingExpiredTask()
         if !state.needsForegroundObserver {
-            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            removeObservers()
         }
         switch endAction {
         case .resumeNow:

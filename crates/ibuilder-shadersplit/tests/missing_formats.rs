@@ -150,20 +150,14 @@ fn zip64_bzip2_and_lzma_members_decode() {
 
 #[test]
 fn xnb_lzx_uncompressed_block_decodes() {
-    // Construct a minimal XNB LZX frame with block_type=3 (uncompressed) for 8 bytes.
-    // Bitstream (16-bit big-endian words):
+    // A minimal XNB LZX frame with block_type=3 (uncompressed) for 8 bytes. LZX reads 16-bit LE words into
+    // an MSB-first bit buffer:
     // bit 0: intel_filesize_present = 0
     // bits 1..3: block_type = 3 (0b011)
-    // bits 4..27 (24 bits): block_length = 8 (0x000008)
-    // Total = 28 bits -> pad to 32 bits (2 x 16-bit LE words):
-    // 0_011_0000 0000_0000 | 0000_0000 1000_0000 => 0x30, 0x00, 0x00, 0x80
-    // Wait: LZX reads 16-bit LE words into MSB-first bitbuffer:
-    // word 0 = u16::from_le_bytes([b0, b1]) -> b1 is high byte, b0 is low byte!
-    // So word 0 = 0x3000 -> [0x00, 0x30]
-    // word 1 = 0x0080 -> [0x80, 0x00] (next 12 bits: 0x0080 >> 4 = 8; 4 bits remain in bitbuf, then align!)
-    // Wait: when block_type == 3, align: if self.bl > 16 { self.ip -= 2 }.
-    // After reading 28 bits, 2 words = 32 bits were loaded, bl = 4 (<= 16), so ip stays at 4!
-    // Then R0, R1, R2 (12 bytes LE), then 8 raw payload bytes.
+    // bits 4..27 (24 bits): block_length = 8
+    // word 0 = 0x3000 -> [0x00, 0x30], word 1 = 0x0080 -> [0x80, 0x00]
+    // An uncompressed block then aligns: 28 of 32 bits were read, so `ip` stays at 4. Then R0, R1, R2 (12
+    // bytes LE) and 8 raw payload bytes.
     let mut lzx_chunk = vec![0x00, 0x30, 0x80, 0x00];
     lzx_chunk.extend_from_slice(&1u32.to_le_bytes()); // R0
     lzx_chunk.extend_from_slice(&1u32.to_le_bytes()); // R1
@@ -326,13 +320,11 @@ fn xnb_lzx_rejects_zero_block_and_short_intel_frame_does_not_underflow() {
     zero_blk.extend_from_slice(&payload_zero);
     assert!(xnb_lzx_decompress(&zero_blk, 8, true).is_err());
 
-    // 2. outlen == 8 with intel_filesize != 0 must not underflow at `outlen - 10`:
-    // bit 0 = 1 (intel_filesize present), bits 1..33 = 0x10000, bits 33..36 = 3 (uncompressed),
-    // bits 36..60 = 8 (block_length), pad to 64 bits (4 x 16-bit LE words):
-    // word 0 (bits 0..16):  1 | 000000000000000 -> 0x8000 -> LE [0x00, 0x80]
-    // word 1 (bits 16..32): 0x0001 -> 0x0001 -> LE [0x01, 0x00] (intel_filesize = 0x0002? wait: hi=0, lo=2 -> 2)
-    // word 2 (bits 32..48): bit0=0, btype=011, blen_hi12=0x000 -> 0x3000 -> LE [0x00, 0x30]
-    // word 3 (bits 48..64): blen_lo12=0x008 -> 0x0080 -> LE [0x80, 0x00]
+    // 2. outlen == 8 with intel_filesize != 0 must not underflow at `outlen - 10`. The words (16-bit LE):
+    // bits 0..16:  intel_filesize present          -> 0x8000 -> [0x00, 0x80]
+    // bits 16..32: intel_filesize                  -> 0x0001 -> [0x01, 0x00]
+    // bits 32..48: block_type 3, block_length high -> 0x3000 -> [0x00, 0x30]
+    // bits 48..64: block_length low (8)            -> 0x0080 -> [0x80, 0x00]
     let mut intel_short = vec![0xff, 0x00, 0x08];
     let mut chunk = vec![0x00, 0x80, 0x01, 0x00, 0x00, 0x30, 0x80, 0x00];
     chunk.extend_from_slice(&1u32.to_le_bytes()); // R0

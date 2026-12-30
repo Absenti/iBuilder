@@ -1,0 +1,38 @@
+ibr 1
+reader vbf 1 "Virtuos VBF (FFX/X-2, FFXII)"
+match magic 0 "SRYK"
+
+let head = load(file[..u32(file, 4)])
+let count = u64(head, 8)
+let texts = 16 + count * 64
+let sizes = texts + u32(head, texts)
+need texts + 4 <= len(head) && u32(head, texts) >= 4 && sizes <= len(head), "invalid header"
+for i in 0..count parallel {
+    let r = 16 + count * 32 + i * 32
+    let at = i64(head, r + 16)
+    if at == -1 { continue }
+    let size = u64(head, r + 8)
+    let name = zstr(head[..sizes], texts + 4 + u64(head, r + 24))
+    let table = sizes + u32(head, r) * 2
+    let blocks = (size + 65535) / 65536
+    need at >= len(head) && has(head, table, blocks * 2), "invalid block range"
+    if find(name, ".fx") >= 0 || find(name, "/shaders/") >= 0
+        || ends(name, ".vs.bin") || ends(name, ".ps.bin") || ends(name, ".fs.bin") {
+        scan member(at, size, head[table..+blocks * 2]) as f"/{name}"
+    }
+}
+
+# 64 KB blocks, each stored, one zlib stream or one LZ4 block; a stored length of 0 is 64 KB
+fn member(at: int, size: int, lengths: bytes) -> bytes {
+    let o = buf(size)
+    for k in 0..len(lengths) / 2 {
+        let n = min(size - len(o), 65536)
+        let stored = u16(lengths, 2 * k)
+        if stored == 0 { stored = 65536 }
+        let d = file[at..+stored]
+        if stored != n { d = unpack("zlib|lz4", d, n) }
+        append(o, d)
+        at = at + stored
+    }
+    return done(o)
+}

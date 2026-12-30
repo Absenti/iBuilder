@@ -1,12 +1,9 @@
-//! Newer start-time tables for bundled games, and the list of compatible games (docs/UPSTREAM-PROFILES.md): `ibuilder-profile`'s `refresh` behind three entry points.
+//! Newer start-time tables for bundled games, and the list of compatible games (docs/UPSTREAM-PROFILES.md): `ibuilder-profile`'s `refresh` behind three entry
+//! points (contract: `ibuilder.h`). Only [`ibuilder_upstream_refresh`] uses the network, through the caller's `ibuilder_fetch_fn`; the caller decides WHEN: not
+//! during a build or a game, not on a metered or Low Data connection.
 //!
-//! * [`ibuilder_upstream_refresh`] one pass (the index, then each listed game that is due, then titles), through the caller's `ibuilder_fetch_fn`; the result is JSON
-//!   (`PassReport::to_json`). The caller decides WHEN it may run: not during a build or a game, not on a metered or Low Data connection.
-//! * [`ibuilder_upstream_status`]  what the last passes left (the index's commit, the last comparison, the games with newer tables), local files only.
-//! * [`ibuilder_games_list`]       every game the engine knows to the app (the bundle's, the upstream cache's, the last index's), local files only.
-//!
-//! All three use the buf/cap protocol (the length the whole text needs); but a pass is NOT repeatable, so `ibuilder_upstream_refresh` must be called ONCE with a buffer big enough (64 KiB is
-//! plenty): when the answer does not fit, its `log` and then its `games` are emptied so that what is returned is still valid JSON.
+//! A pass is NOT repeatable, so it must be called ONCE with a buffer big enough (64 KiB is plenty): when the answer does not fit, its `log` and then its
+//! `games` are emptied so that what is returned is still valid JSON.
 use super::{CallbackFetcher, E_BAD_ARG, E_PANIC, UserPtr, cstr, fill, guard};
 use ibuilder_profile::refresh::{PassOptions, games_list, run_pass, status_json};
 use ibuilder_profile::upstream::{Fetcher, Upstream, known_keys};

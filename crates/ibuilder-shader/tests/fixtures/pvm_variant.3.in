@@ -1,0 +1,31 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 c [[user(locn0)]];
+    float4 m_1 [[user(locn1)]];
+    float4 gl_Position [[position, invariant]];
+    float2 m_4 [[user(locn4), center_no_perspective]] [2];
+    float2 m_6 [[user(locn6), center_no_perspective]];
+};
+
+struct main0_in
+{
+    float4 m_0 [[attribute(0)]];
+    float4 m_1 [[attribute(1)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant float4& u [[buffer(0)]], uint gl_ViewIndex [[amplification_id]])
+{
+    main0_out out = {};
+    out.c = float4(0.0, 0.0, 0.0, 1.0);
+    out.m_1 = float4(0.0, 0.0, 0.0, 1.0);
+    float4 acc = u;
+    acc += in.m_0;
+    acc += in.m_1;
+    out.gl_Position = acc;
+    return out;
+}

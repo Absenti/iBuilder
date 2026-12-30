@@ -12,6 +12,9 @@ For every code-valued entry of the engine's `dm/games/*/patches.py` (FRAME_STEP 
   4. every file `patch_nso.py` wrote and what it printed is compared with the Rust rewriter (`ibuilder-rewrite` CLI) for the entries found by build ID; for matched
      rules (which need the substituted fingerprints) `--export` writes the NSO fixtures and the SHA-256 of the Python's outputs for `cargo test -p ibuilder-rewrite stub_ports`.
 
+  5. the rules of IMAGE_TESTS take their modules from the engine's own unit tests instead: every image such a test builds (the layouts it accepts and the ones it refuses) is
+     packed as an NSO and goes the same way through both.
+
 usage: stubtest.py --engine <dm dir> --python <venv python> --rust <ibuilder-rewrite binary> [--work DIR] [--only PROFILE] [--jobs N] [--export DIR]
 The engine copy is copied (tools + the games' patches.py) per worker; the engine is never written.
 """
@@ -595,6 +598,55 @@ CUSTOM_PLANS = {
     ('0100E95004038000', 'MATCH_STUBS', 'main', 0): (plan_bf2_camera, ['miss', 'dup-caller', 'miss-setter']),
 }
 
+# (label, profile, test file of the engine, test method): the images that test hands nso_match are the cases, by number; the first one also with the patch area before the base
+IMAGE_TESTS = [
+    ('bf2-simulation', '0100E95004038000', 'test_patches.py', 'test_bf2_simulation_step_locator'),
+    ('frame-step', '0100F2C0115B6000', 'test_nso_match.py', 'test_totk_anchored_frame_step'),
+    ('screen-pick', '0100F2C0115B6000', 'test_nso_match.py', 'test_totk_screen_pick_finalization'),
+    ('scheduler', '0100ABF008968000', 'test_patches.py', 'test_sword_shield_scheduler_structural_locator'),
+    ('battle', '01008DB008C2C000', 'test_patches.py', 'test_sword_shield_battle_ui_and_task_structural_locators'),
+]
+
+
+def test_images(eng, file, method):
+    """the (image, text end) pairs a unit test of the engine hands nso_match's locators, in order"""
+    import nso_match, unittest
+    seen = []
+    def wrap(real):
+        def run(img, text_end, *a, **k):
+            seen.append((bytes(img), text_end))
+            return real(img, text_end, *a, **k)
+        return run
+    names = ('locate_stub', 'locate_stubs', 'resolve')
+    real = {n: getattr(nso_match, n) for n in names}
+    spec = importlib.util.spec_from_file_location('t_' + file[:-3], os.path.join(eng, 'tools', 'tests', file))
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    case, = [c for c in vars(m).values() if isinstance(c, type) and issubclass(c, unittest.TestCase) and hasattr(c, method)]
+    try:
+        for n in names: setattr(nso_match, n, wrap(real[n]))
+        case(method).debug()
+    finally:
+        for n in names: setattr(nso_match, n, real[n])
+    return list(dict.fromkeys(seen))
+
+
+def image_cases(eng, only=None):
+    """[(name, profile, NSO)] of IMAGE_TESTS"""
+    out = []
+    for label, prof, file, method in IMAGE_TESTS:
+        if only and prof != only: continue
+        for i, (img, text_end) in enumerate(test_images(eng, file, method)):
+            img += bytes(-len(img) % 0x1000)   # what lies past the code is the read-only segment; the data segment is a page of zeros after it
+            for case, bss in [(f'{i:02}', 0x1000)] + ([('far', 0x8000000)] if i == 0 else []):
+                nso = stubsynth.pack(img[:text_end], img[text_end:], bytes(0x1000), text_end, max(len(img), 0x4000), bss, bytes(16))
+                out.append((f'{prof}-{label}-{case}', prof, nso))
+    return out
+
+
+def run_image(w, name, prof, nso):
+    return dict(name=name, entry=dict(profile=prof), case=name.rsplit('-', 1)[1], module='main', nso=nso, fpmap={}, qs=None,
+                py=w.run_python(nso, prof, 'main', {}), rs=w.run_rust(nso, prof, 'main'))
+
 
 def custom_plan_key(entry):
     if 'rule' not in entry: return None
@@ -868,12 +920,13 @@ def main():
     sys.path.insert(0, os.path.join(args.engine, 'tools'))
     os.makedirs(args.work, exist_ok=True)
     todo = [(e, c) for e in entries(args.engine, args.only) for c in cases_of(e) if not args.cases or c in args.cases.split(',')]
+    if not args.cases: todo += image_cases(args.engine, args.only)
     workers = [Worker(args, n) for n in range(args.jobs)]
     free = list(range(args.jobs)); lock = threading.Lock()
     results = []
     def job(ec):
         with lock: n = free.pop()
-        try: return run_case(workers[n], *ec, args.export)
+        try: return run_image(workers[n], *ec) if len(ec) == 3 else run_case(workers[n], *ec, args.export)
         except Exception as e:   # the synthetic module could not be made for this entry (plan() does not know its rule's shape): say so, run the others
             entry, case = ec
             name = f"{entry['profile']}-{entry['kind'].lower()}-{entry.get('key', '')[:8] or entry['module'] + str(entry['index'])}-{case}"

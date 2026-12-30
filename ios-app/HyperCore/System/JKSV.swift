@@ -90,15 +90,25 @@ enum JKSV {
         // `options: []` preserves hidden game/companion folders (`.ibuilder_save_device`, `.ibuilder_save_meta`) so we never unwrap when siblings exist;
         // `ibuilder_jksv_import` already strips `__MACOSX/`, `.DS_Store`, and `._*`.
         let zipStem = source.deletingPathExtension().lastPathComponent
-        func unwrapOnce(if matches: (String) -> Bool) -> Bool {
+        func singleTopDir() -> URL? {
             guard let top = try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: [.isDirectoryKey], options: []),
                   top.count == 1,
-                  (try? top[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-                  matches(top[0].lastPathComponent) else { return true }
+                  (try? top[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+            return top[0]
+        }
+        if let dir = singleTopDir(),
+           case .rejectOtherGame(let otherID) = JKSVUnwrapLogic.decision(dirName: dir.lastPathComponent, zipStem: zipStem, titleID: titleID) {
+            try? fm.removeItem(at: staging)
+            cleanupEmptyGameDir()
+            return Outcome(ok: false, message: String(localized: "Cette archive de sauvegarde appartient à un autre jeu (\(otherID))."))
+        }
+        func unwrapOnce(if matches: (String) -> Bool) -> Bool {
+            guard let dir = singleTopDir(),
+                  matches(dir.lastPathComponent) else { return true }
             // all or nothing: a child that could not be moved up would be lost with the parked folder, and an incomplete save would replace the live one
             let parked = staging.appendingPathComponent(".unwrap-\(UUID().uuidString)", isDirectory: true)
             var unwrapped = false
-            if (try? fm.moveItem(at: top[0], to: parked)) != nil {
+            if (try? fm.moveItem(at: dir, to: parked)) != nil {
                 unwrapped = true
                 let children = (try? fm.contentsOfDirectory(at: parked, includingPropertiesForKeys: nil, options: [])) ?? []
                 for child in children {
@@ -114,7 +124,7 @@ enum JKSV {
             return unwrapped
         }
         let step1 = unwrapOnce { dirName in
-            !zipStem.isEmpty && dirName != "save" && dirName.caseInsensitiveCompare(zipStem) == .orderedSame
+            JKSVUnwrapLogic.decision(dirName: dirName, zipStem: zipStem, titleID: titleID) == .unwrap
         }
         let step2 = step1 && unwrapOnce { $0 == "save" }
         if !step2 {
@@ -182,12 +192,8 @@ enum JKSV {
         }
         // the swap a snapshot restore uses too (`SaveVault.swapIn`): the live save is set aside, never deleted first; if the new one cannot
         // take its place the old one goes back, so « l'ancienne est intacte » stays true; the staging is removed on every failure
-        func formatStamp(_ date: Date) -> String {
-            let f = DateFormatter()
-            f.locale = Locale.current
-            f.setLocalizedDateFormatFromTemplate("d MMM yyyy HH:mm")
-            return f.string(from: date)
-        }
+        // a folder's files were copied with their old dates: the save just imported would lose to the older one of the cloud or the NAS (« the most recent wins »)
+        SaveVault.dateStagingsFromNow([staging, deviceStaging])
         if hasAccountEntries {
             switch SaveVault.swapIn(staging: staging, live: live) {
             case .swapped:
@@ -199,7 +205,7 @@ enum JKSV {
             case .liveAside(let aside):
                 RunJournal.app("JKSV : l'ancienne sauvegarde de \(gameName) est restée dans \(aside.lastPathComponent)")
                 // `kept` exists here (a live save is always snapshotted first): that snapshot is where the old save is
-                let stamp = kept.map { formatStamp($0.date) } ?? "?"
+                let stamp = kept.map { Saves.formatHumanStamp($0.date) } ?? "?"
                 return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du \(stamp)."))
             }
         } else {
@@ -212,14 +218,16 @@ enum JKSV {
                 break
             case .liveIntact:
                 cleanupStagedCompanions()
-                cleanupEmptyGameDir()
                 if let kept {
-                    return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du \(formatStamp(kept.date))."))
+                    return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du \(Saves.formatHumanStamp(kept.date))."))
                 }
+                // no save was there before: the account's half just put in place goes too, so that nothing has changed
+                if hasAccountEntries { try? fm.removeItem(at: live) }
+                cleanupEmptyGameDir()
                 return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : l'ancienne est intacte."))
             case .liveAside(let aside):
                 RunJournal.app("JKSV : l'ancienne sauvegarde de console de \(gameName) est restée dans \(aside.lastPathComponent)")
-                let stamp = kept.map { formatStamp($0.date) } ?? "?"
+                let stamp = kept.map { Saves.formatHumanStamp($0.date) } ?? "?"
                 return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du \(stamp)."))
             }
         }
@@ -236,13 +244,15 @@ enum JKSV {
                 }
             }
         }
+        // an account made on another device: the game lists those of `save.users` only
+        AccountUsersLogic.registerSlot(effectiveUser, in: gameDir)
         let nameURL = gameDir.appendingPathComponent("name.txt")
         if !gameName.isEmpty && !fm.fileExists(atPath: nameURL.path) {
             try? gameName.write(to: nameURL, atomically: true, encoding: .utf8)
         }
         RunJournal.app("JKSV : import dans \(gameName) (\(said))" + (kept.map { " · ancienne sauvegarde gardée : \($0.folder)" } ?? ""))
         let what = summary(said)
-        let message = kept.map { String(localized: "Sauvegarde JKSV importée dans \(gameName) (\(what)) · l'ancienne est gardée (snapshot avant-import du \(formatStamp($0.date))).") }
+        let message = kept.map { String(localized: "Sauvegarde JKSV importée dans \(gameName) (\(what)) · l'ancienne est gardée (snapshot avant-import du \(Saves.formatHumanStamp($0.date))).") }
             ?? String(localized: "Sauvegarde JKSV importée dans \(gameName) (\(what)).")
         return Outcome(ok: true, message: message)
     }
